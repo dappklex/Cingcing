@@ -404,3 +404,44 @@ test("missing actor identity in every event shape fails closed", async () => {
   assert.equal(received.length, 0);
   assert.equal(errors.length, 3);
 });
+
+test("registration forwards link lifetime and preserves only safe failure categories", async () => {
+  let metadata;
+  await registerProjectBot({
+    name: "P",
+    onUrl: (_url, details) => {
+      metadata = details;
+    },
+    sdk: {
+      registerApp: async (options) => {
+        options.onQRCodeReady({
+          url: "https://open.feishu.cn/register",
+          expireIn: 900,
+        });
+        return {
+          client_id: "a",
+          client_secret: "s",
+          user_info: { open_id: "o" },
+        };
+      },
+    },
+  });
+  assert.deepEqual(metadata, { expireIn: 900 });
+  for (const [code, expected] of [
+    ["expired_token", "REGISTRATION_EXPIRED"],
+    ["access_denied", "REGISTRATION_DENIED"],
+    ["secret-upstream", "TRANSPORT_ERROR"],
+  ]) {
+    await assert.rejects(
+      registerProjectBot({
+        name: "P",
+        sdk: {
+          registerApp: async () => {
+            throw { code, description: "SECRET" };
+          },
+        },
+      }),
+      (error) => error.code === expected && !error.message.includes("SECRET"),
+    );
+  }
+});

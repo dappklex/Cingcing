@@ -178,7 +178,21 @@ function renderOnboarding() {
       node("p", "muted", statuses[o.status] ?? o.status),
     );
     if (o.error) c.append(node("p", "error-text", o.error));
-    if (o.url && o.status === "authorizing") {
+    if (o.authorizationExpiresAt && o.status === "authorizing")
+      c.append(
+        node(
+          "p",
+          "footnote",
+          Date.now() < o.authorizationExpiresAt
+            ? `请在 ${time(o.authorizationExpiresAt)} 前完成飞书授权。`
+            : "本次授权链接已过期，正在结束等待。",
+        ),
+      );
+    if (
+      o.url &&
+      o.status === "authorizing" &&
+      (!o.authorizationExpiresAt || Date.now() < o.authorizationExpiresAt)
+    ) {
       const a = node("a", "", "在飞书中授权创建负责人 ↗");
       a.href = o.url;
       a.target = "_blank";

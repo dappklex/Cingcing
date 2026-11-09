@@ -291,3 +291,35 @@ test("closing during initial persistence never starts late registration", async 
   assert.equal(registrations, 0);
   assert.equal(f.store.snapshot().onboardings[0].status, "cancelled");
 });
+
+test("authorization stores actual expiry and distinguishes expired and denied responses", async (t) => {
+  let onUrl;
+  const gate = deferred();
+  const f = await fixture(t, {
+    clock: () => 1000,
+    registerBot: async (options) => {
+      onUrl = options.onUrl;
+      return gate.promise;
+    },
+  });
+  const result = await f.lifecycle.start(existing);
+  await onUrl("https://open.feishu.cn/authorize", { expireIn: 900 });
+  assert.equal(
+    f.store.snapshot().onboardings[0].authorizationExpiresAt,
+    901000,
+  );
+  gate.reject(
+    Object.assign(new Error("SECRET"), { code: "REGISTRATION_EXPIRED" }),
+  );
+  await f.lifecycle.jobs.get(result.id);
+  const row = f.store.snapshot().onboardings[0];
+  assert.equal(row.failureCode, "REGISTRATION_EXPIRED");
+  assert.match(row.error, /过期/);
+  assert.ok(!row.error.includes("SECRET"));
+  f.lifecycle.registerBot = async () => {
+    throw Object.assign(new Error("SECRET"), { code: "REGISTRATION_DENIED" });
+  };
+  const second = await f.lifecycle.start({ ...existing, name: "Denied" });
+  await f.lifecycle.jobs.get(second.id);
+  assert.match(f.store.snapshot().onboardings[1].error, /拒绝/);
+});

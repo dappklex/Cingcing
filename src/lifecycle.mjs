@@ -133,7 +133,7 @@ export class Lifecycle {
     });
   }
 
-  async publishUrl(row, url, signal) {
+  async publishUrl(row, url, signal, authorizationExpiresAt) {
     signal.throwIfAborted();
     const parsed = new URL(required(url, "authorization URL", 8192));
     if (
@@ -155,7 +155,11 @@ export class Lifecycle {
         !this.sourceActive(row.sourceProjectId, state)
       )
         return false;
-      Object.assign(current, { url: parsed.href, updatedAt: this.clock() });
+      Object.assign(current, {
+        url: parsed.href,
+        updatedAt: this.clock(),
+        ...(authorizationExpiresAt ? { authorizationExpiresAt } : {}),
+      });
       return true;
     });
     if (
@@ -193,28 +197,45 @@ export class Lifecycle {
     const notifications = [];
     let phase = "registration";
     let timer;
-    try {
-      signal.throwIfAborted();
+    const deadline = (milliseconds) => {
+      clearTimeout(timer);
       timer = setTimeout(() => {
         const error = new Error("Registration timed out");
         error.code = "REGISTRATION_TIMEOUT";
         controller.abort(error);
-      }, 10 * 60_000);
+      }, milliseconds);
       timer.unref();
+    };
+    try {
+      signal.throwIfAborted();
+      deadline(10 * 60_000);
       const credentials = await this.wait(
         Promise.resolve().then(() =>
           this.registerBot({
             name: row.name,
             signal,
-            onUrl: (url) => {
-              const notification = this.publishUrl(row, url, signal).catch(
-                async () => {
-                  if (!signal.aborted)
-                    await this.update(row.id, {
-                      warning: "授权链接通知失败，请从面板查看授权状态。",
-                    });
-                },
-              );
+            onUrl: (url, details = {}) => {
+              if (signal.aborted) return;
+              const seconds =
+                Number.isFinite(details.expireIn) &&
+                details.expireIn > 0 &&
+                details.expireIn <= 3600
+                  ? details.expireIn
+                  : 600;
+              // The provider starts this lifetime when it issues the URL, not when
+              // our initial request begins. Leave time for its explicit expiry result.
+              deadline(seconds * 1000 + 5000);
+              const notification = this.publishUrl(
+                row,
+                url,
+                signal,
+                this.clock() + seconds * 1000,
+              ).catch(async () => {
+                if (!signal.aborted)
+                  await this.update(row.id, {
+                    warning: "授权链接通知失败，请从面板查看授权状态。",
+                  });
+              });
               notifications.push(notification);
               return notification;
             },
@@ -298,6 +319,16 @@ export class Lifecycle {
     } catch (error) {
       const timedOut = signal.reason?.code === "REGISTRATION_TIMEOUT";
       const status = signal.aborted && !timedOut ? "cancelled" : "failed";
+      const failureCode = timedOut
+        ? "REGISTRATION_TIMEOUT"
+        : phase === "registration" &&
+            ["REGISTRATION_EXPIRED", "REGISTRATION_DENIED"].includes(
+              error?.code,
+            )
+          ? error.code
+          : status === "cancelled"
+            ? "CANCELLED"
+            : `${phase.toUpperCase()}_FAILED`;
       const messages = {
         registration: "飞书授权未完成，请检查授权状态后重试。",
         workspace: "项目目录初始化失败，请检查已记录的目录后重试。",
@@ -306,12 +337,17 @@ export class Lifecycle {
       };
       await this.update(row.id, {
         status,
+        failureCode,
         error:
           status === "cancelled"
             ? "初始化已取消；已创建的外部资源与目录予以保留。"
-            : timedOut
-              ? "飞书授权超时，请检查已有机器人后重试。"
-              : messages[phase],
+            : failureCode === "REGISTRATION_EXPIRED"
+              ? "飞书授权链接已过期。若飞书尚未显示创建成功，请重新接入；若已创建，请使用已有应用接入。"
+              : failureCode === "REGISTRATION_DENIED"
+                ? "飞书授权已被拒绝。确认账号与企业权限后可重新接入。"
+                : timedOut
+                  ? "等待飞书授权结果超时。若飞书尚未显示创建成功，请重新接入；若已创建，请使用已有应用接入。"
+                  : messages[phase],
       });
     } finally {
       clearTimeout(timer);

@@ -327,7 +327,7 @@ export async function registerProjectBot({
       createOnly: true,
       appPreset: { name },
       signal,
-      onQRCodeReady: ({ url }) => onUrl?.(url),
+      onQRCodeReady: ({ url, expireIn }) => onUrl?.(url, { expireIn }),
       addons: {
         scopes: { tenant: scopes },
         events: {
@@ -344,7 +344,13 @@ export async function registerProjectBot({
       ownerId: required(response.user_info?.open_id),
       brand: response.user_info?.tenant_brand ?? "feishu",
     };
-  } catch {
-    throw failure("registration");
+  } catch (error) {
+    const code =
+      error?.code === "expired_token"
+        ? "REGISTRATION_EXPIRED"
+        : error?.code === "access_denied"
+          ? "REGISTRATION_DENIED"
+          : "TRANSPORT_ERROR";
+    throw failure("registration", code);
   }
 }
