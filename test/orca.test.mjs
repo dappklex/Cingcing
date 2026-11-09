@@ -226,3 +226,52 @@ test("provision starts a waiting owner before task and communication bootstrap",
   assert.ok(!prompt.includes("SECRET-GOAL"));
   assert.match(prompt, /等待/);
 });
+
+test("Claude terminal delivery requires its bound harness and worktree", async () => {
+  const sent = [];
+  const adapter = new OrcaAdapter({
+    run: async (_bin, args) => {
+      if (args[1] === "list")
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            result: {
+              terminals: [
+                {
+                  handle: "claude-owner",
+                  worktreeId: "w",
+                  agentIdentity: "claude",
+                },
+              ],
+            },
+          }),
+        };
+      if (args[1] === "read") return { stdout: '{"ok":true,"result":{}}' };
+      sent.push(args);
+      return { stdout: '{"ok":true,"result":{"send":{"accepted":true}}}' };
+    },
+  });
+  const binding = {
+    workspacePath: "/tmp",
+    worktreeId: "w",
+    terminalHandle: "claude-owner",
+    harness: "claude",
+  };
+  assert.equal(
+    (await adapter.send({ ...binding, harness: "codex" }, "wrong harness"))
+      .status,
+    "blocked",
+  );
+  assert.equal(
+    (await adapter.send({ ...binding, worktreeId: "other" }, "wrong workspace"))
+      .status,
+    "blocked",
+  );
+  assert.equal(sent.length, 0);
+  assert.equal(
+    (await adapter.send(binding, "continue")).status,
+    "input_accepted",
+  );
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0].includes("claude-owner"));
+});

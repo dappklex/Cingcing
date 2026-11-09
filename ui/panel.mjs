@@ -13,6 +13,7 @@ const profiles = {
   standard: "普通项目",
   routine: "例行任务",
 };
+const harnesses = { codex: "Codex", claude: "Claude Code" };
 const statuses = {
   active: "推进中",
   paused: "已暂停",
@@ -132,7 +133,11 @@ function renderProjects() {
     const title = node("div", "project-title");
     title.append(
       node("h3", "", p.name),
-      node("p", "", `${profiles[p.profile]} · Codex`),
+      node(
+        "p",
+        "",
+        `${profiles[p.profile]} · ${harnesses[p.harness ?? "codex"]}`,
+      ),
     );
     const status = p.status === "active" ? p.connectionStatus : p.status;
     top.append(
@@ -433,7 +438,11 @@ async function detail(id) {
   );
   $("#detail-dialog").showModal();
   const terminals = await request("terminals", p);
-  for (const t of terminals.filter((t) => t.agentIdentity === "codex"))
+  for (const t of terminals.filter(
+    (t) =>
+      t.agentIdentity === (p.harness ?? "codex") &&
+      t.worktreeId === p.worktreeId,
+  ))
     select.add(new Option(t.title ?? t.handle, t.handle));
   select.value = p.terminalHandle;
 }
@@ -446,8 +455,18 @@ async function loadTerminals() {
     worktreeId: w.id,
     workspacePath: w.path,
   });
-  for (const t of terminals.filter((t) => t.agentIdentity === "codex"))
-    select.add(new Option(t.title ?? t.handle, t.handle));
+  // Ignore a response if the user chose another workspace while it loaded.
+  if ($("#workspace").value !== w.id) return;
+  for (const t of terminals.filter(
+    (t) => Object.hasOwn(harnesses, t.agentIdentity) && t.worktreeId === w.id,
+  )) {
+    const option = new Option(
+      `${t.title ?? t.handle} · ${harnesses[t.agentIdentity]}`,
+      t.handle,
+    );
+    option.dataset.harness = t.agentIdentity;
+    select.add(option);
+  }
   if (select.options.length === 2) select.selectedIndex = 1;
 }
 $("#add-project").onclick = () =>
@@ -483,12 +502,14 @@ $("#project-form").onsubmit = (e) => {
     };
     if (data.get("mode") === "existing") {
       const w = workspaces.find((w) => w.id === data.get("workspace"));
-      if (!w || !data.get("terminal"))
-        throw new Error("请选择工作区和 Codex 负责人会话。");
+      const harness = $("#terminal").selectedOptions[0]?.dataset.harness;
+      if (!w || !data.get("terminal") || !Object.hasOwn(harnesses, harness))
+        throw new Error("请选择工作区和 Codex 或 Claude Code 负责人会话。");
       Object.assign(input, {
         workspacePath: w.path,
         worktreeId: w.id,
         terminalHandle: data.get("terminal"),
+        harness,
       });
     }
     $("#submit-project").disabled = true;
@@ -496,7 +517,6 @@ $("#project-form").onsubmit = (e) => {
       if (data.get("appId") && data.get("mode") === "existing") {
         await request("bind", {
           ...input,
-          harness: "codex",
           appId: data.get("appId"),
           appSecret: data.get("appSecret"),
           ownerId: data.get("ownerId"),

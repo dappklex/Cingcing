@@ -402,3 +402,168 @@ test("startup waits for host consent publication without requiring another appro
   assert.equal(instance.store.snapshot().worker.status, "ready");
   assert.deepEqual(errors, []);
 });
+
+async function bindingFixture(t) {
+  const dir = await mkdtemp(join(tmpdir(), "cingcing-plugin-binding-"));
+  const { execFileSync } = await import("node:child_process");
+  execFileSync("git", ["init", "--quiet", dir]);
+  let instance;
+  t.after(async () => {
+    await instance?.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const handlers = new Map(),
+    secrets = new Map(),
+    sent = [];
+  let registrations = 0;
+  const terminals = [
+    { handle: "claude-owner", worktreeId: "w", agentIdentity: "claude" },
+    { handle: "claude-next", worktreeId: "w", agentIdentity: "claude" },
+    { handle: "codex-owner", worktreeId: "w", agentIdentity: "codex" },
+    { handle: "unsupported", worktreeId: "w", agentIdentity: "gemini" },
+    { handle: "foreign", worktreeId: "other", agentIdentity: "claude" },
+  ];
+  const host = {
+    host: {
+      has: () => true,
+      call: async (name, args) => {
+        if (name === "secrets.get") return { value: secrets.get(args.key) };
+        if (name === "secrets.set") secrets.set(args.key, args.value);
+        return {};
+      },
+    },
+    panels: {
+      handle: (name, fn) => {
+        handlers.set(name, fn);
+        return { dispose() {} };
+      },
+      post() {},
+    },
+    commands: { register: () => ({ dispose() {} }) },
+  };
+  instance = await activatePlugin(host, {
+    stateDirectory: dir,
+    orca: {
+      workspaces: async () => [{ id: "w", path: dir, hostId: "local" }],
+      terminals: async () => terminals,
+      send: async (project) => {
+        sent.push(project);
+        return { status: "input_accepted" };
+      },
+    },
+    registerBot: async () => {
+      registrations++;
+      return {
+        appId: "app",
+        appSecret: "test-secret",
+        ownerId: "owner",
+        brand: "feishu",
+      };
+    },
+    connectionFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      sendText: async () => ({ messageId: "m" }),
+    }),
+  });
+  await instance.recovery;
+  const input = {
+    name: "Owner",
+    brief: "Continue work",
+    workspacePath: dir,
+    worktreeId: "w",
+    terminalHandle: "claude-owner",
+    appId: "app",
+    appSecret: "test-secret",
+    ownerId: "owner",
+  };
+  return {
+    ...instance,
+    handlers,
+    input,
+    sent,
+    secrets,
+    registrations: () => registrations,
+  };
+}
+
+for (const harness of [undefined, "claude"]) {
+  test(`manual binding ${harness ? "accepts explicit" : "infers"} Claude identity and preserves it on rebind`, async (t) => {
+    const f = await bindingFixture(t);
+    const p = await f.handlers.get("bind")({
+      ...f.input,
+      ...(harness ? { harness } : {}),
+    });
+    assert.equal(p.harness, "claude");
+    assert.equal(p.bootstrapStatus, "delivered");
+    assert.equal(f.sent[0].terminalHandle, "claude-owner");
+    assert.equal(f.sent[0].harness, "claude");
+    await assert.rejects(
+      f.handlers.get("rebind")({ id: p.id, terminalHandle: "codex-owner" }),
+    );
+    assert.equal(f.runtime.project(p.id).terminalHandle, "claude-owner");
+    await f.handlers.get("rebind")({ id: p.id, terminalHandle: "claude-next" });
+    assert.equal(f.runtime.project(p.id).harness, "claude");
+    assert.equal(f.runtime.project(p.id).terminalHandle, "claude-next");
+  });
+}
+
+test("binding and registration reject mismatched identity or workspace before side effects", async (t) => {
+  const f = await bindingFixture(t);
+  for (const handler of ["bind", "register"]) {
+    for (const patch of [
+      { harness: "codex" },
+      { harness: "gemini" },
+      { terminalHandle: "unsupported" },
+      { terminalHandle: "foreign" },
+      { terminalHandle: "missing" },
+      { workspacePath: join(f.input.workspacePath, "other") },
+      { worktreeId: "other" },
+    ])
+      await assert.rejects(f.handlers.get(handler)({ ...f.input, ...patch }));
+  }
+  assert.equal(f.registrations(), 0);
+  assert.equal(f.secrets.size, 0);
+  assert.equal(f.store.snapshot().projects.length, 0);
+  assert.equal(f.store.snapshot().onboardings?.length ?? 0, 0);
+});
+
+for (const harness of [undefined, "claude"]) {
+  test(`existing registration carries ${harness ? "explicit" : "inferred"} Claude identity into runtime and storage`, async (t) => {
+    const f = await bindingFixture(t);
+    const result = await f.handlers.get("register")({
+      ...f.input,
+      ...(harness ? { harness } : {}),
+    });
+    for (let attempt = 0; attempt < 200; attempt++) {
+      const row = f.store.snapshot().onboardings[0];
+      if (["complete", "failed"].includes(row.status)) break;
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(f.registrations(), 1);
+    const row = f.store.snapshot().onboardings[0];
+    assert.equal(row.id, result.id);
+    assert.equal(row.status, "complete");
+    assert.equal(row.harness, "claude");
+    assert.equal(f.store.snapshot().projects[0].harness, "claude");
+    assert.equal(f.sent[0].harness, "claude");
+    const { Store } = await import("../src/core.mjs");
+    const reloaded = new Store(f.store.file);
+    await reloaded.load();
+    assert.equal(reloaded.snapshot().projects[0].harness, "claude");
+  });
+}
+
+test("Codex binding remains the default for actual Codex owners and cannot rebind to Claude", async (t) => {
+  const f = await bindingFixture(t);
+  const p = await f.handlers.get("bind")({
+    ...f.input,
+    terminalHandle: "codex-owner",
+  });
+  assert.equal(p.harness, "codex");
+  await assert.rejects(
+    f.handlers.get("rebind")({ id: p.id, terminalHandle: "claude-owner" }),
+  );
+  assert.equal(f.runtime.project(p.id).terminalHandle, "codex-owner");
+  assert.equal(f.runtime.project(p.id).harness, "codex");
+});

@@ -273,3 +273,20 @@ test("owner bootstrap uses overridden durations and routine weekly reporting", (
   assert.ok(withBrief.includes('"brief":"Build the requested tracker"'));
   assert.equal(communicationPolicy("routine").remindMs, 6048e5);
 });
+
+test("Claude projects persist and reload without changing Codex defaults", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "cingcing-harness-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "state.json");
+  const store = new Store(file);
+  await store.load();
+  await store.transact((s) =>
+    s.projects.push(createProject({ ...project(), harness: "claude" }, now)),
+  );
+  const restarted = new Store(file);
+  await restarted.load();
+  assert.equal(restarted.snapshot().projects[0].harness, "claude");
+  assert.equal(project().harness, "codex");
+  for (const harness of ["gemini", "Claude", "", 1])
+    assert.throws(() => createProject({ ...project(), harness }, now));
+});

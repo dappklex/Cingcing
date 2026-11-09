@@ -72,7 +72,7 @@ function createProject(input, now = Date.now()) {
   ])
     text(p[field], field);
   if (
-    p.harness !== "codex" ||
+    !["codex", "claude"].includes(p.harness) ||
     !["active", "paused", "archived", "onboarding", "failed"].includes(p.status)
   )
     throw new TypeError("Invalid project status or harness");

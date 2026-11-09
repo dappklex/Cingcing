@@ -1,6 +1,13 @@
 import { randomUUID, randomBytes } from "node:crypto";
-import { mkdir, writeFile, readFile, lstat, chmod } from "node:fs/promises";
-import { join } from "node:path";
+import {
+  mkdir,
+  writeFile,
+  readFile,
+  lstat,
+  chmod,
+  realpath,
+} from "node:fs/promises";
+import { join, dirname } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
@@ -20,6 +27,30 @@ const nonempty = (value, name, max = 16000) => {
     throw new Error(`${name} 不能为空且不能超过 ${max} 字符。`);
   return value;
 };
+
+async function isPlainFolder(error, workspacePath) {
+  if (
+    error.code !== 128 ||
+    !/^fatal: not a git repository \(or any (?:of the parent directories\): \.git|parent up to mount point [^\n]+\))\n/.test(
+      error.stderr ?? "",
+    )
+  )
+    return false;
+  // Invalid .git directories can produce the same diagnostic as a plain folder.
+  // Check real ancestors too, including when the workspace itself is a symlink.
+  let folder = await realpath(workspacePath);
+  while (true) {
+    try {
+      await lstat(join(folder, ".git"));
+      return false;
+    } catch (e) {
+      if (e.code !== "ENOENT") throw e;
+    }
+    const parent = dirname(folder);
+    if (parent === folder) return true;
+    folder = parent;
+  }
+}
 
 export class Runtime {
   constructor({
@@ -283,31 +314,49 @@ export class Runtime {
     await mkdir(folder, { recursive: true, mode: 0o700 });
     await chmod(folder, 0o700);
     const file = join(folder, "connection.json");
-    try {
-      if ((await lstat(file)).isSymbolicLink())
-        throw new Error("连接文件不能是符号链接。");
-    } catch (e) {
-      if (e.code !== "ENOENT") throw e;
-    }
-    // Exclude the token before writing it. git supports both normal and linked worktrees.
-    try {
-      const { stdout } = await execute(
-        "git",
-        ["rev-parse", "--git-path", "info/exclude"],
-        { cwd: p.workspacePath, shell: false },
-      );
-      const path = stdout.trim().startsWith("/")
-        ? stdout.trim()
-        : join(p.workspacePath, stdout.trim());
-      await mkdir(join(path, ".."), { recursive: true });
-      let existing = "";
+    const ignore = join(folder, ".gitignore");
+    for (const target of [file, ignore]) {
       try {
-        existing = await readFile(path, "utf8");
+        if ((await lstat(target)).isSymbolicLink())
+          throw new Error("连接文件不能是符号链接。");
       } catch (e) {
         if (e.code !== "ENOENT") throw e;
       }
-      if (!existing.split("\n").includes("/.cingcing/"))
-        await writeFile(path, existing + "\n/.cingcing/\n");
+    }
+    // Protect credentials even if a plain folder becomes a repository later.
+    await writeFile(ignore, "*\n", { mode: 0o600 });
+    // Existing repositories must also retain their local Git exclusion.
+    try {
+      let gitPath;
+      try {
+        const { stdout } = await execute(
+          "git",
+          ["rev-parse", "--git-path", "info/exclude"],
+          {
+            cwd: p.workspacePath,
+            shell: false,
+            env: { ...process.env, LC_ALL: "C" },
+          },
+        );
+        gitPath = stdout.trim();
+      } catch (error) {
+        if (!(await isPlainFolder(error, p.workspacePath))) throw error;
+      }
+      if (gitPath !== undefined) {
+        const path = gitPath.startsWith("/")
+          ? gitPath
+          : join(p.workspacePath, gitPath);
+        await mkdir(join(path, ".."), { recursive: true });
+        let existing = "";
+        try {
+          existing = await readFile(path, "utf8");
+        } catch (e) {
+          if (e.code !== "ENOENT") throw e;
+        }
+        // Unanchored to cover folder workspaces nested inside a repository.
+        if (!existing.split("\n").includes(".cingcing/"))
+          await writeFile(path, existing + "\n.cingcing/\n");
+      }
     } catch {
       throw new Error("无法为连接凭证设置 Git 排除规则。");
     }

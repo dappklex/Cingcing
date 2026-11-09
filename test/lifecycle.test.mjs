@@ -323,3 +323,22 @@ test("authorization stores actual expiry and distinguishes expired and denied re
   await f.lifecycle.jobs.get(second.id);
   assert.match(f.store.snapshot().onboardings[1].error, /拒绝/);
 });
+
+test("unsupported harnesses and new Claude provisioning reject before registration or persistence", async (t) => {
+  let registrations = 0;
+  const f = await fixture(t, {
+    registerBot: async () => {
+      registrations++;
+      return credentials;
+    },
+  });
+  for (const input of [
+    { ...existing, harness: "gemini" },
+    { name: "New Claude", brief: "Build", harness: "claude" },
+    { name: "New unknown", brief: "Build", harness: "unknown" },
+  ])
+    await assert.rejects(f.lifecycle.start(input), /harness/i);
+  assert.equal(registrations, 0);
+  assert.equal(f.store.snapshot().onboardings?.length ?? 0, 0);
+  assert.equal(f.calls.provision.length, 0);
+});

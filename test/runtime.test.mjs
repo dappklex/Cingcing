@@ -1,15 +1,24 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, readFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  rm,
+  readFile,
+  mkdir,
+  writeFile,
+  chmod,
+  stat,
+  symlink,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { Store } from "../src/core.mjs";
 import { Runtime } from "../src/runtime.mjs";
 
-async function fixture(t) {
+async function fixture(t, { git = true } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "cingcing-test-"));
-  execFileSync("git", ["init", "--quiet", dir]);
+  if (git) execFileSync("git", ["init", "--quiet", dir]);
   t.after(() => rm(dir, { recursive: true, force: true }));
   const store = new Store(join(dir, "state.json"));
   await store.load();
@@ -70,6 +79,133 @@ async function fixture(t) {
     },
   };
 }
+
+test("plain folder binding survives restart with private credentials and no Git initialization", async (t) => {
+  const f = await fixture(t, { git: false });
+  assert.equal(f.runtime.project("p1").connectionStatus, "connected");
+  assert.equal(f.prompts.length, 1);
+  const folder = join(f.dir, ".cingcing");
+  const file = join(folder, "connection.json");
+  const initial = JSON.parse(await readFile(file, "utf8"));
+  assert.match(initial.token, /^[a-f0-9]{64}$/);
+  await chmod(folder, 0o755);
+  await chmod(file, 0o644);
+  const restarted = new Runtime({
+    store: f.store,
+    secrets: f.runtime.secrets,
+    orca: f.runtime.orca,
+    connectionFactory: f.runtime.connectionFactory,
+    cliPath: f.runtime.cliPath,
+  });
+  restarted.endpoint = "http://127.0.0.1:54321";
+  await restarted.start();
+  assert.equal(restarted.project("p1").connectionStatus, "connected");
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")), {
+    ...initial,
+    endpoint: restarted.endpoint,
+  });
+  assert.equal((await stat(folder)).mode & 0o777, 0o700);
+  assert.equal((await stat(file)).mode & 0o777, 0o600);
+  await assert.rejects(stat(join(f.dir, ".git")), { code: "ENOENT" });
+});
+
+test("folder credentials are ignored if Git is initialized after binding", async (t) => {
+  const f = await fixture(t, { git: false });
+  await stat(join(f.dir, ".cingcing", "connection.json"));
+  execFileSync("git", ["init", "--quiet", f.dir]);
+  assert.equal(
+    execFileSync("git", ["check-ignore", ".cingcing/connection.json"], {
+      cwd: f.dir,
+    })
+      .toString()
+      .trim(),
+    ".cingcing/connection.json",
+  );
+});
+
+test("Git excludes credentials in root, nested, and linked workspaces", async (t) => {
+  const f = await fixture(t);
+  execFileSync(
+    "git",
+    [
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "--quiet",
+      "--allow-empty",
+      "-m",
+      "initial",
+    ],
+    { cwd: f.dir },
+  );
+  const linked = join(f.dir, "linked");
+  execFileSync("git", ["worktree", "add", "--quiet", "--detach", linked], {
+    cwd: f.dir,
+  });
+  const nested = join(f.dir, "nested");
+  await mkdir(nested);
+  for (const workspacePath of [f.dir, nested, linked]) {
+    await f.runtime.writeConnection({
+      ...f.runtime.project("p1"),
+      workspacePath,
+    });
+    // The repository exclusion must protect tokens independently of local ignores.
+    await rm(join(workspacePath, ".cingcing", ".gitignore"), { force: true });
+    assert.equal(
+      execFileSync("git", ["check-ignore", ".cingcing/connection.json"], {
+        cwd: workspacePath,
+      })
+        .toString()
+        .trim(),
+      ".cingcing/connection.json",
+    );
+  }
+});
+
+test("corrupt Git metadata and unwritable exclusions never fall back to plain folders", async (t) => {
+  const f = await fixture(t);
+  const corrupt = await mkdtemp(join(tmpdir(), "cingcing-corrupt-"));
+  t.after(() => rm(corrupt, { recursive: true, force: true }));
+  await mkdir(join(corrupt, ".git"));
+  const nested = join(corrupt, "nested");
+  await mkdir(nested);
+  for (const workspacePath of [corrupt, nested]) {
+    await assert.rejects(
+      f.runtime.writeConnection({ ...f.runtime.project("p1"), workspacePath }),
+      /Git/,
+    );
+    await assert.rejects(
+      stat(join(workspacePath, ".cingcing", "connection.json")),
+      { code: "ENOENT" },
+    );
+  }
+  await rm(join(f.dir, ".cingcing", "connection.json"));
+  await rm(join(f.dir, ".git", "info", "exclude"));
+  await mkdir(join(f.dir, ".git", "info", "exclude"));
+  await assert.rejects(
+    f.runtime.writeConnection(f.runtime.project("p1")),
+    /Git/,
+  );
+  await assert.rejects(stat(join(f.dir, ".cingcing", "connection.json")), {
+    code: "ENOENT",
+  });
+});
+
+test("local credential ignore file cannot redirect writes through a symlink", async (t) => {
+  const f = await fixture(t);
+  const target = join(f.dir, "keep.txt");
+  await writeFile(target, "keep");
+  await rm(join(f.dir, ".cingcing", "connection.json"));
+  await rm(join(f.dir, ".cingcing", ".gitignore"), { force: true });
+  await symlink(target, join(f.dir, ".cingcing", ".gitignore"));
+  await assert.rejects(f.runtime.writeConnection(f.runtime.project("p1")));
+  assert.equal(await readFile(target, "utf8"), "keep");
+  await assert.rejects(stat(join(f.dir, ".cingcing", "connection.json")), {
+    code: "ENOENT",
+  });
+});
 
 test("unauthorized and duplicate Feishu messages cannot trigger duplicate agent work", async (t) => {
   const f = await fixture(t);

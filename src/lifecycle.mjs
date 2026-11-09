@@ -77,6 +77,11 @@ export class Lifecycle {
         : required(input.sourceProjectId, "source project", 200);
     const bindingFields = ["workspacePath", "worktreeId", "terminalHandle"];
     const existing = bindingFields.some((field) => input[field] !== undefined);
+    const harness = input.harness ?? "codex";
+    if (!["codex", "claude"].includes(harness))
+      throw new TypeError("Unsupported harness");
+    if (!existing && harness !== "codex")
+      throw new TypeError("New projects require the Codex harness");
     const binding = {};
     if (existing) {
       for (const field of bindingFields)
@@ -91,6 +96,7 @@ export class Lifecycle {
       name,
       brief,
       profile,
+      harness,
       status: "authorizing",
       createdAt: this.clock(),
       updatedAt: this.clock(),
@@ -308,6 +314,7 @@ export class Lifecycle {
         name: row.name,
         profile: row.profile,
         brief: row.brief,
+        harness: row.harness,
         ...binding,
         appId: credentials.appId,
         appSecret: credentials.appSecret,

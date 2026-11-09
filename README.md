@@ -1,6 +1,6 @@
 # Cingcing
 
-Orca 项目负责人通讯插件。每个项目使用独立飞书应用机器人，连接核心 worktree 中的 Codex；沟通记录、决策和跟进时间独立保存。
+Orca 项目负责人通讯插件。每个项目使用独立飞书应用机器人，连接核心 worktree 中的 Codex 或 Claude Code 终端负责人；沟通记录、决策和跟进时间独立保存。
 
 **状态：MVP 开发预览。** 需要 Orca **1.4.248+**（后台 worker 的持续生命周期）。已在 **1.4.254 / 1.4.255** 中验证真实飞书授权、文本与决策卡片往返，以及宿主重启后的自动重连、记录恢复和定时检查唤醒。消息回到同一个 Codex 终端会话。完整验收进度见 [验收记录](docs/acceptance.md)。
 
@@ -27,7 +27,7 @@ orca plugin dev watch /absolute/path/Cingcing/dist/cingcing
 
 ## 接入已有项目
 
-1. 在核心 worktree 中启动 Codex，打开插件面板，选择「接入项目」。
+1. 在核心 worktree 中启动 Codex 或 Claude Code 终端会话，打开插件面板，选择「接入项目」。
 2. 选择明确的工作区和负责人会话，设置重点、普通或例行节奏。
 3. 提交后在飞书授权链接中创建应用。也可填写已有应用 App ID、App Secret 和**该应用下**你的 open_id；不同应用的 open_id 不可混用。
 4. 检查飞书应用的权限、事件与卡片回调均已发布，连接成功后插件向负责人投递沟通规范和工具说明。
@@ -36,7 +36,7 @@ orca plugin dev watch /absolute/path/Cingcing/dist/cingcing
 
 插件不会替你另外启动一个规划模型。负责人使用本机 CLI 主动组织消息，普通飞书输入交给同一会话继续执行。请在桌面验证首次初始化是否已接收。
 
-当前接入 **Codex 终端会话**。Orca 1.4.254 自身支持聊天模式，但该版本公开 CLI 仅提供 `chat rename`，插件 Host API 尚未提供向现有聊天会话发送消息的方法。按当前迭代顺序，先完成终端版飞书联调，再补聊天接口；不要把 Chat 会话 ID 当作终端 handle。
+已实现 **Codex 与 Claude Code 终端会话**接入：已有项目按终端实际身份绑定，重新绑定只能选择同一 harness；新项目仍创建 Codex 负责人。Codex 已完成上述真实飞书验收，Claude Code 已在 ri 原会话验证真实连接与初始化，用户文字和卡片往返仍待继续验证。Orca 1.4.254 自身支持聊天模式，但该版本公开 CLI 仅提供 `chat rename`，插件 Host API 尚未提供向现有聊天会话发送消息的方法。按当前迭代顺序，先完成终端版飞书联调，再补聊天接口；不要把 Chat 会话 ID 当作终端 handle。
 
 ## 飞书配置
 

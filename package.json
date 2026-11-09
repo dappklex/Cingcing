@@ -8,7 +8,7 @@
     "test": "node --test test/*.test.mjs",
     "build": "node scripts/build.mjs",
     "check": "node scripts/check.mjs",
-    "test:ui": "node scripts/ui-smoke.mjs",
+    "test:ui": "node scripts/ui-smoke.mjs && node test/ui-harness-smoke.mjs",
     "demo": "node scripts/demo.mjs"
   },
   "engines": {

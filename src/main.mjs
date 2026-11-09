@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mkdir, open, readFile, unlink } from "node:fs/promises";
 import { Store, createProject, communicationPolicy } from "./core.mjs";
@@ -141,7 +141,7 @@ export async function activatePlugin(host, options = {}) {
     runtime.endpoint = bridge.endpoint;
     lifecycle = new Lifecycle({
       runtime,
-      registerBot: registerProjectBot,
+      registerBot: options.registerBot ?? registerProjectBot,
       baseDir: join(homedir(), "orca", "projects"),
     });
     runtime.createFromChat = (sourceProjectId, input) =>
@@ -169,20 +169,44 @@ export async function activatePlugin(host, options = {}) {
       ),
     );
     handle("terminals", (input) => runtime.orca.terminals(input));
-    handle("bind", async (input) => {
-      const candidates = await runtime.orca.terminals(input);
+    const validateBinding = async (input) => {
+      const workspaces = await runtime.orca.workspaces();
       if (
-        !candidates.some(
-          (t) =>
-            t.handle === input.terminalHandle &&
-            t.worktreeId === input.worktreeId &&
-            t.agentIdentity === "codex",
+        typeof input.workspacePath !== "string" ||
+        !isAbsolute(input.workspacePath) ||
+        !workspaces.some(
+          (w) =>
+            w.id === input.worktreeId &&
+            (!w.hostId || w.hostId === "local") &&
+            typeof w.path === "string" &&
+            resolve(w.path) === resolve(input.workspacePath),
         )
       )
-        throw new Error("请选择该工作区中的 Codex 会话。");
-      return runtime.bind(input);
+        throw new Error("请选择实际存在的本地工作区。");
+      const candidates = await runtime.orca.terminals(input);
+      const terminal = candidates.find(
+        (t) =>
+          t.handle === input.terminalHandle &&
+          t.worktreeId === input.worktreeId,
+      );
+      if (
+        !terminal ||
+        !["codex", "claude"].includes(terminal.agentIdentity) ||
+        (input.harness !== undefined &&
+          input.harness !== terminal.agentIdentity)
+      )
+        throw new Error(
+          "请选择该工作区中身份匹配的 Codex 或 Claude Code 会话。",
+        );
+      return { ...input, harness: terminal.agentIdentity };
+    };
+    handle("bind", async (input) => runtime.bind(await validateBinding(input)));
+    handle("register", async (input) => {
+      const existing = ["workspacePath", "worktreeId", "terminalHandle"].some(
+        (field) => input?.[field] !== undefined,
+      );
+      return lifecycle.start(existing ? await validateBinding(input) : input);
     });
-    handle("register", (input) => lifecycle.start(input));
     handle("cancel-registration", ({ id }) => lifecycle.cancel(id));
     handle("status", ({ id, status }) => runtime.setStatus(id, status));
     handle("reconnect", async ({ id, appSecret }) => {
@@ -194,16 +218,11 @@ export async function activatePlugin(host, options = {}) {
     });
     handle("rebind", async ({ id, terminalHandle }) => {
       const p = runtime.project(id);
-      const candidates = await runtime.orca.terminals(p);
-      if (
-        !candidates.some(
-          (t) =>
-            t.handle === terminalHandle &&
-            t.worktreeId === p.worktreeId &&
-            t.agentIdentity === "codex",
-        )
-      )
-        throw new Error("会话不属于该项目。");
+      await validateBinding({
+        ...p,
+        terminalHandle,
+        harness: p.harness ?? "codex",
+      });
       await runtime.rebind(id, terminalHandle);
       return { ok: true };
     });
