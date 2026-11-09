@@ -365,3 +365,40 @@ test("shutdown retains the worker lock until pending storage transactions settle
     code: "ENOENT",
   });
 });
+
+test("startup waits for host consent publication without requiring another approval", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "cingcing-plugin-consent-"));
+  let instance;
+  t.after(async () => {
+    await instance?.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  let calls = 0;
+  const errors = [];
+  t.mock.method(console, "warn", (...args) => errors.push(args));
+  t.mock.method(console, "error", (...args) => errors.push(args));
+  const host = {
+    host: {
+      has: () => true,
+      call: async (name) => {
+        if (name === "statusBar.update" && ++calls === 1)
+          throw Object.assign(
+            new Error("plugin is not enabled with current consent"),
+            { code: "consent_required" },
+          );
+        return {};
+      },
+    },
+    panels: { handle: () => ({ dispose() {} }), post() {} },
+    commands: { register: () => ({ dispose() {} }) },
+  };
+  instance = await activatePlugin(host, {
+    stateDirectory: dir,
+    orca: { workspaces: async () => [] },
+  });
+  await instance.recovery;
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  assert.equal(calls, 2);
+  assert.equal(instance.store.snapshot().worker.status, "ready");
+  assert.deepEqual(errors, []);
+});

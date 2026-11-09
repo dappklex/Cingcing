@@ -55,6 +55,20 @@ export async function activatePlugin(host, options = {}) {
     closePromise,
     recovery = Promise.resolve();
   const disposables = [];
+  const callHost = async (name, params) => {
+    // A development worker can start before Orca publishes its existing consent.
+    // Retry only explicit pre-execution refusals; never re-approve or replay an
+    // ambiguous call. Ordinary permission failures still surface after this bound.
+    for (let attempt = 0; ; attempt++) {
+      if (closed) throw new Error("Cingcing 已关闭。");
+      try {
+        return await host.host.call(name, params);
+      } catch (error) {
+        if (error?.code !== "consent_required" || attempt >= 3) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 100 * 2 ** attempt));
+      }
+    }
+  };
   const diagnostic = async (message) => {
     if (closed) return;
     console.error(`[Cingcing] ${message}`);
@@ -93,9 +107,9 @@ export async function activatePlugin(host, options = {}) {
   try {
     await store.load();
     const secrets = {
-      get: async (key) => (await host.host.call("secrets.get", { key })).value,
+      get: async (key) => (await callHost("secrets.get", { key })).value,
       set: async (key, value) => {
-        await host.host.call("secrets.set", { key, value });
+        await callHost("secrets.set", { key, value });
       },
     };
     runtime = new Runtime({
@@ -112,14 +126,15 @@ export async function activatePlugin(host, options = {}) {
         const pending = snapshot.decisions.filter(
           (d) => d.status === "pending",
         ).length;
-        host.host
-          .call("statusBar.update", {
-            id: "cingcing-status",
-            text: `Cingcing · ${snapshot.projects.filter((p) => p.status === "active").length} 项目`,
-            tooltip: `${pending} 项待决策`,
-            tone: pending ? "accent" : "neutral",
-          })
-          .catch(() => diagnostic("状态栏更新失败，请检查宿主能力。"));
+        callHost("statusBar.update", {
+          id: "cingcing-status",
+          text: `Cingcing · ${snapshot.projects.filter((p) => p.status === "active").length} 项目`,
+          tooltip: `${pending} 项待决策`,
+          tone: pending ? "accent" : "neutral",
+        }).catch((error) => {
+          if (closed) return;
+          return diagnostic("状态栏更新失败，请检查宿主能力。");
+        });
       },
     });
     bridge = await createBridge(runtime);

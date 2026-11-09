@@ -148,6 +148,7 @@ header p {
 }
 nav {
   display: flex;
+  overflow-x: auto;
   gap: 4px;
   border-bottom: 1px solid var(--line);
   margin-bottom: 24px;
@@ -441,5 +442,28 @@ code {
   }
   .brand p {
     font-size: 11px;
+  }
+  .brand {
+    min-width: 0;
+    gap: 8px;
+  }
+  .mark {
+    flex-shrink: 0;
+    width: 32px;
+    height: 36px;
+  }
+  header {
+    gap: 4px;
+  }
+  header .icon-button {
+    padding: 2px;
+    flex-shrink: 0;
+  }
+  .section-heading {
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
+  .section-heading .primary {
+    white-space: nowrap;
   }
 }

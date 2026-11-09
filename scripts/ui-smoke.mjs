@@ -73,6 +73,13 @@ try {
   await mobile.screenshot({
     path: "docs/images/mobile-demo.png",
   });
+  await mobile.setViewportSize({ width: 219, height: 863 });
+  assert.equal(
+    await mobile.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth,
+    ),
+    true,
+  );
   assert.deepEqual(errors, []);
   console.log(
     "UI smoke passed: project list, decisions, settings, binding form, pause/restore, 390px layout; no browser errors.",

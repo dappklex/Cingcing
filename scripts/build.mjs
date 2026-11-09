@@ -1,6 +1,6 @@
 import { build } from "esbuild";
 import { mkdir, copyFile, cp, readFile, writeFile } from "node:fs/promises";
-const out = "dist/cingcing";
+const out = process.env.CINGCING_BUILD_DIR ?? "dist/cingcing";
 await mkdir(out, { recursive: true });
 await build({
   entryPoints: ["src/main.mjs"],
@@ -10,7 +10,7 @@ await build({
   target: "node22",
   format: "esm",
   banner: {
-    js: "import { createRequire as __cingcingCreateRequire } from 'node:module'; const require = __cingcingCreateRequire(import.meta.url);",
+    js: "import { createRequire as __cingcingCreateRequire } from 'node:module'; import { fileURLToPath as __cingcingFileURLToPath } from 'node:url'; import { dirname as __cingcingDirname } from 'node:path'; const require = __cingcingCreateRequire(import.meta.url); const __filename = __cingcingFileURLToPath(import.meta.url); const __dirname = __cingcingDirname(__filename);",
   },
 });
 await copyFile("src/cli.mjs", `${out}/cli.mjs`);
