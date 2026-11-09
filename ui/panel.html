@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Cingcing · 项目负责人</title>
+    <link rel="stylesheet" href="panel.css" />
+  </head>
+  <body>
+    <main>
+      <header>
+        <div class="brand">
+          <span class="mark">C</span>
+          <div>
+            <h1>Cingcing<span class="beta">MVP</span></h1>
+            <p>项目在推进，你只需关注关键处。</p>
+          </div>
+        </div>
+        <button class="icon-button" id="refresh" title="刷新" aria-label="刷新">
+          ↻
+        </button>
+      </header>
+      <div id="notice" role="status" hidden></div>
+      <p id="worker-status" class="note" role="status" hidden></p>
+      <section class="summary" aria-label="项目概览">
+        <div><strong id="active-count">0</strong><span>活跃项目</span></div>
+        <div><strong id="decision-count">0</strong><span>待你决定</span></div>
+        <div><strong id="queued-count">0</strong><span>等待投递</span></div>
+      </section>
+      <nav aria-label="视图">
+        <button class="tab selected" data-view="projects">项目</button
+        ><button class="tab" data-view="decisions">待决策</button
+        ><button class="tab" data-view="activity">沟通记录</button
+        ><button class="tab" data-view="settings">偏好</button>
+      </nav>
+      <section id="projects-view" class="view">
+        <div class="section-heading">
+          <h2>你的项目负责人</h2>
+          <button id="add-project" class="primary">＋ 接入项目</button>
+        </div>
+        <div id="onboardings"></div>
+        <div id="projects"></div>
+        <p class="footnote">
+          负责人在原来的工作区执行任务。飞书与桌面共享同一项工作。
+        </p>
+      </section>
+      <section id="decisions-view" class="view" hidden>
+        <div class="section-heading"><h2>等待你的判断</h2></div>
+        <div id="decisions"></div>
+        <p class="footnote">请在飞书卡片上回复。决定与执行进度会保存在这里。</p>
+      </section>
+      <section id="activity-view" class="view" hidden>
+        <div class="section-heading">
+          <h2>沟通记录</h2>
+          <select id="history-project" aria-label="筛选项目">
+            <option value="">全部项目</option>
+          </select>
+        </div>
+        <div id="deliveries"></div>
+        <div id="history"></div>
+      </section>
+      <section id="settings-view" class="view" hidden>
+        <h2>把注意力留给重要的事</h2>
+        <p class="muted">
+          各负责人决定汇报内容，这里统一控制普通消息的打扰频率。
+        </p>
+        <form id="settings-form">
+          <label
+            >时区<input name="timezone" value="Asia/Shanghai" required
+          /></label>
+          <div class="row">
+            <label
+              >免打扰开始（小时）<input
+                type="number"
+                name="quietStart"
+                min="0"
+                max="23"
+                required /></label
+            ><label
+              >结束（小时）<input
+                type="number"
+                name="quietEnd"
+                min="0"
+                max="23"
+                required
+            /></label>
+          </div>
+          <label
+            >每天普通消息上限<input
+              type="number"
+              name="dailyBudget"
+              min="1"
+              max="200"
+              required
+          /></label>
+          <p class="footnote">
+            真正紧急的事项可突破免打扰与普通消息预算。暂停、归档和暂缓跟进仍然有效。
+          </p>
+          <button class="primary">保存偏好</button>
+        </form>
+        <div class="note">
+          Orca
+          和执行主机需要保持运行。离线期间不会显示为负责人已读；重启后合并检查，不集中补发过期提醒。
+        </div>
+      </section>
+    </main>
+    <dialog id="project-dialog">
+      <form id="project-form">
+        <div class="dialog-heading">
+          <h2>接入项目负责人</h2>
+          <button
+            type="button"
+            class="icon-button"
+            data-close="project-dialog"
+            aria-label="关闭"
+          >
+            ×
+          </button>
+        </div>
+        <p class="muted">一个项目，一个稳定的飞书账号。</p>
+        <label
+          >项目名称<input
+            name="name"
+            required
+            maxlength="80"
+            placeholder="例如：移动端协作" /></label
+        ><label
+          >创建方式<select name="mode">
+            <option value="existing">绑定已有 Orca 工作区</option>
+            <option value="new">创建新项目与负责人</option>
+          </select></label
+        >
+        <div id="existing-fields">
+          <label
+            >核心工作区<select name="workspace" id="workspace">
+              <option value="">正在读取…</option>
+            </select></label
+          ><label
+            >Codex 负责人会话<select name="terminal" id="terminal">
+              <option value="">先选择工作区</option>
+            </select></label
+          >
+        </div>
+        <label id="brief-field" hidden
+          >项目目标<textarea
+            name="brief"
+            rows="3"
+            placeholder="要解决什么问题，什么结果算完成？"
+          ></textarea></label
+        ><label
+          >沟通节奏<select name="profile">
+            <option value="standard">普通项目 · 阶段进展</option>
+            <option value="focus">重点项目 · 更密切跟进</option>
+            <option value="routine">例行任务 · 周报</option>
+          </select></label
+        >
+        <details id="manual">
+          <summary>使用已有飞书应用凭证</summary>
+          <p class="footnote">
+            可留空，提交后通过飞书授权创建。已有账号需要填写其 App ID、Secret
+            和该应用下你的 open_id。
+          </p>
+          <label
+            >App ID<input
+              name="appId"
+              autocomplete="off"
+              placeholder="cli_…" /></label
+          ><label
+            >App Secret<input
+              name="appSecret"
+              type="password"
+              autocomplete="new-password" /></label
+          ><label
+            >你的 open_id<input
+              name="ownerId"
+              autocomplete="off"
+              placeholder="ou_…"
+          /></label>
+        </details>
+        <div class="dialog-actions">
+          <button type="button" data-close="project-dialog">取消</button
+          ><button class="primary" id="submit-project">开始接入</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="detail-dialog">
+      <div class="dialog-heading">
+        <h2 id="detail-title"></h2>
+        <button
+          class="icon-button"
+          data-close="detail-dialog"
+          aria-label="关闭"
+        >
+          ×
+        </button>
+      </div>
+      <div id="detail-body"></div>
+    </dialog>
+    <script type="module" src="panel.mjs"></script>
+  </body>
+</html>

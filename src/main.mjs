@@ -1,0 +1,310 @@
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { mkdir, open, readFile, unlink } from "node:fs/promises";
+import { Store, createProject, communicationPolicy } from "./core.mjs";
+import { Runtime } from "./runtime.mjs";
+import { OrcaAdapter } from "./orca.mjs";
+import { FeishuConnection, registerProjectBot } from "./feishu.mjs";
+import { createBridge } from "./server.mjs";
+import { Lifecycle } from "./lifecycle.mjs";
+
+let active;
+export default async function activate(orca) {
+  active = await activatePlugin(orca);
+}
+export async function deactivate() {
+  await active?.close();
+  active = null;
+}
+
+export async function activatePlugin(host, options = {}) {
+  if (!host.host.has("statusBar.update"))
+    throw new Error("Cingcing 需要 Orca 1.4.248 或更新版本。");
+  const directory =
+    options.stateDirectory ?? join(homedir(), ".local", "share", "cingcing");
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const lockPath = join(directory, "worker.lock");
+  let lock;
+  try {
+    lock = await open(lockPath, "wx", 0o600);
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+    let pid;
+    try {
+      pid = Number(await readFile(lockPath, "utf8"));
+    } catch {
+      throw new Error("无法读取 Cingcing 运行锁。");
+    }
+    if (!Number.isInteger(pid) || pid < 1)
+      throw new Error("Cingcing 运行锁损坏，请检查 worker.lock。");
+    let alive = true;
+    try {
+      process.kill(pid, 0);
+    } catch (e) {
+      if (e.code === "ESRCH") alive = false;
+    }
+    if (alive) throw new Error("另一个 Cingcing 实例正在运行。");
+    await unlink(lockPath);
+    lock = await open(lockPath, "wx", 0o600);
+  }
+  await lock.writeFile(String(process.pid));
+  const store = new Store(join(directory, "state.json"));
+  let bridge, timer, runtime, lifecycle;
+  let closed = false,
+    closePromise,
+    recovery = Promise.resolve();
+  const disposables = [];
+  const diagnostic = async (message) => {
+    if (closed) return;
+    console.error(`[Cingcing] ${message}`);
+    try {
+      await store.transact((state) => {
+        state.worker = { status: "error", error: message };
+      });
+      if (!closed) host.panels.post("changed", {});
+    } catch {
+      console.error("[Cingcing] 无法保存后台诊断状态。");
+    }
+  };
+  const release = () => {
+    if (closePromise) return closePromise;
+    closed = true;
+    clearInterval(timer);
+    for (const d of disposables) d?.dispose();
+    // Fence the runtime immediately, before waiting for registration or I/O.
+    const stopping = runtime?.close();
+    closePromise = (async () => {
+      const results = await Promise.allSettled([
+        stopping,
+        lifecycle?.close(),
+        bridge?.close(),
+      ]);
+      await recovery;
+      // No old worker may persist after a replacement acquires this lock.
+      await store.drain();
+      if (results.some((result) => result.status === "rejected"))
+        console.error("[Cingcing] 后台关闭未全部完成，请检查宿主连接。");
+      await lock.close();
+      await unlink(lockPath).catch(() => {});
+    })();
+    return closePromise;
+  };
+  try {
+    await store.load();
+    const secrets = {
+      get: async (key) => (await host.host.call("secrets.get", { key })).value,
+      set: async (key, value) => {
+        await host.host.call("secrets.set", { key, value });
+      },
+    };
+    runtime = new Runtime({
+      store,
+      secrets,
+      orca: options.orca ?? new OrcaAdapter(),
+      cliPath: join(dirname(fileURLToPath(import.meta.url)), "cli.mjs"),
+      connectionFactory:
+        options.connectionFactory ?? ((config) => new FeishuConnection(config)),
+      onChange: () => {
+        if (closed) return;
+        const snapshot = store.snapshot();
+        host.panels.post("changed", {});
+        const pending = snapshot.decisions.filter(
+          (d) => d.status === "pending",
+        ).length;
+        host.host
+          .call("statusBar.update", {
+            id: "cingcing-status",
+            text: `Cingcing · ${snapshot.projects.filter((p) => p.status === "active").length} 项目`,
+            tooltip: `${pending} 项待决策`,
+            tone: pending ? "accent" : "neutral",
+          })
+          .catch(() => diagnostic("状态栏更新失败，请检查宿主能力。"));
+      },
+    });
+    bridge = await createBridge(runtime);
+    runtime.endpoint = bridge.endpoint;
+    lifecycle = new Lifecycle({
+      runtime,
+      registerBot: registerProjectBot,
+      baseDir: join(homedir(), "orca", "projects"),
+    });
+    runtime.createFromChat = (sourceProjectId, input) =>
+      lifecycle.start({ ...input, sourceProjectId });
+    await store.transact((state) => {
+      state.settings ??= {
+        timezone: "Asia/Shanghai",
+        quietStart: 22,
+        quietEnd: 8,
+        dailyBudget: 10,
+      };
+      state.worker = { status: "recovering" };
+    });
+    const handle = (name, fn) =>
+      disposables.push(
+        host.panels.handle(name, (input) => {
+          if (closed) throw new Error("Cingcing 已关闭。");
+          return fn(input);
+        }),
+      );
+    handle("snapshot", () => store.snapshot());
+    handle("workspaces", async () =>
+      (await runtime.orca.workspaces()).filter(
+        (w) => !w.hostId || w.hostId === "local",
+      ),
+    );
+    handle("terminals", (input) => runtime.orca.terminals(input));
+    handle("bind", async (input) => {
+      const candidates = await runtime.orca.terminals(input);
+      if (
+        !candidates.some(
+          (t) =>
+            t.handle === input.terminalHandle &&
+            t.worktreeId === input.worktreeId &&
+            t.agentIdentity === "codex",
+        )
+      )
+        throw new Error("请选择该工作区中的 Codex 会话。");
+      return runtime.bind(input);
+    });
+    handle("register", (input) => lifecycle.start(input));
+    handle("cancel-registration", ({ id }) => lifecycle.cancel(id));
+    handle("status", ({ id, status }) => runtime.setStatus(id, status));
+    handle("reconnect", async ({ id, appSecret }) => {
+      if (appSecret)
+        await runtime.serial(() => secrets.set(`app:${id}`, appSecret));
+      await runtime.connect(id);
+      await runtime.bootstrap(id);
+      return { ok: true };
+    });
+    handle("rebind", async ({ id, terminalHandle }) => {
+      const p = runtime.project(id);
+      const candidates = await runtime.orca.terminals(p);
+      if (
+        !candidates.some(
+          (t) =>
+            t.handle === terminalHandle &&
+            t.worktreeId === p.worktreeId &&
+            t.agentIdentity === "codex",
+        )
+      )
+        throw new Error("会话不属于该项目。");
+      await runtime.rebind(id, terminalHandle);
+      return { ok: true };
+    });
+    handle("policy", (input) =>
+      runtime.serial(() =>
+        runtime.change((state) => {
+          const { id } = input;
+          const index = state.projects.findIndex(
+            (project) => project.id === id,
+          );
+          if (index < 0) throw new Error("项目不存在。");
+          const current = state.projects[index];
+          const changes = {};
+          for (const key of [
+            "profile",
+            "policy",
+            "allowedChatIds",
+            "snoozedUntil",
+          ]) {
+            if (Object.hasOwn(input, key)) changes[key] = input[key];
+          }
+          const effective = {
+            ...communicationPolicy(changes.profile ?? current.profile),
+            ...(Object.hasOwn(changes, "policy")
+              ? changes.policy
+              : current.policy),
+          };
+          const updated = createProject({
+            ...current,
+            ...changes,
+            nextCheckAt: Date.now() + effective.checkMs,
+          });
+          state.projects[index] = updated;
+          return updated;
+        }),
+      ),
+    );
+    handle("settings", async (settings) => {
+      new Intl.DateTimeFormat("en", { timeZone: settings.timezone }).format();
+      for (const key of ["quietStart", "quietEnd"])
+        if (
+          !Number.isInteger(settings[key]) ||
+          settings[key] < 0 ||
+          settings[key] > 23
+        )
+          throw new Error("免打扰时间应为 0–23。");
+      if (
+        !Number.isInteger(settings.dailyBudget) ||
+        settings.dailyBudget < 1 ||
+        settings.dailyBudget > 200
+      )
+        throw new Error("每日普通消息上限为 1–200。");
+      const safe = {
+        timezone: settings.timezone,
+        quietStart: settings.quietStart,
+        quietEnd: settings.quietEnd,
+        dailyBudget: settings.dailyBudget,
+      };
+      await runtime.change((s) => {
+        s.settings = safe;
+      });
+      return safe;
+    });
+    handle("acknowledge", async ({ id }) => {
+      await runtime.change((s) => {
+        const item = s.deliveries.find((d) => d.id === id);
+        if (!item || !["uncertain", "blocked"].includes(item.status))
+          throw new Error("没有待核对的投递。");
+        item.status = "acknowledged";
+      });
+      return { ok: true };
+    });
+    handle("check", async () => {
+      await runtime.tick();
+      return { ok: true };
+    });
+    disposables.push(
+      host.commands.register("cingcing.check", () => {
+        if (closed) throw new Error("Cingcing 已关闭。");
+        return runtime.tick();
+      }),
+    );
+    // Register all handlers before starting external connections. Orca's worker
+    // ready timeout is shorter than recovering multiple project bots.
+    recovery = runtime
+      .start()
+      .then(async () => {
+        if (closed) return;
+        await store.transact((state) => {
+          const failed = state.projects.some(
+            (project) =>
+              project.status === "active" &&
+              project.connectionStatus === "error",
+          );
+          state.worker = failed
+            ? {
+                status: "error",
+                error: "部分项目连接恢复失败，请检查项目连接状态。",
+              }
+            : { status: "ready" };
+        });
+        if (!closed) host.panels.post("changed", {});
+      })
+      .catch(() =>
+        diagnostic("项目恢复失败，请检查本机凭证、目录与连接状态。"),
+      );
+    timer = setInterval(() => {
+      if (!closed)
+        runtime
+          .tick()
+          .catch(() => diagnostic("定期检查失败，请检查项目状态后重试。"));
+    }, 30000);
+    timer.unref?.();
+    return { runtime, store, recovery, close: release };
+  } catch (error) {
+    await release();
+    throw error;
+  }
+}

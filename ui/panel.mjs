@@ -1,0 +1,525 @@
+const $ = (s) => document.querySelector(s);
+let state = {
+    projects: [],
+    messages: [],
+    decisions: [],
+    deliveries: [],
+    onboardings: [],
+    settings: {},
+  },
+  workspaces = [];
+const profiles = {
+  focus: "重点项目",
+  standard: "普通项目",
+  routine: "例行任务",
+};
+const statuses = {
+  active: "推进中",
+  paused: "已暂停",
+  archived: "已归档",
+  connected: "已连接",
+  offline: "离线",
+  error: "需检查",
+  queued: "待投递",
+  sending: "投递中",
+  sent: "已发送",
+  received: "已收到",
+  uncertain: "需核对",
+  blocked: "受阻",
+  input_accepted: "输入已接收",
+  turn_started: "已开始执行",
+  pending: "待决定",
+  resolved: "已决定",
+  expired: "已过期",
+  cancelled: "已取消",
+  superseded: "已替代",
+  acknowledged: "已核对",
+  authorizing: "等待授权",
+  creating: "创建中",
+  complete: "已完成",
+  failed: "未完成",
+  interrupted: "已中断",
+};
+const time = (value) =>
+  value
+    ? new Date(value).toLocaleString("zh-CN", {
+        month: "numeric",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      })
+    : "尚无";
+const node = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+};
+const button = (text, fn, cls = "") => {
+  const b = node("button", cls, text);
+  b.type = "button";
+  b.onclick = () => run(fn);
+  return b;
+};
+const request = async (name, input = {}) => {
+  if (!window.orca) throw new Error("请在 Orca 插件面板中打开。");
+  if (window.orca.plugin?.request)
+    return window.orca.plugin.request(name, input, { timeoutMs: 120000 });
+  return (
+    await window.orca.host.call("plugin.request", {
+      name,
+      input,
+      timeoutMs: 120000,
+    })
+  ).output;
+};
+function notice(text) {
+  $("#notice").textContent = text;
+  $("#notice").hidden = !text;
+}
+async function run(fn) {
+  try {
+    await fn();
+  } catch (e) {
+    notice(e.message || "操作失败，请稍后重试。");
+  }
+}
+async function refresh() {
+  state = await request("snapshot");
+  render();
+}
+function empty(container, title, description) {
+  const e = node("div", "empty");
+  e.append(node("strong", "", title), node("span", "", description));
+  container.append(e);
+}
+function render() {
+  const worker = $("#worker-status");
+  worker.hidden = !state.worker || state.worker.status === "ready";
+  worker.textContent =
+    state.worker?.status === "recovering"
+      ? "正在恢复项目连接，你可以先查看记录。"
+      : (state.worker?.error ?? "");
+  $("#active-count").textContent = state.projects.filter(
+    (p) => p.status === "active",
+  ).length;
+  $("#decision-count").textContent = state.decisions.filter(
+    (d) => d.status === "pending" && d.expiresAt > Date.now(),
+  ).length;
+  $("#queued-count").textContent =
+    state.deliveries.filter((d) =>
+      ["queued", "blocked", "uncertain"].includes(d.status),
+    ).length +
+    state.messages.filter(
+      (m) => m.direction === "outbound" && m.status === "queued",
+    ).length;
+  renderProjects();
+  renderDecisions();
+  renderHistory();
+  renderOnboarding();
+  if (!$("#settings-form").contains(document.activeElement))
+    for (const [k, v] of Object.entries(state.settings ?? {})) {
+      const e = $("#settings-form").elements[k];
+      if (e) e.value = v;
+    }
+}
+function renderProjects() {
+  const target = $("#projects");
+  target.replaceChildren();
+  for (const p of state.projects) {
+    const c = node("article", "card");
+    const top = node("div", "card-top");
+    const title = node("div", "project-title");
+    title.append(
+      node("h3", "", p.name),
+      node("p", "", `${profiles[p.profile]} · Codex`),
+    );
+    const status = p.status === "active" ? p.connectionStatus : p.status;
+    top.append(
+      node("div", "avatar", p.name.slice(0, 1)),
+      title,
+      node("span", `badge ${status}`, statuses[status] ?? "待连接"),
+    );
+    c.append(top);
+    const latest = state.messages.filter((m) => m.projectId === p.id).at(-1);
+    c.append(
+      node(
+        "div",
+        "card-content",
+        p.lastError ??
+          latest?.text?.slice(0, 140) ??
+          "已绑定负责人。进展与关键决策会在这里留下记录。",
+      ),
+    );
+    const bottom = node("div", "card-bottom");
+    bottom.append(
+      node("span", "", `下次检查 ${time(p.nextCheckAt)}`),
+      button("管理", () => detail(p.id)),
+    );
+    c.append(bottom);
+    target.append(c);
+  }
+  if (!state.projects.length)
+    empty(
+      target,
+      "把第一个项目接进来",
+      "选择核心工作区，让负责人开始通过飞书与你沟通。",
+    );
+}
+function renderOnboarding() {
+  const target = $("#onboardings");
+  target.replaceChildren();
+  for (const o of (state.onboardings ?? [])
+    .filter((o) => o.status !== "complete")
+    .slice(-5)) {
+    const c = node("div", "card onboarding");
+    c.append(
+      node("h3", "", o.name),
+      node("p", "muted", statuses[o.status] ?? o.status),
+    );
+    if (o.error) c.append(node("p", "error-text", o.error));
+    if (o.url && o.status === "authorizing") {
+      const a = node("a", "", "在飞书中授权创建负责人 ↗");
+      a.href = o.url;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.onclick = (e) => {
+        if (window.orca?.shell) {
+          e.preventDefault();
+          run(() => window.orca.shell.openExternal(o.url));
+        }
+      };
+      c.append(a);
+    }
+    if (["authorizing", "creating"].includes(o.status))
+      c.append(
+        button("取消", async () => {
+          await request("cancel-registration", { id: o.id });
+          await refresh();
+        }),
+      );
+    target.append(c);
+  }
+}
+function renderDecisions() {
+  const target = $("#decisions");
+  target.replaceChildren();
+  for (const d of [...state.decisions].reverse()) {
+    const p = state.projects.find((p) => p.id === d.projectId);
+    const status =
+      d.status === "pending" && d.expiresAt <= Date.now()
+        ? "expired"
+        : d.status;
+    const c = node("article", "card");
+    const top = node("div", "card-top");
+    top.append(
+      node("h3", "", d.title),
+      node("span", "badge " + status, statuses[status]),
+    );
+    c.append(
+      top,
+      node("p", "muted", p?.name ?? "项目"),
+      node("p", "card-content", d.context),
+    );
+    if (d.recommendation)
+      c.append(node("p", "muted", "负责人建议：" + d.recommendation));
+    c.append(
+      node(
+        "p",
+        "footnote",
+        d.choice ? `已选择 ${d.choice}` : `有效至 ${time(d.expiresAt)}`,
+      ),
+    );
+    target.append(c);
+  }
+  if (!state.decisions.length)
+    empty(
+      target,
+      "目前没有待决策事项",
+      "负责人需要你的判断时，会发送带背景和建议的卡片。",
+    );
+}
+function renderHistory() {
+  const filter = $("#history-project");
+  const selected = filter.value;
+  filter.replaceChildren(new Option("全部项目", ""));
+  for (const p of state.projects) filter.add(new Option(p.name, p.id));
+  filter.value = selected;
+  const deliveries = $("#deliveries");
+  deliveries.replaceChildren();
+  for (const d of state.deliveries.filter(
+    (d) =>
+      ["uncertain", "blocked"].includes(d.status) &&
+      (!selected || d.projectId === selected),
+  )) {
+    const c = node("div", "card");
+    c.append(
+      node(
+        "strong",
+        "",
+        `${state.projects.find((p) => p.id === d.projectId)?.name ?? ""} · ${statuses[d.status]}`,
+      ),
+      node("p", "error-text", d.error ?? "请在桌面核对这条输入是否已执行。"),
+      node("p", "footnote", `类型：${d.kind} · ${time(d.createdAt)}`),
+      button("已核对，不重发", async () => {
+        await request("acknowledge", { id: d.id });
+        await refresh();
+      }),
+    );
+    deliveries.append(c);
+  }
+  const target = $("#history");
+  target.replaceChildren();
+  for (const m of [...state.messages]
+    .reverse()
+    .filter((m) => !selected || m.projectId === selected)
+    .slice(0, 100)) {
+    const e = node("article", "message " + m.direction);
+    const meta = node("div", "meta");
+    meta.append(
+      node(
+        "span",
+        "",
+        `${state.projects.find((p) => p.id === m.projectId)?.name ?? "项目"} · ${m.direction === "inbound" ? "你" : "负责人"} · ${statuses[m.status] ?? m.status}`,
+      ),
+      node("span", "", time(m.createdAt)),
+    );
+    e.append(meta, node("p", "", m.text));
+    target.append(e);
+  }
+  if (!target.children.length)
+    empty(
+      target,
+      "沟通从这里开始",
+      "消息、决策和文档评论会独立保存，不被执行日志淹没。",
+    );
+}
+async function detail(id) {
+  const p = state.projects.find((p) => p.id === id);
+  $("#detail-title").textContent = p.name;
+  const body = $("#detail-body");
+  body.replaceChildren();
+  body.append(node("p", "muted", p.workspacePath));
+  const form = node("form");
+  const profileLabel = node("label", "", "沟通节奏");
+  const profile = node("select");
+  profile.name = "profile";
+  for (const [key, label] of Object.entries(profiles))
+    profile.add(new Option(label, key));
+  profile.value = p.profile;
+  profileLabel.append(profile);
+  form.append(profileLabel);
+  const fields = {
+    checkMs: "检查间隔（分钟）",
+    reportMs: "汇报间隔（分钟）",
+    remindMs: "催办间隔（分钟）",
+  };
+  const defaults = {
+    focus: { checkMs: 900000, reportMs: 7200000, remindMs: 14400000 },
+    standard: { checkMs: 3600000, reportMs: 28800000, remindMs: 86400000 },
+    routine: { checkMs: 21600000, reportMs: 604800000, remindMs: 604800000 },
+  };
+  for (const [key, label] of Object.entries(fields)) {
+    const l = node("label", "", label),
+      i = node("input");
+    i.type = "number";
+    i.min = "5";
+    i.max = "43200";
+    i.name = key;
+    i.value = (p.policy?.[key] ?? defaults[p.profile][key]) / 60000;
+    l.append(i);
+    form.append(l);
+  }
+  profile.onchange = () => {
+    for (const key of Object.keys(fields))
+      form.elements[key].value = defaults[profile.value][key] / 60000;
+  };
+  const gl = node("label", "", "允许交流的群 chat_id（每行一个）"),
+    groups = node("textarea");
+  groups.name = "groups";
+  groups.value = p.allowedChatIds.join("\n");
+  gl.append(groups);
+  form.append(
+    gl,
+    node(
+      "p",
+      "footnote",
+      "群内仅接收你的 @ 机器人消息。其他成员的消息不会成为执行指令。",
+    ),
+  );
+  const save = node("button", "primary", "保存沟通约定");
+  form.append(save);
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    run(async () => {
+      const policy = Object.fromEntries(
+        Object.keys(fields).map((k) => [
+          k,
+          Number(form.elements[k].value) * 60000,
+        ]),
+      );
+      await request("policy", {
+        id,
+        profile: profile.value,
+        policy,
+        allowedChatIds: groups.value
+          .split("\n")
+          .map((x) => x.trim())
+          .filter(Boolean),
+        snoozedUntil: p.snoozedUntil ?? null,
+      });
+      await refresh();
+      $("#detail-dialog").close();
+    });
+  };
+  body.append(form);
+  const actions = node("div", "actions");
+  actions.append(
+    button(p.status === "active" ? "暂停项目" : "恢复项目", async () => {
+      await request("status", {
+        id,
+        status: p.status === "active" ? "paused" : "active",
+      });
+      await refresh();
+      $("#detail-dialog").close();
+    }),
+    button("暂缓联系 24 小时", async () => {
+      await request("policy", {
+        id,
+        profile: p.profile,
+        policy: p.policy ?? {},
+        allowedChatIds: p.allowedChatIds,
+        snoozedUntil: Date.now() + 86400000,
+      });
+      await refresh();
+      $("#detail-dialog").close();
+    }),
+    button("归档", async () => {
+      await request("status", { id, status: "archived" });
+      await refresh();
+      $("#detail-dialog").close();
+    }),
+    button("重新连接与初始化", async () => {
+      await request("reconnect", { id });
+      await refresh();
+      $("#detail-dialog").close();
+    }),
+  );
+  body.append(actions);
+  const rlabel = node("label", "", "更换负责人会话"),
+    select = node("select");
+  rlabel.append(select);
+  body.append(
+    rlabel,
+    button("绑定此会话", async () => {
+      await request("rebind", { id, terminalHandle: select.value });
+      await refresh();
+      $("#detail-dialog").close();
+    }),
+  );
+  $("#detail-dialog").showModal();
+  const terminals = await request("terminals", p);
+  for (const t of terminals.filter((t) => t.agentIdentity === "codex"))
+    select.add(new Option(t.title ?? t.handle, t.handle));
+  select.value = p.terminalHandle;
+}
+async function loadTerminals() {
+  const w = workspaces.find((w) => w.id === $("#workspace").value);
+  const select = $("#terminal");
+  select.replaceChildren(new Option("选择负责人", ""));
+  if (!w) return;
+  const terminals = await request("terminals", {
+    worktreeId: w.id,
+    workspacePath: w.path,
+  });
+  for (const t of terminals.filter((t) => t.agentIdentity === "codex"))
+    select.add(new Option(t.title ?? t.handle, t.handle));
+  if (select.options.length === 2) select.selectedIndex = 1;
+}
+$("#add-project").onclick = () =>
+  run(async () => {
+    const form = $("#project-form");
+    form.reset();
+    $("#existing-fields").hidden = false;
+    $("#brief-field").hidden = true;
+    $("#manual").hidden = false;
+    $("#project-dialog").showModal();
+    workspaces = await request("workspaces");
+    $("#workspace").replaceChildren(new Option("选择核心工作区", ""));
+    for (const w of workspaces)
+      $("#workspace").add(
+        new Option(`${w.displayName ?? w.branch ?? "项目"} · ${w.path}`, w.id),
+      );
+  });
+$("#workspace").onchange = () => run(loadTerminals);
+$("#project-form").elements.mode.onchange = (e) => {
+  $("#existing-fields").hidden = e.target.value === "new";
+  $("#brief-field").hidden = e.target.value !== "new";
+  $("#manual").hidden = e.target.value === "new";
+};
+$("#project-form").onsubmit = (e) => {
+  e.preventDefault();
+  run(async () => {
+    const form = e.target;
+    const data = new FormData(form);
+    const input = {
+      name: data.get("name"),
+      profile: data.get("profile"),
+      brief: data.get("brief") || "继续推进已有项目。",
+    };
+    if (data.get("mode") === "existing") {
+      const w = workspaces.find((w) => w.id === data.get("workspace"));
+      if (!w || !data.get("terminal"))
+        throw new Error("请选择工作区和 Codex 负责人会话。");
+      Object.assign(input, {
+        workspacePath: w.path,
+        worktreeId: w.id,
+        terminalHandle: data.get("terminal"),
+      });
+    }
+    $("#submit-project").disabled = true;
+    try {
+      if (data.get("appId") && data.get("mode") === "existing") {
+        await request("bind", {
+          ...input,
+          harness: "codex",
+          appId: data.get("appId"),
+          appSecret: data.get("appSecret"),
+          ownerId: data.get("ownerId"),
+        });
+      } else await request("register", input);
+      form.reset();
+      $("#project-dialog").close();
+      await refresh();
+    } finally {
+      $("#submit-project").disabled = false;
+    }
+  });
+};
+$("#settings-form").onsubmit = (e) => {
+  e.preventDefault();
+  run(async () => {
+    const d = new FormData(e.target);
+    await request("settings", {
+      timezone: d.get("timezone"),
+      quietStart: Number(d.get("quietStart")),
+      quietEnd: Number(d.get("quietEnd")),
+      dailyBudget: Number(d.get("dailyBudget")),
+    });
+    notice("偏好已保存。");
+  });
+};
+for (const b of document.querySelectorAll("[data-close]"))
+  b.onclick = () => document.getElementById(b.dataset.close).close();
+for (const b of document.querySelectorAll(".tab"))
+  b.onclick = () => {
+    for (const tab of document.querySelectorAll(".tab"))
+      tab.classList.toggle("selected", tab === b);
+    for (const view of document.querySelectorAll(".view"))
+      view.hidden = view.id !== b.dataset.view + "-view";
+  };
+$("#history-project").onchange = renderHistory;
+$("#refresh").onclick = () => run(refresh);
+window.orca?.plugin?.on?.("changed", () => run(refresh));
+setInterval(() => run(refresh), 15000);
+run(refresh);

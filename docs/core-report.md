@@ -1,0 +1,16 @@
+# Core implementation report
+
+Implemented `src/core.mjs` and `test/core.test.mjs` only, plus this report. No external services called and no commits created.
+
+Validation: `node --test test/core.test.mjs` passes 8 tests. Initial red run failed because the core implementation was absent. A later policy validation test failed with “Missing expected rejection”, then passed after validation was added.
+
+- `Store(file)`: call `await load()` before transactions. `snapshot()` returns a detached structured clone. `transact(fn)` serializes async draft callbacks, validates their result state, writes and fsyncs a private 0600 temporary file, then atomically renames before publishing memory. Throws leave memory and destination unchanged; later transactions still run. Returns a detached callback result. Missing top-level collections initialize on load; corrupt files reject.
+- `createProject(input, nowMs)` returns a detached project record, with generated id when absent, required explicit workspace/worktree/terminal/app/owner binding, and standard profile defaults. Unknown profiles, invalid timestamps, chat lists and policy durations reject. Optional project fields are preserved. Incomplete onboarding records without binding fields must live outside `projects` until ready.
+- `communicationPolicy(profile)` returns `{checkMs, reportMs, remindMs}`; focus/standard/routine defaults are independent.
+- `applyDecision(state, action, nowMs)` mutates the supplied transaction draft only on success. Returns `{status:'applied', decision}` or `{status:'not_found'|'unauthorized'|'inactive'|'superseded'|'duplicate'|'expired'|'invalid'}`. Stored accepted decisions have `status:'resolved'`, `choice`, `resolvedBy`, `resolvedAt`; accepted events are `{id, projectId, createdAt}`. Event ids are globally unique. All rejected paths leave input unchanged.
+- `nextFollowUps(state, nowMs)` returns detached due active project records, once per project, suppressing paused/archived/onboarding/failed/snoozed projects. Runtime owns advancing durable `nextCheckAt` after a tick.
+- `canNotify(state, project, urgency, nowMs)` returns boolean. Normal notifications honor optional `settings.{timezone,quietStart,quietEnd,dndUntil,dailyBudget}`; quiet hours use local hours and budgets use local calendar days. Defaults: UTC and 10 normal sent messages globally per day. Only outbound `status:'sent'` counts; urgent messages bypass DND and budget, but never inactive status or snooze.
+- `decisionCard` produces schema 2.0 JSON, plain text fields and action values `{projectId,decisionId,version,choice}`. Live Feishu rendering is unverified.
+- `ownerPrompt` includes explicit immutable routing identifiers and connection path as JSON, labels history untrusted and forbids treating silence as approval. This is prompt hardening, not a security boundary; runtime authorization remains required.
+
+Persistence serializes within one Store instance; concurrent independent processes writing the same file are unsupported. Tests cover restart, async transaction ordering, failed rollback, detached snapshots, authorization, card expiry/version/replay, follow-up suppression, DND/budget/timezone, policy validation, and plain text routing envelopes.

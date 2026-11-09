@@ -1,0 +1,26 @@
+{
+  "name": "cingcing",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Orca project owners, connected to Feishu",
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "build": "node scripts/build.mjs",
+    "check": "node scripts/check.mjs",
+    "test:ui": "node scripts/ui-smoke.mjs",
+    "demo": "node scripts/demo.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@larksuiteoapi/node-sdk": "1.76.0"
+  },
+  "devDependencies": {
+    "ajv": "8.17.1",
+    "esbuild": "0.28.2",
+    "playwright": "1.56.1",
+    "prettier": "3.6.2"
+  }
+}
