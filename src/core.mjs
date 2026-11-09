@@ -246,8 +246,16 @@ function nextFollowUps(state, now = Date.now()) {
     )
     .map(clone);
 }
-function canNotify(state, project, urgency = "normal", now = Date.now()) {
-  if (project.status !== "active" || project.snoozedUntil > now) return false;
+function canNotify(
+  state,
+  project,
+  urgency = "normal",
+  now = Date.now(),
+  purpose = "progress",
+) {
+  if (project.status !== "active") return false;
+  if (["reply", "decision", "introduction"].includes(purpose)) return true;
+  if (project.snoozedUntil > now) return false;
   if (urgency === "urgent") return true;
   const settings = state.settings ?? {};
   if (settings.dndUntil > now) return false;
@@ -278,6 +286,7 @@ function canNotify(state, project, urgency = "normal", now = Date.now()) {
       m.direction === "outbound" &&
       m.status === "sent" &&
       m.urgency !== "urgent" &&
+      !["reply", "decision", "introduction"].includes(m.purpose ?? m.kind) &&
       Number.isFinite(m.sentAt ?? m.createdAt) &&
       day(parts(m.sentAt ?? m.createdAt)) === day(local),
   ).length;
@@ -286,6 +295,69 @@ function canNotify(state, project, urgency = "normal", now = Date.now()) {
 function decisionCard(decision, project) {
   if (decision.projectId !== project.id)
     throw new TypeError("Decision project mismatch");
+  if (decision.native) {
+    const value = {
+      projectId: project.id,
+      decisionId: decision.id,
+      version: decision.version,
+    };
+    const elements = [];
+    if (decision.status === "pending") {
+      const fields = [];
+      for (const [index, question] of decision.questions.entries()) {
+        fields.push({
+          tag: "div",
+          text: { tag: "plain_text", content: question.title },
+        });
+        if (question.options.length)
+          fields.push({
+            tag: "select_static",
+            name: `choice_${index}`,
+            placeholder: {
+              tag: "plain_text",
+              content: "选择一个选项（或在下面自由填写）",
+            },
+            options: question.options.map((label, i) => ({
+              text: { tag: "plain_text", content: label },
+              value: String(i),
+            })),
+          });
+        fields.push({
+          tag: "input",
+          name: `answer_${index}`,
+          placeholder: {
+            tag: "plain_text",
+            content: "自由回答（填写后优先采用）",
+          },
+          required: question.options.length === 0,
+          max_length: 1000,
+        });
+      }
+      fields.push({
+        tag: "button",
+        name: "submit_answers",
+        form_action_type: "submit",
+        type: "primary_filled",
+        text: { tag: "plain_text", content: "提交回答" },
+        behaviors: [{ type: "callback", value }],
+      });
+      elements.push({ tag: "form", name: "native_answers", elements: fields });
+    } else
+      elements.push({
+        tag: "div",
+        text: { tag: "plain_text", content: `Status: ${decision.status}` },
+      });
+    return {
+      schema: "2.0",
+      header: {
+        title: {
+          tag: "plain_text",
+          content: `${project.name}: ${decision.title}`,
+        },
+      },
+      body: { elements },
+    };
+  }
   const elements = [
     {
       tag: "div",

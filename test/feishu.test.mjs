@@ -214,6 +214,7 @@ test("card callbacks acknowledge before work finishes and comments preserve cano
     chatId: "g",
     messageId: "m",
     value: { choice: "yes" },
+    formValue: {},
   });
   release();
   await state.handlers["drive.notice.comment_add_v1"]({
@@ -444,4 +445,32 @@ test("registration forwards link lifetime and preserves only safe failure catego
       (error) => error.code === expected && !error.message.includes("SECRET"),
     );
   }
+});
+
+test("native question form values are preserved in canonical card callbacks", async () => {
+  const { sdk, state } = boundary();
+  const events = [];
+  const c = new FeishuConnection({
+    appId: "a",
+    appSecret: "s",
+    sdk,
+    onCard: (e) => events.push(e),
+  });
+  await c.connect();
+  state.handlers["card.action.trigger"]({
+    event_id: "form",
+    operator: { open_id: "owner" },
+    context: { open_chat_id: "chat", open_message_id: "message" },
+    action: {
+      value: { decisionId: "d" },
+      form_value: { choice_0: "1", answer_1: "free text" },
+    },
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.deepEqual(events[0].formValue, {
+    choice_0: "1",
+    answer_1: "free text",
+  });
+  await c.close();
 });

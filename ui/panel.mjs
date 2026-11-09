@@ -156,6 +156,10 @@ function renderProjects() {
           "已绑定负责人。进展与关键决策会在这里留下记录。",
       ),
     );
+    if (p.nativeError)
+      c.append(
+        node("p", "footnote", "问题与回复同步暂不可用，请打开管理查看。"),
+      );
     const bottom = node("div", "card-bottom");
     bottom.append(
       node("span", "", `下次检查 ${time(p.nextCheckAt)}`),
@@ -319,6 +323,27 @@ async function detail(id) {
   const body = $("#detail-body");
   body.replaceChildren();
   body.append(node("p", "muted", p.workspacePath));
+  body.append(
+    node(
+      "p",
+      "footnote",
+      p.harness === "claude"
+        ? "通过项目通讯工具收发消息；原生问题自动同步暂未接入。"
+        : p.nativeError
+          ? `问题与回复同步：${p.nativeError}`
+          : p.nativeStatus === "connected"
+            ? "问题与回复同步已连接。"
+            : "问题与回复同步等待检查。",
+    ),
+  );
+  if (p.nativeError)
+    body.append(
+      button("重试问题与回复同步", async () => {
+        await request("sync-native", {});
+        await refresh();
+        $("#detail-dialog").close();
+      }),
+    );
   const form = node("form");
   const profileLabel = node("label", "", "沟通节奏");
   const profile = node("select");

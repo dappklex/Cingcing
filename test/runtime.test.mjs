@@ -68,6 +68,8 @@ async function fixture(t, { git = true } = {}) {
     ownerId: "ou_owner",
     profile: "standard",
   });
+  // Tests below observe activity after the automatic initial greeting.
+  sent.length = 0;
   return {
     runtime,
     store,
@@ -856,4 +858,624 @@ test("close drains submitted sends to durable state before returning and ignores
   const before = await readFile(join(f.dir, "state.json"), "utf8");
   await f.runtime.markError("p1", "late transport failure");
   assert.equal(await readFile(join(f.dir, "state.json"), "utf8"), before);
+});
+
+test("introduction is immediate and durable once across recovery", async (t) => {
+  const f = await fixture(t);
+  const intros = () =>
+    f.store.snapshot().messages.filter((m) => m.kind === "introduction");
+  assert.equal(intros().length, 1);
+  assert.equal(intros()[0].status, "sent");
+  assert.match(intros()[0].text, /我是 项目一 的项目负责人/);
+  assert.match(f.prompts[0].text, /replyTo/);
+  await f.runtime.start();
+  assert.equal(intros().length, 1);
+});
+
+test("direct replies and decisions bypass quiet budget and snooze but progress waits", async (t) => {
+  const f = await fixture(t);
+  f.sent.length = 0;
+  await f.store.transact((s) => {
+    s.settings ??= {};
+    s.settings.dndUntil = f.runtime.clock() + 999999;
+    s.settings.dailyBudget = 0;
+    s.projects[0].snoozedUntil = f.runtime.clock() + 999999;
+    s.projects[0].allowedChatIds = ["group"];
+  });
+  await f.runtime.incoming("p1", {
+    eventId: "reply-origin",
+    messageId: "origin",
+    actorId: "ou_owner",
+    chatId: "group",
+    chatType: "group",
+    mentionedBot: true,
+    text: "现状？",
+  });
+  const delivery = f.store.snapshot().deliveries.at(-1);
+  assert.equal(delivery.source.chatId, "group");
+  const reply = await f.runtime.agentAction("p1", {
+    action: "send",
+    text: "已完成第一步",
+    replyTo: delivery.id,
+  });
+  assert.equal(reply.status, "sent");
+  assert.equal(f.sent[0].receiveId, "group");
+  await assert.rejects(
+    f.runtime.agentAction("p1", {
+      action: "send",
+      text: "bad",
+      replyTo: "unknown",
+    }),
+  );
+  await assert.rejects(
+    f.runtime.agentAction("p1", {
+      action: "send",
+      text: "bad",
+      replyTo: delivery.id,
+      chatId: "elsewhere",
+    }),
+  );
+  await f.runtime.agentAction("p1", {
+    action: "decide",
+    title: "选择",
+    context: "问题",
+    options: [{ id: "a", label: "A" }],
+  });
+  assert.equal(f.sent.length, 2);
+  assert.equal(
+    (await f.runtime.agentAction("p1", { action: "send", text: "普通进度" }))
+      .status,
+    "queued",
+  );
+});
+
+test("cancelled queued cards are cleaned before quiet gating", async (t) => {
+  const f = await fixture(t);
+  await f.store.transact((s) => {
+    s.settings ??= {};
+    s.settings.dailyBudget = 0;
+    s.decisions.push({
+      id: "old",
+      projectId: "p1",
+      status: "cancelled",
+      expiresAt: 0,
+    });
+    s.messages.push({
+      id: "old-message",
+      projectId: "p1",
+      direction: "outbound",
+      kind: "decision",
+      decisionId: "old",
+      status: "queued",
+    });
+  });
+  await f.runtime.flush();
+  assert.equal(
+    f.store.snapshot().messages.find((m) => m.id === "old-message").status,
+    "cancelled",
+  );
+});
+
+const nativeSnapshot = (
+  pending = [
+    {
+      id: "occurrence",
+      callId: "call",
+      sourceRowId: "row",
+      questions: [
+        { title: "选哪一个？", options: ["甲", "乙"] },
+        { title: "补充要求？", options: [] },
+      ],
+    },
+  ],
+) => ({
+  identity: "term1:pty1:provider1",
+  complete: true,
+  pending,
+  completions: [],
+});
+
+test("native grouped cards submit quoted answers once after exact source revalidation", async (t) => {
+  const f = await fixture(t);
+  f.sent.length = 0;
+  let snapshot = nativeSnapshot();
+  f.runtime.native = { read: async () => structuredClone(snapshot) };
+  await f.runtime.syncNative();
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, 1);
+  const d = f.store.snapshot().decisions.find((d) => d.native);
+  assert.equal(d.questions.length, 2);
+  const form = f.sent[0].card.body.elements.find((e) => e.tag === "form");
+  assert.ok(
+    form.elements.some((e) => e.tag === "input" && e.name === "answer_1"),
+  );
+  const before = f.prompts.length;
+  const event = {
+    eventId: "native-card",
+    messageId: d.messageId,
+    actorId: "ou_owner",
+    value: { projectId: "p1", decisionId: d.id, version: 1 },
+    formValue: { choice_0: "0", answer_1: "保持简单" },
+  };
+  assert.equal((await f.runtime.card("p1", event)).status, "applied");
+  assert.ok(
+    f.prompts
+      .at(-1)
+      .text.startsWith(
+        "> 选哪一个？\n\n甲\n\n> 补充要求？\n\n保持简单\n交付 ID：",
+      ),
+  );
+  await f.runtime.card("p1", { ...event, eventId: "repeat" });
+  assert.equal(f.prompts.length, before + 1);
+  await f.runtime.recover();
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, 1);
+});
+
+test("native source identity changes and complete desktop supersession close stale cards", async (t) => {
+  const f = await fixture(t);
+  let snapshot = nativeSnapshot();
+  f.runtime.native = { read: async () => structuredClone(snapshot) };
+  await f.runtime.syncNative();
+  const d = f.store.snapshot().decisions.find((d) => d.native);
+  snapshot = { ...nativeSnapshot([]), complete: false };
+  await f.runtime.syncNative();
+  assert.equal(
+    f.store.snapshot().decisions.find((x) => x.id === d.id).status,
+    "pending",
+  );
+  snapshot = nativeSnapshot([]);
+  const before = f.prompts.length;
+  const result = await f.runtime.card("p1", {
+    eventId: "stale",
+    messageId: d.messageId,
+    actorId: "ou_owner",
+    value: { projectId: "p1", decisionId: d.id, version: 1 },
+    formValue: { answer_0: "甲", answer_1: "ok" },
+  });
+  assert.equal(result.status, "superseded");
+  assert.equal(f.prompts.length, before);
+  assert.equal(
+    f.store.snapshot().decisions.find((x) => x.id === d.id).status,
+    "superseded",
+  );
+});
+
+test("native completed replies only mirror known delivered prompts and explicit replies suppress duplicates", async (t) => {
+  const f = await fixture(t);
+  f.sent.length = 0;
+  await f.runtime.incoming("p1", {
+    eventId: "final-origin",
+    messageId: "final-origin",
+    actorId: "ou_owner",
+    chatType: "p2p",
+    chatId: "private",
+    text: "状态",
+  });
+  const d = f.store.snapshot().deliveries.at(-1);
+  let snapshot = {
+    ...nativeSnapshot([]),
+    completions: [
+      { id: "foreign", text: "private desktop data", userText: "unrelated" },
+      { id: "answer", text: "已经完成", userText: d.text },
+    ],
+  };
+  f.runtime.native = { read: async () => structuredClone(snapshot) };
+  await f.runtime.syncNative();
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0].text, "已经完成");
+  await f.runtime.agentAction("p1", {
+    action: "send",
+    replyTo: d.id,
+    text: "显式汇报",
+  });
+  snapshot.completions.push({
+    id: "answer-2",
+    text: "不应重复",
+    userText: d.text,
+  });
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, 2);
+});
+
+test("slow native reads do not hold the mutation queue and binding changes discard snapshots", async (t) => {
+  const f = await fixture(t);
+  let release;
+  f.runtime.native = {
+    read: () =>
+      new Promise((r) => {
+        release = r;
+      }),
+  };
+  const syncing = f.runtime.syncNative();
+  await new Promise((r) => setImmediate(r));
+  await f.runtime.setStatus("p1", "paused");
+  release(nativeSnapshot());
+  await syncing;
+  assert.equal(f.store.snapshot().decisions.length, 0);
+});
+
+test("native forms use supported v2 submit controls and text limits", async (t) => {
+  const f = await fixture(t);
+  f.runtime.native = { read: async () => nativeSnapshot() };
+  await f.runtime.syncNative();
+  const fields = f.sent[0].card.body.elements[0].elements;
+  assert.equal(
+    fields.find((e) => e.tag === "button").form_action_type,
+    "submit",
+  );
+  assert.ok(
+    fields.filter((e) => e.tag === "input").every((e) => e.max_length <= 1000),
+  );
+});
+
+test("native unavailable and malformed snapshots retain decisions without affecting bot connection", async (t) => {
+  const f = await fixture(t);
+  let snapshot = nativeSnapshot();
+  f.runtime.native = { read: async () => snapshot };
+  await f.runtime.syncNative();
+  const before = f.sent.length;
+  snapshot = { identity: "", complete: true, pending: [], completions: [] };
+  await f.runtime.syncNative();
+  assert.equal(f.runtime.project("p1").nativeStatus, "unavailable");
+  assert.equal(f.runtime.project("p1").connectionStatus, "connected");
+  assert.equal(f.store.snapshot().decisions[0].status, "pending");
+  assert.equal(f.sent.length, before);
+});
+
+test("native final after an answered question is mirrored to its source chat", async (t) => {
+  const f = await fixture(t);
+  let snapshot = nativeSnapshot();
+  f.runtime.native = { read: async () => snapshot };
+  await f.runtime.syncNative();
+  const d = f.store.snapshot().decisions[0];
+  await f.runtime.card("p1", {
+    eventId: "answer-final",
+    messageId: d.messageId,
+    actorId: "ou_owner",
+    chatId: "private",
+    value: { projectId: "p1", decisionId: d.id, version: 1 },
+    formValue: { answer_0: "其他方案", answer_1: "简洁" },
+  });
+  const prompt = f.prompts.at(-1).text;
+  snapshot = {
+    ...nativeSnapshot([]),
+    completions: [
+      { id: "native-answer-final", text: "按你的选择继续了", userText: prompt },
+    ],
+  };
+  await f.runtime.syncNative();
+  assert.equal(f.sent.at(-1).text, "按你的选择继续了");
+  assert.equal(f.sent.at(-1).receiveId, "private");
+});
+
+test("legacy projects with prior sent outbound do not receive another introduction", async (t) => {
+  const f = await fixture(t);
+  await f.store.transact((s) => {
+    s.messages = s.messages.filter((m) => m.kind !== "introduction");
+    s.messages.push({
+      id: "legacy",
+      projectId: "p1",
+      direction: "outbound",
+      kind: "message",
+      status: "sent",
+      text: "hello",
+    });
+  });
+  await f.runtime.start();
+  assert.equal(f.sent.length, 0);
+  assert.equal(f.runtime.project("p1").introductionEstablished, true);
+});
+
+test("native revalidation rejects a new incarnation and spoofed form callbacks", async (t) => {
+  const f = await fixture(t);
+  let snapshot = nativeSnapshot();
+  f.runtime.native = { read: async () => snapshot };
+  await f.runtime.syncNative();
+  const d = f.store.snapshot().decisions[0];
+  const event = {
+    eventId: "identity",
+    messageId: d.messageId,
+    actorId: "ou_owner",
+    value: { projectId: "p1", decisionId: d.id, version: 1 },
+    formValue: { choice_0: "0", answer_1: "yes" },
+  };
+  assert.equal(
+    (await f.runtime.card("p1", { ...event, messageId: "wrong" })).status,
+    "unauthorized",
+  );
+  assert.equal(
+    (
+      await f.runtime.card("p1", {
+        ...event,
+        formValue: { choice_0: "300", answer_1: "yes" },
+      })
+    ).status,
+    "invalid",
+  );
+  const before = f.prompts.length;
+  snapshot = { ...nativeSnapshot(), identity: "term1:pty2:provider2" };
+  assert.equal((await f.runtime.card("p1", event)).status, "superseded");
+  assert.equal(f.prompts.length, before);
+});
+
+test("decision card alone does not suppress native final but cross-project and undelivered replyTo fail", async (t) => {
+  const f = await fixture(t);
+  await f.runtime.incoming("p1", {
+    messageId: "card-final",
+    actorId: "ou_owner",
+    chatType: "p2p",
+    chatId: "private",
+    text: "决策和进度",
+  });
+  const d = f.store.snapshot().deliveries.at(-1);
+  await f.runtime.agentAction("p1", {
+    action: "decide",
+    title: "决定",
+    context: "选择",
+    options: [{ id: "a", label: "A" }],
+    replyTo: d.id,
+  });
+  f.runtime.native = {
+    read: async () => ({
+      ...nativeSnapshot([]),
+      completions: [
+        { id: "card-and-final", userText: d.text, text: "实际结果" },
+      ],
+    }),
+  };
+  await f.runtime.syncNative();
+  assert.equal(f.sent.at(-1).text, "实际结果");
+  for (const [projectId, status] of [
+    ["other", "input_accepted"],
+    ["p1", "queued"],
+    ["p1", "uncertain"],
+  ]) {
+    await f.store.transact((s) => {
+      s.deliveries.push({
+        id: projectId + status,
+        projectId,
+        status,
+        kind: "message",
+        text: "x",
+      });
+    });
+    await assert.rejects(
+      f.runtime.agentAction("p1", {
+        action: "send",
+        text: "bad",
+        replyTo: projectId + status,
+      }),
+    );
+  }
+});
+
+test("closing releases native reads and prevents late snapshot writes", async (t) => {
+  const f = await fixture(t);
+  let release;
+  f.runtime.native = {
+    read: () =>
+      new Promise((r) => {
+        release = r;
+      }),
+  };
+  const sync = f.runtime.syncNative();
+  await new Promise((r) => setImmediate(r));
+  await f.runtime.close();
+  await sync;
+  release(nativeSnapshot());
+  await new Promise((r) => setImmediate(r));
+  assert.equal(f.store.snapshot().decisions.length, 0);
+});
+
+test("resumed native question requires a new snapshot and can then be answered safely", async (t) => {
+  const f = await fixture(t);
+  f.runtime.native = { read: async () => nativeSnapshot() };
+  await f.runtime.syncNative();
+  const d = f.store.snapshot().decisions[0];
+  await f.runtime.setStatus("p1", "paused");
+  await f.runtime.setStatus("p1", "active");
+  await f.runtime.syncNative();
+  const result = await f.runtime.card("p1", {
+    eventId: "resumed-answer",
+    messageId: d.messageId,
+    actorId: "ou_owner",
+    value: { projectId: "p1", decisionId: d.id, version: 1 },
+    formValue: { answer_0: "甲", answer_1: "继续" },
+  });
+  assert.equal(result.status, "applied");
+});
+
+test("native unavailable reads never revive a queued stale card before a fresh snapshot", async (t) => {
+  const f = await fixture(t);
+  let snapshot = nativeSnapshot();
+  f.runtime.native = { read: async () => snapshot };
+  const connection = f.runtime.connections.get("p1");
+  f.runtime.connections.delete("p1");
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, 0);
+  snapshot = nativeSnapshot([]);
+  await f.runtime.syncNative();
+  f.runtime.connections.set("p1", connection);
+  await f.runtime.flush();
+  assert.equal(f.sent.length, 0);
+  assert.equal(
+    f.store.snapshot().messages.find((m) => m.kind === "decision").status,
+    "cancelled",
+  );
+});
+
+test("native answer revalidation runs after earlier queued mutations, immediately before submit", async (t) => {
+  const f = await fixture(t);
+  let snapshot = nativeSnapshot();
+  f.runtime.native = { read: async () => snapshot };
+  await f.runtime.syncNative();
+  const d = f.store.snapshot().decisions[0];
+  let release;
+  const blocker = f.runtime.serial(
+    () =>
+      new Promise((r) => {
+        release = r;
+      }),
+  );
+  await new Promise((r) => setImmediate(r));
+  const before = f.prompts.length;
+  const answer = f.runtime.card("p1", {
+    eventId: "late-answer",
+    messageId: d.messageId,
+    actorId: "ou_owner",
+    value: { projectId: "p1", decisionId: d.id, version: 1 },
+    formValue: { answer_0: "甲", answer_1: "继续" },
+  });
+  await new Promise((r) => setImmediate(r));
+  snapshot = nativeSnapshot([]);
+  release();
+  await blocker;
+  assert.equal((await answer).status, "superseded");
+  assert.equal(f.prompts.length, before);
+});
+
+test("native answer quotes flatten CR and LF runs exactly as Orca askAnswerQuote", async (t) => {
+  const f = await fixture(t);
+  const snapshot = nativeSnapshot([
+    {
+      id: "multiline",
+      callId: "call",
+      sourceRowId: "row",
+      questions: [{ title: "第一行\r\n第二行\n\n第三行\r末行", options: [] }],
+    },
+  ]);
+  f.runtime.native = { read: async () => snapshot };
+  await f.runtime.syncNative();
+  const d = f.store.snapshot().decisions[0];
+  const result = await f.runtime.card("p1", {
+    eventId: "multiline-answer",
+    messageId: d.messageId,
+    actorId: "ou_owner",
+    value: { projectId: "p1", decisionId: d.id, version: 1 },
+    formValue: { answer_0: "自由回答" },
+  });
+  assert.equal(result.status, "applied");
+  assert.ok(
+    f.prompts
+      .at(-1)
+      .text.startsWith("> 第一行 第二行 第三行 末行\n\n自由回答\n交付 ID："),
+  );
+});
+
+test("incomplete matching native snapshot cannot authorize an answer", async (t) => {
+  const f = await fixture(t);
+  let snapshot = nativeSnapshot();
+  f.runtime.native = { read: async () => snapshot };
+  await f.runtime.syncNative();
+  const d = f.store.snapshot().decisions[0];
+  snapshot = { ...snapshot, complete: false };
+  const before = f.prompts.length;
+  const result = await f.runtime.card("p1", {
+    eventId: "incomplete-answer",
+    messageId: d.messageId,
+    actorId: "ou_owner",
+    value: { projectId: "p1", decisionId: d.id, version: 1 },
+    formValue: { answer_0: "甲", answer_1: "继续" },
+  });
+  assert.equal(result.status, "unavailable");
+  assert.equal(f.prompts.length, before);
+  assert.equal(f.store.snapshot().decisions[0].status, "pending");
+  assert.equal(
+    f.store.snapshot().deliveries.some((d) => d.kind === "native-answer"),
+    false,
+  );
+});
+
+test("blocked native answer never replays into a rebound terminal", async (t) => {
+  const f = await fixture(t);
+  f.runtime.native = { read: async () => nativeSnapshot() };
+  await f.runtime.syncNative();
+  const d = f.store.snapshot().decisions[0];
+  const attempted = [];
+  f.runtime.orca.send = async (p, text) => {
+    attempted.push({ terminal: p.terminalHandle, text });
+    return { status: "blocked" };
+  };
+  const result = await f.runtime.card("p1", {
+    eventId: "blocked-answer",
+    messageId: d.messageId,
+    actorId: "ou_owner",
+    value: { projectId: "p1", decisionId: d.id, version: 1 },
+    formValue: { answer_0: "甲", answer_1: "继续" },
+  });
+  assert.equal(result.deliveryStatus, "blocked");
+  const answerText = attempted[0].text;
+  await f.runtime.rebind("p1", "replacement-terminal");
+  await f.runtime.flush();
+  assert.equal(attempted.filter((x) => x.text === answerText).length, 1);
+  assert.equal(
+    f.store.snapshot().deliveries.find((d) => d.kind === "native-answer")
+      .status,
+    "blocked",
+  );
+});
+
+test("generic delivery flush quarantines queued native answers instead of replaying them", async (t) => {
+  const f = await fixture(t);
+  await f.store.transact((s) =>
+    s.deliveries.push({
+      id: "legacy-queued-native",
+      projectId: "p1",
+      kind: "native-answer",
+      text: "> old question\n\nold answer",
+      status: "queued",
+    }),
+  );
+  const before = f.prompts.length;
+  await f.runtime.flush();
+  assert.equal(f.prompts.length, before);
+  assert.equal(
+    f.store.snapshot().deliveries.find((d) => d.id === "legacy-queued-native")
+      .status,
+    "blocked",
+  );
+});
+
+test("native answer carries its own replyTo so explicit owner reply suppresses its final mirror", async (t) => {
+  const f = await fixture(t);
+  let snapshot = nativeSnapshot();
+  f.runtime.native = { read: async () => snapshot };
+  await f.runtime.syncNative();
+  const d = f.store.snapshot().decisions[0];
+  await f.runtime.card("p1", {
+    eventId: "reply-instructions",
+    messageId: d.messageId,
+    actorId: "ou_owner",
+    chatId: "private",
+    value: { projectId: "p1", decisionId: d.id, version: 1 },
+    formValue: { answer_0: "甲", answer_1: "继续" },
+  });
+  const delivery = f.store
+    .snapshot()
+    .deliveries.find((d) => d.kind === "native-answer");
+  assert.ok(f.prompts.at(-1).text.includes(`"replyTo":"${delivery.id}"`));
+  assert.equal(delivery.text, f.prompts.at(-1).text);
+  assert.ok(
+    delivery.text.startsWith("> 选哪一个？\n\n甲\n\n> 补充要求？\n\n继续"),
+  );
+  await f.runtime.agentAction("p1", {
+    action: "send",
+    text: "实际汇报",
+    replyTo: delivery.id,
+  });
+  const before = f.sent.length;
+  snapshot = {
+    ...nativeSnapshot([]),
+    completions: [
+      {
+        id: "answer-explicit-final",
+        text: "桌面最终结果",
+        userText: delivery.text,
+      },
+    ],
+  };
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, before);
 });

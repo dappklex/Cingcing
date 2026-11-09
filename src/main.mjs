@@ -8,6 +8,7 @@ import { OrcaAdapter } from "./orca.mjs";
 import { FeishuConnection, registerProjectBot } from "./feishu.mjs";
 import { createBridge } from "./server.mjs";
 import { Lifecycle } from "./lifecycle.mjs";
+import { NativeSessionAdapter } from "./native.mjs";
 
 let active;
 export default async function activate(orca) {
@@ -50,7 +51,7 @@ export async function activatePlugin(host, options = {}) {
   }
   await lock.writeFile(String(process.pid));
   const store = new Store(join(directory, "state.json"));
-  let bridge, timer, runtime, lifecycle;
+  let bridge, timer, nativeTimer, nativePoll, runtime, lifecycle;
   let closed = false,
     closePromise,
     recovery = Promise.resolve();
@@ -85,6 +86,7 @@ export async function activatePlugin(host, options = {}) {
     if (closePromise) return closePromise;
     closed = true;
     clearInterval(timer);
+    clearInterval(nativeTimer);
     for (const d of disposables) d?.dispose();
     // Fence the runtime immediately, before waiting for registration or I/O.
     const stopping = runtime?.close();
@@ -116,6 +118,13 @@ export async function activatePlugin(host, options = {}) {
       store,
       secrets,
       orca: options.orca ?? new OrcaAdapter(),
+      // A caller supplying a custom Orca transport must explicitly supply its
+      // matching history adapter too; never read a different local host.
+      native: Object.hasOwn(options, "native")
+        ? options.native
+        : options.orca
+          ? undefined
+          : new NativeSessionAdapter(),
       cliPath: join(dirname(fileURLToPath(import.meta.url)), "cli.mjs"),
       connectionFactory:
         options.connectionFactory ?? ((config) => new FeishuConnection(config)),
@@ -162,7 +171,25 @@ export async function activatePlugin(host, options = {}) {
           return fn(input);
         }),
       );
+    const syncNative = () => {
+      if (closed || !runtime.native) return Promise.resolve();
+      if (nativePoll) return nativePoll;
+      nativePoll = runtime
+        .syncNative()
+        .catch(() => {
+          if (!closed)
+            console.error("[Cingcing] 原生会话同步失败，将稍后重试。");
+        })
+        .finally(() => {
+          nativePoll = null;
+        });
+      return nativePoll;
+    };
     handle("snapshot", () => store.snapshot());
+    handle("sync-native", async () => {
+      await syncNative();
+      return { ok: true };
+    });
     handle("workspaces", async () =>
       (await runtime.orca.workspaces()).filter(
         (w) => !w.hostId || w.hostId === "local",
@@ -325,6 +352,7 @@ export async function activatePlugin(host, options = {}) {
             : { status: "ready" };
         });
         if (!closed) host.panels.post("changed", {});
+        if (!closed) void syncNative();
       })
       .catch(() =>
         diagnostic("项目恢复失败，请检查本机凭证、目录与连接状态。"),
@@ -336,6 +364,10 @@ export async function activatePlugin(host, options = {}) {
           .catch(() => diagnostic("定期检查失败，请检查项目状态后重试。"));
     }, 30000);
     timer.unref?.();
+    nativeTimer = setInterval(() => {
+      void syncNative();
+    }, 10000);
+    nativeTimer.unref?.();
     return { runtime, store, recovery, close: release };
   } catch (error) {
     await release();

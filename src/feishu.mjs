@@ -133,6 +133,7 @@ export class FeishuConnection {
                 raw.context?.open_message_id ?? raw.open_message_id,
               ),
               value: raw.action?.value,
+              formValue: raw.action?.form_value ?? {},
             });
           } catch {
             this.report();

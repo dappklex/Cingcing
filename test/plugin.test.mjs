@@ -403,7 +403,7 @@ test("startup waits for host consent publication without requiring another appro
   assert.deepEqual(errors, []);
 });
 
-async function bindingFixture(t) {
+async function bindingFixture(t, overrides = {}) {
   const dir = await mkdtemp(join(tmpdir(), "cingcing-plugin-binding-"));
   const { execFileSync } = await import("node:child_process");
   execFileSync("git", ["init", "--quiet", dir]);
@@ -465,6 +465,7 @@ async function bindingFixture(t) {
       close: async () => {},
       sendText: async () => ({ messageId: "m" }),
     }),
+    ...overrides,
   });
   await instance.recovery;
   const input = {
@@ -486,6 +487,46 @@ async function bindingFixture(t) {
     registrations: () => registrations,
   };
 }
+
+test("native sync handler forwards a bound question and stops after plugin close", async (t) => {
+  const f = await bindingFixture(t, {
+    native: {
+      read: async () => ({
+        identity: "bound-native-session",
+        complete: true,
+        pending: [
+          {
+            id: "ask-1",
+            callId: "call-1",
+            sourceRowId: "row-1",
+            questions: [{ title: "Which device?", options: ["X4", "X4 Pro"] }],
+          },
+        ],
+        completions: [],
+      }),
+    },
+    connectionFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      sendText: async () => ({ messageId: "intro" }),
+      sendCard: async () => ({ messageId: "native-card" }),
+    }),
+  });
+  const p = await f.handlers.get("bind")({
+    ...f.input,
+    terminalHandle: "codex-owner",
+  });
+  assert.equal(typeof f.handlers.get("sync-native"), "function");
+  await f.handlers.get("sync-native")();
+  const decisions = f.store
+    .snapshot()
+    .decisions.filter((d) => d.projectId === p.id);
+  assert.equal(decisions.length, 1);
+  assert.equal(decisions[0].native.id, "ask-1");
+  assert.equal(decisions[0].messageId, "native-card");
+  await f.close();
+  await assert.rejects(async () => f.handlers.get("sync-native")(), /关闭/);
+});
 
 for (const harness of [undefined, "claude"]) {
   test(`manual binding ${harness ? "accepts explicit" : "infers"} Claude identity and preserves it on rebind`, async (t) => {
