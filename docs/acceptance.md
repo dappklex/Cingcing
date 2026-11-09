@@ -90,3 +90,13 @@
 - 实际用户回调验证了选择提交；自由文字及多题提交通过自动化测试，尚未在本次现场逐项点击验证。
 - general 与 ri 的原负责人实际停在各自 harness 的工具执行授权界面，追加现状汇报初始化被 Orca 明确拒绝（agent_prompt_blocked），未绕过授权。已通过 ri 自己的机器人补充阻塞说明；general 的补充说明发送结果不确定，未自动重发。二者此前的首次报到均已确认发送。这类工具执行授权与 Codex 异步澄清不同，尚未桥接到飞书。
 - 再次执行同步与重载检查后，六条报到、一个原生问题和一次原会话答案投递的 ID 均保持不变，未新增重复项；原生决策仍为 resolved。重启不重复的行为也有自动化回归覆盖。
+
+## 2026-11-09 现有会话权限模式核对与恢复
+
+用户明确要求 Orca 所有 Agent 默认使用 skip permission，非该模式的既有会话重启并保留上下文。
+
+- 核对 Orca 全局配置：默认已为 Full Access；Codex/Claude 的启动参数分别包含对应的 bypass/skip 权限选项。
+- 核对 12 个运行中的项目及子 worktree Agent：10 个已是无审批、完全访问；general 的 Codex 为 on-request/workspace-write，ri 的 Claude 为普通权限模式。
+- 在 general、ri 的原终端中退出并使用精确原 session ID 恢复，加上各 harness 的 skip permission 参数。未新建会话、未 fork，原终端 handle 和飞书绑定保持不变。
+- general 的新回合记录确认 approval_policy=never、sandbox_policy=danger-full-access，已成功发出项目飞书汇报；ri 界面显示 bypass permissions on，原会话已继续执行。
+- 此操作没有批准业务决策，也没有重发此前发送结果不确定的消息。
