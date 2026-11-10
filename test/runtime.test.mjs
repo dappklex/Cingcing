@@ -1479,3 +1479,538 @@ test("native answer carries its own replyTo so explicit owner reply suppresses i
   await f.runtime.syncNative();
   assert.equal(f.sent.length, before);
 });
+
+test("failed sends retain only safe diagnostics and never automatically replay", async (t) => {
+  const f = await fixture(t);
+  for (const [code, expected] of [
+    ["API_230002", "API_230002"],
+    ["TIMEOUT", "TIMEOUT"],
+    ["TRANSPORT_ERROR", "TRANSPORT_ERROR"],
+    ["secret-from-server", "UNKNOWN"],
+  ]) {
+    f.runtime.connections.get("p1").sendText = async () => {
+      throw Object.assign(new Error("secret-request-headers"), { code });
+    };
+    const message = await f.runtime.agentAction("p1", {
+      action: "send",
+      text: "诊断测试",
+      urgency: "urgent",
+    });
+    assert.equal(message.status, "uncertain");
+    assert.equal(message.errorCode, expected);
+    assert.equal(typeof message.attemptedAt, "number");
+    assert.equal(typeof message.failedAt, "number");
+    assert.ok(message.failedAt >= message.attemptedAt);
+    assert.ok(
+      !JSON.stringify(f.store.snapshot()).includes("secret-request-headers"),
+    );
+    assert.ok(
+      !JSON.stringify(f.store.snapshot()).includes("secret-from-server"),
+    );
+  }
+  f.runtime.connections.get("p1").sendText = async () => {
+    throw new Error("must not replay");
+  };
+  const before = f.store.snapshot().messages;
+  await f.runtime.flush();
+  assert.deepEqual(f.store.snapshot().messages, before);
+  assert.equal(
+    f.store.snapshot().messages.filter((m) => m.status === "uncertain").length,
+    4,
+  );
+});
+
+test("session choice pins inbound deliveries and clear bypasses conversation wrapping", async (t) => {
+  const f = await fixture(t);
+  const child = {
+    id: "child",
+    label: "子会话",
+    terminalHandle: "child",
+    worktreeId: "r::/child",
+    workspacePath: "/child",
+    harness: "codex",
+  };
+  f.runtime.orca.targets = async () => [child];
+  f.runtime.orca.command = async (p, text) => {
+    f.prompts.push({ p, text });
+    return { status: "input_accepted" };
+  };
+  await f.runtime.incoming("p1", {
+    actorId: "ou_owner",
+    messageId: "sessions",
+    chatId: "dm",
+    text: "/sessions",
+  });
+  const card = f.store
+    .snapshot()
+    .decisions.find((d) => d.kind === "target-picker");
+  assert.ok(card);
+  await f.runtime.card("p1", {
+    actorId: "ou_owner",
+    eventId: "choose",
+    messageId: card.messageId,
+    chatId: "dm",
+    value: {
+      projectId: "p1",
+      decisionId: card.id,
+      version: 1,
+      choice: "child",
+    },
+  });
+  await f.runtime.incoming("p1", {
+    actorId: "ou_owner",
+    messageId: "hello",
+    chatId: "dm",
+    text: "继续子任务",
+  });
+  assert.equal(f.prompts.at(-1).p.terminalHandle, "child");
+  await f.runtime.incoming("p1", {
+    actorId: "ou_owner",
+    messageId: "clear",
+    chatId: "dm",
+    text: "/clear",
+  });
+  assert.equal(f.prompts.at(-1).text, "/clear");
+  assert.equal(f.prompts.at(-1).p.terminalHandle, "child");
+});
+
+const childTarget = (harness = "codex") => ({
+  id: "child",
+  label: "子会话",
+  terminalHandle: "child",
+  worktreeId: "r::/child",
+  workspacePath: "/child",
+  harness,
+});
+const chatEvent = (messageId, text, chatId = "dm") => ({
+  actorId: "ou_owner",
+  messageId,
+  chatId,
+  chatType: "p2p",
+  text,
+});
+async function setChild(f, harness = "codex") {
+  const child = childTarget(harness);
+  f.runtime.orca.targets = async () => [child];
+  await f.store.transact((s) => {
+    s.projects[0].targets = [child];
+    s.projects[0].defaultTarget = child.id;
+  });
+  return child;
+}
+
+test("child decisions retain the original target after the chat switches to owner", async (t) => {
+  const f = await fixture(t);
+  await setChild(f);
+  await f.runtime.incoming("p1", chatEvent("child-question", "计划"));
+  const origin = f.store.snapshot().deliveries.at(-1);
+  const decision = await f.runtime.agentAction("p1", {
+    action: "decide",
+    replyTo: origin.id,
+    title: "选项",
+    context: "背景",
+    options: [{ id: "a", label: "A" }],
+  });
+  await f.runtime.incoming("p1", chatEvent("owner-switch", "/owner"));
+  const stored = f.store.snapshot().decisions.find((d) => d.id === decision.id);
+  await f.runtime.card("p1", {
+    actorId: "ou_owner",
+    eventId: "child-decision-answer",
+    chatId: "dm",
+    messageId: stored.messageId,
+    value: { projectId: "p1", decisionId: stored.id, version: 1, choice: "a" },
+  });
+  assert.equal(f.prompts.at(-1).p.terminalHandle, "child");
+  assert.equal(f.store.snapshot().deliveries.at(-1).target.id, "child");
+});
+
+test("Pi final correlation requires source occurrence timestamps and drops ambiguous duplicate text", async (t) => {
+  const f = await fixture(t);
+  await setChild(f, "pi");
+  await f.runtime.incoming("p1", chatEvent("pi-one", "继续", "chat-a"));
+  const first = f.store.snapshot().deliveries.at(-1);
+  assert.equal(first.text, "继续");
+  f.advance(10000);
+  await f.runtime.incoming("p1", chatEvent("pi-two", "继续", "chat-b"));
+  const second = f.store.snapshot().deliveries.at(-1);
+  let completions = [
+    {
+      id: "pi-final-two",
+      text: "第二个回复",
+      userText: "继续",
+      userId: "user-two",
+      userTimestamp: second.createdAt,
+      timestamp: second.createdAt + 10,
+    },
+  ];
+  f.runtime.native = {
+    read: async (p) => ({
+      ...nativeSnapshot([]),
+      identity: p.terminalHandle,
+      completions: p.targetId === "child" ? completions : [],
+    }),
+  };
+  await f.runtime.syncNative();
+  assert.equal(f.sent.at(-1).receiveId, "chat-b");
+  assert.match(f.sent.at(-1).text, /第二个回复/);
+  const before = f.sent.length;
+  completions = [
+    {
+      id: "desktop-later",
+      text: "桌面秘密",
+      userText: "继续",
+      userId: "desktop-user",
+      userTimestamp: second.createdAt + 5000,
+      timestamp: second.createdAt + 6000,
+    },
+  ];
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, before);
+  completions = [
+    {
+      id: "missing-time",
+      text: "不应转发",
+      userText: "继续",
+      timestamp: second.createdAt + 100,
+    },
+  ];
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, before);
+  await f.runtime.incoming("p1", chatEvent("pi-three", "继续", "chat-c"));
+  completions = [
+    {
+      id: "ambiguous",
+      text: "歧义",
+      userText: "继续",
+      userId: "user-ambiguous",
+      userTimestamp: second.createdAt,
+      timestamp: second.createdAt + 200,
+    },
+  ];
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, before);
+  assert.ok(first.id !== second.id);
+});
+
+test("clear fences later inbound messages and removes historical context from followups", async (t) => {
+  const f = await fixture(t);
+  await f.runtime.incoming("p1", chatEvent("old-secret", "OLD_CONTEXT_MARKER"));
+  let release, entered;
+  const started = new Promise((r) => (entered = r));
+  f.runtime.orca.command = async () => {
+    entered();
+    return new Promise(
+      (r) => (release = () => r({ status: "input_accepted" })),
+    );
+  };
+  const clearing = f.runtime.incoming("p1", chatEvent("clear-owner", "/clear"));
+  await started;
+  const later = f.runtime.incoming(
+    "p1",
+    chatEvent("later-new", "NEW_CONTEXT_MARKER"),
+  );
+  await new Promise((r) => setImmediate(r));
+  release();
+  await Promise.all([clearing, later]);
+  const delivery = f.store
+    .snapshot()
+    .deliveries.find((d) => d.source?.messageId === "later-new");
+  assert.equal(delivery.status, "input_accepted");
+  assert.ok(!delivery.text.includes("OLD_CONTEXT_MARKER"));
+  assert.ok(
+    !f.runtime.context(f.runtime.project("p1")).includes("OLD_CONTEXT_MARKER"),
+  );
+  await f.store.transact((s) => {
+    s.projects[0].nextCheckAt = 0;
+  });
+  await f.runtime.tick();
+  assert.ok(!f.prompts.at(-1).text.includes("OLD_CONTEXT_MARKER"));
+});
+
+test("child clear closes only that target native cards and native answer records target", async (t) => {
+  const f = await fixture(t);
+  await setChild(f);
+  f.runtime.native = {
+    read: async (p) => ({ ...nativeSnapshot(), identity: p.terminalHandle }),
+  };
+  await f.runtime.syncNative();
+  const owner = f.store
+      .snapshot()
+      .decisions.find((d) => d.native?.targetId === null),
+    child = f.store
+      .snapshot()
+      .decisions.find((d) => d.native?.targetId === "child");
+  await f.runtime.card("p1", {
+    actorId: "ou_owner",
+    eventId: "native-child-answer",
+    chatId: "dm",
+    messageId: child.messageId,
+    value: { projectId: "p1", decisionId: child.id, version: 1 },
+    formValue: { answer_0: "甲", answer_1: "继续" },
+  });
+  assert.equal(
+    f.store.snapshot().deliveries.find((d) => d.kind === "native-answer").target
+      .id,
+    "child",
+  );
+  await f.store.transact((s) => {
+    s.decisions.find((d) => d.id === child.id).status = "pending";
+  });
+  f.runtime.orca.command = async () => ({ status: "input_accepted" });
+  await f.runtime.incoming("p1", chatEvent("clear-child", "/clear"));
+  assert.equal(
+    f.store.snapshot().decisions.find((d) => d.id === child.id).status,
+    "superseded",
+  );
+  assert.equal(
+    f.store.snapshot().decisions.find((d) => d.id === owner.id).status,
+    "pending",
+  );
+});
+
+test("choosing owner session canonicalizes native final routing", async (t) => {
+  const f = await fixture(t);
+  const p = f.runtime.project("p1");
+  const owner = {
+    id: p.terminalHandle,
+    label: "负责人",
+    terminalHandle: p.terminalHandle,
+    worktreeId: p.worktreeId,
+    workspacePath: p.workspacePath,
+    harness: p.harness,
+  };
+  f.runtime.orca.targets = async () => [owner];
+  await f.runtime.incoming("p1", chatEvent("owner-list", "/sessions"));
+  const picker = f.store
+    .snapshot()
+    .decisions.find((d) => d.kind === "target-picker");
+  await f.runtime.card("p1", {
+    actorId: "ou_owner",
+    eventId: "pick-owner",
+    chatId: "dm",
+    messageId: picker.messageId,
+    value: {
+      projectId: "p1",
+      decisionId: picker.id,
+      version: 1,
+      choice: owner.id,
+    },
+  });
+  await f.runtime.incoming("p1", chatEvent("owner-new", "状态"));
+  const delivery = f.store.snapshot().deliveries.at(-1);
+  f.runtime.native = {
+    read: async () => ({
+      ...nativeSnapshot([]),
+      completions: [
+        { id: "owner-final", text: "负责人答复", userText: delivery.text },
+      ],
+    }),
+  };
+  await f.runtime.syncNative();
+  assert.equal(f.sent.at(-1).text, "负责人答复");
+});
+
+test("missing selected target and stale picker choices never fall back to owner", async (t) => {
+  const f = await fixture(t);
+  await f.store.transact((s) => {
+    s.projects[0].defaultTarget = "missing";
+  });
+  const before = f.prompts.length;
+  await assert.rejects(
+    f.runtime.incoming("p1", chatEvent("missing-target", "继续")),
+  );
+  assert.equal(f.prompts.length, before);
+  const child = await setChild(f);
+  await f.runtime.incoming("p1", chatEvent("list-stale", "/agents"));
+  const picker = f.store
+    .snapshot()
+    .decisions.find((d) => d.kind === "target-picker");
+  f.runtime.orca.targets = async () => [
+    { ...child, terminalHandle: "replacement", workspacePath: "/different" },
+  ];
+  const result = await f.runtime.card("p1", {
+    actorId: "ou_owner",
+    eventId: "stale-pick",
+    chatId: "dm",
+    messageId: picker.messageId,
+    value: {
+      projectId: "p1",
+      decisionId: picker.id,
+      version: 1,
+      choice: "child",
+    },
+  });
+  assert.equal(result.status, "unavailable");
+});
+
+test("clear invalidates old final correlations and in-flight native snapshots", async (t) => {
+  const f = await fixture(t);
+  await f.runtime.incoming("p1", chatEvent("before-clear", "OLD_TURN"));
+  const old = f.store.snapshot().deliveries.at(-1);
+  let release;
+  f.runtime.native = { read: () => new Promise((r) => (release = r)) };
+  const syncing = f.runtime.syncNative();
+  await new Promise((r) => setImmediate(r));
+  f.runtime.orca.command = async () => ({ status: "input_accepted" });
+  await f.runtime.incoming("p1", chatEvent("reset-correlations", "/clear"));
+  const before = f.sent.length;
+  release({
+    ...nativeSnapshot(),
+    completions: [
+      { id: "old-final-after-reset", text: "过时回复", userText: old.text },
+    ],
+  });
+  await syncing;
+  assert.equal(f.sent.length, before);
+  assert.equal(f.store.snapshot().decisions.filter((d) => d.native).length, 0);
+  f.runtime.native = {
+    read: async () => ({
+      ...nativeSnapshot([]),
+      completions: [
+        { id: "old-final-replay", text: "过时回复", userText: old.text },
+      ],
+    }),
+  };
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, before);
+});
+
+test("queued owner input remains pinned and is blocked after owner rebind", async (t) => {
+  const f = await fixture(t);
+  f.runtime.unreadyProjects.add("p1");
+  await f.runtime.incoming("p1", chatEvent("owner-pinned", "必须留在原会话"));
+  await f.runtime.rebind("p1", "other-owner");
+  f.runtime.unreadyProjects.delete("p1");
+  const before = f.prompts.length;
+  await f.runtime.flush();
+  assert.equal(
+    f.store
+      .snapshot()
+      .deliveries.find((d) => d.source?.messageId === "owner-pinned").status,
+    "blocked",
+  );
+  assert.ok(
+    !f.prompts.slice(before).some((x) => x.text.includes("必须留在原会话")),
+  );
+});
+
+test("blocked selected target gives one visible notice and never reroutes or retries", async (t) => {
+  const f = await fixture(t);
+  await setChild(f, "pi");
+  const calls = [];
+  f.runtime.orca.send = async (p) => {
+    calls.push(p.terminalHandle);
+    return { status: "blocked", error: "arbitrary upstream secret" };
+  };
+  await f.runtime.incoming("p1", chatEvent("pi-blocked", "你好"));
+  assert.deepEqual(calls, ["child"]);
+  assert.equal(f.sent.at(-1).receiveId, "dm");
+  assert.match(f.sent.at(-1).text, /未能提交|不可用/);
+  assert.ok(!f.sent.at(-1).text.includes("secret"));
+  const before = f.sent.length;
+  await f.runtime.flush();
+  assert.equal(f.sent.length, before);
+  assert.deepEqual(calls, ["child"]);
+});
+
+test("child reply mirror question and decision records stay out of owner history", async (t) => {
+  const f = await fixture(t);
+  const child = await setChild(f);
+  await f.runtime.incoming(
+    "p1",
+    chatEvent("tag-origin-one", "child request one"),
+  );
+  const first = f.store.snapshot().deliveries.at(-1);
+  await f.runtime.agentAction("p1", {
+    action: "send",
+    replyTo: first.id,
+    text: "CHILD_EXPLICIT_MARKER",
+  });
+  await f.runtime.incoming(
+    "p1",
+    chatEvent("tag-origin-two", "child request two"),
+  );
+  const second = f.store.snapshot().deliveries.at(-1);
+  const generic = await f.runtime.agentAction("p1", {
+    action: "decide",
+    replyTo: second.id,
+    title: "CHILD_DECISION_MARKER",
+    context: "背景",
+    options: [{ id: "a", label: "A" }],
+  });
+  const stored = f.store.snapshot().decisions.find((d) => d.id === generic.id);
+  await f.runtime.card("p1", {
+    actorId: "ou_owner",
+    eventId: "tag-generic-answer",
+    chatId: "dm",
+    messageId: stored.messageId,
+    value: { projectId: "p1", decisionId: stored.id, version: 1, choice: "a" },
+  });
+  const native = nativeSnapshot([
+    {
+      id: "tag-native",
+      callId: "call",
+      sourceRowId: "row",
+      questions: [{ title: "CHILD_QUESTION_MARKER", options: [] }],
+    },
+  ]);
+  f.runtime.native = {
+    read: async (p) =>
+      p.targetId === "child"
+        ? {
+            ...native,
+            identity: "child",
+            completions: [
+              {
+                id: "tag-final",
+                userText: second.text,
+                text: "CHILD_MIRROR_MARKER",
+              },
+            ],
+          }
+        : { ...nativeSnapshot([]), identity: "owner" },
+  };
+  await f.runtime.syncNative();
+  const question = f.store
+    .snapshot()
+    .decisions.find((d) => d.native?.targetId === "child");
+  await f.runtime.card("p1", {
+    actorId: "ou_owner",
+    eventId: "tag-native-answer",
+    chatId: "dm",
+    messageId: question.messageId,
+    value: { projectId: "p1", decisionId: question.id, version: 1 },
+    formValue: { answer_0: "CHILD_ANSWER_MARKER" },
+  });
+  const p = f.runtime.project("p1"),
+    ownerHistory = f.runtime.context(p),
+    childHistory = f.runtime.context(f.runtime.targetProject(p, child));
+  for (const marker of [
+    "CHILD_EXPLICIT_MARKER",
+    "CHILD_DECISION_MARKER",
+    "CHILD_QUESTION_MARKER",
+    "CHILD_MIRROR_MARKER",
+    "CHILD_ANSWER_MARKER",
+  ]) {
+    assert.ok(!ownerHistory.includes(marker), `owner must exclude ${marker}`);
+    assert.ok(childHistory.includes(marker), `child must include ${marker}`);
+    assert.ok(
+      f.store
+        .snapshot()
+        .messages.filter((m) => m.text?.includes(marker))
+        .every((m) => m.target?.id === "child"),
+    );
+  }
+});
+
+test("owner proactive sends are labeled when a different target is the default", async (t) => {
+  const f = await fixture(t);
+  await setChild(f, "pi");
+  const result = await f.runtime.agentAction("p1", {
+    action: "send",
+    text: "负责人汇报",
+    urgency: "urgent",
+  });
+  assert.equal(result.text, "【核心负责人】\n负责人汇报");
+  assert.equal(result.target.id, "owner");
+});

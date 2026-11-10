@@ -327,6 +327,13 @@ async function detail(id) {
     node(
       "p",
       "footnote",
+      `飞书默认对象：${p.targets?.find((t) => t.id === p.defaultTarget)?.label ?? "核心负责人"}。在飞书发送 /sessions 选择会话，/owner 返回负责人；/clear 清空当前对象的上下文。`,
+    ),
+  );
+  body.append(
+    node(
+      "p",
+      "footnote",
       p.harness === "claude"
         ? "通过项目通讯工具收发消息；原生问题自动同步暂未接入。"
         : p.nativeError

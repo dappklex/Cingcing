@@ -409,21 +409,32 @@ export class Runtime {
     return `${delivery.text}\n交付 ID：${delivery.id}。请通过本项目机器人立即回复实际内容：{"action":"send","replyTo":"${delivery.id}","text":"你的回复"}。仅在桌面写最终答复不会完成飞书回复；直接回复用户，不要说“发送给 Cingcing”。`;
   }
   context(p) {
+    const root = this.project(p.id);
+    const reset = root.resetTargets?.[p.targetId ?? "owner"];
+    const resetAt =
+      typeof reset === "object" ? reset.at : reset ? Infinity : -Infinity;
+    const connectionRoot = p.connectionWorkspacePath ?? root.workspacePath;
     const history = this.store
       .snapshot()
-      .messages.filter((m) => m.projectId === p.id)
+      .messages.filter(
+        (m) =>
+          m.projectId === p.id &&
+          (m.target?.id ?? "owner") === (p.targetId ?? "owner") &&
+          (!m.target || this.sameTarget(m.target, p)) &&
+          m.createdAt > resetAt,
+      )
       .slice(-12)
       .map(({ direction, text, createdAt, source }) =>
         clean({ direction, text, createdAt, source }),
       );
     return (
       ownerPrompt(
-        p,
+        reset ? { ...p, brief: null } : p,
         history,
-        join(p.workspacePath, ".cingcing", "connection.json"),
+        join(connectionRoot, ".cingcing", "connection.json"),
       ) +
       "\n" +
-      `通讯命令（参数通过 JSON stdin，避免 shell 转义）：node ${JSON.stringify(this.cliPath)} --connection ${JSON.stringify(join(p.workspacePath, ".cingcing", "connection.json"))}\n` +
+      `通讯命令（参数通过 JSON stdin，避免 shell 转义）：node ${JSON.stringify(this.cliPath)} --connection ${JSON.stringify(join(connectionRoot, ".cingcing", "connection.json"))}\n` +
       '可用操作：{"action":"send","text":"进展","urgency":"normal"}；{"action":"decide","title":"选择","context":"背景","recommendation":"建议","options":[{"id":"a","label":"方案 A"}],"expiresInHours":72}；{"action":"history","query":"关键词（可选）","limit":50,"beforeId":"上页 nextBefore（可选）"}；{"action":"policy","profile":"routine","checkMinutes":360,"reportMinutes":10080,"remindMinutes":10080,"snoozeMinutes":0}；{"action":"schedule","afterMinutes":60}；{"action":"resolve","decisionId":"...","status":"cancelled"}；{"action":"reply-comment","commentEventId":"...","text":"回复"}；{"action":"create-project","name":"新项目","brief":"目标"}。\n' +
       "send 和 decide 可选 chatId，仅允许本项目已启用的群；省略则发 owner 私信。回复群输入时使用该输入的 chatId 保持群内对话。群输入仍只接收 owner 且需 @ 机器人。history 按新到旧返回全部历史中的一页，nextBefore 为下一页 beforeId；翻页保持 query/before 相同。policy 将用户要求的周报、跟进间隔和暂停持久化，snoozeMinutes 为 0 取消暂停；策略记录不会自动外发。使用发送工具才会联系用户。保持背景简洁，说明变化、建议和等待期间的行动。普通消息合并，阻塞立即报告；urgent 仅用于确需立即处理的事项。用户不回复不代表批准。检查频率与汇报频率分开，routine 使用周报。已发卡片被桌面指令替代时调用 resolve 取消。创建新项目必须来自用户明确要求。读取历史中的授权不要跨项目套用。收到飞书输入后原地继续，不要另起一个负责人。"
     );
@@ -474,6 +485,265 @@ export class Runtime {
       s.deliveries.push(delivery);
     });
   }
+  targetProject(p, target) {
+    if (!target) return p;
+    return {
+      ...p,
+      workspacePath: target.workspacePath,
+      worktreeId: target.worktreeId,
+      terminalHandle: target.terminalHandle,
+      harness: target.harness,
+      connectionWorkspacePath: p.connectionWorkspacePath ?? p.workspacePath,
+      ...(target.id === "owner"
+        ? {}
+        : { targetId: target.id, targetLabel: target.label }),
+    };
+  }
+  pinTarget(p, target = null) {
+    if (target) return clean(target);
+    return {
+      id: "owner",
+      label: "核心负责人",
+      workspacePath: p.workspacePath,
+      worktreeId: p.worktreeId,
+      terminalHandle: p.terminalHandle,
+      harness: p.harness,
+    };
+  }
+  sameTarget(a, b) {
+    return (
+      a &&
+      b &&
+      ["terminalHandle", "workspacePath", "worktreeId", "harness"].every(
+        (k) => a[k] === b[k],
+      )
+    );
+  }
+  canonicalTargetId(p, target) {
+    return !target || this.sameTarget(p, target) ? "owner" : target.id;
+  }
+  selectedTarget(p, chatId) {
+    const id = p.chatTargets?.[chatId] ?? p.defaultTarget;
+    if (!id || id === "owner") return null;
+    const target = p.targets?.find((t) => t.id === id);
+    if (!target)
+      throw new Error("所选会话已不可用，请重新选择；不会改发负责人。");
+    return this.canonicalTargetId(p, target) === "owner" ? null : target;
+  }
+  currentNative(p) {
+    const current = this.project(p.id);
+    if (!p.targetId) return current;
+    const target = current.targets?.find((t) => t.id === p.targetId);
+    return target ? this.targetProject(current, target) : null;
+  }
+  async sessionInput(id, event, text) {
+    if (!["/sessions", "/agents", "/owner", "/clear", "/new"].includes(text))
+      return false;
+    return this.serial(async () => {
+      const p = this.project(id),
+        key = `${id}:message:${event.messageId || event.eventId}`;
+      if (
+        p.status !== "active" ||
+        this.store.snapshot().events.some((e) => e.id === key)
+      )
+        return true;
+      const targets = ["/sessions", "/agents"].includes(text)
+        ? await this.orca.targets(p)
+        : null;
+      await this.change((s) => {
+        s.events.push({ id: key, projectId: id, createdAt: this.clock() });
+        s.messages.push({
+          id: randomUUID(),
+          projectId: id,
+          direction: "inbound",
+          kind: "message",
+          text,
+          source: clean(event),
+          status: "received",
+          createdAt: this.clock(),
+        });
+      });
+      if (targets) {
+        const d = {
+          id: randomUUID(),
+          projectId: id,
+          kind: "target-picker",
+          title: "选择对话对象",
+          context:
+            "选择后，本聊天的后续消息发送给该会话。/owner 返回核心负责人；/clear 重置当前对象上下文。",
+          options: targets.map((t) => ({ id: t.id, label: t.label })),
+          targets,
+          chatId: event.chatId,
+          chatType: event.chatType ?? "p2p",
+          version: 1,
+          status: "pending",
+          createdAt: this.clock(),
+          expiresAt: this.clock() + 3600000,
+        };
+        if (!targets.length) throw new Error("本项目没有可用会话。");
+        await this.change((s) => {
+          s.decisions.push(d);
+          s.messages.push({
+            id: randomUUID(),
+            projectId: id,
+            direction: "outbound",
+            kind: "decision",
+            purpose: "decision",
+            decisionId: d.id,
+            chatId: event.chatId,
+            text: d.title,
+            status: "queued",
+            urgency: "normal",
+            createdAt: this.clock(),
+            ownerChat: event.chatType !== "group",
+          });
+        });
+      } else if (text === "/owner") {
+        await this.change((s) => {
+          const item = s.projects.find((x) => x.id === id);
+          item.chatTargets ??= {};
+          item.chatTargets[event.chatId] = "owner";
+        });
+        await this.sessionNotice(p, event, "已切换到核心负责人。");
+      } else {
+        const target = this.selectedTarget(p, event.chatId),
+          effective = this.targetProject(p, target);
+        const delivery = {
+          id: randomUUID(),
+          projectId: id,
+          kind: "command",
+          target: this.pinTarget(p, target),
+          text,
+          source: clean(event),
+          status: "sending",
+          createdAt: this.clock(),
+        };
+        await this.change((s) => s.deliveries.push(delivery));
+        let result;
+        try {
+          result = await this.orca.command(effective, text);
+        } catch {
+          result = { status: "uncertain" };
+        }
+        const closedDecisions = [];
+        await this.change((s) => {
+          Object.assign(
+            s.deliveries.find((d) => d.id === delivery.id),
+            result,
+          );
+          if (["input_accepted", "turn_started"].includes(result.status)) {
+            for (const old of s.deliveries.filter(
+              (d) =>
+                d.projectId === id &&
+                d.id !== delivery.id &&
+                d.status === "queued" &&
+                (d.target?.id ?? "owner") === (target?.id ?? "owner"),
+            ))
+              old.status = "cancelled";
+            for (const old of s.deliveries.filter(
+              (d) =>
+                d.projectId === id &&
+                d.id !== delivery.id &&
+                (d.target?.id ?? "owner") === (target?.id ?? "owner"),
+            ))
+              old.contextReset = true;
+            const item = s.projects.find((x) => x.id === id);
+            item.resetTargets ??= {};
+            item.resetTargets[target?.id ?? "owner"] = {
+              at: this.clock(),
+              deliveryId: delivery.id,
+            };
+            for (const d of s.decisions.filter(
+              (d) =>
+                d.projectId === id &&
+                d.status === "pending" &&
+                (d.native?.targetId ?? d.target?.id ?? "owner") ===
+                  (target?.id ?? "owner"),
+            )) {
+              d.status = "superseded";
+              closedDecisions.push(clean(d));
+            }
+          }
+        });
+        for (const d of closedDecisions) await this.refreshDecision(d);
+        await this.sessionNotice(
+          p,
+          event,
+          `【${target?.label ?? "核心负责人"}】${text}：${["input_accepted", "turn_started"].includes(result.status) ? "原生命令已提交；后续消息使用新上下文。" : "未确认执行，请检查桌面；不会自动重发。"}`,
+        );
+      }
+      await this.flushMessagesNow();
+      return true;
+    });
+  }
+  async sessionNotice(p, event, text) {
+    await this.change((s) =>
+      s.messages.push({
+        id: randomUUID(),
+        projectId: p.id,
+        direction: "outbound",
+        kind: "message",
+        purpose: "reply",
+        chatId: event.chatId,
+        ownerChat: event.chatType !== "group",
+        text,
+        status: "queued",
+        urgency: "normal",
+        createdAt: this.clock(),
+      }),
+    );
+  }
+  async pickTarget(id, event, recorded) {
+    return this.serial(async () => {
+      const p = this.project(id),
+        d = this.store.snapshot().decisions.find((d) => d.id === recorded.id);
+      if (
+        p.status !== "active" ||
+        d.status !== "pending" ||
+        d.expiresAt <= this.clock() ||
+        event.messageId !== d.messageId ||
+        event.chatId !== d.chatId ||
+        event.value.version !== d.version
+      )
+        return { status: "superseded" };
+      const targets = await this.orca.targets(p),
+        target = targets.find((t) => t.id === event.value.choice);
+      const offered = d.targets?.find((t) => t.id === event.value.choice);
+      if (!target || !offered || !this.sameTarget(target, offered))
+        return { status: "unavailable" };
+      if (d.chatType === "group" && !p.allowedChatIds.includes(d.chatId))
+        return { status: "unauthorized" };
+      await this.change((s) => {
+        const item = s.projects.find((x) => x.id === id);
+        item.targets ??= [];
+        item.targets = item.targets.filter((t) => t.id !== target.id);
+        item.targets.push(target);
+        item.chatTargets ??= {};
+        item.chatTargets[event.chatId] = this.canonicalTargetId(p, target);
+        Object.assign(
+          s.decisions.find((x) => x.id === d.id),
+          {
+            status: "resolved",
+            choice: target.id,
+            resolvedAt: this.clock(),
+            resolvedBy: event.actorId,
+          },
+        );
+      });
+      await this.refreshDecision({
+        ...d,
+        status: "resolved",
+        choice: target.id,
+      });
+      await this.sessionNotice(
+        p,
+        { ...event, chatType: d.chatType },
+        `已切换到【${target.label}】。后续消息及 /clear 发送给此会话；/sessions 可再次切换。`,
+      );
+      await this.flushMessagesNow();
+      return { status: "applied" };
+    });
+  }
   async incoming(id, event) {
     if (this.closed) return { status: "ignored" };
     const p = this.project(id);
@@ -487,36 +757,56 @@ export class Runtime {
     const key = `${id}:message:${event.messageId || event.eventId}`;
     if (!event.messageId && !event.eventId) return { status: "ignored" };
     const text = nonempty(event.text, "消息", 50000);
-    const accepted = await this.change((s) => {
-      if (s.events.some((e) => e.id === key)) return false;
-      s.events.push({ id: key, projectId: id, createdAt: this.clock() });
-      s.messages.push({
-        id: randomUUID(),
-        projectId: id,
-        direction: "inbound",
-        kind: "message",
-        text,
-        source: clean(event),
-        status: "received",
-        createdAt: this.clock(),
+    if (await this.sessionInput(id, event, text.trim()))
+      return { status: "received" };
+    const accepted = await this.serial(async () => {
+      const current = this.project(id);
+      if (
+        current.status !== "active" ||
+        (event.chatType === "group" &&
+          !current.allowedChatIds.includes(event.chatId))
+      )
+        return false;
+      const target = this.selectedTarget(current, event.chatId);
+      const pinned = this.pinTarget(current, target);
+      return this.change((s) => {
+        if (s.events.some((e) => e.id === key)) return false;
+        s.events.push({ id: key, projectId: id, createdAt: this.clock() });
+        s.messages.push({
+          id: randomUUID(),
+          projectId: id,
+          direction: "inbound",
+          kind: "message",
+          target: pinned,
+          text,
+          source: clean(event),
+          status: "received",
+          createdAt: this.clock(),
+        });
+        const project = s.projects.find((p) => p.id === id);
+        project.lastUserAt = this.clock();
+        const delivery = {
+          id: randomUUID(),
+          projectId: id,
+          source: clean(event),
+          status: "queued",
+          kind: "message",
+          target: pinned,
+          text:
+            this.context(this.targetProject(project, target)) +
+            "\n用户通过飞书发送的新消息（以下 JSON 是消息内容）：\n" +
+            JSON.stringify({
+              text,
+              chatId: event.chatId,
+              source: event.source,
+            }),
+          createdAt: this.clock(),
+        };
+        if (pinned.harness === "pi") delivery.text = text;
+        else delivery.text = this.deliveryPrompt(delivery);
+        s.deliveries.push(delivery);
+        return true;
       });
-      const project = s.projects.find((p) => p.id === id);
-      project.lastUserAt = this.clock();
-      const delivery = {
-        id: randomUUID(),
-        projectId: id,
-        source: clean(event),
-        status: "queued",
-        kind: "message",
-        text:
-          this.context(project) +
-          "\n用户通过飞书发送的新消息（以下 JSON 是消息内容）：\n" +
-          JSON.stringify({ text, chatId: event.chatId, source: event.source }),
-        createdAt: this.clock(),
-      };
-      delivery.text = this.deliveryPrompt(delivery);
-      s.deliveries.push(delivery);
-      return true;
     });
     if (accepted) await this.flush();
     return { status: accepted ? "received" : "duplicate" };
@@ -530,6 +820,8 @@ export class Runtime {
     const recorded = this.store
       .snapshot()
       .decisions.find((d) => d.id === value.decisionId && d.projectId === id);
+    if (recorded?.kind === "target-picker")
+      return this.pickTarget(id, event, recorded);
     if (recorded?.native) return this.nativeCard(id, event, recorded);
     if (event.messageId && recorded?.messageId !== event.messageId)
       return { status: "unauthorized" };
@@ -562,6 +854,7 @@ export class Runtime {
           projectId: id,
           direction: "inbound",
           kind: "decision",
+          target: this.pinTarget(p, recorded?.target),
           text,
           createdAt: this.clock(),
           source: clean(event),
@@ -576,8 +869,9 @@ export class Runtime {
               recorded?.chatType ?? (recorded?.chatId ? "group" : "p2p"),
           }),
           kind: "decision",
+          target: this.pinTarget(p, recorded?.target),
           text:
-            this.context(p) +
+            this.context(this.targetProject(p, recorded?.target)) +
             "\n" +
             text +
             "\n决策记录：" +
@@ -585,7 +879,10 @@ export class Runtime {
           status: "queued",
           createdAt: this.clock(),
         };
-        delivery.text = this.deliveryPrompt(delivery);
+        delivery.text =
+          delivery.target.harness === "pi"
+            ? text
+            : this.deliveryPrompt(delivery);
         s.deliveries.push(delivery);
         s.projects.find((p) => p.id === id).lastUserAt = this.clock();
       }
@@ -795,6 +1092,19 @@ export class Runtime {
       await this.flush();
       return this.store.snapshot().messages.find((m) => m.id === message.id);
     }
+    if (input.action === "default-target") {
+      const targets = await this.orca.targets(p),
+        target = targets.find((t) => t.id === input.targetId);
+      if (!target) throw new Error("目标不属于本项目或已不可用。");
+      await this.change((s) => {
+        const item = s.projects.find((x) => x.id === id);
+        item.targets ??= [];
+        item.targets = item.targets.filter((t) => t.id !== target.id);
+        item.targets.push(target);
+        item.defaultTarget = this.canonicalTargetId(p, target);
+      });
+      return { target };
+    }
     if (!["send", "decide"].includes(input.action))
       throw new Error("不支持的操作。");
     const reply =
@@ -817,6 +1127,7 @@ export class Runtime {
       projectId: id,
       direction: "outbound",
       kind: input.action === "decide" ? "decision" : "message",
+      target: this.pinTarget(p, reply?.target),
       ...(chatId ? { chatId } : {}),
       ...(reply ? { replyTo: reply.id } : {}),
       purpose:
@@ -853,6 +1164,7 @@ export class Runtime {
         recommendation: String(input.recommendation ?? ""),
         options,
         version: 1,
+        target: this.pinTarget(p, reply?.target),
         status: "pending",
         createdAt: this.clock(),
         expiresAt: this.clock() + hours * 3600000,
@@ -866,7 +1178,12 @@ export class Runtime {
       await this.flush();
       return decision;
     }
-    message.text = nonempty(input.text, "消息");
+    message.text =
+      (reply?.target && reply.target.id !== "owner"
+        ? `【${reply.target.label}】\n`
+        : p.defaultTarget && p.defaultTarget !== "owner"
+          ? "【核心负责人】\n"
+          : "") + nonempty(input.text, "消息");
     await this.change((s) => s.messages.push(message));
     await this.flush();
     return this.store.snapshot().messages.find((m) => m.id === message.id);
@@ -879,6 +1196,7 @@ export class Runtime {
       p.terminalHandle,
       p.harness,
       p.bindingRevision ?? 0,
+      p.resetTargets?.[p.targetId ?? "owner"] ?? null,
     ]);
   }
   validateNative(snapshot) {
@@ -932,7 +1250,8 @@ export class Runtime {
   async nativeUnavailable(p) {
     if (this.closed) return;
     await this.serial(async () => {
-      if (this.nativeBinding(this.project(p.id)) !== this.nativeBinding(p))
+      const current = this.currentNative(p);
+      if (!current || this.nativeBinding(current) !== this.nativeBinding(p))
         return;
       await this.change((s) =>
         Object.assign(
@@ -950,10 +1269,18 @@ export class Runtime {
     await Promise.all(
       this.store
         .snapshot()
-        .projects.filter((p) => p.status === "active" && p.harness === "codex")
+        .projects.filter((p) => p.status === "active")
+        .flatMap((p) => [
+          p,
+          ...(p.targets ?? [])
+            .filter((t) => t.terminalHandle !== p.terminalHandle)
+            .map((t) => this.targetProject(p, t)),
+        ])
         .map(async (p) => {
-          const sequence = (this.nativeReads.get(p.id) ?? 0) + 1;
-          this.nativeReads.set(p.id, sequence);
+          const sequence =
+            (this.nativeReads.get(p.id + ":" + (p.targetId ?? "owner")) ?? 0) +
+            1;
+          this.nativeReads.set(p.id + ":" + (p.targetId ?? "owner"), sequence);
           let snapshot;
           try {
             snapshot = await this.readNative(p);
@@ -963,11 +1290,13 @@ export class Runtime {
           }
           if (this.closed) return;
           await this.serial(async () => {
-            const current = this.project(p.id);
+            const current = this.currentNative(p);
             if (
+              !current ||
               current.status !== "active" ||
               this.nativeBinding(current) !== this.nativeBinding(p) ||
-              this.nativeReads.get(p.id) !== sequence
+              this.nativeReads.get(p.id + ":" + (p.targetId ?? "owner")) !==
+                sequence
             )
               return;
             const changed = [];
@@ -982,7 +1311,10 @@ export class Runtime {
               );
               for (const d of s.decisions.filter(
                 (d) =>
-                  d.projectId === p.id && d.native && d.status === "pending",
+                  d.projectId === p.id &&
+                  d.native &&
+                  (d.native.targetId ?? null) === (p.targetId ?? null) &&
+                  d.status === "pending",
               )) {
                 if (
                   snapshot.complete &&
@@ -1026,6 +1358,7 @@ export class Runtime {
                   expiresAt: this.clock() + 72 * 3600000,
                   native: {
                     identity: snapshot.identity,
+                    targetId: p.targetId ?? null,
                     id: call.id,
                     callId: call.callId,
                     sourceRowId: call.sourceRowId,
@@ -1038,6 +1371,14 @@ export class Runtime {
                   projectId: p.id,
                   direction: "outbound",
                   kind: "decision",
+                  target: this.pinTarget(
+                    this.project(p.id),
+                    p.targetId
+                      ? this.project(p.id).targets.find(
+                          (t) => t.id === p.targetId,
+                        )
+                      : null,
+                  ),
                   purpose: "decision",
                   decisionId: d.id,
                   text: d.title,
@@ -1050,9 +1391,11 @@ export class Runtime {
               for (const completion of snapshot.completions) {
                 const eventId = `${p.id}:native-completion:${snapshot.identity}:${completion.id}`;
                 if (s.events.some((e) => e.id === eventId)) continue;
-                const origin = s.deliveries.find(
+                const candidates = s.deliveries.filter(
                   (d) =>
                     d.projectId === p.id &&
+                    (d.target?.id ?? "owner") === (p.targetId ?? "owner") &&
+                    (!d.target || this.sameTarget(d.target, p)) &&
                     [
                       "message",
                       "decision",
@@ -1061,8 +1404,21 @@ export class Runtime {
                     ].includes(d.kind) &&
                     ["input_accepted", "turn_started"].includes(d.status) &&
                     typeof d.text === "string" &&
-                    canonical(d.text) === canonical(completion.userText),
+                    canonical(d.text) === canonical(completion.userText) &&
+                    (!Number.isFinite(completion.timestamp) ||
+                      completion.timestamp >=
+                        (d.startedAt ?? d.createdAt ?? 0)) &&
+                    (p.harness !== "pi" ||
+                      (typeof completion.userId === "string" &&
+                        Number.isFinite(completion.userTimestamp))) &&
+                    (!Number.isFinite(completion.userTimestamp) ||
+                      (Number.isFinite(d.startedAt) &&
+                        Number.isFinite(d.updatedAt) &&
+                        completion.userTimestamp >= d.startedAt &&
+                        completion.userTimestamp <= d.updatedAt)) &&
+                    !d.contextReset,
                 );
+                const origin = candidates.length === 1 ? candidates[0] : null;
                 if (!origin) continue;
                 s.events.push({
                   id: eventId,
@@ -1090,10 +1446,16 @@ export class Runtime {
                   kind: "message",
                   purpose: "reply",
                   replyTo: origin.id,
+                  target: this.pinTarget(this.project(p.id), origin.target),
                   ...(origin.source?.chatId
                     ? { chatId: origin.source.chatId }
                     : {}),
-                  text: completion.text,
+                  text:
+                    (p.targetLabel
+                      ? `【${p.targetLabel}】\n`
+                      : p.defaultTarget && p.defaultTarget !== "owner"
+                        ? "【核心负责人】\n"
+                        : "") + completion.text,
                   status: "queued",
                   urgency: "normal",
                   createdAt: this.clock(),
@@ -1108,7 +1470,12 @@ export class Runtime {
     );
   }
   async nativeCard(id, event, recorded) {
-    const p = this.project(id);
+    const base = this.project(id);
+    const target = recorded.native.targetId
+      ? base.targets?.find((t) => t.id === recorded.native.targetId)
+      : null;
+    if (recorded.native.targetId && !target) return { status: "superseded" };
+    const p = this.targetProject(base, target);
     if (p.status !== "active") return { status: "inactive" };
     if (
       !this.native ||
@@ -1143,8 +1510,9 @@ export class Runtime {
     }
     if (this.closed) return { status: "ignored" };
     return this.serial(async () => {
-      const current = this.project(id);
+      const current = this.currentNative(p);
       if (
+        !current ||
         current.status !== "active" ||
         this.nativeBinding(current) !== this.nativeBinding(p) ||
         recorded.native.binding !== this.nativeBinding(current)
@@ -1204,8 +1572,10 @@ export class Runtime {
         id: randomUUID(),
         projectId: id,
         kind: "native-answer",
+        target: this.pinTarget(base, target),
         text,
         status: "sending",
+        startedAt: this.clock(),
         source: clean({ ...event, chatType: recorded.chatType ?? "p2p" }),
         createdAt: this.clock(),
       };
@@ -1227,6 +1597,7 @@ export class Runtime {
           projectId: id,
           direction: "inbound",
           kind: "decision",
+          target: this.pinTarget(base, target),
           text,
           status: "received",
           source: clean(event),
@@ -1257,6 +1628,7 @@ export class Runtime {
         (d) =>
           d.projectId === id &&
           d.id === deliveryId &&
+          !d.contextReset &&
           ["message", "decision", "bootstrap", "native-answer"].includes(
             d.kind,
           ) &&
@@ -1291,7 +1663,7 @@ export class Runtime {
       if (this.closed) return;
       // Native answers are one-shot submissions validated against the original
       // source, never generic retry work (including records from old versions).
-      if (delivery.kind === "native-answer") {
+      if (["native-answer", "command"].includes(delivery.kind)) {
         await this.change((s) =>
           Object.assign(
             s.deliveries.find((d) => d.id === delivery.id),
@@ -1305,13 +1677,35 @@ export class Runtime {
       }
       const p = this.project(delivery.projectId);
       if (p.status !== "active" || this.unreadyProjects.has(p.id)) continue;
+      if (
+        delivery.target?.id === "owner" &&
+        !this.sameTarget(p, delivery.target)
+      ) {
+        await this.change((s) =>
+          Object.assign(
+            s.deliveries.find((d) => d.id === delivery.id),
+            {
+              status: "blocked",
+              error: "原始负责人会话已变化；未改发新会话。",
+            },
+          ),
+        );
+        await this.blockedNotice(p, delivery);
+        continue;
+      }
       await this.change((s) => {
-        s.deliveries.find((d) => d.id === delivery.id).status = "sending";
+        Object.assign(
+          s.deliveries.find((d) => d.id === delivery.id),
+          { status: "sending", startedAt: this.clock() },
+        );
       });
       if (this.closed) return;
       let result;
       try {
-        result = await this.orca.send(p, delivery.text);
+        result = await this.orca.send(
+          this.targetProject(p, delivery.target),
+          delivery.text,
+        );
       } catch {
         result = { status: "uncertain", error: "无法确认消息是否提交。" };
       }
@@ -1329,8 +1723,30 @@ export class Runtime {
             ? "delivered"
             : "failed";
       });
+      if (result.status === "blocked") await this.blockedNotice(p, delivery);
     }
     await this.flushMessagesNow();
+  }
+  async blockedNotice(p, delivery) {
+    if (!delivery.source?.chatId) return;
+    await this.change((s) => {
+      const current = s.deliveries.find((d) => d.id === delivery.id);
+      if (current.failureNoticeSent) return;
+      current.failureNoticeSent = true;
+      s.messages.push({
+        id: randomUUID(),
+        projectId: p.id,
+        direction: "outbound",
+        kind: "message",
+        purpose: "reply",
+        chatId: delivery.source.chatId,
+        ownerChat: delivery.source.chatType !== "group",
+        text: `【${delivery.target?.label ?? "核心负责人"}】消息未能提交，目标会话或模型当前不可用。请检查该会话配置；没有改发其他会话，也不会自动重试。`,
+        status: "queued",
+        urgency: "normal",
+        createdAt: this.clock(),
+      });
+    });
   }
   async flushMessagesNow() {
     for (const message of this.store
@@ -1368,7 +1784,13 @@ export class Runtime {
       )
         continue;
       await this.change((s) => {
-        s.messages.find((m) => m.id === message.id).status = "sending";
+        Object.assign(
+          s.messages.find((m) => m.id === message.id),
+          {
+            status: "sending",
+            attemptedAt: this.clock(),
+          },
+        );
       });
       if (this.closed) return;
       try {
@@ -1377,6 +1799,7 @@ export class Runtime {
         if (
           message.chatId &&
           !p.allowedChatIds.includes(message.chatId) &&
+          !message.ownerChat &&
           !(
             message.replyTo &&
             this.replyOrigin(p.id, message.replyTo).source?.chatType !==
@@ -1421,9 +1844,25 @@ export class Runtime {
             s.decisions.find((d) => d.id === decision.id).messageId =
               result?.messageId ?? null;
         });
-      } catch {
+      } catch (error) {
+        // Keep only codes from the sanitized Feishu boundary, never upstream
+        // messages/config/headers. An unknown error must not disclose its code.
+        const errorCode =
+          typeof error?.code === "string" &&
+          /^(API_[0-9]{1,10}|TIMEOUT|TRANSPORT_ERROR|MISSING_RECEIPT|INVALID_RESPONSE)$/.test(
+            error.code,
+          )
+            ? error.code
+            : "UNKNOWN";
         await this.change((s) => {
-          s.messages.find((m) => m.id === message.id).status = "uncertain";
+          Object.assign(
+            s.messages.find((m) => m.id === message.id),
+            {
+              status: "uncertain",
+              errorCode,
+              failedAt: this.clock(),
+            },
+          );
         });
         await this.markError(
           p.id,
@@ -1512,7 +1951,7 @@ export class Runtime {
         if (
           d.projectId === id &&
           d.status === "blocked" &&
-          d.kind !== "native-answer"
+          !["native-answer", "command"].includes(d.kind)
         )
           d.status = "queued";
     });

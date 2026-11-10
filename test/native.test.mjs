@@ -278,7 +278,7 @@ test("emits only the final assistant message of a completed human turn with mill
   done.agentStatus.state = "done";
   done.agentStatus.lastCompletedAssistantMessage = "Final answer";
   const messages = [
-    user(),
+    user("u1", "Feishu prompt", { timestamp: 1794237000 }),
     answer("a2", "Working on it"),
     answer("a3", "Final answer", { timestamp: "2026-11-09T12:30:00Z" }),
   ];
@@ -295,6 +295,8 @@ test("emits only the final assistant message of a completed human turn with mill
   assert.equal(result.completions.length, 1);
   assert.equal(result.completions[0].text, "Final answer");
   assert.equal(result.completions[0].userText, "Feishu prompt");
+  assert.equal(result.completions[0].userId, "u1");
+  assert.equal(result.completions[0].userTimestamp, 1794237000000);
   assert.equal(
     result.completions[0].timestamp,
     Date.parse("2026-11-09T12:30:00Z"),
@@ -385,4 +387,185 @@ test("invalid explicit runtime module paths fail with a sanitized unsupported-so
     (e) =>
       e.code === "native_session_unavailable" && !e.message.includes("secret"),
   );
+});
+
+test("Pi reads only the bound session's completed active branch, not tool output or abandoned text", async (t) => {
+  const { mkdtemp, writeFile, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = await mkdtemp(join(tmpdir(), "cingcing-pi-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "session.jsonl");
+  const head = {
+    type: "session",
+    version: 3,
+    id: "session-1",
+    cwd: "/project",
+  };
+  const entry = (id, parentId, role, content, stopReason) => ({
+    type: "message",
+    id,
+    parentId,
+    timestamp: "2026-11-10T01:00:00Z",
+    message: { role, content, stopReason },
+  });
+  const lines = [
+    head,
+    entry("u1", null, "user", "old question"),
+    entry(
+      "a2",
+      "u1",
+      "assistant",
+      [{ type: "text", text: "abandoned reply" }],
+      "stop",
+    ),
+    entry("u3", "u1", "user", "market question"),
+    entry(
+      "a4",
+      "u3",
+      "assistant",
+      [
+        { type: "thinking", thinking: "private" },
+        { type: "text", text: "working" },
+      ],
+      "toolUse",
+    ),
+    entry("t5", "a4", "toolResult", [
+      { type: "text", text: "secret tool data" },
+    ]),
+    entry(
+      "a6",
+      "t5",
+      "assistant",
+      [{ type: "text", text: "market reply" }],
+      "stop",
+    ),
+  ];
+  lines[3].timestamp = "2026-11-10T00:59:00Z";
+  await writeFile(file, lines.map((x) => JSON.stringify(x)).join("\n") + "\n");
+  const piTab = tab();
+  piTab.agentStatus.agentType = "pi";
+  piTab.agentStatus.state = "done";
+  piTab.agentStatus.providerSession.transcriptPath = file;
+  const f = fixture({ tabs: [piTab] });
+  const result = await f.adapter.read({ ...project, harness: "pi" });
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.pending, []);
+  assert.equal(result.completions.length, 1);
+  assert.equal(result.completions[0].text, "market reply");
+  assert.equal(result.completions[0].userText, "market question");
+  assert.equal(result.completions[0].userId, "u3");
+  assert.equal(result.completions[0].userTimestamp, 1794272340000);
+  assert.equal(result.completions[0].timestamp, 1794272400000);
+  assert.equal(
+    f.calls.some((c) => c.method === "nativeChat.readSession"),
+    false,
+  );
+  for (const reason of ["toolUse", "error", "aborted", "length"]) {
+    lines.at(-1).message.stopReason = reason;
+    await writeFile(
+      file,
+      lines.map((x) => JSON.stringify(x)).join("\n") + "\n",
+    );
+    assert.deepEqual(
+      (await f.adapter.read({ ...project, harness: "pi" })).completions,
+      [],
+    );
+  }
+  lines[0].id = "other-session";
+  await writeFile(file, lines.map((x) => JSON.stringify(x)).join("\n") + "\n");
+  await assert.rejects(
+    f.adapter.read({ ...project, harness: "pi" }),
+    /session identity/,
+  );
+});
+
+test("Pi fails closed for unsafe files, wrong cwd, malformed ancestry, and source movement", async (t) => {
+  const { mkdtemp, writeFile, rm, symlink } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = await mkdtemp(join(tmpdir(), "cingcing-pi-invalid-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "session.jsonl");
+  const make = () => [
+    { type: "session", version: 3, id: "session-1", cwd: "/project" },
+    {
+      type: "message",
+      id: "u1",
+      parentId: null,
+      message: { role: "user", content: "question" },
+    },
+    {
+      type: "message",
+      id: "a2",
+      parentId: "u1",
+      timestamp: "2026-11-10T01:00:00Z",
+      message: {
+        role: "assistant",
+        content: [{ type: "text", text: "reply" }],
+        stopReason: "stop",
+      },
+    },
+  ];
+  const piTab = tab();
+  piTab.agentStatus.agentType = "pi";
+  piTab.agentStatus.state = "done";
+  piTab.agentStatus.providerSession.transcriptPath = file;
+  const p = { ...project, harness: "pi" };
+  for (const mutate of [
+    (rows) => {
+      rows[0].cwd = "/another-project";
+    },
+    (rows) => {
+      rows[2].parentId = "missing";
+    },
+    (rows) => {
+      rows[2].parentId = "a2";
+    },
+    (rows) => {
+      rows[2].id = "u1";
+    },
+  ]) {
+    const rows = make();
+    mutate(rows);
+    await writeFile(file, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    await assert.rejects(fixture({ tabs: [piTab] }).adapter.read(p), {
+      code: "native_session_unavailable",
+    });
+  }
+  await writeFile(
+    file,
+    make()
+      .map((r) => JSON.stringify(r))
+      .join("\n") + "\n",
+  );
+  const linked = join(dir, "linked.jsonl");
+  await symlink(file, linked);
+  const linkedTab = structuredClone(piTab);
+  linkedTab.agentStatus.providerSession.transcriptPath = linked;
+  await assert.rejects(fixture({ tabs: [linkedTab] }).adapter.read(p), {
+    code: "native_session_unavailable",
+  });
+  const working = structuredClone(piTab);
+  working.agentStatus.state = "working";
+  assert.deepEqual(
+    (await fixture({ tabs: [working] }).adapter.read(p)).completions,
+    [],
+  );
+  const moved = structuredClone(piTab);
+  moved.incarnationId = "replacement";
+  await assert.rejects(
+    fixture({ tabs: [piTab], afterTabs: [moved] }).adapter.read(p),
+    /session changed/,
+  );
+  for (const type of ["custom_message", "branch_summary", "compaction"]) {
+    const rows = make();
+    rows.splice(2, 0, { type, id: "c1", parentId: "u1" });
+    rows[3].parentId = "c1";
+    await writeFile(file, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    assert.deepEqual(
+      (await fixture({ tabs: [piTab] }).adapter.read(p)).completions,
+      [],
+    );
+  }
 });

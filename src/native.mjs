@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
-import { realpath, access } from "node:fs/promises";
+import { realpath, access, open, lstat } from "node:fs/promises";
+import { constants } from "node:fs";
 import { dirname, join, delimiter, isAbsolute } from "node:path";
 
 const hash = (...values) =>
@@ -228,6 +229,115 @@ function completions(messages, source, current, lifecycle) {
       id: hash("native-final-v1", source.identity, final.id),
       text: finalText,
       userText,
+      userId: messages[userIndex].id,
+      ...(millis(messages[userIndex].timestamp) === null
+        ? {}
+        : { userTimestamp: millis(messages[userIndex].timestamp) }),
+      timestamp,
+    },
+  ];
+}
+
+// Orca 1.4.255 discovers Pi identities but cannot read their history. Pi v3
+// persists JSONL ancestry and assistant stopReason, allowing a scoped fallback.
+async function piHistory(project, source) {
+  const path = source.provider.transcriptPath;
+  if (!isAbsolute(path) || !path.endsWith(".jsonl"))
+    throw unavailable("unsupported Pi transcript path");
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  let raw;
+  try {
+    const before = await file.stat();
+    if (!before.isFile() || before.size > 64 * 1024 * 1024)
+      throw unavailable("unsupported Pi transcript size");
+    raw = await file.readFile("utf8");
+    const after = await file.stat();
+    const named = await lstat(path);
+    if (
+      before.size !== after.size ||
+      before.mtimeMs !== after.mtimeMs ||
+      named.ino !== before.ino ||
+      named.dev !== before.dev ||
+      named.isSymbolicLink()
+    )
+      throw unavailable("Pi transcript changed during read");
+  } finally {
+    await file.close();
+  }
+  const rows = raw
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  const header = rows.shift();
+  if (
+    header?.type !== "session" ||
+    header.version !== 3 ||
+    header.id !== source.provider.id ||
+    header.cwd !== project.workspacePath
+  )
+    throw unavailable("Pi session identity mismatch");
+  const entries = new Map();
+  for (const row of rows) {
+    if (
+      !string(row.id) ||
+      entries.has(row.id) ||
+      !(row.parentId === null || string(row.parentId))
+    )
+      throw unavailable("unsupported Pi ancestry");
+    entries.set(row.id, row);
+  }
+  const branch = [],
+    seen = new Set();
+  let entry = rows.at(-1);
+  while (entry) {
+    if (seen.has(entry.id)) throw unavailable("invalid Pi ancestry");
+    seen.add(entry.id);
+    branch.unshift(entry);
+    if (entry.parentId === null) break;
+    entry = entries.get(entry.parentId);
+    if (!entry) throw unavailable("incomplete Pi ancestry");
+  }
+  const messages = branch.filter((r) => r.type === "message");
+  const final = messages.at(-1);
+  const user = messages.findLast((r) => r.message?.role === "user");
+  const content = (message) =>
+    typeof message?.content === "string"
+      ? message.content
+      : Array.isArray(message?.content)
+        ? message.content
+            .filter((b) => b.type === "text" && typeof b.text === "string")
+            .map((b) => b.text)
+            .join("\n")
+        : "";
+  const finalText = content(final?.message),
+    userText = content(user?.message);
+  const timestamp = millis(final?.timestamp);
+  const userPosition = branch.indexOf(user);
+  if (
+    !user ||
+    final?.message?.role !== "assistant" ||
+    final.message.stopReason !== "stop" ||
+    final.message.errorMessage ||
+    messages.indexOf(user) >= messages.indexOf(final) ||
+    branch
+      .slice(userPosition + 1)
+      .some((r) =>
+        ["custom_message", "branch_summary", "compaction"].includes(r.type),
+      ) ||
+    !string(finalText, 256000) ||
+    !string(userText, 256000) ||
+    timestamp === null
+  )
+    return [];
+  return [
+    {
+      id: hash("pi-final-v1", source.identity, final.id),
+      text: finalText,
+      userText,
+      userId: user.id,
+      ...(millis(user.timestamp) === null
+        ? {}
+        : { userTimestamp: millis(user.timestamp) }),
       timestamp,
     },
   ];
@@ -246,7 +356,7 @@ export class NativeSessionAdapter {
   async read(project) {
     try {
       if (
-        !["codex", "claude"].includes(project?.harness) ||
+        !["codex", "claude", "pi"].includes(project?.harness) ||
         !string(project.worktreeId) ||
         !string(project.terminalHandle) ||
         !string(project.workspacePath)
@@ -264,6 +374,31 @@ export class NativeSessionAdapter {
           : `id:${project.worktreeId}`,
       };
       const source = binding(await call("session.tabs.list", target), project);
+      if (project.harness === "pi") {
+        const candidates = await piHistory(project, source);
+        const current = binding(
+          await call("session.tabs.list", target),
+          project,
+        );
+        if (source.identity !== current.identity)
+          throw unavailable("terminal session changed during read");
+        const complete =
+          source.status.updatedAt === current.status.updatedAt &&
+          source.status.state === current.status.state;
+        return {
+          identity: source.identity,
+          complete,
+          pending: [],
+          completions:
+            complete &&
+            current.status.state === "done" &&
+            !current.status.interrupted &&
+            (!current.status.mainAgent?.outcome ||
+              current.status.mainAgent.outcome === "success")
+              ? candidates
+              : [],
+        };
+      }
       const rows = new Map();
       let beforeOffset,
         complete = false,

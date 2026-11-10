@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { basename } from "node:path";
 const execute = promisify(execFile);
 
 export class OrcaAdapter {
@@ -13,13 +14,13 @@ export class OrcaAdapter {
           : "orca"),
   } = {}) {
     this.run = run;
-    this.command = command;
+    this.executable = command;
   }
   async call(args, cwd, signal) {
     signal?.throwIfAborted();
     let response;
     try {
-      const { stdout } = await this.run(this.command, [...args, "--json"], {
+      const { stdout } = await this.run(this.executable, [...args, "--json"], {
         cwd,
         signal,
         shell: false,
@@ -58,10 +59,96 @@ export class OrcaAdapter {
   }
   async terminals(project) {
     const result = await this.call(
-      ["terminal", "list", "--worktree", `id:${project.worktreeId}`],
+      [
+        "terminal",
+        "list",
+        "--worktree",
+        project.worktreeId.startsWith("folder:")
+          ? project.worktreeId
+          : `id:${project.worktreeId}`,
+      ],
       project.workspacePath,
     );
     return result.terminals ?? [];
+  }
+  async targets(project) {
+    const core = {
+      id: project.worktreeId,
+      path: project.workspacePath,
+      displayName: project.name,
+    };
+    const separator = project.worktreeId.indexOf("::");
+    const repoId =
+      separator > 0 ? project.worktreeId.slice(0, separator) : null;
+    const workspaces = [core];
+    if (repoId) {
+      for (const workspace of await this.workspaces()) {
+        if (
+          workspace.id !== core.id &&
+          workspace.repoId === repoId &&
+          typeof workspace.path === "string" &&
+          workspace.path.length > 0 &&
+          workspace.id === `${repoId}::${workspace.path}` &&
+          (!workspace.hostId || workspace.hostId === "local") &&
+          !workspace.isArchived
+        )
+          workspaces.push(workspace);
+      }
+    }
+    const targets = [],
+      handles = new Set();
+    for (const workspace of workspaces) {
+      let terminals;
+      try {
+        terminals = await this.terminals({
+          worktreeId: workspace.id,
+          workspacePath: workspace.path,
+        });
+      } catch {
+        // A child can disappear between inventory and inspection. Never substitute
+        // a different workspace or a focused terminal for the missing target.
+        continue;
+      }
+      for (const terminal of terminals) {
+        if (
+          terminal.worktreeId !== workspace.id ||
+          !["codex", "claude", "pi"].includes(terminal.agentIdentity) ||
+          typeof terminal.handle !== "string" ||
+          !terminal.handle ||
+          handles.has(terminal.handle)
+        )
+          continue;
+        handles.add(terminal.handle);
+        const label =
+          typeof workspace.displayName === "string" &&
+          workspace.displayName.trim()
+            ? workspace.displayName.slice(0, 160)
+            : basename(workspace.path);
+        targets.push({
+          id: terminal.handle,
+          label: `${label} · ${terminal.agentIdentity}${terminal.handle === project.terminalHandle ? " · 负责人" : ""}`,
+          terminalHandle: terminal.handle,
+          worktreeId: workspace.id,
+          workspacePath: workspace.path,
+          harness: terminal.agentIdentity,
+        });
+      }
+    }
+    return targets;
+  }
+  async command(project, text) {
+    if (
+      !["/clear", "/new"].includes(text) ||
+      !["codex", "claude", "pi"].includes(project.harness)
+    )
+      throw new Error("仅支持清空当前会话上下文的原生命令。");
+    const native =
+      project.harness === "pi"
+        ? "/new"
+        : project.harness === "claude"
+          ? "/clear"
+          : text;
+    return this.send(project, native);
   }
   async send(project, text) {
     try {
@@ -77,10 +164,24 @@ export class OrcaAdapter {
           status: "blocked",
           error: "负责人会话已变化，请在插件中重新绑定。",
         };
-      await this.call(
+      const screen = await this.call(
         ["terminal", "read", "--terminal", project.terminalHandle, "--screen"],
         project.workspacePath,
       );
+      if (
+        project.harness === "pi" &&
+        text !== "/new" &&
+        screen.terminal?.tail?.some((line) =>
+          /^\s*Warning: No models available\./.test(line),
+        ) &&
+        /\bunknown\s*$/.test(
+          screen.terminal.tail.filter((line) => line.trim()).at(-1) ?? "",
+        )
+      )
+        return {
+          status: "blocked",
+          error: "Pi 未配置可用模型，请先在该 Pi 会话完成 /login 和模型配置。",
+        };
     } catch {
       return { status: "blocked", error: "无法确认负责人会话，未发送。" };
     }

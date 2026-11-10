@@ -275,3 +275,267 @@ test("Claude terminal delivery requires its bound harness and worktree", async (
   assert.equal(sent.length, 1);
   assert.ok(sent[0].includes("claude-owner"));
 });
+
+test("target discovery confines terminal identities to the same local project", async () => {
+  const calls = [];
+  const adapter = new OrcaAdapter({
+    run: async (_bin, args) => {
+      calls.push(args);
+      const worktree = args[args.indexOf("--worktree") + 1];
+      const result =
+        args[0] === "worktree"
+          ? {
+              worktrees: [
+                {
+                  id: "repo::/tmp/core",
+                  path: "/tmp/core",
+                  repoId: "repo",
+                  displayName: "core",
+                },
+                {
+                  id: "repo::/tmp/child",
+                  path: "/tmp/child",
+                  repoId: "repo",
+                  displayName: "child",
+                },
+                {
+                  id: "repo2::/tmp/foreign",
+                  path: "/tmp/foreign",
+                  repoId: "repo2",
+                },
+                {
+                  id: "repo::/tmp/remote",
+                  path: "/tmp/remote",
+                  repoId: "repo",
+                  hostId: "remote",
+                },
+                {
+                  id: "repo::/tmp/mismatch",
+                  path: "/tmp/wrong",
+                  repoId: "repo",
+                },
+                {
+                  id: "repo::/tmp/archived",
+                  path: "/tmp/archived",
+                  repoId: "repo",
+                  isArchived: true,
+                },
+                { id: "repo::/tmp/gone", path: "/tmp/gone", repoId: "repo" },
+              ],
+            }
+          : {
+              terminals:
+                worktree === "id:repo::/tmp/core"
+                  ? [
+                      {
+                        handle: "owner",
+                        worktreeId: "repo::/tmp/core",
+                        agentIdentity: "claude",
+                      },
+                      {
+                        handle: "business",
+                        worktreeId: "repo::/tmp/core",
+                        agentIdentity: "pi",
+                      },
+                      { handle: "shell", worktreeId: "repo::/tmp/core" },
+                    ]
+                  : [
+                      {
+                        handle: "child",
+                        worktreeId: "repo::/tmp/child",
+                        agentIdentity: "codex",
+                      },
+                      {
+                        handle: "spoof",
+                        worktreeId: "repo2::/tmp/foreign",
+                        agentIdentity: "codex",
+                      },
+                    ],
+            };
+      if (worktree === "id:repo::/tmp/gone")
+        throw new Error("missing workspace");
+      return { stdout: JSON.stringify({ ok: true, result }) };
+    },
+  });
+  const targets = await adapter.targets({
+    workspacePath: "/tmp/core",
+    worktreeId: "repo::/tmp/core",
+    terminalHandle: "owner",
+    harness: "claude",
+    name: "ri",
+  });
+  assert.deepEqual(
+    targets.map((t) => [t.id, t.harness, t.worktreeId]),
+    [
+      ["owner", "claude", "repo::/tmp/core"],
+      ["business", "pi", "repo::/tmp/core"],
+      ["child", "codex", "repo::/tmp/child"],
+    ],
+  );
+  assert.equal(targets[2].workspacePath, "/tmp/child");
+  assert.match(targets[2].label, /child/);
+  assert.ok(
+    !calls.some(
+      (a) =>
+        a.includes("id:repo2::/tmp/foreign") ||
+        a.includes("id:repo::/tmp/remote") ||
+        a.includes("id:repo::/tmp/mismatch") ||
+        a.includes("id:repo::/tmp/archived"),
+    ),
+  );
+});
+
+test("folder target discovery includes only its exact workspace", async () => {
+  const adapter = new OrcaAdapter({
+    run: async (_bin, args) => ({
+      stdout: JSON.stringify({
+        ok: true,
+        result:
+          args[0] === "worktree"
+            ? { worktrees: [] }
+            : {
+                terminals: [
+                  {
+                    handle: "t",
+                    worktreeId: "folder:x",
+                    agentIdentity: "codex",
+                  },
+                  {
+                    handle: "bad",
+                    worktreeId: "folder:y",
+                    agentIdentity: "codex",
+                  },
+                ],
+              },
+      }),
+    }),
+  });
+  assert.deepEqual(
+    (
+      await adapter.targets({
+        workspacePath: "/tmp",
+        worktreeId: "folder:x",
+        terminalHandle: "t",
+        harness: "codex",
+        name: "folder",
+      })
+    ).map((t) => t.id),
+    ["t"],
+  );
+});
+
+test("native reset commands are literal, harness mapped, and reject arbitrary commands", async () => {
+  for (const [harness, input, expected] of [
+    ["codex", "/clear", "/clear"],
+    ["claude", "/new", "/clear"],
+    ["pi", "/clear", "/new"],
+  ]) {
+    const sent = [];
+    const adapter = new OrcaAdapter({
+      run: async (_bin, args) => {
+        if (args[1] === "list")
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              result: {
+                terminals: [
+                  { handle: "t", worktreeId: "r", agentIdentity: harness },
+                ],
+              },
+            }),
+          };
+        if (args[1] === "read") return { stdout: '{"ok":true,"result":{}}' };
+        sent.push(args);
+        return { stdout: '{"ok":true,"result":{"send":{"accepted":true}}}' };
+      },
+    });
+    assert.equal(
+      (await adapter.command({ ...project, harness }, input)).status,
+      "input_accepted",
+    );
+    assert.equal(sent[0][sent[0].indexOf("--text") + 1], expected);
+    await assert.rejects(
+      adapter.command({ ...project, harness }, "/clear\nrun dangerous"),
+    );
+    assert.equal(sent.length, 1);
+  }
+});
+
+test("Pi without a model reports a setup block before submitting user input", async () => {
+  const adapter = new OrcaAdapter({
+    run: async (_bin, args) => ({
+      stdout: JSON.stringify({
+        ok: true,
+        result:
+          args[1] === "list"
+            ? {
+                terminals: [
+                  { handle: "pi", worktreeId: "r::/p", agentIdentity: "pi" },
+                ],
+              }
+            : args[1] === "read"
+              ? {
+                  terminal: {
+                    tail: [
+                      "Warning: No models available. Use /login",
+                      "↑0 ↓0 unknown",
+                    ],
+                  },
+                }
+              : { accepted: true },
+      }),
+    }),
+  });
+  const r = await adapter.send(
+    {
+      workspacePath: "/p",
+      worktreeId: "r::/p",
+      terminalHandle: "pi",
+      harness: "pi",
+    },
+    "行情",
+  );
+  assert.equal(r.status, "blocked");
+  assert.match(r.error, /模型/);
+});
+
+test("Pi historical warning does not block a configured current model", async () => {
+  const adapter = new OrcaAdapter({
+    run: async (_b, args) => ({
+      stdout: JSON.stringify({
+        ok: true,
+        result:
+          args[1] === "list"
+            ? {
+                terminals: [
+                  { handle: "pi", worktreeId: "r::/p", agentIdentity: "pi" },
+                ],
+              }
+            : args[1] === "read"
+              ? {
+                  terminal: {
+                    tail: [
+                      "Warning: No models available. Use /login",
+                      "↑1 ↓1 deepseek-v4-flash",
+                    ],
+                  },
+                }
+              : { accepted: true },
+      }),
+    }),
+  });
+  assert.equal(
+    (
+      await adapter.send(
+        {
+          workspacePath: "/p",
+          worktreeId: "r::/p",
+          terminalHandle: "pi",
+          harness: "pi",
+        },
+        "行情",
+      )
+    ).status,
+    "input_accepted",
+  );
+});
