@@ -608,3 +608,123 @@ test("Codex binding remains the default for actual Codex owners and cannot rebin
   assert.equal(f.runtime.project(p.id).terminalHandle, "codex-owner");
   assert.equal(f.runtime.project(p.id).harness, "codex");
 });
+
+test("inbox inspection reads the project conversation and exposes no foreign sender as owner", async (t) => {
+  const f = await bindingFixture(t, {
+    connectionFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      sendText: async () => ({ messageId: "sent" }),
+      client: {
+        im: {
+          message: {
+            get: async () => ({
+              code: 0,
+              data: { items: [{ chat_id: "dm" }] },
+            }),
+            list: async () => ({
+              code: 0,
+              data: {
+                items: [
+                  {
+                    message_id: "new",
+                    msg_type: "text",
+                    sender: {
+                      id: "owner",
+                      id_type: "open_id",
+                      sender_type: "user",
+                    },
+                    body: { content: '{"text":"hello"}' },
+                    create_time: "1000",
+                  },
+                  {
+                    message_id: "foreign",
+                    msg_type: "text",
+                    sender: { id: "other", sender_type: "user" },
+                    body: { content: '{"text":"other"}' },
+                  },
+                ],
+                has_more: false,
+              },
+            }),
+          },
+        },
+      },
+      call: async (_op, fn) => fn(),
+    }),
+  });
+  await f.handlers.get("bind")({ ...f.input, terminalHandle: "codex-owner" });
+  const id = f.store.snapshot().projects[0].id;
+  const r = await f.handlers.get("inspect-inbox")({ id });
+  assert.equal(r.items.length, 1);
+  assert.equal(r.items[0].text, "hello");
+  assert.equal(r.chatId, "dm");
+});
+
+test("inbox recovery only accepts inspected owner text and deduplicates by original message id", async (t) => {
+  const f = await bindingFixture(t, {
+    connectionFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      sendText: async () => ({ messageId: "sent" }),
+      client: {
+        im: {
+          message: {
+            get: async () => ({
+              code: 0,
+              data: { items: [{ chat_id: "dm" }] },
+            }),
+            list: async () => ({
+              code: 0,
+              data: {
+                items: [
+                  {
+                    message_id: "new",
+                    msg_type: "text",
+                    sender: {
+                      id: "owner",
+                      id_type: "open_id",
+                      sender_type: "user",
+                    },
+                    body: { content: '{"text":"status"}' },
+                    create_time: "1000",
+                  },
+                  {
+                    message_id: "clear",
+                    msg_type: "text",
+                    sender: {
+                      id: "owner",
+                      id_type: "open_id",
+                      sender_type: "user",
+                    },
+                    body: { content: '{"text":"/clear"}' },
+                    create_time: "1001",
+                  },
+                ],
+                has_more: false,
+              },
+            }),
+          },
+        },
+      },
+      call: async (_op, fn) => fn(),
+    }),
+  });
+  await f.handlers.get("bind")({ ...f.input, terminalHandle: "codex-owner" });
+  const id = f.store.snapshot().projects[0].id;
+  await assert.rejects(() =>
+    f.handlers.get("recover-inbox")({ id, messageId: "new" }),
+  );
+  await f.handlers.get("inspect-inbox")({ id });
+  await assert.rejects(
+    () => f.handlers.get("recover-inbox")({ id, messageId: "clear" }),
+    /旧原生命令/,
+  );
+  await f.handlers.get("recover-inbox")({ id, messageId: "new" });
+  await f.handlers.get("recover-inbox")({ id, messageId: "new" });
+  assert.equal(
+    f.store.snapshot().messages.filter((m) => m.source?.messageId === "new")
+      .length,
+    1,
+  );
+});

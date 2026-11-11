@@ -224,8 +224,21 @@ export class Runtime {
         this.comment(id, e).catch(() =>
           this.markError(id, "评论处理失败，请检查文档权限。"),
         ),
+      onHealth: (health) => {
+        if (this.closed || this.connections.get(id) !== connection) return;
+        return this.change((s) => {
+          const item = s.projects.find((p) => p.id === id);
+          item.connectionStatus =
+            health.status === "connected" ? "connected" : "reconnecting";
+          item.lastError =
+            health.status === "connected"
+              ? null
+              : "飞书长连接中断，正在重新连接；此期间消息可能未进入本机。";
+        });
+      },
       onError: () => {
-        if (!this.closed) return this.markError(id, "飞书连接或事件处理失败。");
+        if (!this.closed && this.connections.get(id) === connection)
+          return this.markError(id, "飞书连接或事件处理失败。");
       },
     });
     this.connecting.add(connection);
@@ -803,7 +816,15 @@ export class Runtime {
           createdAt: this.clock(),
         };
         if (pinned.harness === "pi") delivery.text = text;
-        else delivery.text = this.deliveryPrompt(delivery);
+        if (
+          event.source === "feishu-recovered" &&
+          Number.isFinite(event.originalCreatedAt)
+        )
+          delivery.text =
+            `补收消息，原发送时间 ${new Date(event.originalCreatedAt).toISOString()}（用户时区 Asia/Shanghai）。相对日期按原发送时间理解。\n` +
+            delivery.text;
+        if (pinned.harness !== "pi")
+          delivery.text = this.deliveryPrompt(delivery);
         s.deliveries.push(delivery);
         return true;
       });

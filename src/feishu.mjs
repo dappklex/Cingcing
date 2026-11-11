@@ -33,8 +33,12 @@ async function bounded(operation, fn, timeoutMs = 20_000) {
       }),
     ]);
   } catch (error) {
-    // Never preserve response text, cause, request config or arbitrary upstream codes.
+    // Preserve only a numeric Feishu API category, never response text, cause,
+    // request config, headers, or arbitrary upstream error codes.
     if (error?.message === `Feishu ${operation} failed (TIMEOUT)`) throw error;
+    const apiCode = error?.response?.data?.code;
+    if (Number.isSafeInteger(apiCode) && apiCode > 0)
+      throw failure(operation, `API_${apiCode}`);
     throw failure(operation);
   } finally {
     clearTimeout(timer);
@@ -48,10 +52,12 @@ export class FeishuConnection {
     onCard,
     onComment,
     onError,
+    onHealth,
     sdk = defaultSdk,
   }) {
     this.sdk = sdk;
-    this.handlers = { onMessage, onCard, onComment, onError };
+    this.handlers = { onMessage, onCard, onComment, onError, onHealth };
+    this.lastEventAt = null;
     this.options = {
       appId: required(appId),
       appSecret: required(appSecret),
@@ -73,11 +79,26 @@ export class FeishuConnection {
     }
     return response;
   }
-  report() {
+  report(code = "EVENT_ERROR") {
     try {
-      this.handlers.onError?.(failure("event", "EVENT_ERROR"));
+      Promise.resolve(this.handlers.onError?.(failure("event", code))).catch(
+        () => {},
+      );
     } catch {
       /* Error observers cannot break acknowledgment. */
+    }
+  }
+  health(status, extra = {}) {
+    try {
+      Promise.resolve(
+        this.handlers.onHealth?.({
+          status,
+          lastEventAt: this.lastEventAt,
+          ...extra,
+        }),
+      ).catch(() => {});
+    } catch {
+      /* Health observers cannot disrupt SDK reconnect or acknowledgment. */
     }
   }
   dispatch(name, event) {
@@ -92,87 +113,124 @@ export class FeishuConnection {
     );
     if (!identity.bot?.open_id) throw failure("identity", "INVALID_RESPONSE");
     const botId = identity.bot.open_id;
-    const dispatcher = new this.sdk.EventDispatcher({ logger: quiet }).register(
-      {
-        "im.message.receive_v1": (raw) => {
-          try {
-            const message = raw.message;
-            if (
-              raw.sender?.sender_type !== "user" ||
-              message?.message_type !== "text"
-            )
-              return {};
-            const actorId = required(raw.sender?.sender_id?.open_id);
-            const content = JSON.parse(message.content);
-            if (typeof content.text !== "string")
-              throw failure("event", "INVALID_INPUT");
-            this.dispatch("onMessage", {
-              eventId: required(raw.event_id),
-              messageId: required(message.message_id),
-              chatId: required(message.chat_id),
-              chatType: message.chat_type,
-              actorId,
-              text: content.text,
-              mentionedBot: (message.mentions || []).some(
-                (m) => m.id?.open_id === botId,
-              ),
-              source: "feishu",
-            });
-          } catch {
-            this.report();
-          }
-          return {};
-        },
-        "card.action.trigger": (raw) => {
-          try {
-            this.dispatch("onCard", {
-              eventId: required(raw.event_id),
-              actorId: required(raw.operator?.open_id),
-              chatId: required(raw.context?.open_chat_id ?? raw.open_chat_id),
-              messageId: required(
-                raw.context?.open_message_id ?? raw.open_message_id,
-              ),
-              value: raw.action?.value,
-              formValue: raw.action?.form_value ?? {},
-            });
-          } catch {
-            this.report();
-          }
-          // Card acknowledgment must finish inside Feishu's three-second window.
-          return {};
-        },
-        "drive.notice.comment_add_v1": (raw) => {
-          try {
-            const meta = raw.notice_meta;
-            this.dispatch("onComment", {
-              eventId: required(raw.event_id),
-              actorId: required((meta?.from_user_id ?? raw.user_id)?.open_id),
-              fileToken: required(raw.file_token ?? meta?.file_token),
-              fileType: required(raw.file_type ?? meta?.file_type),
-              commentId: required(raw.comment_id),
-              replyId: raw.reply_id,
-              isMentioned: Boolean(
-                raw.is_mentioned ?? meta?.is_mentioned ?? raw.is_mention,
-              ),
-            });
-          } catch {
-            this.report();
-          }
-          return {};
-        },
+    let ws;
+    const active = () => Boolean(ws && this.ws === ws);
+    const eventSeen = () => {
+      if (!active()) return false;
+      this.lastEventAt = Date.now();
+      this.health("connected");
+      return true;
+    };
+    // SDK decode/fragment errors only reach its logger, not onError. Retain
+    // observability without recording arguments (which can contain credentials).
+    const transportLogger = {
+      ...quiet,
+      error: () => {
+        if (!active()) return;
+        this.health("error", { errorCode: "WS_TRANSPORT_ERROR" });
+        this.report("WS_TRANSPORT_ERROR");
       },
-    );
+    };
+    const dispatcher = new this.sdk.EventDispatcher({
+      logger: transportLogger,
+    }).register({
+      "im.message.receive_v1": (raw) => {
+        if (!eventSeen()) return {};
+        try {
+          const message = raw.message;
+          if (
+            raw.sender?.sender_type !== "user" ||
+            message?.message_type !== "text"
+          )
+            return {};
+          const actorId = required(raw.sender?.sender_id?.open_id);
+          const content = JSON.parse(message.content);
+          if (typeof content.text !== "string")
+            throw failure("event", "INVALID_INPUT");
+          this.dispatch("onMessage", {
+            eventId: required(raw.event_id),
+            messageId: required(message.message_id),
+            chatId: required(message.chat_id),
+            chatType: message.chat_type,
+            actorId,
+            text: content.text,
+            mentionedBot: (message.mentions || []).some(
+              (m) => m.id?.open_id === botId,
+            ),
+            source: "feishu",
+          });
+        } catch {
+          this.report();
+        }
+        return {};
+      },
+      "card.action.trigger": (raw) => {
+        if (!eventSeen()) return {};
+        try {
+          this.dispatch("onCard", {
+            eventId: required(raw.event_id),
+            actorId: required(raw.operator?.open_id),
+            chatId: required(raw.context?.open_chat_id ?? raw.open_chat_id),
+            messageId: required(
+              raw.context?.open_message_id ?? raw.open_message_id,
+            ),
+            value: raw.action?.value,
+            formValue: raw.action?.form_value ?? {},
+          });
+        } catch {
+          this.report();
+        }
+        // Card acknowledgment must finish inside Feishu's three-second window.
+        return {};
+      },
+      "drive.notice.comment_add_v1": (raw) => {
+        if (!eventSeen()) return {};
+        try {
+          const meta = raw.notice_meta;
+          this.dispatch("onComment", {
+            eventId: required(raw.event_id),
+            actorId: required((meta?.from_user_id ?? raw.user_id)?.open_id),
+            fileToken: required(raw.file_token ?? meta?.file_token),
+            fileType: required(raw.file_type ?? meta?.file_type),
+            commentId: required(raw.comment_id),
+            replyId: raw.reply_id,
+            isMentioned: Boolean(
+              raw.is_mentioned ?? meta?.is_mentioned ?? raw.is_mention,
+            ),
+          });
+        } catch {
+          this.report();
+        }
+        return {};
+      },
+    });
     let ready, failed;
     const readiness = new Promise((resolve, reject) => {
       ready = resolve;
       failed = reject;
     });
-    const ws = new this.sdk.WSClient({
+    ws = new this.sdk.WSClient({
       ...this.options,
-      onReady: () => ready(),
+      logger: transportLogger,
+      // SDK watchdog is disabled by default. Missing pong after a ping must
+      // terminate half-open sockets so its own reconnect flow can recover.
+      wsConfig: { pingTimeout: 30 },
+      onReady: () => {
+        if (!active()) return;
+        this.health("connected");
+        ready();
+      },
+      onReconnecting: () => {
+        if (active()) this.health("reconnecting");
+      },
+      onReconnected: () => {
+        if (active()) this.health("connected");
+      },
       onError: () => {
+        if (!active()) return;
         failed(failure("connect"));
-        this.report();
+        this.health("error", { errorCode: "WS_CONNECTION_FAILED" });
+        this.report("WS_CONNECTION_FAILED");
       },
     });
     this.ws = ws;

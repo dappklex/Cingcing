@@ -474,3 +474,133 @@ test("native question form values are preserved in canonical card callbacks", as
   });
   await c.close();
 });
+
+test("WebSocket enables the supported heartbeat watchdog and reports reconnect lifecycle", async () => {
+  const { sdk } = boundary();
+  const health = [];
+  const errors = [];
+  const c = new FeishuConnection({
+    appId: "a",
+    appSecret: "s",
+    sdk,
+    onHealth: (h) => health.push(h),
+    onError: (e) => errors.push(e),
+  });
+  await c.connect();
+  const options = c.ws.options;
+  assert.equal(options.wsConfig.pingTimeout, 30);
+  assert.equal(health.at(-1).status, "connected");
+  options.onReconnecting();
+  assert.equal(health.at(-1).status, "reconnecting");
+  options.onReconnected();
+  assert.equal(health.at(-1).status, "connected");
+  options.onError(new Error("secret connection ticket"));
+  assert.equal(health.at(-1).status, "error");
+  assert.equal(errors.length, 1);
+  assert.ok(!JSON.stringify({ health, errors }).includes("secret"));
+  await c.close();
+  const before = health.length;
+  options.onReconnected();
+  options.onReconnecting();
+  options.onError(new Error("late"));
+  assert.equal(health.length, before);
+  assert.equal(errors.length, 1);
+});
+
+test("SDK inbound transport errors are observable without logging upstream payloads", async () => {
+  const { sdk } = boundary();
+  const health = [],
+    errors = [];
+  const c = new FeishuConnection({
+    appId: "a",
+    appSecret: "s",
+    sdk,
+    onHealth: (h) => health.push(h),
+    onError: (e) => errors.push(e),
+  });
+  await c.connect();
+  c.ws.options.logger.error(
+    "[ws]",
+    "failed to handle inbound frame: SECRET payload credentials",
+  );
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].code, "WS_TRANSPORT_ERROR");
+  assert.equal(health.at(-1).status, "error");
+  assert.ok(!JSON.stringify({ health, errors }).includes("SECRET"));
+  await c.close();
+});
+
+test("real SDK v2 event envelope reaches canonical message handler and updates event health", async () => {
+  const { EventDispatcher } = await import("@larksuiteoapi/node-sdk");
+  const { sdk, state } = boundary();
+  sdk.EventDispatcher = EventDispatcher;
+  const messages = [],
+    health = [];
+  const c = new FeishuConnection({
+    appId: "a",
+    appSecret: "s",
+    sdk,
+    onMessage: (e) => messages.push(e),
+    onHealth: (h) => health.push(h),
+  });
+  await c.connect();
+  await state.started.eventDispatcher.invoke(
+    {
+      schema: "2.0",
+      header: {
+        event_id: "envelope-event",
+        event_type: "im.message.receive_v1",
+      },
+      event: {
+        sender: { sender_type: "user", sender_id: { open_id: "owner" } },
+        message: {
+          message_id: "envelope-message",
+          chat_id: "chat",
+          chat_type: "p2p",
+          message_type: "text",
+          content: '{"text":"hello"}',
+        },
+      },
+    },
+    { needCheck: false },
+  );
+  await new Promise((r) => setImmediate(r));
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].eventId, "envelope-event");
+  assert.equal(typeof health.at(-1).lastEventAt, "number");
+  await c.close();
+});
+
+test("HTTP failures retain only numeric Feishu API code for permission diagnostics", async () => {
+  const { sdk, state } = boundary();
+  const c = new FeishuConnection({ appId: "a", appSecret: "s", sdk });
+  state.error = {
+    message: "SECRET message",
+    config: { headers: { Authorization: "SECRET token" } },
+    response: { data: { code: 99991672, msg: "SECRET details" } },
+  };
+  await assert.rejects(
+    c.sendText({ receiveId: "owner", text: "x" }),
+    (e) =>
+      e.code === "API_99991672" &&
+      !JSON.stringify(e).includes("SECRET") &&
+      !e.cause &&
+      !e.response &&
+      !e.config,
+  );
+  for (const code of [
+    "99991672",
+    "SECRET",
+    NaN,
+    Infinity,
+    -4,
+    0,
+    Number.MAX_SAFE_INTEGER + 1,
+  ]) {
+    state.error = { response: { data: { code, msg: "SECRET" } } };
+    await assert.rejects(
+      c.sendText({ receiveId: "owner", text: "x" }),
+      (e) => e.code === "TRANSPORT_ERROR",
+    );
+  }
+});

@@ -185,7 +185,127 @@ export async function activatePlugin(host, options = {}) {
         });
       return nativePoll;
     };
+    const inboxObservations = new Map();
     handle("snapshot", () => store.snapshot());
+    handle("inspect-inbox", async ({ id, since, pageToken }) => {
+      const p = runtime.project(id),
+        c = runtime.connections.get(id);
+      if (!c) throw new Error("项目连接未就绪。");
+      try {
+        const s = store.snapshot();
+        const inbound = s.messages.findLast(
+          (m) =>
+            m.projectId === id &&
+            m.direction === "inbound" &&
+            m.source?.chatType === "p2p" &&
+            m.source?.chatId,
+        );
+        let chatId = inbound?.source.chatId;
+        if (!chatId) {
+          const sent = s.messages.find(
+            (m) =>
+              m.projectId === id &&
+              m.direction === "outbound" &&
+              m.externalId &&
+              !m.chatId,
+          );
+          if (!sent) throw new Error("没有可核对的私聊消息。");
+          const r = await c.call("inbox-message", () =>
+            c.client.im.message.get({
+              path: { message_id: sent.externalId },
+              params: { user_id_type: "open_id" },
+            }),
+          );
+          chatId = r.data?.items?.[0]?.chat_id;
+          if (!chatId) throw new Error("私聊来源不可确认。");
+        }
+        if (since !== undefined && (!Number.isFinite(since) || since < 0))
+          throw new Error("无效时间。");
+        const r = await c.call("inbox-list", () =>
+          c.client.im.message.list({
+            params: {
+              container_id_type: "chat",
+              container_id: chatId,
+              sort_type: "ByCreateTimeAsc",
+              page_size: 50,
+              ...(since === undefined
+                ? {}
+                : { start_time: String(Math.floor(since / 1000)) }),
+              ...(pageToken ? { page_token: pageToken } : {}),
+            },
+          }),
+        );
+        if (!Array.isArray(r.data?.items))
+          throw new Error("远端消息格式不可用。");
+        const items = r.data.items
+          .filter(
+            (m) =>
+              !m.deleted &&
+              m.msg_type === "text" &&
+              m.sender?.sender_type === "user" &&
+              m.sender.id_type === "open_id" &&
+              m.sender.id === p.ownerId &&
+              (!m.chat_id || m.chat_id === chatId),
+          )
+          .map((m) => ({
+            messageId: m.message_id,
+            chatId,
+            text: JSON.parse(m.body.content).text,
+            createdAt: Number(m.create_time),
+            recorded: s.messages.some(
+              (local) =>
+                local.projectId === id &&
+                local.source?.messageId === m.message_id,
+            ),
+          }));
+        for (const item of items)
+          inboxObservations.set(`${id}:${item.messageId}`, {
+            ...item,
+            observedAt: Date.now(),
+          });
+        while (inboxObservations.size > 350)
+          inboxObservations.delete(inboxObservations.keys().next().value);
+        return {
+          chatId,
+          items,
+          hasMore: !!r.data.has_more,
+          pageToken: r.data.page_token,
+        };
+      } catch (e) {
+        const code =
+          typeof e?.code === "string" &&
+          /^(API_[0-9]{1,10}|TIMEOUT|TRANSPORT_ERROR|INVALID_RESPONSE)$/.test(
+            e.code,
+          )
+            ? e.code
+            : "UNAVAILABLE";
+        throw new Error(
+          `远端收件读取失败（${code}）；不能据此判断没有漏收消息。`,
+        );
+      }
+    });
+    handle("recover-inbox", async ({ id, messageId }) => {
+      const p = runtime.project(id),
+        item = inboxObservations.get(`${id}:${messageId}`);
+      if (
+        !item ||
+        Date.now() - item.observedAt > 600000 ||
+        typeof item.text !== "string"
+      )
+        throw new Error("请先读取并核对本项目远端消息。");
+      if (item.text.trim().startsWith("/"))
+        throw new Error("旧原生命令不能补投，请用户在当前会话重新发送。");
+      return runtime.incoming(id, {
+        eventId: `history:${messageId}`,
+        messageId,
+        chatId: item.chatId,
+        chatType: "p2p",
+        actorId: p.ownerId,
+        text: item.text,
+        source: "feishu-recovered",
+        originalCreatedAt: item.createdAt,
+      });
+    });
     handle("sync-native", async () => {
       await syncNative();
       return { ok: true };

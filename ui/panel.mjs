@@ -19,6 +19,7 @@ const statuses = {
   paused: "已暂停",
   archived: "已归档",
   connected: "已连接",
+  reconnecting: "重连中",
   offline: "离线",
   error: "需检查",
   queued: "待投递",

@@ -2014,3 +2014,36 @@ test("owner proactive sends are labeled when a different target is the default",
   assert.equal(result.text, "【核心负责人】\n负责人汇报");
   assert.equal(result.target.id, "owner");
 });
+
+test("connection health follows reconnects and ignores disposed connection callbacks", async (t) => {
+  const f = await fixture(t);
+  let observed;
+  f.runtime.connectionFactory = (opts) => {
+    observed = opts;
+    return { connect: async () => {}, close: async () => {} };
+  };
+  await f.runtime.connect("p1");
+  const old = observed;
+  await observed.onHealth({ status: "reconnecting" });
+  assert.equal(f.runtime.project("p1").connectionStatus, "reconnecting");
+  await observed.onHealth({ status: "connected" });
+  assert.equal(f.runtime.project("p1").connectionStatus, "connected");
+  await f.runtime.connect("p1");
+  await old.onHealth({ status: "reconnecting" });
+  assert.equal(f.runtime.project("p1").connectionStatus, "connected");
+});
+
+test("recovered relative-date questions retain the original send-time anchor", async (t) => {
+  const f = await fixture(t);
+  await f.runtime.incoming("p1", {
+    actorId: "ou_owner",
+    messageId: "recovered",
+    chatId: "dm",
+    chatType: "p2p",
+    source: "feishu-recovered",
+    text: "昨天行情如何",
+    originalCreatedAt: Date.UTC(2026, 10, 10, 1),
+  });
+  assert.match(f.prompts.at(-1).text, /2026-11-10T01:00:00.000Z/);
+  assert.match(f.prompts.at(-1).text, /相对日期/);
+});
