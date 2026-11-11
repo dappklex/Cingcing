@@ -1,5 +1,6 @@
 import { randomUUID, randomBytes, createHash } from "node:crypto";
 import { readAttachment } from "./attachments.mjs";
+import { isReportMarkdown } from "./message-format.mjs";
 import {
   mkdir,
   writeFile,
@@ -422,6 +423,72 @@ export class Runtime {
   deliveryPrompt(delivery) {
     return `${delivery.text}\n交付 ID：${delivery.id}。请通过本项目机器人立即回复实际内容：{"action":"send","replyTo":"${delivery.id}","text":"你的回复"}。仅在桌面写最终答复不会完成飞书回复；直接回复用户，不要说“发送给 Cingcing”。`;
   }
+  piDeliveryPrompt(p, delivery, text) {
+    const root = this.project(p.id);
+    const connection = join(
+      p.connectionWorkspacePath ?? root.workspacePath,
+      ".cingcing",
+      "connection.json",
+    );
+    return `${text}\n\n[Cingcing transport]\n${JSON.stringify({
+      deliveryId: delivery.id,
+      reportFormat: root.reportFormat ?? "chat",
+      command: `node ${JSON.stringify(this.cliPath)} --connection ${JSON.stringify(connection)}`,
+      send: { action: "send", replyTo: delivery.id, text: "简短回复" },
+      publish: {
+        action: "publish-document",
+        path: "项目内 Markdown 文件绝对路径",
+        title: "报告标题",
+        replyTo: delivery.id,
+      },
+    })}\n参数通过 JSON stdin。reportFormat=document 时，报告通过 publish-document 创建飞书云文档，聊天只回复简短标题和链接；普通回复使用 send。保留当前业务角色，业务答复中不要描述这些传输配置。`;
+  }
+  // Called only inside a store transaction; publication and chat I/O happen later.
+  enqueueDocument(s, message, { title, markdown, ownerId, deliveryKey }) {
+    nonempty(title, "文档标题", 800);
+    nonempty(markdown, "文档内容", 200000);
+    if (deliveryKey !== undefined) nonempty(deliveryKey, "交付去重键", 200);
+    const sha256 = createHash("sha256")
+      .update(JSON.stringify([title, markdown]))
+      .digest("hex");
+    const logicalKey =
+      deliveryKey !== undefined
+        ? `explicit:${deliveryKey}`
+        : message.replyTo
+          ? `reply:${message.replyTo}`
+          : `content:${sha256}`;
+    const prior = s.messages.find(
+      (m) =>
+        m.projectId === message.projectId &&
+        m.kind === "document" &&
+        m.ownerId === ownerId &&
+        m.chatId === message.chatId &&
+        this.sameTarget(m.target, message.target) &&
+        ["queued", "sending", "sent", "uncertain"].includes(m.status) &&
+        (m.logicalKey === logicalKey ||
+          (message.replyTo &&
+            m.replyTo === message.replyTo &&
+            (message.nativeCompletion || m.nativeCompletion))),
+    );
+    if (prior)
+      return {
+        ...prior,
+        duplicate: true,
+        contentChanged: prior.sha256 !== sha256,
+      };
+    Object.assign(message, {
+      kind: "document",
+      title,
+      markdown,
+      text: markdown,
+      ownerId,
+      sha256,
+      logicalKey,
+      ...(deliveryKey !== undefined ? { deliveryKey } : {}),
+    });
+    s.messages.push(message);
+    return message;
+  }
   context(p) {
     const root = this.project(p.id);
     const reset = root.resetTargets?.[p.targetId ?? "owner"];
@@ -449,8 +516,9 @@ export class Runtime {
       ) +
       "\n" +
       `通讯命令（参数通过 JSON stdin，避免 shell 转义）：node ${JSON.stringify(this.cliPath)} --connection ${JSON.stringify(join(connectionRoot, ".cingcing", "connection.json"))}\n` +
-      '附件操作：{"action":"send-image","path":"项目内截图绝对路径","replyTo":"本条交付ID"}；{"action":"send-file","path":"项目内文件绝对路径","replyTo":"本条交付ID"}。图片或文件应通过飞书上传；不能只给手机用户本地路径。仅允许本项目和已识别子工作区文件，不允许凭证文件。\n可用操作：{"action":"send","text":"进展","urgency":"normal"}；{"action":"decide","title":"选择","context":"背景","recommendation":"建议","options":[{"id":"a","label":"方案 A"}],"expiresInHours":72}；{"action":"history","query":"关键词（可选）","limit":50,"beforeId":"上页 nextBefore（可选）"}；{"action":"policy","profile":"routine","checkMinutes":360,"reportMinutes":10080,"remindMinutes":10080,"snoozeMinutes":0}；{"action":"schedule","afterMinutes":60}；{"action":"resolve","decisionId":"...","status":"cancelled"}；{"action":"reply-comment","commentEventId":"...","text":"回复"}；{"action":"create-project","name":"新项目","brief":"目标"}。\n' +
-      "send 和 decide 可选 chatId，仅允许本项目已启用的群；省略则发 owner 私信。回复群输入时使用该输入的 chatId 保持群内对话。群输入仍只接收 owner 且需 @ 机器人。history 按新到旧返回全部历史中的一页，nextBefore 为下一页 beforeId；翻页保持 query/before 相同。policy 将用户要求的周报、跟进间隔和暂停持久化，snoozeMinutes 为 0 取消暂停；策略记录不会自动外发。使用发送工具才会联系用户。保持背景简洁，说明变化、建议和等待期间的行动。普通消息合并，阻塞立即报告；urgent 仅用于确需立即处理的事项。用户不回复不代表批准。检查频率与汇报频率分开，routine 使用周报。已发卡片被桌面指令替代时调用 resolve 取消。创建新项目必须来自用户明确要求。读取历史中的授权不要跨项目套用。收到飞书输入后原地继续，不要另起一个负责人。"
+      `报告格式：${root.reportFormat ?? "chat"}。` +
+      '报告格式策略可用 {"action":"report-policy","mode":"document"} 或 {"action":"report-policy","mode":"chat"} 持久化，不会自动外发。文档操作：{"action":"publish-document","path":"项目内 Markdown 文件绝对路径","title":"报告标题","replyTo":"本条交付ID","deliveryKey":"可选逻辑交付键"}，发布成功后仅在聊天发送标题和链接。文档策略下报告使用飞书云文档；不要以 PDF 替代失败的云文档。\n附件操作：{"action":"send-image","path":"项目内截图绝对路径","replyTo":"本条交付ID"}；{"action":"send-file","path":"项目内文件绝对路径","replyTo":"本条交付ID"}。图片或文件应通过飞书上传；不能只给手机用户本地路径。仅允许本项目和已识别子工作区文件，不允许凭证文件。\n可用操作：{"action":"send","text":"进展","urgency":"normal"}；{"action":"decide","title":"选择","context":"背景","recommendation":"建议","options":[{"id":"a","label":"方案 A"}],"expiresInHours":72}；{"action":"history","query":"关键词（可选）","limit":50,"beforeId":"上页 nextBefore（可选）"}；{"action":"policy","profile":"routine","checkMinutes":360,"reportMinutes":10080,"remindMinutes":10080,"snoozeMinutes":0}；{"action":"schedule","afterMinutes":60}；{"action":"resolve","decisionId":"...","status":"cancelled"}；{"action":"reply-comment","commentEventId":"...","text":"回复"}；{"action":"create-project","name":"新项目","brief":"目标"}。\n' +
+      "send、decide、附件和文档动作可选 chatId，仅允许本项目已启用的群；省略则发 owner 私信。回复群输入时使用该输入的 chatId 保持群内对话。群输入仍只接收 owner 且需 @ 机器人。history 按新到旧返回全部历史中的一页，nextBefore 为下一页 beforeId；翻页保持 query/before 相同。policy 将用户要求的周报、跟进间隔和暂停持久化，snoozeMinutes 为 0 取消暂停；策略记录不会自动外发。使用发送工具才会联系用户。保持背景简洁，说明变化、建议和等待期间的行动。普通消息合并，阻塞立即报告；urgent 仅用于确需立即处理的事项。用户不回复不代表批准。检查频率与汇报频率分开，routine 使用周报。已发卡片被桌面指令替代时调用 resolve 取消。创建新项目必须来自用户明确要求。读取历史中的授权不要跨项目套用。收到飞书输入后原地继续，不要另起一个负责人。"
     );
   }
   async enqueue(id, text, kind, source = {}) {
@@ -824,8 +892,14 @@ export class Runtime {
           delivery.text =
             `补收消息，原发送时间 ${new Date(event.originalCreatedAt).toISOString()}（用户时区 Asia/Shanghai）。相对日期按原发送时间理解。\n` +
             delivery.text;
-        if (pinned.harness !== "pi")
-          delivery.text = this.deliveryPrompt(delivery);
+        delivery.text =
+          pinned.harness === "pi"
+            ? this.piDeliveryPrompt(
+                this.targetProject(project, target),
+                delivery,
+                delivery.text,
+              )
+            : this.deliveryPrompt(delivery);
         s.deliveries.push(delivery);
         return true;
       });
@@ -903,7 +977,11 @@ export class Runtime {
         };
         delivery.text =
           delivery.target.harness === "pi"
-            ? text
+            ? this.piDeliveryPrompt(
+                this.targetProject(p, recorded?.target),
+                delivery,
+                text,
+              )
             : this.deliveryPrompt(delivery);
         s.deliveries.push(delivery);
         s.projects.find((p) => p.id === id).lastUserAt = this.clock();
@@ -990,6 +1068,19 @@ export class Runtime {
       };
     }
     if (p.status !== "active") throw new Error("项目已暂停或归档。");
+    if (input.action === "report-policy") {
+      if (!["document", "chat"].includes(input.mode))
+        throw new Error("mode 只支持 document 或 chat。");
+      return this.serial(() =>
+        this.change((s) => {
+          const current = s.projects.find((project) => project.id === id);
+          if (current.status !== "active")
+            throw new Error("项目已暂停或归档。");
+          current.reportFormat = input.mode;
+          return { reportFormat: current.reportFormat };
+        }),
+      );
+    }
     if (input.action === "policy")
       return this.serial(async () => {
         const now = this.clock();
@@ -1127,7 +1218,15 @@ export class Runtime {
       });
       return { target };
     }
-    if (!["send", "decide", "send-image", "send-file"].includes(input.action))
+    if (
+      ![
+        "send",
+        "decide",
+        "send-image",
+        "send-file",
+        "publish-document",
+      ].includes(input.action)
+    )
       throw new Error("不支持的操作。");
     const reply =
       input.replyTo === undefined ? null : this.replyOrigin(id, input.replyTo);
@@ -1166,6 +1265,40 @@ export class Runtime {
       urgency,
       createdAt: this.clock(),
     };
+    if (input.action === "publish-document") {
+      const roots =
+        typeof this.orca.targets === "function"
+          ? await this.orca.targets(p)
+          : (p.targets ?? []);
+      const attachment = await readAttachment(
+        { ...p, targets: roots },
+        nonempty(input.path, "文档路径", 4096),
+        "file",
+      );
+      let markdown;
+      try {
+        // Keep CRLF and a leading BOM intact; reject malformed input instead of replacing bytes.
+        markdown = new TextDecoder("utf-8", {
+          fatal: true,
+          ignoreBOM: true,
+        }).decode(attachment.data);
+      } catch {
+        throw new Error("文档必须是有效的 UTF-8 文本。");
+      }
+      const result = await this.serial(() =>
+        this.change((s) =>
+          this.enqueueDocument(s, message, {
+            title: input.title,
+            markdown,
+            ownerId: p.ownerId,
+            deliveryKey: input.deliveryKey,
+          }),
+        ),
+      );
+      if (result.duplicate) return result;
+      await this.flush();
+      return this.store.snapshot().messages.find((m) => m.id === result.id);
+    }
     if (["send-image", "send-file"].includes(input.action)) {
       const roots =
         typeof this.orca.targets === "function"
@@ -1176,6 +1309,7 @@ export class Runtime {
         nonempty(input.path, "附件路径", 4096),
         message.kind,
       );
+      message.ownerId = p.ownerId;
       message.attachment = {
         path: input.path,
         fileName: a.fileName,
@@ -1183,7 +1317,48 @@ export class Runtime {
         size: a.data.length,
       };
       message.text = `[${message.kind === "image" ? "图片" : "文件"}] ${a.fileName}`;
-      await this.change((s) => s.messages.push(message));
+      if (input.deliveryKey !== undefined)
+        message.deliveryKey = nonempty(input.deliveryKey, "交付去重键", 200);
+      const duplicate = await this.serial(async () => {
+        const candidates = this.store
+          .snapshot()
+          .messages.filter(
+            (m) =>
+              m.projectId === id &&
+              m.kind === message.kind &&
+              m.ownerId === message.ownerId &&
+              m.chatId === message.chatId &&
+              this.sameTarget(m.target, message.target) &&
+              ["queued", "sending", "sent", "uncertain"].includes(m.status),
+          );
+        const prior = message.deliveryKey
+          ? candidates.find((m) => m.deliveryKey === message.deliveryKey)
+          : candidates.findLast(
+              (m) =>
+                m.attachment?.fileName === a.fileName &&
+                m.replyTo === message.replyTo &&
+                (m.sentAt ?? m.attemptedAt ?? m.createdAt) >=
+                  this.clock() - 600000,
+            );
+        if (prior) {
+          if (
+            !message.deliveryKey &&
+            prior.attachment.sha256 !== message.attachment.sha256
+          )
+            throw new Error(
+              "同名文件刚已发送且内容已变化；修订版请提供新的 deliveryKey，避免重复交付。",
+            );
+          return {
+            ...prior,
+            duplicate: true,
+            contentChanged:
+              prior.attachment?.sha256 !== message.attachment.sha256,
+          };
+        }
+        await this.change((s) => s.messages.push(message));
+        return null;
+      });
+      if (duplicate) return duplicate;
       await this.flush();
       return this.store.snapshot().messages.find((m) => m.id === message.id);
     }
@@ -1492,7 +1667,7 @@ export class Runtime {
                   )
                 )
                   continue;
-                s.messages.push({
+                const message = {
                   id: randomUUID(),
                   projectId: p.id,
                   direction: "outbound",
@@ -1513,7 +1688,20 @@ export class Runtime {
                   urgency: "normal",
                   createdAt: this.clock(),
                   nativeCompletion: completion.id,
-                });
+                };
+                if (
+                  this.project(p.id).reportFormat === "document" &&
+                  isReportMarkdown(completion.text)
+                ) {
+                  const heading = /^ {0,3}#{1,6}[ \t]+(.+)$/m.exec(
+                    completion.text,
+                  )?.[1];
+                  this.enqueueDocument(s, message, {
+                    title: (heading ?? `${p.name}报告`).slice(0, 800),
+                    markdown: completion.text,
+                    ownerId: this.project(p.id).ownerId,
+                  });
+                } else s.messages.push(message);
               }
             });
             for (const d of changed) await this.refreshDecision(d);
@@ -1868,8 +2056,27 @@ export class Runtime {
         }
         const target = message.chatId
           ? { receiveId: message.chatId, receiveIdType: "chat_id" }
-          : { receiveId: p.ownerId };
-        if (["image", "file"].includes(message.kind)) {
+          : { receiveId: message.ownerId ?? p.ownerId };
+        if (message.kind === "document") {
+          const document =
+            message.document ??
+            (await c.publishDocument({
+              title: message.title,
+              markdown: message.markdown,
+              ownerId: message.ownerId,
+            }));
+          // A crash after creation or an ambiguous chat receipt must never recreate the document.
+          await this.change((s) => {
+            s.messages.find((m) => m.id === message.id).document =
+              clean(document);
+          });
+          if (this.closed) return;
+          result = await c.sendText({
+            ...target,
+            text: `${message.title}\n${document.url}${document.format === "plain_text" ? "\n（文档以纯文本呈现）" : ""}`,
+            uuid: message.id,
+          });
+        } else if (["image", "file"].includes(message.kind)) {
           const roots =
             typeof this.orca.targets === "function"
               ? await this.orca.targets(p)
@@ -1920,7 +2127,7 @@ export class Runtime {
         // messages/config/headers. An unknown error must not disclose its code.
         const errorCode =
           typeof error?.code === "string" &&
-          /^(API_[0-9]{1,10}|TIMEOUT|TRANSPORT_ERROR|MISSING_RECEIPT|INVALID_RESPONSE)$/.test(
+          /^(API_[0-9]{1,10}|TIMEOUT|TRANSPORT_ERROR|MISSING_RECEIPT|INVALID_RESPONSE|CAPABILITY_UNAVAILABLE|INVALID_INPUT)$/.test(
             error.code,
           )
             ? error.code
@@ -1931,6 +2138,27 @@ export class Runtime {
             {
               status: "uncertain",
               errorCode,
+              ...(message.kind === "document"
+                ? {
+                    stage: [
+                      "prepare",
+                      "convert",
+                      "create",
+                      "write",
+                      "share",
+                      "metadata",
+                    ].includes(error?.stage)
+                      ? error.stage
+                      : "link",
+                    ...(typeof error?.documentId === "string" &&
+                    /^[a-zA-Z0-9_-]{1,256}$/.test(error.documentId)
+                      ? { documentId: error.documentId }
+                      : {}),
+                    ...(typeof error?.creationAttempted === "boolean"
+                      ? { creationAttempted: error.creationAttempted }
+                      : {}),
+                  }
+                : {}),
               failedAt: this.clock(),
             },
           );

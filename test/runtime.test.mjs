@@ -1629,7 +1629,8 @@ test("Pi final correlation requires source occurrence timestamps and drops ambig
   await setChild(f, "pi");
   await f.runtime.incoming("p1", chatEvent("pi-one", "继续", "chat-a"));
   const first = f.store.snapshot().deliveries.at(-1);
-  assert.equal(first.text, "继续");
+  assert.ok(first.text.startsWith("继续\n"));
+  assert.ok(first.text.includes(first.id));
   f.advance(10000);
   await f.runtime.incoming("p1", chatEvent("pi-two", "继续", "chat-b"));
   const second = f.store.snapshot().deliveries.at(-1);
@@ -1637,7 +1638,7 @@ test("Pi final correlation requires source occurrence timestamps and drops ambig
     {
       id: "pi-final-two",
       text: "第二个回复",
-      userText: "继续",
+      userText: second.text,
       userId: "user-two",
       userTimestamp: second.createdAt,
       timestamp: second.createdAt + 10,
@@ -1658,7 +1659,7 @@ test("Pi final correlation requires source occurrence timestamps and drops ambig
     {
       id: "desktop-later",
       text: "桌面秘密",
-      userText: "继续",
+      userText: second.text,
       userId: "desktop-user",
       userTimestamp: second.createdAt + 5000,
       timestamp: second.createdAt + 6000,
@@ -1670,18 +1671,21 @@ test("Pi final correlation requires source occurrence timestamps and drops ambig
     {
       id: "missing-time",
       text: "不应转发",
-      userText: "继续",
+      userText: second.text,
       timestamp: second.createdAt + 100,
     },
   ];
   await f.runtime.syncNative();
   assert.equal(f.sent.length, before);
   await f.runtime.incoming("p1", chatEvent("pi-three", "继续", "chat-c"));
+  await f.store.transact((s) => {
+    s.deliveries.at(-1).text = second.text;
+  });
   completions = [
     {
       id: "ambiguous",
       text: "歧义",
-      userText: "继续",
+      userText: second.text,
       userId: "user-ambiguous",
       userTimestamp: second.createdAt,
       timestamp: second.createdAt + 200,
@@ -2131,4 +2135,508 @@ test("Pi journal rows may appear shortly after the terminal acceptance receipt",
   await f.runtime.syncNative();
   assert.equal(f.sent.at(-1).receiveId, "dm");
   assert.match(f.sent.at(-1).text, /已完成/);
+});
+
+test("attachment delivery keys prevent repeat uploads and unkeyed changed files require an explicit version", async (t) => {
+  const f = await fixture(t),
+    path = join(f.dir, "report.pdf");
+  await writeFile(path, "version one");
+  const c = f.runtime.connections.get("p1");
+  c.sendFile = async () => ({ messageId: "one" });
+  const a = await f.runtime.agentAction("p1", {
+    action: "send-file",
+    path,
+    deliveryKey: "report-v1",
+  });
+  c.sendFile = async () => {
+    throw Error("duplicate upload");
+  };
+  await writeFile(path, "metadata changed");
+  const b = await f.runtime.agentAction("p1", {
+    action: "send-file",
+    path,
+    deliveryKey: "report-v1",
+  });
+  assert.equal(b.id, a.id);
+  assert.equal(b.duplicate, true);
+  await assert.rejects(
+    () => f.runtime.agentAction("p1", { action: "send-file", path }),
+    /同名/,
+  );
+});
+
+const documentReceipt = {
+  documentId: "doc-1",
+  url: "https://example.feishu.cn/docx/doc-1",
+  format: "rich_text",
+  ownerAccess: "granted",
+};
+const reportMarkdown =
+  "# 每周报告\r\n\r\n| 项目 | 结果 |\r\n| --- | --- |\r\n| 收入 | **增长** |\r\n";
+async function prepareDocument(t) {
+  const f = await fixture(t);
+  f.path = join(f.dir, "weekly.md");
+  await writeFile(f.path, reportMarkdown);
+  f.publications = [];
+  f.runtime.connections.get("p1").publishDocument = async (args) => {
+    f.publications.push(args);
+    return documentReceipt;
+  };
+  return f;
+}
+
+test("publish-document persists its cloud receipt before sending only a short link to the original private chat", async (t) => {
+  const f = await prepareDocument(t);
+  await f.runtime.incoming("p1", chatEvent("report-request", "报告"));
+  const origin = f.store.snapshot().deliveries.at(-1);
+  await f.runtime.agentAction("p1", { action: "policy", snoozeMinutes: 60 });
+  const c = f.runtime.connections.get("p1");
+  c.sendText = async (args) => {
+    const persisted = JSON.parse(
+      await readFile(join(f.dir, "state.json"), "utf8"),
+    );
+    const doc = persisted.messages.find((m) => m.kind === "document");
+    assert.deepEqual(doc.document, documentReceipt);
+    assert.equal(doc.status, "sending");
+    f.sent.push(args);
+    return { messageId: "doc-link" };
+  };
+  const result = await f.runtime.agentAction("p1", {
+    action: "publish-document",
+    path: f.path,
+    title: "每周报告",
+    replyTo: origin.id,
+  });
+  assert.equal(result.kind, "document");
+  assert.equal(result.status, "sent");
+  assert.equal(result.externalId, "doc-link");
+  assert.deepEqual(f.publications, [
+    { title: "每周报告", markdown: reportMarkdown, ownerId: "ou_owner" },
+  ]);
+  assert.equal(f.sent.at(-1).receiveId, "dm");
+  assert.equal(f.sent.at(-1).receiveIdType, "chat_id");
+  assert.equal(f.sent.at(-1).uuid, result.id);
+  assert.match(f.sent.at(-1).text, /每周报告/);
+  assert.match(f.sent.at(-1).text, /https:\/\/example.feishu.cn\/docx\/doc-1/);
+  assert.ok(!f.sent.at(-1).text.includes("增长"));
+  assert.ok(f.sent.at(-1).text.length < 200);
+});
+
+test("document default keys and explicit logical keys atomically dedupe concurrent deliveries including changed bytes", async (t) => {
+  const f = await prepareDocument(t);
+  const input = {
+    action: "publish-document",
+    path: f.path,
+    title: "报告",
+    deliveryKey: "weekly",
+  };
+  const [a, b] = await Promise.all([
+    f.runtime.agentAction("p1", input),
+    f.runtime.agentAction("p1", input),
+  ]);
+  assert.equal(a.id, b.id);
+  assert.equal(f.publications.length, 1);
+  await writeFile(f.path, "# Changed\nNew content");
+  const changed = await f.runtime.agentAction("p1", input);
+  assert.equal(changed.id, a.id);
+  assert.equal(changed.duplicate, true);
+  assert.equal(changed.contentChanged, true);
+  const plain = { ...input, deliveryKey: undefined };
+  const [c, d] = await Promise.all([
+    f.runtime.agentAction("p1", plain),
+    f.runtime.agentAction("p1", plain),
+  ]);
+  assert.equal(c.id, d.id);
+  assert.equal(f.publications.length, 2);
+  await f.runtime.incoming("p1", chatEvent("stable-reply", "报告"));
+  const replyTo = f.store.snapshot().deliveries.at(-1).id;
+  const first = await f.runtime.agentAction("p1", { ...plain, replyTo });
+  await writeFile(f.path, "# Changed again");
+  const second = await f.runtime.agentAction("p1", { ...plain, replyTo });
+  assert.equal(first.id, second.id);
+  assert.equal(second.contentChanged, true);
+});
+
+test("document keys stay scoped to the pinned recipient and target, and group replies retain their allowlist", async (t) => {
+  const f = await prepareDocument(t);
+  await f.store.transact((s) => {
+    s.projects[0].allowedChatIds = ["group"];
+  });
+  const input = {
+    action: "publish-document",
+    path: f.path,
+    title: "报告",
+    deliveryKey: "same",
+  };
+  const owner = await f.runtime.agentAction("p1", input);
+  await setChild(f);
+  await f.runtime.incoming("p1", {
+    ...chatEvent("group-report", "报告", "group"),
+    chatType: "group",
+    mentionedBot: true,
+  });
+  const origin = f.store.snapshot().deliveries.at(-1);
+  await f.runtime.incoming("p1", chatEvent("switch-back", "/owner", "group"));
+  const group = await f.runtime.agentAction("p1", {
+    ...input,
+    replyTo: origin.id,
+  });
+  assert.notEqual(group.id, owner.id);
+  assert.equal(group.target.id, "child");
+  assert.equal(f.sent.at(-1).receiveId, "group");
+  await assert.rejects(
+    f.runtime.agentAction("p1", {
+      ...input,
+      replyTo: origin.id,
+      chatId: "elsewhere",
+    }),
+    /目标/,
+  );
+  await assert.rejects(
+    f.runtime.agentAction("p1", { ...input, chatId: "unknown" }),
+    /已启用/,
+  );
+  await f.store.transact((s) => {
+    s.projects[0].ownerId = "ou_other";
+  });
+  const other = await f.runtime.agentAction("p1", input);
+  assert.notEqual(other.id, owner.id);
+  assert.equal(f.publications.at(-1).ownerId, "ou_other");
+});
+
+test("document input rejects unsafe paths, malformed UTF-8, empty and oversized content before publication", async (t) => {
+  const f = await prepareDocument(t);
+  const input = { action: "publish-document", path: f.path, title: "报告" };
+  for (const path of [
+    "/etc/passwd",
+    join(f.dir, ".cingcing", "connection.json"),
+  ])
+    await assert.rejects(f.runtime.agentAction("p1", { ...input, path }));
+  for (const bytes of [Buffer.from([0xc3, 0x28]), "  \n", "x".repeat(200001)]) {
+    await writeFile(f.path, bytes);
+    await assert.rejects(
+      f.runtime.agentAction("p1", input),
+      /UTF-8|200000|不能为空/,
+    );
+  }
+  await writeFile(f.path, reportMarkdown);
+  for (const fields of [
+    { title: "x".repeat(801) },
+    { deliveryKey: "x".repeat(201) },
+  ])
+    await assert.rejects(f.runtime.agentAction("p1", { ...input, ...fields }));
+  assert.equal(f.publications.length, 0);
+  const child = await mkdtemp(join(tmpdir(), "cingcing-report-child-"));
+  t.after(() => rm(child, { recursive: true, force: true }));
+  const path = join(child, "report.md");
+  await writeFile(path, reportMarkdown);
+  f.runtime.orca.targets = async () => [
+    { ...childTarget(), workspacePath: child },
+  ];
+  const result = await f.runtime.agentAction("p1", { ...input, path });
+  assert.equal(result.status, "sent");
+});
+
+test("partial cloud creation stays uncertain without leaking upstream errors or retrying after restart", async (t) => {
+  const f = await prepareDocument(t);
+  let creates = 0;
+  f.runtime.connections.get("p1").publishDocument = async () => {
+    creates++;
+    throw Object.assign(Error("TOKEN secret upstream"), {
+      code: "API_999",
+      stage: "share",
+      documentId: "partial-doc",
+      creationAttempted: true,
+    });
+  };
+  const input = {
+    action: "publish-document",
+    path: f.path,
+    title: "报告",
+    deliveryKey: "partial",
+  };
+  const a = await f.runtime.agentAction("p1", input);
+  assert.equal(a.status, "uncertain");
+  assert.equal(a.errorCode, "API_999");
+  assert.equal(a.documentId, "partial-doc");
+  assert.equal(a.stage, "share");
+  assert.equal(a.creationAttempted, true);
+  assert.equal(f.sent.length, 0);
+  await f.runtime.recover();
+  const b = await f.runtime.agentAction("p1", input);
+  assert.equal(b.id, a.id);
+  assert.equal(creates, 1);
+  assert.ok(!JSON.stringify(f.store.snapshot()).includes("TOKEN secret"));
+});
+
+test("ambiguous link sends retain the completed document and never create it again", async (t) => {
+  const f = await prepareDocument(t);
+  f.runtime.connections.get("p1").sendText = async () => {
+    throw Error("upstream token");
+  };
+  const input = { action: "publish-document", path: f.path, title: "报告" };
+  const a = await f.runtime.agentAction("p1", input);
+  assert.equal(a.status, "uncertain");
+  assert.deepEqual(a.document, documentReceipt);
+  await f.runtime.recover();
+  assert.equal((await f.runtime.agentAction("p1", input)).id, a.id);
+  assert.equal(f.publications.length, 1);
+  assert.ok(!JSON.stringify(f.store.snapshot()).includes("upstream token"));
+});
+
+test("plain text cloud fallback is disclosed in the short link and queued documents survive file removal", async (t) => {
+  const f = await prepareDocument(t);
+  await f.runtime.agentAction("p1", { action: "policy", snoozeMinutes: 60 });
+  f.runtime.connections.get("p1").publishDocument = async () => ({
+    ...documentReceipt,
+    format: "plain_text",
+  });
+  const result = await f.runtime.agentAction("p1", {
+    action: "publish-document",
+    path: f.path,
+    title: "报告",
+  });
+  assert.equal(result.status, "queued");
+  await rm(f.path);
+  await f.runtime.agentAction("p1", { action: "policy", snoozeMinutes: 0 });
+  await f.runtime.flush();
+  assert.equal(
+    f.store.snapshot().messages.find((m) => m.id === result.id).status,
+    "sent",
+  );
+  assert.match(f.sent.at(-1).text, /纯文本/);
+});
+
+async function completeReport(f, origin, text = reportMarkdown) {
+  f.runtime.native = {
+    read: async () => ({
+      ...nativeSnapshot([]),
+      completions: [{ id: "report-final", userText: origin.text, text }],
+    }),
+  };
+  await f.runtime.syncNative();
+}
+
+test("explicit document policy publishes native reports, persists across restart, and chat policy preserves chat replies", async (t) => {
+  const f = await prepareDocument(t);
+  const before = f.sent.length;
+  const policy = await f.runtime.agentAction("p1", {
+    action: "report-policy",
+    mode: "document",
+  });
+  assert.equal(policy.reportFormat, "document");
+  assert.equal(f.sent.length, before);
+  assert.equal(f.runtime.project("p1").policy?.reportFormat, undefined);
+  await f.runtime.recover();
+  assert.equal(f.runtime.project("p1").reportFormat, "document");
+  await f.runtime.incoming("p1", chatEvent("auto-doc", "报告"));
+  await completeReport(f, f.store.snapshot().deliveries.at(-1));
+  assert.equal(f.publications.length, 1);
+  assert.equal(f.publications[0].markdown, reportMarkdown);
+  assert.ok(!f.sent.at(-1).text.includes("增长"));
+  assert.match(f.sent.at(-1).text, /https:/);
+  await f.runtime.agentAction("p1", { action: "report-policy", mode: "chat" });
+  await f.runtime.incoming("p1", chatEvent("chat-report", "另一个报告"));
+  f.runtime.native = {
+    read: async () => ({
+      ...nativeSnapshot([]),
+      completions: [
+        {
+          id: "chat-final",
+          userText: f.store.snapshot().deliveries.at(-1).text,
+          text: reportMarkdown,
+        },
+      ],
+    }),
+  };
+  await f.runtime.syncNative();
+  assert.equal(f.publications.length, 1);
+  assert.match(f.sent.at(-1).text, /增长/);
+  await assert.rejects(
+    f.runtime.agentAction("p1", { action: "report-policy", mode: "pdf" }),
+    /document|chat/,
+  );
+});
+
+test("explicit uncertain documents suppress native final body and automatic re-publication", async (t) => {
+  const f = await prepareDocument(t);
+  await f.runtime.agentAction("p1", {
+    action: "report-policy",
+    mode: "document",
+  });
+  await f.runtime.incoming("p1", chatEvent("explicit-doc", "报告"));
+  const origin = f.store.snapshot().deliveries.at(-1);
+  f.runtime.connections.get("p1").sendText = async () => {
+    throw Error("ambiguous");
+  };
+  await f.runtime.agentAction("p1", {
+    action: "publish-document",
+    path: f.path,
+    title: "报告",
+    replyTo: origin.id,
+  });
+  await completeReport(f, origin);
+  assert.equal(f.publications.length, 1);
+  assert.equal(
+    f.store.snapshot().messages.filter((m) => m.replyTo === origin.id).length,
+    1,
+  );
+  assert.equal(f.sent.length, 0);
+});
+
+test("Pi receives the plain business input with only scoped transport metadata for messages and decisions", async (t) => {
+  const f = await fixture(t);
+  await setChild(f, "pi");
+  await f.runtime.agentAction("p1", {
+    action: "report-policy",
+    mode: "document",
+  });
+  await f.runtime.incoming("p1", {
+    ...chatEvent("pi-report", "昨天行情如何"),
+    source: "feishu-recovered",
+    originalCreatedAt: Date.UTC(2026, 10, 10, 1),
+  });
+  const origin = f.store.snapshot().deliveries.at(-1);
+  assert.equal(f.prompts.at(-1).text, origin.text);
+  assert.match(origin.text, /昨天行情如何/);
+  assert.match(origin.text, /2026-11-10T01:00:00.000Z/);
+  assert.ok(origin.text.includes(origin.id));
+  assert.ok(origin.text.includes("/app/cli.mjs"));
+  assert.ok(origin.text.includes(join(f.dir, ".cingcing", "connection.json")));
+  assert.match(origin.text, /reportFormat.*document/);
+  assert.match(origin.text, /publish-document/);
+  assert.match(origin.text, /replyTo/);
+  assert.ok(!origin.text.includes("项目负责人"));
+  assert.ok(!origin.text.includes("用户通过飞书发送的新消息"));
+  const result = await f.runtime.agentAction("p1", {
+    action: "decide",
+    replyTo: origin.id,
+    title: "方向",
+    context: "背景",
+    options: [{ id: "a", label: "方案A" }],
+  });
+  const decision = f.store.snapshot().decisions.find((d) => d.id === result.id);
+  await f.runtime.card("p1", {
+    actorId: "ou_owner",
+    eventId: "pi-choice",
+    chatId: "dm",
+    messageId: decision.messageId,
+    value: {
+      projectId: "p1",
+      decisionId: decision.id,
+      version: 1,
+      choice: "a",
+    },
+  });
+  const answer = f.store.snapshot().deliveries.at(-1);
+  assert.ok(answer.text.includes(answer.id));
+  assert.match(answer.text, /publish-document/);
+  assert.ok(!answer.text.includes("项目负责人"));
+});
+
+test("restarting an in-flight document preserves its receipt and suppresses publication and link retries", async (t) => {
+  const f = await prepareDocument(t);
+  await f.runtime.agentAction("p1", { action: "policy", snoozeMinutes: 60 });
+  const input = {
+    action: "publish-document",
+    path: f.path,
+    title: "报告",
+    deliveryKey: "restart",
+  };
+  const queued = await f.runtime.agentAction("p1", input);
+  await f.store.transact((s) =>
+    Object.assign(
+      s.messages.find((m) => m.id === queued.id),
+      { status: "sending", document: documentReceipt },
+    ),
+  );
+  const restored = new Store(join(f.dir, "state.json"));
+  await restored.load();
+  f.runtime.store = restored;
+  await f.runtime.recover();
+  const duplicate = await f.runtime.agentAction("p1", input);
+  assert.equal(duplicate.id, queued.id);
+  assert.equal(duplicate.status, "uncertain");
+  assert.deepEqual(duplicate.document, documentReceipt);
+  await f.runtime.flush();
+  assert.equal(f.publications.length, 0);
+  assert.equal(f.sent.length, 0);
+});
+
+test("queued group documents are cancelled after allowlist revocation without creating a cloud document", async (t) => {
+  const f = await prepareDocument(t);
+  await f.store.transact((s) => {
+    s.projects[0].allowedChatIds = ["group"];
+  });
+  await f.runtime.agentAction("p1", { action: "policy", snoozeMinutes: 60 });
+  const queued = await f.runtime.agentAction("p1", {
+    action: "publish-document",
+    path: f.path,
+    title: "报告",
+    chatId: "group",
+  });
+  await f.store.transact((s) => {
+    s.projects[0].allowedChatIds = [];
+  });
+  await f.runtime.agentAction("p1", { action: "policy", snoozeMinutes: 0 });
+  await f.runtime.flush();
+  assert.equal(
+    f.store.snapshot().messages.find((m) => m.id === queued.id).status,
+    "cancelled",
+  );
+  assert.equal(f.publications.length, 0);
+});
+
+test("native document publication and a later explicit producer publication share the original delivery", async (t) => {
+  const f = await prepareDocument(t);
+  await f.runtime.agentAction("p1", {
+    action: "report-policy",
+    mode: "document",
+  });
+  await f.runtime.incoming("p1", chatEvent("auto-first", "报告"));
+  const origin = f.store.snapshot().deliveries.at(-1);
+  await completeReport(f, origin);
+  const automatic = f.store
+    .snapshot()
+    .messages.find((m) => m.kind === "document");
+  const explicit = await f.runtime.agentAction("p1", {
+    action: "publish-document",
+    path: f.path,
+    title: "新标题",
+    replyTo: origin.id,
+    deliveryKey: "producer",
+  });
+  assert.equal(explicit.id, automatic.id);
+  assert.equal(explicit.contentChanged, true);
+  assert.equal(f.publications.length, 1);
+});
+
+test("attachment dedupe is atomic, retains uncertainty and isolates recipients and targets", async (t) => {
+  const f = await fixture(t);
+  const path = join(f.dir, "delivery.pdf");
+  await writeFile(path, "report");
+  let uploads = 0;
+  f.runtime.connections.get("p1").sendFile = async () => {
+    uploads++;
+    throw Object.assign(Error("ambiguous"), { code: "TIMEOUT" });
+  };
+  const input = { action: "send-file", path, deliveryKey: "same-logical-file" };
+  const [a, b] = await Promise.all([
+    f.runtime.agentAction("p1", input),
+    f.runtime.agentAction("p1", input),
+  ]);
+  assert.equal(a.id, b.id);
+  assert.equal(uploads, 1);
+  assert.equal((await f.runtime.agentAction("p1", input)).status, "uncertain");
+  await setChild(f);
+  await f.runtime.incoming("p1", chatEvent("child-attachment", "文件"));
+  const replyTo = f.store.snapshot().deliveries.at(-1).id;
+  const child = await f.runtime.agentAction("p1", { ...input, replyTo });
+  assert.notEqual(child.id, a.id);
+  await f.store.transact((s) => {
+    s.projects[0].ownerId = "ou_second";
+  });
+  const otherOwner = await f.runtime.agentAction("p1", input);
+  assert.notEqual(otherOwner.id, a.id);
+  assert.equal(uploads, 3);
 });

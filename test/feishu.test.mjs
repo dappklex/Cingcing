@@ -808,3 +808,293 @@ test("new project bot registration includes upload resource permission", async (
   });
   assert.ok(scopes.includes("im:resource:upload"));
 });
+
+function documentBoundary() {
+  const { sdk } = boundary();
+  const c = new FeishuConnection({ appId: "a", appSecret: "s", sdk });
+  const calls = [];
+  const block = {
+    block_id: "body",
+    block_type: 2,
+    text: { elements: [{ text_run: { content: "正文" } }] },
+  };
+  c.client.docx = {
+    document: {
+      convert: async (p) => {
+        calls.push(["convert", p]);
+        return {
+          code: 0,
+          data: { first_level_block_ids: ["body"], blocks: [block] },
+        };
+      },
+      create: async (p) => {
+        calls.push(["create", p]);
+        return { code: 0, data: { document: { document_id: "doc_test" } } };
+      },
+    },
+    documentBlockDescendant: {
+      create: async (p) => {
+        calls.push(["append", p]);
+        return { code: 0, data: {} };
+      },
+    },
+  };
+  c.client.drive.permissionMember = {
+    create: async (p) => {
+      calls.push(["share", p]);
+      return {
+        code: 0,
+        data: { member: { member_id: "owner", perm: "view" } },
+      };
+    },
+  };
+  c.client.drive.meta = {
+    batchQuery: async (p) => {
+      calls.push(["metadata", p]);
+      return {
+        code: 0,
+        data: {
+          metas: [
+            {
+              doc_token: "doc_test",
+              url: "https://example.feishu.cn/docx/doc_test",
+            },
+          ],
+        },
+      };
+    },
+  };
+  return { c, calls, block };
+}
+
+test("cloud document publication converts nested blocks grants owner access and uses returned URL", async () => {
+  const { c, calls } = documentBoundary();
+  const blocks = [
+    {
+      block_id: "table",
+      block_type: 31,
+      children: ["cell"],
+      table: {
+        property: { row_size: 1, column_size: 1, merge_info: [{}] },
+        merge_info: [{}],
+      },
+    },
+    {
+      block_id: "cell",
+      block_type: 32,
+      parent_id: "table",
+      children: ["body"],
+      table_cell: {},
+    },
+    {
+      block_id: "body",
+      block_type: 2,
+      parent_id: "cell",
+      text: { elements: [{ text_run: { content: "保留金额123.45" } }] },
+    },
+  ];
+  c.client.docx.document.convert = async (p) => {
+    calls.push(["convert", p]);
+    return { code: 0, data: { first_level_block_ids: ["table"], blocks } };
+  };
+  const result = await c.publishDocument({
+    title: "报告",
+    markdown: "| 金额 |\n| --- |\n| 123.45 |",
+    ownerId: "owner",
+  });
+  assert.deepEqual(result, {
+    documentId: "doc_test",
+    url: "https://example.feishu.cn/docx/doc_test",
+    format: "rich_text",
+    ownerAccess: "granted",
+  });
+  assert.deepEqual(
+    calls.map((x) => x[0]),
+    ["convert", "create", "append", "share", "metadata"],
+  );
+  assert.deepEqual(calls[0][1], {
+    data: {
+      content_type: "markdown",
+      content: "| 金额 |\n| --- |\n| 123.45 |",
+    },
+    params: { user_id_type: "open_id" },
+  });
+  const append = calls.find((x) => x[0] === "append")[1];
+  assert.deepEqual(append.path, {
+    document_id: "doc_test",
+    block_id: "doc_test",
+  });
+  assert.deepEqual(append.data.children_id, ["table"]);
+  assert.equal(append.data.descendants[0].table.merge_info, undefined);
+  assert.equal(append.data.descendants[0].table.property.merge_info, undefined);
+  assert.equal(append.data.descendants[1].parent_id, undefined);
+  assert.deepEqual(blocks[0].table.merge_info, [{}]);
+  assert.match(append.params.client_token, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(calls.find((x) => x[0] === "share")[1], {
+    path: { token: "doc_test" },
+    params: { type: "docx", need_notification: false },
+    data: {
+      member_type: "openid",
+      member_id: "owner",
+      perm: "view",
+      type: "user",
+    },
+  });
+  assert.deepEqual(calls.at(-1)[1], {
+    data: {
+      request_docs: [{ doc_token: "doc_test", doc_type: "docx" }],
+      with_url: true,
+    },
+    params: { user_id_type: "open_id" },
+  });
+});
+
+test("document conversion fallback renders readable text with values links and code intact", async () => {
+  const { c, calls } = documentBoundary();
+  delete c.client.docx.document.convert;
+  const markdown =
+    '# 标题\n\n**内容**\n| 指标 | 数值 |\n| --- | --- |\n| 收入 | 123.45 |\n[来源](https://example.com/report__2026__.pdf)\n![图表](assets/chart.png)\n\n    const label = "**raw**";\n' +
+    "🙂".repeat(2100);
+  const result = await c.publishDocument({ title: "原文", markdown });
+  assert.equal(result.format, "plain_text");
+  assert.equal(result.ownerAccess, "not_requested");
+  const text = calls
+    .filter((x) => x[0] === "append")
+    .flatMap((x) => x[1].data.descendants)
+    .flatMap((b) => b.text.elements)
+    .map((e) => e.text_run.content)
+    .join("");
+  assert.equal(
+    text,
+    '标题\n\n内容\n指标：收入\n数值：123.45\n来源 (https://example.com/report__2026__.pdf)\n图表 (assets/chart.png)\n\n    const label = "**raw**";\n' +
+      "🙂".repeat(2100),
+  );
+  assert.ok(!calls.some((x) => x[0] === "share"));
+});
+
+test("document writes batch independent subtrees without exceeding 1000 blocks", async () => {
+  const { c, calls } = documentBoundary();
+  const blocks = Array.from({ length: 1001 }, (_, i) => ({
+    block_id: "b" + i,
+    block_type: 2,
+    text: { elements: [{ text_run: { content: String(i) } }] },
+  }));
+  c.client.docx.document.convert = async () => ({
+    code: 0,
+    data: { first_level_block_ids: blocks.map((b) => b.block_id), blocks },
+  });
+  await c.publishDocument({ title: "多段", markdown: "source" });
+  const writes = calls.filter((x) => x[0] === "append");
+  assert.deepEqual(
+    writes.map((x) => x[1].data.descendants.length),
+    [1000, 1],
+  );
+  assert.equal(new Set(writes.map((x) => x[1].params.client_token)).size, 2);
+});
+
+test("partial document failure retains only safe stage and document id without retrying creation", async () => {
+  const { c, calls } = documentBoundary();
+  c.client.drive.permissionMember.create = async (p) => {
+    calls.push(["share", p]);
+    throw {
+      message: "SECRET",
+      response: { data: { code: 1063002, msg: "SECRET" } },
+    };
+  };
+  await assert.rejects(
+    c.publishDocument({ title: "报告", markdown: "正文", ownerId: "owner" }),
+    (e) =>
+      e.code === "API_1063002" &&
+      e.stage === "share" &&
+      e.documentId === "doc_test" &&
+      !JSON.stringify(e).includes("SECRET"),
+  );
+  assert.equal(calls.filter((x) => x[0] === "create").length, 1);
+  assert.ok(!calls.some((x) => x[0] === "metadata"));
+  const f = documentBoundary();
+  f.c.client.docx.document.convert = async () => {
+    throw { response: { data: { code: 99991672 } } };
+  };
+  await assert.rejects(
+    f.c.publishDocument({ title: "报告", markdown: "正文" }),
+    (e) => e.stage === "convert" && !e.documentId,
+  );
+  assert.equal(f.calls.length, 0);
+});
+
+test("invalid cloud document arguments fail before API writes and document scopes are narrow", async () => {
+  const { c, calls } = documentBoundary();
+  for (const input of [
+    { title: "", markdown: "x" },
+    { title: "x".repeat(801), markdown: "x" },
+    { title: "x", markdown: "" },
+    { title: "x", markdown: "x".repeat(200001) },
+    { title: "x", markdown: "x", ownerId: "" },
+  ])
+    await assert.rejects(
+      c.publishDocument(input),
+      (e) => e.code === "INVALID_INPUT",
+    );
+  assert.equal(calls.length, 0);
+  let scopes;
+  await registerProjectBot({
+    name: "P",
+    sdk: {
+      registerApp: async (o) => {
+        scopes = o.addons.scopes.tenant;
+        return {
+          client_id: "a",
+          client_secret: "s",
+          user_info: { open_id: "owner" },
+        };
+      },
+    },
+  });
+  for (const scope of [
+    "docx:document:create",
+    "docx:document:write_only",
+    "docx:document.block:convert",
+    "docs:permission.member:create",
+    "drive:drive.metadata:readonly",
+  ])
+    assert.ok(scopes.includes(scope));
+  assert.ok(!scopes.includes("drive:drive"));
+});
+
+test("chat text sends render Markdown tables as readable mobile lines", async () => {
+  const { sdk, calls } = boundary();
+  const c = new FeishuConnection({ appId: "a", appSecret: "s", sdk });
+  await c.sendText({
+    receiveId: "owner",
+    text: "# 今日\n\n| 指标 | 数值 |\n| --- | --- |\n| 涨幅 | +0.02% |",
+  });
+  assert.deepEqual(JSON.parse(calls.at(-1)[1].data.content), {
+    text: "今日\n\n指标：涨幅\n数值：+0.02%",
+  });
+});
+
+test("unsupported converted image blocks use readable plain text without claiming rich format", async () => {
+  const { c, calls } = documentBoundary();
+  c.client.docx.document.convert = async () => ({
+    code: 0,
+    data: {
+      first_level_block_ids: ["image"],
+      blocks: [
+        { block_id: "image", block_type: 27, image: { token: "unusable" } },
+      ],
+    },
+  });
+  const result = await c.publishDocument({
+    title: "报告",
+    markdown:
+      "# 报告\n![图](assets/chart.png)\n| 指标 | 金额 |\n| --- | --- |\n| 收入 | 123.45 |",
+  });
+  assert.equal(result.format, "plain_text");
+  const text = calls
+    .filter(([kind]) => kind === "append")
+    .flatMap(([, p]) => p.data.descendants)
+    .flatMap((b) => b.text.elements)
+    .map((e) => e.text_run.content)
+    .join("");
+  assert.equal(text, "报告\n图 (assets/chart.png)\n指标：收入\n金额：123.45");
+});

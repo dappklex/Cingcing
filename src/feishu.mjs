@@ -1,4 +1,6 @@
 import * as defaultSdk from "@larksuiteoapi/node-sdk";
+import { randomUUID } from "node:crypto";
+import { formatChatText } from "./message-format.mjs";
 
 // Raw canonical events only. Runtime owns authorization, deduplication and persistence.
 // SDK logging is deliberately disabled: upstream HTTP errors may contain credentials.
@@ -10,6 +12,11 @@ const scopes = [
   "im:message.group_at_msg:readonly",
   "docs:document.comment:read",
   "docs:document.comment:create",
+  "docx:document:create",
+  "docx:document:write_only",
+  "docx:document.block:convert",
+  "docs:permission.member:create",
+  "drive:drive.metadata:readonly",
 ];
 function failure(operation, code = "TRANSPORT_ERROR") {
   const error = new Error(`Feishu ${operation} failed (${code})`);
@@ -34,6 +41,88 @@ function validateTarget({ receiveId, receiveIdType = "open_id", uuid }) {
 function attachmentData(data, limit) {
   if (!Buffer.isBuffer(data) || data.length === 0 || data.length > limit)
     throw failure("validation", "INVALID_INPUT");
+}
+function documentBatches(data) {
+  const roots = data?.first_level_block_ids,
+    blocks = data?.blocks;
+  if (
+    !Array.isArray(roots) ||
+    !roots.length ||
+    !Array.isArray(blocks) ||
+    !blocks.length ||
+    blocks.length > 10000
+  )
+    throw failure("convert-document", "INVALID_RESPONSE");
+  const supported = new Set([
+    2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 22, 31, 32, 34,
+  ]);
+  if (blocks.some((b) => !supported.has(b.block_type))) return null;
+  const map = new Map(),
+    seen = new Set();
+  for (const block of blocks) {
+    if (
+      typeof block.block_id !== "string" ||
+      !block.block_id ||
+      map.has(block.block_id)
+    )
+      throw failure("convert-document", "INVALID_RESPONSE");
+    const copy = structuredClone(block);
+    delete copy.parent_id;
+    if (copy.table) {
+      delete copy.table.merge_info;
+      if (copy.table.property) delete copy.table.property.merge_info;
+    }
+    map.set(copy.block_id, copy);
+  }
+  const batches = [];
+  let batch = { children_id: [], descendants: [], index: -1 };
+  const visit = (id, tree, depth = 0) => {
+    if (depth > 50 || seen.has(id) || !map.has(id))
+      throw failure("convert-document", "INVALID_RESPONSE");
+    seen.add(id);
+    const block = map.get(id);
+    tree.push(block);
+    if (block.children !== undefined && !Array.isArray(block.children))
+      throw failure("convert-document", "INVALID_RESPONSE");
+    for (const child of block.children ?? []) visit(child, tree, depth + 1);
+  };
+  for (const root of roots) {
+    const tree = [];
+    visit(root, tree);
+    // Use a readable plain-text fallback instead of splitting an indivisible table.
+    if (tree.length > 1000) return null;
+    if (batch.descendants.length + tree.length > 1000) {
+      batches.push(batch);
+      batch = { children_id: [], descendants: [], index: -1 };
+    }
+    batch.children_id.push(root);
+    batch.descendants.push(...tree);
+  }
+  if (seen.size !== map.size)
+    throw failure("convert-document", "INVALID_RESPONSE");
+  if (batch.descendants.length) batches.push(batch);
+  return batches;
+}
+function plainDocument(markdown) {
+  const chars = Array.from(markdown),
+    blocks = [];
+  for (let i = 0; i < chars.length; i += 2000)
+    blocks.push({
+      block_id: `text_${blocks.length}`,
+      block_type: 2,
+      text: {
+        elements: [
+          { text_run: { content: chars.slice(i, i + 2000).join("") } },
+        ],
+      },
+    });
+  return [
+    {
+      children_id: blocks.map((b) => b.block_id),
+      descendants: blocks,
+      index: -1,
+    },
+  ];
 }
 async function bounded(operation, fn, timeoutMs = 20_000) {
   let timer;
@@ -286,7 +375,11 @@ export class FeishuConnection {
   }
   async sendText({ text, ...options }) {
     required(text);
-    return this.send({ ...options, content: { text }, msgType: "text" });
+    return this.send({
+      ...options,
+      content: { text: formatChatText(text) },
+      msgType: "text",
+    });
   }
   async uploadImage({ data }) {
     // Conservative decimal-byte caps stay within the API's documented MB limits.
@@ -337,6 +430,145 @@ export class FeishuConnection {
       msgType: "file",
       content: { file_key: fileKey },
     });
+  }
+  async publishDocument({ title, markdown, ownerId }) {
+    required(title);
+    required(markdown);
+    if (
+      title.length > 800 ||
+      markdown.length > 200000 ||
+      (ownerId !== undefined &&
+        (typeof ownerId !== "string" || !ownerId.trim()))
+    )
+      throw failure("validation", "INVALID_INPUT");
+    let stage = "prepare",
+      documentId;
+    try {
+      if (
+        typeof this.client.docx?.document?.create !== "function" ||
+        typeof this.client.docx?.documentBlockDescendant?.create !==
+          "function" ||
+        typeof this.client.drive?.meta?.batchQuery !== "function" ||
+        (ownerId &&
+          typeof this.client.drive?.permissionMember?.create !== "function")
+      )
+        throw failure("publish-document", "CAPABILITY_UNAVAILABLE");
+      let batches = null,
+        format = "plain_text";
+      if (typeof this.client.docx.document.convert === "function") {
+        stage = "convert";
+        const converted = await this.call("convert-document", () =>
+          this.client.docx.document.convert({
+            data: { content_type: "markdown", content: markdown },
+            params: { user_id_type: "open_id" },
+          }),
+        );
+        batches = documentBatches(converted.data);
+        if (batches) format = "rich_text";
+      }
+      batches ??= plainDocument(formatChatText(markdown));
+      stage = "create";
+      const created = await this.call("create-document", () =>
+        this.client.docx.document.create({ data: { title } }),
+      );
+      const id = created.data?.document?.document_id;
+      if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,256}$/.test(id))
+        throw failure("create-document", "MISSING_RECEIPT");
+      documentId = id;
+      stage = "write";
+      for (const [index, data] of batches.entries()) {
+        if (index > 0) await new Promise((resolve) => setTimeout(resolve, 350));
+        await this.call("write-document", () =>
+          this.client.docx.documentBlockDescendant.create({
+            path: { document_id: documentId, block_id: documentId },
+            params: {
+              document_revision_id: -1,
+              user_id_type: "open_id",
+              client_token: randomUUID(),
+            },
+            data,
+          }),
+        );
+      }
+      if (ownerId) {
+        stage = "share";
+        const shared = await this.call("share-document", () =>
+          this.client.drive.permissionMember.create({
+            path: { token: documentId },
+            params: { type: "docx", need_notification: false },
+            data: {
+              member_type: "openid",
+              member_id: ownerId,
+              perm: "view",
+              type: "user",
+            },
+          }),
+        );
+        if (
+          shared.data?.member?.member_id !== ownerId ||
+          !["view", "edit", "full_access"].includes(shared.data.member.perm)
+        )
+          throw failure("share-document", "MISSING_RECEIPT");
+      }
+      stage = "metadata";
+      const metadata = await this.call("document-metadata", () =>
+        this.client.drive.meta.batchQuery({
+          data: {
+            request_docs: [{ doc_token: documentId, doc_type: "docx" }],
+            with_url: true,
+          },
+          params: { user_id_type: "open_id" },
+        }),
+      );
+      const rawUrl = metadata.data?.metas?.find(
+        (meta) => meta.doc_token === documentId,
+      )?.url;
+      let url;
+      try {
+        url = new URL(rawUrl);
+      } catch {
+        throw failure("document-metadata", "MISSING_RECEIPT");
+      }
+      if (
+        url.protocol !== "https:" ||
+        !/(^|\.)(feishu\.cn|larksuite\.com)$/.test(url.hostname) ||
+        url.username ||
+        url.password ||
+        url.pathname !== `/docx/${documentId}`
+      )
+        throw failure("document-metadata", "INVALID_RESPONSE");
+      return {
+        documentId,
+        url: url.href,
+        format,
+        ownerAccess: ownerId ? "granted" : "not_requested",
+      };
+    } catch (error) {
+      const known = [
+        "TIMEOUT",
+        "TRANSPORT_ERROR",
+        "INVALID_RESPONSE",
+        "MISSING_RECEIPT",
+        "CAPABILITY_UNAVAILABLE",
+        "INVALID_INPUT",
+      ];
+      const code =
+        known.includes(error?.code) || /^API_[0-9]+$/.test(error?.code ?? "")
+          ? error.code
+          : "TRANSPORT_ERROR";
+      const safe = failure("publish-document", code);
+      safe.stage = stage;
+      if (documentId) safe.documentId = documentId;
+      // Creating a doc has no server idempotency key. The caller must persist
+      // this failure and must not automatically rerun publication after creation.
+      safe.creationAttempted = [
+        "create",
+        "write",
+        "share",
+        "metadata",
+      ].includes(stage);
+      throw safe;
+    }
   }
   async sendCard({ card, ...options }) {
     if (!card || typeof card !== "object")

@@ -1,0 +1,17 @@
+# Readable and idempotent report delivery
+
+User explicitly requested Feishu cloud documents for reports and reports duplicated PDFs/broken raw Markdown.
+
+- Publish reports through the owning project bot as cloud documents, with a short chat link. Verify actual docx API permission and owner access; if unavailable, show a concrete blocker rather than silently replace the requested format.
+- Format ordinary Markdown for Feishu chat deterministically, preserving content, numbers, links and code; tables use mobile-readable rows rather than raw pipes.
+- Add project/recipient/target-scoped delivery keys. Repeated keys return the original state (including uncertain); no blind re-upload. For unkeyed same-name files sent recently, suppress exact duplicates and reject changed-content ambiguity unless the caller supplies an explicit new version key.
+- Correlate Pi transport with the exact delivery ID and report preference, keeping its business persona. Reports explicitly published for that delivery suppress automatic full-final mirroring.
+- Tests cover formatting, dedupe states, recipient isolation, docx API payloads, owner access and partial failures. Deliver the corrected existing ri report once after live verification.
+
+## Implementation status
+
+Runtime/CLI integration is implemented locally: durable document publication, project report policy, scoped publication/attachment dedupe, short chat links, safe partial-failure state and the minimal Pi transport footer. Ordinary Markdown uses deterministic readable formatting; unsupported cloud blocks use a disclosed readable plain-text document fallback. Local image references are retained as text, not embedded or uploaded.
+
+TDD covers document routing, concurrency, changed-content keys, restart/uncertainty, original target/recipient scope, input safety, native report policy and explicit reply suppression. Formatter review regressions cover URL bytes and indented code. Actual deployment, current bot permissions, cloud owner access and delivery of the existing ri report remain pending live validation by the coordinating agent. No live Orca, Feishu API or ri work was performed in this implementation task.
+
+Local validation: `npm run check` passed; `npm test` passed all 203 tests with zero failures. This evidence covers local behavior only; cloud owner access is not yet live-verified.

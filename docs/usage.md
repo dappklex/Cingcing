@@ -36,6 +36,8 @@ JSON
 | 文字     | `{"action":"send","text":"进展","urgency":"normal"}`                                                                                                                          | 主动进展；`urgent` 仅用于紧急事项                                            |
 | 图片     | `{"action":"send-image","path":"/absolute/project/screenshot.png","replyTo":"<delivery-id>"}`                                                                                 | PNG/JPEG/GIF/WebP，最多 10 MB                                                |
 | 文件     | `{"action":"send-file","path":"/absolute/project/report.pdf","replyTo":"<delivery-id>"}`                                                                                      | 最多 20 MiB                                                                  |
+| 云文档   | `{"action":"publish-document","path":"/absolute/project/report.md","title":"每周报告","replyTo":"<delivery-id>","deliveryKey":"weekly-2026-11-11"}`                           | 创建文档、授予 owner 查看权限，成功后在原聊天发标题与链接                    |
+| 报告格式 | `{"action":"report-policy","mode":"document"}`                                                                                                                                | 项目级报告偏好；也支持 chat；仅保存策略，不自动外发                          |
 | 决策     | `{"action":"decide","title":"选择方案","context":"背景","recommendation":"建议选 A","options":[{"id":"a","label":"方案 A"},{"id":"b","label":"方案 B"}],"expiresInHours":72}` | 发出选择卡片                                                                 |
 | 历史     | `{"action":"history","query":"关键词","limit":50}`                                                                                                                            | 新到旧，limit 为 1–100；返回 nextBefore 后用 beforeId 翻页，保持查询条件相同 |
 | 策略     | `{"action":"policy","profile":"routine","checkMinutes":360,"reportMinutes":10080,"remindMinutes":10080,"snoozeMinutes":0}`                                                    | 持久化间隔；0 取消暂缓；不因此自动外发                                       |
@@ -51,4 +53,16 @@ JSON
 
 负责人应使用 `send` 和 `replyTo` 明确交付。原生同步每 10 秒读取明确绑定的受支持会话，对可证明对应飞书输入、已经完成的回合补转最终文字；Codex 也同步原生异步问题。快速启动下一轮后可能无法找回上一轮最终文字，所以不能以终端已有回答推断飞书已送达。Claude Code、Pi 只在可确认完成证据时补转最终文字；不是完整终端日志转发。
 
-云文档发布尚在开发，当前没有可调用的 `publish-document` 动作。`send-file` 可以上传已生成的项目内文件，但不会创建飞书云文档或自动授权文档协作者。
+## 报告与重复交付
+
+`publish-document` 读取本项目或实时识别的子工作区内的 UTF-8 Markdown 文件，拒绝凭证路径、无效 UTF-8、空内容和超过 200,000 字符的内容；标题最多 800 字符。入队时保存原文快照，排队期间修改或移除文件不会改变待发报告。文档由本项目机器人创建，授予本项目 owner 查看权限，取得真实 URL 后才在原聊天发简短标题与链接。私信、群聊和原终端目标沿 `replyTo` 固定，不跟随当前 UI 焦点或后续会话切换；主动发布也可使用白名单 `chatId`。
+
+优先使用飞书 Markdown 转换及云文档块写入；转换能力不可用或含不支持的块时，改为可读的纯文本文档，聊天链接会注明「纯文本」。标题、表格、强调和链接会整理为可读文字，数值、URL 和代码保留。图片引用保留为文字引用，项目内图片不会自动上传嵌入。创建、写入、授权或链接发送失败不会改发 PDF，也不会宣布文档已交付。
+
+`deliveryKey` 最多 200 字符，表示同一次逻辑交付，作用域限定为项目、接收人和原终端目标。重复键返回原记录的 queued/sending/sent/uncertain 状态；即使内容或标题变化也不会重新发布，并返回 `contentChanged`。文档省略键时按 `replyTo` 去重，无 `replyTo` 则按标题和内容稳定去重。修订报告需明确使用新键；同一次输入显式发布的文档会抑制原生最终答复再次全文转发，结果不明时也一样。
+
+图片与文件同样支持 `deliveryKey`。未指定键时，同一来源交付和目标最近 10 分钟内的同名同内容附件只发一次；同名内容变化会拒绝，需为修订版提供新键。并发请求也只入队一次。发送中的记录在重启后变为 uncertain；系统不会自动重建文档或重传结果不明的附件。文档回执先持久化，再发送聊天链接；若链接结果不明，已有文档 ID、URL 和格式仍保留以供核查。
+
+`report-policy` 将 `reportFormat` 保存为项目顶层字段，默认 `chat`。只有明确设为 `document` 才会把可确认对应输入的原生 Markdown 报告（表格，或超过 2,000 字符且有标题）自动发布为文档；普通文字仍按聊天回复。建议报告生成器直接调用 `publish-document` 并带上本条交付 ID。策略设置本身不会发送消息，也不会补发旧报告。
+
+Pi 收到原始业务输入及最小传输附注，附注仅包含本条交付 ID、本项目 CLI 和连接文件、报告格式与发送参数；不注入项目负责人人设或历史。业务回复无需提及这些配置。补收消息仍带原发送时间，原生最终回复按实际投递的完整输入精确匹配。
