@@ -2921,3 +2921,105 @@ test("an ambiguous resumed document link retains the receipt and is never sent o
   assert.equal(links, 1);
   assert.equal(f.publications.length, 1);
 });
+
+test("inspect-document is read-only and uses only the saved project document ID and current owner", async (t) => {
+  const f = await sharingDeniedDocument(t);
+  const before = f.store.snapshot();
+  const disk = await readFile(join(f.dir, "state.json"), "utf8");
+  const c = f.runtime.connections.get("p1");
+  c.inspectDocument = async (args) => {
+    assert.deepEqual(args, { documentId: "doc-1", ownerId: "ou_owner" });
+    return {
+      ownerAccess: { stage: "members", status: "verified", permission: "view" },
+      scopes: { stage: "scopes", status: "available", items: [] },
+      metadata: {
+        stage: "metadata",
+        status: "available",
+        url: documentReceipt.url,
+      },
+    };
+  };
+  const result = await f.runtime.agentAction("p1", {
+    action: "inspect-document",
+    messageId: f.partial.id,
+    documentId: "unrelated-file",
+    ownerId: "foreign",
+  });
+  assert.equal(result.messageId, f.partial.id);
+  assert.equal(result.documentId, "doc-1");
+  assert.equal(result.ownerAccess.status, "verified");
+  assert.deepEqual(f.store.snapshot(), before);
+  assert.equal(await readFile(join(f.dir, "state.json"), "utf8"), disk);
+  assert.equal(f.publications.length, 1);
+  assert.equal(f.finishes.length, 0);
+  assert.equal(f.sent.length, 0);
+});
+
+test("inspect-document rejects foreign project file messages and mismatched owner without any lookup", async (t) => {
+  const f = await sharingDeniedDocument(t);
+  const original = f.store
+    .snapshot()
+    .messages.find((m) => m.id === f.partial.id);
+  let lookups = 0;
+  f.runtime.connections.get("p1").inspectDocument = async () => {
+    lookups++;
+    return {};
+  };
+  for (const fields of [
+    { projectId: "foreign" },
+    { kind: "file" },
+    { direction: "inbound" },
+    { ownerId: "ou_other" },
+    { documentId: "../escape" },
+    { documentId: "" },
+  ]) {
+    await f.store.transact((s) =>
+      Object.assign(
+        s.messages.find((m) => m.id === original.id),
+        original,
+        fields,
+      ),
+    );
+    const before = f.store.snapshot();
+    await assert.rejects(
+      f.runtime.agentAction("p1", {
+        action: "inspect-document",
+        messageId: original.id,
+      }),
+      /文档|owner/,
+    );
+    assert.deepEqual(f.store.snapshot(), before);
+  }
+  assert.equal(lookups, 0);
+  assert.equal(f.finishes.length, 0);
+  assert.equal(f.sent.length, 0);
+});
+
+test("inspect-document discards owner evidence if the project owner changes during read-only lookups", async (t) => {
+  const f = await sharingDeniedDocument(t);
+  let release, entered;
+  const started = new Promise((r) => {
+    entered = r;
+  });
+  f.runtime.connections.get("p1").inspectDocument = async () => {
+    entered();
+    await new Promise((r) => {
+      release = r;
+    });
+    return {
+      ownerAccess: { stage: "members", status: "verified", permission: "view" },
+    };
+  };
+  const inspecting = f.runtime.agentAction("p1", {
+    action: "inspect-document",
+    messageId: f.partial.id,
+  });
+  await started;
+  await f.store.transact((s) => {
+    s.projects[0].ownerId = "ou_rebound";
+  });
+  release();
+  await assert.rejects(inspecting, /owner/);
+  assert.equal(f.finishes.length, 0);
+  assert.equal(f.sent.length, 0);
+});

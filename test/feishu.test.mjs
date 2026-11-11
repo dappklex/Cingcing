@@ -1193,3 +1193,281 @@ test("metadata-only document completion skips confirmed sharing and preserves sa
     );
   assert.equal(calls.length, 1);
 });
+
+test("existing exact-owner collaborator proof skips redundant sharing and never calls auth", async () => {
+  for (const permission of ["view", "edit", "full_access"]) {
+    const { c, calls } = documentBoundary();
+    c.client.drive.permissionMember.list = async (payload) => {
+      calls.push(["members", payload]);
+      return {
+        code: 0,
+        data: {
+          items: [
+            {
+              member_type: "openid",
+              member_id: "owner",
+              perm: permission,
+              type: "user",
+            },
+          ],
+        },
+      };
+    };
+    c.client.drive.permissionMember.create = async () => {
+      throw Error("redundant sharing");
+    };
+    c.client.drive.permissionMember.auth = async () => {
+      throw Error("app auth is not owner proof");
+    };
+    const result = await c.finishDocument({
+      documentId: "doc_test",
+      ownerId: "owner",
+      format: "rich_text",
+    });
+    assert.equal(result.ownerAccess, "granted");
+    assert.deepEqual(
+      calls.map(([kind]) => kind),
+      ["members", "metadata"],
+    );
+    assert.deepEqual(calls[0][1], {
+      path: { token: "doc_test" },
+      params: { type: "docx" },
+    });
+  }
+});
+
+test("collaborator rows for another owner or another identity type never authorize skipping share", async () => {
+  for (const member of [
+    { member_type: "openid", member_id: "other-owner", perm: "view" },
+    { member_type: "userid", member_id: "owner", perm: "edit" },
+    { member_type: "openid", member_id: "owner", perm: "view", type: "chat" },
+  ]) {
+    const { c, calls } = documentBoundary();
+    c.client.drive.permissionMember.list = async () => ({
+      code: 0,
+      data: { items: [member] },
+    });
+    c.client.drive.permissionMember.create = async () => {
+      calls.push(["share"]);
+      return { code: 99991672 };
+    };
+    await assert.rejects(
+      c.finishDocument({ documentId: "doc_test", ownerId: "owner" }),
+      (e) => e.code === "API_99991672" && e.stage === "share",
+    );
+    assert.deepEqual(
+      calls.map(([kind]) => kind),
+      ["share"],
+    );
+  }
+});
+
+test("document inspector returns only relevant scope rows exact-owner proof and validated metadata without mutations", async () => {
+  const { c, calls } = documentBoundary();
+  c.client.application = {
+    scope: {
+      list: async (payload) => {
+        calls.push(["scopes", payload]);
+        return {
+          code: 0,
+          data: {
+            scopes: [
+              {
+                scope_name: "docx:document:create",
+                grant_status: 1,
+                scope_type: "tenant",
+              },
+              {
+                scope_name: "docs:permission.member:retrieve",
+                grant_status: 2,
+                scope_type: "tenant",
+              },
+              { scope_name: "im:message:send_as_bot", grant_status: 1 },
+              { scope_name: "contact:user:readonly", grant_status: 1 },
+            ],
+          },
+        };
+      },
+    },
+  };
+  c.client.drive.permissionMember.list = async (payload) => {
+    calls.push(["members", payload]);
+    return {
+      code: 0,
+      data: {
+        items: [
+          {
+            member_type: "openid",
+            member_id: "other-owner-private",
+            perm: "full_access",
+            name: "Private name",
+          },
+          {
+            member_type: "openid",
+            member_id: "owner",
+            perm: "view",
+            type: "user",
+          },
+        ],
+      },
+    };
+  };
+  const result = await c.inspectDocument({
+    documentId: "doc_test",
+    ownerId: "owner",
+  });
+  assert.deepEqual(result.scopes, {
+    stage: "scopes",
+    status: "available",
+    items: [
+      { name: "docx:document:create", grantStatus: 1, type: "tenant" },
+      {
+        name: "docs:permission.member:retrieve",
+        grantStatus: 2,
+        type: "tenant",
+      },
+    ],
+  });
+  assert.deepEqual(result.ownerAccess, {
+    stage: "members",
+    status: "verified",
+    permission: "view",
+  });
+  assert.deepEqual(result.metadata, {
+    stage: "metadata",
+    status: "available",
+    url: "https://example.feishu.cn/docx/doc_test",
+  });
+  assert.deepEqual(calls.map(([kind]) => kind).sort(), [
+    "members",
+    "metadata",
+    "scopes",
+  ]);
+  assert.deepEqual(calls.find(([kind]) => kind === "scopes")[1], {});
+  assert.ok(!JSON.stringify(result).includes("other-owner-private"));
+  assert.ok(!JSON.stringify(result).includes("Private name"));
+  assert.ok(!JSON.stringify(result).includes("contact:user"));
+});
+
+test("denied absent and malformed collaborator inspection stay unknown rather than claiming no access", async () => {
+  for (const response of [
+    { code: 99991672, msg: "TOKEN secret" },
+    { code: 0, data: {} },
+  ]) {
+    const { c, calls } = documentBoundary();
+    c.client.drive.permissionMember.list = async () => response;
+    const diagnostic = await c.inspectDocument({
+      documentId: "doc_test",
+      ownerId: "owner",
+    });
+    assert.equal(diagnostic.ownerAccess.status, "unknown");
+    assert.ok(
+      ["API_99991672", "INVALID_RESPONSE"].includes(
+        diagnostic.ownerAccess.code,
+      ),
+    );
+    assert.ok(!JSON.stringify(diagnostic).includes("TOKEN"));
+    assert.equal(diagnostic.metadata.status, "available");
+    calls.length = 0;
+    await c.finishDocument({ documentId: "doc_test", ownerId: "owner" });
+    assert.equal(calls.filter(([kind]) => kind === "share").length, 1);
+  }
+  const { c } = documentBoundary();
+  const absent = await c.inspectDocument({
+    documentId: "doc_test",
+    ownerId: "owner",
+  });
+  assert.deepEqual(absent.ownerAccess, {
+    stage: "members",
+    status: "unknown",
+    code: "CAPABILITY_UNAVAILABLE",
+  });
+  assert.deepEqual(absent.scopes, {
+    stage: "scopes",
+    status: "unknown",
+    code: "CAPABILITY_UNAVAILABLE",
+  });
+});
+
+test("successful collaborator list without exact owner is not proof of denied access", async () => {
+  const { c } = documentBoundary();
+  c.client.drive.permissionMember.list = async () => ({
+    code: 0,
+    data: { items: [] },
+  });
+  c.client.application = {
+    scope: {
+      list: async () => {
+        throw Object.assign(Error("Authorization Bearer secret"), {
+          code: "SECRET_RAW_CODE",
+        });
+      },
+    },
+  };
+  c.client.drive.meta.batchQuery = async () => ({
+    code: 99991672,
+    msg: "private token",
+  });
+  const result = await c.inspectDocument({
+    documentId: "doc_test",
+    ownerId: "owner",
+  });
+  assert.deepEqual(result.ownerAccess, {
+    stage: "members",
+    status: "not_listed",
+  });
+  assert.deepEqual(result.scopes, {
+    stage: "scopes",
+    status: "unknown",
+    code: "TRANSPORT_ERROR",
+  });
+  assert.deepEqual(result.metadata, {
+    stage: "metadata",
+    status: "unknown",
+    code: "API_99991672",
+  });
+  assert.ok(!JSON.stringify(result).includes("secret"));
+  for (const fields of [{ documentId: "../file" }, { ownerId: "" }])
+    await assert.rejects(
+      c.inspectDocument({
+        documentId: "doc_test",
+        ownerId: "owner",
+        ...fields,
+      }),
+      (e) => e.code === "INVALID_INPUT",
+    );
+});
+
+test("malformed collaborator identity and type rows report unknown instead of not_listed", async () => {
+  for (const fields of [
+    { type: 42 },
+    { member_type: "bogus" },
+    { member_id: "" },
+    { member_id: "   " },
+    { type: "bogus" },
+  ]) {
+    const { c } = documentBoundary();
+    c.client.drive.permissionMember.list = async () => ({
+      code: 0,
+      data: {
+        items: [
+          {
+            member_type: "openid",
+            member_id: "owner",
+            perm: "view",
+            ...fields,
+          },
+        ],
+      },
+    });
+    const result = await c.inspectDocument({
+      documentId: "doc_test",
+      ownerId: "owner",
+    });
+    assert.deepEqual(result.ownerAccess, {
+      stage: "members",
+      status: "unknown",
+      code: "INVALID_RESPONSE",
+    });
+  }
+});

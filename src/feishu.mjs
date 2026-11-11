@@ -66,6 +66,36 @@ function documentFailure(error, stage, documentId, format) {
   return safe;
 }
 
+// Report only the document capabilities this transport uses; never expose unrelated app grants.
+const documentScopeNames = new Set([
+  "docx:document:create",
+  "docx:document:write_only",
+  "docx:document.block:convert",
+  "docs:permission.member:create",
+  "docs:permission.member:retrieve",
+  "drive:drive.metadata:readonly",
+]);
+async function documentDiagnostic(stage, lookup) {
+  try {
+    return { stage, ...(await lookup()) };
+  } catch (error) {
+    return {
+      stage,
+      status: "unknown",
+      code: documentFailure(error, stage).code,
+    };
+  }
+}
+function validateDocumentIdentity(documentId, ownerId) {
+  if (
+    typeof documentId !== "string" ||
+    !/^[a-zA-Z0-9_-]{1,256}$/.test(documentId) ||
+    typeof ownerId !== "string" ||
+    !ownerId.trim()
+  )
+    throw failure("inspect-document", "INVALID_INPUT");
+}
+
 function documentBatches(data) {
   const roots = data?.first_level_block_ids,
     blocks = data?.blocks;
@@ -539,64 +569,163 @@ export class FeishuConnection {
     try {
       if (startStage === "share" && ownerId) {
         stage = "share";
-        if (typeof this.client.drive?.permissionMember?.create !== "function")
-          throw failure("finish-document", "CAPABILITY_UNAVAILABLE");
-        const shared = await this.call("share-document", () =>
-          this.client.drive.permissionMember.create({
-            path: { token: documentId },
-            params: { type: "docx", need_notification: false },
-            data: {
-              member_type: "openid",
-              member_id: ownerId,
-              perm: "view",
-              type: "user",
-            },
-          }),
-        );
-        if (
-          shared.data?.member?.member_id !== ownerId ||
-          !["view", "edit", "full_access"].includes(shared.data.member.perm)
-        )
-          throw failure("share-document", "MISSING_RECEIPT");
+        const access = await this.documentOwnerAccess(documentId, ownerId);
+        if (access.status !== "verified") {
+          if (typeof this.client.drive?.permissionMember?.create !== "function")
+            throw failure("finish-document", "CAPABILITY_UNAVAILABLE");
+          const shared = await this.call("share-document", () =>
+            this.client.drive.permissionMember.create({
+              path: { token: documentId },
+              params: { type: "docx", need_notification: false },
+              data: {
+                member_type: "openid",
+                member_id: ownerId,
+                perm: "view",
+                type: "user",
+              },
+            }),
+          );
+          if (
+            shared.data?.member?.member_id !== ownerId ||
+            !["view", "edit", "full_access"].includes(shared.data.member.perm)
+          )
+            throw failure("share-document", "MISSING_RECEIPT");
+        }
       }
       stage = "metadata";
-      if (typeof this.client.drive?.meta?.batchQuery !== "function")
-        throw failure("finish-document", "CAPABILITY_UNAVAILABLE");
-      const metadata = await this.call("document-metadata", () =>
-        this.client.drive.meta.batchQuery({
-          data: {
-            request_docs: [{ doc_token: documentId, doc_type: "docx" }],
-            with_url: true,
-          },
-          params: { user_id_type: "open_id" },
-        }),
-      );
-      const rawUrl = metadata.data?.metas?.find(
-        (meta) => meta.doc_token === documentId,
-      )?.url;
-      let url;
-      try {
-        url = new URL(rawUrl);
-      } catch {
-        throw failure("document-metadata", "MISSING_RECEIPT");
-      }
-      if (
-        url.protocol !== "https:" ||
-        !/(^|\.)(feishu\.cn|larksuite\.com)$/.test(url.hostname) ||
-        url.username ||
-        url.password ||
-        url.pathname !== `/docx/${documentId}`
-      )
-        throw failure("document-metadata", "INVALID_RESPONSE");
+      const url = await this.documentMetadata(documentId);
       return {
         documentId,
-        url: url.href,
+        url,
         format,
         ownerAccess: ownerId ? "granted" : "not_requested",
       };
     } catch (error) {
       throw documentFailure(error, stage, documentId, format);
     }
+  }
+  async documentOwnerAccess(documentId, ownerId) {
+    return documentDiagnostic("members", async () => {
+      if (typeof this.client.drive?.permissionMember?.list !== "function")
+        throw failure("document-members", "CAPABILITY_UNAVAILABLE");
+      const result = await this.call("document-members", () =>
+        this.client.drive.permissionMember.list({
+          path: { token: documentId },
+          params: { type: "docx" },
+        }),
+      );
+      const items = result.data?.items;
+      if (
+        !Array.isArray(items) ||
+        items.length > 10000 ||
+        items.some(
+          (m) =>
+            !m ||
+            ![
+              "email",
+              "openid",
+              "unionid",
+              "openchat",
+              "opendepartmentid",
+              "userid",
+              "groupid",
+              "wikispaceid",
+              "appid",
+            ].includes(m.member_type) ||
+            typeof m.member_id !== "string" ||
+            !m.member_id.trim() ||
+            (m.type !== undefined &&
+              ![
+                "user",
+                "chat",
+                "department",
+                "group",
+                "wiki_space_member",
+                "wiki_space_viewer",
+                "wiki_space_editor",
+              ].includes(m.type)) ||
+            !["view", "edit", "full_access"].includes(m.perm),
+        )
+      )
+        throw failure("document-members", "INVALID_RESPONSE");
+      const owner = items.find(
+        (m) =>
+          m.member_type === "openid" &&
+          m.member_id === ownerId &&
+          (m.type === undefined || m.type === "user"),
+      );
+      return owner
+        ? { status: "verified", permission: owner.perm }
+        : { status: "not_listed" };
+    });
+  }
+  async documentMetadata(documentId) {
+    if (typeof this.client.drive?.meta?.batchQuery !== "function")
+      throw failure("document-metadata", "CAPABILITY_UNAVAILABLE");
+    const metadata = await this.call("document-metadata", () =>
+      this.client.drive.meta.batchQuery({
+        data: {
+          request_docs: [{ doc_token: documentId, doc_type: "docx" }],
+          with_url: true,
+        },
+        params: { user_id_type: "open_id" },
+      }),
+    );
+    const rawUrl = metadata.data?.metas?.find(
+      (meta) => meta.doc_token === documentId,
+    )?.url;
+    let url;
+    try {
+      url = new URL(rawUrl);
+    } catch {
+      throw failure("document-metadata", "MISSING_RECEIPT");
+    }
+    if (
+      url.protocol !== "https:" ||
+      !/(^|\.)(feishu\.cn|larksuite\.com)$/.test(url.hostname) ||
+      url.username ||
+      url.password ||
+      url.pathname !== `/docx/${documentId}`
+    )
+      throw failure("document-metadata", "INVALID_RESPONSE");
+    return url.href;
+  }
+  async inspectDocument({ documentId, ownerId }) {
+    validateDocumentIdentity(documentId, ownerId);
+    const [scopes, ownerAccess, metadata] = await Promise.all([
+      documentDiagnostic("scopes", async () => {
+        if (typeof this.client.application?.scope?.list !== "function")
+          throw failure("document-scopes", "CAPABILITY_UNAVAILABLE");
+        const result = await this.call("document-scopes", () =>
+          this.client.application.scope.list({}),
+        );
+        const rows = result.data?.scopes;
+        if (!Array.isArray(rows) || rows.length > 10000)
+          throw failure("document-scopes", "INVALID_RESPONSE");
+        const items = rows
+          .filter((r) => documentScopeNames.has(r?.scope_name))
+          .map((r) => {
+            if (
+              !Number.isInteger(r.grant_status) ||
+              (r.scope_type !== undefined &&
+                !["tenant", "user"].includes(r.scope_type))
+            )
+              throw failure("document-scopes", "INVALID_RESPONSE");
+            return {
+              name: r.scope_name,
+              grantStatus: r.grant_status,
+              ...(r.scope_type ? { type: r.scope_type } : {}),
+            };
+          });
+        return { status: "available", items };
+      }),
+      this.documentOwnerAccess(documentId, ownerId),
+      documentDiagnostic("metadata", async () => ({
+        status: "available",
+        url: await this.documentMetadata(documentId),
+      })),
+    ]);
+    return { scopes, ownerAccess, metadata };
   }
   async sendCard({ card, ...options }) {
     if (!card || typeof card !== "object")

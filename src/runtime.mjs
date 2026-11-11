@@ -1100,6 +1100,41 @@ export class Runtime {
         decisions: snapshot.decisions.filter((d) => d.projectId === id),
       };
     }
+    if (input.action === "inspect-document") {
+      const messageId = nonempty(input.messageId, "文档消息 ID", 200);
+      const message = this.store
+        .snapshot()
+        .messages.find(
+          (m) =>
+            m.id === messageId &&
+            m.projectId === id &&
+            m.direction === "outbound" &&
+            m.kind === "document",
+        );
+      if (!message) throw new Error("找不到本项目的出站文档消息。");
+      if (message.ownerId !== p.ownerId)
+        throw new Error("文档 owner 已变化，不能检查。");
+      const documentId = message.documentId ?? message.document?.documentId;
+      if (
+        typeof documentId !== "string" ||
+        !/^[a-zA-Z0-9_-]{1,256}$/.test(documentId) ||
+        (message.documentId &&
+          message.document?.documentId &&
+          message.documentId !== message.document.documentId)
+      )
+        throw new Error("文档没有可验证的已保存 ID。");
+      const c = this.connections.get(id);
+      if (!c || typeof c.inspectDocument !== "function")
+        throw new Error("文档检查连接不可用。");
+      const result = await c.inspectDocument({
+        documentId,
+        ownerId: message.ownerId,
+      });
+      this.assertOpen();
+      if (this.project(id).ownerId !== message.ownerId)
+        throw new Error("检查期间文档 owner 已变化，丢弃旧证据。");
+      return { messageId, documentId, ...result };
+    }
     if (p.status !== "active") throw new Error("项目已暂停或归档。");
     if (input.action === "resume-document") {
       const messageId = nonempty(input.messageId, "文档消息 ID", 200);

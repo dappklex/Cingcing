@@ -36,7 +36,8 @@ JSON
 | 文字         | `{"action":"send","text":"进展","urgency":"normal"}`                                                                                                                          | 主动进展；`urgent` 仅用于紧急事项                                            |
 | 图片         | `{"action":"send-image","path":"/absolute/project/screenshot.png","replyTo":"<delivery-id>"}`                                                                                 | PNG/JPEG/GIF/WebP，最多 10 MB                                                |
 | 文件         | `{"action":"send-file","path":"/absolute/project/report.pdf","replyTo":"<delivery-id>"}`                                                                                      | 最多 20 MiB                                                                  |
-| 云文档       | `{"action":"publish-document","path":"/absolute/project/report.md","title":"每周报告","replyTo":"<delivery-id>","deliveryKey":"weekly-2026-11-11"}`                           | 创建文档、授予 owner 查看权限，成功后在原聊天发标题与链接                    |
+| 云文档       | `{"action":"publish-document","path":"/absolute/project/report.md","title":"每周报告","replyTo":"<delivery-id>","deliveryKey":"weekly-2026-11-11"}`                           | 创建文档、确认或授予 owner 查看权限，成功后在原聊天发标题与链接              |
+| 检查已有文档 | `{"action":"inspect-document","messageId":"<outbound-document-message-id>"}`                                                                                                  | 只读检查相关权限、精确 owner 协作者证据和文档 URL；不创建、分享或发链接      |
 | 完成已有文档 | `{"action":"resume-document","messageId":"<outbound-document-message-id>"}`                                                                                                   | 仅手动完成明确因分享/元数据权限被拒绝的已有文档；不会重新创建或写入          |
 | 报告格式     | `{"action":"report-policy","mode":"document"}`                                                                                                                                | 项目级报告偏好；也支持 chat；仅保存策略，不自动外发                          |
 | 决策         | `{"action":"decide","title":"选择方案","context":"背景","recommendation":"建议选 A","options":[{"id":"a","label":"方案 A"},{"id":"b","label":"方案 B"}],"expiresInHours":72}` | 发出选择卡片                                                                 |
@@ -56,7 +57,7 @@ JSON
 
 ## 报告与重复交付
 
-`publish-document` 读取本项目或实时识别的子工作区内的 UTF-8 Markdown 文件，拒绝凭证路径、无效 UTF-8、空内容和超过 200,000 字符的内容；标题最多 800 字符。入队时保存原文快照，排队期间修改或移除文件不会改变待发报告。文档由本项目机器人创建，授予本项目 owner 查看权限，取得真实 URL 后才在原聊天发简短标题与链接。私信、群聊和原终端目标沿 `replyTo` 固定，不跟随当前 UI 焦点或后续会话切换；主动发布也可使用白名单 `chatId`。
+`publish-document` 读取本项目或实时识别的子工作区内的 UTF-8 Markdown 文件，拒绝凭证路径、无效 UTF-8、空内容和超过 200,000 字符的内容；标题最多 800 字符。入队时保存原文快照，排队期间修改或移除文件不会改变待发报告。文档由本项目机器人创建，先确认已有精确 owner 协作者权限，必要时授予查看权限，取得真实 URL 后才在原聊天发简短标题与链接。私信、群聊和原终端目标沿 `replyTo` 固定，不跟随当前 UI 焦点或后续会话切换；主动发布也可使用白名单 `chatId`。
 
 优先使用飞书 Markdown 转换及云文档块写入；转换能力不可用或含不支持的块时，改为可读的纯文本文档，聊天链接会注明「纯文本」。标题、表格、强调和链接会整理为可读文字，数值、URL 和代码保留。图片引用保留为文字引用，项目内图片不会自动上传嵌入。创建、写入、授权或链接发送失败不会改发 PDF，也不会宣布文档已交付。
 
@@ -70,8 +71,16 @@ Pi 收到原始业务输入及最小传输附注，附注仅包含本条交付 I
 
 ### 已写完文档的手动完成
 
-若 `publish-document` 已写完正文，但在 `share` 或 `metadata` 阶段返回明确权限拒绝 `API_99991672`，先检查并在明确授权后补足相应应用权限，再用原出站文档消息的 ID 调用 `resume-document`。它只允许本项目中状态为 uncertain、保留文档 ID 且确认已尝试创建的记录；owner、原终端目标和原聊天授权必须仍匹配。其他错误、创建/写入阶段失败、超时、未知结果及只有链接结果不明的记录都不能使用此动作。不要通过换键重新发布来完成同一份报告。
+若 `publish-document` 已写完正文，但在 `share` 或 `metadata` 阶段返回明确权限拒绝 `API_99991672`，先用 `inspect-document` 检查实际证据；分享接口被拒绝不等于 owner 无法阅读。仅在确实需要新增权限且获得明确授权后补足，再用原出站文档消息的 ID 调用 `resume-document`。它只允许本项目中状态为 uncertain、保留文档 ID 且确认已尝试创建的记录；owner、原终端目标和原聊天授权必须仍匹配。其他错误、创建/写入阶段失败、超时、未知结果及只有链接结果不明的记录都不能使用此动作。不要通过换键重新发布来完成同一份报告。
 
-此动作只完成已保存文档 ID 的 owner 分享和 URL 元数据读取；若此前分享已确认而只缺元数据，跳过分享。它不会调用转换、创建或正文写入。成功回执先持久化，再以原消息 UUID 向原聊天发送短链接。旧记录没有格式证据时保守标注纯文本；新失败记录会保存已知格式。
+此动作只完成已保存文档 ID 的 owner 访问确认和 URL 元数据读取；分享前若协作者列表提供精确 owner open_id 且有 view/edit/full_access 的证据，会跳过冗余分享。列表不可用、被拒绝或结果未知时不宣称已有访问，保留原分享路径；若此前分享已确认而只缺元数据，跳过分享。它不会调用转换、创建或正文写入。成功回执先持久化，再以原消息 UUID 向原聊天发送短链接。旧记录没有格式证据时保守标注纯文本；新失败记录会保存已知格式。
 
 每条记录只能取得一次持久化的手动完成名额。并发或重复调用返回原状态，不重复执行；重启会把尚在排队或发送中的完成请求隔离为 uncertain，不自动继续。完成请求再次失败后也不会重放，需人工核查。此动作不是通用 uncertain 重试入口，也不会重发结果不明的聊天链接。
+
+### 只读检查已有文档
+
+`inspect-document` 只接受本项目出站文档消息 ID，使用已保存的文档 ID 和仍匹配的 owner；不接受调用方替换文件 ID 或 owner。动作不会修改持久化状态，不创建、写入、分享文档，也不发送聊天消息。成功发布记录和部分完成记录均可检查。
+
+返回三组独立诊断：`scopes` 仅包含本传输使用的文档能力及原始数字 `grantStatus`（不返回通讯录等无关权限，也不据此自动授权）；`ownerAccess` 仅说明精确 owner 的协作者证据；`metadata` 仅返回经过验证的现有文档 URL。每组包含固定 `stage`，查询失败时返回 `unknown` 和安全错误码，不输出原始上游错误、凭证、其他协作者 ID 或姓名。
+
+`ownerAccess.status=verified` 表示列表中有匹配的 openid 用户并具备 view/edit/full_access；`not_listed` 只表示成功列表中未找到该精确证据，不代表无法通过其他授权阅读；列表缺失、权限拒绝或格式错误则为 `unknown`。不使用应用自身的 `auth()` 结果替代 owner 访问证据。检查不会扩大权限，也不会自动调用手动完成动作。
