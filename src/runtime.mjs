@@ -1465,7 +1465,10 @@ export class Runtime {
                       (Number.isFinite(d.startedAt) &&
                         Number.isFinite(d.updatedAt) &&
                         completion.userTimestamp >= d.startedAt &&
-                        completion.userTimestamp <= d.updatedAt)) &&
+                        // Terminal acceptance can precede the provider's async
+                        // journal append. Keep a small bounded grace, retaining
+                        // exact target/text and unique-occurrence checks.
+                        completion.userTimestamp <= d.updatedAt + 2000)) &&
                     !d.contextReset,
                 );
                 const origin = candidates.length === 1 ? candidates[0] : null;

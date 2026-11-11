@@ -2103,3 +2103,32 @@ test("project images and files upload through the original reply chat without st
     }),
   );
 });
+
+test("Pi journal rows may appear shortly after the terminal acceptance receipt", async (t) => {
+  const f = await fixture(t);
+  await setChild(f, "pi");
+  await f.runtime.incoming("p1", chatEvent("pi-late-journal", "查询", "dm"));
+  const d = f.store.snapshot().deliveries.at(-1);
+  f.runtime.native = {
+    read: async (p) => ({
+      ...nativeSnapshot([]),
+      identity: p.terminalHandle,
+      completions:
+        p.targetId === "child"
+          ? [
+              {
+                id: "late-journal-final",
+                text: "已完成",
+                userText: d.text,
+                userId: "persisted-user",
+                userTimestamp: d.updatedAt + 2,
+                timestamp: d.updatedAt + 1000,
+              },
+            ]
+          : [],
+    }),
+  };
+  await f.runtime.syncNative();
+  assert.equal(f.sent.at(-1).receiveId, "dm");
+  assert.match(f.sent.at(-1).text, /已完成/);
+});
