@@ -15,3 +15,9 @@ Runtime/CLI integration is implemented locally: durable document publication, pr
 TDD covers document routing, concurrency, changed-content keys, restart/uncertainty, original target/recipient scope, input safety, native report policy and explicit reply suppression. Formatter review regressions cover URL bytes and indented code. Actual deployment, current bot permissions, cloud owner access and delivery of the existing ri report remain pending live validation by the coordinating agent. No live Orca, Feishu API or ri work was performed in this implementation task.
 
 Local validation: `npm run check` passed; `npm test` passed all 203 tests with zero failures. This evidence covers local behavior only; cloud owner access is not yet live-verified.
+
+## Coordinated live validation
+
+The reviewed implementation was committed and deployed to the existing approved local plugin. A short Markdown-table test was sent through the owning project's bot and received a message receipt. The report policy was saved as `document`.
+
+An actual report publication reached the document-create API, which returned `API_99991672`. The app console confirmed conversion and editing scopes are present but `docx:document:create` is absent. No document ID or successful publication was received. A decision card requests explicit permission before adding that persistent app scope; no permission change or automatic publication retry was performed. Cloud rendering and owner access remain unverified pending that decision.
