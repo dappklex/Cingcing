@@ -40,3 +40,10 @@ The owner's logged-in Feishu client opened the existing report and displayed its
 A read-only app inspector confirmed create/write/convert and metadata scopes. Collaborator listing remained unknown because that API scope was unavailable. An unavailable collaborator API is not evidence that the owner lacks read access. Delivery must keep that uncertainty distinct from a verified grant, without requesting additional app scopes solely to satisfy the optional API check.
 
 During native-client verification, the coordinating agent mistakenly entered the URL through global search, triggering the client's enterprise-search assistant. This was disclosed to the user. That assistant's analysis is separate from the project agent's work; subsequent access checks use the exact chat link or an existing document tab.
+
+
+## Reconciled report and bounded panel validation
+
+The scoped follow-up was independently reviewed, committed, built and reloaded into the existing approved development plugin. Fresh full tests passed 231/231; schema/syntax, diff and local UI harness checks passed. The panel snapshot now returns a bounded display projection with authoritative full-state counts. The live response, previously rejected above the host limit, loaded successfully at roughly 180 KB. Full Store and CLI history remain unchanged.
+
+The existing report was completed once using its saved document ID. Its definite optional sharing-scope refusal remained recorded as ownerAccess=unverified, independently of the native-client reading proof above. Metadata was read successfully. Completion reused the existing confirmed short-link reply, its external message ID and original sent timestamp; it did not create or rewrite a document, send another link, or generate a PDF. The original document delivery is now recorded as sent. No extra app scopes were added.
