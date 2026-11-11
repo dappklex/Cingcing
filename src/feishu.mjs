@@ -5,6 +5,7 @@ import * as defaultSdk from "@larksuiteoapi/node-sdk";
 const quiet = { trace() {}, debug() {}, info() {}, warn() {}, error() {} };
 const scopes = [
   "im:message:send_as_bot",
+  "im:resource:upload",
   "im:message.p2p_msg:readonly",
   "im:message.group_at_msg:readonly",
   "docs:document.comment:read",
@@ -19,6 +20,20 @@ function required(value) {
   if (typeof value !== "string" || !value.trim())
     throw failure("validation", "INVALID_INPUT");
   return value;
+}
+function validateTarget({ receiveId, receiveIdType = "open_id", uuid }) {
+  required(receiveId);
+  if (
+    !["open_id", "chat_id", "user_id", "union_id", "email"].includes(
+      receiveIdType,
+    )
+  )
+    throw failure("validation", "INVALID_INPUT");
+  if (uuid) required(uuid);
+}
+function attachmentData(data, limit) {
+  if (!Buffer.isBuffer(data) || data.length === 0 || data.length > limit)
+    throw failure("validation", "INVALID_INPUT");
 }
 async function bounded(operation, fn, timeoutMs = 20_000) {
   let timer;
@@ -253,13 +268,7 @@ export class FeishuConnection {
     if (ws) await bounded("close", () => ws.close({ force: true }));
   }
   async send({ receiveId, receiveIdType = "open_id", content, msgType, uuid }) {
-    required(receiveId);
-    if (
-      !["open_id", "chat_id", "user_id", "union_id", "email"].includes(
-        receiveIdType,
-      )
-    )
-      throw failure("validation", "INVALID_INPUT");
+    validateTarget({ receiveId, receiveIdType, uuid });
     const data = {
       receive_id: receiveId,
       msg_type: msgType,
@@ -278,6 +287,56 @@ export class FeishuConnection {
   async sendText({ text, ...options }) {
     required(text);
     return this.send({ ...options, content: { text }, msgType: "text" });
+  }
+  async uploadImage({ data }) {
+    // Conservative decimal-byte caps stay within the API's documented MB limits.
+    attachmentData(data, 10_000_000);
+    const response = await this.call("upload-image", () =>
+      this.client.im.image.create({
+        data: { image_type: "message", image: data },
+      }),
+    );
+    const key = response.image_key;
+    if (typeof key !== "string" || !key.trim())
+      throw failure("upload-image", "MISSING_RECEIPT");
+    return { imageKey: key };
+  }
+  async sendImage({ data, ...options }) {
+    validateTarget(options);
+    const { imageKey } = await this.uploadImage({ data });
+    return this.send({
+      ...options,
+      msgType: "image",
+      content: { image_key: imageKey },
+    });
+  }
+  async uploadFile({ data, fileName }) {
+    attachmentData(data, 30_000_000);
+    required(fileName);
+    if (
+      Buffer.byteLength(fileName, "utf8") > 255 ||
+      /[\\/\x00-\x1f\x7f]/.test(fileName) ||
+      [".", ".."].includes(fileName)
+    )
+      throw failure("validation", "INVALID_INPUT");
+    const response = await this.call("upload-file", () =>
+      this.client.im.file.create({
+        data: { file_type: "stream", file_name: fileName, file: data },
+      }),
+    );
+    const key = response.file_key;
+    if (typeof key !== "string" || !key.trim())
+      throw failure("upload-file", "MISSING_RECEIPT");
+    return { fileKey: key };
+  }
+  async sendFile({ data, fileName, ...options }) {
+    validateTarget(options);
+    const { fileKey } = await this.uploadFile({ data, fileName });
+    return this.send({
+      ...options,
+      msgType: "file",
+      content: { file_key: fileKey },
+    });
   }
   async sendCard({ card, ...options }) {
     if (!card || typeof card !== "object")

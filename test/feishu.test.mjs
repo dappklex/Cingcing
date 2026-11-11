@@ -604,3 +604,207 @@ test("HTTP failures retain only numeric Feishu API code for permission diagnosti
     );
   }
 });
+
+test("uploads image and file buffers with SDK payloads then sends resource keys using UUID", async () => {
+  const { sdk, calls } = boundary();
+  const c = new FeishuConnection({ appId: "a", appSecret: "s", sdk });
+  const image = Buffer.from("image bytes"),
+    file = Buffer.from("file bytes");
+  c.client.im.image = {
+    create: async (payload) => {
+      calls.push(["upload-image", payload]);
+      return { image_key: "img-key" };
+    },
+  };
+  c.client.im.file = {
+    create: async (payload) => {
+      calls.push(["upload-file", payload]);
+      return { file_key: "file-key" };
+    },
+  };
+  assert.deepEqual(
+    await c.sendImage({
+      data: image,
+      receiveId: "chat",
+      receiveIdType: "chat_id",
+      uuid: "image-once",
+    }),
+    { messageId: "m-out" },
+  );
+  assert.deepEqual(calls.splice(0), [
+    ["upload-image", { data: { image_type: "message", image } }],
+    [
+      "send",
+      {
+        params: { receive_id_type: "chat_id" },
+        data: {
+          receive_id: "chat",
+          msg_type: "image",
+          content: '{"image_key":"img-key"}',
+          uuid: "image-once",
+        },
+      },
+    ],
+  ]);
+  assert.deepEqual(
+    await c.sendFile({
+      data: file,
+      fileName: "截图说明.txt",
+      receiveId: "owner",
+      uuid: "file-once",
+    }),
+    { messageId: "m-out" },
+  );
+  assert.deepEqual(calls.splice(0), [
+    [
+      "upload-file",
+      { data: { file_type: "stream", file_name: "截图说明.txt", file } },
+    ],
+    [
+      "send",
+      {
+        params: { receive_id_type: "open_id" },
+        data: {
+          receive_id: "owner",
+          msg_type: "file",
+          content: '{"file_key":"file-key"}',
+          uuid: "file-once",
+        },
+      },
+    ],
+  ]);
+});
+
+test("upload bounds accept exact limits and reject empty nonbuffer oversized payloads and unsafe filenames", async () => {
+  const { sdk } = boundary();
+  const c = new FeishuConnection({ appId: "a", appSecret: "s", sdk });
+  let uploads = 0;
+  c.client.im.image = {
+    create: async () => {
+      uploads++;
+      return { image_key: "i" };
+    },
+  };
+  c.client.im.file = {
+    create: async () => {
+      uploads++;
+      return { file_key: "f" };
+    },
+  };
+  assert.deepEqual(await c.uploadImage({ data: Buffer.alloc(10_000_000) }), {
+    imageKey: "i",
+  });
+  assert.deepEqual(
+    await c.uploadFile({
+      data: Buffer.alloc(30_000_000),
+      fileName: "report.txt",
+    }),
+    { fileKey: "f" },
+  );
+  for (const data of [
+    Buffer.alloc(0),
+    "path/to/image",
+    new Uint8Array([1]),
+    Buffer.alloc(10_000_001),
+  ])
+    await assert.rejects(
+      c.uploadImage({ data }),
+      (e) => e.code === "INVALID_INPUT",
+    );
+  for (const data of [
+    Buffer.alloc(0),
+    "path/to/file",
+    new Uint8Array([1]),
+    Buffer.alloc(30_000_001),
+  ])
+    await assert.rejects(
+      c.uploadFile({ data, fileName: "report.txt" }),
+      (e) => e.code === "INVALID_INPUT",
+    );
+  for (const fileName of [
+    "",
+    " ",
+    "../secret",
+    "dir/file",
+    "dir\\file",
+    "bad\u0000name",
+    "bad\r\nname",
+    "x".repeat(256),
+  ])
+    await assert.rejects(
+      c.uploadFile({ data: Buffer.from("x"), fileName }),
+      (e) => e.code === "INVALID_INPUT",
+    );
+  assert.equal(uploads, 2);
+});
+
+test("attachment failures are sanitized and never send without upload receipts or retry", async () => {
+  const { sdk, calls } = boundary();
+  const c = new FeishuConnection({ appId: "a", appSecret: "s", sdk });
+  let uploads = 0;
+  c.client.im.image = {
+    create: async () => {
+      uploads++;
+      throw {
+        message: "SECRET",
+        config: { token: "SECRET" },
+        response: { data: { code: 99991672, msg: "SECRET" } },
+      };
+    },
+  };
+  await assert.rejects(
+    c.sendImage({ data: Buffer.from("x"), receiveId: "owner" }),
+    (e) => e.code === "API_99991672" && !JSON.stringify(e).includes("SECRET"),
+  );
+  assert.equal(uploads, 1);
+  assert.equal(calls.length, 0);
+  c.client.im.file = {
+    create: async () => {
+      uploads++;
+      return {};
+    },
+  };
+  await assert.rejects(
+    c.sendFile({
+      data: Buffer.from("x"),
+      fileName: "x.txt",
+      receiveId: "owner",
+    }),
+    (e) => e.code === "MISSING_RECEIPT",
+  );
+  assert.equal(uploads, 2);
+  assert.equal(calls.length, 0);
+  c.client.im.image = {
+    create: async () => {
+      uploads++;
+      return { image_key: "i" };
+    },
+  };
+  await assert.rejects(
+    c.sendImage({
+      data: Buffer.from("x"),
+      receiveId: "owner",
+      receiveIdType: "invalid",
+    }),
+    (e) => e.code === "INVALID_INPUT",
+  );
+  assert.equal(uploads, 2);
+});
+
+test("new project bot registration includes upload resource permission", async () => {
+  let scopes;
+  await registerProjectBot({
+    name: "P",
+    sdk: {
+      registerApp: async (o) => {
+        scopes = o.addons.scopes.tenant;
+        return {
+          client_id: "a",
+          client_secret: "s",
+          user_info: { open_id: "owner" },
+        };
+      },
+    },
+  });
+  assert.ok(scopes.includes("im:resource:upload"));
+});

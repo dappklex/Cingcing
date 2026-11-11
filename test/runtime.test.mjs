@@ -2047,3 +2047,59 @@ test("recovered relative-date questions retain the original send-time anchor", a
   assert.match(f.prompts.at(-1).text, /2026-11-10T01:00:00.000Z/);
   assert.match(f.prompts.at(-1).text, /相对日期/);
 });
+
+test("project images and files upload through the original reply chat without storing bytes", async (t) => {
+  const f = await fixture(t);
+  const path = join(f.dir, "screen.png");
+  await writeFile(
+    path,
+    Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jljkAAAAASUVORK5CYII=",
+      "base64",
+    ),
+  );
+  await f.runtime.incoming("p1", {
+    actorId: "ou_owner",
+    messageId: "image-request",
+    chatId: "dm",
+    chatType: "p2p",
+    text: "截图",
+  });
+  const d = f.store
+    .snapshot()
+    .deliveries.find((d) => d.source?.messageId === "image-request");
+  const c = f.runtime.connections.get("p1");
+  c.sendImage = async (args) => {
+    assert.equal(args.receiveId, "dm");
+    assert.ok(Buffer.isBuffer(args.data));
+    return { messageId: "image-sent" };
+  };
+  c.sendFile = async (args) => {
+    assert.equal(args.fileName, "screen.png");
+    return { messageId: "file-sent" };
+  };
+  const img = await f.runtime.agentAction("p1", {
+    action: "send-image",
+    path,
+    replyTo: d.id,
+  });
+  assert.equal(img.status, "sent");
+  assert.equal(img.kind, "image");
+  assert.equal(img.externalId, "image-sent");
+  const file = await f.runtime.agentAction("p1", {
+    action: "send-file",
+    path,
+    replyTo: d.id,
+  });
+  assert.equal(file.status, "sent");
+  assert.equal(file.kind, "file");
+  assert.ok(!JSON.stringify(f.store.snapshot()).includes("iVBORw0KGgo"));
+  assert.ok(!JSON.stringify(f.store.snapshot()).includes('"type":"Buffer"'));
+  await assert.rejects(() =>
+    f.runtime.agentAction("p1", {
+      action: "send-image",
+      path: "/etc/passwd",
+      replyTo: d.id,
+    }),
+  );
+});

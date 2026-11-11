@@ -1,4 +1,5 @@
-import { randomUUID, randomBytes } from "node:crypto";
+import { randomUUID, randomBytes, createHash } from "node:crypto";
+import { readAttachment } from "./attachments.mjs";
 import {
   mkdir,
   writeFile,
@@ -448,7 +449,7 @@ export class Runtime {
       ) +
       "\n" +
       `通讯命令（参数通过 JSON stdin，避免 shell 转义）：node ${JSON.stringify(this.cliPath)} --connection ${JSON.stringify(join(connectionRoot, ".cingcing", "connection.json"))}\n` +
-      '可用操作：{"action":"send","text":"进展","urgency":"normal"}；{"action":"decide","title":"选择","context":"背景","recommendation":"建议","options":[{"id":"a","label":"方案 A"}],"expiresInHours":72}；{"action":"history","query":"关键词（可选）","limit":50,"beforeId":"上页 nextBefore（可选）"}；{"action":"policy","profile":"routine","checkMinutes":360,"reportMinutes":10080,"remindMinutes":10080,"snoozeMinutes":0}；{"action":"schedule","afterMinutes":60}；{"action":"resolve","decisionId":"...","status":"cancelled"}；{"action":"reply-comment","commentEventId":"...","text":"回复"}；{"action":"create-project","name":"新项目","brief":"目标"}。\n' +
+      '附件操作：{"action":"send-image","path":"项目内截图绝对路径","replyTo":"本条交付ID"}；{"action":"send-file","path":"项目内文件绝对路径","replyTo":"本条交付ID"}。图片或文件应通过飞书上传；不能只给手机用户本地路径。仅允许本项目和已识别子工作区文件，不允许凭证文件。\n可用操作：{"action":"send","text":"进展","urgency":"normal"}；{"action":"decide","title":"选择","context":"背景","recommendation":"建议","options":[{"id":"a","label":"方案 A"}],"expiresInHours":72}；{"action":"history","query":"关键词（可选）","limit":50,"beforeId":"上页 nextBefore（可选）"}；{"action":"policy","profile":"routine","checkMinutes":360,"reportMinutes":10080,"remindMinutes":10080,"snoozeMinutes":0}；{"action":"schedule","afterMinutes":60}；{"action":"resolve","decisionId":"...","status":"cancelled"}；{"action":"reply-comment","commentEventId":"...","text":"回复"}；{"action":"create-project","name":"新项目","brief":"目标"}。\n' +
       "send 和 decide 可选 chatId，仅允许本项目已启用的群；省略则发 owner 私信。回复群输入时使用该输入的 chatId 保持群内对话。群输入仍只接收 owner 且需 @ 机器人。history 按新到旧返回全部历史中的一页，nextBefore 为下一页 beforeId；翻页保持 query/before 相同。policy 将用户要求的周报、跟进间隔和暂停持久化，snoozeMinutes 为 0 取消暂停；策略记录不会自动外发。使用发送工具才会联系用户。保持背景简洁，说明变化、建议和等待期间的行动。普通消息合并，阻塞立即报告；urgent 仅用于确需立即处理的事项。用户不回复不代表批准。检查频率与汇报频率分开，routine 使用周报。已发卡片被桌面指令替代时调用 resolve 取消。创建新项目必须来自用户明确要求。读取历史中的授权不要跨项目套用。收到飞书输入后原地继续，不要另起一个负责人。"
     );
   }
@@ -1126,7 +1127,7 @@ export class Runtime {
       });
       return { target };
     }
-    if (!["send", "decide"].includes(input.action))
+    if (!["send", "decide", "send-image", "send-file"].includes(input.action))
       throw new Error("不支持的操作。");
     const reply =
       input.replyTo === undefined ? null : this.replyOrigin(id, input.replyTo);
@@ -1147,7 +1148,14 @@ export class Runtime {
       id: randomUUID(),
       projectId: id,
       direction: "outbound",
-      kind: input.action === "decide" ? "decision" : "message",
+      kind:
+        input.action === "decide"
+          ? "decision"
+          : input.action === "send-image"
+            ? "image"
+            : input.action === "send-file"
+              ? "file"
+              : "message",
       target: this.pinTarget(p, reply?.target),
       ...(chatId ? { chatId } : {}),
       ...(reply ? { replyTo: reply.id } : {}),
@@ -1158,6 +1166,27 @@ export class Runtime {
       urgency,
       createdAt: this.clock(),
     };
+    if (["send-image", "send-file"].includes(input.action)) {
+      const roots =
+        typeof this.orca.targets === "function"
+          ? await this.orca.targets(p)
+          : (p.targets ?? []);
+      const a = await readAttachment(
+        { ...p, targets: roots },
+        nonempty(input.path, "附件路径", 4096),
+        message.kind,
+      );
+      message.attachment = {
+        path: input.path,
+        fileName: a.fileName,
+        sha256: createHash("sha256").update(a.data).digest("hex"),
+        size: a.data.length,
+      };
+      message.text = `[${message.kind === "image" ? "图片" : "文件"}] ${a.fileName}`;
+      await this.change((s) => s.messages.push(message));
+      await this.flush();
+      return this.store.snapshot().messages.find((m) => m.id === message.id);
+    }
     if (input.action === "decide") {
       const hours = input.expiresInHours ?? 72;
       if (!Number.isFinite(hours) || hours <= 0 || hours > 720)
@@ -1452,7 +1481,7 @@ export class Runtime {
                     (m) =>
                       m.projectId === p.id &&
                       m.replyTo === origin.id &&
-                      m.kind !== "decision" &&
+                      !["decision", "image", "file"].includes(m.kind) &&
                       ["queued", "sending", "sent", "uncertain"].includes(
                         m.status,
                       ) &&
@@ -1837,7 +1866,25 @@ export class Runtime {
         const target = message.chatId
           ? { receiveId: message.chatId, receiveIdType: "chat_id" }
           : { receiveId: p.ownerId };
-        if (message.kind === "comment")
+        if (["image", "file"].includes(message.kind)) {
+          const roots =
+            typeof this.orca.targets === "function"
+              ? await this.orca.targets(p)
+              : (p.targets ?? []);
+          const a = await readAttachment(
+            { ...p, targets: roots },
+            message.attachment.path,
+            message.kind,
+          );
+          if (
+            createHash("sha256").update(a.data).digest("hex") !==
+            message.attachment.sha256
+          )
+            throw new Error("附件内容已变化，未发送。");
+          result = await c[message.kind === "image" ? "sendImage" : "sendFile"](
+            { ...target, data: a.data, fileName: a.fileName, uuid: message.id },
+          );
+        } else if (message.kind === "comment")
           result = await c.replyComment({
             ...message.source,
             text: message.text,

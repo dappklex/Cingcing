@@ -45,17 +45,18 @@ orca plugin dev watch /absolute/path/Cingcing/dist/cingcing
 - 消息事件：`im.message.receive_v1`。
 - 卡片回调：`card.action.trigger`，回调配置也选择长连接。
 - 评论事件：`drive.notice.comment_add_v1`。
-- 请求权限：`im:message:send_as_bot`、`im:message.p2p_msg:readonly`、`im:message.group_at_msg:readonly`、`docs:document.comment:read`、`docs:document.comment:create`。
+- 请求权限：`im:message:send_as_bot`、`im:resource:upload`、`im:message.p2p_msg:readonly`、`im:message.group_at_msg:readonly`、`docs:document.comment:read`、`docs:document.comment:create`。
 
 授权注册会预填配置；平台可能忽略尚未支持的配置项，因此仍需确认实际获批权限。只支持中国版飞书；国际版 Lark 返回明确失败。机器人/应用数量与租户 API 额度需要按实际套餐核实。
 
-只接收绑定 owner 的指令；群聊需要在项目设置填入允许的 chat_id，并 @ 机器人。文档新评论需 @ 机器人，后续同一已接入线程允许继续对话。当前消息适配支持文本，图片、音频和富文本未进入执行链路。
+只接收绑定 owner 的指令；群聊需要在项目设置填入允许的 chat_id，并 @ 机器人。文档新评论需 @ 机器人，后续同一已接入线程允许继续对话。当前消息适配支持文本，入站图片、音频和富文本未进入执行链路；外发图片与文件可通过 CLI 上传。
 
 ## 使用方式
 
 - 普通消息：直接在飞书给项目机器人发消息。默认发送给核心负责人，也可配置默认业务 Agent。
 - 直接交流：发送 `/sessions`（或 `/agents`）显示项目内工作区和会话选择卡片。选择对本聊天持续生效；`/owner` 返回核心负责人。已接收的任务和决策保留原目标。支持 Codex、Claude Code 和 Pi 终端；回复标明来源。
 - 清空上下文：`/clear` 或 `/new` 作为原生命令提交给当前对象；Pi 的 `/clear` 映射为 `/new`。保留飞书通讯历史，之后不会把旧任务历史重新注入。
+- 图片与文件：负责人可用 `send-image` / `send-file`，提供本项目或已识别子工作区内的 `path`，并用 `replyTo` 关联请求。图片支持 PNG/JPEG/GIF/WebP（10 MB），文件最多 20 MiB。上传并取得消息回执后才标记送达；本机路径不能替代手机可访问的附件。
 - 决策：Agent 发起带背景和建议的选择卡片，在飞书点击选项。版本、过期和重复校验在本地完成。
 - Codex 原生澄清：终端中的异步问题会同步成飞书表单，可选择选项或填写文字，再提交回原会话。桌面已回答或替代的问题会失效；表单文字每题最多 1,000 字符。
 - 回复：负责人通过本项目 CLI 的 `send` 携带交付 ID `replyTo` 回复，自动沿原会话返回。对可确认结束且精确对应飞书输入的 Codex 回合，插件也会补转最终文字，避免只留在桌面。
