@@ -306,6 +306,39 @@ export async function activatePlugin(host, options = {}) {
         originalCreatedAt: item.createdAt,
       });
     });
+    handle("retry-blocked", ({ id, deliveryId }) =>
+      runtime.serial(async () => {
+        const p = runtime.project(id),
+          d = store
+            .snapshot()
+            .deliveries.find((d) => d.projectId === id && d.id === deliveryId);
+        if (
+          p.status !== "active" ||
+          d?.kind !== "message" ||
+          d.status !== "blocked" ||
+          d.contextReset ||
+          !d.target
+        )
+          throw new Error("只允许重试已确认未提交的普通消息。");
+        const targets = await runtime.orca.targets(p);
+        if (
+          !targets.some((t) =>
+            ["terminalHandle", "worktreeId", "workspacePath", "harness"].every(
+              (k) => t[k] === d.target[k],
+            ),
+          )
+        )
+          throw new Error("原目标已变化，未重试。");
+        await runtime.change((s) => {
+          const item = s.deliveries.find((x) => x.id === deliveryId);
+          item.status = "queued";
+          item.retryRequestedAt = Date.now();
+          delete item.error;
+        });
+        await runtime.flushNow();
+        return store.snapshot().deliveries.find((d) => d.id === deliveryId);
+      }),
+    );
     handle("sync-native", async () => {
       await syncNative();
       return { ok: true };

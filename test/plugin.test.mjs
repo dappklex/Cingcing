@@ -728,3 +728,44 @@ test("inbox recovery only accepts inspected owner text and deduplicates by origi
     1,
   );
 });
+
+test("retrying a proven blocked message retains its target and excludes uncertain sends", async (t) => {
+  const f = await bindingFixture(t);
+  await f.handlers.get("bind")({ ...f.input, terminalHandle: "codex-owner" });
+  const p = f.store.snapshot().projects[0];
+  f.runtime.orca.send = async () => ({ status: "blocked", error: "no model" });
+  await f.runtime.incoming(p.id, {
+    actorId: "owner",
+    messageId: "blocked",
+    chatId: "dm",
+    chatType: "p2p",
+    text: "hello",
+  });
+  const d = f.store
+    .snapshot()
+    .deliveries.find((d) => d.source?.messageId === "blocked");
+  f.runtime.orca.targets = async () => [
+    { ...d.target, id: d.target.terminalHandle },
+  ];
+  f.runtime.orca.send = async () => ({ status: "input_accepted" });
+  const r = await f.handlers.get("retry-blocked")({
+    id: p.id,
+    deliveryId: d.id,
+  });
+  assert.equal(r.status, "input_accepted");
+  for (const patch of [
+    { status: "uncertain" },
+    { status: "blocked", contextReset: true },
+    { status: "blocked", contextReset: false, kind: "command" },
+  ]) {
+    await f.runtime.change((s) =>
+      Object.assign(
+        s.deliveries.find((x) => x.id === d.id),
+        patch,
+      ),
+    );
+    await assert.rejects(() =>
+      f.handlers.get("retry-blocked")({ id: p.id, deliveryId: d.id }),
+    );
+  }
+});
