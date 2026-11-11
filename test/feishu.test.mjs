@@ -1098,3 +1098,98 @@ test("unsupported converted image blocks use readable plain text without claimin
     .join("");
   assert.equal(text, "报告\n图 (assets/chart.png)\n指标：收入\n金额：123.45");
 });
+
+test("finishing a sharing-denied document only shares and reads metadata without creating or writing again", async () => {
+  const { c, calls } = documentBoundary();
+  const share = c.client.drive.permissionMember.create;
+  c.client.drive.permissionMember.create = async () => ({ code: 99991672 });
+  await assert.rejects(
+    c.publishDocument({ title: "报告", markdown: "正文", ownerId: "owner" }),
+    (e) =>
+      e.code === "API_99991672" &&
+      e.stage === "share" &&
+      e.documentId === "doc_test" &&
+      e.format === "rich_text",
+  );
+  assert.equal(calls.filter(([kind]) => kind === "create").length, 1);
+  assert.equal(calls.filter(([kind]) => kind === "append").length, 1);
+  c.client.drive.permissionMember.create = share;
+  const receipt = await c.finishDocument({
+    documentId: "doc_test",
+    ownerId: "owner",
+    format: "rich_text",
+  });
+  assert.deepEqual(receipt, {
+    documentId: "doc_test",
+    url: "https://example.feishu.cn/docx/doc_test",
+    format: "rich_text",
+    ownerAccess: "granted",
+  });
+  assert.deepEqual(
+    calls.slice(-2).map(([kind]) => kind),
+    ["share", "metadata"],
+  );
+  assert.deepEqual(calls.at(-2)[1], {
+    path: { token: "doc_test" },
+    params: { type: "docx", need_notification: false },
+    data: {
+      member_type: "openid",
+      member_id: "owner",
+      perm: "view",
+      type: "user",
+    },
+  });
+  assert.equal(calls.filter(([kind]) => kind === "create").length, 1);
+  assert.equal(calls.filter(([kind]) => kind === "append").length, 1);
+});
+
+test("metadata-only document completion skips confirmed sharing and preserves safe failure provenance", async () => {
+  const { c, calls } = documentBoundary();
+  c.client.drive.meta.batchQuery = async (payload) => {
+    calls.push(["metadata", payload]);
+    return { code: 99991672, msg: "TOKEN secret" };
+  };
+  await assert.rejects(
+    c.finishDocument({
+      documentId: "doc_test",
+      ownerId: "owner",
+      format: "plain_text",
+      startStage: "metadata",
+    }),
+    (e) =>
+      e.code === "API_99991672" &&
+      e.stage === "metadata" &&
+      e.documentId === "doc_test" &&
+      e.creationAttempted === true &&
+      e.format === "plain_text" &&
+      !e.message.includes("TOKEN"),
+  );
+  assert.deepEqual(calls, [
+    [
+      "metadata",
+      {
+        data: {
+          request_docs: [{ doc_token: "doc_test", doc_type: "docx" }],
+          with_url: true,
+        },
+        params: { user_id_type: "open_id" },
+      },
+    ],
+  ]);
+  for (const fields of [
+    { documentId: "../escape" },
+    { format: "markdown" },
+    { startStage: "write" },
+    { ownerId: "" },
+  ])
+    await assert.rejects(
+      c.finishDocument({
+        documentId: "doc_test",
+        ownerId: "owner",
+        format: "rich_text",
+        ...fields,
+      }),
+      (e) => e.code === "INVALID_INPUT",
+    );
+  assert.equal(calls.length, 1);
+});

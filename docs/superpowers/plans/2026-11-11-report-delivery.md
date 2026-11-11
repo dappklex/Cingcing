@@ -21,3 +21,9 @@ Local validation: `npm run check` passed; `npm test` passed all 203 tests with z
 The reviewed implementation was committed and deployed to the existing approved local plugin. A short Markdown-table test was sent through the owning project's bot and received a message receipt. The report policy was saved as `document`.
 
 An actual report publication reached the document-create API, which returned `API_99991672`. The app console confirmed conversion and editing scopes are present but `docx:document:create` is absent. No document ID or successful publication was received. A decision card requests explicit permission before adding that persistent app scope; no permission change or automatic publication retry was performed. Cloud rendering and owner access remain unverified pending that decision.
+
+## Narrow manual completion follow-up
+
+Coordinating live validation reported a deployed publication that created and fully wrote one cloud document, then received a definitive sharing-permission refusal. Owner access and final chat delivery remain unverified. The follow-up adds one-shot `resume-document` for an existing project-owned uncertain document ID only after exact share/metadata permission refusal; it never converts, creates or rewrites the document. Metadata-only completion skips an already confirmed share. Durable manual claims are quarantined across restart, and duplicate calls never repeat completion or links. This implementation task performs no live calls or grant changes; the coordinating agent owns remaining-scope approval and live completion.
+
+Follow-up local validation: `npm run check` passed and `npm test` passed 212/212 tests with zero failures. Remaining scope approval and actual owner access are still pending coordinator validation.

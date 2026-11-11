@@ -111,7 +111,11 @@ export class Runtime {
   async recover() {
     await this.change((s) => {
       for (const item of [...s.deliveries, ...s.messages])
-        if (item.status === "sending") item.status = "uncertain";
+        if (
+          item.status === "sending" ||
+          (item.documentResume && item.status === "queued")
+        )
+          item.status = "uncertain";
       for (const p of s.projects) {
         p.connectionStatus = "offline";
         const bootstrap = s.deliveries
@@ -488,6 +492,35 @@ export class Runtime {
     });
     s.messages.push(message);
     return message;
+  }
+  assertDocumentResumeRoute(p, message) {
+    if (message.ownerId !== p.ownerId)
+      throw new Error("文档 owner 已变化，不能恢复交付。");
+    const target =
+      message.target?.id === "owner"
+        ? this.pinTarget(p)
+        : p.targets?.find((t) => t.id === message.target?.id);
+    if (!target || !this.sameTarget(target, message.target))
+      throw new Error("文档原始目标已变化，不能恢复交付。");
+    const origin = message.replyTo
+      ? this.replyOrigin(p.id, message.replyTo)
+      : null;
+    if (
+      origin &&
+      (origin.source?.chatId !== message.chatId ||
+        !this.sameTarget(origin.target, message.target))
+    )
+      throw new Error("文档原始交付目标不一致。");
+    if (
+      message.chatId &&
+      !p.allowedChatIds.includes(message.chatId) &&
+      !(
+        origin &&
+        origin.source?.chatType !== "group" &&
+        origin.source?.chatId === message.chatId
+      )
+    )
+      throw new Error("文档原始群未启用，不能恢复交付。");
   }
   context(p) {
     const root = this.project(p.id);
@@ -1068,6 +1101,51 @@ export class Runtime {
       };
     }
     if (p.status !== "active") throw new Error("项目已暂停或归档。");
+    if (input.action === "resume-document") {
+      const messageId = nonempty(input.messageId, "文档消息 ID", 200);
+      const result = await this.serial(() =>
+        this.change((s) => {
+          const current = s.projects.find((project) => project.id === id);
+          if (current.status !== "active")
+            throw new Error("项目已暂停或归档。");
+          const message = s.messages.find(
+            (m) =>
+              m.id === messageId &&
+              m.projectId === id &&
+              m.direction === "outbound" &&
+              m.kind === "document",
+          );
+          if (!message) throw new Error("找不到本项目的出站文档消息。");
+          this.assertDocumentResumeRoute(current, message);
+          // One durable manual claim only. Neither duplicate calls nor restart may replay it.
+          if (message.documentResume) return { ...message, duplicate: true };
+          if (
+            message.status !== "uncertain" ||
+            message.document ||
+            message.creationAttempted !== true ||
+            message.errorCode !== "API_99991672" ||
+            !["share", "metadata"].includes(message.stage) ||
+            typeof message.documentId !== "string" ||
+            !/^[a-zA-Z0-9_-]{1,256}$/.test(message.documentId)
+          )
+            throw new Error(
+              "只能恢复已写完且分享或元数据权限明确被拒绝的文档；结果不明不能重放。",
+            );
+          message.documentResume = {
+            requestedAt: this.clock(),
+            startStage: message.stage,
+          };
+          message.format = ["rich_text", "plain_text"].includes(message.format)
+            ? message.format
+            : "plain_text";
+          message.status = "queued";
+          return message;
+        }),
+      );
+      if (result.duplicate) return result;
+      await this.flush();
+      return this.store.snapshot().messages.find((m) => m.id === result.id);
+    }
     if (input.action === "report-policy") {
       if (!["document", "chat"].includes(input.mode))
         throw new Error("mode 只支持 document 或 chat。");
@@ -2058,13 +2136,22 @@ export class Runtime {
           ? { receiveId: message.chatId, receiveIdType: "chat_id" }
           : { receiveId: message.ownerId ?? p.ownerId };
         if (message.kind === "document") {
+          if (message.documentResume)
+            this.assertDocumentResumeRoute(p, message);
           const document =
             message.document ??
-            (await c.publishDocument({
-              title: message.title,
-              markdown: message.markdown,
-              ownerId: message.ownerId,
-            }));
+            (message.documentResume
+              ? await c.finishDocument({
+                  documentId: message.documentId,
+                  ownerId: message.ownerId,
+                  format: message.format,
+                  startStage: message.documentResume.startStage,
+                })
+              : await c.publishDocument({
+                  title: message.title,
+                  markdown: message.markdown,
+                  ownerId: message.ownerId,
+                }));
           // A crash after creation or an ambiguous chat receipt must never recreate the document.
           await this.change((s) => {
             s.messages.find((m) => m.id === message.id).document =
@@ -2153,6 +2240,9 @@ export class Runtime {
                     ...(typeof error?.documentId === "string" &&
                     /^[a-zA-Z0-9_-]{1,256}$/.test(error.documentId)
                       ? { documentId: error.documentId }
+                      : {}),
+                    ...(["rich_text", "plain_text"].includes(error?.format)
+                      ? { format: error.format }
                       : {}),
                     ...(typeof error?.creationAttempted === "boolean"
                       ? { creationAttempted: error.creationAttempted }

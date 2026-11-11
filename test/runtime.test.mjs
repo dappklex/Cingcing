@@ -2640,3 +2640,284 @@ test("attachment dedupe is atomic, retains uncertainty and isolates recipients a
   assert.notEqual(otherOwner.id, a.id);
   assert.equal(uploads, 3);
 });
+
+async function sharingDeniedDocument(
+  t,
+  { stage = "share", errorCode = "API_99991672", format } = {},
+) {
+  const f = await prepareDocument(t);
+  f.finishes = [];
+  const c = f.runtime.connections.get("p1");
+  c.publishDocument = async (args) => {
+    f.publications.push(args);
+    throw Object.assign(Error("upstream secret"), {
+      code: errorCode,
+      stage,
+      documentId: "doc-1",
+      creationAttempted: true,
+      ...(format ? { format } : {}),
+    });
+  };
+  c.finishDocument = async (args) => {
+    f.finishes.push(args);
+    return { ...documentReceipt, format: args.format };
+  };
+  await f.runtime.incoming("p1", chatEvent("resume-request", "报告"));
+  f.origin = f.store.snapshot().deliveries.at(-1);
+  f.partial = await f.runtime.agentAction("p1", {
+    action: "publish-document",
+    path: f.path,
+    title: "报告",
+    replyTo: f.origin.id,
+  });
+  return f;
+}
+
+test("explicit resume-document finishes the existing denied document and persists receipt before the original UUID link", async (t) => {
+  const f = await sharingDeniedDocument(t);
+  assert.equal(f.partial.status, "uncertain");
+  const c = f.runtime.connections.get("p1");
+  c.sendText = async (args) => {
+    const persisted = JSON.parse(
+      await readFile(join(f.dir, "state.json"), "utf8"),
+    );
+    const record = persisted.messages.find((m) => m.id === f.partial.id);
+    assert.equal(record.document.documentId, "doc-1");
+    assert.equal(record.document.ownerAccess, "granted");
+    f.sent.push(args);
+    return { messageId: "resumed-link" };
+  };
+  const [resumed, concurrent] = await Promise.all([
+    f.runtime.agentAction("p1", {
+      action: "resume-document",
+      messageId: f.partial.id,
+    }),
+    f.runtime.agentAction("p1", {
+      action: "resume-document",
+      messageId: f.partial.id,
+    }),
+  ]);
+  assert.equal(concurrent.id, f.partial.id);
+  assert.equal(concurrent.duplicate, true);
+  assert.equal(resumed.id, f.partial.id);
+  assert.equal(resumed.status, "sent");
+  assert.equal(f.publications.length, 1);
+  assert.deepEqual(f.finishes, [
+    {
+      documentId: "doc-1",
+      ownerId: "ou_owner",
+      format: "plain_text",
+      startStage: "share",
+    },
+  ]);
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0].receiveId, "dm");
+  assert.equal(f.sent[0].uuid, f.partial.id);
+  assert.match(f.sent[0].text, /纯文本/);
+  assert.ok(!f.sent[0].text.includes("增长"));
+  const duplicate = await f.runtime.agentAction("p1", {
+    action: "resume-document",
+    messageId: f.partial.id,
+  });
+  assert.equal(duplicate.id, resumed.id);
+  assert.equal(duplicate.duplicate, true);
+  assert.equal(f.finishes.length, 1);
+  assert.equal(f.sent.length, 1);
+});
+
+test("resume-document preserves known format and resumes metadata without repeating owner sharing", async (t) => {
+  const f = await sharingDeniedDocument(t, {
+    stage: "metadata",
+    format: "rich_text",
+  });
+  assert.equal(f.partial.format, "rich_text");
+  const result = await f.runtime.agentAction("p1", {
+    action: "resume-document",
+    messageId: f.partial.id,
+  });
+  assert.equal(result.status, "sent");
+  assert.deepEqual(f.finishes, [
+    {
+      documentId: "doc-1",
+      ownerId: "ou_owner",
+      format: "rich_text",
+      startStage: "metadata",
+    },
+  ]);
+  assert.ok(!f.sent[0].text.includes("纯文本"));
+});
+
+test("resume-document rejects ambiguous transport, creation, write, foreign, owner and target changes", async (t) => {
+  const f = await sharingDeniedDocument(t);
+  const original = f.store
+    .snapshot()
+    .messages.find((m) => m.id === f.partial.id);
+  for (const fields of [
+    { errorCode: "TIMEOUT" },
+    { errorCode: "TRANSPORT_ERROR" },
+    { errorCode: "UNKNOWN" },
+    { stage: "write" },
+    { stage: "create" },
+    { stage: "link" },
+    { projectId: "foreign" },
+    { ownerId: "ou_other" },
+    { status: "sending" },
+    { status: "sent" },
+    { documentId: "" },
+    { creationAttempted: false },
+    { kind: "file" },
+    { direction: "inbound" },
+    { target: { ...original.target, terminalHandle: "rebound" } },
+  ]) {
+    await f.store.transact((s) =>
+      Object.assign(
+        s.messages.find((m) => m.id === original.id),
+        original,
+        fields,
+      ),
+    );
+    await assert.rejects(
+      f.runtime.agentAction("p1", {
+        action: "resume-document",
+        messageId: original.id,
+      }),
+      /文档|恢复|目标|owner/,
+    );
+  }
+  assert.equal(f.finishes.length, 0);
+  assert.equal(f.publications.length, 1);
+  assert.equal(f.sent.length, 0);
+});
+
+test("concurrent document resumes claim once and ambiguous completion never repeats on restart", async (t) => {
+  const f = await sharingDeniedDocument(t);
+  f.runtime.connections.get("p1").finishDocument = async (args) => {
+    f.finishes.push(args);
+    throw Object.assign(Error("secret"), {
+      code: "TIMEOUT",
+      stage: "share",
+      documentId: "doc-1",
+      creationAttempted: true,
+      format: "plain_text",
+    });
+  };
+  const input = { action: "resume-document", messageId: f.partial.id };
+  const [a, b] = await Promise.all([
+    f.runtime.agentAction("p1", input),
+    f.runtime.agentAction("p1", input),
+  ]);
+  assert.equal(a.id, b.id);
+  assert.equal(f.finishes.length, 1);
+  assert.equal(f.publications.length, 1);
+  assert.equal(f.sent.length, 0);
+  await f.runtime.recover();
+  await f.runtime.flush();
+  await f.runtime.agentAction("p1", input);
+  assert.equal(f.finishes.length, 1);
+});
+
+test("startup quarantines queued manual document resume claims without automatically finishing or linking", async (t) => {
+  const f = await sharingDeniedDocument(t);
+  f.runtime.unreadyProjects.add("p1");
+  const result = await f.runtime.agentAction("p1", {
+    action: "resume-document",
+    messageId: f.partial.id,
+  });
+  assert.equal(result.status, "queued");
+  const restored = new Store(join(f.dir, "state.json"));
+  await restored.load();
+  f.runtime.store = restored;
+  f.store = restored;
+  await f.runtime.recover();
+  f.runtime.unreadyProjects.delete("p1");
+  await f.runtime.flush();
+  const record = f.store.snapshot().messages.find((m) => m.id === f.partial.id);
+  assert.equal(record.status, "uncertain");
+  assert.equal(f.finishes.length, 0);
+  assert.equal(f.publications.length, 1);
+  assert.equal(f.sent.length, 0);
+  await f.runtime.agentAction("p1", {
+    action: "resume-document",
+    messageId: f.partial.id,
+  });
+  assert.equal(f.finishes.length, 0);
+});
+
+test("resume-document refuses a revoked original group before sharing and retains the original target", async (t) => {
+  const f = await prepareDocument(t);
+  await setChild(f);
+  await f.store.transact((s) => {
+    s.projects[0].allowedChatIds = ["group"];
+  });
+  await f.runtime.incoming("p1", {
+    ...chatEvent("group-resume", "报告", "group"),
+    chatType: "group",
+    mentionedBot: true,
+  });
+  const origin = f.store.snapshot().deliveries.at(-1);
+  const c = f.runtime.connections.get("p1");
+  c.publishDocument = async () => {
+    throw Object.assign(Error("denied"), {
+      code: "API_99991672",
+      stage: "share",
+      documentId: "doc-1",
+      creationAttempted: true,
+    });
+  };
+  let finishes = 0;
+  c.finishDocument = async () => {
+    finishes++;
+    return documentReceipt;
+  };
+  const partial = await f.runtime.agentAction("p1", {
+    action: "publish-document",
+    path: f.path,
+    title: "报告",
+    replyTo: origin.id,
+  });
+  await f.store.transact((s) => {
+    s.projects[0].allowedChatIds = [];
+  });
+  await assert.rejects(
+    f.runtime.agentAction("p1", {
+      action: "resume-document",
+      messageId: partial.id,
+    }),
+    /群|目标/,
+  );
+  assert.equal(finishes, 0);
+  await f.store.transact((s) => {
+    s.projects[0].allowedChatIds = ["group"];
+    s.projects[0].defaultTarget = "owner";
+  });
+  const resumed = await f.runtime.agentAction("p1", {
+    action: "resume-document",
+    messageId: partial.id,
+  });
+  assert.equal(resumed.target.id, "child");
+  assert.equal(f.sent.at(-1).receiveId, "group");
+  assert.equal(finishes, 1);
+});
+
+test("an ambiguous resumed document link retains the receipt and is never sent or finalized again", async (t) => {
+  const f = await sharingDeniedDocument(t);
+  let links = 0;
+  f.runtime.connections.get("p1").sendText = async ({ uuid }) => {
+    assert.equal(uuid, f.partial.id);
+    links++;
+    throw Object.assign(Error("upstream secret"), { code: "TIMEOUT" });
+  };
+  const input = { action: "resume-document", messageId: f.partial.id };
+  const result = await f.runtime.agentAction("p1", input);
+  assert.equal(result.status, "uncertain");
+  assert.equal(result.stage, "link");
+  assert.equal(result.document.documentId, "doc-1");
+  await f.runtime.recover();
+  await f.runtime.flush();
+  const repeated = await f.runtime.agentAction("p1", input);
+  assert.equal(repeated.duplicate, true);
+  assert.equal(repeated.document.documentId, "doc-1");
+  assert.equal(f.finishes.length, 1);
+  assert.equal(links, 1);
+  assert.equal(f.publications.length, 1);
+});

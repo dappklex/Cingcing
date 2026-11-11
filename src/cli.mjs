@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 
 if (process.argv.includes("--help")) {
   console.log(
-    "Cingcing：node cli.mjs --connection /project/.cingcing/connection.json < action.json\nJSON actions: send, send-image (path, replyTo), send-file (path, replyTo, deliveryKey), publish-document (path, title, replyTo?, deliveryKey?, chatId?), report-policy (mode: document|chat), decide, history, policy, schedule, resolve, reply-comment, create-project.",
+    "Cingcing：node cli.mjs --connection /project/.cingcing/connection.json < action.json\nJSON actions: send, send-image (path, replyTo), send-file (path, replyTo, deliveryKey), publish-document (path, title, replyTo?, deliveryKey?, chatId?), report-policy (mode: document|chat), resume-document (messageId), decide, history, policy, schedule, resolve, reply-comment, create-project.",
   );
 } else {
   try {

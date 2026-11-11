@@ -31,21 +31,22 @@ JSON
 
 将上例的 JSON 替换为下表动作即可；真实授权、项目创建和外发动作只能根据用户指令执行。
 
-| 动作     | JSON 示例                                                                                                                                                                     | 含义                                                                         |
-| -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| 文字     | `{"action":"send","text":"进展","urgency":"normal"}`                                                                                                                          | 主动进展；`urgent` 仅用于紧急事项                                            |
-| 图片     | `{"action":"send-image","path":"/absolute/project/screenshot.png","replyTo":"<delivery-id>"}`                                                                                 | PNG/JPEG/GIF/WebP，最多 10 MB                                                |
-| 文件     | `{"action":"send-file","path":"/absolute/project/report.pdf","replyTo":"<delivery-id>"}`                                                                                      | 最多 20 MiB                                                                  |
-| 云文档   | `{"action":"publish-document","path":"/absolute/project/report.md","title":"每周报告","replyTo":"<delivery-id>","deliveryKey":"weekly-2026-11-11"}`                           | 创建文档、授予 owner 查看权限，成功后在原聊天发标题与链接                    |
-| 报告格式 | `{"action":"report-policy","mode":"document"}`                                                                                                                                | 项目级报告偏好；也支持 chat；仅保存策略，不自动外发                          |
-| 决策     | `{"action":"decide","title":"选择方案","context":"背景","recommendation":"建议选 A","options":[{"id":"a","label":"方案 A"},{"id":"b","label":"方案 B"}],"expiresInHours":72}` | 发出选择卡片                                                                 |
-| 历史     | `{"action":"history","query":"关键词","limit":50}`                                                                                                                            | 新到旧，limit 为 1–100；返回 nextBefore 后用 beforeId 翻页，保持查询条件相同 |
-| 策略     | `{"action":"policy","profile":"routine","checkMinutes":360,"reportMinutes":10080,"remindMinutes":10080,"snoozeMinutes":0}`                                                    | 持久化间隔；0 取消暂缓；不因此自动外发                                       |
-| 单次检查 | `{"action":"schedule","afterMinutes":60}`                                                                                                                                     | 设置下一次检查时间                                                           |
-| 取消卡片 | `{"action":"resolve","decisionId":"<decision-id>","status":"cancelled"}`                                                                                                      | 也支持 superseded                                                            |
-| 评论回复 | `{"action":"reply-comment","commentEventId":"<comment-event-id>","text":"回复"}`                                                                                              | 仅本项目已接入的评论来源                                                     |
-| 默认对象 | `{"action":"default-target","targetId":"<project-target-id>"}`                                                                                                                | 只允许本项目可用对象；不能猜测 ID                                            |
-| 新建项目 | `{"action":"create-project","name":"新项目","brief":"目标"}`                                                                                                                  | 仅用户明确要求时调用；需后续新应用授权                                       |
+| 动作         | JSON 示例                                                                                                                                                                     | 含义                                                                         |
+| ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| 文字         | `{"action":"send","text":"进展","urgency":"normal"}`                                                                                                                          | 主动进展；`urgent` 仅用于紧急事项                                            |
+| 图片         | `{"action":"send-image","path":"/absolute/project/screenshot.png","replyTo":"<delivery-id>"}`                                                                                 | PNG/JPEG/GIF/WebP，最多 10 MB                                                |
+| 文件         | `{"action":"send-file","path":"/absolute/project/report.pdf","replyTo":"<delivery-id>"}`                                                                                      | 最多 20 MiB                                                                  |
+| 云文档       | `{"action":"publish-document","path":"/absolute/project/report.md","title":"每周报告","replyTo":"<delivery-id>","deliveryKey":"weekly-2026-11-11"}`                           | 创建文档、授予 owner 查看权限，成功后在原聊天发标题与链接                    |
+| 完成已有文档 | `{"action":"resume-document","messageId":"<outbound-document-message-id>"}`                                                                                                   | 仅手动完成明确因分享/元数据权限被拒绝的已有文档；不会重新创建或写入          |
+| 报告格式     | `{"action":"report-policy","mode":"document"}`                                                                                                                                | 项目级报告偏好；也支持 chat；仅保存策略，不自动外发                          |
+| 决策         | `{"action":"decide","title":"选择方案","context":"背景","recommendation":"建议选 A","options":[{"id":"a","label":"方案 A"},{"id":"b","label":"方案 B"}],"expiresInHours":72}` | 发出选择卡片                                                                 |
+| 历史         | `{"action":"history","query":"关键词","limit":50}`                                                                                                                            | 新到旧，limit 为 1–100；返回 nextBefore 后用 beforeId 翻页，保持查询条件相同 |
+| 策略         | `{"action":"policy","profile":"routine","checkMinutes":360,"reportMinutes":10080,"remindMinutes":10080,"snoozeMinutes":0}`                                                    | 持久化间隔；0 取消暂缓；不因此自动外发                                       |
+| 单次检查     | `{"action":"schedule","afterMinutes":60}`                                                                                                                                     | 设置下一次检查时间                                                           |
+| 取消卡片     | `{"action":"resolve","decisionId":"<decision-id>","status":"cancelled"}`                                                                                                      | 也支持 superseded                                                            |
+| 评论回复     | `{"action":"reply-comment","commentEventId":"<comment-event-id>","text":"回复"}`                                                                                              | 仅本项目已接入的评论来源                                                     |
+| 默认对象     | `{"action":"default-target","targetId":"<project-target-id>"}`                                                                                                                | 只允许本项目可用对象；不能猜测 ID                                            |
+| 新建项目     | `{"action":"create-project","name":"新项目","brief":"目标"}`                                                                                                                  | 仅用户明确要求时调用；需后续新应用授权                                       |
 
 策略的 check/report/remind 分钟数为 5–43200，snooze 为 0–43200，schedule 为 5–43200。上传只允许当前项目及已识别子工作区的文件，拒绝凭证等敏感文件；取得消息回执后才标记发送成功。
 
@@ -66,3 +67,11 @@ JSON
 `report-policy` 将 `reportFormat` 保存为项目顶层字段，默认 `chat`。只有明确设为 `document` 才会把可确认对应输入的原生 Markdown 报告（表格，或超过 2,000 字符且有标题）自动发布为文档；普通文字仍按聊天回复。建议报告生成器直接调用 `publish-document` 并带上本条交付 ID。策略设置本身不会发送消息，也不会补发旧报告。
 
 Pi 收到原始业务输入及最小传输附注，附注仅包含本条交付 ID、本项目 CLI 和连接文件、报告格式与发送参数；不注入项目负责人人设或历史。业务回复无需提及这些配置。补收消息仍带原发送时间，原生最终回复按实际投递的完整输入精确匹配。
+
+### 已写完文档的手动完成
+
+若 `publish-document` 已写完正文，但在 `share` 或 `metadata` 阶段返回明确权限拒绝 `API_99991672`，先检查并在明确授权后补足相应应用权限，再用原出站文档消息的 ID 调用 `resume-document`。它只允许本项目中状态为 uncertain、保留文档 ID 且确认已尝试创建的记录；owner、原终端目标和原聊天授权必须仍匹配。其他错误、创建/写入阶段失败、超时、未知结果及只有链接结果不明的记录都不能使用此动作。不要通过换键重新发布来完成同一份报告。
+
+此动作只完成已保存文档 ID 的 owner 分享和 URL 元数据读取；若此前分享已确认而只缺元数据，跳过分享。它不会调用转换、创建或正文写入。成功回执先持久化，再以原消息 UUID 向原聊天发送短链接。旧记录没有格式证据时保守标注纯文本；新失败记录会保存已知格式。
+
+每条记录只能取得一次持久化的手动完成名额。并发或重复调用返回原状态，不重复执行；重启会把尚在排队或发送中的完成请求隔离为 uncertain，不自动继续。完成请求再次失败后也不会重放，需人工核查。此动作不是通用 uncertain 重试入口，也不会重发结果不明的聊天链接。

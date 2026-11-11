@@ -42,6 +42,30 @@ function attachmentData(data, limit) {
   if (!Buffer.isBuffer(data) || data.length === 0 || data.length > limit)
     throw failure("validation", "INVALID_INPUT");
 }
+function documentFailure(error, stage, documentId, format) {
+  const known = [
+    "TIMEOUT",
+    "TRANSPORT_ERROR",
+    "INVALID_RESPONSE",
+    "MISSING_RECEIPT",
+    "CAPABILITY_UNAVAILABLE",
+    "INVALID_INPUT",
+  ];
+  const code =
+    known.includes(error?.code) || /^API_[0-9]+$/.test(error?.code ?? "")
+      ? error.code
+      : "TRANSPORT_ERROR";
+  const safe = failure("publish-document", code);
+  safe.stage = stage;
+  if (documentId) safe.documentId = documentId;
+  if (["rich_text", "plain_text"].includes(format)) safe.format = format;
+  // A saved ID proves only creation; it never permits automatic content replay.
+  safe.creationAttempted = ["create", "write", "share", "metadata"].includes(
+    stage,
+  );
+  return safe;
+}
+
 function documentBatches(data) {
   const roots = data?.first_level_block_ids,
     blocks = data?.blocks;
@@ -442,7 +466,8 @@ export class FeishuConnection {
     )
       throw failure("validation", "INVALID_INPUT");
     let stage = "prepare",
-      documentId;
+      documentId,
+      format = "plain_text";
     try {
       if (
         typeof this.client.docx?.document?.create !== "function" ||
@@ -453,8 +478,7 @@ export class FeishuConnection {
           typeof this.client.drive?.permissionMember?.create !== "function")
       )
         throw failure("publish-document", "CAPABILITY_UNAVAILABLE");
-      let batches = null,
-        format = "plain_text";
+      let batches = null;
       if (typeof this.client.docx.document.convert === "function") {
         stage = "convert";
         const converted = await this.call("convert-document", () =>
@@ -490,8 +514,33 @@ export class FeishuConnection {
           }),
         );
       }
-      if (ownerId) {
+    } catch (error) {
+      throw documentFailure(error, stage, documentId, format);
+    }
+    return this.finishDocument({ documentId, ownerId, format });
+  }
+  // Complete only the already-written document. This boundary never creates or writes content.
+  async finishDocument({
+    documentId,
+    ownerId,
+    format = "plain_text",
+    startStage = "share",
+  }) {
+    if (
+      typeof documentId !== "string" ||
+      !/^[a-zA-Z0-9_-]{1,256}$/.test(documentId) ||
+      !["rich_text", "plain_text"].includes(format) ||
+      !["share", "metadata"].includes(startStage) ||
+      (ownerId !== undefined &&
+        (typeof ownerId !== "string" || !ownerId.trim()))
+    )
+      throw failure("finish-document", "INVALID_INPUT");
+    let stage = startStage;
+    try {
+      if (startStage === "share" && ownerId) {
         stage = "share";
+        if (typeof this.client.drive?.permissionMember?.create !== "function")
+          throw failure("finish-document", "CAPABILITY_UNAVAILABLE");
         const shared = await this.call("share-document", () =>
           this.client.drive.permissionMember.create({
             path: { token: documentId },
@@ -511,6 +560,8 @@ export class FeishuConnection {
           throw failure("share-document", "MISSING_RECEIPT");
       }
       stage = "metadata";
+      if (typeof this.client.drive?.meta?.batchQuery !== "function")
+        throw failure("finish-document", "CAPABILITY_UNAVAILABLE");
       const metadata = await this.call("document-metadata", () =>
         this.client.drive.meta.batchQuery({
           data: {
@@ -544,30 +595,7 @@ export class FeishuConnection {
         ownerAccess: ownerId ? "granted" : "not_requested",
       };
     } catch (error) {
-      const known = [
-        "TIMEOUT",
-        "TRANSPORT_ERROR",
-        "INVALID_RESPONSE",
-        "MISSING_RECEIPT",
-        "CAPABILITY_UNAVAILABLE",
-        "INVALID_INPUT",
-      ];
-      const code =
-        known.includes(error?.code) || /^API_[0-9]+$/.test(error?.code ?? "")
-          ? error.code
-          : "TRANSPORT_ERROR";
-      const safe = failure("publish-document", code);
-      safe.stage = stage;
-      if (documentId) safe.documentId = documentId;
-      // Creating a doc has no server idempotency key. The caller must persist
-      // this failure and must not automatically rerun publication after creation.
-      safe.creationAttempted = [
-        "create",
-        "write",
-        "share",
-        "metadata",
-      ].includes(stage);
-      throw safe;
+      throw documentFailure(error, stage, documentId, format);
     }
   }
   async sendCard({ card, ...options }) {
