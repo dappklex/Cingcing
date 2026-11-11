@@ -1,7 +1,82 @@
 import { build } from "esbuild";
-import { mkdir, copyFile, cp, readFile, writeFile } from "node:fs/promises";
-const out = process.env.CINGCING_BUILD_DIR ?? "dist/cingcing";
+import {
+  mkdir,
+  copyFile,
+  readFile,
+  writeFile,
+  readdir,
+  rm,
+  realpath,
+  lstat,
+} from "node:fs/promises";
+import { dirname, join, resolve, relative, isAbsolute } from "node:path";
+import { fileURLToPath } from "node:url";
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+process.chdir(root);
+const out = resolve(root, process.env.CINGCING_BUILD_DIR ?? "dist/cingcing");
+const manifest = JSON.parse(await readFile("orca-plugin.json", "utf8"));
+const pkg = JSON.parse(await readFile("package.json", "utf8"));
+if (pkg.version !== manifest.version)
+  throw new Error(
+    "package.json version must match orca-plugin.json before building.",
+  );
+// Never clean a source tree or an unrelated nonempty directory. Existing outputs
+// carry an ownership marker; legacy output is only accepted at the default path.
+async function canonical(path) {
+  try {
+    return await realpath(path);
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    return join(
+      await canonical(dirname(path)),
+      path.slice(dirname(path).length + 1),
+    );
+  }
+}
+const actual = await canonical(out);
+const actualRoot = await realpath(root);
+const inside = relative(actualRoot, actual);
+const isWithin = (path) =>
+  path === "" ||
+  (!path.startsWith("../") && path !== ".." && !isAbsolute(path));
+const underDist = inside.startsWith("dist/");
+if (isWithin(relative(actual, actualRoot)) || (isWithin(inside) && !underDist))
+  throw new Error(
+    "Unsafe build output: choose a dedicated directory under dist or outside the source tree.",
+  );
+try {
+  if ((await lstat(out)).isSymbolicLink())
+    throw new Error("Build output must not be a symlink.");
+} catch (error) {
+  if (error.code !== "ENOENT") throw error;
+}
+const marker = join(out, ".cingcing-build.json");
+let entries = [];
+try {
+  entries = await readdir(out);
+} catch (error) {
+  if (error.code !== "ENOENT") throw error;
+}
+if (entries.length) {
+  let owned = false;
+  try {
+    owned =
+      JSON.parse(await readFile(marker, "utf8")).format === "cingcing-build-v1";
+  } catch {}
+  if (!owned && out === join(root, "dist/cingcing")) {
+    try {
+      owned =
+        JSON.parse(await readFile(join(out, "orca-plugin.json"), "utf8")).id ===
+          "cingcing" && entries.includes("main.mjs");
+    } catch {}
+  }
+  if (!owned)
+    throw new Error(
+      "Build output is nonempty and not owned by Cingcing. Choose an empty directory.",
+    );
+}
 await mkdir(out, { recursive: true });
+await writeFile(marker, JSON.stringify({ format: "cingcing-build-v1" }));
 await build({
   entryPoints: ["src/main.mjs"],
   outfile: `${out}/main.mjs`,
@@ -17,15 +92,28 @@ await copyFile("src/cli.mjs", `${out}/cli.mjs`);
 for (const file of ["panel.html", "panel.css", "panel.mjs"])
   await copyFile(`ui/${file}`, `${out}/${file}`);
 await copyFile("orca-plugin.json", `${out}/orca-plugin.json`);
-for (const file of ["README.md", "LICENSE"])
+for (const file of ["README.md", "LICENSE", "CONTRIBUTING.md", "SECURITY.md"])
   await copyFile(file, `${out}/${file}`);
-await cp("docs", `${out}/docs`, { recursive: true });
+const publicDocs = [
+  "install.md",
+  "feishu-setup.md",
+  "usage.md",
+  "troubleshooting.md",
+  "architecture.md",
+  "releasing.md",
+];
+await rm(join(out, "docs"), { recursive: true, force: true });
+await mkdir(join(out, "docs/images"), { recursive: true });
+for (const file of publicDocs)
+  await copyFile(`docs/${file}`, join(out, "docs", file));
+for (const file of ["desktop-demo.png", "mobile-demo.png"])
+  await copyFile(`docs/images/${file}`, join(out, "docs/images", file));
 await writeFile(
   `${out}/package.json`,
   JSON.stringify(
     {
       name: "cingcing-orca-plugin",
-      version: "0.1.0",
+      version: manifest.version,
       type: "module",
       private: true,
     },
@@ -33,7 +121,6 @@ await writeFile(
     2,
   ),
 );
-const manifest = JSON.parse(await readFile(`${out}/orca-plugin.json`));
 for (const path of [
   manifest.main,
   ...manifest.contributes.panels.map((p) => p.entry),

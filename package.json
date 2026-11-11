@@ -9,7 +9,8 @@
     "build": "node scripts/build.mjs",
     "check": "node scripts/check.mjs",
     "test:ui": "node scripts/ui-smoke.mjs && node test/ui-harness-smoke.mjs",
-    "demo": "node scripts/demo.mjs"
+    "demo": "node scripts/demo.mjs",
+    "install:plugin": "node scripts/install.mjs"
   },
   "engines": {
     "node": ">=22"
