@@ -1103,14 +1103,13 @@ test("finishing a sharing-denied document only shares and reads metadata without
   const { c, calls } = documentBoundary();
   const share = c.client.drive.permissionMember.create;
   c.client.drive.permissionMember.create = async () => ({ code: 99991672 });
-  await assert.rejects(
-    c.publishDocument({ title: "报告", markdown: "正文", ownerId: "owner" }),
-    (e) =>
-      e.code === "API_99991672" &&
-      e.stage === "share" &&
-      e.documentId === "doc_test" &&
-      e.format === "rich_text",
-  );
+  const initial = await c.publishDocument({
+    title: "报告",
+    markdown: "正文",
+    ownerId: "owner",
+  });
+  assert.equal(initial.ownerAccess, "unverified");
+  assert.equal(initial.accessCheckCode, "API_99991672");
   assert.equal(calls.filter(([kind]) => kind === "create").length, 1);
   assert.equal(calls.filter(([kind]) => kind === "append").length, 1);
   c.client.drive.permissionMember.create = share;
@@ -1251,13 +1250,15 @@ test("collaborator rows for another owner or another identity type never authori
       calls.push(["share"]);
       return { code: 99991672 };
     };
-    await assert.rejects(
-      c.finishDocument({ documentId: "doc_test", ownerId: "owner" }),
-      (e) => e.code === "API_99991672" && e.stage === "share",
-    );
+    const result = await c.finishDocument({
+      documentId: "doc_test",
+      ownerId: "owner",
+    });
+    assert.equal(result.ownerAccess, "unverified");
+    assert.equal(result.accessCheckCode, "API_99991672");
     assert.deepEqual(
       calls.map(([kind]) => kind),
-      ["share"],
+      ["share", "metadata"],
     );
   }
 });
@@ -1470,4 +1471,88 @@ test("malformed collaborator identity and type rows report unknown instead of no
       code: "INVALID_RESPONSE",
     });
   }
+});
+
+test("only definitive optional owner-share scope refusal completes written content as access unverified", async () => {
+  const { c, calls } = documentBoundary();
+  c.client.drive.permissionMember.create = async () => {
+    calls.push(["share"]);
+    return { code: 99991672, msg: "private API detail" };
+  };
+  const result = await c.publishDocument({
+    title: "报告",
+    markdown: "正文",
+    ownerId: "owner",
+  });
+  assert.deepEqual(result, {
+    documentId: "doc_test",
+    url: "https://example.feishu.cn/docx/doc_test",
+    format: "rich_text",
+    ownerAccess: "unverified",
+    accessCheckCode: "API_99991672",
+  });
+  assert.equal(calls.filter(([kind]) => kind === "create").length, 1);
+  assert.equal(calls.filter(([kind]) => kind === "append").length, 1);
+  assert.equal(calls.filter(([kind]) => kind === "metadata").length, 1);
+});
+
+test("other owner-share errors and malformed receipts stay conservative after full content write", async () => {
+  for (const [share, code] of [
+    [async () => ({ code: 1063002 }), "API_1063002"],
+    [async () => ({ code: 0, data: {} }), "MISSING_RECEIPT"],
+    [
+      async () => {
+        throw Error("transport secret");
+      },
+      "TRANSPORT_ERROR",
+    ],
+    [
+      async () => {
+        throw Object.assign(Error("Feishu share-document failed (TIMEOUT)"), {
+          code: "TIMEOUT",
+        });
+      },
+      "TIMEOUT",
+    ],
+  ]) {
+    const { c, calls } = documentBoundary();
+    c.client.drive.permissionMember.create = share;
+    await assert.rejects(
+      c.publishDocument({ title: "报告", markdown: "正文", ownerId: "owner" }),
+      (e) =>
+        e.code === code && e.stage === "share" && e.documentId === "doc_test",
+    );
+    assert.equal(calls.filter(([kind]) => kind === "create").length, 1);
+    assert.ok(!calls.some(([kind]) => kind === "metadata"));
+  }
+});
+
+test("metadata failure after unverified sharing preserves access provenance for metadata-only completion", async () => {
+  const { c, calls } = documentBoundary();
+  c.client.drive.permissionMember.create = async () => {
+    calls.push(["share"]);
+    return { code: 99991672 };
+  };
+  const metadata = c.client.drive.meta.batchQuery;
+  c.client.drive.meta.batchQuery = async () => ({ code: 99991672 });
+  let partial;
+  await assert.rejects(
+    c.finishDocument({ documentId: "doc_test", ownerId: "owner" }),
+    (error) => {
+      partial = error;
+      return (
+        error.stage === "metadata" && error.accessCheckCode === "API_99991672"
+      );
+    },
+  );
+  c.client.drive.meta.batchQuery = metadata;
+  const result = await c.finishDocument({
+    documentId: "doc_test",
+    ownerId: "owner",
+    startStage: "metadata",
+    accessCheckCode: partial.accessCheckCode,
+  });
+  assert.equal(result.ownerAccess, "unverified");
+  assert.equal(result.accessCheckCode, "API_99991672");
+  assert.equal(calls.filter(([kind]) => kind === "share").length, 1);
 });

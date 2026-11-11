@@ -2,7 +2,7 @@
 
 User explicitly requested Feishu cloud documents for reports and reports duplicated PDFs/broken raw Markdown.
 
-- Publish reports through the owning project bot as cloud documents, with a short chat link. Verify actual docx API permission and owner access; if unavailable, show a concrete blocker rather than silently replace the requested format.
+- Publish reports through the owning project bot as cloud documents, with a short chat link. Check actual docx API permissions and distinguish verified owner access from unavailable collaborator evidence. Preserve the requested format; never substitute a PDF. A definite optional share-scope refusal may still deliver a neutral link with unverified API access recorded.
 - Format ordinary Markdown for Feishu chat deterministically, preserving content, numbers, links and code; tables use mobile-readable rows rather than raw pipes.
 - Add project/recipient/target-scoped delivery keys. Repeated keys return the original state (including uncertain); no blind re-upload. For unkeyed same-name files sent recently, suppress exact duplicates and reject changed-content ambiguity unless the caller supplies an explicit new version key.
 - Correlate Pi transport with the exact delivery ID and report preference, keeping its business persona. Reports explicitly published for that delivery suppress automatic full-final mirroring.
@@ -29,3 +29,14 @@ Coordinating live validation reported a deployed publication that created and fu
 Follow-up local validation: `npm run check` passed and `npm test` passed 212/212 tests with zero failures. Remaining scope approval and actual owner access are still pending coordinator validation.
 
 Current live handoff: the user approved the creation scope, which was added and shown as published in the app console. One report was created and written; its sharing step returned a definitive permission refusal. The reviewed one-shot completion code was deployed, and all seven existing bot connections recovered. Browser control subsequently became unavailable, so the owner received exact console instructions and a completion card for collaborator creation and metadata-link permission. The saved document has not been resumed, recreated or announced as accessible. Owner access and final link delivery await that explicit external configuration step.
+
+
+## Corrected live access evidence
+
+The preceding manual-permission handoff is superseded. The coordinating agent read both projects' actual messages and compared the successful workflow. The other project created its document through the logged-in Feishu client; its bot sent only the resulting URL. That success does not demonstrate document-API collaborator permissions.
+
+The owner's logged-in Feishu client opened the existing report and displayed its full body; its chat card explicitly indicated that the owner can read it. The same existing report link was delivered through the owning project bot. No replacement document or PDF was created. The redundant permission-completion card was cancelled. The current report uses readable plain text; local chart references are not embedded images.
+
+A read-only app inspector confirmed create/write/convert and metadata scopes. Collaborator listing remained unknown because that API scope was unavailable. An unavailable collaborator API is not evidence that the owner lacks read access. Delivery must keep that uncertainty distinct from a verified grant, without requesting additional app scopes solely to satisfy the optional API check.
+
+During native-client verification, the coordinating agent mistakenly entered the URL through global search, triggering the client's enterprise-search assistant. This was disclosed to the user. That assistant's analysis is separate from the project agent's work; subsequent access checks use the exact chat link or an existing document tab.

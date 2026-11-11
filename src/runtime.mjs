@@ -2102,6 +2102,45 @@ export class Runtime {
       });
     });
   }
+  confirmedDocumentLink(message, url) {
+    if (
+      message.purpose !== "reply" ||
+      !message.replyTo ||
+      typeof message.chatId !== "string" ||
+      !message.chatId.trim() ||
+      this.project(message.projectId).ownerId !== message.ownerId
+    )
+      return null;
+    const escaped = url.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const token = new RegExp(
+      `(?:^|[\\s(<\\["'：])${escaped}(?=$|[\\s)>\\]"'，。！？])`,
+      "u",
+    );
+    let latest = null;
+    for (const prior of this.store.snapshot().messages) {
+      if (
+        prior.projectId !== message.projectId ||
+        prior.direction !== "outbound" ||
+        prior.kind !== "message" ||
+        prior.purpose !== "reply" ||
+        prior.status !== "sent" ||
+        prior.replyTo !== message.replyTo ||
+        prior.chatId !== message.chatId ||
+        prior.target?.id !== message.target?.id ||
+        !this.sameTarget(prior.target, message.target) ||
+        (prior.ownerId !== undefined && prior.ownerId !== message.ownerId) ||
+        typeof prior.externalId !== "string" ||
+        !prior.externalId.trim() ||
+        !Number.isFinite(prior.sentAt) ||
+        prior.sentAt < 0 ||
+        typeof prior.text !== "string" ||
+        !token.test(prior.text)
+      )
+        continue;
+      if (!latest || prior.sentAt >= latest.sentAt) latest = prior;
+    }
+    return latest;
+  }
   async flushMessagesNow() {
     for (const message of this.store
       .snapshot()
@@ -2148,7 +2187,7 @@ export class Runtime {
       });
       if (this.closed) return;
       try {
-        let result;
+        let result, reusedLink;
         // Recheck the allowlist when draining delayed outbound work.
         if (
           message.chatId &&
@@ -2181,6 +2220,9 @@ export class Runtime {
                   ownerId: message.ownerId,
                   format: message.format,
                   startStage: message.documentResume.startStage,
+                  ...(message.accessCheckCode === "API_99991672"
+                    ? { accessCheckCode: message.accessCheckCode }
+                    : {}),
                 })
               : await c.publishDocument({
                   title: message.title,
@@ -2193,11 +2235,14 @@ export class Runtime {
               clean(document);
           });
           if (this.closed) return;
-          result = await c.sendText({
-            ...target,
-            text: `${message.title}\n${document.url}${document.format === "plain_text" ? "\n（文档以纯文本呈现）" : ""}`,
-            uuid: message.id,
-          });
+          reusedLink = this.confirmedDocumentLink(message, document.url);
+          result = reusedLink
+            ? { messageId: reusedLink.externalId }
+            : await c.sendText({
+                ...target,
+                text: `${message.title}\n${document.url}${document.format === "plain_text" ? "\n（文档以纯文本呈现）" : ""}`,
+                uuid: message.id,
+              });
         } else if (["image", "file"].includes(message.kind)) {
           const roots =
             typeof this.orca.targets === "function"
@@ -2236,10 +2281,12 @@ export class Runtime {
         await this.change((s) => {
           const m = s.messages.find((m) => m.id === message.id);
           m.status = "sent";
-          m.sentAt = this.clock();
+          m.sentAt = reusedLink?.sentAt ?? this.clock();
           m.externalId = result?.messageId ?? null;
-          s.projects.find((item) => item.id === p.id).lastContactAt =
-            this.clock();
+          if (reusedLink) m.linkMessageId = reusedLink.id;
+          else
+            s.projects.find((item) => item.id === p.id).lastContactAt =
+              this.clock();
           if (decision)
             s.decisions.find((d) => d.id === decision.id).messageId =
               result?.messageId ?? null;
@@ -2275,6 +2322,9 @@ export class Runtime {
                     ...(typeof error?.documentId === "string" &&
                     /^[a-zA-Z0-9_-]{1,256}$/.test(error.documentId)
                       ? { documentId: error.documentId }
+                      : {}),
+                    ...(error?.accessCheckCode === "API_99991672"
+                      ? { accessCheckCode: error.accessCheckCode }
                       : {}),
                     ...(["rich_text", "plain_text"].includes(error?.format)
                       ? { format: error.format }

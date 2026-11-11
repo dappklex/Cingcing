@@ -24,6 +24,7 @@ try {
         `
       state.projects[0].harness = 'claude';
       state.projects[0].terminalHandle = 'claude-owner';
+      state.panel = {counts:{activeProjects:12,pendingDecisions:34,queuedItems:56,messages:789},shown:{messages:state.messages.length},limited:true};
       window.requests = [];
       const original = window.orca.host.call;
       window.orca.host.call = async (method, args) => {
@@ -49,6 +50,19 @@ try {
     await page.locator("#projects .card").first().textContent(),
     /Claude Code/,
   );
+  assert.equal(await page.locator("#active-count").textContent(), "12");
+  assert.equal(await page.locator("#decision-count").textContent(), "34");
+  assert.equal(await page.locator("#queued-count").textContent(), "56");
+  assert.match(
+    await page.locator("#snapshot-limit").textContent(),
+    /统计来自完整记录/,
+  );
+  await page.getByRole("button", { name: "沟通记录", exact: true }).click();
+  assert.match(
+    await page.locator("#history .footnote").first().textContent(),
+    /789.*CLI history/,
+  );
+  await page.getByRole("button", { name: "项目", exact: true }).click();
   await page.getByRole("button", { name: "管理", exact: true }).first().click();
   await page
     .locator('#detail-dialog select option[value="claude-owner"]')

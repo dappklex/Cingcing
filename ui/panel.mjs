@@ -102,19 +102,31 @@ function render() {
     state.worker?.status === "recovering"
       ? "正在恢复项目连接，你可以先查看记录。"
       : (state.worker?.error ?? "");
-  $("#active-count").textContent = state.projects.filter(
-    (p) => p.status === "active",
-  ).length;
-  $("#decision-count").textContent = state.decisions.filter(
-    (d) => d.status === "pending" && d.expiresAt > Date.now(),
-  ).length;
+  $("#active-count").textContent =
+    state.panel?.counts.activeProjects ??
+    state.projects.filter((p) => p.status === "active").length;
+  $("#decision-count").textContent =
+    state.panel?.counts.pendingDecisions ??
+    state.decisions.filter(
+      (d) => d.status === "pending" && d.expiresAt > Date.now(),
+    ).length;
   $("#queued-count").textContent =
+    state.panel?.counts.queuedItems ??
     state.deliveries.filter((d) =>
       ["queued", "blocked", "uncertain"].includes(d.status),
     ).length +
-    state.messages.filter(
-      (m) => m.direction === "outbound" && m.status === "queued",
-    ).length;
+      state.messages.filter(
+        (m) => m.direction === "outbound" && m.status === "queued",
+      ).length;
+  let limitNotice = $("#snapshot-limit");
+  if (!limitNotice) {
+    limitNotice = node("p", "footnote");
+    limitNotice.id = "snapshot-limit";
+    $("#worker-status").after(limitNotice);
+  }
+  limitNotice.hidden = !state.panel?.limited;
+  limitNotice.textContent =
+    "面板使用有限预览，统计来自完整记录；完整历史仍保留在项目 CLI history。";
   renderProjects();
   renderDecisions();
   renderHistory();
@@ -294,6 +306,14 @@ function renderHistory() {
   }
   const target = $("#history");
   target.replaceChildren();
+  if (state.panel)
+    target.append(
+      node(
+        "p",
+        "footnote",
+        `面板仅展示最近记录与文字预览（已载入 ${state.panel.shown.messages} / ${state.panel.counts.messages} 条消息）。完整历史仍保留，可通过项目 CLI history 查询。${state.panel.limited ? "部分记录或文字已在此视图省略。" : ""}`,
+      ),
+    );
   for (const m of [...state.messages]
     .reverse()
     .filter((m) => !selected || m.projectId === selected)

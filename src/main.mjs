@@ -9,6 +9,7 @@ import { FeishuConnection, registerProjectBot } from "./feishu.mjs";
 import { createBridge } from "./server.mjs";
 import { Lifecycle } from "./lifecycle.mjs";
 import { NativeSessionAdapter } from "./native.mjs";
+import { panelSnapshot } from "./panel-snapshot.mjs";
 
 let active;
 export default async function activate(orca) {
@@ -186,7 +187,7 @@ export async function activatePlugin(host, options = {}) {
       return nativePoll;
     };
     const inboxObservations = new Map();
-    handle("snapshot", () => store.snapshot());
+    handle("snapshot", () => panelSnapshot(store.snapshot()));
     handle("inspect-inbox", async ({ id, since, pageToken }) => {
       const p = runtime.project(id),
         c = runtime.connections.get(id);

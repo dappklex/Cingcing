@@ -769,3 +769,73 @@ test("retrying a proven blocked message retains its target and excludes uncertai
     );
   }
 });
+
+test("panel snapshot fits host transport with large report history while store and CLI retain full records", async (t) => {
+  const f = await bindingFixture(t);
+  await f.handlers.get("bind")(f.input);
+  const project = f.store.snapshot().projects[0];
+  const report = "# 完整报告🙂\n" + '中文增长与风险\\"🙂'.repeat(1500);
+  await f.store.transact((s) => {
+    for (let i = 0; i < 240; i++)
+      s.messages.push({
+        id: `large-message-${i}`,
+        projectId: project.id,
+        direction: "outbound",
+        kind: "document",
+        text: report,
+        markdown: report,
+        source: { nested: report },
+        status: i % 3 === 0 ? "queued" : "sent",
+        createdAt: i + 1,
+      });
+    for (let i = 0; i < 120; i++)
+      s.deliveries.push({
+        id: `large-delivery-${i}`,
+        projectId: project.id,
+        kind: "message",
+        status: i % 2 ? "input_accepted" : "uncertain",
+        text: report.repeat(3),
+        error: "需要人工核对",
+        createdAt: i + 1,
+      });
+    for (let i = 0; i < 12; i++)
+      s.decisions.push({
+        id: `pending-${i}`,
+        projectId: project.id,
+        status: "pending",
+        title: `当前决策${i}`,
+        context: report,
+        createdAt: i + 1,
+        expiresAt: Date.now() + 3600000,
+      });
+  });
+  const original = f.store.snapshot();
+  assert.ok(Buffer.byteLength(JSON.stringify(original)) > 1048576);
+  const view = await f.handlers.get("snapshot")();
+  assert.ok(
+    Buffer.byteLength(JSON.stringify(view)) <= 750000,
+    "panel must fit comfortably below the 1MiB host limit",
+  );
+  assert.equal(view.panel.counts.pendingDecisions, 12);
+  assert.equal(view.panel.counts.queuedItems, 140);
+  assert.equal(view.panel.counts.messages, original.messages.length);
+  assert.equal(view.decisions.filter((d) => d.status === "pending").length, 12);
+  assert.equal(view.projects[0].terminalHandle, project.terminalHandle);
+  assert.equal(view.projects[0].ownerId, project.ownerId);
+  assert.deepEqual(view.settings, original.settings);
+  assert.ok(view.panel.limited);
+  assert.ok(
+    view.messages.every(
+      (m) => m.markdown === undefined && m.source === undefined,
+    ),
+  );
+  assert.ok(view.deliveries.every((d) => d.text === undefined));
+  assert.deepEqual(f.store.snapshot(), original);
+  const history = await f.runtime.agentAction(project.id, {
+    action: "history",
+    query: "完整报告",
+    limit: 1,
+  });
+  assert.equal(history.messages[0].text, report);
+  assert.equal(history.messages[0].markdown, report);
+});

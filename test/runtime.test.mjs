@@ -3023,3 +3023,116 @@ test("inspect-document discards owner evidence if the project owner changes duri
   assert.equal(f.finishes.length, 0);
   assert.equal(f.sent.length, 0);
 });
+
+test("document completion reuses newest confirmed same-reply chat link without advancing last contact", async (t) => {
+  const f = await sharingDeniedDocument(t);
+  const beforeContact = f.runtime.project("p1").lastContactAt;
+  await f.store.transact((s) => {
+    for (const [id, sentAt] of [
+      ["confirmed-newer", 30],
+      ["confirmed-older", 20],
+    ])
+      s.messages.push({
+        id,
+        projectId: "p1",
+        direction: "outbound",
+        kind: "message",
+        purpose: "reply",
+        status: "sent",
+        replyTo: f.origin.id,
+        chatId: "dm",
+        target: f.partial.target,
+        text: `报告：${documentReceipt.url}`,
+        externalId: "om-" + id,
+        sentAt,
+        createdAt: sentAt,
+      });
+  });
+  f.runtime.connections.get("p1").finishDocument = async () => ({
+    ...documentReceipt,
+    ownerAccess: "unverified",
+    accessCheckCode: "API_99991672",
+  });
+  f.runtime.connections.get("p1").sendText = async () => {
+    throw Error("duplicate link must not be sent");
+  };
+  const result = await f.runtime.agentAction("p1", {
+    action: "resume-document",
+    messageId: f.partial.id,
+  });
+  assert.equal(result.status, "sent");
+  assert.equal(result.document.ownerAccess, "unverified");
+  assert.equal(result.linkMessageId, "confirmed-newer");
+  assert.equal(result.externalId, "om-confirmed-newer");
+  assert.equal(result.sentAt, 30);
+  assert.equal(f.runtime.project("p1").lastContactAt, beforeContact);
+  assert.equal(f.publications.length, 1);
+});
+
+test("document links never reconcile other scopes uncertain sends or URL prefix lookalikes", async (t) => {
+  const f = await sharingDeniedDocument(t);
+  const base = {
+    id: "prior",
+    projectId: "p1",
+    direction: "outbound",
+    kind: "message",
+    purpose: "reply",
+    status: "sent",
+    replyTo: f.origin.id,
+    chatId: "dm",
+    target: f.partial.target,
+    text: documentReceipt.url,
+    externalId: "om-prior",
+    sentAt: 20,
+    createdAt: 20,
+  };
+  for (const [i, fields] of [
+    { chatId: "another-chat" },
+    { projectId: "foreign" },
+    { status: "uncertain" },
+    { target: { ...f.partial.target, terminalHandle: "another-terminal" } },
+    { text: documentReceipt.url + ".evil" },
+    { text: documentReceipt.url + "/extra" },
+    { replyTo: "another-input" },
+    { purpose: "progress" },
+    { kind: "document" },
+    { externalId: null },
+    { chatId: "" },
+    { ownerId: "other-owner" },
+  ].entries())
+    await f.store.transact((s) =>
+      s.messages.push({ ...base, id: "invalid-" + i, ...fields }),
+    );
+  const result = await f.runtime.agentAction("p1", {
+    action: "resume-document",
+    messageId: f.partial.id,
+  });
+  assert.equal(result.status, "sent");
+  assert.equal(result.linkMessageId, undefined);
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0].uuid, f.partial.id);
+});
+
+test("metadata-only resume preserves a stored unverified access result instead of claiming a grant", async (t) => {
+  const f = await sharingDeniedDocument(t, { stage: "metadata" });
+  await f.store.transact((s) => {
+    s.messages.find((m) => m.id === f.partial.id).accessCheckCode =
+      "API_99991672";
+  });
+  f.runtime.connections.get("p1").finishDocument = async (args) => {
+    assert.equal(args.accessCheckCode, "API_99991672");
+    return {
+      ...documentReceipt,
+      ownerAccess: "unverified",
+      accessCheckCode: args.accessCheckCode,
+    };
+  };
+  const result = await f.runtime.agentAction("p1", {
+    action: "resume-document",
+    messageId: f.partial.id,
+  });
+  assert.equal(result.status, "sent");
+  assert.equal(result.document.ownerAccess, "unverified");
+  assert.equal(result.document.accessCheckCode, "API_99991672");
+  assert.equal(f.sent[0].text, `报告\n${documentReceipt.url}`);
+});

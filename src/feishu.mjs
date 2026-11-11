@@ -555,12 +555,14 @@ export class FeishuConnection {
     ownerId,
     format = "plain_text",
     startStage = "share",
+    accessCheckCode,
   }) {
     if (
       typeof documentId !== "string" ||
       !/^[a-zA-Z0-9_-]{1,256}$/.test(documentId) ||
       !["rich_text", "plain_text"].includes(format) ||
       !["share", "metadata"].includes(startStage) ||
+      (accessCheckCode !== undefined && accessCheckCode !== "API_99991672") ||
       (ownerId !== undefined &&
         (typeof ownerId !== "string" || !ownerId.trim()))
     )
@@ -573,23 +575,29 @@ export class FeishuConnection {
         if (access.status !== "verified") {
           if (typeof this.client.drive?.permissionMember?.create !== "function")
             throw failure("finish-document", "CAPABILITY_UNAVAILABLE");
-          const shared = await this.call("share-document", () =>
-            this.client.drive.permissionMember.create({
-              path: { token: documentId },
-              params: { type: "docx", need_notification: false },
-              data: {
-                member_type: "openid",
-                member_id: ownerId,
-                perm: "view",
-                type: "user",
-              },
-            }),
-          );
-          if (
-            shared.data?.member?.member_id !== ownerId ||
-            !["view", "edit", "full_access"].includes(shared.data.member.perm)
-          )
-            throw failure("share-document", "MISSING_RECEIPT");
+          try {
+            const shared = await this.call("share-document", () =>
+              this.client.drive.permissionMember.create({
+                path: { token: documentId },
+                params: { type: "docx", need_notification: false },
+                data: {
+                  member_type: "openid",
+                  member_id: ownerId,
+                  perm: "view",
+                  type: "user",
+                },
+              }),
+            );
+            if (
+              shared.data?.member?.member_id !== ownerId ||
+              !["view", "edit", "full_access"].includes(shared.data.member.perm)
+            )
+              throw failure("share-document", "MISSING_RECEIPT");
+          } catch (error) {
+            // Missing optional share scope is not evidence that the owner cannot read.
+            if (error?.code !== "API_99991672") throw error;
+            accessCheckCode = error.code;
+          }
         }
       }
       stage = "metadata";
@@ -598,10 +606,17 @@ export class FeishuConnection {
         documentId,
         url,
         format,
-        ownerAccess: ownerId ? "granted" : "not_requested",
+        ownerAccess: accessCheckCode
+          ? "unverified"
+          : ownerId
+            ? "granted"
+            : "not_requested",
+        ...(accessCheckCode ? { accessCheckCode } : {}),
       };
     } catch (error) {
-      throw documentFailure(error, stage, documentId, format);
+      const safe = documentFailure(error, stage, documentId, format);
+      if (accessCheckCode) safe.accessCheckCode = accessCheckCode;
+      throw safe;
     }
   }
   async documentOwnerAccess(documentId, ownerId) {
