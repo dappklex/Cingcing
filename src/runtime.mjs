@@ -1381,7 +1381,9 @@ export class Runtime {
       return result;
     });
   }
-  async incoming(id, event) {
+  async incoming(id, event, { check } = {}) {
+    // Internal recovery proof only; never accepted as part of an inbound event.
+    check?.();
     if (
       this.closed ||
       !event ||
@@ -1424,6 +1426,7 @@ export class Runtime {
     if (await this.sessionInput(id, event, text.trim()))
       return { status: "received" };
     const accepted = await this.serial(async () => {
+      check?.();
       const current = this.project(id);
       if (!incomingAuthorized(current, event)) return false;
       const target = this.selectedTarget(current, event.chatId);
@@ -1432,6 +1435,7 @@ export class Runtime {
         this.targetProject(current, target),
       );
       return this.change((s) => {
+        check?.();
         if (s.events.some((e) => e.id === key)) return false;
         s.events.push({ id: key, projectId: id, createdAt: this.clock() });
         s.messages.push({
