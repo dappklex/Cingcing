@@ -1270,3 +1270,99 @@ test("Pi error alerts withhold ongoing retries, intentional/unknown endings and 
   await f.save(rows);
   assert.deepEqual((await f.adapter.read(f.project)).failures, []);
 });
+
+test("explicit Codex terminal failure excludes the same current fallback final", async (t) => {
+  const rows = codexTurns().slice(0, 6);
+  rows[5].payload.error = {
+    message: "fake stream decoding error",
+    codex_error_info: "other",
+  };
+  const f = await logFixture(t, "codex", rows);
+  f.source.agentStatus.state = "done";
+  f.source.agentStatus.lastCompletedAssistantMessage = "Final A";
+  const reader = fixture({
+    tabs: [f.source],
+    pages: [
+      {
+        messages: [
+          user("u1", "Delivery A", { timestamp: logTime }),
+          answer("a2", "Final A", { timestamp: logTime + 1000 }),
+        ],
+        hasMore: false,
+        lifecycle: { state: "completed", turnId: "turn-a" },
+      },
+    ],
+  });
+  const result = await reader.adapter.read(f.project);
+  assert.equal(result.failures.length, 1);
+  assert.deepEqual(
+    result.completions,
+    [],
+    "an explicitly failed turn was also classified as successful",
+  );
+});
+
+test("Codex failure conflict filtering preserves a different current turn fallback", async (t) => {
+  for (const [lifecycle, timestamp] of [
+    [true, logTime],
+    [true, logTime + 2000],
+    [false, logTime + 2000],
+  ]) {
+    const rows = codexTurns().slice(0, 6);
+    rows[5].payload.error = {
+      message: "fake terminal error",
+      codex_error_info: "other",
+    };
+    const f = await logFixture(t, "codex", rows);
+    f.source.agentStatus.state = "done";
+    f.source.agentStatus.lastCompletedAssistantMessage = "Later success";
+    // Same text, later occurrence: text alone must not suppress a new turn.
+    const reader = fixture({
+      tabs: [f.source],
+      pages: [
+        {
+          messages: [
+            user("u-later", "Delivery A", { timestamp }),
+            answer("a-later", "Later success", { timestamp: logTime + 3000 }),
+          ],
+          hasMore: false,
+          ...(lifecycle
+            ? { lifecycle: { state: "completed", turnId: "later-turn" } }
+            : {}),
+        },
+      ],
+    });
+    const result = await reader.adapter.read(f.project);
+    assert.equal(result.failures.length, 1);
+    assert.deepEqual(
+      result.completions.map((c) => c.text),
+      ["Later success"],
+    );
+  }
+});
+
+test("Codex terminal failure excludes an ambiguous fallback without occurrence metadata", async (t) => {
+  for (const timestamp of [logTime, undefined]) {
+    const rows = codexTurns().slice(0, 6);
+    rows[5].payload.error = {
+      message: "fake terminal error",
+      codex_error_info: "other",
+    };
+    const f = await logFixture(t, "codex", rows);
+    f.source.agentStatus.state = "done";
+    f.source.agentStatus.lastCompletedAssistantMessage = "Final A";
+    const reader = fixture({
+      tabs: [f.source],
+      pages: [
+        {
+          messages: [
+            user("u1", "Delivery A", { timestamp }),
+            answer("a2", "Final A", { timestamp: logTime + 1000 }),
+          ],
+          hasMore: false,
+        },
+      ],
+    });
+    assert.deepEqual((await reader.adapter.read(f.project)).completions, []);
+  }
+});

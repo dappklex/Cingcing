@@ -35,6 +35,7 @@ const incomingAuthorized = (p, event) =>
   event.actorId === p.ownerId &&
   (event.chatType !== "group" ||
     (p.allowedChatIds.includes(event.chatId) && event.mentionedBot));
+const decisionChatType = (d) => d.chatType ?? (d.chatId ? "group" : "p2p");
 
 async function isPlainFolder(error, workspacePath) {
   if (
@@ -881,7 +882,7 @@ export class Runtime {
       return false;
     // Older explicit-chat decisions did not record chatType. Keep their group
     // scope; a private reply records p2p and must not depend on the allowlist.
-    const chatType = d.chatType ?? (d.chatId ? "group" : "p2p");
+    const chatType = decisionChatType(d);
     return chatType !== "group" || p.allowedChatIds.includes(d.chatId);
   }
   async pickTarget(id, event, recorded) {
@@ -1763,6 +1764,28 @@ export class Runtime {
       return true;
     });
   }
+  nativeAlertChatType(state, origin) {
+    const source = origin.source;
+    if (source?.chatType !== undefined)
+      return ["group", "p2p"].includes(source.chatType)
+        ? source.chatType
+        : null;
+    // Missing type is not private-chat proof. Resolve legacy card origins only
+    // through their own project's decision and exact chat, using the same
+    // conservative legacy group rule as card authorization.
+    if (!["decision", "native-answer"].includes(origin.kind)) return null;
+    const decision = state.decisions.find(
+      (d) =>
+        d.id === source?.value?.decisionId &&
+        d.projectId === origin.projectId &&
+        d.chatId === source?.chatId &&
+        typeof d.chatId === "string" &&
+        d.chatId.trim(),
+    );
+    if (!decision) return null;
+    const chatType = decisionChatType(decision);
+    return ["group", "p2p"].includes(chatType) ? chatType : null;
+  }
   nativeAwaiting(state, p, anchor) {
     const root = state.projects.find((item) => item.id === p.id);
     if (
@@ -1773,8 +1796,9 @@ export class Runtime {
       )
     )
       return [];
-    return state.deliveries.filter(
-      (d) =>
+    return state.deliveries.filter((d) => {
+      const chatType = this.nativeAlertChatType(state, d);
+      return (
         d.projectId === p.id &&
         ["message", "decision", "native-answer"].includes(d.kind) &&
         ["input_accepted", "turn_started"].includes(d.status) &&
@@ -1785,7 +1809,8 @@ export class Runtime {
         typeof d.source?.chatId === "string" &&
         d.source.chatId.trim() &&
         d.source.actorId === root.ownerId &&
-        (d.source.chatType !== "group" ||
+        chatType !== null &&
+        (chatType !== "group" ||
           root.allowedChatIds.includes(d.source.chatId)) &&
         Number.isFinite(d.startedAt) &&
         Number.isFinite(d.updatedAt) &&
@@ -1797,8 +1822,9 @@ export class Runtime {
             !["decision", "image", "file", "native-alert"].includes(m.kind) &&
             ["queued", "sending", "sent", "uncertain"].includes(m.status) &&
             m.text?.trim(),
-        ),
-    );
+        )
+      );
+    });
   }
   queueNativeAlert(state, p, origin, anchor, occurrenceId, category) {
     const eventId = `${p.id}:native-alert:${p.targetId ?? "owner"}:${occurrenceId}`;
@@ -2669,8 +2695,13 @@ export class Runtime {
           !message.ownerChat &&
           !(
             message.replyTo &&
-            this.replyOrigin(p.id, message.replyTo).source?.chatType !==
-              "group" &&
+            (message.kind === "native-alert"
+              ? this.nativeAlertChatType(
+                  this.store.snapshot(),
+                  this.replyOrigin(p.id, message.replyTo),
+                ) === "p2p"
+              : this.replyOrigin(p.id, message.replyTo).source?.chatType !==
+                "group") &&
             this.replyOrigin(p.id, message.replyTo).source?.chatId ===
               message.chatId
           )
