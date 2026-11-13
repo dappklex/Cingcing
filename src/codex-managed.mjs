@@ -1,5 +1,5 @@
 // Not registered with any live executor. Only newly created, privately owned threads.
-import { mkdtemp, chmod, realpath, rm } from "node:fs/promises";
+import { mkdtemp, chmod, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import {
@@ -7,6 +7,7 @@ import {
   protocolError,
   probeCodexVersion,
 } from "./codex-stdio.mjs";
+import { contextMcpGuard } from "./codex-context-mcp.mjs";
 const object = (v) => v && typeof v === "object" && !Array.isArray(v);
 const string = (v, max = 4096) =>
   typeof v === "string" &&
@@ -66,6 +67,7 @@ export async function openCodexSession(options) {
       "contract",
       "requestTimeoutMs",
       "turnTimeoutMs",
+      "contextMcp",
     ])
   )
     throw protocolError("capability_unavailable", "not_submitted");
@@ -81,6 +83,12 @@ export async function openCodexSession(options) {
     throw protocolError("invalid_options", "not_submitted");
   const requestTimeoutMs = bound(options.requestTimeoutMs, 10000),
     turnTimeoutMs = bound(options.turnTimeoutMs, 300000);
+  // Validate the trusted descriptor before launching anything or writing state.
+  let contextDescriptor;
+  if (options.contextMcp !== undefined) {
+    contextMcpGuard(options.contextMcp, options.cwd);
+    contextDescriptor = { ...options.contextMcp };
+  }
   let cwd, home;
   try {
     cwd = await realpath(options.cwd);
@@ -98,6 +106,13 @@ export async function openCodexSession(options) {
     CODEX_HOME: home,
   };
   if (process.env.SystemRoot) env.SystemRoot = process.env.SystemRoot;
+  const context =
+    contextDescriptor === undefined
+      ? null
+      : contextMcpGuard(contextDescriptor, cwd);
+  let contextReady = false,
+    contextThread,
+    startupEvents = 0;
   let transport, closing, threadId, active, threadNotice;
   let state = { status: "opening" },
     failure;
@@ -123,6 +138,16 @@ export async function openCodexSession(options) {
       ...(active.id ? { turnId: active.id } : {}),
       ...(code ? { code } : {}),
       ...(status === "completed" ? { text } : {}),
+      ...(active.calls.size
+        ? {
+            toolCalls: [...active.calls.values()].map((call) => ({
+              itemId: call.itemId,
+              tool: call.tool,
+              status:
+                call.status === "inProgress" ? "outcome_unknown" : call.status,
+            })),
+          }
+        : {}),
     };
     active = null;
     publish(next);
@@ -145,9 +170,16 @@ export async function openCodexSession(options) {
     if (
       !object(item) ||
       !string(item.id) ||
-      !["userMessage", "agentMessage", "reasoning", "plan"].includes(item.type)
+      ![
+        "userMessage",
+        "agentMessage",
+        "reasoning",
+        "plan",
+        ...(contextReady ? ["mcpToolCall"] : []),
+      ].includes(item.type)
     )
       throw protocolError("unsupported_item");
+    if (item.type === "mcpToolCall") context.call(item);
     if (
       item.type === "agentMessage" &&
       (typeof item.text !== "string" ||
@@ -161,6 +193,24 @@ export async function openCodexSession(options) {
       checkItem(item);
       if (terminalItems.has(item.id)) throw protocolError("conflicting_final");
       terminalItems.set(item.id, item);
+      if (item.type === "mcpToolCall") {
+        const confirmed = active.calls.get(item.id),
+          actual = context.call(item);
+        if (
+          !confirmed ||
+          confirmed.identity !== actual.identity ||
+          confirmed.outcome !== actual.outcome
+        )
+          throw protocolError("conflicting_tool");
+      }
+    }
+    for (const call of active.calls.values()) {
+      if (
+        call.status === "inProgress" ||
+        (turn.itemsView === "full" &&
+          terminalItems.get(call.itemId)?.type !== "mcpToolCall")
+      )
+        throw protocolError("incomplete_tool");
     }
     if (turn.itemsView === "full") {
       for (const confirmed of active.items.values()) {
@@ -199,6 +249,15 @@ export async function openCodexSession(options) {
     return text;
   };
   const notification = ({ method, params }) => {
+    if (method === "mcpServer/startupStatus/updated") {
+      if (!context || ++startupEvents > 32)
+        throw protocolError("unsupported_event");
+      const id = context.startup(params, threadId);
+      if (id && contextThread && id !== contextThread)
+        throw protocolError("foreign_thread");
+      if (id) contextThread = id;
+      return;
+    }
     if (method === "thread/started") {
       if (
         !object(params?.thread) ||
@@ -236,6 +295,7 @@ export async function openCodexSession(options) {
         "item/started",
         "item/completed",
         "item/agentMessage/delta",
+        "item/mcpToolCall/progress",
         "error",
       ].includes(method)
     )
@@ -276,9 +336,41 @@ export async function openCodexSession(options) {
     } else if (method === "item/agentMessage/delta") {
       if (!string(params.itemId) || typeof params.delta !== "string")
         throw protocolError("invalid_item");
+    } else if (method === "item/mcpToolCall/progress") {
+      if (
+        !string(params.itemId) ||
+        typeof params.message !== "string" ||
+        active.calls.get(params.itemId)?.status !== "inProgress"
+      )
+        throw protocolError("invalid_tool_progress");
     } else {
       checkItem(params.item);
       const item = params.item;
+      if (
+        item.type === "mcpToolCall"
+          ? active.items.has(item.id)
+          : active.calls.has(item.id)
+      )
+        throw protocolError("conflicting_item_identity");
+      if (item.type === "mcpToolCall") {
+        const call = context.call(item),
+          previous = active.calls.get(item.id);
+        if (method === "item/started") {
+          if (
+            previous ||
+            call.status !== "inProgress" ||
+            active.calls.size >= 128
+          )
+            throw protocolError("invalid_tool_start");
+        } else if (
+          !previous ||
+          previous.status !== "inProgress" ||
+          previous.identity !== call.identity ||
+          call.status === "inProgress"
+        )
+          throw protocolError("invalid_tool_completion");
+        active.calls.set(item.id, call);
+      }
       if (
         method === "item/completed" &&
         item.type === "agentMessage" &&
@@ -316,6 +408,13 @@ export async function openCodexSession(options) {
     });
     if (version.trim() !== "codex-cli 0.167.0")
       throw protocolError("unsupported_version", "not_submitted");
+    if (context) {
+      await writeFile(join(home, "config.toml"), context.config, {
+        flag: "wx",
+        mode: 0o600,
+      });
+      Object.assign(env, context.env);
+    }
     transport = new CodexStdio({
       executable,
       cwd,
@@ -341,6 +440,10 @@ export async function openCodexSession(options) {
     )
       throw protocolError("invalid_initialize");
     transport.notify("initialized");
+    if (context)
+      context.checkConfig(
+        await transport.request("config/read", { cwd, includeLayers: false }),
+      );
     const response = await transport.request("thread/start", {
       cwd,
       model,
@@ -371,6 +474,18 @@ export async function openCodexSession(options) {
     )
       throw protocolError("invalid_owned_thread");
     threadId = thread.id;
+    if (contextThread && contextThread !== threadId)
+      throw protocolError("foreign_thread");
+    if (context) {
+      context.checkInventory(
+        await transport.request("mcpServerStatus/list", {
+          threadId,
+          detail: "full",
+          limit: 10,
+        }),
+      );
+      contextReady = true;
+    }
     for (const event of earlyThread) notification(event);
     publish({ status: "ready", threadId });
   } catch (error) {
@@ -390,7 +505,7 @@ export async function openCodexSession(options) {
     capabilities: Object.freeze({
       providerVersion: "0.167.0",
       ownedThread: true,
-      tools: false,
+      tools: contextReady,
       images: false,
       resume: false,
     }),
@@ -425,6 +540,7 @@ export async function openCodexSession(options) {
           resolve,
           started: false,
           items: new Map(),
+          calls: new Map(),
           finalBytes: 0,
           timer: setTimeout(
             () => transport.fail("turn_timeout"),

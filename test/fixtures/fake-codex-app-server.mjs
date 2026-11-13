@@ -12,6 +12,11 @@ import { spawn } from "node:child_process";
 import Ajv from "ajv";
 const mode = JSON.parse(await readFile(".fake-mode.json", "utf8")).mode;
 if (process.argv.includes("--version")) {
+  if (mode.startsWith("context-"))
+    await writeFile(
+      ".fake-version-env.json",
+      JSON.stringify(Object.keys(process.env)),
+    );
   if (mode.startsWith("version-")) {
     const descendant =
       mode === "version-inherited-pipes"
@@ -62,6 +67,9 @@ function check(name, value) {
   if (!validators.get(name)(value))
     throw new Error("fake peer schema mismatch: " + name);
 }
+const context = mode.startsWith("context-")
+  ? await (await import("./fake-codex-context.mjs")).fakeContext(mode)
+  : null;
 await writeFile(
   ".fake-process.json",
   JSON.stringify({
@@ -69,6 +77,7 @@ await writeFile(
     envKeys: Object.keys(process.env),
     home: process.env.CODEX_HOME,
     homeMode: (await stat(process.env.CODEX_HOME)).mode & 0o777,
+    ...(context ? { argv: process.argv, config: context.source } : {}),
   }),
 );
 const send = (value) => process.stdout.write(JSON.stringify(value) + "\n");
@@ -167,11 +176,24 @@ for await (const line of createInterface({ input: process.stdin })) {
     send({ id: mode === "wrong-id" ? "foreign" : message.id, result });
   } else if (message.method === "initialized") {
     initialized = true;
+  } else if (message.method === "config/read" && context) {
+    const { checkContextSchema } = await import("./fake-codex-context.mjs");
+    checkContextSchema("ConfigReadParams", message.params);
+    const result = context.config();
+    checkContextSchema("ConfigReadResponse", result);
+    send({ id: message.id, result });
+  } else if (message.method === "mcpServerStatus/list" && context) {
+    const { checkContextSchema } = await import("./fake-codex-context.mjs");
+    checkContextSchema("ListMcpServerStatusParams", message.params);
+    const result = context.inventory();
+    checkContextSchema("ListMcpServerStatusResponse", result);
+    send({ id: message.id, result });
   } else if (message.method === "thread/start") {
     if (!initialized || opened)
       throw new Error("fake peer handshake violation");
     check("ThreadStartParams", message.params);
     opened = true;
+    await context?.start(notify);
     const result = {
       thread: thread(),
       model: "fake-model",
@@ -233,6 +255,28 @@ for await (const line of createInterface({ input: process.stdin })) {
     send({ id: message.id, result: { turn: turn(id) } });
     if (!["early-events", "no-start"].includes(mode))
       notify("turn/started", params);
+    if (context) {
+      const items = await context.turn({ notify, id });
+      const done = {
+        threadId: "owned-thread",
+        turn: turn(id, "completed", "result " + turns),
+      };
+      done.turn.items.unshift(...items);
+      if (mode === "context-tool-item-reuse") {
+        const answer = { ...done.turn.items.at(-1), id: items[0].id };
+        notify("item/completed", {
+          threadId: "owned-thread",
+          turnId: id,
+          item: answer,
+          completedAtMs: 2000,
+        });
+        done.turn.items = [];
+        done.turn.itemsView = "notLoaded";
+      }
+      check("TurnCompletedNotification", done);
+      notify("turn/completed", done);
+      continue;
+    }
     if (["turn-timeout", "hold", "stubborn"].includes(mode)) continue;
     if (mode === "unknown-event") {
       notify("future/completed", params);
