@@ -183,7 +183,38 @@ export function panelSnapshot(state, now = Date.now()) {
       "dailyBudget",
     ]),
     ...(state.worker
-      ? { worker: preview(state.worker, ["status", "error"], { error: 2048 }) }
+      ? {
+          worker: {
+            ...preview(
+              state.worker,
+              [
+                "status",
+                "error",
+                "lifecycle",
+                "startup",
+                "errorSource",
+                "errorCode",
+              ],
+              {
+                error: 2048,
+                errorCode: 128,
+                errorSource: 64,
+                lifecycle: 32,
+                startup: 32,
+              },
+            ),
+            ...(state.worker.connections
+              ? {
+                  connections: pick(state.worker.connections, [
+                    "status",
+                    "active",
+                    "connected",
+                    "unavailable",
+                  ]),
+                }
+              : {}),
+          },
+        }
       : {}),
     panel: {
       asOf: now,
