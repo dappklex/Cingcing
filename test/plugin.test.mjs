@@ -1424,3 +1424,325 @@ test("reconnect retains missing-bootstrap initialization without repeating accep
     1,
   );
 });
+
+async function outboundFixture(t) {
+  const calls = [],
+    now = Date.now();
+  const candidate = (extra = {}) => ({
+    message_id: "remote",
+    chat_id: "dm",
+    sender: { id: "app", id_type: "app_id", sender_type: "app" },
+    create_time: String(now),
+    msg_type: "text",
+    body: { content: JSON.stringify({ text: "same text" }) },
+    ...extra,
+  });
+  const control = {
+    sends: 0,
+    response: { code: 0, data: { items: [candidate()], has_more: false } },
+  };
+  const connection = {
+    options: { appId: "app" },
+    connect: async () => {},
+    close: async () => {},
+    sendText: async () => {
+      control.sends++;
+      return { messageId: "initial" };
+    },
+    call: async (_op, fn) => fn(),
+    client: {
+      im: {
+        message: {
+          list: async (request) => {
+            calls.push(request);
+            return control.read ? control.read() : control.response;
+          },
+        },
+      },
+    },
+  };
+  const f = await bindingFixture(t, { connectionFactory: () => connection });
+  await f.handlers.get("bind")({ ...f.input, terminalHandle: "codex-owner" });
+  const id = f.store.snapshot().projects[0].id;
+  control.sends = 0;
+  await f.runtime.change((s) => {
+    const p = s.projects.find((p) => p.id === id);
+    s.deliveries.push({
+      id: "origin",
+      projectId: id,
+      kind: "message",
+      status: "input_accepted",
+      target: f.runtime.pinTarget(p),
+      source: {
+        source: "feishu",
+        senderType: "user",
+        actorId: "owner",
+        chatType: "p2p",
+        chatId: "dm",
+      },
+    });
+    s.messages.push({
+      id: "out",
+      projectId: id,
+      direction: "outbound",
+      kind: "message",
+      status: "uncertain",
+      error: "TIMEOUT",
+      attemptedAt: now,
+      chatId: "dm",
+      replyTo: "origin",
+      target: f.runtime.pinTarget(p),
+      text: "same text",
+    });
+  });
+  return {
+    ...f,
+    id,
+    calls,
+    control,
+    connection,
+    candidate,
+    inspect: (extra = {}) =>
+      f.handlers.get("inspect-outbound")({ id, messageId: "out", ...extra }),
+  };
+}
+
+test("inspect-outbound observes only fixed-chat current app candidates and never rewrites TIMEOUT", async (t) => {
+  const f = await outboundFixture(t);
+  f.control.response.data.items.push(
+    f.candidate({
+      message_id: "other-bot",
+      sender: { id: "other", id_type: "app_id", sender_type: "app" },
+    }),
+    f.candidate({ message_id: "other-chat", chat_id: "foreign" }),
+    f.candidate({
+      message_id: "user",
+      sender: { id: "app", id_type: "open_id", sender_type: "user" },
+    }),
+    f.candidate({ message_id: "old", create_time: "1" }),
+  );
+  const before = f.store.snapshot();
+  const result = await f.inspect();
+  assert.equal(result.status, "observed_unconfirmed");
+  assert.equal(f.control.sends, 0);
+  assert.deepEqual(
+    result.items.map((m) => m.messageId),
+    ["remote"],
+  );
+  assert.equal(f.calls[0].params.container_id, "dm");
+  assert.ok(f.calls[0].params.start_time && f.calls[0].params.end_time);
+  assert.deepEqual(f.store.snapshot().messages, before.messages);
+  assert.deepEqual(f.store.snapshot().deliveries, before.deliveries);
+});
+
+for (const reason of [
+  "unknown-source",
+  "foreign-project",
+  "old-target",
+  "no-attempt",
+  "owner",
+  "app",
+  "group-revoked",
+])
+  test(`inspect-outbound rejects ${reason} before reading`, async (t) => {
+    const f = await outboundFixture(t);
+    await f.runtime.change((s) => {
+      const m = s.messages.find((m) => m.id === "out"),
+        p = s.projects.find((p) => p.id === f.id),
+        d = s.deliveries.find((d) => d.id === "origin");
+      if (reason === "unknown-source") delete m.replyTo;
+      if (reason === "foreign-project") m.projectId = "foreign";
+      if (reason === "old-target") m.target.terminalHandle = "stale";
+      if (reason === "no-attempt") delete m.attemptedAt;
+      if (reason === "owner") p.ownerId = "changed";
+      if (reason === "app") p.appId = "changed";
+      if (reason === "group-revoked") d.source.chatType = "group";
+    });
+    await assert.rejects(f.inspect(), (e) => typeof e.code === "string");
+    assert.equal(f.calls.length, 0);
+  });
+
+for (const boundary of [
+  "owner",
+  "app",
+  "target",
+  "connection",
+  "group",
+  "close",
+])
+  test(`inspect-outbound discards result after ${boundary} changes across await`, async (t) => {
+    const f = await outboundFixture(t);
+    if (boundary === "group")
+      await f.runtime.change((s) => {
+        s.projects[0].allowedChatIds = ["dm"];
+        s.deliveries.find((d) => d.id === "origin").source.chatType = "group";
+      });
+    f.control.read = async () => {
+      if (boundary === "close") await f.close();
+      else if (boundary === "connection") f.runtime.connections.delete(f.id);
+      else
+        await f.runtime.change((s) => {
+          const p = s.projects.find((p) => p.id === f.id);
+          if (boundary === "owner") p.ownerId = "changed";
+          if (boundary === "app") p.appId = "changed";
+          if (boundary === "target") p.terminalHandle = "changed";
+          if (boundary === "group") p.allowedChatIds = [];
+        });
+      return f.control.response;
+    };
+    await assert.rejects(f.inspect(), (e) => typeof e.code === "string");
+  });
+
+test("inspect-outbound page token is opaque and bound to original attempt and current permissions", async (t) => {
+  const f = await outboundFixture(t);
+  f.control.response.data.has_more = true;
+  f.control.response.data.page_token = "PRIVATE_UPSTREAM_TOKEN";
+  const first = await f.inspect();
+  assert.ok(first.pageToken);
+  assert.notEqual(first.pageToken, "PRIVATE_UPSTREAM_TOKEN");
+  await assert.rejects(
+    f.inspect({ pageToken: "PRIVATE_UPSTREAM_TOKEN" }),
+    (e) => !!e.code,
+  );
+  await assert.rejects(
+    f.inspect({ pageToken: first.pageToken, messageId: "another" }),
+    (e) => !!e.code,
+  );
+  f.control.response.data.page_token = "PRIVATE_NEXT_TOKEN";
+  await f.inspect({ pageToken: first.pageToken });
+  assert.equal(f.calls[1].params.page_token, "PRIVATE_UPSTREAM_TOKEN");
+  await f.runtime.change((s) => {
+    s.projects[0].ownerId = "changed";
+  });
+  await assert.rejects(
+    f.inspect({ pageToken: first.pageToken }),
+    (e) => !!e.code,
+  );
+});
+
+for (const code of ["TIMEOUT", "API_99991672", "PRIVATE_SECRET_ERROR"])
+  test(`inspect-outbound sanitizes read failure ${code}`, async (t) => {
+    const f = await outboundFixture(t);
+    f.control.read = async () => {
+      throw Object.assign(Error("PRIVATE_UPSTREAM_BODY"), { code });
+    };
+    await assert.rejects(
+      f.inspect(),
+      (e) =>
+        e.code === (code === "PRIVATE_SECRET_ERROR" ? "UNAVAILABLE" : code) &&
+        !e.message.includes("PRIVATE_UPSTREAM_BODY") &&
+        !e.message.includes("PRIVATE_SECRET_ERROR"),
+    );
+  });
+
+for (const failure of [
+  "bot-identity",
+  "missing-chat",
+  "size",
+  "items",
+  "api-code",
+  "injected-chat",
+])
+  test(`inspect-outbound bounds and rejects ${failure}`, async (t) => {
+    const f = await outboundFixture(t);
+    if (failure === "bot-identity") delete f.connection.options;
+    if (failure === "missing-chat")
+      await f.runtime.change((s) => {
+        delete s.deliveries.find((d) => d.id === "origin").source.chatId;
+      });
+    if (failure === "size") f.control.response.padding = "x".repeat(512 * 1024);
+    if (failure === "items")
+      f.control.response.data.items = Array(51).fill(f.candidate());
+    if (failure === "api-code")
+      f.control.response = { code: 99991672, msg: "PRIVATE_API_BODY" };
+    await assert.rejects(
+      f.inspect(failure === "injected-chat" ? { chatId: "arbitrary" } : {}),
+      (e) => !!e.code && !e.message.includes("PRIVATE_API_BODY"),
+    );
+  });
+
+test("inspect-outbound has a finite read timeout and does not mutate receipts", async (t) => {
+  const f = await outboundFixture(t),
+    before = f.store.snapshot();
+  f.control.read = () => new Promise(() => {});
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const reading = f.inspect();
+  const rejected = assert.rejects(reading, (e) => e.code === "TIMEOUT");
+  t.mock.timers.tick(5001);
+  await rejected;
+  t.mock.timers.reset();
+  assert.deepEqual(f.store.snapshot().messages, before.messages);
+  assert.deepEqual(f.store.snapshot().deliveries, before.deliveries);
+});
+
+test("inspect-outbound owner private chat needs explicit owner and inbound proof", async (t) => {
+  const f = await outboundFixture(t);
+  await f.runtime.change((s) => {
+    const m = s.messages.find((m) => m.id === "out");
+    delete m.replyTo;
+    delete m.chatId;
+    m.ownerId = "owner";
+    s.messages.push({
+      id: "proof",
+      projectId: f.id,
+      direction: "inbound",
+      createdAt: m.attemptedAt - 1,
+      source: {
+        source: "feishu",
+        senderType: "user",
+        actorId: "owner",
+        chatType: "p2p",
+        chatId: "dm",
+      },
+    });
+  });
+  assert.equal((await f.inspect()).chatId, "dm");
+});
+
+test("inspect-outbound group remains restricted to current fixed allowlist", async (t) => {
+  const f = await outboundFixture(t);
+  await f.runtime.change((s) => {
+    s.projects[0].allowedChatIds = ["dm"];
+    s.deliveries.find((d) => d.id === "origin").source.chatType = "group";
+  });
+  assert.equal((await f.inspect()).items.length, 1);
+});
+
+test("inspect-outbound expires pagination and caps one observation at five pages", async (t) => {
+  const f = await outboundFixture(t);
+  f.control.response.data.has_more = true;
+  f.control.response.data.page_token = "first";
+  const first = await f.inspect(),
+    now = Date.now();
+  const clock = t.mock.method(Date, "now", () => now + 6 * 60 * 1000);
+  await assert.rejects(
+    f.inspect({ pageToken: first.pageToken }),
+    (e) => e.code === "INVALID_PAGE_TOKEN",
+  );
+  clock.mock.restore();
+  let response = await f.inspect();
+  for (let page = 2; page <= 5; page++) {
+    f.control.response.data.page_token = "page-" + page;
+    response = await f.inspect({ pageToken: response.pageToken });
+  }
+  assert.equal(response.pageLimitReached, true);
+  assert.equal(response.pageToken, undefined);
+});
+
+test("inspect-outbound checks permission again when the SDK wrapper defers invocation", async (t) => {
+  const f = await outboundFixture(t);
+  f.connection.call = async (_op, fn) => {
+    await f.runtime.change((s) => {
+      s.projects[0].ownerId = "revoked";
+    });
+    return fn();
+  };
+  await assert.rejects(f.inspect(), (e) => !!e.code);
+  assert.equal(f.calls.length, 0);
+});
+
+test("inspect-outbound requires an explicit successful remote result code", async (t) => {
+  const f = await outboundFixture(t);
+  delete f.control.response.code;
+  await assert.rejects(f.inspect(), (e) => e.code === "INVALID_RESPONSE");
+});

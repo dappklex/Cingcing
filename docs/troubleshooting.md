@@ -44,3 +44,44 @@ CLI 离线时确认 Orca 与插件 worker 在线，使用当前项目连接文�
 ## 提交问题
 
 公开 issue 只写复现步骤、Node/Orca/系统版本、匿名化状态和错误码。删除 App Secret、能力令牌、open_id/chat_id、项目路径、会话内容、授权 URL 和私人截图。疑似安全问题按 [SECURITY.md](../SECURITY.md) 私下报告。
+
+## 只读核对发件 TIMEOUT
+
+操作员诊断 handler `inspect-outbound({ id, messageId, pageToken? })` 的 `messageId`
+是本地 outbound 记录 ID。接口从该记录的 `attemptedAt`、固定 target 和原始回复
+来源推导目的会话；不接收 caller 提供的 chatId、时间或任意远端 message ID。
+只允许当前已连接项目的 client，回复私聊必须有本项目已接收交付的 owner 来源；
+没有 replyTo 时，owner 私聊需要记录中的明确 ownerId 和本地已证实的 owner 入站私聊。
+群必须仍在本项目 allowlist。无法确认原来源、当前 bot/app、target 或目的地会 typed 拒绝。
+
+```js
+inspect-outbound({ id: "project-id", messageId: "local-outbound-id" })
+// 下一页仅使用此响应的 opaque pageToken，绑定同一项目、记录和发送尝试。
+inspect-outbound({ id: "project-id", messageId: "local-outbound-id", pageToken })
+```
+
+查询窗口固定为发送尝试前 120 秒至后 300 秒，每次最多读取一页 50 条，最多 5 页；
+每次读取超时 5 秒，远端响应最多 512 KiB，候选文本最多展示 1000 字符并标明截断。
+分页 token 单次使用、5 分钟失效、仅保存在当前 worker 内存中，最多保存 100 个；
+不会把飞书原始 page_token 暴露给 caller。分页不能更换项目、outbound、attempt、连接或权限。
+项目 app/owner/绑定/target/原始来源/群权限在 SDK 实际调用前及 await 后都会重新核对；
+变更时丢弃结果。宿主关闭后旧 handler 不再查询。
+
+返回 `status: "observed_unconfirmed"`，仅包含同一 chat、同一当前 app_id 机器人、
+指定时间窗且未删除的远端候选。不同 bot、用户、其它 chat 及窗口外消息均不返回。
+候选的同文或时间接近只能供人工观察，不能证明它就是此次发送；空结果、分页未完、
+权限错误或 TIMEOUT 也不能证明消息没发出。此 SDK 的 list/get 回读类型不含发送幂等
+uuid，因此诊断始终保留“投递未确认”，不会写 messages/deliveries，不重试、不发送、
+不标记 sent、不制造 callback。不要为了消除不确定状态再次投递原任务。
+
+拒绝带 `.code` 和脱敏提示：`DESTINATION_UNCONFIRMED` / `TARGET_UNCONFIRMED` /
+`CONNECTION_UNCONFIRMED` / `ATTEMPT_UNCONFIRMED` 表示缺少安全查询证据；
+`CONTEXT_CHANGED` / `INVALID_PAGE_TOKEN` 表示上下文或分页失效；`RESPONSE_TOO_LARGE` /
+`INVALID_RESPONSE` 表示结果无法安全使用。远端只保留 `API_<数字>`、`TIMEOUT` 或
+`TRANSPORT_ERROR`；其它错误统一 `UNAVAILABLE`，不会回显 upstream body 或任意错误文本。
+
+实现核对了本机 `@larksuiteoapi/node-sdk@1.76.0` 的 `im.message.list/get` 类型：
+list 使用 `container_id_type/container_id/start_time/end_time/page_size/page_token`，
+回读使用 `sender.id/id_type/sender_type`、`chat_id`、`create_time` 和 `body.content`。
+接口参考：[获取会话历史消息](https://open.feishu.cn/document/server-docs/im-v1/message/list)、
+[获取指定消息](https://open.feishu.cn/document/server-docs/im-v1/message/get)。
