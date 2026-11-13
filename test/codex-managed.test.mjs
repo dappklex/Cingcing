@@ -74,13 +74,56 @@ test("owned session accepts supported events before ack and fragmented UTF-8 fra
     "thread-notifications",
     "fragmented",
     "item-events",
+    "final-full-match",
   ]) {
     await t.test(mode, async (t) => {
       const f = await fixture(t, mode),
         session = await f.open();
+      const result = await session.submit([{ type: "text", text: "当前输入" }]);
+      assert.equal(result.status, "completed");
       assert.equal(
-        (await session.submit([{ type: "text", text: "当前输入" }])).status,
-        "completed",
+        result.text,
+        mode === "fragmented"
+          ? "结论"
+          : mode === "early-completion"
+            ? "early result"
+            : "result 1",
+      );
+    });
+  }
+});
+
+test("terminal full views cannot rewrite confirmed final identity or repeat item IDs", async (t) => {
+  for (const mode of [
+    "final-phase-conflict",
+    "final-type-conflict",
+    "final-text-conflict",
+    "duplicate-item-final",
+    "duplicate-item-plan",
+    "duplicate-item-summary",
+    "duplicate-item-failed",
+    "duplicate-item-interrupted",
+  ]) {
+    await t.test(mode, async (t) => {
+      const f = await fixture(t, mode),
+        s = await f.open();
+      const states = [];
+      s.subscribe((state) => states.push(state));
+      const result = await s.submit([{ type: "text", text: "one attempt" }]);
+      assert.equal(result.status, "outcome_unknown");
+      assert.equal(
+        states.some((state) => state.status === "completed"),
+        false,
+      );
+      assert.equal(result.text, undefined);
+      await assert.rejects(
+        s.submit([{ type: "text", text: "retry" }]),
+        (error) => error.outcome === "not_submitted",
+      );
+      await s.close();
+      assert.equal(
+        (await f.trace()).filter((m) => m.method === "turn/start").length,
+        1,
       );
     });
   }
@@ -325,4 +368,89 @@ test("a reused provider turn ID cannot associate a settled turn with a new input
     (await s.submit([{ type: "text", text: "two" }])).status,
     "outcome_unknown",
   );
+});
+
+test("version probes that ignore TERM have bounded time/output and honest cleanup", async (t) => {
+  for (const mode of [
+    "version-stubborn",
+    "version-stdout-budget",
+    "version-stderr-budget",
+    "version-inherited-pipes",
+  ]) {
+    await t.test(mode, async (t) => {
+      const outputBudget = mode.endsWith("-budget");
+      const unconfirmed = mode === "version-inherited-pipes";
+      const f = await fixture(t, mode, {
+        requestTimeoutMs: outputBudget ? 3000 : 1000,
+      });
+      const opening = f.open().then(
+        (session) => ({ session }),
+        (error) => ({ error }),
+      );
+      let info, timer;
+      try {
+        for (let i = 0; i < 200; i++) {
+          try {
+            info = JSON.parse(
+              await readFile(join(f.cwd, ".fake-probe.json"), "utf8"),
+            );
+            break;
+          } catch (error) {
+            if (error.code !== "ENOENT") throw error;
+            await new Promise((r) => setTimeout(r, 10));
+          }
+        }
+        assert.ok(info, "fake version subprocess started");
+        const result = await Promise.race([
+          opening,
+          new Promise((resolve) => {
+            timer = setTimeout(
+              () => resolve({ pending: true }),
+              outputBudget ? 2000 : 3500,
+            );
+          }),
+        ]);
+        assert.equal(
+          result.pending,
+          undefined,
+          "version probe remained pending after its shutdown budget",
+        );
+        assert.equal(
+          result.error?.code,
+          unconfirmed ? "close_unconfirmed" : "version_probe_failed",
+        );
+        assert.equal(
+          result.error.outcome,
+          unconfirmed ? "outcome_unknown" : "not_submitted",
+        );
+        for (const secret of ["FAKE_PRIVATE", f.cwd, info.home, executable])
+          assert.equal(String(result.error.stack).includes(secret), false);
+        assert.equal(
+          await readFile(join(f.cwd, ".fake-probe-term"), "utf8"),
+          "term\n",
+        );
+        assert.throws(() => process.kill(info.pid, 0), { code: "ESRCH" });
+        if (unconfirmed) {
+          assert.equal((await stat(info.home)).isDirectory(), true);
+          assert.doesNotThrow(() => process.kill(info.descendantPid, 0));
+        } else await assert.rejects(stat(info.home), { code: "ENOENT" });
+        await assert.rejects(stat(join(f.cwd, ".fake-trace.jsonl")), {
+          code: "ENOENT",
+        });
+      } finally {
+        clearTimeout(timer);
+        if (info) {
+          if (info.descendantPid) process.kill(info.descendantPid, "SIGKILL");
+          try {
+            process.kill(info.pid, "SIGKILL");
+          } catch (error) {
+            if (error.code !== "ESRCH") throw error;
+          }
+        }
+        const result = await opening;
+        await result.session?.close();
+        if (info) await rm(info.home, { recursive: true, force: true });
+      }
+    });
+  }
 });

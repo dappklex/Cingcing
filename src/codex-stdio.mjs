@@ -2,6 +2,82 @@
 import { spawn } from "node:child_process";
 export const protocolError = (code, outcome = "outcome_unknown") =>
   Object.assign(new Error(`Managed Codex: ${code}`), { code, outcome });
+
+async function exitWithin(exited, ms) {
+  let timer;
+  try {
+    return await Promise.race([
+      exited.then(() => true),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(false), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function stopChild(child, exited) {
+  child.kill("SIGTERM");
+  if (await exitWithin(exited, 500)) return;
+  child.kill("SIGKILL");
+  if (!(await exitWithin(exited, 1500)))
+    throw protocolError("close_unconfirmed");
+}
+
+// Version discovery owns a process too: a TERM-only execFile timeout can hang.
+export async function probeCodexVersion({ executable, cwd, env, timeoutMs }) {
+  let child;
+  try {
+    child = spawn(executable, ["--version"], {
+      cwd,
+      env,
+      shell: false,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch {
+    throw protocolError("version_probe_failed", "not_submitted");
+  }
+  const exited = new Promise((resolve) => {
+    child.once("close", (code, signal) => resolve({ code, signal }));
+  });
+  let failed = false,
+    failProbe;
+  const failure = new Promise((resolve) => {
+    failProbe = () => {
+      failed = true;
+      resolve(null);
+    };
+  });
+  let stdout = Buffer.alloc(0),
+    stdoutBytes = 0,
+    stderrBytes = 0;
+  child.on("error", failProbe);
+  child.stdout.on("error", failProbe);
+  child.stderr.on("error", failProbe);
+  child.stdout.on("data", (chunk) => {
+    stdoutBytes += chunk.length;
+    if (stdoutBytes > 4096) failProbe();
+    if (!failed) stdout = Buffer.concat([stdout, chunk]);
+  });
+  child.stderr.on("data", (chunk) => {
+    stderrBytes += chunk.length;
+    if (stderrBytes > 4096) failProbe();
+  });
+  const timer = setTimeout(failProbe, timeoutMs);
+  const result = await Promise.race([exited, failure]);
+  clearTimeout(timer);
+  if (failed || !result) {
+    await stopChild(child, exited);
+    throw protocolError("version_probe_failed", "not_submitted");
+  }
+  if (result.code !== 0 || result.signal)
+    throw protocolError("version_probe_failed", "not_submitted");
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(stdout);
+  } catch {
+    throw protocolError("version_probe_failed", "not_submitted");
+  }
+}
 export class CodexStdio {
   #child;
   #pending = new Map();
@@ -141,27 +217,7 @@ export class CodexStdio {
   close() {
     return (this.#closing ??= (async () => {
       this.fail("closed");
-      let timer;
-      const done = await Promise.race([
-        this.#exited.then(() => true),
-        new Promise((resolve) => {
-          timer = setTimeout(() => {
-            this.#child.kill("SIGKILL");
-            resolve(false);
-          }, 500);
-        }),
-      ]);
-      clearTimeout(timer);
-      if (done) return;
-      let finalTimer;
-      const exited = await Promise.race([
-        this.#exited.then(() => true),
-        new Promise((resolve) => {
-          finalTimer = setTimeout(() => resolve(false), 1500);
-        }),
-      ]);
-      clearTimeout(finalTimer);
-      if (!exited) throw protocolError("close_unconfirmed");
+      await stopChild(this.#child, this.#exited);
     })());
   }
 }
