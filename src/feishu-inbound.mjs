@@ -175,12 +175,14 @@ function partsFor(type, content) {
           code_block: ["text", "language"],
           hr: [],
         };
-        fields(node, [
-          "tag",
-          ...(Object.hasOwn(schemas, node.tag) ? schemas[node.tag] : []),
-        ]);
-        for (const k of Object.keys(node).filter((k) => k !== "tag"))
-          requireText(node[k], true);
+        // Future node bodies are opaque and already bounded by the whole
+        // message limit. Discard them, including keys/URLs; known nodes keep
+        // their strict schemas so malformed known content is never reclassified.
+        if (Object.hasOwn(schemas, node.tag)) {
+          fields(node, ["tag", ...schemas[node.tag]]);
+          for (const k of Object.keys(node).filter((k) => k !== "tag"))
+            requireText(node[k], true);
+        }
         const kinds = {
           at: "mention",
           a: "link",

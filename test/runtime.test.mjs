@@ -4726,3 +4726,91 @@ test("uncertain media notice attempts are not replayed after recovery or duplica
     !JSON.stringify(f.store.snapshot()).includes("PRIVATE_TRANSPORT_ERROR"),
   );
 });
+
+for (const chatType of ["p2p", "group"]) {
+  test(`${chatType} future post payload produces one sanitized observation and original-chat notice only after authorization`, async (t) => {
+    const f = await fixture(t);
+    const before = f.prompts.length;
+    const make = (actorId = "ou_owner", mentioned = true) =>
+      parseFeishuInbound(
+        {
+          event_id: "future-event",
+          sender: { sender_type: "user", sender_id: { open_id: actorId } },
+          message: {
+            message_id: "future-message",
+            chat_id: chatType === "group" ? "group" : "dm",
+            chat_type: chatType,
+            message_type: "post",
+            mentions: mentioned ? [{ id: { open_id: "bot" } }] : [],
+            content: JSON.stringify({
+              content: [
+                [
+                  { tag: "text", text: "/clear PRIVATE_CAPTION" },
+                  {
+                    tag: "future_media",
+                    resource_key: "FAKE_RESOURCE_KEY",
+                    url: "https://invalid.example/PRIVATE_URL",
+                    payload: { caption: "PRIVATE_RAW" },
+                  },
+                ],
+              ],
+            }),
+          },
+        },
+        "bot",
+      );
+    let state = f.store.snapshot();
+    assert.equal(
+      (await f.runtime.incoming("p1", make("other"))).status,
+      "ignored",
+    );
+    assert.deepEqual(f.store.snapshot(), state);
+    if (chatType === "group") {
+      assert.equal((await f.runtime.incoming("p1", make())).status, "ignored");
+      assert.deepEqual(f.store.snapshot(), state);
+      await f.store.transact((s) => {
+        s.projects[0].allowedChatIds = ["group"];
+      });
+      state = f.store.snapshot();
+      assert.equal(
+        (await f.runtime.incoming("p1", make("ou_owner", false))).status,
+        "ignored",
+      );
+      assert.deepEqual(f.store.snapshot(), state);
+    }
+    assert.equal(
+      (await f.runtime.incoming("p1", make())).status,
+      "unsupported",
+    );
+    assert.equal((await f.runtime.incoming("p1", make())).status, "duplicate");
+    const saved = f.store.snapshot();
+    const records = saved.messages.filter((m) => m.kind === "inbound-media");
+    assert.equal(records.length, 1);
+    assert.equal(records[0].mediaSummary.unsupportedCount, 1);
+    assert.deepEqual(records[0].mediaSummary.partTypes, ["text", "unknown"]);
+    assert.equal(f.sent.length, 1);
+    assert.equal(f.sent[0].receiveId, chatType === "group" ? "group" : "dm");
+    assert.match(f.sent[0].text, /【阻塞】$/);
+    assert.equal(f.prompts.length, before);
+    assert.equal(
+      saved.deliveries.filter((d) => d.kind === "message").length,
+      0,
+    );
+    assert.equal(saved.decisions.length, 0);
+    for (const view of [
+      saved,
+      panelSnapshot(saved),
+      await f.runtime.agentAction("p1", { action: "history" }),
+      f.runtime.context(f.runtime.project("p1")),
+      f.sent,
+    ])
+      for (const secret of [
+        "PRIVATE_CAPTION",
+        "FAKE_RESOURCE_KEY",
+        "PRIVATE_URL",
+        "PRIVATE_RAW",
+        "future_media",
+      ])
+        assert.ok(!JSON.stringify(view).includes(secret));
+  });
+}

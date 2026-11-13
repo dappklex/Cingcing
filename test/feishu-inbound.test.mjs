@@ -327,3 +327,80 @@ test("empty SDK metadata never supplies required owner or message identity", () 
     assert.throws(() => parse(r), { code: "INVALID_INPUT" });
   }
 });
+
+test("unknown post payload is discarded as one fixed unsupported marker without interpreting caption or resources", () => {
+  const event = parse(
+    raw("post", {
+      content: [
+        [
+          { tag: "text", text: "/clear PRIVATE_CAPTION" },
+          {
+            tag: "future_media",
+            resource_key: "FAKE_RESOURCE_KEY",
+            url: "https://invalid.example/PRIVATE_URL",
+            payload: { text: "PRIVATE_RAW", projectId: "forged" },
+          },
+        ],
+      ],
+    }),
+  );
+  assert.deepEqual(event.parts, [
+    { type: "text", text: "/clear PRIVATE_CAPTION" },
+    { type: "unsupported", kind: "unknown" },
+  ]);
+  assert.equal(event.text, undefined);
+  assert.equal(isCanonicalFeishuInbound(event), true);
+  for (const secret of [
+    "FAKE_RESOURCE_KEY",
+    "PRIVATE_URL",
+    "PRIVATE_RAW",
+    "future_media",
+    "forged",
+  ])
+    assert.ok(!JSON.stringify(event).includes(secret));
+});
+
+test("unknown post payload does not bypass routing or whole-payload limits", () => {
+  const make = () =>
+    raw("post", {
+      content: [[{ tag: "future_media", resource_key: "FAKE_RESOURCE_KEY" }]],
+    });
+  for (const mutate of [
+    (r) => {
+      r.sender.sender_id.open_id = "";
+    },
+    (r) => {
+      r.event_id = "";
+    },
+    (r) => {
+      r.message.chat_id = "";
+    },
+    (r) => {
+      r.message.chat_type = "unknown";
+    },
+    (r) => {
+      r.message.parent_id = {};
+    },
+    (r) => {
+      r.message.content = JSON.stringify({
+        content: [[{ tag: "future_media", payload: "x".repeat(1048576) }]],
+      });
+    },
+  ]) {
+    const r = make();
+    mutate(r);
+    assert.throws(() => parse(r), { code: "INVALID_INPUT" });
+  }
+});
+
+test("known post nodes remain strict even when opaque future nodes are observable", () => {
+  for (const node of [
+    { tag: "text", text: "caption", resource_key: "FAKE_RESOURCE_KEY" },
+    { tag: "img", image_key: {} },
+    { tag: "a", text: "link", href: {} },
+    { tag: "media", file_key: "key", payload: {} },
+  ])
+    assert.throws(() => parse(raw("post", { content: [[node]] })), {
+      code: "INVALID_INPUT",
+    });
+});

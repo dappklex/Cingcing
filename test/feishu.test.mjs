@@ -1724,6 +1724,20 @@ test("media callback integration dispatches canonical markers without downloadin
       },
     ],
     ["file", { file_key: "SECRET_RESOURCE_KEY", file_name: "secret-name" }],
+    [
+      "post",
+      {
+        content: [
+          [
+            {
+              tag: "future_media",
+              resource_key: "SECRET_RESOURCE_KEY",
+              url: "https://invalid.example/secret-name",
+            },
+          ],
+        ],
+      },
+    ],
   ]) {
     state.handlers["im.message.receive_v1"]({
       event_id: "e-" + type,
@@ -1740,12 +1754,13 @@ test("media callback integration dispatches canonical markers without downloadin
   }
   assert.deepEqual(
     events.map((e) => e.messageType),
-    ["image", "post", "file"],
+    ["image", "post", "file", "post"],
   );
   assert.deepEqual(
     events[1].parts.map((p) => p.type),
     ["text", "image"],
   );
+  assert.deepEqual(events[3].parts, [{ type: "unsupported", kind: "unknown" }]);
   assert.equal(downloads, 0);
   assert.ok(!JSON.stringify(events).includes("SECRET_RESOURCE_KEY"));
   assert.ok(!JSON.stringify(events).includes("secret-name"));
