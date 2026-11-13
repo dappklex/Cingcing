@@ -21,6 +21,10 @@ const requireId = (v) => {
   if (!id(v)) fail();
   return v;
 };
+// SDK 1.76.0 receive_v1 optional string metadata may be empty. Normalize
+// empty placeholders away; authoritative identities still use requireId.
+const optionalId = (v) =>
+  v === undefined || v === "" ? undefined : requireId(v);
 const requireText = (v, empty = false) => {
   if (!string(v, 50000, empty)) fail();
   return v;
@@ -91,7 +95,7 @@ function mentions(raw) {
       ["user_id", "userId"],
       ["union_id", "unionId"],
     ])
-      if (m.id[a] !== undefined) result[b] = requireId(m.id[a]);
+      if (optionalId(m.id[a]) !== undefined) result[b] = m.id[a];
     if (!Object.keys(result).length) fail();
     for (const [a, b] of [
       ["key", "key"],
@@ -99,7 +103,7 @@ function mentions(raw) {
       ["mentioned_type", "mentionedType"],
       ["tenant_key", "tenantKey"],
     ])
-      if (m[a] !== undefined) result[b] = requireId(m[a]);
+      if (optionalId(m[a]) !== undefined) result[b] = m[a];
     return result;
   });
 }
@@ -219,11 +223,11 @@ export function parseFeishuInbound(raw, botId) {
   for (const k of Object.keys(raw).filter(
     (k) => !["sender", "message"].includes(k),
   ))
-    if (!string(raw[k], 4096)) fail();
+    if (!string(raw[k], 4096, true)) fail();
   fields(raw.sender, ["sender_type", "sender_id", "tenant_key"]);
   fields(raw.sender.sender_id, ["open_id", "union_id", "user_id"]);
-  for (const value of Object.values(raw.sender.sender_id)) requireId(value);
-  if (raw.sender.tenant_key !== undefined) requireId(raw.sender.tenant_key);
+  for (const value of Object.values(raw.sender.sender_id)) optionalId(value);
+  optionalId(raw.sender.tenant_key);
   const m = raw.message;
   fields(m, [
     "message_id",
@@ -245,8 +249,7 @@ export function parseFeishuInbound(raw, botId) {
     if (m[k] !== undefined && !string(m[k], 4096, true)) fail();
   if (m.lark_agent_context !== undefined) {
     fields(m.lark_agent_context, ["active_chat_id"]);
-    if (m.lark_agent_context.active_chat_id !== undefined)
-      requireId(m.lark_agent_context.active_chat_id);
+    optionalId(m.lark_agent_context.active_chat_id);
   }
   if (
     !id(m.message_type) ||
@@ -283,7 +286,7 @@ export function parseFeishuInbound(raw, botId) {
     ["root_id", "rootId"],
     ["thread_id", "threadId"],
   ])
-    if (m[a] !== undefined) event[b] = requireId(m[a]);
+    if (optionalId(m[a]) !== undefined) event[b] = m[a];
   return event;
 }
 

@@ -1056,7 +1056,7 @@ export class Runtime {
           ownerId: p.ownerId,
           chatId: source.chatId,
           ownerChat: source.chatType === "p2p",
-          text: `【阻塞】已收到${label}（图片 ${imageCount} 张）。当前仅支持单独的文字消息；这条消息尚未下载或投递负责人，不会先提交其中的文字部分。`,
+          text: `已收到${label}（图片 ${imageCount} 张）。当前仅支持单独的文字消息；这条消息尚未下载或投递负责人，不会先提交其中的文字部分。【阻塞】`,
           status: "queued",
           urgency: "normal",
           createdAt: this.clock(),
