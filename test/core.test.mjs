@@ -465,3 +465,49 @@ test("Claude projects persist and reload without changing Codex defaults", async
   for (const harness of ["gemini", "Claude", "", 1])
     assert.throws(() => createProject({ ...project(), harness }, now));
 });
+
+test("Store committed listeners observe every published state synchronously and cannot undo commits", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "cingcing-commit-listener-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new Store(join(dir, "state.json"));
+  await store.load();
+  assert.equal(typeof store.subscribeCommitted, "function");
+  const seen = [];
+  const off = store.subscribeCommitted(() =>
+    seen.push(store.snapshot().projects[0]?.ownerId),
+  );
+  const offThrow = store.subscribeCommitted(() => {
+    throw new Error("fake observer failure");
+  });
+  const offReject = store.subscribeCommitted(async () => {
+    throw new Error("fake async failure");
+  });
+  await store.transact((s) => s.projects.push(project()));
+  const changes = ["other", "owner"].map((ownerId) =>
+    store.transact((s) => {
+      s.projects[0].ownerId = ownerId;
+    }),
+  );
+  await Promise.all(changes);
+  assert.deepEqual(seen, ["owner", "other", "owner"]);
+  await assert.rejects(
+    store.transact((s) => {
+      s.projects[0].ownerId = "bad";
+      throw new Error("rollback");
+    }),
+  );
+  await assert.rejects(
+    store.transact((s) => {
+      s.projects[0].ownerId = null;
+    }),
+  );
+  assert.deepEqual(seen, ["owner", "other", "owner"]);
+  off();
+  offThrow();
+  offReject();
+  await store.transact((s) => {
+    s.projects[0].ownerId = "next";
+  });
+  assert.deepEqual(seen, ["owner", "other", "owner"]);
+  assert.equal(store.snapshot().projects[0].ownerId, "next");
+});
