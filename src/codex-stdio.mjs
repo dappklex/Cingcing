@@ -1,5 +1,7 @@
 // Private transport for one owned app-server process. No reconnect or replay.
 import { spawn } from "node:child_process";
+// The complete serialized JSONL frame, including all RPC/item envelopes.
+export const CODEX_FRAME_MAX_BYTES = 1024 * 1024;
 export const protocolError = (code, outcome = "outcome_unknown") =>
   Object.assign(new Error(`Managed Codex: ${code}`), { code, outcome });
 
@@ -119,7 +121,10 @@ export class CodexStdio {
     this.#buffer = Buffer.concat([this.#buffer, chunk]);
     while (!this.#failure) {
       const end = this.#buffer.indexOf(10);
-      if ((end < 0 && this.#buffer.length > 1024 * 1024) || end > 1024 * 1024)
+      if (
+        (end < 0 && this.#buffer.length > CODEX_FRAME_MAX_BYTES) ||
+        end > CODEX_FRAME_MAX_BYTES
+      )
         return this.fail("frame_budget");
       if (end < 0) return;
       const line = this.#buffer.subarray(0, end);
