@@ -624,3 +624,37 @@ for (const path of ["ack", "started"])
         );
         assert.ok(!JSON.stringify(result).includes("FAKE_SNAPSHOT_ERROR"));
       });
+
+for (const [event, fields] of [
+  ["completion", ["item", "delta", "message"]],
+  ["status", ["item", "delta", "turn", "message"]],
+  ["error", ["item", "delta", "turn", "message"]],
+  ["startup", ["item", "delta", "turn", "message"]],
+  ["progress", ["item", "delta", "turn"]],
+  ["item", ["delta", "turn", "message"]],
+])
+  for (const field of fields)
+    for (const size of ["small", "large"])
+      test(`${event} unclassified params.${field} ${size} stays in the envelope budget`, async (t) => {
+        const f = await fixture(
+            t,
+            `context-unclassified-${event}-${field}-${size}`,
+          ),
+          s = await f.open();
+        const result = await s.submit([{ type: "text", text: "one input" }]);
+        assert.equal(
+          result.status,
+          size === "small" ? "completed" : "outcome_unknown",
+        );
+        if (size === "large") {
+          assert.equal(result.code, "turn_envelope_capacity_exceeded");
+          await assert.rejects(
+            s.submit([{ type: "text", text: "no replay" }]),
+            (e) => e.outcome === "not_submitted",
+          );
+        }
+        assert.equal(
+          (await f.trace()).filter((r) => r.method === "turn/start").length,
+          1,
+        );
+      });
