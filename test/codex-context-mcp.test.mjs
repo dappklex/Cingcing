@@ -564,3 +564,63 @@ test("completed MCP and agent final IDs cannot change to other observed item typ
       });
     }
 });
+
+test("inventory reply followed by a foreign notification in the same write rejects open and confirms cleanup", async (t) => {
+  const f = await fixture(t, "context-review-open-failure");
+  await assert.rejects(f.open(), (e) => e.outcome === "not_submitted");
+  const info = JSON.parse(
+    await readFile(join(f.cwd, ".fake-process.json"), "utf8"),
+  );
+  assert.throws(() => process.kill(info.pid, 0), { code: "ESRCH" });
+  await assert.rejects(stat(info.home), { code: "ENOENT" });
+  assert.equal(
+    (await f.trace()).filter((r) => r.method === "turn/start").length,
+    0,
+  );
+});
+
+test("ACK MCP identity conflicts with subsequent events fail closed without replay", async (t) => {
+  const f = await fixture(t, "context-review-snapshot-conflict"),
+    s = await f.open();
+  assert.equal(
+    (await s.submit([{ type: "text", text: "one input" }])).status,
+    "outcome_unknown",
+  );
+  await assert.rejects(
+    s.submit([{ type: "text", text: "no replay" }]),
+    (e) => e.outcome === "not_submitted",
+  );
+});
+
+for (const path of ["ack", "started"])
+  for (const status of ["inProgress", "completed", "failed"])
+    for (const conflict of status === "inProgress"
+      ? ["same", "args"]
+      : ["same", "args", "outcome"])
+      test(`${path} snapshot ${status} MCP ${conflict} retains identity and terminal outcome`, async (t) => {
+        const f = await fixture(
+            t,
+            `context-snapshot-${path}-${status}-${conflict}`,
+          ),
+          s = await f.open();
+        const result = await s.submit([{ type: "text", text: "one input" }]);
+        assert.equal(
+          result.status,
+          conflict === "same" ? "completed" : "outcome_unknown",
+        );
+        if (conflict === "same")
+          assert.equal(
+            result.toolCalls[0].status,
+            status === "failed" ? "failed" : "completed",
+          );
+        else
+          await assert.rejects(
+            s.submit([{ type: "text", text: "no replay" }]),
+            (e) => e.outcome === "not_submitted",
+          );
+        assert.equal(
+          (await f.trace()).filter((r) => r.method === "turn/start").length,
+          1,
+        );
+        assert.ok(!JSON.stringify(result).includes("FAKE_SNAPSHOT_ERROR"));
+      });

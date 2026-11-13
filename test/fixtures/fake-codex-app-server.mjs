@@ -80,7 +80,104 @@ await writeFile(
     ...(context ? { argv: process.argv, config: context.source } : {}),
   }),
 );
-const send = (value) => process.stdout.write(JSON.stringify(value) + "\n");
+const send = (value) => {
+  const snapshotMode =
+    /^context-snapshot-(ack|started)-(inProgress|completed|failed)-(same|args|outcome)$/.exec(
+      mode,
+    );
+  if (snapshotMode) {
+    const [, path, status, conflict] = snapshotMode;
+    const initial = {
+      type: "mcpToolCall",
+      id: "context-turn-1",
+      server: "cingcing_context",
+      tool: "conversation_read",
+      status,
+      arguments: {},
+      appContext: null,
+      mcpAppUi: null,
+      pluginId: null,
+      readOnlyHint: true,
+      result: status === "completed" ? { content: [] } : null,
+      error: status === "failed" ? { message: "FAKE_SNAPSHOT_ERROR" } : null,
+      durationMs: null,
+    };
+    if (status === "inProgress" && conflict === "args")
+      initial.arguments = { limit: 1 };
+    if (
+      (path === "ack" && value.result?.turn) ||
+      (path === "started" && value.method === "turn/started")
+    )
+      (value.result?.turn ?? value.params.turn).items = [initial];
+    if (status !== "inProgress") {
+      if (
+        value.method?.startsWith("item/") &&
+        value.params?.item?.type === "mcpToolCall"
+      )
+        return;
+      if (value.method === "item/mcpToolCall/progress") return;
+      if (value.method === "turn/completed") {
+        const terminal = structuredClone(initial);
+        if (conflict === "args") terminal.arguments = { limit: 1 };
+        if (conflict === "outcome") {
+          if (status === "failed")
+            terminal.error.message = "FAKE_CHANGED_ERROR";
+          else
+            terminal.result.content = [
+              { type: "text", text: "FAKE_CHANGED_RESULT" },
+            ];
+        }
+        value.params.turn.items = [
+          terminal,
+          ...value.params.turn.items.filter((i) => i.type !== "mcpToolCall"),
+        ];
+      }
+    }
+  }
+  const rootMode =
+    /^root-envelope-(ack|completed)-(0|131071|131072|131073|200000)$/.exec(
+      mode,
+    );
+  if (
+    rootMode &&
+    ((rootMode[1] === "ack" && value.result?.turn) ||
+      (rootMode[1] === "completed" && value.method === "turn/completed"))
+  )
+    value.extraPadding = "x".repeat(Number(rootMode[2]));
+  if (mode === "context-review-open-failure" && value.result?.data) {
+    return process.stdout.write(
+      JSON.stringify(value) +
+        "\n" +
+        JSON.stringify({
+          method: "thread/status/changed",
+          params: { threadId: "other-thread", status: { type: "idle" } },
+        }) +
+        "\n",
+    );
+  }
+  if (mode === "context-review-snapshot-conflict" && value.result?.turn) {
+    value.result.turn.items = [
+      {
+        type: "mcpToolCall",
+        id: "context-" + value.result.turn.id,
+        server: "cingcing_context",
+        tool: "conversation_read",
+        status: "inProgress",
+        arguments: { limit: 1 },
+        appContext: null,
+        mcpAppUi: null,
+        pluginId: null,
+        readOnlyHint: true,
+        result: null,
+        error: null,
+        durationMs: null,
+      },
+    ];
+  }
+  if (mode === "review-top-envelope" && value.method === "turn/completed")
+    value.extraPadding = "x".repeat(200000);
+  return process.stdout.write(JSON.stringify(value) + "\n");
+};
 const notify = (method, params) => send({ method, params });
 const turn = (id, status = "inProgress", text) => ({
   id,

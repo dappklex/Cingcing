@@ -241,6 +241,30 @@ export async function openCodexSession(options) {
       previous?.lifecycle !== "completed"
     )
       throw protocolError("incomplete_tool");
+    let call;
+    if (item.type === "mcpToolCall") {
+      call = context.call(item);
+      const confirmed = active.calls.get(item.id);
+      if (
+        confirmed &&
+        (confirmed.identity !== call.identity ||
+          (confirmed.status !== "inProgress" &&
+            confirmed.outcome !== call.outcome))
+      )
+        throw protocolError("conflicting_tool");
+      if (stage === "started" && call.status !== "inProgress")
+        throw protocolError("invalid_tool_start");
+      if (
+        stage === "completed" &&
+        (!confirmed ||
+          confirmed.status !== "inProgress" ||
+          call.status === "inProgress")
+      )
+        throw protocolError("invalid_tool_completion");
+      // Every snapshot and event binds only hashes and public lifecycle metadata.
+      // A terminal snapshot cannot be downgraded or have its outcome replaced.
+      active.calls.set(item.id, call);
+    }
     const bytes = itemBudget(item.type, previous, serializedBytes(item));
     const baseBytes =
       previous?.baseBytes ??
@@ -255,7 +279,9 @@ export async function openCodexSession(options) {
       deltaBytes: previous?.deltaBytes ?? 0,
       lifecycle:
         stage === "snapshot"
-          ? (previous?.lifecycle ?? "snapshot")
+          ? call && call.status !== "inProgress"
+            ? "completed"
+            : (previous?.lifecycle ?? "snapshot")
           : stage === "terminal"
             ? "completed"
             : stage,
@@ -463,25 +489,6 @@ export async function openCodexSession(options) {
       checkItem(params.item);
       const item = params.item;
       observeItem(item, method === "item/started" ? "started" : "completed");
-      if (item.type === "mcpToolCall") {
-        const call = context.call(item),
-          previous = active.calls.get(item.id);
-        if (method === "item/started") {
-          if (
-            previous ||
-            call.status !== "inProgress" ||
-            active.calls.size >= 128
-          )
-            throw protocolError("invalid_tool_start");
-        } else if (
-          !previous ||
-          previous.status !== "inProgress" ||
-          previous.identity !== call.identity ||
-          call.status === "inProgress"
-        )
-          throw protocolError("invalid_tool_completion");
-        active.calls.set(item.id, call);
-      }
       if (
         method === "item/completed" &&
         item.type === "agentMessage" &&
@@ -602,9 +609,13 @@ export async function openCodexSession(options) {
           limit: 10,
         }),
       );
+      if (failure || closing)
+        throw failure ?? protocolError("session_unavailable");
       contextReady = true;
     }
     for (const event of earlyThread) notification(event);
+    if (failure || closing)
+      throw failure ?? protocolError("session_unavailable");
     publish({ status: "ready", threadId });
   } catch (error) {
     // A probe with unconfirmed exit may still own this directory. Do not erase

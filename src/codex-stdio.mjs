@@ -160,6 +160,13 @@ export class CodexStdio {
           throw Error();
         if (value.jsonrpc !== undefined && value.jsonrpc !== "2.0")
           throw Error();
+        // Unknown root fields have no classified budget: reject before discarding
+        // them, including on ACK replies whose result is delivered separately.
+        const rootKeys = Object.hasOwn(value, "method")
+          ? ["jsonrpc", "method", "params", "id"]
+          : ["jsonrpc", "id", "result", "error"];
+        if (Object.keys(value).some((key) => !rootKeys.includes(key)))
+          throw Error();
         if (Object.hasOwn(value, "method")) {
           if (
             typeof value.method !== "string" ||
