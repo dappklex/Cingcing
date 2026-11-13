@@ -1937,3 +1937,191 @@ for (const kind of [
       1,
     );
   });
+
+async function lateInboxFixture(t, kind) {
+  const f = await inboxProofFixture(t);
+  await f.inspect();
+  const b = inboxBarrier(),
+    c = f.runtime.connections.get(f.id);
+  let reads = 0;
+  let rows = [
+    {
+      ...f.remote("unseen"),
+      ...(kind === "deleted" ? { deleted: true } : { msg_type: "post" }),
+    },
+  ];
+  c.client.im.message.list = async () => {
+    if (++reads === 1) {
+      await b.block();
+      return {
+        code: 0,
+        data: { items: [f.remote("unseen")], has_more: false },
+      };
+    }
+    return { code: 0, data: { items: structuredClone(rows), has_more: false } };
+  };
+  return {
+    ...f,
+    late: b,
+    laterRows: (value) => {
+      rows = value;
+    },
+  };
+}
+
+for (const kind of ["deleted", "nontext"]) {
+  test(`inbox late ${kind} fences an older list response from restoring cached text`, async (t) => {
+    const f = await lateInboxFixture(t, kind);
+    const older = assert.rejects(f.inspect(), { code: "SOURCE_UNVERIFIED" });
+    await f.late.entered;
+    assert.deepEqual((await f.inspect()).items, []);
+    await assert.rejects(f.recover(), { code: "SOURCE_UNVERIFIED" });
+    f.late.release();
+    await older;
+    await assert.rejects(f.recover(), { code: "SOURCE_UNVERIFIED" });
+    noRecovered(f);
+  });
+  test(`inbox late ${kind} keeps queued recovery invalid after the old response settles`, async (t) => {
+    const f = await lateInboxFixture(t, kind),
+      q = inboxBarrier();
+    const older = assert.rejects(f.inspect(), { code: "SOURCE_UNVERIFIED" });
+    await f.late.entered;
+    const held = f.runtime.serial(q.block);
+    await q.entered;
+    const recovery = assert.rejects(f.recover(), { code: "SOURCE_UNVERIFIED" });
+    try {
+      await f.inspect();
+      f.late.release();
+      await older;
+    } finally {
+      f.late.release();
+      q.release();
+      await held;
+      await recovery;
+    }
+    noRecovered(f);
+  });
+  test(`inbox late ${kind} fence survives more than cache capacity and the observation TTL`, async (t) => {
+    const f = await lateInboxFixture(t, kind);
+    const older = assert.rejects(f.inspect(), { code: "SOURCE_UNVERIFIED" });
+    await f.late.entered;
+    await f.inspect();
+    for (let page = 0; page < 8; page++) {
+      f.laterRows(
+        Array.from({ length: 50 }, (_, i) => ({
+          ...f.remote(`retired-${page}-${i}`),
+          deleted: true,
+        })),
+      );
+      assert.deepEqual((await f.inspect()).items, []);
+    }
+    const now = Date.now();
+    t.mock.method(Date, "now", () => now + 600_100);
+    f.late.release();
+    await older;
+    await assert.rejects(f.recover(), { code: "SOURCE_UNVERIFIED" });
+    noRecovered(f);
+    f.laterRows([f.remote("fresh")]);
+    await f.inspect();
+    await f.recover({ messageId: "fresh" });
+    assert.equal(
+      f.store.snapshot().messages.filter((m) => m.source?.messageId === "fresh")
+        .length,
+      1,
+    );
+  });
+  test(`inbox late ${kind} response cannot publish after close`, async (t) => {
+    const f = await lateInboxFixture(t, kind);
+    const older = assert.rejects(f.inspect());
+    await f.late.entered;
+    await f.inspect();
+    await f.close();
+    f.late.release();
+    await older;
+    noRecovered(f);
+  });
+}
+
+test("inbox late read fence leaves other cached IDs recoverable", async (t) => {
+  const f = await inboxProofFixture(t);
+  f.rows([f.remote("unseen"), f.remote("kept")]);
+  await f.inspect();
+  f.rows([{ ...f.remote("unseen"), deleted: true }]);
+  await f.inspect();
+  await assert.rejects(f.recover(), { code: "SOURCE_UNVERIFIED" });
+  await f.recover({ messageId: "kept" });
+  assert.equal(
+    f.store.snapshot().messages.filter((m) => m.source?.messageId === "kept")
+      .length,
+    1,
+  );
+});
+
+for (const kind of ["empty", "foreign"])
+  test(`inbox late ${kind} page does not fence a concurrent authorized read`, async (t) => {
+    const f = await lateInboxFixture(t, "deleted");
+    f.laterRows(
+      kind === "empty"
+        ? []
+        : [
+            {
+              ...f.remote("unseen"),
+              deleted: true,
+              sender: {
+                id: "foreign",
+                id_type: "open_id",
+                sender_type: "user",
+              },
+            },
+          ],
+    );
+    const older = f.inspect();
+    await f.late.entered;
+    assert.deepEqual((await f.inspect()).items, []);
+    f.late.release();
+    assert.equal((await older).items[0].messageId, "unseen");
+    await f.recover();
+    assert.equal(
+      f.store
+        .snapshot()
+        .messages.filter((m) => m.source?.messageId === "unseen").length,
+      1,
+    );
+  });
+
+test("inbox late explicit retractions still invalidate their exact ID when another retraction made the read stale", async (t) => {
+  const f = await inboxProofFixture(t);
+  f.rows([f.remote("unseen"), f.remote("other")]);
+  await f.inspect();
+  const b = inboxBarrier(),
+    c = f.runtime.connections.get(f.id);
+  let reads = 0;
+  c.client.im.message.list = async () => {
+    if (++reads === 1) {
+      await b.block();
+      return {
+        code: 0,
+        data: {
+          items: [{ ...f.remote("other"), deleted: true }],
+          has_more: false,
+        },
+      };
+    }
+    return {
+      code: 0,
+      data: {
+        items: [{ ...f.remote("unseen"), deleted: true }],
+        has_more: false,
+      },
+    };
+  };
+  const older = assert.rejects(f.inspect(), { code: "SOURCE_UNVERIFIED" });
+  await b.entered;
+  await f.inspect();
+  b.release();
+  await older;
+  await assert.rejects(f.recover({ messageId: "other" }), {
+    code: "SOURCE_UNVERIFIED",
+  });
+  noRecovered(f);
+});

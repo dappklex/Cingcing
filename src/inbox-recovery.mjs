@@ -70,6 +70,10 @@ export function createInboxRecovery({
   clock = () => Date.now(),
 }) {
   const observations = new Map();
+  // One opaque epoch per owned connection, not one tombstone per message.
+  // Weak keys do not retain retired connections; old in-flight reads keep their
+  // own epoch and cannot become current again after cache eviction or expiry.
+  let readFences = new WeakMap();
   let closed = false;
   function assertBinding(binding) {
     runtime.assertOpen();
@@ -147,16 +151,23 @@ export function createInboxRecovery({
           throw failure("INVALID_INPUT");
         const binding = capture(projectId),
           c = binding.connection;
+        let readFence = readFences.get(c);
+        if (!readFence) readFences.set(c, (readFence = Symbol()));
+        const assertRead = () => {
+          assertBinding(binding);
+          if (readFences.get(c) !== readFence)
+            throw failure("SOURCE_UNVERIFIED");
+        };
         const anchor = envelope(
           await c.call("inbox-message", () => {
-            assertBinding(binding);
+            assertRead();
             return c.client.im.message.get({
               path: { message_id: binding.anchorMessageId },
               params: { user_id_type: "open_id" },
             });
           }),
         );
-        assertBinding(binding);
+        assertRead();
         if (
           !Array.isArray(anchor.items) ||
           anchor.items.length !== 1 ||
@@ -166,7 +177,7 @@ export function createInboxRecovery({
           throw failure("SOURCE_UNVERIFIED");
         const data = envelope(
           await c.call("inbox-list", () => {
-            assertBinding(binding);
+            assertRead();
             return c.client.im.message.list({
               params: {
                 container_id_type: "chat",
@@ -182,6 +193,7 @@ export function createInboxRecovery({
           }),
         );
         assertBinding(binding);
+        const currentRead = readFences.get(c) === readFence;
         if (
           !Array.isArray(data.items) ||
           data.items.length > 50 ||
@@ -216,6 +228,16 @@ export function createInboxRecovery({
           )
             observations.delete(key);
         }
+        // This response can publish its own bounded page, but any request that
+        // started under the previous epoch must not restore an older snapshot.
+        if (retracted.size) {
+          const next = Symbol();
+          readFences.set(c, next);
+          if (currentRead) readFence = next;
+        }
+        // A stale response can still supply explicit same-source negative
+        // evidence, but must never adopt a new epoch and publish positive text.
+        assertRead();
         const items = [],
           seen = new Set();
         const recorded = new Set(
@@ -283,7 +305,7 @@ export function createInboxRecovery({
             recorded: recorded.has(m.message_id),
           });
         }
-        assertBinding(binding);
+        assertRead();
         for (const item of items) {
           const key = JSON.stringify([projectId, item.messageId]),
             previous = observations.get(key);
@@ -355,6 +377,7 @@ export function createInboxRecovery({
     dispose() {
       closed = true;
       observations.clear();
+      readFences = new WeakMap();
     },
   };
 }

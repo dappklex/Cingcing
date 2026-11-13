@@ -40,6 +40,21 @@ cached observation identity again before admission. Empty pages, absence, other
 message IDs, foreign/unknown sender or chat, and missing type do not prove a
 deletion. This is observation invalidation, not a persistent history reconciler.
 
+Each inspection also captures an opaque read epoch for its owned connection.
+A verified explicit retraction rotates that epoch: older SDK closures and
+responses fail with `SOURCE_UNVERIFIED` instead of reinserting stale text. The
+same response adopts its new epoch synchronously for its own bounded page.
+An already-stale response with valid current source authority may still
+invalidate its own explicitly retracted IDs, but cannot adopt that newer epoch
+or publish positive text; concurrent retractions cannot hide one another.
+There is one current Symbol per connection in a WeakMap, not an accumulating
+message-ID tombstone list; retired connections are not retained by that map.
+Cache eviction or ten-minute expiry cannot restore an older request's epoch.
+Close clears both observations and the read-fence map. Other cached IDs stay
+recoverable; empty or foreign pages do not rotate the epoch. An overlapping
+read for another ID on the same connection may need a fresh inspection after
+a retraction; there is no automatic read or business-task retry.
+
 Strict argument allowlists reject caller-supplied chat, actor, scope or proof.
 IDs are bounded to 512 well-formed characters without whitespace/control bytes;
 timestamps are safe integer milliseconds, not future times; page tokens are at
