@@ -36,6 +36,7 @@ const incomingAuthorized = (p, event) =>
   event.actorId === p.ownerId &&
   (event.chatType !== "group" ||
     (p.allowedChatIds.includes(event.chatId) && event.mentionedBot));
+const decisionChatType = (d) => d.chatType ?? (d.chatId ? "group" : "p2p");
 
 const inboundFields = new Set([
   "eventId",
@@ -755,7 +756,10 @@ export class Runtime {
       if (this.closed || !incomingAuthorized(p, event)) return true;
       const admitted = await this.change((s) => {
         if (
-          !incomingAuthorized(s.projects.find((p) => p.id === id), event) ||
+          !incomingAuthorized(
+            s.projects.find((p) => p.id === id),
+            event,
+          ) ||
           s.events.some((e) => e.id === key)
         )
           return false;
@@ -925,7 +929,7 @@ export class Runtime {
       return false;
     // Older explicit-chat decisions did not record chatType. Keep their group
     // scope; a private reply records p2p and must not depend on the allowlist.
-    const chatType = d.chatType ?? (d.chatId ? "group" : "p2p");
+    const chatType = decisionChatType(d);
     return chatType !== "group" || p.allowedChatIds.includes(d.chatId);
   }
   async pickTarget(id, event, recorded) {
@@ -1802,6 +1806,16 @@ export class Runtime {
       nonempty(c.text, "完成文本", 100000);
       nonempty(c.userText, "原始输入", 200000);
     }
+    if (snapshot.failures !== undefined) {
+      if (!Array.isArray(snapshot.failures) || snapshot.failures.length > 1000)
+        throw new Error("原生失败证据超出限制。");
+      for (const failure of snapshot.failures) {
+        nonempty(failure.id, "失败 ID", 4096);
+        nonempty(failure.userText, "原始输入", 200000);
+        if (failure.category !== "provider_error")
+          throw new Error("原生失败类别不可用。");
+      }
+    }
     return snapshot;
   }
   async readNative(p) {
@@ -1905,21 +1919,166 @@ export class Runtime {
       return true;
     });
   }
-  async nativeUnavailable(p) {
+  nativeAlertChatType(state, origin) {
+    const source = origin.source;
+    if (source?.chatType !== undefined)
+      return ["group", "p2p"].includes(source.chatType)
+        ? source.chatType
+        : null;
+    // Missing type is not private-chat proof. Resolve legacy card origins only
+    // through their own project's decision and exact chat, using the same
+    // conservative legacy group rule as card authorization.
+    if (!["decision", "native-answer"].includes(origin.kind)) return null;
+    const decision = state.decisions.find(
+      (d) =>
+        d.id === source?.value?.decisionId &&
+        d.projectId === origin.projectId &&
+        d.chatId === source?.chatId &&
+        typeof d.chatId === "string" &&
+        d.chatId.trim(),
+    );
+    if (!decision) return null;
+    const chatType = decisionChatType(decision);
+    return ["group", "p2p"].includes(chatType) ? chatType : null;
+  }
+  nativeAwaiting(state, p, anchor) {
+    const root = state.projects.find((item) => item.id === p.id);
+    if (
+      root?.status !== "active" ||
+      !sameSessionAnchor(anchor, anchor) ||
+      ["worktreeId", "workspacePath", "harness"].some(
+        (key) => anchor[key] !== p[key],
+      )
+    )
+      return [];
+    return state.deliveries.filter((d) => {
+      const chatType = this.nativeAlertChatType(state, d);
+      return (
+        d.projectId === p.id &&
+        ["message", "decision", "native-answer"].includes(d.kind) &&
+        ["input_accepted", "turn_started"].includes(d.status) &&
+        !d.contextReset &&
+        (d.target?.id ?? "owner") === (p.targetId ?? "owner") &&
+        this.sameTarget(d.target, p) &&
+        sameSessionAnchor(d.sessionAnchor, anchor) &&
+        typeof d.source?.chatId === "string" &&
+        d.source.chatId.trim() &&
+        d.source.actorId === root.ownerId &&
+        chatType !== null &&
+        (chatType !== "group" ||
+          root.allowedChatIds.includes(d.source.chatId)) &&
+        Number.isFinite(d.startedAt) &&
+        Number.isFinite(d.updatedAt) &&
+        !state.messages.some(
+          (m) =>
+            m.projectId === p.id &&
+            m.replyTo === d.id &&
+            m.direction === "outbound" &&
+            !["decision", "image", "file", "native-alert"].includes(m.kind) &&
+            ["queued", "sending", "sent", "uncertain"].includes(m.status) &&
+            m.text?.trim(),
+        )
+      );
+    });
+  }
+  queueNativeAlert(state, p, origin, anchor, occurrenceId, category) {
+    if (category === "provider_error")
+      origin.nativeFailureEvidence = {
+        occurrenceId,
+        sessionAnchor: clean(anchor),
+      };
+    const eventId = `${p.id}:native-alert:${p.targetId ?? "owner"}:${occurrenceId}`;
+    if (state.events.some((event) => event.id === eventId)) return;
+    state.events.push({
+      id: eventId,
+      projectId: p.id,
+      deliveryId: origin.id,
+      category,
+      createdAt: this.clock(),
+    });
+    if (
+      state.messages.some(
+        (m) =>
+          m.projectId === p.id &&
+          m.replyTo === origin.id &&
+          m.nativeAlert?.category === category,
+      )
+    )
+      return;
+    state.messages.push({
+      id: randomUUID(),
+      projectId: p.id,
+      direction: "outbound",
+      kind: "native-alert",
+      purpose: "reply",
+      replyTo: origin.id,
+      chatId: origin.source.chatId,
+      ownerId: state.projects.find((item) => item.id === p.id).ownerId,
+      target: clean(origin.target),
+      nativeAlert: { occurrenceId, category, sessionAnchor: clean(anchor) },
+      text:
+        `【${String(origin.target.label ?? "原会话").replace(/[\r\n]/g, " ")}】\n` +
+        (category === "provider_error"
+          ? "原任务所在会话出现提供方错误，尚未确认完成。请在 Orca 检查原会话并手动继续；不会自动重发原问题。【阻塞】"
+          : "暂时无法读取原会话的运行状态，尚未确认原任务完成。请在 Orca 检查原会话；不会自动重发原问题。【阻塞】"),
+      status: "queued",
+      urgency: "normal",
+      createdAt: this.clock(),
+    });
+  }
+  nativeAlertCurrent(state, root, message) {
+    const target =
+      message.target?.id === "owner"
+        ? this.pinTarget(root)
+        : root.targets?.find((item) => item.id === message.target?.id);
+    if (
+      !target ||
+      !this.sameTarget(target, message.target) ||
+      message.ownerId !== root.ownerId
+    )
+      return false;
+    const p = this.targetProject(root, target);
+    return (
+      sameSessionAnchor(
+        this.sessionProof(p),
+        message.nativeAlert.sessionAnchor,
+      ) &&
+      this.nativeAwaiting(state, p, message.nativeAlert.sessionAnchor).some(
+        (d) => d.id === message.replyTo,
+      )
+    );
+  }
+  async nativeUnavailable(p, sequence) {
     if (this.closed) return;
     await this.serial(async () => {
       const current = this.currentNative(p);
-      if (!current || this.nativeBinding(current) !== this.nativeBinding(p))
+      if (
+        !current ||
+        this.nativeBinding(current) !== this.nativeBinding(p) ||
+        this.nativeReads.get(p.id + ":" + (p.targetId ?? "owner")) !== sequence
+      )
         return;
-      await this.change((s) =>
+      await this.change((s) => {
         Object.assign(
           s.projects.find((x) => x.id === p.id),
           {
             nativeStatus: "unavailable",
             nativeError: "无法读取原生会话；保留现有问题，稍后重试。",
           },
-        ),
-      );
+        );
+        const anchor = this.sessionProof(current);
+        const origin = this.nativeAwaiting(s, current, anchor).at(-1);
+        if (origin)
+          this.queueNativeAlert(
+            s,
+            current,
+            origin,
+            anchor,
+            `monitor:${origin.id}`,
+            "monitoring_unavailable",
+          );
+      });
+      await this.flushMessagesNow();
     });
   }
   async syncNative() {
@@ -1944,7 +2103,7 @@ export class Runtime {
             snapshot = await this.readNative(p);
           } catch {
             if (await this.recoverNativeBinding(p)) return;
-            await this.nativeUnavailable(p);
+            await this.nativeUnavailable(p, sequence);
             return;
           }
           if (this.closed) return;
@@ -2080,6 +2239,36 @@ export class Runtime {
                 });
               }
               const canonical = (text) => text.replace(/\r\n/g, "\n").trim();
+              for (const failure of snapshot.failures ?? []) {
+                if (
+                  typeof failure.userId !== "string" ||
+                  !failure.userId.trim() ||
+                  !Number.isFinite(failure.userTimestamp) ||
+                  !Number.isFinite(failure.timestamp) ||
+                  failure.timestamp < failure.userTimestamp
+                )
+                  continue;
+                const candidates = this.nativeAwaiting(
+                  s,
+                  p,
+                  snapshot.sessionAnchor,
+                ).filter(
+                  (d) =>
+                    typeof d.text === "string" &&
+                    canonical(d.text) === canonical(failure.userText) &&
+                    failure.userTimestamp >= d.startedAt &&
+                    failure.userTimestamp <= d.updatedAt + 2000,
+                );
+                if (candidates.length === 1)
+                  this.queueNativeAlert(
+                    s,
+                    p,
+                    candidates[0],
+                    snapshot.sessionAnchor,
+                    failure.id,
+                    "provider_error",
+                  );
+              }
               for (const completion of snapshot.completions) {
                 const eventId = `${p.id}:native-completion:${snapshot.identity}:${completion.id}`;
                 if (s.events.some((e) => e.id === eventId)) continue;
@@ -2118,6 +2307,23 @@ export class Runtime {
                 );
                 const origin = candidates.length === 1 ? candidates[0] : null;
                 if (!origin) continue;
+                // A failed delivery remains failed evidence across reads/restarts.
+                // Loss of its raw rollout must not reopen the weaker host path.
+                // Only a separately proven Codex turn may supersede this evidence.
+                if (
+                  p.harness === "codex" &&
+                  !completion.historical &&
+                  sameSessionAnchor(
+                    origin.nativeFailureEvidence?.sessionAnchor,
+                    origin.sessionAnchor,
+                  ) &&
+                  (!snapshot.sessionAnchor ||
+                    sameSessionAnchor(
+                      origin.nativeFailureEvidence.sessionAnchor,
+                      snapshot.sessionAnchor,
+                    ))
+                )
+                  continue;
                 s.events.push({
                   id: eventId,
                   projectId: p.id,
@@ -2129,7 +2335,9 @@ export class Runtime {
                     (m) =>
                       m.projectId === p.id &&
                       m.replyTo === origin.id &&
-                      !["decision", "image", "file"].includes(m.kind) &&
+                      !["decision", "image", "file", "native-alert"].includes(
+                        m.kind,
+                      ) &&
                       ["queued", "sending", "sent", "uncertain"].includes(
                         m.status,
                       ) &&
@@ -2634,6 +2842,15 @@ export class Runtime {
         continue;
       }
       if (
+        message.kind === "native-alert" &&
+        !this.nativeAlertCurrent(this.store.snapshot(), p, message)
+      ) {
+        await this.change((s) => {
+          s.messages.find((m) => m.id === message.id).status = "cancelled";
+        });
+        continue;
+      }
+      if (
         this.unreadyProjects.has(p.id) ||
         !c ||
         !canNotify(
@@ -2673,8 +2890,13 @@ export class Runtime {
           !message.ownerChat &&
           !(
             message.replyTo &&
-            this.replyOrigin(p.id, message.replyTo).source?.chatType !==
-              "group" &&
+            (message.kind === "native-alert"
+              ? this.nativeAlertChatType(
+                  this.store.snapshot(),
+                  this.replyOrigin(p.id, message.replyTo),
+                ) === "p2p"
+              : this.replyOrigin(p.id, message.replyTo).source?.chatType !==
+                "group") &&
             this.replyOrigin(p.id, message.replyTo).source?.chatId ===
               message.chatId
           )
