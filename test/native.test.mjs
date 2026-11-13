@@ -1,5 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import {
+  mkdtemp,
+  writeFile,
+  rm,
+  open,
+  appendFile,
+  rename,
+  truncate,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { NativeSessionAdapter } from "../src/native.mjs";
 
 const project = {
@@ -641,5 +652,486 @@ test("session relocation rejects a changing provider incarnation during verifica
       sessionAnchor,
     ),
     null,
+  );
+});
+
+const logTime = 1794237000000;
+const piEntry = (id, parentId, role, content, stopReason, offset = 0) => ({
+  type: "message",
+  id,
+  parentId,
+  timestamp: new Date(logTime + offset).toISOString(),
+  message: { role, content, ...(stopReason ? { stopReason } : {}) },
+});
+const piTurns = () => [
+  { type: "session", version: 3, id: "session-1", cwd: "/project" },
+  piEntry("u1", null, "user", "Delivery A"),
+  piEntry(
+    "a2",
+    "u1",
+    "assistant",
+    [{ type: "text", text: "Final A" }],
+    "stop",
+    1000,
+  ),
+  piEntry("u3", "a2", "user", "Delivery B", undefined, 2000),
+  piEntry(
+    "a4",
+    "u3",
+    "assistant",
+    [{ type: "text", text: "Working B" }],
+    "toolUse",
+    3000,
+  ),
+];
+const codexLine = (type, payload, offset = 0) => ({
+  type,
+  payload,
+  timestamp: new Date(logTime + offset).toISOString(),
+});
+const codexTurns = () => [
+  codexLine("session_meta", {
+    id: "session-1",
+    session_id: "session-1",
+    cwd: "/project",
+    cli_version: "0.167.0",
+    source: "cli",
+  }),
+  codexLine("event_msg", { type: "task_started", turn_id: "turn-a" }),
+  codexLine("turn_context", { turn_id: "turn-a", cwd: "/project" }),
+  codexLine("event_msg", { type: "user_message", message: "Delivery A" }),
+  codexLine(
+    "response_item",
+    {
+      type: "message",
+      role: "assistant",
+      phase: "final_answer",
+      content: [{ type: "output_text", text: "Final A" }],
+    },
+    1000,
+  ),
+  codexLine(
+    "event_msg",
+    {
+      type: "task_complete",
+      turn_id: "turn-a",
+      last_agent_message: "Final A",
+    },
+    1100,
+  ),
+  codexLine("event_msg", { type: "task_started", turn_id: "turn-b" }, 2000),
+  codexLine("turn_context", { turn_id: "turn-b", cwd: "/project" }, 2000),
+  codexLine("event_msg", { type: "user_message", message: "Delivery B" }, 2000),
+  codexLine(
+    "response_item",
+    {
+      type: "message",
+      role: "assistant",
+      phase: "commentary",
+      content: [{ type: "output_text", text: "Working B" }],
+    },
+    3000,
+  ),
+];
+async function logFixture(t, harness, rows) {
+  const dir = await mkdtemp(join(tmpdir(), "cingcing-native-history-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "session.jsonl");
+  const save = (value = rows) =>
+    writeFile(file, value.map((r) => JSON.stringify(r)).join("\n") + "\n");
+  await save();
+  const source = tab();
+  source.agentStatus.agentType = harness;
+  source.agentStatus.providerSession.transcriptPath = file;
+  const f = fixture({ tabs: [source] });
+  return { ...f, file, save, rows, source, project: { ...project, harness } };
+}
+
+for (const [harness, make] of [
+  ["pi", piTurns],
+  ["codex", codexTurns],
+]) {
+  test(`${harness} retains proven final A while B is working before the first poll`, async (t) => {
+    const f = await logFixture(t, harness, make());
+    const first = await f.adapter.read(f.project);
+    assert.equal(first.completions.length, 1);
+    assert.equal(first.completions[0].text, "Final A");
+    assert.equal(first.completions[0].userText, "Delivery A");
+    assert.equal(first.completions[0].userTimestamp, logTime);
+    assert.equal(first.completions[0].historical, true);
+    assert.deepEqual(
+      (await f.adapter.read(f.project)).completions,
+      first.completions,
+    );
+    assert.equal(
+      first.completions.some((c) => c.text === "Working B"),
+      false,
+    );
+  });
+}
+
+test("Pi later input never completes unfinished, failed, tool-bearing or interrupted A", async (t) => {
+  const f = await logFixture(t, "pi", piTurns());
+  for (const mutate of [
+    (rows) => {
+      rows[2].message.stopReason = "toolUse";
+    },
+    (rows) => {
+      rows[2].message.stopReason = "error";
+    },
+    (rows) => {
+      rows[2].message.stopReason = "aborted";
+    },
+    (rows) => {
+      rows[2].message.stopReason = "length";
+    },
+    (rows) => {
+      delete rows[2].message.stopReason;
+    },
+    (rows) => {
+      rows[2].message.errorMessage = "provider failed";
+    },
+    (rows) => {
+      rows[2].message.content.push({
+        type: "toolCall",
+        id: "tool",
+        name: "private",
+      });
+    },
+    (rows) => {
+      delete rows[1].timestamp;
+    },
+    (rows) => {
+      rows[2].timestamp = logTime - 1;
+    },
+    (rows) => {
+      rows[0].parentSession = "/other/session.jsonl";
+    },
+    (rows) => {
+      rows[3].parentId = "u1";
+    }, // abandoned final A
+  ]) {
+    const rows = piTurns();
+    mutate(rows);
+    await f.save(rows);
+    assert.deepEqual((await f.adapter.read(f.project)).completions, []);
+  }
+  for (const type of ["custom_message", "branch_summary", "compaction"]) {
+    const rows = piTurns();
+    rows.splice(3, 0, { type, id: "boundary", parentId: "a2" });
+    rows[4].parentId = "boundary";
+    await f.save(rows);
+    assert.deepEqual((await f.adapter.read(f.project)).completions, []);
+  }
+});
+
+test("Codex historical finals require exact successful turn evidence and root ancestry", async (t) => {
+  const f = await logFixture(t, "codex", codexTurns());
+  for (const mutate of [
+    (rows) => {
+      rows.splice(5, 1);
+    }, // final text alone is not completion
+    (rows) => {
+      rows[5].payload.error = { message: "failed" };
+    },
+    (rows) => {
+      rows[5].payload.turn_id = "different-turn";
+    },
+    (rows) => {
+      rows[5].payload.last_agent_message = "a different final";
+    },
+    (rows) => {
+      rows[5].payload.type = "turn_aborted";
+    },
+    (rows) => {
+      rows[5].payload.root_turn_id = "foreign-root";
+    },
+    (rows) => {
+      rows[1].payload.root_turn_id = "foreign-root";
+    },
+    (rows) => {
+      rows[2].payload.turn_id = "foreign-turn";
+    },
+    (rows) => {
+      rows[2].payload.cwd = "/another-project";
+    },
+    (rows) => {
+      rows.splice(2, 1);
+    }, // no verified turn context
+    (rows) => {
+      rows.splice(3, 1);
+    }, // no human occurrence
+    (rows) => {
+      rows.splice(4, 0, structuredClone(rows[3]));
+    }, // ambiguous steering
+    (rows) => {
+      rows[4].payload.phase = "commentary";
+    },
+    (rows) => {
+      rows[4].payload.content.push({ type: "tool_call", text: "private" });
+    },
+    (rows) => {
+      rows[4].timestamp = logTime - 1;
+    },
+    (rows) => {
+      delete rows[3].timestamp;
+    },
+    (rows) => {
+      rows[5].timestamp = logTime - 1;
+    },
+    (rows) => {
+      rows.splice(6, 0, structuredClone(rows[1]));
+    }, // reused turn identity
+    (rows) => {
+      rows.splice(6, 0, structuredClone(rows[5]));
+    }, // conflicting/replayed completion
+    (rows) => {
+      rows[0].payload.id = "another-session";
+    },
+    (rows) => {
+      rows[0].payload.session_id = "another-root-session";
+    },
+    (rows) => {
+      rows[0].payload.cwd = "/another-project";
+    },
+    (rows) => {
+      rows[0].payload.cli_version = "0.168.0";
+    },
+    (rows) => {
+      rows[0].payload.source = { subagent: { parent_thread_id: "private" } };
+    },
+    (rows) => {
+      rows[0].payload.forked_from_id = "parent";
+    },
+    (rows) => {
+      rows[0].payload.parent_thread_id = "parent";
+    },
+    (rows) => {
+      rows[0].payload.history_base = { thread_id: "private" };
+    },
+    (rows) => {
+      rows[0].payload.subagent_history_start_ordinal = 42;
+    },
+    (rows) => {
+      rows.push(
+        codexLine("event_msg", { type: "thread_rolled_back", num_turns: 1 }),
+      );
+    },
+    (rows) => {
+      rows.push(codexLine("compacted", {}));
+    },
+  ]) {
+    const rows = codexTurns();
+    mutate(rows);
+    await f.save(rows);
+    assert.deepEqual((await f.adapter.read(f.project)).completions, []);
+  }
+  const aliases = codexTurns();
+  aliases[1].payload.type = "turn_started";
+  aliases[5].payload.type = "turn_complete";
+  await f.save(aliases);
+  assert.equal(
+    (await f.adapter.read(f.project)).completions[0].text,
+    "Final A",
+  );
+});
+
+for (const [harness, make] of [
+  ["pi", piTurns],
+  ["codex", codexTurns],
+]) {
+  test(`${harness} returns multiple completed turns but withholds the current unfinished one`, async (t) => {
+    const rows = make();
+    if (harness === "pi") {
+      rows.at(-1).message.stopReason = "stop";
+      rows.at(-1).message.content[0].text = "Final B";
+      rows.push(piEntry("u5", "a4", "user", "Delivery C", undefined, 4000));
+    } else {
+      rows.at(-1).payload.phase = "final_answer";
+      rows.at(-1).payload.content[0].text = "Final B";
+      rows.push(
+        codexLine(
+          "event_msg",
+          {
+            type: "task_complete",
+            turn_id: "turn-b",
+            last_agent_message: "Final B",
+          },
+          3100,
+        ),
+        codexLine(
+          "event_msg",
+          { type: "task_started", turn_id: "turn-c" },
+          4000,
+        ),
+        codexLine("turn_context", { turn_id: "turn-c", cwd: "/project" }, 4000),
+        codexLine(
+          "event_msg",
+          { type: "user_message", message: "Delivery C" },
+          4000,
+        ),
+      );
+    }
+    const f = await logFixture(t, harness, rows);
+    const result = await f.adapter.read(f.project);
+    assert.deepEqual(
+      result.completions.map((c) => [c.userText, c.text]),
+      [
+        ["Delivery A", "Final A"],
+        ["Delivery B", "Final B"],
+      ],
+    );
+    const moved = structuredClone(f.source);
+    moved.agentStatus.updatedAt += 1000;
+    assert.deepEqual(
+      (
+        await fixture({ tabs: [f.source], afterTabs: [moved] }).adapter.read(
+          f.project,
+        )
+      ).completions,
+      [],
+    );
+    const replaced = structuredClone(f.source);
+    replaced.incarnationId = "other-incarnation";
+    await assert.rejects(
+      fixture({ tabs: [f.source], afterTabs: [replaced] }).adapter.read(
+        f.project,
+      ),
+      /session changed/,
+    );
+  });
+}
+
+test("historical log reads reject unfinished records and enforce byte, line and record budgets", async (t) => {
+  const f = await logFixture(t, "pi", piTurns());
+  for (const raw of [
+    piTurns()
+      .map((r) => JSON.stringify(r))
+      .join("\n"),
+    piTurns()
+      .map((r) => JSON.stringify(r))
+      .join("\n") + '\n{"unfinished":',
+    "not-json\n",
+    '{"padding":"' + "x".repeat(2 * 1024 * 1024) + '"}\n',
+    "{}\n".repeat(100_001),
+  ]) {
+    await writeFile(f.file, raw);
+    await assert.rejects(f.adapter.read(f.project), {
+      code: "native_session_unavailable",
+    });
+  }
+  await truncate(f.file, 64 * 1024 * 1024 + 1);
+  await assert.rejects(f.adapter.read(f.project), /transcript size/);
+});
+
+test("historical log snapshot rejects append, rewrite, truncation and path replacement during the descriptor read", async (t) => {
+  for (const change of ["append", "rewrite", "truncate", "replace"]) {
+    await t.test(change, async (t) => {
+      const f = await logFixture(t, "pi", piTurns());
+      const probe = await open(f.file, "r");
+      const proto = Object.getPrototypeOf(probe);
+      const read = proto.read;
+      await probe.close();
+      let changed = false;
+      t.mock.method(proto, "read", async function (...args) {
+        const result = await read.apply(this, args);
+        if (!changed) {
+          changed = true;
+          if (change === "append") await appendFile(f.file, "{}\n");
+          if (change === "rewrite")
+            await writeFile(f.file, "x".repeat(result.bytesRead));
+          if (change === "truncate") await truncate(f.file, 0);
+          if (change === "replace") {
+            await writeFile(f.file + ".replacement", "{}\n");
+            await rename(f.file + ".replacement", f.file);
+          }
+        }
+        return result;
+      });
+      await assert.rejects(f.adapter.read(f.project), /changed during read/);
+      assert.equal(changed, true);
+    });
+  }
+});
+
+test("unsupported Codex log schemas and Claude retain explicit current-turn-only support", async (t) => {
+  const rows = codexTurns();
+  rows[0].payload.cli_version = "unknown-version";
+  const f = await logFixture(t, "codex", rows);
+  const result = await f.adapter.read(f.project);
+  assert.equal(result.completionSupport, "current-turn-only");
+  assert.deepEqual(result.completions, []);
+  const claude = tab();
+  claude.agentStatus.agentType = "claude";
+  const historical = await fixture({
+    tabs: [claude],
+    pages: [{ messages: [user(), answer(), user("u3", "B")], hasMore: false }],
+  }).adapter.read({ ...project, harness: "claude" });
+  assert.equal(historical.completionSupport, "current-turn-only");
+  assert.deepEqual(historical.completions, []);
+});
+
+test("Codex completion cannot be retroactively supplied with an input, context or final", async (t) => {
+  const f = await logFixture(t, "codex", codexTurns());
+  const rows = codexTurns();
+  const complete = rows.splice(5, 1)[0];
+  delete complete.payload.last_agent_message;
+  rows.splice(2, 0, complete);
+  await f.save(rows);
+  assert.deepEqual((await f.adapter.read(f.project)).completions, []);
+});
+
+test("Codex historical evidence does not suppress an independently verified current final", async (t) => {
+  const rows = codexTurns().slice(0, 6);
+  delete rows[4].payload.phase;
+  const f = await logFixture(t, "codex", rows);
+  f.source.agentStatus.state = "done";
+  f.source.agentStatus.lastCompletedAssistantMessage = "Final A";
+  const reader = fixture({
+    tabs: [f.source],
+    pages: [
+      {
+        messages: [user("u1", "Delivery A"), answer("a2", "Final A")],
+        hasMore: false,
+        lifecycle: { state: "completed", turnId: "turn-a" },
+      },
+    ],
+  });
+  const result = await reader.adapter.read(f.project);
+  assert.equal(result.completions.length, 1);
+  assert.equal(result.completions[0].text, "Final A");
+});
+
+for (const [harness, make, count] of [
+  ["pi", piTurns, 3],
+  ["codex", codexTurns, 6],
+]) {
+  test(`${harness} completion identity survives the transition from current A to historical A`, async (t) => {
+    const f = await logFixture(t, harness, make().slice(0, count));
+    f.source.agentStatus.state = "done";
+    f.source.agentStatus.lastCompletedAssistantMessage = "Final A";
+    const before = await f.adapter.read(f.project);
+    assert.equal(before.completions.length, 1);
+    await f.save(make());
+    f.source.agentStatus.state = "working";
+    f.source.agentStatus.updatedAt += 1000;
+    const after = await f.adapter.read(f.project);
+    assert.equal(after.completions.length, 1);
+    assert.equal(after.completions[0].id, before.completions[0].id);
+  });
+}
+
+test("Codex proven history is independent of an incomplete current transcript snapshot", async (t) => {
+  const f = await logFixture(t, "codex", codexTurns());
+  const reader = fixture({
+    tabs: [f.source],
+    pages: [{ messages: [], hasMore: false, pending: true }],
+  });
+  const result = await reader.adapter.read(f.project);
+  assert.equal(result.complete, false);
+  assert.deepEqual(result.pending, []);
+  assert.deepEqual(
+    result.completions.map((c) => c.text),
+    ["Final A"],
   );
 });

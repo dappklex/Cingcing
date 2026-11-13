@@ -1948,9 +1948,12 @@ export class Runtime {
                     (!Number.isFinite(completion.timestamp) ||
                       completion.timestamp >=
                         (d.startedAt ?? d.createdAt ?? 0)) &&
-                    (p.harness !== "pi" ||
+                    ((p.harness !== "pi" && !completion.historical) ||
                       (typeof completion.userId === "string" &&
-                        Number.isFinite(completion.userTimestamp))) &&
+                        completion.userId.trim().length > 0 &&
+                        Number.isFinite(completion.userTimestamp) &&
+                        Number.isFinite(completion.timestamp) &&
+                        completion.timestamp >= completion.userTimestamp)) &&
                     (!Number.isFinite(completion.userTimestamp) ||
                       (Number.isFinite(d.startedAt) &&
                         Number.isFinite(d.updatedAt) &&
