@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { Store } from "../src/core.mjs";
 import { Runtime } from "../src/runtime.mjs";
+import { NativeSessionAdapter } from "../src/native.mjs";
 
 async function fixture(t, { git = true } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "cingcing-test-"));
@@ -4034,4 +4035,326 @@ test('permanent context text rejection blocks once instead of retrying as a tran
  const d=f.store.snapshot().deliveries.find(d=>d.source?.messageId==='invalid-ledger-text');
  assert.equal(d.status,'blocked');assert.equal(d.errorCode,'context_input_invalid');
  await f.runtime.flush();assert.equal(records,1);assert.equal(f.prompts.length,before);
+});
+
+test("historical native finals require source occurrence and completion timestamps for every provider", async (t) => {
+  const f = await fixture(t);
+  await f.runtime.incoming(
+    "p1",
+    chatEvent("history-origin", "历史原始输入", "chat-a"),
+  );
+  const origin = f.store.snapshot().deliveries.at(-1);
+  const valid = {
+    id: "historical",
+    historical: true,
+    userId: "provider-user",
+    text: "Historical result",
+    userText: origin.text,
+    userTimestamp: origin.startedAt,
+    timestamp: origin.startedAt + 100,
+  };
+  let candidate;
+  f.runtime.native = {
+    read: async () => ({ ...nativeSnapshot([]), completions: [candidate] }),
+  };
+  for (const patch of [
+    { userId: undefined },
+    { userTimestamp: undefined },
+    { timestamp: undefined },
+    { timestamp: origin.startedAt - 1 },
+    { userTimestamp: origin.updatedAt + 5000 },
+  ]) {
+    candidate = { ...valid, ...patch };
+    await f.runtime.syncNative();
+    assert.equal(f.sent.length, 0, JSON.stringify(patch));
+  }
+  candidate = valid;
+  await f.runtime.syncNative();
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0].receiveId, "chat-a");
+});
+
+for (const harness of ["pi", "codex"]) {
+  test(`${harness} adapter and runtime deliver finished A to its original chat once after B starts`, async (t) => {
+    const f = await fixture(t);
+    await setChild(f, harness);
+    await f.runtime.incoming(
+      "p1",
+      chatEvent("before-b", "第一轮请求", "chat-a"),
+    );
+    const a = f.store.snapshot().deliveries.at(-1);
+    f.advance(10000);
+    await f.runtime.incoming(
+      "p1",
+      chatEvent("start-b", "第二轮请求", "chat-b"),
+    );
+    const b = f.store.snapshot().deliveries.at(-1);
+    const path = join(f.dir, "provider-session.jsonl");
+    const line = (type, payload, timestamp) => ({ type, payload, timestamp });
+    const piMessage = (id, parentId, role, content, timestamp, stopReason) => ({
+      type: "message",
+      id,
+      parentId,
+      timestamp,
+      message: { role, content, stopReason },
+    });
+    const rows =
+      harness === "pi"
+        ? [
+            {
+              type: "session",
+              version: 3,
+              id: "provider-bound",
+              cwd: "/child",
+            },
+            piMessage("u-a", null, "user", a.text, a.startedAt),
+            piMessage(
+              "a-a",
+              "u-a",
+              "assistant",
+              [{ type: "text", text: "第一轮完成" }],
+              a.startedAt + 100,
+              "stop",
+            ),
+            piMessage("u-b", "a-a", "user", b.text, b.startedAt),
+            piMessage(
+              "a-b",
+              "u-b",
+              "assistant",
+              [{ type: "text", text: "第二轮进行中" }],
+              b.startedAt + 100,
+              "toolUse",
+            ),
+          ]
+        : [
+            line(
+              "session_meta",
+              {
+                id: "provider-bound",
+                session_id: "provider-bound",
+                cwd: "/child",
+                cli_version: "0.167.0",
+                source: "cli",
+              },
+              a.startedAt,
+            ),
+            line(
+              "event_msg",
+              { type: "task_started", turn_id: "a" },
+              a.startedAt,
+            ),
+            line("turn_context", { turn_id: "a", cwd: "/child" }, a.startedAt),
+            line(
+              "event_msg",
+              { type: "user_message", message: a.text },
+              a.startedAt,
+            ),
+            line(
+              "response_item",
+              {
+                type: "message",
+                role: "assistant",
+                phase: "final_answer",
+                content: [{ type: "output_text", text: "第一轮完成" }],
+              },
+              a.startedAt + 100,
+            ),
+            line(
+              "event_msg",
+              {
+                type: "task_complete",
+                turn_id: "a",
+                last_agent_message: "第一轮完成",
+              },
+              a.startedAt + 101,
+            ),
+            line(
+              "event_msg",
+              { type: "task_started", turn_id: "b" },
+              b.startedAt,
+            ),
+            line("turn_context", { turn_id: "b", cwd: "/child" }, b.startedAt),
+            line(
+              "event_msg",
+              { type: "user_message", message: b.text },
+              b.startedAt,
+            ),
+            line(
+              "response_item",
+              {
+                type: "message",
+                role: "assistant",
+                phase: "commentary",
+                content: [{ type: "output_text", text: "第二轮进行中" }],
+              },
+              b.startedAt + 100,
+            ),
+          ];
+    const save = () =>
+      writeFile(path, rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+    await save();
+    const adapter = new NativeSessionAdapter({
+      call: async (method, params) => {
+        if (method === "session.tabs.list") {
+          assert.equal(params.worktree, "id:r::/child");
+          return {
+            ok: true,
+            _meta: { runtimeId: "fake-runtime" },
+            result: {
+              worktree: "r::/child",
+              tabs: [
+                {
+                  type: "terminal",
+                  terminal: "child",
+                  ptyId: "fake-pty",
+                  incarnationId: "fake-inc",
+                  parentTabId: "tab",
+                  leafId: "leaf",
+                  status: "ready",
+                  agentStatus: {
+                    terminalHandle: "child",
+                    worktreeId: "r::/child",
+                    paneKey: "tab:leaf",
+                    agentType: harness,
+                    state: "working",
+                    updatedAt: b.startedAt,
+                    providerSession: {
+                      id: "provider-bound",
+                      key: "session_id",
+                      cwd: "/child",
+                      transcriptPath: path,
+                    },
+                  },
+                },
+              ],
+            },
+          };
+        }
+        assert.equal(method, "nativeChat.readSession");
+        assert.equal(params.transcriptPath, path);
+        return {
+          ok: true,
+          _meta: { runtimeId: "fake-runtime" },
+          result: {
+            hasMore: false,
+            lifecycle: { state: "working", turnId: "b" },
+            messages: [
+              {
+                id: "u-b",
+                role: "user",
+                source: "transcript",
+                transcriptOrder: 1,
+                timestamp: b.startedAt,
+                blocks: [{ type: "text", text: b.text }],
+              },
+            ],
+          },
+        };
+      },
+    });
+    const native = {
+      read: async (p) =>
+        p.targetId === "child" ? adapter.read(p) : nativeSnapshot([]),
+    };
+    f.runtime.native = native;
+    await f.runtime.syncNative();
+    await f.runtime.syncNative();
+    assert.equal(f.sent.length, 1);
+    assert.equal(f.sent[0].receiveId, "chat-a");
+    assert.match(f.sent[0].text, /第一轮完成/);
+    assert.equal(f.store.snapshot().messages.at(-1).replyTo, a.id);
+    await f.runtime.close();
+    const restarted = new Runtime({
+      store: new Store(f.store.file),
+      secrets: f.runtime.secrets,
+      orca: f.runtime.orca,
+      connectionFactory: f.runtime.connectionFactory,
+      clock: f.runtime.clock,
+      cliPath: f.runtime.cliPath,
+      native,
+    });
+    t.after(() => restarted.close());
+    restarted.endpoint = "http://127.0.0.1:12345";
+    await restarted.store.load();
+    await restarted.start();
+    await restarted.syncNative();
+    assert.equal(f.sent.length, 1);
+  });
+}
+
+test("historical final correlation preserves project, exact target, input, unique occurrence and reset privacy fences", async (t) => {
+  const f = await fixture(t);
+  await setChild(f);
+  await f.runtime.incoming(
+    "p1",
+    chatEvent("historical-private", "项目输入", "chat-a"),
+  );
+  const origin = f.store.snapshot().deliveries.at(-1);
+  let completion = {
+    id: "history-privacy",
+    historical: true,
+    userId: "provider-user",
+    userText: origin.text,
+    text: "Private final",
+    userTimestamp: origin.startedAt,
+    timestamp: origin.startedAt + 100,
+  };
+  f.runtime.native = {
+    read: async (p) => ({
+      ...nativeSnapshot([]),
+      identity: p.terminalHandle,
+      completions: p.targetId === "child" ? [completion] : [],
+    }),
+  };
+  for (const patch of [
+    { userText: "Ordinary unrelated desktop input" },
+    { userText: origin.text + " different exact input" },
+    { userTimestamp: origin.updatedAt + 5000 },
+  ]) {
+    completion = { ...completion, ...patch };
+    await f.runtime.syncNative();
+    assert.equal(f.sent.length, 0);
+    completion = {
+      ...completion,
+      userText: origin.text,
+      userTimestamp: origin.startedAt,
+    };
+  }
+  for (const patch of [
+    { projectId: "foreign-project" },
+    { target: { ...origin.target, id: "other-target" } },
+    { target: { ...origin.target, terminalHandle: "other-terminal" } },
+    { target: { ...origin.target, workspacePath: "/private-other-workspace" } },
+    { target: { ...origin.target, harness: "claude" } },
+    { contextReset: true },
+    { status: "uncertain" },
+  ]) {
+    await f.store.transact((s) =>
+      Object.assign(
+        s.deliveries.find((d) => d.id === origin.id),
+        patch,
+      ),
+    );
+    await f.runtime.syncNative();
+    assert.equal(f.sent.length, 0, JSON.stringify(patch));
+    await f.store.transact((s) => {
+      const index = s.deliveries.findIndex((d) => d.id === origin.id);
+      s.deliveries[index] = structuredClone(origin);
+    });
+  }
+  await f.store.transact((s) =>
+    s.deliveries.push({
+      ...structuredClone(origin),
+      id: "ambiguous-occurrence",
+    }),
+  );
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, 0);
+  await f.store.transact((s) => {
+    s.deliveries = s.deliveries.filter((d) => d.id !== "ambiguous-occurrence");
+  });
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0].receiveId, "chat-a");
 });
