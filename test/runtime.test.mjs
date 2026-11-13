@@ -6393,3 +6393,30 @@ test("close owns the retired transport while replacement invalidation is queued"
   assert.equal(f.runtime.connecting.size, 0);
   assert.equal(f.prompts.length, 1);
 });
+
+for (const failures of [1, 2])
+  test(`failed retired-transport close retains cleanup ownership across ${failures} failure(s)`, async (t) => {
+    const f = await fixture(t);
+    const old = f.runtime.connections.get("p1");
+    const deliveries = f.store.snapshot().deliveries;
+    let attempts = 0,
+      live = true;
+    old.close = async () => {
+      if (++attempts <= failures) throw Error("FAKE_CLOSE_FAILED");
+      live = false;
+    };
+    await assert.rejects(f.runtime.connect("p1"), /FAKE_CLOSE_FAILED/);
+    assert.equal(f.runtime.project("p1").connectionStatus, "error");
+    assert.equal(f.runtime.connections.has("p1"), false);
+    await f.runtime.close();
+    assert.equal(
+      live,
+      false,
+      `retired transport lost after ${attempts} close attempt(s)`,
+    );
+    assert.equal(f.runtime.connecting.size, 0);
+    assert.equal(f.runtime.project("p1").connectionStatus, "error");
+    assert.deepEqual(f.store.snapshot().deliveries, deliveries);
+    assert.equal(f.prompts.length, 1);
+    assert.equal(f.sent.length, 0);
+  });

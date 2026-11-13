@@ -297,11 +297,8 @@ export class Runtime {
         s.projects.find((p) => p.id === id).connectionStatus = "reconnecting";
       });
       if (previous) {
-        try {
-          await previous.close();
-        } finally {
-          this.connecting.delete(previous);
-        }
+        await previous.close();
+        this.connecting.delete(previous);
       }
       this.assertOpen();
       signal?.throwIfAborted();
@@ -422,9 +419,10 @@ export class Runtime {
       this.connections.delete(id);
       this.unreadyProjects.add(id);
       // A stop or cancellation may win while invalidation is queued.
-      if (previous && this.connecting.delete(previous))
+      if (previous && this.connecting.has(previous))
         await Promise.resolve()
           .then(() => previous.close())
+          .then(() => this.connecting.delete(previous))
           .catch(() => {});
       if (connection)
         await Promise.resolve()
@@ -3422,7 +3420,11 @@ export class Runtime {
     this.connections.clear();
     this.closing = (async () => {
       await Promise.allSettled(
-        [...connections].map((c) => Promise.resolve().then(() => c.close())),
+        [...connections].map((c) =>
+          Promise.resolve()
+            .then(() => c.close())
+            .then(() => this.connecting.delete(c)),
+        ),
       );
       // Startup waits race the stop signal, but submitted network work must
       // persist its final receipt before the worker can release its lock.
