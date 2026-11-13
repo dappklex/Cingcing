@@ -274,3 +274,11 @@ assert.equal(provider.calls.submit, 1);
 - [ ] 切换与回退都保留新账本：禁用 enrollment、撤 token、确认物理停止/记录 orphan；不恢复旧 JSON 快照重放、不自动退到 legacy 重执行同 task。
 
 **本轮结论：** 可以按上述文件/API 开始离线 TDD；callback 吞错、process registry/admission 持久约束是 controller 接线前的必须实现项。凭证代理、可信模型配置、真实 provider 与飞书发送尚未接入，不满足 live 开关条件。本轮只提交设计文档，无生产代码、测试运行、真实凭证/数据/provider/网络/外发/部署。
+
+## 后续实施进度（2026-11-14）
+
+- Task 1 已提交 `60aaba4`；Task 2 已提交 `3bed211`，迁移测试跟进为 `05bab95`。
+- Task 3 基础实现已提交 `57a8f78`，异步进程登记 hook 的拒绝与 rejection 处理已提交 `d225de0`。
+- 本次续接补齐状态订阅回调的同类边界：原生 Promise 即使隐藏 `then` 或使 getter 抛错，也不能充当同步持久化成功；提交、接受与完成三阶段均先复现失败，再验证修复。进程登记与订阅共用同步结果检查。
+- 验证环境为 Node v25.2.1：新增六例先全部失败，修复后定向 21 例通过；单并发完整测试 1049/1049 通过，无失败或跳过。`npm run check`、`npm run build`、修改代码的 Prettier 检查与 `git diff --check` 通过；独立代码审查无待修问题。测试仅使用合成数据、临时库和 fake provider。
+- Task 4–6 尚未实现；下一步是 controller 首轮与重复输入，依照 Task 4 的临时 SQLite、受控 provider 和 ContextService 测试推进。当前没有在线 controller 接线，不接管旧会话、不重放旧任务、不启用 live 或外发。

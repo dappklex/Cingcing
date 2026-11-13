@@ -645,6 +645,52 @@ test("a failure-state subscriber exception is recorded without recursive notific
   assert.equal(calls, 1);
 });
 
+for (const status of ["submitting", "accepted", "completed"]) {
+  for (const kind of ["hidden-then", "throwing-then"]) {
+    test(`subscriber ${status} ${kind} Promise cannot bypass persistence fencing`, async (t) => {
+      const f = await fixture(t),
+        s = await f.open();
+      const later = [],
+        unhandled = [];
+      const onUnhandled = (error) => unhandled.push(error);
+      process.on("unhandledRejection", onUnhandled);
+      t.after(() => process.off("unhandledRejection", onUnhandled));
+      s.subscribe((state) => {
+        if (state.status !== status) return;
+        const result =
+          kind === "hidden-then"
+            ? Promise.resolve()
+            : Promise.reject(new Error("synthetic persistence failure"));
+        Object.defineProperty(
+          result,
+          "then",
+          kind === "hidden-then"
+            ? { value: null }
+            : {
+                get() {
+                  throw new Error("synthetic getter failure");
+                },
+              },
+        );
+        return result;
+      });
+      s.subscribe((state) => later.push(state.status));
+      const result = await s.submit([{ type: "text", text: "fixture" }]);
+      await s.close();
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(result.status, "outcome_unknown");
+      assert.equal(result.code, "controller_callback_failed");
+      assert.equal(later.includes(status), false);
+      assert.deepEqual(unhandled, []);
+      if (status === "submitting")
+        assert.equal(
+          (await f.trace()).some((x) => x.method === "turn/start"),
+          false,
+        );
+    });
+  }
+}
+
 for (const role of ["probe", "app-server"]) {
   for (const resultKind of [
     "native-resolved",

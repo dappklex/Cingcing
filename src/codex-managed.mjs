@@ -6,6 +6,7 @@ import {
   CodexStdio,
   protocolError,
   probeCodexVersion,
+  assertSynchronousResult,
 } from "./codex-stdio.mjs";
 import { contextMcpGuard } from "./codex-context-mcp.mjs";
 import {
@@ -142,12 +143,7 @@ export async function openCodexSession(options) {
     for (const fn of listeners) {
       try {
         const result = fn(structuredClone(state));
-        if (result != null && typeof result.then === "function") {
-          // Synchronous callbacks only. Consume rejection without allowing an
-          // async DB write to masquerade as persisted acceptance/completion.
-          void Promise.resolve(result).catch(() => {});
-          throw protocolError("controller_callback_failed");
-        }
+        assertSynchronousResult(result, "controller_callback_failed");
       } catch {
         listeners.clear(); // Fence recursion and remaining/late subscribers.
         const error = protocolError("controller_callback_failed");

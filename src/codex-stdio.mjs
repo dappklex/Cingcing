@@ -10,10 +10,9 @@ export const CODEX_FRAME_MAX_BYTES = MAX_FRAME_BYTES;
 export const protocolError = (code, outcome = "outcome_unknown") =>
   Object.assign(new Error(`Managed Codex: ${code}`), { code, outcome });
 
-// Registry persistence is synchronous. A returned promise is a contract error,
+// Controller persistence is synchronous. A returned promise is a contract error,
 // even when fulfilled; consume rejection before taking the normal stop path.
-function trackProcess(registry, info) {
-  const result = registry?.track(info);
+export function assertSynchronousResult(result, code) {
   if (result == null) return;
   let nativePromise = false;
   try {
@@ -28,15 +27,18 @@ function trackProcess(registry, info) {
   } catch {
     /* Non-Promise values use the thenable contract below. */
   }
-  if (nativePromise) throw protocolError("process_registry_failed");
+  if (nativePromise) throw protocolError(code);
   const then = result.then;
   if (typeof then === "function") {
     // Capture then exactly once. A getter may throw or change on a second read.
     void new Promise((resolve, reject) => {
       Reflect.apply(then, result, [resolve, reject]);
     }).catch(() => {});
-    throw protocolError("process_registry_failed");
+    throw protocolError(code);
   }
+}
+function trackProcess(registry, info) {
+  assertSynchronousResult(registry?.track(info), "process_registry_failed");
 }
 
 async function exitWithin(exited, ms) {
