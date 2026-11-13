@@ -10,6 +10,35 @@ export const CODEX_FRAME_MAX_BYTES = MAX_FRAME_BYTES;
 export const protocolError = (code, outcome = "outcome_unknown") =>
   Object.assign(new Error(`Managed Codex: ${code}`), { code, outcome });
 
+// Registry persistence is synchronous. A returned promise is a contract error,
+// even when fulfilled; consume rejection before taking the normal stop path.
+function trackProcess(registry, info) {
+  const result = registry?.track(info);
+  if (result == null) return;
+  let nativePromise = false;
+  try {
+    // Use the intrinsic rather than result.then: a native rejected Promise can
+    // shadow its then property with a throwing getter and still need draining.
+    void Promise.prototype.then.call(
+      result,
+      () => {},
+      () => {},
+    );
+    nativePromise = true;
+  } catch {
+    /* Non-Promise values use the thenable contract below. */
+  }
+  if (nativePromise) throw protocolError("process_registry_failed");
+  const then = result.then;
+  if (typeof then === "function") {
+    // Capture then exactly once. A getter may throw or change on a second read.
+    void new Promise((resolve, reject) => {
+      Reflect.apply(then, result, [resolve, reject]);
+    }).catch(() => {});
+    throw protocolError("process_registry_failed");
+  }
+}
+
 async function exitWithin(exited, ms) {
   let timer;
   try {
@@ -83,7 +112,7 @@ export async function probeCodexVersion({
     if (stderrBytes > 4096) failProbe();
   });
   try {
-    processRegistry?.track({ role: "probe", child });
+    trackProcess(processRegistry, { role: "probe", child });
   } catch {
     await stopChild(child, exited, processRegistry);
     throw protocolError("process_registry_failed", "not_submitted");
@@ -150,7 +179,7 @@ export class CodexStdio {
         this.fail("stderr_capacity_exceeded");
     });
     try {
-      processRegistry?.track({ role: "app-server", child: this.#child });
+      trackProcess(processRegistry, { role: "app-server", child: this.#child });
     } catch {
       // Construction remains synchronous. request() rejects immediately, while
       // open's catch awaits close() and therefore the actual close event.
