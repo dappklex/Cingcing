@@ -914,3 +914,84 @@ test("context service configuration survives restart and closes its owned proces
     }),
   );
 });
+
+test("a replacement worker lock owner keeps its state after old registration resolves late", async (t) => {
+  const dir = await mkdtemp(
+    join(tmpdir(), "cingcing-plugin-late-registration-"),
+  );
+  const handlers = new Map(),
+    secrets = new Map();
+  let old, replacement, resolveRegistration, entered;
+  const started = new Promise((resolve) => {
+    entered = resolve;
+  });
+  const pending = new Promise((resolve) => {
+    resolveRegistration = resolve;
+  });
+  t.after(async () => {
+    await replacement?.close();
+    await old?.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  const host = {
+    host: {
+      has: () => true,
+      call: async (name, args) => {
+        if (name === "secrets.get")
+          return { value: secrets.get(args.key) ?? null };
+        if (name === "secrets.set") {
+          secrets.set(args.key, args.value);
+          return { ok: true };
+        }
+        return {};
+      },
+    },
+    panels: {
+      handle: (name, fn) => {
+        handlers.set(name, fn);
+        return { dispose() {} };
+      },
+      post() {},
+    },
+    commands: { register: () => ({ dispose() {} }) },
+  };
+  old = await activatePlugin(host, {
+    stateDirectory: dir,
+    orca: { workspaces: async () => [] },
+    registerBot: async () => {
+      entered();
+      return pending;
+    },
+  });
+  await old.recovery;
+  const { id } = await handlers.get("register")({
+    name: "FAKE_LATE_REGISTRATION",
+    brief: "Synthetic test only",
+  });
+  await started;
+  await old.close();
+  replacement = await activatePlugin(host, {
+    stateDirectory: dir,
+    orca: { workspaces: async () => [] },
+  });
+  await replacement.recovery;
+  await handlers.get("settings")({
+    timezone: "Asia/Shanghai",
+    quietStart: 23,
+    quietEnd: 7,
+    dailyBudget: 37,
+  });
+  resolveRegistration({
+    appId: "FAKE_APP",
+    ownerId: "FAKE_OWNER",
+    appSecret: "FAKE_SECRET",
+    brand: "feishu",
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  await old.store.drain();
+  const disk = JSON.parse(await readFile(join(dir, "state.json"), "utf8"));
+  assert.equal(disk.settings.dailyBudget, 37);
+  assert.equal(disk.onboardings[0].registrationStatus, "unconfirmed");
+  assert.equal(secrets.has(`onboarding-app:${id}`), false);
+  assert.ok(await readFile(join(dir, "worker.lock"), "utf8"));
+});
