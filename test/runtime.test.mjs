@@ -6235,3 +6235,161 @@ test("runtime close fences queued and future writes while draining admitted stor
     false,
   );
 });
+
+for (const boundary of ["teardown", "secret", "factory", "connect"])
+  test(`replacement ${boundary} failure invalidates connected evidence and can recover without replay`, async (t) => {
+    const f = await fixture(t);
+    const runtime = f.runtime;
+    const old = runtime.connections.get("p1");
+    const factory = runtime.connectionFactory;
+    const get = runtime.secrets.get;
+    const deliveries = f.store.snapshot().deliveries;
+    let disposed = false;
+    if (boundary === "teardown")
+      old.close = async () => {
+        throw Error("FAKE_TEARDOWN");
+      };
+    if (boundary === "secret")
+      runtime.secrets.get = async () => {
+        throw Error("FAKE_SECRET");
+      };
+    runtime.connectionFactory = () => {
+      if (boundary === "factory") throw Error("FAKE_FACTORY");
+      return {
+        connect: async () => {
+          if (boundary === "connect") throw Error("FAKE_CONNECT");
+        },
+        close: async () => {
+          disposed = true;
+        },
+      };
+    };
+    await assert.rejects(runtime.connect("p1"), /FAKE_/);
+    assert.equal(runtime.project("p1").connectionStatus, "error");
+    assert.ok(runtime.project("p1").lastError);
+    assert.equal(runtime.connections.has("p1"), false);
+    if (boundary === "connect") assert.equal(disposed, true);
+    runtime.secrets.get = get;
+    old.close = async () => {};
+    runtime.connectionFactory = factory;
+    await runtime.connect("p1");
+    assert.equal(runtime.project("p1").connectionStatus, "connected");
+    assert.equal(runtime.project("p1").lastError, null);
+    assert.deepEqual(f.store.snapshot().deliveries, deliveries);
+    assert.equal(f.prompts.length, 1);
+    assert.equal(f.sent.length, 0);
+  });
+
+test("replacement fences old health before asynchronous teardown and waits for actual readiness", async (t) => {
+  const f = await fixture(t);
+  let callbacks;
+  f.runtime.connectionFactory = (opts) => {
+    callbacks = opts;
+    return { connect: async () => {}, close: async () => {} };
+  };
+  await f.runtime.connect("p1");
+  const oldCallbacks = callbacks;
+  let release, entered;
+  const gate = new Promise((r) => {
+    release = r;
+  });
+  const started = new Promise((r) => {
+    entered = r;
+  });
+  f.runtime.connections.get("p1").close = async () => {
+    entered();
+    await gate;
+  };
+  const reconnect = f.runtime.connect("p1");
+  await started;
+  try {
+    await oldCallbacks.onHealth({ status: "connected" });
+    assert.equal(f.runtime.project("p1").connectionStatus, "reconnecting");
+    assert.equal(f.runtime.connections.has("p1"), false);
+  } finally {
+    release();
+  }
+  await reconnect;
+  assert.equal(f.runtime.project("p1").connectionStatus, "connected");
+});
+
+test("replacement ignores premature readiness callbacks and close fences late readiness", async (t) => {
+  const f = await fixture(t);
+  let callbacks, entered, release;
+  const started = new Promise((r) => {
+    entered = r;
+  });
+  const gate = new Promise((r) => {
+    release = r;
+  });
+  let closes = 0;
+  f.runtime.connectionFactory = (opts) => {
+    callbacks = opts;
+    return {
+      connect: async () => {
+        entered();
+        await gate;
+      },
+      close: async () => {
+        closes++;
+      },
+    };
+  };
+  const deliveries = f.store.snapshot().deliveries;
+  const reconnect = f.runtime.connect("p1");
+  const settled = assert.rejects(reconnect);
+  await started;
+  await callbacks.onHealth({ status: "connected" });
+  assert.equal(f.runtime.project("p1").connectionStatus, "reconnecting");
+  await f.runtime.close();
+  const saved = await readFile(f.store.file, "utf8");
+  release();
+  await settled;
+  await new Promise((r) => setImmediate(r));
+  await callbacks.onHealth({ status: "connected" });
+  await callbacks.onError();
+  assert.equal(await readFile(f.store.file, "utf8"), saved);
+  assert.equal(f.runtime.connections.size, 0);
+  assert.equal(f.runtime.connecting.size, 0);
+  assert.ok(closes >= 2);
+  assert.deepEqual(f.store.snapshot().deliveries, deliveries);
+  assert.equal(f.prompts.length, 1);
+  assert.equal(f.sent.length, 0);
+});
+
+test("close owns the retired transport while replacement invalidation is queued", async (t) => {
+  const f = await fixture(t);
+  let closes = 0,
+    entered,
+    release;
+  const started = new Promise((r) => {
+    entered = r;
+  });
+  const gate = new Promise((r) => {
+    release = r;
+  });
+  f.runtime.connections.get("p1").close = async () => {
+    closes++;
+  };
+  const transact = f.store.transact.bind(f.store);
+  let held = false;
+  f.store.transact = (fn) =>
+    transact(async (s) => {
+      if (!held) {
+        held = true;
+        entered();
+        await gate;
+      }
+      return fn(s);
+    });
+  const reconnect = f.runtime.connect("p1");
+  const rejected = assert.rejects(reconnect);
+  await started;
+  const closing = f.runtime.close();
+  release();
+  await Promise.all([closing, rejected]);
+  assert.ok(closes > 0, "retired transport must remain owned until disposed");
+  assert.equal(f.runtime.connections.size, 0);
+  assert.equal(f.runtime.connecting.size, 0);
+  assert.equal(f.prompts.length, 1);
+});
