@@ -30,6 +30,11 @@ const nonempty = (value, name, max = 16000) => {
     throw new Error(`${name} 不能为空且不能超过 ${max} 字符。`);
   return value;
 };
+const incomingAuthorized = (p, event) =>
+  p?.status === "active" &&
+  event.actorId === p.ownerId &&
+  (event.chatType !== "group" ||
+    (p.allowedChatIds.includes(event.chatId) && event.mentionedBot));
 
 async function isPlainFolder(error, workspacePath) {
   if (
@@ -690,17 +695,26 @@ export class Runtime {
     if (!["/sessions", "/agents", "/owner", "/clear", "/new"].includes(text))
       return false;
     return this.serial(async () => {
-      const p = this.project(id),
-        key = `${id}:message:${event.messageId || event.eventId}`;
+      let p = this.project(id);
+      const key = `${id}:message:${event.messageId || event.eventId}`;
       if (
-        p.status !== "active" ||
+        !incomingAuthorized(p, event) ||
         this.store.snapshot().events.some((e) => e.id === key)
       )
         return true;
       const targets = ["/sessions", "/agents"].includes(text)
         ? await this.orca.targets(p)
         : null;
-      await this.change((s) => {
+      // Discovery can yield while access changes. Reject before consuming the
+      // event or creating a picker, changing selection, or claiming a command.
+      p = this.project(id);
+      if (this.closed || !incomingAuthorized(p, event)) return true;
+      const admitted = await this.change((s) => {
+        if (
+          !incomingAuthorized(s.projects.find((p) => p.id === id), event) ||
+          s.events.some((e) => e.id === key)
+        )
+          return false;
         s.events.push({ id: key, projectId: id, createdAt: this.clock() });
         s.messages.push({
           id: randomUUID(),
@@ -712,7 +726,9 @@ export class Runtime {
           status: "received",
           createdAt: this.clock(),
         });
+        return true;
       });
+      if (!admitted) return true;
       if (targets) {
         const d = {
           id: randomUUID(),
@@ -935,13 +951,7 @@ export class Runtime {
   async incoming(id, event) {
     if (this.closed) return { status: "ignored" };
     const p = this.project(id);
-    if (p.status !== "active" || event.actorId !== p.ownerId)
-      return { status: "ignored" };
-    if (
-      event.chatType === "group" &&
-      (!p.allowedChatIds.includes(event.chatId) || !event.mentionedBot)
-    )
-      return { status: "ignored" };
+    if (!incomingAuthorized(p, event)) return { status: "ignored" };
     const key = `${id}:message:${event.messageId || event.eventId}`;
     if (!event.messageId && !event.eventId) return { status: "ignored" };
     const text = nonempty(event.text, "消息", 50000);
@@ -949,12 +959,7 @@ export class Runtime {
       return { status: "received" };
     const accepted = await this.serial(async () => {
       const current = this.project(id);
-      if (
-        current.status !== "active" ||
-        (event.chatType === "group" &&
-          !current.allowedChatIds.includes(event.chatId))
-      )
-        return false;
+      if (!incomingAuthorized(current, event)) return false;
       const target = this.selectedTarget(current, event.chatId);
       const pinned = this.pinTarget(current, target);
       const sessionAnchor = this.sessionProof(
