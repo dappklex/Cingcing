@@ -1304,7 +1304,6 @@ test("explicit Codex terminal failure excludes the same current fallback final",
 
 test("Codex failure conflict filtering preserves a different current turn fallback", async (t) => {
   for (const [lifecycle, timestamp] of [
-    [true, logTime],
     [true, logTime + 2000],
     [false, logTime + 2000],
   ]) {
@@ -1341,8 +1340,13 @@ test("Codex failure conflict filtering preserves a different current turn fallba
   }
 });
 
-test("Codex terminal failure excludes an ambiguous fallback without occurrence metadata", async (t) => {
-  for (const timestamp of [logTime, undefined]) {
+test("Codex terminal failure excludes ambiguous or conflicting lifecycle fallback evidence", async (t) => {
+  for (const [timestamp, lifecycle] of [
+    [logTime, undefined],
+    [undefined, undefined],
+    [logTime, { state: "completed", turnId: "different-latest-turn" }],
+    [undefined, { state: "completed", turnId: "different-latest-turn" }],
+  ]) {
     const rows = codexTurns().slice(0, 6);
     rows[5].payload.error = {
       message: "fake terminal error",
@@ -1360,6 +1364,7 @@ test("Codex terminal failure excludes an ambiguous fallback without occurrence m
             answer("a2", "Final A", { timestamp: logTime + 1000 }),
           ],
           hasMore: false,
+          ...(lifecycle ? { lifecycle } : {}),
         },
       ],
     });

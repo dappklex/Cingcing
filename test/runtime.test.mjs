@@ -4027,14 +4027,28 @@ test("enabled context journaling gates delivery until durable admission is ackno
   assert.deepEqual(recorded, [d.id]);
 });
 
-test('permanent context text rejection blocks once instead of retrying as a transient outage',async t=>{
- const f=await fixture(t);let records=0;
- f.runtime.contextJournal={supports:()=>true,record:async()=>{records++;const e=new Error('invalid');e.code='context_input_invalid';throw e;}};
- const before=f.prompts.length;
- await f.runtime.incoming('p1',chatEvent('invalid-ledger-text','a\0b'));
- const d=f.store.snapshot().deliveries.find(d=>d.source?.messageId==='invalid-ledger-text');
- assert.equal(d.status,'blocked');assert.equal(d.errorCode,'context_input_invalid');
- await f.runtime.flush();assert.equal(records,1);assert.equal(f.prompts.length,before);
+test("permanent context text rejection blocks once instead of retrying as a transient outage", async (t) => {
+  const f = await fixture(t);
+  let records = 0;
+  f.runtime.contextJournal = {
+    supports: () => true,
+    record: async () => {
+      records++;
+      const e = new Error("invalid");
+      e.code = "context_input_invalid";
+      throw e;
+    },
+  };
+  const before = f.prompts.length;
+  await f.runtime.incoming("p1", chatEvent("invalid-ledger-text", "a\0b"));
+  const d = f.store
+    .snapshot()
+    .deliveries.find((d) => d.source?.messageId === "invalid-ledger-text");
+  assert.equal(d.status, "blocked");
+  assert.equal(d.errorCode, "context_input_invalid");
+  await f.runtime.flush();
+  assert.equal(records, 1);
+  assert.equal(f.prompts.length, before);
 });
 
 test("historical native finals require source occurrence and completion timestamps for every provider", async (t) => {
@@ -5103,4 +5117,131 @@ test("native alerts require explicit or decision-bound private chat evidence", a
       );
     });
   }
+});
+
+test("mismatched latest lifecycle cannot exonerate a failed transcript occurrence", async (t) => {
+  const f = await nativeFaultFixture(t),
+    p = f.bound,
+    at = f.origin.startedAt;
+  const line = (type, payload, timestamp = at) => ({
+    type,
+    payload,
+    timestamp,
+  });
+  const partial = "fake partial result from failed turn";
+  const rows = [
+    line("session_meta", {
+      id: f.anchor.providerId,
+      session_id: f.anchor.providerId,
+      cwd: p.workspacePath,
+      cli_version: "0.167.0",
+      source: "cli",
+    }),
+    line("event_msg", { type: "task_started", turn_id: "failed-turn" }),
+    line("turn_context", { turn_id: "failed-turn", cwd: p.workspacePath }),
+    line("event_msg", { type: "user_message", message: f.origin.text }),
+    line(
+      "response_item",
+      {
+        type: "message",
+        role: "assistant",
+        phase: "final_answer",
+        content: [{ type: "output_text", text: partial }],
+      },
+      at + 50,
+    ),
+    line(
+      "event_msg",
+      {
+        type: "task_complete",
+        turn_id: "failed-turn",
+        last_agent_message: partial,
+        error: { message: "fake terminal error", codex_error_info: "other" },
+      },
+      at + 100,
+    ),
+  ];
+  await writeFile(
+    f.anchor.transcriptPath,
+    rows.map((r) => JSON.stringify(r)).join("\n") + "\n",
+  );
+  const adapter = new NativeSessionAdapter({
+    call: async (method) => {
+      if (method === "session.tabs.list")
+        return {
+          ok: true,
+          _meta: { runtimeId: "fake-runtime" },
+          result: {
+            worktree: p.worktreeId,
+            tabs: [
+              {
+                type: "terminal",
+                terminal: p.terminalHandle,
+                ptyId: "fake-pty",
+                incarnationId: "fake-inc",
+                status: "ready",
+                parentTabId: "tab",
+                leafId: "leaf",
+                agentStatus: {
+                  terminalHandle: p.terminalHandle,
+                  worktreeId: p.worktreeId,
+                  paneKey: "tab:leaf",
+                  agentType: "codex",
+                  state: "done",
+                  updatedAt: at + 100,
+                  lastCompletedAssistantMessage: partial,
+                  providerSession: {
+                    id: f.anchor.providerId,
+                    key: f.anchor.providerKey,
+                    transcriptPath: f.anchor.transcriptPath,
+                    cwd: p.workspacePath,
+                  },
+                },
+              },
+            ],
+          },
+        };
+      return {
+        ok: true,
+        _meta: { runtimeId: "fake-runtime" },
+        result: {
+          hasMore: false,
+          lifecycle: { state: "completed", turnId: "different-latest-turn" },
+          messages: [
+            {
+              id: "input",
+              role: "user",
+              timestamp: at,
+              source: "transcript",
+              transcriptOrder: 0,
+              blocks: [{ type: "text", text: f.origin.text }],
+            },
+            {
+              id: "partial",
+              role: "assistant",
+              timestamp: at + 50,
+              source: "transcript",
+              transcriptOrder: 1,
+              blocks: [{ type: "text", text: partial }],
+            },
+          ],
+        },
+      };
+    },
+  });
+  const snapshot = await adapter.read(p);
+  assert.equal(snapshot.failures.length, 1);
+  f.runtime.native = {
+    read: async (current) =>
+      f.runtime.sameTarget(p, current)
+        ? adapter.read(current)
+        : nativeSnapshot([]),
+  };
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, 1);
+  assert.match(
+    f.sent[0].text,
+    /提供方错误/,
+    "proven failure was replaced by a partial-final success reply",
+  );
 });

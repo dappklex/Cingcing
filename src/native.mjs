@@ -892,11 +892,15 @@ export class NativeSessionAdapter {
         ? completions(messages, source, current, lifecycle).filter(
             (candidate) =>
               !failures.some((failure) => {
-                // Explicit turn identity outranks the weaker current status.
-                // Without it, equal input/occurrence (or missing occurrence
-                // metadata) cannot disprove a known terminal failure.
-                if (string(lifecycle?.turnId) && string(failure.turnId))
-                  return lifecycle.turnId === failure.turnId;
+                // A matching lifecycle ID confirms failure. A different latest
+                // lifecycle does not bind these fallback transcript rows to that
+                // other turn: also compare their input occurrence before allowing
+                // a weak final to override explicit terminal-failure evidence.
+                if (
+                  string(lifecycle?.turnId) &&
+                  lifecycle.turnId === failure.turnId
+                )
+                  return true;
                 return (
                   candidate.userText.replace(/\r\n/g, "\n").trim() ===
                     failure.userText.replace(/\r\n/g, "\n").trim() &&

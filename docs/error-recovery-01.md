@@ -71,3 +71,15 @@ they do not prove provider death, permanent disconnection or successful recovery
 Claude/other provider failure correlation and safe automatic continuation need
 separate work. No deployment, live notification, Agent restart, plugin reload or
 network model invocation was performed.
+
+## Integration review corrections
+
+A structured terminal failure excludes a fallback final for the same input
+occurrence even if the host latest lifecycle reports another turn ID. These
+fallback rows have no separately verified turn identity; the latest lifecycle ID
+alone cannot prove they belong to a new turn. A later occurrence remains eligible.
+Temporary adapter-plus-Runtime regressions reproduced the false final before the
+correction and verified the safe alert and later successful reply afterward.
+Missing chat type requires explicit private-chat evidence or same-project,
+same-chat decision evidence with the conservative legacy group interpretation;
+unknown scope cannot send a new alert. Queued alerts still recheck authorization.
