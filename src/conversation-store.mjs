@@ -1,4 +1,8 @@
 // Service-owned storage. Do not import this module into the Orca plugin worker.
+import {
+  ManagedExecutorStore,
+  migrateManagedExecutor,
+} from "./managed-executor-store.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID, createHash } from "node:crypto";
 import { chmodSync, lstatSync } from "node:fs";
@@ -28,7 +32,7 @@ export class ConversationStore {
     this.#db = new DatabaseSync(file);
     if (file !== ":memory:") chmodSync(file, 0o600);
     const version = this.#db.prepare("PRAGMA user_version").get().user_version;
-    if (![0, 1, 2].includes(version)) {
+    if (![0, 1, 2, 3].includes(version)) {
       this.close();
       throw new Error("Unsupported conversation schema version");
     }
@@ -61,6 +65,7 @@ export class ConversationStore {
         status TEXT NOT NULL CHECK(status IN ('queued','accepted','completed','uncertain')));
     `);
       migrateOwnedLedger(this.#db);
+      migrateManagedExecutor(this.#db);
       this.#db.exec("COMMIT");
     } catch (error) {
       try {
@@ -75,6 +80,12 @@ export class ConversationStore {
   // read/message explicitly and must not forward arbitrary method names here.
   ownedSessions(identity) {
     return new OwnedSessionLedger(this.#db, identity);
+  }
+  managedExecutorState(identity) {
+    return new ManagedExecutorStore(this.#db, identity, {
+      append: (scope, input) => this.#append(scope, input),
+      conversation: (scope) => this.conversation(scope),
+    });
   }
   close() {
     if (this.#db) {
@@ -159,7 +170,10 @@ export class ConversationStore {
   conversation(scope) {
     return this.#conversation(this.#scope(scope));
   }
-  append(scope, { sourceKey, targetAgentId, actorId, body }) {
+  append(scope, input) {
+    return this.#transaction(() => this.#append(scope, input));
+  }
+  #append(scope, { sourceKey, targetAgentId, actorId, body }) {
     const s = this.#scope(scope),
       source = id(sourceKey),
       target = id(targetAgentId),
@@ -174,46 +188,44 @@ export class ConversationStore {
       Buffer.byteLength(body) > 200000
     )
       throw new TypeError("Message body exceeds supported size or is empty");
-    return this.#transaction(() => {
-      const prior = this.#db
-        .prepare(
-          `SELECT m.id,m.agent,m.actor,m.body,t.id AS task
+    const prior = this.#db
+      .prepare(
+        `SELECT m.id,m.agent,m.actor,m.body,t.id AS task
         FROM messages m JOIN tasks t ON t.message=m.id
         WHERE m.project=? AND m.channel=? AND m.source_key=?`,
-        )
-        .get(s.project, s.channel, source);
-      if (prior) {
-        if (
-          prior.agent !== target ||
-          prior.actor !== actor ||
-          prior.body !== body
-        )
-          throw new Error("Canonical message conflict");
-        return { messageId: prior.id, taskId: prior.task, duplicate: true };
-      }
-      const conversation = this.#conversation(s, target),
-        messageId = randomUUID(),
-        taskId = randomUUID();
-      this.#db
-        .prepare(
-          `INSERT INTO messages(id,project,channel,source_key,conversation,agent,actor,body)
+      )
+      .get(s.project, s.channel, source);
+    if (prior) {
+      if (
+        prior.agent !== target ||
+        prior.actor !== actor ||
+        prior.body !== body
+      )
+        throw new Error("Canonical message conflict");
+      return { messageId: prior.id, taskId: prior.task, duplicate: true };
+    }
+    const conversation = this.#conversation(s, target),
+      messageId = randomUUID(),
+      taskId = randomUUID();
+    this.#db
+      .prepare(
+        `INSERT INTO messages(id,project,channel,source_key,conversation,agent,actor,body)
         VALUES (?,?,?,?,?,?,?,?)`,
-        )
-        .run(
-          messageId,
-          s.project,
-          s.channel,
-          source,
-          conversation.id,
-          target,
-          actor,
-          body,
-        );
-      this.#db
-        .prepare("INSERT INTO tasks VALUES (?,?,'queued')")
-        .run(taskId, messageId);
-      return { messageId, taskId, duplicate: false };
-    });
+      )
+      .run(
+        messageId,
+        s.project,
+        s.channel,
+        source,
+        conversation.id,
+        target,
+        actor,
+        body,
+      );
+    this.#db
+      .prepare("INSERT INTO tasks VALUES (?,?,'queued')")
+      .run(taskId, messageId);
+    return { messageId, taskId, duplicate: false };
   }
   #view(scope, includePeers) {
     const s = this.#scope(scope);
