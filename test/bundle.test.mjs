@@ -106,3 +106,144 @@ test("version mismatch fails before creating any output", async (t) => {
   );
   await assert.rejects(readdir(join(dir, "dist")), { code: "ENOENT" });
 });
+
+test(
+  "packaged independent context worker serves official MCP HTTP without source node_modules",
+  { timeout: 15000 },
+  async (t) => {
+    if (Number(process.versions.node.split(".")[0]) < 24)
+      return t.skip("Context service requires Node >=24");
+    const { fork } = await import("node:child_process");
+    const { Client } = await import(
+      "@modelcontextprotocol/sdk/client/index.js"
+    );
+    const { StreamableHTTPClientTransport } = await import(
+      "@modelcontextprotocol/sdk/client/streamableHttp.js"
+    );
+    const dir = await mkdtemp(join(tmpdir(), "cingcing-mcp-dist-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    await execute(process.execPath, ["scripts/build.mjs"], {
+      env: { ...process.env, CINGCING_BUILD_DIR: dir },
+    });
+    assert.equal((await readdir(dir)).includes("node_modules"), false);
+    let id = 0;
+    async function start() {
+      const child = fork(join(dir, "context-worker.mjs"), [], {
+        execArgv: [],
+        cwd: dir,
+        env: { PATH: process.env.PATH ?? "", LANG: "C.UTF-8" },
+        stdio: ["ignore", "ignore", "pipe", "ipc"],
+      });
+      const pending = new Map();
+      let stderr = "";
+      child.stderr.on("data", (c) => {
+        stderr += c;
+      });
+      child.on("message", (m) => {
+        const p = pending.get(m.id);
+        if (!p) return;
+        pending.delete(m.id);
+        clearTimeout(p.timer);
+        m.error
+          ? p.reject(Error("Worker control failed"))
+          : p.resolve(m.result);
+      });
+      child.on("exit", () => {
+        for (const p of pending.values()) {
+          clearTimeout(p.timer);
+          p.reject(Error("Worker exited"));
+        }
+        pending.clear();
+      });
+      const control = (action, args = {}) =>
+        new Promise((resolve, reject) => {
+          const key = ++id,
+            timer = setTimeout(() => {
+              pending.delete(key);
+              reject(Error("Worker control timeout"));
+            }, 2000);
+          pending.set(key, { resolve, reject, timer });
+          child.send({ id: key, action, args }, (e) => {
+            if (e) {
+              clearTimeout(timer);
+              pending.delete(key);
+              reject(Error("Worker send failed"));
+            }
+          });
+        });
+      let stopped = false;
+      const close = async () => {
+        if (stopped) return;
+        stopped = true;
+        await control("close").catch(() => {});
+        if (child.exitCode === null && child.signalCode === null) {
+          await new Promise((r) => {
+            child.once("exit", r);
+            child.kill("SIGTERM");
+          });
+        }
+      };
+      t.after(close);
+      const service = await control("init", {
+        databasePath: join(dir, "ledger.sqlite"),
+      });
+      assert.ok(!stderr.includes("ERR_MODULE_NOT_FOUND"));
+      return { ...service, control, close };
+    }
+    let worker = await start();
+    const scope = { projectId: "fake", channelId: "group", agentId: "owner" };
+    await worker.control("registerAgent", {
+      projectId: "fake",
+      agentId: "owner",
+    });
+    await worker.control("registerChannel", {
+      ...scope,
+      kind: "group",
+      mainAgentId: "owner",
+    });
+    await worker.control("append", {
+      scope,
+      input: {
+        sourceKey: "one",
+        targetAgentId: "owner",
+        actorId: "human",
+        body: "FAKE_DIST_CONTEXT",
+      },
+    });
+    const token = await worker.control("grant", { scope });
+    const transport = new StreamableHTTPClientTransport(
+      new URL(worker.endpoint + "/mcp"),
+      { requestInit: { headers: { authorization: "Bearer " + token } } },
+    );
+    const client = new Client({ name: "dist-probe", version: "1" });
+    t.after(() => client.close());
+    await client.connect(transport);
+    assert.deepEqual(
+      (await client.listTools()).tools.map((t) => t.name),
+      ["conversation_read", "message_get"],
+    );
+    assert.equal(
+      (await client.callTool({ name: "conversation_read", arguments: {} }))
+        .structuredContent.items[0].body,
+      "FAKE_DIST_CONTEXT",
+    );
+    await worker.control("revoke", { token });
+    await assert.rejects(
+      client.callTool({ name: "conversation_read", arguments: {} }),
+    );
+    const old = await worker.control("grant", { scope });
+    await client.close();
+    await worker.close();
+    worker = await start();
+    const r = await fetch(worker.endpoint + "/mcp", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer " + old,
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    assert.equal(r.status, 401);
+  },
+);
