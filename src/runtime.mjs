@@ -1650,6 +1650,16 @@ export class Runtime {
       nonempty(c.text, "完成文本", 100000);
       nonempty(c.userText, "原始输入", 200000);
     }
+    if (snapshot.failures !== undefined) {
+      if (!Array.isArray(snapshot.failures) || snapshot.failures.length > 1000)
+        throw new Error("原生失败证据超出限制。");
+      for (const failure of snapshot.failures) {
+        nonempty(failure.id, "失败 ID", 4096);
+        nonempty(failure.userText, "原始输入", 200000);
+        if (failure.category !== "provider_error")
+          throw new Error("原生失败类别不可用。");
+      }
+    }
     return snapshot;
   }
   async readNative(p) {
@@ -1753,21 +1763,136 @@ export class Runtime {
       return true;
     });
   }
-  async nativeUnavailable(p) {
+  nativeAwaiting(state, p, anchor) {
+    const root = state.projects.find((item) => item.id === p.id);
+    if (
+      root?.status !== "active" ||
+      !sameSessionAnchor(anchor, anchor) ||
+      ["worktreeId", "workspacePath", "harness"].some(
+        (key) => anchor[key] !== p[key],
+      )
+    )
+      return [];
+    return state.deliveries.filter(
+      (d) =>
+        d.projectId === p.id &&
+        ["message", "decision", "native-answer"].includes(d.kind) &&
+        ["input_accepted", "turn_started"].includes(d.status) &&
+        !d.contextReset &&
+        (d.target?.id ?? "owner") === (p.targetId ?? "owner") &&
+        this.sameTarget(d.target, p) &&
+        sameSessionAnchor(d.sessionAnchor, anchor) &&
+        typeof d.source?.chatId === "string" &&
+        d.source.chatId.trim() &&
+        d.source.actorId === root.ownerId &&
+        (d.source.chatType !== "group" ||
+          root.allowedChatIds.includes(d.source.chatId)) &&
+        Number.isFinite(d.startedAt) &&
+        Number.isFinite(d.updatedAt) &&
+        !state.messages.some(
+          (m) =>
+            m.projectId === p.id &&
+            m.replyTo === d.id &&
+            m.direction === "outbound" &&
+            !["decision", "image", "file", "native-alert"].includes(m.kind) &&
+            ["queued", "sending", "sent", "uncertain"].includes(m.status) &&
+            m.text?.trim(),
+        ),
+    );
+  }
+  queueNativeAlert(state, p, origin, anchor, occurrenceId, category) {
+    const eventId = `${p.id}:native-alert:${p.targetId ?? "owner"}:${occurrenceId}`;
+    if (state.events.some((event) => event.id === eventId)) return;
+    state.events.push({
+      id: eventId,
+      projectId: p.id,
+      deliveryId: origin.id,
+      category,
+      createdAt: this.clock(),
+    });
+    if (
+      state.messages.some(
+        (m) =>
+          m.projectId === p.id &&
+          m.replyTo === origin.id &&
+          m.nativeAlert?.category === category,
+      )
+    )
+      return;
+    state.messages.push({
+      id: randomUUID(),
+      projectId: p.id,
+      direction: "outbound",
+      kind: "native-alert",
+      purpose: "reply",
+      replyTo: origin.id,
+      chatId: origin.source.chatId,
+      ownerId: state.projects.find((item) => item.id === p.id).ownerId,
+      target: clean(origin.target),
+      nativeAlert: { occurrenceId, category, sessionAnchor: clean(anchor) },
+      text:
+        `【${String(origin.target.label ?? "原会话").replace(/[\r\n]/g, " ")}】\n` +
+        (category === "provider_error"
+          ? "原任务所在会话出现提供方错误，尚未确认完成。请在 Orca 检查原会话并手动继续；不会自动重发原问题。【阻塞】"
+          : "暂时无法读取原会话的运行状态，尚未确认原任务完成。请在 Orca 检查原会话；不会自动重发原问题。【阻塞】"),
+      status: "queued",
+      urgency: "normal",
+      createdAt: this.clock(),
+    });
+  }
+  nativeAlertCurrent(state, root, message) {
+    const target =
+      message.target?.id === "owner"
+        ? this.pinTarget(root)
+        : root.targets?.find((item) => item.id === message.target?.id);
+    if (
+      !target ||
+      !this.sameTarget(target, message.target) ||
+      message.ownerId !== root.ownerId
+    )
+      return false;
+    const p = this.targetProject(root, target);
+    return (
+      sameSessionAnchor(
+        this.sessionProof(p),
+        message.nativeAlert.sessionAnchor,
+      ) &&
+      this.nativeAwaiting(state, p, message.nativeAlert.sessionAnchor).some(
+        (d) => d.id === message.replyTo,
+      )
+    );
+  }
+  async nativeUnavailable(p, sequence) {
     if (this.closed) return;
     await this.serial(async () => {
       const current = this.currentNative(p);
-      if (!current || this.nativeBinding(current) !== this.nativeBinding(p))
+      if (
+        !current ||
+        this.nativeBinding(current) !== this.nativeBinding(p) ||
+        this.nativeReads.get(p.id + ":" + (p.targetId ?? "owner")) !== sequence
+      )
         return;
-      await this.change((s) =>
+      await this.change((s) => {
         Object.assign(
           s.projects.find((x) => x.id === p.id),
           {
             nativeStatus: "unavailable",
             nativeError: "无法读取原生会话；保留现有问题，稍后重试。",
           },
-        ),
-      );
+        );
+        const anchor = this.sessionProof(current);
+        const origin = this.nativeAwaiting(s, current, anchor).at(-1);
+        if (origin)
+          this.queueNativeAlert(
+            s,
+            current,
+            origin,
+            anchor,
+            `monitor:${origin.id}`,
+            "monitoring_unavailable",
+          );
+      });
+      await this.flushMessagesNow();
     });
   }
   async syncNative() {
@@ -1792,7 +1917,7 @@ export class Runtime {
             snapshot = await this.readNative(p);
           } catch {
             if (await this.recoverNativeBinding(p)) return;
-            await this.nativeUnavailable(p);
+            await this.nativeUnavailable(p, sequence);
             return;
           }
           if (this.closed) return;
@@ -1948,9 +2073,12 @@ export class Runtime {
                     (!Number.isFinite(completion.timestamp) ||
                       completion.timestamp >=
                         (d.startedAt ?? d.createdAt ?? 0)) &&
-                    (p.harness !== "pi" ||
+                    ((p.harness !== "pi" && !completion.historical) ||
                       (typeof completion.userId === "string" &&
-                        Number.isFinite(completion.userTimestamp))) &&
+                        completion.userId.trim().length > 0 &&
+                        Number.isFinite(completion.userTimestamp) &&
+                        Number.isFinite(completion.timestamp) &&
+                        completion.timestamp >= completion.userTimestamp)) &&
                     (!Number.isFinite(completion.userTimestamp) ||
                       (Number.isFinite(d.startedAt) &&
                         Number.isFinite(d.updatedAt) &&
@@ -1974,7 +2102,9 @@ export class Runtime {
                     (m) =>
                       m.projectId === p.id &&
                       m.replyTo === origin.id &&
-                      !["decision", "image", "file"].includes(m.kind) &&
+                      !["decision", "image", "file", "native-alert"].includes(
+                        m.kind,
+                      ) &&
                       ["queued", "sending", "sent", "uncertain"].includes(
                         m.status,
                       ) &&
@@ -2017,6 +2147,36 @@ export class Runtime {
                     ownerId: this.project(p.id).ownerId,
                   });
                 } else s.messages.push(message);
+              }
+              for (const failure of snapshot.failures ?? []) {
+                if (
+                  typeof failure.userId !== "string" ||
+                  !failure.userId.trim() ||
+                  !Number.isFinite(failure.userTimestamp) ||
+                  !Number.isFinite(failure.timestamp) ||
+                  failure.timestamp < failure.userTimestamp
+                )
+                  continue;
+                const candidates = this.nativeAwaiting(
+                  s,
+                  p,
+                  snapshot.sessionAnchor,
+                ).filter(
+                  (d) =>
+                    typeof d.text === "string" &&
+                    canonical(d.text) === canonical(failure.userText) &&
+                    failure.userTimestamp >= d.startedAt &&
+                    failure.userTimestamp <= d.updatedAt + 2000,
+                );
+                if (candidates.length === 1)
+                  this.queueNativeAlert(
+                    s,
+                    p,
+                    candidates[0],
+                    snapshot.sessionAnchor,
+                    failure.id,
+                    "provider_error",
+                  );
               }
             });
             for (const d of changed) await this.refreshDecision(d);
@@ -2463,6 +2623,15 @@ export class Runtime {
       if (
         decision &&
         (decision.status !== "pending" || decision.expiresAt <= this.clock())
+      ) {
+        await this.change((s) => {
+          s.messages.find((m) => m.id === message.id).status = "cancelled";
+        });
+        continue;
+      }
+      if (
+        message.kind === "native-alert" &&
+        !this.nativeAlertCurrent(this.store.snapshot(), p, message)
       ) {
         await this.change((s) => {
           s.messages.find((m) => m.id === message.id).status = "cancelled";
