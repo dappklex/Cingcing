@@ -166,6 +166,89 @@ test("Git excludes credentials in root, nested, and linked workspaces", async (t
   }
 });
 
+test("Git-index-tracked credentials are refused without replacing placeholders", async (t) => {
+  for (const layout of ["root", "nested", "linked", "linked-nested"]) {
+    for (const committed of [false, true]) {
+      await t.test(
+        `${layout}: ${committed ? "committed" : "staged addition"}`,
+        async (t) => {
+          const dir = await mkdtemp(join(tmpdir(), "cingcing-tracked-"));
+          t.after(() => rm(dir, { recursive: true, force: true }));
+          const repo = join(dir, "repo");
+          execFileSync("git", ["init", "--quiet", repo]);
+          const commit = (cwd) =>
+            execFileSync(
+              "git",
+              [
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "placeholder",
+              ],
+              { cwd },
+            );
+          let root = repo;
+          if (layout.startsWith("linked")) {
+            commit(repo);
+            root = join(dir, "linked");
+            execFileSync(
+              "git",
+              ["worktree", "add", "--quiet", "--detach", root],
+              { cwd: repo },
+            );
+          }
+          // Git pathspec metacharacters and shell syntax must remain literal data.
+          const workspacePath = layout.includes("nested")
+            ? join(root, "nested [literal]* $(echo unsafe)\nfolder")
+            : root;
+          const folder = join(workspacePath, ".cingcing");
+          await mkdir(folder, { recursive: true });
+          const file = join(folder, "connection.json");
+          const placeholder = '{"placeholder":true}\n';
+          await writeFile(file, placeholder);
+          execFileSync("git", ["add", "--", ".cingcing/connection.json"], {
+            cwd: workspacePath,
+          });
+          if (committed) commit(workspacePath);
+          const runtime = new Runtime({});
+          runtime.endpoint = "http://127.0.0.1:12345";
+          runtime.tokens.set("tracked", "fake-token-must-never-be-written");
+          await assert.rejects(
+            runtime.writeConnection({ id: "tracked", workspacePath }),
+            /Git/,
+          );
+          assert.equal(await readFile(file, "utf8"), placeholder);
+          assert.equal(
+            execFileSync("git", ["show", ":./.cingcing/connection.json"], {
+              cwd: workspacePath,
+            }).toString(),
+            placeholder,
+          );
+        },
+      );
+    }
+  }
+});
+
+test("an unreadable Git index blocks credentials instead of treating them as untracked", async (t) => {
+  const f = await fixture(t);
+  const file = join(f.dir, ".cingcing", "connection.json");
+  const placeholder = '{"placeholder":true}\n';
+  await writeFile(file, placeholder);
+  await writeFile(join(f.dir, ".git", "index"), "invalid index\n");
+  f.runtime.tokens.set("p1", "fake-token-must-never-be-written");
+  await assert.rejects(
+    f.runtime.writeConnection(f.runtime.project("p1")),
+    /Git/,
+  );
+  assert.equal(await readFile(file, "utf8"), placeholder);
+});
+
 test("corrupt Git metadata and unwritable exclusions never fall back to plain folders", async (t) => {
   const f = await fixture(t);
   const corrupt = await mkdtemp(join(tmpdir(), "cingcing-corrupt-"));
