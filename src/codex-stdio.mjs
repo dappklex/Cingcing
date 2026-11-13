@@ -23,16 +23,28 @@ async function exitWithin(exited, ms) {
     clearTimeout(timer);
   }
 }
-async function stopChild(child, exited) {
+async function stopChild(child, exited, processRegistry) {
   child.kill("SIGTERM");
   if (await exitWithin(exited, 500)) return;
   child.kill("SIGKILL");
-  if (!(await exitWithin(exited, 1500)))
+  if (!(await exitWithin(exited, 1500))) {
+    // The registry records orphan state; never treat signal acknowledgement or
+    // elapsed shutdown budget as physical-stop evidence.
+    try {
+      processRegistry?.assertStopped?.();
+    } catch {}
     throw protocolError("close_unconfirmed");
+  }
 }
 
 // Version discovery owns a process too: a TERM-only execFile timeout can hang.
-export async function probeCodexVersion({ executable, cwd, env, timeoutMs }) {
+export async function probeCodexVersion({
+  executable,
+  cwd,
+  env,
+  timeoutMs,
+  processRegistry,
+}) {
   let child;
   try {
     child = spawn(executable, ["--version"], {
@@ -70,11 +82,17 @@ export async function probeCodexVersion({ executable, cwd, env, timeoutMs }) {
     stderrBytes += chunk.length;
     if (stderrBytes > 4096) failProbe();
   });
+  try {
+    processRegistry?.track({ role: "probe", child });
+  } catch {
+    await stopChild(child, exited, processRegistry);
+    throw protocolError("process_registry_failed", "not_submitted");
+  }
   const timer = setTimeout(failProbe, timeoutMs);
   const result = await Promise.race([exited, failure]);
   clearTimeout(timer);
   if (failed || !result) {
-    await stopChild(child, exited);
+    await stopChild(child, exited, processRegistry);
     throw protocolError("version_probe_failed", "not_submitted");
   }
   if (result.code !== 0 || result.signal)
@@ -95,6 +113,7 @@ export class CodexStdio {
   #failure;
   #closing;
   #exited;
+  #processRegistry;
   constructor({
     executable,
     cwd,
@@ -103,7 +122,9 @@ export class CodexStdio {
     onNotification,
     onFailure,
     onBytes,
+    processRegistry,
   }) {
+    this.#processRegistry = processRegistry;
     this.timeoutMs = timeoutMs;
     this.onNotification = onNotification;
     this.onFailure = onFailure;
@@ -128,6 +149,14 @@ export class CodexStdio {
       if (this.#stderrBytes > 16 * 1024 * 1024)
         this.fail("stderr_capacity_exceeded");
     });
+    try {
+      processRegistry?.track({ role: "app-server", child: this.#child });
+    } catch {
+      // Construction remains synchronous. request() rejects immediately, while
+      // open's catch awaits close() and therefore the actual close event.
+      this.fail("process_registry_failed");
+      void this.close().catch(() => {});
+    }
   }
   #read(chunk) {
     if (this.#failure) return;
@@ -260,7 +289,7 @@ export class CodexStdio {
   close() {
     return (this.#closing ??= (async () => {
       this.fail("closed");
-      await stopChild(this.#child, this.#exited);
+      await stopChild(this.#child, this.#exited, this.#processRegistry);
     })());
   }
 }

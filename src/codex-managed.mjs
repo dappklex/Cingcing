@@ -78,9 +78,16 @@ export async function openCodexSession(options) {
       "requestTimeoutMs",
       "turnTimeoutMs",
       "contextMcp",
+      "processRegistry",
     ])
   )
     throw protocolError("capability_unavailable", "not_submitted");
+  if (
+    options.processRegistry !== undefined &&
+    (!options.processRegistry ||
+      typeof options.processRegistry.track !== "function")
+  )
+    throw protocolError("invalid_options", "not_submitted");
   const { executable, model, contract } = options;
   if (
     !string(executable) ||
@@ -134,9 +141,27 @@ export async function openCodexSession(options) {
     state = next;
     for (const fn of listeners) {
       try {
-        fn(structuredClone(state));
-      } catch {}
+        const result = fn(structuredClone(state));
+        if (result != null && typeof result.then === "function") {
+          // Synchronous callbacks only. Consume rejection without allowing an
+          // async DB write to masquerade as persisted acceptance/completion.
+          void Promise.resolve(result).catch(() => {});
+          throw protocolError("controller_callback_failed");
+        }
+      } catch {
+        listeners.clear(); // Fence recursion and remaining/late subscribers.
+        const error = protocolError("controller_callback_failed");
+        if (failure) {
+          // A listener can fail while reporting a preexisting transport fault.
+          // Preserve the callback failure without reentering fail()/publish().
+          failure = error;
+          state = { ...state, status: "outcome_unknown", code: error.code };
+        } else fail(error);
+        transport?.fail(error.code);
+        return false;
+      }
     }
+    return true;
   };
   const settle = (status, code, text = "") => {
     if (!active) return;
@@ -160,8 +185,16 @@ export async function openCodexSession(options) {
         : {}),
     };
     active = null;
-    publish(next);
-    resolve(structuredClone(next));
+    const delivered = publish(next);
+    const result = delivered
+      ? next
+      : {
+          status: "outcome_unknown",
+          threadId,
+          ...(next.turnId ? { turnId: next.turnId } : {}),
+          code: "controller_callback_failed",
+        };
+    resolve(structuredClone(result));
   };
   const fail = (error) => {
     if (failure) return;
@@ -530,6 +563,7 @@ export async function openCodexSession(options) {
       cwd,
       env,
       timeoutMs: requestTimeoutMs,
+      processRegistry: options.processRegistry,
     });
     if (version.trim() !== "codex-cli 0.167.0")
       throw protocolError("unsupported_version", "not_submitted");
@@ -545,6 +579,7 @@ export async function openCodexSession(options) {
       cwd,
       env,
       timeoutMs: requestTimeoutMs,
+      processRegistry: options.processRegistry,
       onNotification: notification,
       onFailure: fail,
       onBytes: (bytes) => {
@@ -667,6 +702,8 @@ export async function openCodexSession(options) {
     subscribe(fn) {
       if (typeof fn !== "function")
         throw protocolError("invalid_listener", "not_submitted");
+      if (failure || closing)
+        throw protocolError("session_unavailable", "not_submitted");
       listeners.add(fn);
       return () => listeners.delete(fn);
     },
@@ -710,7 +747,7 @@ export async function openCodexSession(options) {
           ),
         };
       });
-      publish({ status: "submitting", threadId });
+      if (!publish({ status: "submitting", threadId })) return result;
       void transport.request("turn/start", { threadId, input }).then(
         (response) => {
           if (!active || failure) return;
@@ -739,7 +776,8 @@ export async function openCodexSession(options) {
               isCapacityError(error) ? error.code : "invalid_turn_ack",
             );
           }
-          publish({ status: "accepted", threadId, turnId: active.id });
+          if (!publish({ status: "accepted", threadId, turnId: active.id }))
+            return;
           try {
             for (const event of early.splice(0)) notification(event);
           } catch (error) {
