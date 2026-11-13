@@ -5119,129 +5119,140 @@ test("native alerts require explicit or decision-bound private chat evidence", a
   }
 });
 
-test("mismatched latest lifecycle cannot exonerate a failed transcript occurrence", async (t) => {
-  const f = await nativeFaultFixture(t),
-    p = f.bound,
-    at = f.origin.startedAt;
-  const line = (type, payload, timestamp = at) => ({
-    type,
-    payload,
-    timestamp,
-  });
-  const partial = "fake partial result from failed turn";
-  const rows = [
-    line("session_meta", {
-      id: f.anchor.providerId,
-      session_id: f.anchor.providerId,
-      cwd: p.workspacePath,
-      cli_version: "0.167.0",
-      source: "cli",
-    }),
-    line("event_msg", { type: "task_started", turn_id: "failed-turn" }),
-    line("turn_context", { turn_id: "failed-turn", cwd: p.workspacePath }),
-    line("event_msg", { type: "user_message", message: f.origin.text }),
-    line(
-      "response_item",
-      {
-        type: "message",
-        role: "assistant",
-        phase: "final_answer",
-        content: [{ type: "output_text", text: partial }],
-      },
-      at + 50,
-    ),
-    line(
-      "event_msg",
-      {
-        type: "task_complete",
-        turn_id: "failed-turn",
-        last_agent_message: partial,
-        error: { message: "fake terminal error", codex_error_info: "other" },
-      },
-      at + 100,
-    ),
-  ];
-  await writeFile(
-    f.anchor.transcriptPath,
-    rows.map((r) => JSON.stringify(r)).join("\n") + "\n",
-  );
-  const adapter = new NativeSessionAdapter({
-    call: async (method) => {
-      if (method === "session.tabs.list")
+for (const shift of [0, 1, 50, 100, 101]) {
+  test(`failed occurrence cannot be exonerated by host input offset ${shift}`, async (t) => {
+    const f = await nativeFaultFixture(t),
+      p = f.bound,
+      at = f.origin.startedAt;
+    const line = (type, payload, timestamp = at) => ({
+      type,
+      payload,
+      timestamp,
+    });
+    const partial = "fake partial result from failed turn";
+    const rows = [
+      line("session_meta", {
+        id: f.anchor.providerId,
+        session_id: f.anchor.providerId,
+        cwd: p.workspacePath,
+        cli_version: "0.167.0",
+        source: "cli",
+      }),
+      line("event_msg", { type: "task_started", turn_id: "failed-turn" }),
+      line("turn_context", { turn_id: "failed-turn", cwd: p.workspacePath }),
+      line("event_msg", { type: "user_message", message: f.origin.text }),
+      line(
+        "response_item",
+        {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: f.origin.text }],
+        },
+        at + 1,
+      ),
+      line(
+        "response_item",
+        {
+          type: "message",
+          role: "assistant",
+          phase: "final_answer",
+          content: [{ type: "output_text", text: partial }],
+        },
+        at + 50,
+      ),
+      line(
+        "event_msg",
+        {
+          type: "task_complete",
+          turn_id: "failed-turn",
+          last_agent_message: partial,
+          error: { message: "fake terminal error", codex_error_info: "other" },
+        },
+        at + 100,
+      ),
+    ];
+    await writeFile(
+      f.anchor.transcriptPath,
+      rows.map((r) => JSON.stringify(r)).join("\n") + "\n",
+    );
+    const adapter = new NativeSessionAdapter({
+      call: async (method) => {
+        if (method === "session.tabs.list")
+          return {
+            ok: true,
+            _meta: { runtimeId: "fake-runtime" },
+            result: {
+              worktree: p.worktreeId,
+              tabs: [
+                {
+                  type: "terminal",
+                  terminal: p.terminalHandle,
+                  ptyId: "fake-pty",
+                  incarnationId: "fake-inc",
+                  status: "ready",
+                  parentTabId: "tab",
+                  leafId: "leaf",
+                  agentStatus: {
+                    terminalHandle: p.terminalHandle,
+                    worktreeId: p.worktreeId,
+                    paneKey: "tab:leaf",
+                    agentType: "codex",
+                    state: "done",
+                    updatedAt: at + 100,
+                    lastCompletedAssistantMessage: partial,
+                    providerSession: {
+                      id: f.anchor.providerId,
+                      key: f.anchor.providerKey,
+                      transcriptPath: f.anchor.transcriptPath,
+                      cwd: p.workspacePath,
+                    },
+                  },
+                },
+              ],
+            },
+          };
         return {
           ok: true,
           _meta: { runtimeId: "fake-runtime" },
           result: {
-            worktree: p.worktreeId,
-            tabs: [
+            hasMore: false,
+            lifecycle: { state: "completed", turnId: "different-latest-turn" },
+            messages: [
               {
-                type: "terminal",
-                terminal: p.terminalHandle,
-                ptyId: "fake-pty",
-                incarnationId: "fake-inc",
-                status: "ready",
-                parentTabId: "tab",
-                leafId: "leaf",
-                agentStatus: {
-                  terminalHandle: p.terminalHandle,
-                  worktreeId: p.worktreeId,
-                  paneKey: "tab:leaf",
-                  agentType: "codex",
-                  state: "done",
-                  updatedAt: at + 100,
-                  lastCompletedAssistantMessage: partial,
-                  providerSession: {
-                    id: f.anchor.providerId,
-                    key: f.anchor.providerKey,
-                    transcriptPath: f.anchor.transcriptPath,
-                    cwd: p.workspacePath,
-                  },
-                },
+                id: "input",
+                role: "user",
+                timestamp: at + shift,
+                source: "transcript",
+                transcriptOrder: 0,
+                blocks: [{ type: "text", text: f.origin.text }],
+              },
+              {
+                id: "partial",
+                role: "assistant",
+                timestamp: at + 50,
+                source: "transcript",
+                transcriptOrder: 1,
+                blocks: [{ type: "text", text: partial }],
               },
             ],
           },
         };
-      return {
-        ok: true,
-        _meta: { runtimeId: "fake-runtime" },
-        result: {
-          hasMore: false,
-          lifecycle: { state: "completed", turnId: "different-latest-turn" },
-          messages: [
-            {
-              id: "input",
-              role: "user",
-              timestamp: at,
-              source: "transcript",
-              transcriptOrder: 0,
-              blocks: [{ type: "text", text: f.origin.text }],
-            },
-            {
-              id: "partial",
-              role: "assistant",
-              timestamp: at + 50,
-              source: "transcript",
-              transcriptOrder: 1,
-              blocks: [{ type: "text", text: partial }],
-            },
-          ],
-        },
-      };
-    },
+      },
+    });
+    const snapshot = await adapter.read(p);
+    assert.equal(snapshot.failures.length, 1);
+    f.runtime.native = {
+      read: async (current) =>
+        f.runtime.sameTarget(p, current)
+          ? adapter.read(current)
+          : nativeSnapshot([]),
+    };
+    await f.runtime.syncNative();
+    assert.equal(f.sent.length, 1);
+    assert.match(
+      f.sent[0].text,
+      /提供方错误/,
+      "proven failure was replaced by a partial-final success reply",
+    );
   });
-  const snapshot = await adapter.read(p);
-  assert.equal(snapshot.failures.length, 1);
-  f.runtime.native = {
-    read: async (current) =>
-      f.runtime.sameTarget(p, current)
-        ? adapter.read(current)
-        : nativeSnapshot([]),
-  };
-  await f.runtime.syncNative();
-  assert.equal(f.sent.length, 1);
-  assert.match(
-    f.sent[0].text,
-    /提供方错误/,
-    "proven failure was replaced by a partial-final success reply",
-  );
-});
+}

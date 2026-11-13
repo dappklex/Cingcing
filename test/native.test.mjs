@@ -1345,6 +1345,10 @@ test("Codex terminal failure excludes ambiguous or conflicting lifecycle fallbac
     [logTime, undefined],
     [undefined, undefined],
     [logTime, { state: "completed", turnId: "different-latest-turn" }],
+    [logTime + 1, { state: "completed", turnId: "different-latest-turn" }],
+    [logTime + 500, { state: "completed", turnId: "different-latest-turn" }],
+    [logTime + 1100, { state: "completed", turnId: "different-latest-turn" }],
+    [logTime + 1101, { state: "completed", turnId: "different-latest-turn" }],
     [undefined, { state: "completed", turnId: "different-latest-turn" }],
   ]) {
     const rows = codexTurns().slice(0, 6);

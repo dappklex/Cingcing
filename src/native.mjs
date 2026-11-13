@@ -893,9 +893,10 @@ export class NativeSessionAdapter {
             (candidate) =>
               !failures.some((failure) => {
                 // A matching lifecycle ID confirms failure. A different latest
-                // lifecycle does not bind these fallback transcript rows to that
-                // other turn: also compare their input occurrence before allowing
-                // a weak final to override explicit terminal-failure evidence.
+                // lifecycle does not bind fallback rows to that other turn.
+                // Event and transcript representations can timestamp the same
+                // input differently; a later same-text fallback needs both input
+                // and ordered output strictly beyond the failed turn's end.
                 if (
                   string(lifecycle?.turnId) &&
                   lifecycle.turnId === failure.turnId
@@ -905,7 +906,9 @@ export class NativeSessionAdapter {
                   candidate.userText.replace(/\r\n/g, "\n").trim() ===
                     failure.userText.replace(/\r\n/g, "\n").trim() &&
                   (!Number.isFinite(candidate.userTimestamp) ||
-                    candidate.userTimestamp === failure.userTimestamp)
+                    candidate.userTimestamp <= failure.timestamp ||
+                    candidate.timestamp <= failure.timestamp ||
+                    candidate.timestamp < candidate.userTimestamp)
                 );
               }),
           )
