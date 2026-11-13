@@ -21,6 +21,7 @@ const keys = {
     "lastContactAt",
     "lastUserAt",
     "connectionStatus",
+    "componentHealth",
     "lastError",
     "nativeError",
     "nativeStatus",

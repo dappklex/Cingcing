@@ -1,3 +1,9 @@
+import {
+  componentHealth,
+  connectionLabel,
+  healthFault,
+  healthTime,
+} from "./component-health.mjs";
 import { randomUUID, randomBytes, createHash } from "node:crypto";
 import { readAttachment } from "./attachments.mjs";
 import { isCanonicalFeishuInbound } from "./feishu-inbound.mjs";
@@ -169,7 +175,32 @@ export class Runtime {
   project(id) {
     const p = this.store.snapshot().projects.find((p) => p.id === id);
     if (!p) throw new Error("项目不存在。");
-    return p;
+    const componentHealth = this.getHealthSnapshot(id);
+    return {
+      ...p,
+      componentHealth,
+      connectionStatus: connectionLabel(componentHealth, p.connectionStatus),
+    };
+  }
+  getHealthSnapshot(id, state = this.store.snapshot()) {
+    const p = state.projects.find((p) => p.id === id);
+    if (!p) throw new Error("项目不存在。");
+    return componentHealth(p, this.connections.get(id), state, {
+      closed: this.closed,
+    });
+  }
+  healthSnapshot(state = this.store.snapshot()) {
+    return {
+      ...state,
+      projects: state.projects.map((p) => {
+        const health = this.getHealthSnapshot(p.id, state);
+        return {
+          ...p,
+          componentHealth: health,
+          connectionStatus: connectionLabel(health, p.connectionStatus),
+        };
+      }),
+    };
   }
   async change(fn) {
     if (this.writesClosed) throw new Error("Runtime writer is closed");
@@ -255,18 +286,38 @@ export class Runtime {
         await this.ensureBootstrapNow(id);
       } catch {
         this.assertOpen();
-        await this.markError(id, "无法恢复连接，请检查凭证与项目目录。");
+        await this.markError(id, "无法恢复连接，请检查凭证与项目目录。", {
+          stage: "transport",
+          code: "CONNECT_FAILED",
+        });
       }
     }
     await this.flushNow();
   }
-  async markError(id, error) {
+  async markError(
+    id,
+    error,
+    { stage = "execution", code = "OPERATION_FAILED", guard } = {},
+  ) {
     if (this.closed) return;
+    stage = healthFault(stage, code, 0, this.clock()).stage;
     await this.change((s) => {
       const p = s.projects.find((p) => p.id === id);
-      if (p) {
+      if (p && (!guard || guard(s))) {
+        p.componentHealth ??= {};
+        p.componentHealth[stage] ??= {};
+        p.componentHealth[stage].fault = healthFault(
+          stage,
+          code,
+          p.componentHealth.transport?.generation ?? 0,
+          this.clock(),
+        );
+        p.componentHealth.lastErrorStage = stage;
         p.lastError = String(error);
-        p.connectionStatus = "error";
+        if (stage === "transport") {
+          p.connectionStatus = "error";
+          p.componentHealth.transport.state = "blocked";
+        }
       }
     });
   }
@@ -289,12 +340,27 @@ export class Runtime {
     this.connections.delete(id);
     if (previous) this.connecting.add(previous);
     let connection;
+    const generation = (p.componentHealth?.transport?.generation ?? 0) + 1;
+    const current = (s = this.store.snapshot()) =>
+      !this.closed &&
+      this.connections.get(id) === connection &&
+      s.projects.find((p) => p.id === id)?.status === "active" &&
+      s.projects.find((p) => p.id === id)?.componentHealth?.transport
+        ?.generation === generation;
     try {
       await this.change((s) => {
         this.assertOpen();
         signal?.throwIfAborted();
         check?.(s);
-        s.projects.find((p) => p.id === id).connectionStatus = "reconnecting";
+        const item = s.projects.find((p) => p.id === id);
+        item.connectionStatus = "reconnecting";
+        item.componentHealth ??= {};
+        item.componentHealth.transport = {
+          state: "reconnecting",
+          generation,
+          lastTransitionAt: this.clock(),
+          fault: null,
+        };
       });
       if (previous) {
         await previous.close();
@@ -313,32 +379,104 @@ export class Runtime {
         appSecret,
         onMessage: (e) =>
           this.incoming(id, e).catch(() =>
-            this.markError(id, "接收消息处理失败，请检查记录。"),
+            this.markError(id, "接收消息处理失败，请检查记录。", {
+              stage: "ingress",
+              code: "HANDLER_FAILED",
+              guard: current,
+            }),
           ),
         onCard: (e) =>
           this.card(id, e).catch(() =>
-            this.markError(id, "卡片处理失败，请检查记录。"),
+            this.markError(id, "卡片处理失败，请检查记录。", {
+              stage: "ingress",
+              code: "HANDLER_FAILED",
+              guard: current,
+            }),
           ),
         onComment: (e) =>
           this.comment(id, e).catch(() =>
-            this.markError(id, "评论处理失败，请检查文档权限。"),
+            this.markError(id, "评论处理失败，请检查文档权限。", {
+              stage: "ingress",
+              code: "HANDLER_FAILED",
+              guard: current,
+            }),
           ),
         onHealth: (health) => {
-          if (this.closed || this.connections.get(id) !== connection) return;
+          if (!current()) return;
           return this.change((s) => {
-            if (this.closed || this.connections.get(id) !== connection) return;
-            const item = s.projects.find((p) => p.id === id);
-            item.connectionStatus =
-              health.status === "connected" ? "connected" : "reconnecting";
-            item.lastError =
-              health.status === "connected"
-                ? null
-                : "飞书长连接中断，正在重新连接；此期间消息可能未进入本机。";
+            if (!current(s)) return;
+            const item = s.projects.find((p) => p.id === id),
+              h = item.componentHealth;
+            const observed = this.getHealthSnapshot(id, s).transport;
+            const reported = [
+              "connected",
+              "reconnecting",
+              "connecting",
+              "closed",
+              "error",
+            ].includes(health?.status)
+              ? health.status
+              : "unknown";
+            const status =
+              observed.capability === "available"
+                ? observed.state === "blocked"
+                  ? "error"
+                  : observed.state
+                : reported;
+            const nextState = status === "error" ? "blocked" : status;
+            if (h.transport.state !== nextState)
+              h.transport.lastTransitionAt = this.clock();
+            h.transport.state = nextState;
+            if (status === "connected") {
+              if (
+                !h.transport.fault ||
+                h.transport.fault.generation === generation
+              ) {
+                h.transport.fault = null;
+                if (h.lastErrorStage === "transport") {
+                  item.lastError = null;
+                  h.lastErrorStage = null;
+                }
+              }
+            } else if (["error", "reconnecting"].includes(status)) {
+              h.transport.fault = healthFault(
+                "transport",
+                "WS_CONNECTION_FAILED",
+                generation,
+                this.clock(),
+              );
+              if (!item.lastError || h.lastErrorStage === "transport") {
+                item.lastError = "飞书长连接中断，请检查连接状态。";
+                h.lastErrorStage = "transport";
+              }
+            }
+            item.connectionStatus = status === "error" ? "error" : status;
+            if (healthTime(health?.lastEventAt) !== null) {
+              h.ingress ??= {};
+              h.ingress.lastCanonicalEventAt = health.lastEventAt;
+            }
           });
         },
-        onError: () => {
-          if (!this.closed && this.connections.get(id) === connection)
-            return this.markError(id, "飞书连接或事件处理失败。");
+        onError: (error) => {
+          if (!current()) return;
+          const stage =
+            error?.stage === "transport" ||
+            error?.code === "WS_CONNECTION_FAILED"
+              ? "transport"
+              : "ingress";
+          const code =
+            stage === "transport"
+              ? "WS_CONNECTION_FAILED"
+              : error?.code === "WS_TRANSPORT_ERROR"
+                ? "WS_TRANSPORT_ERROR"
+                : "EVENT_ERROR";
+          return this.markError(
+            id,
+            stage === "transport"
+              ? "飞书连接失败，请检查连接状态。"
+              : "飞书事件处理失败，请检查接收记录。",
+            { stage, code, guard: current },
+          );
         },
       });
       this.connecting.add(connection);
@@ -382,8 +520,25 @@ export class Runtime {
         signal?.throwIfAborted();
         check?.(s);
         const item = s.projects.find((p) => p.id === id);
-        item.connectionStatus = "connected";
-        item.lastError = null;
+        const observed = this.getHealthSnapshot(id, s).transport;
+        const readyState =
+          observed.capability === "available" ? observed.state : "connected";
+        item.connectionStatus = readyState === "blocked" ? "error" : readyState;
+        if (readyState === "connected") {
+          if (item.componentHealth?.lastErrorStage === "transport") {
+            item.lastError = null;
+            item.componentHealth.lastErrorStage = null;
+          } else if (!item.lastError) item.lastError = null;
+          item.componentHealth.transport.fault = null;
+        } else if (readyState === "blocked")
+          item.componentHealth.transport.fault = healthFault(
+            "transport",
+            "WS_CONNECTION_FAILED",
+            generation,
+            this.clock(),
+          );
+        item.componentHealth.transport.state = readyState;
+        item.componentHealth.transport.lastTransitionAt = this.clock();
         if (
           item.status !== "active" ||
           item.introductionEstablished ||
@@ -435,7 +590,10 @@ export class Runtime {
         !signal?.aborted &&
         error?.code !== "ONBOARDING_SOURCE_INACTIVE"
       )
-        await this.markError(id, "无法恢复连接，请检查凭证与项目目录。");
+        await this.markError(id, "无法恢复连接，请检查凭证与项目目录。", {
+          stage: "transport",
+          code: "CONNECT_FAILED",
+        });
       throw error;
     }
     // A slow owner terminal must not delay the first greeting.
@@ -1223,7 +1381,9 @@ export class Runtime {
       return result;
     });
   }
-  async incoming(id, event) {
+  async incoming(id, event, { check } = {}) {
+    // Internal recovery proof only; never accepted as part of an inbound event.
+    check?.();
     if (
       this.closed ||
       !event ||
@@ -1266,6 +1426,7 @@ export class Runtime {
     if (await this.sessionInput(id, event, text.trim()))
       return { status: "received" };
     const accepted = await this.serial(async () => {
+      check?.();
       const current = this.project(id);
       if (!incomingAuthorized(current, event)) return false;
       const target = this.selectedTarget(current, event.chatId);
@@ -1274,6 +1435,7 @@ export class Runtime {
         this.targetProject(current, target),
       );
       return this.change((s) => {
+        check?.();
         if (s.events.some((e) => e.id === key)) return false;
         s.events.push({ id: key, projectId: id, createdAt: this.clock() });
         s.messages.push({
@@ -3360,6 +3522,7 @@ export class Runtime {
         await this.markError(
           p.id,
           "发送结果不确定，请检查飞书；系统不会自动重复发送。",
+          { stage: "egress", code: "SEND_UNCERTAIN" },
         );
       }
     }

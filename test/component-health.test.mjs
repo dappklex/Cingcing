@@ -1,0 +1,393 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { FeishuConnection } from "../src/feishu.mjs";
+import { Runtime } from "../src/runtime.mjs";
+import * as actual from "@larksuiteoapi/node-sdk";
+const turn = () => new Promise((r) => setImmediate(r));
+function fakeSdk() {
+  let count = 0;
+  return {
+    get count() {
+      return count;
+    },
+    AppType: { SelfBuild: 0 },
+    Client: class {
+      request = async () => ({ code: 0, bot: { open_id: "fake-bot" } });
+    },
+    EventDispatcher: class {
+      register(h) {
+        this.handlers = h;
+        return this;
+      }
+    },
+    WSClient: class {
+      constructor(options) {
+        this.options = options;
+        this.state = "connecting";
+        count++;
+      }
+      start({ eventDispatcher }) {
+        this.dispatcher = eventDispatcher;
+        this.state = "connected";
+        this.options.onReady();
+      }
+      getConnectionStatus() {
+        return {
+          state: this.state,
+          reconnectAttempts: 2,
+          lastConnectTime: 100,
+          nextConnectTime: 200,
+          url: "SECRET",
+          token: "SECRET",
+        };
+      }
+      close() {
+        this.state = "idle";
+      }
+    },
+  };
+}
+function fakeStore() {
+  let state = {
+      version: 1,
+      projects: [
+        {
+          id: "p",
+          appId: "fake",
+          ownerId: "owner",
+          status: "active",
+          introductionEstablished: true,
+          allowedChatIds: [],
+        },
+      ],
+      messages: [],
+      deliveries: [],
+      decisions: [],
+      events: [],
+    },
+    tail = Promise.resolve();
+  return {
+    snapshot: () => structuredClone(state),
+    drain: () => tail,
+    transact(fn) {
+      const pending = tail.then(async () => {
+        const draft = structuredClone(state),
+          r = await fn(draft);
+        state = draft;
+        return r;
+      });
+      tail = pending.catch(() => {});
+      return pending;
+    },
+  };
+}
+async function fixture(t) {
+  const sdk = fakeSdk(),
+    store = fakeStore();
+  let adapter;
+  let now = 1000;
+  const runtime = new Runtime({
+    store,
+    clock: () => now,
+    secrets: { get: async () => "fake-secret" },
+    connectionFactory: (o) =>
+      (adapter = new FeishuConnection({ ...o, sdk, clock: () => now })),
+  });
+  await runtime.connectNow("p");
+  t.after(() => runtime.close());
+  return {
+    sdk,
+    store,
+    runtime,
+    get adapter() {
+      return adapter;
+    },
+    advance: () => {
+      now += 1000;
+    },
+  };
+}
+
+test("recoverable SDK log error and actual valid pong leave an open transport connected", async (t) => {
+  const f = await fixture(t);
+  f.adapter.ws.options.logger.error("SECRET decode payload");
+  await turn();
+  await turn();
+  await actual.WSClient.prototype.handleControlData.call(
+    { logger: f.adapter.ws.options.logger, wsConfig: { updateWs() {} } },
+    {
+      headers: [{ key: "type", value: "pong" }],
+      payload: new TextEncoder().encode(
+        JSON.stringify({
+          PingInterval: 120,
+          ReconnectCount: -1,
+          ReconnectInterval: 120,
+          ReconnectNonce: 0,
+        }),
+      ),
+    },
+  );
+  const p = f.runtime.project("p");
+  assert.equal(p.connectionStatus, "connected");
+  assert.equal(p.componentHealth.transport.state, "connected");
+  assert.equal(p.componentHealth.ingress.fault.code, "WS_TRANSPORT_ERROR");
+  assert.equal(f.sdk.count, 1);
+  assert.equal(JSON.stringify(p.componentHealth).includes("SECRET"), false);
+});
+
+test("post-ready terminal SDK failure is blocked and never automatically replaced", async (t) => {
+  const f = await fixture(t),
+    ws = f.adapter.ws;
+  ws.state = "failed";
+  ws.options.onError(new Error("SECRET"));
+  await turn();
+  await turn();
+  assert.equal(f.adapter.getHealthSnapshot().state, "blocked");
+  assert.equal(f.runtime.project("p").connectionStatus, "error");
+  assert.equal(f.runtime.getHealthSnapshot("p").transport.state, "blocked");
+  await f.adapter.connect();
+  assert.equal(f.adapter.ws, ws);
+  assert.equal(f.sdk.count, 1);
+  ws.state = "idle";
+  assert.equal(f.runtime.getHealthSnapshot("p").transport.state, "unknown");
+  assert.notEqual(f.runtime.project("p").connectionStatus, "connected");
+});
+
+test("installed SDK nonretryable reConnect reports failed without a real socket", async () => {
+  let terminal = 0;
+  const ws = new actual.WSClient({
+    appId: "cli_0000000000000000",
+    appSecret: "fake",
+    logger: { trace() {}, debug() {}, info() {}, warn() {}, error() {} },
+    onError: () => terminal++,
+  });
+  try {
+    ws.hasEverConnected = true;
+    ws.pullConnectConfig = async () => ({
+      ok: false,
+      retryable: false,
+      error: "fake",
+    });
+    ws.wsConfig.updateWs({
+      reconnectNonce: 0,
+      reconnectInterval: 1,
+      reconnectCount: -1,
+    });
+    await ws.reConnect();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(terminal, 1);
+    assert.equal(ws.getConnectionStatus().state, "failed");
+    assert.equal(ws.isConnecting, false);
+  } finally {
+    ws.close({ force: true });
+  }
+});
+
+test("snapshot is synchronous bounded and quiet chat has no invented failure or event", async (t) => {
+  const f = await fixture(t),
+    h = f.adapter.getHealthSnapshot();
+  assert.equal(h.state, "connected");
+  assert.equal(h.lastCanonicalEventAt, null);
+  assert.equal(h.reconnectAttempts, 2);
+  assert.equal(h.lastConnectTime, 100);
+  assert.equal(h.nextConnectTime, 200);
+  assert.equal(h.then, undefined);
+  assert.equal(JSON.stringify(h).includes("SECRET"), false);
+  f.advance();
+  assert.equal(f.runtime.getHealthSnapshot("p").ingress.state, "unknown");
+  assert.equal(f.sdk.count, 1);
+});
+
+test("connected clears only owned same-generation transport faults and preserves business plus uncertain facts", async (t) => {
+  const f = await fixture(t);
+  await f.store.transact((s) =>
+    s.messages.push({
+      id: "out",
+      projectId: "p",
+      direction: "outbound",
+      status: "uncertain",
+      errorCode: "TIMEOUT",
+      failedAt: 500,
+    }),
+  );
+  f.runtime.incoming = async () => {
+    throw new Error("SECRET handler");
+  };
+  f.adapter.dispatch("onMessage", { eventId: "fake" });
+  await turn();
+  await turn();
+  f.adapter.ws.options.onReconnecting();
+  await turn();
+  await turn();
+  f.adapter.ws.options.onReconnected();
+  await turn();
+  await turn();
+  const p = f.runtime.project("p");
+  assert.equal(p.componentHealth.ingress.fault.code, "HANDLER_FAILED");
+  assert.equal(p.componentHealth.egress.uncertainCount, 1);
+  assert.equal(p.componentHealth.egress.fault.code, "TIMEOUT");
+  assert.equal(p.componentHealth.transport.fault, null);
+  assert.ok(p.lastError);
+  assert.equal(f.store.snapshot().messages[0].status, "uncertain");
+});
+
+test("old generation and paused/closed late callbacks cannot write current health", async (t) => {
+  const f = await fixture(t),
+    old = f.adapter,
+    oldCallbacks = old.handlers;
+  const first = f.runtime.getHealthSnapshot("p").transport.generation;
+  await f.runtime.connectNow("p");
+  const current = f.runtime.getHealthSnapshot("p").transport.generation;
+  assert.ok(current > first);
+  await oldCallbacks.onHealth({
+    status: "error",
+    generation: 1,
+    errorCode: "WS_CONNECTION_FAILED",
+  });
+  await oldCallbacks.onError({
+    stage: "transport",
+    code: "WS_CONNECTION_FAILED",
+  });
+  assert.equal(f.runtime.getHealthSnapshot("p").transport.state, "connected");
+  await f.runtime.setStatus("p", "paused");
+  const before = JSON.stringify(f.store.snapshot());
+  await f.adapter.handlers.onHealth({ status: "connected" });
+  await f.adapter.handlers.onError({
+    stage: "transport",
+    code: "WS_CONNECTION_FAILED",
+  });
+  assert.equal(JSON.stringify(f.store.snapshot()), before);
+  await f.runtime.close();
+  assert.equal(f.runtime.getHealthSnapshot("p").transport.state, "closed");
+});
+
+test("factory without health capability is explicitly unknown with compatible legacy readiness", async (t) => {
+  const store = fakeStore(),
+    runtime = new Runtime({
+      store,
+      secrets: { get: async () => "fake" },
+      connectionFactory: () => ({
+        connect: async () => {},
+        close: async () => {},
+      }),
+    });
+  t.after(() => runtime.close());
+  await runtime.connectNow("p");
+  assert.equal(runtime.getHealthSnapshot("p").transport.state, "unknown");
+  assert.equal(
+    runtime.getHealthSnapshot("p").transport.capability,
+    "unavailable",
+  );
+  assert.equal(runtime.project("p").connectionStatus, "connected");
+});
+
+test("invalid envelopes do not advance canonical event time; valid events do not claim coverage", async (t) => {
+  const f = await fixture(t),
+    ws = f.adapter.ws;
+  ws.dispatcher.handlers["im.message.receive_v1"]({});
+  await turn();
+  assert.equal(f.adapter.getHealthSnapshot().lastCanonicalEventAt, null);
+  ws.dispatcher.handlers["im.message.receive_v1"]({
+    event_id: "event",
+    sender: { sender_type: "user", sender_id: { open_id: "owner" } },
+    message: {
+      message_id: "message",
+      chat_id: "chat",
+      chat_type: "p2p",
+      message_type: "text",
+      content: '{"text":"synthetic"}',
+    },
+  });
+  await turn();
+  assert.equal(f.adapter.getHealthSnapshot().lastCanonicalEventAt, 1000);
+  assert.notEqual(f.runtime.getHealthSnapshot("p").ingress.state, "covered");
+});
+
+test("a late identity response after close cannot construct a socket", async () => {
+  const sdk = fakeSdk();
+  let release;
+  const gate = new Promise((r) => (release = r));
+  sdk.Client = class {
+    request = () => gate;
+  };
+  const c = new FeishuConnection({ appId: "fake", appSecret: "fake", sdk });
+  const pending = c.connect();
+  const rejected = assert.rejects(pending, (e) => e.code === "CANCELLED");
+  await c.close();
+  release({ code: 0, bot: { open_id: "bot" } });
+  await rejected;
+  assert.equal(sdk.count, 0);
+  assert.equal(c.getHealthSnapshot().state, "closed");
+});
+
+test("SDK status overrides contradictory connected notices without clearing terminal fault", async (t) => {
+  const f = await fixture(t),
+    ws = f.adapter.ws;
+  ws.state = "failed";
+  ws.options.onError();
+  await turn();
+  await turn();
+  ws.options.onReconnected();
+  await turn();
+  await turn();
+  const p = f.runtime.project("p");
+  assert.equal(p.connectionStatus, "error");
+  assert.equal(p.componentHealth.transport.fault.code, "WS_CONNECTION_FAILED");
+  assert.equal(f.store.snapshot().projects[0].connectionStatus, "error");
+});
+
+test("read-only display projection keeps ready and uncertain as separate facts", async (t) => {
+  const f = await fixture(t);
+  await f.store.transact((s) => {
+    s.worker = { status: "ready" };
+    s.messages.push({
+      id: "out",
+      projectId: "p",
+      direction: "outbound",
+      status: "uncertain",
+      errorCode: "TIMEOUT",
+      attemptedAt: 500,
+    });
+  });
+  const before = JSON.stringify(f.store.snapshot());
+  const state = f.runtime.healthSnapshot();
+  assert.equal(state.worker.status, "ready");
+  assert.equal(state.projects[0].componentHealth.egress.uncertainCount, 1);
+  assert.equal(state.projects[0].componentHealth.egress.oldestUncertainAt, 500);
+  assert.equal(state.projects[0].componentHealth.egress.fault.code, "TIMEOUT");
+  assert.equal(JSON.stringify(f.store.snapshot()), before);
+});
+
+test("a saved connected label without a live handle is unknown after restart", async (t) => {
+  const f = await fixture(t);
+  const restarted = new Runtime({
+    store: f.store,
+    secrets: { get: async () => "fake" },
+    connectionFactory: () => ({}),
+  });
+  assert.equal(restarted.getHealthSnapshot("p").transport.state, "unknown");
+  assert.notEqual(restarted.project("p").connectionStatus, "connected");
+});
+
+for (const boundary of ["sdk", "factory"])
+  test(`async or throwing ${boundary} snapshot is unavailable without leaking rejection`, async (t) => {
+    const f = await fixture(t),
+      unhandled = [];
+    const onUnhandled = (e) => unhandled.push(e);
+    process.on("unhandledRejection", onUnhandled);
+    t.after(() => process.off("unhandledRejection", onUnhandled));
+    const bad = () =>
+      Object.defineProperty(Promise.reject(new Error("SECRET fake")), "then", {
+        get() {
+          throw new Error("SECRET getter");
+        },
+      });
+    if (boundary === "sdk") f.adapter.ws.getConnectionStatus = bad;
+    else f.adapter.getHealthSnapshot = bad;
+    assert.equal(
+      f.runtime.getHealthSnapshot("p").transport.capability,
+      "unavailable",
+    );
+    await turn();
+    assert.deepEqual(unhandled, []);
+  });
