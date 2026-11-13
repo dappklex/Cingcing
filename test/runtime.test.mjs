@@ -4390,7 +4390,9 @@ test("media admission persists only sanitized unsupported state and notifies onc
   assert.equal(f.prompts.length, before);
   assert.equal(f.sent.length, 1);
   assert.equal(f.sent[0].receiveId, "dm");
-  assert.match(f.sent[0].text, /【阻塞】/);
+  assert.match(f.sent[0].text, /【阻塞】$/);
+  assert.equal(f.sent[0].text.startsWith("【阻塞】"), false);
+  assert.equal(f.sent[0].text.match(/【阻塞】/g)?.length, 1);
   assert.match(f.sent[0].text, /未.*投递|不会.*投递|未提交/);
   const s = f.store.snapshot(),
     record = s.messages.find((m) => m.kind === "inbound-media");

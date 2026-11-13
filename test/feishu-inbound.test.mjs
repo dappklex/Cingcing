@@ -191,3 +191,139 @@ test("user parsing requires a real bound bot identity rather than matching absen
     code: "INVALID_INPUT",
   });
 });
+
+// Locked SDK 1.76.0 types/index.d.ts, im.message.receive_v1: all known
+// optional receive metadata is accepted, without copying unused SDK fields.
+const sdkText = () => ({
+  ...raw("text", { text: "ordinary text" }),
+  token: "fake-token",
+  create_time: "1",
+  event_type: "im.message.receive_v1",
+  tenant_key: "tenant",
+  ts: "1",
+  uuid: "uuid",
+  type: "event_callback",
+  app_id: "fake-app",
+  sender: {
+    sender_type: "user",
+    sender_id: { open_id: "owner", user_id: "user", union_id: "union" },
+    tenant_key: "tenant",
+  },
+  message: {
+    ...raw("text", { text: "ordinary text" }).message,
+    root_id: "root",
+    parent_id: "parent",
+    create_time: "1",
+    update_time: "2",
+    thread_id: "thread",
+    mentions: [
+      {
+        key: "@_user_1",
+        id: { open_id: "bot", user_id: "bot-user", union_id: "bot-union" },
+        mentioned_type: "app",
+        name: "Bot",
+        tenant_key: "tenant",
+      },
+    ],
+    user_agent: "fake-client",
+    lark_agent_context: { active_chat_id: "active-chat" },
+  },
+});
+
+test("SDK 1.76.0 text receive metadata preserves routing and drops unused transport fields", () => {
+  const event = parse(sdkText());
+  assert.equal(event.text, "ordinary text");
+  assert.equal(event.mentionedBot, true);
+  assert.equal(event.parentId, "parent");
+  assert.equal(event.rootId, "root");
+  assert.equal(event.threadId, "thread");
+  assert.equal(isCanonicalFeishuInbound(event), true);
+  for (const field of [
+    "token",
+    "user_agent",
+    "lark_agent_context",
+    "tenant_key",
+  ])
+    assert.equal(Object.hasOwn(event, field), false);
+});
+
+for (const [name, mutate] of [
+  [
+    "unused envelope strings",
+    (r) => {
+      r.token = "";
+      r.create_time = "";
+    },
+  ],
+  [
+    "unused sender metadata",
+    (r) => {
+      r.sender.sender_id.union_id = "";
+      r.sender.sender_id.user_id = "";
+      r.sender.tenant_key = "";
+    },
+  ],
+  [
+    "absent reply IDs",
+    (r) => {
+      r.message.root_id = "";
+      r.message.parent_id = "";
+      r.message.thread_id = "";
+    },
+  ],
+  [
+    "unused client metadata",
+    (r) => {
+      r.message.user_agent = "";
+      r.message.lark_agent_context.active_chat_id = "";
+    },
+  ],
+  [
+    "optional mention metadata",
+    (r) => {
+      Object.assign(r.message.mentions[0], {
+        name: "",
+        tenant_key: "",
+        mentioned_type: "",
+      });
+      r.message.mentions[0].id.union_id = "";
+    },
+  ],
+]) {
+  test(`SDK optional string metadata tolerates empty ${name} without inventing identity`, () => {
+    const r = sdkText();
+    mutate(r);
+    const event = parse(r);
+    assert.equal(event.text, "ordinary text");
+    assert.equal(event.actorId, "owner");
+    assert.equal(event.mentionedBot, true);
+    assert.equal(isCanonicalFeishuInbound(event), true);
+    if (name === "absent reply IDs")
+      for (const field of ["parentId", "rootId", "threadId"])
+        assert.equal(Object.hasOwn(event, field), false);
+  });
+}
+
+test("empty SDK metadata never supplies required owner or message identity", () => {
+  for (const mutate of [
+    (r) => {
+      r.sender.sender_id.open_id = "";
+    },
+    (r) => {
+      r.event_id = "";
+    },
+    (r) => {
+      r.message.message_id = "";
+    },
+    (r) => {
+      r.message.chat_id = "";
+    },
+    (r) => {
+      r.message.mentions[0].id = { open_id: "", user_id: "", union_id: "" };
+    },
+  ]) {
+    const r = sdkText();
+    mutate(r);
+    assert.throws(() => parse(r), { code: "INVALID_INPUT" });
+  }
+});
