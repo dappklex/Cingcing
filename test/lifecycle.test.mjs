@@ -55,8 +55,9 @@ async function fixture(t, overrides = {}) {
         bootstrapStatus: "delivered",
       };
     },
-    async agentAction(...args) {
-      calls.send.push(args);
+    async sendOnboardingInvitation(id, revision) {
+      const row = store.snapshot().onboardings.find((o) => o.id === id);
+      calls.send.push([row.sourceProjectId, { urgency: "urgent", revision }]);
     },
     orca: {
       async provision(...args) {
@@ -1347,7 +1348,7 @@ for (const stop of ["cancel", "close"]) {
       return registration.promise;
     });
     await addOnboardingSource(f);
-    f.runtime.agentAction = async () => {
+    f.runtime.sendOnboardingInvitation = async () => {
       entered.resolve();
       return notification.promise;
     };

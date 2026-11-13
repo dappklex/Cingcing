@@ -1241,6 +1241,84 @@ export class Runtime {
       source: { kind: "comment", ...event },
     });
   }
+  onboardingInvitationCurrent(state, message) {
+    const proof = message.onboardingInvitation;
+    const row = state.onboardings?.find((o) => o.id === proof?.intentId);
+    const source = state.projects.find((p) => p.id === message.projectId);
+    return !!(
+      message.kind === "onboarding-invitation" &&
+      proof &&
+      row &&
+      source &&
+      row.status === "authorizing" &&
+      ["not_started", "unconfirmed"].includes(row.registrationStatus) &&
+      !row.registration &&
+      !row.cancelRequested &&
+      source.status === "active" &&
+      row.sourceProjectId === source.id &&
+      proof.sourceProjectId === source.id &&
+      typeof row.sourceOwnerId === "string" &&
+      row.sourceOwnerId.trim() &&
+      row.sourceOwnerId === source.ownerId &&
+      proof.ownerId === source.ownerId &&
+      row.sourceAppId === source.appId &&
+      proof.appId === source.appId &&
+      message.ownerId === source.ownerId &&
+      message.chatId === undefined &&
+      Number.isSafeInteger(proof.revision) &&
+      proof.revision > 0 &&
+      proof.revision === row.authorizationRevision &&
+      typeof proof.url === "string" &&
+      proof.url === row.url &&
+      Number.isFinite(proof.expiresAt) &&
+      proof.expiresAt === row.authorizationExpiresAt &&
+      proof.expiresAt > this.clock()
+    );
+  }
+  // Internal Lifecycle entry point, deliberately absent from agentAction's action
+  // allowlist. Caller parameters cannot supply message kinds, recipients or text.
+  async sendOnboardingInvitation(intentId, revision) {
+    this.assertOpen();
+    const id = await this.change((state) => {
+      const row = state.onboardings?.find((o) => o.id === intentId);
+      if (!row?.sourceProjectId || !row.sourceOwnerId || !row.sourceAppId)
+        return null;
+      const message = {
+        id: randomUUID(),
+        projectId: row.sourceProjectId,
+        ownerId: row.sourceOwnerId,
+        direction: "outbound",
+        kind: "onboarding-invitation",
+        purpose: "progress",
+        urgency: "urgent",
+        status: "queued",
+        createdAt: this.clock(),
+        text: `请打开飞书链接授权新项目「${row.name}」的独立机器人：${row.url}`,
+        onboardingInvitation: {
+          intentId: row.id,
+          revision,
+          sourceProjectId: row.sourceProjectId,
+          ownerId: row.sourceOwnerId,
+          appId: row.sourceAppId,
+          url: row.url,
+          expiresAt: row.authorizationExpiresAt,
+        },
+      };
+      if (!this.onboardingInvitationCurrent(state, message)) return null;
+      const prior = state.messages.find(
+        (m) =>
+          m.kind === "onboarding-invitation" &&
+          m.onboardingInvitation?.intentId === intentId &&
+          m.onboardingInvitation.revision === revision,
+      );
+      if (prior) return prior.id;
+      state.messages.push(message);
+      return message.id;
+    });
+    if (!id) return null;
+    await this.flush();
+    return this.store.snapshot().messages.find((m) => m.id === id);
+  }
   async agentAction(id, input) {
     this.assertOpen();
     const p = this.project(id);
@@ -2740,6 +2818,15 @@ export class Runtime {
       )) {
       if (this.closed || signal?.aborted) return;
       check?.();
+      if (
+        message.kind === "onboarding-invitation" &&
+        !this.onboardingInvitationCurrent(this.store.snapshot(), message)
+      ) {
+        await this.change((s) => {
+          s.messages.find((m) => m.id === message.id).status = "cancelled";
+        });
+        continue;
+      }
       const p = this.project(message.projectId),
         c = this.connections.get(p.id);
       const decision = message.decisionId
@@ -2794,6 +2881,18 @@ export class Runtime {
       }
       if (this.closed) return;
       check?.();
+      // The claim above awaited durable storage. Parent state, recipient and URL
+      // may have changed meanwhile; no asynchronous boundary follows this guard
+      // before the invitation's text transport is invoked.
+      if (
+        message.kind === "onboarding-invitation" &&
+        !this.onboardingInvitationCurrent(this.store.snapshot(), message)
+      ) {
+        await this.change((s) => {
+          s.messages.find((m) => m.id === message.id).status = "cancelled";
+        });
+        continue;
+      }
       try {
         let result, reusedLink;
         // Recheck the allowlist when draining delayed outbound work.
