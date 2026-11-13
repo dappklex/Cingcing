@@ -611,119 +611,29 @@ test("Codex binding remains the default for actual Codex owners and cannot rebin
   assert.equal(f.runtime.project(p.id).harness, "codex");
 });
 
-test("inbox inspection reads the project conversation and exposes no foreign sender as owner", async (t) => {
-  const f = await bindingFixture(t, {
-    connectionFactory: () => ({
-      connect: async () => {},
-      close: async () => {},
-      sendText: async () => ({ messageId: "sent" }),
-      client: {
-        im: {
-          message: {
-            get: async () => ({
-              code: 0,
-              data: { items: [{ chat_id: "dm" }] },
-            }),
-            list: async () => ({
-              code: 0,
-              data: {
-                items: [
-                  {
-                    message_id: "new",
-                    msg_type: "text",
-                    sender: {
-                      id: "owner",
-                      id_type: "open_id",
-                      sender_type: "user",
-                    },
-                    body: { content: '{"text":"hello"}' },
-                    create_time: "1000",
-                  },
-                  {
-                    message_id: "foreign",
-                    msg_type: "text",
-                    sender: { id: "other", sender_type: "user" },
-                    body: { content: '{"text":"other"}' },
-                  },
-                ],
-                has_more: false,
-              },
-            }),
-          },
-        },
-      },
-      call: async (_op, fn) => fn(),
-    }),
-  });
-  await f.handlers.get("bind")({ ...f.input, terminalHandle: "codex-owner" });
-  const id = f.store.snapshot().projects[0].id;
-  const r = await f.handlers.get("inspect-inbox")({ id });
+test("inbox inspection reads the proven project conversation and exposes no foreign sender as owner", async (t) => {
+  const f = await inboxProofFixture(t);
+  f.rows([
+    f.remote("new", "hello"),
+    {
+      ...f.remote("foreign", "other"),
+      sender: { id: "other", id_type: "open_id", sender_type: "user" },
+    },
+  ]);
+  const r = await f.inspect();
   assert.equal(r.items.length, 1);
   assert.equal(r.items[0].text, "hello");
   assert.equal(r.chatId, "dm");
 });
 
 test("inbox recovery only accepts inspected owner text and deduplicates by original message id", async (t) => {
-  const f = await bindingFixture(t, {
-    connectionFactory: () => ({
-      connect: async () => {},
-      close: async () => {},
-      sendText: async () => ({ messageId: "sent" }),
-      client: {
-        im: {
-          message: {
-            get: async () => ({
-              code: 0,
-              data: { items: [{ chat_id: "dm" }] },
-            }),
-            list: async () => ({
-              code: 0,
-              data: {
-                items: [
-                  {
-                    message_id: "new",
-                    msg_type: "text",
-                    sender: {
-                      id: "owner",
-                      id_type: "open_id",
-                      sender_type: "user",
-                    },
-                    body: { content: '{"text":"status"}' },
-                    create_time: "1000",
-                  },
-                  {
-                    message_id: "clear",
-                    msg_type: "text",
-                    sender: {
-                      id: "owner",
-                      id_type: "open_id",
-                      sender_type: "user",
-                    },
-                    body: { content: '{"text":"/clear"}' },
-                    create_time: "1001",
-                  },
-                ],
-                has_more: false,
-              },
-            }),
-          },
-        },
-      },
-      call: async (_op, fn) => fn(),
-    }),
-  });
-  await f.handlers.get("bind")({ ...f.input, terminalHandle: "codex-owner" });
-  const id = f.store.snapshot().projects[0].id;
-  await assert.rejects(() =>
-    f.handlers.get("recover-inbox")({ id, messageId: "new" }),
-  );
-  await f.handlers.get("inspect-inbox")({ id });
-  await assert.rejects(
-    () => f.handlers.get("recover-inbox")({ id, messageId: "clear" }),
-    /旧原生命令/,
-  );
-  await f.handlers.get("recover-inbox")({ id, messageId: "new" });
-  await f.handlers.get("recover-inbox")({ id, messageId: "new" });
+  const f = await inboxProofFixture(t);
+  f.rows([f.remote("new", "status"), f.remote("clear", "/clear")]);
+  await assert.rejects(f.recover({ messageId: "new" }));
+  await f.inspect();
+  await assert.rejects(f.recover({ messageId: "clear" }), /旧原生命令/);
+  await f.recover({ messageId: "new" });
+  await f.recover({ messageId: "new" });
   assert.equal(
     f.store.snapshot().messages.filter((m) => m.source?.messageId === "new")
       .length,
@@ -1423,4 +1333,478 @@ test("reconnect retains missing-bootstrap initialization without repeating accep
       .length,
     1,
   );
+});
+
+// All messages/identity and SDK responses in this fixture are fabricated. No API.
+async function inboxProofFixture(t) {
+  let listGate, getGate;
+  const calls = { get: 0, list: 0 };
+  const sender = { id: "owner", id_type: "open_id", sender_type: "user" };
+  const remote = (messageId, text = "fake recovered text") => ({
+    message_id: messageId,
+    chat_id: "dm",
+    msg_type: "text",
+    sender: { ...sender },
+    body: { content: JSON.stringify({ text }) },
+    create_time: "1000",
+  });
+  let rows = [remote("unseen")];
+  const f = await bindingFixture(t, {
+    connectionFactory: (config) => ({
+      options: { appId: config.appId },
+      connect: async () => {},
+      close: async () => {},
+      sendText: async () => ({ messageId: "fake-sent" }),
+      call: async (_op, fn) => fn(),
+      client: {
+        im: {
+          message: {
+            get: async () => {
+              calls.get++;
+              await getGate?.();
+              return {
+                code: 0,
+                data: { items: [remote("anchor", "anchor text")] },
+              };
+            },
+            list: async () => {
+              calls.list++;
+              await listGate?.();
+              return {
+                code: 0,
+                data: { items: structuredClone(rows), has_more: false },
+              };
+            },
+          },
+        },
+      },
+    }),
+  });
+  await f.handlers.get("bind")({ ...f.input, terminalHandle: "codex-owner" });
+  const id = f.store.snapshot().projects[0].id;
+  const { parseFeishuInbound } = await import("../src/feishu-inbound.mjs");
+  const source = parseFeishuInbound(
+    {
+      event_id: "anchor-event",
+      sender: { sender_type: "user", sender_id: { open_id: "owner" } },
+      message: {
+        message_id: "anchor",
+        chat_id: "dm",
+        chat_type: "p2p",
+        message_type: "text",
+        content: '{"text":"anchor text"}',
+      },
+    },
+    "fake-bot",
+  );
+  await f.runtime.incoming(id, source);
+  return {
+    ...f,
+    id,
+    remote,
+    calls,
+    inspect: (input) => f.handlers.get("inspect-inbox")({ id, ...input }),
+    recover: (input) =>
+      f.handlers.get("recover-inbox")({ id, messageId: "unseen", ...input }),
+    rows: (value) => {
+      rows = value;
+    },
+    gateList: (fn) => {
+      listGate = fn;
+    },
+    gateGet: (fn) => {
+      getGate = fn;
+    },
+    projectChange: (fn) =>
+      f.store.transact((s) => fn(s.projects.find((p) => p.id === id))),
+  };
+}
+function inboxBarrier() {
+  let release, enter;
+  const waiting = new Promise((r) => (release = r)),
+    entered = new Promise((r) => (enter = r));
+  return {
+    entered,
+    release,
+    block: () => {
+      enter();
+      return waiting;
+    },
+  };
+}
+function noRecovered(f) {
+  assert.equal(
+    f.store.snapshot().messages.some((m) => m.source?.messageId === "unseen"),
+    false,
+  );
+  assert.equal(
+    f.store.snapshot().deliveries.some((d) => d.source?.messageId === "unseen"),
+    false,
+  );
+}
+
+test("inbox proof refuses false author after owner changes during inspection", async (t) => {
+  const f = await inboxProofFixture(t),
+    b = inboxBarrier();
+  f.gateList(b.block);
+  const pending = assert.rejects(f.inspect());
+  await b.entered;
+  await f.projectChange((p) => {
+    p.ownerId = "replacement";
+  });
+  b.release();
+  await pending;
+  await assert.rejects(f.recover());
+  noRecovered(f);
+});
+
+for (const [label, first, second] of [
+  [
+    "owner ABA",
+    (p) => {
+      p.ownerId = "replacement";
+    },
+    (p) => {
+      p.ownerId = "owner";
+    },
+  ],
+  [
+    "group revoke/regrant",
+    (p) => {
+      p.allowedChatIds = [];
+    },
+    (p) => {
+      p.allowedChatIds = ["group"];
+    },
+  ],
+]) {
+  test(`inbox proof invalidates ${label} during inspection`, async (t) => {
+    const f = await inboxProofFixture(t);
+    await f.projectChange((p) => {
+      p.allowedChatIds = ["group"];
+    });
+    const b = inboxBarrier();
+    f.gateList(b.block);
+    const pending = assert.rejects(f.inspect());
+    await b.entered;
+    await f.projectChange(first);
+    await f.projectChange(second);
+    b.release();
+    await pending;
+    await assert.rejects(f.recover());
+    noRecovered(f);
+  });
+  test(`inbox proof checks ${label} while recovery waits for Runtime serial`, async (t) => {
+    const f = await inboxProofFixture(t);
+    await f.projectChange((p) => {
+      p.allowedChatIds = ["group"];
+    });
+    await f.inspect();
+    const b = inboxBarrier(),
+      held = f.runtime.serial(b.block);
+    await b.entered;
+    const pending = assert.rejects(f.recover());
+    await f.projectChange(first);
+    await f.projectChange(second);
+    b.release();
+    await held;
+    await pending;
+    noRecovered(f);
+  });
+}
+
+test("inbox proof preserves author/source and original message id idempotency", async (t) => {
+  const f = await inboxProofFixture(t);
+  await f.inspect();
+  await f.recover();
+  await f.recover();
+  const received = f.store
+    .snapshot()
+    .messages.filter((m) => m.source?.messageId === "unseen");
+  assert.equal(received.length, 1);
+  assert.equal(received[0].source.actorId, "owner");
+  assert.equal(received[0].source.chatType, "p2p");
+  assert.equal(received[0].source.chatId, "dm");
+});
+
+for (const [label, change] of [
+  [
+    "paused",
+    (p) => {
+      p.status = "paused";
+    },
+  ],
+  [
+    "different app",
+    (p) => {
+      p.appId = "replacement-app";
+    },
+  ],
+  [
+    "different binding",
+    (p) => {
+      p.terminalHandle = "replacement-terminal";
+    },
+  ],
+])
+  test(`inbox proof rejects ${label} after inspection`, async (t) => {
+    const f = await inboxProofFixture(t);
+    await f.inspect();
+    await f.projectChange(change);
+    await assert.rejects(f.recover());
+    noRecovered(f);
+  });
+
+test("inbox proof rechecks source after the anchor get await and cannot use a retired connection", async (t) => {
+  const f = await inboxProofFixture(t),
+    b = inboxBarrier();
+  f.gateGet(b.block);
+  const pending = assert.rejects(f.inspect());
+  await b.entered;
+  await f.projectChange((p) => {
+    p.appId = "changed-app";
+  });
+  b.release();
+  await pending;
+  assert.equal(f.calls.list, 0);
+  noRecovered(f);
+});
+
+test("inbox proof fails closed for unknown/group source and never infers private from outbound", async (t) => {
+  const f = await inboxProofFixture(t);
+  await f.projectChange((p) => {
+    p.allowedChatIds = ["group"];
+  });
+  for (const patch of [
+    { chatType: "group", chatId: "group", mentionedBot: true },
+    { chatType: undefined },
+    { actorId: "foreign" },
+  ]) {
+    await f.store.transact((s) => {
+      const m = s.messages.find((m) => m.source?.messageId === "anchor");
+      Object.assign(m.source, patch);
+      if (m.source.chatType === undefined) delete m.source.chatType;
+    });
+    await assert.rejects(f.inspect(), { code: "SOURCE_UNVERIFIED" });
+  }
+  assert.equal(f.calls.get, 0);
+  assert.equal(f.calls.list, 0);
+  await assert.rejects(f.recover());
+  noRecovered(f);
+});
+
+test("inbox proof rejects anchor identity, listed identity, conflicting types and forged chat args", async (t) => {
+  const f = await inboxProofFixture(t),
+    conn = f.runtime.connections.get(f.id);
+  await assert.rejects(f.inspect({ chatId: "caller-asserted" }), {
+    code: "INVALID_INPUT",
+  });
+  for (const patch of [
+    { chat_id: undefined },
+    { chat_id: "foreign-chat" },
+    { chat_type: "group" },
+    { message_id: "" },
+    { create_time: "NaN" },
+  ]) {
+    f.rows([{ ...f.remote("unseen"), ...patch }]);
+    await assert.rejects(f.inspect());
+    await assert.rejects(f.recover());
+    noRecovered(f);
+  }
+  conn.client.im.message.get = async () => ({
+    code: 0,
+    data: {
+      items: [
+        {
+          ...f.remote("anchor"),
+          sender: { id: "foreign", id_type: "open_id", sender_type: "user" },
+        },
+      ],
+    },
+  });
+  await assert.rejects(f.inspect(), { code: "SOURCE_UNVERIFIED" });
+});
+
+test("inbox proof refuses expired observations, old commands, changed content and oversized input", async (t) => {
+  const f = await inboxProofFixture(t);
+  f.rows([f.remote("unseen", " \n /clear")]);
+  await f.inspect();
+  await assert.rejects(f.recover(), { code: "HISTORICAL_COMMAND" });
+  f.rows([f.remote("unseen", "different text")]);
+  await assert.rejects(f.inspect(), { code: "SOURCE_UNVERIFIED" });
+  await assert.rejects(f.recover());
+  noRecovered(f);
+  f.rows([f.remote("unseen")]);
+  await f.inspect();
+  const time = Date.now();
+  t.mock.method(Date, "now", () => time + 600_100);
+  await assert.rejects(f.recover(), { code: "EXPIRED" });
+  noRecovered(f);
+});
+
+test("inbox proof bounds arguments and remote payloads and sanitizes upstream errors", async (t) => {
+  const f = await inboxProofFixture(t);
+  for (const input of [
+    null,
+    [],
+    {},
+    { id: [] },
+    { id: f.id, since: -1 },
+    { id: f.id, since: 0.5 },
+    { id: f.id, since: Infinity },
+    { id: f.id, since: Date.now() + 60_000 },
+    { id: f.id, pageToken: 7 },
+    { id: f.id, pageToken: "x".repeat(2049) },
+    { id: f.id, pageToken: "a\nb" },
+  ])
+    await assert.rejects(f.handlers.get("inspect-inbox")(input), {
+      code: "INVALID_INPUT",
+    });
+  assert.equal(f.calls.get, 0);
+  for (const input of [
+    null,
+    {},
+    { id: f.id, messageId: {} },
+    { id: f.id, messageId: "unseen", actorId: "owner" },
+  ])
+    await assert.rejects(f.handlers.get("recover-inbox")(input), {
+      code: "INVALID_INPUT",
+    });
+  f.rows(Array.from({ length: 51 }, (_, i) => f.remote(`id-${i}`)));
+  await assert.rejects(f.inspect(), { code: "INVALID_RESPONSE" });
+  f.rows([f.remote("unseen", "x".repeat(50_001))]);
+  await assert.rejects(f.inspect(), { code: "INVALID_RESPONSE" });
+  const conn = f.runtime.connections.get(f.id);
+  conn.client.im.message.list = async () => {
+    throw Object.assign(new Error("fake-secret /fake/private/path"), {
+      code: "fake-secret",
+    });
+  };
+  await assert.rejects(
+    f.inspect(),
+    (error) =>
+      error.code === "UNAVAILABLE" &&
+      !/fake-secret|private\/path/.test(error.message) &&
+      error.cause === undefined,
+  );
+  conn.client.im.message.list = async () => {
+    throw Object.defineProperty({}, "code", {
+      get() {
+        throw Error("fake-secret getter");
+      },
+    });
+  };
+  await assert.rejects(
+    f.inspect(),
+    (error) =>
+      error.code === "UNAVAILABLE" && !error.message.includes("fake-secret"),
+  );
+  noRecovered(f);
+});
+
+test("inbox proof invalidates at the queued Store mutation, preserving rollback and old deliveries", async (t) => {
+  const f = await inboxProofFixture(t);
+  await f.inspect();
+  const before = f.store.snapshot(),
+    b = inboxBarrier();
+  const held = f.store.transact(async (s) => {
+    await b.block();
+    s.projects[0].ownerId = "other";
+  });
+  await b.entered;
+  const back = f.projectChange((p) => {
+    p.ownerId = "owner";
+  });
+  // Observe real Runtime.change enqueue, retaining its actual Store transaction.
+  const originalChange = f.runtime.change.bind(f.runtime);
+  let entered;
+  const queued = new Promise((r) => (entered = r));
+  f.runtime.change = (fn) => {
+    entered();
+    return originalChange(fn);
+  };
+  const pending = assert.rejects(f.recover(), { code: "AUTHORITY_CHANGED" });
+  await queued;
+  b.release();
+  await held;
+  await back;
+  await pending;
+  assert.deepEqual(f.store.snapshot().messages, before.messages);
+  assert.deepEqual(f.store.snapshot().deliveries, before.deliveries);
+  assert.deepEqual(f.store.snapshot().events, before.events);
+});
+
+test("inbox proof is revoked by close while inspection waits without admitting a message", async (t) => {
+  const f = await inboxProofFixture(t),
+    b = inboxBarrier();
+  f.gateList(b.block);
+  const pending = assert.rejects(f.inspect());
+  await b.entered;
+  await f.close();
+  b.release();
+  await pending;
+  noRecovered(f);
+});
+
+test("inbox proof invalidated by a conflicting observation cannot commit after queue wait", async (t) => {
+  const f = await inboxProofFixture(t);
+  await f.inspect();
+  const b = inboxBarrier(),
+    held = f.runtime.serial(b.block);
+  await b.entered;
+  const pending = assert.rejects(f.recover());
+  f.rows([f.remote("unseen", "conflicting edited text")]);
+  await assert.rejects(f.inspect(), { code: "SOURCE_UNVERIFIED" });
+  b.release();
+  await held;
+  await pending;
+  noRecovered(f);
+});
+
+test("inbox proof rejects a retired same-app connection and caller mutation cannot change the author", async (t) => {
+  const f = await inboxProofFixture(t);
+  const inspection = await f.inspect();
+  Object.assign(inspection.items[0], {
+    senderId: "replacement",
+    ownerId: "replacement",
+    appId: "other-app",
+    chatId: "other-chat",
+    chatType: "group",
+    text: "/new",
+  });
+  await f.recover();
+  const received = f.store
+    .snapshot()
+    .messages.find((m) => m.source?.messageId === "unseen");
+  assert.equal(received.source.actorId, "owner");
+  assert.equal(received.source.chatType, "p2p");
+  assert.equal(received.text, "fake recovered text");
+  const c = f.runtime.connections.get(f.id);
+  f.runtime.connections.set(f.id, { ...c });
+  await assert.rejects(f.recover(), { code: "SOURCE_UNVERIFIED" });
+  f.runtime.connections.set(f.id, c);
+});
+
+test("inbox proof never admits old session commands and a repeated original ID cannot resubmit accepted work", async (t) => {
+  const f = await inboxProofFixture(t);
+  const before = f.store.snapshot(),
+    sent = f.sent.length;
+  const commands = ["/new", "/clear", "/owner", "/sessions", "/agents"];
+  f.rows(commands.map((command, i) => f.remote(`old-${i}`, command)));
+  await f.inspect();
+  for (let i = 0; i < commands.length; i++)
+    await assert.rejects(f.recover({ messageId: `old-${i}` }), {
+      code: "HISTORICAL_COMMAND",
+    });
+  assert.deepEqual(f.store.snapshot().deliveries, before.deliveries);
+  assert.equal(f.sent.length, sent);
+  f.rows([f.remote("unseen")]);
+  await f.inspect();
+  await f.recover();
+  const accepted = f.store.snapshot(),
+    submitted = f.sent.length;
+  assert.equal((await f.inspect()).items[0].recorded, true);
+  assert.equal((await f.recover()).status, "duplicate");
+  assert.deepEqual(f.store.snapshot().deliveries, accepted.deliveries);
+  assert.equal(f.sent.length, submitted);
 });

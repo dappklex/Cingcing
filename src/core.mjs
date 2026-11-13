@@ -139,6 +139,7 @@ class Store {
   #state = initial();
   #tail = Promise.resolve();
   #loaded = false;
+  #committed = new Set();
   constructor(file) {
     this.file = text(file, "file");
   }
@@ -167,6 +168,14 @@ class Store {
   snapshot() {
     return clone(this.#state);
   }
+  // Synchronous, post-publication notification, before the transaction resolves.
+  // Observers cannot roll back a fact that is already committed on disk.
+  subscribeCommitted(listener) {
+    if (typeof listener !== "function")
+      throw new TypeError("Listener required");
+    this.#committed.add(listener);
+    return () => this.#committed.delete(listener);
+  }
   async drain() {
     await this.#tail;
   }
@@ -193,6 +202,13 @@ class Store {
         throw error;
       }
       this.#state = clone(draft);
+      for (const listener of this.#committed) {
+        try {
+          Promise.resolve(listener()).catch(() => {});
+        } catch {
+          /* An observer failure cannot change a committed result. */
+        }
+      }
       return clone(result);
     });
   }
