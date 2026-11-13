@@ -1,7 +1,12 @@
 // Private transport for one owned app-server process. No reconnect or replay.
 import { spawn } from "node:child_process";
+import {
+  MAX_FRAME_BYTES,
+  MAX_PROCESS_WIRE_BYTES,
+  isCapacityError,
+} from "./codex-limits.mjs";
 // The complete serialized JSONL frame, including all RPC/item envelopes.
-export const CODEX_FRAME_MAX_BYTES = 1024 * 1024;
+export const CODEX_FRAME_MAX_BYTES = MAX_FRAME_BYTES;
 export const protocolError = (code, outcome = "outcome_unknown") =>
   Object.assign(new Error(`Managed Codex: ${code}`), { code, outcome });
 
@@ -90,10 +95,19 @@ export class CodexStdio {
   #failure;
   #closing;
   #exited;
-  constructor({ executable, cwd, env, timeoutMs, onNotification, onFailure }) {
+  constructor({
+    executable,
+    cwd,
+    env,
+    timeoutMs,
+    onNotification,
+    onFailure,
+    onBytes,
+  }) {
     this.timeoutMs = timeoutMs;
     this.onNotification = onNotification;
     this.onFailure = onFailure;
+    this.onBytes = onBytes;
     this.#child = spawn(executable, ["app-server", "--listen", "stdio://"], {
       cwd,
       env,
@@ -111,13 +125,22 @@ export class CodexStdio {
     // Drain, discard, never print or retain upstream stderr (which may be secret).
     this.#child.stderr.on("data", (chunk) => {
       this.#stderrBytes += chunk.length;
-      if (this.#stderrBytes > 16 * 1024 * 1024) this.fail("stderr_budget");
+      if (this.#stderrBytes > 16 * 1024 * 1024)
+        this.fail("stderr_capacity_exceeded");
     });
   }
   #read(chunk) {
     if (this.#failure) return;
     this.#bytes += chunk.length;
-    if (this.#bytes > 16 * 1024 * 1024) return this.fail("stream_budget");
+    if (this.#bytes > MAX_PROCESS_WIRE_BYTES)
+      return this.fail("stream_capacity_exceeded");
+    try {
+      this.onBytes?.(chunk.length);
+    } catch (error) {
+      return this.fail(
+        isCapacityError(error) ? error.code : "invalid_protocol",
+      );
+    }
     this.#buffer = Buffer.concat([this.#buffer, chunk]);
     while (!this.#failure) {
       const end = this.#buffer.indexOf(10);
@@ -125,7 +148,7 @@ export class CodexStdio {
         (end < 0 && this.#buffer.length > CODEX_FRAME_MAX_BYTES) ||
         end > CODEX_FRAME_MAX_BYTES
       )
-        return this.fail("frame_budget");
+        return this.fail("frame_capacity_exceeded");
       if (end < 0) return;
       const line = this.#buffer.subarray(0, end);
       this.#buffer = this.#buffer.subarray(end + 1);
@@ -169,8 +192,8 @@ export class CodexStdio {
             entry.reject(protocolError("request_rejected"));
           else entry.resolve(value.result);
         }
-      } catch {
-        this.fail("invalid_protocol");
+      } catch (error) {
+        this.fail(isCapacityError(error) ? error.code : "invalid_protocol");
       }
     }
   }
@@ -206,6 +229,14 @@ export class CodexStdio {
   }
   notify(method) {
     this.#write({ method });
+  }
+  readCapacity() {
+    return {
+      usedBytes: this.#bytes,
+      remainingBytes: Math.max(0, MAX_PROCESS_WIRE_BYTES - this.#bytes),
+      wireLimitBytes: MAX_PROCESS_WIRE_BYTES,
+      frameLimitBytes: MAX_FRAME_BYTES,
+    };
   }
   fail(code) {
     if (this.#failure) return;

@@ -285,15 +285,31 @@ test("JOINT actual service isolates child/private/peer/project scopes and reject
 
 test("JOINT actual minted capability expiry and revoke remain failed tools without duplicate turns", async (t) => {
   const f = await fixture(t);
-  for (const mode of ["expiry", "revoke"]) {
+  for (const mode of [
+    "expiry",
+    "revoke",
+    "expiry-during-read",
+    "revoke-during-read",
+  ]) {
+    const duringRead = mode.endsWith("during-read");
     const s = await f.open(
       f.child,
-      { calls: [get(f.own.messageId)] },
+      { calls: [duringRead ? view() : get(f.own.messageId)] },
       { ttlMs: 10 },
     );
-    if (mode === "expiry") f.advance(11);
+    const gate = duringRead ? f.pause() : null;
+    const pending = duringRead ? submit(s) : null;
+    if (gate)
+      await Promise.race([
+        gate.entered,
+        pending.then(() => {
+          throw Error("Read did not enter the service");
+        }),
+      ]);
+    if (mode.startsWith("expiry")) f.advance(11);
     else f.service.revoke(s.token);
-    const result = await submit(s);
+    gate?.release();
+    const result = await (pending ?? submit(s));
     assert.equal(result.status, "completed");
     assert.equal(result.toolCalls[0].status, "failed");
     assert.equal(
@@ -307,6 +323,10 @@ test("JOINT actual minted capability expiry and revoke remain failed tools witho
       1,
     );
     assert.equal(JSON.stringify(result).includes(s.token), false);
+    assert.equal(
+      (await s.results()).some((r) => r.bodies?.length),
+      false,
+    );
   }
 });
 
@@ -399,11 +419,41 @@ test("JOINT four near-limit results plus max final and metadata have finite wire
   const result = await submit(s);
   assert.equal(result.status, "completed", await diag(s, result));
   assert.equal(result.toolCalls.length, 4);
+  assert.ok(result.toolCalls.every((c) => c.status === "completed"));
+  const responses = (await s.http()).filter(
+    (r) => r.rpcMethod === "tools/call",
+  );
+  assert.equal(responses.length, 4);
+  assert.ok(
+    responses.every(
+      (r) => r.status === 200 && r.bytes > MiB - 16 && r.bytes <= MiB,
+    ),
+  );
   assert.equal(Buffer.byteLength(result.text), 128 * 1024);
   const frames = await s.frames(),
     wire = frames.reduce((n, r) => n + r.bytes, 0),
     capacity = s.session.readCapacity();
+  const full = frames.find((r) => r.method === "turn/completed");
+  assert.ok(full.mcpBytes <= 4 * (MiB + 65536));
+  assert.ok(full.otherBytes <= 2 * MiB);
+  assert.ok(full.envelopeBytes <= 128 * 1024);
+  assert.equal(
+    full.bytes - 1,
+    full.mcpBytes + full.otherBytes + full.envelopeBytes,
+  );
+  assert.ok(frames.every((r) => r.bytes - 1 <= 8 * MiB));
   assert.ok(wire < 16 * MiB);
+  t.diagnostic(
+    JSON.stringify({
+      totalWire: wire,
+      fullFrame: full.bytes,
+      mcpItems: full.mcpBytes,
+      otherItems: full.otherBytes,
+      outerEnvelope: full.envelopeBytes,
+      remainingWire: capacity.remainingBytes,
+      turnReservation: capacity.turnReservationBytes,
+    }),
+  );
   assert.equal(capacity.usedBytes, wire);
   assert.equal(capacity.canSubmit, false);
   assert.ok(capacity.remainingBytes < capacity.turnReservationBytes);
@@ -415,6 +465,11 @@ test("JOINT four near-limit results plus max final and metadata have finite wire
     (await s.rpc()).filter((r) => r.method === "turn/start").length,
     1,
   );
+  await s.session.close();
+  const info = JSON.parse(
+    await readFile(join(s.dir, ".joint-process.json"), "utf8"),
+  );
+  assert.throws(() => process.kill(info.pid, 0), { code: "ESRCH" });
 });
 
 test("JOINT shutdown during a real service read cannot return successful tool data", async (t) => {
@@ -422,7 +477,12 @@ test("JOINT shutdown during a real service read cannot return successful tool da
     s = await f.open(f.child, { calls: [view()] }),
     gate = f.pause();
   const pending = submit(s);
-  await gate.entered;
+  await Promise.race([
+    gate.entered,
+    pending.then(() => {
+      throw Error("Read did not enter the service");
+    }),
+  ]);
   await f.service.close();
   gate.release();
   const result = await pending;
@@ -454,4 +514,30 @@ test("JOINT fifth extreme result is a typed turn capacity outcome, not a replay 
     (await s.rpc()).filter((r) => r.method === "turn/start").length,
     1,
   );
+});
+
+test("JOINT other resource extremes retain typed capacity instead of invalid protocol", async (t) => {
+  const f = await fixture(t);
+  await assert.rejects(
+    f.open(f.child, { startupOversized: true }),
+    (e) =>
+      e.code === "frame_capacity_exceeded" && e.outcome === "not_submitted",
+  );
+  for (const [plan, code] of [
+    [{ extraPlanBytes: [1100000, 1100000] }, "non_mcp_turn_capacity_exceeded"],
+    [{ envelopePadding: true }, "turn_envelope_capacity_exceeded"],
+    [{ oversizedFrame: true }, "frame_capacity_exceeded"],
+    [{ turnWireFlood: true }, "turn_wire_capacity_exceeded"],
+  ]) {
+    const s = await f.open(f.child, plan),
+      result = await submit(s);
+    assert.equal(result.status, "outcome_unknown");
+    assert.equal(result.code, code);
+    await assert.rejects(submit(s), (e) => e.outcome === "not_submitted");
+    assert.equal(
+      (await s.rpc()).filter((r) => r.method === "turn/start").length,
+      1,
+    );
+    await s.session.close();
+  }
 });

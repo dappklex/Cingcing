@@ -423,11 +423,7 @@ for (const mode of ["context-large-read", "context-message"]) {
   test(`large bounded SDK context results preserve the session: ${mode}`, async (t) => {
     const f = await fixture(t, mode),
       s = await f.open();
-    for (const text of [
-      "界".repeat(45000),
-      "界".repeat(66666) + "aa",
-      ...(mode === "context-message" ? ['"'.repeat(174000)] : []),
-    ]) {
+    for (const text of ["界".repeat(45000), "界".repeat(66666) + "aa"]) {
       f.state.resultText = text;
       const result = await s.submit([
         { type: "text", text: "Read bounded context unchanged" },
@@ -456,20 +452,37 @@ for (const mode of ["context-large-read", "context-message"]) {
       assert.equal(next.toolCalls[0].status, "completed");
     }
     assert.ok(f.state.maxEnvelope <= 1024 * 1024);
-    if (mode === "context-message") assert.ok(f.state.maxEnvelope > 1040000);
     const trace = await f.trace();
-    assert.equal(
-      trace.filter((r) => r.method === "turn/start").length,
-      mode === "context-message" ? 7 : 6,
-    );
-    assert.equal(
-      f.state.reads + f.state.messages,
-      mode === "context-message" ? 7 : 6,
-    );
+    assert.equal(trace.filter((r) => r.method === "turn/start").length, 6);
+    assert.equal(f.state.reads + f.state.messages, 6);
     assert.equal(
       trace.some((r) => JSON.stringify(r).includes("界")),
       false,
     );
+    if (mode === "context-message") {
+      // Independent boundary scenario, explicitly release the earlier owner;
+      // finite process wire capacity is never evaded by automatic task replay.
+      await s.close();
+      const near = await fixture(t, mode);
+      near.state.resultText = '"'.repeat(174000);
+      const owned = await near.open();
+      assert.equal(
+        (
+          await owned.submit([
+            { type: "text", text: "Independent near-limit input" },
+          ])
+        ).status,
+        "completed",
+      );
+      assert.ok(
+        near.state.maxEnvelope > 1040000 &&
+          near.state.maxEnvelope <= 1024 * 1024,
+      );
+      assert.equal(
+        (await near.trace()).filter((r) => r.method === "turn/start").length,
+        1,
+      );
+    }
   });
 }
 
