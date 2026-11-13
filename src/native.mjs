@@ -655,6 +655,7 @@ async function codexHistory(project, source) {
         {
           id: failureOccurrence(project, source, turn.id),
           category: "provider_error",
+          turnId: turn.id,
           userId: hash("codex-history-user-v1", source.identity, turn.id),
           userText: turn.user.text,
           userTimestamp: turn.user.timestamp,
@@ -886,15 +887,31 @@ export class NativeSessionAdapter {
       );
       const proven =
         stable && historical !== null ? historical.completions : [];
+      const failures = stable && historical !== null ? historical.failures : [];
       const latest = complete
-        ? completions(messages, source, current, lifecycle)
+        ? completions(messages, source, current, lifecycle).filter(
+            (candidate) =>
+              !failures.some((failure) => {
+                // Explicit turn identity outranks the weaker current status.
+                // Without it, equal input/occurrence (or missing occurrence
+                // metadata) cannot disprove a known terminal failure.
+                if (string(lifecycle?.turnId) && string(failure.turnId))
+                  return lifecycle.turnId === failure.turnId;
+                return (
+                  candidate.userText.replace(/\r\n/g, "\n").trim() ===
+                    failure.userText.replace(/\r\n/g, "\n").trim() &&
+                  (!Number.isFinite(candidate.userTimestamp) ||
+                    candidate.userTimestamp === failure.userTimestamp)
+                );
+              }),
+          )
         : [];
       return {
         identity: source.identity,
         sessionAnchor: sessionAnchor(project, source),
         complete,
         pending: scan(messages, source.identity, project.harness),
-        failures: stable && historical !== null ? historical.failures : [],
+        failures,
         completionSupport:
           historical === null ? "current-turn-only" : "codex-rollout-0.167.0",
         // History is additive: a strict historical schema must not remove an

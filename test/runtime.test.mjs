@@ -4833,3 +4833,274 @@ for (const harness of ["codex", "pi"]) {
     );
   });
 }
+
+test("proven failed current turn alerts instead of forwarding its partial final", async (t) => {
+  const f = await nativeFaultFixture(t),
+    p = f.bound,
+    at = f.origin.startedAt;
+  const line = (type, payload, timestamp = at) => ({
+    type,
+    payload,
+    timestamp,
+  });
+  const partial = "fake partial result from failed turn";
+  const rows = [
+    line("session_meta", {
+      id: f.anchor.providerId,
+      session_id: f.anchor.providerId,
+      cwd: p.workspacePath,
+      cli_version: "0.167.0",
+      source: "cli",
+    }),
+    line("event_msg", { type: "task_started", turn_id: "failed-turn" }),
+    line("turn_context", { turn_id: "failed-turn", cwd: p.workspacePath }),
+    line("event_msg", { type: "user_message", message: f.origin.text }),
+    line(
+      "response_item",
+      {
+        type: "message",
+        role: "assistant",
+        phase: "final_answer",
+        content: [{ type: "output_text", text: partial }],
+      },
+      at + 50,
+    ),
+    line(
+      "event_msg",
+      {
+        type: "task_complete",
+        turn_id: "failed-turn",
+        last_agent_message: partial,
+        error: { message: "fake terminal error", codex_error_info: "other" },
+      },
+      at + 100,
+    ),
+  ];
+  await writeFile(
+    f.anchor.transcriptPath,
+    rows.map((r) => JSON.stringify(r)).join("\n") + "\n",
+  );
+  let currentOrigin = f.origin,
+    currentText = partial,
+    currentTurn = "failed-turn";
+  const adapter = new NativeSessionAdapter({
+    call: async (method) => {
+      if (method === "session.tabs.list")
+        return {
+          ok: true,
+          _meta: { runtimeId: "fake-runtime" },
+          result: {
+            worktree: p.worktreeId,
+            tabs: [
+              {
+                type: "terminal",
+                terminal: p.terminalHandle,
+                ptyId: "fake-pty",
+                incarnationId: "fake-inc",
+                status: "ready",
+                parentTabId: "tab",
+                leafId: "leaf",
+                agentStatus: {
+                  terminalHandle: p.terminalHandle,
+                  worktreeId: p.worktreeId,
+                  paneKey: "tab:leaf",
+                  agentType: "codex",
+                  state: "done",
+                  updatedAt: currentOrigin.startedAt + 100,
+                  lastCompletedAssistantMessage: currentText,
+                  providerSession: {
+                    id: f.anchor.providerId,
+                    key: f.anchor.providerKey,
+                    transcriptPath: f.anchor.transcriptPath,
+                    cwd: p.workspacePath,
+                  },
+                },
+              },
+            ],
+          },
+        };
+      return {
+        ok: true,
+        _meta: { runtimeId: "fake-runtime" },
+        result: {
+          hasMore: false,
+          lifecycle: { state: "completed", turnId: currentTurn },
+          messages: [
+            {
+              id: "input",
+              role: "user",
+              timestamp: currentOrigin.startedAt,
+              source: "transcript",
+              transcriptOrder: 0,
+              blocks: [{ type: "text", text: currentOrigin.text }],
+            },
+            {
+              id: "partial",
+              role: "assistant",
+              timestamp: currentOrigin.startedAt + 50,
+              source: "transcript",
+              transcriptOrder: 1,
+              blocks: [{ type: "text", text: currentText }],
+            },
+          ],
+        },
+      };
+    },
+  });
+  const snapshot = await adapter.read(p);
+  assert.equal(snapshot.failures.length, 1);
+  f.runtime.native = {
+    read: async (current) =>
+      f.runtime.sameTarget(p, current)
+        ? adapter.read(current)
+        : nativeSnapshot([]),
+  };
+  const promptsBefore = f.prompts.length;
+  await f.runtime.syncNative();
+  assert.equal(f.prompts.length, promptsBefore);
+  assert.equal(f.sent.length, 1);
+  assert.match(
+    f.sent[0].text,
+    /提供方错误/,
+    "proven failure was replaced by a partial-final success reply",
+  );
+  f.advance(10000);
+  await f.runtime.incoming(
+    "p1",
+    chatEvent("after-fault", "new request after fault", "original-chat"),
+  );
+  currentOrigin = f.store.snapshot().deliveries.at(-1);
+  currentText = "fake later successful final";
+  currentTurn = "success-turn";
+  const later = currentOrigin.startedAt;
+  rows.push(
+    line("event_msg", { type: "task_started", turn_id: currentTurn }, later),
+    line("turn_context", { turn_id: currentTurn, cwd: p.workspacePath }, later),
+    line(
+      "event_msg",
+      { type: "user_message", message: currentOrigin.text },
+      later,
+    ),
+    line(
+      "response_item",
+      {
+        type: "message",
+        role: "assistant",
+        phase: "commentary",
+        content: [{ type: "output_text", text: currentText }],
+      },
+      later + 50,
+    ),
+    line(
+      "event_msg",
+      {
+        type: "task_complete",
+        turn_id: currentTurn,
+        last_agent_message: currentText,
+      },
+      later + 100,
+    ),
+  );
+  await writeFile(
+    f.anchor.transcriptPath,
+    rows.map((r) => JSON.stringify(r)).join("\n") + "\n",
+  );
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, 2);
+  assert.equal(f.sent[1].text, currentText);
+  assert.equal(f.store.snapshot().messages.at(-1).replyTo, currentOrigin.id);
+});
+
+for (const legacy of [false, true]) {
+  test(
+    "queued native alerts honor group revocation: " +
+      (legacy ? "legacy missing chatType" : "explicit group"),
+    async (t) => {
+      const f = await nativeFaultFixture(t);
+      await f.store.transact((s) => {
+        s.projects[0].allowedChatIds = ["legacy-group"];
+        const d = s.deliveries.find((d) => d.id === f.origin.id);
+        d.kind = "decision";
+        d.source.chatId = "legacy-group";
+        d.source.value = {
+          projectId: "p1",
+          decisionId: "legacy-decision",
+          version: 1,
+          choice: "a",
+        };
+        if (legacy) delete d.source.chatType;
+        else d.source.chatType = "group";
+        s.decisions.push({
+          id: "legacy-decision",
+          projectId: "p1",
+          chatId: "legacy-group",
+          status: "resolved",
+          version: 1,
+          choice: "a",
+        });
+      });
+      const connection = f.runtime.connections.get("p1");
+      f.runtime.connections.delete("p1");
+      await f.runtime.syncNative();
+      const alert = f.store.snapshot().messages.at(-1);
+      assert.equal(alert.kind, "native-alert");
+      assert.equal(alert.status, "queued");
+      await f.store.transact((s) => {
+        s.projects[0].allowedChatIds = [];
+      });
+      f.runtime.connections.set("p1", connection);
+      await f.runtime.flush();
+      assert.equal(
+        f.sent.length,
+        0,
+        "native failure alert leaked to a revoked legacy group",
+      );
+      assert.equal(
+        f.store.snapshot().messages.find((m) => m.id === alert.id).status,
+        "cancelled",
+      );
+    },
+  );
+}
+
+test("native alerts require explicit or decision-bound private chat evidence", async (t) => {
+  for (const mode of [
+    "p2p",
+    "decision-p2p",
+    "unknown",
+    "foreign-decision",
+    "mismatched-chat",
+    "invalid-type",
+  ]) {
+    await t.test(mode, async (t) => {
+      const f = await nativeFaultFixture(t);
+      await f.store.transact((s) => {
+        const d = s.deliveries.find((d) => d.id === f.origin.id);
+        if (mode !== "p2p") delete d.source.chatType;
+        if (mode === "invalid-type") d.source.chatType = "future-type";
+        if (
+          ["decision-p2p", "foreign-decision", "mismatched-chat"].includes(mode)
+        ) {
+          d.kind = "decision";
+          d.source.value = { decisionId: "private-decision" };
+          s.decisions.push({
+            id: "private-decision",
+            projectId: mode === "foreign-decision" ? "other-project" : "p1",
+            chatId:
+              mode === "mismatched-chat" ? "another-chat" : d.source.chatId,
+            chatType: "p2p",
+            status: "resolved",
+          });
+        }
+      });
+      await f.runtime.syncNative();
+      const allowed = ["p2p", "decision-p2p"].includes(mode);
+      assert.equal(f.sent.length, allowed ? 1 : 0);
+      assert.equal(
+        f.store.snapshot().messages.filter((m) => m.kind === "native-alert")
+          .length,
+        allowed ? 1 : 0,
+      );
+    });
+  }
+});
