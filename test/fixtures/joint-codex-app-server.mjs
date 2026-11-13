@@ -49,9 +49,37 @@ function check(name, value, root = "base") {
 }
 async function send(value) {
   const frame = JSON.stringify(value);
+  const items = value.params?.turn?.items;
+  const sizes = items?.map((item) => ({
+    type: item.type,
+    bytes: Buffer.byteLength(JSON.stringify(item)),
+  }));
   await record(".joint-frames.jsonl", {
     method: value.method ?? "response",
     bytes: Buffer.byteLength(frame) + 1,
+    ...(sizes
+      ? {
+          mcpBytes: sizes
+            .filter((s) => s.type === "mcpToolCall")
+            .reduce((n, s) => n + s.bytes, 0),
+          otherBytes: sizes
+            .filter((s) => s.type !== "mcpToolCall")
+            .reduce((n, s) => n + s.bytes, 0),
+          envelopeBytes:
+            Buffer.byteLength(
+              JSON.stringify({
+                ...value,
+                params: {
+                  ...value.params,
+                  turn: { ...value.params.turn, items: [] },
+                },
+              }),
+            ) + Math.max(0, items.length - 1),
+        }
+      : {}),
+    ...(value.params?.item
+      ? { itemBytes: Buffer.byteLength(JSON.stringify(value.params.item)) }
+      : {}),
   });
   await new Promise((resolve, reject) =>
     process.stdout.write(frame + "\n", (e) => (e ? reject(e) : resolve())),
@@ -147,6 +175,8 @@ for await (const line of createInterface({ input: process.stdin })) {
       platformFamily: "unix",
       platformOs: "macos",
     };
+    if (JSON.parse(await readFile(".joint-case.json", "utf8")).startupOversized)
+      result.userAgent = "x".repeat(8 * 1024 * 1024);
     check("InitializeResponse", result);
     await send({ id: request.id, result });
   } else if (request.method === "initialized") initialized = true;
@@ -253,6 +283,38 @@ for await (const line of createInterface({ input: process.stdin })) {
       items = [];
     await send({ id: request.id, result: { turn: turn(id) } });
     await notify("turn/started", { threadId: "joint-thread", turn: turn(id) });
+    if (plan.oversizedFrame) {
+      await notify("thread/status/changed", {
+        threadId: "joint-thread",
+        status: { type: "active", activeFlags: [] },
+        padding: "x".repeat(8 * 1024 * 1024),
+      });
+      continue;
+    }
+    if (plan.turnWireFlood) {
+      for (let i = 0; i < 150; i++)
+        await notify("thread/status/changed", {
+          threadId: "joint-thread",
+          status: { type: "active", activeFlags: [] },
+          padding: "x".repeat(100000),
+        });
+    }
+    for (const [i, size] of (plan.extraPlanBytes ?? []).entries()) {
+      const item = { type: "plan", id: "plan-" + i, text: "x".repeat(size) };
+      await notify("item/started", {
+        threadId: "joint-thread",
+        turnId: id,
+        item,
+        startedAtMs: 1000,
+      });
+      await notify("item/completed", {
+        threadId: "joint-thread",
+        turnId: id,
+        item,
+        completedAtMs: 2000,
+      });
+      items.push(item);
+    }
     for (const [i, call] of (plan.calls ?? []).entries()) {
       const prefix = plan.escapeIds ? "\u0001" : "i";
       const suffix = `${count}-${i}`;
@@ -338,6 +400,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       threadId: "joint-thread",
       turn: turn(id, "completed", items),
     };
+    if (plan.envelopePadding) done.turn.padding = "x".repeat(129 * 1024);
     check("TurnCompletedNotification", done);
     await notify("turn/completed", done);
   } else throw Error("joint unexpected client method");

@@ -8,6 +8,16 @@ import {
   probeCodexVersion,
 } from "./codex-stdio.mjs";
 import { contextMcpGuard } from "./codex-context-mcp.mjs";
+import {
+  MAX_MCP_ITEM_BYTES,
+  MAX_MCP_TURN_BYTES,
+  MAX_OTHER_TURN_BYTES,
+  MAX_TURN_ENVELOPE_BYTES,
+  MAX_TURN_WIRE_BYTES,
+  MAX_OBSERVED_ITEMS,
+  serializedBytes,
+  isCapacityError,
+} from "./codex-limits.mjs";
 const object = (v) => v && typeof v === "object" && !Array.isArray(v);
 const string = (v, max = 4096) =>
   typeof v === "string" &&
@@ -167,6 +177,8 @@ export async function openCodexSession(options) {
       .catch(() => {});
   };
   const checkItem = (item) => {
+    if (typeof item?.id === "string" && Buffer.byteLength(item.id) > 4096)
+      throw protocolError("item_capacity_exceeded");
     if (
       !object(item) ||
       !string(item.id) ||
@@ -187,6 +199,24 @@ export async function openCodexSession(options) {
     )
       throw protocolError("invalid_item");
   };
+  const itemBudget = (type, previous, size) => {
+    const category = type === "mcpToolCall" ? "mcpBytes" : "otherBytes";
+    const nextSize = Math.max(previous?.bytes ?? 0, size);
+    if (type === "mcpToolCall" && nextSize > MAX_MCP_ITEM_BYTES)
+      throw protocolError("mcp_item_capacity_exceeded");
+    const nextTotal = active[category] + nextSize - (previous?.bytes ?? 0);
+    if (
+      nextTotal >
+      (type === "mcpToolCall" ? MAX_MCP_TURN_BYTES : MAX_OTHER_TURN_BYTES)
+    )
+      throw protocolError(
+        type === "mcpToolCall"
+          ? "mcp_turn_capacity_exceeded"
+          : "non_mcp_turn_capacity_exceeded",
+      );
+    active[category] = nextTotal;
+    return nextSize;
+  };
   // Retain identity/lifecycle for every observed item, independently of final
   // text and MCP outcome storage. No plan/user/reasoning/commentary body stays here.
   const observeItem = (item, stage) => {
@@ -199,9 +229,9 @@ export async function openCodexSession(options) {
           previous.phase !== item.phase))
     )
       throw protocolError("conflicting_item_identity");
-    if (!previous && active.observed.size >= 128)
-      throw protocolError("item_budget");
-    if (stage === "started" && previous)
+    if (!previous && active.observed.size >= MAX_OBSERVED_ITEMS)
+      throw protocolError("item_capacity_exceeded");
+    if (stage === "started" && previous && previous.lifecycle !== "snapshot")
       throw protocolError("invalid_item_start");
     if (stage === "completed" && previous?.lifecycle === "completed")
       throw protocolError("invalid_item_completion");
@@ -211,9 +241,18 @@ export async function openCodexSession(options) {
       previous?.lifecycle !== "completed"
     )
       throw protocolError("incomplete_tool");
+    const bytes = itemBudget(item.type, previous, serializedBytes(item));
+    const baseBytes =
+      previous?.baseBytes ??
+      serializedBytes(
+        item.type === "agentMessage" ? { ...item, text: "" } : item,
+      );
     active.observed.set(item.id, {
       type: item.type,
       phase: item.type === "agentMessage" ? item.phase : null,
+      bytes,
+      baseBytes,
+      deltaBytes: previous?.deltaBytes ?? 0,
       lifecycle:
         stage === "snapshot"
           ? (previous?.lifecycle ?? "snapshot")
@@ -222,7 +261,7 @@ export async function openCodexSession(options) {
             : stage,
     });
   };
-  const observeDelta = (id, type) => {
+  const observeDelta = (id, type, text) => {
     const previous = active.observed.get(id);
     if (
       !previous ||
@@ -230,7 +269,26 @@ export async function openCodexSession(options) {
       !["started", "streaming"].includes(previous.lifecycle)
     )
       throw protocolError("invalid_item_delta");
+    const deltaBytes = previous.deltaBytes + serializedBytes(text);
+    const bytes = itemBudget(type, previous, previous.baseBytes + deltaBytes);
+    previous.bytes = bytes;
+    previous.deltaBytes = deltaBytes;
     previous.lifecycle = "streaming";
+  };
+  const checkEnvelope = (method, params) => {
+    const envelope = { ...params };
+    if (object(params?.turn)) envelope.turn = { ...params.turn, items: [] };
+    if (Object.hasOwn(envelope, "item")) envelope.item = null;
+    if (Object.hasOwn(envelope, "delta")) envelope.delta = "";
+    if (method === "item/mcpToolCall/progress") envelope.message = "";
+    const separators = Array.isArray(params?.turn?.items)
+      ? Math.max(0, params.turn.items.length - 1)
+      : 0;
+    if (
+      serializedBytes({ method, params: envelope }) + separators >
+      MAX_TURN_ENVELOPE_BYTES
+    )
+      throw protocolError("turn_envelope_capacity_exceeded");
   };
   const checkTerminalItems = (turn) => {
     const terminalItems = new Map();
@@ -287,21 +345,20 @@ export async function openCodexSession(options) {
     for (const item of items) {
       checkItem(item);
       if (item.type === "agentMessage" && item.phase === "final_answer") {
-        if (
-          typeof item.text !== "string" ||
-          !item.text.isWellFormed() ||
-          Buffer.byteLength(item.text) > 128 * 1024
-        )
-          throw protocolError("output_budget");
+        if (typeof item.text !== "string" || !item.text.isWellFormed())
+          throw protocolError("invalid_item");
+        if (Buffer.byteLength(item.text) > 128 * 1024)
+          throw protocolError("final_capacity_exceeded");
         texts.push(item.text);
       }
     }
     const text = texts.join("\n");
     if (Buffer.byteLength(text) > 128 * 1024)
-      throw protocolError("output_budget");
+      throw protocolError("final_capacity_exceeded");
     return text;
   };
   const notification = ({ method, params }) => {
+    if (active) checkEnvelope(method, params);
     if (method === "mcpServer/startupStatus/updated") {
       if (!context || ++startupEvents > 32)
         throw protocolError("unsupported_event");
@@ -369,6 +426,10 @@ export async function openCodexSession(options) {
       )
         throw protocolError("invalid_turn_start");
       active.started = true;
+      for (const item of params.turn.items) {
+        checkItem(item);
+        observeItem(item, "snapshot");
+      }
       publish({ status: "running", threadId, turnId: active.id });
     } else if (method === "turn/completed") {
       const turn = params.turn;
@@ -389,7 +450,7 @@ export async function openCodexSession(options) {
     } else if (method === "item/agentMessage/delta") {
       if (!string(params.itemId) || typeof params.delta !== "string")
         throw protocolError("invalid_item");
-      observeDelta(params.itemId, "agentMessage");
+      observeDelta(params.itemId, "agentMessage", params.delta);
     } else if (method === "item/mcpToolCall/progress") {
       if (
         !string(params.itemId) ||
@@ -397,7 +458,7 @@ export async function openCodexSession(options) {
         active.calls.get(params.itemId)?.status !== "inProgress"
       )
         throw protocolError("invalid_tool_progress");
-      observeDelta(params.itemId, "mcpToolCall");
+      observeDelta(params.itemId, "mcpToolCall", params.message);
     } else {
       checkItem(params.item);
       const item = params.item;
@@ -430,7 +491,7 @@ export async function openCodexSession(options) {
           throw protocolError("invalid_item");
         active.finalBytes += Buffer.byteLength(item.text);
         if (active.finalBytes > 128 * 1024 || active.items.size >= 128)
-          throw protocolError("output_budget");
+          throw protocolError("final_capacity_exceeded");
         active.items.set(item.id, {
           type: item.type,
           id: item.id,
@@ -472,6 +533,13 @@ export async function openCodexSession(options) {
       timeoutMs: requestTimeoutMs,
       onNotification: notification,
       onFailure: fail,
+      onBytes: (bytes) => {
+        if (active) {
+          active.wireBytes += bytes;
+          if (active.wireBytes > MAX_TURN_WIRE_BYTES)
+            throw protocolError("turn_wire_capacity_exceeded");
+        }
+      },
     });
     const initialized = await transport.request("initialize", {
       clientInfo: {
@@ -545,7 +613,8 @@ export async function openCodexSession(options) {
       throw protocolError("close_unconfirmed");
     await close();
     throw protocolError(
-      ["unsupported_version", "version_probe_failed"].includes(error.code)
+      isCapacityError(error) ||
+        ["unsupported_version", "version_probe_failed"].includes(error.code)
         ? error.code
         : "open_failed",
       "not_submitted",
@@ -560,6 +629,23 @@ export async function openCodexSession(options) {
       resume: false,
     }),
     readTurn: () => structuredClone(state),
+    readCapacity() {
+      const capacity = transport.readCapacity();
+      return {
+        ...capacity,
+        turnReservationBytes: MAX_TURN_WIRE_BYTES,
+        usedTurns: turnIds.size,
+        turnLimit: 1024,
+        canSubmit:
+          !active &&
+          !failure &&
+          !closing &&
+          turnIds.size < 1024 &&
+          capacity.remainingBytes >= MAX_TURN_WIRE_BYTES,
+        rotationRequired:
+          capacity.remainingBytes < MAX_TURN_WIRE_BYTES || turnIds.size >= 1024,
+      };
+    },
     subscribe(fn) {
       if (typeof fn !== "function")
         throw protocolError("invalid_listener", "not_submitted");
@@ -573,6 +659,10 @@ export async function openCodexSession(options) {
         );
       if (active)
         return Promise.reject(protocolError("session_busy", "not_submitted"));
+      if (transport.readCapacity().remainingBytes < MAX_TURN_WIRE_BYTES)
+        return Promise.reject(
+          protocolError("session_capacity", "not_submitted"),
+        );
       if (turnIds.size >= 1024)
         return Promise.reject(
           protocolError("session_capacity", "not_submitted"),
@@ -592,6 +682,9 @@ export async function openCodexSession(options) {
           items: new Map(),
           calls: new Map(),
           observed: new Map(),
+          mcpBytes: 0,
+          otherBytes: 0,
+          wireBytes: 0,
           finalBytes: 0,
           timer: setTimeout(
             () => transport.fail("turn_timeout"),
@@ -611,11 +704,30 @@ export async function openCodexSession(options) {
             return transport.fail("invalid_turn_ack");
           turnIds.add(response.turn.id);
           active.id = response.turn.id;
+          if (
+            serializedBytes({
+              ...response,
+              turn: { ...response.turn, items: [] },
+            }) > MAX_TURN_ENVELOPE_BYTES
+          )
+            return transport.fail("turn_envelope_capacity_exceeded");
+          try {
+            for (const item of response.turn.items) {
+              checkItem(item);
+              observeItem(item, "snapshot");
+            }
+          } catch (error) {
+            return transport.fail(
+              isCapacityError(error) ? error.code : "invalid_turn_ack",
+            );
+          }
           publish({ status: "accepted", threadId, turnId: active.id });
           try {
             for (const event of early.splice(0)) notification(event);
-          } catch {
-            transport.fail("invalid_protocol");
+          } catch (error) {
+            transport.fail(
+              isCapacityError(error) ? error.code : "invalid_protocol",
+            );
           }
         },
         () => transport.fail("turn_submission_unknown"),

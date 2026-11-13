@@ -2,7 +2,8 @@
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import { contextToolDefinitions } from "./context-tools.mjs";
-import { protocolError, CODEX_FRAME_MAX_BYTES } from "./codex-stdio.mjs";
+import { protocolError } from "./codex-stdio.mjs";
+import { MAX_MCP_ITEM_BYTES, serializedBytes } from "./codex-limits.mjs";
 const SERVER = "cingcing_context",
   ENV = "CINGCING_CONTEXT_CAP_TOKEN";
 const object = (v) => v && typeof v === "object" && !Array.isArray(v);
@@ -149,6 +150,8 @@ export function contextMcpGuard(descriptor, cwd) {
       return params.threadId;
     },
     call(item) {
+      if (serializedBytes(item) > MAX_MCP_ITEM_BYTES)
+        throw protocolError("mcp_item_capacity_exceeded");
       if (
         !object(item) ||
         item.type !== "mcpToolCall" ||
@@ -180,14 +183,6 @@ export function contextMcpGuard(descriptor, cwd) {
           (!object(item.error) || typeof item.error.message !== "string")) ||
           (item.result !== null &&
             (!object(item.result) || !Array.isArray(item.result.content))))
-      )
-        deny();
-      if (
-        // Context maxBytes bounds the source view. MCP carries that view twice
-        // (structuredContent and JSON text); its enclosing RPC frame is the cap.
-        Buffer.byteLength(
-          JSON.stringify([item.arguments, item.result, item.error]),
-        ) > CODEX_FRAME_MAX_BYTES
       )
         deny();
       return {
