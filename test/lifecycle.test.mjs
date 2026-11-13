@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join, isAbsolute } from "node:path";
 import { Store, createProject } from "../src/core.mjs";
 import { Lifecycle } from "../src/lifecycle.mjs";
+import { panelSnapshot } from "../src/panel-snapshot.mjs";
+import { Runtime } from "../src/runtime.mjs";
 const deferred = () => {
   let resolve, reject;
   const promise = new Promise((a, b) => {
@@ -25,14 +27,33 @@ async function fixture(t, overrides = {}) {
   const store = new Store(join(baseDir, "state.json"));
   await store.load();
   const calls = { bind: [], send: [], provision: [] };
+  const secrets = new Map();
   const runtime = {
     store,
+    secrets: {
+      get: async (key) => secrets.get(key),
+      set: async (key, value) => {
+        secrets.set(key, value);
+      },
+    },
     async change(fn) {
       return store.transact(fn);
     },
     async bind(input) {
       calls.bind.push(input);
-      return input;
+      await store.transact((s) =>
+        s.deliveries.push({
+          id: "initial-bootstrap",
+          projectId: input.id,
+          kind: "bootstrap",
+          status: "turn_started",
+        }),
+      );
+      return {
+        ...input,
+        connectionStatus: "connected",
+        bootstrapStatus: "delivered",
+      };
     },
     async agentAction(...args) {
       calls.send.push(args);
@@ -51,7 +72,7 @@ async function fixture(t, overrides = {}) {
     ...overrides,
   });
   t.after(() => lifecycle.close());
-  return { baseDir, store, calls, runtime, lifecycle };
+  return { baseDir, store, calls, runtime, lifecycle, secrets };
 }
 const existing = {
   name: "Existing project",
@@ -91,6 +112,7 @@ test("start returns promptly, persists authorization URL, then binds with per-ap
   });
   assert.equal(result.status, "authorizing");
   assert.equal(f.calls.bind.length, 0);
+  await eventually(() => typeof onUrl === "function");
   await onUrl("https://open.feishu.cn/authorize");
   assert.equal(
     f.store.snapshot().onboardings[0].url,
@@ -179,6 +201,7 @@ test("archiving source during registration prevents URL notification and binding
   await f.runtime.change((s) => {
     s.projects[0].status = "archived";
   });
+  await eventually(() => typeof onUrl === "function");
   await onUrl("https://open.feishu.cn/authorize");
   gate.resolve(credentials);
   await f.lifecycle.jobs.get(result.id);
@@ -244,7 +267,9 @@ test("late registration callbacks cannot notify or bind after cancellation", asy
     },
   });
   const result = await f.lifecycle.start(existing);
+  await eventually(() => typeof onUrl === "function");
   await f.lifecycle.cancel(result.id);
+  await eventually(() => typeof onUrl === "function");
   await onUrl("https://open.feishu.cn/authorize");
   gate.resolve(credentials);
   await new Promise((resolve) => setImmediate(resolve));
@@ -303,6 +328,7 @@ test("authorization stores actual expiry and distinguishes expired and denied re
     },
   });
   const result = await f.lifecycle.start(existing);
+  await eventually(() => typeof onUrl === "function");
   await onUrl("https://open.feishu.cn/authorize", { expireIn: 900 });
   assert.equal(
     f.store.snapshot().onboardings[0].authorizationExpiresAt,
@@ -341,4 +367,493 @@ test("unsupported harnesses and new Claude provisioning reject before registrati
   assert.equal(registrations, 0);
   assert.equal(f.store.snapshot().onboardings?.length ?? 0, 0);
   assert.equal(f.calls.provision.length, 0);
+});
+
+for (const [
+  name,
+  connectionStatus,
+  bootstrapStatus,
+  deliveryStatus,
+  expected,
+] of [
+  ["connection error", "error", "queued", "queued", "connection_failed"],
+  [
+    "bootstrap failure",
+    "connected",
+    "failed",
+    "blocked",
+    "initialization_failed",
+  ],
+  ["queued bootstrap", "connected", "queued", "queued", "verifying"],
+  [
+    "accepted input only",
+    "connected",
+    "delivered",
+    "input_accepted",
+    "verifying",
+  ],
+]) {
+  test(`${name} cannot be reported as completed initialization`, async (t) => {
+    const f = await fixture(t);
+    f.runtime.bind = async (input) => {
+      await f.store.transact((s) =>
+        s.deliveries.push({
+          id: "bootstrap",
+          projectId: input.id,
+          kind: "bootstrap",
+          status: deliveryStatus,
+        }),
+      );
+      return { ...input, connectionStatus, bootstrapStatus };
+    };
+    const { id } = await f.lifecycle.start(existing);
+    await f.lifecycle.jobs.get(id);
+    const row = f.store.snapshot().onboardings[0];
+    assert.equal(row.status, expected);
+    assert.equal(row.projectId, id);
+    assert.equal(row.resourcesCreated, true);
+    assert.equal(row.readiness.trial, "unverified");
+    assert.equal(row.readiness.initialization, deliveryStatus);
+    assert.ok(
+      !JSON.stringify(f.store.snapshot()).includes(credentials.appSecret),
+    );
+  });
+}
+
+test("confirmed turn start completes resource creation but leaves trial checks visible", async (t) => {
+  const f = await fixture(t);
+  f.runtime.bind = async (input) => {
+    await f.store.transact((s) =>
+      s.deliveries.push({
+        id: "bootstrap",
+        projectId: input.id,
+        kind: "bootstrap",
+        status: "turn_started",
+      }),
+    );
+    return {
+      ...input,
+      connectionStatus: "connected",
+      bootstrapStatus: "delivered",
+    };
+  };
+  const { id } = await f.lifecycle.start(existing);
+  await f.lifecycle.jobs.get(id);
+  const row = f.store.snapshot().onboardings[0];
+  assert.equal(row.status, "complete");
+  assert.equal(row.readiness.initialization, "turn_started");
+  assert.equal(row.readiness.trial, "unverified");
+  const view = panelSnapshot(f.store.snapshot()).onboardings[0];
+  assert.equal(view.status, "complete");
+  assert.equal(view.readiness.trial, "unverified");
+});
+
+test("legacy complete is reprojected from current evidence without trusting the delivered label", () => {
+  const state = {
+    projects: [
+      {
+        id: "legacy",
+        status: "active",
+        connectionStatus: "connected",
+        bootstrapStatus: "delivered",
+      },
+    ],
+    onboardings: [
+      { id: "legacy", projectId: "legacy", name: "Legacy", status: "complete" },
+    ],
+    deliveries: [],
+  };
+  assert.equal(panelSnapshot(state).onboardings[0].status, "verifying");
+  state.deliveries.push({
+    id: "b",
+    projectId: "legacy",
+    kind: "bootstrap",
+    status: "turn_started",
+  });
+  assert.equal(panelSnapshot(state).onboardings[0].status, "complete");
+  state.projects[0].connectionStatus = "error";
+  assert.equal(panelSnapshot(state).onboardings[0].status, "connection_failed");
+  assert.equal(state.onboardings[0].status, "complete");
+});
+
+test("registration credentials and app/owner checkpoint are saved before provision", async (t) => {
+  const f = await fixture(t);
+  let atProvision;
+  f.lifecycle.provision = async () => {
+    const row = f.store.snapshot().onboardings[0];
+    atProvision = {
+      registration: row.registration,
+      secret: f.secrets.get(row.registration?.credentialRef),
+    };
+    return { worktreeId: "new-worktree", terminalHandle: "new-terminal" };
+  };
+  const { id } = await f.lifecycle.start({
+    name: "Checkpoint",
+    brief: "Synthetic",
+  });
+  await f.lifecycle.jobs.get(id);
+  assert.equal(atProvision.registration.appId, "new-app");
+  assert.equal(atProvision.registration.ownerId, "new-app-owner");
+  assert.equal(atProvision.registration.credentialStatus, "saved");
+  assert.equal(atProvision.secret, credentials.appSecret);
+  assert.ok(
+    !JSON.stringify(f.store.snapshot()).includes(credentials.appSecret),
+  );
+  assert.ok(
+    !JSON.stringify(panelSnapshot(f.store.snapshot())).includes(
+      credentials.appSecret,
+    ),
+  );
+});
+
+test("secret storage failure retains resource identity and prevents workspace/provision/bind", async (t) => {
+  const f = await fixture(t);
+  f.runtime.secrets.set = async () => {
+    throw new Error(credentials.appSecret);
+  };
+  const { id } = await f.lifecycle.start({
+    name: "Secret failure",
+    brief: "Synthetic",
+  });
+  await f.lifecycle.jobs.get(id);
+  const row = f.store.snapshot().onboardings[0];
+  assert.equal(row.status, "failed");
+  assert.equal(row.registration.appId, "new-app");
+  assert.equal(row.registration.credentialStatus, "failed");
+  assert.equal(row.workspacePath, undefined);
+  assert.equal(f.calls.provision.length, 0);
+  assert.equal(f.calls.bind.length, 0);
+  assert.ok(
+    !JSON.stringify(f.store.snapshot()).includes(credentials.appSecret),
+  );
+});
+
+test("provision failure and reload retain credential reference and never recreate confirmed resources", async (t) => {
+  const f = await fixture(t);
+  f.lifecycle.provision = async () => {
+    throw new Error("uncertain launch");
+  };
+  const input = { name: "Retained resources", brief: "Synthetic" };
+  const { id } = await f.lifecycle.start(input);
+  await f.lifecycle.jobs.get(id);
+  const reloaded = new Store(f.store.file);
+  await reloaded.load();
+  const row = reloaded.snapshot().onboardings[0];
+  assert.equal(row.status, "failed");
+  assert.equal(row.registration.appId, "new-app");
+  assert.equal(
+    await f.runtime.secrets.get(row.registration.credentialRef),
+    credentials.appSecret,
+  );
+  assert.equal(row.provisionStatus, "unconfirmed");
+  assert.ok((await stat(row.workspacePath)).isDirectory());
+  let registrations = 0;
+  const restarted = new Lifecycle({
+    runtime: {
+      ...f.runtime,
+      store: reloaded,
+      change: (fn) => reloaded.transact(fn),
+    },
+    baseDir: f.baseDir,
+    registerBot: async () => {
+      registrations++;
+      return credentials;
+    },
+  });
+  await assert.rejects(restarted.start(input), /资源/);
+  assert.equal(registrations, 0);
+  await restarted.close();
+});
+
+async function eventually(check) {
+  for (let i = 0; i < 200; i++) {
+    if (check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.ok(check(), "confirmed resources should become durably visible");
+}
+
+test("late registration after cancellation checkpoints resources without reactivating work", async (t) => {
+  const gate = deferred(),
+    entered = deferred();
+  const f = await fixture(t, {
+    registerBot: async () => {
+      entered.resolve();
+      return gate.promise;
+    },
+  });
+  const { id } = await f.lifecycle.start(existing);
+  await entered.promise;
+  await f.lifecycle.cancel(id);
+  gate.resolve(credentials);
+  await eventually(
+    () =>
+      f.store.snapshot().onboardings[0].registration?.credentialStatus ===
+      "saved",
+  );
+  const row = f.store.snapshot().onboardings[0];
+  assert.equal(row.status, "cancelled");
+  assert.equal(row.registration.appId, "new-app");
+  assert.equal(
+    f.secrets.get(row.registration.credentialRef),
+    credentials.appSecret,
+  );
+  assert.equal(f.calls.bind.length, 0);
+  assert.equal(f.calls.provision.length, 0);
+  await assert.rejects(f.lifecycle.start(existing), /资源/);
+});
+
+test("late provision after cancellation retains exact session identity without binding or relaunch", async (t) => {
+  const gate = deferred(),
+    entered = deferred();
+  const f = await fixture(t, {
+    provision: async () => {
+      entered.resolve();
+      return gate.promise;
+    },
+  });
+  const { id } = await f.lifecycle.start({
+    name: "Late session",
+    brief: "Synthetic",
+  });
+  await entered.promise;
+  await f.lifecycle.cancel(id);
+  gate.resolve({
+    worktreeId: "late-worktree",
+    terminalHandle: "late-terminal",
+  });
+  await eventually(
+    () => f.store.snapshot().onboardings[0].terminalHandle === "late-terminal",
+  );
+  const row = f.store.snapshot().onboardings[0];
+  assert.equal(row.status, "cancelled");
+  assert.equal(row.provisionStatus, "confirmed");
+  assert.equal(row.worktreeId, "late-worktree");
+  assert.equal(f.calls.bind.length, 0);
+});
+
+test("cancelling while credentials save preserves the later checkpoint without binding", async (t) => {
+  const gate = deferred(),
+    entered = deferred();
+  const f = await fixture(t);
+  f.runtime.secrets.set = async (key, value) => {
+    f.secrets.set(key, value);
+    entered.resolve();
+    await gate.promise;
+  };
+  const { id } = await f.lifecycle.start(existing);
+  await entered.promise;
+  await f.lifecycle.cancel(id);
+  gate.resolve();
+  await eventually(
+    () =>
+      f.store.snapshot().onboardings[0].registration?.credentialStatus ===
+      "saved",
+  );
+  const row = f.store.snapshot().onboardings[0];
+  assert.equal(row.status, "cancelled");
+  assert.equal(row.resourceReviewNeeded, true);
+  assert.equal(f.calls.bind.length, 0);
+  assert.equal(
+    f.secrets.get(row.registration.credentialRef),
+    credentials.appSecret,
+  );
+});
+
+test("close retains a late registration checkpoint without starting a workspace", async (t) => {
+  const gate = deferred(),
+    entered = deferred();
+  const f = await fixture(t, {
+    registerBot: async () => {
+      entered.resolve();
+      return gate.promise;
+    },
+  });
+  const { id } = await f.lifecycle.start({
+    name: "Late close",
+    brief: "Synthetic",
+  });
+  await entered.promise;
+  await f.lifecycle.close();
+  gate.resolve(credentials);
+  await eventually(
+    () =>
+      f.store.snapshot().onboardings[0].registration?.credentialStatus ===
+      "saved",
+  );
+  const row = f.store.snapshot().onboardings[0];
+  assert.equal(row.status, "cancelled");
+  assert.equal(row.workspacePath, undefined);
+  assert.equal(f.calls.bind.length, 0);
+  assert.equal(f.calls.provision.length, 0);
+});
+
+test("a bind completing during cancellation retains the project and truthful initialization evidence", async (t) => {
+  const gate = deferred(),
+    entered = deferred();
+  const f = await fixture(t);
+  f.runtime.bind = async (input) => {
+    entered.resolve();
+    await gate.promise;
+    return {
+      ...input,
+      connectionStatus: "connected",
+      bootstrapStatus: "queued",
+    };
+  };
+  const { id } = await f.lifecycle.start(existing);
+  await entered.promise;
+  const cancelled = f.lifecycle.cancel(id);
+  gate.resolve();
+  await cancelled;
+  const row = f.store.snapshot().onboardings[0];
+  assert.equal(row.status, "verifying");
+  assert.equal(row.projectId, id);
+  assert.equal(row.cancelRequested, true);
+  assert.equal(row.resourcesCreated, true);
+  assert.equal(row.readiness.trial, "unverified");
+});
+
+test("an unresolved cancelled registration cannot be retried as a new app", async (t) => {
+  const gate = deferred(),
+    entered = deferred();
+  let registrations = 0;
+  const f = await fixture(t, {
+    registerBot: async () => {
+      registrations++;
+      entered.resolve();
+      return gate.promise;
+    },
+  });
+  const { id } = await f.lifecycle.start(existing);
+  await entered.promise;
+  await f.lifecycle.cancel(id);
+  assert.equal(
+    f.store.snapshot().onboardings[0].registrationStatus,
+    "unconfirmed",
+  );
+  await assert.rejects(f.lifecycle.start(existing), /资源|核对/);
+  assert.equal(registrations, 1);
+  gate.resolve(credentials);
+  await eventually(
+    () =>
+      f.store.snapshot().onboardings[0].registration?.credentialStatus ===
+      "saved",
+  );
+});
+
+test("recovery of an interrupted provision retains its confirmed app and never auto-runs external steps", async (t) => {
+  const gate = deferred(),
+    entered = deferred();
+  const f = await fixture(t, {
+    provision: async () => {
+      entered.resolve();
+      return gate.promise;
+    },
+  });
+  const input = { name: "Crash checkpoint", brief: "Synthetic" };
+  await f.lifecycle.start(input);
+  await entered.promise;
+  const copy = new Store(join(f.baseDir, "recovered.json"));
+  await copy.load();
+  await copy.transact((s) => Object.assign(s, f.store.snapshot()));
+  let calls = 0;
+  const runtime = new Runtime({
+    store: copy,
+    secrets: f.runtime.secrets,
+    orca: {
+      provision: async () => {
+        calls++;
+      },
+    },
+  });
+  await runtime.recover();
+  const restarted = new Lifecycle({
+    runtime,
+    baseDir: f.baseDir,
+    registerBot: async () => {
+      calls++;
+      return credentials;
+    },
+  });
+  const row = copy.snapshot().onboardings[0];
+  assert.equal(row.status, "interrupted");
+  assert.equal(row.provisionStatus, "unconfirmed");
+  assert.equal(row.registration.appId, "new-app");
+  assert.equal(
+    await runtime.secrets.get(row.registration.credentialRef),
+    credentials.appSecret,
+  );
+  await assert.rejects(restarted.start(input), /资源|核对/);
+  assert.equal(calls, 0);
+  await restarted.close();
+});
+
+test("a bind throwing after project persistence retains the created project without exposing the error", async (t) => {
+  const f = await fixture(t);
+  f.runtime.bind = async (input) => {
+    const { appSecret, ...details } = input;
+    await f.store.transact((s) => s.projects.push(createProject(details)));
+    throw new Error(appSecret);
+  };
+  const { id } = await f.lifecycle.start(existing);
+  await f.lifecycle.jobs.get(id);
+  const row = f.store.snapshot().onboardings[0];
+  assert.equal(row.status, "failed");
+  assert.equal(row.projectId, id);
+  assert.equal(row.resourcesCreated, true);
+  assert.ok(
+    !JSON.stringify(f.store.snapshot()).includes(credentials.appSecret),
+  );
+  await assert.rejects(f.lifecycle.start(existing), /资源/);
+});
+
+test("credential checkpoint preserves secret bytes rather than trimming a validated value", async (t) => {
+  const appSecret = "  FAKE-CREDENTIAL-WITH-SPACE  ";
+  const f = await fixture(t, {
+    registerBot: async () => ({ ...credentials, appSecret }),
+  });
+  const { id } = await f.lifecycle.start(existing);
+  await f.lifecycle.jobs.get(id);
+  const row = f.store.snapshot().onboardings[0];
+  assert.equal(
+    await f.runtime.secrets.get(row.registration.credentialRef),
+    appSecret,
+  );
+  assert.equal(f.calls.bind[0].appSecret, appSecret);
+  assert.ok(!JSON.stringify(f.store.snapshot()).includes(appSecret));
+});
+
+test("an explicitly archived bound project does not permanently reserve its name", async (t) => {
+  const f = await fixture(t);
+  await f.store.transact((s) => {
+    s.projects.push(
+      createProject({
+        ...existing,
+        id: "old",
+        status: "archived",
+        appId: "old-app",
+        ownerId: "old-owner",
+      }),
+    );
+    s.onboardings = [
+      {
+        id: "old",
+        projectId: "old",
+        name: existing.name,
+        status: "complete",
+        registration: {
+          appId: "old-app",
+          ownerId: "old-owner",
+          credentialStatus: "saved",
+          credentialRef: "app:old",
+        },
+      },
+    ];
+  });
+  const { id } = await f.lifecycle.start(existing);
+  await f.lifecycle.jobs.get(id);
+  assert.equal(f.store.snapshot().onboardings[1].status, "complete");
+  assert.equal(f.store.snapshot().onboardings[0].registration.appId, "old-app");
+  assert.equal(f.calls.bind.length, 1);
 });

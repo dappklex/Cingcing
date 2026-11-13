@@ -167,6 +167,222 @@ test("Git excludes credentials in root, nested, and linked workspaces", async (t
   }
 });
 
+test("Git-index-tracked credentials are refused without replacing placeholders", async (t) => {
+  for (const layout of ["root", "nested", "linked", "linked-nested"]) {
+    for (const committed of [false, true]) {
+      await t.test(
+        `${layout}: ${committed ? "committed" : "staged addition"}`,
+        async (t) => {
+          const dir = await mkdtemp(join(tmpdir(), "cingcing-tracked-"));
+          t.after(() => rm(dir, { recursive: true, force: true }));
+          const repo = join(dir, "repo");
+          execFileSync("git", ["init", "--quiet", repo]);
+          const commit = (cwd) =>
+            execFileSync(
+              "git",
+              [
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "-m",
+                "placeholder",
+              ],
+              { cwd },
+            );
+          let root = repo;
+          if (layout.startsWith("linked")) {
+            commit(repo);
+            root = join(dir, "linked");
+            execFileSync(
+              "git",
+              ["worktree", "add", "--quiet", "--detach", root],
+              { cwd: repo },
+            );
+          }
+          // Git pathspec metacharacters and shell syntax must remain literal data.
+          const workspacePath = layout.includes("nested")
+            ? join(root, "nested [literal]* $(echo unsafe)\nfolder")
+            : root;
+          const folder = join(workspacePath, ".cingcing");
+          await mkdir(folder, { recursive: true });
+          const file = join(folder, "connection.json");
+          const placeholder = '{"placeholder":true}\n';
+          await writeFile(file, placeholder);
+          execFileSync("git", ["add", "--", ".cingcing/connection.json"], {
+            cwd: workspacePath,
+          });
+          if (committed) commit(workspacePath);
+          const runtime = new Runtime({});
+          runtime.endpoint = "http://127.0.0.1:12345";
+          runtime.tokens.set("tracked", "fake-token-must-never-be-written");
+          await assert.rejects(
+            runtime.writeConnection({ id: "tracked", workspacePath }),
+            /Git/,
+          );
+          assert.equal(await readFile(file, "utf8"), placeholder);
+          assert.equal(
+            execFileSync("git", ["show", ":./.cingcing/connection.json"], {
+              cwd: workspacePath,
+            }).toString(),
+            placeholder,
+          );
+        },
+      );
+    }
+  }
+});
+
+test("an unreadable Git index blocks credentials instead of treating them as untracked", async (t) => {
+  const f = await fixture(t);
+  const file = join(f.dir, ".cingcing", "connection.json");
+  const placeholder = '{"placeholder":true}\n';
+  await writeFile(file, placeholder);
+  await writeFile(join(f.dir, ".git", "index"), "invalid index\n");
+  f.runtime.tokens.set("p1", "fake-token-must-never-be-written");
+  await assert.rejects(
+    f.runtime.writeConnection(f.runtime.project("p1")),
+    /Git/,
+  );
+  assert.equal(await readFile(file, "utf8"), placeholder);
+});
+
+test("Git environment overrides cannot redirect credential protection away from the workspace", async (t) => {
+  const gitEnv = Object.fromEntries(
+    Object.entries(process.env).filter(
+      ([key]) => !key.toUpperCase().startsWith("GIT_"),
+    ),
+  );
+  const runtimeUrl = new URL("../src/runtime.mjs", import.meta.url).href;
+  for (const layout of ["root", "nested", "linked", "linked-nested", "plain"]) {
+    await t.test(layout, async (t) => {
+      const dir = await mkdtemp(join(tmpdir(), "cingcing-git-env-"));
+      t.after(() => rm(dir, { recursive: true, force: true }));
+      const repo = join(dir, "repo");
+      const decoy = join(dir, "decoy");
+      const git = (args, cwd = repo) =>
+        execFileSync("git", args, { cwd, env: gitEnv });
+      execFileSync("git", ["init", "--quiet", repo], { env: gitEnv });
+      execFileSync("git", ["init", "--quiet", decoy], { env: gitEnv });
+      const decoyExclude = join(decoy, ".git", "info", "exclude");
+      const originalDecoyExclude = await readFile(decoyExclude, "utf8");
+      let root = repo;
+      if (layout.startsWith("linked")) {
+        git([
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=test@example.com",
+          "commit",
+          "--quiet",
+          "--allow-empty",
+          "-m",
+          "initial",
+        ]);
+        root = join(dir, "linked");
+        git(["worktree", "add", "--quiet", "--detach", root]);
+      }
+      const workspacePath =
+        layout === "plain"
+          ? join(dir, "plain")
+          : layout.includes("nested")
+            ? join(root, "nested")
+            : root;
+      await mkdir(join(workspacePath, ".cingcing"), { recursive: true });
+      const file = join(workspacePath, ".cingcing", "connection.json");
+      const placeholder = '{"placeholder":true}\n';
+      await writeFile(file, placeholder);
+      if (layout !== "plain")
+        git(["add", "--", ".cingcing/connection.json"], workspacePath);
+      const overrides = [
+        ["empty index", { GIT_INDEX_FILE: join(dir, "empty-index") }],
+        [
+          "other repository",
+          { GIT_DIR: join(decoy, ".git"), GIT_WORK_TREE: decoy },
+        ],
+        [
+          "config entries",
+          {
+            GIT_CONFIG_COUNT: "1",
+            GIT_CONFIG_KEY_0: "core.worktree",
+            GIT_CONFIG_VALUE_0: decoy,
+          },
+        ],
+        [
+          "config parameters",
+          { GIT_CONFIG_PARAMETERS: `'core.worktree'='${decoy}'` },
+        ],
+        ["discovery ceiling", { GIT_CEILING_DIRECTORIES: root }],
+        ["common directory", { GIT_COMMON_DIR: join(decoy, ".git") }],
+      ];
+      const run = (env, tracked) =>
+        execFileSync(
+          process.execPath,
+          [
+            "--input-type=module",
+            "-e",
+            `
+        import assert from "node:assert/strict";
+        import { Runtime } from ${JSON.stringify(runtimeUrl)};
+        const before = { ...process.env };
+        const runtime = new Runtime({});
+        runtime.endpoint = "http://127.0.0.1:12345";
+        runtime.tokens.set("env-test", "fake-token-for-env-regression");
+        const write = () => runtime.writeConnection({ id: "env-test", workspacePath: process.cwd() });
+        ${tracked ? "await assert.rejects(write(), /Git/);" : "await write();"}
+        assert.deepEqual({ ...process.env }, before);
+      `,
+          ],
+          { cwd: workspacePath, env: { ...gitEnv, ...env } },
+        );
+      if (layout !== "plain") {
+        for (const [name, env] of overrides)
+          await t.test(`tracked: ${name}`, async () => {
+            await writeFile(file, placeholder);
+            await writeFile(decoyExclude, originalDecoyExclude);
+            run(env, true);
+            assert.equal(await readFile(file, "utf8"), placeholder);
+          });
+        await writeFile(file, placeholder);
+        git(
+          ["rm", "--cached", "--", ".cingcing/connection.json"],
+          workspacePath,
+        );
+      }
+      for (const [name, env] of overrides)
+        await t.test(`untracked: ${name}`, async () => {
+          await writeFile(file, placeholder);
+          await writeFile(decoyExclude, originalDecoyExclude);
+          run(env, false);
+          assert.equal(
+            JSON.parse(await readFile(file, "utf8")).token,
+            "fake-token-for-env-regression",
+          );
+          assert.equal(
+            await readFile(decoyExclude, "utf8"),
+            originalDecoyExclude,
+          );
+          if (layout !== "plain") {
+            await rm(join(workspacePath, ".cingcing", ".gitignore"));
+            assert.equal(
+              git(["check-ignore", ".cingcing/connection.json"], workspacePath)
+                .toString()
+                .trim(),
+              ".cingcing/connection.json",
+            );
+          }
+        });
+      if (layout === "plain")
+        await assert.rejects(stat(join(workspacePath, ".git")), {
+          code: "ENOENT",
+        });
+    });
+  }
+});
+
 test("corrupt Git metadata and unwritable exclusions never fall back to plain folders", async (t) => {
   const f = await fixture(t);
   const corrupt = await mkdtemp(join(tmpdir(), "cingcing-corrupt-"));
@@ -976,6 +1192,193 @@ const nativeSnapshot = (
   completions: [],
 });
 
+async function cardFixture(t, kind, chatType = "group") {
+  const f = await fixture(t);
+  const chatId = chatType === "group" ? "group" : "dm";
+  await f.store.transact((s) => {
+    s.projects[0].allowedChatIds = chatType === "group" ? [chatId] : [];
+  });
+  if (kind === "target-picker") {
+    f.runtime.orca.targets = async () => [childTarget()];
+    await f.runtime.incoming("p1", {
+      ...chatEvent("sessions", "/sessions", chatId),
+      chatType,
+      mentionedBot: true,
+    });
+  } else if (kind === "native") {
+    f.runtime.native = { read: async () => nativeSnapshot() };
+    const connection = f.runtime.connections.get("p1");
+    f.runtime.connections.delete("p1");
+    await f.runtime.syncNative();
+    // Exercise persisted native cards with a chat origin, using the real
+    // native question and outbound card generation rather than a fake decision.
+    await f.store.transact((s) => {
+      Object.assign(s.decisions.at(-1), { chatId, chatType });
+      Object.assign(s.messages.at(-1), {
+        chatId,
+        ownerChat: chatType !== "group",
+      });
+    });
+    f.runtime.connections.set("p1", connection);
+    await f.runtime.flush();
+  } else {
+    let replyTo;
+    if (chatType === "p2p") {
+      await f.runtime.incoming("p1", chatEvent("question", "计划", chatId));
+      replyTo = f.store.snapshot().deliveries.at(-1).id;
+    }
+    await f.runtime.agentAction("p1", {
+      action: "decide",
+      title: "选方案",
+      context: "背景",
+      options: [{ id: "a", label: "A" }],
+      urgency: "urgent",
+      ...(replyTo ? { replyTo } : { chatId }),
+    });
+  }
+  const d = f.store.snapshot().decisions.at(-1);
+  assert.ok(d.messageId);
+  assert.ok(f.sent.at(-1).card);
+  return {
+    ...f,
+    d,
+    event: {
+      actorId: "ou_owner",
+      eventId: "answer",
+      chatId,
+      messageId: d.messageId,
+      value: {
+        projectId: "p1",
+        decisionId: d.id,
+        version: d.version,
+        choice: kind === "target-picker" ? "child" : "a",
+      },
+      ...(kind === "native"
+        ? { formValue: { answer_0: "甲", answer_1: "继续" } }
+        : {}),
+    },
+  };
+}
+
+for (const kind of ["ordinary", "native", "target-picker"]) {
+  for (const legacy of [false, true]) {
+    test(`${kind} cards reject revoked groups${legacy ? " without legacy chatType" : ""} without consuming the decision`, async (t) => {
+      const f = await cardFixture(t, kind);
+      await f.store.transact((s) => {
+        s.projects[0].allowedChatIds = [];
+        if (legacy) delete s.decisions.at(-1).chatType;
+      });
+      const before = f.store.snapshot();
+      const prompts = f.prompts.length;
+      const sent = f.sent.length;
+      assert.equal(
+        (await f.runtime.card("p1", f.event)).status,
+        "unauthorized",
+      );
+      assert.deepEqual(f.store.snapshot(), before);
+      assert.equal(f.prompts.length, prompts);
+      assert.equal(f.sent.length, sent);
+      await f.store.transact((s) => {
+        s.projects[0].allowedChatIds = ["group"];
+      });
+      assert.equal((await f.runtime.card("p1", f.event)).status, "applied");
+      if (kind !== "target-picker") {
+        const delivery = f.store.snapshot().deliveries.at(-1);
+        assert.equal(delivery.source.chatId, "group");
+        assert.equal(delivery.source.chatType, "group");
+      } else {
+        assert.equal(f.store.snapshot().messages.at(-1).ownerChat, false);
+      }
+    });
+  }
+
+  test(`${kind} cards keep private owner chats valid without group permission`, async (t) => {
+    const f = await cardFixture(t, kind, "p2p");
+    assert.equal((await f.runtime.card("p1", f.event)).status, "applied");
+    assert.equal(f.store.snapshot().decisions.at(-1).status, "resolved");
+    if (kind !== "target-picker")
+      assert.equal(f.store.snapshot().deliveries.at(-1).source.chatType, "p2p");
+  });
+
+  test(`${kind} cards bind owner, project, chat, message and version`, async (t) => {
+    const f = await cardFixture(t, kind);
+    const before = f.store.snapshot();
+    const prompts = f.prompts.length;
+    for (const patch of [
+      { actorId: "ou_other" },
+      { value: { ...f.event.value, projectId: "other" } },
+      { chatId: "another-group" },
+      { chatId: undefined },
+      { messageId: "another-card" },
+      { messageId: undefined },
+      { value: { ...f.event.value, version: 2 } },
+    ]) {
+      const result = await f.runtime.card("p1", { ...f.event, ...patch });
+      assert.notEqual(result.status, "applied", JSON.stringify(patch));
+      assert.deepEqual(f.store.snapshot(), before);
+      assert.equal(f.prompts.length, prompts);
+    }
+  });
+
+  test(`${kind} cards recheck group permission after earlier queued changes`, async (t) => {
+    const f = await cardFixture(t, kind);
+    let release;
+    const blocker = f.runtime.serial(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    const revoke = f.runtime.serial(() =>
+      f.store.transact((s) => {
+        s.projects[0].allowedChatIds = [];
+      }),
+    );
+    const before = f.prompts.length;
+    const answer = f.runtime.card("p1", f.event);
+    release();
+    await Promise.all([blocker, revoke]);
+    assert.equal((await answer).status, "unauthorized");
+    assert.equal(f.store.snapshot().decisions.at(-1).status, "pending");
+    assert.equal(
+      f.store
+        .snapshot()
+        .deliveries.some((d) => ["decision", "native-answer"].includes(d.kind)),
+      false,
+    );
+    assert.equal(f.prompts.length, before);
+  });
+}
+
+for (const kind of ["native", "target-picker"]) {
+  test(`${kind} cards recheck permission after an awaited source lookup`, async (t) => {
+    const f = await cardFixture(t, kind);
+    let release, started;
+    const reading = new Promise((resolve) => {
+      started = resolve;
+    });
+    const lookup = () =>
+      new Promise((resolve) => {
+        release = resolve;
+        started();
+      });
+    if (kind === "native") f.runtime.native.read = lookup;
+    else f.runtime.orca.targets = lookup;
+    const answer = f.runtime.card("p1", f.event);
+    await reading;
+    await f.store.transact((s) => {
+      s.projects[0].allowedChatIds = [];
+    });
+    const before = f.store.snapshot();
+    const prompts = f.prompts.length;
+    release(kind === "native" ? nativeSnapshot() : [childTarget()]);
+    assert.equal((await answer).status, "unauthorized");
+    assert.deepEqual(f.store.snapshot(), before);
+    assert.equal(f.prompts.length, prompts);
+  });
+}
+
 test("native grouped cards submit quoted answers once after exact source revalidation", async (t) => {
   const f = await fixture(t);
   f.sent.length = 0;
@@ -1599,6 +2002,161 @@ async function setChild(f, harness = "codex") {
   });
   return child;
 }
+
+async function sessionAuthFixture(t, chatType) {
+  const f = await fixture(t);
+  await setChild(f);
+  const chatId = chatType === "group" ? "group" : "dm";
+  await f.store.transact((s) => {
+    const p = s.projects[0];
+    p.allowedChatIds = chatType === "group" ? [chatId] : [];
+    p.chatTargets = { [chatId]: "child" };
+    s.decisions.push({
+      id: "keep-decision",
+      projectId: "p1",
+      status: "pending",
+    });
+    s.deliveries.push({
+      id: "keep-queued",
+      projectId: "p1",
+      status: "queued",
+      kind: "message",
+      text: "keep queued",
+    });
+  });
+  const commands = [];
+  f.runtime.orca.command = async (p, text) => {
+    commands.push({ p, text });
+    return { status: "input_accepted" };
+  };
+  return {
+    ...f,
+    commands,
+    event: (text) => ({
+      ...chatEvent("auth-command", text, chatId),
+      chatType,
+      mentionedBot: true,
+    }),
+  };
+}
+
+const revokeSessionAccess = (s, change) => {
+  const p = s.projects[0];
+  if (change === "revoke") p.allowedChatIds = [];
+  else if (change === "pause") p.status = "paused";
+  else p.ownerId = "ou_replacement";
+};
+
+test("session commands recheck queued authorization without consuming state", async (t) => {
+  for (const command of ["/clear", "/new", "/owner", "/sessions", "/agents"]) {
+    for (const chatType of ["group", "p2p"]) {
+      for (const change of chatType === "group"
+        ? ["revoke", "pause", "owner"]
+        : ["pause", "owner"]) {
+        await t.test(`${command}: ${chatType} ${change}`, async (t) => {
+          const f = await sessionAuthFixture(t, chatType);
+          let release;
+          const blocker = f.runtime.serial(
+            () =>
+              new Promise((resolve) => {
+                release = resolve;
+              }),
+          );
+          await new Promise((resolve) => setImmediate(resolve));
+          let before;
+          const update = f.runtime.serial(async () => {
+            await f.store.transact((s) => revokeSessionAccess(s, change));
+            before = f.store.snapshot();
+          });
+          const sent = f.sent.length,
+            prompts = f.prompts.length;
+          const incoming = f.runtime.incoming("p1", f.event(command));
+          release();
+          await Promise.all([blocker, update, incoming]);
+          assert.equal(f.commands.length, 0);
+          assert.equal(f.sent.length, sent);
+          assert.equal(f.prompts.length, prompts);
+          assert.deepEqual(f.store.snapshot(), before);
+        });
+      }
+    }
+  }
+});
+
+test("session discovery rechecks authorization after asynchronous lookup", async (t) => {
+  for (const command of ["/sessions", "/agents"]) {
+    for (const chatType of ["group", "p2p"]) {
+      for (const change of chatType === "group"
+        ? ["revoke", "pause", "owner"]
+        : ["pause", "owner"]) {
+        await t.test(`${command}: ${chatType} ${change}`, async (t) => {
+          const f = await sessionAuthFixture(t, chatType);
+          let release, started;
+          const reading = new Promise((resolve) => {
+            started = resolve;
+          });
+          f.runtime.orca.targets = () =>
+            new Promise((resolve) => {
+              release = resolve;
+              started();
+            });
+          const incoming = f.runtime.incoming("p1", f.event(command));
+          await reading;
+          await f.store.transact((s) => revokeSessionAccess(s, change));
+          const before = f.store.snapshot(),
+            sent = f.sent.length,
+            prompts = f.prompts.length;
+          release([childTarget()]);
+          await incoming;
+          assert.equal(f.commands.length, 0);
+          assert.equal(f.sent.length, sent);
+          assert.equal(f.prompts.length, prompts);
+          assert.deepEqual(f.store.snapshot(), before);
+        });
+      }
+    }
+  }
+});
+
+test("session commands require group mention and preserve private owner behavior", async (t) => {
+  for (const command of ["/clear", "/new", "/owner", "/sessions", "/agents"]) {
+    await t.test(`${command}: group mention required`, async (t) => {
+      const f = await sessionAuthFixture(t, "group");
+      const before = f.store.snapshot();
+      // Exercise the command entry directly so its own authorization is tested.
+      await f.runtime.sessionInput(
+        "p1",
+        { ...f.event(command), mentionedBot: false },
+        command,
+      );
+      assert.equal(f.commands.length, 0);
+      assert.equal(f.sent.length, 0);
+      assert.deepEqual(f.store.snapshot(), before);
+    });
+    await t.test(`${command}: private owner allowed`, async (t) => {
+      const f = await sessionAuthFixture(t, "p2p");
+      await f.runtime.incoming("p1", f.event(command));
+      const state = f.store.snapshot();
+      assert.equal(
+        state.events.filter((e) => e.id === "p1:message:auth-command").length,
+        1,
+      );
+      if (["/clear", "/new"].includes(command)) {
+        assert.equal(f.commands.length, 1);
+        assert.equal(f.commands[0].text, command);
+        assert.equal(f.commands[0].p.terminalHandle, "child");
+      } else if (command === "/owner") {
+        assert.equal(f.commands.length, 0);
+        assert.equal(state.projects[0].chatTargets.dm, "owner");
+      } else {
+        assert.equal(f.commands.length, 0);
+        assert.equal(state.decisions.at(-1).kind, "target-picker");
+        assert.equal(state.decisions.at(-1).options[0].id, "child");
+        assert.ok(state.decisions.at(-1).messageId);
+      }
+    });
+  }
+});
 
 test("child decisions retain the original target after the chat switches to owner", async (t) => {
   const f = await fixture(t);

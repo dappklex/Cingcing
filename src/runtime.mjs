@@ -30,6 +30,11 @@ const nonempty = (value, name, max = 16000) => {
     throw new Error(`${name} 不能为空且不能超过 ${max} 字符。`);
   return value;
 };
+const incomingAuthorized = (p, event) =>
+  p?.status === "active" &&
+  event.actorId === p.ownerId &&
+  (event.chatType !== "group" ||
+    (p.allowedChatIds.includes(event.chatId) && event.mentionedBot));
 
 async function isPlainFolder(error, workspacePath) {
   if (
@@ -379,23 +384,57 @@ export class Runtime {
     // Protect credentials even if a plain folder becomes a repository later.
     await writeFile(ignore, "*\n", { mode: 0o600 });
     // Existing repositories must also retain their local Git exclusion.
+    // Inspect this workspace's metadata, not an inherited alternate repository,
+    // index, discovery boundary, or config override. Keep the host env unchanged.
+    const gitEnv = Object.fromEntries(
+      Object.entries(process.env).filter(
+        ([key]) => !key.toUpperCase().startsWith("GIT_"),
+      ),
+    );
+    gitEnv.LC_ALL = "C";
+    let gitPath;
     try {
-      let gitPath;
+      const { stdout } = await execute(
+        "git",
+        ["rev-parse", "--git-path", "info/exclude"],
+        {
+          cwd: p.workspacePath,
+          shell: false,
+          env: gitEnv,
+        },
+      );
+      gitPath = stdout.trim();
+    } catch (error) {
+      if (!(await isPlainFolder(error, p.workspacePath)))
+        throw new Error("无法为连接凭证设置 Git 排除规则。");
+    }
+    if (gitPath !== undefined) {
+      let tracked;
       try {
+        // Ignore rules do not protect files already in this worktree's index.
+        // A successful empty result means untracked; every Git error must block.
         const { stdout } = await execute(
           "git",
-          ["rev-parse", "--git-path", "info/exclude"],
+          [
+            "--literal-pathspecs",
+            "ls-files",
+            "--cached",
+            "-z",
+            "--",
+            ".cingcing/connection.json",
+          ],
           {
             cwd: p.workspacePath,
             shell: false,
-            env: { ...process.env, LC_ALL: "C" },
+            env: gitEnv,
           },
         );
-        gitPath = stdout.trim();
-      } catch (error) {
-        if (!(await isPlainFolder(error, p.workspacePath))) throw error;
+        tracked = stdout.length > 0;
+      } catch {
+        throw new Error("无法检查连接凭证的 Git 跟踪状态。");
       }
-      if (gitPath !== undefined) {
+      if (tracked) throw new Error("连接凭证已被 Git 跟踪，拒绝写入。");
+      try {
         const path = gitPath.startsWith("/")
           ? gitPath
           : join(p.workspacePath, gitPath);
@@ -409,9 +448,9 @@ export class Runtime {
         // Unanchored to cover folder workspaces nested inside a repository.
         if (!existing.split("\n").includes(".cingcing/"))
           await writeFile(path, existing + "\n.cingcing/\n");
+      } catch {
+        throw new Error("无法为连接凭证设置 Git 排除规则。");
       }
-    } catch {
-      throw new Error("无法为连接凭证设置 Git 排除规则。");
     }
     await writeFile(
       file,
@@ -656,17 +695,26 @@ export class Runtime {
     if (!["/sessions", "/agents", "/owner", "/clear", "/new"].includes(text))
       return false;
     return this.serial(async () => {
-      const p = this.project(id),
-        key = `${id}:message:${event.messageId || event.eventId}`;
+      let p = this.project(id);
+      const key = `${id}:message:${event.messageId || event.eventId}`;
       if (
-        p.status !== "active" ||
+        !incomingAuthorized(p, event) ||
         this.store.snapshot().events.some((e) => e.id === key)
       )
         return true;
       const targets = ["/sessions", "/agents"].includes(text)
         ? await this.orca.targets(p)
         : null;
-      await this.change((s) => {
+      // Discovery can yield while access changes. Reject before consuming the
+      // event or creating a picker, changing selection, or claiming a command.
+      p = this.project(id);
+      if (this.closed || !incomingAuthorized(p, event)) return true;
+      const admitted = await this.change((s) => {
+        if (
+          !incomingAuthorized(s.projects.find((p) => p.id === id), event) ||
+          s.events.some((e) => e.id === key)
+        )
+          return false;
         s.events.push({ id: key, projectId: id, createdAt: this.clock() });
         s.messages.push({
           id: randomUUID(),
@@ -678,7 +726,9 @@ export class Runtime {
           status: "received",
           createdAt: this.clock(),
         });
+        return true;
       });
+      if (!admitted) return true;
       if (targets) {
         const d = {
           id: randomUUID(),
@@ -818,10 +868,27 @@ export class Runtime {
       }),
     );
   }
+  cardAuthorized(p, event, d) {
+    if (
+      !p ||
+      !d ||
+      event.value?.projectId !== p.id ||
+      d.projectId !== p.id ||
+      event.actorId !== p.ownerId ||
+      (d.chatId && (event.chatId !== d.chatId || !event.messageId)) ||
+      (event.messageId && event.messageId !== d.messageId)
+    )
+      return false;
+    // Older explicit-chat decisions did not record chatType. Keep their group
+    // scope; a private reply records p2p and must not depend on the allowlist.
+    const chatType = d.chatType ?? (d.chatId ? "group" : "p2p");
+    return chatType !== "group" || p.allowedChatIds.includes(d.chatId);
+  }
   async pickTarget(id, event, recorded) {
     return this.serial(async () => {
       const p = this.project(id),
         d = this.store.snapshot().decisions.find((d) => d.id === recorded.id);
+      if (!this.cardAuthorized(p, event, d)) return { status: "unauthorized" };
       if (
         p.status !== "active" ||
         d.status !== "pending" ||
@@ -836,25 +903,34 @@ export class Runtime {
       const offered = d.targets?.find((t) => t.id === event.value.choice);
       if (!target || !offered || !this.sameTarget(target, offered))
         return { status: "unavailable" };
-      if (d.chatType === "group" && !p.allowedChatIds.includes(d.chatId))
-        return { status: "unauthorized" };
-      await this.change((s) => {
+      const result = await this.change((s) => {
         const item = s.projects.find((x) => x.id === id);
+        const decision = s.decisions.find(
+          (x) => x.id === d.id && x.projectId === id,
+        );
+        if (!this.cardAuthorized(item, event, decision))
+          return { status: "unauthorized" };
+        if (
+          item.status !== "active" ||
+          decision.status !== "pending" ||
+          decision.expiresAt <= this.clock() ||
+          event.value.version !== decision.version
+        )
+          return { status: "superseded" };
         item.targets ??= [];
         item.targets = item.targets.filter((t) => t.id !== target.id);
         item.targets.push(target);
         item.chatTargets ??= {};
         item.chatTargets[event.chatId] = this.canonicalTargetId(p, target);
-        Object.assign(
-          s.decisions.find((x) => x.id === d.id),
-          {
-            status: "resolved",
-            choice: target.id,
-            resolvedAt: this.clock(),
-            resolvedBy: event.actorId,
-          },
-        );
+        Object.assign(decision, {
+          status: "resolved",
+          choice: target.id,
+          resolvedAt: this.clock(),
+          resolvedBy: event.actorId,
+        });
+        return { status: "applied" };
       });
+      if (result.status !== "applied") return result;
       await this.refreshDecision({
         ...d,
         status: "resolved",
@@ -862,7 +938,10 @@ export class Runtime {
       });
       await this.sessionNotice(
         p,
-        { ...event, chatType: d.chatType },
+        {
+          ...event,
+          chatType: d.chatType ?? (d.chatId ? "group" : "p2p"),
+        },
         `已切换到【${target.label}】。后续消息及 /clear 发送给此会话；/sessions 可再次切换。`,
       );
       await this.flushMessagesNow();
@@ -872,13 +951,7 @@ export class Runtime {
   async incoming(id, event) {
     if (this.closed) return { status: "ignored" };
     const p = this.project(id);
-    if (p.status !== "active" || event.actorId !== p.ownerId)
-      return { status: "ignored" };
-    if (
-      event.chatType === "group" &&
-      (!p.allowedChatIds.includes(event.chatId) || !event.mentionedBot)
-    )
-      return { status: "ignored" };
+    if (!incomingAuthorized(p, event)) return { status: "ignored" };
     const key = `${id}:message:${event.messageId || event.eventId}`;
     if (!event.messageId && !event.eventId) return { status: "ignored" };
     const text = nonempty(event.text, "消息", 50000);
@@ -886,12 +959,7 @@ export class Runtime {
       return { status: "received" };
     const accepted = await this.serial(async () => {
       const current = this.project(id);
-      if (
-        current.status !== "active" ||
-        (event.chatType === "group" &&
-          !current.allowedChatIds.includes(event.chatId))
-      )
-        return false;
+      if (!incomingAuthorized(current, event)) return false;
       const target = this.selectedTarget(current, event.chatId);
       const pinned = this.pinTarget(current, target);
       const sessionAnchor = this.sessionProof(
@@ -966,75 +1034,69 @@ export class Runtime {
     if (recorded?.kind === "target-picker")
       return this.pickTarget(id, event, recorded);
     if (recorded?.native) return this.nativeCard(id, event, recorded);
-    if (event.messageId && recorded?.messageId !== event.messageId)
-      return { status: "unauthorized" };
-    if (
-      event.chatId &&
-      event.chatId !== p.chatId &&
-      p.allowedChatIds.includes(event.chatId) === false
-    ) {
-      // Private card chat IDs are not always known until the first inbound message.
-      const d = this.store
-        .snapshot()
-        .decisions.find((d) => d.id === value.decisionId && d.projectId === id);
-      if (event.messageId && d?.messageId !== event.messageId)
-        return { status: "unauthorized" };
-    }
-    const result = await this.change((s) => {
-      const outcome = applyDecision(
-        s,
-        {
-          ...value,
-          actorId: event.actorId,
-          eventId: `${id}:card:${event.eventId}`,
-        },
-        this.clock(),
-      );
-      if (outcome.status === "applied") {
-        const text = `用户决定：${outcome.decision.title} → ${outcome.decision.choice}`;
-        s.messages.push({
-          id: randomUUID(),
-          projectId: id,
-          direction: "inbound",
-          kind: "decision",
-          target: this.pinTarget(p, recorded?.target),
-          text,
-          createdAt: this.clock(),
-          source: clean(event),
-          status: "received",
-        });
-        const delivery = {
-          id: randomUUID(),
-          projectId: id,
-          source: clean({
-            ...event,
-            chatType:
-              recorded?.chatType ?? (recorded?.chatId ? "group" : "p2p"),
-          }),
-          kind: "decision",
-          target: this.pinTarget(p, recorded?.target),
-          text:
-            this.context(this.targetProject(p, recorded?.target)) +
-            "\n" +
-            text +
-            "\n决策记录：" +
-            JSON.stringify(outcome.decision),
-          status: "queued",
-          createdAt: this.clock(),
-        };
-        delivery.text =
-          delivery.target.harness === "pi"
-            ? this.piDeliveryPrompt(
-                this.targetProject(p, recorded?.target),
-                delivery,
-                text,
-              )
-            : this.deliveryPrompt(delivery);
-        s.deliveries.push(delivery);
-        s.projects.find((p) => p.id === id).lastUserAt = this.clock();
-      }
-      return outcome;
-    });
+    const result = await this.serial(() =>
+      this.change((s) => {
+        const p = s.projects.find((p) => p.id === id);
+        const recorded = s.decisions.find(
+          (d) => d.id === value.decisionId && d.projectId === id,
+        );
+        if (recorded && !this.cardAuthorized(p, event, recorded))
+          return { status: "unauthorized" };
+        const outcome = applyDecision(
+          s,
+          {
+            ...value,
+            actorId: event.actorId,
+            eventId: `${id}:card:${event.eventId}`,
+          },
+          this.clock(),
+        );
+        if (outcome.status === "applied") {
+          const text = `用户决定：${outcome.decision.title} → ${outcome.decision.choice}`;
+          s.messages.push({
+            id: randomUUID(),
+            projectId: id,
+            direction: "inbound",
+            kind: "decision",
+            target: this.pinTarget(p, recorded?.target),
+            text,
+            createdAt: this.clock(),
+            source: clean(event),
+            status: "received",
+          });
+          const delivery = {
+            id: randomUUID(),
+            projectId: id,
+            source: clean({
+              ...event,
+              chatType:
+                recorded?.chatType ?? (recorded?.chatId ? "group" : "p2p"),
+            }),
+            kind: "decision",
+            target: this.pinTarget(p, recorded?.target),
+            text:
+              this.context(this.targetProject(p, recorded?.target)) +
+              "\n" +
+              text +
+              "\n决策记录：" +
+              JSON.stringify(outcome.decision),
+            status: "queued",
+            createdAt: this.clock(),
+          };
+          delivery.text =
+            delivery.target.harness === "pi"
+              ? this.piDeliveryPrompt(
+                  this.targetProject(p, recorded?.target),
+                  delivery,
+                  text,
+                )
+              : this.deliveryPrompt(delivery);
+          s.deliveries.push(delivery);
+          s.projects.find((p) => p.id === id).lastUserAt = this.clock();
+        }
+        return outcome;
+      }),
+    );
     if (result.status === "applied") {
       await this.refreshDecision(result.decision);
       await this.flush();
@@ -2125,6 +2187,8 @@ export class Runtime {
   }
   async nativeCard(id, event, recorded) {
     const base = this.project(id);
+    if (!this.cardAuthorized(base, event, recorded))
+      return { status: "unauthorized" };
     const target = recorded.native.targetId
       ? base.targets?.find((t) => t.id === recorded.native.targetId)
       : null;
@@ -2195,6 +2259,11 @@ export class Runtime {
       const d = this.store
         .snapshot()
         .decisions.find((d) => d.id === recorded.id && d.projectId === id);
+      if (
+        !this.cardAuthorized(this.project(id), event, d) ||
+        event.value.version !== d.version
+      )
+        return { status: "unauthorized" };
       if (d.expiresAt <= this.clock()) return { status: "expired" };
       if (d.status !== "pending")
         return {
@@ -2230,20 +2299,36 @@ export class Runtime {
         text,
         status: "sending",
         startedAt: this.clock(),
-        source: clean({ ...event, chatType: recorded.chatType ?? "p2p" }),
+        source: clean({
+          ...event,
+          chatType: d.chatType ?? (d.chatId ? "group" : "p2p"),
+        }),
         createdAt: this.clock(),
       };
       delivery.text = this.deliveryPrompt(delivery);
-      await this.change((s) => {
-        Object.assign(
-          s.decisions.find((x) => x.id === d.id),
-          {
-            status: "resolved",
-            answers,
-            resolvedAt: this.clock(),
-            resolvedBy: event.actorId,
-          },
+      const accepted = await this.change((s) => {
+        const project = s.projects.find((p) => p.id === id);
+        const decision = s.decisions.find(
+          (x) => x.id === d.id && x.projectId === id,
         );
+        if (
+          !this.cardAuthorized(project, event, decision) ||
+          event.value.version !== decision.version
+        )
+          return { status: "unauthorized" };
+        if (project.status !== "active") return { status: "inactive" };
+        if (decision.expiresAt <= this.clock()) return { status: "expired" };
+        if (decision.status !== "pending")
+          return {
+            status:
+              decision.status === "superseded" ? "superseded" : "duplicate",
+          };
+        Object.assign(decision, {
+          status: "resolved",
+          answers,
+          resolvedAt: this.clock(),
+          resolvedBy: event.actorId,
+        });
         s.events.push({ id: eventId, projectId: id, createdAt: this.clock() });
         s.deliveries.push(delivery);
         s.messages.push({
@@ -2257,7 +2342,9 @@ export class Runtime {
           source: clean(event),
           createdAt: this.clock(),
         });
+        return { status: "applied" };
       });
+      if (accepted.status !== "applied") return accepted;
       let result;
       try {
         result = await this.orca.send(current, delivery.text);

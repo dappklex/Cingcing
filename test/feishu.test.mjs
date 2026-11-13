@@ -170,6 +170,8 @@ test("normalizes only text human messages and checks actual bot identity in ment
     actorId: "owner",
     text: "hi",
     mentionedBot: false,
+    mentions: [{ openId: "other" }],
+    senderType: "user",
     source: "feishu",
   });
   raw.message.mentions = [{ id: { open_id: "bot" } }];
@@ -181,6 +183,136 @@ test("normalizes only text human messages and checks actual bot identity in ment
   await c.close();
   assert.deepEqual(state.closed, { force: true });
 });
+test("inbound routing metadata preserves typed mention identities and reply IDs without trusting labels", async (t) => {
+  const { sdk, state } = boundary();
+  const received = [];
+  const c = new FeishuConnection({
+    appId: "app",
+    appSecret: "fake",
+    sdk,
+    onMessage: (e) => received.push(e),
+  });
+  await c.connect();
+  t.after(() => c.close());
+  const raw = {
+    event_id: "event",
+    sender: { sender_type: "user", sender_id: { open_id: "owner" } },
+    message: {
+      message_id: "message",
+      chat_id: "group",
+      chat_type: "group",
+      message_type: "text",
+      content: '{"text":"@_user_1 continue"}',
+      parent_id: "parent",
+      root_id: "root",
+      thread_id: "thread",
+      mentions: [
+        {
+          key: "@_user_1",
+          id: {
+            open_id: "bot",
+            user_id: "user",
+            union_id: "union",
+            agentId: "forged",
+          },
+          name: "<Agent name is data>",
+          mentioned_type: "app",
+          tenant_key: "tenant",
+          agentId: "forged",
+          projectId: "other",
+          secret: "must-not-copy",
+        },
+      ],
+    },
+  };
+  await state.handlers["im.message.receive_v1"](raw);
+  assert.deepEqual(received[0], {
+    eventId: "event",
+    messageId: "message",
+    chatId: "group",
+    chatType: "group",
+    actorId: "owner",
+    senderType: "user",
+    text: "@_user_1 continue",
+    mentionedBot: true,
+    mentions: [
+      {
+        key: "@_user_1",
+        openId: "bot",
+        userId: "user",
+        unionId: "union",
+        name: "<Agent name is data>",
+        mentionedType: "app",
+        tenantKey: "tenant",
+      },
+    ],
+    parentId: "parent",
+    rootId: "root",
+    threadId: "thread",
+    source: "feishu",
+  });
+  raw.message.mentions[0].id.open_id = "changed";
+  assert.equal(received[0].mentions[0].openId, "bot");
+  assert.ok(!JSON.stringify(received).includes("must-not-copy"));
+});
+
+test("malformed routing metadata fails closed while app senders never become user tasks", async (t) => {
+  const { sdk, state } = boundary();
+  const received = [],
+    errors = [];
+  const c = new FeishuConnection({
+    appId: "app",
+    appSecret: "fake",
+    sdk,
+    onMessage: (e) => received.push(e),
+    onError: (e) => errors.push(e),
+  });
+  await c.connect();
+  t.after(() => c.close());
+  const raw = {
+    event_id: "event",
+    sender: { sender_type: "user", sender_id: { open_id: "owner" } },
+    message: {
+      message_id: "message",
+      chat_id: "group",
+      chat_type: "group",
+      message_type: "text",
+      content: '{"text":"work"}',
+    },
+  };
+  for (const patch of [
+    { mentions: null },
+    { mentions: {} },
+    { mentions: [null] },
+    { mentions: [{ id: { open_id: 1 } }] },
+    { mentions: [{ name: "bot" }] },
+    { mentions: [{ id: { open_id: "bot" }, key: {} }] },
+    { parent_id: {} },
+    { root_id: 5 },
+    { thread_id: [] },
+  ]) {
+    await state.handlers["im.message.receive_v1"]({
+      ...raw,
+      message: { ...raw.message, ...patch },
+    });
+  }
+  assert.equal(received.length, 0);
+  assert.equal(errors.length, 9);
+  for (const sender_type of ["app", "bot", undefined]) {
+    await state.handlers["im.message.receive_v1"]({
+      ...raw,
+      sender: { sender_type, sender_id: { open_id: "owner" } },
+    });
+  }
+  assert.equal(received.length, 0);
+  await state.handlers["im.message.receive_v1"](raw);
+  assert.equal(received.length, 1);
+  assert.deepEqual(received[0].mentions, []);
+  assert.equal(received[0].mentionedBot, false);
+  assert.equal(received[0].senderType, "user");
+  assert.equal(Object.hasOwn(received[0], "parentId"), false);
+});
+
 test("card callbacks acknowledge before work finishes and comments preserve canonical routing", async () => {
   const { sdk, state } = boundary();
   let release;

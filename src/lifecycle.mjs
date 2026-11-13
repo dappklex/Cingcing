@@ -22,6 +22,99 @@ const required = (value, label, max, multiline = false) => {
 };
 const nameKey = (name) => name.normalize("NFKC").toLocaleLowerCase();
 
+// complete means resources exist and initialization demonstrably started. It is
+// not an end-to-end ready claim; publication, model/trust and trial remain unknown.
+// Recomputed over the full store before panel truncation, including legacy rows.
+export function onboardingView(row, state) {
+  const resourcesCreated = Boolean(row.projectId);
+  const current = state.projects?.find((p) => p.id === row.projectId);
+  const p = current ?? row.bindingObservation;
+  const bootstrap = state.deliveries
+    ?.filter((d) => d.projectId === row.projectId && d.kind === "bootstrap")
+    .at(-1);
+  const connection = p?.connectionStatus ?? "unknown";
+  let initialization =
+    bootstrap?.status ??
+    (p?.bootstrapStatus === "failed"
+      ? "blocked"
+      : p?.bootstrapStatus === "queued"
+        ? "queued"
+        : "unknown");
+  const changed =
+    current &&
+    row.bindingObservation &&
+    ["appId", "ownerId", "worktreeId", "terminalHandle", "harness"].some(
+      (key) =>
+        row.bindingObservation[key] !== undefined &&
+        current[key] !== row.bindingObservation[key],
+    );
+  if (changed) initialization = "unknown";
+  let status =
+    row.status === "complete" && !resourcesCreated ? "verifying" : row.status;
+  if (
+    resourcesCreated &&
+    !["cancelled", "failed", "interrupted"].includes(status)
+  ) {
+    status =
+      connection === "error"
+        ? "connection_failed"
+        : initialization === "uncertain"
+          ? "needs_review"
+          : p?.bootstrapStatus === "failed" || initialization === "blocked"
+            ? "initialization_failed"
+            : connection === "connected" && initialization === "turn_started"
+              ? "complete"
+              : "verifying";
+  }
+  const errors = {
+    connection_failed: "资源已保留；飞书连接失败，请在原项目管理中检查连接。",
+    initialization_failed:
+      "资源已保留；负责人初始化失败或受阻，请检查原会话，不要重新创建。",
+    needs_review:
+      "初始化提交结果不明；请核对原会话，不能自动重发或另建负责人。",
+  };
+  return {
+    status,
+    resourcesCreated,
+    ...(row.registration
+      ? {
+          resourceSummary: {
+            appId: row.registration.appId,
+            ownerId: row.registration.ownerId,
+            credentialStatus: row.registration.credentialStatus,
+          },
+        }
+      : {}),
+    ...(resourcesCreated &&
+    !["cancelled", "failed", "interrupted"].includes(status)
+      ? { error: errors[status] ?? null }
+      : {}),
+    readiness: {
+      connection,
+      initialization,
+      trial: "unverified",
+      summary:
+        status === "complete"
+          ? "资源创建完成，初始化已开始；收发试运行仍待验证。"
+          : resourcesCreated
+            ? "资源已创建，连接与初始化仍需验证。"
+            : row.registration
+              ? "飞书应用资源已保留；尚未完成工作区与负责人绑定。"
+              : row.registrationStatus === "unconfirmed"
+                ? "注册结果未确认；请先核对是否已有应用，不要重复创建。"
+                : row.status === "complete"
+                  ? "历史创建记录缺少绑定证据；请先核对资源，不要直接重新创建。"
+                  : "等待注册应用资源。",
+      unverified: [
+        "平台发布与审批",
+        "owner 收件",
+        "模型可用性",
+        "宿主与 Agent 信任",
+      ],
+    },
+  };
+}
+
 // Creation never resumes automatically: Runtime.recover marks unfinished records
 // interrupted, preserving workspace details for manual inspection and retry.
 export class Lifecycle {
@@ -32,7 +125,12 @@ export class Lifecycle {
     provision,
     clock = runtime?.clock ?? Date.now,
   }) {
-    if (!runtime?.store || typeof registerBot !== "function")
+    if (
+      !runtime?.store ||
+      typeof runtime.secrets?.set !== "function" ||
+      typeof runtime.secrets?.get !== "function" ||
+      typeof registerBot !== "function"
+    )
       throw new TypeError("Runtime and registration required");
     if (!isAbsolute(required(baseDir, "base directory", 4096)))
       throw new TypeError("Base directory must be absolute");
@@ -98,6 +196,8 @@ export class Lifecycle {
       profile,
       harness,
       status: "authorizing",
+      phase: "registration",
+      registrationStatus: "not_started",
       createdAt: this.clock(),
       updatedAt: this.clock(),
       ...binding,
@@ -115,11 +215,19 @@ export class Lifecycle {
         ) ||
         (state.onboardings ?? []).some(
           (item) =>
-            activeStatuses.includes(item.status) &&
+            (activeStatuses.includes(item.status) ||
+              ((item.registration ||
+                item.registrationStatus === "unconfirmed" ||
+                item.provisionStatus) &&
+                !state.projects.some(
+                  (project) =>
+                    project.id === item.projectId &&
+                    project.status === "archived",
+                ))) &&
             nameKey(item.name) === nameKey(name),
         )
       ) {
-        throw new Error("An active project creation already uses this name");
+        throw new Error("已有同名创建任务或已确认资源，请先核对已有资源");
       }
       state.onboardings ??= [];
       state.onboardings.push(row);
@@ -137,6 +245,74 @@ export class Lifecycle {
       const row = state.onboardings?.find((item) => item.id === id);
       if (row) Object.assign(row, patch, { updatedAt: this.clock() });
     });
+  }
+
+  async checkpointRegistration(id, credentials) {
+    const credentialRef = `app:${id}`; // Same secret slot Runtime.bind uses.
+    const registration = {
+      credentialRef,
+      appId: required(credentials?.appId, "appId", 4096),
+      ownerId: required(credentials?.ownerId, "ownerId", 4096),
+      brand: ["feishu", "lark"].includes(credentials?.brand)
+        ? credentials.brand
+        : "unknown",
+      credentialStatus: "saving",
+      confirmedAt: this.clock(),
+    };
+    // Record identity first: a SecretStore failure must not erase a created app.
+    await this.runtime.change((state) => {
+      const row = state.onboardings.find((o) => o.id === id);
+      row.registration = registration;
+      row.registrationStatus = "confirmed";
+      if (activeStatuses.includes(row.status))
+        row.phase = "credential_checkpoint";
+      else row.resourceReviewNeeded = true;
+      delete row.url;
+      delete row.authorizationExpiresAt;
+    });
+    try {
+      required(credentials.appSecret, "appSecret", 512);
+      await this.runtime.secrets.set(credentialRef, credentials.appSecret);
+      await this.runtime.change((state) => {
+        const row = state.onboardings.find((o) => o.id === id);
+        Object.assign(row.registration, {
+          credentialStatus: "saved",
+          credentialRef,
+        });
+        if (!activeStatuses.includes(row.status))
+          row.resourceReviewNeeded = true;
+      });
+    } catch {
+      await this.runtime.change((state) => {
+        const row = state.onboardings.find((o) => o.id === id);
+        row.registration.credentialStatus = "failed";
+        row.resourceReviewNeeded = true;
+      });
+      throw Object.assign(new Error("Credential checkpoint failed"), {
+        code: "CREDENTIAL_CHECKPOINT_FAILED",
+      });
+    }
+    return { ...registration, credentialStatus: "saved", credentialRef };
+  }
+
+  async checkpointProvision(id, session) {
+    const worktreeId = required(session?.worktreeId, "worktreeId", 4096);
+    await this.update(id, { worktreeId });
+    const terminalHandle = required(
+      session?.terminalHandle,
+      "terminalHandle",
+      4096,
+    );
+    await this.runtime.change((state) => {
+      const row = state.onboardings.find((o) => o.id === id);
+      Object.assign(row, {
+        worktreeId,
+        terminalHandle,
+        provisionStatus: "confirmed",
+      });
+      if (!activeStatuses.includes(row.status)) row.resourceReviewNeeded = true;
+    });
+    return { worktreeId, terminalHandle };
   }
 
   async publishUrl(row, url, signal, authorizationExpiresAt) {
@@ -183,7 +359,7 @@ export class Lifecycle {
   }
 
   // Racing abort permits shutdown even if an SDK fails to observe its signal.
-  // Late provider completion is ignored; no project is bound after this race aborts.
+  // Late completion may checkpoint confirmed resources, but never continues work.
   async wait(promise, signal) {
     signal.throwIfAborted();
     let listener;
@@ -215,9 +391,13 @@ export class Lifecycle {
     try {
       signal.throwIfAborted();
       deadline(10 * 60_000);
-      const credentials = await this.wait(
-        Promise.resolve().then(() =>
-          this.registerBot({
+      const registration = Promise.resolve()
+        .then(async () => {
+          signal.throwIfAborted();
+          await this.update(row.id, { registrationStatus: "unconfirmed" });
+          signal.throwIfAborted();
+          this.assertSource(row.sourceProjectId);
+          return this.registerBot({
             name: row.name,
             signal,
             onUrl: (url, details = {}) => {
@@ -245,20 +425,22 @@ export class Lifecycle {
               notifications.push(notification);
               return notification;
             },
-          }),
-        ),
-        signal,
-      );
+          });
+        })
+        .then((credentials) =>
+          this.checkpointRegistration(row.id, credentials),
+        );
+      // Observe even if cancellation wins before wait attaches to this promise.
+      registration.catch(() => {});
+      const credentials = await this.wait(registration, signal);
       clearTimeout(timer);
       await Promise.all(notifications);
       signal.throwIfAborted();
       this.assertSource(row.sourceProjectId);
       if (credentials?.brand !== "feishu")
         throw new Error("Unsupported registration brand");
-      for (const field of ["appId", "appSecret", "ownerId"])
-        required(credentials[field], field, 4096);
       phase = "workspace";
-      await this.update(row.id, { status: "creating" });
+      await this.update(row.id, { status: "creating", phase });
       let binding;
       if (existing) {
         binding = {
@@ -289,26 +471,27 @@ export class Lifecycle {
         phase = "provisioning";
         const provision =
           this.provision ?? ((...args) => this.runtime.orca.provision(...args));
-        const session = await this.wait(
-          Promise.resolve().then(() =>
-            provision(directory, row.brief, { signal }),
-          ),
-          signal,
-        );
-        binding = {
-          workspacePath: directory,
-          worktreeId: required(session?.worktreeId, "worktreeId", 4096),
-          terminalHandle: required(
-            session?.terminalHandle,
-            "terminalHandle",
-            4096,
-          ),
-        };
-        await this.update(row.id, binding);
+        await this.update(row.id, { phase, provisionStatus: "unconfirmed" });
+        const provisioning = Promise.resolve()
+          .then(() => {
+            signal.throwIfAborted();
+            return provision(directory, row.brief, { signal });
+          })
+          .then((session) => this.checkpointProvision(row.id, session));
+        provisioning.catch(() => {});
+        const session = await this.wait(provisioning, signal);
+        binding = { workspacePath: directory, ...session };
       }
       signal.throwIfAborted();
       this.assertSource(row.sourceProjectId);
       phase = "binding";
+      await this.update(row.id, { phase });
+      const appSecret = await this.runtime.secrets.get(
+        credentials.credentialRef,
+      );
+      required(appSecret, "saved appSecret", 512);
+      signal.throwIfAborted();
+      this.assertSource(row.sourceProjectId);
       const project = await this.runtime.bind({
         id: row.id,
         name: row.name,
@@ -317,44 +500,99 @@ export class Lifecycle {
         harness: row.harness,
         ...binding,
         appId: credentials.appId,
-        appSecret: credentials.appSecret,
+        appSecret,
         ownerId: credentials.ownerId,
       });
       // A bind already in progress cannot be rolled back safely; retain its id
       // even if cancellation was requested while it completed.
-      await this.update(row.id, { status: "complete", projectId: project.id });
+      const projectId = required(project?.id, "projectId", 4096);
+      await this.runtime.change((state) => {
+        const item = state.onboardings.find((o) => o.id === row.id);
+        item.projectId = projectId;
+        item.phase = "verification";
+        item.status = "verifying";
+        item.cancelRequested = signal.aborted;
+        item.bindingObservation = {
+          appId: credentials.appId,
+          ownerId: credentials.ownerId,
+          worktreeId: binding.worktreeId,
+          terminalHandle: binding.terminalHandle,
+          harness: row.harness,
+          connectionStatus: [
+            "connected",
+            "error",
+            "offline",
+            "reconnecting",
+          ].includes(project.connectionStatus)
+            ? project.connectionStatus
+            : "unknown",
+          bootstrapStatus: ["queued", "delivered", "failed"].includes(
+            project.bootstrapStatus,
+          )
+            ? project.bootstrapStatus
+            : "unknown",
+        };
+        Object.assign(item, onboardingView(item, state), {
+          updatedAt: this.clock(),
+        });
+      });
     } catch (error) {
       const timedOut = signal.reason?.code === "REGISTRATION_TIMEOUT";
       const status = signal.aborted && !timedOut ? "cancelled" : "failed";
-      const failureCode = timedOut
-        ? "REGISTRATION_TIMEOUT"
-        : phase === "registration" &&
-            ["REGISTRATION_EXPIRED", "REGISTRATION_DENIED"].includes(
-              error?.code,
-            )
-          ? error.code
-          : status === "cancelled"
-            ? "CANCELLED"
-            : `${phase.toUpperCase()}_FAILED`;
+      const failureCode =
+        error?.code === "CREDENTIAL_CHECKPOINT_FAILED"
+          ? "CREDENTIAL_CHECKPOINT_FAILED"
+          : timedOut
+            ? "REGISTRATION_TIMEOUT"
+            : phase === "registration" &&
+                ["REGISTRATION_EXPIRED", "REGISTRATION_DENIED"].includes(
+                  error?.code,
+                )
+              ? error.code
+              : status === "cancelled"
+                ? "CANCELLED"
+                : `${phase.toUpperCase()}_FAILED`;
       const messages = {
-        registration: "飞书授权未完成，请检查授权状态后重试。",
+        registration:
+          "飞书授权未完成；若已有资源，请先核对原记录，不要直接重新创建。",
+        credential_checkpoint:
+          "应用已创建，但凭证保存未完成；请核对原应用，不要重复创建。",
         workspace: "项目目录初始化失败，请检查已记录的目录后重试。",
         provisioning: "目录已保留，Orca 会话创建未完成，请检查已有资源。",
         binding: "绑定未完成，请检查已有机器人、工作区与会话后重试。",
       };
+      const snapshot = this.runtime.store.snapshot();
+      const checkpoint = snapshot.onboardings.find((o) => o.id === row.id);
+      const retained =
+        phase === "binding" &&
+        snapshot.projects.find(
+          (p) =>
+            p.id === row.id &&
+            p.appId === checkpoint?.registration?.appId &&
+            p.ownerId === checkpoint?.registration?.ownerId &&
+            p.worktreeId === checkpoint?.worktreeId,
+        );
       await this.update(row.id, {
         status,
         failureCode,
+        ...(retained ? { projectId: retained.id, resourcesCreated: true } : {}),
+        resourceReviewNeeded: Boolean(
+          checkpoint?.registration ||
+            checkpoint?.registrationStatus === "unconfirmed" ||
+            checkpoint?.provisionStatus,
+        ),
         error:
-          status === "cancelled"
-            ? "初始化已取消；已创建的外部资源与目录予以保留。"
-            : failureCode === "REGISTRATION_EXPIRED"
-              ? "飞书授权链接已过期。若飞书尚未显示创建成功，请重新接入；若已创建，请使用已有应用接入。"
-              : failureCode === "REGISTRATION_DENIED"
-                ? "飞书授权已被拒绝。确认账号与企业权限后可重新接入。"
-                : timedOut
-                  ? "等待飞书授权结果超时。若飞书尚未显示创建成功，请重新接入；若已创建，请使用已有应用接入。"
-                  : messages[phase],
+          failureCode === "CREDENTIAL_CHECKPOINT_FAILED"
+            ? messages.credential_checkpoint
+            : status === "cancelled"
+              ? "初始化已取消；已创建的外部资源与目录予以保留。"
+              : failureCode === "REGISTRATION_EXPIRED"
+                ? "飞书授权链接已过期。若飞书尚未显示创建成功，请重新接入；若已创建，请使用已有应用接入。"
+                : failureCode === "REGISTRATION_DENIED"
+                  ? "飞书授权已被拒绝。确认账号与企业权限后可重新接入。"
+                  : timedOut
+                    ? "等待飞书授权结果超时。若飞书尚未显示创建成功，请重新接入；若已创建，请使用已有应用接入。"
+                    : messages[phase],
       });
     } finally {
       clearTimeout(timer);
