@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 import { randomBytes } from "node:crypto";
 import { createContextMcpHttp } from "./context-mcp-http.mjs";
+import { createContextHttpBudget } from "./context-http-budget.mjs";
 
 // Only the trusted service controller receives this object. HTTP exposes reads,
 // never grant issuance, ingestion, registration or caller-supplied scope.
@@ -8,15 +9,11 @@ export async function createContextService({ store, clock = Date.now }) {
   const grants = new Map();
   let closed = false;
   const mcp = createContextMcpHttp({ store });
+  const budget = createContextHttpBudget();
   const server = createServer(async (req, res) => {
-    const reply = (status, body) => {
-      if (res.destroyed || res.writableEnded) return;
-      res.writeHead(status, {
-        "content-type": "application/json",
-        "cache-control": "no-store",
-      });
-      res.end(JSON.stringify(body));
-    };
+    const lease = budget.admit(req, res);
+    if (!lease) return;
+    const reply = (status, body) => lease.reply(status, body);
     if (closed) return reply(503, { error: "service_closed" });
     if (
       req.headers.origin !== undefined ||
@@ -42,6 +39,7 @@ export async function createContextService({ store, clock = Date.now }) {
     )
       return reply(415, { error: "json_required" });
     const authorize = () => {
+      lease.assertActive();
       if (closed || grants.get(token) !== grant || grant.expiresAt <= clock())
         throw Object.assign(new Error("invalid_capability"), {
           code: "invalid_capability",
@@ -54,6 +52,7 @@ export async function createContextService({ store, clock = Date.now }) {
       const chunks = [];
       let size = 0;
       for await (const chunk of req) {
+        lease.assertActive();
         size += chunk.length;
         if (size > 8192) return reply(413, { error: "request_too_large" });
         chunks.push(chunk);
@@ -61,6 +60,7 @@ export async function createContextService({ store, clock = Date.now }) {
       // Revocation and expiry can occur while the request body is arriving.
       if (closed || grants.get(token) !== grant || grant.expiresAt <= clock())
         return reply(401, { error: "invalid_capability" });
+      lease.assertActive();
       let input;
       try {
         input = JSON.parse(Buffer.concat(chunks).toString("utf8"));
@@ -68,28 +68,18 @@ export async function createContextService({ store, clock = Date.now }) {
         return reply(400, { error: "invalid_json" });
       }
       if (isMcp) {
-        const controller = new AbortController();
-        const stop = () => controller.abort();
-        req.once("aborted", stop);
-        res.once("close", stop);
-        try {
-          const response = await mcp.handle(input, {
-            headers: req.headers,
-            authorize,
-            signal: controller.signal,
-          });
-          const body = Buffer.from(await response.arrayBuffer());
-          if (!res.destroyed && !res.writableEnded) {
-            if (response.status < 400) authorize();
-            res.writeHead(
-              response.status,
-              Object.fromEntries(response.headers),
-            );
-            res.end(body);
-          }
-        } finally {
-          req.removeListener("aborted", stop);
-          res.removeListener("close", stop);
+        authorize();
+        const response = await mcp.handle(input, {
+          headers: req.headers,
+          authorize,
+          signal: lease.signal,
+        });
+        const body = Buffer.from(await response.arrayBuffer());
+        if (!lease.signal.aborted && !res.destroyed && !res.writableEnded) {
+          lease.assertActive();
+          if (response.status < 400) authorize();
+          res.writeHead(response.status, Object.fromEntries(response.headers));
+          res.end(body);
         }
         return;
       }
@@ -109,14 +99,17 @@ export async function createContextService({ store, clock = Date.now }) {
       )
         return reply(400, { error: "invalid_arguments" });
       const { tool, ...options } = input;
+      const scope = authorize();
       const result =
         tool === "read"
-          ? store.read(grant.scope, options)
-          : store.message(grant.scope, input.messageId, {
+          ? store.read(scope, options)
+          : store.message(scope, input.messageId, {
               includePeers: input.includePeers,
             });
+      authorize();
       reply(200, { result });
     } catch (error) {
+      if (lease.signal.aborted) return;
       if (error?.code === "invalid_capability")
         return reply(401, { error: "invalid_capability" });
       const denied = /scope/.test(error.message);
@@ -167,6 +160,7 @@ export async function createContextService({ store, clock = Date.now }) {
       if (closed) return;
       closed = true;
       grants.clear();
+      budget.close();
       await mcp.close();
       await new Promise((resolve) => {
         server.close(resolve);
