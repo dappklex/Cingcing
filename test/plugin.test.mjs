@@ -1746,3 +1746,95 @@ test("inspect-outbound requires an explicit successful remote result code", asyn
   delete f.control.response.code;
   await assert.rejects(f.inspect(), (e) => e.code === "INVALID_RESPONSE");
 });
+
+async function outboundGroup(f) {
+  await f.handlers.get("policy")({ id: f.id, allowedChatIds: ["dm"] });
+  await f.runtime.change((s) => {
+    s.deliveries.find((d) => d.id === "origin").source.chatType = "group";
+  });
+}
+async function outboundRevokeRegrant(f) {
+  await f.handlers.get("policy")({ id: f.id, allowedChatIds: [] });
+  await f.handlers.get("policy")({ id: f.id, allowedChatIds: ["dm"] });
+}
+
+test("inspect-outbound pending read rejects group revoke and regrant ABA", async (t) => {
+  const f = await outboundFixture(t);
+  await outboundGroup(f);
+  f.control.read = async () => {
+    await outboundRevokeRegrant(f);
+    return f.control.response;
+  };
+  await assert.rejects(f.inspect(), (e) => e.code === "CONTEXT_CHANGED");
+  assert.equal(f.control.sends, 0);
+});
+
+test("inspect-outbound cursor rejects group revoke and regrant ABA before remote read", async (t) => {
+  const f = await outboundFixture(t);
+  await outboundGroup(f);
+  f.control.response.data.has_more = true;
+  f.control.response.data.page_token = "fake-upstream-first";
+  const first = await f.inspect();
+  await outboundRevokeRegrant(f);
+  f.control.response.data.has_more = false;
+  await assert.rejects(f.inspect({ pageToken: first.pageToken }), (e) =>
+    ["INVALID_PAGE_TOKEN", "CONTEXT_CHANGED"].includes(e.code),
+  );
+  assert.equal(f.calls.length, 1);
+});
+
+test("inspect-outbound SDK invocation rejects group revoke and regrant ABA", async (t) => {
+  const f = await outboundFixture(t);
+  await outboundGroup(f);
+  f.connection.call = async (_op, fn) => {
+    await outboundRevokeRegrant(f);
+    return fn();
+  };
+  await assert.rejects(f.inspect(), (e) => e.code === "CONTEXT_CHANGED");
+  assert.equal(f.calls.length, 0);
+});
+
+test("inspect-outbound new read after reauthorization succeeds while old cursor stays invalid", async (t) => {
+  const f = await outboundFixture(t);
+  await outboundGroup(f);
+  f.control.response.data.has_more = true;
+  f.control.response.data.page_token = "fake-upstream-first";
+  const first = await f.inspect();
+  await outboundRevokeRegrant(f);
+  f.control.response.data.has_more = false;
+  assert.equal((await f.inspect()).status, "observed_unconfirmed");
+  await assert.rejects(f.inspect({ pageToken: first.pageToken }), (e) =>
+    ["INVALID_PAGE_TOKEN", "CONTEXT_CHANGED"].includes(e.code),
+  );
+  assert.equal(f.calls.length, 2);
+});
+
+test("inspect-outbound pending read and cursor expire on same-target rebind", async (t) => {
+  const f = await outboundFixture(t);
+  f.control.response.data.has_more = true;
+  f.control.response.data.page_token = "before-rebind";
+  const first = await f.inspect();
+  f.control.read = async () => {
+    await f.handlers.get("rebind")({ id: f.id, terminalHandle: "codex-owner" });
+    return f.control.response;
+  };
+  await assert.rejects(f.inspect(), (e) => e.code === "CONTEXT_CHANGED");
+  const reads = f.calls.length;
+  await assert.rejects(f.inspect({ pageToken: first.pageToken }), (e) =>
+    ["INVALID_PAGE_TOKEN", "CONTEXT_CHANGED"].includes(e.code),
+  );
+  assert.equal(f.calls.length, reads);
+  f.control.read = undefined;
+  f.control.response.data.has_more = false;
+  assert.equal((await f.inspect()).status, "observed_unconfirmed");
+});
+
+test("inspect-outbound close fences the delayed SDK closure", async (t) => {
+  const f = await outboundFixture(t);
+  f.connection.call = async (_op, fn) => {
+    await f.close();
+    return fn();
+  };
+  await assert.rejects(f.inspect(), (e) => e.code === "CONTEXT_CHANGED");
+  assert.equal(f.calls.length, 0);
+});

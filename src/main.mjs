@@ -4,6 +4,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mkdir, open, readFile, unlink } from "node:fs/promises";
 import { Store, createProject, communicationPolicy } from "./core.mjs";
+import { createAuthorityTracker } from "./authority-tracker.mjs";
 import { Runtime } from "./runtime.mjs";
 import { OrcaAdapter } from "./orca.mjs";
 import { FeishuConnection, registerProjectBot } from "./feishu.mjs";
@@ -106,6 +107,7 @@ export async function activatePlugin(host, options = {}) {
     nativeTimer,
     nativePoll,
     runtime,
+    authority,
     lifecycle,
     contextProcess;
   let closed = false,
@@ -191,6 +193,8 @@ export async function activatePlugin(host, options = {}) {
   const release = () => {
     if (closePromise) return closePromise;
     closed = true;
+    // One shared diagnostic authority; fence every proof before async teardown.
+    authority?.close();
     clearInterval(timer);
     clearInterval(nativeTimer);
     for (const d of disposables) d?.dispose();
@@ -229,6 +233,8 @@ export async function activatePlugin(host, options = {}) {
   };
   try {
     await store.load();
+    // Shared by read diagnostics; committed epochs survive authorization ABA.
+    authority = createAuthorityTracker(store);
     const secrets = {
       get: async (key) => (await callHost("secrets.get", { key })).value,
       set: async (key, value) => {
@@ -405,8 +411,12 @@ export async function activatePlugin(host, options = {}) {
         )
           reject("INVALID_INPUT");
         const { id, messageId, pageToken } = input;
+        const cursor = pageToken ? outboundPages.get(pageToken) : undefined;
+        // Continue the original proof for pagination; never recapture its epoch.
+        const authorityProof = cursor?.authorityProof ?? authority.capture(id);
         const gate = () => {
           if (closed || runtime.closed) reject("CONTEXT_CHANGED");
+          authority.assertCurrent(authorityProof);
           const state = store.snapshot(),
             p = state.projects.find((p) => p.id === id),
             m = state.messages.find(
@@ -511,6 +521,7 @@ export async function activatePlugin(host, options = {}) {
             proof,
           ]);
           return {
+            authorityProof,
             fingerprint,
             c,
             chatId,
@@ -666,12 +677,14 @@ export async function activatePlugin(host, options = {}) {
         };
       } catch (error) {
         const code =
-          typeof error?.code === "string" &&
-          /^(API_[0-9]{1,10}|TIMEOUT|TRANSPORT_ERROR|INVALID_RESPONSE|INVALID_INPUT|CONTEXT_CHANGED|CONNECTION_UNCONFIRMED|ATTEMPT_UNCONFIRMED|TARGET_UNCONFIRMED|DESTINATION_UNCONFIRMED|INVALID_PAGE_TOKEN|RESPONSE_TOO_LARGE)$/.test(
-            error.code,
-          )
-            ? error.code
-            : "UNAVAILABLE";
+          error?.code === "AUTHORITY_CHANGED"
+            ? "CONTEXT_CHANGED"
+            : typeof error?.code === "string" &&
+                /^(API_[0-9]{1,10}|TIMEOUT|TRANSPORT_ERROR|INVALID_RESPONSE|INVALID_INPUT|CONTEXT_CHANGED|CONNECTION_UNCONFIRMED|ATTEMPT_UNCONFIRMED|TARGET_UNCONFIRMED|DESTINATION_UNCONFIRMED|INVALID_PAGE_TOKEN|RESPONSE_TOO_LARGE)$/.test(
+                  error.code,
+                )
+              ? error.code
+              : "UNAVAILABLE";
         reject(code);
       }
     });
