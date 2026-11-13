@@ -84,12 +84,11 @@ Missing chat type requires explicit private-chat evidence or same-project,
 same-chat decision evidence with the conservative legacy group interpretation;
 unknown scope cannot send a new alert. Queued alerts still recheck authorization.
 
-The failure interval, rather than timestamp equality, bounds this compatibility
-check: a same-input fallback needs finite input and output times strictly after
-the proven failure's completion, with output no earlier than input. Different
-physical log representations of one input can have different timestamps inside
-that interval. Regressions cover both representations and stale output even when
-the host input timestamp moves just beyond the failure end. Explicitly proven
-historical successes and later ordered current occurrences remain eligible.
-This is a compatibility evidence boundary; the managed adapter's actual turn IDs
-remain the intended primary completion protocol.
+A later same-input compatibility fallback is withheld whenever a proven failed
+input conflicts with it. Latest lifecycle IDs and physical-record timestamps do
+not positively bind fallback rows to another successful turn: late records can
+arrive after the terminal failure without starting a new turn. Strict historical
+successes remain additive, including a later successful turn with identical input.
+The tradeoff is withholding legitimate same-input results that have only weak
+host evidence. The managed adapter's verified turn IDs are the intended primary
+completion protocol; this compatibility path must not invent that provenance.

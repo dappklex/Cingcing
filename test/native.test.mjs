@@ -1302,7 +1302,7 @@ test("explicit Codex terminal failure excludes the same current fallback final",
   );
 });
 
-test("Codex failure conflict filtering preserves a different current turn fallback", async (t) => {
+test("Codex failure conflict filtering preserves a different-input current fallback", async (t) => {
   for (const [lifecycle, timestamp] of [
     [true, logTime + 2000],
     [false, logTime + 2000],
@@ -1315,13 +1315,13 @@ test("Codex failure conflict filtering preserves a different current turn fallba
     const f = await logFixture(t, "codex", rows);
     f.source.agentStatus.state = "done";
     f.source.agentStatus.lastCompletedAssistantMessage = "Later success";
-    // Same text, later occurrence: text alone must not suppress a new turn.
+    // A different input does not conflict with the proven failed request.
     const reader = fixture({
       tabs: [f.source],
       pages: [
         {
           messages: [
-            user("u-later", "Delivery A", { timestamp }),
+            user("u-later", "Delivery B", { timestamp }),
             answer("a-later", "Later success", { timestamp: logTime + 3000 }),
           ],
           hasMore: false,
@@ -1374,4 +1374,47 @@ test("Codex terminal failure excludes ambiguous or conflicting lifecycle fallbac
     });
     assert.deepEqual((await reader.adapter.read(f.project)).completions, []);
   }
+});
+
+test("Codex retains proven later success for the same failed input", async (t) => {
+  const rows = codexTurns();
+  rows[5].payload.error = {
+    message: "fake terminal error",
+    codex_error_info: "other",
+  };
+  rows[8].payload.message = "Delivery A";
+  rows[9].payload.phase = "final_answer";
+  rows[9].payload.content = [{ type: "output_text", text: "Later success" }];
+  rows.push(
+    codexLine(
+      "event_msg",
+      {
+        type: "task_complete",
+        turn_id: "turn-b",
+        last_agent_message: "Later success",
+      },
+      3100,
+    ),
+  );
+  const f = await logFixture(t, "codex", rows);
+  f.source.agentStatus.state = "done";
+  f.source.agentStatus.lastCompletedAssistantMessage = "Later success";
+  const reader = fixture({
+    tabs: [f.source],
+    pages: [
+      {
+        messages: [
+          user("u-later", "Delivery A", { timestamp: logTime + 2000 }),
+          answer("a-later", "Later success", { timestamp: logTime + 3000 }),
+        ],
+        hasMore: false,
+        lifecycle: { state: "completed", turnId: "turn-b" },
+      },
+    ],
+  });
+  const result = await reader.adapter.read(f.project);
+  assert.equal(result.failures.length, 1);
+  assert.equal(result.completions.length, 1);
+  assert.equal(result.completions[0].text, "Later success");
+  assert.equal(result.completions[0].historical, true);
 });
