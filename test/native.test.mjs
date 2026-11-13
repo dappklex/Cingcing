@@ -1135,3 +1135,138 @@ test("Codex proven history is independent of an incomplete current transcript sn
     ["Final A"],
   );
 });
+
+test("Codex explicit failed turn yields a safe failure occurrence without final text", async (t) => {
+  const rows = codexTurns().slice(0, 6);
+  rows.splice(4, 1);
+  rows.at(-1).payload.error = {
+    message: "error decoding response body token=PRIVATE",
+    codex_error_info: "other",
+  };
+  rows.at(-1).payload.last_agent_message = null;
+  const f = await logFixture(t, "codex", rows);
+  const first = await f.adapter.read(f.project);
+  assert.equal(first.failures?.length, 1);
+  assert.equal(first.failures[0].category, "provider_error");
+  assert.equal(first.failures[0].userText, "Delivery A");
+  assert.equal(first.failures[0].userTimestamp, logTime);
+  assert.equal(first.failures[0].timestamp, logTime + 1100);
+  assert.equal(JSON.stringify(first.failures).includes("PRIVATE"), false);
+  assert.deepEqual(first.completions, []);
+  f.source.agentStatus.updatedAt += 1000;
+  assert.equal(
+    (await f.adapter.read(f.project)).failures[0].id,
+    first.failures[0].id,
+  );
+});
+
+test("Pi explicit error at the stopped active leaf yields a safe failure occurrence", async (t) => {
+  const rows = piTurns().slice(0, 3);
+  rows[2].message.stopReason = "error";
+  rows[2].message.content = [];
+  rows[2].message.errorMessage = "error decoding response body token=PRIVATE";
+  const f = await logFixture(t, "pi", rows);
+  f.source.agentStatus.state = "done";
+  f.source.agentStatus.mainAgent = {
+    state: "done",
+    outcome: "failure",
+    stateStartedAt: logTime + 1100,
+  };
+  const result = await f.adapter.read(f.project);
+  assert.equal(result.failures?.length, 1);
+  assert.equal(result.failures[0].category, "provider_error");
+  assert.equal(result.failures[0].userId, "u1");
+  assert.equal(JSON.stringify(result.failures).includes("PRIVATE"), false);
+  assert.deepEqual(result.completions, []);
+});
+
+test("Codex failure alerts require a terminal fault, not prose, retries, cancellation or nonfatal provider errors", async (t) => {
+  const failed = () => {
+    const rows = codexTurns().slice(0, 6);
+    rows.splice(4, 1);
+    rows.at(-1).payload.error = {
+      message: "PRIVATE",
+      codex_error_info: "other",
+    };
+    rows.at(-1).payload.last_agent_message = null;
+    return rows;
+  };
+  const f = await logFixture(t, "codex", failed());
+  for (const mutate of [
+    (rows) => {
+      rows.at(-1).payload.type = "error";
+    },
+    (rows) => {
+      rows.at(-1).payload.type = "turn_aborted";
+    },
+    (rows) => {
+      rows.at(-1).payload.error = "error decoding response body";
+    },
+    (rows) => {
+      rows.at(-1).payload.error = [];
+    },
+    (rows) => {
+      rows.at(-1).payload.turn_id = "other-turn";
+    },
+    (rows) => {
+      rows[2].payload.cwd = "/other-project";
+    },
+    (rows) => {
+      rows.splice(4, 0, structuredClone(rows[3]));
+    },
+    (rows) => {
+      rows.at(-1).payload.error.codex_error_info = "thread_rollback_failed";
+    },
+    (rows) => {
+      rows.at(-1).payload.error.codex_error_info = {
+        active_turn_not_steerable: { turn_kind: "review" },
+      };
+    },
+    (rows) => {
+      rows.at(-1).payload.error.codex_error_info = "future_unknown_arm";
+    },
+  ]) {
+    const rows = failed();
+    mutate(rows);
+    await f.save(rows);
+    assert.deepEqual((await f.adapter.read(f.project)).failures, []);
+  }
+  const prose = codexTurns().slice(0, 6);
+  prose[4].payload.content[0].text = "error decoding response body";
+  prose[5].payload.last_agent_message = "error decoding response body";
+  await f.save(prose);
+  assert.deepEqual((await f.adapter.read(f.project)).failures, []);
+});
+
+test("Pi error alerts withhold ongoing retries, intentional/unknown endings and old desktop branches", async (t) => {
+  const rows = piTurns().slice(0, 3);
+  rows[2].message.stopReason = "error";
+  rows[2].message.content = [];
+  const f = await logFixture(t, "pi", rows);
+  for (const [state, mainAgent, interrupted] of [
+    ["working", undefined, false],
+    ["done", { state: "working" }, false],
+    ["done", { state: "done", outcome: "success" }, false],
+    ["done", { state: "done", outcome: "cancellation" }, false],
+    ["done", { state: "done", outcome: "superseded" }, false],
+    ["done", { state: "done", outcome: "unconfirmed" }, false],
+    ["done", { state: "done", outcome: "failure" }, true],
+  ]) {
+    Object.assign(f.source.agentStatus, { state, mainAgent, interrupted });
+    assert.deepEqual((await f.adapter.read(f.project)).failures, []);
+  }
+  Object.assign(f.source.agentStatus, {
+    state: "done",
+    mainAgent: undefined,
+    interrupted: false,
+  });
+  assert.equal((await f.adapter.read(f.project)).failures.length, 1);
+  const id = (await f.adapter.read(f.project)).failures[0].id;
+  f.source.incarnationId = "restored-incarnation";
+  assert.equal((await f.adapter.read(f.project)).failures[0].id, id);
+  rows.push(
+    piEntry("u3", "u1", "user", "unrelated desktop turn", undefined, 2000),
+  );
+  await f.save(rows);
+  assert.deepEqual((await f.adapter.read(f.project)).failures, []);
+});

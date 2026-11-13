@@ -3800,3 +3800,478 @@ test("historical final correlation preserves project, exact target, input, uniqu
   assert.equal(f.sent.length, 1);
   assert.equal(f.sent[0].receiveId, "chat-a");
 });
+
+async function nativeFaultFixture(t, harness = "codex") {
+  const f = await fixture(t);
+  const target = harness === "pi" ? await setChild(f, "pi") : null;
+  const p = f.runtime.targetProject(f.runtime.project("p1"), target);
+  const anchor = {
+    version: 1,
+    worktreeId: p.worktreeId,
+    workspacePath: p.workspacePath,
+    harness: p.harness,
+    providerId: "fake-fault-provider",
+    providerKey: "session_id",
+    transcriptPath: join(f.dir, "fake-provider.jsonl"),
+  };
+  await f.store.transact((s) => {
+    s.projects[0].nativeSessions = {
+      [p.targetId ?? "owner"]: { anchor, terminalHandle: p.terminalHandle },
+    };
+  });
+  await f.runtime.incoming(
+    "p1",
+    chatEvent("fault-origin", "请完成原任务", "original-chat"),
+  );
+  const origin = f.store.snapshot().deliveries.at(-1);
+  const failure = {
+    id: "fake-failure-occurrence",
+    category: "provider_error",
+    userText: origin.text,
+    userId: "fake-provider-input",
+    userTimestamp: origin.startedAt,
+    timestamp: origin.startedAt + 100,
+    detail: "token=PRIVATE error decoding response body",
+  };
+  let snapshot = {
+    ...nativeSnapshot([]),
+    sessionAnchor: anchor,
+    failures: [failure],
+  };
+  f.runtime.native = {
+    read: async (current) =>
+      f.runtime.sameTarget(p, current)
+        ? structuredClone(snapshot)
+        : nativeSnapshot([]),
+  };
+  return {
+    ...f,
+    bound: p,
+    anchor,
+    origin,
+    failure,
+    setSnapshot: (next) => {
+      snapshot = next;
+    },
+  };
+}
+
+test("proven native failure alerts only the original unanswered delivery once and does not suppress its later final", async (t) => {
+  const f = await nativeFaultFixture(t);
+  await f.runtime.syncNative();
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0].receiveId, "original-chat");
+  assert.match(f.sent[0].text, /提供方错误/);
+  assert.ok(f.sent[0].text.endsWith("【阻塞】"));
+  const alert = f.store.snapshot().messages.at(-1);
+  assert.equal(alert.kind, "native-alert");
+  assert.equal(alert.replyTo, f.origin.id);
+  assert.equal(alert.nativeAlert.category, "provider_error");
+  assert.equal(JSON.stringify(f.store.snapshot()).includes("PRIVATE"), false);
+  assert.equal(f.store.snapshot().deliveries.at(-1).status, "input_accepted");
+  f.setSnapshot({
+    ...nativeSnapshot([]),
+    sessionAnchor: f.anchor,
+    failures: [],
+    completions: [
+      {
+        id: "later-manual-final",
+        historical: true,
+        userId: "fake-provider-input",
+        userText: f.origin.text,
+        userTimestamp: f.origin.startedAt,
+        timestamp: f.origin.startedAt + 200,
+        text: "手动继续后已完成",
+      },
+    ],
+  });
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, 2);
+  assert.equal(f.sent[1].text, "手动继续后已完成");
+});
+
+test("uncertain failure alert sends are never automatically retried", async (t) => {
+  const f = await nativeFaultFixture(t);
+  let attempts = 0;
+  f.runtime.connections.get("p1").sendText = async () => {
+    attempts++;
+    throw new Error("PRIVATE response body");
+  };
+  await f.runtime.syncNative();
+  assert.equal(attempts, 1);
+  assert.equal(f.store.snapshot().messages.at(-1).status, "uncertain");
+  await f.runtime.syncNative();
+  await f.runtime.flush();
+  await f.runtime.recover();
+  await f.runtime.syncNative();
+  assert.equal(attempts, 1);
+  assert.equal(JSON.stringify(f.store.snapshot()).includes("PRIVATE"), false);
+});
+
+test("native read loss gives a deduplicated monitoring notice only for an anchored unanswered task", async (t) => {
+  const f = await nativeFaultFixture(t);
+  f.runtime.native.read = async () => {
+    throw new Error("PRIVATE unavailable transcript");
+  };
+  await f.runtime.syncNative();
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, 1);
+  assert.match(f.sent[0].text, /暂时无法读取/);
+  assert.ok(f.sent[0].text.endsWith("【阻塞】"));
+  assert.doesNotMatch(f.sent[0].text, /提供方错误|PRIVATE/);
+  assert.equal(
+    f.store.snapshot().messages.at(-1).nativeAlert.category,
+    "monitoring_unavailable",
+  );
+});
+
+test("native failure notices reject old desktop, foreign, ambiguous, unanchored and reset inputs", async (t) => {
+  const f = await nativeFaultFixture(t);
+  for (const patch of [
+    { userText: "unrelated desktop error" },
+    { userTimestamp: f.origin.updatedAt + 5000 },
+    { userId: undefined },
+    { timestamp: undefined },
+    { timestamp: f.origin.startedAt - 1 },
+  ]) {
+    f.setSnapshot({
+      ...nativeSnapshot([]),
+      sessionAnchor: f.anchor,
+      failures: [{ ...f.failure, ...patch }],
+    });
+    await f.runtime.syncNative();
+    assert.equal(f.sent.length, 0);
+  }
+  f.setSnapshot({
+    ...nativeSnapshot([]),
+    sessionAnchor: f.anchor,
+    failures: [f.failure],
+  });
+  for (const patch of [
+    { projectId: "another-project" },
+    { contextReset: true },
+    { status: "uncertain" },
+    { sessionAnchor: { ...f.anchor, providerId: "other-provider" } },
+    { target: { ...f.origin.target, terminalHandle: "other-terminal" } },
+    { target: { ...f.origin.target, harness: "claude" } },
+    { source: { ...f.origin.source, actorId: "old-owner" } },
+    {
+      source: {
+        ...f.origin.source,
+        chatType: "group",
+        chatId: "revoked-group",
+      },
+    },
+  ]) {
+    await f.store.transact((s) =>
+      Object.assign(
+        s.deliveries.find((d) => d.id === f.origin.id),
+        patch,
+      ),
+    );
+    await f.runtime.syncNative();
+    assert.equal(f.sent.length, 0, JSON.stringify(patch));
+    await f.store.transact((s) => {
+      const index = s.deliveries.findIndex((d) => d.id === f.origin.id);
+      s.deliveries[index] = structuredClone(f.origin);
+    });
+  }
+  await f.store.transact((s) => {
+    delete s.deliveries.at(-1).sessionAnchor;
+  });
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, 0);
+  await f.store.transact((s) => {
+    s.deliveries[s.deliveries.length - 1] = structuredClone(f.origin);
+    s.deliveries.push({
+      ...structuredClone(f.origin),
+      id: "ambiguous-fault-input",
+    });
+  });
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, 0);
+  await f.store.transact((s) => {
+    s.deliveries = s.deliveries.filter((d) => d.id !== "ambiguous-fault-input");
+  });
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, 1);
+});
+
+test("multiple failure occurrences for one delivery are coalesced and a fresh Runtime cannot resend", async (t) => {
+  const f = await nativeFaultFixture(t);
+  await f.runtime.syncNative();
+  f.setSnapshot({
+    ...nativeSnapshot([]),
+    sessionAnchor: f.anchor,
+    failures: [{ ...f.failure, id: "second-fault-occurrence" }],
+  });
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, 1);
+  await f.runtime.close();
+  const restarted = new Runtime({
+    store: new Store(f.store.file),
+    secrets: f.runtime.secrets,
+    orca: f.runtime.orca,
+    connectionFactory: f.runtime.connectionFactory,
+    clock: f.runtime.clock,
+    cliPath: f.runtime.cliPath,
+    native: f.runtime.native,
+  });
+  t.after(() => restarted.close());
+  restarted.endpoint = "http://127.0.0.1:12345";
+  await restarted.store.load();
+  await restarted.start();
+  await restarted.syncNative();
+  assert.equal(f.sent.length, 1);
+  assert.equal(
+    restarted.store
+      .snapshot()
+      .events.filter((e) => e.category === "provider_error").length,
+    2,
+  );
+});
+
+for (const reason of ["answered", "reset", "rebound", "owner-changed"]) {
+  test(`queued native failure alert is cancelled when ${reason}`, async (t) => {
+    const f = await nativeFaultFixture(t);
+    const connection = f.runtime.connections.get("p1");
+    f.runtime.connections.delete("p1");
+    await f.runtime.syncNative();
+    const alert = f.store.snapshot().messages.at(-1);
+    assert.equal(alert.status, "queued");
+    await f.store.transact((s) => {
+      if (reason === "answered")
+        s.messages.push({
+          id: "explicit-answer",
+          projectId: "p1",
+          direction: "outbound",
+          kind: "message",
+          replyTo: f.origin.id,
+          text: "已经回复",
+          status: "uncertain",
+        });
+      if (reason === "reset")
+        s.deliveries.find((d) => d.id === f.origin.id).contextReset = true;
+      if (reason === "rebound")
+        s.projects[0].nativeSessions.owner.anchor.providerId = "new-provider";
+      if (reason === "owner-changed") s.projects[0].ownerId = "new-owner";
+    });
+    f.runtime.connections.set("p1", connection);
+    await f.runtime.flush();
+    assert.equal(f.sent.length, 0);
+    assert.equal(
+      f.store.snapshot().messages.find((m) => m.id === alert.id).status,
+      "cancelled",
+    );
+  });
+}
+
+test("native monitoring loss ignores unanchored, already answered and bootstrap-only work", async (t) => {
+  for (const mode of ["unanchored", "answered", "bootstrap-only"]) {
+    await t.test(mode, async (t) => {
+      const f = await nativeFaultFixture(t);
+      await f.store.transact((s) => {
+        if (mode === "unanchored") delete s.deliveries.at(-1).sessionAnchor;
+        if (mode === "answered")
+          s.messages.push({
+            id: "already-sent",
+            projectId: "p1",
+            direction: "outbound",
+            kind: "message",
+            replyTo: f.origin.id,
+            text: "已经回复",
+            status: "sent",
+          });
+        if (mode === "bootstrap-only")
+          s.deliveries = s.deliveries.filter((d) => d.kind === "bootstrap");
+      });
+      f.runtime.native.read = async () => {
+        throw new Error("PRIVATE");
+      };
+      await f.runtime.syncNative();
+      assert.equal(f.sent.length, 0);
+    });
+  }
+});
+
+test("an older failed native read cannot alert after a newer successful read", async (t) => {
+  const f = await nativeFaultFixture(t);
+  let rejectRead;
+  f.runtime.native.read = () =>
+    new Promise((resolve, reject) => {
+      rejectRead = reject;
+    });
+  const stale = f.runtime.syncNative();
+  await new Promise((resolve) => setImmediate(resolve));
+  f.runtime.native.read = async () => ({
+    ...nativeSnapshot([]),
+    sessionAnchor: f.anchor,
+    failures: [],
+  });
+  await f.runtime.syncNative();
+  rejectRead(new Error("PRIVATE stale read"));
+  await stale;
+  assert.equal(f.sent.length, 0);
+  assert.equal(f.runtime.project("p1").nativeStatus, "connected");
+});
+
+for (const harness of ["codex", "pi"]) {
+  test(`${harness} structured provider fault reaches only its real original runtime delivery`, async (t) => {
+    const f = await nativeFaultFixture(t, harness);
+    const p = f.bound,
+      at = f.origin.startedAt;
+    const line = (type, payload, timestamp = at) => ({
+      type,
+      payload,
+      timestamp,
+    });
+    const rows =
+      harness === "codex"
+        ? [
+            line("session_meta", {
+              id: f.anchor.providerId,
+              session_id: f.anchor.providerId,
+              cwd: p.workspacePath,
+              cli_version: "0.167.0",
+              source: "cli",
+            }),
+            line("event_msg", { type: "task_started", turn_id: "fault-turn" }),
+            line("turn_context", {
+              turn_id: "fault-turn",
+              cwd: p.workspacePath,
+            }),
+            line("event_msg", { type: "user_message", message: f.origin.text }),
+            line(
+              "event_msg",
+              { type: "error", message: "PRIVATE decoding failure" },
+              at + 90,
+            ),
+            line(
+              "event_msg",
+              {
+                type: "task_complete",
+                turn_id: "fault-turn",
+                last_agent_message: null,
+                error: {
+                  message: "PRIVATE error decoding response body token=secret",
+                  codex_error_info: {
+                    response_stream_disconnected: { http_status_code: null },
+                  },
+                },
+              },
+              at + 100,
+            ),
+          ]
+        : [
+            {
+              type: "session",
+              version: 3,
+              id: f.anchor.providerId,
+              cwd: p.workspacePath,
+            },
+            {
+              type: "message",
+              id: "input",
+              parentId: null,
+              timestamp: at,
+              message: { role: "user", content: f.origin.text },
+            },
+            {
+              type: "message",
+              id: "fault",
+              parentId: "input",
+              timestamp: at + 100,
+              message: {
+                role: "assistant",
+                content: [],
+                stopReason: "error",
+                errorMessage: "PRIVATE decoding failure",
+              },
+            },
+          ];
+    await writeFile(
+      f.anchor.transcriptPath,
+      rows.map((r) => JSON.stringify(r)).join("\n") + "\n",
+    );
+    const adapter = new NativeSessionAdapter({
+      call: async (method) => {
+        if (method === "session.tabs.list")
+          return {
+            ok: true,
+            _meta: { runtimeId: "fake-runtime" },
+            result: {
+              worktree: p.worktreeId,
+              tabs: [
+                {
+                  type: "terminal",
+                  terminal: p.terminalHandle,
+                  ptyId: "fake-pty",
+                  incarnationId: "fake-incarnation",
+                  status: "ready",
+                  parentTabId: "tab",
+                  leafId: "leaf",
+                  agentStatus: {
+                    terminalHandle: p.terminalHandle,
+                    worktreeId: p.worktreeId,
+                    paneKey: "tab:leaf",
+                    agentType: harness,
+                    state: "done",
+                    updatedAt: at + 100,
+                    mainAgent: {
+                      state: "done",
+                      outcome: "failure",
+                      stateStartedAt: at + 100,
+                    },
+                    providerSession: {
+                      id: f.anchor.providerId,
+                      key: f.anchor.providerKey,
+                      transcriptPath: f.anchor.transcriptPath,
+                      cwd: p.workspacePath,
+                    },
+                  },
+                },
+              ],
+            },
+          };
+        assert.equal(method, "nativeChat.readSession");
+        return {
+          ok: true,
+          _meta: { runtimeId: "fake-runtime" },
+          result: {
+            hasMore: false,
+            messages: [
+              {
+                id: "input",
+                role: "user",
+                timestamp: at,
+                source: "transcript",
+                transcriptOrder: 0,
+                blocks: [{ type: "text", text: f.origin.text }],
+              },
+            ],
+          },
+        };
+      },
+    });
+    f.runtime.native = {
+      read: async (current) =>
+        f.runtime.sameTarget(p, current)
+          ? adapter.read(current)
+          : nativeSnapshot([]),
+    };
+    const before = f.prompts.length;
+    await f.runtime.syncNative();
+    await f.runtime.syncNative();
+    assert.equal(f.sent.length, 1);
+    assert.equal(f.sent[0].receiveId, "original-chat");
+    assert.match(f.sent[0].text, /提供方错误/);
+    assert.equal(f.store.snapshot().messages.at(-1).replyTo, f.origin.id);
+    assert.equal(JSON.stringify(f.store.snapshot()).includes("PRIVATE"), false);
+    assert.equal(
+      f.prompts.length,
+      before,
+      "fault must never trigger an automatic Agent prompt",
+    );
+  });
+}
