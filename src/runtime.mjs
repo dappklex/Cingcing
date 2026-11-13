@@ -852,10 +852,27 @@ export class Runtime {
       }),
     );
   }
+  cardAuthorized(p, event, d) {
+    if (
+      !p ||
+      !d ||
+      event.value?.projectId !== p.id ||
+      d.projectId !== p.id ||
+      event.actorId !== p.ownerId ||
+      (d.chatId && (event.chatId !== d.chatId || !event.messageId)) ||
+      (event.messageId && event.messageId !== d.messageId)
+    )
+      return false;
+    // Older explicit-chat decisions did not record chatType. Keep their group
+    // scope; a private reply records p2p and must not depend on the allowlist.
+    const chatType = d.chatType ?? (d.chatId ? "group" : "p2p");
+    return chatType !== "group" || p.allowedChatIds.includes(d.chatId);
+  }
   async pickTarget(id, event, recorded) {
     return this.serial(async () => {
       const p = this.project(id),
         d = this.store.snapshot().decisions.find((d) => d.id === recorded.id);
+      if (!this.cardAuthorized(p, event, d)) return { status: "unauthorized" };
       if (
         p.status !== "active" ||
         d.status !== "pending" ||
@@ -870,25 +887,34 @@ export class Runtime {
       const offered = d.targets?.find((t) => t.id === event.value.choice);
       if (!target || !offered || !this.sameTarget(target, offered))
         return { status: "unavailable" };
-      if (d.chatType === "group" && !p.allowedChatIds.includes(d.chatId))
-        return { status: "unauthorized" };
-      await this.change((s) => {
+      const result = await this.change((s) => {
         const item = s.projects.find((x) => x.id === id);
+        const decision = s.decisions.find(
+          (x) => x.id === d.id && x.projectId === id,
+        );
+        if (!this.cardAuthorized(item, event, decision))
+          return { status: "unauthorized" };
+        if (
+          item.status !== "active" ||
+          decision.status !== "pending" ||
+          decision.expiresAt <= this.clock() ||
+          event.value.version !== decision.version
+        )
+          return { status: "superseded" };
         item.targets ??= [];
         item.targets = item.targets.filter((t) => t.id !== target.id);
         item.targets.push(target);
         item.chatTargets ??= {};
         item.chatTargets[event.chatId] = this.canonicalTargetId(p, target);
-        Object.assign(
-          s.decisions.find((x) => x.id === d.id),
-          {
-            status: "resolved",
-            choice: target.id,
-            resolvedAt: this.clock(),
-            resolvedBy: event.actorId,
-          },
-        );
+        Object.assign(decision, {
+          status: "resolved",
+          choice: target.id,
+          resolvedAt: this.clock(),
+          resolvedBy: event.actorId,
+        });
+        return { status: "applied" };
       });
+      if (result.status !== "applied") return result;
       await this.refreshDecision({
         ...d,
         status: "resolved",
@@ -896,7 +922,10 @@ export class Runtime {
       });
       await this.sessionNotice(
         p,
-        { ...event, chatType: d.chatType },
+        {
+          ...event,
+          chatType: d.chatType ?? (d.chatId ? "group" : "p2p"),
+        },
         `已切换到【${target.label}】。后续消息及 /clear 发送给此会话；/sessions 可再次切换。`,
       );
       await this.flushMessagesNow();
@@ -1000,75 +1029,69 @@ export class Runtime {
     if (recorded?.kind === "target-picker")
       return this.pickTarget(id, event, recorded);
     if (recorded?.native) return this.nativeCard(id, event, recorded);
-    if (event.messageId && recorded?.messageId !== event.messageId)
-      return { status: "unauthorized" };
-    if (
-      event.chatId &&
-      event.chatId !== p.chatId &&
-      p.allowedChatIds.includes(event.chatId) === false
-    ) {
-      // Private card chat IDs are not always known until the first inbound message.
-      const d = this.store
-        .snapshot()
-        .decisions.find((d) => d.id === value.decisionId && d.projectId === id);
-      if (event.messageId && d?.messageId !== event.messageId)
-        return { status: "unauthorized" };
-    }
-    const result = await this.change((s) => {
-      const outcome = applyDecision(
-        s,
-        {
-          ...value,
-          actorId: event.actorId,
-          eventId: `${id}:card:${event.eventId}`,
-        },
-        this.clock(),
-      );
-      if (outcome.status === "applied") {
-        const text = `用户决定：${outcome.decision.title} → ${outcome.decision.choice}`;
-        s.messages.push({
-          id: randomUUID(),
-          projectId: id,
-          direction: "inbound",
-          kind: "decision",
-          target: this.pinTarget(p, recorded?.target),
-          text,
-          createdAt: this.clock(),
-          source: clean(event),
-          status: "received",
-        });
-        const delivery = {
-          id: randomUUID(),
-          projectId: id,
-          source: clean({
-            ...event,
-            chatType:
-              recorded?.chatType ?? (recorded?.chatId ? "group" : "p2p"),
-          }),
-          kind: "decision",
-          target: this.pinTarget(p, recorded?.target),
-          text:
-            this.context(this.targetProject(p, recorded?.target)) +
-            "\n" +
-            text +
-            "\n决策记录：" +
-            JSON.stringify(outcome.decision),
-          status: "queued",
-          createdAt: this.clock(),
-        };
-        delivery.text =
-          delivery.target.harness === "pi"
-            ? this.piDeliveryPrompt(
-                this.targetProject(p, recorded?.target),
-                delivery,
-                text,
-              )
-            : this.deliveryPrompt(delivery);
-        s.deliveries.push(delivery);
-        s.projects.find((p) => p.id === id).lastUserAt = this.clock();
-      }
-      return outcome;
-    });
+    const result = await this.serial(() =>
+      this.change((s) => {
+        const p = s.projects.find((p) => p.id === id);
+        const recorded = s.decisions.find(
+          (d) => d.id === value.decisionId && d.projectId === id,
+        );
+        if (recorded && !this.cardAuthorized(p, event, recorded))
+          return { status: "unauthorized" };
+        const outcome = applyDecision(
+          s,
+          {
+            ...value,
+            actorId: event.actorId,
+            eventId: `${id}:card:${event.eventId}`,
+          },
+          this.clock(),
+        );
+        if (outcome.status === "applied") {
+          const text = `用户决定：${outcome.decision.title} → ${outcome.decision.choice}`;
+          s.messages.push({
+            id: randomUUID(),
+            projectId: id,
+            direction: "inbound",
+            kind: "decision",
+            target: this.pinTarget(p, recorded?.target),
+            text,
+            createdAt: this.clock(),
+            source: clean(event),
+            status: "received",
+          });
+          const delivery = {
+            id: randomUUID(),
+            projectId: id,
+            source: clean({
+              ...event,
+              chatType:
+                recorded?.chatType ?? (recorded?.chatId ? "group" : "p2p"),
+            }),
+            kind: "decision",
+            target: this.pinTarget(p, recorded?.target),
+            text:
+              this.context(this.targetProject(p, recorded?.target)) +
+              "\n" +
+              text +
+              "\n决策记录：" +
+              JSON.stringify(outcome.decision),
+            status: "queued",
+            createdAt: this.clock(),
+          };
+          delivery.text =
+            delivery.target.harness === "pi"
+              ? this.piDeliveryPrompt(
+                  this.targetProject(p, recorded?.target),
+                  delivery,
+                  text,
+                )
+              : this.deliveryPrompt(delivery);
+          s.deliveries.push(delivery);
+          s.projects.find((p) => p.id === id).lastUserAt = this.clock();
+        }
+        return outcome;
+      }),
+    );
     if (result.status === "applied") {
       await this.refreshDecision(result.decision);
       await this.flush();
@@ -1999,6 +2022,8 @@ export class Runtime {
   }
   async nativeCard(id, event, recorded) {
     const base = this.project(id);
+    if (!this.cardAuthorized(base, event, recorded))
+      return { status: "unauthorized" };
     const target = recorded.native.targetId
       ? base.targets?.find((t) => t.id === recorded.native.targetId)
       : null;
@@ -2069,6 +2094,11 @@ export class Runtime {
       const d = this.store
         .snapshot()
         .decisions.find((d) => d.id === recorded.id && d.projectId === id);
+      if (
+        !this.cardAuthorized(this.project(id), event, d) ||
+        event.value.version !== d.version
+      )
+        return { status: "unauthorized" };
       if (d.expiresAt <= this.clock()) return { status: "expired" };
       if (d.status !== "pending")
         return {
@@ -2104,20 +2134,36 @@ export class Runtime {
         text,
         status: "sending",
         startedAt: this.clock(),
-        source: clean({ ...event, chatType: recorded.chatType ?? "p2p" }),
+        source: clean({
+          ...event,
+          chatType: d.chatType ?? (d.chatId ? "group" : "p2p"),
+        }),
         createdAt: this.clock(),
       };
       delivery.text = this.deliveryPrompt(delivery);
-      await this.change((s) => {
-        Object.assign(
-          s.decisions.find((x) => x.id === d.id),
-          {
-            status: "resolved",
-            answers,
-            resolvedAt: this.clock(),
-            resolvedBy: event.actorId,
-          },
+      const accepted = await this.change((s) => {
+        const project = s.projects.find((p) => p.id === id);
+        const decision = s.decisions.find(
+          (x) => x.id === d.id && x.projectId === id,
         );
+        if (
+          !this.cardAuthorized(project, event, decision) ||
+          event.value.version !== decision.version
+        )
+          return { status: "unauthorized" };
+        if (project.status !== "active") return { status: "inactive" };
+        if (decision.expiresAt <= this.clock()) return { status: "expired" };
+        if (decision.status !== "pending")
+          return {
+            status:
+              decision.status === "superseded" ? "superseded" : "duplicate",
+          };
+        Object.assign(decision, {
+          status: "resolved",
+          answers,
+          resolvedAt: this.clock(),
+          resolvedBy: event.actorId,
+        });
         s.events.push({ id: eventId, projectId: id, createdAt: this.clock() });
         s.deliveries.push(delivery);
         s.messages.push({
@@ -2131,7 +2177,9 @@ export class Runtime {
           source: clean(event),
           createdAt: this.clock(),
         });
+        return { status: "applied" };
       });
+      if (accepted.status !== "applied") return accepted;
       let result;
       try {
         result = await this.orca.send(current, delivery.text);
