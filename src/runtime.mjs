@@ -1,5 +1,6 @@
 import { randomUUID, randomBytes, createHash } from "node:crypto";
 import { readAttachment } from "./attachments.mjs";
+import { isCanonicalFeishuInbound } from "./feishu-inbound.mjs";
 import { isReportMarkdown } from "./message-format.mjs";
 import { sameSessionAnchor } from "./native.mjs";
 import {
@@ -35,6 +36,49 @@ const incomingAuthorized = (p, event) =>
   event.actorId === p.ownerId &&
   (event.chatType !== "group" ||
     (p.allowedChatIds.includes(event.chatId) && event.mentionedBot));
+
+const inboundFields = new Set([
+  "eventId",
+  "messageId",
+  "chatId",
+  "chatType",
+  "actorId",
+  "senderType",
+  "source",
+  "mentionedBot",
+  "mentions",
+  "parentId",
+  "rootId",
+  "threadId",
+  "text",
+  "originalCreatedAt",
+  "messageType",
+  "parts",
+]);
+function mediaNoticeAuthorized(state, message) {
+  const p = state.projects.find((p) => p.id === message.projectId);
+  const inbound = state.messages.find(
+    (m) =>
+      m.id === message.inboundMediaId &&
+      m.projectId === message.projectId &&
+      m.kind === "inbound-media",
+  );
+  const source = inbound?.source;
+  return Boolean(
+    p?.status === "active" &&
+      inbound?.status === "unsupported" &&
+      source?.source === "feishu" &&
+      source.senderType === "user" &&
+      source.actorId === p.ownerId &&
+      message.ownerId === p.ownerId &&
+      source.chatId === message.chatId &&
+      ["p2p", "group"].includes(source.chatType) &&
+      message.ownerChat === (source.chatType === "p2p") &&
+      (source.chatType === "p2p" ||
+        (source.mentionedBot === true &&
+          p.allowedChatIds.includes(source.chatId))),
+  );
+}
 
 async function isPlainFolder(error, workspacePath) {
   if (
@@ -948,12 +992,120 @@ export class Runtime {
       return { status: "applied" };
     });
   }
+  async incomingMedia(id, event, key) {
+    return this.serial(async () => {
+      const result = await this.change((s) => {
+        const p = s.projects.find((p) => p.id === id);
+        if (!incomingAuthorized(p, event) || !isCanonicalFeishuInbound(event))
+          return { status: "ignored" };
+        if (s.events.some((e) => e.id === key)) return { status: "duplicate" };
+        const source = Object.fromEntries(
+          [
+            "eventId",
+            "messageId",
+            "chatId",
+            "chatType",
+            "actorId",
+            "senderType",
+            "source",
+            "mentionedBot",
+            "parentId",
+            "rootId",
+            "threadId",
+          ]
+            .filter((k) => event[k] !== undefined)
+            .map((k) => [k, event[k]]),
+        );
+        const imageCount = event.parts.filter((p) => p.type === "image").length;
+        const label =
+          event.messageType === "image"
+            ? "图片"
+            : event.messageType === "post"
+              ? "图文或富文本"
+              : "不支持类型的消息";
+        const inbound = {
+          id: randomUUID(),
+          projectId: id,
+          direction: "inbound",
+          kind: "inbound-media",
+          status: "unsupported",
+          text: `【媒体未投递】${label}；图片数：${imageCount}。`,
+          mediaSummary: {
+            status: "unsupported",
+            messageType: event.messageType,
+            imageCount,
+            unsupportedCount: event.parts.filter(
+              (p) => p.type === "unsupported",
+            ).length,
+            partTypes: event.parts.map((p) =>
+              p.type === "unsupported" ? p.kind : p.type,
+            ),
+          },
+          source,
+          createdAt: this.clock(),
+        };
+        s.events.push({ id: key, projectId: id, createdAt: this.clock() });
+        s.messages.push(inbound, {
+          id: randomUUID(),
+          projectId: id,
+          direction: "outbound",
+          kind: "message",
+          purpose: "reply",
+          inboundMediaId: inbound.id,
+          ownerId: p.ownerId,
+          chatId: source.chatId,
+          ownerChat: source.chatType === "p2p",
+          text: `【阻塞】已收到${label}（图片 ${imageCount} 张）。当前仅支持单独的文字消息；这条消息尚未下载或投递负责人，不会先提交其中的文字部分。`,
+          status: "queued",
+          urgency: "normal",
+          createdAt: this.clock(),
+        });
+        p.lastUserAt = this.clock();
+        return { status: "unsupported", messageId: inbound.id };
+      });
+      if (result.status === "unsupported") await this.flushMessagesNow();
+      return result;
+    });
+  }
   async incoming(id, event) {
-    if (this.closed) return { status: "ignored" };
+    if (
+      this.closed ||
+      !event ||
+      typeof event !== "object" ||
+      Array.isArray(event)
+    )
+      return { status: "ignored" };
     const p = this.project(id);
     if (!incomingAuthorized(p, event)) return { status: "ignored" };
+    if (
+      Object.keys(event).some(
+        (k) =>
+          !inboundFields.has(k) &&
+          !(
+            event.source?.kind === "comment" &&
+            [
+              "fileToken",
+              "fileType",
+              "commentId",
+              "replyId",
+              "isMentioned",
+            ].includes(k)
+          ),
+      ) ||
+      (event.chatType !== undefined &&
+        !["p2p", "group"].includes(event.chatType)) ||
+      (event.senderType !== undefined && event.senderType !== "user")
+    )
+      return { status: "ignored" };
+    if (
+      (event.messageType !== undefined || event.parts !== undefined) &&
+      !isCanonicalFeishuInbound(event)
+    )
+      return { status: "ignored" };
     const key = `${id}:message:${event.messageId || event.eventId}`;
     if (!event.messageId && !event.eventId) return { status: "ignored" };
+    if (event.messageType && event.messageType !== "text")
+      return this.incomingMedia(id, event, key);
     const text = nonempty(event.text, "消息", 50000);
     if (await this.sessionInput(id, event, text.trim()))
       return { status: "received" };
@@ -2458,6 +2610,15 @@ export class Runtime {
       if (this.closed) return;
       const p = this.project(message.projectId),
         c = this.connections.get(p.id);
+      if (
+        message.inboundMediaId &&
+        !mediaNoticeAuthorized(this.store.snapshot(), message)
+      ) {
+        await this.change((s) => {
+          s.messages.find((m) => m.id === message.id).status = "cancelled";
+        });
+        continue;
+      }
       const decision = message.decisionId
         ? this.store
             .snapshot()
@@ -2496,6 +2657,15 @@ export class Runtime {
       if (this.closed) return;
       try {
         let result, reusedLink;
+        if (
+          message.inboundMediaId &&
+          !mediaNoticeAuthorized(this.store.snapshot(), message)
+        ) {
+          await this.change((s) => {
+            s.messages.find((m) => m.id === message.id).status = "cancelled";
+          });
+          continue;
+        }
         // Recheck the allowlist when draining delayed outbound work.
         if (
           message.chatId &&

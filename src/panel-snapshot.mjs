@@ -49,6 +49,8 @@ const keys = {
     "format",
     "errorCode",
     "stage",
+    "mediaSummary",
+    "inboundMediaId",
   ],
   deliveries: [
     "id",
