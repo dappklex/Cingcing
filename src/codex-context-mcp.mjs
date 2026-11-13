@@ -2,7 +2,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import { contextToolDefinitions } from "./context-tools.mjs";
-import { protocolError } from "./codex-stdio.mjs";
+import { protocolError, CODEX_FRAME_MAX_BYTES } from "./codex-stdio.mjs";
 const SERVER = "cingcing_context",
   ENV = "CINGCING_CONTEXT_CAP_TOKEN";
 const object = (v) => v && typeof v === "object" && !Array.isArray(v);
@@ -183,9 +183,11 @@ export function contextMcpGuard(descriptor, cwd) {
       )
         deny();
       if (
+        // Context maxBytes bounds the source view. MCP carries that view twice
+        // (structuredContent and JSON text); its enclosing RPC frame is the cap.
         Buffer.byteLength(
           JSON.stringify([item.arguments, item.result, item.error]),
-        ) > 262144
+        ) > CODEX_FRAME_MAX_BYTES
       )
         deny();
       return {
