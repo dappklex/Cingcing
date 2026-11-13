@@ -482,3 +482,165 @@ for (const path of ["ack", "completed"])
         (e) => e.outcome === "not_submitted",
       );
     });
+
+for (const kind of ["sync", "async"]) {
+  test(`subscriber ${kind} failure at accepted fails closed without completion or unhandled rejection`, async (t) => {
+    const f = await fixture(t, "early-completion"),
+      s = await f.open();
+    const states = [],
+      unhandled = [];
+    const onUnhandled = (e) => unhandled.push(e);
+    process.on("unhandledRejection", onUnhandled);
+    t.after(() => process.off("unhandledRejection", onUnhandled));
+    s.subscribe((state) => {
+      if (state.status === "accepted") {
+        if (kind === "async")
+          return Promise.reject(new Error("synthetic DB failure"));
+        throw new Error("synthetic DB failure");
+      }
+    });
+    s.subscribe((state) => states.push(state.status));
+    const result = await s.submit([{ type: "text", text: "fixture" }]);
+    assert.equal(result.status, "outcome_unknown");
+    assert.equal(result.code, "controller_callback_failed");
+    await s.close();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(states.includes("completed"), false);
+    assert.equal(states.includes("accepted"), false);
+    assert.deepEqual(unhandled, []);
+    assert.equal(s.readTurn().code, "controller_callback_failed");
+  });
+}
+
+test("terminal subscriber failure cannot leave submit falsely completed or recurse", async (t) => {
+  const f = await fixture(t),
+    s = await f.open();
+  let failures = 0;
+  s.subscribe((state) => {
+    if (
+      ["completed", "outcome_unknown", "unavailable"].includes(state.status)
+    ) {
+      failures++;
+      throw new Error("fixture persistence failed");
+    }
+  });
+  const result = await s.submit([{ type: "text", text: "fixture" }]);
+  assert.equal(result.status, "outcome_unknown");
+  assert.equal(result.code, "controller_callback_failed");
+  assert.equal(failures, 1);
+  await s.close();
+});
+
+test("submitting subscriber failure prevents the provider turn request", async (t) => {
+  const f = await fixture(t),
+    s = await f.open();
+  s.subscribe((state) => {
+    if (state.status === "submitting") throw new Error("fixture");
+  });
+  const result = await s.submit([{ type: "text", text: "fixture" }]);
+  await s.close();
+  assert.equal(result.code, "controller_callback_failed");
+  assert.equal(
+    (await f.trace()).some((x) => x.method === "turn/start"),
+    false,
+  );
+});
+
+test("probe and app-server are both tracked and closed with old close API intact", async (t) => {
+  const tracked = [];
+  const f = await fixture(t, "normal", {
+    processRegistry: {
+      track({ role, child }) {
+        tracked.push({ role, child, closed: false });
+        child.once("close", () => {
+          tracked.find((x) => x.child === child).closed = true;
+        });
+      },
+    },
+  });
+  const s = await f.open();
+  assert.deepEqual(
+    tracked.map((x) => x.role),
+    ["probe", "app-server"],
+  );
+  assert.equal(tracked[0].closed, true);
+  assert.equal(tracked[1].closed, false);
+  await s.close();
+  assert.equal(
+    tracked.every((x) => x.closed),
+    true,
+  );
+});
+
+for (const role of ["probe", "app-server"])
+  test(`track failure for ${role} waits for the actual child close before open rejects`, async (t) => {
+    let trackedChild,
+      closed = false;
+    const f = await fixture(t, "normal", {
+      processRegistry: {
+        track(info) {
+          if (info.role === role) {
+            trackedChild = info.child;
+            info.child.once("close", () => {
+              closed = true;
+            });
+            throw new Error("fixture DB failed");
+          }
+        },
+      },
+    });
+    await assert.rejects(f.open());
+    assert.ok(trackedChild);
+    assert.equal(closed, true);
+  });
+
+test("spawn failure is tracked and settles without a fake successful exit", async (t) => {
+  const tracked = [];
+  const f = await fixture(t, "normal", {
+    executable: "/nonexistent/cingcing-fixture-executable",
+    processRegistry: {
+      track(info) {
+        tracked.push(info);
+      },
+    },
+  });
+  await assert.rejects(f.open());
+  assert.deepEqual(
+    tracked.map((x) => x.role),
+    ["probe"],
+  );
+  assert.equal(tracked[0].child.pid, undefined);
+});
+
+test("even a fulfilled thenable violates the synchronous subscription contract", async (t) => {
+  const f = await fixture(t),
+    s = await f.open();
+  s.subscribe((state) =>
+    state.status === "accepted" ? Promise.resolve() : undefined,
+  );
+  const result = await s.submit([{ type: "text", text: "fixture" }]);
+  assert.equal(result.status, "outcome_unknown");
+  assert.equal(result.code, "controller_callback_failed");
+  await s.close();
+  assert.throws(
+    () => s.subscribe(() => {}),
+    (e) => e.code === "session_unavailable",
+  );
+});
+
+test("a failure-state subscriber exception is recorded without recursive notification", async (t) => {
+  const f = await fixture(t, "exit"),
+    s = await f.open();
+  let calls = 0;
+  s.subscribe((state) => {
+    if (state.status === "outcome_unknown") {
+      calls++;
+      throw new Error("fixture");
+    }
+  });
+  const result = await s.submit([{ type: "text", text: "fixture" }]);
+  await s.close();
+  assert.equal(result.code, "controller_callback_failed");
+  assert.equal(s.readTurn().code, "controller_callback_failed");
+  assert.equal(calls, 1);
+});
