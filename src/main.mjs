@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -377,6 +378,302 @@ export async function activatePlugin(host, options = {}) {
     handle("snapshot", () => {
       const state = runtime.healthSnapshot(store.snapshot());
       return panelSnapshot({ ...state, worker: workerHealth(state, startup) });
+    });
+    // Operator-only observations: no runtime mutation, send, receipt or retry.
+    const outboundPages = new Map();
+    handle("inspect-outbound", async (input) => {
+      const reject = (code) => {
+        throw Object.assign(
+          new Error(`远端发件核对失败（${code}）；投递仍未确认。`),
+          { code },
+        );
+      };
+      const text = (value, max = 256) =>
+        typeof value === "string" &&
+        value.length > 0 &&
+        value.length <= max &&
+        !value.includes("\0");
+      try {
+        if (
+          !input ||
+          Object.keys(input).some(
+            (k) => !["id", "messageId", "pageToken"].includes(k),
+          ) ||
+          !text(input.id) ||
+          !text(input.messageId) ||
+          (input.pageToken !== undefined && !text(input.pageToken))
+        )
+          reject("INVALID_INPUT");
+        const { id, messageId, pageToken } = input;
+        const gate = () => {
+          if (closed || runtime.closed) reject("CONTEXT_CHANGED");
+          const state = store.snapshot(),
+            p = state.projects.find((p) => p.id === id),
+            m = state.messages.find(
+              (m) =>
+                m.id === messageId &&
+                m.projectId === id &&
+                m.direction === "outbound",
+            ),
+            c = runtime.connections.get(id);
+          if (
+            !p ||
+            p.status !== "active" ||
+            p.connectionStatus !== "connected" ||
+            !c ||
+            c.options?.appId !== p.appId ||
+            typeof c.client?.im?.message?.list !== "function" ||
+            typeof c.call !== "function"
+          )
+            reject("CONNECTION_UNCONFIRMED");
+          if (
+            !m ||
+            !Number.isSafeInteger(m.attemptedAt) ||
+            m.attemptedAt <= 0 ||
+            m.attemptedAt > Date.now() + 5000
+          )
+            reject("ATTEMPT_UNCONFIRMED");
+          const target =
+            m.target?.id === "owner"
+              ? p
+              : p.targets?.find((t) => t.id === m.target?.id);
+          if (!target || !runtime.sameTarget(target, m.target))
+            reject("TARGET_UNCONFIRMED");
+          if (m.ownerId && m.ownerId !== p.ownerId)
+            reject("DESTINATION_UNCONFIRMED");
+          let origin, proof, chatId;
+          if (m.replyTo) {
+            origin = state.deliveries.find(
+              (d) =>
+                d.id === m.replyTo &&
+                d.projectId === id &&
+                !d.contextReset &&
+                ["message", "decision", "bootstrap", "native-answer"].includes(
+                  d.kind,
+                ) &&
+                ["input_accepted", "turn_started"].includes(d.status),
+            );
+            const source = origin?.source;
+            if (
+              !origin ||
+              !runtime.sameTarget(origin.target, m.target) ||
+              source?.source !== "feishu" ||
+              source.senderType !== "user" ||
+              source.actorId !== p.ownerId ||
+              !["p2p", "group"].includes(source.chatType) ||
+              source.chatId !== m.chatId
+            )
+              reject("DESTINATION_UNCONFIRMED");
+            chatId = source.chatId;
+            if (
+              source.chatType === "group" &&
+              !p.allowedChatIds.includes(chatId)
+            )
+              reject("DESTINATION_UNCONFIRMED");
+          } else if (
+            m.chatId &&
+            !m.ownerChat &&
+            p.allowedChatIds.includes(m.chatId)
+          ) {
+            chatId = m.chatId;
+          } else {
+            // A bare ownerChat flag is not evidence of the actual recipient.
+            if (m.ownerId !== p.ownerId) reject("DESTINATION_UNCONFIRMED");
+            proof = state.messages.findLast(
+              (row) =>
+                row.projectId === id &&
+                row.direction === "inbound" &&
+                row.createdAt <= m.attemptedAt &&
+                row.source?.source === "feishu" &&
+                row.source.senderType === "user" &&
+                row.source.actorId === p.ownerId &&
+                row.source.chatType === "p2p" &&
+                text(row.source.chatId) &&
+                (!m.chatId || m.chatId === row.source.chatId),
+            );
+            chatId = proof?.source.chatId;
+          }
+          if (!text(chatId)) reject("DESTINATION_UNCONFIRMED");
+          const fingerprint = JSON.stringify([
+            p.appId,
+            p.ownerId,
+            p.bindingRevision,
+            p.status,
+            p.connectionStatus,
+            p.workspacePath,
+            p.worktreeId,
+            p.terminalHandle,
+            p.harness,
+            p.targets,
+            p.allowedChatIds,
+            m,
+            origin,
+            proof,
+          ]);
+          return {
+            fingerprint,
+            c,
+            chatId,
+            appId: p.appId,
+            attemptedAt: m.attemptedAt,
+          };
+        };
+        const initial = gate(),
+          now = Date.now();
+        for (const [key, value] of outboundPages)
+          if (value.expires < now) outboundPages.delete(key);
+        const previous = pageToken ? outboundPages.get(pageToken) : undefined;
+        if (
+          pageToken &&
+          (!previous ||
+            previous.id !== id ||
+            previous.messageId !== messageId ||
+            previous.fingerprint !== initial.fingerprint ||
+            previous.c !== initial.c)
+        )
+          reject("INVALID_PAGE_TOKEN");
+        if (pageToken) outboundPages.delete(pageToken);
+        const start =
+            previous?.start ?? Math.floor(initial.attemptedAt / 1000) - 120,
+          end = previous?.end ?? Math.ceil(initial.attemptedAt / 1000) + 300,
+          page = previous?.page ?? 1;
+        let timer;
+        const response = await Promise.race([
+          initial.c.call("outbound-list", () => {
+            const before = gate();
+            if (
+              before.fingerprint !== initial.fingerprint ||
+              before.c !== initial.c
+            )
+              reject("CONTEXT_CHANGED");
+            return initial.c.client.im.message.list({
+              params: {
+                container_id_type: "chat",
+                container_id: initial.chatId,
+                sort_type: "ByCreateTimeAsc",
+                page_size: 50,
+                start_time: String(start),
+                end_time: String(end),
+                ...(previous ? { page_token: previous.upstream } : {}),
+              },
+            });
+          }),
+          new Promise((_, fail) => {
+            timer = setTimeout(
+              () => fail(Object.assign(new Error(), { code: "TIMEOUT" })),
+              5000,
+            );
+          }),
+        ]).finally(() => clearTimeout(timer));
+        const current = gate();
+        if (
+          current.fingerprint !== initial.fingerprint ||
+          current.c !== initial.c
+        )
+          reject("CONTEXT_CHANGED");
+        if (!response || response.code !== 0)
+          reject(
+            Number.isInteger(response?.code)
+              ? `API_${response.code}`
+              : "INVALID_RESPONSE",
+          );
+        if (Buffer.byteLength(JSON.stringify(response)) > 512 * 1024)
+          reject("RESPONSE_TOO_LARGE");
+        const data = response.data;
+        if (
+          !Array.isArray(data?.items) ||
+          data.items.length > 50 ||
+          typeof data.has_more !== "boolean" ||
+          (data.has_more && !text(data.page_token, 4096))
+        )
+          reject("INVALID_RESPONSE");
+        const items = data.items
+          .filter((row) => {
+            const time = Number(row.create_time);
+            return (
+              !row.deleted &&
+              row.chat_id === initial.chatId &&
+              row.sender?.sender_type === "app" &&
+              row.sender.id_type === "app_id" &&
+              row.sender.id === initial.appId &&
+              text(row.message_id) &&
+              Number.isSafeInteger(time) &&
+              time >= start * 1000 &&
+              time <= end * 1000
+            );
+          })
+          .map((row) => {
+            let content;
+            if (
+              row.msg_type === "text" &&
+              typeof row.body?.content === "string"
+            ) {
+              try {
+                const parsed = JSON.parse(row.body.content);
+                if (typeof parsed.text === "string") content = parsed.text;
+              } catch {}
+            }
+            return {
+              messageId: row.message_id,
+              chatId: initial.chatId,
+              createdAt: Number(row.create_time),
+              messageType: text(row.msg_type, 64) ? row.msg_type : "unknown",
+              ...(content === undefined
+                ? {}
+                : {
+                    text: content.slice(0, 1000),
+                    textTruncated: content.length > 1000,
+                  }),
+            };
+          });
+        let next;
+        if (data.has_more && page < 5) {
+          if (
+            [...(previous?.seen ?? []), previous?.upstream].includes(
+              data.page_token,
+            )
+          )
+            reject("INVALID_RESPONSE");
+          next = randomUUID();
+          outboundPages.set(next, {
+            id,
+            messageId,
+            ...initial,
+            start,
+            end,
+            page: page + 1,
+            expires: now + 5 * 60 * 1000,
+            upstream: data.page_token,
+            seen: [
+              ...(previous?.seen ?? []),
+              ...(previous ? [previous.upstream] : []),
+            ],
+          });
+          while (outboundPages.size > 100)
+            outboundPages.delete(outboundPages.keys().next().value);
+        }
+        return {
+          status: "observed_unconfirmed",
+          messageId,
+          chatId: initial.chatId,
+          attemptedAt: initial.attemptedAt,
+          startTime: start * 1000,
+          endTime: end * 1000,
+          items,
+          hasMore: data.has_more,
+          ...(next ? { pageToken: next } : {}),
+          pageLimitReached: data.has_more && page >= 5,
+        };
+      } catch (error) {
+        const code =
+          typeof error?.code === "string" &&
+          /^(API_[0-9]{1,10}|TIMEOUT|TRANSPORT_ERROR|INVALID_RESPONSE|INVALID_INPUT|CONTEXT_CHANGED|CONNECTION_UNCONFIRMED|ATTEMPT_UNCONFIRMED|TARGET_UNCONFIRMED|DESTINATION_UNCONFIRMED|INVALID_PAGE_TOKEN|RESPONSE_TOO_LARGE)$/.test(
+            error.code,
+          )
+            ? error.code
+            : "UNAVAILABLE";
+        reject(code);
+      }
     });
     handle("inspect-inbox", async ({ id, since, pageToken }) => {
       const p = runtime.project(id),
