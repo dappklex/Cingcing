@@ -105,6 +105,22 @@ async function isPlainFolder(error, workspacePath) {
   }
 }
 
+async function waitForSignal(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) Promise.resolve(promise).catch(() => {});
+  signal.throwIfAborted();
+  let listener;
+  const aborted = new Promise((_, reject) => {
+    listener = () => reject(signal.reason ?? new Error("Cancelled"));
+    signal.addEventListener("abort", listener, { once: true });
+  });
+  try {
+    return await Promise.race([promise, aborted]);
+  } finally {
+    signal.removeEventListener("abort", listener);
+  }
+}
+
 export class Runtime {
   constructor({
     store,
@@ -132,6 +148,7 @@ export class Runtime {
     this.tail = Promise.resolve();
     this.endpoint = "";
     this.closed = false;
+    this.writesClosed = false;
     this.connecting = new Set();
     this.unreadyProjects = new Set();
     this.stopped = new Promise((resolve) => {
@@ -155,7 +172,11 @@ export class Runtime {
     return p;
   }
   async change(fn) {
-    const result = await this.store.transact(fn);
+    if (this.writesClosed) throw new Error("Runtime writer is closed");
+    const result = await this.store.transact((state) => {
+      if (this.writesClosed) throw new Error("Runtime writer is closed");
+      return fn(state);
+    });
     this.onChange();
     return result;
   }
@@ -257,14 +278,16 @@ export class Runtime {
       await this.flushNow();
     });
   }
-  async connectNow(id) {
+  async connectNow(id, { signal } = {}) {
     this.assertOpen();
+    signal?.throwIfAborted();
     this.unreadyProjects.add(id);
     const p = this.project(id);
     await this.connections.get(id)?.close();
     this.connections.delete(id);
     const appSecret = await this.secrets.get(`app:${id}`);
     this.assertOpen();
+    signal?.throwIfAborted();
     if (!appSecret) throw new Error("缺少飞书凭证。");
     const connection = this.connectionFactory({
       appId: p.appId,
@@ -301,6 +324,7 @@ export class Runtime {
     this.connecting.add(connection);
     const connecting = Promise.resolve().then(() => {
       this.assertOpen();
+      signal?.throwIfAborted();
       return connection.connect();
     });
     // A transport may ignore close while establishing its socket. Dispose it again
@@ -308,19 +332,23 @@ export class Runtime {
     connecting
       .then(
         () => {
-          if (this.closed) return connection.close();
+          if (this.closed || signal?.aborted) return connection.close();
         },
         () => {},
       )
       .catch(() => {});
     try {
-      await Promise.race([
-        connecting,
-        this.stopped.then(() => {
-          throw new Error("通讯服务已关闭。");
-        }),
-      ]);
+      await waitForSignal(
+        Promise.race([
+          connecting,
+          this.stopped.then(() => {
+            throw new Error("通讯服务已关闭。");
+          }),
+        ]),
+        signal,
+      );
       this.assertOpen();
+      signal?.throwIfAborted();
       this.connections.set(id, connection);
       this.unreadyProjects.delete(id);
     } catch (error) {
@@ -331,6 +359,7 @@ export class Runtime {
     }
 
     await this.change((s) => {
+      signal?.throwIfAborted();
       const item = s.projects.find((p) => p.id === id);
       item.connectionStatus = "connected";
       item.lastError = null;
@@ -364,12 +393,19 @@ export class Runtime {
       });
     });
     // A slow owner terminal must not delay the first greeting.
-    await this.flushMessagesNow();
+    signal?.throwIfAborted();
+    await this.flushMessagesNow({ signal, projectId: signal ? id : undefined });
+    signal?.throwIfAborted();
   }
-  async bind(input) {
-    return this.serial(() => this.bindNow(input));
+  async bind(input, { signal } = {}) {
+    return this.serial(() => {
+      signal?.throwIfAborted();
+      return this.bindNow(input, { signal });
+    });
   }
-  async bindNow(input) {
+  async bindNow(input, { signal } = {}) {
+    this.assertOpen();
+    signal?.throwIfAborted();
     const { appSecret, ...details } = input;
     nonempty(appSecret, "App Secret", 512);
     const p = createProject(
@@ -388,16 +424,57 @@ export class Runtime {
     )
       throw new Error("项目、工作区或机器人已绑定。");
     await this.secrets.set(`app:${p.id}`, appSecret);
+    signal?.throwIfAborted();
+    this.assertOpen();
     const token = randomBytes(32).toString("hex");
     await this.secrets.set(`token:${p.id}`, token);
+    signal?.throwIfAborted();
+    this.assertOpen();
     this.tokens.set(p.id, token);
-    await this.change((s) => s.projects.push(p));
+    await this.change((s) => {
+      this.assertOpen();
+      signal?.throwIfAborted();
+      s.projects.push(p);
+      const onboarding = s.onboardings?.find((row) => row.id === p.id);
+      if (onboarding)
+        Object.assign(onboarding, { projectId: p.id, resourcesCreated: true });
+    });
     try {
+      signal?.throwIfAborted();
       await this.writeConnection(p);
-      await this.connectNow(p.id);
-      await this.ensureBootstrapNow(p.id);
-      await this.flushNow();
+      signal?.throwIfAborted();
+      await this.connectNow(p.id, { signal });
+      signal?.throwIfAborted();
+      await this.ensureBootstrapNow(p.id, false, { signal });
+      signal?.throwIfAborted();
+      await this.flushNow({ signal, projectId: signal ? p.id : undefined });
+      signal?.throwIfAborted();
     } catch (error) {
+      if (signal?.aborted || this.closed) {
+        const connection = this.connections.get(p.id);
+        this.connections.delete(p.id);
+        await Promise.resolve(connection?.close()).catch(() => {});
+        await this.change((s) => {
+          const saved = s.projects.find((item) => item.id === p.id);
+          saved.status = "paused";
+          saved.connectionStatus = "offline";
+          for (const d of s.deliveries)
+            if (
+              d.projectId === p.id &&
+              d.kind === "bootstrap" &&
+              d.status === "queued"
+            )
+              d.status = "cancelled";
+          for (const m of s.messages)
+            if (
+              m.projectId === p.id &&
+              m.kind === "introduction" &&
+              m.status === "queued"
+            )
+              m.status = "cancelled";
+        });
+        throw error;
+      }
       await this.markError(
         p.id,
         "初始化未完成，请检查目录、凭证与会话绑定，再重新连接。",
@@ -660,8 +737,9 @@ export class Runtime {
       await this.flushNow();
     });
   }
-  async ensureBootstrapNow(id, force = false) {
+  async ensureBootstrapNow(id, force = false, { signal } = {}) {
     this.assertOpen();
+    signal?.throwIfAborted();
     const p = this.project(id);
     if (p.status !== "active") return;
     const prior = this.store
@@ -669,6 +747,7 @@ export class Runtime {
       .deliveries.filter((d) => d.projectId === id && d.kind === "bootstrap");
     if (!force && (prior.length || p.bootstrapStatus === "delivered")) return;
     await this.change((s) => {
+      signal?.throwIfAborted();
       s.projects.find((item) => item.id === id).bootstrapStatus = "queued";
       const delivery = {
         id: randomUUID(),
@@ -2599,12 +2678,15 @@ export class Runtime {
   async flush() {
     return this.serial(() => this.flushNow());
   }
-  async flushNow() {
-    if (this.closed) return;
+  async flushNow({ signal, projectId } = {}) {
+    if (this.closed || signal?.aborted) return;
     for (const delivery of this.store
       .snapshot()
-      .deliveries.filter((d) => d.status === "queued")) {
-      if (this.closed) return;
+      .deliveries.filter(
+        (d) =>
+          d.status === "queued" && (!projectId || d.projectId === projectId),
+      )) {
+      if (this.closed || signal?.aborted) return;
       // Native answers are one-shot submissions validated against the original
       // source, never generic retry work (including records from old versions).
       if (["native-answer", "command"].includes(delivery.kind)) {
@@ -2716,6 +2798,12 @@ export class Runtime {
           ...(proof ? [{ sessionAnchor: clean(proof) }] : []),
         );
       });
+      if (signal?.aborted) {
+        await this.change((s) => {
+          s.deliveries.find((d) => d.id === delivery.id).status = "cancelled";
+        });
+        return;
+      }
       if (this.closed) return;
       let result;
       try {
@@ -2742,7 +2830,7 @@ export class Runtime {
       });
       if (result.status === "blocked") await this.blockedNotice(p, delivery);
     }
-    await this.flushMessagesNow();
+    await this.flushMessagesNow({ signal, projectId });
   }
   async blockedNotice(p, delivery) {
     if (!delivery.source?.chatId) return;
@@ -2809,13 +2897,16 @@ export class Runtime {
     }
     return latest;
   }
-  async flushMessagesNow() {
+  async flushMessagesNow({ signal, projectId } = {}) {
     for (const message of this.store
       .snapshot()
       .messages.filter(
-        (m) => m.direction === "outbound" && m.status === "queued",
+        (m) =>
+          m.direction === "outbound" &&
+          m.status === "queued" &&
+          (!projectId || m.projectId === projectId),
       )) {
-      if (this.closed) return;
+      if (this.closed || signal?.aborted) return;
       const p = this.project(message.projectId),
         c = this.connections.get(p.id);
       if (
@@ -2871,6 +2962,12 @@ export class Runtime {
           },
         );
       });
+      if (signal?.aborted) {
+        await this.change((s) => {
+          s.messages.find((m) => m.id === message.id).status = "cancelled";
+        });
+        return;
+      }
       if (this.closed) return;
       try {
         let result, reusedLink;
@@ -3151,6 +3248,10 @@ export class Runtime {
       // Startup waits race the stop signal, but submitted network work must
       // persist its final receipt before the worker can release its lock.
       await this.tail;
+      // No new or queued runtime write may outlive this lock-owning instance.
+      // Admitted transactions finish before main releases the worker lock.
+      this.writesClosed = true;
+      await this.store.drain();
     })();
     await this.closing;
   }

@@ -6186,3 +6186,52 @@ test("correlated failure evidence takes priority over a simultaneous weak comple
       .nativeFailureEvidence,
   );
 });
+
+test("runtime close fences queued and future writes while draining admitted storage", async (t) => {
+  const f = await fixture(t);
+  let release, entered;
+  const started = new Promise((resolve) => {
+    entered = resolve;
+  });
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const admitted = f.store.transact(async (s) => {
+    entered();
+    await gate;
+    s.events.push({ id: "admitted-owned-write" });
+  });
+  await started;
+  const queued = f.runtime.change((s) =>
+    s.events.push({ id: "stale-queued-write" }),
+  );
+  queued.catch(() => {});
+  const closing = f.runtime.close();
+  await new Promise((resolve) => setImmediate(resolve));
+  release();
+  await admitted;
+  await closing;
+  await assert.rejects(queued, /writer is closed/);
+  assert.ok(
+    f.store.snapshot().events.some((e) => e.id === "admitted-owned-write"),
+  );
+  assert.equal(
+    f.store.snapshot().events.some((e) => e.id === "stale-queued-write"),
+    false,
+  );
+  const replacement = new Store(f.store.file);
+  await replacement.load();
+  await replacement.transact((s) =>
+    s.events.push({ id: "replacement-owned-write" }),
+  );
+  await assert.rejects(
+    f.runtime.change((s) => s.events.push({ id: "late-old-writer" })),
+    /writer is closed/,
+  );
+  const disk = JSON.parse(await readFile(f.store.file, "utf8"));
+  assert.ok(disk.events.some((e) => e.id === "replacement-owned-write"));
+  assert.equal(
+    disk.events.some((e) => e.id === "late-old-writer"),
+    false,
+  );
+});
