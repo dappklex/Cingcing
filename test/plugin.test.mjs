@@ -995,3 +995,386 @@ test("a replacement worker lock owner keeps its state after old registration res
   assert.equal(secrets.has(`onboarding-app:${id}`), false);
   assert.ok(await readFile(join(dir, "worker.lock"), "utf8"));
 });
+
+const healthDeferred = () => {
+  let resolve;
+  const promise = new Promise((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+};
+async function healthEventually(check) {
+  for (let i = 0; i < 300; i++) {
+    if (check()) return;
+    await new Promise((r) => setTimeout(r, 2));
+  }
+  assert.ok(check(), "worker health did not converge");
+}
+async function healthFixture(
+  t,
+  { failed = ["p1"], contextFailure = false } = {},
+) {
+  const { Store, createProject } = await import("../src/core.mjs");
+  const { mkdir } = await import("node:fs/promises");
+  const dir = await mkdtemp(join(tmpdir(), "cingcing-health-")),
+    store = new Store(join(dir, "state.json"));
+  await store.load();
+  for (const id of ["p1", "p2"]) await mkdir(join(dir, id));
+  await store.transact((s) => {
+    for (const id of ["p1", "p2"])
+      s.projects.push(
+        createProject({
+          id,
+          name: id,
+          workspacePath: join(dir, id),
+          worktreeId: "w-" + id,
+          terminalHandle: "t-" + id,
+          appId: id,
+          ownerId: "fake-owner-" + id,
+          bootstrapStatus: "delivered",
+          introductionEstablished: true,
+        }),
+      );
+    if (contextFailure)
+      s.contextService = {
+        nodeExecutable: "/FAKE/node",
+        projectIds: ["p1"],
+        status: "ready",
+      };
+  });
+  const failures = new Set(failed),
+    callbacks = new Map(),
+    handlers = new Map(),
+    calls = { send: 0, agent: 0, status: 0 },
+    settings = { hostFailure: false };
+  const host = {
+    host: {
+      has: () => true,
+      call: async (name) => {
+        if (name === "secrets.get") return { value: "FAKE_ONLY_SECRET" };
+        if (name === "statusBar.update") {
+          calls.status++;
+          if (settings.hostFailure) throw Error("PRIVATE_HOST_ERROR");
+        }
+        return {};
+      },
+    },
+    panels: {
+      handle: (name, fn) => {
+        handlers.set(name, fn);
+        return { dispose() {} };
+      },
+      post() {},
+    },
+    commands: { register: () => ({ dispose() {} }) },
+    events: { on: () => ({ dispose() {} }) },
+  };
+  const options = {
+    stateDirectory: dir,
+    native: undefined,
+    orca: {
+      workspaces: async () => [],
+      send: async () => {
+        calls.agent++;
+        return { status: "input_accepted" };
+      },
+    },
+    connectionFactory: (o) => {
+      callbacks.set(o.appId, o);
+      return {
+        connect: async () => {
+          if (failures.has(o.appId)) throw Error("PRIVATE_CONNECTION_ERROR");
+        },
+        close: async () => {},
+        sendText: async () => {
+          calls.send++;
+          return { messageId: "FAKE_SENT" };
+        },
+      };
+    },
+    contextFactory: async () => {
+      throw Error("PRIVATE_CONTEXT_ERROR");
+    },
+  };
+  const instance = await activatePlugin(host, options);
+  const replacements = [];
+  t.after(async () => {
+    for (const next of replacements) await next.close();
+    await instance.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  await instance.recovery;
+  const reconnect = async (id) => {
+    failures.delete(id);
+    return handlers.get("reconnect")({ id });
+  };
+  const health = (id, status) => callbacks.get(id).onHealth({ status });
+  return {
+    dir,
+    instance,
+    store: instance.store,
+    callbacks,
+    handlers,
+    calls,
+    settings,
+    host,
+    options,
+    reconnect,
+    health,
+    replacements,
+  };
+}
+
+test("typed connection summary recovers after manual reconnect without resubmitting work", async (t) => {
+  const f = await healthFixture(t);
+  assert.equal(f.store.snapshot().worker.status, "error");
+  assert.equal(
+    f.store.snapshot().projects.find((p) => p.id === "p1").connectionStatus,
+    "error",
+  );
+  await f.reconnect("p1");
+  await healthEventually(() => f.store.snapshot().worker.status === "ready");
+  const w = f.store.snapshot().worker;
+  assert.equal(w.lifecycle, "running");
+  assert.equal(w.startup, "complete");
+  assert.deepEqual(w.connections, {
+    status: "connected",
+    active: 2,
+    connected: 2,
+    unavailable: 0,
+  });
+  assert.equal(w.error, undefined);
+  assert.equal(w.errorCode, undefined);
+  const view = await f.handlers.get("snapshot")();
+  assert.equal(view.worker.lifecycle, "running");
+  assert.equal(view.worker.connections.connected, 2);
+  assert.equal(f.calls.agent, 0);
+  assert.equal(f.calls.send, 0);
+});
+
+test("typed connection summary follows current callback health, not model or delivery status", async (t) => {
+  const f = await healthFixture(t, { failed: [] });
+  await f.health("p2", "reconnecting");
+  await healthEventually(() => f.store.snapshot().worker.status === "error");
+  assert.equal(f.store.snapshot().worker.errorSource, "connection_recovery");
+  assert.equal(
+    f.store.snapshot().worker.errorCode,
+    "project_connections_unavailable",
+  );
+  await f.instance.runtime.change((s) =>
+    s.deliveries.push({
+      id: "blocked-model",
+      projectId: "p2",
+      kind: "bootstrap",
+      status: "blocked",
+      error: "FAKE_MODEL_BLOCKED",
+    }),
+  );
+  await f.health("p2", "connected");
+  await healthEventually(() => f.store.snapshot().worker.status === "ready");
+  assert.equal(
+    f.store.snapshot().deliveries.find((d) => d.id === "blocked-model").status,
+    "blocked",
+  );
+  assert.equal(f.calls.agent, 0);
+  assert.equal(f.calls.send, 0);
+});
+
+for (const status of ["paused", "archived"])
+  test(`typed connection summary drops inactive ${status} faults but keeps another active fault`, async (t) => {
+    const f = await healthFixture(t, { failed: ["p1", "p2"] });
+    await f.handlers.get("status")({ id: "p1", status });
+    await healthEventually(
+      () => f.store.snapshot().worker.connections?.active === 1,
+    );
+    assert.equal(f.store.snapshot().worker.status, "error");
+    assert.equal(f.store.snapshot().worker.connections.unavailable, 1);
+    await f.handlers.get("status")({ id: "p2", status });
+    await healthEventually(() => f.store.snapshot().worker.status === "ready");
+    assert.deepEqual(f.store.snapshot().worker.connections, {
+      status: "idle",
+      active: 0,
+      connected: 0,
+      unavailable: 0,
+    });
+    assert.equal(f.calls.agent, 0);
+    assert.equal(f.calls.send, 0);
+  });
+
+test("startup diagnostics survive a successful connection sweep and later callbacks", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const f = await healthFixture(t, { failed: [], contextFailure: true });
+  const initial = f.store.snapshot().worker;
+  assert.equal(initial.status, "error");
+  assert.equal(initial.errorSource, "diagnostic");
+  assert.equal(initial.errorCode, "context_recovery_failed");
+  await f.health("p1", "reconnecting");
+  await f.health("p1", "connected");
+  await healthEventually(
+    () => f.store.snapshot().worker.connections?.connected === 2,
+  );
+  assert.equal(f.store.snapshot().worker.errorCode, "context_recovery_failed");
+  assert.ok(
+    !JSON.stringify(await f.handlers.get("snapshot")()).includes(
+      "PRIVATE_CONTEXT_ERROR",
+    ),
+  );
+});
+
+test("internal and untyped faults cannot be cleared by matching the old Chinese connection warning", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const f = await healthFixture(t, { failed: [] });
+  f.settings.hostFailure = true;
+  await f.instance.runtime.change((s) =>
+    s.events.push({ id: "trigger-host-failure" }),
+  );
+  await healthEventually(
+    () => f.store.snapshot().worker.errorCode === "status_bar_update_failed",
+  );
+  f.settings.hostFailure = false;
+  await f.health("p1", "reconnecting");
+  await f.health("p1", "connected");
+  await healthEventually(
+    () => f.store.snapshot().worker.connections?.connected === 2,
+  );
+  assert.equal(f.store.snapshot().worker.errorCode, "status_bar_update_failed");
+  await f.instance.runtime.change((s) => {
+    s.worker = {
+      status: "error",
+      error: "部分项目连接恢复失败，请检查项目连接状态。",
+      errorCode: "UNRELATED_INTERNAL_ERROR",
+    };
+  });
+  await f.health("p1", "connected");
+  await healthEventually(
+    () => f.store.snapshot().worker.connections?.connected === 2,
+  );
+  assert.equal(f.store.snapshot().worker.status, "error");
+  assert.equal(f.store.snapshot().worker.errorCode, "UNRELATED_INTERNAL_ERROR");
+});
+
+test("coalesced health refresh does not write recursively for unchanged connection state", async (t) => {
+  const f = await healthFixture(t, { failed: [] });
+  let attempts = 0;
+  const transact = f.store.transact.bind(f.store);
+  f.store.transact = (fn) => {
+    attempts++;
+    return transact(fn);
+  };
+  await Promise.all(
+    Array.from({ length: 30 }, () => f.health("p1", "connected")),
+  );
+  await new Promise((r) => setTimeout(r, 30));
+  const stable = attempts;
+  assert.equal(
+    stable,
+    30,
+    "unchanged health should not enqueue aggregate writes",
+  );
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(attempts, stable);
+  assert.equal(f.store.snapshot().worker.status, "ready");
+  assert.equal(f.calls.agent, 0);
+  assert.equal(f.calls.send, 0);
+});
+
+test("queued health reconciliation preserves a later diagnostic rather than replacing stale worker state", async (t) => {
+  const f = await healthFixture(t, { failed: [] });
+  await f.health("p1", "reconnecting");
+  await healthEventually(
+    () => f.store.snapshot().worker.errorSource === "connection_recovery",
+  );
+  const gate = healthDeferred(),
+    entered = healthDeferred();
+  const hold = f.store.transact(async () => {
+    entered.resolve();
+    await gate.promise;
+  });
+  await entered.promise;
+  const update = f.health("p1", "connected");
+  const diagnostic = f.instance.runtime.change((s) => {
+    s.worker = {
+      ...s.worker,
+      status: "error",
+      errorSource: "diagnostic",
+      errorCode: "FAKE_LATER_DIAGNOSTIC",
+      error: "Internal failure",
+    };
+  });
+  gate.resolve();
+  await Promise.all([hold, update, diagnostic]);
+  await healthEventually(
+    () => f.store.snapshot().worker.connections?.connected === 2,
+  );
+  assert.equal(f.store.snapshot().worker.errorCode, "FAKE_LATER_DIAGNOSTIC");
+  assert.equal(f.store.snapshot().worker.status, "error");
+});
+
+test("close drains an admitted health update before releasing ownership and old callbacks cannot touch replacement", async (t) => {
+  const f = await healthFixture(t, { failed: [] });
+  await f.health("p1", "reconnecting");
+  await healthEventually(
+    () => f.store.snapshot().worker.errorSource === "connection_recovery",
+  );
+  const gate = healthDeferred(),
+    entered = healthDeferred(),
+    transact = f.store.transact.bind(f.store);
+  let held = false;
+  f.store.transact = (fn) =>
+    transact(async (s) => {
+      const before = JSON.stringify(s.worker);
+      const result = await fn(s);
+      if (
+        !held &&
+        before !== JSON.stringify(s.worker) &&
+        s.worker.connections?.connected === 2
+      ) {
+        held = true;
+        entered.resolve();
+        await gate.promise;
+      }
+      return result;
+    });
+  const oldHealth = f.callbacks.get("p1").onHealth;
+  const updating = f.health("p1", "connected");
+  await entered.promise;
+  const closing = f.instance.close();
+  await assert.rejects(activatePlugin(f.host, f.options), /另一个/);
+  assert.ok(await readFile(join(f.dir, "worker.lock"), "utf8"));
+  gate.resolve();
+  await updating;
+  await closing;
+  const next = await activatePlugin(f.host, f.options);
+  f.replacements.push(next);
+  await next.recovery;
+  await next.runtime.change((s) =>
+    s.events.push({ id: "REPLACEMENT_SENTINEL" }),
+  );
+  const saved = await readFile(join(f.dir, "state.json"), "utf8");
+  f.instance.runtime.onChange();
+  await oldHealth({ status: "connected" });
+  await new Promise((r) => setImmediate(r));
+  await f.store.drain();
+  assert.equal(await readFile(join(f.dir, "state.json"), "utf8"), saved);
+});
+
+test("host lifecycle records stopped under the lock without clearing diagnostic evidence", async (t) => {
+  const f = await healthFixture(t, { failed: [] });
+  await f.instance.runtime.change((s) => {
+    s.worker = {
+      ...s.worker,
+      status: "error",
+      errorSource: "diagnostic",
+      errorCode: "FAKE_INTERNAL_FAULT",
+      error: "Retained diagnostic",
+    };
+  });
+  await f.instance.close();
+  const saved = JSON.parse(await readFile(join(f.dir, "state.json"), "utf8"));
+  assert.equal(saved.worker.lifecycle, "stopped");
+  assert.equal(saved.worker.startup, "complete");
+  assert.equal(saved.worker.errorCode, "FAKE_INTERNAL_FAULT");
+  await assert.rejects(readFile(join(f.dir, "worker.lock"), "utf8"), {
+    code: "ENOENT",
+  });
+});

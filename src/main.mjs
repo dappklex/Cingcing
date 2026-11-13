@@ -13,6 +13,52 @@ import { panelSnapshot } from "./panel-snapshot.mjs";
 import { startContextProcess } from "./context-process.mjs";
 import { ContextJournal } from "./context-journal.mjs";
 
+// Legacy status/error remain the display aggregate. Host lifecycle, startup
+// completion and current project connections are independent evidence; connected
+// does not imply a model is available or a task has completed.
+function workerHealth(state, startup) {
+  const active = state.projects.filter((p) => p.status === "active");
+  const connected = active.filter(
+    (p) => p.connectionStatus === "connected",
+  ).length;
+  const unavailable = active.length - connected;
+  const previous = state.worker ?? {};
+  const owned =
+    previous.errorSource === "connection_recovery" &&
+    previous.errorCode === "project_connections_unavailable";
+  const next = {
+    ...previous,
+    lifecycle: "running",
+    startup,
+    connections: {
+      status: unavailable ? "degraded" : active.length ? "connected" : "idle",
+      active: active.length,
+      connected,
+      unavailable,
+    },
+  };
+  // Untyped/foreign errors are not ours to clear, even if their wording matches.
+  if (previous.status === "error" && !owned) return next;
+  if (owned)
+    for (const key of ["error", "errorSource", "errorCode"]) delete next[key];
+  next.status = startup === "recovering" ? "recovering" : "ready";
+  if (startup === "complete" && unavailable)
+    Object.assign(next, {
+      status: "error",
+      errorSource: "connection_recovery",
+      errorCode: "project_connections_unavailable",
+      error: `部分启用项目尚未连接（${unavailable}/${active.length}），请检查项目连接状态。`,
+    });
+  if (startup === "failed")
+    Object.assign(next, {
+      status: "error",
+      errorSource: "diagnostic",
+      errorCode: "startup_recovery_failed",
+      error: "项目恢复失败，请检查本机凭证、目录与连接状态。",
+    });
+  return next;
+}
+
 let active;
 export default async function activate(orca) {
   active = await activatePlugin(orca);
@@ -63,7 +109,10 @@ export async function activatePlugin(host, options = {}) {
     contextProcess;
   let closed = false,
     closePromise,
-    recovery = Promise.resolve();
+    recovery = Promise.resolve(),
+    startup = "recovering",
+    healthJob,
+    healthDirty = false;
   const disposables = [];
   const callHost = async (name, params) => {
     // A development worker can start before Orca publishes its existing consent.
@@ -79,12 +128,59 @@ export async function activatePlugin(host, options = {}) {
       }
     }
   };
-  const diagnostic = async (message) => {
+  // Direct Store writes avoid recursively invoking Runtime.onChange. Compare
+  // before enqueueing and recompute inside the transaction, preserving any
+  // diagnostic queued since the observation. Shutdown drains this owned job.
+  const refreshHealth = () => {
+    if (closed) return Promise.resolve();
+    healthDirty = true;
+    if (healthJob) return healthJob;
+    healthJob = Promise.resolve()
+      .then(async () => {
+        while (healthDirty && !closed) {
+          healthDirty = false;
+          const snapshot = store.snapshot();
+          if (
+            JSON.stringify(snapshot.worker) ===
+            JSON.stringify(workerHealth(snapshot, startup))
+          )
+            continue;
+          const changed = await store.transact((state) => {
+            if (closed) return false;
+            const next = workerHealth(state, startup);
+            if (JSON.stringify(state.worker) === JSON.stringify(next))
+              return false;
+            state.worker = next;
+            return true;
+          });
+          if (changed && !closed) host.panels.post("changed", {});
+        }
+      })
+      .catch(() =>
+        diagnostic(
+          "worker_health_refresh_failed",
+          "后台状态汇总失败，请检查本机存储状态。",
+        ),
+      )
+      .finally(() => {
+        healthJob = null;
+        if (healthDirty && !closed) return refreshHealth();
+      });
+    return healthJob;
+  };
+  const diagnostic = async (code, message) => {
     if (closed) return;
     console.error(`[Cingcing] ${message}`);
     try {
       await store.transact((state) => {
-        state.worker = { status: "error", error: message };
+        if (closed) return;
+        state.worker = {
+          ...workerHealth(state, startup),
+          status: "error",
+          errorSource: "diagnostic",
+          errorCode: code,
+          error: message,
+        };
       });
       if (!closed) host.panels.post("changed", {});
     } catch {
@@ -107,6 +203,20 @@ export async function activatePlugin(host, options = {}) {
         contextProcess?.close(),
       ]);
       await recovery;
+      await healthJob;
+      // This final lifecycle record is still under this instance's worker lock;
+      // callbacks are fenced above, and no network/model work is involved.
+      if (runtime && store.snapshot().worker) {
+        await store
+          .transact((state) => {
+            state.worker = {
+              ...state.worker,
+              lifecycle: "stopped",
+              startup: startup === "recovering" ? "interrupted" : startup,
+            };
+          })
+          .catch(() => console.error("[Cingcing] 无法保存后台关闭状态。"));
+      }
       // No old worker may persist after a replacement acquires this lock.
       await store.drain();
       if (results.some((result) => result.status === "rejected"))
@@ -141,6 +251,7 @@ export async function activatePlugin(host, options = {}) {
       onChange: () => {
         if (closed) return;
         const snapshot = store.snapshot();
+        void refreshHealth();
         host.panels.post("changed", {});
         const pending = snapshot.decisions.filter(
           (d) => d.status === "pending",
@@ -152,7 +263,10 @@ export async function activatePlugin(host, options = {}) {
           tone: pending ? "accent" : "neutral",
         }).catch((error) => {
           if (closed) return;
-          return diagnostic("状态栏更新失败，请检查宿主能力。");
+          return diagnostic(
+            "status_bar_update_failed",
+            "状态栏更新失败，请检查宿主能力。",
+          );
         });
       },
     });
@@ -172,7 +286,10 @@ export async function activatePlugin(host, options = {}) {
         quietEnd: 8,
         dailyBudget: 10,
       };
-      state.worker = { status: "recovering" };
+      state.worker = workerHealth(
+        { ...state, worker: { status: "recovering" } },
+        startup,
+      );
     });
     const handle = (name, fn) =>
       disposables.push(
@@ -459,12 +576,18 @@ export async function activatePlugin(host, options = {}) {
       return lifecycle.start(existing ? await validateBinding(input) : input);
     });
     handle("cancel-registration", ({ id }) => lifecycle.cancel(id));
-    handle("status", ({ id, status }) => runtime.setStatus(id, status));
+    handle("status", async ({ id, status }) => {
+      const result = await runtime.setStatus(id, status);
+      await refreshHealth();
+      return result;
+    });
     handle("reconnect", async ({ id, appSecret }) => {
       if (appSecret)
         await runtime.serial(() => secrets.set(`app:${id}`, appSecret));
+      // connect already performs its non-forced missing-bootstrap check. A
+      // health repair must not force a second initialization or replay a receipt.
       await runtime.connect(id);
-      await runtime.bootstrap(id);
+      await refreshHealth();
       return { ok: true };
     });
     handle("rebind", async ({ id, terminalHandle }) => {
@@ -566,6 +689,7 @@ export async function activatePlugin(host, options = {}) {
             await runtime.serial(() => startContext(config));
           } catch {
             await diagnostic(
+              "context_recovery_failed",
               "会话记录服务恢复失败，已启用项目的消息保持排队。",
             );
           }
@@ -574,30 +698,28 @@ export async function activatePlugin(host, options = {}) {
       })
       .then(async () => {
         if (closed) return;
-        await store.transact((state) => {
-          const failed = state.projects.some(
-            (project) =>
-              project.status === "active" &&
-              project.connectionStatus === "error",
-          );
-          state.worker = failed
-            ? {
-                status: "error",
-                error: "部分项目连接恢复失败，请检查项目连接状态。",
-              }
-            : { status: "ready" };
-        });
-        if (!closed) host.panels.post("changed", {});
+        startup = "complete";
+        await refreshHealth();
         if (!closed) void syncNative();
       })
-      .catch(() =>
-        diagnostic("项目恢复失败，请检查本机凭证、目录与连接状态。"),
-      );
+      .catch(async () => {
+        if (closed) return;
+        startup = "failed";
+        await diagnostic(
+          "startup_recovery_failed",
+          "项目恢复失败，请检查本机凭证、目录与连接状态。",
+        );
+      });
     timer = setInterval(() => {
       if (!closed)
         runtime
           .tick()
-          .catch(() => diagnostic("定期检查失败，请检查项目状态后重试。"));
+          .catch(() =>
+            diagnostic(
+              "periodic_check_failed",
+              "定期检查失败，请检查项目状态后重试。",
+            ),
+          );
     }, 30000);
     timer.unref?.();
     nativeTimer = setInterval(() => {
