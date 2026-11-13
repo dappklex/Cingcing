@@ -667,7 +667,11 @@ export async function openCodexSession(options) {
     await close();
     throw protocolError(
       isCapacityError(error) ||
-        ["unsupported_version", "version_probe_failed"].includes(error.code)
+        [
+          "unsupported_version",
+          "version_probe_failed",
+          "process_registry_failed",
+        ].includes(error.code)
         ? error.code
         : "open_failed",
       "not_submitted",

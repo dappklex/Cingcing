@@ -644,3 +644,87 @@ test("a failure-state subscriber exception is recorded without recursive notific
   assert.equal(s.readTurn().code, "controller_callback_failed");
   assert.equal(calls, 1);
 });
+
+for (const role of ["probe", "app-server"]) {
+  for (const resultKind of [
+    "native-resolved",
+    "native-rejected",
+    "custom-resolved",
+    "custom-rejected",
+    "throwing-getter",
+    "native-rejected-throwing-getter",
+  ]) {
+    test(`async track ${role} ${resultKind} is consumed and closed before open rejects`, async (t) => {
+      const tracked = [],
+        unhandled = [];
+      let closed = false;
+      const onUnhandled = (error) => unhandled.push(error);
+      process.on("unhandledRejection", onUnhandled);
+      t.after(() => process.off("unhandledRejection", onUnhandled));
+      const f = await fixture(t, "normal", {
+        processRegistry: {
+          track(info) {
+            tracked.push(info.role);
+            if (info.role !== role) return;
+            info.child.once("close", () => {
+              closed = true;
+            });
+            if (resultKind === "native-resolved") return Promise.resolve();
+            if (resultKind === "native-rejected")
+              return Promise.reject(new Error("synthetic persistence failure"));
+            if (resultKind === "custom-resolved")
+              return {
+                then(resolve) {
+                  resolve();
+                },
+              };
+            if (resultKind === "custom-rejected")
+              return {
+                then(resolve, reject) {
+                  reject(new Error("synthetic persistence failure"));
+                },
+              };
+            const value =
+              resultKind === "native-rejected-throwing-getter"
+                ? Promise.reject(new Error("synthetic persistence failure"))
+                : {};
+            return Object.defineProperty(value, "then", {
+              get() {
+                throw new Error("synthetic getter failure");
+              },
+            });
+          },
+        },
+      });
+      await assert.rejects(
+        f.open(),
+        (error) =>
+          error.code === "process_registry_failed" &&
+          error.outcome === "not_submitted",
+      );
+      assert.equal(closed, true);
+      assert.deepEqual(
+        tracked,
+        role === "probe" ? ["probe"] : ["probe", "app-server"],
+      );
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(unhandled, []);
+      if (role === "app-server") {
+        const trace = await readFile(
+          join(f.cwd, ".fake-trace.jsonl"),
+          "utf8",
+        ).catch((error) => {
+          if (error.code === "ENOENT") return "";
+          throw error;
+        });
+        const frames = trace.trim()
+          ? trace.trim().split("\n").map(JSON.parse)
+          : [];
+        assert.equal(
+          frames.some((x) => x.method === "thread/start"),
+          false,
+        );
+      }
+    });
+  }
+}
