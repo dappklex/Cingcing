@@ -65,6 +65,12 @@ export class ContextJournal {
     return this.service.control("grant", { scope, options: { ttlMs: 60000 } });
   }
   async read(p, d, options = {}) {
+    return this.request(p, d, "read", options);
+  }
+  async message(p, d, messageId, options = {}) {
+    return this.request(p, d, "message", { ...options, messageId });
+  }
+  async request(p, d, tool, options) {
     const token = await this.grant(p, d);
     try {
       const response = await fetch(this.service.endpoint + "/v1/context", {
@@ -73,7 +79,7 @@ export class ContextJournal {
           "content-type": "application/json",
           authorization: "Bearer " + token,
         },
-        body: JSON.stringify({ tool: "read", ...options }),
+        body: JSON.stringify({ ...options, tool }),
         signal: AbortSignal.timeout(10000),
       });
       if (!response.ok) throw new Error("Scoped context read failed");

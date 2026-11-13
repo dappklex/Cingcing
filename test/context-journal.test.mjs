@@ -92,3 +92,33 @@ test("journal preserves full admitted multilingual messages without a permanent 
     (e) => e.code === "context_input_invalid",
   );
 });
+
+test("message lookup uses the pinned capability and refuses private audience substitution", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "cingcing-journal-message-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const service = await startContextProcess({
+    databasePath: join(dir, "journal.sqlite"),
+  });
+  t.after(() => service.close());
+  const journal = new ContextJournal(service, ["p"]);
+  const p = { id: "p", ownerId: "human", status: "active", allowedChatIds: [] };
+  const d = {
+    kind: "message",
+    source: {
+      source: "feishu",
+      actorId: "human",
+      messageId: "external",
+      chatId: "dm",
+      text: "original",
+    },
+  };
+  const r = await journal.record(p, d);
+  assert.equal((await journal.message(p, d, r.messageId)).body, "original");
+  await assert.rejects(
+    journal.message(
+      p,
+      { ...d, source: { ...d.source, chatId: "other-dm" } },
+      r.messageId,
+    ),
+  );
+});
