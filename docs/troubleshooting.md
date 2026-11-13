@@ -65,7 +65,13 @@ inspect-outbound({ id: "project-id", messageId: "local-outbound-id", pageToken }
 分页 token 单次使用、5 分钟失效、仅保存在当前 worker 内存中，最多保存 100 个；
 不会把飞书原始 page_token 暴露给 caller。分页不能更换项目、outbound、attempt、连接或权限。
 项目 app/owner/绑定/target/原始来源/群权限在 SDK 实际调用前及 await 后都会重新核对；
-变更时丢弃结果。宿主关闭后旧 handler 不再查询。
+变更时丢弃结果。授权检查使用 Store 每次成功提交推动的不回退 epoch：即使群权限、
+owner/app 或 target 被撤销后恢复到相同值，pending read 和旧分页 token 仍会失效；
+不能靠最终字段相等恢复旧查询。同 target rebind 也会撤销旧 proof。重新授权后可以
+发起全新只读查询，不能沿用旧 cursor。每个 worker 在 load 后仅创建一个共享
+`createAuthorityTracker(store)`，pending read 与其 cursor 绑定同一 opaque proof，
+在实际 SDK 调用前及 await 后断言，关闭时同步 close；`AUTHORITY_CHANGED` 固定脱敏为
+`CONTEXT_CHANGED`，不暴露上游文字。宿主关闭后旧 handler 不再查询。
 
 返回 `status: "observed_unconfirmed"`，仅包含同一 chat、同一当前 app_id 机器人、
 指定时间窗且未删除的远端候选。不同 bot、用户、其它 chat 及窗口外消息均不返回。
