@@ -55,8 +55,9 @@ async function fixture(t, overrides = {}) {
         bootstrapStatus: "delivered",
       };
     },
-    async agentAction(...args) {
-      calls.send.push(args);
+    async sendOnboardingInvitation(id, revision) {
+      const row = store.snapshot().onboardings.find((o) => o.id === id);
+      calls.send.push([row.sourceProjectId, { urgency: "urgent", revision }]);
     },
     orca: {
       async provision(...args) {
@@ -660,7 +661,7 @@ test("cancelling while credentials save preserves the later checkpoint without b
   );
 });
 
-test("close retains a late registration checkpoint without starting a workspace", async (t) => {
+test("close fences late registration and keeps its result explicitly unconfirmed", async (t) => {
   const gate = deferred(),
     entered = deferred();
   const f = await fixture(t, {
@@ -676,13 +677,12 @@ test("close retains a late registration checkpoint without starting a workspace"
   await entered.promise;
   await f.lifecycle.close();
   gate.resolve(credentials);
-  await eventually(
-    () =>
-      f.store.snapshot().onboardings[0].registration?.credentialStatus ===
-      "saved",
-  );
+  await new Promise((resolve) => setImmediate(resolve));
   const row = f.store.snapshot().onboardings[0];
   assert.equal(row.status, "cancelled");
+  assert.equal(row.registrationStatus, "unconfirmed");
+  assert.equal(row.registration, undefined);
+  assert.equal(f.secrets.has(`onboarding-app:${id}`), false);
   assert.equal(row.workspacePath, undefined);
   assert.equal(f.calls.bind.length, 0);
   assert.equal(f.calls.provision.length, 0);
@@ -693,6 +693,8 @@ test("a bind completing during cancellation retains the project and truthful ini
     entered = deferred();
   const f = await fixture(t);
   f.runtime.bind = async (input) => {
+    const { appSecret, ...details } = input;
+    await f.store.transact((s) => s.projects.push(createProject(details)));
     entered.resolve();
     await gate.promise;
     return {
@@ -707,11 +709,13 @@ test("a bind completing during cancellation retains the project and truthful ini
   gate.resolve();
   await cancelled;
   const row = f.store.snapshot().onboardings[0];
-  assert.equal(row.status, "verifying");
+  assert.equal(row.status, "cancelled");
   assert.equal(row.projectId, id);
-  assert.equal(row.cancelRequested, true);
   assert.equal(row.resourcesCreated, true);
-  assert.equal(row.readiness.trial, "unverified");
+  assert.equal(
+    panelSnapshot(f.store.snapshot()).onboardings[0].readiness.trial,
+    "unverified",
+  );
 });
 
 test("an unresolved cancelled registration cannot be retried as a new app", async (t) => {
@@ -856,4 +860,775 @@ test("an explicitly archived bound project does not permanently reserve its name
   assert.equal(f.store.snapshot().onboardings[1].status, "complete");
   assert.equal(f.store.snapshot().onboardings[0].registration.appId, "old-app");
   assert.equal(f.calls.bind.length, 1);
+});
+
+async function ownedLifecycleFixture(t, registerBot = async () => credentials) {
+  const dir = await mkdtemp(join(tmpdir(), "cingcing-onboarding-fence-"));
+  const store = new Store(join(dir, "state.json"));
+  await store.load();
+  const secrets = new Map(),
+    calls = { agent: 0, chat: 0 };
+  const runtime = new Runtime({
+    store,
+    secrets: {
+      get: async (key) => secrets.get(key),
+      set: async (key, value) => {
+        secrets.set(key, value);
+      },
+    },
+    orca: {
+      send: async () => {
+        calls.agent++;
+        return { status: "input_accepted" };
+      },
+    },
+    connectionFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      sendText: async () => {
+        calls.chat++;
+        return { messageId: "FAKE_RECEIPT" };
+      },
+    }),
+    cliPath: "/tmp/FAKE_CLI",
+  });
+  runtime.endpoint = "http://127.0.0.1:12345";
+  const lifecycle = new Lifecycle({ runtime, baseDir: dir, registerBot });
+  t.after(async () => {
+    await lifecycle.close();
+    await runtime.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  return {
+    dir,
+    store,
+    runtime,
+    lifecycle,
+    secrets,
+    calls,
+    input: { ...existing, workspacePath: dir },
+  };
+}
+
+test("closed old Lifecycle cannot overwrite replacement Store with late registration", async (t) => {
+  const gate = deferred(),
+    entered = deferred();
+  const f = await ownedLifecycleFixture(t, async () => {
+    entered.resolve();
+    return gate.promise;
+  });
+  const { id } = await f.lifecycle.start(f.input);
+  await entered.promise;
+  await f.lifecycle.close();
+  await f.runtime.close();
+  const replacement = new Store(f.store.file);
+  await replacement.load();
+  await replacement.transact((s) =>
+    s.events.push({ id: "replacement-sentinel" }),
+  );
+  gate.resolve(credentials);
+  await new Promise((resolve) => setImmediate(resolve));
+  await f.store.drain();
+  const disk = JSON.parse(await readFile(f.store.file, "utf8"));
+  assert.ok(disk.events.some((e) => e.id === "replacement-sentinel"));
+  assert.equal(
+    f.secrets.has(`onboarding-app:${id}`),
+    false,
+    "post-close results cannot invoke a new secret save",
+  );
+  assert.equal(f.calls.agent, 0);
+  assert.equal(f.calls.chat, 0);
+});
+
+test("cancelled queued bind never starts project, greeting or bootstrap", async (t) => {
+  const f = await ownedLifecycleFixture(t),
+    gate = deferred(),
+    entered = deferred(),
+    queued = deferred();
+  const busy = f.runtime.serial(async () => {
+    entered.resolve();
+    await gate.promise;
+  });
+  await entered.promise;
+  const bind = f.runtime.bind.bind(f.runtime);
+  f.runtime.bind = (...args) => {
+    queued.resolve();
+    return bind(...args);
+  };
+  const { id } = await f.lifecycle.start(f.input);
+  await queued.promise;
+  const cancelling = f.lifecycle.cancel(id);
+  const prompt = await Promise.race([
+    cancelling.then(() => true),
+    new Promise((resolve) => setTimeout(() => resolve(false), 1000)),
+  ]);
+  gate.resolve();
+  await busy;
+  await cancelling;
+  assert.equal(
+    prompt,
+    true,
+    "cancelling queued work must not wait for another serial operation",
+  );
+  assert.equal(f.store.snapshot().projects.length, 0);
+  assert.equal(f.calls.agent, 0);
+  assert.equal(f.calls.chat, 0);
+  assert.equal(f.store.snapshot().onboardings[0].status, "cancelled");
+});
+
+test("cancel during bind connection fences later greeting/bootstrap and pauses retained resources", async (t) => {
+  const f = await ownedLifecycleFixture(t),
+    gate = deferred(),
+    entered = deferred();
+  let closes = 0;
+  f.runtime.connectionFactory = () => ({
+    connect: async () => {
+      entered.resolve();
+      await gate.promise;
+    },
+    close: async () => {
+      closes++;
+    },
+    sendText: async () => {
+      f.calls.chat++;
+      return { messageId: "FAKE" };
+    },
+  });
+  const { id } = await f.lifecycle.start(f.input);
+  await entered.promise;
+  const cancelling = f.lifecycle.cancel(id);
+  const result = await Promise.race([
+    cancelling.then(() => "cancelled"),
+    new Promise((r) => setTimeout(() => r("waiting"), 200)),
+  ]);
+  gate.resolve();
+  await cancelling;
+  await new Promise((r) => setImmediate(r));
+  await f.runtime.tail;
+  assert.equal(
+    result,
+    "cancelled",
+    "an uncooperative connect must not hold cancellation",
+  );
+  assert.equal(f.calls.agent, 0);
+  assert.equal(f.calls.chat, 0);
+  assert.equal(f.store.snapshot().projects[0].status, "paused");
+  assert.equal(f.store.snapshot().onboardings[0].projectId, id);
+  assert.ok(closes > 0);
+  await f.runtime.close();
+  const next = new Runtime({
+    store: f.store,
+    secrets: f.runtime.secrets,
+    orca: f.runtime.orca,
+    connectionFactory: f.runtime.connectionFactory,
+    cliPath: f.runtime.cliPath,
+  });
+  next.endpoint = f.runtime.endpoint;
+  await next.start();
+  await next.close();
+  assert.equal(
+    f.calls.agent,
+    0,
+    "restart must not initialize the cancelled project",
+  );
+});
+
+test("a transient identity JSON failure still saves secret and app identity but cannot provision", async (t) => {
+  const f = await fixture(t);
+  const change = f.runtime.change.bind(f.runtime);
+  let failed = false;
+  f.runtime.change = (fn) =>
+    change((s) => {
+      const result = fn(s);
+      if (!failed && s.onboardings?.some((o) => o.registration)) {
+        failed = true;
+        throw new Error("FAKE_METADATA_FAILURE");
+      }
+      return result;
+    });
+  const { id } = await f.lifecycle.start({
+    name: "Metadata retry",
+    brief: "Synthetic",
+  });
+  await f.lifecycle.jobs.get(id);
+  const row = f.store.snapshot().onboardings[0];
+  assert.equal(f.secrets.get(`onboarding-app:${id}`), credentials.appSecret);
+  assert.equal(row.registration.appId, credentials.appId);
+  assert.equal(row.registration.ownerId, credentials.ownerId);
+  assert.equal(row.registration.credentialStatus, "saved");
+  assert.equal(row.status, "failed");
+  assert.equal(f.calls.provision.length, 0);
+  assert.equal(f.calls.bind.length, 0);
+  assert.equal(
+    JSON.stringify(f.store.snapshot()).includes(credentials.appSecret),
+    false,
+  );
+});
+
+test("legacy orphan resource rows reserve their name without new checkpoint fields", async (t) => {
+  const f = await fixture(t);
+  let registrations = 0;
+  f.lifecycle.registerBot = async () => {
+    registrations++;
+    return credentials;
+  };
+  await f.store.transact((s) => {
+    s.onboardings = [
+      {
+        id: "legacy-orphan",
+        name: existing.name,
+        status: "failed",
+        workspacePath: "/tmp/retained",
+        worktreeId: "orphan-worktree",
+        terminalHandle: "orphan-agent",
+      },
+    ];
+  });
+  await assert.rejects(f.lifecycle.start(existing), /资源|核对/);
+  assert.equal(registrations, 0);
+});
+
+test("legacy complete compares its retained binding to the current owner", () => {
+  const state = {
+    projects: [
+      {
+        id: "legacy",
+        terminalHandle: "NEW",
+        worktreeId: "W",
+        harness: "codex",
+        connectionStatus: "connected",
+        bootstrapStatus: "delivered",
+      },
+    ],
+    deliveries: [
+      { projectId: "legacy", kind: "bootstrap", status: "turn_started" },
+    ],
+    onboardings: [
+      {
+        id: "legacy",
+        projectId: "legacy",
+        name: "Legacy",
+        status: "complete",
+        terminalHandle: "OLD",
+        worktreeId: "W",
+        harness: "codex",
+      },
+    ],
+  };
+  const row = panelSnapshot(state).onboardings[0];
+  assert.equal(row.status, "verifying");
+  assert.equal(row.readiness.initialization, "unknown");
+});
+
+for (const kind of ["introduction", "bootstrap"]) {
+  test(`cancellation after ${kind} claim prevents its unsubmitted send`, async (t) => {
+    const f = await ownedLifecycleFixture(t),
+      entered = deferred(),
+      gate = deferred();
+    const change = f.runtime.change.bind(f.runtime);
+    let held = false;
+    f.runtime.change = async (fn) => {
+      const result = await change(fn);
+      const rows =
+        kind === "introduction"
+          ? f.store.snapshot().messages
+          : f.store.snapshot().deliveries;
+      if (
+        !held &&
+        rows.some((row) => row.kind === kind && row.status === "sending")
+      ) {
+        held = true;
+        entered.resolve();
+        await gate.promise;
+      }
+      return result;
+    };
+    const { id } = await f.lifecycle.start(f.input);
+    await entered.promise;
+    const cancelling = f.lifecycle.cancel(id);
+    gate.resolve();
+    await cancelling;
+    await f.runtime.tail;
+    assert.equal(f.calls.agent, 0);
+    assert.equal(f.calls.chat, kind === "introduction" ? 0 : 1);
+    const rows =
+      kind === "introduction"
+        ? f.store.snapshot().messages
+        : f.store.snapshot().deliveries;
+    assert.equal(rows.find((row) => row.kind === kind).status, "cancelled");
+    assert.equal(f.store.snapshot().projects[0].status, "paused");
+  });
+}
+
+test("cancellation retains an already submitted greeting receipt but never starts bootstrap", async (t) => {
+  const f = await ownedLifecycleFixture(t),
+    entered = deferred(),
+    gate = deferred();
+  f.runtime.connectionFactory = () => ({
+    connect: async () => {},
+    close: async () => {},
+    sendText: async () => {
+      f.calls.chat++;
+      entered.resolve();
+      await gate.promise;
+      return { messageId: "ALREADY_SUBMITTED_RECEIPT" };
+    },
+  });
+  const { id } = await f.lifecycle.start(f.input);
+  await entered.promise;
+  const cancelling = f.lifecycle.cancel(id);
+  gate.resolve();
+  await cancelling;
+  await f.runtime.tail;
+  assert.equal(f.calls.chat, 1);
+  assert.equal(f.calls.agent, 0);
+  const greeting = f.store
+    .snapshot()
+    .messages.find((m) => m.kind === "introduction");
+  assert.equal(greeting.status, "sent");
+  assert.equal(greeting.externalId, "ALREADY_SUBMITTED_RECEIPT");
+  assert.equal(f.store.snapshot().projects[0].status, "paused");
+});
+
+test("late provision after true close cannot write through the old Store", async (t) => {
+  const f = await ownedLifecycleFixture(t),
+    entered = deferred(),
+    gate = deferred();
+  f.lifecycle.provision = async () => {
+    entered.resolve();
+    return gate.promise;
+  };
+  await f.lifecycle.start({
+    name: "Late provision after close",
+    brief: "Synthetic",
+  });
+  await entered.promise;
+  await f.lifecycle.close();
+  await f.runtime.close();
+  const replacement = new Store(f.store.file);
+  await replacement.load();
+  await replacement.transact((s) =>
+    s.events.push({ id: "replacement-after-provision" }),
+  );
+  gate.resolve({
+    worktreeId: "LATE_EXTERNAL_WORKTREE",
+    terminalHandle: "LATE_EXTERNAL_AGENT",
+  });
+  await new Promise((r) => setImmediate(r));
+  await f.store.drain();
+  const disk = JSON.parse(await readFile(f.store.file, "utf8"));
+  assert.ok(disk.events.some((e) => e.id === "replacement-after-provision"));
+  assert.equal(disk.onboardings[0].provisionStatus, "unconfirmed");
+  assert.equal(disk.onboardings[0].terminalHandle, undefined);
+  assert.equal(f.calls.agent, 0);
+  assert.equal(f.calls.chat, 0);
+});
+
+test("provision metadata failure retries exact resource identity and never binds", async (t) => {
+  const f = await fixture(t);
+  const change = f.runtime.change.bind(f.runtime);
+  let failed = false;
+  f.runtime.change = (fn) =>
+    change((s) => {
+      const result = fn(s);
+      if (
+        !failed &&
+        s.onboardings?.some((row) => row.provisionStatus === "confirmed")
+      ) {
+        failed = true;
+        throw new Error("FAKE_SESSION_CHECKPOINT_FAILURE");
+      }
+      return result;
+    });
+  const { id } = await f.lifecycle.start({
+    name: "Provision checkpoint retry",
+    brief: "Synthetic",
+  });
+  await f.lifecycle.jobs.get(id);
+  const row = f.store.snapshot().onboardings[0];
+  assert.equal(row.status, "failed");
+  assert.equal(row.worktreeId, "new-worktree");
+  assert.equal(row.terminalHandle, "new-terminal");
+  assert.equal(f.calls.bind.length, 0);
+  assert.equal(f.calls.provision.length, 1);
+  assert.equal(f.secrets.get(`onboarding-app:${id}`), credentials.appSecret);
+});
+
+test("an admitted late secret checkpoint cannot overwrite replacement active credentials", async (t) => {
+  const f = await ownedLifecycleFixture(t),
+    entered = deferred(),
+    gate = deferred();
+  f.runtime.secrets.set = async (key, value) => {
+    entered.resolve();
+    await gate.promise;
+    f.secrets.set(key, value);
+  };
+  const { id } = await f.lifecycle.start(f.input);
+  await entered.promise;
+  await f.lifecycle.close();
+  await f.runtime.close();
+  f.secrets.set(`app:${id}`, "FAKE_REPLACEMENT_ACTIVE_SECRET");
+  gate.resolve();
+  await new Promise((r) => setImmediate(r));
+  await f.store.drain();
+  assert.equal(f.secrets.get(`app:${id}`), "FAKE_REPLACEMENT_ACTIVE_SECRET");
+  assert.equal(f.secrets.get(`onboarding-app:${id}`), credentials.appSecret);
+  assert.equal(
+    f.store.snapshot().onboardings[0].registration.credentialStatus,
+    "saving",
+  );
+  assert.equal(
+    JSON.stringify(f.store.snapshot()).includes(credentials.appSecret),
+    false,
+  );
+});
+
+test("cancellation during connection setup does not leave an unobserved readiness rejection", async (t) => {
+  const f = await ownedLifecycleFixture(t);
+  f.runtime.connectionFactory = () => {
+    const id = f.store.snapshot().onboardings[0].id;
+    f.lifecycle.controllers.get(id).abort();
+    return {
+      connect: async () => {},
+      close: async () => {},
+      sendText: async () => {
+        f.calls.chat++;
+        return { messageId: "FAKE" };
+      },
+    };
+  };
+  const { id } = await f.lifecycle.start(f.input);
+  await f.lifecycle.jobs.get(id);
+  await f.runtime.tail;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(f.calls.chat, 0);
+  assert.equal(f.calls.agent, 0);
+  assert.equal(f.store.snapshot().projects[0].status, "paused");
+});
+
+async function addOnboardingSource(f) {
+  await f.store.transact((s) =>
+    s.projects.push(
+      createProject({
+        ...existing,
+        id: "source",
+        name: "Source",
+        workspacePath: join(f.dir, "source"),
+        worktreeId: "SOURCE_W",
+        terminalHandle: "SOURCE_T",
+        appId: "SOURCE_APP",
+        ownerId: "SOURCE_OWNER",
+      }),
+    ),
+  );
+}
+
+async function settlesBeforeRelease(work, release) {
+  let timer;
+  const prompt = await Promise.race([
+    work.then(() => true),
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(false), 100);
+    }),
+  ]);
+  clearTimeout(timer);
+  await release();
+  await work;
+  return prompt;
+}
+
+for (const stop of ["cancel", "close"]) {
+  test(`onboarding ${stop} ends stalled notification wait without continuing bind`, async (t) => {
+    let onUrl;
+    const registration = deferred(),
+      notification = deferred(),
+      entered = deferred();
+    const f = await ownedLifecycleFixture(t, async (options) => {
+      onUrl = options.onUrl;
+      return registration.promise;
+    });
+    await addOnboardingSource(f);
+    f.runtime.sendOnboardingInvitation = async () => {
+      entered.resolve();
+      return notification.promise;
+    };
+    const { id } = await f.lifecycle.start({
+      ...f.input,
+      sourceProjectId: "source",
+    });
+    await eventually(() => typeof onUrl === "function");
+    const published = onUrl("https://open.feishu.cn/fake-authorize");
+    await entered.promise;
+    registration.resolve(credentials);
+    await eventually(
+      () =>
+        f.store.snapshot().onboardings[0].registration?.credentialStatus ===
+        "saved",
+    );
+    // Let run reach the notification aggregation before requesting shutdown.
+    await new Promise((resolve) => setImmediate(resolve));
+    const stopping =
+      stop === "close" ? f.lifecycle.close() : f.lifecycle.cancel(id);
+    const prompt = await settlesBeforeRelease(stopping, () =>
+      notification.reject(new Error("FAKE_LATE_NOTIFICATION")),
+    );
+    await published;
+    await f.runtime.tail;
+    assert.equal(
+      prompt,
+      true,
+      "cancel/close stayed blocked on notification delivery",
+    );
+    assert.equal(
+      f.store.snapshot().projects.some((p) => p.id === id),
+      false,
+    );
+    assert.equal(f.calls.agent, 0);
+    assert.equal(f.store.snapshot().onboardings[0].status, "cancelled");
+    assert.equal(f.store.snapshot().onboardings[0].warning, undefined);
+  });
+
+  test(`onboarding ${stop} ends stalled saved-secret read and ignores late secret`, async (t) => {
+    const f = await ownedLifecycleFixture(t),
+      gate = deferred(),
+      entered = deferred();
+    const get = f.runtime.secrets.get;
+    f.runtime.secrets.get = async (key) => {
+      if (key.startsWith("onboarding-app:")) {
+        entered.resolve();
+        await gate.promise;
+      }
+      return get(key);
+    };
+    const { id } = await f.lifecycle.start(f.input);
+    await entered.promise;
+    const stopping =
+      stop === "close" ? f.lifecycle.close() : f.lifecycle.cancel(id);
+    let before, disk;
+    const prompt = await settlesBeforeRelease(stopping, async () => {
+      if (stop === "close") await f.runtime.close();
+      before = f.store.snapshot();
+      disk = await readFile(f.store.file, "utf8");
+      gate.resolve();
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    await f.store.drain();
+    assert.equal(
+      prompt,
+      true,
+      "cancel/close stayed blocked on saved-secret read",
+    );
+    assert.deepEqual(
+      f.store.snapshot(),
+      before,
+      "late secret read mutated JSON",
+    );
+    assert.equal(
+      await readFile(f.store.file, "utf8"),
+      disk,
+      "late secret read wrote closed JSON",
+    );
+    assert.equal(
+      f.store.snapshot().projects.some((p) => p.id === id),
+      false,
+    );
+    assert.equal(f.calls.agent, 0);
+    assert.equal(f.calls.chat, 0);
+  });
+}
+
+for (const state of ["active", "paused", "archived", "missing"]) {
+  test(`queued onboarding bind uses current ${state} source authorization`, async (t) => {
+    const f = await ownedLifecycleFixture(t),
+      gate = deferred(),
+      entered = deferred(),
+      queued = deferred();
+    await addOnboardingSource(f);
+    const busy = f.runtime.serial(async () => {
+      entered.resolve();
+      await gate.promise;
+    });
+    await entered.promise;
+    const changed = f.runtime.serial(() =>
+      f.runtime.change((s) => {
+        if (state === "missing")
+          s.projects = s.projects.filter((p) => p.id !== "source");
+        else s.projects.find((p) => p.id === "source").status = state;
+      }),
+    );
+    const bind = f.runtime.bind.bind(f.runtime);
+    f.runtime.bind = (...args) => {
+      queued.resolve();
+      return bind(...args);
+    };
+    const { id } = await f.lifecycle.start({
+      ...f.input,
+      sourceProjectId: "source",
+    });
+    await queued.promise;
+    gate.resolve();
+    await busy;
+    await changed;
+    await f.lifecycle.jobs.get(id);
+    await f.runtime.tail;
+    assert.equal(
+      f.store.snapshot().projects.some((p) => p.id === id),
+      state === "active",
+    );
+    assert.equal(f.calls.agent, state === "active" ? 1 : 0);
+    assert.equal(f.calls.chat, state === "active" ? 1 : 0);
+    if (state !== "active") {
+      assert.equal(f.secrets.has(`app:${id}`), false);
+      assert.equal(
+        f.secrets.get(`onboarding-app:${id}`),
+        credentials.appSecret,
+      );
+    }
+  });
+}
+
+for (const boundary of [
+  "credential-save",
+  "connect",
+  "greeting-claim",
+  "bootstrap-claim",
+]) {
+  test(`onboarding source pause at ${boundary} stops subsequent side effects`, async (t) => {
+    const f = await ownedLifecycleFixture(t);
+    await addOnboardingSource(f);
+    const pause = () =>
+      f.store.transact((s) => {
+        s.projects.find((p) => p.id === "source").status = "paused";
+      });
+    if (boundary === "credential-save") {
+      const set = f.runtime.secrets.set;
+      f.runtime.secrets.set = async (key, value) => {
+        await set(key, value);
+        if (key.startsWith("app:")) await pause();
+      };
+    } else if (boundary === "connect") {
+      const factory = f.runtime.connectionFactory;
+      f.runtime.connectionFactory = (...args) => ({
+        ...factory(...args),
+        connect: pause,
+      });
+    } else {
+      const change = f.runtime.change.bind(f.runtime);
+      let paused = false;
+      f.runtime.change = async (fn) => {
+        const result = await change(fn);
+        const s = f.store.snapshot();
+        const claimed =
+          boundary === "greeting-claim"
+            ? s.messages.some(
+                (m) => m.kind === "introduction" && m.status === "sending",
+              )
+            : s.deliveries.some(
+                (d) => d.kind === "bootstrap" && d.status === "sending",
+              );
+        if (!paused && claimed) {
+          paused = true;
+          await pause();
+        }
+        return result;
+      };
+    }
+    const { id } = await f.lifecycle.start({
+      ...f.input,
+      sourceProjectId: "source",
+    });
+    await f.lifecycle.jobs.get(id);
+    await f.runtime.tail;
+    assert.equal(f.calls.agent, 0);
+    assert.equal(f.calls.chat, boundary === "bootstrap-claim" ? 1 : 0);
+    const project = f.store.snapshot().projects.find((p) => p.id === id);
+    assert.equal(
+      project?.status,
+      boundary === "credential-save" ? undefined : "paused",
+    );
+    assert.equal(f.secrets.get(`onboarding-app:${id}`), credentials.appSecret);
+  });
+}
+
+for (const submitted of ["greeting", "bootstrap"]) {
+  test(`source revocation retains an already submitted ${submitted} receipt`, async (t) => {
+    const f = await ownedLifecycleFixture(t);
+    await addOnboardingSource(f);
+    const pause = () =>
+      f.store.transact((s) => {
+        s.projects.find((p) => p.id === "source").status = "paused";
+      });
+    if (submitted === "greeting") {
+      const factory = f.runtime.connectionFactory;
+      f.runtime.connectionFactory = (...args) => ({
+        ...factory(...args),
+        sendText: async () => {
+          f.calls.chat++;
+          await pause();
+          return { messageId: "FAKE_CONFIRMED_GREETING" };
+        },
+      });
+    } else {
+      f.runtime.orca.send = async () => {
+        f.calls.agent++;
+        await pause();
+        return { status: "input_accepted" };
+      };
+    }
+    const { id } = await f.lifecycle.start({
+      ...f.input,
+      sourceProjectId: "source",
+    });
+    await f.lifecycle.jobs.get(id);
+    await f.runtime.tail;
+    const s = f.store.snapshot();
+    assert.equal(s.projects.find((p) => p.id === id).status, "paused");
+    assert.equal(f.calls.chat, 1);
+    assert.equal(f.calls.agent, submitted === "bootstrap" ? 1 : 0);
+    assert.equal(
+      s.messages.find((m) => m.kind === "introduction").status,
+      "sent",
+    );
+    if (submitted === "bootstrap")
+      assert.equal(
+        s.deliveries.find((d) => d.kind === "bootstrap").status,
+        "input_accepted",
+      );
+  });
+}
+
+test("completed onboarding does not keep source guards on later connection health", async (t) => {
+  const f = await ownedLifecycleFixture(t);
+  await addOnboardingSource(f);
+  const factory = f.runtime.connectionFactory;
+  let onHealth;
+  f.runtime.connectionFactory = (options) => {
+    onHealth = options.onHealth;
+    return factory(options);
+  };
+  const { id } = await f.lifecycle.start({
+    ...f.input,
+    sourceProjectId: "source",
+  });
+  await f.lifecycle.jobs.get(id);
+  await f.runtime.setStatus("source", "paused");
+  await onHealth({ status: "reconnecting" });
+  assert.equal(f.runtime.project(id).connectionStatus, "reconnecting");
+  assert.equal(f.runtime.project(id).status, "active");
+});
+
+test("saved-secret rejection is observed when its read synchronously cancels onboarding", async (t) => {
+  const f = await ownedLifecycleFixture(t);
+  f.runtime.secrets.get = (key) => {
+    const id = key.slice("onboarding-app:".length);
+    f.lifecycle.controllers.get(id).abort();
+    return Promise.reject(new Error("FAKE_SECRET_READ_REJECTED"));
+  };
+  const { id } = await f.lifecycle.start(f.input);
+  await f.lifecycle.jobs.get(id);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(f.store.snapshot().onboardings[0].status, "cancelled");
+  assert.equal(f.store.snapshot().projects.length, 0);
+  assert.equal(f.calls.chat, 0);
+  assert.equal(f.calls.agent, 0);
 });

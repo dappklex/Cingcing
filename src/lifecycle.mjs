@@ -42,11 +42,17 @@ export function onboardingView(row, state) {
         : "unknown");
   const changed =
     current &&
-    row.bindingObservation &&
-    ["appId", "ownerId", "worktreeId", "terminalHandle", "harness"].some(
+    [
+      "appId",
+      "ownerId",
+      "workspacePath",
+      "worktreeId",
+      "terminalHandle",
+      "harness",
+    ].some(
       (key) =>
-        row.bindingObservation[key] !== undefined &&
-        current[key] !== row.bindingObservation[key],
+        (row.bindingObservation ?? row)[key] !== undefined &&
+        current[key] !== (row.bindingObservation ?? row)[key],
     );
   if (changed) initialization = "unknown";
   let status =
@@ -144,6 +150,7 @@ export class Lifecycle {
     this.jobs = new Map();
     this.controllers = new Map();
     this.closed = false;
+    this.owned = new Set();
   }
 
   sourceActive(sourceProjectId, state = this.runtime.store.snapshot()) {
@@ -159,6 +166,19 @@ export class Lifecycle {
   assertSource(sourceProjectId) {
     if (!this.sourceActive(sourceProjectId))
       throw new Error("Source project is no longer active");
+  }
+
+  assertCheckpointOpen() {
+    if (this.closed || this.runtime.closed)
+      throw new Error("Lifecycle checkpoint is closed");
+  }
+
+  async change(fn) {
+    this.assertCheckpointOpen();
+    return this.runtime.change((state) => {
+      this.assertCheckpointOpen();
+      return fn(state);
+    });
   }
 
   async start(input) {
@@ -203,7 +223,8 @@ export class Lifecycle {
       ...binding,
     };
     if (sourceProjectId) row.sourceProjectId = sourceProjectId;
-    await this.runtime.change((state) => {
+    this.owned.add(id);
+    await this.change((state) => {
       if (this.closed) throw new Error("Lifecycle is closed");
       if (!this.sourceActive(sourceProjectId, state))
         throw new Error("Source project is not active");
@@ -218,16 +239,26 @@ export class Lifecycle {
             (activeStatuses.includes(item.status) ||
               ((item.registration ||
                 item.registrationStatus === "unconfirmed" ||
-                item.provisionStatus) &&
+                item.provisionStatus ||
+                item.workspacePath ||
+                item.worktreeId ||
+                item.terminalHandle ||
+                item.projectId ||
+                item.status === "complete") &&
                 !state.projects.some(
                   (project) =>
-                    project.id === item.projectId &&
+                    project.id === (item.projectId ?? item.id) &&
                     project.status === "archived",
                 ))) &&
             nameKey(item.name) === nameKey(name),
         )
       ) {
         throw new Error("已有同名创建任务或已确认资源，请先核对已有资源");
+      }
+      if (sourceProjectId) {
+        const source = state.projects.find((p) => p.id === sourceProjectId);
+        row.sourceOwnerId = source.ownerId;
+        row.sourceAppId = source.appId;
       }
       state.onboardings ??= [];
       state.onboardings.push(row);
@@ -237,18 +268,22 @@ export class Lifecycle {
     this.controllers.set(id, controller);
     const job = this.run(row, controller, existing);
     this.jobs.set(id, job);
+    job.catch(() => {});
     return { id, status: "authorizing" };
   }
 
   async update(id, patch) {
-    await this.runtime.change((state) => {
+    await this.change((state) => {
       const row = state.onboardings?.find((item) => item.id === id);
       if (row) Object.assign(row, patch, { updatedAt: this.clock() });
     });
   }
 
   async checkpointRegistration(id, credentials) {
-    const credentialRef = `app:${id}`; // Same secret slot Runtime.bind uses.
+    this.assertCheckpointOpen();
+    // Immutable per-registration slot: a host write admitted before close may
+    // finish late, but cannot replace a new worker's active app:<id> credential.
+    const credentialRef = `onboarding-app:${id}`;
     const registration = {
       credentialRef,
       appId: required(credentials?.appId, "appId", 4096),
@@ -259,59 +294,85 @@ export class Lifecycle {
       credentialStatus: "saving",
       confirmedAt: this.clock(),
     };
-    // Record identity first: a SecretStore failure must not erase a created app.
-    await this.runtime.change((state) => {
-      const row = state.onboardings.find((o) => o.id === id);
-      row.registration = registration;
-      row.registrationStatus = "confirmed";
-      if (activeStatuses.includes(row.status))
-        row.phase = "credential_checkpoint";
-      else row.resourceReviewNeeded = true;
-      delete row.url;
-      delete row.authorizationExpiresAt;
-    });
+    const saveIdentity = (credentialStatus) =>
+      this.change((state) => {
+        const row = state.onboardings.find((o) => o.id === id);
+        row.registration = { ...registration, credentialStatus };
+        row.registrationStatus = "confirmed";
+        if (activeStatuses.includes(row.status))
+          row.phase = "credential_checkpoint";
+        else row.resourceReviewNeeded = true;
+        delete row.url;
+        delete row.authorizationExpiresAt;
+      });
+    // Each store is attempted independently: one failing cannot erase the only
+    // copy returned by the provider. A checkpoint failure still stops provision.
+    let metadataFailed = false,
+      secretFailed = false;
+    try {
+      await saveIdentity("saving");
+    } catch {
+      metadataFailed = true;
+    }
+    this.assertCheckpointOpen();
     try {
       required(credentials.appSecret, "appSecret", 512);
       await this.runtime.secrets.set(credentialRef, credentials.appSecret);
-      await this.runtime.change((state) => {
-        const row = state.onboardings.find((o) => o.id === id);
-        Object.assign(row.registration, {
-          credentialStatus: "saved",
-          credentialRef,
-        });
-        if (!activeStatuses.includes(row.status))
-          row.resourceReviewNeeded = true;
-      });
     } catch {
-      await this.runtime.change((state) => {
-        const row = state.onboardings.find((o) => o.id === id);
-        row.registration.credentialStatus = "failed";
-        row.resourceReviewNeeded = true;
-      });
-      throw Object.assign(new Error("Credential checkpoint failed"), {
-        code: "CREDENTIAL_CHECKPOINT_FAILED",
-      });
+      secretFailed = true;
     }
+    this.assertCheckpointOpen();
+    try {
+      await saveIdentity(secretFailed ? "failed" : "saved");
+    } catch {
+      metadataFailed = true;
+    }
+    if (secretFailed || metadataFailed)
+      throw Object.assign(new Error("Registration checkpoint failed"), {
+        code: secretFailed
+          ? "CREDENTIAL_CHECKPOINT_FAILED"
+          : "REGISTRATION_CHECKPOINT_FAILED",
+      });
     return { ...registration, credentialStatus: "saved", credentialRef };
   }
 
   async checkpointProvision(id, session) {
+    this.assertCheckpointOpen();
     const worktreeId = required(session?.worktreeId, "worktreeId", 4096);
-    await this.update(id, { worktreeId });
-    const terminalHandle = required(
-      session?.terminalHandle,
-      "terminalHandle",
-      4096,
-    );
-    await this.runtime.change((state) => {
-      const row = state.onboardings.find((o) => o.id === id);
-      Object.assign(row, {
-        worktreeId,
-        terminalHandle,
-        provisionStatus: "confirmed",
+    let terminalHandle, invalid;
+    try {
+      terminalHandle = required(
+        session?.terminalHandle,
+        "terminalHandle",
+        4096,
+      );
+    } catch (error) {
+      invalid = error;
+    }
+    let metadataFailed = false;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        await this.change((state) => {
+          const row = state.onboardings.find((o) => o.id === id);
+          Object.assign(row, {
+            worktreeId,
+            ...(terminalHandle ? { terminalHandle } : {}),
+            provisionStatus: terminalHandle ? "confirmed" : "unconfirmed",
+          });
+          if (!activeStatuses.includes(row.status))
+            row.resourceReviewNeeded = true;
+        });
+        break;
+      } catch {
+        metadataFailed = true;
+        this.assertCheckpointOpen();
+      }
+    }
+    if (invalid) throw invalid;
+    if (metadataFailed)
+      throw Object.assign(new Error("Provision checkpoint failed"), {
+        code: "REGISTRATION_CHECKPOINT_FAILED",
       });
-      if (!activeStatuses.includes(row.status)) row.resourceReviewNeeded = true;
-    });
     return { worktreeId, terminalHandle };
   }
 
@@ -329,7 +390,7 @@ export class Lifecycle {
     ) {
       throw new Error("Invalid Feishu authorization URL");
     }
-    const published = await this.runtime.change((state) => {
+    const published = await this.change((state) => {
       const current = state.onboardings.find((item) => item.id === row.id);
       if (
         signal.aborted ||
@@ -340,9 +401,11 @@ export class Lifecycle {
       Object.assign(current, {
         url: parsed.href,
         updatedAt: this.clock(),
-        ...(authorizationExpiresAt ? { authorizationExpiresAt } : {}),
+        authorizationExpiresAt:
+          authorizationExpiresAt ?? this.clock() + 600_000,
+        authorizationRevision: (current.authorizationRevision ?? 0) + 1,
       });
-      return true;
+      return current.authorizationRevision;
     });
     if (
       published &&
@@ -350,17 +413,17 @@ export class Lifecycle {
       !signal.aborted &&
       this.sourceActive(row.sourceProjectId)
     ) {
-      await this.runtime.agentAction(row.sourceProjectId, {
-        action: "send",
-        urgency: "urgent",
-        text: `请打开飞书链接授权新项目「${row.name}」的独立机器人：${parsed.href}`,
-      });
+      await this.runtime.sendOnboardingInvitation(row.id, published);
     }
   }
 
   // Racing abort permits shutdown even if an SDK fails to observe its signal.
   // Late completion may checkpoint confirmed resources, but never continues work.
   async wait(promise, signal) {
+    // The operation may already be running when cancellation wins this race.
+    // Always observe its rejection, including an already-aborted signal.
+    const observed = Promise.resolve(promise);
+    observed.catch(() => {});
     signal.throwIfAborted();
     let listener;
     const aborted = new Promise((_, reject) => {
@@ -368,7 +431,7 @@ export class Lifecycle {
       signal.addEventListener("abort", listener, { once: true });
     });
     try {
-      return await Promise.race([promise, aborted]);
+      return await Promise.race([observed, aborted]);
     } finally {
       signal.removeEventListener("abort", listener);
     }
@@ -434,7 +497,7 @@ export class Lifecycle {
       registration.catch(() => {});
       const credentials = await this.wait(registration, signal);
       clearTimeout(timer);
-      await Promise.all(notifications);
+      await this.wait(Promise.all(notifications), signal);
       signal.throwIfAborted();
       this.assertSource(row.sourceProjectId);
       if (credentials?.brand !== "feishu")
@@ -486,27 +549,34 @@ export class Lifecycle {
       this.assertSource(row.sourceProjectId);
       phase = "binding";
       await this.update(row.id, { phase });
-      const appSecret = await this.runtime.secrets.get(
-        credentials.credentialRef,
+      const appSecret = await this.wait(
+        this.runtime.secrets.get(credentials.credentialRef),
+        signal,
       );
       required(appSecret, "saved appSecret", 512);
       signal.throwIfAborted();
       this.assertSource(row.sourceProjectId);
-      const project = await this.runtime.bind({
-        id: row.id,
-        name: row.name,
-        profile: row.profile,
-        brief: row.brief,
-        harness: row.harness,
-        ...binding,
-        appId: credentials.appId,
-        appSecret,
-        ownerId: credentials.ownerId,
-      });
+      const bindingWork = this.runtime.bind(
+        {
+          id: row.id,
+          name: row.name,
+          profile: row.profile,
+          brief: row.brief,
+          harness: row.harness,
+          ...binding,
+          appId: credentials.appId,
+          appSecret,
+          ownerId: credentials.ownerId,
+        },
+        { signal, sourceProjectId: row.sourceProjectId },
+      );
+      bindingWork.catch(() => {});
+      const project = await this.wait(bindingWork, signal);
       // A bind already in progress cannot be rolled back safely; retain its id
       // even if cancellation was requested while it completed.
       const projectId = required(project?.id, "projectId", 4096);
-      await this.runtime.change((state) => {
+      signal.throwIfAborted();
+      await this.change((state) => {
         const item = state.onboardings.find((o) => o.id === row.id);
         item.projectId = projectId;
         item.phase = "verification";
@@ -515,6 +585,7 @@ export class Lifecycle {
         item.bindingObservation = {
           appId: credentials.appId,
           ownerId: credentials.ownerId,
+          workspacePath: binding.workspacePath,
           worktreeId: binding.worktreeId,
           terminalHandle: binding.terminalHandle,
           harness: row.harness,
@@ -537,21 +608,24 @@ export class Lifecycle {
         });
       });
     } catch (error) {
+      if (this.closed || this.runtime.closed) return;
       const timedOut = signal.reason?.code === "REGISTRATION_TIMEOUT";
       const status = signal.aborted && !timedOut ? "cancelled" : "failed";
-      const failureCode =
-        error?.code === "CREDENTIAL_CHECKPOINT_FAILED"
-          ? "CREDENTIAL_CHECKPOINT_FAILED"
-          : timedOut
-            ? "REGISTRATION_TIMEOUT"
-            : phase === "registration" &&
-                ["REGISTRATION_EXPIRED", "REGISTRATION_DENIED"].includes(
-                  error?.code,
-                )
-              ? error.code
-              : status === "cancelled"
-                ? "CANCELLED"
-                : `${phase.toUpperCase()}_FAILED`;
+      const failureCode = [
+        "CREDENTIAL_CHECKPOINT_FAILED",
+        "REGISTRATION_CHECKPOINT_FAILED",
+      ].includes(error?.code)
+        ? error.code
+        : timedOut
+          ? "REGISTRATION_TIMEOUT"
+          : phase === "registration" &&
+              ["REGISTRATION_EXPIRED", "REGISTRATION_DENIED"].includes(
+                error?.code,
+              )
+            ? error.code
+            : status === "cancelled"
+              ? "CANCELLED"
+              : `${phase.toUpperCase()}_FAILED`;
       const messages = {
         registration:
           "飞书授权未完成；若已有资源，请先核对原记录，不要直接重新创建。",
@@ -582,17 +656,19 @@ export class Lifecycle {
             checkpoint?.provisionStatus,
         ),
         error:
-          failureCode === "CREDENTIAL_CHECKPOINT_FAILED"
-            ? messages.credential_checkpoint
-            : status === "cancelled"
-              ? "初始化已取消；已创建的外部资源与目录予以保留。"
-              : failureCode === "REGISTRATION_EXPIRED"
-                ? "飞书授权链接已过期。若飞书尚未显示创建成功，请重新接入；若已创建，请使用已有应用接入。"
-                : failureCode === "REGISTRATION_DENIED"
-                  ? "飞书授权已被拒绝。确认账号与企业权限后可重新接入。"
-                  : timedOut
-                    ? "等待飞书授权结果超时。若飞书尚未显示创建成功，请重新接入；若已创建，请使用已有应用接入。"
-                    : messages[phase],
+          failureCode === "REGISTRATION_CHECKPOINT_FAILED"
+            ? "资源检查点曾保存失败；后续创建已停止，请先核对保留的应用和会话。"
+            : failureCode === "CREDENTIAL_CHECKPOINT_FAILED"
+              ? messages.credential_checkpoint
+              : status === "cancelled"
+                ? "初始化已取消；已创建的外部资源与目录予以保留。"
+                : failureCode === "REGISTRATION_EXPIRED"
+                  ? "飞书授权链接已过期。若飞书尚未显示创建成功，请重新接入；若已创建，请使用已有应用接入。"
+                  : failureCode === "REGISTRATION_DENIED"
+                    ? "飞书授权已被拒绝。确认账号与企业权限后可重新接入。"
+                    : timedOut
+                      ? "等待飞书授权结果超时。若飞书尚未显示创建成功，请重新接入；若已创建，请使用已有应用接入。"
+                      : messages[phase],
       });
     } finally {
       clearTimeout(timer);
@@ -610,8 +686,28 @@ export class Lifecycle {
   }
 
   async close() {
+    if (this.closing) return this.closing;
     this.closed = true;
     for (const controller of this.controllers.values()) controller.abort();
-    await Promise.allSettled(this.jobs.values());
+    // Only this final owned intent may bypass the Lifecycle fence. Runtime still
+    // owns the shared writer until its close/drain boundary; no late result may.
+    const intent = this.runtime.closed
+      ? Promise.resolve()
+      : this.runtime.change((state) => {
+          for (const row of state.onboardings ?? [])
+            if (this.owned.has(row.id) && activeStatuses.includes(row.status)) {
+              row.status = "cancelled";
+              row.failureCode = "CANCELLED";
+              row.resourceReviewNeeded = Boolean(
+                row.registration ||
+                  row.registrationStatus === "unconfirmed" ||
+                  row.provisionStatus,
+              );
+              row.error =
+                "初始化已取消；未确认的外部结果需人工核对，不会自动重建。";
+            }
+        });
+    this.closing = Promise.allSettled([intent, ...this.jobs.values()]);
+    await this.closing;
   }
 }
