@@ -73,3 +73,40 @@ This is namespace isolation tested with fake host storage, not live host durabil
 verification. Submitted network work is still drained to its actual receipt under
 the worker lock; already-sent messages or launched Agents are not rolled back.
 No additional model/Agent submission occurs to test or repair these limits.
+
+## Follow-up plan after 3cf3bb4
+
+1. Reuse independent REVIEW probes as failing tests for uncooperative saved-secret
+   reads and a source pause queued before bind; add cancellation/close notification
+   waits and normal active-source controls.
+2. Race saved-secret reads and notification aggregation against Lifecycle's abort
+   signal; observe late rejections without continuing bind or reopening JSON writes.
+3. Pass source identity outside bind input, revalidate inside queued bind and at
+   asynchronous initialization boundaries, and stop unsubmitted greeting/bootstrap
+   on revocation while retaining confirmed resources. Do not change native,
+   writeConnection, card/sessionInput, group authorization or secret persistence.
+4. Run targeted red/green, full tests and check/build; commit only this follow-up.
+   Abort ends the local wait, not the external operation or its resource existence.
+
+## Follow-up evidence and limits
+
+- The two original independent REVIEW probes failed on `3cf3bb4`: Lifecycle
+  close waited for a secret read, and a bind queued behind source pause still
+  created a project and submitted both greeting and bootstrap.
+- The expanded matrix first produced 11 failures and one passing active-source
+  control. The final 16 regressions cover cancel/close while notification or
+  secret reads stall, unchanged closed JSON after late secret resolution,
+  paused/archived/missing and active sources, source revocation at credential,
+  connection and send-claim boundaries, retained submitted receipts, subsequent
+  health updates and rejection observation when cancellation is synchronous.
+- Final `npm test`: 564 passed, zero failures/skips; check/build and diff checks
+  pass. The previous five fixes and native behavior remain in the tested base.
+- Abort releases Lifecycle's local wait; it does not prove an external call
+  failed or roll it back. Runtime still drains already-submitted network work
+  and admitted writes under its lock. This follow-up does not promise bounded
+  shutdown for arbitrary stalled Runtime transports/secret saves or add a
+  cross-instance late-result broker. Closed Lifecycle cannot write late read
+  results to JSON; previously unconfirmed resources still require manual review.
+- Source checks follow the existing sourceActive policy (same source ID must
+  currently exist and be active). They govern initialization only, without
+  attaching the source's later lifecycle to the newly completed project.
