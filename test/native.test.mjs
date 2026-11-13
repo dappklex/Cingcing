@@ -569,3 +569,77 @@ test("Pi fails closed for unsafe files, wrong cwd, malformed ancestry, and sourc
     );
   }
 });
+
+function restoredTab(handle = "term-restored") {
+  const original = tab();
+  return {
+    ...original,
+    terminal: handle,
+    ptyId: "pty-restored",
+    incarnationId: "inc-restored",
+    agentStatus: { ...original.agentStatus, terminalHandle: handle },
+  };
+}
+
+test("provider anchor survives terminal incarnation without conflating transport identity", async () => {
+  const a = await fixture().adapter.read(project);
+  const b = await fixture({
+    tabs: [tab({ incarnationId: "inc-restored" })],
+  }).adapter.read(project);
+  assert.equal(a.sessionAnchor?.providerId, "session-1");
+  assert.deepEqual(a.sessionAnchor, b.sessionAnchor);
+  assert.notEqual(a.identity, b.identity);
+});
+
+test("locates a missing handle only by a unique verified original provider session", async () => {
+  const { sessionAnchor } = await fixture().adapter.read(project);
+  const f = fixture({ tabs: [restoredTab()] });
+  const found = await f.adapter.locate(project, sessionAnchor);
+  assert.equal(found.terminalHandle, "term-restored");
+  assert.deepEqual(found.sessionAnchor, sessionAnchor);
+  assert.equal(
+    f.calls.filter((c) => c.method === "nativeChat.readSession").length,
+    0,
+  );
+});
+
+test("session relocation refuses missing proof, different session, ambiguity and a still-live old handle", async () => {
+  const { sessionAnchor } = await fixture().adapter.read(project);
+  const wrong = restoredTab();
+  wrong.agentStatus.providerSession = {
+    ...wrong.agentStatus.providerSession,
+    id: "another-session",
+  };
+  for (const tabs of [
+    [wrong],
+    [restoredTab(), restoredTab("second")],
+    [tab(), restoredTab()],
+  ]) {
+    assert.equal(
+      await fixture({ tabs }).adapter.locate(project, sessionAnchor),
+      null,
+    );
+  }
+  assert.equal(
+    await fixture({ tabs: [restoredTab()] }).adapter.locate(project, null),
+    null,
+  );
+  const foreign = { ...sessionAnchor, workspacePath: "/other" };
+  assert.equal(
+    await fixture({ tabs: [restoredTab()] }).adapter.locate(project, foreign),
+    null,
+  );
+});
+
+test("session relocation rejects a changing provider incarnation during verification", async () => {
+  const { sessionAnchor } = await fixture().adapter.read(project);
+  const after = restoredTab();
+  after.incarnationId = "changed-again";
+  assert.equal(
+    await fixture({ tabs: [restoredTab()], afterTabs: [after] }).adapter.locate(
+      project,
+      sessionAnchor,
+    ),
+    null,
+  );
+});

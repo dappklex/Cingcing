@@ -162,6 +162,7 @@ export class OrcaAdapter {
       if (!terminal)
         return {
           status: "blocked",
+          errorCode: "terminal_binding_missing",
           error: "负责人会话已变化，请在插件中重新绑定。",
         };
       const screen = await this.call(

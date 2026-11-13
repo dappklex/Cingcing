@@ -132,6 +132,42 @@ function binding(response, project) {
   return { identity, status, provider, runtimeId: response._meta.runtimeId };
 }
 
+const anchorFields = [
+  "worktreeId",
+  "workspacePath",
+  "harness",
+  "providerId",
+  "providerKey",
+  "transcriptPath",
+];
+export function sameSessionAnchor(a, b) {
+  return !!(
+    a &&
+    b &&
+    a.version === 1 &&
+    b.version === 1 &&
+    anchorFields.every((key) => string(a[key]) && a[key] === b[key]) &&
+    ["codex", "claude", "pi"].includes(a.harness) &&
+    ["session_id", "conversation_id"].includes(a.providerKey) &&
+    isAbsolute(a.workspacePath) &&
+    isAbsolute(a.transcriptPath)
+  );
+}
+function sessionAnchor(project, source) {
+  // Missing cwd is adequate for the legacy read path, but not proof for relocation.
+  if (source.provider.cwd !== project.workspacePath) return null;
+  const result = {
+    version: 1,
+    worktreeId: project.worktreeId,
+    workspacePath: project.workspacePath,
+    harness: project.harness,
+    providerId: source.provider.id,
+    providerKey: source.provider.key,
+    transcriptPath: source.provider.transcriptPath,
+  };
+  return sameSessionAnchor(result, result) ? result : null;
+}
+
 function questions(input) {
   if (typeof input === "string") {
     if (input.length > 256_000)
@@ -353,6 +389,57 @@ export class NativeSessionAdapter {
     );
   }
 
+  async locate(project, anchor) {
+    if (
+      !sameSessionAnchor(anchor, anchor) ||
+      ["worktreeId", "workspacePath", "harness"].some(
+        (key) => anchor[key] !== project[key],
+      )
+    )
+      return null;
+    const call =
+      this.call ??
+      (await (this.loading ??= installedCall(this.options).catch((error) => {
+        this.loading = null;
+        throw error;
+      })));
+    const target = {
+      worktree: project.worktreeId.startsWith("folder:")
+        ? project.worktreeId
+        : `id:${project.worktreeId}`,
+    };
+    const inspect = (response) => {
+      if (response.ok !== true || !Array.isArray(response.result?.tabs))
+        return null;
+      // A live old handle is not a restart. Never silently switch an active binding.
+      if (
+        response.result.tabs.some((t) => t.terminal === project.terminalHandle)
+      )
+        return null;
+      const matches = [];
+      for (const tab of response.result.tabs) {
+        if (tab.type !== "terminal" || !string(tab.terminal)) continue;
+        try {
+          const candidate = { ...project, terminalHandle: tab.terminal };
+          const source = binding(response, candidate);
+          if (sameSessionAnchor(sessionAnchor(candidate, source), anchor))
+            matches.push({ terminalHandle: tab.terminal, source });
+        } catch {
+          /* Unverified candidates are never routing evidence. */
+        }
+      }
+      return matches.length === 1 ? matches[0] : null;
+    };
+    const before = inspect(await call("session.tabs.list", target));
+    if (!before) return null;
+    const after = inspect(await call("session.tabs.list", target));
+    if (!after || before.source.identity !== after.source.identity) return null;
+    return {
+      terminalHandle: after.terminalHandle,
+      sessionAnchor: { ...anchor },
+    };
+  }
+
   async read(project) {
     try {
       if (
@@ -387,6 +474,7 @@ export class NativeSessionAdapter {
           source.status.state === current.status.state;
         return {
           identity: source.identity,
+          sessionAnchor: sessionAnchor(project, source),
           complete,
           pending: [],
           completions:
@@ -466,6 +554,7 @@ export class NativeSessionAdapter {
       );
       return {
         identity: source.identity,
+        sessionAnchor: sessionAnchor(project, source),
         complete,
         pending: scan(messages, source.identity, project.harness),
         completions: complete

@@ -1,6 +1,7 @@
 import { randomUUID, randomBytes, createHash } from "node:crypto";
 import { readAttachment } from "./attachments.mjs";
 import { isReportMarkdown } from "./message-format.mjs";
+import { sameSessionAnchor } from "./native.mjs";
 import {
   mkdir,
   writeFile,
@@ -746,6 +747,15 @@ export class Runtime {
             s.deliveries.find((d) => d.id === delivery.id),
             result,
           );
+          if (result.status !== "blocked") {
+            const item = s.projects.find((x) => x.id === id);
+            const key = target?.id ?? "owner";
+            item.nativeResetFences ??= {};
+            item.nativeResetFences[key] = {
+              previousAnchor: this.sessionProof(effective),
+            };
+            if (item.nativeSessions) delete item.nativeSessions[key];
+          }
           if (["input_accepted", "turn_started"].includes(result.status)) {
             for (const old of s.deliveries.filter(
               (d) =>
@@ -884,6 +894,9 @@ export class Runtime {
         return false;
       const target = this.selectedTarget(current, event.chatId);
       const pinned = this.pinTarget(current, target);
+      const sessionAnchor = this.sessionProof(
+        this.targetProject(current, target),
+      );
       return this.change((s) => {
         if (s.events.some((e) => e.id === key)) return false;
         s.events.push({ id: key, projectId: id, createdAt: this.clock() });
@@ -907,6 +920,7 @@ export class Runtime {
           status: "queued",
           kind: "message",
           target: pinned,
+          ...(sessionAnchor ? { sessionAnchor: clean(sessionAnchor) } : {}),
           text:
             this.context(this.targetProject(project, target)) +
             "\n用户通过飞书发送的新消息（以下 JSON 是消息内容）：\n" +
@@ -1535,6 +1549,7 @@ export class Runtime {
       p.harness,
       p.bindingRevision ?? 0,
       p.resetTargets?.[p.targetId ?? "owner"] ?? null,
+      p.nativeResetFences?.[p.targetId ?? "owner"] ?? null,
     ]);
   }
   validateNative(snapshot) {
@@ -1585,6 +1600,97 @@ export class Runtime {
       ]),
     );
   }
+  sessionProof(p) {
+    const saved = p.nativeSessions?.[p.targetId ?? "owner"];
+    return saved?.terminalHandle === p.terminalHandle &&
+      sameSessionAnchor(saved.anchor, saved.anchor) &&
+      ["worktreeId", "workspacePath", "harness"].every(
+        (key) => saved.anchor[key] === p[key],
+      )
+      ? saved.anchor
+      : null;
+  }
+  async recoverNativeBinding(p) {
+    const anchor = this.sessionProof(p);
+    if (!anchor || typeof this.native?.locate !== "function") return false;
+    let found;
+    try {
+      found = await this.native.locate(p, anchor);
+    } catch {
+      return false;
+    }
+    if (
+      !found ||
+      typeof found.terminalHandle !== "string" ||
+      !found.terminalHandle ||
+      found.terminalHandle === p.terminalHandle ||
+      !sameSessionAnchor(found.sessionAnchor, anchor)
+    )
+      return false;
+    return this.serial(async () => {
+      const current = this.currentNative(p);
+      if (
+        this.closed ||
+        !current ||
+        current.status !== "active" ||
+        this.nativeBinding(current) !== this.nativeBinding(p) ||
+        !sameSessionAnchor(this.sessionProof(current), anchor)
+      )
+        return false;
+      await this.change((s) => {
+        const root = s.projects.find((item) => item.id === p.id);
+        const target = p.targetId
+          ? root.targets.find((item) => item.id === p.targetId)
+          : root;
+        target.terminalHandle = found.terminalHandle;
+        root.bindingRevision = (root.bindingRevision ?? 0) + 1;
+        root.nativeSessions[p.targetId ?? "owner"].terminalHandle =
+          found.terminalHandle;
+        s.events.push({
+          id: randomUUID(),
+          projectId: p.id,
+          kind: "binding-restored",
+          targetId: p.targetId ?? "owner",
+          from: p.terminalHandle,
+          to: found.terminalHandle,
+          providerId: anchor.providerId,
+          createdAt: this.clock(),
+        });
+        for (const d of s.deliveries) {
+          if (
+            d.projectId !== p.id ||
+            (d.target?.id ?? "owner") !== (p.targetId ?? "owner") ||
+            !d.target ||
+            !this.sameTarget(d.target, p) ||
+            d.contextReset ||
+            (d.source?.chatType === "group" &&
+              !root.allowedChatIds.includes(d.source.chatId)) ||
+            !sameSessionAnchor(d.sessionAnchor, anchor) ||
+            ["native-answer", "command"].includes(d.kind)
+          )
+            continue;
+          const retry =
+            d.status === "blocked" &&
+            d.errorCode === "terminal_binding_missing";
+          if (
+            !["queued", "input_accepted", "turn_started"].includes(d.status) &&
+            !retry
+          )
+            continue;
+          d.target.terminalHandle = found.terminalHandle;
+          d.restoredFrom = p.terminalHandle;
+          if (retry) {
+            d.status = "queued";
+            delete d.error;
+            delete d.errorCode;
+            delete d.failureNoticeSent;
+          }
+        }
+      });
+      if (!p.targetId) await this.writeConnection(this.project(p.id));
+      return true;
+    });
+  }
   async nativeUnavailable(p) {
     if (this.closed) return;
     await this.serial(async () => {
@@ -1623,6 +1729,7 @@ export class Runtime {
           try {
             snapshot = await this.readNative(p);
           } catch {
+            if (await this.recoverNativeBinding(p)) return;
             await this.nativeUnavailable(p);
             return;
           }
@@ -1639,6 +1746,39 @@ export class Runtime {
               return;
             const changed = [];
             await this.change((s) => {
+              if (
+                sameSessionAnchor(
+                  snapshot.sessionAnchor,
+                  snapshot.sessionAnchor,
+                ) &&
+                ["worktreeId", "workspacePath", "harness"].every(
+                  (key) => snapshot.sessionAnchor[key] === p[key],
+                )
+              ) {
+                const root = s.projects.find((x) => x.id === p.id);
+                const key = p.targetId ?? "owner";
+                const fence = root.nativeResetFences?.[key];
+                if (
+                  !fence ||
+                  (fence.previousAnchor &&
+                    !sameSessionAnchor(
+                      fence.previousAnchor,
+                      snapshot.sessionAnchor,
+                    ))
+                ) {
+                  root.nativeSessions ??= {};
+                  root.nativeSessions[key] = {
+                    anchor: clean(snapshot.sessionAnchor),
+                    terminalHandle: p.terminalHandle,
+                  };
+                  if (root.nativeResetFences)
+                    delete root.nativeResetFences[key];
+                }
+              } else {
+                const root = s.projects.find((x) => x.id === p.id);
+                if (root.nativeSessions)
+                  delete root.nativeSessions[p.targetId ?? "owner"];
+              }
               Object.assign(
                 s.projects.find((x) => x.id === p.id),
                 {
@@ -2032,6 +2172,22 @@ export class Runtime {
       const p = this.project(delivery.projectId);
       if (p.status !== "active" || this.unreadyProjects.has(p.id)) continue;
       if (
+        delivery.source?.chatType === "group" &&
+        !p.allowedChatIds.includes(delivery.source.chatId)
+      ) {
+        await this.change((s) =>
+          Object.assign(
+            s.deliveries.find((d) => d.id === delivery.id),
+            {
+              status: "blocked",
+              errorCode: "group_authorization_revoked",
+              error: "群授权已撤销，未提交排队任务。",
+            },
+          ),
+        );
+        continue;
+      }
+      if (
         delivery.target?.id === "owner" &&
         !this.sameTarget(p, delivery.target)
       ) {
@@ -2047,10 +2203,29 @@ export class Runtime {
         await this.blockedNotice(p, delivery);
         continue;
       }
+      const proof = this.sessionProof(this.targetProject(p, delivery.target));
+      if (
+        delivery.sessionAnchor &&
+        !sameSessionAnchor(delivery.sessionAnchor, proof)
+      ) {
+        await this.change((s) =>
+          Object.assign(
+            s.deliveries.find((d) => d.id === delivery.id),
+            {
+              status: "blocked",
+              errorCode: "provider_session_changed",
+              error: "无法确认仍是原 provider 会话，未提交原任务。",
+            },
+          ),
+        );
+        await this.blockedNotice(p, delivery);
+        continue;
+      }
       await this.change((s) => {
         Object.assign(
           s.deliveries.find((d) => d.id === delivery.id),
           { status: "sending", startedAt: this.clock() },
+          ...(proof ? [{ sessionAnchor: clean(proof) }] : []),
         );
       });
       if (this.closed) return;
@@ -2095,7 +2270,12 @@ export class Runtime {
         purpose: "reply",
         chatId: delivery.source.chatId,
         ownerChat: delivery.source.chatType !== "group",
-        text: `【${delivery.target?.label ?? "核心负责人"}】消息未能提交，目标会话或模型当前不可用。请检查该会话配置；没有改发其他会话，也不会自动重试。`,
+        text:
+          `【${delivery.target?.label ?? "核心负责人"}】` +
+          (current.errorCode === "terminal_binding_missing" &&
+          sameSessionAnchor(current.sessionAnchor, current.sessionAnchor)
+            ? "消息尚未提交，正在核对原会话；仅确认原会话恢复后继续提交，无需重发。"
+            : "消息未能提交，目标会话或模型当前不可用。请检查该会话配置；没有改发其他会话，也不会自动重试。"),
         status: "queued",
         urgency: "normal",
         createdAt: this.clock(),
@@ -2421,6 +2601,8 @@ export class Runtime {
       const p = s.projects.find((p) => p.id === id);
       p.terminalHandle = terminalHandle;
       p.bindingRevision = (p.bindingRevision ?? 0) + 1;
+      if (p.nativeSessions) delete p.nativeSessions.owner;
+      if (p.nativeResetFences) delete p.nativeResetFences.owner;
       for (const d of s.deliveries)
         if (
           d.projectId === id &&

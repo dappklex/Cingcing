@@ -3136,3 +3136,299 @@ test("metadata-only resume preserves a stored unverified access result instead o
   assert.equal(result.document.accessCheckCode, "API_99991672");
   assert.equal(f.sent[0].text, `报告\n${documentReceipt.url}`);
 });
+
+function recoveryAnchor(p) {
+  return {
+    version: 1,
+    worktreeId: p.worktreeId,
+    workspacePath: p.workspacePath,
+    harness: p.harness,
+    providerId: "provider-original",
+    providerKey: "session_id",
+    transcriptPath: "/sessions/original.jsonl",
+  };
+}
+async function anchorFixture(t) {
+  const f = await fixture(t);
+  const anchor = recoveryAnchor(f.runtime.project("p1"));
+  f.runtime.native = {
+    read: async () => ({ ...nativeSnapshot([]), sessionAnchor: anchor }),
+  };
+  await f.runtime.syncNative();
+  return { ...f, anchor };
+}
+
+test("native synchronization records provider identity separately from ephemeral terminal handle", async (t) => {
+  const f = await anchorFixture(t);
+  assert.deepEqual(
+    f.runtime.project("p1").nativeSessions?.owner?.anchor,
+    f.anchor,
+  );
+  assert.equal(
+    f.runtime.project("p1").nativeSessions.owner.terminalHandle,
+    "term1",
+  );
+});
+
+test("verified terminal restoration retries only definitely unsubmitted anchored messages", async (t) => {
+  const f = await anchorFixture(t);
+  f.runtime.orca.send = async () => ({
+    status: "blocked",
+    errorCode: "terminal_binding_missing",
+    error: "missing",
+  });
+  await f.runtime.incoming(
+    "p1",
+    chatEvent("recover-msg", "recover this original message"),
+  );
+  const delivery = f.store
+    .snapshot()
+    .deliveries.find((d) => d.source?.messageId === "recover-msg");
+  assert.deepEqual(delivery.sessionAnchor, f.anchor);
+  assert.ok(
+    f.sent.some((m) => /仅确认原会话恢复后继续提交/.test(m.text ?? "")),
+  );
+  await f.store.transact((s) => {
+    for (const [id, status, kind] of [
+      ["accepted", "input_accepted", "message"],
+      ["unknown", "uncertain", "message"],
+      ["command", "blocked", "command"],
+      ["question", "blocked", "native-answer"],
+    ])
+      s.deliveries.push({ ...delivery, id, status, kind });
+  });
+  f.runtime.native.read = async () => {
+    throw new Error("old handle missing");
+  };
+  f.runtime.native.locate = async () => ({
+    terminalHandle: "term-restored",
+    sessionAnchor: f.anchor,
+  });
+  await f.runtime.syncNative();
+  assert.equal(f.runtime.project("p1").terminalHandle, "term-restored");
+  const after = f.store.snapshot().deliveries;
+  assert.equal(after.find((d) => d.id === delivery.id).status, "queued");
+  assert.equal(
+    after.find((d) => d.id === delivery.id).target.terminalHandle,
+    "term-restored",
+  );
+  assert.equal(after.find((d) => d.id === "accepted").status, "input_accepted");
+  assert.equal(after.find((d) => d.id === "unknown").status, "uncertain");
+  assert.equal(after.find((d) => d.id === "command").status, "blocked");
+  assert.equal(after.find((d) => d.id === "question").status, "blocked");
+  const received = [];
+  f.runtime.orca.send = async (p, text) => {
+    received.push({ p, text });
+    return { status: "input_accepted" };
+  };
+  await f.runtime.flush();
+  assert.equal(received.length, 1);
+  assert.equal(received[0].p.terminalHandle, "term-restored");
+  assert.match(received[0].text, /recover this original message/);
+});
+
+test("missing or mismatched recovery proof cannot move a project binding", async (t) => {
+  for (const mode of ["legacy", "mismatch", "ambiguous"]) {
+    const f = mode === "legacy" ? await fixture(t) : await anchorFixture(t);
+    const anchor = recoveryAnchor(f.runtime.project("p1"));
+    f.runtime.native = {
+      read: async () => {
+        throw new Error("missing");
+      },
+      locate: async () =>
+        mode === "ambiguous"
+          ? null
+          : {
+              terminalHandle: "replacement",
+              sessionAnchor: { ...anchor, providerId: "wrong-provider" },
+            },
+    };
+    await f.runtime.syncNative();
+    assert.equal(f.runtime.project("p1").terminalHandle, "term1");
+  }
+});
+
+test("explicit owner rebind clears old restoration evidence", async (t) => {
+  const f = await anchorFixture(t);
+  await f.runtime.rebind("p1", "intentional-new-session");
+  assert.equal(f.runtime.project("p1").nativeSessions?.owner, undefined);
+});
+
+test("queued input retains its provider anchor while a target is temporarily unready", async (t) => {
+  const f = await anchorFixture(t);
+  f.runtime.unreadyProjects.add("p1");
+  await f.runtime.incoming(
+    "p1",
+    chatEvent("pre-submit-recovery", "queued before restoration"),
+  );
+  const queued = f.store
+    .snapshot()
+    .deliveries.find((d) => d.source?.messageId === "pre-submit-recovery");
+  assert.deepEqual(queued.sessionAnchor, f.anchor);
+  f.runtime.native.read = async () => {
+    throw new Error("missing");
+  };
+  f.runtime.native.locate = async () => ({
+    terminalHandle: "term-restored",
+    sessionAnchor: f.anchor,
+  });
+  await f.runtime.syncNative();
+  assert.equal(
+    f.store.snapshot().deliveries.find((d) => d.id === queued.id).target
+      .terminalHandle,
+    "term-restored",
+  );
+});
+
+test("accepted context reset invalidates the previous provider restoration anchor immediately", async (t) => {
+  const f = await anchorFixture(t);
+  f.runtime.orca.command = async () => ({ status: "input_accepted" });
+  await f.runtime.incoming("p1", chatEvent("reset-before-poll", "/new"));
+  assert.equal(f.runtime.project("p1").nativeSessions?.owner, undefined);
+  await f.runtime.syncNative(); // Provider can still expose pre-reset metadata briefly.
+  assert.equal(f.runtime.project("p1").nativeSessions?.owner, undefined);
+  let lookedUp = false;
+  f.runtime.native.read = async () => {
+    throw new Error("terminal disappeared during reset");
+  };
+  f.runtime.native.locate = async () => {
+    lookedUp = true;
+    return { terminalHandle: "old-context", sessionAnchor: f.anchor };
+  };
+  await f.runtime.syncNative();
+  assert.equal(lookedUp, false);
+  assert.equal(f.runtime.project("p1").terminalHandle, "term1");
+});
+
+test("uncertain reset fences recovery until a distinct provider session is verified", async (t) => {
+  const f = await anchorFixture(t);
+  f.runtime.orca.command = async () => ({ status: "uncertain" });
+  await f.runtime.incoming("p1", chatEvent("uncertain-reset", "/new"));
+  await f.runtime.syncNative();
+  assert.equal(f.runtime.project("p1").nativeSessions?.owner, undefined);
+  const fresh = {
+    ...f.anchor,
+    providerId: "new-context",
+    transcriptPath: "/sessions/new-context.jsonl",
+  };
+  f.runtime.native.read = async () => ({
+    ...nativeSnapshot([]),
+    sessionAnchor: fresh,
+  });
+  await f.runtime.syncNative();
+  assert.deepEqual(f.runtime.project("p1").nativeSessions.owner.anchor, fresh);
+});
+
+test("a successful native read without trustworthy session identity invalidates stale recovery evidence", async (t) => {
+  const f = await anchorFixture(t);
+  f.runtime.native.read = async () => ({
+    ...nativeSnapshot([]),
+    identity: "different-runtime-session",
+    sessionAnchor: null,
+  });
+  await f.runtime.syncNative();
+  assert.equal(f.runtime.project("p1").nativeSessions?.owner, undefined);
+});
+
+test("restoration never requeues a message from a group whose access was revoked", async (t) => {
+  const f = await anchorFixture(t);
+  await f.store.transact((s) => {
+    s.projects[0].allowedChatIds = ["oc_group"];
+  });
+  f.runtime.orca.send = async () => ({
+    status: "blocked",
+    errorCode: "terminal_binding_missing",
+  });
+  await f.runtime.incoming("p1", {
+    ...chatEvent("group-missing", "group work"),
+    chatId: "oc_group",
+    chatType: "group",
+    mentionedBot: true,
+  });
+  const d = f.store
+    .snapshot()
+    .deliveries.find((d) => d.source?.messageId === "group-missing");
+  assert.equal(d.status, "blocked");
+  await f.store.transact((s) => {
+    s.projects[0].allowedChatIds = [];
+  });
+  f.runtime.native.read = async () => {
+    throw new Error("missing");
+  };
+  f.runtime.native.locate = async () => ({
+    terminalHandle: "restored",
+    sessionAnchor: f.anchor,
+  });
+  await f.runtime.syncNative();
+  assert.equal(
+    f.store.snapshot().deliveries.find((x) => x.id === d.id).status,
+    "blocked",
+  );
+});
+
+test("queued provider-bound input cannot silently move to another context on the same terminal", async (t) => {
+  const f = await anchorFixture(t);
+  f.runtime.unreadyProjects.add("p1");
+  await f.runtime.incoming(
+    "p1",
+    chatEvent("old-context-work", "old context only"),
+  );
+  f.runtime.native.read = async () => ({
+    ...nativeSnapshot([]),
+    sessionAnchor: { ...f.anchor, providerId: "another-context" },
+  });
+  await f.runtime.syncNative();
+  f.runtime.unreadyProjects.delete("p1");
+  const before = f.prompts.length;
+  await f.runtime.flush();
+  assert.equal(f.prompts.length, before);
+  assert.equal(
+    f.store
+      .snapshot()
+      .deliveries.find((d) => d.source?.messageId === "old-context-work")
+      .errorCode,
+    "provider_session_changed",
+  );
+});
+
+test("group authorization is rechecked after restoration and before dispatch", async (t) => {
+  const f = await anchorFixture(t);
+  await f.store.transact((s) => {
+    s.projects[0].allowedChatIds = ["oc_group"];
+  });
+  f.runtime.orca.send = async () => ({
+    status: "blocked",
+    errorCode: "terminal_binding_missing",
+  });
+  await f.runtime.incoming("p1", {
+    ...chatEvent("revoked-after-restore", "group work"),
+    chatId: "oc_group",
+    chatType: "group",
+    mentionedBot: true,
+  });
+  f.runtime.native.read = async () => {
+    throw new Error("missing");
+  };
+  f.runtime.native.locate = async () => ({
+    terminalHandle: "restored",
+    sessionAnchor: f.anchor,
+  });
+  await f.runtime.syncNative();
+  await f.store.transact((s) => {
+    s.projects[0].allowedChatIds = [];
+  });
+  let sends = 0;
+  f.runtime.orca.send = async () => {
+    sends++;
+    return { status: "input_accepted" };
+  };
+  await f.runtime.flush();
+  assert.equal(sends, 0);
+  assert.equal(
+    f.store
+      .snapshot()
+      .deliveries.find((d) => d.source?.messageId === "revoked-after-restore")
+      .errorCode,
+    "group_authorization_revoked",
+  );
+});
