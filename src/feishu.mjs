@@ -28,6 +28,44 @@ function required(value) {
     throw failure("validation", "INVALID_INPUT");
   return value;
 }
+// Copy only the SDK routing fields. Names are display data; open IDs remain
+// app-scoped identities, and malformed metadata must not erase a reply/target.
+function routingMetadata(message) {
+  const mentions = message.mentions === undefined ? [] : message.mentions;
+  if (!Array.isArray(mentions)) throw failure("event", "INVALID_INPUT");
+  const result = {
+    mentions: mentions.map((mention) => {
+      if (!mention || typeof mention !== "object" || !mention.id)
+        throw failure("event", "INVALID_INPUT");
+      const item = {};
+      for (const [source, target] of [
+        ["open_id", "openId"],
+        ["user_id", "userId"],
+        ["union_id", "unionId"],
+      ])
+        if (mention.id[source] !== undefined)
+          item[target] = required(mention.id[source]);
+      if (!Object.keys(item).length) throw failure("event", "INVALID_INPUT");
+      for (const [source, target] of [
+        ["key", "key"],
+        ["name", "name"],
+        ["mentioned_type", "mentionedType"],
+        ["tenant_key", "tenantKey"],
+      ])
+        if (mention[source] !== undefined)
+          item[target] = required(mention[source]);
+      return item;
+    }),
+  };
+  for (const [source, target] of [
+    ["parent_id", "parentId"],
+    ["root_id", "rootId"],
+    ["thread_id", "threadId"],
+  ])
+    if (message[source] !== undefined)
+      result[target] = required(message[source]);
+  return result;
+}
 function validateTarget({ receiveId, receiveIdType = "open_id", uuid }) {
   required(receiveId);
   if (
@@ -305,16 +343,17 @@ export class FeishuConnection {
           const content = JSON.parse(message.content);
           if (typeof content.text !== "string")
             throw failure("event", "INVALID_INPUT");
+          const metadata = routingMetadata(message);
           this.dispatch("onMessage", {
             eventId: required(raw.event_id),
             messageId: required(message.message_id),
             chatId: required(message.chat_id),
             chatType: message.chat_type,
             actorId,
+            senderType: "user",
             text: content.text,
-            mentionedBot: (message.mentions || []).some(
-              (m) => m.id?.open_id === botId,
-            ),
+            ...metadata,
+            mentionedBot: metadata.mentions.some((m) => m.openId === botId),
             source: "feishu",
           });
         } catch {
