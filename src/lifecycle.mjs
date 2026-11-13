@@ -255,6 +255,11 @@ export class Lifecycle {
       ) {
         throw new Error("已有同名创建任务或已确认资源，请先核对已有资源");
       }
+      if (sourceProjectId) {
+        const source = state.projects.find((p) => p.id === sourceProjectId);
+        row.sourceOwnerId = source.ownerId;
+        row.sourceAppId = source.appId;
+      }
       state.onboardings ??= [];
       state.onboardings.push(row);
     });
@@ -396,9 +401,11 @@ export class Lifecycle {
       Object.assign(current, {
         url: parsed.href,
         updatedAt: this.clock(),
-        ...(authorizationExpiresAt ? { authorizationExpiresAt } : {}),
+        authorizationExpiresAt:
+          authorizationExpiresAt ?? this.clock() + 600_000,
+        authorizationRevision: (current.authorizationRevision ?? 0) + 1,
       });
-      return true;
+      return current.authorizationRevision;
     });
     if (
       published &&
@@ -406,11 +413,7 @@ export class Lifecycle {
       !signal.aborted &&
       this.sourceActive(row.sourceProjectId)
     ) {
-      await this.runtime.agentAction(row.sourceProjectId, {
-        action: "send",
-        urgency: "urgent",
-        text: `请打开飞书链接授权新项目「${row.name}」的独立机器人：${parsed.href}`,
-      });
+      await this.runtime.sendOnboardingInvitation(row.id, published);
     }
   }
 

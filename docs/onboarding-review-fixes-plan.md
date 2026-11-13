@@ -110,3 +110,49 @@ No additional model/Agent submission occurs to test or repair these limits.
 - Source checks follow the existing sourceActive policy (same source ID must
   currently exist and be active). They govern initialization only, without
   attaching the source's later lifecycle to the newly completed project.
+
+## Authorization invitation ownership plan after 8f88689
+
+1. Reproduce the two independent queued-invitation failures, then add durable
+   same-process/restart and post-claim invalidation regressions with fake services.
+2. Replace Lifecycle's generic agent send with an internal Runtime invitation
+   entry point. Build its text and recipient from a persisted onboarding intent,
+   capture the source owner at intent creation, and persist a dedicated message
+   kind with intent/revision/URL/expiry evidence. Model action fields confer no
+   authority to create that kind or marker.
+3. Revalidate parent authorizing state, absence of confirmed registration, current
+   source/owner, URL generation and expiry before sending and after its asynchronous
+   claim. Cancel only unsubmitted invalid queue/claim records; retain sent/uncertain
+   receipts and all resource/secret checkpoints. Recovery must reject obsolete work.
+4. Verify full tests and a temporary three-way integration preserving master
+   f8eb960 native/media/authorization paths; commit this focused change only.
+   No external API, model, resource, credential, message or deployment operation.
+
+## Authorization invitation evidence and limits
+
+- Original independent same-process and replacement-runtime regressions both
+  failed before the fix. The first new 32-case matrix had 29 failures and three
+  passing controls; final invitation coverage is 39/39 passing. This includes
+  queue/claim invalidation, elapsed expiry, URL/revision/expiry changes, source
+  owner/app changes, active delivery, deduplication, forged model parameters,
+  missing proof and already-submitted sent/uncertain receipts.
+- All 28 original independent probes now pass. Child full suite: 603/603; check,
+  build, scoped formatting and diff checks pass. A temporary three-way integration
+  of d30ef35 + 3cf3bb4 + 8f88689 + this patch onto f8eb960 passes 673/673 and
+  check/build. It preserves master's native/media/authorization methods exactly;
+  the prior additive runtime-test EOF conflict retains both sides.
+- The internal invitation API takes only intent ID/revision and constructs its
+  own text, source and pinned owner from persisted state. Generic agent send
+  parameters cannot construct its dedicated kind/proof. No credentials are read
+  or copied to the invitation metadata. Source owner/app are captured at intent
+  creation; status/registration, owner/source, revision, URL and expiry are checked
+  at enqueue, drain and after claim, with no await before text submission.
+- A submitted call is not cancelled or treated as failed because its parent ends.
+  Its sent/uncertain receipt remains, and uncertain work is not automatically
+  retried. A crash during a sending claim remains conservatively uncertain on
+  recovery because API submission cannot be disproved across the crash.
+- Older generic progress messages have no trustworthy onboarding reference.
+  This patch does not infer parent ownership from their text or rewrite unrelated
+  generic sends; pre-upgrade unmarked queued invitations require manual review.
+  New marked invitations fail closed when parent/proof/recipient evidence is absent.
+  No live API, resource, credential, model, message, reload or deployment was tested.
