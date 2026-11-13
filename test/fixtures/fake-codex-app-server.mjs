@@ -1,0 +1,301 @@
+#!/usr/bin/env node
+// Real subprocess protocol peer for tests; never launches a model or other tool.
+import { readFile, appendFile, writeFile, stat } from "node:fs/promises";
+import { createInterface } from "node:readline";
+import Ajv from "ajv";
+const mode = JSON.parse(await readFile(".fake-mode.json", "utf8")).mode;
+if (process.argv.includes("--version")) {
+  process.stdout.write(
+    mode === "wrong-version" ? "codex-cli 0.168.0\n" : "codex-cli 0.167.0\n",
+  );
+  process.exit(0);
+}
+if (mode === "stubborn") process.on("SIGTERM", () => {});
+const schema = JSON.parse(
+  await readFile(
+    new URL("codex-0.167.0-contract.json", import.meta.url),
+    "utf8",
+  ),
+);
+const ajv = new Ajv({ strict: false, validateFormats: false });
+ajv.addSchema(schema, "official");
+const validators = new Map();
+function check(name, value) {
+  if (!validators.has(name))
+    validators.set(
+      name,
+      ajv.compile({ $ref: `official#/definitions/${name}` }),
+    );
+  if (!validators.get(name)(value))
+    throw new Error("fake peer schema mismatch: " + name);
+}
+await writeFile(
+  ".fake-process.json",
+  JSON.stringify({
+    pid: process.pid,
+    envKeys: Object.keys(process.env),
+    home: process.env.CODEX_HOME,
+    homeMode: (await stat(process.env.CODEX_HOME)).mode & 0o777,
+  }),
+);
+const send = (value) => process.stdout.write(JSON.stringify(value) + "\n");
+const notify = (method, params) => send({ method, params });
+const turn = (id, status = "inProgress", text) => ({
+  id,
+  rootTurnId: id,
+  items:
+    text === undefined
+      ? []
+      : [
+          {
+            type: "agentMessage",
+            id: "answer-" + id,
+            text,
+            phase: "final_answer",
+            memoryCitation: null,
+            delivery: null,
+            questions: null,
+          },
+        ],
+  itemsView: "full",
+  status,
+  error:
+    status === "failed"
+      ? {
+          message: "FAKE_PRIVATE_ERROR",
+          codexErrorInfo: null,
+          additionalDetails: null,
+          misalignment: null,
+        }
+      : null,
+  startedAt: 1,
+  completedAt: status === "inProgress" ? null : 2,
+  durationMs: null,
+});
+let initialized = false,
+  opened = false,
+  turns = 0;
+const reordered = [];
+const thread = () => ({
+  id: "owned-thread",
+  sessionId: "owned-session",
+  forkedFromId: null,
+  parentThreadId: null,
+  preview: "",
+  ephemeral: true,
+  section: null,
+  sectionEnteredAt: null,
+  projectId: null,
+  historyMode: "paginated",
+  modelProvider: "fake",
+  model: "fake-model",
+  reasoningEffort: null,
+  createdAt: 1,
+  updatedAt: 1,
+  recencyAt: null,
+  status: { type: "idle" },
+  path: null,
+  cwd: process.cwd(),
+  cliVersion: "0.167.0",
+  originator: "cingcing",
+  source: { custom: "cingcing" },
+  threadSource: null,
+  agentNickname: null,
+  agentRole: null,
+  gitInfo: null,
+  name: null,
+  turns: [],
+});
+for await (const line of createInterface({ input: process.stdin })) {
+  const message = JSON.parse(line);
+  check("JSONRPCMessage", message);
+  await appendFile(".fake-trace.jsonl", JSON.stringify(message) + "\n");
+  if (mode === "out-of-order") {
+    reordered.push(message);
+    if (reordered.length === 2)
+      for (const request of reordered.reverse())
+        send({ id: request.id, result: { method: request.method } });
+    continue;
+  }
+  if (message.method === "initialize") {
+    check("InitializeParams", message.params);
+    if (mode === "init-timeout") continue;
+    if (mode === "broken-init") {
+      process.stdout.write("broken\n");
+      continue;
+    }
+    const result = {
+      userAgent: "fake/0.167.0",
+      codexHome: process.env.CODEX_HOME,
+      platformFamily: "unix",
+      platformOs: "macos",
+    };
+    check("InitializeResponse", result);
+    send({ id: mode === "wrong-id" ? "foreign" : message.id, result });
+  } else if (message.method === "initialized") {
+    initialized = true;
+  } else if (message.method === "thread/start") {
+    if (!initialized || opened)
+      throw new Error("fake peer handshake violation");
+    check("ThreadStartParams", message.params);
+    opened = true;
+    const result = {
+      thread: thread(),
+      model: "fake-model",
+      modelProvider: "fake",
+      serviceTier: null,
+      disabledPluginIds: [],
+      cwd: process.cwd(),
+      instructionSources: [],
+      approvalPolicy: "never",
+      approvalsReviewer: "user",
+      sandbox: { type: "readOnly", networkAccess: false },
+      reasoningEffort: null,
+    };
+    if (mode === "inherited-thread")
+      result.thread.forkedFromId = "existing-private-thread";
+    if (mode === "wrong-model") result.model = "unrequested-model";
+    check("ThreadStartResponse", result);
+    if (mode === "thread-notifications") {
+      notify("thread/started", { thread: thread() });
+      notify("thread/status/changed", {
+        threadId: "owned-thread",
+        status: { type: "idle" },
+      });
+    }
+    send({ id: message.id, result });
+  } else if (message.method === "turn/start") {
+    check("TurnStartParams", message.params);
+    if (!opened || message.params.threadId !== "owned-thread")
+      throw new Error("fake peer ownership violation");
+    const id = mode === "reused-turn" ? (turns++, "turn-1") : "turn-" + ++turns,
+      params = { threadId: "owned-thread", turn: turn(id) };
+    check("TurnStartedNotification", params);
+    if (mode === "early-completion") {
+      notify("turn/started", params);
+      notify("turn/completed", {
+        threadId: "owned-thread",
+        turn: turn(id, "completed", "early result"),
+      });
+      send({ id: message.id, result: { turn: turn(id) } });
+      continue;
+    }
+    if (mode === "exit") process.exit(3);
+    if (mode === "partial") {
+      process.stdout.write('{"unfinished":');
+      process.exit(0);
+    }
+    if (mode === "invalid-utf8") {
+      process.stdout.write(Buffer.from([255, 10]));
+      continue;
+    }
+    if (mode === "oversized") {
+      process.stdout.write("x".repeat(1024 * 1024 + 1));
+      continue;
+    }
+    if (mode === "stderr")
+      process.stderr.write("FAKE_PRIVATE_TOKEN".repeat(100000));
+    if (mode === "request-timeout") continue;
+    if (mode === "early-events") notify("turn/started", params);
+    send({ id: message.id, result: { turn: turn(id) } });
+    if (!["early-events", "no-start"].includes(mode))
+      notify("turn/started", params);
+    if (["turn-timeout", "hold", "stubborn"].includes(mode)) continue;
+    if (mode === "unknown-event") {
+      notify("future/completed", params);
+      continue;
+    }
+    if (mode === "server-request") {
+      send({
+        id: "tool-request",
+        method: "item/tool/call",
+        params: { token: "FAKE_PRIVATE_TOKEN" },
+      });
+      continue;
+    }
+    if (mode === "rpc-error") {
+      send({
+        id: message.id,
+        error: { code: -1, message: "FAKE_PRIVATE_TOKEN" },
+      });
+      continue;
+    }
+    if (mode === "duplicate-id") {
+      send({ id: message.id, result: { turn: turn(id) } });
+      continue;
+    }
+    const status =
+      mode === "failed"
+        ? "failed"
+        : mode === "interrupted"
+          ? "interrupted"
+          : "completed";
+    const done = {
+      threadId:
+        mode === "foreign-thread" ? "other-private-thread" : "owned-thread",
+      turn: turn(
+        mode === "foreign-turn" ? "other-turn" : id,
+        status,
+        "result " + turns,
+      ),
+    };
+    if (mode === "unknown-item") done.turn.items[0].type = "future-output";
+    if (mode === "unknown-protocol") {
+      process.stdout.write(
+        JSON.stringify({
+          jsonrpc: "3.0",
+          method: "turn/completed",
+          params: done,
+        }) + "\n",
+      );
+      continue;
+    }
+    if (mode === "unknown-status") done.turn.status = "future-completed";
+    if (mode === "contradiction")
+      done.turn.error = { message: "FAKE_PRIVATE_TOKEN" };
+    if (!["unknown-status", "contradiction", "unknown-item"].includes(mode))
+      check("TurnCompletedNotification", done);
+    if (mode === "fragmented") {
+      done.turn.items[0].text = "结论";
+      const data = Buffer.from(
+        JSON.stringify({ method: "turn/completed", params: done }) + "\n",
+      );
+      const split = data.indexOf(Buffer.from("结")) + 1;
+      process.stdout.write(data.subarray(0, split));
+      setTimeout(() => process.stdout.write(data.subarray(split)), 10);
+      continue;
+    }
+    const finish = () => notify("turn/completed", done);
+    if (["item-events", "delta-only", "missing-item"].includes(mode)) {
+      const item = done.turn.items[0];
+      notify("item/started", {
+        threadId: "owned-thread",
+        turnId: id,
+        item: { ...item, text: "" },
+        startedAtMs: 1000,
+      });
+      notify("item/agentMessage/delta", {
+        threadId: "owned-thread",
+        turnId: id,
+        itemId: item.id,
+        delta: "partial FAKE_PRIVATE_TOKEN",
+      });
+      if (mode !== "delta-only") {
+        const completed = {
+          threadId: "owned-thread",
+          turnId: id,
+          item,
+          completedAtMs: 2000,
+        };
+        check("ItemCompletedNotification", completed);
+        notify("item/completed", completed);
+      }
+      done.turn.items = [];
+      done.turn.itemsView = mode === "missing-item" ? "full" : "notLoaded";
+      finish();
+      continue;
+    }
+    if (mode === "delay") setTimeout(finish, 100);
+    else finish();
+  }
+}
