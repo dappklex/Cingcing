@@ -578,13 +578,15 @@ for (const harness of [undefined, "claude"]) {
     });
     for (let attempt = 0; attempt < 200; attempt++) {
       const row = f.store.snapshot().onboardings[0];
-      if (["complete", "failed"].includes(row.status)) break;
+      if (["complete", "verifying", "failed"].includes(row.status)) break;
       await new Promise((resolve) => setTimeout(resolve, 5));
     }
     assert.equal(f.registrations(), 1);
     const row = f.store.snapshot().onboardings[0];
     assert.equal(row.id, result.id);
-    assert.equal(row.status, "complete");
+    assert.equal(row.status, "verifying");
+    assert.equal(row.readiness.initialization, "input_accepted");
+    assert.equal(row.readiness.trial, "unverified");
     assert.equal(row.harness, "claude");
     assert.equal(f.store.snapshot().projects[0].harness, "claude");
     assert.equal(f.sent[0].harness, "claude");

@@ -24,6 +24,8 @@ try {
         `
       state.projects[0].harness = 'claude';
       state.projects[0].terminalHandle = 'claude-owner';
+      state.onboardings = [{id:'onboarded', name:'Resource check', status:'complete', resourcesCreated:true,
+        readiness:{connection:'connected',initialization:'turn_started',trial:'unverified',summary:'资源创建完成，初始化已开始；收发试运行仍待验证。',unverified:['平台发布与审批','owner 收件','模型可用性','宿主与 Agent 信任']}}];
       state.panel = {counts:{activeProjects:12,pendingDecisions:34,queuedItems:56,messages:789},shown:{messages:state.messages.length},limited:true};
       window.requests = [];
       const original = window.orca.host.call;
@@ -49,6 +51,18 @@ try {
   assert.match(
     await page.locator("#projects .card").first().textContent(),
     /Claude Code/,
+  );
+  assert.match(
+    await page.locator("#onboardings").textContent(),
+    /资源创建完成/,
+  );
+  assert.match(
+    await page.locator("#onboardings").textContent(),
+    /收发试运行仍待验证/,
+  );
+  assert.match(
+    await page.locator("#onboardings").textContent(),
+    /平台发布与审批.*模型可用性/,
   );
   assert.equal(await page.locator("#active-count").textContent(), "12");
   assert.equal(await page.locator("#decision-count").textContent(), "34");

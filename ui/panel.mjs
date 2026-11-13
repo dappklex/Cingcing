@@ -39,7 +39,11 @@ const statuses = {
   acknowledged: "已核对",
   authorizing: "等待授权",
   creating: "创建中",
-  complete: "已完成",
+  complete: "资源创建完成",
+  verifying: "验证中",
+  connection_failed: "连接失败",
+  initialization_failed: "初始化受阻或失败",
+  needs_review: "初始化需核对",
   failed: "未完成",
   interrupted: "已中断",
 };
@@ -192,15 +196,43 @@ function renderProjects() {
 function renderOnboarding() {
   const target = $("#onboardings");
   target.replaceChildren();
-  for (const o of (state.onboardings ?? [])
-    .filter((o) => o.status !== "complete")
-    .slice(-5)) {
+  for (const o of state.onboardings ?? []) {
     const c = node("div", "card onboarding");
     c.append(
       node("h3", "", o.name),
       node("p", "muted", statuses[o.status] ?? o.status),
     );
     if (o.error) c.append(node("p", "error-text", o.error));
+    c.append(
+      node(
+        "p",
+        "footnote",
+        o.readiness?.summary ?? "资源创建记录；收发试运行尚未验证。",
+      ),
+    );
+    c.append(
+      node(
+        "p",
+        "footnote",
+        `待验证：${(o.readiness?.unverified ?? ["平台发布与审批", "owner 收件", "模型可用性", "宿主与 Agent 信任"]).join("、")}。`,
+      ),
+    );
+    if (o.resourceSummary?.appId)
+      c.append(
+        node(
+          "p",
+          "footnote",
+          `已创建应用 ${o.resourceSummary.appId}；凭证${o.resourceSummary.credentialStatus === "saved" ? "已安全保存" : "保存未确认，请核对原应用"}。`,
+        ),
+      );
+    if (o.resourceReviewNeeded)
+      c.append(
+        node(
+          "p",
+          "footnote",
+          "已有资源需核对；本流程不会自动重新创建应用或会话。",
+        ),
+      );
     if (o.authorizationExpiresAt && o.status === "authorizing")
       c.append(
         node(
