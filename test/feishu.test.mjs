@@ -660,7 +660,8 @@ test("SDK inbound transport errors are observable without logging upstream paylo
   );
   assert.equal(errors.length, 1);
   assert.equal(errors[0].code, "WS_TRANSPORT_ERROR");
-  assert.equal(health.at(-1).status, "error");
+  assert.equal(health.at(-1).status, "connected");
+  assert.equal(errors[0].stage, "ingress");
   assert.ok(!JSON.stringify({ health, errors }).includes("SECRET"));
   await c.close();
 });
