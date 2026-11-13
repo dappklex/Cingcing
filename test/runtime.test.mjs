@@ -2002,6 +2002,161 @@ async function setChild(f, harness = "codex") {
   return child;
 }
 
+async function sessionAuthFixture(t, chatType) {
+  const f = await fixture(t);
+  await setChild(f);
+  const chatId = chatType === "group" ? "group" : "dm";
+  await f.store.transact((s) => {
+    const p = s.projects[0];
+    p.allowedChatIds = chatType === "group" ? [chatId] : [];
+    p.chatTargets = { [chatId]: "child" };
+    s.decisions.push({
+      id: "keep-decision",
+      projectId: "p1",
+      status: "pending",
+    });
+    s.deliveries.push({
+      id: "keep-queued",
+      projectId: "p1",
+      status: "queued",
+      kind: "message",
+      text: "keep queued",
+    });
+  });
+  const commands = [];
+  f.runtime.orca.command = async (p, text) => {
+    commands.push({ p, text });
+    return { status: "input_accepted" };
+  };
+  return {
+    ...f,
+    commands,
+    event: (text) => ({
+      ...chatEvent("auth-command", text, chatId),
+      chatType,
+      mentionedBot: true,
+    }),
+  };
+}
+
+const revokeSessionAccess = (s, change) => {
+  const p = s.projects[0];
+  if (change === "revoke") p.allowedChatIds = [];
+  else if (change === "pause") p.status = "paused";
+  else p.ownerId = "ou_replacement";
+};
+
+test("session commands recheck queued authorization without consuming state", async (t) => {
+  for (const command of ["/clear", "/new", "/owner", "/sessions", "/agents"]) {
+    for (const chatType of ["group", "p2p"]) {
+      for (const change of chatType === "group"
+        ? ["revoke", "pause", "owner"]
+        : ["pause", "owner"]) {
+        await t.test(`${command}: ${chatType} ${change}`, async (t) => {
+          const f = await sessionAuthFixture(t, chatType);
+          let release;
+          const blocker = f.runtime.serial(
+            () =>
+              new Promise((resolve) => {
+                release = resolve;
+              }),
+          );
+          await new Promise((resolve) => setImmediate(resolve));
+          let before;
+          const update = f.runtime.serial(async () => {
+            await f.store.transact((s) => revokeSessionAccess(s, change));
+            before = f.store.snapshot();
+          });
+          const sent = f.sent.length,
+            prompts = f.prompts.length;
+          const incoming = f.runtime.incoming("p1", f.event(command));
+          release();
+          await Promise.all([blocker, update, incoming]);
+          assert.equal(f.commands.length, 0);
+          assert.equal(f.sent.length, sent);
+          assert.equal(f.prompts.length, prompts);
+          assert.deepEqual(f.store.snapshot(), before);
+        });
+      }
+    }
+  }
+});
+
+test("session discovery rechecks authorization after asynchronous lookup", async (t) => {
+  for (const command of ["/sessions", "/agents"]) {
+    for (const chatType of ["group", "p2p"]) {
+      for (const change of chatType === "group"
+        ? ["revoke", "pause", "owner"]
+        : ["pause", "owner"]) {
+        await t.test(`${command}: ${chatType} ${change}`, async (t) => {
+          const f = await sessionAuthFixture(t, chatType);
+          let release, started;
+          const reading = new Promise((resolve) => {
+            started = resolve;
+          });
+          f.runtime.orca.targets = () =>
+            new Promise((resolve) => {
+              release = resolve;
+              started();
+            });
+          const incoming = f.runtime.incoming("p1", f.event(command));
+          await reading;
+          await f.store.transact((s) => revokeSessionAccess(s, change));
+          const before = f.store.snapshot(),
+            sent = f.sent.length,
+            prompts = f.prompts.length;
+          release([childTarget()]);
+          await incoming;
+          assert.equal(f.commands.length, 0);
+          assert.equal(f.sent.length, sent);
+          assert.equal(f.prompts.length, prompts);
+          assert.deepEqual(f.store.snapshot(), before);
+        });
+      }
+    }
+  }
+});
+
+test("session commands require group mention and preserve private owner behavior", async (t) => {
+  for (const command of ["/clear", "/new", "/owner", "/sessions", "/agents"]) {
+    await t.test(`${command}: group mention required`, async (t) => {
+      const f = await sessionAuthFixture(t, "group");
+      const before = f.store.snapshot();
+      // Exercise the command entry directly so its own authorization is tested.
+      await f.runtime.sessionInput(
+        "p1",
+        { ...f.event(command), mentionedBot: false },
+        command,
+      );
+      assert.equal(f.commands.length, 0);
+      assert.equal(f.sent.length, 0);
+      assert.deepEqual(f.store.snapshot(), before);
+    });
+    await t.test(`${command}: private owner allowed`, async (t) => {
+      const f = await sessionAuthFixture(t, "p2p");
+      await f.runtime.incoming("p1", f.event(command));
+      const state = f.store.snapshot();
+      assert.equal(
+        state.events.filter((e) => e.id === "p1:message:auth-command").length,
+        1,
+      );
+      if (["/clear", "/new"].includes(command)) {
+        assert.equal(f.commands.length, 1);
+        assert.equal(f.commands[0].text, command);
+        assert.equal(f.commands[0].p.terminalHandle, "child");
+      } else if (command === "/owner") {
+        assert.equal(f.commands.length, 0);
+        assert.equal(state.projects[0].chatTargets.dm, "owner");
+      } else {
+        assert.equal(f.commands.length, 0);
+        assert.equal(state.decisions.at(-1).kind, "target-picker");
+        assert.equal(state.decisions.at(-1).options[0].id, "child");
+        assert.ok(state.decisions.at(-1).messageId);
+      }
+    });
+  }
+});
+
 test("child decisions retain the original target after the chat switches to owner", async (t) => {
   const f = await fixture(t);
   await setChild(f);
