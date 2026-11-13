@@ -975,6 +975,193 @@ const nativeSnapshot = (
   completions: [],
 });
 
+async function cardFixture(t, kind, chatType = "group") {
+  const f = await fixture(t);
+  const chatId = chatType === "group" ? "group" : "dm";
+  await f.store.transact((s) => {
+    s.projects[0].allowedChatIds = chatType === "group" ? [chatId] : [];
+  });
+  if (kind === "target-picker") {
+    f.runtime.orca.targets = async () => [childTarget()];
+    await f.runtime.incoming("p1", {
+      ...chatEvent("sessions", "/sessions", chatId),
+      chatType,
+      mentionedBot: true,
+    });
+  } else if (kind === "native") {
+    f.runtime.native = { read: async () => nativeSnapshot() };
+    const connection = f.runtime.connections.get("p1");
+    f.runtime.connections.delete("p1");
+    await f.runtime.syncNative();
+    // Exercise persisted native cards with a chat origin, using the real
+    // native question and outbound card generation rather than a fake decision.
+    await f.store.transact((s) => {
+      Object.assign(s.decisions.at(-1), { chatId, chatType });
+      Object.assign(s.messages.at(-1), {
+        chatId,
+        ownerChat: chatType !== "group",
+      });
+    });
+    f.runtime.connections.set("p1", connection);
+    await f.runtime.flush();
+  } else {
+    let replyTo;
+    if (chatType === "p2p") {
+      await f.runtime.incoming("p1", chatEvent("question", "计划", chatId));
+      replyTo = f.store.snapshot().deliveries.at(-1).id;
+    }
+    await f.runtime.agentAction("p1", {
+      action: "decide",
+      title: "选方案",
+      context: "背景",
+      options: [{ id: "a", label: "A" }],
+      urgency: "urgent",
+      ...(replyTo ? { replyTo } : { chatId }),
+    });
+  }
+  const d = f.store.snapshot().decisions.at(-1);
+  assert.ok(d.messageId);
+  assert.ok(f.sent.at(-1).card);
+  return {
+    ...f,
+    d,
+    event: {
+      actorId: "ou_owner",
+      eventId: "answer",
+      chatId,
+      messageId: d.messageId,
+      value: {
+        projectId: "p1",
+        decisionId: d.id,
+        version: d.version,
+        choice: kind === "target-picker" ? "child" : "a",
+      },
+      ...(kind === "native"
+        ? { formValue: { answer_0: "甲", answer_1: "继续" } }
+        : {}),
+    },
+  };
+}
+
+for (const kind of ["ordinary", "native", "target-picker"]) {
+  for (const legacy of [false, true]) {
+    test(`${kind} cards reject revoked groups${legacy ? " without legacy chatType" : ""} without consuming the decision`, async (t) => {
+      const f = await cardFixture(t, kind);
+      await f.store.transact((s) => {
+        s.projects[0].allowedChatIds = [];
+        if (legacy) delete s.decisions.at(-1).chatType;
+      });
+      const before = f.store.snapshot();
+      const prompts = f.prompts.length;
+      const sent = f.sent.length;
+      assert.equal(
+        (await f.runtime.card("p1", f.event)).status,
+        "unauthorized",
+      );
+      assert.deepEqual(f.store.snapshot(), before);
+      assert.equal(f.prompts.length, prompts);
+      assert.equal(f.sent.length, sent);
+      await f.store.transact((s) => {
+        s.projects[0].allowedChatIds = ["group"];
+      });
+      assert.equal((await f.runtime.card("p1", f.event)).status, "applied");
+      if (kind !== "target-picker") {
+        const delivery = f.store.snapshot().deliveries.at(-1);
+        assert.equal(delivery.source.chatId, "group");
+        assert.equal(delivery.source.chatType, "group");
+      } else {
+        assert.equal(f.store.snapshot().messages.at(-1).ownerChat, false);
+      }
+    });
+  }
+
+  test(`${kind} cards keep private owner chats valid without group permission`, async (t) => {
+    const f = await cardFixture(t, kind, "p2p");
+    assert.equal((await f.runtime.card("p1", f.event)).status, "applied");
+    assert.equal(f.store.snapshot().decisions.at(-1).status, "resolved");
+    if (kind !== "target-picker")
+      assert.equal(f.store.snapshot().deliveries.at(-1).source.chatType, "p2p");
+  });
+
+  test(`${kind} cards bind owner, project, chat, message and version`, async (t) => {
+    const f = await cardFixture(t, kind);
+    const before = f.store.snapshot();
+    const prompts = f.prompts.length;
+    for (const patch of [
+      { actorId: "ou_other" },
+      { value: { ...f.event.value, projectId: "other" } },
+      { chatId: "another-group" },
+      { chatId: undefined },
+      { messageId: "another-card" },
+      { messageId: undefined },
+      { value: { ...f.event.value, version: 2 } },
+    ]) {
+      const result = await f.runtime.card("p1", { ...f.event, ...patch });
+      assert.notEqual(result.status, "applied", JSON.stringify(patch));
+      assert.deepEqual(f.store.snapshot(), before);
+      assert.equal(f.prompts.length, prompts);
+    }
+  });
+
+  test(`${kind} cards recheck group permission after earlier queued changes`, async (t) => {
+    const f = await cardFixture(t, kind);
+    let release;
+    const blocker = f.runtime.serial(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    await new Promise((resolve) => setImmediate(resolve));
+    const revoke = f.runtime.serial(() =>
+      f.store.transact((s) => {
+        s.projects[0].allowedChatIds = [];
+      }),
+    );
+    const before = f.prompts.length;
+    const answer = f.runtime.card("p1", f.event);
+    release();
+    await Promise.all([blocker, revoke]);
+    assert.equal((await answer).status, "unauthorized");
+    assert.equal(f.store.snapshot().decisions.at(-1).status, "pending");
+    assert.equal(
+      f.store
+        .snapshot()
+        .deliveries.some((d) => ["decision", "native-answer"].includes(d.kind)),
+      false,
+    );
+    assert.equal(f.prompts.length, before);
+  });
+}
+
+for (const kind of ["native", "target-picker"]) {
+  test(`${kind} cards recheck permission after an awaited source lookup`, async (t) => {
+    const f = await cardFixture(t, kind);
+    let release, started;
+    const reading = new Promise((resolve) => {
+      started = resolve;
+    });
+    const lookup = () =>
+      new Promise((resolve) => {
+        release = resolve;
+        started();
+      });
+    if (kind === "native") f.runtime.native.read = lookup;
+    else f.runtime.orca.targets = lookup;
+    const answer = f.runtime.card("p1", f.event);
+    await reading;
+    await f.store.transact((s) => {
+      s.projects[0].allowedChatIds = [];
+    });
+    const before = f.store.snapshot();
+    const prompts = f.prompts.length;
+    release(kind === "native" ? nativeSnapshot() : [childTarget()]);
+    assert.equal((await answer).status, "unauthorized");
+    assert.deepEqual(f.store.snapshot(), before);
+    assert.equal(f.prompts.length, prompts);
+  });
+}
+
 test("native grouped cards submit quoted answers once after exact source revalidation", async (t) => {
   const f = await fixture(t);
   f.sent.length = 0;
