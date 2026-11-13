@@ -374,7 +374,10 @@ export async function activatePlugin(host, options = {}) {
       return nativePoll;
     };
     const inboxObservations = new Map();
-    handle("snapshot", () => panelSnapshot(store.snapshot()));
+    handle("snapshot", () => {
+      const state = runtime.healthSnapshot(store.snapshot());
+      return panelSnapshot({ ...state, worker: workerHealth(state, startup) });
+    });
     handle("inspect-inbox", async ({ id, since, pageToken }) => {
       const p = runtime.project(id),
         c = runtime.connections.get(id);

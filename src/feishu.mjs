@@ -1,3 +1,4 @@
+import { sdkHealth } from "./component-health.mjs";
 import * as defaultSdk from "@larksuiteoapi/node-sdk";
 import { randomUUID } from "node:crypto";
 import { formatChatText } from "./message-format.mjs";
@@ -213,8 +214,13 @@ export class FeishuConnection {
     onError,
     onHealth,
     sdk = defaultSdk,
+    clock = Date.now,
   }) {
     this.sdk = sdk;
+    this.clock = clock;
+    this.generation = 0;
+    this.lifecycleStatus = "unknown";
+    this.healthClosed = false;
     this.handlers = { onMessage, onCard, onComment, onError, onHealth };
     this.lastEventAt = null;
     this.options = {
@@ -238,20 +244,29 @@ export class FeishuConnection {
     }
     return response;
   }
-  report(code = "EVENT_ERROR") {
+  getHealthSnapshot() {
+    return sdkHealth(this.ws, {
+      generation: this.generation,
+      lastCanonicalEventAt: this.lastEventAt,
+      closed: this.healthClosed,
+    });
+  }
+  report(code = "EVENT_ERROR", stage = "ingress") {
     try {
-      Promise.resolve(this.handlers.onError?.(failure("event", code))).catch(
-        () => {},
-      );
+      const error = failure("event", code);
+      error.stage = stage;
+      Promise.resolve(this.handlers.onError?.(error)).catch(() => {});
     } catch {
       /* Error observers cannot break acknowledgment. */
     }
   }
   health(status, extra = {}) {
+    this.lifecycleStatus = status;
     try {
       Promise.resolve(
         this.handlers.onHealth?.({
           status,
+          generation: this.generation,
           lastEventAt: this.lastEventAt,
           ...extra,
         }),
@@ -261,23 +276,39 @@ export class FeishuConnection {
     }
   }
   dispatch(name, event) {
+    const generation = this.generation;
+    if (name === "onMessage") {
+      this.lastEventAt = this.clock();
+      this.health(this.lifecycleStatus);
+    }
     Promise.resolve()
       .then(() => this.handlers[name]?.(event))
-      .catch(() => this.report());
+      .catch(() => {
+        if (generation === this.generation && !this.healthClosed) this.report();
+      });
   }
   async connect() {
     if (this.ws) return;
+    this.healthClosed = false;
+    const generation = ++this.generation;
+    this.lifecycleStatus = "connecting";
     const identity = await this.call("identity", () =>
       this.client.request({ url: "/open-apis/bot/v3/info", method: "GET" }),
     );
+    if (generation !== this.generation || this.healthClosed)
+      throw failure("connect", "CANCELLED");
     if (!identity.bot?.open_id) throw failure("identity", "INVALID_RESPONSE");
     const botId = identity.bot.open_id;
     let ws;
-    const active = () => Boolean(ws && this.ws === ws);
+    const active = () =>
+      Boolean(
+        ws &&
+          this.ws === ws &&
+          generation === this.generation &&
+          !this.healthClosed,
+      );
     const eventSeen = () => {
       if (!active()) return false;
-      this.lastEventAt = Date.now();
-      this.health("connected");
       return true;
     };
     // SDK decode/fragment errors only reach its logger, not onError. Retain
@@ -286,7 +317,10 @@ export class FeishuConnection {
       ...quiet,
       error: () => {
         if (!active()) return;
-        this.health("error", { errorCode: "WS_TRANSPORT_ERROR" });
+        this.health(this.lifecycleStatus, {
+          faultStage: "ingress",
+          errorCode: "WS_TRANSPORT_ERROR",
+        });
         this.report("WS_TRANSPORT_ERROR");
       },
     };
@@ -369,7 +403,7 @@ export class FeishuConnection {
         if (!active()) return;
         failed(failure("connect"));
         this.health("error", { errorCode: "WS_CONNECTION_FAILED" });
-        this.report("WS_CONNECTION_FAILED");
+        this.report("WS_CONNECTION_FAILED", "transport");
       },
     });
     this.ws = ws;
@@ -387,6 +421,9 @@ export class FeishuConnection {
     }
   }
   async close() {
+    this.healthClosed = true;
+    this.generation++;
+    this.lifecycleStatus = "closed";
     const ws = this.ws;
     this.ws = null;
     if (ws) await bounded("close", () => ws.close({ force: true }));
