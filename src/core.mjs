@@ -310,18 +310,24 @@ function decisionCard(decision, project) {
           text: { tag: "plain_text", content: question.title },
         });
         if (question.options.length)
-          fields.push({
-            tag: "select_static",
-            name: `choice_${index}`,
-            placeholder: {
-              tag: "plain_text",
-              content: "选择一个选项（或在下面自由填写）",
-            },
-            options: question.options.map((label, i) => ({
-              text: { tag: "plain_text", content: label },
-              value: String(i),
+          fields.push(
+            ...question.options.map((label, i) => ({
+              tag: "div",
+              text: { tag: "plain_text", content: `${i + 1}. ${label}` },
             })),
-          });
+            {
+              tag: "select_static",
+              name: `choice_${index}`,
+              placeholder: {
+                tag: "plain_text",
+                content: "选择一个选项（或在下面自由填写）",
+              },
+              options: question.options.map((_, i) => ({
+                text: { tag: "plain_text", content: `选项 ${i + 1}` },
+                value: String(i),
+              })),
+            },
+          );
         fields.push({
           tag: "input",
           name: `answer_${index}`,
@@ -369,32 +375,42 @@ Recommendation: ${decision.recommendation ?? ""}`,
     },
   ];
   if (decision.status === "pending") {
-    elements.push({
-      tag: "column_set",
-      columns: decision.options.map((option) => ({
-        tag: "column",
-        width: "weighted",
-        weight: 1,
-        elements: [
-          {
-            tag: "button",
-            text: { tag: "plain_text", content: String(option.label) },
-            type: option.id === decision.recommendation ? "primary" : "default",
-            behaviors: [
-              {
-                type: "callback",
-                value: {
-                  projectId: project.id,
-                  decisionId: decision.id,
-                  version: decision.version,
-                  choice: option.id,
-                },
-              },
-            ],
-          },
-        ],
+    elements.push(
+      ...decision.options.map((option, index) => ({
+        tag: "div",
+        text: {
+          tag: "plain_text",
+          content: `${index + 1}. ${String(option.label)}`,
+        },
       })),
-    });
+      {
+        tag: "column_set",
+        columns: decision.options.map((option, index) => ({
+          tag: "column",
+          width: "weighted",
+          weight: 1,
+          elements: [
+            {
+              tag: "button",
+              text: { tag: "plain_text", content: `选项 ${index + 1}` },
+              type:
+                option.id === decision.recommendation ? "primary" : "default",
+              behaviors: [
+                {
+                  type: "callback",
+                  value: {
+                    projectId: project.id,
+                    decisionId: decision.id,
+                    version: decision.version,
+                    choice: option.id,
+                  },
+                },
+              ],
+            },
+          ],
+        })),
+      },
+    );
   } else {
     elements.push({
       tag: "div",
