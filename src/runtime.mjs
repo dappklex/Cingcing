@@ -2172,6 +2172,44 @@ export class Runtime {
       const p = this.project(delivery.projectId);
       if (p.status !== "active" || this.unreadyProjects.has(p.id)) continue;
       if (
+        this.contextJournal?.supports(p, delivery) &&
+        !delivery.contextRecord
+      ) {
+        try {
+          const contextRecord = await this.contextJournal.record(p, delivery);
+          await this.change((s) => {
+            const item = s.deliveries.find((d) => d.id === delivery.id);
+            item.contextRecord = contextRecord;
+            delete item.contextError;
+          });
+        } catch (error) {
+          let notify = false;
+          await this.change((s) => {
+            const item = s.deliveries.find((d) => d.id === delivery.id);
+            item.contextError = "会话记录服务尚未确认收件，原任务保持排队。";
+            if (error.code === "context_input_invalid") {
+              item.status = "blocked";
+              item.errorCode = "context_input_invalid";
+              item.contextError =
+                "消息包含无法无损保存的字符或超过大小限制，请修正后重新发送。";
+            }
+            if (!item.contextNoticeSent) {
+              item.contextNoticeSent = true;
+              notify = true;
+            }
+          });
+          if (notify && delivery.source?.chatId)
+            await this.sessionNotice(
+              p,
+              delivery.source,
+              error.code === "context_input_invalid"
+                ? "消息包含无法无损保存的字符或超过大小限制，请修正后重新发送。【阻塞】"
+                : "消息已收到，会话记录服务暂未确认；原任务保持排队，恢复后按原消息继续，无需重发。【阻塞】",
+            );
+          continue;
+        }
+      }
+      if (
         delivery.source?.chatType === "group" &&
         !p.allowedChatIds.includes(delivery.source.chatId)
       ) {

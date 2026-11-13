@@ -154,7 +154,7 @@ export class ConversationStore {
       body.includes("\0") ||
       !body.isWellFormed() ||
       !body.trim() ||
-      Buffer.byteLength(body) > 65536
+      Buffer.byteLength(body) > 200000
     )
       throw new TypeError("Message body exceeds supported size or is empty");
     return this.#transaction(() => {

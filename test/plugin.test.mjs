@@ -839,3 +839,76 @@ test("panel snapshot fits host transport with large report history while store a
   assert.equal(history.messages[0].text, report);
   assert.equal(history.messages[0].markdown, report);
 });
+
+test("context service configuration survives restart and closes its owned process", async (t) => {
+  const { Store, createProject } = await import("../src/core.mjs");
+  const dir = await mkdtemp(join(tmpdir(), "cingcing-context-plugin-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const s = new Store(join(dir, "state.json"));
+  await s.load();
+  await s.transact((state) =>
+    state.projects.push(
+      createProject({
+        id: "p",
+        name: "test",
+        status: "paused",
+        workspacePath: dir,
+        worktreeId: "folder:test",
+        terminalHandle: "t",
+        harness: "codex",
+        appId: "app",
+        ownerId: "human",
+      }),
+    ),
+  );
+  const handlers = new Map();
+  let starts = 0,
+    closes = 0;
+  const host = {
+    host: { has: () => true, call: async () => ({}) },
+    panels: {
+      handle: (name, fn) => {
+        handlers.set(name, fn);
+        return { dispose() {} };
+      },
+      post() {},
+    },
+    commands: { register: () => ({ dispose() {} }) },
+    events: { on: () => ({ dispose() {} }) },
+  };
+  const options = {
+    stateDirectory: dir,
+    orca: {},
+    contextFactory: async () => {
+      starts++;
+      return {
+        endpoint: "http://127.0.0.1:1",
+        control: async () => {},
+        close: async () => {
+          closes++;
+        },
+      };
+    },
+  };
+  let instance = await activatePlugin(host, options);
+  t.after(() => instance.close());
+  await instance.recovery;
+  assert.equal(typeof handlers.get("context-service"), "function");
+  await handlers.get("context-service")({
+    nodeExecutable: "/verified/node",
+    projectIds: ["p"],
+  });
+  assert.equal(instance.store.snapshot().contextService.status, "ready");
+  assert.equal(starts, 1);
+  await instance.close();
+  assert.equal(closes, 1);
+  instance = await activatePlugin(host, options);
+  await instance.recovery;
+  assert.equal(starts, 2);
+  await assert.rejects(
+    handlers.get("context-service")({
+      nodeExecutable: "relative-node",
+      projectIds: ["p"],
+    }),
+  );
+});

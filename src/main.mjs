@@ -10,6 +10,8 @@ import { createBridge } from "./server.mjs";
 import { Lifecycle } from "./lifecycle.mjs";
 import { NativeSessionAdapter } from "./native.mjs";
 import { panelSnapshot } from "./panel-snapshot.mjs";
+import { startContextProcess } from "./context-process.mjs";
+import { ContextJournal } from "./context-journal.mjs";
 
 let active;
 export default async function activate(orca) {
@@ -52,7 +54,13 @@ export async function activatePlugin(host, options = {}) {
   }
   await lock.writeFile(String(process.pid));
   const store = new Store(join(directory, "state.json"));
-  let bridge, timer, nativeTimer, nativePoll, runtime, lifecycle;
+  let bridge,
+    timer,
+    nativeTimer,
+    nativePoll,
+    runtime,
+    lifecycle,
+    contextProcess;
   let closed = false,
     closePromise,
     recovery = Promise.resolve();
@@ -96,6 +104,7 @@ export async function activatePlugin(host, options = {}) {
         stopping,
         lifecycle?.close(),
         bridge?.close(),
+        contextProcess?.close(),
       ]);
       await recovery;
       // No old worker may persist after a replacement acquires this lock.
@@ -172,6 +181,67 @@ export async function activatePlugin(host, options = {}) {
           return fn(input);
         }),
       );
+    const startContext = async (config) => {
+      const { nodeExecutable, projectIds } = config;
+      if (
+        !isAbsolute(nodeExecutable) ||
+        !Array.isArray(projectIds) ||
+        !projectIds.length ||
+        projectIds.some(
+          (id) => !store.snapshot().projects.some((p) => p.id === id),
+        )
+      )
+        throw new Error("需要明确的 Node 路径与已绑定项目。");
+      runtime.contextJournal = new ContextJournal(
+        {
+          control: async () => {
+            throw new Error("Context service unavailable");
+          },
+        },
+        projectIds,
+      );
+      await contextProcess?.close();
+      contextProcess = null;
+      try {
+        const service = await (options.contextFactory ?? startContextProcess)({
+          databasePath: join(directory, "conversations.sqlite"),
+          nodeExecutable,
+        });
+        if (closed) {
+          await service.close();
+          return;
+        }
+        contextProcess = service;
+        runtime.contextJournal = new ContextJournal(service, projectIds);
+        await store.transact((s) => {
+          s.contextService = { nodeExecutable, projectIds, status: "ready" };
+        });
+      } catch (error) {
+        await store.transact((s) => {
+          s.contextService = { nodeExecutable, projectIds, status: "blocked" };
+        });
+        throw new Error("会话服务无法启动；请检查 Node >=24 和服务进程状态。");
+      }
+    };
+    handle("context-service", (config) =>
+      runtime.serial(() => startContext(config)),
+    );
+    handle("context-read", ({ id, deliveryId, after, limit }) =>
+      runtime.serial(async () => {
+        const p = runtime.project(id);
+        const d = store
+          .snapshot()
+          .deliveries.find(
+            (item) => item.id === deliveryId && item.projectId === id,
+          );
+        if (!d || !runtime.contextJournal)
+          throw new Error("没有可读取的会话记录。");
+        return runtime.contextJournal.read(p, d, {
+          ...(after === undefined ? {} : { after }),
+          ...(limit === undefined ? {} : { limit }),
+        });
+      }),
+    );
     const syncNative = () => {
       if (closed || !runtime.native) return Promise.resolve();
       if (nativePoll) return nativePoll;
@@ -488,8 +558,20 @@ export async function activatePlugin(host, options = {}) {
     );
     // Register all handlers before starting external connections. Orca's worker
     // ready timeout is shorter than recovering multiple project bots.
-    recovery = runtime
-      .start()
+    recovery = Promise.resolve()
+      .then(async () => {
+        const config = store.snapshot().contextService;
+        if (config) {
+          try {
+            await runtime.serial(() => startContext(config));
+          } catch {
+            await diagnostic(
+              "会话记录服务恢复失败，已启用项目的消息保持排队。",
+            );
+          }
+        }
+        if (!closed) await runtime.start();
+      })
       .then(async () => {
         if (closed) return;
         await store.transact((state) => {

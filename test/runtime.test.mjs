@@ -3432,3 +3432,48 @@ test("group authorization is rechecked after restoration and before dispatch", a
     "group_authorization_revoked",
   );
 });
+
+test("enabled context journaling gates delivery until durable admission is acknowledged", async (t) => {
+  const f = await fixture(t);
+  let available = false;
+  const recorded = [];
+  f.runtime.contextJournal = {
+    supports: () => true,
+    record: async (p, d) => {
+      if (!available) throw new Error("journal offline");
+      recorded.push(d.id);
+      return { messageId: "canonical", taskId: "task" };
+    },
+  };
+  const before = f.prompts.length;
+  await f.runtime.incoming(
+    "p1",
+    chatEvent("durable-before-send", "journal me"),
+  );
+  const d = f.store
+    .snapshot()
+    .deliveries.find((d) => d.source?.messageId === "durable-before-send");
+  assert.equal(d.status, "queued");
+  assert.equal(f.prompts.length, before);
+  available = true;
+  await f.runtime.flush();
+  assert.equal(f.prompts.length, before + 1);
+  assert.equal(
+    f.store.snapshot().deliveries.find((x) => x.id === d.id).contextRecord
+      .messageId,
+    "canonical",
+  );
+  await f.runtime.flush();
+  assert.equal(f.prompts.length, before + 1);
+  assert.deepEqual(recorded, [d.id]);
+});
+
+test('permanent context text rejection blocks once instead of retrying as a transient outage',async t=>{
+ const f=await fixture(t);let records=0;
+ f.runtime.contextJournal={supports:()=>true,record:async()=>{records++;const e=new Error('invalid');e.code='context_input_invalid';throw e;}};
+ const before=f.prompts.length;
+ await f.runtime.incoming('p1',chatEvent('invalid-ledger-text','a\0b'));
+ const d=f.store.snapshot().deliveries.find(d=>d.source?.messageId==='invalid-ledger-text');
+ assert.equal(d.status,'blocked');assert.equal(d.errorCode,'context_input_invalid');
+ await f.runtime.flush();assert.equal(records,1);assert.equal(f.prompts.length,before);
+});

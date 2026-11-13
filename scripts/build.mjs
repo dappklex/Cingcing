@@ -89,6 +89,12 @@ await build({
   },
 });
 await copyFile("src/cli.mjs", `${out}/cli.mjs`);
+for (const file of [
+  "context-worker.mjs",
+  "context-service.mjs",
+  "conversation-store.mjs",
+])
+  await copyFile(`src/${file}`, `${out}/${file}`);
 for (const file of ["panel.html", "panel.css", "panel.mjs"])
   await copyFile(`ui/${file}`, `${out}/${file}`);
 await copyFile("orca-plugin.json", `${out}/orca-plugin.json`);
