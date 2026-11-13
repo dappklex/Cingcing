@@ -81,6 +81,56 @@ await writeFile(
   }),
 );
 const send = (value) => {
+  const paramsMode =
+    /^context-unclassified-(completion|status|error|startup|progress|item)-(item|delta|turn|message)-(small|large)$/.exec(
+      mode,
+    );
+  if (paramsMode) {
+    const [, event, field, size] = paramsMode;
+    const text = "x".repeat(size === "large" ? 200000 : 32);
+    const extra =
+      field === "turn"
+        ? { items: [{ unclassified: text }] }
+        : field === "item"
+          ? { unclassified: text }
+          : text;
+    if (
+      (event === "completion" && value.method === "turn/completed") ||
+      (event === "progress" && value.method === "item/mcpToolCall/progress") ||
+      (event === "item" && value.method === "item/started")
+    )
+      value.params[field] = extra;
+    if (
+      value.method === "turn/started" &&
+      ["status", "error", "startup"].includes(event)
+    ) {
+      const method = {
+        status: "thread/status/changed",
+        error: "error",
+        startup: "mcpServer/startupStatus/updated",
+      }[event];
+      const params =
+        event === "status"
+          ? { threadId: "owned-thread", status: { type: "active" } }
+          : event === "error"
+            ? {
+                threadId: "owned-thread",
+                turnId: "turn-1",
+                willRetry: false,
+                error: { message: "FAKE_ERROR" },
+              }
+            : {
+                threadId: "owned-thread",
+                name: "cingcing_context",
+                status: "ready",
+                error: null,
+                failureReason: null,
+              };
+      params[field] = extra;
+      process.stdout.write(JSON.stringify({ method, params }) + "\n");
+    }
+  }
+
   const snapshotMode =
     /^context-snapshot-(ack|started)-(inProgress|completed|failed)-(same|args|outcome)$/.exec(
       mode,

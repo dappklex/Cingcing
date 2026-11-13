@@ -36,3 +36,25 @@ Validation:
 - `npm run check`, `npm run build`, and `git diff --check`: passed.
 - `git diff a148b01 -- src/runtime.mjs src/native.mjs src/lifecycle.mjs`: empty.
 - No live model, external API, real credential, deployment or external message was used.
+
+## Follow-up: method-specific notification envelope accounting
+
+The independent review of `68b090a` found that same-named but unrelated params
+fields were being removed before envelope accounting. Payload exclusions now
+match the consuming notification method: turn items only for turn started/completed,
+item only for item started/completed, delta only for agent-message delta, and
+message only for MCP progress. Unrelated nested data stays in the envelope; the
+128 KiB envelope and existing 8/14/16 MiB limits remain unchanged.
+
+Before the fix, 16 of 42 added cases failed, including the original turn-completed
+item/delta and active thread-status turn-items bypasses. The added cases cover
+turn completion, thread status, provider error, active MCP startup, MCP progress
+and item notifications with small and oversized unrelated item/delta/turn/message
+fields. Oversized data yields turn_envelope_capacity_exceeded and blocks replay;
+small unrelated metadata remains supported.
+
+Follow-up validation: the same three-file Codex command with `--test-concurrency=2`
+passed all 212 cases (original 170 plus 42), including the 10 actual local HTTP
+joint tests. `npm run check`, `npm run build`, and `git diff --check` passed.
+Runtime/native/lifecycle/stdio and the capacity constants are unchanged from
+`68b090a`; no real model/provider/API or deployment was used.

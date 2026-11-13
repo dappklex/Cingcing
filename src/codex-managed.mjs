@@ -303,13 +303,20 @@ export async function openCodexSession(options) {
   };
   const checkEnvelope = (method, params) => {
     const envelope = { ...params };
-    if (object(params?.turn)) envelope.turn = { ...params.turn, items: [] };
-    if (Object.hasOwn(envelope, "item")) envelope.item = null;
-    if (Object.hasOwn(envelope, "delta")) envelope.delta = "";
+    // Exclude only the payload this method actually validates and charges.
+    // Same-named unrelated fields must remain part of the envelope budget.
+    const turnPayload =
+      method === "turn/started" || method === "turn/completed";
+    if (turnPayload && object(params?.turn))
+      envelope.turn = { ...params.turn, items: [] };
+    if (method === "item/started" || method === "item/completed")
+      envelope.item = null;
+    if (method === "item/agentMessage/delta") envelope.delta = "";
     if (method === "item/mcpToolCall/progress") envelope.message = "";
-    const separators = Array.isArray(params?.turn?.items)
-      ? Math.max(0, params.turn.items.length - 1)
-      : 0;
+    const separators =
+      turnPayload && Array.isArray(params?.turn?.items)
+        ? Math.max(0, params.turn.items.length - 1)
+        : 0;
     if (
       serializedBytes({ method, params: envelope }) + separators >
       MAX_TURN_ENVELOPE_BYTES
