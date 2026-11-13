@@ -5989,3 +5989,200 @@ for (const chatType of ["p2p", "group"]) {
         assert.ok(!JSON.stringify(view).includes(secret));
   });
 }
+
+for (const [shift, restart] of [
+  [101, false],
+  [101, true],
+]) {
+  test(`previously proven failure survives temporary raw-history unavailability ${shift}, restart ${restart}`, async (t) => {
+    const f = await nativeFaultFixture(t),
+      p = f.bound,
+      at = f.origin.startedAt;
+    const line = (type, payload, timestamp = at) => ({
+      type,
+      payload,
+      timestamp,
+    });
+    const partial = "fake partial result from failed turn";
+    const rows = [
+      line("session_meta", {
+        id: f.anchor.providerId,
+        session_id: f.anchor.providerId,
+        cwd: p.workspacePath,
+        cli_version: "0.167.0",
+        source: "cli",
+      }),
+      line("event_msg", { type: "task_started", turn_id: "failed-turn" }),
+      line("turn_context", { turn_id: "failed-turn", cwd: p.workspacePath }),
+      line("event_msg", { type: "user_message", message: f.origin.text }),
+      line(
+        "response_item",
+        {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: f.origin.text }],
+        },
+        at + 101,
+      ),
+      line(
+        "response_item",
+        {
+          type: "message",
+          role: "assistant",
+          phase: "final_answer",
+          content: [{ type: "output_text", text: partial }],
+        },
+        at + 150,
+      ),
+      line(
+        "event_msg",
+        {
+          type: "task_complete",
+          turn_id: "failed-turn",
+          last_agent_message: partial,
+          error: { message: "fake terminal error", codex_error_info: "other" },
+        },
+        at + 100,
+      ),
+    ];
+    rows.splice(4, 0, rows.pop()); // Error completes the only turn; later representations do not start another.
+    await writeFile(
+      f.anchor.transcriptPath,
+      rows.map((r) => JSON.stringify(r)).join("\n") + "\n",
+    );
+    const adapter = new NativeSessionAdapter({
+      call: async (method) => {
+        if (method === "session.tabs.list")
+          return {
+            ok: true,
+            _meta: { runtimeId: "fake-runtime" },
+            result: {
+              worktree: p.worktreeId,
+              tabs: [
+                {
+                  type: "terminal",
+                  terminal: p.terminalHandle,
+                  ptyId: "fake-pty",
+                  incarnationId: "fake-inc",
+                  status: "ready",
+                  parentTabId: "tab",
+                  leafId: "leaf",
+                  agentStatus: {
+                    terminalHandle: p.terminalHandle,
+                    worktreeId: p.worktreeId,
+                    paneKey: "tab:leaf",
+                    agentType: "codex",
+                    state: "done",
+                    updatedAt: at + 100,
+                    lastCompletedAssistantMessage: partial,
+                    providerSession: {
+                      id: f.anchor.providerId,
+                      key: f.anchor.providerKey,
+                      transcriptPath: f.anchor.transcriptPath,
+                      cwd: p.workspacePath,
+                    },
+                  },
+                },
+              ],
+            },
+          };
+        return {
+          ok: true,
+          _meta: { runtimeId: "fake-runtime" },
+          result: {
+            hasMore: false,
+            lifecycle: { state: "completed", turnId: "different-latest-turn" },
+            messages: [
+              {
+                id: "input",
+                role: "user",
+                timestamp: at + shift,
+                source: "transcript",
+                transcriptOrder: 0,
+                blocks: [{ type: "text", text: f.origin.text }],
+              },
+              {
+                id: "partial",
+                role: "assistant",
+                timestamp: at + 150,
+                source: "transcript",
+                transcriptOrder: 1,
+                blocks: [{ type: "text", text: partial }],
+              },
+            ],
+          },
+        };
+      },
+    });
+    const snapshot = await adapter.read(p);
+    assert.equal(snapshot.failures.length, 1);
+    f.runtime.native = {
+      read: async (current) =>
+        f.runtime.sameTarget(p, current)
+          ? adapter.read(current)
+          : nativeSnapshot([]),
+    };
+    await f.runtime.syncNative();
+    assert.equal(f.sent.length, 1);
+    await writeFile(f.anchor.transcriptPath, '{"unfinished":', { flag: "a" });
+    if (restart) {
+      const previous = f.runtime;
+      const transport = previous.connections.get(p.id);
+      await previous.close();
+      f.store = new Store(join(f.dir, "state.json"));
+      await f.store.load();
+      f.runtime = new Runtime({
+        store: f.store,
+        secrets: previous.secrets,
+        orca: previous.orca,
+        native: previous.native,
+        clock: previous.clock,
+        cliPath: previous.cliPath,
+        connectionFactory: previous.connectionFactory,
+      });
+      f.runtime.connections.set(p.id, transport);
+    }
+    assert.deepEqual(
+      f.store.snapshot().deliveries.find((d) => d.id === f.origin.id)
+        .nativeFailureEvidence.sessionAnchor,
+      f.anchor,
+    );
+    await f.runtime.syncNative();
+    assert.equal(
+      f.sent.length,
+      1,
+      "known failed partial was forwarded after raw history became unavailable",
+    );
+    assert.match(
+      f.sent[0].text,
+      /提供方错误/,
+      "proven failure was replaced by a partial-final success reply",
+    );
+  });
+}
+
+test("correlated failure evidence takes priority over a simultaneous weak completion", async (t) => {
+  const f = await nativeFaultFixture(t);
+  f.setSnapshot({
+    ...nativeSnapshot([]),
+    sessionAnchor: f.anchor,
+    failures: [f.failure],
+    completions: [
+      {
+        id: "weak-conflicting-final",
+        userId: f.failure.userId,
+        userText: f.failure.userText,
+        userTimestamp: f.failure.userTimestamp,
+        timestamp: f.failure.timestamp,
+        text: "fake weak result from failed input",
+      },
+    ],
+  });
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, 1);
+  assert.match(f.sent[0].text, /提供方错误/);
+  assert.ok(
+    f.store.snapshot().deliveries.find((d) => d.id === f.origin.id)
+      .nativeFailureEvidence,
+  );
+});

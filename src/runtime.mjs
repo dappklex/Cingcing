@@ -756,7 +756,10 @@ export class Runtime {
       if (this.closed || !incomingAuthorized(p, event)) return true;
       const admitted = await this.change((s) => {
         if (
-          !incomingAuthorized(s.projects.find((p) => p.id === id), event) ||
+          !incomingAuthorized(
+            s.projects.find((p) => p.id === id),
+            event,
+          ) ||
           s.events.some((e) => e.id === key)
         )
           return false;
@@ -1979,6 +1982,11 @@ export class Runtime {
     });
   }
   queueNativeAlert(state, p, origin, anchor, occurrenceId, category) {
+    if (category === "provider_error")
+      origin.nativeFailureEvidence = {
+        occurrenceId,
+        sessionAnchor: clean(anchor),
+      };
     const eventId = `${p.id}:native-alert:${p.targetId ?? "owner"}:${occurrenceId}`;
     if (state.events.some((event) => event.id === eventId)) return;
     state.events.push({
@@ -2231,6 +2239,36 @@ export class Runtime {
                 });
               }
               const canonical = (text) => text.replace(/\r\n/g, "\n").trim();
+              for (const failure of snapshot.failures ?? []) {
+                if (
+                  typeof failure.userId !== "string" ||
+                  !failure.userId.trim() ||
+                  !Number.isFinite(failure.userTimestamp) ||
+                  !Number.isFinite(failure.timestamp) ||
+                  failure.timestamp < failure.userTimestamp
+                )
+                  continue;
+                const candidates = this.nativeAwaiting(
+                  s,
+                  p,
+                  snapshot.sessionAnchor,
+                ).filter(
+                  (d) =>
+                    typeof d.text === "string" &&
+                    canonical(d.text) === canonical(failure.userText) &&
+                    failure.userTimestamp >= d.startedAt &&
+                    failure.userTimestamp <= d.updatedAt + 2000,
+                );
+                if (candidates.length === 1)
+                  this.queueNativeAlert(
+                    s,
+                    p,
+                    candidates[0],
+                    snapshot.sessionAnchor,
+                    failure.id,
+                    "provider_error",
+                  );
+              }
               for (const completion of snapshot.completions) {
                 const eventId = `${p.id}:native-completion:${snapshot.identity}:${completion.id}`;
                 if (s.events.some((e) => e.id === eventId)) continue;
@@ -2269,6 +2307,23 @@ export class Runtime {
                 );
                 const origin = candidates.length === 1 ? candidates[0] : null;
                 if (!origin) continue;
+                // A failed delivery remains failed evidence across reads/restarts.
+                // Loss of its raw rollout must not reopen the weaker host path.
+                // Only a separately proven Codex turn may supersede this evidence.
+                if (
+                  p.harness === "codex" &&
+                  !completion.historical &&
+                  sameSessionAnchor(
+                    origin.nativeFailureEvidence?.sessionAnchor,
+                    origin.sessionAnchor,
+                  ) &&
+                  (!snapshot.sessionAnchor ||
+                    sameSessionAnchor(
+                      origin.nativeFailureEvidence.sessionAnchor,
+                      snapshot.sessionAnchor,
+                    ))
+                )
+                  continue;
                 s.events.push({
                   id: eventId,
                   projectId: p.id,
@@ -2325,36 +2380,6 @@ export class Runtime {
                     ownerId: this.project(p.id).ownerId,
                   });
                 } else s.messages.push(message);
-              }
-              for (const failure of snapshot.failures ?? []) {
-                if (
-                  typeof failure.userId !== "string" ||
-                  !failure.userId.trim() ||
-                  !Number.isFinite(failure.userTimestamp) ||
-                  !Number.isFinite(failure.timestamp) ||
-                  failure.timestamp < failure.userTimestamp
-                )
-                  continue;
-                const candidates = this.nativeAwaiting(
-                  s,
-                  p,
-                  snapshot.sessionAnchor,
-                ).filter(
-                  (d) =>
-                    typeof d.text === "string" &&
-                    canonical(d.text) === canonical(failure.userText) &&
-                    failure.userTimestamp >= d.startedAt &&
-                    failure.userTimestamp <= d.updatedAt + 2000,
-                );
-                if (candidates.length === 1)
-                  this.queueNativeAlert(
-                    s,
-                    p,
-                    candidates[0],
-                    snapshot.sessionAnchor,
-                    failure.id,
-                    "provider_error",
-                  );
               }
             });
             for (const d of changed) await this.refreshDecision(d);

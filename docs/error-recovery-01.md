@@ -92,3 +92,11 @@ successes remain additive, including a later successful turn with identical inpu
 The tradeoff is withholding legitimate same-input results that have only weak
 host evidence. The managed adapter's verified turn IDs are the intended primary
 completion protocol; this compatibility path must not invent that provenance.
+
+Matched provider failure is retained on its original accepted delivery with the
+provider anchor before processing completion candidates. This evidence survives
+transport uncertainty, notice cancellation, unavailable raw history and process
+restart. A later weak Codex fallback cannot erase it; strict provider-proven
+historical success can still be delivered. Failure and completion observed in one
+snapshot use the same ordering, so success-shaped weak evidence never prevents
+recording an already correlated terminal failure.
