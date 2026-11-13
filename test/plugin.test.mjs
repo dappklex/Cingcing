@@ -1378,3 +1378,49 @@ test("host lifecycle records stopped under the lock without clearing diagnostic 
     code: "ENOENT",
   });
 });
+
+test("aggregate cannot clear while a failed reconnect left stale connected metadata", async (t) => {
+  const f = await healthFixture(t);
+  const original = f.instance.runtime.connectionFactory;
+  f.instance.runtime.connectionFactory = (options) => {
+    const connection = original(options);
+    if (options.appId === "p2")
+      connection.connect = async () => {
+        throw Error("FAKE_RECONNECT_FAILURE");
+      };
+    return connection;
+  };
+  await assert.rejects(f.handlers.get("reconnect")({ id: "p2" }));
+  assert.equal(f.instance.runtime.connections.has("p2"), false);
+  await f.reconnect("p1");
+  await new Promise((r) => setTimeout(r, 20));
+  const state = f.store.snapshot();
+  assert.equal(
+    state.worker.connections.unavailable,
+    1,
+    JSON.stringify(state.worker),
+  );
+  assert.equal(state.worker.status, "error");
+});
+
+test("reconnect retains missing-bootstrap initialization without repeating accepted work", async (t) => {
+  const f = await healthFixture(t);
+  await f.instance.runtime.change((s) => {
+    delete s.projects.find((p) => p.id === "p1").bootstrapStatus;
+  });
+  await f.reconnect("p1");
+  assert.equal(f.calls.agent, 1);
+  const original = f.store
+    .snapshot()
+    .deliveries.find((d) => d.projectId === "p1" && d.kind === "bootstrap");
+  assert.equal(original.status, "input_accepted");
+  await f.reconnect("p1");
+  assert.equal(f.calls.agent, 1);
+  assert.equal(
+    f.store
+      .snapshot()
+      .deliveries.filter((d) => d.projectId === "p1" && d.kind === "bootstrap")
+      .length,
+    1,
+  );
+});

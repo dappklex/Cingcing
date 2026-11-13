@@ -284,119 +284,162 @@ export class Runtime {
     check?.();
     this.unreadyProjects.add(id);
     const p = this.project(id);
-    await this.connections.get(id)?.close();
+    // Retire the old observation before teardown can yield or emit callbacks.
+    const previous = this.connections.get(id);
     this.connections.delete(id);
-    const appSecret = await this.secrets.get(`app:${id}`);
-    this.assertOpen();
-    signal?.throwIfAborted();
-    check?.();
-    if (!appSecret) throw new Error("缺少飞书凭证。");
-    const connection = this.connectionFactory({
-      appId: p.appId,
-      appSecret,
-      onMessage: (e) =>
-        this.incoming(id, e).catch(() =>
-          this.markError(id, "接收消息处理失败，请检查记录。"),
-        ),
-      onCard: (e) =>
-        this.card(id, e).catch(() =>
-          this.markError(id, "卡片处理失败，请检查记录。"),
-        ),
-      onComment: (e) =>
-        this.comment(id, e).catch(() =>
-          this.markError(id, "评论处理失败，请检查文档权限。"),
-        ),
-      onHealth: (health) => {
-        if (this.closed || this.connections.get(id) !== connection) return;
-        return this.change((s) => {
-          const item = s.projects.find((p) => p.id === id);
-          item.connectionStatus =
-            health.status === "connected" ? "connected" : "reconnecting";
-          item.lastError =
-            health.status === "connected"
-              ? null
-              : "飞书长连接中断，正在重新连接；此期间消息可能未进入本机。";
-        });
-      },
-      onError: () => {
-        if (!this.closed && this.connections.get(id) === connection)
-          return this.markError(id, "飞书连接或事件处理失败。");
-      },
-    });
-    this.connecting.add(connection);
-    const connecting = Promise.resolve().then(() => {
-      this.assertOpen();
-      signal?.throwIfAborted();
-      check?.();
-      return connection.connect();
-    });
-    // A transport may ignore close while establishing its socket. Dispose it again
-    // if it eventually reports readiness after the worker has stopped.
-    connecting
-      .then(
-        () => {
-          if (this.closed || signal?.aborted) return connection.close();
-        },
-        () => {},
-      )
-      .catch(() => {});
+    if (previous) this.connecting.add(previous);
+    let connection;
     try {
-      await waitForSignal(
-        Promise.race([
-          connecting,
-          this.stopped.then(() => {
-            throw new Error("通讯服务已关闭。");
-          }),
-        ]),
-        signal,
-      );
+      await this.change((s) => {
+        this.assertOpen();
+        signal?.throwIfAborted();
+        check?.(s);
+        s.projects.find((p) => p.id === id).connectionStatus = "reconnecting";
+      });
+      if (previous) {
+        try {
+          await previous.close();
+        } finally {
+          this.connecting.delete(previous);
+        }
+      }
       this.assertOpen();
       signal?.throwIfAborted();
       check?.();
-      this.connections.set(id, connection);
-      this.unreadyProjects.delete(id);
-    } catch (error) {
-      await Promise.resolve(connection.close()).catch(() => {});
-      throw error;
-    } finally {
-      this.connecting.delete(connection);
-    }
-
-    await this.change((s) => {
+      const appSecret = await this.secrets.get(`app:${id}`);
+      this.assertOpen();
       signal?.throwIfAborted();
-      check?.(s);
-      const item = s.projects.find((p) => p.id === id);
-      item.connectionStatus = "connected";
-      item.lastError = null;
-      if (
-        item.status !== "active" ||
-        item.introductionEstablished ||
-        s.messages.some((m) => m.projectId === id && m.kind === "introduction")
-      )
-        return;
-      if (
-        s.messages.some(
-          (m) =>
-            m.projectId === id &&
-            m.direction === "outbound" &&
-            m.status === "sent",
-        )
-      ) {
-        item.introductionEstablished = true;
-        return;
-      }
-      s.messages.push({
-        id: randomUUID(),
-        projectId: id,
-        direction: "outbound",
-        kind: "introduction",
-        purpose: "introduction",
-        urgency: "normal",
-        text: `我是 ${item.name} 的项目负责人，已接入飞书；正在整理现状和下一步。`,
-        status: "queued",
-        createdAt: this.clock(),
+      check?.();
+      if (!appSecret) throw new Error("缺少飞书凭证。");
+      connection = this.connectionFactory({
+        appId: p.appId,
+        appSecret,
+        onMessage: (e) =>
+          this.incoming(id, e).catch(() =>
+            this.markError(id, "接收消息处理失败，请检查记录。"),
+          ),
+        onCard: (e) =>
+          this.card(id, e).catch(() =>
+            this.markError(id, "卡片处理失败，请检查记录。"),
+          ),
+        onComment: (e) =>
+          this.comment(id, e).catch(() =>
+            this.markError(id, "评论处理失败，请检查文档权限。"),
+          ),
+        onHealth: (health) => {
+          if (this.closed || this.connections.get(id) !== connection) return;
+          return this.change((s) => {
+            if (this.closed || this.connections.get(id) !== connection) return;
+            const item = s.projects.find((p) => p.id === id);
+            item.connectionStatus =
+              health.status === "connected" ? "connected" : "reconnecting";
+            item.lastError =
+              health.status === "connected"
+                ? null
+                : "飞书长连接中断，正在重新连接；此期间消息可能未进入本机。";
+          });
+        },
+        onError: () => {
+          if (!this.closed && this.connections.get(id) === connection)
+            return this.markError(id, "飞书连接或事件处理失败。");
+        },
       });
-    });
+      this.connecting.add(connection);
+      const connecting = Promise.resolve().then(() => {
+        this.assertOpen();
+        signal?.throwIfAborted();
+        check?.();
+        return connection.connect();
+      });
+      // A transport may ignore close while establishing its socket. Dispose it again
+      // if it eventually reports readiness after the worker has stopped.
+      connecting
+        .then(
+          () => {
+            if (this.closed || signal?.aborted) return connection.close();
+          },
+          () => {},
+        )
+        .catch(() => {});
+      try {
+        await waitForSignal(
+          Promise.race([
+            connecting,
+            this.stopped.then(() => {
+              throw new Error("通讯服务已关闭。");
+            }),
+          ]),
+          signal,
+        );
+        this.assertOpen();
+        signal?.throwIfAborted();
+        check?.();
+        this.connections.set(id, connection);
+        this.unreadyProjects.delete(id);
+      } finally {
+        this.connecting.delete(connection);
+      }
+
+      await this.change((s) => {
+        this.assertOpen();
+        signal?.throwIfAborted();
+        check?.(s);
+        const item = s.projects.find((p) => p.id === id);
+        item.connectionStatus = "connected";
+        item.lastError = null;
+        if (
+          item.status !== "active" ||
+          item.introductionEstablished ||
+          s.messages.some(
+            (m) => m.projectId === id && m.kind === "introduction",
+          )
+        )
+          return;
+        if (
+          s.messages.some(
+            (m) =>
+              m.projectId === id &&
+              m.direction === "outbound" &&
+              m.status === "sent",
+          )
+        ) {
+          item.introductionEstablished = true;
+          return;
+        }
+        s.messages.push({
+          id: randomUUID(),
+          projectId: id,
+          direction: "outbound",
+          kind: "introduction",
+          purpose: "introduction",
+          urgency: "normal",
+          text: `我是 ${item.name} 的项目负责人，已接入飞书；正在整理现状和下一步。`,
+          status: "queued",
+          createdAt: this.clock(),
+        });
+      });
+    } catch (error) {
+      this.connections.delete(id);
+      this.unreadyProjects.add(id);
+      // A stop or cancellation may win while invalidation is queued.
+      if (previous && this.connecting.delete(previous))
+        await Promise.resolve()
+          .then(() => previous.close())
+          .catch(() => {});
+      if (connection)
+        await Promise.resolve()
+          .then(() => connection.close())
+          .catch(() => {});
+      // Cancellation/source revocation has its own retained-resource receipts.
+      // Never write after stop or replace those receipts with a connection fault.
+      if (
+        !this.closed &&
+        !signal?.aborted &&
+        error?.code !== "ONBOARDING_SOURCE_INACTIVE"
+      )
+        await this.markError(id, "无法恢复连接，请检查凭证与项目目录。");
+      throw error;
+    }
     // A slow owner terminal must not delay the first greeting.
     signal?.throwIfAborted();
     check?.();
