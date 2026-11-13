@@ -6420,3 +6420,164 @@ for (const failures of [1, 2])
     assert.equal(f.prompts.length, 1);
     assert.equal(f.sent.length, 0);
   });
+async function operatorSelectionFixture(t) {
+  const f = await fixture(t),
+    old = await setChild(f, "pi");
+  const resumed = { ...old, id: "resumed-pi", terminalHandle: "resumed-pi" };
+  f.runtime.orca.targets = async () => [old, resumed];
+  await f.store.transact((s) => {
+    Object.assign(s.projects[0], {
+      allowedChatIds: ["group-a", "group-b"],
+      chatTargets: { "group-a": old.id, "group-b": old.id, dm: old.id },
+    });
+  });
+  return { ...f, old, resumed };
+}
+
+test("operator default-target chatId selects only that enabled group and preserves accepted origins", async (t) => {
+  const f = await operatorSelectionFixture(t);
+  await f.runtime.incoming("p1", {
+    ...chatEvent("prior-selection-task", "fake task", "group-a"),
+    chatType: "group",
+    mentionedBot: true,
+  });
+  const before = f.store.snapshot(),
+    sent = f.sent.length,
+    prompts = f.prompts.length;
+  assert.equal(
+    before.deliveries.at(-1).target.terminalHandle,
+    f.old.terminalHandle,
+  );
+  const result = await f.runtime.agentAction("p1", {
+    action: "default-target",
+    chatId: "group-a",
+    targetId: f.resumed.id,
+  });
+  const after = f.store.snapshot(),
+    p = after.projects[0];
+  assert.equal(result.target.terminalHandle, f.resumed.terminalHandle);
+  assert.deepEqual(p.chatTargets, {
+    "group-a": f.resumed.id,
+    "group-b": f.old.id,
+    dm: f.old.id,
+  });
+  assert.equal(p.defaultTarget, before.projects[0].defaultTarget);
+  assert.equal(
+    f.runtime.selectedTarget(p, "dm").terminalHandle,
+    f.old.terminalHandle,
+  );
+  assert.deepEqual(after.deliveries, before.deliveries);
+  assert.deepEqual(after.messages, before.messages);
+  assert.deepEqual(after.decisions, before.decisions);
+  assert.equal(f.sent.length, sent);
+  assert.equal(f.prompts.length, prompts);
+});
+
+test("operator default-target without chatId retains project default semantics", async (t) => {
+  const f = await operatorSelectionFixture(t),
+    before = f.store.snapshot();
+  await f.runtime.agentAction("p1", {
+    action: "default-target",
+    targetId: f.resumed.id,
+  });
+  assert.equal(f.runtime.project("p1").defaultTarget, f.resumed.id);
+  assert.deepEqual(
+    f.runtime.project("p1").chatTargets,
+    before.projects[0].chatTargets,
+  );
+});
+
+test("operator default-target rejects unknown or malformed group destinations before discovery", async (t) => {
+  const f = await operatorSelectionFixture(t),
+    before = f.store.snapshot();
+  let discoveries = 0;
+  f.runtime.orca.targets = async () => {
+    discoveries++;
+    return [f.resumed];
+  };
+  for (const chatId of ["unknown", "dm", "", null, 12])
+    await assert.rejects(
+      f.runtime.agentAction("p1", {
+        action: "default-target",
+        chatId,
+        targetId: f.resumed.id,
+      }),
+    );
+  assert.equal(discoveries, 0);
+  assert.deepEqual(f.store.snapshot(), before);
+});
+
+test("operator default-target rechecks current authority after discovery and inside mutation", async (t) => {
+  for (const kind of [
+    "revoked",
+    "paused",
+    "owner",
+    "binding",
+    "closed",
+    "mutation-revoked",
+  ])
+    await t.test(kind, async (t) => {
+      const f = await operatorSelectionFixture(t);
+      const invalidate = () =>
+        f.store.transact((s) => {
+          const p = s.projects[0];
+          if (kind.includes("revoked")) p.allowedChatIds = [];
+          if (kind === "paused") p.status = "paused";
+          if (kind === "owner") p.ownerId = "fake-new-owner";
+          if (kind === "binding") p.worktreeId = "foreign::workspace";
+        });
+      if (kind === "mutation-revoked") {
+        const change = f.runtime.change.bind(f.runtime);
+        f.runtime.change = async (fn) => {
+          await invalidate();
+          return change(fn);
+        };
+      } else
+        f.runtime.orca.targets = async () => {
+          if (kind === "closed") f.runtime.closed = true;
+          else await invalidate();
+          return [f.resumed];
+        };
+      await assert.rejects(
+        f.runtime.agentAction("p1", {
+          action: "default-target",
+          chatId: "group-a",
+          targetId: f.resumed.id,
+        }),
+      );
+      assert.equal(f.runtime.project("p1").chatTargets["group-a"], f.old.id);
+      assert.equal(f.runtime.project("p1").defaultTarget, f.old.id);
+    });
+});
+
+test("operator default-target refuses absent or changed fresh target and cannot retarget private aliases", async (t) => {
+  for (const kind of ["missing", "disappeared", "changed", "shared-id"])
+    await t.test(kind, async (t) => {
+      const f = await operatorSelectionFixture(t),
+        before = f.store.snapshot();
+      let calls = 0;
+      f.runtime.orca.targets = async () => {
+        calls++;
+        if (kind === "missing" || (kind === "disappeared" && calls > 1))
+          return [];
+        if (kind === "shared-id")
+          return [{ ...f.old, terminalHandle: "different-session" }];
+        return [
+          {
+            ...f.resumed,
+            ...(kind === "changed" && calls > 1
+              ? { workspacePath: "/foreign", terminalHandle: "mismatch" }
+              : {}),
+          },
+        ];
+      };
+      await assert.rejects(
+        f.runtime.agentAction("p1", {
+          action: "default-target",
+          chatId: "group-a",
+          targetId: kind === "shared-id" ? f.old.id : f.resumed.id,
+        }),
+      );
+      assert.deepEqual(f.store.snapshot(), before);
+    });
+});

@@ -1781,15 +1781,60 @@ export class Runtime {
       return this.store.snapshot().messages.find((m) => m.id === message.id);
     }
     if (input.action === "default-target") {
+      const chatId = input.chatId;
+      const assertSelectionAuthority = (current) => {
+        this.assertOpen();
+        if (!current || current.status !== "active")
+          throw new Error("项目已暂停或归档。");
+        if (
+          !this.sameTarget(p, current) ||
+          p.ownerId !== current.ownerId ||
+          p.appId !== current.appId
+        )
+          throw new Error("项目绑定或 owner 已变化，请重新发现目标。");
+        // Same explicit-destination policy as agentAction send. No synthetic
+        // inbound/card event can confer authority to change a chat selection.
+        if (
+          chatId !== undefined &&
+          (typeof chatId !== "string" ||
+            !current.allowedChatIds.includes(chatId))
+        )
+          throw new Error("只能选择本项目已启用的群。");
+      };
+      assertSelectionAuthority(p);
       const targets = await this.orca.targets(p),
-        target = targets.find((t) => t.id === input.targetId);
+        discovered = targets.find((t) => t.id === input.targetId);
+      const target = discovered && clean(discovered);
       if (!target) throw new Error("目标不属于本项目或已不可用。");
+      const current = this.project(id);
+      assertSelectionAuthority(current);
+      const fresh = (await this.orca.targets(current)).find(
+        (t) => t.id === target.id,
+      );
+      if (!fresh || !this.sameTarget(target, fresh))
+        throw new Error("目标已变化或不可用，请重新发现；不会改发其他会话。");
       await this.change((s) => {
         const item = s.projects.find((x) => x.id === id);
+        assertSelectionAuthority(item);
+        const existing = item.targets?.find((t) => t.id === target.id);
+        // Group-only selection must not replace a shared ID's physical target
+        // and thereby retarget a private/default or another chat's selection.
+        if (
+          chatId !== undefined &&
+          existing &&
+          !this.sameTarget(existing, target)
+        )
+          throw new Error("目标 ID 的会话身份已变化，请重新发现目标。");
         item.targets ??= [];
-        item.targets = item.targets.filter((t) => t.id !== target.id);
-        item.targets.push(target);
-        item.defaultTarget = this.canonicalTargetId(p, target);
+        if (chatId === undefined) {
+          item.targets = item.targets.filter((t) => t.id !== target.id);
+          item.targets.push(target);
+          item.defaultTarget = this.canonicalTargetId(item, target);
+        } else {
+          if (!existing) item.targets.push(target);
+          item.chatTargets ??= {};
+          item.chatTargets[chatId] = this.canonicalTargetId(item, target);
+        }
       });
       return { target };
     }

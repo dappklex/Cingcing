@@ -56,10 +56,12 @@ JSON
 | 单次检查     | `{"action":"schedule","afterMinutes":60}`                                                                                                                                     | 设置下一次检查时间                                                           |
 | 取消卡片     | `{"action":"resolve","decisionId":"<decision-id>","status":"cancelled"}`                                                                                                      | 也支持 superseded                                                            |
 | 评论回复     | `{"action":"reply-comment","commentEventId":"<comment-event-id>","text":"回复"}`                                                                                              | 仅本项目已接入的评论来源                                                     |
-| 默认对象     | `{"action":"default-target","targetId":"<project-target-id>"}`                                                                                                                | 只允许本项目可用对象；不能猜测 ID                                            |
+| 默认对象     | `{"action":"default-target","targetId":"<project-target-id>","chatId":"<enabled-group-id>"}`                                                                                  | chatId 可选；指定时只切换该启用群，省略时设置项目默认对象；不能猜测目标 ID   |
 | 新建项目     | `{"action":"create-project","name":"新项目","brief":"目标"}`                                                                                                                  | 仅用户明确要求时调用；需后续新应用授权                                       |
 
 策略的 check/report/remind 分钟数为 5–43200，snooze 为 0–43200，schedule 为 5–43200。上传只允许当前项目及已识别子工作区的文件，拒绝凭证等敏感文件；取得消息回执后才标记发送成功。
+
+操作员明确重选群会话时，沿用上面的 CLI 和本项目连接文件，将 stdin JSON 换成 `{"action":"default-target","targetId":"<实时发现的本项目对象ID>","chatId":"<已启用群ID>"}`。例如 Pi 恢复会话后，应先取得当前可用对象 ID，再显式选择；目标已消失、身份变化、项目暂停或群被撤权都会拒绝。指定 `chatId` 不改变私聊、项目默认对象或其他群，也不重放任务或改写过去交付的来源。这是操作员选择，不是自动接管原会话或新的上下文执行器。
 
 ## 最终回复与限制
 
