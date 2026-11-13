@@ -379,23 +379,49 @@ export class Runtime {
     // Protect credentials even if a plain folder becomes a repository later.
     await writeFile(ignore, "*\n", { mode: 0o600 });
     // Existing repositories must also retain their local Git exclusion.
+    let gitPath;
     try {
-      let gitPath;
+      const { stdout } = await execute(
+        "git",
+        ["rev-parse", "--git-path", "info/exclude"],
+        {
+          cwd: p.workspacePath,
+          shell: false,
+          env: { ...process.env, LC_ALL: "C" },
+        },
+      );
+      gitPath = stdout.trim();
+    } catch (error) {
+      if (!(await isPlainFolder(error, p.workspacePath)))
+        throw new Error("无法为连接凭证设置 Git 排除规则。");
+    }
+    if (gitPath !== undefined) {
+      let tracked;
       try {
+        // Ignore rules do not protect files already in this worktree's index.
+        // A successful empty result means untracked; every Git error must block.
         const { stdout } = await execute(
           "git",
-          ["rev-parse", "--git-path", "info/exclude"],
+          [
+            "--literal-pathspecs",
+            "ls-files",
+            "--cached",
+            "-z",
+            "--",
+            ".cingcing/connection.json",
+          ],
           {
             cwd: p.workspacePath,
             shell: false,
             env: { ...process.env, LC_ALL: "C" },
           },
         );
-        gitPath = stdout.trim();
-      } catch (error) {
-        if (!(await isPlainFolder(error, p.workspacePath))) throw error;
+        tracked = stdout.length > 0;
+      } catch {
+        throw new Error("无法检查连接凭证的 Git 跟踪状态。");
       }
-      if (gitPath !== undefined) {
+      if (tracked) throw new Error("连接凭证已被 Git 跟踪，拒绝写入。");
+      try {
         const path = gitPath.startsWith("/")
           ? gitPath
           : join(p.workspacePath, gitPath);
@@ -409,9 +435,9 @@ export class Runtime {
         // Unanchored to cover folder workspaces nested inside a repository.
         if (!existing.split("\n").includes(".cingcing/"))
           await writeFile(path, existing + "\n.cingcing/\n");
+      } catch {
+        throw new Error("无法为连接凭证设置 Git 排除规则。");
       }
-    } catch {
-      throw new Error("无法为连接凭证设置 Git 排除规则。");
     }
     await writeFile(
       file,
