@@ -232,3 +232,51 @@ test("body end, malformed JSON, streaming overflow, client reset and shutdown re
   }
   assert.equal(f.reads, 1);
 });
+
+test("deadline closes a pipelined response socket even after end has buffered its body", async (t) => {
+  const f = await fixture(t);
+  f.store.read = () => {
+    calls++;
+    return { body: "x" + "\t".repeat(199000) };
+  };
+  let calls = 0;
+  const url = new URL(f.service.endpoint);
+  const token = f.service.grant({
+    projectId: "fake",
+    channelId: "fake",
+    agentId: "fake",
+  });
+  const socket = connect({ host: "127.0.0.1", port: Number(url.port) });
+  socket.on("error", () => {});
+  t.after(() => socket.destroy());
+  const closing = new Promise((resolve) => socket.once("close", resolve));
+  await new Promise((resolve, reject) => {
+    socket.once("connect", resolve);
+    socket.once("error", reject);
+  });
+  socket.pause();
+  const packet = `POST /mcp HTTP/1.1\r\nHost: ${url.host}\r\nAuthorization: Bearer ${token}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: ${Buffer.byteLength(rpcBody)}\r\n\r\n${rpcBody}`;
+  socket.write(packet.repeat(32));
+  await delay(5700);
+  socket.write(packet, () => {});
+  await delay(100);
+  assert.ok(
+    calls <= 32,
+    "a new request ran on the expired backpressured socket",
+  );
+  socket.on("data", () => {});
+  socket.resume();
+  assert.equal(
+    await Promise.race([
+      closing.then(() => true),
+      delay(2500).then(() => false),
+    ]),
+    true,
+    "expired buffered response socket did not close",
+  );
+  assert.equal(
+    (await f.complete()).status,
+    200,
+    "closing buffered responses leaked capacity",
+  );
+});

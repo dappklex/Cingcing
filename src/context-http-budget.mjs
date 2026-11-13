@@ -6,20 +6,21 @@ export function createContextHttpBudget() {
   const active = new Set();
   let closed = false;
   function end(req, res, status, body, forceClose = false) {
-    if (res.destroyed || res.writableEnded) return;
     const close = forceClose || !req.complete;
+    if (close) {
+      // end() only queues bytes: an ended response can still be blocked before
+      // finish. Termination must not depend on whether new headers/body can be
+      // written, or an expired response would retain its socket and buffers.
+      const socket = req.socket;
+      setImmediate(() => socket.destroy());
+    }
+    if (res.destroyed || res.writableEnded || res.headersSent) return;
     res.writeHead(status, {
       "content-type": "application/json",
       "cache-control": "no-store",
       ...(close ? { connection: "close" } : {}),
     });
     res.end(JSON.stringify(body));
-    if (close) {
-      // Flush the small error if possible, but never wait for an uncooperative
-      // reader/body. Closing the socket also terminates a pending body iterator.
-      const socket = req.socket;
-      setImmediate(() => socket.destroy());
-    }
   }
   return {
     admit(req, res) {

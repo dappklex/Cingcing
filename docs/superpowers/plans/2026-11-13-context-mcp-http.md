@@ -37,3 +37,14 @@ Independent review showed the original 32-request/five-second adapter budget beg
 The wall-clock guard starts when Node emits `request` after parsing headers, not at TCP accept. Pre-header connections still use Node's existing parser limits/timeouts; this is not a TCP connection limit. JavaScript timers cannot preempt a blocked event loop or synchronous SQLite; elapsed-time checks prevent such delayed results being returned as success once control resumes. Timeout/early rejection sends a small fixed error when possible, then closes the socket; delivery of the error body to an unresponsive client is not guaranteed. A normal response releases its lease on server-side `finish`, not remote acknowledgement.
 
 Follow-up evidence: the final five new tests run against an isolated `bcc0cb6` archive produce four expected failures and one passing cleanup control (`/tmp/cingcing-mcp-body-clean-red.log`); the fixed HTTP/SDK/body/process/dist focus is 29/29 and full suite 619/619 with zero skips (`/tmp/cingcing-mcp-body-focused.log`, `/tmp/cingcing-mcp-body-full.log`), plus check/build/format/diff checks. The 33 partial + 34 complete reproduction verifies rejection before parsing, all partial sockets closed by the 5.6-second check, no late tool execution and capacity reuse. Additional tests cover three seconds of body receipt plus a backend stall sharing the original five-second deadline, chunked overflow, normal/malformed end, client reset, cross-route capacity and shutdown. All credentials, transport data and storage are synthetic or temporary; no live provider/configuration/runtime/lifecycle change is included.
+
+## Response backpressure correction
+
+An ended response can still be unfinished when its bytes are queued behind a
+non-reading socket. Deadline/shutdown termination now schedules forced socket
+closure independently of whether headers or another body can still be written.
+The request lease cannot expire while its blocked socket remains reusable.
+A real Node loopback regression pipelines 32 legal MCP responses, stops reading
+past the deadline, and verifies closure plus capacity recovery; it failed before
+the correction and passed afterward. This bounds local unfinished responses;
+normal `finish` still does not prove a remote recipient consumed the response.
