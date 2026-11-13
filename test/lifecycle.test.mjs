@@ -1304,3 +1304,330 @@ test("cancellation during connection setup does not leave an unobserved readines
   assert.equal(f.calls.agent, 0);
   assert.equal(f.store.snapshot().projects[0].status, "paused");
 });
+
+async function addOnboardingSource(f) {
+  await f.store.transact((s) =>
+    s.projects.push(
+      createProject({
+        ...existing,
+        id: "source",
+        name: "Source",
+        workspacePath: join(f.dir, "source"),
+        worktreeId: "SOURCE_W",
+        terminalHandle: "SOURCE_T",
+        appId: "SOURCE_APP",
+        ownerId: "SOURCE_OWNER",
+      }),
+    ),
+  );
+}
+
+async function settlesBeforeRelease(work, release) {
+  let timer;
+  const prompt = await Promise.race([
+    work.then(() => true),
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(false), 100);
+    }),
+  ]);
+  clearTimeout(timer);
+  await release();
+  await work;
+  return prompt;
+}
+
+for (const stop of ["cancel", "close"]) {
+  test(`onboarding ${stop} ends stalled notification wait without continuing bind`, async (t) => {
+    let onUrl;
+    const registration = deferred(),
+      notification = deferred(),
+      entered = deferred();
+    const f = await ownedLifecycleFixture(t, async (options) => {
+      onUrl = options.onUrl;
+      return registration.promise;
+    });
+    await addOnboardingSource(f);
+    f.runtime.agentAction = async () => {
+      entered.resolve();
+      return notification.promise;
+    };
+    const { id } = await f.lifecycle.start({
+      ...f.input,
+      sourceProjectId: "source",
+    });
+    await eventually(() => typeof onUrl === "function");
+    const published = onUrl("https://open.feishu.cn/fake-authorize");
+    await entered.promise;
+    registration.resolve(credentials);
+    await eventually(
+      () =>
+        f.store.snapshot().onboardings[0].registration?.credentialStatus ===
+        "saved",
+    );
+    // Let run reach the notification aggregation before requesting shutdown.
+    await new Promise((resolve) => setImmediate(resolve));
+    const stopping =
+      stop === "close" ? f.lifecycle.close() : f.lifecycle.cancel(id);
+    const prompt = await settlesBeforeRelease(stopping, () =>
+      notification.reject(new Error("FAKE_LATE_NOTIFICATION")),
+    );
+    await published;
+    await f.runtime.tail;
+    assert.equal(
+      prompt,
+      true,
+      "cancel/close stayed blocked on notification delivery",
+    );
+    assert.equal(
+      f.store.snapshot().projects.some((p) => p.id === id),
+      false,
+    );
+    assert.equal(f.calls.agent, 0);
+    assert.equal(f.store.snapshot().onboardings[0].status, "cancelled");
+    assert.equal(f.store.snapshot().onboardings[0].warning, undefined);
+  });
+
+  test(`onboarding ${stop} ends stalled saved-secret read and ignores late secret`, async (t) => {
+    const f = await ownedLifecycleFixture(t),
+      gate = deferred(),
+      entered = deferred();
+    const get = f.runtime.secrets.get;
+    f.runtime.secrets.get = async (key) => {
+      if (key.startsWith("onboarding-app:")) {
+        entered.resolve();
+        await gate.promise;
+      }
+      return get(key);
+    };
+    const { id } = await f.lifecycle.start(f.input);
+    await entered.promise;
+    const stopping =
+      stop === "close" ? f.lifecycle.close() : f.lifecycle.cancel(id);
+    let before, disk;
+    const prompt = await settlesBeforeRelease(stopping, async () => {
+      if (stop === "close") await f.runtime.close();
+      before = f.store.snapshot();
+      disk = await readFile(f.store.file, "utf8");
+      gate.resolve();
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    await f.store.drain();
+    assert.equal(
+      prompt,
+      true,
+      "cancel/close stayed blocked on saved-secret read",
+    );
+    assert.deepEqual(
+      f.store.snapshot(),
+      before,
+      "late secret read mutated JSON",
+    );
+    assert.equal(
+      await readFile(f.store.file, "utf8"),
+      disk,
+      "late secret read wrote closed JSON",
+    );
+    assert.equal(
+      f.store.snapshot().projects.some((p) => p.id === id),
+      false,
+    );
+    assert.equal(f.calls.agent, 0);
+    assert.equal(f.calls.chat, 0);
+  });
+}
+
+for (const state of ["active", "paused", "archived", "missing"]) {
+  test(`queued onboarding bind uses current ${state} source authorization`, async (t) => {
+    const f = await ownedLifecycleFixture(t),
+      gate = deferred(),
+      entered = deferred(),
+      queued = deferred();
+    await addOnboardingSource(f);
+    const busy = f.runtime.serial(async () => {
+      entered.resolve();
+      await gate.promise;
+    });
+    await entered.promise;
+    const changed = f.runtime.serial(() =>
+      f.runtime.change((s) => {
+        if (state === "missing")
+          s.projects = s.projects.filter((p) => p.id !== "source");
+        else s.projects.find((p) => p.id === "source").status = state;
+      }),
+    );
+    const bind = f.runtime.bind.bind(f.runtime);
+    f.runtime.bind = (...args) => {
+      queued.resolve();
+      return bind(...args);
+    };
+    const { id } = await f.lifecycle.start({
+      ...f.input,
+      sourceProjectId: "source",
+    });
+    await queued.promise;
+    gate.resolve();
+    await busy;
+    await changed;
+    await f.lifecycle.jobs.get(id);
+    await f.runtime.tail;
+    assert.equal(
+      f.store.snapshot().projects.some((p) => p.id === id),
+      state === "active",
+    );
+    assert.equal(f.calls.agent, state === "active" ? 1 : 0);
+    assert.equal(f.calls.chat, state === "active" ? 1 : 0);
+    if (state !== "active") {
+      assert.equal(f.secrets.has(`app:${id}`), false);
+      assert.equal(
+        f.secrets.get(`onboarding-app:${id}`),
+        credentials.appSecret,
+      );
+    }
+  });
+}
+
+for (const boundary of [
+  "credential-save",
+  "connect",
+  "greeting-claim",
+  "bootstrap-claim",
+]) {
+  test(`onboarding source pause at ${boundary} stops subsequent side effects`, async (t) => {
+    const f = await ownedLifecycleFixture(t);
+    await addOnboardingSource(f);
+    const pause = () =>
+      f.store.transact((s) => {
+        s.projects.find((p) => p.id === "source").status = "paused";
+      });
+    if (boundary === "credential-save") {
+      const set = f.runtime.secrets.set;
+      f.runtime.secrets.set = async (key, value) => {
+        await set(key, value);
+        if (key.startsWith("app:")) await pause();
+      };
+    } else if (boundary === "connect") {
+      const factory = f.runtime.connectionFactory;
+      f.runtime.connectionFactory = (...args) => ({
+        ...factory(...args),
+        connect: pause,
+      });
+    } else {
+      const change = f.runtime.change.bind(f.runtime);
+      let paused = false;
+      f.runtime.change = async (fn) => {
+        const result = await change(fn);
+        const s = f.store.snapshot();
+        const claimed =
+          boundary === "greeting-claim"
+            ? s.messages.some(
+                (m) => m.kind === "introduction" && m.status === "sending",
+              )
+            : s.deliveries.some(
+                (d) => d.kind === "bootstrap" && d.status === "sending",
+              );
+        if (!paused && claimed) {
+          paused = true;
+          await pause();
+        }
+        return result;
+      };
+    }
+    const { id } = await f.lifecycle.start({
+      ...f.input,
+      sourceProjectId: "source",
+    });
+    await f.lifecycle.jobs.get(id);
+    await f.runtime.tail;
+    assert.equal(f.calls.agent, 0);
+    assert.equal(f.calls.chat, boundary === "bootstrap-claim" ? 1 : 0);
+    const project = f.store.snapshot().projects.find((p) => p.id === id);
+    assert.equal(
+      project?.status,
+      boundary === "credential-save" ? undefined : "paused",
+    );
+    assert.equal(f.secrets.get(`onboarding-app:${id}`), credentials.appSecret);
+  });
+}
+
+for (const submitted of ["greeting", "bootstrap"]) {
+  test(`source revocation retains an already submitted ${submitted} receipt`, async (t) => {
+    const f = await ownedLifecycleFixture(t);
+    await addOnboardingSource(f);
+    const pause = () =>
+      f.store.transact((s) => {
+        s.projects.find((p) => p.id === "source").status = "paused";
+      });
+    if (submitted === "greeting") {
+      const factory = f.runtime.connectionFactory;
+      f.runtime.connectionFactory = (...args) => ({
+        ...factory(...args),
+        sendText: async () => {
+          f.calls.chat++;
+          await pause();
+          return { messageId: "FAKE_CONFIRMED_GREETING" };
+        },
+      });
+    } else {
+      f.runtime.orca.send = async () => {
+        f.calls.agent++;
+        await pause();
+        return { status: "input_accepted" };
+      };
+    }
+    const { id } = await f.lifecycle.start({
+      ...f.input,
+      sourceProjectId: "source",
+    });
+    await f.lifecycle.jobs.get(id);
+    await f.runtime.tail;
+    const s = f.store.snapshot();
+    assert.equal(s.projects.find((p) => p.id === id).status, "paused");
+    assert.equal(f.calls.chat, 1);
+    assert.equal(f.calls.agent, submitted === "bootstrap" ? 1 : 0);
+    assert.equal(
+      s.messages.find((m) => m.kind === "introduction").status,
+      "sent",
+    );
+    if (submitted === "bootstrap")
+      assert.equal(
+        s.deliveries.find((d) => d.kind === "bootstrap").status,
+        "input_accepted",
+      );
+  });
+}
+
+test("completed onboarding does not keep source guards on later connection health", async (t) => {
+  const f = await ownedLifecycleFixture(t);
+  await addOnboardingSource(f);
+  const factory = f.runtime.connectionFactory;
+  let onHealth;
+  f.runtime.connectionFactory = (options) => {
+    onHealth = options.onHealth;
+    return factory(options);
+  };
+  const { id } = await f.lifecycle.start({
+    ...f.input,
+    sourceProjectId: "source",
+  });
+  await f.lifecycle.jobs.get(id);
+  await f.runtime.setStatus("source", "paused");
+  await onHealth({ status: "reconnecting" });
+  assert.equal(f.runtime.project(id).connectionStatus, "reconnecting");
+  assert.equal(f.runtime.project(id).status, "active");
+});
+
+test("saved-secret rejection is observed when its read synchronously cancels onboarding", async (t) => {
+  const f = await ownedLifecycleFixture(t);
+  f.runtime.secrets.get = (key) => {
+    const id = key.slice("onboarding-app:".length);
+    f.lifecycle.controllers.get(id).abort();
+    return Promise.reject(new Error("FAKE_SECRET_READ_REJECTED"));
+  };
+  const { id } = await f.lifecycle.start(f.input);
+  await f.lifecycle.jobs.get(id);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(f.store.snapshot().onboardings[0].status, "cancelled");
+  assert.equal(f.store.snapshot().projects.length, 0);
+  assert.equal(f.calls.chat, 0);
+  assert.equal(f.calls.agent, 0);
+});

@@ -417,6 +417,10 @@ export class Lifecycle {
   // Racing abort permits shutdown even if an SDK fails to observe its signal.
   // Late completion may checkpoint confirmed resources, but never continues work.
   async wait(promise, signal) {
+    // The operation may already be running when cancellation wins this race.
+    // Always observe its rejection, including an already-aborted signal.
+    const observed = Promise.resolve(promise);
+    observed.catch(() => {});
     signal.throwIfAborted();
     let listener;
     const aborted = new Promise((_, reject) => {
@@ -424,7 +428,7 @@ export class Lifecycle {
       signal.addEventListener("abort", listener, { once: true });
     });
     try {
-      return await Promise.race([promise, aborted]);
+      return await Promise.race([observed, aborted]);
     } finally {
       signal.removeEventListener("abort", listener);
     }
@@ -490,7 +494,7 @@ export class Lifecycle {
       registration.catch(() => {});
       const credentials = await this.wait(registration, signal);
       clearTimeout(timer);
-      await Promise.all(notifications);
+      await this.wait(Promise.all(notifications), signal);
       signal.throwIfAborted();
       this.assertSource(row.sourceProjectId);
       if (credentials?.brand !== "feishu")
@@ -542,8 +546,9 @@ export class Lifecycle {
       this.assertSource(row.sourceProjectId);
       phase = "binding";
       await this.update(row.id, { phase });
-      const appSecret = await this.runtime.secrets.get(
-        credentials.credentialRef,
+      const appSecret = await this.wait(
+        this.runtime.secrets.get(credentials.credentialRef),
+        signal,
       );
       required(appSecret, "saved appSecret", 512);
       signal.throwIfAborted();
@@ -560,7 +565,7 @@ export class Lifecycle {
           appSecret,
           ownerId: credentials.ownerId,
         },
-        { signal },
+        { signal, sourceProjectId: row.sourceProjectId },
       );
       bindingWork.catch(() => {});
       const project = await this.wait(bindingWork, signal);

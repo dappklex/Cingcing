@@ -233,9 +233,10 @@ export class Runtime {
       await this.flushNow();
     });
   }
-  async connectNow(id, { signal } = {}) {
+  async connectNow(id, { signal, check } = {}) {
     this.assertOpen();
     signal?.throwIfAborted();
+    check?.();
     this.unreadyProjects.add(id);
     const p = this.project(id);
     await this.connections.get(id)?.close();
@@ -243,6 +244,7 @@ export class Runtime {
     const appSecret = await this.secrets.get(`app:${id}`);
     this.assertOpen();
     signal?.throwIfAborted();
+    check?.();
     if (!appSecret) throw new Error("缺少飞书凭证。");
     const connection = this.connectionFactory({
       appId: p.appId,
@@ -280,6 +282,7 @@ export class Runtime {
     const connecting = Promise.resolve().then(() => {
       this.assertOpen();
       signal?.throwIfAborted();
+      check?.();
       return connection.connect();
     });
     // A transport may ignore close while establishing its socket. Dispose it again
@@ -304,6 +307,7 @@ export class Runtime {
       );
       this.assertOpen();
       signal?.throwIfAborted();
+      check?.();
       this.connections.set(id, connection);
       this.unreadyProjects.delete(id);
     } catch (error) {
@@ -315,6 +319,7 @@ export class Runtime {
 
     await this.change((s) => {
       signal?.throwIfAborted();
+      check?.(s);
       const item = s.projects.find((p) => p.id === id);
       item.connectionStatus = "connected";
       item.lastError = null;
@@ -349,18 +354,37 @@ export class Runtime {
     });
     // A slow owner terminal must not delay the first greeting.
     signal?.throwIfAborted();
-    await this.flushMessagesNow({ signal, projectId: signal ? id : undefined });
-    signal?.throwIfAborted();
-  }
-  async bind(input, { signal } = {}) {
-    return this.serial(() => {
-      signal?.throwIfAborted();
-      return this.bindNow(input, { signal });
+    check?.();
+    await this.flushMessagesNow({
+      signal,
+      check,
+      projectId: signal || check ? id : undefined,
     });
-  }
-  async bindNow(input, { signal } = {}) {
-    this.assertOpen();
     signal?.throwIfAborted();
+    check?.();
+  }
+  async bind(input, { signal, sourceProjectId } = {}) {
+    return this.serial(() => this.bindNow(input, { signal, sourceProjectId }));
+  }
+  async bindNow(input, { signal, sourceProjectId } = {}) {
+    // Authorization is execution-time state, not admission-time evidence. Keep
+    // the source outside persisted project input and check each initialization
+    // boundary; already-submitted side effects retain their actual receipts.
+    const check = (state = this.store.snapshot()) => {
+      this.assertOpen();
+      signal?.throwIfAborted();
+      if (
+        sourceProjectId &&
+        !state.projects.some(
+          (p) => p.id === sourceProjectId && p.status === "active",
+        )
+      )
+        throw Object.assign(new Error("Source project is no longer active"), {
+          code: "ONBOARDING_SOURCE_INACTIVE",
+        });
+    };
+    check();
+    const initialization = { signal, ...(sourceProjectId ? { check } : {}) };
     const { appSecret, ...details } = input;
     nonempty(appSecret, "App Secret", 512);
     const p = createProject(
@@ -379,33 +403,37 @@ export class Runtime {
     )
       throw new Error("项目、工作区或机器人已绑定。");
     await this.secrets.set(`app:${p.id}`, appSecret);
-    signal?.throwIfAborted();
-    this.assertOpen();
+    check();
     const token = randomBytes(32).toString("hex");
     await this.secrets.set(`token:${p.id}`, token);
-    signal?.throwIfAborted();
-    this.assertOpen();
+    check();
     this.tokens.set(p.id, token);
     await this.change((s) => {
-      this.assertOpen();
-      signal?.throwIfAborted();
+      check(s);
       s.projects.push(p);
       const onboarding = s.onboardings?.find((row) => row.id === p.id);
       if (onboarding)
         Object.assign(onboarding, { projectId: p.id, resourcesCreated: true });
     });
     try {
-      signal?.throwIfAborted();
+      check();
       await this.writeConnection(p);
-      signal?.throwIfAborted();
-      await this.connectNow(p.id, { signal });
-      signal?.throwIfAborted();
-      await this.ensureBootstrapNow(p.id, false, { signal });
-      signal?.throwIfAborted();
-      await this.flushNow({ signal, projectId: signal ? p.id : undefined });
-      signal?.throwIfAborted();
+      check();
+      await this.connectNow(p.id, initialization);
+      check();
+      await this.ensureBootstrapNow(p.id, false, initialization);
+      check();
+      await this.flushNow({
+        ...initialization,
+        projectId: signal || sourceProjectId ? p.id : undefined,
+      });
+      check();
     } catch (error) {
-      if (signal?.aborted || this.closed) {
+      if (
+        signal?.aborted ||
+        this.closed ||
+        error?.code === "ONBOARDING_SOURCE_INACTIVE"
+      ) {
         const connection = this.connections.get(p.id);
         this.connections.delete(p.id);
         await Promise.resolve(connection?.close()).catch(() => {});
@@ -413,18 +441,20 @@ export class Runtime {
           const saved = s.projects.find((item) => item.id === p.id);
           saved.status = "paused";
           saved.connectionStatus = "offline";
+          // Submitted initialization calls persist their receipts before returning;
+          // a remaining sending claim failed its guard before submission.
           for (const d of s.deliveries)
             if (
               d.projectId === p.id &&
               d.kind === "bootstrap" &&
-              d.status === "queued"
+              ["queued", "sending"].includes(d.status)
             )
               d.status = "cancelled";
           for (const m of s.messages)
             if (
               m.projectId === p.id &&
               m.kind === "introduction" &&
-              m.status === "queued"
+              ["queued", "sending"].includes(m.status)
             )
               m.status = "cancelled";
         });
@@ -692,9 +722,10 @@ export class Runtime {
       await this.flushNow();
     });
   }
-  async ensureBootstrapNow(id, force = false, { signal } = {}) {
+  async ensureBootstrapNow(id, force = false, { signal, check } = {}) {
     this.assertOpen();
     signal?.throwIfAborted();
+    check?.();
     const p = this.project(id);
     if (p.status !== "active") return;
     const prior = this.store
@@ -703,6 +734,7 @@ export class Runtime {
     if (!force && (prior.length || p.bootstrapStatus === "delivered")) return;
     await this.change((s) => {
       signal?.throwIfAborted();
+      check?.(s);
       s.projects.find((item) => item.id === id).bootstrapStatus = "queued";
       const delivery = {
         id: randomUUID(),
@@ -2475,8 +2507,9 @@ export class Runtime {
   async flush() {
     return this.serial(() => this.flushNow());
   }
-  async flushNow({ signal, projectId } = {}) {
+  async flushNow({ signal, projectId, check } = {}) {
     if (this.closed || signal?.aborted) return;
+    check?.();
     for (const delivery of this.store
       .snapshot()
       .deliveries.filter(
@@ -2484,6 +2517,7 @@ export class Runtime {
           d.status === "queued" && (!projectId || d.projectId === projectId),
       )) {
       if (this.closed || signal?.aborted) return;
+      check?.();
       // Native answers are one-shot submissions validated against the original
       // source, never generic retry work (including records from old versions).
       if (["native-answer", "command"].includes(delivery.kind)) {
@@ -2602,6 +2636,7 @@ export class Runtime {
         return;
       }
       if (this.closed) return;
+      check?.();
       let result;
       try {
         result = await this.orca.send(
@@ -2627,7 +2662,7 @@ export class Runtime {
       });
       if (result.status === "blocked") await this.blockedNotice(p, delivery);
     }
-    await this.flushMessagesNow({ signal, projectId });
+    await this.flushMessagesNow({ signal, projectId, check });
   }
   async blockedNotice(p, delivery) {
     if (!delivery.source?.chatId) return;
@@ -2694,7 +2729,7 @@ export class Runtime {
     }
     return latest;
   }
-  async flushMessagesNow({ signal, projectId } = {}) {
+  async flushMessagesNow({ signal, projectId, check } = {}) {
     for (const message of this.store
       .snapshot()
       .messages.filter(
@@ -2704,6 +2739,7 @@ export class Runtime {
           (!projectId || m.projectId === projectId),
       )) {
       if (this.closed || signal?.aborted) return;
+      check?.();
       const p = this.project(message.projectId),
         c = this.connections.get(p.id);
       const decision = message.decisionId
@@ -2757,6 +2793,7 @@ export class Runtime {
         return;
       }
       if (this.closed) return;
+      check?.();
       try {
         let result, reusedLink;
         // Recheck the allowlist when draining delayed outbound work.
