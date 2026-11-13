@@ -191,6 +191,181 @@ test("card v2 carries immutable decision routing and plain text user content", (
   assert.ok(prompt.includes('"terminalHandle":"t"'));
   assert.ok(prompt.includes("Never interpret silence as approval"));
 });
+test("decision body preserves full long option text with matching numbered actions", () => {
+  const s = state();
+  const decision = {
+    ...s.decisions[0],
+    version: 7,
+    recommendation: "review-later",
+    options: [
+      {
+        id: "ship-now",
+        label:
+          "先完成移动端完整回归验证，再发布包含全部上下文集成的新版本（保留历史记录）",
+      },
+      {
+        id: "review-later",
+        label:
+          "Review every integration result before publishing the complete release, including the final mobile acceptance report",
+      },
+      {
+        id: "custom",
+        label: "<custom> **literal text**\n第二行保持完整 & visible",
+      },
+    ],
+  };
+  const before = structuredClone(decision);
+  const card = decisionCard(decision, s.projects[0]);
+  const bodyText = card.body.elements.filter((e) => e.tag === "div");
+  const buttons = card.body.elements
+    .find((e) => e.tag === "column_set")
+    .columns.map((column) => column.elements[0]);
+  for (const [i, option] of decision.options.entries()) {
+    assert.ok(
+      bodyText.some(
+        (e) =>
+          e.text.tag === "plain_text" &&
+          e.text.content === `${i + 1}. ${option.label}`,
+      ),
+      `full option ${i + 1} must be readable outside its button`,
+    );
+    assert.equal(buttons[i].text.content, `选项 ${i + 1}`);
+    assert.deepEqual(buttons[i].behaviors[0].value, {
+      projectId: "p",
+      decisionId: "d",
+      version: 7,
+      choice: option.id,
+    });
+  }
+  assert.ok(bodyText[0].text.content.includes("Context"));
+  assert.ok(bodyText[0].text.content.includes("Recommendation: review-later"));
+  assert.deepEqual(
+    buttons.map((b) => b.type),
+    ["default", "primary", "default"],
+  );
+  assert.deepEqual(decision, before);
+});
+test("target and session picker body distinguishes long labels without changing target IDs", () => {
+  const decision = {
+    ...state().decisions[0],
+    kind: "target-picker",
+    title: "选择对话对象",
+    context: "选择后，本聊天的后续消息发送给该会话。",
+    recommendation: undefined,
+    options: [
+      {
+        id: "term-owner",
+        label: "Cingcing / 完整项目名称与相同工作区前缀 / Codex 核心负责人会话",
+      },
+      {
+        id: "term-child",
+        label:
+          "Cingcing / 完整项目名称与相同工作区前缀 / Claude 移动卡片验证子会话",
+      },
+      {
+        id: "term-review",
+        label:
+          "Cingcing / same workspace and long shared session prefix / independent English review session",
+      },
+    ],
+  };
+  const card = decisionCard(decision, project());
+  const bodyText = card.body.elements
+    .filter((e) => e.tag === "div")
+    .map((e) => e.text.content);
+  const buttons = card.body.elements
+    .find((e) => e.tag === "column_set")
+    .columns.map((column) => column.elements[0]);
+  for (const [i, option] of decision.options.entries()) {
+    assert.ok(bodyText.includes(`${i + 1}. ${option.label}`));
+    assert.equal(buttons[i].text.content, `选项 ${i + 1}`);
+    assert.equal(buttons[i].behaviors[0].value.choice, option.id);
+  }
+});
+test("native multi-question body keeps full numbered options beside each compact select and free answer", () => {
+  const decision = {
+    ...state().decisions[0],
+    version: 4,
+    native: {
+      identity: "fake-terminal:fake-provider",
+      id: "fake-occurrence",
+      callId: "fake-call",
+      sourceRowId: "fake-row",
+      targetId: "fake-target",
+    },
+    questions: [
+      {
+        title: "请选择完整发布计划？",
+        options: [
+          "完成所有中文和英文长选项的移动端验收，再决定是否向当前工作区发布新版本",
+          "完成所有中文和英文长选项的移动端验收，再决定是否继续等待下一轮审核结果",
+        ],
+      },
+      {
+        title: "Which review session should receive the result?",
+        options: [
+          "Use the independent English review session after all integration checks have completed successfully",
+          "Use the original owner session after all integration checks have completed successfully",
+        ],
+      },
+      { title: "其他要求？", options: [] },
+    ],
+  };
+  const before = structuredClone(decision);
+  const card = decisionCard(decision, project());
+  assert.equal(card.schema, "2.0");
+  const form = card.body.elements.find((e) => e.tag === "form");
+  assert.equal(form.name, "native_answers");
+  let previousInput = -1;
+  for (const [index, question] of decision.questions.entries()) {
+    const inputIndex = form.elements.findIndex(
+      (e) => e.tag === "input" && e.name === `answer_${index}`,
+    );
+    const section = form.elements.slice(previousInput + 1, inputIndex);
+    assert.deepEqual(section[0].text, {
+      tag: "plain_text",
+      content: question.title,
+    });
+    const select = section.find((e) => e.tag === "select_static");
+    if (question.options.length) {
+      assert.equal(select.name, `choice_${index}`);
+      assert.deepEqual(select.options, [
+        { text: { tag: "plain_text", content: "选项 1" }, value: "0" },
+        { text: { tag: "plain_text", content: "选项 2" }, value: "1" },
+      ]);
+      const selectIndex = section.indexOf(select);
+      for (const [i, label] of question.options.entries())
+        assert.ok(
+          section
+            .slice(1, selectIndex)
+            .some(
+              (e) =>
+                e.tag === "div" &&
+                e.text.tag === "plain_text" &&
+                e.text.content === `${i + 1}. ${label}`,
+            ),
+          `question ${index + 1} option ${i + 1} must be readable before its select`,
+        );
+    } else assert.equal(select, undefined);
+    assert.equal(form.elements[inputIndex].required, index === 2);
+    assert.equal(form.elements[inputIndex].max_length, 1000);
+    assert.equal(
+      form.elements[inputIndex].placeholder.content,
+      "自由回答（填写后优先采用）",
+    );
+    previousInput = inputIndex;
+  }
+  const submit = form.elements.at(-1);
+  assert.equal(submit.name, "submit_answers");
+  assert.equal(submit.form_action_type, "submit");
+  assert.deepEqual(submit.behaviors, [
+    {
+      type: "callback",
+      value: { projectId: "p", decisionId: "d", version: 4 },
+    },
+  ]);
+  assert.deepEqual(decision, before);
+});
 test("quiet hours and daily budgets follow configured timezone across UTC midnight", () => {
   const s = state(),
     p = s.projects[0];
