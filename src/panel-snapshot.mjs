@@ -1,3 +1,4 @@
+import { onboardingView } from "./lifecycle.mjs";
 // The panel is a bounded display view. Store snapshots and CLI history remain complete.
 const MAX_BYTES = 750000;
 const keys = {
@@ -81,6 +82,12 @@ const keys = {
     "authorizationExpiresAt",
     "createdAt",
     "projectId",
+    "phase",
+    "resourcesCreated",
+    "resourceSummary",
+    "resourceReviewNeeded",
+    "readiness",
+    "failureCode",
   ],
 };
 const pick = (source, fields) =>
@@ -144,6 +151,10 @@ export function panelSnapshot(state, now = Date.now()) {
   const full = Object.fromEntries(
     collections.map((key) => [key, state[key] ?? []]),
   );
+  full.onboardings = full.onboardings.map((row) => ({
+    ...row,
+    ...onboardingView(row, state),
+  }));
   const counts = Object.fromEntries(
     collections.map((key) => [key, full[key].length]),
   );
@@ -213,7 +224,8 @@ export function panelSnapshot(state, now = Date.now()) {
   ))
     add("decisions", entry);
   for (const entry of newest(full.onboardings).filter(
-    ({ row }) => row.status !== "complete",
+    ({ row }) =>
+      row.status !== "complete" || row.readiness?.trial === "unverified",
   ))
     add("onboardings", entry);
   for (const entry of newest(full.deliveries).filter(({ row }) =>
