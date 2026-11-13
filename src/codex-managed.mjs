@@ -187,12 +187,58 @@ export async function openCodexSession(options) {
     )
       throw protocolError("invalid_item");
   };
+  // Retain identity/lifecycle for every observed item, independently of final
+  // text and MCP outcome storage. No plan/user/reasoning/commentary body stays here.
+  const observeItem = (item, stage) => {
+    const previous = active.observed.get(item.id);
+    if (
+      previous &&
+      (previous.type !== item.type ||
+        (previous.type === "agentMessage" &&
+          (previous.phase !== null || previous.lifecycle === "completed") &&
+          previous.phase !== item.phase))
+    )
+      throw protocolError("conflicting_item_identity");
+    if (!previous && active.observed.size >= 128)
+      throw protocolError("item_budget");
+    if (stage === "started" && previous)
+      throw protocolError("invalid_item_start");
+    if (stage === "completed" && previous?.lifecycle === "completed")
+      throw protocolError("invalid_item_completion");
+    if (
+      stage === "terminal" &&
+      item.type === "mcpToolCall" &&
+      previous?.lifecycle !== "completed"
+    )
+      throw protocolError("incomplete_tool");
+    active.observed.set(item.id, {
+      type: item.type,
+      phase: item.type === "agentMessage" ? item.phase : null,
+      lifecycle:
+        stage === "snapshot"
+          ? (previous?.lifecycle ?? "snapshot")
+          : stage === "terminal"
+            ? "completed"
+            : stage,
+    });
+  };
+  const observeDelta = (id, type) => {
+    const previous = active.observed.get(id);
+    if (
+      !previous ||
+      previous.type !== type ||
+      !["started", "streaming"].includes(previous.lifecycle)
+    )
+      throw protocolError("invalid_item_delta");
+    previous.lifecycle = "streaming";
+  };
   const checkTerminalItems = (turn) => {
     const terminalItems = new Map();
     for (const item of turn.items) {
       checkItem(item);
       if (terminalItems.has(item.id)) throw protocolError("conflicting_final");
       terminalItems.set(item.id, item);
+      observeItem(item, turn.itemsView === "full" ? "terminal" : "snapshot");
       if (item.type === "mcpToolCall") {
         const confirmed = active.calls.get(item.id),
           actual = context.call(item);
@@ -203,6 +249,13 @@ export async function openCodexSession(options) {
         )
           throw protocolError("conflicting_tool");
       }
+    }
+    for (const [id, observed] of active.observed) {
+      if (
+        (turn.itemsView === "full" && !terminalItems.has(id)) ||
+        (turn.status === "completed" && observed.lifecycle !== "completed")
+      )
+        throw protocolError("incomplete_item");
     }
     for (const call of active.calls.values()) {
       if (
@@ -336,6 +389,7 @@ export async function openCodexSession(options) {
     } else if (method === "item/agentMessage/delta") {
       if (!string(params.itemId) || typeof params.delta !== "string")
         throw protocolError("invalid_item");
+      observeDelta(params.itemId, "agentMessage");
     } else if (method === "item/mcpToolCall/progress") {
       if (
         !string(params.itemId) ||
@@ -343,15 +397,11 @@ export async function openCodexSession(options) {
         active.calls.get(params.itemId)?.status !== "inProgress"
       )
         throw protocolError("invalid_tool_progress");
+      observeDelta(params.itemId, "mcpToolCall");
     } else {
       checkItem(params.item);
       const item = params.item;
-      if (
-        item.type === "mcpToolCall"
-          ? active.items.has(item.id)
-          : active.calls.has(item.id)
-      )
-        throw protocolError("conflicting_item_identity");
+      observeItem(item, method === "item/started" ? "started" : "completed");
       if (item.type === "mcpToolCall") {
         const call = context.call(item),
           previous = active.calls.get(item.id);
@@ -541,6 +591,7 @@ export async function openCodexSession(options) {
           started: false,
           items: new Map(),
           calls: new Map(),
+          observed: new Map(),
           finalBytes: 0,
           timer: setTimeout(
             () => transport.fail("turn_timeout"),

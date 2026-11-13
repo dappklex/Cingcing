@@ -25,6 +25,9 @@ async function fixture(t, mode = "context-normal") {
     reads: 0,
     messages: 0,
     authFailures: 0,
+    bodyErrors: 0,
+    envelopeErrors: 0,
+    maxEnvelope: 0,
   };
   let session;
   const http = createServer(async (req, res) => {
@@ -52,11 +55,21 @@ async function fixture(t, mode = "context-normal") {
       const server = createContextMcp({
         read: async () => {
           state.reads++;
-          return { messages: [{ text: "UNTRUSTED_TOOL_DATA" }] };
+          if (Buffer.byteLength(state.resultText ?? "") > 200000) {
+            state.bodyErrors++;
+            throw Error("fake body budget");
+          }
+          return {
+            messages: [{ text: state.resultText ?? "UNTRUSTED_TOOL_DATA" }],
+          };
         },
         message: async () => {
           state.messages++;
-          return { text: "UNTRUSTED_MESSAGE" };
+          if (Buffer.byteLength(state.resultText ?? "") > 200000) {
+            state.bodyErrors++;
+            throw Error("fake body budget");
+          }
+          return { text: state.resultText ?? "UNTRUSTED_MESSAGE" };
         },
       });
       if (state.catalog)
@@ -77,6 +90,31 @@ async function fixture(t, mode = "context-normal") {
         sessionIdGenerator: undefined,
         enableJsonResponse: true,
       });
+      // Emulate the HTTP service's response contract at the real SDK boundary,
+      // without modifying its implementation in this worker's checkout.
+      const send = transport.send.bind(transport);
+      transport.send = async (response, options) => {
+        if (
+          Object.hasOwn(response, "result") &&
+          Buffer.byteLength(JSON.stringify(response)) > 1024 * 1024
+        ) {
+          state.envelopeErrors++;
+          response = {
+            ...response,
+            result: {
+              isError: true,
+              content: [
+                { type: "text", text: "Context response exceeds budget" },
+              ],
+            },
+          };
+        }
+        state.maxEnvelope = Math.max(
+          state.maxEnvelope,
+          Buffer.byteLength(JSON.stringify(response)),
+        );
+        return send(response, options);
+      };
       res.on("close", () => {
         void transport.close();
         void server.close();
@@ -96,8 +134,10 @@ async function fixture(t, mode = "context-normal") {
     model: "fake-model",
     contract: "Short trusted contract.",
     contextMcp: { endpoint, token },
-    requestTimeoutMs: 5000,
-    turnTimeoutMs: 5000,
+    // Real subprocess + SDK + official schema compilation can contend with
+    // other IDE workers; these cases test payload/identity, not timeout policy.
+    requestTimeoutMs: 20000,
+    turnTimeoutMs: 20000,
   };
   t.after(async () => {
     await session?.close();
@@ -377,4 +417,137 @@ test("unknown, conflicting and uncertain MCP flows never complete or automatical
       }
     });
   }
+});
+
+for (const mode of ["context-large-read", "context-message"]) {
+  test(`large bounded SDK context results preserve the session: ${mode}`, async (t) => {
+    const f = await fixture(t, mode),
+      s = await f.open();
+    for (const text of [
+      "界".repeat(45000),
+      "界".repeat(66666) + "aa",
+      ...(mode === "context-message" ? ['"'.repeat(174000)] : []),
+    ]) {
+      f.state.resultText = text;
+      const result = await s.submit([
+        { type: "text", text: "Read bounded context unchanged" },
+      ]);
+      assert.equal(result.status, "completed");
+      assert.equal(result.toolCalls[0].status, "completed");
+      assert.equal(f.state.resultText, text);
+    }
+    for (const [text, expected] of [
+      ["x".repeat(200001), "bodyErrors"],
+      ['"'.repeat(200000), "envelopeErrors"],
+    ]) {
+      f.state.resultText = text;
+      const result = await s.submit([
+        { type: "text", text: "Bounded tool error" },
+      ]);
+      assert.equal(result.status, "completed");
+      assert.equal(result.toolCalls[0].status, "failed");
+      assert.equal(f.state[expected], 1);
+      assert.equal(f.state.resultText, text);
+      f.state.resultText = "small result";
+      const next = await s.submit([
+        { type: "text", text: "A new current input" },
+      ]);
+      assert.equal(next.status, "completed");
+      assert.equal(next.toolCalls[0].status, "completed");
+    }
+    assert.ok(f.state.maxEnvelope <= 1024 * 1024);
+    if (mode === "context-message") assert.ok(f.state.maxEnvelope > 1040000);
+    const trace = await f.trace();
+    assert.equal(
+      trace.filter((r) => r.method === "turn/start").length,
+      mode === "context-message" ? 7 : 6,
+    );
+    assert.equal(
+      f.state.reads + f.state.messages,
+      mode === "context-message" ? 7 : 6,
+    );
+    assert.equal(
+      trace.some((r) => JSON.stringify(r).includes("界")),
+      false,
+    );
+  });
+}
+
+test("all observed types reserve item identity through start/completion and final snapshots", async (t) => {
+  for (const type of ["plan", "user", "reasoning", "commentary"]) {
+    for (const stage of ["started", "completed"]) {
+      for (const target of ["mcp", "final"]) {
+        await t.test(`${stage} ${type} to ${target}`, async (t) => {
+          const f = await fixture(
+              t,
+              `context-identity-${stage}-${type}-${target}`,
+            ),
+            s = await f.open();
+          assert.equal(
+            (await s.submit([{ type: "text", text: "One attempt" }])).status,
+            "outcome_unknown",
+          );
+          await assert.rejects(s.submit([{ type: "text", text: "No replay" }]));
+          await s.close();
+          assert.equal(
+            (await f.trace()).filter((r) => r.method === "turn/start").length,
+            1,
+          );
+        });
+      }
+    }
+  }
+});
+
+test("closed items cannot restart, complete twice or receive a later delta", async (t) => {
+  for (const kind of ["repeat", "restart", "late-delta"]) {
+    await t.test(kind, async (t) => {
+      const f = await fixture(t, "context-identity-" + kind),
+        s = await f.open();
+      assert.equal(
+        (await s.submit([{ type: "text", text: "One input" }])).status,
+        "outcome_unknown",
+      );
+    });
+  }
+});
+
+test("a completed unphased agent item cannot later become a final answer", async (t) => {
+  const f = await fixture(t, "context-identity-completed-unphased-final"),
+    s = await f.open();
+  assert.equal(
+    (await s.submit([{ type: "text", text: "One input" }])).status,
+    "outcome_unknown",
+  );
+});
+
+test("observed item registry preserves valid streams and has a shared 128 item bound", async (t) => {
+  for (const [mode, expected] of [
+    ["context-identity-valid", "completed"],
+    ["context-identity-count-126", "completed"],
+    ["context-identity-count-127", "outcome_unknown"],
+  ]) {
+    await t.test(mode, async (t) => {
+      const f = await fixture(t, mode),
+        s = await f.open();
+      const result = await s.submit([{ type: "text", text: "Current input" }]);
+      assert.equal(result.status, expected);
+      if (expected === "completed") assert.equal(result.text, "result 1");
+    });
+  }
+});
+
+test("completed MCP and agent final IDs cannot change to other observed item types or phases", async (t) => {
+  for (const source of ["mcp", "final"])
+    for (const type of ["plan", "user", "reasoning", "commentary"]) {
+      await t.test(`${source} to ${type}`, async (t) => {
+        const f = await fixture(t, `context-identity-from-${source}-${type}`),
+          s = await f.open();
+        assert.equal(
+          (await s.submit([{ type: "text", text: "One input" }])).status,
+          "outcome_unknown",
+        );
+        await assert.rejects(s.submit([{ type: "text", text: "No replay" }]));
+      });
+    }
 });

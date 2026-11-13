@@ -12,6 +12,16 @@ const schema = JSON.parse(
 );
 const ajv = new Ajv({ strict: false, validateFormats: false });
 ajv.addSchema(schema, "mcp");
+ajv.addSchema(
+  JSON.parse(
+    await readFile(
+      new URL("codex-0.167.0-contract.json", import.meta.url),
+      "utf8",
+    ),
+  ),
+  "items",
+);
+const validItem = ajv.compile({ $ref: "items#/definitions/ThreadItem" });
 const checks = new Map();
 export function checkContextSchema(name, value) {
   if (!checks.has(name))
@@ -134,6 +144,98 @@ export async function fakeContext(mode) {
       return response;
     },
     async turn({ notify, id }) {
+      const history = [];
+      const makeItem = (type, itemId) => {
+        if (type === "plan")
+          return { type: "plan", id: itemId, text: "fake plan" };
+        if (type === "reasoning")
+          return { type: "reasoning", id: itemId, summary: [], content: [] };
+        if (type === "user")
+          return {
+            type: "userMessage",
+            id: itemId,
+            content: [{ type: "text", text: "fake user", text_elements: [] }],
+          };
+        return {
+          type: "agentMessage",
+          id: itemId,
+          text: "fake commentary",
+          phase: type === "unphased" ? null : "commentary",
+          memoryCitation: null,
+          delivery: null,
+          questions: null,
+        };
+      };
+      const emit = (method, value) => {
+        if (!validItem(value))
+          throw Error("fake observed item schema mismatch");
+        notify(method, {
+          threadId: "owned-thread",
+          turnId: id,
+          item: value,
+          ...(method === "item/started"
+            ? { startedAtMs: 1000 }
+            : { completedAtMs: 2000 }),
+        });
+      };
+      const collision =
+        /^context-identity-(started|completed)-(plan|user|reasoning|commentary|unphased)-(mcp|final)$/.exec(
+          mode,
+        );
+      if (collision)
+        emit(
+          "item/" + collision[1],
+          makeItem(
+            collision[2],
+            collision[3] === "mcp" ? "context-" + id : "answer-" + id,
+          ),
+        );
+      if (mode === "context-identity-valid") {
+        for (const type of ["plan", "user", "reasoning", "commentary"]) {
+          const value = makeItem(type, type + "-" + id);
+          emit("item/started", value);
+          if (type === "commentary")
+            notify("item/agentMessage/delta", {
+              threadId: "owned-thread",
+              turnId: id,
+              itemId: value.id,
+              delta: "fake delta",
+            });
+          emit("item/completed", value);
+          history.push(value);
+        }
+      }
+      const count = /^context-identity-count-(\d+)$/.exec(mode);
+      if (count)
+        for (let i = 0; i < Number(count[1]); i++) {
+          const value = makeItem("plan", "plan-" + i);
+          emit("item/completed", value);
+          history.push(value);
+        }
+      if (
+        [
+          "context-identity-repeat",
+          "context-identity-restart",
+          "context-identity-late-delta",
+        ].includes(mode)
+      ) {
+        const value = makeItem("commentary", "closed-" + id);
+        emit("item/completed", value);
+        if (mode === "context-identity-late-delta")
+          notify("item/agentMessage/delta", {
+            threadId: "owned-thread",
+            turnId: id,
+            itemId: value.id,
+            delta: "late",
+          });
+        else
+          emit(
+            mode === "context-identity-repeat"
+              ? "item/completed"
+              : "item/started",
+            value,
+          );
+      }
       const item = {
         type: "mcpToolCall",
         id: "context-" + id,
@@ -153,6 +255,7 @@ export async function fakeContext(mode) {
         item.tool = "message_get";
         item.arguments = { messageId: "fake-message" };
       }
+      if (mode === "context-large-read") item.arguments = { maxBytes: 262144 };
       if (mode === "context-tool-unknown") item.tool = "write_scope";
       if (mode === "context-tool-foreign") item.server = "foreign";
       if (mode === "context-tool-scope") item.arguments = { scope: "foreign" };
@@ -200,7 +303,37 @@ export async function fakeContext(mode) {
       });
       if (mode === "context-tool-contradiction")
         item.result = { content: [], structuredContent: null, _meta: null };
-      return [item];
+      const reverse =
+        /^context-identity-from-(mcp|final)-(plan|user|reasoning|commentary)$/.exec(
+          mode,
+        );
+      if (reverse) {
+        const itemId = reverse[1] === "mcp" ? item.id : "answer-" + id;
+        if (reverse[1] === "final")
+          emit("item/completed", {
+            ...makeItem("commentary", itemId),
+            phase: "final_answer",
+            text: "result " + id.split("-").at(-1),
+          });
+        emit("item/completed", makeItem(reverse[2], itemId));
+      }
+      if (mode === "context-identity-valid") {
+        const answer = makeItem("unphased", "answer-" + id);
+        answer.text = "";
+        emit("item/started", answer);
+        notify("item/agentMessage/delta", {
+          threadId: "owned-thread",
+          turnId: id,
+          itemId: answer.id,
+          delta: "result",
+        });
+        emit("item/completed", {
+          ...answer,
+          phase: "final_answer",
+          text: "result " + id.split("-").at(-1),
+        });
+      }
+      return [...history, item];
     },
   };
 }
