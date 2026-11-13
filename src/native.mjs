@@ -167,6 +167,81 @@ function sessionAnchor(project, source) {
   };
   return sameSessionAnchor(result, result) ? result : null;
 }
+const failureOccurrence = (project, source, occurrence) =>
+  hash(
+    "native-failure-v1",
+    project.worktreeId,
+    project.workspacePath,
+    project.harness,
+    source.provider.key,
+    source.provider.id,
+    source.provider.transcriptPath,
+    occurrence,
+  );
+const stoppedWithError = (status) =>
+  status.state === "done" &&
+  !status.interrupted &&
+  !status.sessionBoundary &&
+  (!status.mainAgent ||
+    (status.mainAgent.state === "done" &&
+      [undefined, "failure"].includes(status.mainAgent.outcome)));
+function codexTerminalFault(error) {
+  if (
+    !error ||
+    typeof error !== "object" ||
+    Array.isArray(error) ||
+    !string(error.message, 256000)
+  )
+    return false;
+  const info = error.codex_error_info;
+  if (info == null) return true;
+  // The pinned protocol distinguishes nonfatal rollback/steering refusals from
+  // provider faults. Unknown future arms are not terminal failure evidence.
+  if (typeof info === "string")
+    return [
+      "context_window_exceeded",
+      "session_budget_exceeded",
+      "usage_limit_exceeded",
+      "rate_limit_exceeded",
+      "flex_unavailable",
+      "server_overloaded",
+      "model_not_found",
+      "policy_capacity_unavailable",
+      "cyber_policy",
+      "bio_policy",
+      "misalignment_policy_violation",
+      "too_many_denials",
+      "internal_server_error",
+      "unauthorized",
+      "bad_request",
+      "invalid_prompt",
+      "sandbox_error",
+      "other",
+    ].includes(info);
+  if (!info || typeof info !== "object" || Array.isArray(info)) return false;
+  const keys = Object.keys(info);
+  if (
+    keys.length !== 1 ||
+    ![
+      "http_connection_failed",
+      "response_stream_connection_failed",
+      "response_stream_disconnected",
+      "response_too_many_failed_attempts",
+    ].includes(keys[0])
+  )
+    return false;
+  const detail = info[keys[0]];
+  return (
+    detail &&
+    typeof detail === "object" &&
+    !Array.isArray(detail) &&
+    Object.keys(detail).every((key) => key === "http_status_code") &&
+    (detail.http_status_code == null ||
+      (Number.isInteger(detail.http_status_code) &&
+        detail.http_status_code >= 100 &&
+        detail.http_status_code <= 599))
+  );
+}
 
 function questions(input) {
   if (typeof input === "string") {
@@ -377,7 +452,8 @@ async function piHistory(project, source) {
   const users = branch.flatMap((r, i) =>
     r.type === "message" && r.message?.role === "user" ? [i] : [],
   );
-  const candidates = [];
+  const candidates = [],
+    failures = [];
   for (const [index, start] of users.entries()) {
     const historical = index < users.length - 1;
     // Forked files can contain inherited deliveries from a different session.
@@ -389,15 +465,34 @@ async function piHistory(project, source) {
       userText = content(user.message);
     const timestamp = millis(final?.timestamp),
       userTimestamp = millis(user.timestamp);
+    const crossesBoundary = segment.some((r) =>
+      ["custom_message", "branch_summary", "compaction"].includes(r.type),
+    );
+    if (
+      !historical &&
+      !crossesBoundary &&
+      final?.message?.role === "assistant" &&
+      final.message.stopReason === "error" &&
+      string(userText, 200000) &&
+      userTimestamp !== null &&
+      timestamp !== null &&
+      timestamp >= userTimestamp
+    )
+      failures.push({
+        id: failureOccurrence(project, source, final.id),
+        category: "provider_error",
+        userText,
+        userId: user.id,
+        userTimestamp,
+        timestamp,
+      });
     if (
       final?.message?.role !== "assistant" ||
       final.message.stopReason !== "stop" ||
       final.message.errorMessage ||
       (Array.isArray(final.message.content) &&
         final.message.content.some((b) => b.type === "toolCall")) ||
-      segment.some((r) =>
-        ["custom_message", "branch_summary", "compaction"].includes(r.type),
-      ) ||
+      crossesBoundary ||
       !string(finalText, 256000) ||
       !string(userText, 256000) ||
       timestamp === null ||
@@ -414,7 +509,7 @@ async function piHistory(project, source) {
       ...(historical ? { historical: true } : {}),
     });
   }
-  return candidates.slice(-1000);
+  return { completions: candidates.slice(-1000), failures };
 }
 
 // Orca 1.4.255 terminal history carries only the latest lifecycle. The verified
@@ -509,10 +604,10 @@ async function codexHistory(project, source) {
             timestamp: millis(row.timestamp),
           };
       }
-    } else if (
-      row.type === "event_msg" &&
-      ["error", "turn_aborted"].includes(payload?.type)
-    ) {
+    } else if (row.type === "event_msg" && payload?.type === "error") {
+      // A transient error is not a stopped turn; require its terminal event.
+      active.hadError = true;
+    } else if (row.type === "event_msg" && payload?.type === "turn_aborted") {
       active.invalid = true;
     } else if (
       row.type === "event_msg" &&
@@ -522,12 +617,18 @@ async function codexHistory(project, source) {
         active.completed ||
         !active.context ||
         !active.user ||
+        payload.turn_id !== active.id ||
+        (payload.root_turn_id && payload.root_turn_id !== active.id)
+      )
+        active.invalid = true;
+      if (payload.error != null) {
+        if (!codexTerminalFault(payload.error)) active.invalid = true;
+        else active.failure = true;
+      } else if (
+        active.hadError ||
         !active.final ||
         !string(payload.last_agent_message, 100000) ||
-        payload.turn_id !== active.id ||
-        payload.error != null ||
-        (payload.root_turn_id && payload.root_turn_id !== active.id) ||
-        payload.last_agent_message !== active.final?.text
+        payload.last_agent_message !== active.final.text
       )
         active.invalid = true;
       active.completed = millis(row.timestamp);
@@ -535,11 +636,39 @@ async function codexHistory(project, source) {
       // completions or output after completion invalidate the same turn.
     }
   }
-  return [...turns.values()]
+  const failures = [...turns.values()]
+    .flatMap((turn) => {
+      if (
+        turn.invalid ||
+        !turn.failure ||
+        !turn.context ||
+        !turn.user ||
+        !Number.isFinite(turn.startedAt) ||
+        !Number.isFinite(turn.user.timestamp) ||
+        !Number.isFinite(turn.completed) ||
+        turn.startedAt > turn.user.timestamp ||
+        turn.user.timestamp > turn.completed ||
+        !string(turn.user.text, 200000)
+      )
+        return [];
+      return [
+        {
+          id: failureOccurrence(project, source, turn.id),
+          category: "provider_error",
+          userId: hash("codex-history-user-v1", source.identity, turn.id),
+          userText: turn.user.text,
+          userTimestamp: turn.user.timestamp,
+          timestamp: turn.completed,
+        },
+      ];
+    })
+    .slice(-1000);
+  const completions = [...turns.values()]
     .flatMap((turn) => {
       const { user, final, completed, startedAt } = turn;
       if (
         turn.invalid ||
+        turn.failure ||
         !turn.context ||
         !user ||
         !final ||
@@ -567,6 +696,7 @@ async function codexHistory(project, source) {
       ];
     })
     .slice(-1000);
+  return { completions, failures };
 }
 
 export class NativeSessionAdapter {
@@ -652,7 +782,7 @@ export class NativeSessionAdapter {
       };
       const source = binding(await call("session.tabs.list", target), project);
       if (project.harness === "pi") {
-        const candidates = await piHistory(project, source);
+        const evidence = await piHistory(project, source);
         const current = binding(
           await call("session.tabs.list", target),
           project,
@@ -668,8 +798,14 @@ export class NativeSessionAdapter {
           complete,
           pending: [],
           completionSupport: "pi-session-v3",
+          failures:
+            complete &&
+            stoppedWithError(source.status) &&
+            stoppedWithError(current.status)
+              ? evidence.failures
+              : [],
           completions: complete
-            ? candidates.filter(
+            ? evidence.completions.filter(
                 (candidate) =>
                   candidate.historical ||
                   (current.status.state === "done" &&
@@ -748,7 +884,8 @@ export class NativeSessionAdapter {
       const messages = [...rows.values()].sort(
         (a, b) => a.transcriptOrder - b.transcriptOrder,
       );
-      const proven = stable && historical !== null ? historical : [];
+      const proven =
+        stable && historical !== null ? historical.completions : [];
       const latest = complete
         ? completions(messages, source, current, lifecycle)
         : [];
@@ -757,6 +894,7 @@ export class NativeSessionAdapter {
         sessionAnchor: sessionAnchor(project, source),
         complete,
         pending: scan(messages, source.identity, project.harness),
+        failures: stable && historical !== null ? historical.failures : [],
         completionSupport:
           historical === null ? "current-turn-only" : "codex-rollout-0.167.0",
         // History is additive: a strict historical schema must not remove an
