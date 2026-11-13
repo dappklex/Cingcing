@@ -52,13 +52,14 @@ function envelope(response) {
     throw failure("INVALID_RESPONSE");
   return response.data;
 }
-const ownerMessage = (m, binding) =>
+const sameSource = (m, binding) =>
   object(m) &&
-  !m.deleted &&
   m.sender?.sender_type === "user" &&
   m.sender.id_type === "open_id" &&
   m.sender.id === binding.ownerId &&
-  m.chat_id === binding.chatId;
+  m.chat_id === binding.chatId &&
+  (m.chat_type === undefined || m.chat_type === binding.chatType);
+const ownerMessage = (m, binding) => sameSource(m, binding) && !m.deleted;
 
 // Host/operator-only inspection. No caller-provided actor, chat, endpoint or proof.
 // Observations are private process memory; restart/close drops every proof.
@@ -147,12 +148,13 @@ export function createInboxRecovery({
         const binding = capture(projectId),
           c = binding.connection;
         const anchor = envelope(
-          await c.call("inbox-message", () =>
-            c.client.im.message.get({
+          await c.call("inbox-message", () => {
+            assertBinding(binding);
+            return c.client.im.message.get({
               path: { message_id: binding.anchorMessageId },
               params: { user_id_type: "open_id" },
-            }),
-          ),
+            });
+          }),
         );
         assertBinding(binding);
         if (
@@ -163,8 +165,9 @@ export function createInboxRecovery({
         )
           throw failure("SOURCE_UNVERIFIED");
         const data = envelope(
-          await c.call("inbox-list", () =>
-            c.client.im.message.list({
+          await c.call("inbox-list", () => {
+            assertBinding(binding);
+            return c.client.im.message.list({
               params: {
                 container_id_type: "chat",
                 container_id: binding.chatId,
@@ -175,8 +178,8 @@ export function createInboxRecovery({
                   : { start_time: String(Math.floor(since / 1000)) }),
                 ...(pageToken === undefined ? {} : { page_token: pageToken }),
               },
-            }),
-          ),
+            });
+          }),
         );
         assertBinding(binding);
         if (
@@ -191,6 +194,28 @@ export function createInboxRecovery({
               /[\x00-\x1f\x7f]/.test(data.page_token)))
         )
           throw failure("INVALID_RESPONSE");
+        // Only explicit metadata from this exact authenticated source retracts
+        // an observation. Absence, an empty page, and foreign rows prove nothing.
+        // Scan first so a text row cannot reinsert a same-page retracted ID.
+        const retracted = new Set();
+        for (const m of data.items) {
+          if (
+            !sameSource(m, binding) ||
+            !id(m.message_id) ||
+            !(m.deleted === true || (id(m.msg_type) && m.msg_type !== "text"))
+          )
+            continue;
+          retracted.add(m.message_id);
+          const key = JSON.stringify([projectId, m.message_id]);
+          const previous = observations.get(key)?.item;
+          if (
+            previous?.appId === binding.appId &&
+            previous.senderId === binding.ownerId &&
+            previous.chatId === binding.chatId &&
+            previous.chatType === binding.chatType
+          )
+            observations.delete(key);
+        }
         const items = [],
           seen = new Set();
         const recorded = new Set(
@@ -202,6 +227,7 @@ export function createInboxRecovery({
         let bytes = 0;
         for (const m of data.items) {
           if (!object(m)) throw failure("INVALID_RESPONSE");
+          if (retracted.has(m.message_id)) continue;
           if (
             m.deleted ||
             m.msg_type !== "text" ||

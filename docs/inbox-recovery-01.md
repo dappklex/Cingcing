@@ -12,8 +12,10 @@ Inspection needs an existing, fully canonical Feishu owner p2p source in this
 project. Its original actor/chat/type/message identity is retained. The currently
 owned connection must expose its configured app ID, match the project's current
 app, and fetch that exact anchor message with matching chat and original owner
-sender. Each asynchronous read is followed by an authority/connection/anchor
-recheck. A list row must independently have the original owner sender and the
+sender. Each SDK closure rechecks authority/connection/anchor immediately before
+the SDK call, including when the call wrapper defers invocation; each awaited
+read retains its post-response recheck. A list row must independently have the
+original owner sender and the
 exact verified chat; missing chat IDs are not defaulted to the requested chat.
 
 Group history is refused: this interface cannot establish historical canonical
@@ -30,6 +32,13 @@ an author from the current owner, and still delegates original-message-ID dedupe
 to Runtime. Returned inspection objects are copies, not mutable authorization
 proofs. Conflicting observations invalidate the old cached observation, including
 one already waiting for the runtime queue. Close or restart discards proofs.
+An explicit `deleted: true` or non-text row invalidates cached text only when its
+original sender, exact message ID, current app/connection and private chat source
+match. The whole bounded page is checked before insertion so a same-page text
+duplicate cannot reinsert that ID in either order. Pending recovery checks the
+cached observation identity again before admission. Empty pages, absence, other
+message IDs, foreign/unknown sender or chat, and missing type do not prove a
+deletion. This is observation invalidation, not a persistent history reconciler.
 
 Strict argument allowlists reject caller-supplied chat, actor, scope or proof.
 IDs are bounded to 512 well-formed characters without whitespace/control bytes;
@@ -69,11 +78,13 @@ unsubscribe function (`Set.delete` boolean result; repeated calls are safe).
 
 The authority projection is the explicit field list at the top of that module:
 project ID/status, owner/app/brand/tenant/bot/endpoint/channel, group allowlist,
-private owner chat binding, workspace/worktree/terminal/harness and target/chat
-selections. Health strings, connection status, last-contact times and unrelated
+private owner chat binding, workspace/worktree/terminal/harness, `bindingRevision`
+and target/chat selections. Health strings, connection status, last-contact times and unrelated
 message writes do not revoke proofs. Each committed change replaces an opaque
 epoch, including owner A→B→A, group revoke→regrant, pause→active, or project
-remove→reinsert. Equal final fields cannot restore the previous epoch. Failed
+remove→reinsert. Equal final fields cannot restore the previous epoch.
+Same-terminal public rebind also increments `bindingRevision` and invalidates
+earlier proofs even though the visible target fields match. Failed
 transactions never create an intermediate committed authority. Observer failure
 inside the tracker permanently fails that tracker closed. Consumers must still
 verify their own exact original source/destination, connection ownership and

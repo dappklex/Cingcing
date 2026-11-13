@@ -1808,3 +1808,132 @@ test("inbox proof never admits old session commands and a repeated original ID c
   assert.deepEqual(f.store.snapshot().deliveries, accepted.deliveries);
   assert.equal(f.sent.length, submitted);
 });
+
+for (const operation of ["inbox-message", "inbox-list"])
+  for (const change of ["owner-ABA", "group-ABA", "retired-connection"])
+    test(`inbox review ${operation} checks before deferred SDK invocation: ${change}`, async (t) => {
+      const f = await inboxProofFixture(t),
+        c = f.runtime.connections.get(f.id);
+      c.call = async (op, fn) => {
+        if (op === operation) {
+          if (change === "owner-ABA") {
+            await f.projectChange((p) => {
+              p.ownerId = "replacement";
+            });
+            await f.projectChange((p) => {
+              p.ownerId = "owner";
+            });
+          } else if (change === "group-ABA") {
+            await f.projectChange((p) => {
+              p.allowedChatIds = ["temporary-group"];
+            });
+            await f.projectChange((p) => {
+              p.allowedChatIds = [];
+            });
+          } else f.runtime.connections.delete(f.id);
+        }
+        return fn();
+      };
+      await assert.rejects(f.inspect());
+      assert.equal(
+        operation === "inbox-message" ? f.calls.get : f.calls.list,
+        0,
+      );
+      noRecovered(f);
+    });
+
+test("inbox review same-target public rebind invalidates the old observation", async (t) => {
+  const f = await inboxProofFixture(t);
+  await f.inspect();
+  const before = f.runtime.project(f.id).bindingRevision ?? 0;
+  await f.handlers.get("rebind")({ id: f.id, terminalHandle: "codex-owner" });
+  assert.equal(f.runtime.project(f.id).terminalHandle, "codex-owner");
+  assert.equal(f.runtime.project(f.id).bindingRevision, before + 1);
+  await assert.rejects(f.recover(), { code: "AUTHORITY_CHANGED" });
+  noRecovered(f);
+});
+
+for (const kind of ["deleted", "nontext"]) {
+  const retracted = (f) =>
+    kind === "deleted"
+      ? { ...f.remote("unseen"), deleted: true }
+      : { ...f.remote("unseen"), msg_type: "post" };
+  test(`inbox review explicit same-source ${kind} invalidates cached text`, async (t) => {
+    const f = await inboxProofFixture(t);
+    await f.inspect();
+    f.rows([retracted(f)]);
+    assert.deepEqual((await f.inspect()).items, []);
+    await assert.rejects(f.recover(), { code: "SOURCE_UNVERIFIED" });
+    noRecovered(f);
+  });
+  test(`inbox review explicit ${kind} invalidates a queued observation`, async (t) => {
+    const f = await inboxProofFixture(t);
+    await f.inspect();
+    const before = f.store.snapshot(),
+      b = inboxBarrier(),
+      held = f.runtime.serial(b.block);
+    await b.entered;
+    const pending = assert.rejects(f.recover(), { code: "SOURCE_UNVERIFIED" });
+    f.rows([retracted(f)]);
+    await f.inspect();
+    b.release();
+    await held;
+    await pending;
+    assert.deepEqual(f.store.snapshot().messages, before.messages);
+    assert.deepEqual(f.store.snapshot().deliveries, before.deliveries);
+    assert.deepEqual(f.store.snapshot().events, before.events);
+  });
+  test(`inbox review ${kind} dominates a text row of the same ID in either page order`, async (t) => {
+    const f = await inboxProofFixture(t);
+    for (const reverse of [false, true]) {
+      f.rows([f.remote("unseen")]);
+      await f.inspect();
+      const rows = [f.remote("unseen"), retracted(f)];
+      f.rows(reverse ? rows.reverse() : rows);
+      assert.deepEqual((await f.inspect()).items, []);
+      await assert.rejects(f.recover(), { code: "SOURCE_UNVERIFIED" });
+      noRecovered(f);
+    }
+  });
+}
+
+for (const kind of [
+  "empty-page",
+  "other-ID",
+  "foreign-owner",
+  "foreign-chat",
+  "foreign-chat-type",
+  "missing-sender",
+  "unknown-type",
+])
+  test(`inbox review ${kind} does not assert deletion of a cached message`, async (t) => {
+    const f = await inboxProofFixture(t);
+    await f.inspect();
+    let rows = [];
+    if (kind === "other-ID") rows = [{ ...f.remote("another"), deleted: true }];
+    if (kind === "foreign-owner")
+      rows = [
+        {
+          ...f.remote("unseen"),
+          deleted: true,
+          sender: { id: "foreign", id_type: "open_id", sender_type: "user" },
+        },
+      ];
+    if (kind === "foreign-chat")
+      rows = [{ ...f.remote("unseen"), deleted: true, chat_id: "other-chat" }];
+    if (kind === "foreign-chat-type")
+      rows = [{ ...f.remote("unseen"), deleted: true, chat_type: "group" }];
+    if (kind === "missing-sender")
+      rows = [{ ...f.remote("unseen"), deleted: true, sender: undefined }];
+    if (kind === "unknown-type")
+      rows = [{ ...f.remote("unseen"), msg_type: undefined }];
+    f.rows(rows);
+    await f.inspect();
+    await f.recover();
+    assert.equal(
+      f.store
+        .snapshot()
+        .messages.filter((m) => m.source?.messageId === "unseen").length,
+      1,
+    );
+  });

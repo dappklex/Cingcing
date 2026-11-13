@@ -15,6 +15,7 @@ const fields = [
   "workspacePath",
   "worktreeId",
   "terminalHandle",
+  "bindingRevision",
   "harness",
   "targets",
   "chatTargets",
