@@ -379,6 +379,14 @@ export class Runtime {
     // Protect credentials even if a plain folder becomes a repository later.
     await writeFile(ignore, "*\n", { mode: 0o600 });
     // Existing repositories must also retain their local Git exclusion.
+    // Inspect this workspace's metadata, not an inherited alternate repository,
+    // index, discovery boundary, or config override. Keep the host env unchanged.
+    const gitEnv = Object.fromEntries(
+      Object.entries(process.env).filter(
+        ([key]) => !key.toUpperCase().startsWith("GIT_"),
+      ),
+    );
+    gitEnv.LC_ALL = "C";
     let gitPath;
     try {
       const { stdout } = await execute(
@@ -387,7 +395,7 @@ export class Runtime {
         {
           cwd: p.workspacePath,
           shell: false,
-          env: { ...process.env, LC_ALL: "C" },
+          env: gitEnv,
         },
       );
       gitPath = stdout.trim();
@@ -413,7 +421,7 @@ export class Runtime {
           {
             cwd: p.workspacePath,
             shell: false,
-            env: { ...process.env, LC_ALL: "C" },
+            env: gitEnv,
           },
         );
         tracked = stdout.length > 0;
