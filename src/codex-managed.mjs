@@ -1,11 +1,12 @@
 // Not registered with any live executor. Only newly created, privately owned threads.
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { mkdtemp, chmod, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { CodexStdio, protocolError } from "./codex-stdio.mjs";
-const execute = promisify(execFile);
+import {
+  CodexStdio,
+  protocolError,
+  probeCodexVersion,
+} from "./codex-stdio.mjs";
 const object = (v) => v && typeof v === "object" && !Array.isArray(v);
 const string = (v, max = 4096) =>
   typeof v === "string" &&
@@ -154,18 +155,31 @@ export async function openCodexSession(options) {
     )
       throw protocolError("invalid_item");
   };
+  const checkTerminalItems = (turn) => {
+    const terminalItems = new Map();
+    for (const item of turn.items) {
+      checkItem(item);
+      if (terminalItems.has(item.id)) throw protocolError("conflicting_final");
+      terminalItems.set(item.id, item);
+    }
+    if (turn.itemsView === "full") {
+      for (const confirmed of active.items.values()) {
+        const item = terminalItems.get(confirmed.id);
+        if (
+          !item ||
+          item.type !== confirmed.type ||
+          item.phase !== confirmed.phase ||
+          item.text !== confirmed.text
+        )
+          throw protocolError("conflicting_final");
+      }
+    }
+  };
   const finalText = (turn) => {
     const items =
       turn.itemsView === "full" ? turn.items : [...active.items.values()];
     if (turn.itemsView !== "full" && !items.length)
       throw protocolError("incomplete_turn");
-    if (
-      turn.itemsView === "full" &&
-      [...active.items.keys()].some(
-        (id) => !items.some((item) => item.id === id),
-      )
-    )
-      throw protocolError("conflicting_final");
     const texts = [];
     for (const item of items) {
       checkItem(item);
@@ -176,9 +190,6 @@ export async function openCodexSession(options) {
           Buffer.byteLength(item.text) > 128 * 1024
         )
           throw protocolError("output_budget");
-        const streamed = active.items.get(item.id);
-        if (streamed && streamed.text !== item.text)
-          throw protocolError("conflicting_final");
         texts.push(item.text);
       }
     }
@@ -255,6 +266,7 @@ export async function openCodexSession(options) {
         (turn.status === "completed" && turn.error !== null)
       )
         throw protocolError("invalid_completion");
+      checkTerminalItems(turn);
       const text = turn.status === "completed" ? finalText(turn) : "";
       settle(turn.status, undefined, text);
     } else if (method === "error") {
@@ -296,18 +308,12 @@ export async function openCodexSession(options) {
       }
     })());
   try {
-    let version;
-    try {
-      ({ stdout: version } = await execute(executable, ["--version"], {
-        cwd,
-        env,
-        shell: false,
-        timeout: requestTimeoutMs,
-        maxBuffer: 4096,
-      }));
-    } catch {
-      throw protocolError("version_probe_failed", "not_submitted");
-    }
+    const version = await probeCodexVersion({
+      executable,
+      cwd,
+      env,
+      timeoutMs: requestTimeoutMs,
+    });
     if (version.trim() !== "codex-cli 0.167.0")
       throw protocolError("unsupported_version", "not_submitted");
     transport = new CodexStdio({
@@ -368,6 +374,10 @@ export async function openCodexSession(options) {
     for (const event of earlyThread) notification(event);
     publish({ status: "ready", threadId });
   } catch (error) {
+    // A probe with unconfirmed exit may still own this directory. Do not erase
+    // its state or downgrade uncertainty to an ordinary cleaned-up rejection.
+    if (error.code === "close_unconfirmed")
+      throw protocolError("close_unconfirmed");
     await close();
     throw protocolError(
       ["unsupported_version", "version_probe_failed"].includes(error.code)

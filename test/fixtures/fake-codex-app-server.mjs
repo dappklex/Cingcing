@@ -1,10 +1,43 @@
 #!/usr/bin/env node
 // Real subprocess protocol peer for tests; never launches a model or other tool.
-import { readFile, appendFile, writeFile, stat } from "node:fs/promises";
+import {
+  readFile,
+  appendFile,
+  writeFile,
+  stat,
+  rename,
+} from "node:fs/promises";
 import { createInterface } from "node:readline";
+import { spawn } from "node:child_process";
 import Ajv from "ajv";
 const mode = JSON.parse(await readFile(".fake-mode.json", "utf8")).mode;
 if (process.argv.includes("--version")) {
+  if (mode.startsWith("version-")) {
+    const descendant =
+      mode === "version-inherited-pipes"
+        ? spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+            stdio: ["ignore", process.stdout, process.stderr],
+          })
+        : undefined;
+    await writeFile(
+      ".fake-probe.tmp",
+      JSON.stringify({
+        pid: process.pid,
+        home: process.env.CODEX_HOME,
+        descendantPid: descendant?.pid,
+      }),
+    );
+    await rename(".fake-probe.tmp", ".fake-probe.json");
+    process.on("SIGTERM", () => {
+      void appendFile(".fake-probe-term", "term\n");
+    });
+    if (mode === "version-stdout-budget")
+      process.stdout.write("FAKE_PRIVATE_VERSION".repeat(500));
+    if (mode === "version-stderr-budget")
+      process.stderr.write("FAKE_PRIVATE_VERSION".repeat(500));
+    setInterval(() => {}, 1000);
+    await new Promise(() => {});
+  }
   process.stdout.write(
     mode === "wrong-version" ? "codex-cli 0.168.0\n" : "codex-cli 0.167.0\n",
   );
@@ -224,12 +257,11 @@ for await (const line of createInterface({ input: process.stdin })) {
       send({ id: message.id, result: { turn: turn(id) } });
       continue;
     }
-    const status =
-      mode === "failed"
-        ? "failed"
-        : mode === "interrupted"
-          ? "interrupted"
-          : "completed";
+    const status = ["failed", "duplicate-item-failed"].includes(mode)
+      ? "failed"
+      : ["interrupted", "duplicate-item-interrupted"].includes(mode)
+        ? "interrupted"
+        : "completed";
     const done = {
       threadId:
         mode === "foreign-thread" ? "other-private-thread" : "owned-thread",
@@ -266,6 +298,40 @@ for await (const line of createInterface({ input: process.stdin })) {
       continue;
     }
     const finish = () => notify("turn/completed", done);
+    if (mode.startsWith("final-") || mode.startsWith("duplicate-item-")) {
+      const item = done.turn.items[0];
+      const completed = {
+        threadId: "owned-thread",
+        turnId: id,
+        item,
+        completedAtMs: 2000,
+      };
+      check("ItemCompletedNotification", completed);
+      notify("item/completed", completed);
+      if (mode === "final-phase-conflict")
+        done.turn.items[0] = { ...item, phase: "commentary" };
+      if (mode === "final-type-conflict")
+        done.turn.items[0] = { type: "plan", id: item.id, text: item.text };
+      if (mode === "final-text-conflict")
+        done.turn.items[0] = { ...item, text: "conflicting result" };
+      if (
+        [
+          "duplicate-item-final",
+          "duplicate-item-failed",
+          "duplicate-item-interrupted",
+        ].includes(mode)
+      )
+        done.turn.items.push({ ...item });
+      if (["duplicate-item-plan", "duplicate-item-summary"].includes(mode))
+        done.turn.items.push(
+          { type: "plan", id: "plan-1", text: "plan" },
+          { type: "plan", id: "plan-1", text: "plan" },
+        );
+      if (mode === "duplicate-item-summary") done.turn.itemsView = "summary";
+      check("TurnCompletedNotification", done);
+      finish();
+      continue;
+    }
     if (["item-events", "delta-only", "missing-item"].includes(mode)) {
       const item = done.turn.items[0];
       notify("item/started", {
