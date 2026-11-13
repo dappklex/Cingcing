@@ -1,6 +1,7 @@
 import * as defaultSdk from "@larksuiteoapi/node-sdk";
 import { randomUUID } from "node:crypto";
 import { formatChatText } from "./message-format.mjs";
+import { parseFeishuInbound } from "./feishu-inbound.mjs";
 
 // Raw canonical events only. Runtime owns authorization, deduplication and persistence.
 // SDK logging is deliberately disabled: upstream HTTP errors may contain credentials.
@@ -27,44 +28,6 @@ function required(value) {
   if (typeof value !== "string" || !value.trim())
     throw failure("validation", "INVALID_INPUT");
   return value;
-}
-// Copy only the SDK routing fields. Names are display data; open IDs remain
-// app-scoped identities, and malformed metadata must not erase a reply/target.
-function routingMetadata(message) {
-  const mentions = message.mentions === undefined ? [] : message.mentions;
-  if (!Array.isArray(mentions)) throw failure("event", "INVALID_INPUT");
-  const result = {
-    mentions: mentions.map((mention) => {
-      if (!mention || typeof mention !== "object" || !mention.id)
-        throw failure("event", "INVALID_INPUT");
-      const item = {};
-      for (const [source, target] of [
-        ["open_id", "openId"],
-        ["user_id", "userId"],
-        ["union_id", "unionId"],
-      ])
-        if (mention.id[source] !== undefined)
-          item[target] = required(mention.id[source]);
-      if (!Object.keys(item).length) throw failure("event", "INVALID_INPUT");
-      for (const [source, target] of [
-        ["key", "key"],
-        ["name", "name"],
-        ["mentioned_type", "mentionedType"],
-        ["tenant_key", "tenantKey"],
-      ])
-        if (mention[source] !== undefined)
-          item[target] = required(mention[source]);
-      return item;
-    }),
-  };
-  for (const [source, target] of [
-    ["parent_id", "parentId"],
-    ["root_id", "rootId"],
-    ["thread_id", "threadId"],
-  ])
-    if (message[source] !== undefined)
-      result[target] = required(message[source]);
-  return result;
 }
 function validateTarget({ receiveId, receiveIdType = "open_id", uuid }) {
   required(receiveId);
@@ -333,29 +296,8 @@ export class FeishuConnection {
       "im.message.receive_v1": (raw) => {
         if (!eventSeen()) return {};
         try {
-          const message = raw.message;
-          if (
-            raw.sender?.sender_type !== "user" ||
-            message?.message_type !== "text"
-          )
-            return {};
-          const actorId = required(raw.sender?.sender_id?.open_id);
-          const content = JSON.parse(message.content);
-          if (typeof content.text !== "string")
-            throw failure("event", "INVALID_INPUT");
-          const metadata = routingMetadata(message);
-          this.dispatch("onMessage", {
-            eventId: required(raw.event_id),
-            messageId: required(message.message_id),
-            chatId: required(message.chat_id),
-            chatType: message.chat_type,
-            actorId,
-            senderType: "user",
-            text: content.text,
-            ...metadata,
-            mentionedBot: metadata.mentions.some((m) => m.openId === botId),
-            source: "feishu",
-          });
+          const event = parseFeishuInbound(raw, botId);
+          if (event) this.dispatch("onMessage", event);
         } catch {
           this.report();
         }

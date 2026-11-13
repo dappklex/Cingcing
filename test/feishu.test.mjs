@@ -139,7 +139,7 @@ test("API failures never expose upstream response secrets and missing receipt is
     (e) => !e.message.includes("secret") && !e.cause,
   );
 });
-test("normalizes only text human messages and checks actual bot identity in mentions", async () => {
+test("normalizes user messages and checks actual bot identity in mentions", async () => {
   const { sdk, state } = boundary();
   const received = [];
   const c = new FeishuConnection({
@@ -173,6 +173,8 @@ test("normalizes only text human messages and checks actual bot identity in ment
     mentions: [{ openId: "other" }],
     senderType: "user",
     source: "feishu",
+    messageType: "text",
+    parts: [{ type: "text", text: "hi" }],
   });
   raw.message.mentions = [{ id: { open_id: "bot" } }];
   await state.handlers["im.message.receive_v1"](raw);
@@ -213,14 +215,10 @@ test("inbound routing metadata preserves typed mention identities and reply IDs 
             open_id: "bot",
             user_id: "user",
             union_id: "union",
-            agentId: "forged",
           },
           name: "<Agent name is data>",
           mentioned_type: "app",
           tenant_key: "tenant",
-          agentId: "forged",
-          projectId: "other",
-          secret: "must-not-copy",
         },
       ],
     },
@@ -250,9 +248,14 @@ test("inbound routing metadata preserves typed mention identities and reply IDs 
     rootId: "root",
     threadId: "thread",
     source: "feishu",
+    messageType: "text",
+    parts: [{ type: "text", text: "@_user_1 continue" }],
   });
   raw.message.mentions[0].id.open_id = "changed";
   assert.equal(received[0].mentions[0].openId, "bot");
+  raw.message.mentions[0].secret = "must-not-copy";
+  await state.handlers["im.message.receive_v1"](raw);
+  assert.equal(received.length, 1);
   assert.ok(!JSON.stringify(received).includes("must-not-copy"));
 });
 
@@ -1687,4 +1690,63 @@ test("metadata failure after unverified sharing preserves access provenance for 
   assert.equal(result.ownerAccess, "unverified");
   assert.equal(result.accessCheckCode, "API_99991672");
   assert.equal(calls.filter(([kind]) => kind === "share").length, 1);
+});
+
+test("media callback integration dispatches canonical markers without downloading or retaining resource keys", async (t) => {
+  const { sdk, state } = boundary();
+  const events = [];
+  let downloads = 0;
+  const c = new FeishuConnection({
+    appId: "fake-app",
+    appSecret: "fake",
+    sdk,
+    onMessage: (e) => events.push(e),
+  });
+  c.client.im.messageResource = {
+    get: async () => {
+      downloads++;
+      throw new Error("must not download");
+    },
+  };
+  await c.connect();
+  t.after(() => c.close());
+  for (const [type, body] of [
+    ["image", { image_key: "SECRET_RESOURCE_KEY" }],
+    [
+      "post",
+      {
+        content: [
+          [
+            { tag: "text", text: "caption" },
+            { tag: "img", image_key: "SECRET_RESOURCE_KEY" },
+          ],
+        ],
+      },
+    ],
+    ["file", { file_key: "SECRET_RESOURCE_KEY", file_name: "secret-name" }],
+  ]) {
+    state.handlers["im.message.receive_v1"]({
+      event_id: "e-" + type,
+      sender: { sender_type: "user", sender_id: { open_id: "owner" } },
+      message: {
+        message_id: "m-" + type,
+        chat_id: "dm",
+        chat_type: "p2p",
+        message_type: type,
+        content: JSON.stringify(body),
+      },
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.deepEqual(
+    events.map((e) => e.messageType),
+    ["image", "post", "file"],
+  );
+  assert.deepEqual(
+    events[1].parts.map((p) => p.type),
+    ["text", "image"],
+  );
+  assert.equal(downloads, 0);
+  assert.ok(!JSON.stringify(events).includes("SECRET_RESOURCE_KEY"));
+  assert.ok(!JSON.stringify(events).includes("secret-name"));
 });

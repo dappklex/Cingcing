@@ -15,6 +15,8 @@ import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { Store } from "../src/core.mjs";
 import { Runtime } from "../src/runtime.mjs";
+import { parseFeishuInbound } from "../src/feishu-inbound.mjs";
+import { panelSnapshot } from "../src/panel-snapshot.mjs";
 import { NativeSessionAdapter } from "../src/native.mjs";
 
 async function fixture(t, { git = true } = {}) {
@@ -5533,3 +5535,367 @@ for (const shift of [101]) {
     );
   });
 }
+
+const blockedMediaEvent = (messageId = "media", chatType = "p2p") => ({
+  actorId: "ou_owner",
+  senderType: "user",
+  source: "feishu",
+  eventId: "event-" + messageId,
+  messageId,
+  chatId: chatType === "group" ? "group" : "dm",
+  chatType,
+  messageType: "post",
+  mentionedBot: chatType === "group",
+  mentions: [],
+  parts: [
+    { type: "text", text: "/clear PRIVATE_CAPTION" },
+    { type: "image", index: 0 },
+  ],
+});
+
+test("media admission persists only sanitized unsupported state and notifies once without slash or agent submission", async (t) => {
+  const f = await fixture(t);
+  const before = f.prompts.length;
+  const event = blockedMediaEvent();
+  assert.equal((await f.runtime.incoming("p1", event)).status, "unsupported");
+  assert.equal(
+    (await f.runtime.incoming("p1", { ...event, eventId: "retry" })).status,
+    "duplicate",
+  );
+  assert.equal(f.prompts.length, before);
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0].receiveId, "dm");
+  assert.match(f.sent[0].text, /【阻塞】/);
+  assert.match(f.sent[0].text, /未.*投递|不会.*投递|未提交/);
+  const s = f.store.snapshot(),
+    record = s.messages.find((m) => m.kind === "inbound-media");
+  assert.equal(record.status, "unsupported");
+  assert.equal(record.mediaSummary.imageCount, 1);
+  assert.deepEqual(record.mediaSummary.partTypes, ["text", "image"]);
+  assert.ok(!JSON.stringify(s).includes("PRIVATE_CAPTION"));
+  assert.equal(s.deliveries.filter((d) => d.kind === "message").length, 0);
+  assert.equal(s.decisions.length, 0);
+  const history = await f.runtime.agentAction("p1", { action: "history" });
+  assert.ok(!JSON.stringify(history).includes("PRIVATE_CAPTION"));
+});
+
+test("media owner/active/group authorization is checked before state changes", async (t) => {
+  const f = await fixture(t);
+  const before = f.store.snapshot();
+  for (const event of [
+    { ...blockedMediaEvent(), actorId: "other" },
+    blockedMediaEvent("group", "group"),
+    { ...blockedMediaEvent(), chatType: "unknown" },
+    { ...blockedMediaEvent(), raw: { image_key: "SECRET_RESOURCE_KEY" } },
+  ])
+    assert.equal((await f.runtime.incoming("p1", event)).status, "ignored");
+  assert.deepEqual(f.store.snapshot(), before);
+  assert.equal(f.sent.length, 0);
+});
+
+test("queued authorization changes prevent media admission and slash execution", async (t) => {
+  const f = await fixture(t);
+  await f.store.transact((s) => {
+    s.projects[0].allowedChatIds = ["group"];
+  });
+  let release;
+  const blocker = f.runtime.serial(
+    () =>
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  const revoke = f.runtime.serial(() =>
+    f.store.transact((s) => {
+      s.projects[0].allowedChatIds = [];
+    }),
+  );
+  const before = f.prompts.length;
+  const result = f.runtime.incoming("p1", blockedMediaEvent("queued", "group"));
+  release();
+  await Promise.all([blocker, revoke]);
+  assert.equal((await result).status, "ignored");
+  assert.equal(f.prompts.length, before);
+  assert.equal(f.sent.length, 0);
+  assert.equal(
+    f.store.snapshot().messages.some((m) => m.kind === "inbound-media"),
+    false,
+  );
+});
+
+for (const chatType of ["p2p", "group"]) {
+  test(`${chatType} pending media notice survives restart once and is never submitted to Agent`, async (t) => {
+    const f = await fixture(t);
+    const before = f.prompts.length;
+    await f.store.transact((s) => {
+      s.projects[0].allowedChatIds = ["group"];
+    });
+    const connection = f.runtime.connections.get("p1");
+    f.runtime.connections.delete("p1");
+    const event = blockedMediaEvent("restart", chatType);
+    await f.runtime.incoming("p1", event);
+    assert.equal(f.sent.length, 0);
+    await f.runtime.recover();
+    f.runtime.connections.set("p1", connection);
+    await f.runtime.flush();
+    await f.runtime.flush();
+    assert.equal(f.sent.length, 1);
+    assert.equal(f.sent[0].receiveId, event.chatId);
+    assert.equal(f.prompts.length, before);
+    assert.equal((await f.runtime.incoming("p1", event)).status, "duplicate");
+    assert.equal(f.sent.length, 1);
+  });
+}
+
+for (const change of ["group-revoked", "owner-changed"]) {
+  test(`delayed media notice is cancelled after ${change} without rerouting`, async (t) => {
+    const f = await fixture(t);
+    const before = f.prompts.length;
+    await f.store.transact((s) => {
+      s.projects[0].allowedChatIds = ["group"];
+    });
+    const connection = f.runtime.connections.get("p1");
+    f.runtime.connections.delete("p1");
+    await f.runtime.incoming("p1", blockedMediaEvent("revoked", "group"));
+    await f.store.transact((s) => {
+      if (change === "group-revoked") s.projects[0].allowedChatIds = [];
+      else s.projects[0].ownerId = "other";
+    });
+    f.runtime.connections.set("p1", connection);
+    await f.runtime.flush();
+    assert.equal(f.sent.length, 0);
+    assert.equal(f.prompts.length, before);
+    assert.equal(
+      f.store.snapshot().messages.find((m) => m.inboundMediaId).status,
+      "cancelled",
+    );
+  });
+}
+
+test("parser-to-runtime media integration never exposes resource keys or rich content to state, snapshot, history or prompt", async (t) => {
+  const f = await fixture(t);
+  const before = f.prompts.length;
+  const event = parseFeishuInbound(
+    {
+      event_id: "e-integration",
+      sender: { sender_type: "user", sender_id: { open_id: "ou_owner" } },
+      message: {
+        message_id: "m-integration",
+        chat_id: "dm",
+        chat_type: "p2p",
+        message_type: "post",
+        content: JSON.stringify({
+          title: "PRIVATE_TITLE",
+          content: [
+            [
+              { tag: "text", text: "/clear PRIVATE_CAPTION" },
+              { tag: "img", image_key: "SECRET_RESOURCE_KEY" },
+            ],
+          ],
+        }),
+      },
+    },
+    "bot",
+  );
+  const results = await Promise.all([
+    f.runtime.incoming("p1", event),
+    f.runtime.incoming("p1", event),
+  ]);
+  assert.deepEqual(results.map((r) => r.status).sort(), [
+    "duplicate",
+    "unsupported",
+  ]);
+  assert.equal(f.prompts.length, before);
+  assert.equal(f.sent.length, 1);
+  const saved = f.store.snapshot();
+  const reloaded = new Store(f.store.file);
+  await reloaded.load();
+  for (const view of [
+    saved,
+    reloaded.snapshot(),
+    panelSnapshot(saved),
+    await f.runtime.agentAction("p1", { action: "history" }),
+    f.runtime.context(f.runtime.project("p1")),
+  ]) {
+    const serialized = JSON.stringify(view);
+    for (const secret of [
+      "PRIVATE_TITLE",
+      "PRIVATE_CAPTION",
+      "SECRET_RESOURCE_KEY",
+    ])
+      assert.ok(!serialized.includes(secret));
+  }
+  assert.equal(
+    panelSnapshot(saved).messages.find((m) => m.kind === "inbound-media")
+      .mediaSummary.imageCount,
+    1,
+  );
+  await f.runtime.incoming("p1", {
+    actorId: "ou_owner",
+    messageId: "followup",
+    chatId: "dm",
+    chatType: "p2p",
+    text: "normal followup",
+  });
+  assert.equal(f.prompts.length, before + 1);
+  assert.ok(!f.prompts.at(-1).text.includes("PRIVATE_CAPTION"));
+});
+
+test("media notice rechecks revocation after the asynchronous sending claim", async (t) => {
+  const f = await fixture(t);
+  await f.store.transact((s) => {
+    s.projects[0].allowedChatIds = ["group"];
+  });
+  const change = f.runtime.change.bind(f.runtime);
+  let revoked = false;
+  f.runtime.change = async (fn) => {
+    const result = await change(fn);
+    if (
+      !revoked &&
+      f.store
+        .snapshot()
+        .messages.some((m) => m.inboundMediaId && m.status === "sending")
+    ) {
+      revoked = true;
+      await f.store.transact((s) => {
+        s.projects[0].allowedChatIds = [];
+      });
+    }
+    return result;
+  };
+  await f.runtime.incoming("p1", blockedMediaEvent("claim", "group"));
+  assert.equal(revoked, true);
+  assert.equal(f.sent.length, 0);
+  assert.equal(
+    f.store.snapshot().messages.find((m) => m.inboundMediaId).status,
+    "cancelled",
+  );
+});
+
+test("orphaned media notices are cancelled rather than guessed or sent to owner", async (t) => {
+  const f = await fixture(t);
+  await f.store.transact((s) =>
+    s.messages.push({
+      id: "orphan",
+      projectId: "p1",
+      kind: "message",
+      direction: "outbound",
+      purpose: "reply",
+      status: "queued",
+      text: "safe",
+      inboundMediaId: "missing",
+      ownerId: "ou_owner",
+      chatId: "dm",
+      ownerChat: true,
+    }),
+  );
+  await f.runtime.flush();
+  assert.equal(f.sent.length, 0);
+  assert.equal(
+    f.store.snapshot().messages.find((m) => m.id === "orphan").status,
+    "cancelled",
+  );
+});
+
+test("media canonical metadata is revalidated inside the admission transaction", async (t) => {
+  const f = await fixture(t);
+  let release;
+  const blocker = f.runtime.serial(
+    () =>
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+  );
+  await new Promise((resolve) => setImmediate(resolve));
+  const event = blockedMediaEvent("mutated");
+  const accepted = f.runtime.incoming("p1", event);
+  event.parentId = { image_key: "SECRET_RESOURCE_KEY" };
+  release();
+  await blocker;
+  assert.equal((await accepted).status, "ignored");
+  assert.equal(f.sent.length, 0);
+  assert.ok(
+    !JSON.stringify(f.store.snapshot()).includes("SECRET_RESOURCE_KEY"),
+  );
+});
+
+test("image-only parser output is observed without requiring text or creating a delivery", async (t) => {
+  const f = await fixture(t);
+  const before = f.prompts.length;
+  const event = parseFeishuInbound(
+    {
+      event_id: "image-only",
+      sender: { sender_type: "user", sender_id: { open_id: "ou_owner" } },
+      message: {
+        message_id: "image-only",
+        chat_id: "dm",
+        chat_type: "p2p",
+        message_type: "image",
+        content: '{"image_key":"SECRET_RESOURCE_KEY"}',
+      },
+    },
+    "bot",
+  );
+  assert.equal((await f.runtime.incoming("p1", event)).status, "unsupported");
+  assert.equal(f.prompts.length, before);
+  assert.equal(f.sent.length, 1);
+  assert.equal(
+    f.store.snapshot().messages.find((m) => m.kind === "inbound-media")
+      .mediaSummary.imageCount,
+    1,
+  );
+  assert.ok(
+    !JSON.stringify(f.store.snapshot()).includes("SECRET_RESOURCE_KEY"),
+  );
+});
+
+test("paused projects and allowed groups without native mention do not admit media", async (t) => {
+  const f = await fixture(t);
+  await f.store.transact((s) => {
+    s.projects[0].allowedChatIds = ["group"];
+  });
+  let before = f.store.snapshot();
+  assert.equal(
+    (
+      await f.runtime.incoming("p1", {
+        ...blockedMediaEvent("no-mention", "group"),
+        mentionedBot: false,
+      })
+    ).status,
+    "ignored",
+  );
+  assert.deepEqual(f.store.snapshot(), before);
+  await f.store.transact((s) => {
+    s.projects[0].status = "paused";
+  });
+  before = f.store.snapshot();
+  assert.equal(
+    (await f.runtime.incoming("p1", blockedMediaEvent("paused"))).status,
+    "ignored",
+  );
+  assert.deepEqual(f.store.snapshot(), before);
+  assert.equal(f.sent.length, 0);
+});
+
+test("uncertain media notice attempts are not replayed after recovery or duplicate events", async (t) => {
+  const f = await fixture(t);
+  let attempts = 0;
+  f.runtime.connections.get("p1").sendText = async () => {
+    attempts++;
+    throw new Error("PRIVATE_TRANSPORT_ERROR");
+  };
+  const event = blockedMediaEvent("uncertain");
+  await f.runtime.incoming("p1", event);
+  assert.equal(
+    f.store.snapshot().messages.find((m) => m.inboundMediaId).status,
+    "uncertain",
+  );
+  await f.runtime.recover();
+  await f.runtime.flush();
+  assert.equal((await f.runtime.incoming("p1", event)).status, "duplicate");
+  assert.equal(attempts, 1);
+  assert.ok(
+    !JSON.stringify(f.store.snapshot()).includes("PRIVATE_TRANSPORT_ERROR"),
+  );
+});

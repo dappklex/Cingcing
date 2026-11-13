@@ -28,6 +28,7 @@ const statuses = {
   received: "已收到",
   uncertain: "需核对",
   blocked: "受阻",
+  unsupported: "媒体未投递",
   input_accepted: "输入已接收",
   turn_started: "已开始执行",
   pending: "待决定",
