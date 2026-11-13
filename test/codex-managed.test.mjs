@@ -454,3 +454,31 @@ test("version probes that ignore TERM have bounded time/output and honest cleanu
     });
   }
 });
+
+test("unsupported RPC root fields cannot bypass the turn envelope budget", async (t) => {
+  const f = await fixture(t, "review-top-envelope"),
+    s = await f.open();
+  assert.equal(
+    (await s.submit([{ type: "text", text: "one input" }])).status,
+    "outcome_unknown",
+  );
+  await assert.rejects(
+    s.submit([{ type: "text", text: "no replay" }]),
+    (e) => e.outcome === "not_submitted",
+  );
+});
+
+for (const path of ["ack", "completed"])
+  for (const size of [0, 131071, 131072, 131073, 200000])
+    test(`${path} rejects unsupported RPC root at ${size} bytes instead of discarding it`, async (t) => {
+      const f = await fixture(t, `root-envelope-${path}-${size}`),
+        s = await f.open();
+      assert.equal(
+        (await s.submit([{ type: "text", text: "one input" }])).status,
+        "outcome_unknown",
+      );
+      await assert.rejects(
+        s.submit([{ type: "text", text: "no replay" }]),
+        (e) => e.outcome === "not_submitted",
+      );
+    });
