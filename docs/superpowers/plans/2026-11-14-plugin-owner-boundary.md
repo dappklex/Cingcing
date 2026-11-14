@@ -64,6 +64,8 @@ createCredentialBootstrapIssuer({verifyFreshNamespaceEvidence,
 BootstrapIssuer.issue({owner,domain,evidence}): OpaqueBootstrapProof
 BootstrapIssuer.assertCurrent(proof,{owner,domain}): void
 BootstrapIssuer.consume(proof,{owner,domain}): void // once, no clearing/reset
+// INTERNAL journal constructor consumer, same-module issuer provenance:
+consumeCredentialBootstrapProof({issuer,proof,owner,domain}): void
 
 // Task 3 prelude: INTERNAL owner-module follow-up, not public Owner methods.
 assertPluginOwnerDomainActive({owner,domain}): void
@@ -353,6 +355,16 @@ assert.throws(() => issuer.consume(proof,{owner,domain}));
 ### Task 3B: Journal storage and local failure containment
 
 Fresh initialization consumes Task 3A's proof through its matching issuer.
+The internal consumeCredentialBootstrapProof port validates factory-issued issuer
+identity via the producer module's private map and invokes its captured private
+consume closure, never a caller-supplied public method. Public issuer shape and
+evidence semantics remain unchanged; foreign module issuers/proofs are refused.
+The constructor-injected completionVerifier is a trusted synchronous closure
+(eventual bound CompletionScope.verifyProof), accepting only primitive undefined.
+At each metadata boundary it must assert exact owner/domain/intent/fulfilled-proof
+provenance and private retained ownership before and after any trusted callbacks.
+Missing/throw/thenable refuses; this is no caller Boolean, raw retention return or
+new I/O permit, and cannot bypass fault/seal/canonical identity/epoch checks.
 Missing/corrupt/unknown journal in an existing namespace still refuses.
 
 - [ ] Red tests use two actual roots with one namespace root and same fake key:

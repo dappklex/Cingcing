@@ -2,6 +2,7 @@
 // journal initialization or I/O authority is provided by this proof producer.
 import { assertPluginOwnerDomainActive } from "./plugin-owner.mjs";
 
+const issuers = new WeakMap();
 const unavailable = () =>
   Object.assign(new Error("Credential bootstrap unavailable"), {
     code: "credential_bootstrap_unavailable",
@@ -172,7 +173,11 @@ export function createCredentialBootstrapIssuer(options = {}) {
     }
     return record;
   }
-  return Object.freeze({
+  const consume = (proof, input) =>
+    operation(() => {
+      current(proof, input).consumed = true;
+    });
+  const issuer = Object.freeze({
     issue(input) {
       return operation(() => {
         if (!exact(input, ["owner", "domain", "evidence"])) throw unavailable();
@@ -202,10 +207,22 @@ export function createCredentialBootstrapIssuer(options = {}) {
         current(proof, input);
       });
     },
-    consume(proof, input) {
-      operation(() => {
-        current(proof, input).consumed = true;
-      });
-    },
+    consume,
   });
+  issuers.set(issuer, consume);
+  return issuer;
+}
+
+// INTERNAL constructor consumer: never dispatch a caller's public consume method.
+export function consumeCredentialBootstrapProof(input) {
+  try {
+    if (!exact(input, ["issuer", "proof", "owner", "domain"]))
+      throw unavailable();
+    const consume = issuers.get(input.issuer);
+    if (!consume) throw unavailable();
+    consume(input.proof, { owner: input.owner, domain: input.domain });
+  } catch (error) {
+    consumeRejection(error);
+    throw unavailable();
+  }
 }
