@@ -25,6 +25,7 @@ async function setup(t) {
   let readBarrier,
     factoryBarrier,
     connectBarrier,
+    closeBarrier,
     snapshotFails = false;
   const snapshot = f.store.snapshot.bind(f.store);
   f.store.snapshot = () => {
@@ -87,6 +88,12 @@ async function setup(t) {
         },
         async close() {
           events.push(["close", c.attempt]);
+          if (closeBarrier) {
+            const b = closeBarrier;
+            closeBarrier = null;
+            b.entered.resolve();
+            await b.release.promise;
+          }
         },
         async sendText() {
           events.push(["text"]);
@@ -147,6 +154,9 @@ async function setup(t) {
     },
     holdFactory() {
       return (factoryBarrier = barrier());
+    },
+    holdClose() {
+      return (closeBarrier = barrier());
     },
     holdConnect() {
       return (connectBarrier = barrier());
@@ -667,4 +677,76 @@ test("failed current connect diagnostic rechecks its exact intent inside later S
   assert.equal(f.runtime.unreadyProjects.has("p"), false);
   current(f.runtime, newer);
   assert.deepEqual(f.snapshot().projects[0].componentHealth, healthy);
+});
+
+test("stale initial bind cannot publish outer initialization diagnostics over a successful direct successor", async (t) => {
+  const f = await setup(t),
+    b = f.holdFactory();
+  const a = f.runtime.bind({
+    id: "new",
+    name: "Fake New",
+    workspacePath: f.base,
+    worktreeId: "new-worktree",
+    terminalHandle: "new-terminal",
+    appId: "fake-new-app",
+    appSecret: "FAKE-SECRET",
+    ownerId: "fake-owner",
+    introductionEstablished: true,
+  });
+  void a.catch(() => {});
+  await b.entered.promise;
+  await f.runtime.connectNow("new");
+  const newer = f.callbacks.at(-1).attempt,
+    connection = f.runtime.connections.get("new");
+  const health = f
+    .snapshot()
+    .projects.find((p) => p.id === "new").componentHealth;
+  b.release.resolve();
+  await a.catch(() => {});
+  assert.deepEqual(
+    f.snapshot().projects.find((p) => p.id === "new").componentHealth,
+    health,
+  );
+  assert.equal(f.runtime.connections.get("new"), connection);
+  current(f.runtime, newer);
+  assert.equal(f.runtime.unreadyProjects.has("new"), false);
+});
+
+test("initialization source cancellation retires its published token before waiting for actual close", async (t) => {
+  const f = await setup(t),
+    b = f.holdClose();
+  const connect = f.runtime.connectNow.bind(f.runtime);
+  f.runtime.connectNow = async (...args) => {
+    await connect(...args);
+    await f.store.transact((s) => {
+      s.projects.find((p) => p.id === "p").status = "paused";
+    });
+  };
+  const run = f.runtime.bind(
+    {
+      id: "new",
+      name: "Fake New",
+      workspacePath: f.base,
+      worktreeId: "new-worktree",
+      terminalHandle: "new-terminal",
+      appId: "fake-new-app",
+      appSecret: "FAKE-SECRET",
+      ownerId: "fake-owner",
+      introductionEstablished: true,
+    },
+    { sourceProjectId: "p" },
+  );
+  void run.catch(() => {});
+  await b.entered.promise;
+  const token = f.callbacks[0].attempt;
+  try {
+    assert.throws(() => current(f.runtime, token), unavailable);
+  } finally {
+    b.release.resolve();
+  }
+  await assert.rejects(run, { code: "ONBOARDING_SOURCE_INACTIVE" });
+  assert.equal(
+    f.snapshot().projects.find((p) => p.id === "new").status,
+    "paused",
+  );
 });
