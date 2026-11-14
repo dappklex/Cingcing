@@ -462,7 +462,10 @@ export async function createInboundImageCache({
       const current = () => {
         if (closed || read.disposed) fail("CONTEXT_CHANGED");
         check();
+        if (closed || read.disposed) fail("CONTEXT_CHANGED");
         available();
+        // Trusted synchronous callbacks may reenter close/dispose too.
+        if (closed || read.disposed) fail("CONTEXT_CHANGED");
       };
       const meta = job.files.find((f) => f.role === "tool");
       try {

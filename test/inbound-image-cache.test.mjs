@@ -679,3 +679,71 @@ test("failed real open surrenders only its own empty reservation", async (t) => 
   assert.equal(f.catalog.stats().cleanupHolds, 0);
   assert.ok(f.catalog.stats().reservedBytes > 0);
 });
+
+test("reentrant close in final read check prevents publication after confirmed FD close", async (t) => {
+  let armed = false,
+    closeResult,
+    publication,
+    fh,
+    heldAtClose;
+  const f = await imageFixture(t, {
+      pipeline: true,
+      cacheFaults(point, detail) {
+        if (point === "read-close") {
+          armed = true;
+          fh = detail.fh;
+        }
+      },
+    }),
+    r = await f.receive();
+  await f.service.ensure({ mediaRef: r.mediaRefs[0] });
+  const pending = f.cache
+    .openValidated(r.mediaRefs[0], () => {
+      if (armed) {
+        armed = false;
+        heldAtClose = f.catalog.stats().cleanupHolds;
+        closeResult = f.cache.close().then(
+          () => "closed",
+          (e) => e.code,
+        );
+      }
+    })
+    .then((out) => {
+      publication = out;
+      return out;
+    });
+  try {
+    await assert.rejects(pending, { code: "CONTEXT_CHANGED" });
+    assert.equal(await closeResult, "CLEANUP_UNCONFIRMED");
+    assert.ok(heldAtClose > 0);
+    await assert.rejects(fh.stat(), { code: "EBADF" });
+    assert.equal(f.cache.stats().pendingReads, 0);
+    assert.equal(f.cache.stats().bufferLeases, 0);
+    assert.equal(f.catalog.stats().cleanupHolds, 0);
+    assert.ok(f.catalog.stats().reservedBytes > 0);
+    await f.cache.close();
+  } finally {
+    publication?.dispose();
+  }
+});
+
+test("published current check rejects reentrant disposal and zeros its owned buffer", async (t) => {
+  const f = await imageFixture(t, { pipeline: true }),
+    r = await f.receive();
+  await f.service.ensure({ mediaRef: r.mediaRefs[0] });
+  let armed = false;
+  const out = await f.cache.openValidated(r.mediaRefs[0], () => {
+    if (armed) out.dispose();
+  });
+  try {
+    assert.deepEqual(out.bytes, PNG_BYTES);
+    assert.ok(f.catalog.stats().cleanupHolds > 0);
+    armed = true;
+    assert.throws(() => out.checkCurrent(), { code: "CONTEXT_CHANGED" });
+    assert.ok(out.bytes.every((b) => b === 0));
+    assert.equal(f.cache.stats().bufferLeases, 0);
+    assert.equal(f.catalog.stats().cleanupHolds, 0);
+  } finally {
+    out.dispose();
+  }
+});
