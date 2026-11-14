@@ -4,6 +4,8 @@ import net from "node:net";
 import { performance } from "node:perf_hooks";
 import { assertOwnerDomainQualification } from "./plugin-owner-domain.mjs";
 const retained = new Set();
+const owners = new WeakMap();
+const completionPins = new WeakMap();
 const names = [
   "stopAdmission",
   "drainOwnedWork",
@@ -78,6 +80,173 @@ function beginDrain(record) {
     record.stopFailed = true;
   }
 }
+function failCompletion(record) {
+  record.completionFailed = true;
+  record.rejectCompletionFault(failure("owner_cleanup_unconfirmed"));
+  beginDrain(record);
+}
+function heldForCompletion(record) {
+  if (
+    !["owned", "draining"].includes(record.phase) ||
+    record.faulted ||
+    record.stopFailed ||
+    record.unexpectedClose ||
+    record.releasing ||
+    record.completionSealing ||
+    record.completionFailed ||
+    record.entries.some((entry) => entry.closed || !entry.server.listening)
+  )
+    return false;
+  return true;
+}
+function checkCompletionOwner(record) {
+  try {
+    if (!heldForCompletion(record))
+      throw failure("owner_completion_unavailable");
+    assertOwnerDomainQualification({
+      domain: record.domain,
+      qualification: record.qualification,
+    });
+    if (!heldForCompletion(record))
+      throw failure("owner_completion_unavailable");
+  } catch {
+    failCompletion(record);
+    beginDrain(record);
+    throw failure("owner_completion_unavailable");
+  }
+}
+// INTERNAL trusted-constructor association check; not a route or I/O permit.
+// Unlike retention, this deliberately never accepts normal draining.
+export function assertPluginOwnerDomainActive(input) {
+  if (!exact(input, ["owner", "domain"]))
+    throw failure("owner_capability_unavailable");
+  const record = owners.get(input.owner);
+  if (!record || record.domain !== input.domain)
+    throw failure("owner_capability_unavailable");
+  try {
+    if (record.phase !== "owned" || !heldForCompletion(record))
+      throw failure("owner_not_active");
+    assertOwnerDomainQualification({
+      domain: record.domain,
+      qualification: record.qualification,
+    });
+    if (record.phase !== "owned" || !heldForCompletion(record))
+      throw failure("owner_not_active");
+  } catch {
+    beginDrain(record);
+    throw failure("owner_not_active");
+  }
+}
+// INTERNAL producer ports: only trusted CompletionScope may pass its private
+// pending durable-completion Promise. These proofs authorize no new host I/O.
+export function retainOwnerForCompletion(owner, completionPromise) {
+  const record = owners.get(owner);
+  try {
+    if (!record) throw failure("owner_completion_unavailable");
+    owner.assertActive();
+    checkCompletionOwner(record);
+    if (record.phase !== "owned") throw failure("owner_not_active");
+  } catch (error) {
+    consume(completionPromise);
+    throw error;
+  }
+  const retention = Object.freeze(Object.create(null));
+  let fulfill, reject;
+  const outcome = new Promise((yes, no) => {
+    fulfill = yes;
+    reject = no;
+  });
+  void outcome.catch(() => {});
+  const pin = {
+    record,
+    domain: record.domain,
+    state: "pending",
+    completionPromise,
+    outcome,
+  };
+  completionPins.set(retention, pin);
+  record.pins.add(pin); // Before any user-controlled then/getter can reenter.
+  const failed = () => {
+    pin.state = "failed";
+    record.pins.add(pin);
+    failCompletion(record);
+    reject(failure("owner_cleanup_unconfirmed"));
+  };
+  const settle = (success, value) => {
+    if (pin.state !== "pending") return;
+    if (!success || value !== undefined || !heldForCompletion(record)) {
+      failed();
+      return;
+    }
+    pin.state = "fulfilled";
+    record.pins.delete(pin);
+    fulfill();
+  };
+  try {
+    let native = false;
+    try {
+      const observer = Promise.prototype.then.call(
+        completionPromise,
+        (v) => settle(true, v),
+        () => settle(false),
+      );
+      void observer.catch(() => {});
+      native = true;
+    } catch {}
+    if (!native) {
+      const then = completionPromise?.then;
+      if (typeof then !== "function")
+        throw failure("owner_completion_unavailable");
+      if (record.phase !== "owned" || !heldForCompletion(record))
+        throw failure("owner_not_active");
+      consume(
+        Reflect.apply(then, completionPromise, [
+          (v) => settle(true, v),
+          () => settle(false),
+        ]),
+      );
+    }
+    // Observer installation itself may run trusted/custom synchronous callbacks.
+    checkCompletionOwner(record);
+    if (
+      record.phase !== "owned" ||
+      !heldForCompletion(record) ||
+      pin.state !== "pending"
+    )
+      throw failure("owner_completion_unavailable");
+  } catch {
+    consume(completionPromise);
+    failed();
+    throw failure("owner_completion_unavailable");
+  }
+  return retention;
+}
+export function assertOwnerCompletionRetained(retention) {
+  const pin = completionPins.get(retention);
+  if (
+    !pin ||
+    pin.state !== "pending" ||
+    pin.domain !== pin.record.domain ||
+    owners.get(pin.record.owner) !== pin.record
+  )
+    throw failure("owner_completion_unavailable");
+  checkCompletionOwner(pin.record);
+  if (pin.state !== "pending") throw failure("owner_completion_unavailable");
+}
+async function joinCompletions(record) {
+  if (record.completionFailed) throw failure("owner_cleanup_unconfirmed");
+  if (!record.pins.size) return;
+  try {
+    checkCompletionOwner(record);
+    await Promise.race([
+      Promise.all([...record.pins].map((pin) => pin.outcome)),
+      record.completionFault,
+    ]);
+  } catch {
+    throw failure("owner_cleanup_unconfirmed");
+  }
+  if (record.completionFailed) throw failure("owner_cleanup_unconfirmed");
+}
 function startupFinished(record) {
   if (!record.published && record.entries.every((entry) => entry.closed))
     retained.delete(record);
@@ -132,12 +301,16 @@ function bind(record, port, abort) {
         record.phase !== "released"
       ) {
         record.unexpectedClose = true;
+        record.faulted = true;
+        if (record.pins.size) failCompletion(record);
         beginDrain(record);
       }
       startupFinished(record);
     });
     server.on("error", (error) => {
       if (record.published) {
+        record.faulted = true;
+        if (record.pins.size) failCompletion(record);
         beginDrain(record);
         return;
       }
@@ -187,6 +360,12 @@ export async function acquirePluginOwner(input) {
       throw failure("owner_busy");
   const record = {
     ports: domain.ports,
+    domain,
+    qualification,
+    pins: new Set(),
+    completionFailed: false,
+    completionSealing: false,
+    faulted: false,
     entries: [],
     phase: "acquiring",
     published: false,
@@ -197,6 +376,10 @@ export async function acquirePluginOwner(input) {
     shutdown: callbacks,
     closing: null,
   };
+  record.completionFault = new Promise((_, reject) => {
+    record.rejectCompletionFault = reject;
+  });
+  void record.completionFault.catch(() => {});
   assertInTime();
   retained.add(record);
   let rejectAcquisition;
@@ -264,16 +447,27 @@ export async function acquirePluginOwner(input) {
         fulfill = resolve;
         reject = fail;
       });
+      // Reentrant callbacks may discard close's return. Keep the same rejected
+      // join visible to callers without releasing resources via an unhandled exit.
+      void record.closing.catch(() => {});
       // Publish the join promise before the synchronous admission hook, which
       // can reenter close. Run drain hooks only after that hook has returned.
       beginDrain(record);
       void Promise.resolve()
         .then(async () => {
-          if (record.stopFailed || record.unexpectedClose)
+          if (
+            record.stopFailed ||
+            record.unexpectedClose ||
+            record.completionFailed
+          )
             throw failure("owner_cleanup_unconfirmed");
           await asynchronous(record.shutdown.drainOwnedWork);
+          await joinCompletions(record);
           await asynchronous(record.shutdown.stopWsAndConfirm);
           await asynchronous(record.shutdown.persistFinalFacts);
+          if (record.completionFailed)
+            throw failure("owner_cleanup_unconfirmed");
+          record.completionSealing = true;
           await asynchronous(record.shutdown.sealAndDrain);
           synchronous(record.shutdown.assertReleaseReady);
           if (record.unexpectedClose)
@@ -283,10 +477,15 @@ export async function acquirePluginOwner(input) {
           record.phase = "released";
           retained.delete(record);
         })
-        .then(fulfill, reject);
+        .then(fulfill, (error) => {
+          record.faulted = true;
+          if (record.pins.size) failCompletion(record);
+          reject(error);
+        });
       return record.closing;
     },
   });
+  owners.set(owner, record);
   record.owner = owner; // Retain the private capability even if its caller drops it.
   return owner;
 }

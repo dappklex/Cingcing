@@ -64,8 +64,13 @@ createCredentialBootstrapIssuer({verifyFreshNamespaceEvidence,
 BootstrapIssuer.issue({owner,domain,evidence}): OpaqueBootstrapProof
 BootstrapIssuer.assertCurrent(proof,{owner,domain}): void
 BootstrapIssuer.consume(proof,{owner,domain}): void // once, no clearing/reset
+// INTERNAL journal constructor consumer, same-module issuer provenance:
+consumeCredentialBootstrapProof({issuer,proof,owner,domain}): void
 
 // Task 3 prelude: INTERNAL owner-module follow-up, not public Owner methods.
+assertPluginOwnerDomainActive({owner,domain}): void
+// Exact issued Owner/Domain, active and physically held before/after verifiers;
+// trusted constructor association only, never an I/O permit or retention proof.
 retainOwnerForCompletion(owner, completionPromise): OpaqueOwnerRetention
 assertOwnerCompletionRetained(retention): void
 
@@ -260,11 +265,30 @@ Owner method. The private owner module is the producer; credential-completion
 assembly in Task 4 is its sole credential consumer. Do not pretend assertActive
 can distinguish normal draining from released/lost ownership.
 
-- [ ] Specify and test the two internal ports above. While Owner is still active,
+The offline bootstrap issuer additionally consumes the internal
+`assertPluginOwnerDomainActive({owner,domain}):void` producer from this same module
+instance. Public `owner.assertActive()` alone cannot establish the supplied
+Domain's association with that actual issued Owner. This adds no public Owner
+method, route, raw handle, domain override or host-I/O authority.
+
+- [ ] Provide/test the active-only association assertion: validate actual Owner
+  WeakMap provenance and `record.domain === domain`, current Task1 qualification,
+  phase owned and physically held/listening reservations before **and after**
+  synchronous verifier callbacks. Reject forged/copied/cross-module owners,
+  foreign/equal-but-distinct Domains, loss/drain/release and callback reentry.
+  Wrong tuple/provenance is `owner_capability_unavailable`; current lifecycle or
+  qualification refusal is `owner_not_active`, with admission fenced. Keep this
+  separate from the existing read-only retention assertion: normal drain may
+  still complete an already-admitted pin, but never passes this active-only gate.
+- [ ] Specify and test the two completion ports above. While Owner is still active,
   retainOwnerForCompletion registers an opaque pin against that exact acquired
   owner/domain and a private completion Promise **before any host I/O**. Reject
   admission after drain, seal/release initiation or known ownership loss. The
   Promise's private resolve/reject functions never leave the completion assembly.
+  Revalidate current qualification after native/custom observer setup, then check
+  active phase and pending pin again before returning it; a then getter/callback
+  can synchronously invalidate evidence. Failed registration retains the failed
+  pin rather than publishing permission or silently deleting unknown work.
 - [ ] assertOwnerCompletionRetained checks the original owner/domain and live
   reservation lifecycle during normal draining; it refuses known loss, release
   initiation, foreign/forged retention or a settled/invalid pin. It never returns
@@ -331,6 +355,16 @@ assert.throws(() => issuer.consume(proof,{owner,domain}));
 ### Task 3B: Journal storage and local failure containment
 
 Fresh initialization consumes Task 3A's proof through its matching issuer.
+The internal consumeCredentialBootstrapProof port validates factory-issued issuer
+identity via the producer module's private map and invokes its captured private
+consume closure, never a caller-supplied public method. Public issuer shape and
+evidence semantics remain unchanged; foreign module issuers/proofs are refused.
+The constructor-injected completionVerifier is a trusted synchronous closure
+(eventual bound CompletionScope.verifyProof), accepting only primitive undefined.
+At each metadata boundary it must assert exact owner/domain/intent/fulfilled-proof
+provenance and private retained ownership before and after any trusted callbacks.
+Missing/throw/thenable refuses; this is no caller Boolean, raw retention return or
+new I/O permit, and cannot bypass fault/seal/canonical identity/epoch checks.
 Missing/corrupt/unknown journal in an existing namespace still refuses.
 
 - [ ] Red tests use two actual roots with one namespace root and same fake key:
