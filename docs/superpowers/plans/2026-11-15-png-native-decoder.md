@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans only after root assigns a specific task below; follow TDD and review checkpoints. One assigned worker, no helpers unless root explicitly assigns them. Checkboxes describe future work, not work performed by this document.
 
-**Status:** corrected after independent P2 review; implementation PENDING resource-execution-domain qualification and root re-review. **No PNG task below is assigned or approved for execution.** The separately proposed arena-owned-stack synthetic qualification must be reviewed/assigned first; success is not presumed.
+**Status:** platform-trust revision independently reviewed and accepted by root. Allocator-only source acceptance and historical stack mechanics are recorded facts, not full codec/baseline closure. **Only the separately assigned Task1A source/static subphase is authorized; no helper/codec native execution is authorized.** Full Task1 manual probes remain unassigned; that actual source capsule must complete the project-controlled inventory/callmap/stack-use gate before first codec/helper native execution. The previous all-platform quantified-baseline requirement is revised, not declared met.
 
 **Goal:** Build an independently auditable, manual-only PNG full-frame decode/fresh-reencode candidate using pinned libpng/zlib and one inclusive fixed arena, without integrating or enabling an image feature.
 
@@ -14,7 +14,7 @@
 
 - Governing [memory contract](../specs/2026-11-15-native-image-memory-contract.md), reviewed [synthetic allocator report](../reports/2026-11-15-native-image-arena-experiment.md), and new [source audit](../reports/2026-11-15-png-zlib-source-audit.md). Root4b25193 includes the reviewed controller correction. Preserve the old arena and AS experiments unchanged; no automatic rerun or mutation of them by this plan.
 - Source pins: libpng1.6.59 commit `cd952f49f95bb27154ae77dbb103032d95f6e580`, codeload SHA-256 `ef1bccad2b2a58eb3c09e06ffe3b72b8604abda8b5011e4c4bb5391989040f26`; zlib1.4 commit `99623ef7097352da7993ba614161fd6a311e046e`, codeload SHA-256 `f0d590dd90243a12f551ee13359bf6c634249c55b316fa2b7dbecabe7ae9a904`. Recheck official advisories before any later build; a changed candidate needs a new audit, not silent retargeting.
-- Exactly one anonymous arena268435456 bytes,128-byte allocator prefix,64-byte block headers/alignment; metadata, bootstrap/destroy scratch, libpng/zlib scratch, input, output, full frames and simultaneous old/new resize spans included. No malloc fallback, second arena mapping, backing file or hidden temporary pixel buffer. Conditional preferred execution domain is one joinable pthread whose8MiB usable stack plus both guard pages/alignment are charged inside that same arena; all codec work from first init through destroy/error/I/O must run there. It remains unavailable until actual-host qualification and separate pthread-control/TLS/runtime baseline review. Manual upstream scratch migration is a separately root-approved alternative, not a simultaneously selected implementation. No whole-process VM/RSS or baseline+256 total claim; no native-corruption containment/OS sandbox claim.
+- Exactly one canonical268435456-byte arena, prefix128/header/alignment64. ALL project/codec work—including init/destroy, frames/I/O/scratch, old+new spans and8388608-byte worker stack/guards/slop/metadata—is charged there. One project-created joinable worker, no extra user threads; main only finite fixed scalar/control and readonly tables with known sizes/counts/callgraph. No purposeful work in platform heap/TLS/cache or uncharged array; no fallback/reset/second mapping/backing store. The [reviewed stack report](../reports/2026-11-15-arena-owned-stack-qualification.md) (rootbb5438c+d5df1e6) supplies exact-host mechanics only. System pthread control/TLS/dyld/libSystem/lazy internals are TRUSTED PLATFORM DEPENDENCIES, UNQUANTIFIED on the installed OS—not fixed/bounded/closed/qualified. Project static review precedes first execution; actual final binary/compiler/link proof follows authorized build before qualification. No whole VM/RSS/baseline+256, corruption/concurrency/descendant confinement claim; no automatic scratch-migration/host/OS/cloud alternative.
 - Raw input<=10000000 bytes, width/height1..8192, checked product<=20000000 pixels, at most4096 chunks. RGBA8 frame bytes<=80000000; admission ceilings do not promise all admitted geometries finish within memory/time/output limits.
 - One child at a time/no queue,5000ms whole-job monotonic wall deadline including all passes; stdout/stderr each<=65536 bytes,<=64 numeric frames<=512 bytes each. **fd4 remains<=65536 bytes in this offline qualification**. Do not silently adopt the image service's larger10000000-byte normalized/600000-byte tool budgets or expand the reviewed synthetic controller. Larger encoded output refuses OUTPUT_LIMIT.
 - One PNG/job/process. Parent signals only the actual captured child handle and awaits exit+ChildProcess close+stdout/stderr/fd3/fd4 close. Timeout/kill ACK/exit without all pipes/negative logical close never releases unknown ownership or creates success. Child output stays private until valid final facts and physical disposal; no cache/ready/MCP/provider result.
@@ -23,21 +23,21 @@
 
 ## Files and ownership for future assignments
 
-| New file(s) | Responsibility |
-| --- | --- |
-| `native/png/UPSTREAM.json`, `native/png/THIRD_PARTY_NOTICES.md` | Exact pins/archive/per-file hashes, selected unit list, config/patch hashes, license provenance |
-| `native/png/vendor/libpng/`, `native/png/vendor/zlib/` | Only selected pinned original core/header/license files; no examples/contrib/configure execution |
-| `native/png/config/pnglibconf.h`, `native/png/config/build-profile.json` | Explicit checked macro profile and fixed compiler/unit manifest |
-| `native/png/patches/libpng-palette-validation.patch` | Mandatory fatal original-index validation before palette expansion, independent of stack route |
+| New file(s)                                                                                    | Responsibility                                                                                                                                       |
+| ---------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `native/png/UPSTREAM.json`, `native/png/THIRD_PARTY_NOTICES.md`                                | Exact pins/archive/per-file hashes, selected unit list, config/patch hashes, license provenance                                                      |
+| `native/png/vendor/libpng/`, `native/png/vendor/zlib/`                                         | Only selected pinned original core/header/license files; no examples/contrib/configure execution                                                     |
+| `native/png/config/pnglibconf.h`, `native/png/config/build-profile.json`                       | Explicit checked macro profile and fixed compiler/unit manifest                                                                                      |
+| `native/png/patches/libpng-palette-validation.patch`                                           | Mandatory fatal original-index validation before palette expansion, independent of stack route                                                       |
 | `native/png/patches/libpng-arena-storage.patch`, `native/png/patches/zlib-arena-storage.patch` | Not selected with the conditional preferred stack route; create only if root separately approves manual scratch migration after qualification/review |
-| `native/image/arena-v1.h`, `native/image/arena-v1.c` | Consume only: root separately assigns/reviews this one canonical shared module before either codec Task1; exact reviewed hash, no PNG derivative |
-| `native/png/png-job.h`, `native/png/png-memory.c` | Arena-owned job/handle ledger, callback bridge, sticky failures, forbidden-fallback stubs |
-| `native/png/png-frame.h`, `native/png/png-frame.c` | Checked PNG framing/chunk rules, bounded scalar cursor, exact-IEND/IDAT preflight |
-| `native/png/png-codec.c` | Selected low-level read/write APIs, complete RGBA frame, fresh encoded output, cleanup |
-| `native/png/png-helper.c` | Single-job fixed fd protocol, final logical close facts, no path/command options |
-| `scripts/qualify-native-png.mjs` | Manual fixed build/source catalog, owned-child supervisor, bounded evidence and output capture |
-| `scripts/fixtures/native-png.test.mjs`, `scripts/fixtures/native-png-controls.mjs` | Manual-only tests, fixed synthetic PNG builder/case catalog and test-only child controls |
-| `docs/superpowers/reports/2026-11-15-png-native-qualification.md` | Future measured configuration/closure/baseline/hostile-byte/cleanup evidence, with limitations |
+| `native/image/arena-v1.h`, `native/image/arena-v1.c`                                           | Consume only the accepted canonical hash pair below; allocator-only acceptance, no PNG derivative or capacity change                                 |
+| `native/png/png-job.h`, `native/png/png-memory.c`                                              | Arena-owned job/handle ledger, callback bridge, sticky failures, forbidden-fallback stubs                                                            |
+| `native/png/png-frame.h`, `native/png/png-frame.c`                                             | Checked PNG framing/chunk rules, bounded scalar cursor, exact-IEND/IDAT preflight                                                                    |
+| `native/png/png-codec.c`                                                                       | Selected low-level read/write APIs, complete RGBA frame, fresh encoded output, cleanup                                                               |
+| `native/png/png-helper.c`                                                                      | Single-job fixed fd protocol, final logical close facts, no path/command options                                                                     |
+| `scripts/qualify-native-png.mjs`                                                               | Manual fixed build/source catalog, owned-child supervisor, bounded evidence and output capture                                                       |
+| `scripts/fixtures/native-png.test.mjs`, `scripts/fixtures/native-png-controls.mjs`             | Manual-only tests, fixed synthetic PNG builder/case catalog and test-only child controls                                                             |
+| `docs/superpowers/reports/2026-11-15-png-native-qualification.md`                              | Future configuration/project-storage/platform-trust/hostile-byte/cleanup evidence, with limitations                                                  |
 
 Do not create these files during this docs task. Later source acquisition stays bounded to50MiB per upstream, verifies hashes first, and treats upstream contents as data. Missing/mismatched source, license or config returns CAPABILITY_UNAVAILABLE before compilation; no network-on-demand build fallback.
 
@@ -86,7 +86,7 @@ Helper fd0 ignored, fd1 numeric newline diagnostics, fd2 empty on handled failur
 
 ## Shared allocator prerequisite — root assigns separately, not a codec task
 
-**Canonical shared arena decision (root,2026-11-15):** the only future codec allocator is `native/image/arena-v1.h` + `native/image/arena-v1.c`, separately assigned, implemented and independently reviewed by root **before either PNG Task1 or JPEG Task1**. Both codecs consume the exact same reviewed source hash and original `arena_open/alloc/calloc/realloc/free/stats/close` signatures and ArenaCode enum; neither creates/copies a private derivative or chooses another limit. Existing64-attempt synthetic allocator and stack qualification files remain unchanged.
+**Canonical shared arena source accepted (root,2026-11-15):** `native/image/arena-v1.h/.c` is accepted allocator-only under root3739da6+c446d93 / d64af66, per the [source acceptance report](../reports/2026-11-15-shared-native-image-arena-v1.md#root-source-acceptance). Exact SHA256 h `6acc8ef5d38f3d31dedb33c4db52b3c1c601bdc2768d8a47b46dc22a6622cb3d`; c `29ef20c0036a34afbddead4eb60102e62dff87c4d7255ad2efedd755e2f71d36`. Both codecs consume this same pair and original API/enum; no private copy/derivative or new limits. This prerequisite's source acceptance is complete, but no codec Task1 is assigned and no project/codec/platform baseline gate is thereby passed. Existing64-attempt allocator and stack/AS experiments stay byte-identical.
 
 Capacity/layout remain exactly268435456 bytes, prefix128, block header/alignment64, all eight scalar stats unchanged; checked arithmetic, charged metadata/slop/fragments, zero-size refusal, coalescing and simultaneous old+new realloc peaks remain mandatory. Compile-time fixed limits are **4096 valid admitted allocation attempts and1024 simultaneous live blocks**, not runtime flags/fields. Admission and inspect must agree: `allocation_attempts<=4096`, recomputed `live_blocks<=1024`, `denied_attempts<=allocation_attempts`, with the existing partition/layout checks. The attempt/denied/peak counters are monotonic; live byte/block gauges track the real partition. No allocation-history heap/list or growing metadata.
 
@@ -94,22 +94,24 @@ After valid size/alignment/arithmetic checks, an exhausted attempt budget refuse
 
 The shared prerequisite's literal boundary tests cover attempt4096/4097, live1024/1025 (with available byte capacity), live-denial counter consumption, free-one/reallocate, denied grow-realloc preserving old data, unchanged inspect/partition after every refusal, exact payload268435264/+1, zero/overflow, fragmentation and old+new peaks. Matching cap constants appear in admission **and** invariant checks. Codecs retain consumption/bridge tests but cannot qualify or fork this prerequisite themselves. No codec task is implicitly assigned by this decision.
 
-## Task 1 — PNG source/allocator/callback closure, blocked on shared allocator and execution-domain qualification
+## Task 1 — PNG source/allocator/callback closure, separately unassigned
 
-**Prerequisite:** the canonical shared allocator above is already independently reviewed with its exact source hash available, and root has independently reviewed the corrected PNG findings, actual-current-OS arena-owned-stack qualification and fixed baseline, or explicitly approved the distinct manual-migration route. API declarations/design approval alone do not satisfy this gate.
+**Prerequisite:** root has independently accepted the [trust-boundary revision](../reports/2026-11-15-native-image-platform-trust-boundary.md). Only Task1A source/config/callback capsule and static-only build/inventory are assigned; stop for independent root review before any helper/codec native execution or manual callback probes. Consume the accepted shared source pair and reviewed exact-host stack mechanics; neither supplies this actual capsule's project storage/callgraph audit. Do not require a nonexistent final codec binary or quantitative OS-internals closure before creating the capsule. No actual codec/helper native execution until the project gate below is complete; no fallback route is assigned.
 
 **Files:** create PNG source/config/memory/Job files; consume-only `native/image/arena-v1.h/.c` at the reviewed hash; initial helper/controller/manual tests/controls and future qualification report. Storage-migration patches are excluded unless separately assigned. No actual PNG decode yet. This is independently rejectable before framing work.
 
-**Consumes:** exact pinned originals and the exact root-reviewed shared `native/image/arena-v1.h/.c` hash/API, with no copying, derivative or limit choice. **Produces:** arena-backed callbacks within the independently qualified execution domain, fixed source/build capsule and a manual bounded native closure probe. This task cannot qualify its own prerequisite merely by citing a stack API.
+**Consumes:** pinned originals, accepted canonical h/c hash/API and recorded mechanics, with no private derivative/limit choice. **Produces:** actual source/build capsule, project-controlled storage inventory and arena-backed callback bridge, then only the specifically authorized manual probes after its static execution gate passes. Final compiled evidence binds that actual candidate later; this Task1 cannot self-certify platform closure or the full codec.
+
+- [ ] **0. Enforce the actual-capsule execution gate.** As Task1 creates selected source/config/wrappers, inventory each project/codec object/symbol/unit: work versus finite fixed main/control/readonly storage, byte/count bound, owner/location, init/error/destroy lifetime, bounded static callmap and stack usage. Include vendor code and bootstrap/diagnostic paths; no input work/TLS registry/cache outside the charged worker/arena, no extra project threads. Unknown project route or missing actual unit means native execution stays blocked. Pure Node pin/manifest reds may precede a complete capsule; an authorized compile may obtain static stack/import facts, reconciled before executing the helper. This does not require the future final decoder binary in advance. Record system pthread/TLS/dyld/libSystem/lazy internals separately as trusted, UNQUANTIFIED—not guessed fixed storage or an unresolved quantitative requirement to satisfy with RSS.
 
 - [ ] **1. Write a manual red test first.** The test imports only the proposed manual module and asserts failure on missing capsule/bridge behavior, not a dependency fetch error:
 
 ```js
-const m = await import('../qualify-native-png.mjs').catch(() => ({}));
-assert.equal(typeof m.createPngQualification, 'function');
+const m = await import("../qualify-native-png.mjs").catch(() => ({}));
+assert.equal(typeof m.createPngQualification, "function");
 const q = await m.createPngQualification();
-const r = await q.runCase('callback-create-destroy');
-assert.equal(r.code, 'PNG_OK');
+const r = await q.runCase("callback-create-destroy");
+assert.equal(r.code, "PNG_OK");
 assert.equal(r.stats.mapped_bytes, 268435456);
 assert.equal(r.stats.live_blocks, 0);
 assert.equal(r.allCapturedFdsClosed && r.exitObserved && r.processClosed, true);
@@ -121,15 +123,36 @@ Run `node --test --test-concurrency=1 --test-name-pattern='callback|storage|caps
 - [ ] **2. Verify capsule and licenses before build.** Compare exact archive hashes and every selected file hash against UPSTREAM.json. Copy original notices; record per-file origin/license and all local changes. Produce the explicit core unit lists from the audit and a curated PNG macro header; no upstream configure/CMake/generator execution. `build-profile.json` fixes clang absolute path/SDK hash/flags, all source names, architecture OPT0, zlib Z_SOLO and forbidden generation/debug options. Set curated PNG_ZLIB_VERNUM to0x1400, assert it equals the pinned zlib header and version1.4, rather than preserving prebuilt0/unknown. Record raw and preprocessed config hashes. Compiler arguments are constructed as arrays, never shell text, for example (paths resolved only from the verified internal capsule):
 
 ```js
-const CC = '/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang';
-const base = ['-std=c11','-O1','-Wall','-Wextra','-Werror','-fno-common',
-  '-fstack-usage','-isysroot',verifiedSdk,'-Inative/png/config',
-  '-Inative/png','-Inative/image','-Inative/png/vendor/libpng','-Inative/png/vendor/zlib',
-  '-DZ_SOLO'];
-const pngFlags = ['-DPNG_ARM_NEON_OPT=0','-DPNG_INTEL_SSE_OPT=0',
-  '-DPNG_RISCV_RVV_OPT=0','-DPNG_MIPS_MSA_OPT=0','-DPNG_MIPS_MMI_OPT=0',
-  '-DPNG_POWERPC_VSX_OPT=0','-DPNG_LOONGARCH_LSX_OPT=0',
-  '-Dmalloc=cingcing_png_forbidden_malloc','-Dfree=cingcing_png_forbidden_free'];
+const CC =
+  "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang";
+const base = [
+  "-std=c11",
+  "-O1",
+  "-Wall",
+  "-Wextra",
+  "-Werror",
+  "-fno-common",
+  "-fstack-usage",
+  "-isysroot",
+  verifiedSdk,
+  "-Inative/png/config",
+  "-Inative/png",
+  "-Inative/image",
+  "-Inative/png/vendor/libpng",
+  "-Inative/png/vendor/zlib",
+  "-DZ_SOLO",
+];
+const pngFlags = [
+  "-DPNG_ARM_NEON_OPT=0",
+  "-DPNG_INTEL_SSE_OPT=0",
+  "-DPNG_RISCV_RVV_OPT=0",
+  "-DPNG_MIPS_MSA_OPT=0",
+  "-DPNG_MIPS_MMI_OPT=0",
+  "-DPNG_POWERPC_VSX_OPT=0",
+  "-DPNG_LOONGARCH_LSX_OPT=0",
+  "-Dmalloc=cingcing_png_forbidden_malloc",
+  "-Dfree=cingcing_png_forbidden_free",
+];
 // Compile each exact manifest unit separately; only libpng adds pngFlags.
 // Native helper/bridge units do not inherit that redirection.
 // spawn(CC,[...base,...unitFlags,'-c',verifiedUnit,'-o',privateObject],
@@ -148,7 +171,7 @@ If root instead explicitly assigns manual migration, review the separate patches
 
 - [ ] **6. Require explicit zero/fallback/storage negative controls.** A direct zero callback must latch PNG_ZERO_ALLOCATION and return NULL; missing/foreign context and missing zlib callbacks refuse; returning NULL does not call fallback. Exact arena pointers alone may free; foreign/interior/double-free remains corruption. Force bridge failure at first/last object init and on deferred window/reset; original input bytes are not needed for these synthetic closure controls. Test a forbidden default allocation entry actually exits70 and never yields a healthy receipt. Inspect per-unit undefined symbols, final link map, generated stack usage/call graph and named scratch field sizes; absence of malloc imports alone is insufficient.
 
-- [ ] **7. Green, report and stop for independent review.** Repeat the exact Step1 test command serially, record actual site/batch counts, source/config/patch/binary/compiler hashes and unclosed baseline paths. If execution-domain/storage closure or a zero-size requirement cannot be established, keep PNG capability unavailable and report the exact callsite; do not start Task2. Commit the capsule/bridge deliverable and its report only after root assigns this task, then stop.
+- [ ] **7. Green, report and stop for independent review.** After an actual root assignment and project static execution gate, repeat the scoped command serially and record sites/batches, capsule/project storage/callmap/stack-use evidence, source/config/patch/compiler/binary identity and remaining project work gaps. Final build evidence must be reconciled before capability qualification; no claim about bounded platform internals. Missing execution/storage closure or unsupported zero-size behavior keeps PNG unavailable with a precise callsite; no Task2 until root review. No compiler/probe/test is run by this revision.
 
 ## Task 2 — checked framing and exact IDAT consumption, independently of libpng
 
@@ -157,16 +180,17 @@ If root instead explicitly assigns manual migration, review the separate patches
 - [ ] **1. Write synthetic-byte red tests.** Extend the closed test-only PNG builder with literal CRC-known1x1 controls and bounded mutations; assertions are independent expected codes, not the parser's own output. No filesystem/customer image input. Examples:
 
 ```js
-const ok = await q.runCase('frame-rgba1');
-assert.equal(ok.code, 'PNG_OK');
+const ok = await q.runCase("frame-rgba1");
+assert.equal(ok.code, "PNG_OK");
 assert.equal(ok.consumedInputBytes, ok.inputBytes);
-for (const [name,code] of [
-  ['frame-trailing-byte','PNG_TRAILING_DATA'],
-  ['idat-extra-zlib-member','PNG_FORMAT_INVALID'],
-  ['idat-adler-truncated','PNG_FORMAT_INVALID'],
-  ['chunk-crc-bad','PNG_CRC_INVALID'],
-  ['chunk-fdat-without-actl','PNG_ANIMATION_UNSUPPORTED']
-]) assert.equal((await q.runCase(name)).code, code);
+for (const [name, code] of [
+  ["frame-trailing-byte", "PNG_TRAILING_DATA"],
+  ["idat-extra-zlib-member", "PNG_FORMAT_INVALID"],
+  ["idat-adler-truncated", "PNG_FORMAT_INVALID"],
+  ["chunk-crc-bad", "PNG_CRC_INVALID"],
+  ["chunk-fdat-without-actl", "PNG_ANIMATION_UNSUPPORTED"],
+])
+  assert.equal((await q.runCase(name)).code, code);
 ```
 
 Run `node --test --test-concurrency=1 --test-name-pattern='frame|idat' scripts/fixtures/native-png.test.mjs`; record meaningful red before implementation.
@@ -184,25 +208,27 @@ Run `node --test --test-concurrency=1 --test-name-pattern='frame|idat' scripts/f
 - [ ] **1. Add red normalization assertions.** Fixed generated controls cover RGB/RGBA/gray/gray-alpha/indexed, legal1/2/4/8/16-bit combinations, tRNS and Adam7. They carry independent literal expected RGBA samples/corner patterns, not only a successful library return:
 
 ```js
-const r = await q.runCase('codec-adam7-palette-trns');
-assert.equal(r.code, 'PNG_OK');
+const r = await q.runCase("codec-adam7-palette-trns");
+assert.equal(r.code, "PNG_OK");
 assert.equal(r.frames, 1);
-assert.equal(r.profile, 'PNG_RGBA8_NO_PROFILE_V1');
+assert.equal(r.profile, "PNG_RGBA8_NO_PROFILE_V1");
 assert.equal(r.outputChunkMask, 7); // fixed bits: IHDR, IDAT, IEND only
-assert.equal(r.pixelCheck, true);   // fixed synthetic expected plane comparison
-assert.equal((await q.runCase('codec-exif-orientation6')).code,
-             'PNG_METADATA_UNSUPPORTED');
+assert.equal(r.pixelCheck, true); // fixed synthetic expected plane comparison
+assert.equal(
+  (await q.runCase("codec-exif-orientation6")).code,
+  "PNG_METADATA_UNSUPPORTED",
+);
 ```
 
 Run `node --test --test-concurrency=1 --test-name-pattern='codec' scripts/fixtures/native-png.test.mjs`, save red evidence. The identity-only profile never returns orientationApplied:true for the rejected EXIF control.
 
 - [ ] **1b. Write red tests and implement the mandatory original-index validator in its own reviewed functional patch.** Existing CHECK_FOR_INVALID_INDEX/benign-fatal settings are insufficient: in the pinned source pngrtran.c4927 expands first, then5115–5120 checks only color_type==PALETTE. Add private static `cingcing_png_check_palette_before_expand(png_structrp,png_row_infop,png_const_bytep)` in `native/png/patches/libpng-palette-validation.patch`. Invoke at common png_do_read_transformations entry between original4908 and4910, after row-init validation and before the PNG_READ_EXPAND block, for every original PALETTE row. pngread.c453 de-filters before its481 transform call; interlace combination is later at501. This placement, not a post-expansion display-plane scan or pre-filter compressed-byte check, validates actual original samples.
 
-Require actual num_palette in1..min(256,2^depth), depth1/2/4/8 and checked ceil(pass_width*depth/8)<=rowbytes. For x<row_info.width (current Adam7 iwidth), extract MSB-first `index=(row[(x*depth)/8] >> (8-depth-((x*depth)%8))) & ((1u<<depth)-1)` from `row_buf+1`; index>=num_palette latches PNG_FORMAT_INVALID through the private actual-Job fatal bridge before libpng longjmp. No padding-bit sample, zero-color repair, tRNS exemption, encoding or publishable partial output. Keep PACKSWAP disabled before this check. The patch is required with either resource route.
+Require actual num_palette in1..min(256,2^depth), depth1/2/4/8 and checked ceil(pass_width*depth/8)<=rowbytes. For x<row_info.width (current Adam7 iwidth), extract MSB-first `index=(row[(x*depth)/8] >> (8-depth-((x\*depth)%8))) & ((1u<<depth)-1)`from`row_buf+1`; index>=num_palette latches PNG_FORMAT_INVALID through the private actual-Job fatal bridge before libpng longjmp. No padding-bit sample, zero-color repair, tRNS exemption, encoding or publishable partial output. Keep PACKSWAP disabled before this check. The patch is required with either resource route.
 
 Permanent red controls must include CRC/Adler-valid1x1 PLTE count1/index1, depths1/2/4/8, legal maximum index vs invalid count boundary, invalid first/middle/last sample, and last row. Verify legal real samples with high unused low padding bits still succeed. Exercise all five PNG filters to prove de-filtered validation, tRNS present/absent/short-alpha without relaxing index bounds, and each nonempty Adam7 pass independently containing an invalid sample with narrow pass widths; empty passes carry no samples. Every negative must fail before fresh encode, and legal controls compare complete expected pixels. Record red before patch and green after it; enabling the late upstream check is not the implementation of this step.
 
-- [ ] **2. Decode the entire frame with low-level APIs.** Create read struct via `_2` with both arena callbacks/error context; check NULLs before info use and check longjmp buffer setup. Install png_set_read_fn(read,Job,bounded_read) before I/O; bounded_read verifies length<=remaining before copying from the arena input and advances only its arena-owned cursor. Apply png_set_user_limits(read,8192,8192), png_set_chunk_malloc_max(read,8192), png_set_chunk_cache_max(read,64) and png_set_crc_action(read,PNG_CRC_ERROR_QUIT,PNG_CRC_ERROR_QUIT). No FILE/stdio path or deprecated png_info_init_3/default allocator API is called. Read/update info using only selected transforms: palette_to_rgb, expand gray1/2/4, tRNS_to_alpha, strip16, gray_to_rgb, add opaque filler if absent, interlace handling. Check rowbytes==width*4 after update and checked RGBA plane size; rows use addresses within one plane, no uncharged row-pointer array. Initialize Adam7 destination plane, read all passes/rows, then read_end; a header or first-row success is insufficient. Destroy reader/info before writer where safe. Every failing callback jumps into a scope whose stable arena handle ledger still knows exactly what exists.
+- [ ] **2. Decode the entire frame with low-level APIs.** Create read struct via `_2` with both arena callbacks/error context; check NULLs before info use and check longjmp buffer setup. Install png_set_read_fn(read,Job,bounded_read) before I/O; bounded_read verifies length<=remaining before copying from the arena input and advances only its arena-owned cursor. Apply png_set_user_limits(read,8192,8192), png_set_chunk_malloc_max(read,8192), png_set_chunk_cache_max(read,64) and png_set_crc_action(read,PNG_CRC_ERROR_QUIT,PNG_CRC_ERROR_QUIT). No FILE/stdio path or deprecated png_info_init_3/default allocator API is called. Read/update info using only selected transforms: palette_to_rgb, expand gray1/2/4, tRNS_to_alpha, strip16, gray_to_rgb, add opaque filler if absent, interlace handling. Check rowbytes==width\*4 after update and checked RGBA plane size; rows use addresses within one plane, no uncharged row-pointer array. Initialize Adam7 destination plane, read all passes/rows, then read_end; a header or first-row success is insufficient. Destroy reader/info before writer where safe. Every failing callback jumps into a scope whose stable arena handle ledger still knows exactly what exists.
 
 - [ ] **3. Encode from pixels into a new bounded arena buffer.** New write struct/info via `_2`; install png_set_write_fn(write,Job,bounded_write,bounded_flush) before I/O; bounded_flush performs no FILE operation and cannot create untracked work. Set fixed RGBA8/noninterlaced IHDR, filter NONE and explicit level6/window15/memLevel8/strategy Z_DEFAULT_STRATEGY (libpng may reduce the effective window for small input); no metadata setters, row copying or original compressed bytes. Write callback checked-appends into a65536-byte arena output block, no realloc/fallback/file spill. Overflow latches PNG_OUTPUT_LIMIT and aborts; no partial output publication. Write every row and write_end, destroy writer/info. Independently frame-check output, allowing only IHDR/IDAT/IEND and exact EOF, then re-run exact IDAT validation on encoded data. Only after all checks may helper emit output; all arena/pipe cleanup still gates parent acceptance.
 
@@ -226,11 +252,11 @@ node --check scripts/fixtures/native-png.test.mjs
 git diff --check
 ```
 
-The fixed CLI runs one closed selected batch<=128 cases, no command/path/allocator selectors. Manual batch definitions name exact cases; a future additional coverage batch is a separately reviewed fixed catalog, not arbitrary external input. Record red failing assertions/status, final tests/case counts and code distribution separately. Expected negatives retain PNG_*/arena/cleanup failure codes. A passed rejection test is not successful decoding.
+The fixed CLI runs one closed selected batch<=128 cases, no command/path/allocator selectors. Manual batch definitions name exact cases; a future additional coverage batch is a separately reviewed fixed catalog, not arbitrary external input. Record red failing assertions/status, final tests/case counts and code distribution separately. Expected negatives retain PNG\_\*/arena/cleanup failure codes. A passed rejection test is not successful decoding.
 
 - [ ] **4. Verify shutdown/output contradictions and qualification boundaries.** Controls: kill ACK without exit, actual exit missing fd4 close, process close before other pipes, late final/output, signal/nonzero exit,0..65537 diagnostic/output boundaries, malformed/foreign/repeated final, valid-looking final after failed close, undeclared byte/checksum mismatch on normal/negative/injected cases, ignored promise/stream rejection, overlapping run and premature cleanup. Output remains held until full proof; cleanup cannot erase logical failure. Record exact physical event counts, timing and retained unknown resources, not PID/timeout claims. No remote disconnect, OS sandbox or arbitrary descendant proof follows.
 
-- [ ] **5. Reproducibility/baseline report and final checkpoint.** Record original/archive/config/patch/per-file/license/compiler/SDK/binary hashes, exact explicit flags/unit list and local alteration notices; check no system -lz/-lpng resolves. List every selected allocation site and scratch object/lifetime, peak old+new frames, all fault coverage and untested paths. Review generated stack/call graph/readonly sections and libc/TLS/loader/lazy init separately; unknown baseline or work arrays still outside arena blocks capability, not hidden in a measured RSS average. Store only bounded private synthetic bytes/tool logs. Final report must say offline profile only, real service decoder remains unavailable. Commit then stop; no Task6, JPEG, download, service wiring or deployment follows automatically.
+- [ ] **5. Reproducibility/project-storage report and final checkpoint.** After the authorized build, bind final source/archive/config/patch/license/compiler/SDK/binary/linkmap/stack-use evidence to the Task1 project ledger; check no system -lz/-lpng resolves. Record every project/codec allocation/scratch lifetime, peaks/fault coverage, finite fixed main/control/readonly byte/count/callgraph bounds and untested project paths. Unknown project work outside arena blocks qualification. System pthread/TLS/dyld/libSystem/lazy internals remain trusted UNQUANTIFIED size/count/error-path/total, not a missing whole-OS closure test and not qualified by RSS. Actual allocation closure, fatal paths, valid pixels and physical exits remain mandatory. Offline profile only; real service decoder unavailable; stop for root review without automatic next task or activation.
 
 ## Excluded full-feature gates and existing adapter mismatch
 
@@ -240,4 +266,4 @@ A later root-assigned adapter needs actual module provenance, fd ownership/cance
 
 ## Plan self-review / current evidence
 
-Implementation remains blocked on independent resource-execution-domain qualification/root re-review; conditional arena-owned-stack preference does not grant a capability. Spec coverage is mapped to source capsule and execution/storage closure (Task1), exact framing/consumption (Task2), full pixels/fresh encode (Task3), real resource receipts/baseline/report (Task4). This document supplies fixed files, pins, private APIs, failure rules, red/green commands and review stops. The corrected plan requires fatal de-filtered original palette-index validation before any expansion and inventories safe_palette plus both caller arrays with distinct lifetimes. It deliberately records narrower iCCP/eXIf/output compatibility instead of claiming full image-service acceptance. No implementation/test/native build/old experiment was run for this docs dispatch. Root reviews this proposal and assigns one bounded task at a time; do not execute this plan automatically.
+This revision is independently reviewed and accepted. Only Task1A source/static capsule is assigned; no helper/codec native execution is authorized. Accepted shared source and reported stack mechanics are separate from the actual Task1 project inventory before first codec/helper native execution; final binary/compiler/link evidence is checked after its authorized build before qualification. This removes the prior impossible prior-final-binary/all-platform-closure precondition without asserting it passed. All project work remains in one fixed arena, with only audited finite project control/readonly outside and trusted UNQUANTIFIED system internals. Functional fatal palette validation and safe_palette/caller lifetimes, framing/CRC/Adler/consumption, full pixels/fresh encode, metadata/output/time/fault/physical-disposal gates remain unchanged. No experiment, test/build, measurement, source acquisition or activation occurred for this docs revision.
