@@ -44,6 +44,12 @@ Owner/Journal/Credentials/AuthorityTracker/Store, node:test, existing esbuild.
   with own Symbol.species=captured Promise, and preinstall a rejection observer
   before invoking Runtime/callback/result code. Original Runtime/SDK rejection
   ownership and observable handoff must be proved separately; wrapping is not proof.
+- Original Runtime/SDK sources may qualify the design's controlled synchronous
+  creation-to-first-observer interval instead of literal preinstalled ownership.
+  This explicit refinement requires pinned-source/configuration evidence and
+  actual-source/fake-HTTP tests before acceptance; no escape or microtask checkpoint
+  precedes the first intrinsic observer. It does not relax creation-time ownership
+  for module-created wrappers or qualify shared mutable hooks/hostile process code.
 - Host→parent notifications and their boundary continuations enter the captured
   clean context before use.observe. Short withValue admissions alone do not clear
   inherited Credentials ALS; preserve its real nested-use refusal. The context is
@@ -313,8 +319,9 @@ node --test --test-concurrency=1 test/feishu-rest.test.mjs
       ownRequest registers the owned record BEFORE invocation, invokes the captured
       SDK function ONCE, then immediately observes its actual returned native Promise;
       no SDK Promise exists for the consumer to capture before the call. Separately
-      prove the actual SDK producer's creation-time rejection ownership and observable
-      private handoff; an owned job/consumer wrapper alone cannot supply it. Any new
+      prove the actual SDK producer's observable private handoff via preinstalled
+      ownership or the design's separately qualified same-stack interval; an owned
+      job/consumer wrapper alone cannot supply it. Any new
       private REST handoff is precreated with pinned constructor/species and a
       rejection observer before SDK invocation, not a repair of its eventual original.
       If not established, report that source-contract gap before wiring rather than claim
@@ -382,8 +389,8 @@ node --test --test-concurrency=1 test/feishu-isolated.test.mjs
       frozen holder with own Symbol.species=captured native Promise, and preinstall
       its rejection observer at controlled creation. This is unimplemented Task4
       work, not fulfilled by Task2 fixture helpers. Do not mutate caller promises or
-      add a public repair API. Prove original Runtime/SDK producer ownership at
-      creation and observable handoff separately; otherwise refuse and retain an
+      add a public repair API. Prove original Runtime/SDK producer ownership and
+      observable handoff under a qualified source route separately; otherwise refuse and retain an
       unknown source record even after the private wrapper rejects.
 - [ ] Enter the clean context before use.observe and normalize captured Runtime
       results there. Message requires a native Promise; in its FIRST intrinsic
@@ -409,6 +416,11 @@ node --test --test-concurrency=1 test/feishu-isolated.test.mjs
       logger/handler faults never imply SDK retry-loop termination.
 - [ ] close fences before await; validate original host evidence exit AND
       terminate before its native void fulfillment. Unknown proof rejects/retains.
+      Allow the registry's distinct exact same-host known-unused proof only when
+      returned/current proofs match identity, not_started/unconfirmed, both flags
+      false and null exitCode. Test close before connect and during prepare/identity:
+      late completion cannot start a Worker, and pending parent work remains owned.
+      An absent handle or start-admitted/unknown factory never supplies this proof.
       Parent callback/REST jobs remain a distinct owner responsibility, so close
       cannot deadlock on a callback queued behind the Runtime operation closing it.
 - [ ] GREEN new file plus REST/async-host focused tests. Commit
@@ -476,7 +488,7 @@ node --test --test-concurrency=1 test/plugin-isolated-adapter.test.mjs
       with zero SDK calls. No filesystem Journal transaction spans HTTP await.
       Unsupported return/observer failure after actual SDK invocation retains an
       unknown request and blocks Owner release, rather than resolving a fake void.
-      SDK source creation-time rejection ownership/observable handoff must be proven
+      SDK source rejection ownership/observable handoff under a qualified route must be proven
       independently of Main's job or private wrapper; an unowned poisoned source is
       unsupported, not repaired by later observation. Test a real pending observable
       request, preowned poisoned source and unsupported fake SDK return separately.
