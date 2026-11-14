@@ -10,7 +10,7 @@ Use TDD for policy validation/persistence, independent project quotas, budget ex
 
 - [x] Add failing tests, implement minimal validated project quota and cancellation, run relevant suites.
 - [x] Review, build and deploy existing plugin; cancel exact stale unsent reports before enabling quota.
-- [ ] Confirm actual sent receipt. Configuration succeeded but real Feishu reconnect now fails with identity TIMEOUT; independent HTTPS probe also times out during TLS. Current report remains queued and never attempted. Do not resend or claim delivered.
+- [x] Confirm actual sent receipt. Initial reconnects failed, but the user later switched to a Hong Kong network node; the queued notice and a fresh report both obtained actual sent receipts, as recorded below.
 
 ## Verification and live state
 
@@ -26,3 +26,7 @@ Use TDD for policy validation/persistence, independent project quotas, budget ex
 Two real same-project reconnect attempts returned identity TIMEOUT. Later IPv4/IPv6 HTTPS probes reached open.feishu.cn with404, so transport is intermittent and those probes do not establish authenticated API readiness. Draft a1e6b6c5 was still never attempted and its13:35 forecast had expired; it was cancelled rather than eventually sending stale information. Six unsent drafts total are now retired. The single consolidated blocked notice3472278e-359f-460a-a26c-ef91360e5398 is queued, not sent. A native recovery check is scheduled2026-11-14 14:23:17 Asia/Shanghai. Reconnect only this project, then inspect this existing message before any new send; never retry uncertain materials or call queued delivery successful.
 
 The shared Cingcing index changed concurrently: commit a51c4b9 also included already-staged Feishu ingress recovery changes and overlapping runtime edits from another workstream. Those edits were retained; do not attribute their scope or validation to the hourly-budget change, and do not rewrite shared history to split them without coordinating with that workstream.
+
+## Confirmed recovery after user network change
+
+User reported a switch to a Hong Kong node. Read-only history at18:22 confirms notice3472278e sent18:20 with externalIdom_x100b60b7111a80a4c1c77d1de38ca5b, and the network question also sent. That now-stale decisionad1df845 was cancelled through the bound CLI. A fresh status reportc362d6db sent18:23:32 with externalIdom_x100b60b7248608a0c0855116a4a0706; project connection/native state connected, quota24, nextReportAt19:23:32. Both independent scheduled wakeups and actual outbound delivery now have evidence, though a future hourly cycle remains to be observed. Final postdeployment full suite passed1342 tests. No uncertain outbound was replayed.
