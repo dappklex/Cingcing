@@ -96,6 +96,15 @@ credentials.assertCurrent(lease): void
 credentials.release(lease): Promise<void>
 ```
 
+`deadlineMs` above bounds acquisition only; it is not a 30-second lease TTL.
+Before integration, the host port must additionally specify its expiry clock,
+renewal and revocation notification contract, including prompt cancellation when
+the parent is awaiting other work. A lease must remain verified throughout the
+60-second stable interval; neither a silent renewal nor an expired lease can
+qualify it. That host contract is not implemented by this design or the offline
+WS isolation foundation. Its absence must not disable existing explicit legacy
+connections, which remain outside automatic supervision.
+
 `assertCurrent` must synchronously validate a live host-issued lease, not merely a local counter. Host writes are rejected/queued until the lease is released, or synchronously revoke it before a changed value becomes visible. Explicit pause/configuration changes invalidate local intent and terminate the old worker promptly, then release the credential lease; they never wait on Runtime.global serial. At lease expiry no success can publish and the WS worker is terminated; expiry itself is not a disposal receipt. The acquisition/secret value is scoped to trusted adapter construction and private WS worker initialization; Supervisor sees only opaque lease identity. Existing secrets.get/set with no such capability remains supported for explicit legacy operation, but **automatic supervision is capability-unavailable**. Do not emulate provider revisions, assume exclusive writes, or treat managed JSON envelopes in a secret value as protection from an external writer copying its epoch.
 
 Task0 must implement real acknowledged wrapper write epochs and wire the shared tracker; its host capability acceptance test is a separate required deliverable. If current Orca cannot supply all-writer revision/exclusion, report the exact unavailable port and request the host integration through master; this is a concrete automatic-mode blocker, not an unexplained permanent circuit. A new process reads durable nonsecret counters/intents, reconciles them against provider version, and captures new authority/credential proofs; it never treats a persisted proof/lease handle as valid. Credentials changed while the app/owner textual fields stay identical must still revoke the attempt.
