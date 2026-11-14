@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans after root explicitly assigns implementation. Steps use checkbox syntax. One dispatched worker, no helper workers unless assigned. This document authorizes no code execution now.
 
-**Status:** proposal pending root independent review; not approved code. This dispatch modifies documentation only. Preserve the reviewed native AS experiment, its10 actual children+2 skipped exec routes and artifacts; do not rerun it as part of this revision.
+**Status:** independently reviewed and approved for the one bounded synthetic implementation task below; no codec or production activation is authorized. The preceding dispatch modified documentation only. Preserve the reviewed native AS experiment, its10 actual children+2 skipped exec routes and artifacts; do not rerun it as part of this revision.
 
 **Goal:** Qualify only the checked fixed-arena allocator and owned-child cleanup with synthetic buffers, without a dependency/codec/download or feature activation.
 

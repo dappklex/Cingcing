@@ -4,12 +4,15 @@ import fs from "node:fs/promises";
 import { constants, realpathSync, statSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
+import { types } from "node:util";
 import { assertPluginOwnerDomainActive } from "./plugin-owner.mjs";
 import { consumeCredentialBootstrapProof } from "./credential-bootstrap.mjs";
 
+const isProxy = types.isProxy;
 const namespaces = new Map(),
   contexts = new WeakMap(),
-  intents = new WeakMap();
+  intents = new WeakMap(),
+  journals = new WeakMap();
 const limit = 1048576;
 const uuid =
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -670,5 +673,57 @@ export function createCredentialJournal(input) {
       context.sealed = true;
     },
   });
+  journals.set(journal, { context, completionVerifier });
   return journal;
+}
+
+// INTERNAL, synchronous identity only: never an active/durable-writing/I/O permit.
+// These ports also run inside completionVerifier during retained normal drain;
+// ordinary assertUsable/local would reject context.verifying and must not run.
+function journalIdentity(input, fields) {
+  if (isProxy(input) || !exact(input, fields))
+    throw fail("journal_intent_unavailable");
+  const record = journals.get(input.journal);
+  if (
+    !record ||
+    record.context.owner !== input.owner ||
+    record.context.domain !== input.domain
+  )
+    throw fail("journal_intent_unavailable");
+  if (record.context.state.fault)
+    throw fail("journal_durability_unconfirmed", record.context.state.fault);
+  if (record.context.sealed) throw fail("journal_sealed");
+  return record;
+}
+export function assertCredentialJournalAssociation(input) {
+  const record = journalIdentity(input, [
+    "journal",
+    "owner",
+    "domain",
+    "completionVerifier",
+  ]);
+  if (record.completionVerifier !== input.completionVerifier)
+    throw fail("journal_intent_unavailable");
+}
+export function credentialIntentIdentity(input) {
+  const record = journalIdentity(input, [
+    "journal",
+    "owner",
+    "domain",
+    "intent",
+  ]);
+  const intent = intents.get(input.intent);
+  if (
+    !intent ||
+    intent.journal !== input.journal ||
+    intent.owner !== record.context.owner ||
+    intent.domain !== record.context.domain ||
+    intent.status !== "writing"
+  )
+    throw fail("journal_intent_unavailable");
+  return Object.freeze({
+    key: intent.key,
+    epoch: intent.epoch,
+    writeId: intent.writeId,
+  });
 }

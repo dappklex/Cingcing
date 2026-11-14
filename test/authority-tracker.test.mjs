@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Store, createProject } from "../src/core.mjs";
 import { createAuthorityTracker } from "../src/authority-tracker.mjs";
+import * as authorityProducer from "../src/authority-tracker.mjs";
 
 async function fixture(t) {
   const dir = await mkdtemp(join(tmpdir(), "cingcing-authority-"));
@@ -151,6 +152,191 @@ test("authority capture refuses inactive or absent projects", async (t) => {
   });
   await store.transact((s) => {
     s.projects[0].status = "paused";
+  });
+  assert.throws(() => tracker.capture("p"), { code: "AUTHORITY_CHANGED" });
+});
+
+const passive = (input) => {
+  assert.equal(
+    typeof authorityProducer.assertAuthorityTrackerProofCurrent,
+    "function",
+  );
+  return authorityProducer.assertAuthorityTrackerProofCurrent(input);
+};
+const passiveArgs = (tracker, proof, projectId = "p") => ({
+  tracker,
+  proof,
+  projectId,
+});
+test("passive producer recognizes actual factory tracker without snapshot or public callback", async (t) => {
+  const { store, tracker } = await fixture(t),
+    proof = tracker.capture("p");
+  let callbacks = 0;
+  assert.deepEqual(Object.keys(tracker).sort(), [
+    "assertCurrent",
+    "capture",
+    "close",
+  ]);
+  store.snapshot = () => {
+    callbacks++;
+    throw Error("must not read snapshot");
+  };
+  Object.defineProperty(tracker, "assertCurrent", {
+    get() {
+      callbacks++;
+      throw Error("must not invoke public method");
+    },
+  });
+  assert.equal(passive(passiveArgs(tracker, proof)), undefined);
+  assert.equal(callbacks, 0);
+});
+test("passive producer rejects tracker/proof copies foreign factories/modules and wrong project", async (t) => {
+  const { tracker, store } = await fixture(t),
+    proof = tracker.capture("p"),
+    other = createAuthorityTracker(store);
+  t.after(() => other.close());
+  const foreign = await import("../src/authority-tracker.mjs?passive-foreign"),
+    foreignTracker = foreign.createAuthorityTracker(store);
+  t.after(() => foreignTracker.close());
+  for (const input of [
+    passiveArgs({ ...tracker }, proof),
+    passiveArgs(other, proof),
+    passiveArgs(foreignTracker, proof),
+    passiveArgs(tracker, { ...proof }),
+    passiveArgs(tracker, foreignTracker.capture("p")),
+    passiveArgs(tracker, proof, "other"),
+  ])
+    assert.throws(() => passive(input), { code: "AUTHORITY_CHANGED" });
+  assert.equal(typeof foreign.assertAuthorityTrackerProofCurrent, "function");
+  assert.throws(
+    () =>
+      foreign.assertAuthorityTrackerProofCurrent(passiveArgs(tracker, proof)),
+    { code: "AUTHORITY_CHANGED" },
+  );
+});
+test("passive producer rejects descriptors Proxy traps thenables and unsafe primitive ids without callbacks", async (t) => {
+  const { tracker } = await fixture(t),
+    proof = tracker.capture("p");
+  let calls = 0;
+  const proxy = new Proxy(passiveArgs(tracker, proof), {
+    getPrototypeOf() {
+      calls++;
+      throw Error("trap");
+    },
+    ownKeys() {
+      calls++;
+      throw Error("trap");
+    },
+    get() {
+      calls++;
+      throw Error("trap");
+    },
+  });
+  const thenable = {
+    then() {
+      calls++;
+    },
+  };
+  for (const input of [
+    proxy,
+    {
+      tracker,
+      proof,
+      get projectId() {
+        calls++;
+        return "p";
+      },
+    },
+    passiveArgs(tracker, proof, thenable),
+    passiveArgs(tracker, proof, ""),
+    passiveArgs(tracker, proof, "x".repeat(513)),
+    passiveArgs(tracker, proof, "\ud800"),
+    passiveArgs(tracker, thenable),
+    { ...passiveArgs(tracker, proof), extra: true },
+  ])
+    assert.throws(() => passive(input), { code: "AUTHORITY_CHANGED" });
+  assert.equal(calls, 0);
+  passive(passiveArgs(tracker, proof));
+});
+test("passive epoch changes before committed transaction resolves and never revives after owner ABA", async (t) => {
+  const { store, tracker } = await fixture(t),
+    proof = tracker.capture("p");
+  let notices = 0;
+  const off = store.subscribeCommitted(() => {
+    notices++;
+    assert.throws(() => passive(passiveArgs(tracker, proof)), {
+      code: "AUTHORITY_CHANGED",
+    });
+  });
+  t.after(off);
+  await store.transact((s) => {
+    s.projects[0].ownerId = "other";
+  });
+  await store.transact((s) => {
+    s.projects[0].ownerId = "fake-owner";
+  });
+  assert.equal(notices, 2);
+  assert.throws(() => passive(passiveArgs(tracker, proof)), {
+    code: "AUTHORITY_CHANGED",
+  });
+  passive(passiveArgs(tracker, tracker.capture("p")));
+});
+test("passive proofs refuse pause removal close and tracker restart but tolerate failed/health transactions", async (t) => {
+  const { store, tracker } = await fixture(t);
+  let proof = tracker.capture("p");
+  await store.transact((s) => {
+    s.projects[0].connectionStatus = "ready";
+  });
+  await assert.rejects(
+    store.transact((s) => {
+      s.projects[0].ownerId = "bad";
+      throw Error("rollback");
+    }),
+  );
+  passive(passiveArgs(tracker, proof));
+  await store.transact((s) => {
+    s.projects[0].status = "paused";
+  });
+  assert.throws(() => passive(passiveArgs(tracker, proof)), {
+    code: "AUTHORITY_CHANGED",
+  });
+  await store.transact((s) => {
+    s.projects[0].status = "active";
+  });
+  proof = tracker.capture("p");
+  tracker.close();
+  assert.throws(() => passive(passiveArgs(tracker, proof)), {
+    code: "AUTHORITY_CHANGED",
+  });
+  const next = createAuthorityTracker(store);
+  t.after(() => next.close());
+  assert.throws(() => passive(passiveArgs(next, proof)), {
+    code: "AUTHORITY_CHANGED",
+  });
+  const fresh = next.capture("p");
+  await store.transact((s) => {
+    s.projects = [];
+  });
+  assert.throws(() => passive(passiveArgs(next, fresh)), {
+    code: "AUTHORITY_CHANGED",
+  });
+});
+test("failed committed observer permanently breaks passive provenance even after snapshot recovery", async (t) => {
+  const { store, tracker } = await fixture(t),
+    proof = tracker.capture("p"),
+    snapshot = store.snapshot.bind(store);
+  store.snapshot = () => {
+    throw Error("unknown observation");
+  };
+  await store.transact((s) => {
+    s.projects[0].ownerId = "other";
+  });
+  store.snapshot = snapshot;
+  await store.transact((s) => {
+    s.projects[0].ownerId = "fake-owner";
+  });
+  assert.throws(() => passive(passiveArgs(tracker, proof)), {
+    code: "AUTHORITY_CHANGED",
   });
   assert.throws(() => tracker.capture("p"), { code: "AUTHORITY_CHANGED" });
 });
