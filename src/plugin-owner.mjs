@@ -251,6 +251,8 @@ export async function acquirePluginOwner(input) {
         beginDrain(record);
         throw failure("owner_not_active");
       }
+      // Trusted qualification hooks can synchronously begin drain or close.
+      if (record.phase !== "owned") throw failure("owner_not_active");
     },
     beginDrain() {
       beginDrain(record);

@@ -625,3 +625,86 @@ test("elapsed acquisition deadline refuses listening even before timer callback 
   assert.ok(server);
   await bounded(closed.promise);
 });
+
+for (const verifier of ["platform", "migration"])
+  for (const action of ["beginDrain", "close"])
+    test(`assertActive rejects ${verifier} verifier reentry into ${action} before protected work`, async (t) => {
+      const f = await fixture(t),
+        platform = {},
+        migration = {},
+        barrier = deferred();
+      let onCheck = () => {},
+        joined,
+        stops = 0,
+        drains = 0,
+        protectedWork = 0;
+      const resolver = createOwnerDomainResolver({
+        verifyPlatformEvidence: (p) => {
+          if (verifier === "platform") onCheck();
+          return p === platform;
+        },
+        verifyMigrationEvidence: (p) => {
+          if (verifier === "migration") onCheck();
+          return p === migration;
+        },
+      });
+      const domain = await resolver.resolveOwnerDomain({
+        namespaceOwnerRoot: f.namespace,
+        stateDirectory: f.actual,
+      });
+      const qualification = resolver.qualifyOwnerDomain({
+        domain,
+        platformEvidence: platform,
+        migrationEvidence: migration,
+      });
+      const shutdown = hooks();
+      shutdown.stopAdmission = () => {
+        stops++;
+      };
+      shutdown.drainOwnedWork = async () => {
+        drains++;
+        await barrier.promise;
+      };
+      const owner = await acquirePluginOwner({
+        domain,
+        qualification,
+        shutdown,
+      });
+      t.after(async () => {
+        barrier.resolve();
+        await owner.close();
+      });
+      onCheck = () => {
+        if (action === "close") joined = owner.close();
+        else owner.beginDrain();
+      };
+      assert.throws(
+        () => {
+          owner.assertActive();
+          protectedWork++;
+        },
+        { code: "owner_not_active" },
+      );
+      assert.equal(protectedWork, 0);
+      assert.equal(stops, 1);
+      onCheck = () => {};
+      const closing = owner.close();
+      if (action === "close") assert.equal(closing, joined);
+      assert.equal(owner.close(), closing);
+      assert.throws(() => owner.assertActive(), { code: "owner_not_active" });
+      await assert.rejects(f.acquire(), { code: "owner_busy" });
+      barrier.resolve();
+      await bounded(closing);
+      assert.equal(drains, 1);
+      assert.equal(stops, 1);
+      assert.throws(
+        () => {
+          owner.assertActive();
+          protectedWork++;
+        },
+        { code: "owner_not_active" },
+      );
+      assert.equal(protectedWork, 0);
+      const successor = await f.acquire();
+      await successor.close();
+    });
