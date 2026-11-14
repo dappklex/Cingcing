@@ -1,6 +1,6 @@
 # INBOUND-IMAGE-01：原消息绑定的私有图片服务设计
 
-状态：供 root 审查的设计，不是实施计划或上线证明。调查基线为本 worktree
+状态：经 root/独立审查反馈修订的设计，不是实施或上线证明。调查基线为本 worktree
 `246134d`（含 root `216ad40`）；不推断其后部署版本的现场行为。
 本文没有读取真实消息、状态、凭证或模型配置，没有下载、推理、构建或部署。
 SDK 来源是已安装且 package.json 锁定的官方 `@larksuiteoapi/node-sdk@1.76.0`。
@@ -17,7 +17,8 @@ catalog/cache、授权读取和租约。复用 `createAuthorityTracker(store)` �
 1. **A：缓存与只读图片工具基础。** 已授权入站图片可观察、验证、缓存；独立的
    host 只读 MCP 图片服务器可用假 grant/假 SDK 验收。默认不启用其生产 endpoint，
    不向现有 provider 声明工具，不创建图片执行任务，不改变“未投递”事实。
-   另行批准只读下载 gate 后可做 operator 显式检查。已有 ContextService 两工具
+   离线 fixture、代码和普通只读研究无需反复请求用户许可；真实账户/scope/费用及
+   外部效果决策由 root 负责。生产激活前核对下文技术 gate。已有 ContextService 两工具
    的名字、文本 schema、scope 与 HTTP/MCP 私有管理边界保持原样。
 2. **B：结构化图片输入。** multipart canonical ledger、受众独立的受管 session、
    明确视觉能力、同一回合图片项的 provider 接受证据全部完成后，才允许图片提交。
@@ -91,7 +92,7 @@ TokenManager 的鉴权预请求也可能先于资源 GET 等待；若其取消�
 { authorityProof, exactConnection, appId, brand, tenantId?, botId?,
   localInboundId, sourceMessageId, sourceEventId, sourceChatId, chatType,
   actorId, sourceGeneration, manifestMac, audienceId, targetId,
-  bindingRevision, targetSessionEpoch? }
+  bindingRevision, routingProof, agentId, sessionId, sessionGeneration }
 ```
 
 只从**已通过现有入站授权的**同项目 persisted inbound-media 行创建 binding。
@@ -104,7 +105,12 @@ app/bot sender、comment/card、recovered legacy、未知 chatType 不进入本�
 公开 canonical 继续无 key。privateManifest 只在 host 闭包存活，按图片顺序包含 raw
 key；不得写 source/state/snapshot/journal/日志。服务为规范化的原消息语义（类型、
 图文顺序、文本、每图 key）生成 keyed HMAC，持久化**私有** manifestMac 与版本，随后
-丢弃 raw key。HMAC 秘钥由服务随机生成、0600 独立文件保存在私有媒体目录；不复用
+丢弃 raw key。主 store 入站提交与 catalog/HMAC 提交不是一个事务：若在两者之间
+崩溃，该 anchor 永久记为 anchor_unavailable；重启不得用 message.get 的当前内容
+发明入站时的 manifest，也不接受调用者补 key。catalog 只接纳本进程亲自观察且与
+已提交入站行一致的 manifest。host-only captureReceive 在该事件提交前保存 opaque
+witness/MAC（无 key），同步 commit observer 验证随后新提交的完整 anchor；observe
+消费同一 witness。启动时已有行、任意 operator 补数据或重复旧事件没有新 witness。重复旧事件不能补建缺失 anchor。HMAC 秘钥由服务随机生成、0600 独立文件保存在私有媒体目录；不复用
 app secret 或 bearer token。密钥丢失时旧 manifest 不可验证，标记 unavailable，
 不静默接纳当前远端版本。摘要不用于跨项目去重或公开状态。
 
@@ -116,7 +122,12 @@ sender 为 user/open_id/current owner、未删除，msg_type 为 image 或受支
 
 `check(binding)` 同步复核 authority.assertCurrent、当前 map 中 exactConnection、
 app/brand、localInboundId 的 project/direction/kind、完整 source、固定原 chat/
-actor、sourceGeneration 与绑定目标。sourceGeneration 由媒体 catalog 的 append-only
+actor、sourceGeneration 与绑定目标。必须同时同步验证受信路由的 opaque routingProof，
+其身份固定 project/audience/target/bindingRevision/**agentId/sessionId/sessionGeneration**；
+这些字段均不可选，不由工具参数或最终字段相等代替 epoch。新 session 即使同 agent/
+target 也不能沿用旧 proof/grant。actual caller 的 transport/session 闭包必须携带自己的
+opaque caller proof，与 grant 的路由身份一致；单有 mediaRef 或窃取别人的 grant 不够。
+A3 只用受信测试构造器提供该契约，没有生产认证入口。sourceGeneration 由媒体 catalog 的 append-only
 版本事务推进；删除/编辑/重撤回为 absorbing tombstone，不能 A→B→A 复活旧引用。
 对已 observe 的 anchor，host 用 Store.subscribeCommitted 的同步通知比较完整行身份/
 source 指纹，变化即同步使该 anchor 的进程内 generation fence 失效，再排持久
@@ -143,14 +154,34 @@ catalog tombstone；持久化失败使媒体服务 blocked。它是消息版本�
 | 规范化 | 只输出重编码 PNG/JPEG，应用 EXIF 方向后去 EXIF/文本/ICC/GPS；保留原图 HMAC 私有审计，不保留原图文件 |
 | 缓存 | 全局 256 MiB、项目 64 MiB（均含临时文件和租约）；上限不能被并发预占绕过 |
 | 保留 | ready 后 24 小时；读取/lease 不延长 TTL；单 lease 最长 60 秒 |
+| catalog 物理空间 | 独立 SQLite 使用 DELETE journal；主 DB ≤32 MiB（4096-byte page、max_page_count=8192）；WAL/SHM 上限均为 0（不创建）；rollback journal ≤33 MiB、key/lock/control 合计 ≤1 MiB，catalog 目录合计 ≤66 MiB |
+| catalog 内容 | 终身最多 4000 个 anchor（每项目 512），每 anchor ≤4 asset、私有规范正文/manifest ≤32768 bytes；全库 asset/job 各 ≤16000 行 |
+| tombstone/失败记录 | 每次准入预留一个 absorbing tombstone 槽，最多 4000；每 asset 固定一条 job，failed/interrupted 更新原行，原因固定码 ≤64 bytes、无错误正文 |
+| 排队/授权 | 等待队列全局 ≤32/项目 ≤8（包括鉴权前等待）；活动 grant 全局 ≤128/项目 ≤16、每 grant ≤4 refs；不保留过期 grant 历史 |
+| 元数据增长 | 单事务序列化业务输入 ≤256 KiB；DB 预留 1 MiB 应急页用于失效/清理，非准入可用；无服务日志文件/无限审计表/重试历史 |
 | 工具图片 | 一次一图；派生图最长边 ≤1600px、编码文件 ≤600,000 bytes；JSON+base64 总回复 ≤1,048,576 bytes；不满足则显式 blocked，不无限降质 |
 
-声明 MIME 必须是 image/png 或 image/jpeg，magic/完整 decoder 结果三者一致；缺失、
-application/octet-stream 或冲突先报 MIME_UNVERIFIED，不仅凭扩展名放行。SDK headers
-为 any，需要限定字段类型/大小；忽略 Content-Disposition 文件名，不执行元数据。
-Content-Length 仅提前拒绝依据；缺长度仍计数，伪造小长度也不能突破上限。JSON/HTML
-错误流不当图片：最多读取 8 KiB 错误前缀，仅保留数字错误码，权限无确定代码则
-DOWNLOAD_FAILED，不输出正文/URL/key/header。
+SDK 合同只保证 stream 和 `headers:any`，不保证 Content-Type 存在或准确；缺失或
+application/octet-stream 合法，不增加 live 许可门。固定 app/原消息/manifest 绑定后，
+先检查 PNG/JPEG magic，再完整有界 decode/reencode，以 encoder 输出决定最终 MIME。
+显式 image/png/jpeg 与实际格式冲突，或显式 text/html、application/json、其他不支持
+类型均不 ready；不能因缺 header 拒绝合法图，也不能因 header 自称 image 放行错误流。
+headers 只读有界安全字符串（单值 ≤1024 bytes、总选取 ≤4096 bytes），不枚举/记录
+任意元数据，忽略 Content-Disposition。Content-Length 仅提前拒绝依据；缺长度仍计数，
+伪造小长度不能突破上限。HTML/JSON 错误流最多读 8 KiB 错误前缀，仅保留已确认数字
+错误码，否则 DOWNLOAD_FAILED；不输出正文/URL/key/header。必须覆盖无类型 PNG、
+octet-stream JPEG 成功，以及伪 image header 的 HTML/JSON、显式类型冲突失败 fixture。
+
+所有配额在准入前原子预占，空间/行数/正文/队列/grant 任一满即 CAPACITY_EXCEEDED，
+不先排无限 Promise。A 私有 catalog 用 DELETE journal 和单 owner，避免把 WAL
+checkpoint 参数误称硬上限；检测到意外 WAL/SHM、第二 owner 或超限文件即拒绝打开。
+主 DB max_page_count 限制数据页，rollback journal 预留覆盖主 DB 全部页及页头，
+不靠事后删除已越界日志维持预算。只做串行短事务、无跨 await SQLite reader，
+容量不足拒绝准入，SQLite-full 回滚且不发布。保留
+应急预算也不是磁盘必可写的承诺：失效提交失败时同步封闭整个服务，保留资源/配额，
+不得继续发布；重启规则见下节。tombstone/旧 anchor 身份不为腾空间而删除或压缩成
+可能漏判的摘要；4000 个终身槽用尽则拒绝新准入，之后扩容/namespace 迁移另审，
+不能通过 TTL/GC 重新接纳旧 ref。磁盘故障/无法执行上述 catalog 预算均 fail closed。
 
 状态分离：`observed → downloading → validated → ready`，以及 unsupported、
 permission_required（仅固定已确认代码）、download_failed、revoked、retracted、
@@ -175,7 +206,11 @@ media_tombstones(anchorId,generation,reason)  // 不随 blob 淘汰而立即丢�
 canonicalPartsPrivate 只含有序文本与 imageIndex/mediaRef，不含 raw key。
 catalog 含原消息正文/标识，按敏感数据处理；不投影入公共 snapshot、日志或 crash report。
 目录 0700、catalog/WAL/SHM/HMAC key/文件 0600；不能放进项目工作树、通用附件命令范围
-或 provider shell 默认可读目录。应用数据目录在同 OS 用户下不是安全沙箱。
+或 provider shell 默认可读目录。**0700 不能隔离同用户 model shell。** A 只做离线基础，
+不能宣称生产模型无法绕开工具读原缓存。任何生产消费前必须证明 provider 进程无
+原缓存/DB/key 的文件系统读权（独立 OS 身份/有效沙箱），或采用经验证的 API-only
+隔离运行环境且无宿主 shell/文件能力；“路径随机/不在 prompt”不是隔离。当前未具备
+该边界，A3 endpoint 继续未挂载。
 
 写入协议：先事务 reserve job/quota；0700 同卷 staging 下 CSPRNG 名称 O_EXCL +
 O_NOFOLLOW 创建 0600 文件；限额流写与 decoder；校验 fd 为普通文件/nlink=1，记录
@@ -191,16 +226,20 @@ adapter 的本机结构化 localImage 路径只来自专用 per-launch lease mat
 受控文件在 provider 接收前不替换；不是扩大现有 outbound readAttachment 权限。
 
 重启先获得媒体 owner lock、恢复 quota、删未提交 staging、标未完成 job 为
-interrupted；**不重新下载、不执行历史任务、不自动恢复 grant/lease**。旧 ready blob
-可保留到 TTL，但 operator 新请求必须取得当前 proof、connection 和原消息重新
-验证后才读；不能以“重启前已验证”放行。相同事件 dedup 返回已有 mediaRef；原键或
+interrupted；**不重新下载、不执行历史任务、不自动恢复 grant/lease**。每次打开创建
+新的私有 boot epoch；旧 epoch 的所有 refs 均 quarantine、不能读/发 grant/再次 ready，
+blob 仅保留待 TTL/GC。这避免主 store 提交与 catalog 失效提交之间崩溃造成旧引用
+复活；不得通过 message.get 补原 manifest 或恢复旧 ref。anchor 缺失也 unavailable。
+旧重复事件只返回已有不可用事实，不重建；同一进程相同事件 dedup 返回同一 mediaRef。原键或
 内容变化标冲突/撤回旧代，不覆盖旧引用；同一像素内容在不同受众仍是独立资产。
 
 撤权/target change/source retraction 立即 tombstone/fence 活动读与 lease，取消网络/
-解码；已发生的 provider 接受不能假称撤销。GC 先事务把引用 expired/retracted
+解码。TTL/revoke/close 只能阻止后续发布：已发出的工具字节无法 unsend，已发生的
+provider 接受不能假称撤销；不得承诺重收回模型已见内容。GC 先事务把引用 expired/retracted
 变不可读，再 unlink，失败保留 GC job/quota，不能先减配额。1 分钟 timer 与每次
 admit/read 都做限额/TTL检查；活动 lease 到 TTL 立即失效，不无限 pin。目标修改后
-旧引用不转给新目标；用户/operator 如要当前目标使用，必须显式重新准入并生成新引用。
+旧引用不转给新目标；A 不重绑既有 anchor。新目标只能接纳新的实时入站事件，
+任何未来显式转移旧内容的设计另审，不能借重新准入复活已 tombstone 的消息。
 
 ## 7. 只读工具与未来提交的确切接口
 
@@ -208,12 +247,14 @@ admit/read 都做限额/TTL检查；活动 lease 到 TTL 立即失效，不无�
 
 ```ts
 // host 内部依赖注入；proof/token/key/path 不能从模型参数传入。
-createInboundImageService({store, authority, connectionFor, catalog, cache, decoder, clock})
-observe({projectId, localInboundId, privateManifest}): Promise<{mediaRefs:string[],state:string}>
+createInboundImageService({store, authority, routingAuthority, connectionFor,
+                           catalog, cache, decoder, clock})
+captureReceive({projectId, canonical, privateManifest, routingProof}): OpaqueReceiveWitness
+observe({projectId, localInboundId, witness}): Promise<{mediaRefs:string[],state:string}>
 ensure({mediaRef, signal}): Promise<{state:string}> // operator/受信调度；不是工具下载入口
 issueReadGrant({projectId, audienceId, targetId, bindingRevision, mediaRefs,
-                expiresAt}): OpaqueHostGrant
-read(grant, {mediaRef}, {signal}): Promise<ValidatedImageReply>
+                agentId, sessionId, sessionGeneration, routingProof, expiresAt}): OpaqueHostGrant
+read(grant, callerProof, {mediaRef}, {signal}): Promise<ValidatedImageReply>
 retract({projectId, localInboundId, sourceGeneration}): void
 close(): Promise<void>
 
@@ -224,7 +265,9 @@ image_read({mediaRef:string}): MCP image content + fixed safe metadata
 ```
 
 issueReadGrant 仅由当前受信路由调用：从 proof 派生 project/audience/target，逐个
-核对 mediaRefs 的同一 audience、target、source generation 与未过期状态；不能用
+核对 mediaRefs 的同一 audience、target、source generation 与未过期状态；同时必须
+绑定不可变 agentId/sessionId/sessionGeneration 与 routingProof，读取时验证 actual
+caller 闭包的 callerProof 同代同 scope。所有 await 前后和发布前均重查。不能用
 调用参数覆盖 catalog 绑定。grant 进程内随机、最长 60 秒且不晚于资产 TTL，重启失效。
 缓存命中和不存在统一做授权检查；HTTP 设置 no-store，无静态文件/URL下载入口。
 
@@ -243,7 +286,9 @@ B 需要另行批准的 canonical multipart schema（候选 v5，不在 A 实施
 关联、任务、固定 audience/target/authorizationVersion 同一事务创建，原 v4 行保持
 文本语义。read/message 返回受 scope 限制的引用；prepareTurn 固定图片引用/版本及
 私有 digest snapshot，markSubmitting 仍是唯一一次 submit 许可；旧 journal 不升级成
-图片任务。更广的 includePeers 文本权限不自动授予任何 mediaRef。
+图片任务。未来 B 的准入单位必须是完整原消息：每个 part 均受支持且每幅图 ready
+才可提交；含 link/mention/code/其他 unsupported part 时整条 blocked，不能删掉这些
+节点执行剩余文字或图片。更广的 includePeers 文本权限不自动授予任何 mediaRef。
 
 ## 8. 图片进入 provider 的证明，而不是泛泛“已接收”
 
@@ -256,10 +301,12 @@ B 需要另行批准的 canonical multipart schema（候选 v5，不在 A 实施
 2. 序列化证据：实际 turn/start 请求包含结构化 localImage/image 项（或已批准的
    provider 二进制 image source），计数、顺序、每项字节摘要都匹配 manifest。
    仅 buildCodexInput 返回对象或 terminal --text 成功不满足这一条件。
-3. 接受证据：必须有该真实 thread/turn 的 provider 结构化确认或可核验回读，绑定
-   本次图片 input items/数量/内容身份；controller 仅在真实 turnId 持久接受后推进
-   通用 accepted cursor。若协议只回 turnId 而不确认图片项，通用 turn 可 accepted，
-   但媒体证据最多是 `serialized_unconfirmed`；不得标 imagesAccepted，也不重发。
+3. 接受证据：按锁定版本的**已文档化协议**定义，不虚构 image-digest ACK。若协议
+   明确匹配的 turn/start 成功响应接受整个结构化 input，可用固定输入 manifest、
+   实际发出的完整请求、匹配的真实 thread/turn 响应和下项合成图 E2E 建立证据，
+   不要求不存在的逐图 digest 回执。若协议没有这种保证或仅见无关联 turnId，媒体
+   证据为 `serialized_unconfirmed`，不得标 imagesAccepted；不因此重发。controller
+   的通用 accepted 仍只按现有真实 turn identity 合同推进，不能推导视觉理解。
 4. 消费证据：工具路线需记录同 turn 的 image_read(mediaRef) 调用和成功 image
    结果、bytes manifest，并验证宿主没有把 image block 丢成文本。工具成功依旧
    不证明视觉模型实际消费。上线 gate 还要求锁定 provider/model 的图像输入支持、
@@ -276,13 +323,14 @@ B 需要另行批准的 canonical multipart schema（候选 v5，不在 A 实施
 
 | 独立审查交付 | 精确文件与 API 责任 | 必须的定向红例与通过证据 |
 | --- | --- | --- |
-| A1 原消息绑定与私有 catalog | 新 `src/inbound-image-service.mjs`、`src/inbound-image-store.mjs`；`src/feishu-inbound.mjs` 内部 manifest 提取；`src/feishu.mjs` 仅受信闭包传递；`src/runtime.mjs:incomingMedia` 授权后 observe，不执行 | 新 `test/inbound-image-authority.test.mjs`：app/owner/group/target、before/after get/stream/decoder await、closure 延迟、revoke-regrant ABA、原 ID/manifest 冲突、无 @ 群零下载；修改 parser/runtime 测试断言 snapshot 无 key 且 caption 零提交 |
-| A2 有界传输和缓存 | 新 `src/inbound-image-download.mjs` 固定 SDK路径/取消包装；`src/inbound-image-cache.mjs` quota/commit/GC；`src/inbound-image-decode-worker.mjs` 沙箱 decoder 协议 | 新 `test/inbound-image-download.test.mjs`：伪 SDK 与慢/无限/错误/晚到流，取消真实释放槽、零凭证重定向；`test/inbound-image-cache.test.mjs`：rename/DB 故障、双连接配额、ENOSPC、symlink/hardlink、TTL/restart/retraction；`test/inbound-image-validation.test.mjs`：截断/伪 MIME/像素炸弹/多帧/ICC/元数据、decoder 超时 |
-| A3 只读工具基础 | 新 `src/inbound-image-tools.mjs` host image_read server、opaque grants；host 主进程生命周期接线；既有 `src/context-service.mjs` 和两文本工具行为不扩权 | 新 `test/inbound-image-tools.test.mjs`：同项目不同私聊/群/agent/target拒绝、随机猜ref同错、includePeers/key/path拒绝、1 MiB response/base64边界、回复前撤权/超时、读不下载/执行、close fence；所有既有 context 工具白名单测试保持通过 |
+| A1 原消息绑定与私有 catalog | 新 `src/inbound-image-service.mjs`、`src/inbound-image-store.mjs`；有限 A 计划仅测试构造器传入已提交 anchor/私有 manifest；未来生产 parser/feishu/runtime observer 接线另审，A 不改现有源文件 | 新 `test/inbound-image-authority.test.mjs`：app/owner/group/target、before/after get/stream/decoder await、closure 延迟、revoke-regrant ABA、原 ID/manifest 冲突、无 @ 群零下载；fixture 断言 public snapshot 无 key、caption 零提交；现有 parser/runtime 保持不变 |
+| A2 有界传输和缓存 | 新 `src/inbound-image-download.mjs` 固定 SDK 请求描述/受信 fake transport 取消；真实 SDK HttpInstance 包装激活前另审；`src/inbound-image-cache.mjs` quota/commit/GC；`src/inbound-image-validation.mjs` 隔离 decoder 注入协议，A 只有 fake，不声称真实沙箱 | 新 `test/inbound-image-download.test.mjs`：伪 SDK 与慢/无限/错误/晚到流，取消真实释放槽、零凭证重定向；`test/inbound-image-cache.test.mjs`：rename/DB 故障、第二 owner 拒绝/SQLite 可见性、ENOSPC、symlink/hardlink、TTL/restart/retraction；`test/inbound-image-validation.test.mjs`：截断/伪 MIME/像素炸弹/多帧/ICC/元数据、decoder 超时 |
+| A3 只读工具基础 | 新 `src/inbound-image-tools.mjs` 未挂载 host image_read server、opaque grants、实际 caller session 绑定；A 无主进程接线；既有 `src/context-service.mjs` 和两文本工具行为不扩权 | 新 `test/inbound-image-tools.test.mjs`：同项目不同私聊/群/agent/target拒绝、随机猜ref同错、includePeers/key/path拒绝、1 MiB response/base64边界、回复前撤权/超时、读不下载/执行、close fence；所有既有 context 工具白名单测试保持通过 |
 | B1 multipart 与写入许可 | 候选 `src/conversation-store.mjs` v5；`src/context-journal.mjs`、`src/managed-executor-store.mjs`、`src/managed-conversation-executor.mjs`、`src/managed-provider-config.mjs` 新 capability version | 新 `test/managed-image-input.test.mjs` + migration tests：保留 v4、rollback、image-only、四图原子快照、旧历史不启动、markSubmitting 丢回执不 submit、两 controller 单 writer、source/target epoch 变化不采用旧图 |
-| B2 provider 消费与产物 | `src/codex-managed.mjs` 新图像能力分支/确切版本schema；`src/codex-context-mcp.mjs` 版本化 inventory；`src/codex-limits.mjs` 显式审查预算；`scripts/build.mjs` 临时包资源清单 | `test/codex-managed-image.test.mjs`/fake app-server：真实结构化项、计数摘要、ACK图片缺失/错位/冲突、跨 thread、流失联、MCP图像回包；临时 bundle 隔离无源node_modules；不通过无视觉模型去冒充验收 |
+| B2 provider 消费与产物 | `src/codex-managed.mjs` 新图像能力分支/确切版本schema；`src/codex-context-mcp.mjs` 版本化 inventory；`src/codex-limits.mjs` 显式审查预算；`scripts/build.mjs` 临时包资源清单 | `test/codex-managed-image.test.mjs`/fake app-server：真实结构化项、固定输入 manifest、协议保证的匹配响应/缺失/错位/冲突、跨 thread、流失联、MCP图像回包；临时 bundle 隔离无源node_modules；不通过无视觉模型去冒充验收 |
 
-所有未来实现先 fixture 红→绿、串行窄测，分别提交供 root 复审；不是本次授权实现。
+有限 A 实施计划单独成文；本次只写 spec/plan。未来实现先 fixture 红→绿、串行窄测，
+分别提交供 root 复审，不接线生产；用户已授权持续开发，不反复索要离线代码许可。
 不在 A 顺带修改 native、terminal UI、媒体外发、任意文件下载或群全量历史恢复。
 
 ## 10. 真正阻塞项与最小 live gates
@@ -303,13 +351,16 @@ B 需要另行批准的 canonical multipart schema（候选 v5，不在 A 实施
   的私有控制契约及撤权/提交线性化；复制最终字段或异步镜像授权不是 epoch proof。
   新 privileged IPC 与 v5 migration 应先提交精确契约供 root 审查，不能借图片任务
   默许传入任意路径、proof、config 或恢复旧 writer。
-- **provider 媒体回执**：0.167.0 当前 adapter 不提供图片接受证据；未核实的 image
-  item ACK/readback 不应写成既有 API。若锁定 provider 协议不能确认图片身份，应
-  保持 serialized_unconfirmed/blocked，不把 accepted turn 当图片验收。
+- **provider 接受语义**：当前 adapter images=false。需核实锁定版本的 turn/start
+  成功是否按协议接受全部结构化输入；如果有该保证，固定 manifest/匹配响应/合成图
+  E2E 足够作为候选证据链，无需虚构逐图 ACK。若无证据，保持 serialized_unconfirmed。
+- **调用者隔离**：生产路由的 immutable agent/session epoch、actual caller proof 和
+  model shell 无原缓存旁路的隔离尚未建立；A 的测试注入不等于生产可信调用者。
 
-最小 live 顺序：A 离线审查通过 → 仅一个明确 app/owner/p2p 的合成图只读下载批准
+最小 live 顺序由 root 安排：A 离线审查通过、真实取消/解码/隔离技术 gate 解决 →
+核对现有用户授权下一个明确 app/owner/p2p 的合成图只读下载
 （核验限额、撤权、缓存清理，无模型调用）→ B 的 schema/authority/provider协议分别
-审查 → 已授权的新 owned p2p 会话、明确视觉模型与凭证、合成图收费调用批准 →
+审查 → root 处理实际账户/scope/费用/外部效果决策后，使用新 owned p2p 视觉会话 →
 核对原消息/缓存 manifest/图片项/真实turn/图像消费证据。群在独立 group audience
 session 与真实 @ gate 验收前关闭；支持一个 provider 不宣称其他终端支持。
 
