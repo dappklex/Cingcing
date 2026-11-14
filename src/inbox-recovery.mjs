@@ -43,6 +43,36 @@ function args(input, keys) {
   )
     throw failure("INVALID_INPUT");
 }
+// Audited receive_v1 handler 3a07bf4 only emitted user/text with these fields.
+// This recognizes old provenance; it never upgrades it into canonical source.
+function legacySource(source, ownerId) {
+  return (
+    object(source) &&
+    Object.keys(source).every((k) =>
+      [
+        "eventId",
+        "messageId",
+        "chatId",
+        "chatType",
+        "actorId",
+        "text",
+        "mentionedBot",
+        "source",
+      ].includes(k),
+    ) &&
+    [source.eventId, source.messageId, source.chatId, source.actorId].every(
+      id,
+    ) &&
+    source.source === "feishu" &&
+    source.actorId === ownerId &&
+    source.chatType === "p2p" &&
+    typeof source.mentionedBot === "boolean" &&
+    typeof source.text === "string" &&
+    Boolean(source.text.trim()) &&
+    source.text.isWellFormed() &&
+    source.text.length <= 50000
+  );
+}
 function envelope(response) {
   if (
     !object(response) ||
@@ -89,12 +119,16 @@ export function createInboxRecovery({
       p.ownerId !== binding.ownerId ||
       binding.chatType !== "p2p" ||
       !anchor ||
+      (binding.legacy &&
+        (anchor.direction !== "inbound" ||
+          anchor.kind !== "message" ||
+          !legacySource(anchor.source, p.ownerId))) ||
       JSON.stringify(anchor.source) !== binding.anchorSource
     )
       throw failure("SOURCE_UNVERIFIED");
     return p;
   }
-  function capture(projectId) {
+  function capture(projectId, legacy = false) {
     const proof = authority.capture(projectId),
       p = authority.assertCurrent(proof);
     const connection = runtime.connections.get(projectId);
@@ -104,7 +138,9 @@ export function createInboxRecovery({
         (m) =>
           m.projectId === projectId &&
           m.direction === "inbound" &&
-          isCanonicalFeishuInbound(m.source) &&
+          (legacy
+            ? m.kind === "message" && legacySource(m.source, p.ownerId)
+            : isCanonicalFeishuInbound(m.source)) &&
           m.source.actorId === p.ownerId &&
           m.source.chatType === "p2p",
       );
@@ -122,6 +158,7 @@ export function createInboxRecovery({
     const binding = {
       proof,
       connection,
+      legacy,
       appId: p.appId,
       ownerId: p.ownerId,
       chatType: anchor.source.chatType,
@@ -133,12 +170,15 @@ export function createInboxRecovery({
     assertBinding(binding);
     return binding;
   }
-  return {
-    async inspect(input) {
+  const inspector = {
+    async inspect(input, legacy = false) {
       try {
-        args(input, ["id", "since", "pageToken"]);
+        args(input, legacy ? ["id", "since"] : ["id", "since", "pageToken"]);
         const { id: projectId, since, pageToken } = input;
         if (
+          (legacy &&
+            (!Number.isSafeInteger(since) ||
+              since < Math.max(0, clock() - 86_400_000))) ||
           (since !== undefined &&
             (!Number.isSafeInteger(since) || since < 0 || since > clock())) ||
           (pageToken !== undefined &&
@@ -149,7 +189,7 @@ export function createInboxRecovery({
               /[\x00-\x1f\x7f]/.test(pageToken)))
         )
           throw failure("INVALID_INPUT");
-        const binding = capture(projectId),
+        const binding = capture(projectId, legacy),
           c = binding.connection;
         let readFence = readFences.get(c);
         if (!readFence) readFences.set(c, (readFence = Symbol()));
@@ -293,7 +333,9 @@ export function createInboxRecovery({
             createdAt > clock()
           )
             throw failure("INVALID_RESPONSE");
+          if (legacy && createdAt < since) continue;
           items.push({
+            ...(legacy ? { provenance: "legacy-v1-remote-verified" } : {}),
             messageId: m.message_id,
             chatId: binding.chatId,
             chatType: binding.chatType,
@@ -331,12 +373,21 @@ export function createInboxRecovery({
           chatId: binding.chatId,
           items,
           hasMore: data.has_more,
-          pageToken: data.page_token,
+          ...(legacy
+            ? {
+                provenance: "legacy-v1-remote-verified",
+                pageLimitReached: data.has_more,
+              }
+            : { pageToken: data.page_token }),
         };
       } catch (error) {
         throw safe(error);
       }
     },
+  };
+  return {
+    inspect: (input) => inspector.inspect(input),
+    inspectLegacy: (input) => inspector.inspect(input, true),
     async recover(input) {
       try {
         args(input, ["id", "messageId"]);
@@ -355,7 +406,7 @@ export function createInboxRecovery({
         check();
         if (item.text.trim().startsWith("/"))
           throw failure("HISTORICAL_COMMAND");
-        return await runtime.incoming(
+        const result = await runtime.incoming(
           input.id,
           {
             eventId: `history:${item.messageId}`,
@@ -370,6 +421,8 @@ export function createInboxRecovery({
           },
           { check },
         );
+        if (binding.legacy) check();
+        return result;
       } catch (error) {
         throw safe(error);
       }

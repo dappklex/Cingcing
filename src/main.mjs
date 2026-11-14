@@ -691,6 +691,7 @@ export async function activatePlugin(host, options = {}) {
     const inbox = createInboxRecovery({ runtime, store, authority });
     disposables.push(inbox);
     handle("inspect-inbox", (input) => inbox.inspect(input));
+    handle("inspect-legacy-inbox", (input) => inbox.inspectLegacy(input));
     handle("recover-inbox", (input) => inbox.recover(input));
     handle("retry-blocked", ({ id, deliveryId }) =>
       runtime.serial(async () => {
