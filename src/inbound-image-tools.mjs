@@ -1,4 +1,5 @@
 // Unmounted, offline image tool foundation. No transport or authority producer is created here.
+import { isProxy } from "node:util/types";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import {
   ListToolsRequestSchema,
@@ -23,39 +24,123 @@ const validId = (id) =>
     id.isWellFormed() &&
     Buffer.byteLength(id) <= 512 &&
     !/[\x00-\x1f\x7f]/.test(id));
-// Reject accessors before the SDK can read them, including nested metadata.
-function jsonData(value, depth = 0) {
-  // Official in-memory SDK messages have optional undefined properties that
-  // JSON serialization omits; argument key validation still rejects extras.
-  if (value === undefined) return true;
-  if (value === null || typeof value === "boolean" || typeof value === "string")
-    return true;
-  if (typeof value === "number") return Number.isFinite(value);
-  if (!value || typeof value !== "object" || depth > 16) return false;
-  if (
-    !Array.isArray(value) &&
-    Object.getPrototypeOf(value) !== Object.prototype
-  )
-    return false;
-  const descriptors = Object.getOwnPropertyDescriptors(value),
-    keys = Reflect.ownKeys(descriptors);
-  if (keys.length > 128) return false;
-  return keys.every(
-    (key) =>
-      typeof key === "string" &&
-      Object.hasOwn(descriptors[key], "value") &&
-      jsonData(descriptors[key].value, depth + 1),
-  );
+// Copy only canonical own-data JSON. Never stringify a container: toJSON can
+// be inherited even by a normal array. Counting primitives cannot invoke it.
+const quote = JSON.stringify;
+function snapshotJson(value) {
+  let size = 0;
+  const add = (n) => {
+    size += n;
+    if (size > ENVELOPE_BYTES) throw fixedImageError("IMAGE_UNAVAILABLE");
+  };
+  const copy = (value, depth = 0) => {
+    if (value === undefined) return undefined; // SDK optional object properties
+    if (
+      value === null ||
+      typeof value === "boolean" ||
+      typeof value === "string" ||
+      (typeof value === "number" && Number.isFinite(value))
+    ) {
+      add(Buffer.byteLength(quote(value)));
+      return value;
+    }
+    if (!value || typeof value !== "object" || depth > 16 || isProxy(value))
+      throw fixedImageError("IMAGE_UNAVAILABLE");
+    const array = Array.isArray(value);
+    if (
+      Object.getPrototypeOf(value) !==
+      (array ? Array.prototype : Object.prototype)
+    )
+      throw fixedImageError("IMAGE_UNAVAILABLE");
+    const descriptors = Object.getOwnPropertyDescriptors(value),
+      keys = Reflect.ownKeys(descriptors);
+    if (
+      keys.length > 128 ||
+      keys.some(
+        (k) =>
+          typeof k !== "string" ||
+          !Object.hasOwn(descriptors[k], "value") ||
+          (!descriptors[k].enumerable && !(array && k === "length")),
+      )
+    )
+      throw fixedImageError("IMAGE_UNAVAILABLE");
+    add(2);
+    const out = array ? [] : {};
+    const define = (key, v) =>
+      Object.defineProperty(out, key, { value: v, enumerable: true });
+    if (array) {
+      const n = descriptors.length.value;
+      if (keys.length !== n + 1) throw fixedImageError("IMAGE_UNAVAILABLE");
+      for (let i = 0; i < n; i++) {
+        if (!Object.hasOwn(descriptors, i))
+          throw fixedImageError("IMAGE_UNAVAILABLE");
+        if (i) add(1);
+        define(
+          String(i),
+          copy(
+            descriptors[i].value === undefined ? null : descriptors[i].value,
+            depth + 1,
+          ),
+        );
+      }
+    } else {
+      let count = 0;
+      for (const key of keys) {
+        if (descriptors[key].value === undefined) continue;
+        if (count++) add(1);
+        add(Buffer.byteLength(quote(key)) + 1);
+        define(key, copy(descriptors[key].value, depth + 1));
+      }
+    }
+    return Object.freeze(out);
+  };
+  return copy(value);
 }
-export function isImageEnvelopeWithinLimit(frame) {
+function snapshotEnvelope(frame) {
+  const safe = snapshotJson(frame);
+  if (
+    !safe ||
+    typeof safe !== "object" ||
+    Array.isArray(safe) ||
+    !Object.hasOwn(safe, "jsonrpc") ||
+    safe.jsonrpc !== "2.0"
+  )
+    throw fixedImageError("IMAGE_UNAVAILABLE");
+  return safe;
+}
+function jsonData(value) {
   try {
-    return (
-      jsonData(frame) &&
-      Buffer.byteLength(JSON.stringify(frame)) <= ENVELOPE_BYTES
-    );
+    snapshotJson(value);
+    return true;
   } catch {
     return false;
   }
+}
+export function isImageEnvelopeWithinLimit(frame) {
+  try {
+    snapshotEnvelope(frame);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function validInbound(frame) {
+  if (
+    !Object.hasOwn(frame, "method") ||
+    typeof frame.method !== "string" ||
+    !validId(frame.method) ||
+    Object.keys(frame).some(
+      (k) => !["jsonrpc", "id", "method", "params"].includes(k),
+    ) ||
+    (Object.hasOwn(frame, "params") &&
+      (!frame.params ||
+        typeof frame.params !== "object" ||
+        Array.isArray(frame.params)))
+  )
+    return false;
+  return Object.hasOwn(frame, "id")
+    ? validId(frame.id)
+    : frame.method !== "tools/call";
 }
 const argsValid = (args) =>
   jsonData(args) &&
@@ -254,74 +339,90 @@ export function bindInboundImageTransport(
       if (state.pendingReads) throw fixedImageError("CLEANUP_UNCONFIRMED");
     },
     async send(frame, options) {
-      const entry = state.requests.get(frame.id);
+      // Capture the trusted send function before any reentry, too.
+      const send = transport.send.bind(transport);
+      let initial;
+      try {
+        initial = snapshotEnvelope(frame);
+      } catch {
+        await send(snapshotEnvelope(errorReply(null)));
+        return;
+      }
+      const entry = state.requests.get(initial.id);
       if (state.closed) throw fixedImageError("IMAGE_UNAVAILABLE");
       if (entry?.cancelled) return;
-      let outgoing = frame;
+      let outgoing = initial;
       if (entry) {
-        if (entry.publication && entry.result && !frame.error) {
+        const denied = snapshotEnvelope(fixedReply(entry.id));
+        if (entry.publication && entry.result && !initial.error) {
           try {
-            if (
-              !isImageEnvelopeWithinLimit(frame) ||
-              !sameImageResult(frame.result, entry.result)
-            )
+            if (!sameImageResult(initial.result, entry.result))
               throw fixedImageError("IMAGE_UNAVAILABLE");
             await beforePublish?.({ requestId: entry.id });
+            // This private immutable copy is never exposed to callbacks. Finish
+            // shape/content/ID/budget validation BEFORE the final authority check.
+            const safe = snapshotEnvelope(frame);
             if (
-              state.closed ||
-              entry.cancelled ||
-              state.requests.get(entry.id) !== entry
-            )
-              throw fixedImageError("IMAGE_UNAVAILABLE");
-            entry.publication.checkCurrent();
-            if (
+              safe.id !== entry.id ||
+              Object.hasOwn(safe, "error") ||
+              Object.hasOwn(safe, "method") ||
+              !sameImageResult(safe.result, entry.result) ||
               state.closed ||
               entry.cancelled ||
               !entry.publication ||
-              state.requests.get(entry.id) !== entry ||
-              !isImageEnvelopeWithinLimit(frame) ||
-              frame.id !== entry.id ||
-              !sameImageResult(frame.result, entry.result)
+              state.requests.get(entry.id) !== entry
             )
               throw fixedImageError("IMAGE_UNAVAILABLE");
+            const publication = entry.publication;
+            publication.checkCurrent();
+            if (
+              state.closed ||
+              entry.cancelled ||
+              entry.publication !== publication ||
+              state.requests.get(entry.id) !== entry
+            )
+              throw fixedImageError("IMAGE_UNAVAILABLE");
+            outgoing = safe;
           } catch {
-            outgoing = fixedReply(entry.id);
+            outgoing = denied;
           }
-        } else if (frame.error || !isImageEnvelopeWithinLimit(frame))
-          outgoing = fixedReply(entry.id);
-      } else if (frame.result?.content) outgoing = fixedReply(frame.id);
-      else if (frame.error) outgoing = errorReply(frame.id);
-      else if (!isImageEnvelopeWithinLimit(frame))
-        outgoing = errorReply(frame.id);
+        } else if (initial.error) outgoing = denied;
+      } else if (initial.result?.content)
+        outgoing = snapshotEnvelope(fixedReply(initial.id));
+      else if (initial.error)
+        outgoing = snapshotEnvelope(errorReply(initial.id));
       if (state.closed || state.transportClosed || entry?.cancelled) return;
-      // InMemoryTransport invokes the peer synchronously here. No await between
-      // the successful predicate above and this actual send call.
+      // No validation, serialization, mutable-frame reads or other callbacks
+      // follow the successful final check before this synchronous in-memory send.
       if (entry) entry.sending = true;
       try {
-        const sent = transport.send(outgoing, options);
+        const sent = send(outgoing, options);
         await sent;
         if (entry) state.dispose(entry);
       } catch {
-        // Unknown send completion retains its Publication until transport close.
         throw fixedImageError("TRANSPORT_UNCONFIRMED");
       }
     },
   };
-  transport.onmessage = (frame, extra) => {
+  transport.onmessage = (original, extra) => {
     if (state.closed) return;
-    if (!jsonData(frame) || !isImageEnvelopeWithinLimit(frame)) {
+    let frame;
+    try {
+      frame = snapshotEnvelope(original);
+    } catch {
       reject(errorReply(null, true));
+      return;
+    }
+    // Envelope validity precedes all ticket admission and cancellation effects.
+    if (!validInbound(frame)) {
+      reject(errorReply(frame.id, true));
       return;
     }
     if (frame.method === "notifications/cancelled") {
       const entry = state.requests.get(frame.params?.requestId);
       if (entry) state.cancel(entry);
     }
-    if (Object.hasOwn(frame, "id") && Object.hasOwn(frame, "method")) {
-      if (!validId(frame.id)) {
-        reject(errorReply(null, true));
-        return;
-      }
+    if (Object.hasOwn(frame, "id")) {
       const previous = state.requests.get(frame.id);
       if (previous) {
         state.cancel(previous);
@@ -335,9 +436,6 @@ export function bindInboundImageTransport(
       }
       if (frame.method === "tools/call") {
         if (
-          Object.keys(frame).some(
-            (k) => !["jsonrpc", "id", "method", "params"].includes(k),
-          ) ||
           !frame.params ||
           Object.keys(frame.params).some(
             (k) => !["name", "arguments"].includes(k),
@@ -361,6 +459,7 @@ export function bindInboundImageTransport(
         });
       }
     }
+    // SDK correlation must not retain an alias to the sender's mutable frame.
     wrapper.onmessage?.(frame, extra);
   };
   transport.onclose = () => {
