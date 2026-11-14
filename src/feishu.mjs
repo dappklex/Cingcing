@@ -2,7 +2,13 @@ import { sdkHealth } from "./component-health.mjs";
 import * as defaultSdk from "@larksuiteoapi/node-sdk";
 import { randomUUID } from "node:crypto";
 import { formatChatText } from "./message-format.mjs";
-import { parseFeishuInbound } from "./feishu-inbound.mjs";
+import {
+  parseFeishuInbound,
+  inboundFailureDiagnostic,
+  sanitizeIngressDiagnostics,
+  ingressChannels,
+  ingressPhases,
+} from "./feishu-inbound.mjs";
 
 // Raw canonical events only. Runtime owns authorization, deduplication and persistence.
 // SDK logging is deliberately disabled: upstream HTTP errors may contain credentials.
@@ -223,6 +229,20 @@ export class FeishuConnection {
     this.healthClosed = false;
     this.handlers = { onMessage, onCard, onComment, onError, onHealth };
     this.lastEventAt = null;
+    this.ingressDiagnostics = {
+      counters: Object.fromEntries(
+        ingressChannels.map((c) => [
+          c,
+          Object.fromEntries(ingressPhases.map((p) => [p, 0])),
+        ]),
+      ),
+      last: null,
+      runtime: {
+        node: typeof process === "object" ? process.versions?.node : null,
+        v8: typeof process === "object" ? process.versions?.v8 : null,
+        isWellFormed: typeof String.prototype.isWellFormed === "function",
+      },
+    };
     this.options = {
       appId: required(appId),
       appSecret: required(appSecret),
@@ -245,16 +265,36 @@ export class FeishuConnection {
     return response;
   }
   getHealthSnapshot() {
-    return sdkHealth(this.ws, {
+    return {
+      ...sdkHealth(this.ws, {
+        generation: this.generation,
+        lastCanonicalEventAt: this.lastEventAt,
+        closed: this.healthClosed,
+      }),
+      ingressDiagnostics: sanitizeIngressDiagnostics(this.ingressDiagnostics),
+    };
+  }
+  diagnose(channel, phase, detail = {}) {
+    const counters = this.ingressDiagnostics.counters[channel];
+    counters[phase] = Math.min(Number.MAX_SAFE_INTEGER, counters[phase] + 1);
+    this.ingressDiagnostics.last = {
+      channel,
+      phase,
+      path: detail.path ?? null,
+      reason: detail.reason ?? null,
+      at: this.clock(),
       generation: this.generation,
-      lastCanonicalEventAt: this.lastEventAt,
-      closed: this.healthClosed,
-    });
+    };
+    this.health(this.lifecycleStatus);
   }
   report(code = "EVENT_ERROR", stage = "ingress") {
     try {
       const error = failure("event", code);
       error.stage = stage;
+      if (stage === "ingress")
+        error.ingressDiagnostic = sanitizeIngressDiagnostics(
+          this.ingressDiagnostics,
+        ).last;
       Promise.resolve(this.handlers.onError?.(error)).catch(() => {});
     } catch {
       /* Error observers cannot break acknowledgment. */
@@ -268,6 +308,9 @@ export class FeishuConnection {
           status,
           generation: this.generation,
           lastEventAt: this.lastEventAt,
+          ingressDiagnostics: sanitizeIngressDiagnostics(
+            this.ingressDiagnostics,
+          ),
           ...extra,
         }),
       ).catch(() => {});
@@ -284,7 +327,15 @@ export class FeishuConnection {
     Promise.resolve()
       .then(() => this.handlers[name]?.(event))
       .catch(() => {
-        if (generation === this.generation && !this.healthClosed) this.report();
+        if (generation === this.generation && !this.healthClosed) {
+          this.diagnose(
+            { onMessage: "message", onCard: "card", onComment: "comment" }[
+              name
+            ],
+            "handler_failed",
+          );
+          this.report();
+        }
       });
   }
   async connect() {
@@ -329,18 +380,26 @@ export class FeishuConnection {
     }).register({
       "im.message.receive_v1": (raw) => {
         if (!eventSeen()) return {};
+        this.diagnose("message", "seen");
         try {
           const event = parseFeishuInbound(raw, botId);
+          this.diagnose("message", event ? "parsed" : "ignored");
           if (event) this.dispatch("onMessage", event);
-        } catch {
+        } catch (error) {
+          this.diagnose(
+            "message",
+            "parse_rejected",
+            inboundFailureDiagnostic(error),
+          );
           this.report();
         }
         return {};
       },
       "card.action.trigger": (raw) => {
         if (!eventSeen()) return {};
+        this.diagnose("card", "seen");
         try {
-          this.dispatch("onCard", {
+          const event = {
             eventId: required(raw.event_id),
             actorId: required(raw.operator?.open_id),
             chatId: required(raw.context?.open_chat_id ?? raw.open_chat_id),
@@ -349,8 +408,14 @@ export class FeishuConnection {
             ),
             value: raw.action?.value,
             formValue: raw.action?.form_value ?? {},
-          });
+          };
+          this.diagnose("card", "parsed");
+          this.dispatch("onCard", event);
         } catch {
+          this.diagnose("card", "parse_rejected", {
+            path: "raw",
+            reason: "invalid_type",
+          });
           this.report();
         }
         // Card acknowledgment must finish inside Feishu's three-second window.
@@ -358,9 +423,10 @@ export class FeishuConnection {
       },
       "drive.notice.comment_add_v1": (raw) => {
         if (!eventSeen()) return {};
+        this.diagnose("comment", "seen");
         try {
           const meta = raw.notice_meta;
-          this.dispatch("onComment", {
+          const event = {
             eventId: required(raw.event_id),
             actorId: required((meta?.from_user_id ?? raw.user_id)?.open_id),
             fileToken: required(raw.file_token ?? meta?.file_token),
@@ -370,8 +436,14 @@ export class FeishuConnection {
             isMentioned: Boolean(
               raw.is_mentioned ?? meta?.is_mentioned ?? raw.is_mention,
             ),
-          });
+          };
+          this.diagnose("comment", "parsed");
+          this.dispatch("onComment", event);
         } catch {
+          this.diagnose("comment", "parse_rejected", {
+            path: "raw",
+            reason: "invalid_type",
+          });
           this.report();
         }
         return {};

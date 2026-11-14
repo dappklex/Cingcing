@@ -2,6 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   parseFeishuInbound,
+  inboundFailureDiagnostic,
+  sanitizeIngressDiagnostics,
   isCanonicalFeishuInbound,
 } from "../src/feishu-inbound.mjs";
 const raw = (type, content) => ({
@@ -403,4 +405,119 @@ test("known post nodes remain strict even when opaque future nodes are observabl
     assert.throws(() => parse(raw("post", { content: [[node]] })), {
       code: "INVALID_INPUT",
     });
+});
+
+for (const [path, reason, mutate] of [
+  [
+    "sender",
+    "unexpected_field",
+    (r) => {
+      r.sender.PRIVATE = "SECRET";
+    },
+  ],
+  [
+    "sender_id",
+    "missing_identity",
+    (r) => {
+      delete r.sender.sender_id.open_id;
+    },
+  ],
+  [
+    "message",
+    "unexpected_field",
+    (r) => {
+      r.message.PRIVATE = "SECRET";
+    },
+  ],
+  [
+    "client_context",
+    "unexpected_field",
+    (r) => {
+      r.message.lark_agent_context = { PRIVATE: "SECRET" };
+    },
+  ],
+  [
+    "mentions",
+    "invalid_type",
+    (r) => {
+      r.message.mentions = "SECRET";
+    },
+  ],
+  [
+    "content",
+    "invalid_json",
+    (r) => {
+      r.message.content = "SECRET";
+    },
+  ],
+  [
+    "content",
+    "size_limit",
+    (r) => {
+      r.message.content = "x".repeat(1048577);
+    },
+  ],
+  [
+    "post_node",
+    "invalid_type",
+    (r) => {
+      r.message.message_type = "post";
+      r.message.content = '{"content":[[null]]}';
+    },
+  ],
+])
+  test(`fixed diagnostic ${path}/${reason} excludes input`, () => {
+    const r = raw("text", { text: "SECRET" });
+    mutate(r);
+    assert.throws(
+      () => parse(r),
+      (e) => {
+        assert.deepEqual(inboundFailureDiagnostic(e), { path, reason });
+        assert.equal(
+          JSON.stringify(inboundFailureDiagnostic(e)).includes("SECRET"),
+          false,
+        );
+        return e.code === "INVALID_INPUT";
+      },
+    );
+  });
+test("missing runtime string capability is explicit without a permissive fallback", () => {
+  const original = String.prototype.isWellFormed;
+  try {
+    String.prototype.isWellFormed = undefined;
+    assert.throws(
+      () => parse(raw("text", { text: "SECRET" })),
+      (e) => inboundFailureDiagnostic(e).reason === "unsupported_runtime",
+    );
+  } finally {
+    String.prototype.isWellFormed = original;
+  }
+});
+test("diagnostic projection bounds arbitrary maps, values and runtime fields", () => {
+  const d = sanitizeIngressDiagnostics({
+    counters: {
+      SECRET: { SECRET: 2 },
+      message: { seen: Infinity, parsed: Number.MAX_SAFE_INTEGER },
+    },
+    last: {
+      channel: "message",
+      phase: "parse_rejected",
+      path: "SECRET",
+      reason: "SECRET",
+      at: 123,
+      generation: 1,
+      SECRET: "SECRET",
+    },
+    runtime: {
+      node: "SECRET secret",
+      v8: "12.0",
+      isWellFormed: true,
+      SECRET: "SECRET",
+    },
+    SECRET: "SECRET",
+  });
+  assert.equal(Object.keys(d.counters).length, 3);
+  assert.equal(Object.keys(d.counters.message).length, 5);
+  assert.equal(d.counters.message.seen, 0);
+  assert.equal(JSON.stringify(d).includes("SECRET"), false);
 });

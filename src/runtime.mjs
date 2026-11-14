@@ -6,7 +6,10 @@ import {
 } from "./component-health.mjs";
 import { randomUUID, randomBytes, createHash } from "node:crypto";
 import { readAttachment } from "./attachments.mjs";
-import { isCanonicalFeishuInbound } from "./feishu-inbound.mjs";
+import {
+  isCanonicalFeishuInbound,
+  sanitizeIngressDiagnostics,
+} from "./feishu-inbound.mjs";
 import { isReportMarkdown } from "./message-format.mjs";
 import { sameSessionAnchor } from "./native.mjs";
 import {
@@ -185,9 +188,13 @@ export class Runtime {
   getHealthSnapshot(id, state = this.store.snapshot()) {
     const p = state.projects.find((p) => p.id === id);
     if (!p) throw new Error("项目不存在。");
-    return componentHealth(p, this.connections.get(id), state, {
+    const health = componentHealth(p, this.connections.get(id), state, {
       closed: this.closed,
     });
+    health.ingress.diagnostics = sanitizeIngressDiagnostics(
+      p.componentHealth?.ingress?.diagnostics,
+    );
+    return health;
   }
   healthSnapshot(state = this.store.snapshot()) {
     return {
@@ -374,32 +381,46 @@ export class Runtime {
       signal?.throwIfAborted();
       check?.();
       if (!appSecret) throw new Error("缺少飞书凭证。");
+      const handlerFailed = (channel, message) =>
+        this.change((s) => {
+          if (!current(s)) return;
+          const h = s.projects.find((item) => item.id === id).componentHealth;
+          h.ingress ??= {};
+          const d = sanitizeIngressDiagnostics(h.ingress.diagnostics ?? {});
+          d.counters[channel].handler_failed = Math.min(
+            Number.MAX_SAFE_INTEGER,
+            d.counters[channel].handler_failed + 1,
+          );
+          d.last = {
+            channel,
+            phase: "handler_failed",
+            path: null,
+            reason: "internal_exception",
+            at: this.clock(),
+            generation,
+          };
+          h.ingress.diagnostics = d;
+        }).then(() =>
+          this.markError(id, message, {
+            stage: "ingress",
+            code: "HANDLER_FAILED",
+            guard: current,
+          }),
+        );
       connection = this.connectionFactory({
         appId: p.appId,
         appSecret,
         onMessage: (e) =>
           this.incoming(id, e).catch(() =>
-            this.markError(id, "接收消息处理失败，请检查记录。", {
-              stage: "ingress",
-              code: "HANDLER_FAILED",
-              guard: current,
-            }),
+            handlerFailed("message", "接收消息处理失败，请检查记录。"),
           ),
         onCard: (e) =>
           this.card(id, e).catch(() =>
-            this.markError(id, "卡片处理失败，请检查记录。", {
-              stage: "ingress",
-              code: "HANDLER_FAILED",
-              guard: current,
-            }),
+            handlerFailed("card", "卡片处理失败，请检查记录。"),
           ),
         onComment: (e) =>
           this.comment(id, e).catch(() =>
-            this.markError(id, "评论处理失败，请检查文档权限。", {
-              stage: "ingress",
-              code: "HANDLER_FAILED",
-              guard: current,
-            }),
+            handlerFailed("comment", "评论处理失败，请检查文档权限。"),
           ),
         onHealth: (health) => {
           if (!current()) return;
@@ -451,6 +472,35 @@ export class Runtime {
               }
             }
             item.connectionStatus = status === "error" ? "error" : status;
+            const diagnostics = sanitizeIngressDiagnostics(
+              health?.ingressDiagnostics,
+            );
+            if (diagnostics) {
+              h.ingress ??= {};
+              if (diagnostics.last) diagnostics.last.generation = generation;
+              const prior = sanitizeIngressDiagnostics(h.ingress.diagnostics);
+              if (
+                prior &&
+                (!diagnostics.last || prior.last?.generation === generation)
+              ) {
+                let advanced = false;
+                for (const channel of Object.keys(diagnostics.counters))
+                  for (const phase of Object.keys(
+                    diagnostics.counters[channel],
+                  )) {
+                    const previous = prior.counters[channel][phase];
+                    if (diagnostics.counters[channel][phase] > previous)
+                      advanced = true;
+                    diagnostics.counters[channel][phase] = Math.max(
+                      previous,
+                      diagnostics.counters[channel][phase],
+                    );
+                  }
+                // SDK readiness alone cannot erase a Runtime-caught handler failure.
+                if (!advanced) diagnostics.last = prior.last;
+              }
+              h.ingress.diagnostics = diagnostics;
+            }
             if (healthTime(health?.lastEventAt) !== null) {
               h.ingress ??= {};
               h.ingress.lastCanonicalEventAt = health.lastEventAt;
