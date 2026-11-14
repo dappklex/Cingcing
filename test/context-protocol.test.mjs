@@ -6,7 +6,7 @@ import {
   publicControlError,
 } from "../src/context-protocol.mjs";
 test("private IPC bounds and fixed errors reject unsafe shapes without invoking getters", () => {
-  for (const id of ["", "x".repeat(129), {}, "a b"])
+  for (const id of ["", "x".repeat(129), {}, "a b", 0, 1, -1, null, true])
     assert.equal(validControlId(id), false);
   assert.equal(validControlId("request-1"), true);
   for (const args of [
