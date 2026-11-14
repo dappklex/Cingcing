@@ -152,6 +152,14 @@ export class ManagedExecutorStore {
       workspacePath: e.workspace,
       providerProfileId: e.profile,
       enabledAfterSeq: e.enabled_after,
+      launch: (() => {
+        const l = this.#db
+          .prepare(
+            "SELECT id,state FROM managed_launches WHERE enrollment=? AND state!='stopped'",
+          )
+          .get(e.id);
+        return l ? { launchId: l.id, state: l.state } : null;
+      })(),
       state: lifecycle?.state ?? "enabled",
       ...(lifecycle ? { reason: lifecycle.reason } : {}),
     };

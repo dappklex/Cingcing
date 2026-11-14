@@ -6,7 +6,10 @@ import {
 } from "./component-health.mjs";
 import { randomUUID, randomBytes, createHash } from "node:crypto";
 import { readAttachment } from "./attachments.mjs";
-import { isCanonicalFeishuInbound } from "./feishu-inbound.mjs";
+import {
+  isCanonicalFeishuInbound,
+  sanitizeIngressDiagnostics,
+} from "./feishu-inbound.mjs";
 import { isReportMarkdown } from "./message-format.mjs";
 import { sameSessionAnchor } from "./native.mjs";
 import {
@@ -185,9 +188,13 @@ export class Runtime {
   getHealthSnapshot(id, state = this.store.snapshot()) {
     const p = state.projects.find((p) => p.id === id);
     if (!p) throw new Error("项目不存在。");
-    return componentHealth(p, this.connections.get(id), state, {
+    const health = componentHealth(p, this.connections.get(id), state, {
       closed: this.closed,
     });
+    health.ingress.diagnostics = sanitizeIngressDiagnostics(
+      p.componentHealth?.ingress?.diagnostics,
+    );
+    return health;
   }
   healthSnapshot(state = this.store.snapshot()) {
     return {
@@ -374,32 +381,46 @@ export class Runtime {
       signal?.throwIfAborted();
       check?.();
       if (!appSecret) throw new Error("缺少飞书凭证。");
+      const handlerFailed = (channel, message) =>
+        this.change((s) => {
+          if (!current(s)) return;
+          const h = s.projects.find((item) => item.id === id).componentHealth;
+          h.ingress ??= {};
+          const d = sanitizeIngressDiagnostics(h.ingress.diagnostics ?? {});
+          d.counters[channel].handler_failed = Math.min(
+            Number.MAX_SAFE_INTEGER,
+            d.counters[channel].handler_failed + 1,
+          );
+          d.last = {
+            channel,
+            phase: "handler_failed",
+            path: null,
+            reason: "internal_exception",
+            at: this.clock(),
+            generation,
+          };
+          h.ingress.diagnostics = d;
+        }).then(() =>
+          this.markError(id, message, {
+            stage: "ingress",
+            code: "HANDLER_FAILED",
+            guard: current,
+          }),
+        );
       connection = this.connectionFactory({
         appId: p.appId,
         appSecret,
         onMessage: (e) =>
           this.incoming(id, e).catch(() =>
-            this.markError(id, "接收消息处理失败，请检查记录。", {
-              stage: "ingress",
-              code: "HANDLER_FAILED",
-              guard: current,
-            }),
+            handlerFailed("message", "接收消息处理失败，请检查记录。"),
           ),
         onCard: (e) =>
           this.card(id, e).catch(() =>
-            this.markError(id, "卡片处理失败，请检查记录。", {
-              stage: "ingress",
-              code: "HANDLER_FAILED",
-              guard: current,
-            }),
+            handlerFailed("card", "卡片处理失败，请检查记录。"),
           ),
         onComment: (e) =>
           this.comment(id, e).catch(() =>
-            this.markError(id, "评论处理失败，请检查文档权限。", {
-              stage: "ingress",
-              code: "HANDLER_FAILED",
-              guard: current,
-            }),
+            handlerFailed("comment", "评论处理失败，请检查文档权限。"),
           ),
         onHealth: (health) => {
           if (!current()) return;
@@ -451,6 +472,35 @@ export class Runtime {
               }
             }
             item.connectionStatus = status === "error" ? "error" : status;
+            const diagnostics = sanitizeIngressDiagnostics(
+              health?.ingressDiagnostics,
+            );
+            if (diagnostics) {
+              h.ingress ??= {};
+              if (diagnostics.last) diagnostics.last.generation = generation;
+              const prior = sanitizeIngressDiagnostics(h.ingress.diagnostics);
+              if (
+                prior &&
+                (!diagnostics.last || prior.last?.generation === generation)
+              ) {
+                let advanced = false;
+                for (const channel of Object.keys(diagnostics.counters))
+                  for (const phase of Object.keys(
+                    diagnostics.counters[channel],
+                  )) {
+                    const previous = prior.counters[channel][phase];
+                    if (diagnostics.counters[channel][phase] > previous)
+                      advanced = true;
+                    diagnostics.counters[channel][phase] = Math.max(
+                      previous,
+                      diagnostics.counters[channel][phase],
+                    );
+                  }
+                // SDK readiness alone cannot erase a Runtime-caught handler failure.
+                if (!advanced) diagnostics.last = prior.last;
+              }
+              h.ingress.diagnostics = diagnostics;
+            }
             if (healthTime(health?.lastEventAt) !== null) {
               h.ingress ??= {};
               h.ingress.lastCanonicalEventAt = health.lastEventAt;
@@ -1861,13 +1911,37 @@ export class Runtime {
           const updated = createProject(
             {
               ...current,
+              progressDailyBudget:
+                input.progressDailyBudget === undefined
+                  ? current.progressDailyBudget
+                  : input.progressDailyBudget === null
+                    ? undefined
+                    : input.progressDailyBudget,
               profile,
               policy,
               snoozedUntil,
               nextCheckAt: Math.max(now + policy.checkMs, snoozedUntil ?? 0),
+              ...(input.reportMinutes === undefined &&
+              !(
+                current.nextReportAt !== undefined &&
+                policy.reportMs !==
+                  { ...communicationPolicy(current.profile), ...current.policy }
+                    .reportMs
+              )
+                ? {}
+                : {
+                    nextReportAt: Math.max(
+                      now + policy.reportMs,
+                      snoozedUntil ?? 0,
+                    ),
+                  }),
             },
             now,
           );
+          if (updated.progressDailyBudget === undefined) {
+            delete updated.progressDailyBudget;
+            delete current.progressDailyBudget;
+          }
           Object.assign(current, updated);
           s.messages.push({
             id: randomUUID(),
@@ -1876,12 +1950,62 @@ export class Runtime {
             kind: "policy-change",
             status: "recorded",
             createdAt: now,
-            text: `沟通策略已更新：${profile}；检查 ${policy.checkMs / 60000} 分钟，汇报 ${policy.reportMs / 60000} 分钟，提醒 ${policy.remindMs / 60000} 分钟；暂停至 ${snoozedUntil ?? "未暂停"}。`,
-            source: { kind: "agent-policy", profile, policy, snoozedUntil },
+            text: `沟通策略已更新：${profile}；检查 ${policy.checkMs / 60000} 分钟，汇报 ${policy.reportMs / 60000} 分钟，提醒 ${policy.remindMs / 60000} 分钟；暂停至 ${snoozedUntil ?? "未暂停"}；项目主动汇报日额度 ${updated.progressDailyBudget ?? "沿用全局"}。`,
+            source: {
+              kind: "agent-policy",
+              profile,
+              policy,
+              snoozedUntil,
+              ...(updated.progressDailyBudget === undefined
+                ? {}
+                : { progressDailyBudget: updated.progressDailyBudget }),
+            },
           });
           return updated;
         });
       });
+    if (input.action === "cancel-unsent")
+      return this.serial(() =>
+        this.change((s) => {
+          if (s.projects.find((p) => p.id === id)?.status !== "active")
+            throw new Error("项目已暂停或归档。");
+          const ids = input.messageIds;
+          if (
+            !Array.isArray(ids) ||
+            !ids.length ||
+            ids.length > 20 ||
+            new Set(ids).size !== ids.length ||
+            ids.some(
+              (x) => typeof x !== "string" || !x.trim() || x.length > 200,
+            )
+          )
+            throw new Error("messageIds 需为1–20个不同消息ID。");
+          const messages = ids.map((messageId) =>
+            s.messages.find((m) => m.id === messageId && m.projectId === id),
+          );
+          if (
+            messages.some(
+              (m) =>
+                !m ||
+                m.direction !== "outbound" ||
+                m.purpose !== "progress" ||
+                !["message", "document", "file", "image"].includes(m.kind) ||
+                m.status !== "queued" ||
+                Object.hasOwn(m, "attemptedAt"),
+            )
+          )
+            throw new Error(
+              "只能取消本项目尚未尝试投递的排队进度材料；结果不明不能修改。",
+            );
+          for (const m of messages)
+            Object.assign(m, {
+              status: "cancelled",
+              cancelledAt: this.clock(),
+              cancelReason: "operator_retired_unsent",
+            });
+          return { cancelled: messages.length };
+        }),
+      );
     if (input.action === "schedule") {
       if (
         !Number.isFinite(input.afterMinutes) ||
@@ -3465,9 +3589,15 @@ export class Runtime {
           m.sentAt = reusedLink?.sentAt ?? this.clock();
           m.externalId = result?.messageId ?? null;
           if (reusedLink) m.linkMessageId = reusedLink.id;
-          else
-            s.projects.find((item) => item.id === p.id).lastContactAt =
-              this.clock();
+          else {
+            const project = s.projects.find((item) => item.id === p.id);
+            project.lastContactAt = this.clock();
+            if (project.nextReportAt !== undefined)
+              project.nextReportAt =
+                project.lastContactAt +
+                { ...communicationPolicy(project.profile), ...project.policy }
+                  .reportMs;
+          }
           if (decision)
             s.decisions.find((d) => d.id === decision.id).messageId =
               result?.messageId ?? null;
@@ -3540,9 +3670,15 @@ export class Runtime {
               ["queued", "sending", "uncertain", "blocked"].includes(d.status),
           );
         const policy = { ...communicationPolicy(p.profile), ...p.policy };
+        const reportDue = Number.isFinite(p.nextReportAt)
+          ? p.nextReportAt <= now
+          : !Number.isFinite(p.lastContactAt) ||
+            now - p.lastContactAt >= policy.reportMs;
         await this.change((s) => {
-          s.projects.find((item) => item.id === p.id).nextCheckAt =
-            now + policy.checkMs;
+          const project = s.projects.find((item) => item.id === p.id);
+          if (p.nextCheckAt <= now) project.nextCheckAt = now + policy.checkMs;
+          if (reportDue && project.nextReportAt !== undefined)
+            project.nextReportAt = now + policy.reportMs;
           if (!pending)
             s.deliveries.push({
               id: randomUUID(),
@@ -3552,12 +3688,16 @@ export class Runtime {
               createdAt: now,
               text:
                 this.context(p) +
-                "\n定期检查：跟进子 worktrees、未完成决策与项目风险。判断是否需要联系用户；没有有用变化可以保持安静。检查并非要求立刻发消息。\n" +
+                "\n定期检查：跟进子 worktrees、未完成决策与项目风险。检查和汇报分别计时。" +
+                (reportDue
+                  ? "本轮已到配置的汇报时间；请通过绑定连接汇报实际进展、卡点和下一步，即使没有新增进展也简要说明。\n"
+                  : "尚未到汇报时间；有重要变化或阻塞及时联系，否则可以保持安静。\n") +
                 JSON.stringify({
                   now,
                   lastContactAt: p.lastContactAt,
                   lastUserAt: p.lastUserAt,
                   policy,
+                  reportDue,
                   pendingDecisions: s.decisions.filter(
                     (d) => d.projectId === p.id && d.status === "pending",
                   ),

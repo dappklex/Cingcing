@@ -2539,3 +2539,255 @@ test("inbox late explicit retractions still invalidate their exact ID when anoth
   });
   noRecovered(f);
 });
+
+async function legacyInboxFixture(t) {
+  const f = await inboxProofFixture(t);
+  await f.store.transact((s) => {
+    const m = s.messages.find((m) => m.source?.messageId === "anchor");
+    for (const k of ["senderType", "parts", "messageType", "mentions"])
+      delete m.source[k];
+  });
+  const since = Date.now() - 60000;
+  f.rows([{ ...f.remote("unseen"), create_time: String(Date.now() - 1000) }]);
+  return {
+    ...f,
+    legacy: (input) =>
+      f.handlers.get("inspect-legacy-inbox")({ id: f.id, since, ...input }),
+  };
+}
+test("legacy inbox verifies audited old p2p provenance without changing ordinary capture or history", async (t) => {
+  const f = await legacyInboxFixture(t),
+    before = f.store.snapshot().messages;
+  await assert.rejects(f.inspect(), { code: "SOURCE_UNVERIFIED" });
+  const page = await f.legacy();
+  assert.equal(page.provenance, "legacy-v1-remote-verified");
+  assert.equal(page.items[0].provenance, page.provenance);
+  assert.equal(page.items[0].recorded, false);
+  assert.deepEqual(f.store.snapshot().messages, before);
+  await f.recover();
+  assert.equal((await f.recover()).status, "duplicate");
+});
+for (const change of [
+  "sender",
+  "connection",
+  "app",
+  "anchor",
+  "direction",
+  "kind",
+  "project",
+  "owner-ABA",
+])
+  test(`legacy inbox rejects ${change} across remote awaits`, async (t) => {
+    const f = await legacyInboxFixture(t),
+      c = f.runtime.connections.get(f.id);
+    if (change === "sender")
+      c.client.im.message.get = async () => ({
+        code: 0,
+        data: {
+          items: [
+            {
+              ...f.remote("anchor"),
+              sender: {
+                id: "foreign",
+                id_type: "open_id",
+                sender_type: "user",
+              },
+            },
+          ],
+        },
+      });
+    else
+      f.gateGet(async () => {
+        if (change === "connection") f.runtime.connections.set(f.id, { ...c });
+        else if (change === "app")
+          await f.projectChange((p) => {
+            p.appId = "different";
+          });
+        else if (change === "owner-ABA") {
+          await f.projectChange((p) => {
+            p.ownerId = "different";
+          });
+          await f.projectChange((p) => {
+            p.ownerId = "owner";
+          });
+        } else
+          await f.store.transact((s) => {
+            const m = s.messages.find((m) => m.source?.messageId === "anchor");
+            if (change === "anchor") m.source.eventId = "changed";
+            if (change === "direction") m.direction = "outbound";
+            if (change === "kind") m.kind = "card";
+            if (change === "project") m.projectId = "foreign";
+          });
+      });
+    await assert.rejects(f.legacy());
+    assert.equal(f.calls.list, 0);
+    await assert.rejects(f.recover());
+  });
+test("legacy inbox requires bounded explicit time and rejects caller authority and pagination", async (t) => {
+  const f = await legacyInboxFixture(t);
+  for (const patch of [
+    { since: undefined },
+    { since: Date.now() - 86400001 },
+    { chatId: "dm" },
+    { actorId: "owner" },
+    { token: "x" },
+    { connection: {} },
+    { proof: {} },
+    { pageToken: "foreign" },
+  ])
+    await assert.rejects(f.legacy(patch), { code: "INVALID_INPUT" });
+  assert.equal(f.calls.get, 0);
+});
+test("legacy observations retain source checks, retractions and expiry before recovery", async (t) => {
+  const f = await legacyInboxFixture(t);
+  await f.legacy();
+  f.rows([{ ...f.remote("unseen"), deleted: true }]);
+  await f.legacy();
+  await assert.rejects(f.recover(), { code: "SOURCE_UNVERIFIED" });
+  f.rows([{ ...f.remote("unseen"), create_time: String(Date.now() - 1000) }]);
+  await f.legacy();
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now + 600001);
+  await assert.rejects(f.recover(), { code: "EXPIRED" });
+});
+
+for (const patch of [
+  { source: "feishu-recovered" },
+  { source: "comment" },
+  { chatType: "group" },
+  { actorId: "foreign" },
+  { eventId: "" },
+  { messageId: "" },
+  { senderType: "user" },
+  { parts: [] },
+  { messageType: "text" },
+])
+  test(`legacy inbox refuses unaudited source ${JSON.stringify(patch)}`, async (t) => {
+    const f = await legacyInboxFixture(t);
+    await f.store.transact((s) =>
+      Object.assign(
+        s.messages.find((m) => m.source?.messageId === "anchor").source,
+        patch,
+      ),
+    );
+    await assert.rejects(f.legacy(), { code: "SOURCE_UNVERIFIED" });
+    assert.equal(f.calls.get, 0);
+  });
+for (const operation of ["inbox-message", "inbox-list"])
+  test(`legacy inbox checks authority and exact connection before delayed ${operation} SDK closure`, async (t) => {
+    const f = await legacyInboxFixture(t),
+      c = f.runtime.connections.get(f.id);
+    c.call = async (op, fn) => {
+      if (op === operation) {
+        await f.projectChange((p) => {
+          p.allowedChatIds = ["temporary"];
+        });
+        await f.projectChange((p) => {
+          p.allowedChatIds = [];
+        });
+      }
+      return fn();
+    };
+    await assert.rejects(f.legacy(), { code: "AUTHORITY_CHANGED" });
+    assert.equal(operation === "inbox-message" ? f.calls.get : f.calls.list, 0);
+  });
+test("legacy inbox rechecks list publication and recovery against the original anchor generation", async (t) => {
+  const f = await legacyInboxFixture(t);
+  f.gateList(() =>
+    f.store.transact((s) => {
+      s.messages.find((m) => m.source?.messageId === "anchor").direction =
+        "outbound";
+    }),
+  );
+  await assert.rejects(f.legacy(), { code: "SOURCE_UNVERIFIED" });
+  await assert.rejects(f.recover());
+  await f.store.transact((s) => {
+    s.messages.find((m) => m.source?.messageId === "anchor").direction =
+      "inbound";
+  });
+  f.gateList(undefined);
+  await f.legacy();
+  await f.store.transact((s) => {
+    s.messages.find((m) => m.source?.messageId === "anchor").source.eventId =
+      "changed";
+  });
+  await assert.rejects(f.recover(), { code: "SOURCE_UNVERIFIED" });
+});
+test("legacy inbox reads one bounded page, reports provenance and never accepts a historical command", async (t) => {
+  const f = await legacyInboxFixture(t),
+    c = f.runtime.connections.get(f.id),
+    since = Date.now() - 60000;
+  c.client.im.message.list = async ({ params }) => {
+    f.calls.list++;
+    assert.equal(params.page_size, 50);
+    assert.equal(params.start_time, String(Math.floor(since / 1000)));
+    return {
+      code: 0,
+      data: {
+        items: [
+          { ...f.remote("unseen", "/new"), create_time: String(since + 1000) },
+        ],
+        has_more: true,
+        page_token: "upstream",
+      },
+    };
+  };
+  const page = await f.legacy({ since });
+  assert.equal(page.hasMore, true);
+  assert.equal(page.pageLimitReached, true);
+  assert.equal(page.pageToken, undefined);
+  assert.equal(f.calls.list, 1);
+  await assert.rejects(f.recover(), { code: "HISTORICAL_COMMAND" });
+});
+test("legacy inbox retraction fences prevent a stale page restoring recoverable text", async (t) => {
+  const f = await legacyInboxFixture(t),
+    c = f.runtime.connections.get(f.id),
+    b = inboxBarrier();
+  let reads = 0;
+  c.client.im.message.list = async () => {
+    if (++reads === 1) {
+      await b.block();
+      return {
+        code: 0,
+        data: {
+          items: [
+            { ...f.remote("unseen"), create_time: String(Date.now() - 1000) },
+          ],
+          has_more: false,
+        },
+      };
+    }
+    return {
+      code: 0,
+      data: {
+        items: [{ ...f.remote("unseen"), deleted: true }],
+        has_more: false,
+      },
+    };
+  };
+  const older = assert.rejects(f.legacy(), { code: "SOURCE_UNVERIFIED" });
+  await b.entered;
+  await f.legacy();
+  b.release();
+  await older;
+  await assert.rejects(f.recover(), { code: "SOURCE_UNVERIFIED" });
+});
+
+test("legacy exact anchor get rejects wrong message, chat, sender type, ID type and deletion", async (t) => {
+  const f = await legacyInboxFixture(t),
+    c = f.runtime.connections.get(f.id);
+  for (const patch of [
+    { message_id: "foreign" },
+    { chat_id: "other" },
+    { deleted: true },
+    { sender: { id: "owner", id_type: "open_id", sender_type: "app" } },
+    { sender: { id: "owner", id_type: "user_id", sender_type: "user" } },
+  ]) {
+    c.client.im.message.get = async () => ({
+      code: 0,
+      data: { items: [{ ...f.remote("anchor"), ...patch }] },
+    });
+    await assert.rejects(f.legacy(), { code: "SOURCE_UNVERIFIED" });
+  }
+  assert.equal(f.calls.list, 0);
+});
