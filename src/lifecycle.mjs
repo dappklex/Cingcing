@@ -6,6 +6,11 @@ import { promisify } from "node:util";
 import { communicationPolicy } from "./core.mjs";
 
 const execute = promisify(execFile);
+const ownedLifecycles = new WeakMap();
+const lifecycleOperation = (instance, fn) =>
+  ownedLifecycles.get(instance)?.operation(fn) ?? fn();
+const lifecycleFilesystem = (instance, fn) =>
+  ownedLifecycles.get(instance)?.critical(fn) ?? fn();
 const activeStatuses = ["authorizing", "creating"];
 const required = (value, label, max, multiline = false) => {
   if (
@@ -454,45 +459,47 @@ export class Lifecycle {
     try {
       signal.throwIfAborted();
       deadline(10 * 60_000);
-      const registration = Promise.resolve()
-        .then(async () => {
-          signal.throwIfAborted();
-          await this.update(row.id, { registrationStatus: "unconfirmed" });
-          signal.throwIfAborted();
-          this.assertSource(row.sourceProjectId);
-          return this.registerBot({
-            name: row.name,
-            signal,
-            onUrl: (url, details = {}) => {
-              if (signal.aborted) return;
-              const seconds =
-                Number.isFinite(details.expireIn) &&
-                details.expireIn > 0 &&
-                details.expireIn <= 3600
-                  ? details.expireIn
-                  : 600;
-              // The provider starts this lifetime when it issues the URL, not when
-              // our initial request begins. Leave time for its explicit expiry result.
-              deadline(seconds * 1000 + 5000);
-              const notification = this.publishUrl(
-                row,
-                url,
-                signal,
-                this.clock() + seconds * 1000,
-              ).catch(async () => {
-                if (!signal.aborted)
-                  await this.update(row.id, {
-                    warning: "授权链接通知失败，请从面板查看授权状态。",
-                  });
-              });
-              notifications.push(notification);
-              return notification;
-            },
-          });
-        })
-        .then((credentials) =>
-          this.checkpointRegistration(row.id, credentials),
-        );
+      const registration = lifecycleOperation(this, () =>
+        Promise.resolve()
+          .then(async () => {
+            signal.throwIfAborted();
+            await this.update(row.id, { registrationStatus: "unconfirmed" });
+            signal.throwIfAborted();
+            this.assertSource(row.sourceProjectId);
+            return this.registerBot({
+              name: row.name,
+              signal,
+              onUrl: (url, details = {}) => {
+                if (signal.aborted) return;
+                const seconds =
+                  Number.isFinite(details.expireIn) &&
+                  details.expireIn > 0 &&
+                  details.expireIn <= 3600
+                    ? details.expireIn
+                    : 600;
+                // The provider starts this lifetime when it issues the URL, not when
+                // our initial request begins. Leave time for its explicit expiry result.
+                deadline(seconds * 1000 + 5000);
+                const notification = this.publishUrl(
+                  row,
+                  url,
+                  signal,
+                  this.clock() + seconds * 1000,
+                ).catch(async () => {
+                  if (!signal.aborted)
+                    await this.update(row.id, {
+                      warning: "授权链接通知失败，请从面板查看授权状态。",
+                    });
+                });
+                notifications.push(notification);
+                return notification;
+              },
+            });
+          })
+          .then((credentials) =>
+            this.checkpointRegistration(row.id, credentials),
+          ),
+      );
       // Observe even if cancellation wins before wait attaches to this promise.
       registration.catch(() => {});
       const credentials = await this.wait(registration, signal);
@@ -520,27 +527,36 @@ export class Lifecycle {
             .slice(0, 48) || "project";
         const directory = join(this.baseDir, `${slug}-${row.id.slice(0, 8)}`);
         await this.update(row.id, { workspacePath: directory });
-        await mkdir(this.baseDir, { recursive: true, mode: 0o700 });
+        await lifecycleFilesystem(this, () =>
+          mkdir(this.baseDir, { recursive: true, mode: 0o700 }),
+        );
         signal.throwIfAborted();
-        await mkdir(directory, { mode: 0o700 }); // Exclusive: never reuse or delete another directory.
-        await execute("git", ["init", "--quiet"], {
-          cwd: directory,
-          shell: false,
-          timeout: 30_000,
-          signal,
-        });
+        await lifecycleFilesystem(this, () =>
+          mkdir(directory, { mode: 0o700 }),
+        ); // Exclusive: never reuse or delete another directory.
+        signal.throwIfAborted();
+        await lifecycleFilesystem(this, () =>
+          execute("git", ["init", "--quiet"], {
+            cwd: directory,
+            shell: false,
+            timeout: 30_000,
+            signal,
+          }),
+        );
         this.assertSource(row.sourceProjectId);
         signal.throwIfAborted();
         phase = "provisioning";
         const provision =
           this.provision ?? ((...args) => this.runtime.orca.provision(...args));
         await this.update(row.id, { phase, provisionStatus: "unconfirmed" });
-        const provisioning = Promise.resolve()
-          .then(() => {
-            signal.throwIfAborted();
-            return provision(directory, row.brief, { signal });
-          })
-          .then((session) => this.checkpointProvision(row.id, session));
+        const provisioning = lifecycleOperation(this, () =>
+          Promise.resolve()
+            .then(() => {
+              signal.throwIfAborted();
+              return provision(directory, row.brief, { signal });
+            })
+            .then((session) => this.checkpointProvision(row.id, session)),
+        );
         provisioning.catch(() => {});
         const session = await this.wait(provisioning, signal);
         binding = { workspacePath: directory, ...session };
@@ -686,6 +702,8 @@ export class Lifecycle {
   }
 
   async close() {
+    const ownership = ownedLifecycles.get(this);
+    if (ownership) return ownership.close();
     if (this.closing) return this.closing;
     this.closed = true;
     for (const controller of this.controllers.values()) controller.abort();
@@ -710,4 +728,103 @@ export class Lifecycle {
     this.closing = Promise.allSettled([intent, ...this.jobs.values()]);
     await this.closing;
   }
+}
+
+// INTERNAL owned-operation retention. In particular wait's abort race does not
+// remove the underlying provider/provision/bind writer from parent ownership.
+export function attachLifecycleOwnership(lifecycle, ports) {
+  if (ownedLifecycles.has(lifecycle))
+    throw new Error("Lifecycle ownership already attached");
+  ownedLifecycles.set(lifecycle, ports);
+  const originalChange = lifecycle.change.bind(lifecycle),
+    checkpoint = lifecycle.assertCheckpointOpen.bind(lifecycle);
+  lifecycle.assertCheckpointOpen = () => {
+    if (!ports.hasReceipt()) {
+      ports.assertAdmission();
+      checkpoint();
+    }
+  };
+  for (const name of Object.getOwnPropertyNames(Lifecycle.prototype)) {
+    if (["constructor", "close", "change", "wait"].includes(name)) continue;
+    const fn = lifecycle[name];
+    if (typeof fn !== "function" || fn.constructor.name !== "AsyncFunction")
+      continue;
+    if (name === "checkpointRegistration")
+      lifecycle[name] = (...args) => {
+        if (!ports.isDraining())
+          return ports.run(() => fn.apply(lifecycle, args));
+        const [id, credentials] = args;
+        const registration = {
+          credentialRef: `onboarding-app:${id}`,
+          appId: required(credentials?.appId, "appId", 4096),
+          ownerId: required(credentials?.ownerId, "ownerId", 4096),
+          brand: credentials?.brand === "feishu" ? "feishu" : "unknown",
+          credentialStatus: "failed",
+          confirmedAt: lifecycle.clock(),
+        };
+        return ports.receipt(async () => {
+          await originalChange((s) => {
+            const row = s.onboardings.find((o) => o.id === id);
+            if (!row) throw Error("Missing registration");
+            row.registration = registration;
+            row.registrationStatus = "confirmed";
+            row.resourceReviewNeeded = true;
+            delete row.url;
+            delete row.authorizationExpiresAt;
+          });
+          return registration;
+        });
+      };
+    else if (name === "checkpointProvision")
+      lifecycle[name] = (...args) =>
+        ports.isDraining()
+          ? ports.receipt(() => fn.apply(lifecycle, args))
+          : ports.run(() => fn.apply(lifecycle, args));
+    else
+      lifecycle[name] = (...args) =>
+        (name === "run" ? ports.operation : ports.run)(() =>
+          fn.apply(lifecycle, args),
+        );
+  }
+  lifecycle.change = (fn) => ports.receipt(() => originalChange(fn));
+  const wait = lifecycle.wait.bind(lifecycle);
+  lifecycle.wait = (promise, signal) => {
+    const retained = ports.retain(promise);
+    void retained.catch(() => {});
+    return ports.run(() => wait(retained, signal));
+  };
+  // Retain whole promises independently of the race, including late checkpoints.
+  const register = lifecycle.registerBot,
+    provision =
+      lifecycle.provision ?? ((...a) => lifecycle.runtime.orca.provision(...a));
+  lifecycle.registerBot = (...a) => ports.critical(() => register(...a));
+  lifecycle.provision = (...a) => ports.critical(() => provision(...a));
+  lifecycle.close = () => ports.close();
+  return Object.freeze({
+    stop() {
+      lifecycle.closed = true;
+      for (const c of lifecycle.controllers.values()) c.abort();
+    },
+    async drain() {
+      await Promise.all([...lifecycle.jobs.values()]);
+    },
+    finalize(state) {
+      for (const row of state.onboardings ?? [])
+        if (
+          lifecycle.owned.has(row.id) &&
+          activeStatuses.includes(row.status)
+        ) {
+          row.status = "cancelled";
+          row.failureCode = "CANCELLED";
+          row.resourceReviewNeeded = true;
+          for (const d of state.deliveries)
+            if (
+              d.projectId === (row.projectId ?? row.id) &&
+              d.kind === "bootstrap" &&
+              ["queued", "sending"].includes(d.status)
+            )
+              d.status = "cancelled";
+        }
+    },
+  });
 }

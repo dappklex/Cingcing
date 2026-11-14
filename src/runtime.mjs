@@ -420,7 +420,7 @@ export class Runtime {
           }),
         ]).then(() => undefined);
       };
-      connection = this.connectionFactory({
+      const allocated = this.connectionFactory({
         appId: p.appId,
         appSecret,
         onMessage: async (e) => {
@@ -578,6 +578,8 @@ export class Runtime {
           );
         },
       });
+      connection = ownedRuntimes.has(this) ? await allocated : allocated;
+      this.assertOpen();
       this.#ingressObservations.set(connection, observation);
       this.connecting.add(connection);
       const connecting = Promise.resolve().then(() => {
@@ -812,108 +814,17 @@ export class Runtime {
     return this.project(p.id);
   }
   async writeConnection(p) {
-    if (!this.endpoint) throw new Error("本机通讯服务未启动。");
-    const folder = join(p.workspacePath, ".cingcing");
-    try {
-      if ((await lstat(folder)).isSymbolicLink())
-        throw new Error("连接目录不能是符号链接。");
-    } catch (e) {
-      if (e.code !== "ENOENT") throw e;
-    }
-    await mkdir(folder, { recursive: true, mode: 0o700 });
-    await chmod(folder, 0o700);
-    const file = join(folder, "connection.json");
-    const ignore = join(folder, ".gitignore");
-    for (const target of [file, ignore]) {
-      try {
-        if ((await lstat(target)).isSymbolicLink())
-          throw new Error("连接文件不能是符号链接。");
-      } catch (e) {
-        if (e.code !== "ENOENT") throw e;
-      }
-    }
-    // Protect credentials even if a plain folder becomes a repository later.
-    await writeFile(ignore, "*\n", { mode: 0o600 });
-    // Existing repositories must also retain their local Git exclusion.
-    // Inspect this workspace's metadata, not an inherited alternate repository,
-    // index, discovery boundary, or config override. Keep the host env unchanged.
-    const gitEnv = Object.fromEntries(
-      Object.entries(process.env).filter(
-        ([key]) => !key.toUpperCase().startsWith("GIT_"),
+    const owned = ownedRuntimes.get(this);
+    if (!owned) return writeConnectionFile(this, p);
+    const saved = { id: p.id, workspacePath: p.workspacePath },
+      endpoint = this.endpoint,
+      token = this.tokens.get(p.id);
+    return owned.write(() =>
+      writeConnectionFile(
+        { endpoint, tokens: new Map([[saved.id, token]]) },
+        saved,
       ),
     );
-    gitEnv.LC_ALL = "C";
-    let gitPath;
-    try {
-      const { stdout } = await execute(
-        "git",
-        ["rev-parse", "--git-path", "info/exclude"],
-        {
-          cwd: p.workspacePath,
-          shell: false,
-          env: gitEnv,
-        },
-      );
-      gitPath = stdout.trim();
-    } catch (error) {
-      if (!(await isPlainFolder(error, p.workspacePath)))
-        throw new Error("无法为连接凭证设置 Git 排除规则。");
-    }
-    if (gitPath !== undefined) {
-      let tracked;
-      try {
-        // Ignore rules do not protect files already in this worktree's index.
-        // A successful empty result means untracked; every Git error must block.
-        const { stdout } = await execute(
-          "git",
-          [
-            "--literal-pathspecs",
-            "ls-files",
-            "--cached",
-            "-z",
-            "--",
-            ".cingcing/connection.json",
-          ],
-          {
-            cwd: p.workspacePath,
-            shell: false,
-            env: gitEnv,
-          },
-        );
-        tracked = stdout.length > 0;
-      } catch {
-        throw new Error("无法检查连接凭证的 Git 跟踪状态。");
-      }
-      if (tracked) throw new Error("连接凭证已被 Git 跟踪，拒绝写入。");
-      try {
-        const path = gitPath.startsWith("/")
-          ? gitPath
-          : join(p.workspacePath, gitPath);
-        await mkdir(join(path, ".."), { recursive: true });
-        let existing = "";
-        try {
-          existing = await readFile(path, "utf8");
-        } catch (e) {
-          if (e.code !== "ENOENT") throw e;
-        }
-        // Unanchored to cover folder workspaces nested inside a repository.
-        if (!existing.split("\n").includes(".cingcing/"))
-          await writeFile(path, existing + "\n.cingcing/\n");
-      } catch {
-        throw new Error("无法为连接凭证设置 Git 排除规则。");
-      }
-    }
-    await writeFile(
-      file,
-      JSON.stringify({
-        endpoint: this.endpoint,
-        projectId: p.id,
-        token: this.tokens.get(p.id),
-      }),
-      { mode: 0o600 },
-    );
-    await chmod(file, 0o600);
-    return file;
   }
   deliveryPrompt(delivery) {
     return `${delivery.text}\n交付 ID：${delivery.id}。请通过本项目机器人立即回复实际内容：{"action":"send","replyTo":"${delivery.id}","text":"你的回复"}。仅在桌面写最终答复不会完成飞书回复；直接回复用户，不要说“发送给 Cingcing”。`;
@@ -3808,6 +3719,8 @@ export class Runtime {
     await this.flushNow();
   }
   async close() {
+    const ownership = ownedRuntimes.get(this);
+    if (ownership) return ownership.close();
     if (this.closing) return this.closing;
     this.closed = true;
     this.signalStop();
@@ -3834,4 +3747,148 @@ export class Runtime {
     })();
     await this.closing;
   }
+}
+
+const ownedRuntimes = new WeakMap();
+// INTERNAL trusted composition. Ports stay in module-private closures; no flag,
+// route field or public receipt/owner capability is added to Runtime.
+export function attachRuntimeOwnership(runtime, ports) {
+  if (ownedRuntimes.has(runtime))
+    throw new Error("Runtime ownership already attached");
+  ownedRuntimes.set(runtime, ports);
+  const assertOpen = runtime.assertOpen.bind(runtime),
+    change = runtime.change.bind(runtime);
+  runtime.assertOpen = () => {
+    ports.assertAdmission();
+    assertOpen();
+  };
+  for (const name of Object.getOwnPropertyNames(Runtime.prototype)) {
+    if (["constructor", "close", "change"].includes(name)) continue;
+    const fn = runtime[name];
+    if (
+      typeof fn !== "function" ||
+      (fn.constructor.name !== "AsyncFunction" && name !== "serial")
+    )
+      continue;
+    runtime[name] = (...args) => ports.run(() => fn.apply(runtime, args));
+  }
+
+  runtime.change = (fn) => ports.receipt(() => change(fn));
+  runtime.close = () => ports.close();
+  return Object.freeze({
+    stop() {
+      runtime.closed = true;
+      runtime.signalStop();
+    },
+    async drain() {
+      await runtime.tail;
+      runtime.writesClosed = true;
+      await runtime.store.drain();
+    },
+  });
+}
+
+async function writeConnectionFile(runtime, p) {
+  if (!runtime.endpoint) throw new Error("本机通讯服务未启动。");
+  const folder = join(p.workspacePath, ".cingcing");
+  try {
+    if ((await lstat(folder)).isSymbolicLink())
+      throw new Error("连接目录不能是符号链接。");
+  } catch (e) {
+    if (e.code !== "ENOENT") throw e;
+  }
+  await mkdir(folder, { recursive: true, mode: 0o700 });
+  await chmod(folder, 0o700);
+  const file = join(folder, "connection.json");
+  const ignore = join(folder, ".gitignore");
+  for (const target of [file, ignore]) {
+    try {
+      if ((await lstat(target)).isSymbolicLink())
+        throw new Error("连接文件不能是符号链接。");
+    } catch (e) {
+      if (e.code !== "ENOENT") throw e;
+    }
+  }
+  // Protect credentials even if a plain folder becomes a repository later.
+  await writeFile(ignore, "*\n", { mode: 0o600 });
+  // Existing repositories must also retain their local Git exclusion.
+  // Inspect this workspace's metadata, not an inherited alternate repository,
+  // index, discovery boundary, or config override. Keep the host env unchanged.
+  const gitEnv = Object.fromEntries(
+    Object.entries(process.env).filter(
+      ([key]) => !key.toUpperCase().startsWith("GIT_"),
+    ),
+  );
+  gitEnv.LC_ALL = "C";
+  let gitPath;
+  try {
+    const { stdout } = await execute(
+      "git",
+      ["rev-parse", "--git-path", "info/exclude"],
+      {
+        cwd: p.workspacePath,
+        shell: false,
+        env: gitEnv,
+      },
+    );
+    gitPath = stdout.trim();
+  } catch (error) {
+    if (!(await isPlainFolder(error, p.workspacePath)))
+      throw new Error("无法为连接凭证设置 Git 排除规则。");
+  }
+  if (gitPath !== undefined) {
+    let tracked;
+    try {
+      // Ignore rules do not protect files already in this worktree's index.
+      // A successful empty result means untracked; every Git error must block.
+      const { stdout } = await execute(
+        "git",
+        [
+          "--literal-pathspecs",
+          "ls-files",
+          "--cached",
+          "-z",
+          "--",
+          ".cingcing/connection.json",
+        ],
+        {
+          cwd: p.workspacePath,
+          shell: false,
+          env: gitEnv,
+        },
+      );
+      tracked = stdout.length > 0;
+    } catch {
+      throw new Error("无法检查连接凭证的 Git 跟踪状态。");
+    }
+    if (tracked) throw new Error("连接凭证已被 Git 跟踪，拒绝写入。");
+    try {
+      const path = gitPath.startsWith("/")
+        ? gitPath
+        : join(p.workspacePath, gitPath);
+      await mkdir(join(path, ".."), { recursive: true });
+      let existing = "";
+      try {
+        existing = await readFile(path, "utf8");
+      } catch (e) {
+        if (e.code !== "ENOENT") throw e;
+      }
+      // Unanchored to cover folder workspaces nested inside a repository.
+      if (!existing.split("\n").includes(".cingcing/"))
+        await writeFile(path, existing + "\n.cingcing/\n");
+    } catch {
+      throw new Error("无法为连接凭证设置 Git 排除规则。");
+    }
+  }
+  await writeFile(
+    file,
+    JSON.stringify({
+      endpoint: runtime.endpoint,
+      projectId: p.id,
+      token: runtime.tokens.get(p.id),
+    }),
+    { mode: 0o600 },
+  );
+  await chmod(file, 0o600);
+  return file;
 }

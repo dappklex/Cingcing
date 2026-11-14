@@ -15,6 +15,19 @@ import { startContextProcess } from "./context-process.mjs";
 import { ContextJournal } from "./context-journal.mjs";
 import { createAuthorityTracker } from "./authority-tracker.mjs";
 import { createInboxRecovery } from "./inbox-recovery.mjs";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { types } from "node:util";
+import {
+  acquirePluginOwner,
+  assertPluginOwnerDomainActive,
+} from "./plugin-owner.mjs";
+import { createPluginWriteGate } from "./plugin-write-gate.mjs";
+import { createPluginWsRegistry } from "./plugin-ws-registry.mjs";
+import { createCredentialCompletionScope } from "./credential-completion.mjs";
+import { createCredentialJournal } from "./credential-journal.mjs";
+import { createTransportCredentials } from "./transport-credentials.mjs";
+import { attachRuntimeOwnership } from "./runtime.mjs";
+import { attachLifecycleOwnership } from "./lifecycle.mjs";
 
 // Legacy status/error remain the display aggregate. Host lifecycle, startup
 // completion and current project connections are independent evidence; connected
@@ -72,37 +85,46 @@ export async function deactivate() {
 }
 
 export async function activatePlugin(host, options = {}) {
+  return composePlugin(host, options, null);
+}
+async function composePlugin(host, options, atomic) {
   if (!host.host.has("statusBar.update"))
     throw new Error("Cingcing 需要 Orca 1.4.248 或更新版本。");
   const directory =
     options.stateDirectory ?? join(homedir(), ".local", "share", "cingcing");
-  await mkdir(directory, { recursive: true, mode: 0o700 });
-  const lockPath = join(directory, "worker.lock");
-  let lock;
-  try {
-    lock = await open(lockPath, "wx", 0o600);
-  } catch (error) {
-    if (error.code !== "EEXIST") throw error;
-    let pid;
+  let lock, lockPath;
+  if (!atomic) {
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    lockPath = join(directory, "worker.lock");
     try {
-      pid = Number(await readFile(lockPath, "utf8"));
-    } catch {
-      throw new Error("无法读取 Cingcing 运行锁。");
+      lock = await open(lockPath, "wx", 0o600);
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+      let pid;
+      try {
+        pid = Number(await readFile(lockPath, "utf8"));
+      } catch {
+        throw new Error("无法读取 Cingcing 运行锁。");
+      }
+      if (!Number.isInteger(pid) || pid < 1)
+        throw new Error("Cingcing 运行锁损坏，请检查 worker.lock。");
+      let alive = true;
+      try {
+        process.kill(pid, 0);
+      } catch (e) {
+        if (e.code === "ESRCH") alive = false;
+      }
+      if (alive) throw new Error("另一个 Cingcing 实例正在运行。");
+      await unlink(lockPath);
+      lock = await open(lockPath, "wx", 0o600);
     }
-    if (!Number.isInteger(pid) || pid < 1)
-      throw new Error("Cingcing 运行锁损坏，请检查 worker.lock。");
-    let alive = true;
-    try {
-      process.kill(pid, 0);
-    } catch (e) {
-      if (e.code === "ESRCH") alive = false;
-    }
-    if (alive) throw new Error("另一个 Cingcing 实例正在运行。");
-    await unlink(lockPath);
-    lock = await open(lockPath, "wx", 0o600);
+    await lock.writeFile(String(process.pid));
   }
-  await lock.writeFile(String(process.pid));
-  const store = new Store(join(directory, "state.json"));
+  const rawStore = new Store(
+    join(directory, "state.json"),
+    atomic ? { writeGate: atomic.gate } : {},
+  );
+  const store = atomic ? atomic.attachStore(rawStore) : rawStore;
   let bridge,
     timer,
     nativeTimer,
@@ -118,7 +140,14 @@ export async function activatePlugin(host, options = {}) {
     healthJob,
     healthDirty = false;
   const disposables = [];
+  const postChanged = () => {
+    if (!atomic) return host.panels.post("changed", {});
+    const result = atomic.run(() => host.panels.post("changed", {}));
+    if (types.isPromise(result)) void result.catch(() => {});
+    return result;
+  };
   const callHost = async (name, params) => {
+    if (atomic) return atomic.callHost(name, params);
     // A development worker can start before Orca publishes its existing consent.
     // Retry only explicit pre-execution refusals; never re-approve or replay an
     // ambiguous call. Ordinary permission failures still surface after this bound.
@@ -139,40 +168,49 @@ export async function activatePlugin(host, options = {}) {
     if (closed) return Promise.resolve();
     healthDirty = true;
     if (healthJob) return healthJob;
-    healthJob = Promise.resolve()
-      .then(async () => {
-        while (healthDirty && !closed) {
-          healthDirty = false;
-          const snapshot = store.snapshot();
-          if (
-            JSON.stringify(snapshot.worker) ===
-            JSON.stringify(workerHealth(snapshot, startup))
-          )
-            continue;
-          const changed = await store.transact((state) => {
-            if (closed) return false;
-            const next = workerHealth(state, startup);
-            if (JSON.stringify(state.worker) === JSON.stringify(next))
-              return false;
-            state.worker = next;
-            return true;
-          });
-          if (changed && !closed) host.panels.post("changed", {});
-        }
-      })
-      .catch(() =>
-        diagnostic(
-          "worker_health_refresh_failed",
-          "后台状态汇总失败，请检查本机存储状态。",
-        ),
-      )
-      .finally(() => {
-        healthJob = null;
-        if (healthDirty && !closed) return refreshHealth();
-      });
+    healthJob = atomic ? atomic.run(refreshHealthNow) : refreshHealthNow();
+    function refreshHealthNow() {
+      return Promise.resolve()
+        .then(async () => {
+          while (healthDirty && !closed) {
+            healthDirty = false;
+            const snapshot = store.snapshot();
+            if (
+              JSON.stringify(snapshot.worker) ===
+              JSON.stringify(workerHealth(snapshot, startup))
+            )
+              continue;
+            const changed = await store.transact((state) => {
+              if (closed) return false;
+              const next = workerHealth(state, startup);
+              if (JSON.stringify(state.worker) === JSON.stringify(next))
+                return false;
+              state.worker = next;
+              return true;
+            });
+            if (changed && !closed) postChanged();
+          }
+        })
+        .catch(() =>
+          diagnostic(
+            "worker_health_refresh_failed",
+            "后台状态汇总失败，请检查本机存储状态。",
+          ),
+        )
+        .finally(() => {
+          healthJob = null;
+          if (healthDirty && !closed) return refreshHealth();
+        });
+    }
     return healthJob;
   };
-  const diagnostic = async (code, message) => {
+  const diagnostic = (code, message) =>
+    closed
+      ? Promise.resolve()
+      : atomic
+        ? atomic.run(() => diagnosticNow(code, message))
+        : diagnosticNow(code, message);
+  const diagnosticNow = async (code, message) => {
     if (closed) return;
     console.error(`[Cingcing] ${message}`);
     try {
@@ -186,13 +224,15 @@ export async function activatePlugin(host, options = {}) {
           error: message,
         };
       });
-      if (!closed) host.panels.post("changed", {});
+      if (!closed) postChanged();
     } catch {
+      if (atomic) throw atomic.failure();
       console.error("[Cingcing] 无法保存后台诊断状态。");
     }
   };
   const release = () => {
     if (closePromise) return closePromise;
+    if (atomic) return atomic.close();
     closed = true;
     // One shared diagnostic authority; fence every proof before async teardown.
     authority?.close();
@@ -232,35 +272,69 @@ export async function activatePlugin(host, options = {}) {
     })();
     return closePromise;
   };
+  if (atomic)
+    atomic.attachMain({
+      stop() {
+        closed = true;
+        authority?.close();
+        clearInterval(timer);
+        clearInterval(nativeTimer);
+        for (const d of disposables) atomic.dispose(d);
+      },
+      async cleanup() {
+        await recovery;
+        await healthJob;
+        await nativePoll;
+        await atomic.cleanup(bridge);
+        await atomic.cleanup(contextProcess);
+      },
+      finalize() {
+        return { startup: startup === "recovering" ? "interrupted" : startup };
+      },
+    });
   try {
+    if (atomic) atomic.assertAdmission();
+    if (atomic) atomic.stage("store-load");
     await store.load();
+    if (atomic) atomic.assertAdmission();
     // Shared by read diagnostics; committed epochs survive authorization ABA.
     authority = createAuthorityTracker(store);
-    const secrets = {
-      get: async (key) => (await callHost("secrets.get", { key })).value,
-      set: async (key, value) => {
-        await callHost("secrets.set", { key, value });
-      },
-    };
+    const secrets = atomic
+      ? atomic.credentials(authority)
+      : {
+          get: async (key) => (await callHost("secrets.get", { key })).value,
+          set: async (key, value) => {
+            await callHost("secrets.set", { key, value });
+          },
+        };
+    if (atomic) atomic.stage("runtime");
     runtime = new Runtime({
       store,
       secrets,
-      orca: options.orca ?? new OrcaAdapter(),
+      orca: atomic
+        ? atomic.port(options.orca ?? new OrcaAdapter(), "orca")
+        : (options.orca ?? new OrcaAdapter()),
       // A caller supplying a custom Orca transport must explicitly supply its
       // matching history adapter too; never read a different local host.
       native: Object.hasOwn(options, "native")
-        ? options.native
+        ? atomic && options.native
+          ? atomic.port(options.native, "native")
+          : options.native
         : options.orca
           ? undefined
-          : new NativeSessionAdapter(),
+          : atomic
+            ? atomic.port(new NativeSessionAdapter(), "native")
+            : new NativeSessionAdapter(),
       cliPath: join(dirname(fileURLToPath(import.meta.url)), "cli.mjs"),
-      connectionFactory:
-        options.connectionFactory ?? ((config) => new FeishuConnection(config)),
+      connectionFactory: atomic
+        ? atomic.connectionFactory
+        : (options.connectionFactory ??
+          ((config) => new FeishuConnection(config))),
       onChange: () => {
         if (closed) return;
         const snapshot = store.snapshot();
         void refreshHealth();
-        host.panels.post("changed", {});
+        postChanged();
         const pending = snapshot.decisions.filter(
           (d) => d.status === "pending",
         ).length;
@@ -278,15 +352,27 @@ export async function activatePlugin(host, options = {}) {
         });
       },
     });
-    bridge = await createBridge(runtime);
+    if (atomic) atomic.attachRuntime(runtime);
+    if (atomic) atomic.stage("bridge");
+    bridge = await (atomic
+      ? atomic.run(() => createBridge(runtime))
+      : createBridge(runtime));
+    if (atomic) atomic.assertAdmission();
     runtime.endpoint = bridge.endpoint;
+    if (atomic) atomic.stage("lifecycle");
     lifecycle = new Lifecycle({
       runtime,
-      registerBot: options.registerBot ?? registerProjectBot,
-      baseDir: join(homedir(), "orca", "projects"),
+      registerBot: atomic
+        ? atomic.critical(options.registerBot ?? registerProjectBot)
+        : (options.registerBot ?? registerProjectBot),
+      baseDir: atomic
+        ? atomic.projectBaseDirectory
+        : join(homedir(), "orca", "projects"),
     });
+    if (atomic) atomic.attachLifecycle(lifecycle);
     runtime.createFromChat = (sourceProjectId, input) =>
       lifecycle.start({ ...input, sourceProjectId });
+    if (atomic) atomic.stage("initial-state");
     await store.transact((state) => {
       state.settings ??= {
         timezone: "Asia/Shanghai",
@@ -299,14 +385,21 @@ export async function activatePlugin(host, options = {}) {
         startup,
       );
     });
+    if (atomic) atomic.stage("routes");
     const handle = (name, fn) =>
       disposables.push(
         host.panels.handle(name, (input) => {
           if (closed) throw new Error("Cingcing 已关闭。");
-          return fn(input);
+          return atomic
+            ? atomic.run(async () => {
+                const result = await fn(input);
+                atomic.assertAdmission();
+                return result;
+              })
+            : fn(input);
         }),
       );
-    const startContext = async (config) => {
+    const startContextNow = async (config) => {
       const { nodeExecutable, projectIds } = config;
       if (
         !isAbsolute(nodeExecutable) ||
@@ -325,29 +418,43 @@ export async function activatePlugin(host, options = {}) {
         },
         projectIds,
       );
-      await contextProcess?.close();
+      if (atomic) await atomic.cleanup(contextProcess);
+      else await contextProcess?.close();
       contextProcess = null;
       try {
-        const service = await (options.contextFactory ?? startContextProcess)({
+        const service = await (
+          atomic
+            ? atomic.critical(options.contextFactory ?? startContextProcess)
+            : (options.contextFactory ?? startContextProcess)
+        )({
           databasePath: join(directory, "conversations.sqlite"),
           nodeExecutable,
         });
         if (closed) {
-          await service.close();
+          if (atomic) await atomic.cleanup(service);
+          else await service.close();
           return;
         }
         contextProcess = service;
-        runtime.contextJournal = new ContextJournal(service, projectIds);
+        runtime.contextJournal = new ContextJournal(
+          atomic ? atomic.port(service, "context") : service,
+          projectIds,
+        );
         await store.transact((s) => {
           s.contextService = { nodeExecutable, projectIds, status: "ready" };
         });
       } catch (error) {
+        if (atomic && closed) throw error;
         await store.transact((s) => {
           s.contextService = { nodeExecutable, projectIds, status: "blocked" };
         });
         throw new Error("会话服务无法启动；请检查 Node >=24 和服务进程状态。");
       }
     };
+    const startContext = (config) =>
+      atomic
+        ? atomic.run(() => startContextNow(config))
+        : startContextNow(config);
     handle("context-service", (config) =>
       runtime.serial(() => startContext(config)),
     );
@@ -880,35 +987,38 @@ export async function activatePlugin(host, options = {}) {
     );
     // Register all handlers before starting external connections. Orca's worker
     // ready timeout is shorter than recovering multiple project bots.
-    recovery = Promise.resolve()
-      .then(async () => {
-        const config = store.snapshot().contextService;
-        if (config) {
-          try {
-            await runtime.serial(() => startContext(config));
-          } catch {
-            await diagnostic(
-              "context_recovery_failed",
-              "会话记录服务恢复失败，已启用项目的消息保持排队。",
-            );
+    recovery = atomic ? atomic.run(() => recoverAll()) : recoverAll();
+    function recoverAll() {
+      return Promise.resolve()
+        .then(async () => {
+          const config = store.snapshot().contextService;
+          if (config) {
+            try {
+              await runtime.serial(() => startContext(config));
+            } catch {
+              await diagnostic(
+                "context_recovery_failed",
+                "会话记录服务恢复失败，已启用项目的消息保持排队。",
+              );
+            }
           }
-        }
-        if (!closed) await runtime.start();
-      })
-      .then(async () => {
-        if (closed) return;
-        startup = "complete";
-        await refreshHealth();
-        if (!closed) void syncNative();
-      })
-      .catch(async () => {
-        if (closed) return;
-        startup = "failed";
-        await diagnostic(
-          "startup_recovery_failed",
-          "项目恢复失败，请检查本机凭证、目录与连接状态。",
-        );
-      });
+          if (!closed) await runtime.start();
+        })
+        .then(async () => {
+          if (closed) return;
+          startup = "complete";
+          await refreshHealth();
+          if (!closed) void syncNative();
+        })
+        .catch(async () => {
+          if (closed) return;
+          startup = "failed";
+          await diagnostic(
+            "startup_recovery_failed",
+            "项目恢复失败，请检查本机凭证、目录与连接状态。",
+          );
+        });
+    }
     timer = setInterval(() => {
       if (!closed)
         runtime
@@ -927,7 +1037,603 @@ export async function activatePlugin(host, options = {}) {
     nativeTimer.unref?.();
     return { runtime, store, recovery, close: release };
   } catch (error) {
-    await release();
+    if (!atomic) await release();
     throw error;
   }
+}
+
+// Trusted JS composition ONLY. Not selected by activatePlugin/options/env/routes.
+// issueBootstrapProof runs after actual acquisition and must return the reviewed
+// issuer's genuine one-use proof for that exact Owner; Journal checks provenance.
+export function createAtomicPlugin(host, config, options = {}) {
+  const required = [
+    "domain",
+    "qualification",
+    "bootstrapIssuer",
+    "issueBootstrapProof",
+    "connectionFactory",
+  ];
+  if (
+    !config ||
+    types.isProxy(config) ||
+    Object.getPrototypeOf(config) !== Object.prototype ||
+    required.some(
+      (k) =>
+        !Object.hasOwn(
+          Object.getOwnPropertyDescriptor(config, k) ?? {},
+          "value",
+        ),
+    ) ||
+    Reflect.ownKeys(config).some(
+      (k) =>
+        ![...required, "projectBaseDirectory"].includes(k) ||
+        !Object.hasOwn(Object.getOwnPropertyDescriptor(config, k), "value"),
+    ) ||
+    (config.projectBaseDirectory !== undefined &&
+      (typeof config.projectBaseDirectory !== "string" ||
+        !isAbsolute(config.projectBaseDirectory)))
+  ) {
+    const ready = Promise.reject(
+      Object.assign(new Error("Atomic composition unavailable"), {
+        code: "atomic_capability_unavailable",
+      }),
+    );
+    void ready.catch(() => {});
+    return Object.freeze({ ready, close: () => ready });
+  }
+  config = Object.freeze(
+    Object.fromEntries(
+      Reflect.ownKeys(config).map((key) => [
+        key,
+        Object.getOwnPropertyDescriptor(config, key).value,
+      ]),
+    ),
+  );
+  const gate = createPluginWriteGate(),
+    registry = createPluginWsRegistry(),
+    jobs = new Set(),
+    context = new AsyncLocalStorage(),
+    mutation = new AsyncLocalStorage(),
+    connections = new Set();
+  let owner,
+    journal,
+    credentials,
+    scope,
+    rawStore,
+    authorityTracker,
+    main,
+    runtimeControl,
+    lifecycleControl,
+    closed = false,
+    sealed = false,
+    requested = false,
+    fault = false,
+    handleClose,
+    wsStopping,
+    stage = "acquire";
+  const failure = () =>
+    Object.assign(new Error("Atomic plugin unavailable"), {
+      code: "atomic_cleanup_unconfirmed",
+      stage,
+    });
+  const assertAdmission = () => {
+    if (closed || sealed || requested || fault) throw failure();
+    gate.assertAdmission();
+    assertPluginOwnerDomainActive({ owner, domain: config.domain });
+    if (closed || sealed || requested || fault) throw failure();
+    gate.assertAdmission();
+  };
+  const apply = Reflect.apply,
+    then = Promise.prototype.then;
+  function run(fn, { cleanup = false, critical = false, effect = false } = {}) {
+    try {
+      if (cleanup) {
+        if (sealed) throw failure();
+      } else assertAdmission();
+    } catch (e) {
+      const p = Promise.reject(failure());
+      void p.catch(() => {});
+      return p;
+    }
+    const caller = context.getStore(),
+      record = { pending: true, receipts: 0 },
+      outcome = {};
+    let yes, no, finished;
+    record.finished = new Promise((resolve) => {
+      finished = resolve;
+    });
+    outcome.promise = new Promise((a, b) => {
+      yes = a;
+      no = b;
+    });
+    void outcome.promise.catch(() => {});
+    record.promise = outcome.promise;
+    jobs.add(record);
+    // Retain until the returned outcome itself settles, including assimilation.
+    void apply(then, outcome.promise, [
+      () => finish(true),
+      () => finish(false),
+    ]);
+    function finish(ok) {
+      if (!ok && (cleanup || critical)) {
+        fault = true;
+        owner?.beginDrain();
+      }
+      record.pending = false;
+      jobs.delete(record);
+      finished();
+      if (effect && caller?.pending) caller.receipts++;
+    }
+    try {
+      const value = context.run(record, () =>
+        critical ? gate.runWrite(fn) : fn(),
+      );
+      if (types.isPromise(value)) {
+        try {
+          void apply(then, value, [yes, no]);
+        } catch {
+          fault = true;
+          no(failure());
+        }
+        return outcome.promise;
+      }
+      if (value && typeof value.then === "function") {
+        fault = true;
+        no(failure());
+        return outcome.promise;
+      }
+      yes(value);
+      return value;
+    } catch (e) {
+      no(failure());
+      if (critical) fault = true;
+      return outcome.promise;
+    }
+  }
+  function receipt(fn) {
+    if (!closed) return run(fn);
+    const r = context.getStore();
+    if (!sealed && r?.pending && mutation.getStore()?.pending) return fn();
+    if (sealed || !r?.pending || r.receipts < 1) throw failure();
+    r.receipts--;
+    return mutation.run(r, fn);
+  }
+  async function drainJobs() {
+    while (jobs.size) {
+      // The observer resolves finished ONLY after the actual owned result has
+      // settled (including any assimilation); failures latch separately. This
+      // is not a race result or an allSettled-based cleanup success claim.
+      await Promise.all([...jobs].map((r) => r.finished));
+    }
+    if (fault) throw failure();
+  }
+  const atomic = {
+    gate,
+    run,
+    stage(value) {
+      stage = value;
+    },
+    projectBaseDirectory:
+      config.projectBaseDirectory ?? join(homedir(), "orca", "projects"),
+    assertAdmission,
+    failure,
+    critical:
+      (fn) =>
+      (...args) =>
+        run(() => apply(fn, undefined, args), { critical: true, effect: true }),
+    receipt,
+    attachStore(store) {
+      rawStore = store;
+      return new Proxy(store, {
+        set(target, key, value) {
+          if (key === "file") throw failure();
+          return Reflect.set(target, key, value, target);
+        },
+        defineProperty(target, key, descriptor) {
+          if (key === "file") throw failure();
+          return Reflect.defineProperty(target, key, descriptor);
+        },
+        deleteProperty(target, key) {
+          if (key === "file") throw failure();
+          return Reflect.deleteProperty(target, key);
+        },
+        get(target, key) {
+          if (key === "transact")
+            return (fn) => {
+              const r = mutation.getStore(),
+                finalizing = r === atomic;
+              const permitted = finalizing || r?.pending;
+              if (!permitted) assertAdmission();
+              return run(
+                () =>
+                  target.transact((s) => {
+                    if (closed && !permitted) return;
+                    return fn(s);
+                  }),
+                { cleanup: permitted },
+              );
+            };
+          const value = Reflect.get(target, key, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+    },
+    attachMain(control) {
+      main = control;
+    },
+    attachRuntime(runtime) {
+      runtimeControl = attachRuntimeOwnership(runtime, {
+        run,
+        assertAdmission,
+        receipt,
+        write: (fn) => {
+          assertAdmission();
+          return run(() => gate.runWrite(fn));
+        },
+        close: () => atomic.close(),
+      });
+    },
+    attachLifecycle(lifecycle) {
+      lifecycleControl = attachLifecycleOwnership(lifecycle, {
+        run,
+        assertAdmission,
+        receipt,
+        critical: (fn) => run(() => gate.runWrite(fn), { effect: true }),
+        operation: (fn) => run(() => gate.runWrite(fn)),
+        hasReceipt: () => {
+          const r = context.getStore();
+          return !sealed && r?.pending && mutation.getStore()?.pending;
+        },
+        isDraining: () => closed,
+        retain: (promise) => {
+          const r = context.getStore();
+          if (!r?.pending || sealed) throw failure();
+          return run(() => gate.runWrite(() => promise), { cleanup: true });
+        },
+        close: () => atomic.close(),
+      });
+    },
+    close() {
+      return owner.close();
+    },
+    dispose(resource) {
+      if (!resource) return;
+      const result = run(
+        () => {
+          const value = resource.dispose();
+          if (value === undefined) return;
+          return new Promise((yes, no) => {
+            try {
+              void apply(then, value, [
+                (raw) => (raw === undefined ? yes() : no(failure())),
+                () => no(failure()),
+              ]);
+            } catch {
+              no(failure());
+            }
+          });
+        },
+        { cleanup: true },
+      );
+      if (types.isPromise(result)) void result.catch(() => {});
+    },
+    cleanup(resource) {
+      if (!resource) return Promise.resolve();
+      return run(
+        () =>
+          new Promise((yes, no) => {
+            try {
+              const result = resource.close();
+              void apply(then, result, [
+                (raw) => (raw === undefined ? yes() : no(failure())),
+                () => no(failure()),
+              ]);
+            } catch {
+              no(failure());
+            }
+          }),
+        { cleanup: true },
+      );
+    },
+    callHost(name, params) {
+      return run(() => apply(rawCall, rawHost, [name, params]));
+    },
+    credentials(authority) {
+      authorityTracker = authority;
+      credentials = createTransportCredentials({
+        owner,
+        journal,
+        authority,
+        hostSecrets: rawSecrets,
+        completionScope: scope,
+      });
+      return Object.freeze({
+        get: (key) => run(() => credentials.get(key)),
+        set: (key, value) => run(() => credentials.set(key, value)),
+      });
+    },
+    port(object, kind) {
+      const cache = new WeakMap();
+      const wrap = (target, path = []) => {
+        if (!target || !["function", "object"].includes(typeof target))
+          return target;
+        if (cache.has(target)) return cache.get(target);
+        const proxy = new Proxy(target, {
+          get(t, key) {
+            const value = Reflect.get(t, key, t);
+            if (typeof value === "function")
+              return (...args) => {
+                if (key === "getHealthSnapshot") return apply(value, t, args);
+                const cleanup = key === "close";
+                const effect =
+                  kind === "orca"
+                    ? ["send", "command", "provision"].includes(key)
+                    : kind === "connection"
+                      ? /^(send|publish|finish|reply)/.test(String(key))
+                      : kind === "context" && key === "control";
+                return run(
+                  () => {
+                    const result = apply(value, t, args);
+                    if (!cleanup) return result;
+                    return new Promise((yes, no) => {
+                      try {
+                        void apply(then, result, [
+                          (raw) => (raw === undefined ? yes() : no(failure())),
+                          () => no(failure()),
+                        ]);
+                      } catch {
+                        no(failure());
+                      }
+                    });
+                  },
+                  { cleanup, effect },
+                );
+              };
+            return wrap(value, [...path, key]);
+          },
+        });
+        cache.set(target, proxy);
+        return proxy;
+      };
+      return wrap(object);
+    },
+    async connectionFactory(configured) {
+      assertAdmission();
+      const projects = rawStore
+        .snapshot()
+        .projects.filter(
+          (p) => p.appId === configured.appId && p.status === "active",
+        );
+      if (projects.length !== 1) throw failure();
+      const proof = authorityTracker.capture(projects[0].id);
+      const lease = await credentials.capture({
+        projectId: projects[0].id,
+        authorityProof: proof,
+      });
+      try {
+        return await credentials.withValue(lease, (value) => {
+          assertAdmission();
+          credentials.assertCurrent(lease);
+          const callbacks = Object.fromEntries(
+            Object.entries(configured).map(([key, value]) => [
+              key,
+              key.startsWith("on") && typeof value === "function"
+                ? (...args) => run(() => apply(value, undefined, args))
+                : value,
+            ]),
+          );
+          const created = config.connectionFactory({
+            ...callbacks,
+            appSecret: value,
+          });
+          if (!created || created.connection instanceof FeishuConnection) {
+            fault = true;
+            owner.beginDrain();
+            throw failure();
+          }
+          try {
+            registry.track(created.wsHost);
+          } catch {
+            fault = true;
+            owner.beginDrain();
+            throw failure();
+          } // Actual factory brand, BEFORE any start.
+          const connection = atomic.port(created.connection, "connection");
+          connections.add(connection);
+          return connection;
+        });
+      } finally {
+        credentials.release(lease);
+      }
+    },
+  };
+  let rawCall, rawHost, rawSecrets;
+  const shutdown = {
+    stopAdmission() {
+      closed = true;
+      gate.beginDrain();
+      main?.stop();
+      runtimeControl?.stop();
+      lifecycleControl?.stop();
+      // dispose synchronously fences every registered start before its first
+      // await. The later WS hook joins this exact actual-exit proof.
+      wsStopping = registry.stopAndConfirm();
+      void wsStopping.catch(() => {});
+    },
+    async drainOwnedWork() {
+      await drainJobs();
+      await main?.cleanup();
+      await lifecycleControl?.drain();
+      await runtimeControl?.drain();
+      await Promise.all([...connections].map((c) => c.close()));
+      await credentials?.close();
+      await journal?.drain();
+      await gate.drain();
+    },
+    async stopWsAndConfirm() {
+      await (wsStopping ?? registry.stopAndConfirm());
+    },
+    async persistFinalFacts() {
+      if (rawStore) {
+        await mutation.run(atomic, () =>
+          rawStore.transact((s) => {
+            if (s.worker)
+              s.worker = {
+                ...s.worker,
+                lifecycle: "stopped",
+                startup: main?.finalize().startup ?? "interrupted",
+              };
+            lifecycleControl?.finalize(s);
+          }),
+        );
+        await rawStore.drain();
+      }
+    },
+    async sealAndDrain() {
+      journal?.seal();
+      await journal?.drain();
+      await gate.sealAndDrain();
+      sealed = true;
+    },
+    assertReleaseReady() {
+      if (
+        !sealed ||
+        !gate.isSealed() ||
+        !registry.isStopped() ||
+        jobs.size ||
+        fault
+      )
+        throw failure();
+    },
+  };
+  const acquire = acquirePluginOwner({
+    domain: config?.domain,
+    qualification: config?.qualification,
+    shutdown,
+  });
+  const ready = acquire
+    .then(async (acquired) => {
+      owner = acquired;
+      stage = "bootstrap";
+      if (requested) {
+        await owner.close();
+        throw failure();
+      }
+      assertAdmission();
+      rawHost = Object.getOwnPropertyDescriptor(host ?? {}, "host")?.value;
+      rawCall = Object.getOwnPropertyDescriptor(rawHost ?? {}, "call")?.value;
+      if (
+        typeof rawCall !== "function" ||
+        typeof config?.issueBootstrapProof !== "function" ||
+        typeof config?.connectionFactory !== "function"
+      )
+        throw failure();
+      // The installed RPC returns {value:string|null} / {ok:true}. Unwrap INSIDE the
+      // intrinsic native fulfillment callback, never by reassimilating a raw receipt.
+      function secretCall(name, params) {
+        return run(
+          () =>
+            new Promise((yes, no) => {
+              try {
+                const p = apply(rawCall, rawHost, [name, params]);
+                void apply(then, p, [
+                  (raw) => {
+                    if (
+                      !raw ||
+                      types.isProxy(raw) ||
+                      Object.getPrototypeOf(raw) !== Object.prototype ||
+                      Reflect.ownKeys(raw).length !== 1
+                    ) {
+                      no(failure());
+                      return;
+                    }
+                    const d = Object.getOwnPropertyDescriptor(
+                      raw,
+                      name === "secrets.get" ? "value" : "ok",
+                    );
+                    if (!d || !Object.hasOwn(d, "value")) {
+                      no(failure());
+                      return;
+                    }
+                    if (
+                      name === "secrets.get" &&
+                      (d.value === null || typeof d.value === "string")
+                    )
+                      yes(d.value);
+                    else if (name === "secrets.set" && d.value === true) yes();
+                    else no(failure());
+                  },
+                  () => no(failure()),
+                ]);
+              } catch {
+                no(failure());
+              }
+            }),
+        );
+      }
+      rawSecrets = Object.freeze({
+        get: (key) => secretCall("secrets.get", { key }),
+        set: (key, value) => secretCall("secrets.set", { key, value }),
+      });
+      scope = createCredentialCompletionScope({
+        owner,
+        domain: config.domain,
+        hostSecrets: rawSecrets,
+      });
+      const proof = config.issueBootstrapProof(owner);
+      if (types.isPromise(proof)) {
+        void apply(then, proof, [() => {}, () => {}]);
+        throw failure();
+      }
+      journal = createCredentialJournal({
+        owner,
+        domain: config.domain,
+        bootstrapIssuer: config.bootstrapIssuer,
+        bootstrapProof: proof,
+        completionVerifier: scope.verifyProof,
+      });
+      scope.bindJournal(journal);
+      // No Store load/business write/secret invocation before bootstrap admission.
+      await run(() => journal.read());
+      assertAdmission();
+      return run(() =>
+        composePlugin(
+          host,
+          { ...options, stateDirectory: config.domain.actualRoot },
+          atomic,
+        ),
+      );
+    })
+    .catch(async (error) => {
+      if (types.isPromise(error)) {
+        try {
+          void apply(then, error, [() => {}, () => {}]);
+        } catch {}
+      }
+      if (
+        !owner &&
+        Object.getOwnPropertyDescriptor(error ?? {}, "code")?.value ===
+          "owner_busy"
+      )
+        throw Object.assign(new Error("Atomic namespace unavailable"), {
+          code: "atomic_owner_busy",
+        });
+      if (owner) await owner.close();
+      throw failure();
+    });
+  void ready.catch(() => {});
+  return Object.freeze({
+    ready,
+    close() {
+      requested = true;
+      if (!handleClose) {
+        handleClose = acquire.then((acquired) => {
+          owner = acquired;
+          return owner.close();
+        });
+        void handleClose.catch(() => {});
+      }
+      return handleClose;
+    },
+  });
 }
