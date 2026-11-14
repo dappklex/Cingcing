@@ -472,7 +472,11 @@ for (const [path, reason, mutate] of [
     assert.throws(
       () => parse(r),
       (e) => {
-        assert.deepEqual(inboundFailureDiagnostic(e), { path, reason });
+        const diagnostic = inboundFailureDiagnostic(e);
+        assert.deepEqual(
+          { path: diagnostic.path, reason: diagnostic.reason },
+          { path, reason },
+        );
         assert.equal(
           JSON.stringify(inboundFailureDiagnostic(e)).includes("SECRET"),
           false,
@@ -578,4 +582,184 @@ test("sender projection cannot supply missing known identities or relax other bo
   app.sender.senderType = "user";
   app.sender.actorId = "owner";
   assert.equal(parse(app), null);
+});
+
+for (const field of ["container", "open_id", "union_id", "user_id"])
+  for (const [type, value] of [
+    ["null", null],
+    ["object", {}],
+    ["array", []],
+    ["number", 7],
+    ["boolean", false],
+  ])
+    test(`sender-id fixed detail distinguishes ${field}/${type} without relaxing validation`, () => {
+      const r = raw("text", { text: "PRIVATE_BODY" });
+      if (field === "container") r.sender.sender_id = value;
+      else r.sender.sender_id[field] = value;
+      assert.throws(
+        () => parse(r),
+        (e) => {
+          const d = inboundFailureDiagnostic(e);
+          assert.equal(d.path, "sender_id");
+          const missingOpenId = field === "container" && type === "object";
+          assert.equal(
+            d.reason,
+            missingOpenId ? "missing_identity" : "invalid_type",
+          );
+          assert.deepEqual(
+            d.detail,
+            missingOpenId
+              ? { field: "open_id", type: "undefined" }
+              : { field, type },
+          );
+          assert.equal(JSON.stringify(d).includes("PRIVATE"), false);
+          return true;
+        },
+      );
+    });
+for (const field of ["container", "open_id", "union_id", "user_id"])
+  test(`sender-id getter exception reports only fixed ${field}/unreadable`, () => {
+    const r = raw("text", { text: "PRIVATE_BODY" });
+    if (field === "container")
+      Object.defineProperty(r.sender, "sender_id", {
+        enumerable: true,
+        get() {
+          throw Error("PRIVATE_GETTER");
+        },
+      });
+    else
+      Object.defineProperty(r.sender.sender_id, field, {
+        enumerable: true,
+        get() {
+          throw Error("PRIVATE_GETTER");
+        },
+      });
+    assert.throws(
+      () => parse(r),
+      (e) => {
+        const d = inboundFailureDiagnostic(e);
+        assert.equal(d.path, field === "container" ? "sender" : "sender_id");
+        assert.equal(d.reason, "internal_exception");
+        assert.deepEqual(d.detail, { field, type: "unreadable" });
+        assert.equal(JSON.stringify(d).includes("PRIVATE"), false);
+        return true;
+      },
+    );
+  });
+test("sender-id string/container, missing required identity and optional empties stay distinct", () => {
+  const r = raw("text", { text: "literal" });
+  r.sender.sender_id = "PRIVATE";
+  assert.throws(
+    () => parse(r),
+    (e) => {
+      assert.deepEqual(inboundFailureDiagnostic(e).detail, {
+        field: "container",
+        type: "string",
+      });
+      return true;
+    },
+  );
+  const absent = raw("text", { text: "literal" });
+  delete absent.sender.sender_id.open_id;
+  assert.throws(
+    () => parse(absent),
+    (e) => {
+      assert.equal(inboundFailureDiagnostic(e).reason, "missing_identity");
+      assert.deepEqual(inboundFailureDiagnostic(e).detail, {
+        field: "open_id",
+        type: "undefined",
+      });
+      return true;
+    },
+  );
+  const optional = raw("text", { text: "literal" });
+  optional.sender.sender_id.user_id = "";
+  optional.sender.sender_id.union_id = undefined;
+  assert.equal(parse(optional).actorId, "owner");
+  optional.sender.sender_id.open_id = "bad\nidentity";
+  assert.throws(
+    () => parse(optional),
+    (e) => {
+      assert.deepEqual(inboundFailureDiagnostic(e).detail, {
+        field: "open_id",
+        type: "string",
+      });
+      return true;
+    },
+  );
+});
+test("sender-id unknown property getter is never evaluated or named in diagnostics", () => {
+  const r = raw("text", { text: "literal" });
+  let reads = 0;
+  Object.defineProperty(r.sender.sender_id, "PRIVATE_UNKNOWN", {
+    enumerable: true,
+    get() {
+      reads++;
+      throw Error("PRIVATE");
+    },
+  });
+  assert.throws(
+    () => parse(r),
+    (e) => {
+      const d = inboundFailureDiagnostic(e);
+      assert.equal(d.reason, "unexpected_field");
+      assert.equal(JSON.stringify(d).includes("PRIVATE"), false);
+      return true;
+    },
+  );
+  assert.equal(reads, 0);
+});
+test("sender-id diagnostic detail accepts only fixed own-data fields and type enums", () => {
+  const last = {
+    channel: "message",
+    phase: "parse_rejected",
+    path: "sender_id",
+    reason: "invalid_type",
+    at: 1,
+    generation: 1,
+  };
+  const safe = { field: "union_id", type: "null" };
+  assert.deepEqual(
+    sanitizeIngressDiagnostics({ last: { ...last, detail: safe } }).last.detail,
+    safe,
+  );
+  for (const detail of [
+    { field: "PRIVATE", type: "null" },
+    { field: "open_id", type: "PRIVATE" },
+    { ...safe, PRIVATE: "PRIVATE" },
+  ]) {
+    const d = sanitizeIngressDiagnostics({ last: { ...last, detail } });
+    assert.equal(Object.hasOwn(d.last, "detail"), false);
+    assert.equal(JSON.stringify(d).includes("PRIVATE"), false);
+  }
+  for (const changed of [
+    { phase: "parsed" },
+    { channel: "card" },
+    { path: "content" },
+  ])
+    assert.equal(
+      Object.hasOwn(
+        sanitizeIngressDiagnostics({
+          last: { ...last, ...changed, detail: safe },
+        }).last,
+        "detail",
+      ),
+      false,
+    );
+  let reads = 0;
+  const accessor = Object.defineProperty({ type: "null" }, "field", {
+    enumerable: true,
+    get() {
+      reads++;
+      return "open_id";
+    },
+  });
+  assert.equal(
+    Object.hasOwn(
+      sanitizeIngressDiagnostics({ last: { ...last, detail: accessor } }).last,
+      "detail",
+    ),
+    false,
+  );
+  assert.equal(reads, 0);
 });
