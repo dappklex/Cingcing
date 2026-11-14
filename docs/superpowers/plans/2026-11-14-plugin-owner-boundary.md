@@ -25,8 +25,8 @@
 | --- | --- |
 | New `src/plugin-owner-domain.mjs`, `test/plugin-owner-domain.test.mjs` | Trusted namespace/actual-root identity, fixed port mapping and qualification gates |
 | New `src/plugin-owner.mjs`, `test/plugin-owner.test.mjs`, `test/fixtures/plugin-owner-peer.mjs` | Private real TCP reservations and single close orchestrator |
-| New `src/credential-journal.mjs`, `test/credential-journal.test.mjs` | Namespace-root-only nonsecret durable intent/ack/unreconciled state |
-| New `src/transport-credentials.mjs`, `test/transport-credentials.test.mjs` | All-key get/set wrapper, local leases and acknowledged write epochs |
+| New `src/credential-bootstrap.mjs`, `test/credential-bootstrap.test.mjs`; `src/credential-journal.mjs`, `test/credential-journal.test.mjs` | Separate opaque bootstrap issuer; namespace journal and retained local durability-failure fence |
+| New `src/credential-completion.mjs`, `test/credential-completion.test.mjs`; `src/transport-credentials.mjs`, `test/transport-credentials.test.mjs` | All-key get/set wrapper, local leases and acknowledged write epochs |
 | New `src/plugin-write-gate.mjs`, `src/plugin-ws-registry.mjs`, respective `.test.mjs` files | Direct writer sealing/drain and retained actual WS exit evidence |
 | Modify `src/core.mjs`, `src/main.mjs`, `src/runtime.mjs`, `src/lifecycle.mjs`; tests `test/core.test.mjs`, `test/plugin.test.mjs`, new `test/plugin-owner-integration.test.mjs` | Optional Store gate, all-writer audit, closed callbacks, disabled atomic composition |
 | Modify `src/feishu-ws-host.mjs` only if a focused disposal test proves a missing exit field/contract; existing `test/feishu-ws-host.test.mjs`, `test/feishu-ws-worker.test.mjs` | Reuse existing offline WS host evidence; no adapter/parser/protocol rewrite |
@@ -57,15 +57,37 @@ Owner.beginDrain(): void // synchronous/idempotent; permanently rejects new work
 Owner.close(): Promise<void> // joins; only method that can finally close sockets
 // shutdown is trusted assembly with the six methods specified in Task 2.
 
-createCredentialJournal({owner, domain, bootstrapProof?}): Journal
+createCredentialBootstrapIssuer({verifyFreshNamespaceEvidence,
+  verifyPreJournalSettlementEvidence}): BootstrapIssuer
+// Each verifier: (evidence,{namespaceRoot,owner}):boolean; it must recognize the
+// exact namespace and completion/freshness scope, not just an evidence shape.
+BootstrapIssuer.issue({owner,domain,evidence}): OpaqueBootstrapProof
+BootstrapIssuer.assertCurrent(proof,{owner,domain}): void
+BootstrapIssuer.consume(proof,{owner,domain}): void // once, no clearing/reset
+
+// Task 3 prelude: INTERNAL owner-module follow-up, not public Owner methods.
+retainOwnerForCompletion(owner, completionPromise): OpaqueOwnerRetention
+assertOwnerCompletionRetained(retention): void
+
+createCredentialCompletionScope({owner,domain,hostSecrets,retentionPorts}): CompletionScope
+CompletionScope.bindJournal(journal): void // exactly once, same owner/domain
+CompletionScope.verifyProof(proof,{owner,domain,intent}): void
+CompletionScope.setWithIntent(intent,{key,value}): Promise<void>
+CompletionScope.drain(): Promise<void> // failed/unknown completion retains owner
+
+createCredentialJournal({owner,domain,bootstrapIssuer,bootstrapProof?,completionVerifier}): Journal
+Journal.assertUsable(): void // local durability latch + owner state, no disk claim
 Journal.read(): Promise<Snapshot>
 Journal.begin(key): Promise<Intent> // serialized durable write before host set
-Journal.ack(intent): Promise<void> // exact matching pending write only
+Journal.ack(intent): Promise<void> // ordinary active-owner operation only
+Journal.completeAck(intent,fulfilledProof): Promise<void>
+// INTERNAL exact-intent metadata completion; permits retained normal draining,
+// not new host operations or bypass of fault/seal/loss checks.
 Journal.unreconciled(intent): Promise<void>
-Journal.drain(): Promise<void>
+Journal.drain(): Promise<void> // rejects while local durability fence is latched
 Journal.seal(): void
 
-createTransportCredentials({owner,journal,authority,hostSecrets}): Credentials
+createTransportCredentials({owner,journal,authority,hostSecrets,completionScope}): Credentials
 Credentials.get(key): Promise<string|null>
 Credentials.set(key,value): Promise<void>
 Credentials.capture({projectId,authorityProof}): Promise<OpaqueLease>
@@ -208,8 +230,9 @@ shutdown.assertReleaseReady();
 
 ## Task 3: Namespace-root journal with explicit filesystem durability
 
-**Files:** create `src/credential-journal.mjs`, `test/credential-journal.test.mjs`.
-**Consumes:** active owner and exact Domain; **produces:** Journal. Fixed path is
+**Files:** create `src/credential-bootstrap.mjs`, `test/credential-bootstrap.test.mjs`,
+`src/credential-journal.mjs`, `test/credential-journal.test.mjs`.
+**Consumes:** Task 1 Domain and Task 2 active Owner, neither a bootstrap producer; **produces:** Journal. Fixed path is
 `domain.namespaceRoot/credential-intents.json`, never domain.actualRoot. Metadata:
 
 ```ts
@@ -223,9 +246,92 @@ Intent = opaque // private key, epoch, writeId and owner-instance association
 Keys at most 512 UTF-8 bytes, epochs nonnegative safe integers (exhaustion refuses),
 write IDs UUIDs, journal envelope at most 1MiB; reject capacity rather than evict
 entries or reset epochs. No secret, secret hash, host error prose or fabricated
-provider revision. Fresh initialization needs Task 1's trusted bootstrap proof and evidence that
-pre-journal host writes have settled (or that this is a genuinely fresh namespace);
-missing/corrupt/unknown journal in an existing namespace refuses.
+provider revision. Domain/Qualification proves mapping/platform/quiescent ownership
+eligibility, **not** the settlement of remote host writes. Task 3 alone supplies
+the separate bootstrap issuer below; Tasks 1–2 APIs remain unchanged.
+
+### Task 3 prelude: Required internal retained-owner completion dependency
+
+This narrow follow-up to `src/plugin-owner.mjs` and new
+`test/plugin-owner-completion.test.mjs` is **separately reviewed after Task 2 and
+before journal integration**. Root approved declaring this dependency; Task 1–2
+public APIs and assignment remain unchanged. It is not a route or extra public
+Owner method. The private owner module is the producer; credential-completion
+assembly in Task 4 is its sole credential consumer. Do not pretend assertActive
+can distinguish normal draining from released/lost ownership.
+
+- [ ] Specify and test the two internal ports above. While Owner is still active,
+  retainOwnerForCompletion registers an opaque pin against that exact acquired
+  owner/domain and a private completion Promise **before any host I/O**. Reject
+  admission after drain, seal/release initiation or known ownership loss. The
+  Promise's private resolve/reject functions never leave the completion assembly.
+- [ ] assertOwnerCompletionRetained checks the original owner/domain and live
+  reservation lifecycle during normal draining; it refuses known loss, release
+  initiation, foreign/forged retention or a settled/invalid pin. It never returns
+  or trusts a caller-provided Boolean/JSON/PID, raw socket or fabricated hold flag.
+- [ ] At the existing private release boundary, Owner must wait for every such
+  admitted pin to fulfill successfully in addition to its existing shutdown
+  ports. Rejected/unknown pins remain retained failure records and block release,
+  even after promise rejection is consumed; no finally deletion or timeout-based
+  release. Listen ownership cannot be sealed/released beneath a pending pin.
+  The consumer's success means durable exact-intent metadata completion, not
+  merely a fulfilled host Promise or a caller saying cleanup is done.
+- [ ] Run `node --test --test-concurrency=1 test/plugin-owner-completion.test.mjs`
+  red→green for active admission, normal-drain retention, foreign/fake pins,
+  rejected/never-settling pins, loss/seal refusal and actual contender exclusion.
+  Commit `feat: retain private owner completion pins during normal drain` only
+  after root independently reviews this internal extension. If Task 2 does not
+  yet supply these ports, report this precise dependency before Task 3 integration;
+  do not change its public API, invent a loss assertion or weaken owner checks.
+
+### Task 3A: Separate bootstrap issuer, before journal initialization
+
+- [ ] Write red tests for an opaque, namespace- and owner-bound one-use bootstrap
+  proof. `issue` must synchronously verify owner.assertActive and one of two
+  recognized opaque evidence classes: genuinely fresh namespace (no prior keys
+  or outstanding host writes), or complete verified pre-journal host-write
+  settlement for that exact namespace. Trusted verifier ports are injected at
+  issuer construction, not passed by routes; false/unknown/throw/thenable refuses.
+  Mere migration/quiescence Qualification, an empty actual-root directory, a
+  successful bind, equal current secret or arbitrary Boolean is insufficient.
+
+```js
+const fakeFreshProof = Object.freeze({}), fakeSettledProof = Object.freeze({});
+const namespaceRoot = domain.namespaceRoot; // private temporary namespace fixture
+const issuer = createCredentialBootstrapIssuer({
+  verifyFreshNamespaceEvidence: (e,c) => e === fakeFreshProof && c.namespaceRoot === namespaceRoot,
+  verifyPreJournalSettlementEvidence: (e,c) => e === fakeSettledProof && c.namespaceRoot === namespaceRoot,
+}); // opaque fixture identities supplied by this test, not real host attestations
+assert.throws(() => issuer.issue({owner,domain,evidence:qualification}),
+  {code:'credential_bootstrap_unavailable'});
+const proof = issuer.issue({owner,domain,evidence:fakeSettledProof});
+assert.deepEqual(Object.keys(proof), []);
+issuer.assertCurrent(proof,{owner,domain});
+issuer.consume(proof,{owner,domain});
+assert.throws(() => issuer.consume(proof,{owner,domain}));
+```
+
+- [ ] Run `node --test --test-concurrency=1 test/credential-bootstrap.test.mjs` red.
+- [ ] Implement private WeakMap proof identities bound to the canonical namespace
+  root, exact owner instance, issuer instance and recognized evidence class. No
+  serialized proof, caller timestamps or reused owner handle grants authority.
+  Assert before initial journal commit; consume once on initialization attempt.
+  Reject both evidence issued for another namespace at mint time and proof copies
+  used under another namespace/owner/issuer. Test current-owner proof rejection
+  during draining, after restart and on reuse. Existing valid or corrupt journals cannot be overwritten by
+  bootstrap; this producer initializes an eligible absent journal only.
+- [ ] Run green; keep this as a small independently reviewable commit
+  `feat: issue namespace-bound credential bootstrap proofs` before Task 3B.
+  Production verifiers stay unavailable until their real evidence source is
+  reviewed. If freshness or complete pre-journal host settlement cannot be
+  established, report credential_bootstrap_unavailable and do not initialize.
+  This is an activation evidence blocker, not permission to invent a host-global
+  lease, reset action or quiescence-as-settlement shortcut.
+
+### Task 3B: Journal storage and local failure containment
+
+Fresh initialization consumes Task 3A's proof through its matching issuer.
+Missing/corrupt/unknown journal in an existing namespace still refuses.
 
 - [ ] Red tests use two actual roots with one namespace root and same fake key:
   begin from rootA, reopen under rootB, see same writing intent. Assert no rootB
@@ -261,17 +367,57 @@ try { await directory.sync(); } finally { await directory.close(); }
 // A failed stage must not return a committed acknowledgment or permit host I/O.
 ```
 
-- [ ] Inject failures at open/write/file-sync/close/rename/directory-sync. Before
-  rename failure leaves old state; after rename but failed/unknown directory sync
-  is unreconciled durability, never permission for host set or a claimed ack.
-  Consume errors without logging bytes/key values. Preserve the namespace owner
-  reservation while recording/draining failures. Do not “repair” by overwriting
-  a corrupt/unknown file with empty state.
+- [ ] Inject failures at open/write/file-sync/close/rename/directory-sync.
+  **Counterexample:** host set fulfills; ack temp is synced and renamed over the
+  journal; directory fsync fails; the attempt to persist unreconciled also fails.
+  The visible journal may now say acknowledged. Do not assert that the old
+  writing intent necessarily remains on disk or that catch restored it.
+- [ ] Retain a sticky **process-local namespace durability-failure fence** on
+  any failed/unknown journal commit, including the private completion commit. Latch it synchronously before propagating
+  error or attempting best-effort metadata repair; call the existing
+  owner.beginDrain immediately. This permanently invalidates that Owner's active
+  capability without changing Tasks 1–2 APIs. Journal.assertUsable throws
+  journal_durability_unconfirmed before consulting visible bytes. Retain owner/listeners and reject
+  Journal.drain with journal_durability_unconfirmed so normal shutdown cannot
+  release ownership just because tracked writes have settled.
+- [ ] Keep the latch private for the entire owner/journal lifetime. Every ordinary
+  journal read/begin/ordinary ack and every Credentials get/set/capture/verify/withValue or
+  synchronous assertCurrent must check Journal.assertUsable and owner state,
+  including operations on **other keys**. No read of a visible acknowledged file,
+  later successful filesystem access, new wrapper/journal instance on the same
+  owner, or cached lease may bless the failed operation or clear the fence. A
+  recreated journal still meets the same permanently draining owner. Diagnostic
+  state is fixed code/stage only; no reset method exists. Best-effort repair can
+  fail and is not the safety mechanism.
+- [ ] Add the exact counterexample test: assert file content is acknowledged
+  after successful ack rename, inject failed directory sync plus failed
+  unreconciled persistence, and assert same-key/other-key get and set, reconnect,
+  lease capture/verification and already captured lease all refuse with zero new
+  host calls/WS construction. Fresh journal/wrapper objects using the same owner
+  also refuse; drain/owner.close cannot release the listener while faulted.
+  Cover failure before rename as well, without relying on the visible phase.
+- [ ] This fence is **not durable**, not encoded as a claimed committed phase,
+  and does not survive whole-process death. Keep it distinct from real persisted
+  writing/unreconciled records. Do not claim it repairs power-loss semantics or
+  guarantees a successor sees the old writing bytes. A deliberate process stop
+  is not journal settlement. Consume errors without secret/key/body logging.
 - [ ] Add subprocess crash boundaries before/after durable intent and ack commit;
   a successor sees old acknowledged state, a blocking writing/unreconciled state,
   or an exact new acknowledgment recorded only after fulfilled host completion.
-  Recover actual verified commits; never invent a new ack from a dropped response
-  or retry a host set. Unknown commit grants the current caller no permission. This tests process crash,
+  A successor has no access to the old process-local latch. It revalidates the
+  shared journal under new ownership: an exact structurally valid ack generated
+  by this all-writer protocol only after that host set fulfilled is evidence of
+  that completed write, even if the old caller never received ack success. A
+  valid recovered ack is not inferred from acquisition or an equal secret and
+  is not evidence that the old directory fsync succeeded. Accept it only under
+  the separately qualified atomic-replace/recovery semantics and exact write-ID/
+  epoch rules; malformed, torn or otherwise uncertain recovery refuses.
+  If host completion was unknown, no legitimate code may have generated that
+  write's ack: the durable pre-host intent remains writing/unreconciled or recovery
+  is unavailable. Such residue needs the separate exact-intent settlement path,
+  never a new get/set/reconnect/reset. Test these cases separately from the
+  fulfilled-host/visible-ack/local-latch case. Unknown local commit grants the
+  **current** caller no permission and no host retry. This tests process crash,
   not proof against power loss. Qualify actual filesystem atomic replace/fsync
   semantics; unsupported directory fsync/rename durability is
   journal_durability_unavailable, not a swallowed warning or weaker fallback.
@@ -280,10 +426,15 @@ try { await directory.sync(); } finally { await directory.close(); }
 
 ## Task 4: All-writer credential wrapper and local leases
 
-**Files:** create `src/transport-credentials.mjs`,
-`test/transport-credentials.test.mjs`; audit integration sites for Task 6.
+**Files:** create `src/credential-completion.mjs`, `test/credential-completion.test.mjs`,
+`src/transport-credentials.mjs`, `test/transport-credentials.test.mjs`;
+audit integration sites for Task 6.
 **Consumes:** owner, Journal, existing authority tracker, trusted hostSecrets
-`{get(key):Promise<string|null>,set(key,value):Promise<void>}`.
+`{get(key):Promise<string|null>,set(key,value):Promise<void>}`. Set fulfillment
+must mean verified host-operation completion under the reviewed host contract,
+not request dispatch/acceptance. If that distinction cannot be established,
+credential_settlement_unavailable prevents acknowledgment; do not invent receipt
+semantics. Fake tests explicitly model completed vs pending operations.
 **Produces:** existing get/set compatibility plus the lease API above; no host-
 global lease or claimed provider revision. Apply to every namespace key, including
 app secrets, bridge token:<id> and lifecycle credentialRef keys, not app: only.
@@ -304,35 +455,104 @@ await assert.rejects(credentials.get('app:shared-fake-id'));
 assert.equal(hostCalls.get, 0);
 ```
 
-- [ ] Run `node --test --test-concurrency=1 test/transport-credentials.test.mjs` red.
+- [ ] Run `node --test --test-concurrency=1 test/credential-completion.test.mjs test/transport-credentials.test.mjs` red.
+
+### Task 4 normal-drain completion contract
+
+- [ ] Construct CompletionScope with the reviewed internal retention ports and
+  the actual trusted hostSecrets port. Pass its verifyProof closure to the journal
+  as completionVerifier, then bind that exact journal once. Refuse different owner,
+  namespace or journal binding; Credentials consumes the same scope. Proofs are
+  private WeakMap identities, not fields accepted from a route or restored file.
+- [ ] In setWithIntent, check normal admission and the journal fault state,
+  validate the exact durable pending intent/key/epoch/writeId, and create the
+  private retention Promise/pin immediately before dispatch. No await or queued
+  dispatch occurs between the final active check/pin admission and the one
+  hostSecrets.set invocation. New remote host operations cannot start after drain.
+  The scope itself observes the actual host Promise; callers cannot mark an
+  intent host-completed or request a completion proof.
+- [ ] Only after verified host fulfillment does the scope privately mint a proof
+  tied to original owner, canonical namespace, journal/intent/key/epoch/writeId and
+  retained pin. It calls Journal.completeAck, which allows **metadata only** for
+  that exact already-admitted write during normal draining. This is deliberately
+  distinct from ordinary Journal.ack/read/begin, which still require active owner.
+- [ ] Journal.completeAck checks no durability latch and not sealed, then verifies
+  the private fulfilled proof and assertOwnerCompletionRetained. It performs an
+  internal exact-intent metadata reread/serialized commit; it does not invoke
+  ordinary Journal.read/assertUsable (their active check would strand the write).
+  Check retained ownership and proof at commit boundaries, including before
+  rename/publication. The disk entry must match the exact writing intent; no
+  other key/epoch can be modified, no get/secret/WS work is authorized. Consume
+  the proof once. Only after file+directory durability succeeds may the scope
+  resolve its private completion Promise and retire the pin successfully.
+- [ ] Unknown/rejected host completion never mints fulfilled proof or writes ack;
+  retain a rejected/unresolved pin and writing/unreconciled state. Durability
+  failure on completion still latches the existing namespace fault immediately,
+  refuses the completion path even during normal drain and retains Owner. Seal,
+  release/loss, mismatched intent/proof or fault refuses metadata finalization;
+  neither an active-check exception nor a caller Boolean can override this.
+- [ ] Known pre-host refusal/cancellation is separate from host fulfillment. Test
+  drain between durable begin and setWithIntent admission: no pin or host call
+  starts and no host-completed ack is minted. Existing intent remains blocking
+  writing/unreconciled; do not reset it or manufacture completion. If a pin was
+  admitted but dispatch provably refused/cancelled, reject and retain that pin
+  rather than resolving it as a successful ack. This conservative path is not a
+  general settlement/reset API. A future separately reviewed not-dispatched
+  reconciliation, if desired, cannot be disguised as host-completed metadata.
+- [ ] Add a deferred-host normal-close regression: durably begin, start the one
+  host set and capture its admitted pin, then call Owner.close. Ordinary
+  begin/get/capture/withValue/new set/WS operations now refuse. Resolve the
+  original host Promise; assert exact ack completes and directory fsync finishes
+  **before** the pin resolves and the listener is released. Owner.close then
+  completes with successor acquisition possible and zero replay/new host calls.
+- [ ] Add negatives with the same close ordering: never/unknown host completion,
+  post-rename directory-sync failure plus failed repair, sealed journal and
+  forged/stale proof: while reservations are still held they remain retained,
+  no fake ack/successful pin is claimed, and later same-/other-key operations
+  refuse. Separately inject known ownership loss: assert finalization refuses
+  before metadata writes and never claims a physically lost reservation is held.
+  Add the pre-host refusal case above, including counters that distinguish host
+  invocation from queued-but-never-dispatched work. These tests use real owner
+  reservations and fake host barriers; teardown must confirm actual process/exit.
+
 - [ ] Implement namespace serialization for host operations: owner.assertActive,
   durable journal read/validation, immediate local lease invalidation, durable
-  intent, host set once, then exact-intent durable ack. Host reject/unknown result
-  or ack failure blocks the key; a failed attempt to persist unreconciled cannot
-  erase the already durable writing intent. Never retry possibly completed set.
+  intent, then CompletionScope.setWithIntent once. Normal draining permits only
+  the admitted fulfilled write's private completeAck path; it cannot start new
+  host work. Host reject/unknown result blocks the key and retains its failed pin.
+  Ack or unreconciled-persistence failure still latches the namespace-local
+  durability fence and calls owner.beginDrain before returning; the private path
+  cannot bypass that fault. Visible bytes may be acknowledged after rename, so
+  safety comes from the retained local fence, not a surviving writing record.
+  Never retry possibly completed set.
   get/capture/withValue also reread; leases hold values privately for trusted
   consumption only, never argv/env/logs/error payloads. verify rereads and then
-  calls synchronous assertCurrent; all publish/WS handoff sites recheck after
-  awaits. Fresh get after restart captures new local proof, not persisted proof.
+  calls synchronous assertCurrent (which checks the same local latch/owner);
+  all publish/WS handoff sites recheck after awaits. Fresh get after restart captures new
+  local proof, not persisted proof.
 
 ```js
 // Inside the serialized namespace wrapper; all values remain private.
+journal.assertUsable();
 owner.assertActive();
 await journal.read();                 // validate/block existing pending key
 invalidateLocalLeases(key);           // module-private helper, before host await
 const intent = await journal.begin(key);
-try {
-  await hostSecrets.set(key, value);  // exactly once
-  await journal.ack(intent);
-} catch (error) {
-  try { await journal.unreconciled(intent); } catch { /* writing remains blocking */ }
-  throw credentialFailure('credential_write_unreconciled');
-}
+// The scope owns dispatch, observation of fulfillment, private proof creation,
+// completeAck and pin settlement. It never accepts a caller completion Boolean.
+await completionScope.setWithIntent(intent, {key, value});
+// On normal drain, this admitted call may finish exact metadata; no new call may
+// enter the scope. On fault/unknown result it throws fixed sanitized failure and
+// retains its failed pin; no finally-release or generic acknowledgment fallback.
 ```
 
-  Define invalidateLocalLeases and
-  `credentialFailure = code => Object.assign(new Error("Credential unavailable"), {code})`
-  privately in transport-credentials.mjs; neither is a public route/API.
+  Define invalidateLocalLeases privately in transport-credentials.mjs and fixed
+  sanitized failures in credential-completion.mjs. No new public route/API is added.
+  Credentials.close stops admission and awaits CompletionScope.drain before
+  journal drain/seal. That assembly is the drainOwnedWork consumer of the internal
+  retained-owner producer; failed/unknown completion prevents release rather than
+  being swallowed. Ordinary assertCurrent still checks active owner/local latch;
+  a successful normal-drain ack does not revive a credential lease.
 - [ ] Cross-root crash regression: subprocess A begins fake set, fake provider
   outside A retains the pending request, kill A and observe exit, then B selects
   a different actual root and reused fake project ID. Journal read blocks every
@@ -342,7 +562,7 @@ try {
   unavailable without independently reviewed exact host-operation completion
   evidence; ordinary set/reconnect, equal value and successful bind are not it.
   This is safe incomplete activation capability, not a fabricated implementation.
-- [ ] Re-run green; commit `feat: fence every namespace credential writer`.
+- [ ] Re-run both Task 4 test files green; commit `feat: fence every namespace credential writer`.
 
 ## Task 5: Actual WS exits and direct main writer drain/seal
 
@@ -425,7 +645,9 @@ atomic composition, production-disabled until Task 7. No user/model-facing flag.
   Add fake host/Store counters to prove every refusal has zero bypass calls.
 - [ ] Make release synchronously stop admission/authority/timers/routes, then join
   recovery/nativePoll/health jobs, Runtime/lifecycle/bridge/context cleanup and
-  Credentials.close/Journal.drain while ownership is held. Registry supplies actual
+  Credentials.close/Journal.drain while ownership is held. A latched journal
+  durability failure makes drain reject and retains the owner/listener; cleanup
+  must not catch that rejection and continue to release. Registry supplies actual
   WS exits. Persist final facts only through private finalization, seal Journal
   and gate, drain, then assertReleaseReady. Unknown jobs/exits/host writes or fence
   persistence retain the owner and explicit diagnostics; no finally raw close.
@@ -465,9 +687,11 @@ legacy cleanup, permission changes, config or build command is part of this task
   than probing the running production plugin or inventing a Boolean attestation.
 - [ ] List remaining release prerequisites explicitly: supported filesystem file/
   directory sync semantics; actual loader qualification; complete writer audit;
-  reviewed WS factory/async callback/packaging integration; trusted fresh journal
-  bootstrap or exact unresolved-intent settlement where residue exists; actual
-  operator/host verified stop of every legacy writer and prevention of relaunch.
+  reviewed WS factory/async callback/packaging integration; trusted journal
+  bootstrap issued by Task 3A from genuine fresh-namespace or verified complete
+  pre-journal host-write settlement evidence (quiescence alone never suffices),
+  qualified visible-ack crash recovery and exact unresolved-intent settlement
+  where residue exists; actual operator/host verified stop of every legacy writer and prevention of relaunch.
 - [ ] Document the cutover rule: disabled atomic code remains nonparticipating
   legacy operation, so it cannot coexist with an activated atomic writer. A future
   participating production build must use TCP ownership for **every** entry path
