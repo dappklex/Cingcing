@@ -184,8 +184,10 @@ function active(context) {
     });
     canonical(context);
   } catch {
+    local(context); // Callback-induced faults/seals take priority over owner refusal.
     throw fail("journal_unavailable");
   }
+  local(context); // Qualification verifiers can synchronously seal or fault us.
 }
 function trusted(context, fn) {
   if (context.verifying) {
@@ -279,12 +281,13 @@ async function readFile(context, check) {
     if (handle) {
       try {
         await handle.close();
-        check();
       } catch (e) {
-        if (errors.has(e)) throw e;
         context.state.handles.add(handle);
-        throw fail("journal_unavailable");
+        latched(context, "read_close"); // Physical cleanup is unknown, not a read-only refusal.
+        consume(e);
+        throw fail("journal_durability_unconfirmed", "read_close");
       }
+      check(); // A later authority failure does not mean the FD failed to close.
     }
   }
 }

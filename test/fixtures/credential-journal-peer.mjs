@@ -31,8 +31,12 @@ async function run({ base, scenario }) {
   const p = {},
     m = {},
     fresh = {};
+  let onCheck = () => {};
   const resolver = createOwnerDomainResolver({
-    verifyPlatformEvidence: (e) => e === p,
+    verifyPlatformEvidence: (e) => {
+      onCheck();
+      return e === p;
+    },
     verifyMigrationEvidence: (e) => e === m,
   });
   const domain = await resolver.resolveOwnerDomain({
@@ -96,6 +100,118 @@ async function run({ base, scenario }) {
     };
   }
   await j.read();
+  if (scenario.kind === "qualification-seal") {
+    const original = fs.open;
+    let closed = false,
+      checks = 0,
+      published = false;
+    fs.open = async (...args) => {
+      const h = await original(...args);
+      if (args[0] === domain.namespaceRoot) {
+        const close = h.close.bind(h);
+        h.close = async () => {
+          await close();
+          closed = true;
+        };
+      }
+      return h;
+    };
+    onCheck = () => {
+      if (closed && ++checks === 2) j.seal();
+    };
+    const result = await code(async () => {
+      await j.begin(key);
+      published = true;
+    });
+    onCheck = () => {};
+    return {
+      ok: true,
+      result,
+      published,
+      after: await code(() => j.assertUsable()),
+      ownerClose: await code(() => owner.close()),
+      checks,
+    };
+  }
+  if (
+    scenario.kind === "read-close-fault" ||
+    scenario.kind === "read-close-success-seal"
+  ) {
+    const original = fs.open;
+    let held,
+      closeCalls = 0,
+      opens = 0;
+    fs.open = async (...args) => {
+      const h = await original(...args);
+      if (args[0] === path) {
+        held = h;
+        opens++;
+        const close = h.close.bind(h);
+        h.close = async () => {
+          closeCalls++;
+          if (scenario.kind === "read-close-fault")
+            throw Object.assign(Error("FAKE-PRIVATE failed read close"), {
+              code: "EIO",
+            });
+          await close();
+          onCheck = () => j.seal();
+        };
+      }
+      return h;
+    };
+    let result,
+      stage = null,
+      isPrivate = false;
+    try {
+      await j.read();
+      result = "SUCCEEDED";
+    } catch (e) {
+      result = e.code;
+      stage = e.stage ?? null;
+      isPrivate = String(e.stack).includes("FAKE-PRIVATE");
+    }
+    const fdStatus = async () => {
+      try {
+        await held.stat();
+        return "open";
+      } catch (error) {
+        return error.code ?? "unknown";
+      }
+    };
+    const openBefore = (await fdStatus()) === "open";
+    onCheck = () => {};
+    const refusals = [];
+    if (scenario.kind === "read-close-fault")
+      for (const fn of [
+        () => j.assertUsable(),
+        () => j.read(),
+        () => j.begin(key),
+        () => j.begin("other"),
+        () => j.ack({}),
+        () => j.completeAck({}, {}),
+        () => createCredentialJournal(args).read(),
+        () => j.drain(),
+      ])
+        refusals.push(await code(fn));
+    const drain = await code(() => j.drain()),
+      ownerClose = await code(() => owner.close());
+    const statAfter = await fdStatus();
+    return {
+      ok: true,
+      result,
+      stage,
+      private: isPrivate,
+      openBefore,
+      openAfter: statAfter === "open",
+      statAfter,
+      closeCalls,
+      opens,
+      refusals,
+      drain,
+      ownerClose,
+      admission,
+    };
+  }
   if (scenario.kind === "prepare-fault") {
     crypto.randomUUID = () => {
       throw Error("FAKE-PRIVATE preparation failure");
