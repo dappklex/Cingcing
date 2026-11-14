@@ -543,14 +543,14 @@ test("actual SDK sender metadata is discarded without changing canonical identit
 test("actual SDK sender-id detail survives Runtime and main panel projection without values", async (t) => {
   const f = await fixture(t, true),
     r = diagnosticRaw();
-  r.sender.sender_id.union_id = null;
+  r.sender.sender_id.union_id = {};
   await f.adapter.ws.dispatcher.invoke(sdkEnvelope(r), { needCheck: false });
   await turn();
   await f.store.drain();
   const d = f.runtime.project("p").componentHealth.ingress.diagnostics;
   assert.equal(d.last.path, "sender_id");
   assert.equal(d.last.reason, "invalid_type");
-  assert.deepEqual(d.last.detail, { field: "union_id", type: "null" });
+  assert.deepEqual(d.last.detail, { field: "union_id", type: "object" });
   assert.equal(d.counters.message.parsed, 0);
   assert.equal(d.counters.message.parse_rejected, 1);
   const view = panelSnapshot(f.runtime.healthSnapshot(f.store.snapshot()));
