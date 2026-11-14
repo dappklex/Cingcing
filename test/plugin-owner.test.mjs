@@ -39,7 +39,11 @@ const hooks = () => ({
 });
 async function fixture(t) {
   const base = await mkdtemp(join(tmpdir(), "plugin-owner-"));
-  t.after(() => rm(base, { recursive: true, force: true }));
+  const peerCleanups = [];
+  t.after(async () => {
+    for (const cleanup of peerCleanups) await cleanup();
+    await rm(base, { recursive: true, force: true });
+  });
   const namespace = join(base, "namespace"),
     actual = join(base, "actual");
   await mkdir(namespace);
@@ -65,6 +69,7 @@ async function fixture(t) {
   const input = await resolve();
   return {
     base,
+    peerCleanups,
     namespace,
     actual,
     resolve,
@@ -84,18 +89,36 @@ async function peer(t, f, options = {}, worker = false) {
         stderr: true,
       })
     : fork(entry, [], {
-        env: {},
+        // Electron 43's fork wrapper only adds Node mode for string paths;
+        // this fixture passes a URL. Never inherit the parent's environment.
+        env: process.versions.electron ? { ELECTRON_RUN_AS_NODE: "1" } : {},
         execArgv: [],
         stdio: ["ignore", "pipe", "pipe", "ipc"],
       });
   const exited = deferred(),
+    closed = deferred(),
+    stderr = [],
     messages = [],
     waiters = [];
+  let stderrBytes = 0;
+  const refuseWaiters = (code, signal) => {
+    const detail = Buffer.concat(stderr, stderrBytes).toString("utf8");
+    for (const waiter of waiters.splice(0))
+      waiter.reject(
+        Error(
+          `fixture exited before reply: ${code}/${signal}${detail ? `\n${detail}` : ""}`,
+        ),
+      );
+  };
   p.once("exit", (code, signal) => {
     exited.resolve({ code, signal });
-    for (const waiter of waiters.splice(0))
-      waiter.reject(Error(`fixture exited before reply: ${code}/${signal}`));
+    if (worker) refuseWaiters(code, signal);
   });
+  if (!worker)
+    p.once("close", (code, signal) => {
+      closed.resolve();
+      refuseWaiters(code, signal);
+    });
   p.on("error", (e) => {
     for (const w of waiters.splice(0)) w.reject(e);
   });
@@ -109,6 +132,11 @@ async function peer(t, f, options = {}, worker = false) {
   let bytes = 0;
   for (const stream of [p.stdout, p.stderr])
     stream?.on("data", (b) => {
+      if (stream === p.stderr && stderrBytes < 16384) {
+        const part = b.subarray(0, 16384 - stderrBytes);
+        stderr.push(Buffer.from(part));
+        stderrBytes += part.length;
+      }
       bytes += b.length;
       if (bytes > 16384) worker ? void p.terminate() : p.kill("SIGKILL");
     });
@@ -120,11 +148,17 @@ async function peer(t, f, options = {}, worker = false) {
     );
   const send = (command) =>
     worker ? p.postMessage({ command }) : p.send({ command });
-  t.after(async () => {
-    if (worker) await p.terminate();
-    else if (p.exitCode === null && p.signalCode === null) p.kill("SIGKILL");
-    await bounded(exited.promise);
-  });
+  let stopping;
+  f.peerCleanups.push(
+    () =>
+      (stopping ??= (async () => {
+        if (worker) await p.terminate();
+        else if (p.exitCode === null && p.signalCode === null)
+          p.kill("SIGKILL");
+        await bounded(exited.promise);
+        if (!worker) await bounded(closed.promise);
+      })()),
+  );
   if (!worker) p.send(input);
   assert.equal((await next()).type, "ready");
   return { p, next, send, exited: exited.promise };
