@@ -2,8 +2,26 @@ import { parentPort, workerData } from "node:worker_threads";
 import { writeFileSync } from "node:fs";
 import { runFeishuWsWorker } from "../../src/feishu-ws-worker.mjs";
 const { scenario, marker } = workerData;
+if (scenario === "async-worker-error") throw Error("PRIVATE");
+if (scenario === "async-worker-exit") parentPort.close();
 // Test-only shared gate, never the production IPC or credentials channel.
 const gate = workerData.gate ? new Int32Array(workerData.gate) : null;
+const eventSequences = new Set();
+if (gate?.length >= 16) {
+  Atomics.store(gate, 10, 1);
+  const beat = setInterval(() => Atomics.add(gate, 11, 1), 5);
+  beat.unref();
+}
+if (gate?.length >= 16)
+  parentPort.on("message", (encoded) => {
+    const f = JSON.parse(encoded);
+    if (f.type === "start") Atomics.add(gate, 5, 1);
+    if (f.type === "ack") {
+      Atomics.add(gate, 2, 1);
+      Atomics.store(gate, 7, f.payload.seq);
+      if (eventSequences.delete(f.payload.seq)) Atomics.add(gate, 4, 1);
+    }
+  });
 if (
   [
     "foreign",
@@ -14,6 +32,7 @@ if (
     "deep",
     "credential-reply",
     "fake-disposed",
+    "async-forged-queued",
   ].includes(scenario)
 ) {
   parentPort.once("message", (encoded) => {
@@ -27,6 +46,23 @@ if (
       type: "canonical-event",
       payload: {},
     };
+    if (scenario === "async-forged-queued") {
+      frame.type = "health";
+      frame.payload = {
+        state: "connecting",
+        reconnectAttempts: 0,
+        lastConnectTime: null,
+        nextConnectTime: null,
+        lastCanonicalEventAt: null,
+        observedAt: 1,
+        requestId: null,
+      };
+      parentPort.postMessage(JSON.stringify(frame));
+      frame.seq = 2;
+      frame.payload.requestId = "unknown-request";
+      parentPort.postMessage(JSON.stringify(frame));
+      return;
+    }
     if (scenario === "foreign") frame.instanceId = "foreign";
     if (scenario === "stale") frame.generation--;
     if (scenario === "unknown") frame.type = "import";
@@ -75,6 +111,11 @@ if (
         };
       }
       start({ eventDispatcher }) {
+        if (scenario === "async-nonfatal") this.o.logger.error("PRIVATE");
+        if (scenario === "async-stdout") {
+          process.stdout.write("x".repeat(65537));
+          return new Promise(() => {});
+        }
         if (scenario === "never") return new Promise(() => {});
         if (scenario === "held-handshake") {
           this.o.onReconnecting(); // Second health frame proves SDK start entry.
@@ -115,6 +156,40 @@ if (
             content: '{"text":"synthetic"}',
           },
         };
+        if (
+          [
+            "async-count",
+            "async-count-plus",
+            "async-bytes",
+            "async-bytes-plus",
+          ].includes(scenario)
+        ) {
+          this.state = "connected";
+          this.o.onReady();
+          let sent = false;
+          parentPort.on("message", (encoded) => {
+            const f = JSON.parse(encoded);
+            if (f.type !== "ack" || f.payload.seq < 2 || sent) return;
+            sent = true;
+            const count = scenario.startsWith("async-count")
+              ? scenario.endsWith("plus")
+                ? 129
+                : 128
+              : 3;
+            try {
+              for (let i = 0; i < count; i++)
+                eventDispatcher.h["im.message.receive_v1"]({
+                  ...raw,
+                  event_id: `bounded${i}`,
+                  message: { ...raw.message, message_id: `bounded${i}` },
+                });
+            } catch {
+              // The worker emitted its reserved overload frame. Keep this
+              // quota probe separate from the explicit Worker-error scenario.
+            }
+          });
+          return;
+        }
         if (scenario === "credit-probe") {
           this.state = "connected";
           this.o.onReady();
@@ -146,8 +221,11 @@ if (
             });
           return;
         }
+        if (scenario === "async-early")
+          eventDispatcher.h["im.message.receive_v1"](raw);
         this.state = "connected";
         this.o.onReady();
+        if (scenario === "async-early") return;
 
         if (["drained", "health-burst-drained"].includes(scenario)) {
           let n = 0;
@@ -231,5 +309,51 @@ if (
         },
       }
     : parentPort;
-  runFeishuWsWorker({ port, sdk });
+  let byteFrames = [];
+  const observedPort =
+    gate?.length >= 16
+      ? {
+          on: (...args) => port.on(...args),
+          close: () => port.close(),
+          postMessage(encoded) {
+            const f = JSON.parse(encoded);
+            if (f.type === "canonical-event") {
+              eventSequences.add(f.seq);
+              Atomics.store(gate, 3, f.seq);
+              Atomics.add(gate, 6, 1);
+            }
+            if (
+              ["async-bytes", "async-bytes-plus"].includes(scenario) &&
+              f.type === "canonical-event"
+            ) {
+              byteFrames.push(encoded);
+              if (byteFrames.length === 3) {
+                const third = Buffer.byteLength(byteFrames[2]),
+                  max = 1024 * 1024;
+                port.postMessage(byteFrames[0].padEnd(max, " "));
+                port.postMessage(
+                  byteFrames[1].padEnd(
+                    max - third + (scenario.endsWith("plus") ? 1 : 0),
+                    " ",
+                  ),
+                );
+                port.postMessage(byteFrames[2]);
+                byteFrames = [];
+              }
+              return;
+            }
+            if (scenario === "async-future" && f.type === "canonical-event") {
+              f.seq++;
+              encoded = JSON.stringify(f);
+            }
+            if (scenario === "async-host-only-fault" && f.type === "health") {
+              f.type = "fault";
+              f.payload = { code: "callback_timeout" };
+              encoded = JSON.stringify(f);
+            }
+            port.postMessage(encoded);
+          },
+        }
+      : port;
+  runFeishuWsWorker({ port: observedPort, sdk });
 }
