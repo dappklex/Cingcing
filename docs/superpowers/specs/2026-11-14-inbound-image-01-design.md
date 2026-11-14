@@ -110,7 +110,12 @@ key；不得写 source/state/snapshot/journal/日志。服务为规范化的原�
 发明入站时的 manifest，也不接受调用者补 key。catalog 只接纳本进程亲自观察且与
 已提交入站行一致的 manifest。host-only captureReceive 在该事件提交前保存 opaque
 witness/MAC（无 key），同步 commit observer 验证随后新提交的完整 anchor；observe
-消费同一 witness。启动时已有行、任意 operator 补数据或重复旧事件没有新 witness。重复旧事件不能补建缺失 anchor。HMAC 秘钥由服务随机生成、0600 独立文件保存在私有媒体目录；不复用
+消费同一 witness。启动时已有行、任意 operator 补数据或重复旧事件没有新 witness。captureReceive 必须在
+Store 提交前同步、持久预占唯一 `(project,app,originalMessageId)`；绑定 eventId、MAC、
+完整 canonical 和不可变 routing proof。相同 pending source 恰好一个 witness，只有
+同一仍有效 proof 和完全相同事件/内容才可复用；冲突使身份立即 absorbing unavailable，
+即使两次 observe 逆序也不能发布任一版本。冲突/到期事实占用已预留 tombstone 槽，
+不被队列清空、TTL、恢复原字段或再次 capture 删除；容量满拒绝新身份。重复旧事件不能补建缺失 anchor。HMAC 秘钥由服务随机生成、0600 独立文件保存在私有媒体目录；不复用
 app secret 或 bearer token。密钥丢失时旧 manifest 不可验证，标记 unavailable，
 不静默接纳当前远端版本。摘要不用于跨项目去重或公开状态。
 
@@ -143,7 +148,11 @@ catalog tombstone；持久化失败使媒体服务 blocked。它是消息版本�
 
 ## 5. 固定本地预算与数据状态
 
-以下为拟采用的本地安全预算，不是 SDK、模型或平台能力承诺：
+以下为拟采用的本地安全预算，不是 SDK、模型或平台能力承诺。时钟依赖提供
+`now()`（当前 boot 的单调毫秒）与 `wallNow()`（仅审计时间）；每次调用验证 now
+不回退，回退/非有限数值同步封闭整个服务。witness/排队/下载/grant/lease/TTL 使用
+固定单调截止时间，重试/读取不延长。旧 boot 引用一律 quarantine，持久 wall 时间
+不赋予读取权；墙钟回退只能延后安全删除，不能恢复发布资格。
 
 | 项目 | A 版本限制 |
 | --- | --- |
@@ -152,7 +161,7 @@ catalog tombstone；持久化失败使媒体服务 blocked。它是消息版本�
 | 流 | 单项目 1、全局 2 个下载；单请求总时限 30 秒、chunk idle 5 秒；预占最坏字节配额 |
 | 解码 | 两边各 ≤8192px，像素积 ≤20,000,000；隔离子进程 256 MiB 内存预算、5 秒；拒绝截断、多帧、尾随非图数据和异常 ICC/EXIF |
 | 规范化 | 只输出重编码 PNG/JPEG，应用 EXIF 方向后去 EXIF/文本/ICC/GPS；保留原图 HMAC 私有审计，不保留原图文件 |
-| 缓存 | 全局 256 MiB、项目 64 MiB（均含临时文件和租约）；上限不能被并发预占绕过 |
+| 缓存 | 全局 256 MiB、项目 64 MiB（均含临时文件和租约）；上限不能被并发预占绕过；全局最多 4 staging 文件，阶段规则见下文 |
 | 保留 | ready 后 24 小时；读取/lease 不延长 TTL；单 lease 最长 60 秒 |
 | catalog 物理空间 | 独立 SQLite 使用 DELETE journal；主 DB ≤32 MiB（4096-byte page、max_page_count=8192）；WAL/SHM 上限均为 0（不创建）；rollback journal ≤33 MiB、key/lock/control 合计 ≤1 MiB，catalog 目录合计 ≤66 MiB |
 | catalog 内容 | 终身最多 4000 个 anchor（每项目 512），每 anchor ≤4 asset、私有规范正文/manifest ≤32768 bytes；全库 asset/job 各 ≤16000 行 |
@@ -205,14 +214,17 @@ media_tombstones(anchorId,generation,reason)  // 不随 blob 淘汰而立即丢�
 
 canonicalPartsPrivate 只含有序文本与 imageIndex/mediaRef，不含 raw key。
 catalog 含原消息正文/标识，按敏感数据处理；不投影入公共 snapshot、日志或 crash report。
-目录 0700、catalog/WAL/SHM/HMAC key/文件 0600；不能放进项目工作树、通用附件命令范围
-或 provider shell 默认可读目录。**0700 不能隔离同用户 model shell。** A 只做离线基础，
-不能宣称生产模型无法绕开工具读原缓存。任何生产消费前必须证明 provider 进程无
-原缓存/DB/key 的文件系统读权（独立 OS 身份/有效沙箱），或采用经验证的 API-only
-隔离运行环境且无宿主 shell/文件能力；“路径随机/不在 prompt”不是隔离。当前未具备
-该边界，A3 endpoint 继续未挂载。
+目录 0700、catalog/WAL/SHM/HMAC key/文件 0600；不能放进项目工作树或通用附件范围。
+**0700 不能隔离同用户任意代码。** 本期共享 OS 的可信 coding agents 得到的是
+API 层 audience/agent/session 隔离，不承诺抵御同用户 shell 直接读缓存。记录该限制，
+不把独立 OS 身份、禁用 shell 或 API-only runtime 设为普遍激活前提；只有产品以后
+承诺对同用户任意代码的强保密性时，才另行设计并验证独立沙箱。A3 按本期范围仍未挂载。
 
-写入协议：先事务 reserve job/quota；0700 同卷 staging 下 CSPRNG 名称 O_EXCL +
+A2 每个活动 job 先保留 raw+normalized 两个 staging 槽并预占字节；流写 raw，
+解码产出 normalized，**确认 raw fd 关闭并 unlink 后**才可创建 tool rendition。
+因此每 job 同时最多两个 staging 文件，全局两个 job 最多四个；未确认 raw 清理
+不得进入下一阶段，继续占槽/配额。rename 不复制文件，不另占 staging；测试覆盖
+每阶段并发与取消不确认。写入协议：先事务 reserve job/quota；0700 同卷 staging 下 CSPRNG 名称 O_EXCL +
 O_NOFOLLOW 创建 0600 文件；限额流写与 decoder；校验 fd 为普通文件/nlink=1，记录
 设备/inode并复核；fsync 文件；原子 rename 到内部随机 blobId（绝不用 key/hash 作路径）；
 fsync 目录；最后 SQLite 单事务把该 asset 标 ready 和提交 quota。rename 后 DB 失败
@@ -354,10 +366,11 @@ B 需要另行批准的 canonical multipart schema（候选 v5，不在 A 实施
 - **provider 接受语义**：当前 adapter images=false。需核实锁定版本的 turn/start
   成功是否按协议接受全部结构化输入；如果有该保证，固定 manifest/匹配响应/合成图
   E2E 足够作为候选证据链，无需虚构逐图 ACK。若无证据，保持 serialized_unconfirmed。
-- **调用者隔离**：生产路由的 immutable agent/session epoch、actual caller proof 和
-  model shell 无原缓存旁路的隔离尚未建立；A 的测试注入不等于生产可信调用者。
+- **调用者身份**：生产路由的 immutable agent/session epoch 与 actual caller proof
+  尚需接线；A 的测试注入不等于生产可信调用者。同 OS 任意代码直接读缓存不在本期
+  API 隔离承诺内；只有承诺更强保密性时才要求另立沙箱。
 
-最小 live 顺序由 root 安排：A 离线审查通过、真实取消/解码/隔离技术 gate 解决 →
+最小 live 顺序由 root 安排：A 离线审查通过、真实取消/解码技术 gate 解决 →
 核对现有用户授权下一个明确 app/owner/p2p 的合成图只读下载
 （核验限额、撤权、缓存清理，无模型调用）→ B 的 schema/authority/provider协议分别
 审查 → root 处理实际账户/scope/费用/外部效果决策后，使用新 owned p2p 视觉会话 →
@@ -366,3 +379,10 @@ session 与真实 @ gate 验收前关闭；支持一个 provider 不宣称其他
 
 最终产品状态必须分别显示“已收件、已缓存、图片输入待确认/已确认、回合完成”；
 不以网络成功、文本 ACK 或泛泛模型回答把 INBOUND-IMAGE-01 标记完成。
+
+### A1 实施运行时边界
+
+本次仅五个新文件，ensure/read 始终 CAPABILITY_UNAVAILABLE，无 grant/下载/decoder/tool。
+node:sqlite 不是所有 Node >=22 环境都可用的承诺；验证运行时为 Node v25.2.1、
+SQLite 3.51.2。catalog 打开时动态导入并实际探测内建 SQLite，不可用或不可操作
+返回固定 CAPABILITY_UNAVAILABLE；不改产品 engines 或现有 loader 兼容声明。
