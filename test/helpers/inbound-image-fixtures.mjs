@@ -51,6 +51,7 @@ export function fakeRouting(initial) {
     current = Object.freeze({ ...initial }),
     closed = false;
   const proofs = new WeakMap(),
+    callers = new WeakMap(),
     listeners = new Set();
   const bad = () => {
     throw Error("private routing failure must not escape");
@@ -65,6 +66,26 @@ export function fakeRouting(initial) {
       const v = proofs.get(p);
       if (closed || !v || v.epoch !== epoch) bad();
       return v.route;
+    },
+    newCaller(route = current) {
+      const caller = Object.freeze({});
+      callers.set(caller, { epoch, route: Object.freeze({ ...route }) });
+      return caller;
+    },
+    assertCaller(caller, proof) {
+      const actual = callers.get(caller),
+        expected = proofs.get(proof);
+      if (
+        closed ||
+        !actual ||
+        !expected ||
+        actual.epoch !== epoch ||
+        expected.epoch !== epoch ||
+        Object.keys(expected.route).some(
+          (k) => actual.route[k] !== expected.route[k],
+        )
+      )
+        bad();
     },
     subscribeInvalidated(fn) {
       listeners.add(fn);
@@ -183,6 +204,7 @@ export async function imageFixture(
     route = routing.capture();
   const catalogDirectory = join(directory, "media");
   let catalog, service, cache, download;
+  const tools = new Set();
   const extraConnections = new Map();
   const transport = pipeline ? fakeImageTransport() : null,
     decoder = pipeline ? fakeImageDecoder() : null;
@@ -223,6 +245,7 @@ export async function imageFixture(
       catalog,
       clock,
       download,
+      cache,
     });
   }
   await reopen();
@@ -248,6 +271,63 @@ export async function imageFixture(
     clock,
     get route() {
       return route;
+    },
+    get caller() {
+      return routing.newCaller(routing.assertCurrent(route));
+    },
+    newCaller(patch = {}, proof = route) {
+      return routing.newCaller({ ...routing.assertCurrent(proof), ...patch });
+    },
+    issueGrant({ refs, route: proof = route, ttlMs = 60000 } = {}) {
+      return service.issueReadGrant({
+        ...routing.assertCurrent(proof),
+        routingProof: proof,
+        mediaRefs: refs,
+        expiresAt: clock.now() + ttlMs,
+      });
+    },
+    async receiveReady(overrides = {}) {
+      const r = await f.receive(canonicalImage(overrides));
+      for (const ref of r.mediaRefs) await service.ensure({ mediaRef: ref });
+      return r;
+    },
+    async connectTool({ grant, caller = f.caller, beforePublish } = {}) {
+      const { Client } = await import(
+        "@modelcontextprotocol/sdk/client/index.js"
+      );
+      const { InMemoryTransport } = await import(
+        "@modelcontextprotocol/sdk/inMemory.js"
+      );
+      const { createInboundImageMcp, bindInboundImageTransport } = await import(
+        "../../src/inbound-image-tools.mjs"
+      );
+      const host = createInboundImageMcp({
+        service,
+        grant,
+        callerProof: caller,
+      });
+      const client = new Client({ name: "image-fixture", version: "1" });
+      const [serverTransport, clientTransport] =
+        InMemoryTransport.createLinkedPair();
+      const wrapped = bindInboundImageTransport(host.server, serverTransport, {
+        beforePublish,
+      });
+      await host.server.connect(wrapped);
+      await client.connect(clientTransport);
+      const tool = {
+        ...host,
+        client,
+        serverTransport,
+        clientTransport,
+        wrapped,
+        async close() {
+          await host.close();
+          await client.close();
+          tools.delete(tool);
+        },
+      };
+      tools.add(tool);
+      return tool;
     },
     get connection() {
       return connection;
@@ -369,6 +449,7 @@ export async function imageFixture(
     },
   };
   t.after(async () => {
+    for (const tool of tools) await tool.close();
     transport?.confirmClosed();
     decoder?.confirmClosed();
     await flushImageTasks();
