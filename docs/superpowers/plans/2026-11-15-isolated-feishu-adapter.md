@@ -11,6 +11,8 @@ composition, retaining asynchronous parent work and reusing parent REST.
 existing v2 core; compose a shared parent REST client with that real host. Main
 owns real lease/attempt/job admission through a private constructor port. Keep
 the complete Runtime callback, actual Worker proof and parent drain distinct.
+Capture a dedicated parent callback AsyncResource outside credential and Main job
+ALS at trusted construction; every later callback still admits a fresh owned job.
 
 **Tech Stack:** ESM, existing Node Worker APIs, pinned Lark SDK 1.76.0, current
 Owner/Journal/Credentials/AuthorityTracker/Store, node:test, existing esbuild.
@@ -33,6 +35,13 @@ Owner/Journal/Credentials/AuthorityTracker/Store, node:test, existing esbuild.
   Existing start/disposal defaults and ranges, REST 20s and refresh limits remain.
 - Async observer completion requires native Promise raw fulfillment **void**,
   checked in its first intrinsic observer. No thenable/raw-object assimilation.
+- Host→parent notifications and their boundary continuations enter the captured
+  clean context before use.observe. Short withValue admissions alone do not clear
+  inherited Credentials ALS; preserve its real nested-use refusal. The context is
+  neither credential permission nor a reusable Main job/receipt credit.
+- Adapter normalization accepts exact synchronous undefined for Runtime
+  health/error prepublication no-ops only, producing private native Promise<void>;
+  message synchronous undefined remains failure/no ACK. Host contract stays native.
 - IPC ACK is flow credit, not Feishu remote ACK, durable admission or a business
   receipt. Current SDK handler returns before parent persistence; keep that fact.
 - Retain original parent promises beyond timeout/abort/Worker exit. Known
@@ -147,6 +156,11 @@ node --test --test-concurrency=1 --test-name-pattern='authorization|queued|opera
 guards. **Produces:** `createFeishuWsAsyncHost` with the exact design signature;
 existing `createFeishuWsHost` and worker wire remain unchanged.
 
+The new constructor requires private `enterParentCallback<T>(invoke:()=>T):T`,
+bound to an actual Node AsyncResource captured at the clean construction point.
+It is not a public ACK/authority flag. Task 2 fixtures capture the real resource
+outside credential use; Task 5 proves the actual Main/Credentials placement.
+
 - [ ] Add actual Worker/fake-SDK cases in `test/feishu-ws-async-host.test.mjs` and
       the existing isolated fixture. Start with an event gate:
 
@@ -186,6 +200,14 @@ receipt.then = (resolve) => {
       thenable, raw object, observer-constructor getter reentry, close during callback
       invocation and microtask-before-ACK retirement. Required installed callbacks
       must return native Promise<void>; absent optional observers are explicit absence.
+- [ ] Enter the captured clean context on ALL asynchronous host→parent paths
+      before observer invocation/continuation creation: Worker message/health/event/
+      fault, error/exit/overflow, start/refresh/callback timers, native fulfillment/
+      rejection, terminal fault and disposal/drain notification. Register boundary
+      Promise observers there or bind each back; wrapping onEvent alone is not enough.
+      Cover late MessagePort events and terminal callbacks born from short admission,
+      and verify one retained notification record per invocation, no extra parent queue.
+      Do not rebind Runtime's internal awaits out of their fresh owned job.
 - [ ] Hold one canonical callback while connected health completes, so pre-ready
       incoming waiting on Runtime.serial cannot deadlock readiness. Assert max one
       event plus one observation invocation; queued encoded bytes/count include every
@@ -228,6 +250,10 @@ cannot be called by routes. Guard nonvoid/thenable results also refuse/consume.
       Worker.prototype.postMessage/Reflect.apply before checks; do not allow a fake
       method getter between final guard and post. Registry provenance includes both
       constructors and still refuses a start-admitted host claimed afterward.
+      Keep this synchronous guard/start/post IN the actual credential admission;
+      the clean callback trampoline cannot be used to escape nested credential use.
+      On dispose clear owned timers and detach owned listeners after physical
+      evidence; retain entered callback originals separately through parent drain.
 - [ ] GREEN new file, then unchanged foundation/registry commands:
 
 ```sh
@@ -266,6 +292,12 @@ node --test --test-concurrency=1 test/feishu-rest.test.mjs
       bounded policy with ownRequest around the original native invocation. Its final
       invoke closure checks a private operation dispatch-open record without getters.
       Timeout closes that dispatch state but not an already entered SDK operation.
+      ownRequest registers the owned record BEFORE invocation, invokes the captured
+      SDK function ONCE, then immediately observes its actual returned native Promise;
+      no SDK Promise exists to capture before the call. Sync throw, unsupported result
+      or unknown observation lifetime retains the documented failure/unknown record,
+      never a fabricated cleanup receipt. Test invocation count and pending lifetime
+      beyond the timeout, including each unsupported-return/throw branch.
 - [ ] Preserve existing public operation code/message formatting, 20s wait,
       UUID and target semantics, media/file/document partial receipts, and quiet SDK
       configuration. Do not add any SDK retry wrapper or alter SDK retry settings.
@@ -290,6 +322,7 @@ interface ConnectionUse {
   startWs(botId: string): Promise<void>;
   request(invoke: () => Promise<unknown>): Promise<unknown>;
   observe(invoke: () => Promise<void>): Promise<void>;
+  enterParentCallback<T>(invoke: () => T): T;
   assertCurrent(): void;
   beforeStartPost(): void;
 }
@@ -299,6 +332,9 @@ interface ConnectionUse {
       fake parent REST request gates/counters and explicit trusted fake ConnectionUse.
       This helper tests adapter mechanics, not production authority; Task 5 supplies
       actual Owner/Credentials/Tracker provenance. Never fake registry/exit evidence.
+      Its callback entry uses an actual captured AsyncResource/bound native entry,
+      not a no-op claiming clean ALS. Retain it until fixture notification jobs and
+      actual Worker sources settle; a fake ConnectionUse is not Task 5 evidence.
 - [ ] RED new tests:
 
 ```sh
@@ -314,13 +350,20 @@ node --test --test-concurrency=1 test/feishu-isolated.test.mjs
       Client, arbitrary property traversal or prototype method enumeration. The
       read facade requires the exact still-live private call context; delayed/direct
       get/list without it refuses before dispatch.
-- [ ] Normalize captured Runtime results in their FIRST native fulfillment
-      observer: message own-data status received/duplicate/ignored → private void;
+- [ ] Enter the clean context before use.observe and normalize captured Runtime
+      results there. Message requires a native Promise; in its FIRST intrinsic
+      fulfillment observer, own-data status received/duplicate/ignored → private void;
       exact `{status:"unsupported",messageId}` with a well-formed nonempty <=512-byte
       ID → private void for existing recorded unsupported media (no Agent/download);
-      message undefined, unsupported objects and rejections → failure/no ACK;
-      health/error raw void → private void. Do not await/resolve a raw result before
-      validation, and do not treat a status DTO as persistence authority.
+      message synchronous undefined, native raw undefined, unsupported objects and
+      rejections → failure/no ACK. Health/error exact synchronous undefined (real
+      prepublication no-op) → NEW private native Promise<void>; for returned native
+      Promises validate original raw undefined inside the first intrinsic callback
+      before resolving that wrapper. Do not await/resolve raw values first or treat
+      status DTOs as persistence authority. Test BOTH health/error sync-void positives
+      and native-void positives; reject null/Boolean/custom object/custom thenable,
+      native rejection and mutable nonvoid native receipts with thenCalls === 0.
+      Host always receives native void; synchronous void is not accepted by its core.
 - [ ] Tests: actual worker canonical text/media/null sender IDs/metadata projection
       match shared parser; foreign source/generation rejected; no business REST method
       in worker commands and no parent SDK WSClient constructed. Send/text/media/doc
@@ -360,6 +403,18 @@ node --test --test-concurrency=1 test/plugin-isolated-adapter.test.mjs
       main captures original authority proof from the actual project/attempt before
       construction. Create pair synchronously without secret/network, track actual
       wsHost, bind exact pair privately, and reject any unbound start.
+- [ ] At trusted Main composition construction BEFORE any credential queue/use,
+      prepareRest/start admission or owned run/finalization, capture the dedicated
+      parent callback AsyncResource. Exit Main's own context/mutation ALS for capture
+      so factory/startup receipts cannot be inherited; do not disable/exit Credentials
+      ALS or claim triggerAsyncId:0 cleans it. Capture native runInAsyncScope and
+      Reflect.apply into private bound enterParentCallback, with no later replaceable
+      property lookup. Pass only to the exact adapter/host, never route/options.
+      Enter it for all host notifications/boundary observers and async Main drain
+      hooks, including close reentered synchronously inside credential admission;
+      initial local fencing remains synchronous. Each callback creates its own actual
+      owned job/guards BEFORE its first await; context alone grants no admission,
+      receipt credit or cleanup proof. Preserve fresh handler's internal job context.
 - [ ] Import/re-export createIsolatedFeishuAdapter as a named main export so the
       packaged main contains this parent code. Trusted tests explicitly supply that
       function as atomic config.connectionFactory; default activation never selects
@@ -374,6 +429,9 @@ node --test --test-concurrency=1 test/plugin-isolated-adapter.test.mjs
       beforeStartPost checks main admission/Owner, Credentials current, LAST passive
       Runtime attempt and the private admitted start record; host then rechecks local
       state before actual native post. No caller's project/scope/start Boolean works.
+      start and beforeStartPost stay synchronous INSIDE withValue, never enter the
+      clean callback context. Awaiting readiness outside the queue is necessary but
+      insufficient: Worker/MessagePort created there still inherit credential ALS.
 - [ ] Main request bridge registers the original SDK job before invoking it.
       Short withValue admission invokes it and returns void immediately,
       then metadata completion and HTTP completion remain distinct. If post-admission
@@ -383,10 +441,18 @@ node --test --test-concurrency=1 test/plugin-isolated-adapter.test.mjs
       Unsupported return/observer failure after actual SDK invocation retains an
       unknown request and blocks Owner release, rather than resolving a fake void;
       test a real pending native request and an unsupported fake SDK return separately.
-- [ ] Add the real queue-cycle control: emit an early canonical message waiting
+- [ ] Add the real queue-cycle AND inherited-ALS controls with actual Runtime,
+      actual Credentials/Store/Tracker/Owner and actual Worker/fake SDK (not mocked
+      Runtime callbacks or fake verify): emit an early canonical message waiting
       for Runtime.serial, then connected health whose observe verifies the same
       credential lease. Health and readiness must complete without releasing fake
-      permissions or holding the namespace queue across readiness. Pause/close at
+      permissions or holding the namespace queue across readiness. After the SHORT
+      withValue callback has returned, separately deliver health, canonical and a
+      terminal fault: all must enter use.observe without a nested-queue refusal,
+      own their actual jobs and preserve ACK/failure behavior. RED reproduces the
+      inherited executing.getStore()===group refusal without clean entry. A genuine
+      synchronous nested credential get/verify/withValue inside admission MUST still
+      refuse; no public flag or observer trampoline may authorize it. Pause/close at
       each short-admission boundary still prevents a late initial credential post.
 - [ ] Main observe bridge owns the full promise before verify's first await,
       verifies then guards before captured callback, and lets normalization produce
@@ -394,6 +460,9 @@ node --test --test-concurrency=1 test/plugin-isolated-adapter.test.mjs
       generic run wrappers: normalization must inspect the raw native fulfillment
       before any owner-job resolver sees it. Test the mutable receipt through this
       real main→adapter path, not just the host in isolation.
+      Add actual Runtime prepublication onHealth/onError synchronous-undefined
+      positives and message synchronous-undefined negative; native/raw/custom return
+      negatives must retain rejection/no-ACK behavior without invoking receipt.then.
       Register main's committed-authority retirement observer after
       Tracker and Runtime committed observers; faults retire all scopes and block
       shutdown rather than being swallowed by Store listener handling.
@@ -414,6 +483,24 @@ node --test --test-concurrency=1 test/plugin-isolated-adapter.test.mjs
       Main only releases the private lease after actual host evidence and its connect
       job settlement, while actual callback/REST jobs remain retained through Owner
       drain. No public port, scope or raw secret is returned.
+- [ ] Retain the clean AsyncResource in Main, with no raw destroy/close export.
+      Shutdown fences new business notifications synchronously; already-owned
+      callbacks and cleanup retain clean entry until original promises and all owned
+      notification jobs settle, actual WS exit AND terminate are confirmed, and host
+      timers/listeners are cleared/detached. Unknown cleanup/native lifetime retains
+      both resource and Owner. After the last clean readiness/drain entry has returned
+      and all sources are quiescent, mark entry closed and captured emitDestroy ONCE,
+      before Owner listener release. emitDestroy itself proves no cessation; late
+      entries refuse and never resurrect it. Known unused construction can dispose
+      only with zero admitted sources/jobs. Do not await disposal of this context
+      from inside the last callback it must join; finish in outer Owner assembly.
+      Test close/microtask reentry and pending terminal notification: listener remains
+      held until actual notification settlement; no callback/new write after release.
+      Complete the startup job first, then deliver a later callback: it must have a
+      distinct live job, no old startup receipt/mutation credit. A paused stale
+      callback makes zero new writes; an actually admitted send's exact receipt still
+      finalizes under its own retained credit. Inspect trusted internal fixture
+      counters only; never export job/context/receipt capabilities to routes.
 - [ ] Matrix: owner/authority/app/group/binding/credential ABA or actual attempt
       change at factory→connect, identity await, workerFactory reentry, pre-start post,
       observer installation, queued input/command and pre-ACK microtask; expect zero

@@ -25,6 +25,7 @@ Relevant current sources:
 | `src/feishu-ws-worker.mjs`, dispatcher                                                        | Parses with the shared canonical parser, posts a v2 event, then returns `{}` to the SDK immediately. Parent IPC ACK currently releases stored sequence credit only.                                                                                |
 | `src/runtime.mjs`, `connectNow/onMessage/incoming/flush`                                      | Actual callbacks are asynchronous. A normal text message has a Store admission transaction, then awaits `flush()`, which can process queued work across projects, including Agent delivery and outbound work. Commands/media have their own paths. |
 | `src/main.mjs`, atomic `connectionFactory`                                                    | Current lease is captured/used during factory creation and released before the later `connection.connect()`: insufficient for actual WS start.                                                                                                     |
+| `src/transport-credentials.mjs`, private `queue/executing.run`                                | Credential admissions run under namespace ALS. Async resources created there inherit it after the short callback returns; queue reentry still correctly refuses. Later parent callbacks need an independently captured clean context.              |
 | `src/feishu.mjs`                                                                              | Quiet parent Client and REST payload/error/timeout logic are mixed with in-process WS lifecycle; reuse the REST implementation rather than inherit that WS class.                                                                                  |
 | installed SDK `lib/index.js`, `EventDispatcher.invokeWithHandle` / `WSClient.handleEventData` | SDK awaits its registered handler and then constructs its remote reply. Our current worker handler returns before parent processing. No SDK private field or logger prose is authority.                                                            |
 
@@ -58,6 +59,7 @@ private protocol/lifetime core and `registryHosts` WeakMap:
 createFeishuWsAsyncHost({
   runId, generation,
   onEvent, onHealth?, onFault?,              // supplied functions return native Promise<void>
+  enterParentCallback,                      // private captured clean AsyncResource entry
   beforeStartPost, beforeAcknowledge,        // trusted synchronous guards, return void
   callbackTimeoutMs = 60000,                 // integer 5..60000
   workerFactory?, startTimeoutMs?, disposalTimeoutMs?
@@ -140,8 +142,9 @@ semantics. Add `getBotIdentity():Promise<{botId:string}>`, using the current fix
 Do not invent an app_id response field: bind the Client to the current expected
 app/credential and derive botId only from that identity result.
 
-A constructor-only `ownRequest(invoke)` port retains the **underlying SDK
-Promise before invocation**, independently of the existing timeout race. A
+A constructor-only `ownRequest(invoke)` port registers an owned request record
+**before calling the SDK**, invokes it exactly once, then immediately observes
+the actual returned native Promise, independently of the existing timeout race. A
 timeout does not authorize retry or release ownership. Capture each SDK method,
 receiver and validated plain args before its final admission guard; no late
 getter may revoke authority and still dispatch. WS SDK discovery/handshake HTTP
@@ -221,10 +224,69 @@ interface ConnectionUse {
   startWs(botId: string): Promise<void>;
   request(invoke: () => Promise<unknown>): Promise<unknown>;
   observe(invoke: () => Promise<void>): Promise<void>;
+  enterParentCallback<T>(invoke: () => T): T;
   assertCurrent(): void;
   beforeStartPost(): void;
 }
 ```
+
+### Required clean parent callback execution context
+
+Short credential admissions alone do not isolate async execution context.
+Credentials queues run under their private `executing.run(group, ...)`; a Worker,
+MessagePort, timer or Promise observer created there can inherit that store even
+after the callback returns. Later `use.observe → credentials.verify` would then
+correctly reject it as a nested credential use. Do not weaken that queue policy.
+
+Capture one dedicated parent-callback `AsyncResource` at trusted Main composition
+construction, **before any credential queue/use or prepareRest/start admission**
+and before Main's owned run/finalization contexts. This is a required placement
+in the trusted constructor, not a caller assertion or runtime option. Main must
+clear its own job/mutation ALS while capturing, so no factory/startup receipt
+credit is inherited. These exits clear only Main's contexts: they do not clear
+Credentials ALS, and moving capture inside withValue is invalid. Merely setting
+triggerAsyncId to zero is not a clean-context proof.
+
+Capture the real Node AsyncResource.prototype.runInAsyncScope and Reflect.apply
+once; enterParentCallback is a private bound closure over that actual resource,
+with no later method/property substitution. Main passes it only to its adapter/
+async host. No route accepts it, and it is not a credential bypass or authority.
+
+All async host→parent entry paths explicitly enter this context **before**
+receive/observer invocation or creating their completion continuations: Worker
+message/health/canonical/fault, error/exit, output-overflow notification,
+start/refresh/callback timers, native fulfillment/rejection observers and terminal
+failure/disposal/drain notification paths. Register Promise continuations inside
+that context or bind them back to it. A raw MessagePort event born in credential
+admission must not carry its inherited store through to use.observe or a later
+notification. Main's async shutdown/drain ports also enter the clean context if
+close was synchronously requested inside a credential admission. Initial local
+fencing remains synchronous. **Do not move host.start, initial secret post or
+beforeStartPost into this trampoline**: that synchronous guard remains inside the
+actual credential admission at start/post. A true nested credential call still
+refuses; arbitrary nested work cannot request entry to escape the queue.
+
+The corrected call order is `clean entry → use.observe → fresh owned job and
+guards → normalize(original Runtime callback)`. Every callback registers its own
+actual Main job before its first await; the captured context carries no reusable
+job or mutation credit. Runtime's internal continuations retain that **fresh**
+job, including legitimate admitted receipt finalization; do not wipe their job
+context on each internal await. Only host/notification boundary continuations
+are rebound, so a completed startup job can never authorize later writes.
+
+Main owns the AsyncResource strongly and exposes no raw emitDestroy/close port.
+On shutdown, fence new notifications, keep clean entry available only for
+already-owned callbacks/cleanup, join their original promises and all Main jobs,
+confirm actual WS exits/termination, clear host timers and detach its owned
+listeners. Unknown/pending notifications retain the context and Owner. After the
+final readiness hook has returned from its last clean entry and all those sources
+are quiescent, Main marks the context closed and calls captured emitDestroy once,
+before Owner releases listeners. emitDestroy does not stop JS or prove cleanup.
+The outer Owner assembly performs destruction after the last entry unwinds;
+no callback/drain hook waits for a context-join that includes itself.
+Late captured entries refuse before invoking callbacks; no context resurrection.
+A known unused-construction failure may destroy it only with zero admitted
+notifications/sources. This lifecycle adds no public scope or Credentials API.
 
 `prepareRest` captures a real Credentials lease using the **original** authority
 proof (no recapture after ABA), then uses existing `withValue` for one synchronous
@@ -243,7 +305,9 @@ before resolving private void. Never hold withValue across readiness: its async
 health observer needs the same credential queue, and a canonical callback may
 also be waiting behind Runtime.serial's connect. A failed post-admission check
 fences/disposes the exact host while keeping its actual startup/job references;
-it never forgets an already attempted start or retries it.
+it never forgets an already attempted start or retries it. Waiting outside the
+queue addresses the queue cycle only; the clean callback context above is also
+mandatory to avoid inherited-ALS nested-use rejection.
 
 `assertCurrent` has finite order: existing main Owner/gate checks, corrected
 Credentials.assertCurrent (including its final passive shared-authority check),
@@ -289,19 +353,25 @@ adds reconnects to unrelated explicit workflows. This availability limit must
 remain visible while the composition is offline, not disguised as supervision.
 Pass captured original Runtime functions to the normalizer, **not** the current
 generic `run(callback)` wrappers that could resolve/assimilate a raw result first.
-The order is `use.observe(() => normalize(originalCallback, value))`: actual
+The order inside clean entry is `use.observe(() => normalize(originalCallback, value))`: actual
 ownership is registered first and only normalized native void reaches its job
 resolver. Synchronous guard ports accept primitive void only; a truthy/async
 guard result is refusal, not authority.
 
-Normalizers for the captured actual Runtime callbacks run inside the first
-native fulfillment observer: message accepts only a plain own-data `{status}`
+Normalizers return a private native Promise<void> in every accepted case. For
+health/error, exact **synchronous undefined** (the actual prepublication guard
+no-op) is accepted and explicitly resolves that new native Promise with void.
+If the callback returns a native Promise, inspect its original raw fulfillment
+inside the first intrinsic observer: health/error require raw undefined. Never
+await/resolve an arbitrary raw value first. Message requires a native Promise;
+its raw result accepts only a plain own-data `{status}`
 with received/duplicate/ignored, or exact `{status:"unsupported",messageId}` with
 a well-formed nonempty ID at most 512 UTF-8 bytes, and resolves private void.
 The latter is existing incomingMedia's recorded unsupported notice, not delivery
 or image capability; preserve its current no-download/no-Agent behavior.
-Health/error accept
-raw void (including existing prepublication guard no-op). No JSON status is an
+Message synchronous undefined remains failure/no ACK, as do unsupported sync
+objects. Health/error null, booleans, custom objects/thenables, native nonvoid or
+rejecting results refuse; none are equivalent to void. No JSON status is an
 authority/persistence receipt. Message handler's caught failure currently returns
 void after diagnostics: it is **not** message success in this mode and fails
 without ACK. Native rejection/unsupported raw objects cannot be assimilated into
