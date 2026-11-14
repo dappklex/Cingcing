@@ -67,11 +67,14 @@ async function bounded(p) {
     clearTimeout(timer);
   }
 }
-async function domainAt(base, actual = "state") {
+async function domainAt(base, actual = "state", onCheck = () => {}) {
   const p = token(),
     m = token();
   const resolver = createOwnerDomainResolver({
-    verifyPlatformEvidence: (e) => e === p,
+    verifyPlatformEvidence: (e) => {
+      onCheck();
+      return e === p;
+    },
     verifyMigrationEvidence: (e) => e === m,
   });
   const domain = await resolver.resolveOwnerDomain({
@@ -90,12 +93,13 @@ async function domainAt(base, actual = "state") {
 async function fixture(t) {
   const base = await fs.mkdtemp(join(tmpdir(), "credential-journal-"));
   const owners = [];
-  let journal;
+  let journal,
+    onCheck = () => {};
   t.after(async () => {
     for (const owner of owners) await owner.close();
     await fs.rm(base, { force: true, recursive: true });
   });
-  const input = await domainAt(base);
+  const input = await domainAt(base, "state", () => onCheck());
   const acquire = async (info = input) => {
     const shutdown = hooks();
     shutdown.drainOwnedWork = async () => {
@@ -130,6 +134,9 @@ async function fixture(t) {
     ...input,
     owner,
     args,
+    onCheck(fn) {
+      onCheck = fn;
+    },
     make,
     acquire,
     path: join(input.domain.namespaceRoot, "credential-intents.json"),
@@ -831,6 +838,84 @@ test("unknown preparation errors are sanitized without claiming a failed durable
   assert.equal(r.result, "journal_unavailable");
   assert.equal(r.private, false);
   assert.equal(r.usable, "SUCCEEDED");
+  p.child.send({ exit: true });
+  await bounded(p.exited);
+});
+
+test("qualification callback sealing is rechecked before assertUsable grants admission", async (t) => {
+  const f = await fixture(t),
+    j = f.make();
+  await j.read();
+  f.onCheck(() => j.seal());
+  assert.throws(() => j.assertUsable(), error("journal_sealed"));
+  f.onCheck(() => {});
+  await assert.rejects(j.begin("other"), error("journal_sealed"));
+  await j.drain();
+});
+test("qualification callback local seal keeps priority when owner admission also drains", async (t) => {
+  const f = await fixture(t),
+    j = f.make();
+  await j.read();
+  f.onCheck(() => {
+    j.seal();
+    f.owner.beginDrain();
+  });
+  assert.throws(() => j.assertUsable(), error("journal_sealed"));
+  f.onCheck(() => {});
+});
+test("final begin publication seal publishes no Intent and latches before drain/release", async (t) => {
+  const p = await peer(t, { kind: "qualification-seal" }),
+    r = await p.next();
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.result, "journal_durability_unconfirmed");
+  assert.equal(r.published, false);
+  assert.equal(r.after, "journal_durability_unconfirmed");
+  assert.equal(r.ownerClose, "owner_cleanup_unconfirmed");
+  const info = await domainAt(p.base);
+  await assert.rejects(
+    acquirePluginOwner({ ...info, shutdown: hooks() }),
+    error("owner_busy"),
+  );
+  p.child.send({ exit: true });
+  await bounded(p.exited);
+});
+test("unknown physical read close retains real FD, fences every wrapper and prevents listener release", async (t) => {
+  const p = await peer(t, { kind: "read-close-fault" }),
+    r = await p.next();
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.result, "journal_durability_unconfirmed");
+  assert.equal(r.stage, "read_close");
+  assert.equal(r.openBefore, true);
+  assert.equal(r.openAfter, true);
+  assert.equal(r.statAfter, "open");
+  assert.equal(r.closeCalls, 1);
+  assert.equal(r.opens, 1);
+  assert.ok(r.refusals.every((c) => c === "journal_durability_unconfirmed"));
+  assert.equal(r.ownerClose, "owner_cleanup_unconfirmed");
+  assert.equal(r.admission, "journal_durability_unconfirmed");
+  assert.equal(r.private, false);
+  const info = await domainAt(p.base);
+  await assert.rejects(
+    acquirePluginOwner({ ...info, shutdown: hooks() }),
+    error("owner_busy"),
+  );
+  p.child.send({ exit: true });
+  await bounded(p.exited);
+});
+test("successful read close then qualification seal is not reported as an unknown FD close", async (t) => {
+  const p = await peer(t, { kind: "read-close-success-seal" }),
+    r = await p.next();
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.result, "journal_sealed");
+  assert.equal(r.openAfter, false);
+  assert.equal(r.statAfter, "EBADF");
+  assert.equal(r.closeCalls, 1);
+  assert.equal(r.stage, null);
+  assert.equal(r.drain, "SUCCEEDED");
+  assert.equal(r.ownerClose, "SUCCEEDED");
+  const info = await domainAt(p.base),
+    owner = await acquirePluginOwner({ ...info, shutdown: hooks() });
+  await owner.close();
   p.child.send({ exit: true });
   await bounded(p.exited);
 });
