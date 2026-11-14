@@ -503,3 +503,38 @@ test("Runtime caught handler rejection retains distinct sanitized ingress phase"
     "handler_failed",
   );
 });
+
+test("actual SDK sender metadata is discarded without changing canonical identity or diagnostics", async (t) => {
+  const sdk = fakeSdk();
+  sdk.EventDispatcher = actual.EventDispatcher;
+  const events = [];
+  const c = new FeishuConnection({
+    appId: "fake",
+    appSecret: "fake-secret",
+    sdk,
+    onMessage: (e) => events.push(e),
+  });
+  t.after(() => c.close());
+  await c.connect();
+  await c.ws.dispatcher.invoke(sdkEnvelope(diagnosticRaw()), {
+    needCheck: false,
+  });
+  await turn();
+  const enriched = diagnosticRaw();
+  Object.assign(enriched.sender, {
+    actorId: "PRIVATE_OTHER",
+    senderType: "app",
+    source: "PRIVATE_SOURCE",
+    metadata: { resource: "PRIVATE_RESOURCE" },
+  });
+  await c.ws.dispatcher.invoke(sdkEnvelope(enriched), { needCheck: false });
+  await turn();
+  assert.equal(events.length, 2);
+  assert.deepEqual(events[1], events[0]);
+  const d = c.getHealthSnapshot().ingressDiagnostics;
+  assert.equal(d.counters.message.parsed, 2);
+  assert.equal(d.counters.message.parse_rejected, 0);
+  assert.equal(JSON.stringify(d).includes("PRIVATE"), false);
+  assert.equal(JSON.stringify([events, d]).includes("PRIVATE_OTHER"), false);
+  assert.equal(JSON.stringify([events, d]).includes("PRIVATE_RESOURCE"), false);
+});
