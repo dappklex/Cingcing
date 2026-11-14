@@ -159,7 +159,7 @@ catalog tombstone；持久化失败使媒体服务 blocked。它是消息版本�
 | 输入格式 | 静态 PNG/JPEG；拒绝 GIF/APNG/WebP/HEIC/SVG/PDF/文件伪装，保留 unsupported 事实 |
 | 图数/原始字节 | 每消息最多 4 图；每图 10,000,000 bytes；消息总量 20,000,000 bytes |
 | 流 | 单项目 1、全局 2 个下载；单请求总时限 30 秒、chunk idle 5 秒；预占最坏字节配额 |
-| 解码 | 两边各 ≤8192px，像素积 ≤20,000,000；隔离子进程 256 MiB 内存预算、5 秒；拒绝截断、多帧、尾随非图数据和异常 ICC/EXIF |
+| 解码 | 两边各 ≤8192px，像素积 ≤20,000,000；子进程 5 秒墙钟截止；拟议受控工作内存 arena 268435456 bytes（含全部工作缓冲、分配器元数据/对齐），不是整进程 VM/RSS 上限，固定基线另审；真实 decoder 仍 unavailable；拒绝截断、多帧、尾随非图数据和异常 ICC/EXIF |
 | 规范化 | 只输出重编码 PNG/JPEG，应用 EXIF 方向后去 EXIF/文本/ICC/GPS；保留原图 HMAC 私有审计，不保留原图文件 |
 | 缓存 | 全局 256 MiB、项目 64 MiB（均含临时文件和租约）；上限不能被并发预占绕过；全局最多 4 staging 文件，阶段规则见下文 |
 | 保留 | ready 后 24 小时；读取/lease 不延长 TTL；单 lease 最长 60 秒 |
@@ -347,11 +347,17 @@ B 需要另行批准的 canonical multipart schema（候选 v5，不在 A 实施
 
 ## 10. 真正阻塞项与最小 live gates
 
-- **解码器/隔离**：当前 package.json 无完整图像 decoder。须选定固定版本且可在
-  macOS/Windows 实际约束内存/CPU 的实现；普通 Node child 的 V8 heap limit 不约束
-  native decoder 分配。不能以签名检测或“开了子进程”声称满足 256 MiB 预算。
-  未审查可行的进程/OS 限额方案前，A 可提交 store/downloader mock 基础但不启用
-  不可信图片解码下载。这是依赖与隔离的真实缺口。
+- **解码器/内存合同修正（待 root 独立审查）**：
+  [已复审的合成实验](../reports/2026-11-15-image-resource-limit-qualification.md)
+  在 macOS27.0 build26A428 上对最小 native/ImageIO 两条路径精确设定 256 MiB
+  RLIMIT_AS 均得到 EINVAL(22)；不能承诺整进程 VM/RSS 硬限额，也不能加 baseline
+  后提高预算。普通 Node heap/Worker 限额及 WASM guest memory 也不证明 host 总内存。
+  [新内存合同提案](2026-11-15-native-image-memory-contract.md) 选择审计可闭合的
+  268435456-byte 固定工作 arena，并单列固定、输入无关的进程基线；不是 baseline+256
+  的总额承诺，也不证明原生内存破坏隔离。下一步只提议无依赖 allocator 合成实验，
+  不是 codec 实现；全部 codec/init/JPEG backend 分配闭合、基线及 hostile-byte 验证
+  经审查前，真实 decoder/不可信图片解码仍不可用。5 秒截止后仍须实际 child exit
+  与管道/fd close 才能释放；CPU 耗尽执行证据尚未建立。A 的 fake 基础不改变这些门禁。
 - **可取消 SDK 传输**：现有方法不接受 signal，需上述固定路径 HttpInstance 契约
   和故障测试，不能仅增加超时常数。凭证/重定向策略的校验在该边界实施。
 - **平台读取授权**：需对将使用的 app 逐一核准官方当前 API Explorer 最小只读
