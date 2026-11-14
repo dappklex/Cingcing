@@ -8,6 +8,12 @@ import {
   controlError,
 } from "./context-protocol.mjs";
 
+// After attempting send, absent trustworthy receipt is never retry permission.
+const transportError = (message, outcome = "outcome_unknown") =>
+  Object.assign(new Error(message), {
+    code: "context_control_failed",
+    outcome,
+  });
 export async function startContextProcess({
   databasePath,
   nodeExecutable = process.execPath,
@@ -41,7 +47,7 @@ export async function startContextProcess({
       timers.push(
         setTimeout(() => {
           child.removeListener("exit", done);
-          reject(new Error("Context service termination unconfirmed"));
+          reject(transportError("Context service termination unconfirmed"));
         }, 6000),
       );
     });
@@ -51,7 +57,7 @@ export async function startContextProcess({
     for (const { reject, timer } of pending.values()) {
       clearTimeout(timer);
       reject(
-        new Error(
+        transportError(
           "Context service unavailable; mutation outcome may be uncertain",
         ),
       );
@@ -73,10 +79,20 @@ export async function startContextProcess({
       ) ||
       Object.hasOwn(message, "error") === Object.hasOwn(message, "result")
     )
-      item.reject(controlError());
+      item.reject(controlError("context_control_failed", "outcome_unknown"));
     else if (Object.hasOwn(message, "error")) {
       const e = publicControlError(message.error);
-      item.reject(controlError(e.code, e.outcome));
+      const receipt = message.error;
+      if (
+        !receipt ||
+        typeof receipt !== "object" ||
+        Array.isArray(receipt) ||
+        Object.keys(receipt).some((k) => !["code", "outcome"].includes(k)) ||
+        receipt.code !== e.code ||
+        !["not_submitted", "outcome_unknown"].includes(receipt.outcome)
+      )
+        item.reject(controlError("context_control_failed", "outcome_unknown"));
+      else item.reject(controlError(e.code, e.outcome));
     } else item.resolve(message.result);
   });
   function control(action, args = {}) {
@@ -86,30 +102,39 @@ export async function startContextProcess({
       return Promise.reject(e);
     }
     if (stopped || !child.connected)
-      return Promise.reject(new Error("Context service unavailable"));
+      return Promise.reject(
+        transportError("Context service unavailable", "not_submitted"),
+      );
     if (pending.size >= 100)
-      return Promise.reject(new Error("Context control queue full"));
+      return Promise.reject(
+        transportError("Context control queue full", "not_submitted"),
+      );
     return new Promise((resolve, reject) => {
       const id = randomUUID();
       const timer = setTimeout(() => {
         pending.delete(id);
         reject(
-          new Error(
+          transportError(
             "Context control timeout; mutation outcome may be uncertain",
           ),
         );
       }, 10000);
       pending.set(id, { resolve, reject, timer });
-      child.send({ id, action, args }, (error) => {
-        if (error) {
-          const p = pending.get(id);
-          if (p) {
-            clearTimeout(timer);
-            pending.delete(id);
-            reject(new Error("Context control transport lost"));
-          }
+      const sendFailed = () => {
+        const p = pending.get(id);
+        if (p) {
+          clearTimeout(timer);
+          pending.delete(id);
+          p.reject(transportError("Context control transport lost"));
         }
-      });
+      };
+      try {
+        child.send({ id, action, args }, (error) => {
+          if (error) sendFailed();
+        });
+      } catch {
+        sendFailed();
+      }
     });
   }
   let endpoint;
