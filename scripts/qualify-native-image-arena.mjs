@@ -402,6 +402,9 @@ function receipt(entry, result, sourceSha256, binarySha256) {
       )
     : null;
   const checks = fs.filter((f) => f.event === 3).map((f) => f.values);
+  const output = result.raw.output4 ?? Buffer.alloc(0);
+  let checksum = 0;
+  for (const byte of output) checksum = (checksum + byte) >>> 0;
   let code = result.status
     ? ["WALL_TIMEOUT", "OUTPUT_LIMIT", "INVALID_FRAME"].includes(result.status)
       ? result.status
@@ -410,6 +413,17 @@ function receipt(entry, result, sourceSha256, binarySha256) {
   if (!result.status) {
     const emptyMapFailure =
       final?.[0] === 1 && !stat && !close && !fs.some((f) => f.event === 1);
+    // close returns only the logical result or an unmap failure. A final
+    // receipt cannot contradict that result, even after confirmed child exit.
+    const coherentClose =
+      close &&
+      [0, 7, 8].includes(close[0]) &&
+      (close[3] === close[0] || close[3] === 9) &&
+      (close[0] !== 0 || close[1] === 0) &&
+      (close[0] !== 8 || close[1] > 0) &&
+      (close[3] === 0
+        ? [0, 2, 3, 4, 5, 7, 10].includes(final?.[0])
+        : final?.[0] === close[3]);
     const complete =
       fs.filter((f) => f.event === 5).length === 1 &&
       checks.filter((v) => v[0] === 1 && v[1] === 1).length === 1 &&
@@ -422,31 +436,27 @@ function receipt(entry, result, sourceSha256, binarySha256) {
             fs.findIndex((f) => f.event === 4) &&
           close[1] === stat[1] &&
           close[2] === stat[2] &&
+          coherentClose &&
           (!stat[1] || close[0] === 7 || close[0] === 8)));
     if (!complete) code = "INVALID_FRAME";
     else if (checks.some((v) => v[1] === 0)) code = "CHILD_FAILED";
     else if (close?.[3] === 9) code = codes[9];
     else if (close?.[0] === 7 || close?.[3] === 7) code = codes[7];
     else if (close?.[0] === 8 || close?.[3] === 8) code = codes[8];
+    // Every completed transcript declares its actual output, including
+    // expected negatives and injected early failures. Only the normal I/O
+    // case emits bytes; overflow is already fenced by capture's byte limit.
+    const normalIo =
+      entry.mode === 13 && entry.variant === "0" && final?.[0] === 0;
     if (
-      entry.mode === 13 &&
-      code === "ARENA_OK" &&
-      (result.inputError || result.raw.output4.length !== 32768)
-    )
-      code = "CHILD_FAILED";
-  }
-  const output = result.raw.output4 ?? Buffer.alloc(0);
-  let checksum = 0;
-  for (const byte of output) checksum = (checksum + byte) >>> 0;
-  if (
-    !result.status &&
-    entry.mode === 13 &&
-    code === "ARENA_OK" &&
-    (final?.[1] !== output.length ||
+      final?.[1] !== output.length ||
       final?.[2] !== checksum ||
-      checksum !== 4177920)
-  )
-    code = "CHILD_FAILED";
+      output.length !== (normalIo ? 32768 : 0) ||
+      (normalIo && (checksum !== 4177920 || result.inputError)) ||
+      (entry.mode === 17 && entry.variant === "0")
+    )
+      code = "INVALID_FRAME";
+  }
   const resize = fs.find((f) => f.event === 1 && f.values[0] === 2)?.values[2];
   return {
     version: 1,

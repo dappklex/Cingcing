@@ -136,3 +136,216 @@ test("discarded busy/cleanup rejections cannot cause an unhandled exit with an o
     process.removeListener("unhandledRejection", listener);
   }
 });
+
+// Test-only export copy: capture/receipt bodies are copied byte-for-byte, never
+// replaced or stubbed. No arbitrary spawn port is added to the manual controller.
+async function protocolFixture(t) {
+  const fs = await import("node:fs/promises");
+  const { pathToFileURL } = await import("node:url");
+  const dir = await fs.mkdtemp("/private/tmp/cingcing-arena-receipt-tests-");
+  await fs.chmod(dir, 0o700);
+  const source = await fs.readFile(
+    new URL("../qualify-native-image-arena.mjs", import.meta.url),
+    "utf8",
+  );
+  const copy = dir + "/captured-controller.mjs";
+  await fs.writeFile(
+    copy,
+    source + "\nexport { capture as testCapture, receipt as testReceipt };\n",
+    { mode: 0o600 },
+  );
+  const module = await import(pathToFileURL(copy));
+  let unconfirmed = false,
+    index = 0;
+  t.after(async () => {
+    assert.equal(unconfirmed, false, "unknown cleanup retains private fixture");
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  return async function run({
+    name = "exact-fit",
+    logical = 0,
+    returned = 0,
+    final = 0,
+    live = 0,
+    bytes = 0,
+    declared = bytes,
+    checksum = bytes === 1 ? 7 : 0,
+  }) {
+    const entry = module.ARENA_CASES.find((c) => c.name === name);
+    assert.ok(entry);
+    const frames = [
+      { v: 1, caseId: entry.id, event: 3, values: [1, 1] },
+      {
+        v: 1,
+        caseId: entry.id,
+        event: 2,
+        values: [
+          268435456,
+          live,
+          live ? 64 : 0,
+          live ? 128 : 0,
+          268435328 - (live ? 128 : 0),
+          128,
+          1,
+          0,
+        ],
+      },
+      {
+        v: 1,
+        caseId: entry.id,
+        event: 4,
+        values: [logical, live, live ? 64 : 0, returned],
+      },
+      { v: 1, caseId: entry.id, event: 5, values: [final, declared, checksum] },
+    ];
+    // Fixed-size synthetic payload only. No caller paths/commands/images/secrets.
+    assert.ok([0, 1, 32768].includes(bytes));
+    const program = `import {writeSync,closeSync} from 'node:fs';const frames=${JSON.stringify(frames)};const b=Buffer.alloc(${bytes});for(let i=0;i<b.length;i++)b[i]=b.length===1?7:i&255;if(b.length)writeSync(4,b);for(const f of frames)writeSync(1,JSON.stringify(f)+'\\n');closeSync(3);closeSync(4);`;
+    let captured;
+    try {
+      captured = await module.testCapture(
+        process.execPath,
+        ["--input-type=module", "-e", program],
+        {
+          native: true,
+          entry,
+          directory: dir,
+          label: "fixed-" + index++,
+          inputBytes: 0,
+        },
+      );
+    } catch (e) {
+      unconfirmed = true;
+      throw e;
+    }
+    unconfirmed =
+      !captured.exitObserved ||
+      !captured.processClosed ||
+      !Object.values(captured.closed).every(Boolean);
+    assert.equal(captured.exitObserved, true);
+    assert.equal(captured.processClosed, true);
+    assert.ok(Object.values(captured.closed).every(Boolean));
+    return module.testReceipt(
+      entry,
+      captured,
+      "synthetic-control",
+      "synthetic-control",
+    );
+  };
+}
+test("captured close receipts reject impossible and contradictory close/final pairs", async (t) => {
+  const run = await protocolFixture(t);
+  for (const returned of [1, 2, 3, 4, 5, 6, 10]) {
+    const r = await run({ returned });
+    assert.equal(r.code, "INVALID_FRAME", `invalid close${returned}`);
+    assert.equal(
+      r.closeCode,
+      [
+        "ARENA_OK",
+        "ARENA_UNAVAILABLE",
+        "ARENA_INVALID_SIZE",
+        "ARENA_BAD_ALIGNMENT",
+        "ARENA_SIZE_OVERFLOW",
+        "ARENA_EXHAUSTED",
+        "ARENA_SEALED",
+        "ARENA_CORRUPT",
+        "ARENA_LEAK",
+        "ARENA_CLEANUP_UNCONFIRMED",
+        "ARENA_INJECTED_FAILURE",
+      ][returned],
+    );
+  }
+  for (const scenario of [
+    { logical: 6, returned: 0 },
+    { logical: 8, returned: 0, live: 1 },
+    { logical: 7, returned: 0 },
+    { logical: 0, returned: 8 },
+    { logical: 7, returned: 7, final: 0 },
+    { logical: 8, returned: 8, final: 0, live: 1 },
+    { logical: 0, returned: 9, final: 0 },
+    { logical: 8, returned: 9, final: 8, live: 1 },
+    { logical: 0, returned: 0, final: 9 },
+  ])
+    assert.equal((await run(scenario)).code, "INVALID_FRAME");
+  for (const scenario of [
+    {},
+    { logical: 7, returned: 7, final: 7 },
+    { logical: 8, returned: 8, final: 8, live: 1 },
+    { logical: 8, returned: 9, final: 9, live: 1 },
+  ]) {
+    const r = await run(scenario);
+    assert.equal(
+      r.code,
+      [
+        "ARENA_OK",
+        "ARENA_UNAVAILABLE",
+        "ARENA_INVALID_SIZE",
+        "ARENA_BAD_ALIGNMENT",
+        "ARENA_SIZE_OVERFLOW",
+        "ARENA_EXHAUSTED",
+        "ARENA_SEALED",
+        "ARENA_CORRUPT",
+        "ARENA_LEAK",
+        "ARENA_CLEANUP_UNCONFIRMED",
+      ][scenario.final ?? 0],
+    );
+  }
+});
+test("captured outputs obey every fixed case and match final byte/checksum facts", async (t) => {
+  const run = await protocolFixture(t);
+  for (const scenario of [
+    { bytes: 1, declared: 0, checksum: 0 },
+    { bytes: 1, declared: 1, checksum: 7 },
+    { bytes: 0, declared: 1, checksum: 7 },
+    { bytes: 0, declared: 0, checksum: 7 },
+    { name: "exact-plus-one", final: 5, bytes: 1, declared: 1, checksum: 7 },
+    {
+      name: "leak-close",
+      logical: 8,
+      returned: 8,
+      final: 8,
+      live: 1,
+      bytes: 1,
+      declared: 1,
+      checksum: 7,
+    },
+    {
+      name: "fault:io-transcript:1",
+      final: 10,
+      bytes: 1,
+      declared: 1,
+      checksum: 7,
+    },
+    {
+      name: "fault:io-transcript:8",
+      final: 10,
+      bytes: 32768,
+      declared: 32768,
+      checksum: 4177920,
+    },
+    { name: "io-transcript", bytes: 32768, declared: 0, checksum: 0 },
+    { name: "io-transcript", bytes: 32768, declared: 32768, checksum: 1 },
+    { name: "io-transcript", bytes: 1, declared: 1, checksum: 7 },
+  ])
+    assert.equal(
+      (await run(scenario)).code,
+      "INVALID_FRAME",
+      JSON.stringify(scenario),
+    );
+  assert.equal((await run({})).code, "ARENA_OK");
+  assert.equal(
+    (await run({ name: "fault:io-transcript:1", final: 10 })).code,
+    "ARENA_INJECTED_FAILURE",
+  );
+  assert.equal(
+    (
+      await run({
+        name: "io-transcript",
+        bytes: 32768,
+        declared: 32768,
+        checksum: 4177920,
+      })
+    ).code,
+    "ARENA_OK",
+  );
+});
