@@ -5,6 +5,7 @@ import { parentPort, workerData } from "node:worker_threads";
 import { createOwnerDomainResolver } from "../../src/plugin-owner-domain.mjs";
 import {
   acquirePluginOwner,
+  assertPluginOwnerDomainActive,
   retainOwnerForCompletion,
   assertOwnerCompletionRetained,
 } from "../../src/plugin-owner.mjs";
@@ -17,7 +18,9 @@ let owner,
   shutdown,
   received = 0;
 const captured = [];
-let completionKind, retention;
+let completionKind,
+  retention,
+  qualificationValid = true;
 async function initialize(input) {
   completionKind = input.completionKind;
   if (input.mode === "idle") {
@@ -27,7 +30,7 @@ async function initialize(input) {
   const platform = {},
     migration = {};
   const r = createOwnerDomainResolver({
-    verifyPlatformEvidence: (v) => v === platform,
+    verifyPlatformEvidence: (v) => v === platform && qualificationValid,
     verifyMigrationEvidence: (v) => v === migration,
   });
   domain = await r.resolveOwnerDomain({
@@ -102,7 +105,27 @@ async function command(input) {
     }
   } else if (input.command === "retain") {
     let completion;
-    if (completionKind === "reject")
+    if (completionKind === "then-getter-revoke")
+      completion = Object.defineProperty({}, "then", {
+        get() {
+          qualificationValid = false;
+          return () => {};
+        },
+      });
+    else if (completionKind === "then-revoke")
+      completion = {
+        then() {
+          qualificationValid = false;
+        },
+      };
+    else if (completionKind === "native-constructor-revoke")
+      completion = Object.defineProperty(new Promise(() => {}), "constructor", {
+        get() {
+          qualificationValid = false;
+          return Promise;
+        },
+      });
+    else if (completionKind === "reject")
       completion = Promise.reject(Error("PRIVATE"));
     else if (completionKind === "unknown")
       completion = Promise.resolve({ committed: true });
@@ -148,6 +171,17 @@ async function command(input) {
       send({ type: "pin_retained" });
     } catch (e) {
       send({ type: "pin_refused", code: e.code });
+    }
+  } else if (
+    input.command === "assert-domain" ||
+    input.command === "loss-before-active-assert"
+  ) {
+    if (input.command === "loss-before-active-assert") captured[0].close();
+    try {
+      assertPluginOwnerDomainActive({ owner, domain });
+      send({ type: "domain_active" });
+    } catch (e) {
+      send({ type: "domain_inactive", code: e.code });
     }
   } else if (input.command === "assert-retention") {
     try {
