@@ -22,8 +22,9 @@ the defect; this design did not rerun or operate that production path.
 
 Required invariant: at most one participating plugin instance can initiate
 protected mutations in a single ownership domain. A successor starts those
-operations only after the predecessor has sealed and drained them, or its
-execution context has actually terminated. No guard living solely in an auxiliary
+operations only after the predecessor has sealed/drained its writers and all
+parent-owned WS worker threads have actually exited, or the entire predecessor
+parent OS process has terminated. No guard living solely in an auxiliary
 child suffices: killing that child releases its OS lock while its parent can
 continue writing before receiving an asynchronous loss notification.
 
@@ -86,6 +87,38 @@ owner root. If a supported deployment cannot establish this common root, refuse
 activation until its namespace mapping is specified; do not assume the keys are
 disjoint. This is a same-plugin lock, not a lease over other plugins or the host.
 
+
+### Namespace credential journal is shared durable state
+
+The credential intent/epoch/acknowledgment/unreconciled journal MUST reside at a
+fixed private location under the immutable **namespace owner root**, for example
+`namespaceOwnerRoot/credential-intents.json`. It is never stored only in an actual
+state root, project Store, caller-selected path or environment-selected alternate.
+Changing actual state root does not change this journal or initialize fresh
+credential epochs. A project ID can be reused across roots, so `app:<projectId>`
+keys cannot be assumed disjoint. Journal records are nonsecret; neither secret
+values nor their hashes belong here or in diagnostics.
+
+After acquiring namespace ownership, every namespace credential operation reads
+and validates the authoritative shared journal immediately before admission:
+get, set, registration, reconnect, rotation and credential-lease capture all use
+this wrapper. Startup-only loading or a per-actual-root cached view is not enough.
+Serialize these operations within the namespace and revalidate owner/intent across
+host awaits. Missing/corrupt/unknown journal state fails closed; empty journal
+creation requires the reviewed fresh-namespace or quiescent migration procedure,
+not an automatic response to a missing file. Its format and atomic durable commit
+protocol remain Task0 deliverables.
+
+Before host set, durably record the key's new nonsecret epoch/write ID and pending
+intent; acknowledge only after verified host completion and durable acknowledgment.
+Crash, ambiguous completion or failed acknowledgment leaves that key unreconciled.
+A successor must discover this regardless of its actual state root. Reconnect,
+ordinary get/set, registration and an explicit replacement secret cannot bypass
+or clear the residue: return `credential_write_unreconciled` before host credential
+I/O or WS construction for that key. Only a separately reviewed settlement path
+may resolve the exact outstanding intent; a successful bind, equal secret value,
+healthy per-root Store or a new epoch written elsewhere is not settlement.
+
 Use `net.createServer` in the parent execution context that runs Runtime. Await
 `listening` on all required listeners before Store.load, secrets access, Runtime
 construction or registration. Use `exclusive:true` to avoid Node cluster handle
@@ -122,22 +155,32 @@ retired-instance reference survives reload/deactivation until cleanup finishes.
    pending protected filesystem operations and credential operations. Permit only
    a private bounded finalization path to record stopped/unconfirmed evidence;
    it cannot authorize new registration, secrets changes, sends or tasks.
-4. Stop or fence each resource capable of initiating protected work. Seal every
-   direct Store writer and secret/control wrapper and await its drain. Current
+4. Stop every parent-owned WS worker thread and observe its actual exit; when
+   termination is requested, also require the owned terminate Promise to fulfill.
+   Track all active, pending and retired WS workers from construction until this
+   evidence is established. Callback fencing, advisory disposed messages, SDK
+   close returns and timeout/kill acknowledgments do not satisfy this barrier.
+   Unknown exit retains the listener and owned worker references; it is not a
+   cleanup grade that permits release. Persisting a WS cleanup fence cannot waive
+   this exit barrier. Seal every direct Store writer and secret/control wrapper
+   and await its drain. Current
    `Runtime.close` seals Runtime writes, but main also writes directly for health,
    diagnostics and final lifecycle: its writer needs the same final barrier.
    Persist unresolved resource fences before sealing; if that fails, keep the
    listeners and report shutdown blocked. A cleanup timeout never releases them.
-5. Only the sealed-owner finalizer can call listener close. Observe actual close
-   completion and keep all gates permanently sealed afterward. Kernel bind may
+5. Only the sealed-owner finalizer, after all parent-owned WS worker exits, can
+   call listener close. Observe actual close completion and keep all gates permanently sealed afterward. Kernel bind may
    become available before the JS close event, which is safe because writers
-   were sealed/drained *before* calling close. No old-instance diagnostic write,
-   stale unlink, callback, error handler or finalizer runs after release.
+   were sealed/drained and those WS workers exited *before* calling close. No
+   old-instance diagnostic, callback, error handler or finalizer may initiate a
+   protected mutation after release; a late parent callback must be refused.
+   There is no stale unlink path.
 
 Post-acquisition accept/listener errors synchronously enter draining and report
 sanitized failure; they must not call raw close before the barrier. The supported
 backend must establish that an owned listening handle is released only through
-this controlled path or termination of its owning execution context. Do not
+this controlled path or termination of the **whole parent OS process**. Host
+plugin-context disposal alone is not an allowed abnormal listener release. Do not
 expose the raw server or register an independent auto-disposer. An unexpected
 `close` callback is too late to prove there was no interval of dual writers:
 fence immediately and report an invariant failure, never claim that notification
@@ -152,14 +195,45 @@ was not a socket experiment and does not verify the deployed Node22 host or OS
 binding flags. Pin and test those actual contracts before implementation enables
 this backend. No production dependency on private `_handle` fields is proposed.
 
-On abrupt parent termination the OS can release its listeners. This excludes
-further JS from that terminated owner, but does not prove remote receipts,
-previous host secrets.set completion, child cleanup or task outcomes. Auxiliary
-processes must never write parent state/secrets autonomously. Existing context
-service has its own SQLite owner boundary; surviving service/control/model work
-requires separate termination/fencing/reconciliation evidence. Parent-port
-acquisition does not authorize a second context-service writer or clearing an
-old transport cleanup fence. Preserve accepted/uncertain outcomes; never replay.
+### What a successor bind proves
+
+Under the verified exclusive-bind backend, immutable domain mapping, all-writer
+participation and no-mixed-legacy migration contract, successful new acquisition
+of the same ownership domain has a precise two-case implication:
+
+- Normal release: the prior parent sealed/drained its writers and observed actual
+  exits of **all** its WS worker threads before listener close.
+- Abnormal release: the entire prior parent OS process terminated, which also
+  ends its worker threads. A helper child death, plugin callback cancellation or
+  lost notification cannot be an abnormal release path in this supported backend.
+
+Thus the new owned-listener capability can attest **no future JavaScript from
+those prior parent-owned WS workers**, without a nonexistent host-process
+attestation API. This is evidence of local cessation, not successful remote
+operation or clean shutdown. It is stronger than merely fencing callbacks and
+must not be weakened to “stop or fence” on a slow close path.
+
+Trusted cleanup reconciliation can use that actual acquisition evidence to CAS
+an exact persisted `parent_ws_thread` fence whose protocol/domain, prior owner
+run, worker/generation and resource kind match the protected predecessor. Do not
+accept a caller-provided bind Boolean, PID or generic JSON receipt; missing or
+legacy domain attribution is not covered. Clearing this local cessation fence
+never resets source authorization, credential intents, spent transport budgets,
+accepted/uncertain tasks or submission/receipt correlation. Subsequent transport
+starts still require Task0 and all ordinary supervision checks, with no replay.
+For this covered resource class, this replaces the transport spec/plan requirement
+for `hostProcesses.verifyTermination`: local ownership acquisition is the evidence
+under the stronger release contract. It does not replace independent-process
+termination evidence or waive the platform and legacy migration gates.
+
+A bind does **not** settle independent context/service children, outstanding host
+secrets.set, remote model tasks, transport/provider delivery or receipts. The
+context service has its own SQLite owner boundary; an orphan context child needs
+its own verified termination or service ownership/reconciliation evidence. Its
+fences cannot be cleared using the parent listener. Remote host writes are
+handled by the shared namespace journal above. Preserve every unrelated cleanup
+fence and accepted/uncertain outcome. Auxiliary processes must not autonomously
+write parent state/secrets or hold authority on the parent's behalf.
 
 ## Legacy migration and credential follow-up
 
@@ -176,7 +250,7 @@ active owner's diagnostic file. No migration action is performed by this design.
 
 After this prerequisite, all legitimate writers in the plugin-private secrets
 namespace must go through the owned parent wrapper. Task0 can use process-local
-opaque leases and durable nonsecret write intents/acknowledged epochs; it does
+opaque leases and the shared namespace-root durable credential journal above; it does
 not need the previously proposed host-*global* all-plugin credential lease.
 All-writer coverage must be audited, including registration, reconnect, lifecycle,
 operator tools and restart paths; no direct secrets.set bypass. A restart drops
@@ -196,13 +270,26 @@ Use handshakes/barriers and actual process/close events, not sleeps as stop proo
   with the same stale marker either refuses migration entirely or, after a fake
   verified version barrier, allows exactly one of two parents to reach owned.
   Losing process records zero Store/secret/business operations. Repeat with
-  synchronized acquisition and after A has reached listening.
+  synchronized acquisition and after A has reached listening, including two
+  activatePlugin instances inside the same parent process.
 - Hold A owned while B binds the exact port: B gets owner_busy and cannot select
   another address/port/backend. Force two distinct roots to hash to the same port
   and occupy it with an unrelated listener; both are refusal, not adoption.
 - Two different actual state dirs sharing one fake plugin-secret namespace use
   the same namespace owner root and cannot both write. Separate fake namespaces
   can run independently unless their deterministic ports collide.
+- Crash handoff across actual roots: A at rootA and B at distinct rootB share a
+  fake namespace owner root and the same fake `app:<id>` key (reuse the project
+  ID). A durably writes an intent there; block fake host set completion, terminate
+  A and observe its exit. B acquires ownership with an otherwise empty rootB Store
+  but reads A's pending intent. Assert get/set/reconnect/registration/WS capture
+  perform zero host credential or WS operations and cannot clear it, including
+  when rootB supplies a replacement secret. Release the old fake host write late:
+  no local acknowledgment or healthy label may be invented. Only reviewed exact
+  intent settlement can unblock. Test host-success/ack-write-failure as well as
+  death before host completion; unknown/missing shared journal must not create a
+  rootB-local replacement. Separate tests prove each operation rereads this same
+  journal, rather than relying on startup's cached state.
 - Relative paths, symlink/junction aliases, case aliases on insensitive volumes
   and Windows path spellings must yield identical canonical domains where they
   address the same root. Distinct directories on case-sensitive volumes must not
@@ -213,7 +300,10 @@ Use handshakes/barriers and actual process/close events, not sleeps as stop proo
   that architecture cannot grant another writer. Do not infer stop from kill ACK.
 - Block Store rename/drain, host secret completion, health persistence and cleanup
   individually. Start close and a contender: the contender remains refused until
-  every protected writer is sealed/drained. Inject late old callbacks after B
+  every protected writer is sealed/drained **and all parent-owned WS workers
+  have exited**. Include active, pending and retired workers, delayed exit and
+  never-confirmed termination: B remains refused and owner references retained
+  until actual exits, not a timer. Inject late old callbacks after B
   acquires and prove zero state writes, secret calls, registrations and task
   submissions; the old finalizer cannot close B's listener or unlink B's files.
 - Acquisition errors/timeouts, post-listen accept errors, connection attempts and
@@ -221,8 +311,12 @@ Use handshakes/barriers and actual process/close events, not sleeps as stop proo
   through the only exported finalizer asserts sealed first. A negative raw-close
   fixture must demonstrate that close-event notification alone is not exclusion.
 - Test abrupt death with an outstanding fake host write and a surviving fake
-  child: new bind succeeds, but neither uncertain credential intent nor child
-  cleanup fence is silently cleared; no automatic task/transport restart occurs.
+  child: new bind succeeds, but neither uncertain credential intent nor the
+  independent child fence is silently cleared. Separately, under the verified
+  participating backend, new ownership permits clearing only the correctly bound
+  prior parent-WS cessation fence without host process attestation. Wrong domain,
+  run, generation, resource kind or caller-forged evidence fails; budgets and all
+  accepted/uncertain business records stay unchanged and no replay occurs.
 - Reject all unauthorized/direct writer entry paths before acquisition and after
   draining, including activatePlugin custom-directory injection with a real
   shared namespace. No routes accept owner handles, raw server or release input.
