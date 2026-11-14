@@ -232,6 +232,20 @@ function partsFor(type, content) {
   return parts;
 }
 
+// Sender is an extensible SDK boundary, not an authorization proof. Inspect
+// the own field count (including non-enumerable/symbol keys), reject >32, then read
+// only consumed fields. Unknown metadata is never traversed, copied or logged.
+// sender_id remains strict; Runtime still authorizes the resulting actorId.
+function projectSender(value) {
+  if (!object(value)) fail();
+  if (Reflect.ownKeys(value).length > 32) fail("size_limit");
+  return {
+    sender_type: value.sender_type,
+    sender_id: value.sender_id,
+    tenant_key: value.tenant_key,
+  };
+}
+
 export function parseFeishuInbound(raw, botId) {
   return at("raw", () => parseInbound(raw, botId));
 }
@@ -257,15 +271,13 @@ function parseInbound(raw, botId) {
     (k) => !["sender", "message"].includes(k),
   ))
     if (!string(raw[k], 4096, true)) fail();
-  at("sender", () =>
-    fields(raw.sender, ["sender_type", "sender_id", "tenant_key"]),
-  );
+  const sender = at("sender", () => projectSender(raw.sender));
   at("sender_id", () =>
-    fields(raw.sender.sender_id, ["open_id", "union_id", "user_id"]),
+    fields(sender.sender_id, ["open_id", "union_id", "user_id"]),
   );
-  for (const value of Object.values(raw.sender.sender_id))
+  for (const value of Object.values(sender.sender_id))
     at("sender_id", () => optionalId(value));
-  at("sender", () => optionalId(raw.sender.tenant_key));
+  at("sender", () => optionalId(sender.tenant_key));
   const m = raw.message;
   at("message", () =>
     fields(m, [
@@ -321,7 +333,7 @@ function parseInbound(raw, botId) {
     messageId: at("message", () => requireId(m.message_id)),
     chatId: at("message", () => requireId(m.chat_id)),
     chatType: m.chat_type,
-    actorId: at("sender_id", () => requireId(raw.sender.sender_id.open_id)),
+    actorId: at("sender_id", () => requireId(sender.sender_id.open_id)),
     senderType: "user",
     source: "feishu",
     mentions: metadata,

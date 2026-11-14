@@ -6736,3 +6736,45 @@ test("operator default-target refuses absent or changed fresh target and cannot 
       assert.deepEqual(f.store.snapshot(), before);
     });
 });
+
+test("projected sender metadata cannot enter journal/model input or bypass foreign-owner exclusion", async (t) => {
+  const f = await fixture(t);
+  const before = f.prompts.length;
+  const raw = (open_id, message_id) => ({
+    event_id: message_id,
+    sender: {
+      sender_type: "user",
+      sender_id: { open_id },
+      actorId: "ou_owner",
+      senderType: "user",
+      extra: { data: "PRIVATE_SENDER_METADATA" },
+    },
+    message: {
+      message_id,
+      chat_id: "chat1",
+      chat_type: "p2p",
+      message_type: "text",
+      content: '{"text":"test input"}',
+    },
+  });
+  const foreign = parseFeishuInbound(
+    raw("stranger", "foreign-projection"),
+    "bot",
+  );
+  await f.runtime.incoming("p1", foreign);
+  assert.equal(f.prompts.length, before);
+  const owner = parseFeishuInbound(raw("ou_owner", "owner-projection"), "bot");
+  await f.runtime.incoming("p1", owner);
+  await f.runtime.incoming("p1", owner);
+  assert.equal(f.prompts.length, before + 1);
+  assert.equal(
+    f.store.snapshot().messages.filter((m) => m.direction === "inbound").length,
+    1,
+  );
+  assert.equal(
+    JSON.stringify([f.store.snapshot(), f.prompts]).includes(
+      "PRIVATE_SENDER_METADATA",
+    ),
+    false,
+  );
+});

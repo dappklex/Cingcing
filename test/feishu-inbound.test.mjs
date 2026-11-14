@@ -409,10 +409,10 @@ test("known post nodes remain strict even when opaque future nodes are observabl
 
 for (const [path, reason, mutate] of [
   [
-    "sender",
+    "raw",
     "unexpected_field",
     (r) => {
-      r.sender.PRIVATE = "SECRET";
+      r.PRIVATE = "SECRET";
     },
   ],
   [
@@ -520,4 +520,62 @@ test("diagnostic projection bounds arbitrary maps, values and runtime fields", (
   assert.equal(Object.keys(d.counters.message).length, 5);
   assert.equal(d.counters.message.seen, 0);
   assert.equal(JSON.stringify(d).includes("SECRET"), false);
+});
+
+test("sender projection accepts at most 32 own fields and never reads optional metadata", () => {
+  const input = raw("text", { text: "literal" });
+  const expected = parse(input);
+  for (let i = 0; i < 30; i++)
+    Object.defineProperty(input.sender, `meta_${i}`, {
+      enumerable: true,
+      get() {
+        throw Error("PRIVATE_METADATA_MUST_NOT_BE_READ");
+      },
+    });
+  assert.equal(Reflect.ownKeys(input.sender).length, 32);
+  assert.deepEqual(parse(input), expected);
+  input.sender.extra = "PRIVATE_RESOURCE";
+  assert.throws(
+    () => parse(input),
+    (e) => {
+      assert.deepEqual(inboundFailureDiagnostic(e), {
+        path: "sender",
+        reason: "size_limit",
+      });
+      return e.code === "INVALID_INPUT";
+    },
+  );
+});
+test("sender projection cannot supply missing known identities or relax other boundaries", () => {
+  for (const mutate of [
+    (r) => {
+      delete r.sender.sender_id.open_id;
+      r.sender.actorId = "owner";
+    },
+    (r) => {
+      r.sender.sender_id.open_id = {};
+    },
+    (r) => {
+      r.sender.sender_id.extra = "PRIVATE";
+    },
+    (r) => {
+      r.sender.tenant_key = {};
+    },
+    (r) => {
+      r.message.extra = "PRIVATE";
+    },
+    (r) => {
+      r.extra = "PRIVATE";
+    },
+  ]) {
+    const input = raw("text", { text: "literal" });
+    input.sender.metadata = "PRIVATE";
+    mutate(input);
+    assert.throws(() => parse(input), { code: "INVALID_INPUT" });
+  }
+  const app = raw("text", { text: "literal" });
+  app.sender.sender_type = "app";
+  app.sender.senderType = "user";
+  app.sender.actorId = "owner";
+  assert.equal(parse(app), null);
 });
