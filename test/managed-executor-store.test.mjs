@@ -703,3 +703,23 @@ test("dispatch audit exposes its persisted local turn without adopting unrelated
   });
   assert.equal(f.ctl.getDispatch({ dispatchId: a.dispatchId }).turnId, turn.id);
 });
+
+test("enrollment audit exposes retained launch without granting stop evidence", (t) => {
+  const f = fixture(t),
+    e = f.ctl.enroll(f.enrollment);
+  assert.equal(
+    f.ctl.getEnrollment({ enrollmentId: e.enrollmentId }).launch,
+    null,
+  );
+  f.ctl.reserveLaunch({ enrollmentId: e.enrollmentId, launchId: "lost" });
+  assert.deepEqual(
+    f.ctl.getEnrollment({ enrollmentId: e.enrollmentId }).launch,
+    { launchId: "lost", state: "active" },
+  );
+  f.ctl.markOrphan({ launchId: "lost", code: "close_unconfirmed" });
+  f.ctl.disableEnrollment({ enrollmentId: e.enrollmentId, reason: "disabled" });
+  assert.deepEqual(
+    f.ctl.getEnrollment({ enrollmentId: e.enrollmentId }).launch,
+    { launchId: "lost", state: "orphaned" },
+  );
+});

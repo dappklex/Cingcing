@@ -18,11 +18,14 @@ import { buildCodexInput } from "../src/codex-managed.mjs";
 import { createManagedProcessRegistry } from "../src/managed-process-registry.mjs";
 import { createManagedConversationExecutor } from "../src/managed-conversation-executor.mjs";
 const deferred = () => {
-  let resolve;
-  const promise = new Promise((r) => (resolve = r));
-  return { promise, resolve };
+  let resolve, reject;
+  const promise = new Promise((r, j) => {
+    resolve = r;
+    reject = j;
+  });
+  return { promise, resolve, reject };
 };
-async function fixture(t) {
+async function fixture(t, { clock = Date.now } = {}) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "managed-controller-"))),
     file = join(dir, "state.sqlite"),
     store = new ConversationStore(file),
@@ -39,7 +42,7 @@ async function fixture(t) {
     runtimeOwner = "boot",
     admin = store.managedExecutorState({ runtimeOwner }),
     ledger = store.ownedSessions({ runtimeOwner });
-  const service = await createContextService({ store }),
+  const service = await createContextService({ store, clock }),
     tokens = [],
     revoked = [],
     grants = [];
@@ -88,17 +91,23 @@ async function fixture(t) {
     child.pid = 123456;
     child.kill = () => true;
     options.processRegistry.track({ role: "app-server", child });
+    control.children ??= [];
+    control.children.push(child);
     await control.onOpen?.();
     return {
-      capabilities: {
+      capabilities: control.capabilities ?? {
         providerVersion: "0.167.0",
         ownedThread: true,
         tools: true,
         images: false,
         resume: false,
       },
-      readTurn: () => structuredClone(control.snapshot ?? state),
+      readTurn: () => {
+        control.onRead?.();
+        return structuredClone(control.snapshot ?? state);
+      },
       subscribe(fn) {
+        control.onSubscribe?.();
         control.listeners.add(fn);
         return () => control.listeners.delete(fn);
       },
@@ -115,6 +124,8 @@ async function fixture(t) {
         const d = deferred();
         control.submits.push(items);
         pending.push(d);
+        control.rejectSubmission = (e) => pending.shift()?.reject(e);
+        control.onSubmit?.();
         waiters.shift()?.resolve();
         return d.promise;
       },
@@ -143,10 +154,12 @@ async function fixture(t) {
     policy,
     processRegistry: createManagedProcessRegistry,
     runtimeOwner,
-    clock: Date.now,
+    clock,
   };
   let ctl = createManagedConversationExecutor(options);
+  const extras = [];
   t.after(async () => {
+    for (const c of extras) await c.close().catch(() => {});
     await ctl.close();
     await service.close();
     sql.close();
@@ -189,6 +202,11 @@ async function fixture(t) {
       pending.shift()?.resolve(state);
   };
   return {
+    controller(overrides = {}) {
+      const c = createManagedConversationExecutor({ ...options, ...overrides });
+      extras.push(c);
+      return c;
+    },
     store,
     sql,
     file,
@@ -813,3 +831,628 @@ for (const mismatch of ["thread", "turn"])
     );
     assert.equal(f.revoked.length, 1);
   });
+
+// All faults below cross real SQLite transactions; only the port response is
+// replaced for the deliberately lost commit reply case.
+function ledgerPort(f, mutate) {
+  return {
+    ...f.options.store,
+    managedExecutorState: f.store.managedExecutorState.bind(f.store),
+    message: f.store.message.bind(f.store),
+    ownedSessions(identity) {
+      const real = f.store.ownedSessions(identity);
+      return new Proxy(real, {
+        get(target, key) {
+          const value = target[key];
+          if (typeof value !== "function") return value;
+          return (...args) =>
+            mutate(key, () => value.apply(target, args), args);
+        },
+      });
+    },
+  };
+}
+for (const phase of ["before", "after"])
+  test(`Task5 submit permission ${phase} commit fault never authorizes a call`, async (t) => {
+    const f = await fixture(t),
+      ctl = f.controller({
+        store: ledgerPort(f, (key, call) => {
+          if (key !== "markSubmitting") return call();
+          if (phase === "after") call();
+          throw Error("PRIVATE_SQL_FAULT");
+        }),
+      }),
+      e = await ctl.enroll(f.enrollment),
+      input = f.input(e.enrollmentId),
+      d = await ctl.dispatch(input);
+    await tick();
+    await tick();
+    assert.equal(f.control.submits.length, 0);
+    if (phase === "after")
+      assert.equal(
+        f.sql.prepare("SELECT status FROM managed_turns").get().status,
+        "submitting",
+      );
+    await ctl.dispatch(input);
+    await ctl.reconcile({ dispatchId: d.dispatchId });
+    assert.equal(f.control.submits.length, 0);
+    const restarted = f.controller();
+    await restarted.dispatch(input);
+    assert.equal(f.control.opens.length, 1);
+  });
+for (const boundary of ["accept", "subscribe", "read-before", "read-after"])
+  test(`Task5 ${boundary} fault cannot fabricate accepted or completed`, async (t) => {
+    const f = await fixture(t),
+      e = await f.enroll();
+    if (boundary === "accept")
+      f.sql.exec(
+        "CREATE TRIGGER accept_fault BEFORE UPDATE OF accepted_cursor ON owned_sessions BEGIN SELECT RAISE(ABORT,'PRIVATE'); END",
+      );
+    if (boundary === "subscribe")
+      f.control.onSubscribe = () => {
+        throw Error("PRIVATE");
+      };
+    if (boundary === "read-before")
+      f.control.onRead = () => {
+        throw Error("PRIVATE");
+      };
+    const wait = ["accept", "read-after"].includes(boundary)
+        ? f.nextSubmit()
+        : null,
+      d = await f.ctl.dispatch(f.input(e.enrollmentId));
+    if (wait) {
+      await wait;
+      if (boundary === "accept")
+        assert.throws(() => f.emit({ status: "accepted", turnId: "real" }));
+      else {
+        f.control.onRead = () => {
+          throw Error("PRIVATE");
+        };
+        await f.ctl.reconcile({ dispatchId: d.dispatchId });
+      }
+    } else {
+      await tick();
+      await tick();
+      assert.equal(f.control.submits.length, 0);
+    }
+    assert.equal(f.ledger.sessions(f.scope)[0]?.acceptedCursor ?? 0, 0);
+    assert.equal(
+      f.sql.prepare("SELECT count(*) n FROM managed_outbox").get().n,
+      0,
+    );
+    if (boundary === "accept") f.sql.exec("DROP TRIGGER accept_fault");
+  });
+for (const failure of ["disconnect", "reject", "no-id"])
+  test(`Task5 post-accept ${failure} retains the original writer without replay`, async (t) => {
+    const f = await fixture(t),
+      e = await f.enroll(),
+      wait = f.nextSubmit(),
+      input = f.input(e.enrollmentId),
+      d = await f.ctl.dispatch(input);
+    await wait;
+    f.emit({ status: "accepted", turnId: "real" });
+    if (failure === "reject") f.control.rejectSubmission(Error("PRIVATE"));
+    else
+      f.emit({
+        status: failure === "disconnect" ? "unavailable" : "outcome_unknown",
+        code: "PRIVATE",
+      });
+    await tick();
+    assert.equal(f.ctl.status({ dispatchId: d.dispatchId }).state, "uncertain");
+    assert.equal(
+      f.sql.prepare("SELECT writer_held FROM managed_turns").get().writer_held,
+      1,
+    );
+    await f.ctl.dispatch(input);
+    await f.ctl.reconcile({ dispatchId: d.dispatchId });
+    assert.equal(f.control.submits.length, 1);
+    assert.equal(
+      f.sql.prepare("SELECT provider_turn FROM managed_turns").get()
+        .provider_turn,
+      "real",
+    );
+  });
+for (const table of ["managed_results", "managed_outbox", "tasks"])
+  test(`Task5 terminal transaction ${table} fault rolls back all completion projections`, async (t) => {
+    const f = await fixture(t),
+      e = await f.enroll(),
+      wait = f.nextSubmit(),
+      d = await f.ctl.dispatch(f.input(e.enrollmentId));
+    await wait;
+    f.emit({ status: "accepted", turnId: "real" });
+    const event = table === "tasks" ? "UPDATE OF status" : "INSERT",
+      when = table === "tasks" ? "WHEN NEW.status='completed'" : "";
+    f.sql.exec(
+      `CREATE TRIGGER completion_fault BEFORE ${event} ON ${table} ${when} BEGIN SELECT RAISE(ABORT,'PRIVATE'); END`,
+    );
+    try {
+      assert.throws(() =>
+        f.emit({ status: "completed", turnId: "real", text: "result" }),
+      );
+    } finally {
+      f.sql.exec("DROP TRIGGER completion_fault");
+    }
+    assert.notEqual(
+      f.ctl.status({ dispatchId: d.dispatchId }).state,
+      "completed",
+    );
+    for (const name of ["managed_results", "managed_outbox"])
+      assert.equal(f.sql.prepare(`SELECT count(*) n FROM ${name}`).get().n, 0);
+    assert.equal(
+      f.sql.prepare("SELECT writer_held FROM managed_turns").get().writer_held,
+      1,
+    );
+    assert.equal(f.control.submits.length, 1);
+  });
+test("Task5 duplicate terminal events and promise completion create one result; conflict never overwrites", async (t) => {
+  const f = await fixture(t),
+    e = await f.enroll(),
+    wait = f.nextSubmit(),
+    d = await f.ctl.dispatch(f.input(e.enrollmentId));
+  await wait;
+  f.emit({ status: "accepted", turnId: "real" });
+  f.emit({ status: "completed", turnId: "real", text: "one" });
+  f.emit({ status: "completed", turnId: "real", text: "one" });
+  assert.throws(() =>
+    f.emit({ status: "completed", turnId: "real", text: "conflict" }),
+  );
+  await tick();
+  assert.equal(
+    f.sql.prepare("SELECT text FROM managed_results").get().text,
+    "one",
+  );
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_outbox").get().n,
+    1,
+  );
+  assert.equal(f.ctl.status({ dispatchId: d.dispatchId }).state, "completed");
+});
+for (const boundary of ["create", "confirm"])
+  for (const unconfirmed of [false, true])
+    test(`Task5 ${boundary} session fault, physical stop ${unconfirmed ? "unknown" : "confirmed"}`, async (t) => {
+      const f = await fixture(t);
+      f.control.unconfirmed = unconfirmed;
+      const table =
+          boundary === "create" ? "owned_sessions" : "managed_receipts",
+        when = boundary === "confirm" ? "WHEN NEW.kind='contract'" : "";
+      f.sql.exec(
+        `CREATE TRIGGER session_fault BEFORE INSERT ON ${table} ${when} BEGIN SELECT RAISE(ABORT,'PRIVATE'); END`,
+      );
+      const e = await f.enroll(),
+        d = await f.ctl.dispatch(f.input(e.enrollmentId));
+      await tick();
+      await tick();
+      f.sql.exec("DROP TRIGGER session_fault");
+      assert.equal(f.control.submits.length, 0);
+      assert.ok(f.control.closed > 0);
+      assert.equal(
+        f.sql
+          .prepare("SELECT count(*) n FROM managed_workspace_reservations")
+          .get().n,
+        unconfirmed ? 1 : 0,
+      );
+      assert.equal(f.ctl.status({ dispatchId: d.dispatchId }).state, "blocked");
+    });
+
+for (const size of [100, 1000])
+  test(`Task5 ${size} historical queued tasks remain inert after new controller boot`, async (t) => {
+    const f = await fixture(t);
+    for (let n = 0; n < size; n++)
+      f.store.append(
+        { ...f.scope, channelId: "history" },
+        {
+          sourceKey: "old-" + n,
+          actorId: "human",
+          body: "old",
+          targetAgentId: "owner",
+        },
+      );
+    const ctl = f.controller();
+    await tick();
+    assert.equal(f.control.opens.length, 0);
+    assert.equal(f.control.submits.length, 0);
+    await ctl.close();
+  });
+test("Task5 two SQLite controllers admit once and cannot start a duplicate workspace process", async (t) => {
+  const f = await fixture(t),
+    other = new ConversationStore(f.file);
+  t.after(() => other.close());
+  const ctl = f.controller({ store: other }),
+    e = await f.enroll(),
+    input = f.input(e.enrollmentId),
+    wait = f.nextSubmit();
+  const [a, b] = await Promise.all([
+    f.ctl.dispatch(input),
+    ctl.dispatch(input),
+  ]);
+  await wait;
+  assert.equal(a.dispatchId, b.dispatchId);
+  assert.equal(f.control.submits.length, 1);
+  assert.equal(f.control.opens.length, 1);
+  await ctl.dispatch({ ...input, sourceKey: "competing" });
+  await tick();
+  await tick();
+  assert.equal(f.control.opens.length, 1);
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_workspace_reservations").get()
+      .n,
+    1,
+  );
+  await ctl.close();
+});
+for (const code of ["grant", "inventory", "expiry-open", "expiry-reuse"])
+  test(`Task5 ${code} failure cannot silently rotate token or submit`, async (t) => {
+    let now = Date.now();
+    const f = await fixture(t, { clock: () => now }),
+      e = await f.enroll();
+    if (code === "grant")
+      f.options.contextService.grant = () => {
+        throw Error("PRIVATE");
+      };
+    if (code === "inventory")
+      f.control.onOpen = () => {
+        throw Error("PRIVATE_INVENTORY");
+      };
+    if (code === "expiry-open")
+      f.control.onOpen = () => {
+        now += 900001;
+      };
+    if (code === "expiry-reuse") {
+      const wait = f.nextSubmit();
+      await f.ctl.dispatch(f.input(e.enrollmentId));
+      await wait;
+      f.emit({ status: "accepted", turnId: "real" });
+      f.emit({ status: "completed", turnId: "real", text: "done" });
+      await tick();
+      now += 900001;
+    }
+    const d = await f.ctl.dispatch({
+      ...f.input(e.enrollmentId),
+      sourceKey: "new-failure",
+    });
+    await tick();
+    await tick();
+    assert.equal(f.control.submits.length, code === "expiry-reuse" ? 1 : 0);
+    assert.equal(f.control.opens.length, code === "grant" ? 0 : 1);
+    assert.equal(f.tokens.length, code === "grant" ? 0 : 1);
+    assert.equal(f.ctl.status({ dispatchId: d.dispatchId }).state, "blocked");
+    if (code !== "grant") assert.equal(f.revoked.length, 1);
+  });
+for (const boundary of ["queue", "submit-before", "accepted"])
+  test(`Task5 revocation at ${boundary} never reauthorizes queued input`, async (t) => {
+    const f = await fixture(t),
+      e = await f.enroll(),
+      input = f.input(e.enrollmentId);
+    if (boundary === "submit-before")
+      f.control.onSubscribe = () => {
+        f.control.authorized = false;
+      };
+    if (boundary === "queue" || boundary === "accepted") {
+      const wait = f.nextSubmit();
+      await f.ctl.dispatch(input);
+      await wait;
+      f.emit({ status: "accepted", turnId: "real" });
+      if (boundary === "queue") {
+        await f.ctl.dispatch({ ...input, sourceKey: "queued" });
+        f.control.authorized = false;
+        f.emit({ status: "completed", turnId: "real", text: "fact" });
+        await tick();
+        await tick();
+      } else {
+        f.control.authorized = false;
+        await f.ctl.stop({ enrollmentId: e.enrollmentId, reason: "revoked" });
+      }
+    } else {
+      await f.ctl.dispatch(input);
+      await tick();
+      await tick();
+    }
+    assert.equal(
+      f.control.submits.length,
+      boundary === "submit-before" ? 0 : 1,
+    );
+    assert.ok(f.revoked.length >= 1);
+  });
+test("Task5 retired epoch callbacks cannot mutate a replacement session", async (t) => {
+  const f = await fixture(t),
+    e = await f.enroll(),
+    wait = f.nextSubmit();
+  await f.ctl.dispatch(f.input(e.enrollmentId));
+  await wait;
+  const old = [...f.control.listeners][0];
+  await f.ctl.stop({ enrollmentId: e.enrollmentId, reason: "disabled" });
+  const newer = f.ledger.createSession(f.scope, {
+    provider: "codex",
+    providerSessionId: "new-generation",
+    capabilityVersion: "v1",
+    contractVersion: "v1",
+    creationReceiptId: "new-created",
+    origin: "new-owned",
+    accessMode: "read-only",
+  });
+  old({ status: "accepted", threadId: "fixture-thread", turnId: "old" });
+  old({
+    status: "completed",
+    threadId: "fixture-thread",
+    turnId: "old",
+    text: "stale",
+  });
+  assert.equal(
+    f.ledger.sessions(f.scope).find((s) => s.id === newer.id).acceptedCursor,
+    0,
+  );
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_results").get().n,
+    0,
+  );
+});
+test("Task5 kill acknowledgement and expired grant cannot release an unconfirmed child", async (t) => {
+  let now = Date.now();
+  const f = await fixture(t, { clock: () => now }),
+    e = await f.enroll(),
+    wait = f.nextSubmit();
+  await f.ctl.dispatch(f.input(e.enrollmentId));
+  await wait;
+  f.control.unconfirmed = true;
+  assert.equal(f.control.children[0].kill("SIGTERM"), true);
+  now += 900001;
+  assert.equal(
+    (await f.ctl.stop({ enrollmentId: e.enrollmentId, reason: "revoked" }))
+      .state,
+    "orphaned",
+  );
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_workspace_reservations").get()
+      .n,
+    1,
+  );
+  assert.equal(
+    f.sql.prepare("SELECT writer_held FROM managed_turns").get().writer_held,
+    1,
+  );
+});
+
+for (const stage of ["prepared", "submitting", "accepted", "uncertain"])
+  test(`Task5 restart preserves ${stage} snapshot and never schedules its old dispatch`, async (t) => {
+    const f = await fixture(t),
+      e = await f.enroll(),
+      input = f.input(e.enrollmentId),
+      d = f.admin.admit(input),
+      launchId = "lost-launch";
+    f.admin.reserveLaunch({ enrollmentId: e.enrollmentId, launchId });
+    const s = f.ledger.createSession(f.scope, {
+        provider: "codex",
+        providerSessionId: "lost-thread",
+        capabilityVersion: "v1",
+        contractVersion: "v1",
+        creationReceiptId: "created",
+        origin: "new-owned",
+        accessMode: "read-only",
+      }),
+      proof = {
+        sessionId: s.id,
+        generation: s.generation,
+        ownershipEpoch: s.ownershipEpoch,
+      };
+    f.ledger.confirmContract(f.scope, proof, {
+      contractVersion: "v1",
+      receiptId: "contract",
+    });
+    f.admin.bindSession({ dispatchId: d.dispatchId, launchId, ...proof });
+    const { turn } = f.ledger.prepareTurn(f.scope, proof, {
+      taskId: d.taskId,
+      messageId: d.messageId,
+      references: [],
+    });
+    if (stage !== "prepared")
+      f.ledger.markSubmitting(f.scope, proof, {
+        turnId: turn.id,
+        submissionId: "submitted",
+      });
+    if (["accepted", "uncertain"].includes(stage))
+      f.ledger.acceptTurn(f.scope, proof, {
+        turnId: turn.id,
+        submissionId: "submitted",
+        providerTurnId: "real",
+        receiptId: "accepted",
+      });
+    if (stage === "uncertain")
+      f.ledger.markUncertain(f.scope, proof, {
+        turnId: turn.id,
+        reason: "connection_lost",
+      });
+    const peer = new ConversationStore(f.file);
+    t.after(() => peer.close());
+    const ctl = f.controller({ store: peer });
+    assert.equal(ctl.status({ dispatchId: d.dispatchId }).state, stage);
+    assert.equal((await ctl.dispatch(input)).state, "duplicate");
+    await ctl.reconcile({ dispatchId: d.dispatchId });
+    assert.equal(f.control.opens.length, 0);
+    assert.equal(f.control.submits.length, 0);
+    assert.equal(
+      f.sql
+        .prepare("SELECT count(*) n FROM managed_workspace_reservations")
+        .get().n,
+      1,
+    );
+    assert.equal(
+      (await ctl.stop({ enrollmentId: e.enrollmentId, reason: "shutdown" }))
+        .state,
+      "orphaned",
+    );
+    await ctl.close();
+  });
+test("Task5 actual token expiry timer cannot infer a physical stop from kill acknowledgement", async (t) => {
+  const f = await fixture(t),
+    e = await f.enroll();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  f.control.unconfirmed = true;
+  const wait = f.nextSubmit();
+  await f.ctl.dispatch(f.input(e.enrollmentId));
+  await wait;
+  assert.equal(f.control.children[0].kill("SIGTERM"), true);
+  t.mock.timers.tick(900001);
+  await tick();
+  await tick();
+  t.mock.timers.reset();
+  assert.equal(
+    f.admin.getEnrollment({ enrollmentId: e.enrollmentId }).state,
+    "revoked",
+  );
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_workspace_reservations").get()
+      .n,
+    1,
+  );
+  assert.equal(
+    f.sql.prepare("SELECT writer_held FROM managed_turns").get().writer_held,
+    1,
+  );
+});
+
+test("Task5 active-session CAS conflict never closes or adopts the competing session", async (t) => {
+  const f = await fixture(t),
+    e = await f.enroll();
+  let existing;
+  f.control.onOpen = () => {
+    existing = f.ledger.createSession(f.scope, {
+      provider: "codex",
+      providerSessionId: "competing",
+      capabilityVersion: "v1",
+      contractVersion: "v1",
+      creationReceiptId: "competing-created",
+      origin: "new-owned",
+      accessMode: "read-only",
+    });
+  };
+  const d = await f.ctl.dispatch(f.input(e.enrollmentId));
+  await tick();
+  await tick();
+  assert.equal(f.control.submits.length, 0);
+  assert.ok(f.control.closed > 0);
+  assert.equal(
+    f.ledger.sessions(f.scope).find((s) => s.id === existing.id).state,
+    "active",
+  );
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_workspace_reservations").get()
+      .n,
+    1,
+  );
+  assert.equal(f.ctl.status({ dispatchId: d.dispatchId }).state, "blocked");
+});
+test("Task5 release DB failure retains the confirmed physical receipt for explicit retry", async (t) => {
+  const f = await fixture(t),
+    e = await f.enroll(),
+    wait = f.nextSubmit();
+  await f.ctl.dispatch(f.input(e.enrollmentId));
+  await wait;
+  f.sql.exec(
+    "CREATE TRIGGER release_fault BEFORE UPDATE OF state ON managed_launches WHEN NEW.state='stopped' BEGIN SELECT RAISE(ABORT,'PRIVATE'); END",
+  );
+  const result = await f.ctl.stop({
+    enrollmentId: e.enrollmentId,
+    reason: "disabled",
+  });
+  f.sql.exec("DROP TRIGGER release_fault");
+  assert.equal(result.state, "orphaned");
+  const before = f.ledger.sessions(f.scope)[0];
+  assert.equal(before.state, "released");
+  assert.ok(before.stopReceiptId);
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_workspace_reservations").get()
+      .n,
+    1,
+  );
+  assert.equal(
+    (await f.ctl.stop({ enrollmentId: e.enrollmentId, reason: "disabled" }))
+      .state,
+    "stopped",
+  );
+  assert.equal(
+    f.ledger.sessions(f.scope)[0].stopReceiptId,
+    before.stopReceiptId,
+  );
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_workspace_reservations").get()
+      .n,
+    0,
+  );
+});
+test("Task5 failed context revocation is retained for retry instead of silently forgotten", async (t) => {
+  const f = await fixture(t),
+    e = await f.enroll(),
+    wait = f.nextSubmit();
+  await f.ctl.dispatch(f.input(e.enrollmentId));
+  await wait;
+  const revoke = f.options.contextService.revoke;
+  let attempts = 0;
+  f.options.contextService.revoke = (token) => {
+    if (++attempts <= 2) throw Error("PRIVATE");
+    revoke(token);
+  };
+  const first = await f.ctl.stop({
+    enrollmentId: e.enrollmentId,
+    reason: "disabled",
+  });
+  assert.equal(first.state, "orphaned");
+  assert.equal(f.revoked.length, 0);
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_workspace_reservations").get()
+      .n,
+    1,
+  );
+  assert.equal(
+    (await f.ctl.stop({ enrollmentId: e.enrollmentId, reason: "disabled" }))
+      .state,
+    "stopped",
+  );
+  assert.equal(f.revoked.length, 1);
+});
+
+test("Task5 readTurn failure after acceptance retains its actual accepted identity", async (t) => {
+  const f = await fixture(t),
+    e = await f.enroll(),
+    wait = f.nextSubmit(),
+    d = await f.ctl.dispatch(f.input(e.enrollmentId));
+  await wait;
+  f.emit({ status: "accepted", turnId: "real" });
+  const cursor = f.ledger.sessions(f.scope)[0].acceptedCursor;
+  f.control.onRead = () => {
+    throw Error("PRIVATE");
+  };
+  await f.ctl.reconcile({ dispatchId: d.dispatchId });
+  assert.equal(f.ctl.status({ dispatchId: d.dispatchId }).state, "uncertain");
+  assert.equal(
+    f.ctl.status({ dispatchId: d.dispatchId }).providerTurnId,
+    "real",
+  );
+  assert.equal(f.ledger.sessions(f.scope)[0].acceptedCursor, cursor);
+  assert.equal(
+    f.sql.prepare("SELECT writer_held FROM managed_turns").get().writer_held,
+    1,
+  );
+  assert.equal(f.control.submits.length, 1);
+});
+
+test("Task5 unproven MCP inventory capability closes the fixture without a turn", async (t) => {
+  const f = await fixture(t),
+    e = await f.enroll();
+  f.control.capabilities = {
+    providerVersion: "0.167.0",
+    ownedThread: true,
+    tools: false,
+    images: false,
+    resume: false,
+  };
+  const d = await f.ctl.dispatch(f.input(e.enrollmentId));
+  await tick();
+  await tick();
+  assert.equal(f.control.submits.length, 0);
+  assert.equal(f.control.closed, 1);
+  assert.equal(f.revoked.length, 1);
+  assert.equal(
+    f.ctl.status({ dispatchId: d.dispatchId }).code,
+    "capability_unavailable",
+  );
+});
