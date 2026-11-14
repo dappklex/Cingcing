@@ -262,3 +262,9 @@ Host/Node/compiler/SDK and fixed flags match the prior tested route. Current h/c
 |           26 | c1526e29a3e3bc4c5deb41de9428b0f7d6d310f0f7be4d6e0c3c6e31f660975d | 6802eaae5c48c0d21d2fc98d447898ed750da1941bb59096653da6c29f95c11c |
 
 Current artifactId: `cingcing-arena-v1-4w8z7v`. Full-test and catalog controller/test identity agree; all26 receipts and30 catalog tools have actual exit/process/captured-fd close. Baseline/codec flags remain false and all prior VM/RSS/native-corruption/descendant/other-runtime limitations remain. No source activation, PNG/JPEG assignment or production operation; stop for root independent rereview.
+
+## Root source acceptance
+
+Root merged the implementation and controller correction as `3739da6` and `c446d93` after independent C/probe and controller reviews. The original milestone contradiction now refuses `INVALID_FRAME`; the valid control remains `ARENA_OK`. Review models accepted all26 saved valid transcripts and rejected53 individual milestone-code mutations. The same original trusted manifest is checked before discovery, before compilation and after compilation. Neither review repeated the native catalog or compiler experiment.
+
+Root additionally ran the manual file's selected latch/schema and milestone protocol tests:7/7 passed, with only two controlled Node children and explicitly labelled models; no native/compiler/old experiment ran. Syntax, whitespace and exact h/c/probe/controller hashes match the current evidence above. These exact canonical h/c hashes are accepted for future source consumption within the allocator-only scope. Codec tasks remain separately unassigned; this acceptance establishes neither codec correctness, a fixed platform baseline, whole-process VM/RSS bounds nor native corruption containment. Historical candidate/failed-run descriptions above remain unchanged as historical evidence.
