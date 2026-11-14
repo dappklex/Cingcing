@@ -402,3 +402,91 @@ test("withheld refresh replies exhaust a bounded request ledger without creating
   assert.equal(f.host.getHealthSnapshot().observedAt, before.observedAt);
   assert.equal((await f.host.dispose()).state, "disposed");
 });
+
+const claimHost = async () =>
+  (await import("../src/feishu-ws-host.mjs")).claimFeishuWsHostForRegistry;
+test("registry claim recognizes only same-module never-started factory hosts", async (t) => {
+  const claim = await claimHost();
+  assert.equal(typeof claim, "function");
+  const f = await fixture(t),
+    identity = Object.freeze(Object.create(null));
+  for (const fake of [{}, { ...f.host }, Object.create(f.host)])
+    assert.throws(
+      () => claim(fake, identity),
+      (e) => e.code === "host_claim_unavailable",
+    );
+  const foreign = await import(
+    "../src/feishu-ws-host.mjs?foreign-registry-claim"
+  );
+  assert.throws(
+    () =>
+      claim(
+        foreign.createFeishuWsHost({ runId: "other", generation: 1 }),
+        identity,
+      ),
+    (e) => e.code === "host_claim_unavailable",
+  );
+  assert.throws(
+    () => claim(f.host, null),
+    (e) => e.code === "host_claim_unavailable",
+  );
+  const captured = claim(f.host, identity);
+  assert.equal(Object.isFrozen(captured), true);
+  assert.deepEqual(Object.keys(captured).sort(), [
+    "dispose",
+    "getDisposalEvidence",
+  ]);
+  assert.equal(claim(f.host, identity), captured);
+  assert.throws(
+    () => claim(f.host, {}),
+    (e) => e.code === "host_claim_unavailable",
+  );
+  await f.host.start(start);
+  assert.equal(claim(f.host, identity), captured); // Existing identity, no fresh authority.
+  const proof = await captured.dispose();
+  assert.equal(proof.grade, "isolated_worker_terminated");
+  assert.equal(proof.exitObserved, true);
+  assert.equal(proof.terminationConfirmed, true);
+  assert.equal(claim(f.host, identity), captured);
+});
+test("first registry claim after start admission or startup fencing refuses", async (t) => {
+  const claim = await claimHost();
+  assert.equal(typeof claim, "function");
+  const f = await fixture(t, "never");
+  const opening = f.host.start(start);
+  void opening.catch(() => {});
+  assert.throws(
+    () => claim(f.host, {}),
+    (e) => e.code === "host_claim_unavailable",
+  );
+  await f.host.dispose();
+  await assert.rejects(opening);
+  const idle = createFeishuWsHost({ runId: "idle", generation: 1 });
+  await idle.dispose();
+  assert.throws(
+    () => claim(idle, {}),
+    (e) => e.code === "host_claim_unavailable",
+  );
+});
+test("captured not_started disposal permanently fences startup without invented exit proof", async () => {
+  const claim = await claimHost();
+  assert.equal(typeof claim, "function");
+  let spawns = 0;
+  const host = createFeishuWsHost({
+    runId: "unused",
+    generation: 1,
+    workerFactory() {
+      spawns++;
+      throw Error("must not spawn");
+    },
+  });
+  const captured = claim(host, {});
+  const proof = await captured.dispose();
+  assert.equal(proof.state, "not_started");
+  assert.equal(proof.grade, "unconfirmed");
+  assert.equal(proof.exitObserved, false);
+  assert.equal(proof.terminationConfirmed, false);
+  await assert.rejects(host.start(start), (e) => e.code === "already_started");
+  assert.equal(spawns, 0);
+  assert.deepEqual(captured.getDisposalEvidence(), proof);
+});
