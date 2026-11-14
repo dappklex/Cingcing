@@ -81,9 +81,10 @@ function fakeStore() {
     },
   };
 }
-async function fixture(t) {
+async function fixture(t, actualDispatcher = false) {
   const sdk = fakeSdk(),
     store = fakeStore();
+  if (actualDispatcher) sdk.EventDispatcher = actual.EventDispatcher;
   let adapter;
   let now = 1000;
   const runtime = new Runtime({
@@ -391,3 +392,114 @@ for (const boundary of ["sdk", "factory"])
     await turn();
     assert.deepEqual(unhandled, []);
   });
+
+const diagnosticRaw = () => ({
+  sender: { sender_type: "user", sender_id: { open_id: "owner" } },
+  message: {
+    message_id: "m",
+    chat_id: "c",
+    chat_type: "p2p",
+    message_type: "text",
+    content: '{"text":"PRIVATE_BODY"}',
+  },
+});
+const sdkEnvelope = (event, event_type = "im.message.receive_v1") => ({
+  schema: "2.0",
+  header: { event_id: "event", event_type },
+  event,
+});
+test("actual SDK dispatcher exposes sanitized parse diagnostics in Runtime ingress", async (t) => {
+  const f = await fixture(t, true);
+  const raw = diagnosticRaw();
+  raw.message.PRIVATE_UNKNOWN_KEY = "PRIVATE_VALUE";
+  await f.adapter.ws.dispatcher.invoke(sdkEnvelope(raw), { needCheck: false });
+  await turn();
+  await f.store.drain();
+  const d = f.runtime.project("p").componentHealth.ingress.diagnostics;
+  assert.equal(d.counters.message.seen, 1);
+  assert.equal(d.counters.message.parse_rejected, 1);
+  assert.deepEqual(
+    { phase: d.last.phase, path: d.last.path, reason: d.last.reason },
+    { phase: "parse_rejected", path: "message", reason: "unexpected_field" },
+  );
+  assert.equal(JSON.stringify(d).includes("PRIVATE"), false);
+  assert.equal(
+    f.runtime.project("p").componentHealth.transport.state,
+    "connected",
+  );
+});
+test("actual SDK dispatcher distinguishes ignored, parsed and asynchronous handler failure", async (t) => {
+  const sdk = fakeSdk();
+  sdk.EventDispatcher = actual.EventDispatcher;
+  const errors = [];
+  const c = new FeishuConnection({
+    appId: "fake",
+    appSecret: "PRIVATE",
+    sdk,
+    onMessage: async () => {
+      throw Error("PRIVATE_HANDLER");
+    },
+    onError: (e) => errors.push(e),
+  });
+  t.after(() => c.close());
+  await c.connect();
+  await c.ws.dispatcher.invoke(
+    sdkEnvelope({ sender: { sender_type: "app" } }),
+    { needCheck: false },
+  );
+  await c.ws.dispatcher.invoke(sdkEnvelope(diagnosticRaw()), {
+    needCheck: false,
+  });
+  await turn();
+  const d = c.getHealthSnapshot().ingressDiagnostics;
+  assert.equal(d.counters.message.ignored, 1);
+  assert.equal(d.counters.message.parsed, 1);
+  assert.equal(d.counters.message.handler_failed, 1);
+  assert.equal(d.last.phase, "handler_failed");
+  assert.equal(errors.at(-1).ingressDiagnostic.phase, "handler_failed");
+  assert.equal(JSON.stringify(d).includes("PRIVATE"), false);
+  assert.equal(typeof d.runtime.isWellFormed, "boolean");
+  for (const type of ["card.action.trigger", "drive.notice.comment_add_v1"])
+    await c.ws.dispatcher.invoke(sdkEnvelope({}, type), { needCheck: false });
+  assert.equal(
+    c.getHealthSnapshot().ingressDiagnostics.counters.card.parse_rejected,
+    1,
+  );
+  assert.equal(
+    c.getHealthSnapshot().ingressDiagnostics.counters.comment.parse_rejected,
+    1,
+  );
+  const before = c.getHealthSnapshot().ingressDiagnostics;
+  const old = c.ws.dispatcher;
+  await c.close();
+  await old.invoke(sdkEnvelope(diagnosticRaw()), { needCheck: false });
+  assert.deepEqual(c.getHealthSnapshot().ingressDiagnostics, before);
+});
+
+test("Runtime caught handler rejection retains distinct sanitized ingress phase", async (t) => {
+  const f = await fixture(t, true);
+  f.runtime.incoming = async () => {
+    throw Error("PRIVATE_HANDLER");
+  };
+  await f.adapter.ws.dispatcher.invoke(sdkEnvelope(diagnosticRaw()), {
+    needCheck: false,
+  });
+  await turn();
+  await f.store.drain();
+  const h = f.runtime.project("p").componentHealth.ingress;
+  assert.equal(h.diagnostics.counters.message.handler_failed, 1);
+  assert.equal(h.diagnostics.last.phase, "handler_failed");
+  assert.equal(h.fault.code, "HANDLER_FAILED");
+  assert.equal(JSON.stringify(h).includes("PRIVATE"), false);
+  f.adapter.ws.options.onReconnected();
+  await f.store.drain();
+  assert.equal(
+    f.runtime.project("p").componentHealth.ingress.diagnostics.counters.message
+      .handler_failed,
+    1,
+  );
+  assert.equal(
+    f.runtime.project("p").componentHealth.ingress.diagnostics.last.phase,
+    "handler_failed",
+  );
+});

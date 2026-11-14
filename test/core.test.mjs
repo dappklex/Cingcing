@@ -56,6 +56,75 @@ const action = {
   actorId: "owner",
   eventId: "e",
 };
+test("explicit report deadline wakes independently from the later check deadline", () => {
+  const s = state(),
+    p = s.projects[0];
+  p.nextCheckAt = now + 7200000;
+  p.nextReportAt = now;
+  assert.equal(nextFollowUps(s, now).length, 1);
+  p.nextReportAt = now + 1;
+  assert.equal(nextFollowUps(s, now).length, 0);
+  assert.throws(() => createProject({ ...project(), nextReportAt: -1 }, now));
+});
+test("explicit project progress budgets isolate hourly reporting without bypassing quiet or DND", () => {
+  const s = state(),
+    p = s.projects[0];
+  p.progressDailyBudget = 2;
+  s.settings = { dailyBudget: 1, timezone: "UTC" };
+  const sent = (projectId) => ({
+    projectId,
+    direction: "outbound",
+    status: "sent",
+    purpose: "progress",
+    urgency: "normal",
+    sentAt: now,
+  });
+  s.messages.push(sent("other"));
+  assert.equal(canNotify(s, p, "normal", now), true);
+  s.messages.push(sent(p.id), sent(p.id));
+  assert.equal(canNotify(s, p, "normal", now), false);
+  s.messages = s.messages.filter((m) => m.projectId !== p.id);
+  s.settings.dndUntil = now + 1;
+  assert.equal(canNotify(s, p, "normal", now), false);
+  s.settings.dndUntil = null;
+  p.snoozedUntil = now + 1;
+  assert.equal(canNotify(s, p, "normal", now), false);
+  p.snoozedUntil = null;
+  s.settings.quietStart = 0;
+  s.settings.quietEnd = 23;
+  assert.equal(
+    canNotify(s, p, "normal", Date.parse("2026-11-14T10:00:00Z")),
+    false,
+  );
+  p.status = "paused";
+  assert.equal(canNotify(s, p, "normal", now), false);
+});
+test("separately budgeted projects do not consume the unchanged shared budget", () => {
+  const s = state(),
+    p = s.projects[0];
+  s.projects.push(
+    createProject({ ...project(), id: "hourly", progressDailyBudget: 24 }, now),
+  );
+  s.settings = { dailyBudget: 1 };
+  s.messages.push({
+    projectId: "hourly",
+    direction: "outbound",
+    status: "sent",
+    sentAt: now,
+  });
+  assert.equal(canNotify(s, p, "normal", now), true);
+  s.messages.push({
+    projectId: p.id,
+    direction: "outbound",
+    status: "sent",
+    sentAt: now,
+  });
+  assert.equal(canNotify(s, p, "normal", now), false);
+  for (const value of [0, 97, 1.5, true, "24", NaN])
+    assert.throws(() =>
+      createProject({ ...project(), progressDailyBudget: value }, now),
+    );
+});
 test("serialized transactions survive restart and failed mutations do not leak", async () => {
   const dir = await mkdtemp(join(tmpdir(), "cingcing-"));
   try {

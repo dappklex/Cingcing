@@ -85,6 +85,161 @@ async function fixture(t, { git = true } = {}) {
   };
 }
 
+test("project reporting budget persists independently and invalid overrides roll back", async (t) => {
+  const f = await fixture(t);
+  const result = await f.runtime.agentAction("p1", {
+    action: "policy",
+    reportMinutes: 60,
+    progressDailyBudget: 24,
+  });
+  assert.equal(result.progressDailyBudget, 24);
+  assert.equal(result.policy.checkMs, 3600000);
+  assert.equal(result.policy.reportMs, 3600000);
+  assert.equal(f.store.snapshot().projects[0].progressDailyBudget, 24);
+  assert.match(f.store.snapshot().messages.at(-1).text, /24/);
+  assert.equal(f.sent.length, 0);
+  for (const value of [0, 97, 1.5, true, "24"])
+    await assert.rejects(
+      f.runtime.agentAction("p1", {
+        action: "policy",
+        progressDailyBudget: value,
+      }),
+    );
+  assert.equal(f.runtime.project("p1").progressDailyBudget, 24);
+  await f.runtime.agentAction("p1", {
+    action: "policy",
+    progressDailyBudget: null,
+  });
+  assert.equal(f.runtime.project("p1").progressDailyBudget, undefined);
+});
+test("periodic checks explicitly require a report only when the report interval is due", async (t) => {
+  const f = await fixture(t),
+    now = f.runtime.clock();
+  await f.store.transact((s) =>
+    Object.assign(s.projects[0], {
+      nextCheckAt: now,
+      lastContactAt: now - 3600000,
+      policy: { checkMs: 3600000, reportMs: 3600000, remindMs: 86400000 },
+    }),
+  );
+  await f.runtime.tick();
+  assert.match(f.prompts.at(-1).text, /本轮已到配置的汇报时间/);
+  assert.match(f.prompts.at(-1).text, /"reportDue":true/);
+  await f.store.transact((s) =>
+    Object.assign(s.projects[0], { nextCheckAt: now, lastContactAt: now }),
+  );
+  await f.runtime.tick();
+  assert.match(f.prompts.at(-1).text, /尚未到汇报时间/);
+  assert.match(f.prompts.at(-1).text, /"reportDue":false/);
+});
+test("report timer is independent and follows actual message send time without one-hour drift", async (t) => {
+  const f = await fixture(t),
+    now = f.runtime.clock();
+  await f.runtime.agentAction("p1", {
+    action: "policy",
+    checkMinutes: 120,
+    reportMinutes: 60,
+  });
+  assert.equal(f.runtime.project("p1").nextReportAt, now + 3600000);
+  f.advance(5000);
+  const m = await f.runtime.agentAction("p1", {
+    action: "send",
+    text: "fresh progress",
+    urgency: "normal",
+  });
+  assert.equal(m.status, "sent");
+  assert.equal(f.runtime.project("p1").nextReportAt, now + 5000 + 3600000);
+  f.advance(3600000);
+  await f.runtime.tick();
+  assert.match(f.prompts.at(-1).text, /"reportDue":true/);
+  assert.equal(f.runtime.project("p1").nextCheckAt, now + 7200000);
+  assert.equal(f.runtime.project("p1").nextReportAt, now + 5000 + 7200000);
+});
+test("changing an existing report policy reschedules its deadline while legacy projects stay implicit", async (t) => {
+  const f = await fixture(t),
+    now = f.runtime.clock();
+  const legacy = await f.runtime.agentAction("p1", {
+    action: "policy",
+    profile: "routine",
+  });
+  assert.equal(legacy.nextReportAt, undefined);
+  await f.runtime.agentAction("p1", { action: "policy", reportMinutes: 60 });
+  const weekly = await f.runtime.agentAction("p1", {
+    action: "policy",
+    profile: "standard",
+  });
+  assert.equal(weekly.nextReportAt, now + 8 * 3600000);
+  const routine = await f.runtime.agentAction("p1", {
+    action: "policy",
+    profile: "routine",
+  });
+  assert.equal(routine.nextReportAt, now + 168 * 3600000);
+});
+test("cancel-unsent retires only exact never-attempted project progress and is atomic", async (t) => {
+  const f = await fixture(t);
+  const row = (id, patch = {}) => ({
+    id,
+    projectId: "p1",
+    direction: "outbound",
+    purpose: "progress",
+    kind: "message",
+    status: "queued",
+    createdAt: f.runtime.clock(),
+    text: "old report",
+    ...patch,
+  });
+  await f.store.transact((s) =>
+    s.messages.push(
+      row("a"),
+      row("b", { kind: "document" }),
+      row("foreign", { projectId: "p2" }),
+      row("attempted", { attemptedAt: f.runtime.clock() }),
+      row("uncertain", { status: "uncertain" }),
+      row("reply", { purpose: "reply" }),
+    ),
+  );
+  for (const invalid of [
+    "foreign",
+    "attempted",
+    "uncertain",
+    "reply",
+    "missing",
+  ]) {
+    await assert.rejects(
+      f.runtime.agentAction("p1", {
+        action: "cancel-unsent",
+        messageIds: ["a", invalid],
+      }),
+    );
+    assert.equal(
+      f.store.snapshot().messages.find((m) => m.id === "a").status,
+      "queued",
+    );
+  }
+  for (const messageIds of [[], ["a", "a"], "a"])
+    await assert.rejects(
+      f.runtime.agentAction("p1", { action: "cancel-unsent", messageIds }),
+    );
+  const result = await f.runtime.agentAction("p1", {
+    action: "cancel-unsent",
+    messageIds: ["a", "b"],
+  });
+  assert.equal(result.cancelled, 2);
+  assert.ok(
+    f.store
+      .snapshot()
+      .messages.filter((m) => ["a", "b"].includes(m.id))
+      .every(
+        (m) => m.status === "cancelled" && m.cancelledAt === f.runtime.clock(),
+      ),
+  );
+  assert.equal(
+    f.store.snapshot().messages.find((m) => m.id === "uncertain").status,
+    "uncertain",
+  );
+  assert.equal(f.sent.length, 0);
+});
+
 test("plain folder binding survives restart with private credentials and no Git initialization", async (t) => {
   const f = await fixture(t, { git: false });
   assert.equal(f.runtime.project("p1").connectionStatus, "connected");
