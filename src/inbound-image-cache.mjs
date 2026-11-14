@@ -18,6 +18,20 @@ const fail = (code) => {
 const validName = (v) => typeof v === "string" && /^[A-Za-z0-9_-]{43}$/.test(v);
 const regular = (s) => s.isFile() && s.nlink === 1 && !s.isSymbolicLink();
 const same = (a, b) => a.dev === b.dev && a.ino === b.ino;
+// Staging handles retain an in-memory stat; ready records persist dev/ino.
+const expectedIdentity = (file) => {
+  const value = file.inode ?? file;
+  if (
+    file.inode ||
+    Object.hasOwn(value, "dev") ||
+    Object.hasOwn(value, "ino")
+  ) {
+    if (![value.dev, value.ino].every((n) => Number.isSafeInteger(n) && n >= 0))
+      fail("STORAGE_UNAVAILABLE");
+    return value;
+  }
+  return null;
+};
 export async function createInboundImageCache({
   directory,
   catalog,
@@ -41,7 +55,8 @@ export async function createInboundImageCache({
     gcWork = null,
     gcRequested = false,
     gcTimer;
-  const cleanupWork = new Map();
+  const cleanupWork = new Map(),
+    reads = new Set();
   const parents = [];
   for (const dir of [root, staging, blobs]) {
     await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -77,22 +92,24 @@ export async function createInboundImageCache({
     }));
   async function identity(file) {
     verifyParents();
+    const expected = expectedIdentity(file);
     const s = await file.fh.stat(),
       p = await lstat(path(file));
     if (
       !regular(s) ||
       !regular(p) ||
       !same(s, p) ||
-      (file.inode && !same(s, file.inode))
+      (expected && !same(s, expected))
     )
       fail("STORAGE_UNAVAILABLE");
     return s;
   }
   async function drop(file) {
+    const expected = expectedIdentity(file);
     try {
       verifyParents();
     } catch (e) {
-      if (!file.fh && !file.inode) return;
+      if (!file.fh && !expected) return;
       if (file.fh) {
         await file.fh.close();
         file.fh = null;
@@ -114,7 +131,7 @@ export async function createInboundImageCache({
         if (e.code === "ENOENT") continue;
         throw e;
       }
-      if (!regular(s) || (file.inode && !same(s, file.inode)))
+      if (!regular(s) || (expected && !same(s, expected)))
         fail("STORAGE_UNAVAILABLE");
       await hit("unlink", file);
       await unlink(p);
@@ -158,6 +175,10 @@ export async function createInboundImageCache({
     } catch {
       updated = false;
     }
+    // Fence publication first, but retain files and quota through actual FD close
+    // and disposal of any private buffer still owned by this cache.
+    if ([...reads].some((read) => read.ref === ref))
+      fail("CLEANUP_UNCONFIRMED");
     const files = session ? [...session.files.values()] : (job?.files ?? []);
     try {
       for (const file of files) await drop(file);
@@ -171,6 +192,33 @@ export async function createInboundImageCache({
       updated = false;
     }
     return { closed: true, metadataUpdated: updated };
+  }
+  function releaseRead(read) {
+    if (read.fh || read.running || read.closeTask) fail("CLEANUP_UNCONFIRMED");
+    if (!reads.delete(read)) return;
+    read.bytes?.fill(0);
+    read.disposed = true;
+    catalog.releaseCleanup(read.hold);
+  }
+  function closeReadFd(read) {
+    if (read.closeTask) return read.closeTask;
+    if (!read.fh) return Promise.resolve();
+    const fh = read.fh;
+    read.closeTask = (async () => {
+      try {
+        await hit("read-close", { ref: read.ref, fh });
+        await fh.close();
+        if (fh.fd !== -1) fail("CLEANUP_UNCONFIRMED");
+        read.fh = null;
+        read.closeFailed = false;
+      } catch {
+        read.closeFailed = true;
+        fail("CLEANUP_UNCONFIRMED");
+      } finally {
+        read.closeTask = null;
+      }
+    })();
+    return read.closeTask;
   }
   async function collectGc() {
     for (const job of catalog.cacheRows()) {
@@ -205,6 +253,8 @@ export async function createInboundImageCache({
     stats() {
       return {
         gcRunning: gcWork !== null,
+        pendingReads: [...reads].filter((r) => !r.published).length,
+        bufferLeases: [...reads].filter((r) => r.published).length,
         stagingFiles: [...sessions.values()].reduce(
           (n, s) =>
             n +
@@ -377,21 +427,57 @@ export async function createInboundImageCache({
       if (closed) fail("CONTEXT_CHANGED");
       check();
       const job = catalog.cacheJob(ref);
+      const available = () => {
+        const latest = catalog.cacheJob(ref);
+        if (
+          !latest?.currentBoot ||
+          !latest.sourceAvailable ||
+          latest.phase !== "ready" ||
+          catalog.tick() >= job.expiresAt ||
+          catalog.tick() >= latest.expiresAt
+        )
+          fail("IMAGE_UNAVAILABLE");
+      };
+      available();
       if (
-        !job?.currentBoot ||
-        !job.sourceAvailable ||
-        job.phase !== "ready" ||
-        catalog.tick() >= job.expiresAt
+        reads.size >= limits.maxCacheReads ||
+        [...reads].filter((r) => r.projectId === job.projectId).length >=
+          limits.maxProjectCacheReads
       )
-        fail("IMAGE_UNAVAILABLE");
+        fail("CAPACITY_EXCEEDED");
+      // Register synchronously, before even the first open await. An abandoned
+      // promise cannot surrender ownership of an eventual FileHandle.
+      const read = {
+        ref,
+        projectId: job.projectId,
+        hold: catalog.holdCleanup(),
+        running: true,
+        fh: null,
+        closeTask: null,
+        closeFailed: false,
+        published: false,
+        disposed: false,
+      };
+      reads.add(read);
+      const current = () => {
+        if (closed || read.disposed) fail("CONTEXT_CHANGED");
+        check();
+        available();
+      };
       const meta = job.files.find((f) => f.role === "tool");
-      let fh;
       try {
-        fh = await open(path(meta), constants.O_RDONLY | constants.O_NOFOLLOW);
-        check();
-        const file = { ...meta, fh, inode: meta },
-          actual = await hash(file, check);
-        check();
+        await hit("read-open", { ref });
+        current();
+        read.fh = await open(
+          path(meta),
+          constants.O_RDONLY | constants.O_NOFOLLOW,
+        );
+        current();
+        await hit("read-opened", { ref, fh: read.fh });
+        current();
+        const file = { ...meta, fh: read.fh },
+          actual = await hash(file, current);
+        current();
         if (
           actual.digest !== meta.digest ||
           actual.bytes !== meta.bytes ||
@@ -400,41 +486,28 @@ export async function createInboundImageCache({
           actual.bytes > limits.maxToolBytes
         )
           fail("STORAGE_UNAVAILABLE");
-        const bytes = Buffer.alloc(actual.bytes);
-        await hit("read");
-        check();
+        const bytes = (read.bytes = Buffer.alloc(actual.bytes));
+        await hit("read", { ref, fh: read.fh });
+        current();
         let position = 0;
         while (position < bytes.length) {
-          const { bytesRead } = await fh.read(
+          const { bytesRead } = await read.fh.read(
             bytes,
             position,
             bytes.length - position,
             position,
           );
-          check();
+          current();
           if (!bytesRead) fail("STORAGE_UNAVAILABLE");
           position += bytesRead;
         }
         if (createHash("sha256").update(bytes).digest("hex") !== meta.digest)
           fail("STORAGE_UNAVAILABLE");
         await identity(file);
-        check();
-        await fh.close();
-        fh = null;
-        let disposed = false;
-        const current = () => {
-          if (disposed || closed) fail("CONTEXT_CHANGED");
-          check();
-          const now = catalog.tick(),
-            latest = catalog.cacheJob(ref);
-          if (
-            now >= job.expiresAt ||
-            latest?.phase !== "ready" ||
-            !latest.sourceAvailable
-          )
-            fail("IMAGE_UNAVAILABLE");
-        };
         current();
+        await closeReadFd(read);
+        current();
+        read.published = true;
         return {
           bytes,
           mimeType: meta.mimeType,
@@ -442,16 +515,23 @@ export async function createInboundImageCache({
           height: meta.height,
           checkCurrent: current,
           dispose() {
-            if (!disposed) {
-              disposed = true;
-              bytes.fill(0);
-            }
+            releaseRead(read);
           },
         };
       } catch (e) {
-        if (fh) await fh.close().catch(() => {});
-        throw fixedImageError(e.code ?? "STORAGE_UNAVAILABLE");
+        // A failed close is retried only by an explicit cleanup attempt, never
+        // treated as evidence that the descriptor disappeared.
+        if (read.fh && !read.closeFailed) await closeReadFd(read);
+        throw fixedImageError(read.fh ? "CLEANUP_UNCONFIRMED" : e.code);
+      } finally {
+        read.running = false;
+        if (!read.published && !read.fh && !read.closeTask) releaseRead(read);
       }
+    },
+    async drainReadCleanup() {
+      await Promise.all(
+        [...reads].map((read) => read.cleanupTask).filter(Boolean),
+      );
     },
     gc() {
       if (closed) fail("CONTEXT_CHANGED");
@@ -477,6 +557,19 @@ export async function createInboundImageCache({
     async close() {
       closed = true;
       clock.clearTimeout(gcTimer);
+      for (const read of reads) {
+        if (read.running) continue;
+        if (read.published || !read.fh) releaseRead(read);
+        else if (!read.cleanupTask) {
+          read.cleanupTask = closeReadFd(read)
+            .then(() => releaseRead(read))
+            .finally(() => {
+              read.cleanupTask = null;
+            });
+          read.cleanupTask.catch(() => {});
+        }
+      }
+      if (reads.size) fail("CLEANUP_UNCONFIRMED");
       if (gcWork) fail("CLEANUP_UNCONFIRMED");
       if (
         [...sessions.values()].some((s) =>
