@@ -131,6 +131,7 @@ async function waitForSignal(promise, signal) {
 }
 
 export class Runtime {
+  #ingressObservations = new WeakMap();
   constructor({
     store,
     secrets,
@@ -308,6 +309,12 @@ export class Runtime {
   ) {
     if (this.closed) return;
     stage = healthFault(stage, code, 0, this.clock()).stage;
+    // Synchronous observation order, independent of wall-clock values or when
+    // the fault transaction gets its turn. Stale guarded callbacks do not fence
+    // a different current connection's successful message.
+    const observation = this.#ingressObservations.get(this.connections.get(id));
+    if (stage === "ingress" && observation && (!guard || guard()))
+      observation.faultEpoch = Symbol();
     await this.change((s) => {
       const p = s.projects.find((p) => p.id === id);
       if (p && (!guard || guard(s))) {
@@ -347,6 +354,7 @@ export class Runtime {
     this.connections.delete(id);
     if (previous) this.connecting.add(previous);
     let connection;
+    const observation = { faultEpoch: Symbol() };
     const generation = (p.componentHealth?.transport?.generation ?? 0) + 1;
     const current = (s = this.store.snapshot()) =>
       !this.closed &&
@@ -381,39 +389,80 @@ export class Runtime {
       signal?.throwIfAborted();
       check?.();
       if (!appSecret) throw new Error("缺少飞书凭证。");
-      const handlerFailed = (channel, message) =>
-        this.change((s) => {
-          if (!current(s)) return;
-          const h = s.projects.find((item) => item.id === id).componentHealth;
-          h.ingress ??= {};
-          const d = sanitizeIngressDiagnostics(h.ingress.diagnostics ?? {});
-          d.counters[channel].handler_failed = Math.min(
-            Number.MAX_SAFE_INTEGER,
-            d.counters[channel].handler_failed + 1,
-          );
-          d.last = {
-            channel,
-            phase: "handler_failed",
-            path: null,
-            reason: "internal_exception",
-            at: this.clock(),
-            generation,
-          };
-          h.ingress.diagnostics = d;
-        }).then(() =>
-          this.markError(id, message, {
-            stage: "ingress",
-            code: "HANDLER_FAILED",
-            guard: current,
+      const handlerFailed = (channel, message) => {
+        // Observe/persist failure before awaiting the diagnostic write so an old
+        // in-flight success cannot erase it while that write is still queued.
+        const failed = this.markError(id, message, {
+          stage: "ingress",
+          code: "HANDLER_FAILED",
+          guard: current,
+        });
+        return Promise.all([
+          failed,
+          this.change((s) => {
+            if (!current(s)) return;
+            const h = s.projects.find((item) => item.id === id).componentHealth;
+            h.ingress ??= {};
+            const d = sanitizeIngressDiagnostics(h.ingress.diagnostics ?? {});
+            d.counters[channel].handler_failed = Math.min(
+              Number.MAX_SAFE_INTEGER,
+              d.counters[channel].handler_failed + 1,
+            );
+            d.last = {
+              channel,
+              phase: "handler_failed",
+              path: null,
+              reason: "internal_exception",
+              at: this.clock(),
+              generation,
+            };
+            h.ingress.diagnostics = d;
           }),
-        );
+        ]).then(() => undefined);
+      };
       connection = this.connectionFactory({
         appId: p.appId,
         appSecret,
-        onMessage: (e) =>
-          this.incoming(id, e).catch(() =>
-            handlerFailed("message", "接收消息处理失败，请检查记录。"),
-          ),
+        onMessage: async (e) => {
+          const eligible =
+            Boolean(connection) &&
+            current() &&
+            this.#ingressObservations.get(connection) === observation;
+          const faultEpoch = observation.faultEpoch;
+          let result;
+          try {
+            result = await this.incoming(id, e);
+          } catch {
+            return handlerFailed("message", "接收消息处理失败，请检查记录。");
+          }
+          if (
+            eligible &&
+            current() &&
+            ["received", "duplicate"].includes(result?.status) &&
+            this.store.snapshot().projects.find((p) => p.id === id)
+              ?.componentHealth?.ingress?.fault
+          ) {
+            await this.change((s) => {
+              if (!current(s) || observation.faultEpoch !== faultEpoch) return;
+              const item = s.projects.find((p) => p.id === id),
+                h = item.componentHealth;
+              if (!h.ingress?.fault) return;
+              const old = h.ingress.fault;
+              h.ingress.lastFault = healthFault(
+                "ingress",
+                old.code,
+                old.generation,
+                old.at,
+              );
+              h.ingress.fault = null;
+              if (h.lastErrorStage === "ingress") {
+                item.lastError = null;
+                h.lastErrorStage = null;
+              }
+            });
+          }
+          return result;
+        },
         onCard: (e) =>
           this.card(id, e).catch(() =>
             handlerFailed("card", "卡片处理失败，请检查记录。"),
@@ -529,6 +578,7 @@ export class Runtime {
           );
         },
       });
+      this.#ingressObservations.set(connection, observation);
       this.connecting.add(connection);
       const connecting = Promise.resolve().then(() => {
         this.assertOpen();

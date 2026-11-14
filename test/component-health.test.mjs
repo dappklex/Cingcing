@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { FeishuConnection } from "../src/feishu.mjs";
+import { panelSnapshot } from "../src/panel-snapshot.mjs";
 import { Runtime } from "../src/runtime.mjs";
 import * as actual from "@larksuiteoapi/node-sdk";
 const turn = () => new Promise((r) => setImmediate(r));
@@ -537,4 +538,245 @@ test("actual SDK sender metadata is discarded without changing canonical identit
   assert.equal(JSON.stringify(d).includes("PRIVATE"), false);
   assert.equal(JSON.stringify([events, d]).includes("PRIVATE_OTHER"), false);
   assert.equal(JSON.stringify([events, d]).includes("PRIVATE_RESOURCE"), false);
+});
+
+test("actual SDK sender-id detail survives Runtime and main panel projection without values", async (t) => {
+  const f = await fixture(t, true),
+    r = diagnosticRaw();
+  r.sender.sender_id.union_id = {};
+  await f.adapter.ws.dispatcher.invoke(sdkEnvelope(r), { needCheck: false });
+  await turn();
+  await f.store.drain();
+  const d = f.runtime.project("p").componentHealth.ingress.diagnostics;
+  assert.equal(d.last.path, "sender_id");
+  assert.equal(d.last.reason, "invalid_type");
+  assert.deepEqual(d.last.detail, { field: "union_id", type: "object" });
+  assert.equal(d.counters.message.parsed, 0);
+  assert.equal(d.counters.message.parse_rejected, 1);
+  const view = panelSnapshot(f.runtime.healthSnapshot(f.store.snapshot()));
+  assert.deepEqual(
+    view.projects[0].componentHealth.ingress.diagnostics.last.detail,
+    d.last.detail,
+  );
+  assert.equal(
+    JSON.stringify(view.projects[0].componentHealth).includes("PRIVATE"),
+    false,
+  );
+  assert.equal(
+    f.runtime.project("p").componentHealth.transport.state,
+    "connected",
+  );
+});
+
+const ingressFault = (generation, code = "EVENT_ERROR") => ({
+  stage: "ingress",
+  code,
+  generation,
+  at: 1000,
+});
+async function savedIngressFailure(f, generation = 7) {
+  await f.store.transact((s) => {
+    const p = s.projects[0];
+    p.componentHealth.transport.generation = generation;
+    p.componentHealth.ingress = {
+      fault: { ...ingressFault(generation), PRIVATE: "PRIVATE" },
+    };
+    p.componentHealth.lastErrorStage = "ingress";
+    p.lastError = "old ingress failure";
+  });
+}
+test("generation7 failure recovers only after generation8 registered message handler settles successfully", async (t) => {
+  const f = await fixture(t);
+  await savedIngressFailure(f);
+  await f.runtime.connectNow("p");
+  let finish;
+  f.runtime.incoming = () => new Promise((r) => (finish = r));
+  await f.adapter.handlers.onHealth({ status: "connected", lastEventAt: 1000 });
+  assert.equal(f.runtime.project("p").componentHealth.ingress.state, "blocked");
+  const handling = f.adapter.handlers.onMessage({});
+  assert.equal(f.runtime.project("p").componentHealth.ingress.state, "blocked");
+  finish({ status: "received" });
+  await handling;
+  const p = f.runtime.project("p");
+  assert.equal(p.componentHealth.ingress.state, "observing");
+  assert.equal(p.componentHealth.ingress.fault, null);
+  assert.deepEqual(p.componentHealth.ingress.lastFault, ingressFault(7));
+  assert.equal(p.lastError, null);
+  assert.equal(
+    f.store.snapshot().projects[0].componentHealth.lastErrorStage,
+    null,
+  );
+  assert.equal(JSON.stringify(p.componentHealth).includes("PRIVATE"), false);
+});
+for (const status of ["received", "duplicate"])
+  test(`same-generation ${status} can retire an older ingress fault without clock ordering`, async (t) => {
+    const f = await fixture(t);
+    f.runtime.clock = () => 0;
+    await f.adapter.handlers.onError({ code: "EVENT_ERROR", stage: "ingress" });
+    const old = f.runtime.project("p").componentHealth.ingress.fault;
+    f.runtime.incoming = async () => ({ status });
+    await f.adapter.handlers.onMessage({});
+    const h = f.runtime.project("p").componentHealth.ingress;
+    assert.equal(h.fault, null);
+    assert.deepEqual(h.lastFault, old);
+  });
+test("pending older success cannot erase a later parse fault with identical wall-clock values", async (t) => {
+  const f = await fixture(t);
+  await f.adapter.handlers.onError({ code: "EVENT_ERROR" });
+  let finish;
+  f.runtime.incoming = () => new Promise((r) => (finish = r));
+  const handling = f.adapter.handlers.onMessage({});
+  await f.adapter.handlers.onError({ code: "EVENT_ERROR" });
+  finish({ status: "received" });
+  await handling;
+  assert.equal(
+    f.runtime.project("p").componentHealth.ingress.fault.code,
+    "EVENT_ERROR",
+  );
+  assert.equal(f.runtime.project("p").componentHealth.ingress.state, "blocked");
+});
+test("an observed but not yet persisted ingress fault fences a pending success", async (t) => {
+  const f = await fixture(t);
+  await f.adapter.handlers.onError({ code: "EVENT_ERROR" });
+  let finish, release;
+  f.runtime.incoming = () => new Promise((r) => (finish = r));
+  const handling = f.adapter.handlers.onMessage({});
+  const barrier = f.store.transact(() => new Promise((r) => (release = r)));
+  await turn();
+  const failed = f.adapter.handlers.onError({ code: "EVENT_ERROR" });
+  finish({ status: "received" });
+  await turn();
+  release();
+  await Promise.all([barrier, failed, handling]);
+  const h = f.runtime.project("p").componentHealth.ingress;
+  assert.equal(h.state, "blocked");
+  assert.equal(h.lastFault, null);
+});
+for (const action of ["pause", "close"])
+  test(`pending message success after ${action} cannot retire an ingress fault`, async (t) => {
+    const f = await fixture(t);
+    await f.adapter.handlers.onError({ code: "EVENT_ERROR" });
+    let finish;
+    f.runtime.incoming = () => new Promise((r) => (finish = r));
+    const handling = f.adapter.handlers.onMessage({});
+    if (action === "pause") await f.runtime.setStatus("p", "paused");
+    else await f.runtime.close();
+    finish({ status: "received" });
+    await handling;
+    assert.equal(
+      f.runtime.project("p").componentHealth.ingress.state,
+      "blocked",
+    );
+    assert.equal(
+      f.runtime.project("p").componentHealth.ingress.lastFault,
+      null,
+    );
+  });
+test("old awaited success and stale callback after reconnect cannot retire the current connection fault", async (t) => {
+  const f = await fixture(t),
+    old = f.adapter;
+  let finish;
+  f.runtime.incoming = () => new Promise((r) => (finish = r));
+  const handling = old.handlers.onMessage({});
+  await f.runtime.connectNow("p");
+  await f.adapter.handlers.onError({ code: "EVENT_ERROR" });
+  finish({ status: "received" });
+  await handling;
+  f.runtime.incoming = async () => ({ status: "received" });
+  await old.handlers.onMessage({});
+  assert.equal(f.runtime.project("p").componentHealth.ingress.state, "blocked");
+});
+test("ignored, missing result and direct operator-style incoming do not retire ingress failure", async (t) => {
+  const f = await fixture(t);
+  await f.adapter.handlers.onError({ code: "EVENT_ERROR" });
+  for (const result of [
+    { status: "ignored" },
+    undefined,
+    { status: "unsupported" },
+    "received",
+  ]) {
+    f.runtime.incoming = async () => result;
+    await f.adapter.handlers.onMessage({});
+    assert.equal(
+      f.runtime.project("p").componentHealth.ingress.state,
+      "blocked",
+    );
+  }
+  f.runtime.incoming = async () => ({ status: "received" });
+  await f.runtime.incoming("p", {});
+  assert.equal(f.runtime.project("p").componentHealth.ingress.state, "blocked");
+});
+test("handler rejection remains blocked and success preserves unrelated stage errors and uncertain facts", async (t) => {
+  const f = await fixture(t);
+  f.runtime.incoming = async () => {
+    throw Error("PRIVATE");
+  };
+  await f.adapter.handlers.onMessage({});
+  assert.equal(
+    f.runtime.project("p").componentHealth.ingress.fault.code,
+    "HANDLER_FAILED",
+  );
+  await f.runtime.markError("p", "execution failure", {
+    stage: "execution",
+    code: "OPERATION_FAILED",
+  });
+  await f.store.transact((s) =>
+    s.messages.push({
+      id: "u",
+      projectId: "p",
+      direction: "outbound",
+      status: "uncertain",
+      attemptedAt: 1000,
+      errorCode: "TIMEOUT",
+    }),
+  );
+  const before = f.runtime.project("p").componentHealth;
+  f.runtime.incoming = async () => ({ status: "received" });
+  await f.adapter.handlers.onMessage({});
+  const p = f.runtime.project("p");
+  assert.equal(p.componentHealth.ingress.fault, null);
+  assert.equal(p.componentHealth.ingress.lastFault.code, "HANDLER_FAILED");
+  assert.deepEqual(p.componentHealth.execution, before.execution);
+  assert.deepEqual(p.componentHealth.egress, before.egress);
+  assert.equal(p.lastError, "execution failure");
+  assert.equal(
+    f.store.snapshot().projects[0].componentHealth.lastErrorStage,
+    "execution",
+  );
+});
+test("newer handler rejection blocks a prior success and readiness alone has no recovery capability", async (t) => {
+  const f = await fixture(t);
+  let finish,
+    calls = 0;
+  f.runtime.incoming = () =>
+    ++calls === 1
+      ? new Promise((r) => (finish = r))
+      : Promise.reject(Error("PRIVATE"));
+  const earlier = f.adapter.handlers.onMessage({});
+  await f.adapter.handlers.onMessage({});
+  finish({ status: "received" });
+  await earlier;
+  await f.adapter.handlers.onHealth({ status: "connected", lastEventAt: 1000 });
+  assert.equal(
+    f.runtime.project("p").componentHealth.ingress.fault.code,
+    "HANDLER_FAILED",
+  );
+});
+
+test("missing snapshot capability never lets readiness clear ingress, but owned handler success stays distinct", async (t) => {
+  const f = await fixture(t);
+  f.adapter.getHealthSnapshot = undefined;
+  await f.adapter.handlers.onError({ code: "EVENT_ERROR" });
+  await f.adapter.handlers.onHealth({ status: "connected", lastEventAt: 1000 });
+  assert.equal(f.runtime.project("p").componentHealth.ingress.state, "blocked");
+  assert.equal(
+    f.runtime.project("p").componentHealth.transport.capability,
+    "unavailable",
+  );
+  f.runtime.incoming = async () => ({ status: "received" });
+  await f.adapter.handlers.onMessage({});
+  const h = f.runtime.project("p").componentHealth;
+  assert.equal(h.ingress.fault, null);
+  assert.equal(h.ingress.lastFault.code, "EVENT_ERROR");
+  assert.equal(h.transport.state, "unknown");
 });

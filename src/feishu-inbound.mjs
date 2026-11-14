@@ -16,6 +16,7 @@ const at = (path, fn) => {
   } catch (error) {
     if (!failures.get(error)?.path)
       failures.set(error, {
+        ...failures.get(error),
         path,
         reason: failures.get(error)?.reason ?? "internal_exception",
       });
@@ -25,6 +26,9 @@ const at = (path, fn) => {
 export const inboundFailureDiagnostic = (error) => ({
   path: failures.get(error)?.path ?? "raw",
   reason: failures.get(error)?.reason ?? "internal_exception",
+  ...(failures.get(error)?.detail
+    ? { detail: failures.get(error).detail }
+    : {}),
 });
 const string = (v, max = 512, empty = false) => {
   if (typeof v === "string" && typeof v.isWellFormed !== "function")
@@ -232,6 +236,73 @@ function partsFor(type, content) {
   return parts;
 }
 
+// Diagnostics use only these fixed labels, never arbitrary field names/values.
+const identityFields = ["container", "open_id", "union_id", "user_id"];
+const identityTypes = [
+  "undefined",
+  "null",
+  "array",
+  "object",
+  "string",
+  "number",
+  "boolean",
+  "bigint",
+  "symbol",
+  "function",
+  "unreadable",
+];
+const identityType = (value) =>
+  value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
+function senderIdentity(field, read, validate = (value) => value) {
+  let value,
+    readCompleted = false;
+  try {
+    value = read();
+    readCompleted = true;
+    return validate(value);
+  } catch (caught) {
+    const previous = failures.get(caught);
+    const error = previous
+      ? caught
+      : Object.assign(new Error("Invalid Feishu inbound message"), {
+          code: "INVALID_INPUT",
+        });
+    failures.set(error, {
+      ...previous,
+      reason: previous?.reason ?? "internal_exception",
+      detail: {
+        field,
+        type: readCompleted ? identityType(value) : "unreadable",
+      },
+    });
+    throw error;
+  }
+}
+function safeIdentityDetail(value) {
+  try {
+    if (
+      !value ||
+      Object.getPrototypeOf(value) !== Object.prototype ||
+      Reflect.ownKeys(value).length !== 2
+    )
+      return undefined;
+    const field = Object.getOwnPropertyDescriptor(value, "field"),
+      type = Object.getOwnPropertyDescriptor(value, "type");
+    if (
+      !field ||
+      !type ||
+      !Object.hasOwn(field, "value") ||
+      !Object.hasOwn(type, "value") ||
+      !identityFields.includes(field.value) ||
+      !identityTypes.includes(type.value)
+    )
+      return undefined;
+    return { field: field.value, type: type.value };
+  } catch {
+    return undefined;
+  }
+}
+
 // Sender is an extensible SDK boundary, not an authorization proof. Inspect
 // the own field count (including non-enumerable/symbol keys), reject >32, then read
 // only consumed fields. Unknown metadata is never traversed, copied or logged.
@@ -241,7 +312,7 @@ function projectSender(value) {
   if (Reflect.ownKeys(value).length > 32) fail("size_limit");
   return {
     sender_type: value.sender_type,
-    sender_id: value.sender_id,
+    sender_id: senderIdentity("container", () => value.sender_id),
     tenant_key: value.tenant_key,
   };
 }
@@ -272,11 +343,30 @@ function parseInbound(raw, botId) {
   ))
     if (!string(raw[k], 4096, true)) fail();
   const sender = at("sender", () => projectSender(raw.sender));
-  at("sender_id", () =>
-    fields(sender.sender_id, ["open_id", "union_id", "user_id"]),
+  const senderId = at("sender_id", () =>
+    senderIdentity(
+      "container",
+      () => sender.sender_id,
+      (value) => {
+        fields(value, ["open_id", "union_id", "user_id"]);
+        return value;
+      },
+    ),
   );
-  for (const value of Object.values(sender.sender_id))
-    at("sender_id", () => optionalId(value));
+  // Preserve Object.values' read-before-validation order while tagging only
+  // the three known identity reads; unknown names were rejected above.
+  const identityValues = at("sender_id", () =>
+    Object.keys(senderId).map((field) => [
+      field,
+      senderIdentity(field, () => senderId[field]),
+    ]),
+  );
+  for (const [field, value] of identityValues) {
+    // Observed wire user_id can be null despite SDK optional-string typing.
+    // Both unused auxiliary IDs treat only null as absent; open_id stays strict.
+    if (value === null && ["user_id", "union_id"].includes(field)) continue;
+    at("sender_id", () => senderIdentity(field, () => value, optionalId));
+  }
   at("sender", () => optionalId(sender.tenant_key));
   const m = raw.message;
   at("message", () =>
@@ -333,7 +423,9 @@ function parseInbound(raw, botId) {
     messageId: at("message", () => requireId(m.message_id)),
     chatId: at("message", () => requireId(m.chat_id)),
     chatType: m.chat_type,
-    actorId: at("sender_id", () => requireId(sender.sender_id.open_id)),
+    actorId: at("sender_id", () =>
+      senderIdentity("open_id", () => senderId.open_id, requireId),
+    ),
     senderType: "user",
     source: "feishu",
     mentions: metadata,
@@ -446,6 +538,14 @@ const safeCount = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : 0);
 export function sanitizeIngressDiagnostics(value) {
   if (!value || typeof value !== "object") return null;
   const last = value.last;
+  const detail =
+    last?.channel === "message" &&
+    last.phase === "parse_rejected" &&
+    ["sender", "sender_id"].includes(last.path)
+      ? safeIdentityDetail(
+          Object.getOwnPropertyDescriptor(last, "detail")?.value,
+        )
+      : undefined;
   const receipt =
     last &&
     ingressChannels.includes(last.channel) &&
@@ -455,6 +555,7 @@ export function sanitizeIngressDiagnostics(value) {
           phase: last.phase,
           path: diagnosticPaths.includes(last.path) ? last.path : null,
           reason: diagnosticReasons.includes(last.reason) ? last.reason : null,
+          ...(detail ? { detail } : {}),
           at: safeCount(last.at),
           generation: safeCount(last.generation),
         }

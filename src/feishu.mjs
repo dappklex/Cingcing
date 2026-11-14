@@ -282,6 +282,7 @@ export class FeishuConnection {
       phase,
       path: detail.path ?? null,
       reason: detail.reason ?? null,
+      ...(detail.detail ? { detail: detail.detail } : {}),
       at: this.clock(),
       generation: this.generation,
     };

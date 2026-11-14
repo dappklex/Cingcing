@@ -230,3 +230,32 @@ test('cached observation can be reattributed after owner changes',async()=>{
   assert.equal(admitted.chatType,'p2p');
 });
 ```
+
+## Current-handler ingress display recovery amendment
+
+Only Runtime's existing registered MESSAGE callback may retire a current ingress
+blocking fault: its own normal `incoming` call must settle to `received` or
+`duplicate`, the callback must have started on the installed active connection,
+and that exact connection/generation must remain current at recovery commit.
+No new adapter/public producer is introduced. Direct operator/recovery calls to
+`incoming`, ignored foreign input, card/comment results, missing result capability,
+readiness, generation changes, parsed diagnostics and canonical timestamp updates
+alone do not clear the fault. This is a display receipt fact, not Agent acceptance,
+business completion, remote delivery coverage or a reason to replay anything.
+
+Runtime holds a private WeakMap observation token per constructed connection.
+Every guarded ingress `markError` advances it synchronously before queuing fault
+persistence, including a caught handler rejection. A message captures its token
+at callback entry and rechecks it inside the short recovery transaction; any later
+observed ingress failure fences that older success, even for identical/decreasing
+wall clocks. Old/replaced/paused/closed callback identities cannot recover health.
+The token is process-local, never stored or accepted through IPC/model input.
+
+Recovery moves the sanitized four-field fault to one bounded `ingress.lastFault`
+(stage/code/generation/at), then clears only `ingress.fault`. It clears legacy
+lastError/lastErrorStage only when that string is owned by ingress. Execution,
+transport, egress/uncertain records and private sender diagnostics are untouched.
+The display still uses its existing canonical-observation evidence; missing SDK
+snapshot capability never becomes a fabricated connected/coverage claim. A
+reconnect alone retains both blocking fault and historical metadata until the
+new registered handler meets the full criterion.
