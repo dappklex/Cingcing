@@ -1,4 +1,4 @@
-// Offline A1 only: this module is deliberately not imported by production entrypoints.
+// Offline foundation: deliberately not imported by production entrypoints.
 import { isCanonicalFeishuInbound } from "./feishu-inbound.mjs";
 import { fixedImageError } from "./inbound-image-store.mjs";
 
@@ -33,6 +33,35 @@ const id = (v) =>
   v.isWellFormed() &&
   Buffer.byteLength(v) <= 512 &&
   !/[\x00-\x1f\x7f]/.test(v);
+const mediaId = (v) => typeof v === "string" && /^[A-Za-z0-9_-]{43}$/.test(v);
+const dataObject = (value, keys) => {
+  if (!value || Object.getPrototypeOf(value) !== Object.prototype) return false;
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  return Reflect.ownKeys(descriptors).every(
+    (k) =>
+      typeof k === "string" &&
+      keys.includes(k) &&
+      Object.hasOwn(descriptors[k], "value"),
+  );
+};
+const refList = (value) => {
+  if (!Array.isArray(value) || Object.getPrototypeOf(value) !== Array.prototype)
+    return false;
+  const d = Object.getOwnPropertyDescriptors(value),
+    n = d.length.value;
+  return (
+    n > 0 &&
+    n <= 4 &&
+    Reflect.ownKeys(d).length === n + 1 &&
+    Array.from({ length: n }, (_, i) => d[i]).every(
+      (entry) => entry && Object.hasOwn(entry, "value") && mediaId(entry.value),
+    )
+  );
+};
+// Fixed A3 resource caps; never supplied by IPC/model configuration.
+const GRANTS = 128,
+  PROJECT_GRANTS = 16,
+  GRANT_MS = 60000;
 function stable(value) {
   if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
   if (value !== null && typeof value === "object")
@@ -62,6 +91,7 @@ export function createInboundImageService({
   catalog,
   clock,
   download,
+  cache,
 } = {}) {
   if (
     !store ||
@@ -84,13 +114,18 @@ export function createInboundImageService({
   const allowedId = (value) =>
     id(value) && Buffer.byteLength(value) <= catalog.limits.maxIdBytes;
   const records = new Map(),
-    witnesses = new WeakMap();
+    witnesses = new WeakMap(),
+    grants = new WeakMap(),
+    activeGrants = new Map(),
+    reads = new Set();
   let closed = false,
     blocked = false;
   function tick() {
     if (closed || blocked) fail("CONTEXT_CHANGED");
     try {
-      return catalog.tick();
+      const now = catalog.tick();
+      if (closed || blocked) fail("CONTEXT_CHANGED");
+      return now;
     } catch {
       blocked = true;
       fail("CONTEXT_CHANGED");
@@ -99,6 +134,8 @@ export function createInboundImageService({
   function invalidate(r) {
     if (r.unavailable) return;
     r.unavailable = true;
+    for (const [proof, g] of activeGrants)
+      if (g.records.includes(r)) revokeGrant(proof, g);
     for (const ref of r.mediaRefs ?? []) download?.invalidate(ref);
     try {
       catalog.invalidate(r.anchorId, { code: "SOURCE_UNAVAILABLE" });
@@ -223,7 +260,49 @@ export function createInboundImageService({
   function start() {
     const now = tick();
     expire(now);
+    for (const [proof, g] of activeGrants)
+      if (now >= g.deadline) revokeGrant(proof, g);
     return now;
+  }
+  function revokeGrant(proof, g) {
+    activeGrants.delete(proof);
+    clock.clearTimeout(g.timer);
+    for (const read of reads) if (read.grant === g) read.abort();
+  }
+  function ready(ref) {
+    const job = catalog.cacheJob(ref);
+    if (
+      !job?.currentBoot ||
+      !job.sourceAvailable ||
+      job.phase !== "ready" ||
+      tick() >= job.expiresAt
+    )
+      fail("IMAGE_UNAVAILABLE");
+    return job;
+  }
+  function checkGrant(proof, g, caller) {
+    start();
+    if (!g || activeGrants.get(proof) !== g) fail("IMAGE_UNAVAILABLE");
+    try {
+      routingAuthority.assertCaller(caller, g.routingProof);
+    } catch {
+      fail("IMAGE_UNAVAILABLE");
+    }
+    try {
+      for (const r of g.records) verify(r);
+      for (const ref of g.refs) ready(ref);
+    } catch {
+      revokeGrant(proof, g);
+      fail("IMAGE_UNAVAILABLE");
+    }
+    // Trusted synchronous dependencies can reenter revocation or close.
+    if (
+      closed ||
+      blocked ||
+      activeGrants.get(proof) !== g ||
+      tick() >= g.deadline
+    )
+      fail("IMAGE_UNAVAILABLE");
   }
   const onCommitted = () => {
     if (closed || blocked) return;
@@ -270,7 +349,7 @@ export function createInboundImageService({
     fail("CONTEXT_CHANGED");
   }
 
-  return Object.freeze({
+  const api = {
     captureReceive({
       projectId,
       canonical,
@@ -501,8 +580,154 @@ export function createInboundImageService({
         { signal },
       );
     },
-    async read() {
-      fail("CAPABILITY_UNAVAILABLE");
+    issueReadGrant(input) {
+      if (!cache || typeof routingAuthority.assertCaller !== "function")
+        fail("CAPABILITY_UNAVAILABLE");
+      const now = start();
+      if (
+        !dataObject(input, [
+          ...fields,
+          "routingProof",
+          "mediaRefs",
+          "expiresAt",
+        ]) ||
+        !refList(input.mediaRefs) ||
+        input.mediaRefs.length < 1 ||
+        input.mediaRefs.length > catalog.limits.maxImages ||
+        input.mediaRefs.some((ref) => !mediaId(ref)) ||
+        new Set(input.mediaRefs).size !== input.mediaRefs.length ||
+        !Number.isFinite(input.expiresAt) ||
+        input.expiresAt <= now
+      )
+        fail("IMAGE_UNAVAILABLE");
+      input = Object.freeze({
+        ...input,
+        mediaRefs: Object.freeze([...input.mediaRefs]),
+      });
+      const bound = input.mediaRefs.map((ref) =>
+        [...records.values()].find(
+          (r) => r.observed && r.mediaRefs?.includes(ref),
+        ),
+      );
+      if (
+        bound.some(
+          (r) =>
+            !r ||
+            r.unavailable ||
+            r.routingProof !== input.routingProof ||
+            fields.some((k) => JSON.parse(r.routeJson)[k] !== input[k]),
+        )
+      )
+        fail("IMAGE_UNAVAILABLE");
+      for (const r of bound) verify(r);
+      const jobs = input.mediaRefs.map(ready);
+      if (
+        activeGrants.size >= GRANTS ||
+        [...activeGrants.values()].filter(
+          (g) => g.projectId === input.projectId,
+        ).length >= PROJECT_GRANTS
+      )
+        fail("CAPACITY_EXCEEDED");
+      const deadline = Math.min(
+        now + GRANT_MS,
+        input.expiresAt,
+        ...jobs.map((j) => j.expiresAt),
+      );
+      if (closed || blocked || tick() >= deadline) fail("IMAGE_UNAVAILABLE");
+      const proof = Object.freeze({}),
+        g = {
+          projectId: input.projectId,
+          routingProof: input.routingProof,
+          records: [...new Set(bound)],
+          refs: [...input.mediaRefs],
+          deadline,
+        };
+      grants.set(proof, g);
+      activeGrants.set(proof, g);
+      g.timer = clock.setTimeout(
+        () => revokeGrant(proof, g),
+        Math.max(0, deadline - tick()),
+      );
+      if (
+        closed ||
+        blocked ||
+        activeGrants.get(proof) !== g ||
+        tick() >= deadline
+      ) {
+        revokeGrant(proof, g);
+        fail("IMAGE_UNAVAILABLE");
+      }
+      return proof;
+    },
+    async read(grant, caller, args, { signal } = {}) {
+      if (!cache || typeof routingAuthority.assertCaller !== "function")
+        fail("CAPABILITY_UNAVAILABLE");
+      const g = grants.get(grant);
+      if (
+        !dataObject(args, ["mediaRef"]) ||
+        !mediaId(args.mediaRef) ||
+        !g?.refs.includes(args.mediaRef)
+      )
+        fail("IMAGE_UNAVAILABLE");
+      const ref = args.mediaRef;
+      checkGrant(grant, g, caller);
+      if (
+        reads.size >= catalog.limits.maxCacheReads ||
+        [...reads].filter((r) => r.grant.projectId === g.projectId).length >=
+          catalog.limits.maxProjectCacheReads
+      )
+        fail("CAPACITY_EXCEEDED");
+      const read = {
+        grant: g,
+        // Cache close can dispose its own buffer; a transferred publication may
+        // still belong to an unconfirmed transport send. Keep that owner too.
+        hold: catalog.holdCleanup(),
+        aborted: false,
+        publication: null,
+        disposed: false,
+        abort() {
+          read.aborted = true;
+          // The consumer may already own a pending transport send. Revocation
+          // fences further use; only its confirmed send/dispose releases bytes.
+        },
+      };
+      const dispose = () => {
+        if (read.disposed) return;
+        read.disposed = true;
+        read.publication?.dispose();
+        catalog.releaseCleanup(read.hold);
+        signal?.removeEventListener("abort", read.abort);
+        reads.delete(read);
+      };
+      const check = () => {
+        if (read.aborted || read.disposed || signal?.aborted)
+          fail("IMAGE_UNAVAILABLE");
+        checkGrant(grant, g, caller);
+        if (read.aborted || read.disposed || closed || blocked)
+          fail("IMAGE_UNAVAILABLE");
+      };
+      reads.add(read);
+      signal?.addEventListener("abort", read.abort, { once: true });
+      try {
+        check();
+        read.publication = await cache.openValidated(ref, check);
+        check();
+        return Object.freeze({
+          bytes: read.publication.bytes,
+          mimeType: read.publication.mimeType,
+          width: read.publication.width,
+          height: read.publication.height,
+          checkCurrent() {
+            check();
+            read.publication.checkCurrent();
+            check();
+          },
+          dispose,
+        });
+      } catch (e) {
+        dispose(); // Pending FD cleanup remains owned by the cache on rejection.
+        throw fixedImageError(e?.code ?? "IMAGE_UNAVAILABLE");
+      }
     },
     retract({ projectId, localInboundId, sourceGeneration } = {}) {
       start();
@@ -519,11 +744,17 @@ export function createInboundImageService({
     async close() {
       if (!closed) {
         closed = true;
+        for (const [proof, g] of activeGrants) revokeGrant(proof, g);
         unsubscribe();
         unsubscribeRoute();
         records.clear();
       }
       await download?.close();
+      if (reads.size) fail("CLEANUP_UNCONFIRMED");
     },
-  });
+  };
+  // Keep the A1 dependency-free API unavailable unless cache capability was
+  // explicitly provided by the trusted host; production has no such producer.
+  if (!cache) delete api.issueReadGrant;
+  return Object.freeze(api);
 }

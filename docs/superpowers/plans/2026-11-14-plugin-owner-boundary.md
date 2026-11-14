@@ -124,6 +124,19 @@ createPluginWsRegistry(): WsRegistry
 WsRegistry.track(host): void // before host.start; retain pending/active/retired
 WsRegistry.stopAndConfirm(): Promise<void>
 WsRegistry.isStopped(): boolean
+
+// Task 5 INTERNAL factory provenance prelude; no public host API or wire change.
+claimFeishuWsHostForRegistry(host, registryIdentity): CapturedHost
+// Same-module real factory WeakMap only; first claim refuses used/start-admitted,
+// fenced/unknown, foreign/copied/other-module hosts or another registry's claim.
+// registryIdentity is the registry constructor's private stable opaque object.
+// CapturedHost is frozen {dispose,getDisposalEvidence}, original closure captures.
+// Same-registry repeats return the original handle even after its host starts or
+// disposes; this grants no new start authority. track must refuse after drain.
+// not_started is acceptable ONLY after captured dispose fulfills and permanently
+// fences startup; its unconfirmed grade never becomes actual worker-exit proof.
+// A start-admitted factory failure/empty/false facade without a real owned handle
+// remains cleanup_unconfirmed; it is not evidence that no allocation occurred.
 ```
 
 `authority` is the existing shared `createAuthorityTracker(store)`, with unchanged

@@ -4,6 +4,19 @@
 import { Worker } from "node:worker_threads";
 import { randomUUID } from "node:crypto";
 import { isCanonicalFeishuInbound } from "./feishu-inbound.mjs";
+const registryHosts = new WeakMap();
+// INTERNAL trusted registry constructor only. Neither an evidence JSON shape nor
+// a facade with identical methods establishes factory/physical-handle provenance.
+export function claimFeishuWsHostForRegistry(host, registryIdentity) {
+  const record = registryHosts.get(host);
+  if (!record || !registryIdentity || typeof registryIdentity !== "object")
+    throw error("host_claim_unavailable");
+  if (record.identity === registryIdentity) return record.captured;
+  if (record.identity || !record.claimable())
+    throw error("host_claim_unavailable");
+  record.identity = registryIdentity;
+  return record.captured;
+}
 const MAX = 1024 * 1024,
   COUNT = 128,
   TOTAL = 2 * MAX;
@@ -159,7 +172,7 @@ export function createFeishuWsHost(options) {
   };
   const evidence = () => ({
     state:
-      !worker && !ownershipUnknown
+      !worker && !ownershipUnknown && !used
         ? "not_started"
         : exitObserved && terminationConfirmed
           ? "disposed"
@@ -372,7 +385,7 @@ export function createFeishuWsHost(options) {
     })();
     return closing;
   }
-  return Object.freeze({
+  const host = Object.freeze({
     async start(input) {
       if (used) throw error("already_started");
       if (
@@ -479,6 +492,12 @@ export function createFeishuWsHost(options) {
     getHealthSnapshot: snapshot,
     getDisposalEvidence: evidence,
   });
+  registryHosts.set(host, {
+    identity: null,
+    claimable: () => !used && !fenced && !ownershipUnknown,
+    captured: Object.freeze({ dispose, getDisposalEvidence: evidence }),
+  });
+  return host;
 }
 // v2 ACK releases only the exact sequence's stored byte cost. Synchronous-only
 // observers accept no async backlog. Trusted worker quotas bound in-flight clone

@@ -580,3 +580,36 @@ test("Store committed listeners observe every published state synchronously and 
   assert.deepEqual(seen, ["owner", "other", "owner"]);
   assert.equal(store.snapshot().projects[0].ownerId, "next");
 });
+
+test("optional Store gate is explicit trusted construction while legacy Store remains independent", async (t) => {
+  const { createPluginWriteGate } = await import(
+    "../src/plugin-write-gate.mjs"
+  );
+  const dir = await mkdtemp(join(tmpdir(), "store-optional-gate-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const gate = createPluginWriteGate(),
+    s = new Store(join(dir, "gated.json"), { writeGate: gate }),
+    legacy = new Store(join(dir, "legacy.json"));
+  await Promise.all([s.load(), legacy.load()]);
+  await gate.sealAndDrain();
+  await assert.rejects(
+    s.transact((d) => d.events.push({ id: "late" })),
+    { code: "writer_sealed" },
+  );
+  await legacy.transact((d) => d.events.push({ id: "legacy" }));
+  assert.deepEqual(legacy.snapshot().events, [{ id: "legacy" }]);
+  for (const options of [
+    null,
+    { unknown: true },
+    { writeGate: {} },
+    Object.defineProperty({}, "writeGate", {
+      get() {
+        throw Error("should not read");
+      },
+    }),
+  ])
+    assert.throws(
+      () => new Store(join(dir, "invalid.json"), options),
+      TypeError,
+    );
+});
