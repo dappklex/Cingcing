@@ -32,7 +32,7 @@ export class ConversationStore {
     this.#db = new DatabaseSync(file);
     if (file !== ":memory:") chmodSync(file, 0o600);
     const version = this.#db.prepare("PRAGMA user_version").get().user_version;
-    if (![0, 1, 2, 3].includes(version)) {
+    if (![0, 1, 2, 3, 4].includes(version)) {
       this.close();
       throw new Error("Unsupported conversation schema version");
     }

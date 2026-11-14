@@ -79,8 +79,16 @@ export function migrateManagedExecutor(db) {
  CREATE INDEX IF NOT EXISTS managed_dispatch_launch ON managed_dispatches(launch);
  CREATE TABLE IF NOT EXISTS managed_dispatch_targets (
  dispatch TEXT PRIMARY KEY REFERENCES managed_dispatches(id),target_json TEXT NOT NULL);
- PRAGMA user_version=3;
+ CREATE TABLE IF NOT EXISTS managed_enrollment_lifecycle (
+ enrollment TEXT PRIMARY KEY REFERENCES managed_enrollments(id),
+ state TEXT NOT NULL CHECK(state IN ('disabled','revoked')),
+ reason TEXT NOT NULL CHECK(reason IN ('disabled','revoked','shutdown')));
+ PRAGMA user_version=4;
  `);
+  // Fail inside the constructor's migration transaction on incompatible objects.
+  db.prepare(
+    "SELECT enrollment,state,reason FROM managed_enrollment_lifecycle LIMIT 0",
+  ).all();
 }
 export class ManagedExecutorStore {
   #db;
@@ -112,6 +120,57 @@ export class ManagedExecutorStore {
     if (!r) fail("enrollment_unknown");
     if (r.owner !== this.#owner) fail("owner_conflict");
     return r;
+  }
+  #enabled(e) {
+    const state = this.#db
+      .prepare(
+        "SELECT state FROM managed_enrollment_lifecycle WHERE enrollment=?",
+      )
+      .get(e.id)?.state;
+    if (state)
+      fail(
+        state === "revoked" ? "authorization_revoked" : "enrollment_disabled",
+      );
+  }
+  getEnrollment(a) {
+    shape(a, ["enrollmentId"]);
+    const e = this.#enrollment(a.enrollmentId),
+      c = this.#db
+        .prepare("SELECT * FROM conversations WHERE id=?")
+        .get(e.conversation),
+      lifecycle = this.#db
+        .prepare(
+          "SELECT state,reason FROM managed_enrollment_lifecycle WHERE enrollment=?",
+        )
+        .get(e.id);
+    return {
+      enrollmentId: e.id,
+      conversationId: c.id,
+      scope: { projectId: c.project, channelId: c.channel, agentId: c.agent },
+      approvalId: e.approval,
+      authorizationVersion: e.authorization_version,
+      workspacePath: e.workspace,
+      providerProfileId: e.profile,
+      enabledAfterSeq: e.enabled_after,
+      state: lifecycle?.state ?? "enabled",
+      ...(lifecycle ? { reason: lifecycle.reason } : {}),
+    };
+  }
+  disableEnrollment(a) {
+    shape(a, ["enrollmentId", "reason"]);
+    if (!["disabled", "revoked", "shutdown"].includes(a.reason))
+      fail("invalid_arguments");
+    return this.#tx(() => {
+      const e = this.#enrollment(a.enrollmentId);
+      this.#db
+        .prepare(
+          `INSERT INTO managed_enrollment_lifecycle VALUES(?,?,?)
+        ON CONFLICT(enrollment) DO UPDATE SET state=excluded.state,reason=excluded.reason
+        WHERE managed_enrollment_lifecycle.state!='revoked'`,
+        )
+        .run(e.id, a.reason === "revoked" ? "revoked" : "disabled", a.reason);
+      return this.getEnrollment({ enrollmentId: e.id });
+    });
   }
   #launch(launchId) {
     const r = this.#db
@@ -157,6 +216,7 @@ export class ManagedExecutorStore {
       if (prior.length) {
         const r = prior[0];
         if (r.owner !== this.#owner) fail("owner_conflict");
+        this.#enabled(r);
         if (
           prior.length !== 1 ||
           r.conversation !== c.id ||
@@ -258,6 +318,7 @@ export class ManagedExecutorStore {
     });
     return this.#tx(() => {
       const e = this.#enrollment(a.enrollmentId);
+      this.#enabled(e);
       if (e.authorization_version !== a.authorizationVersion)
         fail("authorization_changed");
       const old = this.#db
@@ -343,6 +404,10 @@ export class ManagedExecutorStore {
       scope: { projectId: c.project, channelId: c.channel, agentId: c.agent },
       messageId: d.message,
       taskId: d.task,
+      turnId:
+        this.#db
+          .prepare("SELECT id FROM managed_turns WHERE task=?")
+          .get(d.task)?.id ?? null,
       ...input,
       target: JSON.parse(
         this.#db
@@ -367,6 +432,7 @@ export class ManagedExecutorStore {
     id(a.launchId);
     return this.#tx(() => {
       const e = this.#enrollment(a.enrollmentId);
+      this.#enabled(e);
       if (workspace(e.workspace) !== e.workspace) fail("workspace_denied");
       if (
         this.#db
