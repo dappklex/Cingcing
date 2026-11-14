@@ -1,71 +1,114 @@
-// Private parent IPC is the controller plane. Never expose it as an Agent tool.
+// Private parent IPC only. HTTP/MCP never receives this control surface.
 import { chmodSync, lstatSync } from "node:fs";
-let service, store, ownership;
-let chain = Promise.resolve();
-let closing;
+import { isAbsolute } from "node:path";
+import { createContextControl } from "./context-control.mjs";
+import {
+  validControlId,
+  publicControlError,
+  validateControl,
+  controlError,
+} from "./context-protocol.mjs";
+let service, store, ownership, control, initializing, closing;
+let inflight = 0;
+const ids = new Set();
 function close() {
   return (closing ??= (async () => {
-    await service?.close();
-    store?.close();
-    ownership?.close();
+    await initializing?.catch(() => {});
+    let failure, result;
+    try {
+      if (control) result = await control.close();
+      else await service?.close();
+    } catch (e) {
+      failure = e;
+    } finally {
+      store?.close();
+      ownership?.close();
+    }
+    if (failure) throw failure;
+    return result ?? true;
   })());
 }
+async function init(args) {
+  if (
+    !args ||
+    Object.getPrototypeOf(args) !== Object.prototype ||
+    Object.keys(args).length !== 1 ||
+    typeof args.databasePath !== "string" ||
+    args.databasePath.length > 4096 ||
+    !isAbsolute(args.databasePath) ||
+    args.databasePath.includes("\0")
+  )
+    throw controlError();
+  if (Number(process.versions.node.split(".")[0]) < 24) throw controlError();
+  const { ConversationStore } = await import("./conversation-store.mjs");
+  const { createContextService } = await import("./context-service.mjs");
+  const { DatabaseSync } = await import("node:sqlite");
+  const lockPath = args.databasePath + ".owner.sqlite";
+  try {
+    if (lstatSync(lockPath).isSymbolicLink()) throw controlError();
+  } catch (e) {
+    if (e.code !== "ENOENT") throw e;
+  }
+  ownership = new DatabaseSync(lockPath);
+  chmodSync(lockPath, 0o600);
+  ownership.exec("PRAGMA busy_timeout=0; BEGIN EXCLUSIVE");
+  store = new ConversationStore(args.databasePath);
+  service = await createContextService({ store });
+  control = createContextControl({ store, service });
+  return { endpoint: service.endpoint };
+}
 process.on("disconnect", () => {
-  close().finally(() => process.exit(0));
+  void close()
+    .catch(() => {})
+    .finally(() => process.exit(0));
 });
 process.on("message", (message) => {
-  chain = chain
-    .then(async () => {
-      const { id, action, args = {} } = message ?? {};
-      try {
-        let result;
-        if (action === "init" && !service) {
-          if (Number(process.versions.node.split(".")[0]) < 24)
-            throw new Error("unsupported_runtime");
-          const { ConversationStore } = await import(
-            "./conversation-store.mjs"
-          );
-          const { createContextService } = await import(
-            "./context-service.mjs"
-          );
-          const { DatabaseSync } = await import("node:sqlite");
-          const lockPath = args.databasePath + ".owner.sqlite";
-          try {
-            if (lstatSync(lockPath).isSymbolicLink())
-              throw new Error("invalid_owner_file");
-          } catch (error) {
-            if (error.code !== "ENOENT") throw error;
-          }
-          ownership = new DatabaseSync(lockPath);
-          chmodSync(lockPath, 0o600);
-          // An OS-backed lock releases on crash, avoiding stale PID-file races.
-          ownership.exec("PRAGMA busy_timeout=0; BEGIN EXCLUSIVE");
-          store = new ConversationStore(args.databasePath);
-          service = await createContextService({ store });
-          result = { endpoint: service.endpoint };
-        } else if (!service) throw new Error("service_not_ready");
-        else if (action === "registerAgent") result = store.registerAgent(args);
-        else if (action === "registerChannel")
-          result = store.registerChannel(args);
-        else if (action === "append")
-          result = store.append(args.scope, args.input);
-        else if (action === "grant")
-          result = service.grant(args.scope, args.options);
-        else if (action === "revoke") result = service.revoke(args.token);
-        else if (action === "revokeChannel")
-          result = service.revokeChannel(args);
-        else if (action === "close") {
-          await close();
-          result = true;
-        } else throw new Error("unknown_control_action");
-        if (process.connected)
-          process.send({ id, result: result ?? null }, () => {
-            if (action === "close") process.disconnect();
-          });
-      } catch {
-        if (process.connected)
-          process.send({ id, error: "context_control_failed" });
+  const { id, action, args = {} } = message ?? {};
+  if (!validControlId(id)) return;
+  const reply = (value) => {
+    if (process.connected)
+      process.send({ id, ...value }, () => {
+        if (action === "close" && !value.error) process.disconnect();
+      });
+  };
+  if (ids.has(id) || inflight >= 100) {
+    reply({ error: publicControlError(controlError()) });
+    return;
+  }
+  ids.add(id);
+  inflight++;
+  void (async () => {
+    try {
+      if (
+        !message ||
+        Object.keys(message).some((k) => !["id", "action", "args"].includes(k))
+      )
+        throw controlError();
+      let result;
+      if (action === "init") {
+        if (initializing || control || closing) throw controlError();
+        initializing = init(args);
+        try {
+          result = await initializing;
+        } catch (e) {
+          await close().catch(() => {});
+          throw e;
+        }
+      } else {
+        validateControl(action, args);
+        if (initializing) await initializing;
+        if (!control || closing) throw controlError();
+        result =
+          action === "close"
+            ? await close()
+            : await control.handle(action, args);
       }
-    })
-    .catch(() => {});
+      reply({ result: result ?? null });
+    } catch (e) {
+      reply({ error: publicControlError(e) });
+    } finally {
+      ids.delete(id);
+      inflight--;
+    }
+  })();
 });

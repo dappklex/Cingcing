@@ -2,6 +2,11 @@ import { fork } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { isAbsolute } from "node:path";
 import { randomUUID } from "node:crypto";
+import {
+  validateControl,
+  publicControlError,
+  controlError,
+} from "./context-protocol.mjs";
 
 export async function startContextProcess({
   databasePath,
@@ -61,10 +66,25 @@ export async function startContextProcess({
     if (!item) return;
     pending.delete(message.id);
     clearTimeout(item.timer);
-    if (message.error) item.reject(new Error("Context service control failed"));
-    else item.resolve(message.result);
+    if (
+      !message ||
+      Object.keys(message).some(
+        (k) => !["id", "error", "result"].includes(k),
+      ) ||
+      Object.hasOwn(message, "error") === Object.hasOwn(message, "result")
+    )
+      item.reject(controlError());
+    else if (Object.hasOwn(message, "error")) {
+      const e = publicControlError(message.error);
+      item.reject(controlError(e.code, e.outcome));
+    } else item.resolve(message.result);
   });
   function control(action, args = {}) {
+    try {
+      if (action !== "init") validateControl(action, args);
+    } catch (e) {
+      return Promise.reject(e);
+    }
     if (stopped || !child.connected)
       return Promise.reject(new Error("Context service unavailable"));
     if (pending.size >= 100)
