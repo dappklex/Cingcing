@@ -203,7 +203,12 @@ export async function imageFixture(
   let connection = { options: { appId: "app" } },
     route = routing.capture();
   const catalogDirectory = join(directory, "media");
-  let catalog, service, cache, download;
+  let catalog,
+    service,
+    cache,
+    download,
+    cacheWritesCompleted = 0;
+  const cacheWriteWaiters = new Map();
   const tools = new Set();
   const extraConnections = new Map();
   const transport = pipeline ? fakeImageTransport() : null,
@@ -228,10 +233,31 @@ export async function imageFixture(
         clock,
         faults: cacheFaults,
       });
+      // Fixture-only receipt observer, after the real stage.write await. Header
+      // delivery/event-loop flushing cannot establish this physical I/O phase.
+      const stageCache = cache;
+      const downloadCache = Object.freeze({
+        ...stageCache,
+        async stage(...args) {
+          const stage = await stageCache.stage(...args);
+          return Object.freeze({
+            ...stage,
+            async write(...args) {
+              await stage.write(...args);
+              cacheWritesCompleted++;
+              for (const [count, waiter] of cacheWriteWaiters)
+                if (count <= cacheWritesCompleted) {
+                  cacheWriteWaiters.delete(count);
+                  waiter.resolve();
+                }
+            },
+          });
+        },
+      });
       download = createImageDownload({
         transportFor: () => transport.forConnection(),
         decoder,
-        cache,
+        cache: downloadCache,
         catalog,
         clock,
       });
@@ -260,7 +286,20 @@ export async function imageFixture(
     get download() {
       return download;
     },
+    get cacheWritesCompleted() {
+      return cacheWritesCompleted;
+    },
+    waitForCacheWrites(count) {
+      if (!Number.isSafeInteger(count) || count < 1)
+        throw Error("invalid fixture receipt count");
+      if (cacheWritesCompleted >= count) return Promise.resolve();
+      if (!cacheWriteWaiters.has(count))
+        cacheWriteWaiters.set(count, deferred());
+      return cacheWriteWaiters.get(count).promise;
+    },
     async drain() {
+      // Yield JS turns and join cleanup/GC already requested, not execution or
+      // open/write actors. Release any intentionally held cleanup before joining.
       await flushImageTasks();
       await download?.drainCleanup();
       await cache?.drainGc();

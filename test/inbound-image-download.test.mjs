@@ -1,8 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import {
   imageFixture,
   canonicalImage,
+  deferred,
 } from "./helpers/inbound-image-fixtures.mjs";
 const ready = async (f) => {
   const r = await f.receive();
@@ -81,17 +84,134 @@ test("source ABA while actual request closure is paused emits no request", async
   assert.equal(f.transport.requests.length, 0);
 });
 test("idle stream stops after 5s with confirmed close", async (t) => {
-  const f = await imageFixture(t, { pipeline: true }),
+  let fh;
+  const f = await imageFixture(t, {
+      pipeline: true,
+      cacheFaults(point, file) {
+        if (point === "write") fh = file.fh;
+      },
+    }),
     r = await f.receive();
   f.transport.options.holdStream = true;
   const p = f.service.ensure({ mediaRef: r.mediaRefs[0] });
-  await f.transport.waitUntil("headers");
-  await f.drain();
-  f.clock.advance(5000);
+  await f.waitForCacheWrites(1);
+  assert.equal(f.cacheWritesCompleted, 1);
+  assert.equal((await fh.stat()).size, 8);
+  f.clock.advance(4999);
+  assert.equal(f.transport.abortCalls, 0);
+  assert.equal(f.catalog.stats().activeDownloads, 1);
+  f.clock.advance(1);
   await assert.rejects(p, { code: "DEADLINE_EXCEEDED" });
   await f.drain();
   assert.equal(f.catalog.stats().activeDownloads, 0);
+  assert.equal(f.catalog.stats().cleanupHolds, 0);
+  await assert.rejects(fh.stat(), { code: "EBADF" });
 });
+test(
+  "idle cancellation retains write and close ownership after the stream is physically closed",
+  { timeout: 5000 },
+  async (t) => {
+    const writeGate = deferred(),
+      written = deferred(),
+      closeGate = deferred(),
+      closeEntered = deferred(),
+      streamClosed = deferred();
+    let fh,
+      writeReceipts = 0,
+      closeReceipts = 0,
+      streamReceipts = 0;
+    const f = await imageFixture(t, {
+      pipeline: true,
+      cacheFaults(point, file) {
+        if (point === "write" && !fh) {
+          fh = file.fh;
+          const write = fh.write.bind(fh);
+          fh.write = async (...args) => {
+            const result = await write(...args); // Actual temp-file bytes exist.
+            written.resolve();
+            await writeGate.promise; // Withhold this write's completion receipt.
+            writeReceipts++;
+            return result;
+          };
+        }
+        if (point === "close") {
+          const close = fh.close.bind(fh);
+          fh.close = async () => {
+            closeEntered.resolve();
+            await closeGate.promise;
+            await close(); // Actual FD remains live until the controlled close.
+            closeReceipts++;
+          };
+        }
+      },
+    });
+    const connection = f.transport.forConnection.bind(f.transport);
+    f.transport.forConnection = () => {
+      const port = connection();
+      return {
+        ...port,
+        resourceGet(...args) {
+          const op = port.resourceGet(...args);
+          op.result.then((resource) =>
+            resource.getReadableStream().once("close", () => {
+              streamReceipts++;
+              streamClosed.resolve();
+            }),
+          );
+          return op;
+        },
+      };
+    };
+    f.transport.options.holdStream = true;
+    const r = await f.receive(),
+      p = f.service.ensure({ mediaRef: r.mediaRefs[0] });
+    p.catch(() => {});
+    await written.promise;
+    const reserved = f.catalog.stats().reservedBytes;
+    try {
+      await f.drain(); // Cannot establish completion of the deliberately held write.
+      assert.equal(f.cacheWritesCompleted, 0);
+      assert.equal(writeReceipts, 0);
+      assert.equal((await fh.stat()).size, 8);
+      f.clock.advance(5000);
+      await assert.rejects(p, { code: "CLEANUP_UNCONFIRMED" });
+      await streamClosed.promise;
+      assert.equal(streamReceipts, 1);
+      assert.equal(writeReceipts, 0);
+      assert.equal(f.catalog.stats().activeDownloads, 1);
+      assert.ok(f.catalog.stats().cleanupHolds > 0);
+      assert.equal(f.catalog.stats().reservedBytes, reserved);
+      await assert.rejects(f.service.close(), { code: "CLEANUP_UNCONFIRMED" });
+      writeGate.resolve();
+      await closeEntered.promise;
+      assert.equal(writeReceipts, 1);
+      assert.equal(closeReceipts, 0);
+      assert.equal((await fh.stat()).size, 8);
+      assert.equal(f.catalog.stats().activeDownloads, 1);
+      assert.equal(f.catalog.stats().reservedBytes, reserved);
+      assert.ok(f.catalog.stats().cleanupHolds > 0);
+      await assert.rejects(f.cache.close(), { code: "CLEANUP_UNCONFIRMED" });
+      assert.throws(() => f.catalog.close(), { code: "CLEANUP_UNCONFIRMED" });
+      assert.ok((await readFile(join(f.catalogDirectory, "owner"))).length > 0);
+    } finally {
+      await f.service.close().catch(() => {});
+      writeGate.resolve();
+      closeGate.resolve();
+      await closeEntered.promise;
+      await f.download.drainCleanup();
+    }
+    assert.equal(closeReceipts, 1);
+    await assert.rejects(fh.stat(), { code: "EBADF" });
+    assert.equal(f.cache.stats().stagingFiles, 0);
+    await f.service.close();
+    await f.cache.close();
+    f.catalog.close();
+    await assert.rejects(readFile(join(f.catalogDirectory, "owner")), {
+      code: "ENOENT",
+    });
+    assert.equal(f.transport.requests.length, 2); // No retry or replacement.
+  },
+);
 test("decode timeout without stop receipt retains two staging files and active slot", async (t) => {
   const f = await imageFixture(t, { pipeline: true }),
     r = await f.receive();
