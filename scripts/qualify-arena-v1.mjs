@@ -62,6 +62,39 @@ const catalog = [
   ["allocation-last-refused", 10, 3, 4],
   ["realloc-new-refused", 10, 1, 4],
 ];
+// Literal fixed-probe return contracts, not inferred from received checks/codes.
+// Live cases start with a known-healthy snapshot marker. Null-contract's final
+// milestone is arena_open(NULL)==UNAVAILABLE, not the healthy stats return.
+const milestoneCodes = Object.freeze(
+  [
+    [0], // 1 batch65
+    [0, 5], // 2 batch4096; budget denial
+    [0, 5], // 3 live snapshot; live denial
+    [0, 5, 0], // 4 snapshot; denial; allocation after free
+    [0, 5, 0], // 5 snapshot; denied grow; grow after free
+    [2, 2, 4, 4, 4], // 6 zero count/size; multiply/round/header overflow
+    [0, 5, 2, 4, 2, 4, 5], // 7 fill; grow; invalid alloc/resize; post-free budget
+    [0], // 8 exact allocation
+    [5], // 9 byte-cap denial
+    [2, 2, 0], // 10 invalid calloc; valid zeroed allocation
+    [2, 2, 1], // 11 null out alloc/calloc; open(NULL), not stats(OK)
+    [3, 3, 3], // 12 unsupported alignments
+    [5, 0], // 13 fragmented denial; allocation after coalescing
+    [0, 5], // 14 charged unsplittable tail; second allocation denial
+    [0], // 15 successful grow
+    [5], // 16 old+new charged-byte denial
+    [2, 4, 3, 2, 0], // 17 invalid resize calls; realloc(NULL) allocation
+    [7],
+    [7],
+    [7], // 18-20 allocation after pointer poison
+    [],
+    [],
+    [], // 21-23 close/map/unmap controls have no milestones
+    [10], // 24 first-allocation injection
+    [0, 10, 5], // 25 batch4095; injected4096; budget4097
+    [10], // 26 new-block realloc injection
+  ].map((codes) => Object.freeze(codes)),
+);
 export const ARENA_V1_CASES = Object.freeze(
   catalog.map(([name, code, milestones, checks], i) =>
     Object.freeze({
@@ -433,7 +466,9 @@ function receipt(entry, r, sourceHashes, binaryHash) {
     prior = null;
   for (const f of fs) {
     if (f.event === 1) {
-      valid &&= f.values[0] === ++mi;
+      valid &&=
+        f.values[0] === ++mi &&
+        f.values[1] === milestoneCodes[entry.id - 1][mi - 1];
       const s = f.values.slice(2);
       if (prior)
         valid &&= s[5] >= prior[5] && s[6] >= prior[6] && s[7] >= prior[7];
@@ -550,12 +585,15 @@ async function build() {
   if (active || owned.size) throw error("CHILD_BUSY");
   active = true;
   let record;
+  // Keep one original per-build manifest across awaited discovery/compilation.
+  // Fingerprint checks are not an atomic snapshot or proof against ABA edits.
+  const expectedHashes = new Map(trustedHashes);
   try {
     for (let i = 0; i < 2; i++)
       if ((await fileHash(legacySources[i])) !== legacyPins[i])
         throw error("SOURCE_MISMATCH");
     for (const p of sources)
-      if ((await fileHash(p)) !== trustedHashes.get(basename(p)))
+      if ((await fileHash(p)) !== expectedHashes.get(basename(p)))
         throw error("SOURCE_MISMATCH");
     const directory = await mkdtemp("/private/tmp/cingcing-arena-v1-");
     record = {
@@ -604,7 +642,12 @@ async function build() {
     if (version.status || os.status || build.status)
       throw error("CAPABILITY_UNAVAILABLE");
     const fileHashes = {};
-    for (const p of sources) fileHashes[basename(p)] = await fileHash(p);
+    for (const p of sources) {
+      const actual = await fileHash(p);
+      if (actual !== expectedHashes.get(basename(p)))
+        throw error("SOURCE_MISMATCH");
+      fileHashes[basename(p)] = actual;
+    }
     const sourceSha256 = digest(
       Buffer.from(
         Object.entries(fileHashes)
@@ -655,7 +698,7 @@ async function build() {
       if ((await fileHash(legacySources[i])) !== legacyPins[i])
         throw error("SOURCE_MISMATCH");
     for (const p of sources)
-      if ((await fileHash(p)) !== fileHashes[basename(p)])
+      if ((await fileHash(p)) !== expectedHashes.get(basename(p)))
         throw error("SOURCE_MISMATCH");
     const headerHashes = {};
     for (const f of ["limits.h", "sys/mman.h"])

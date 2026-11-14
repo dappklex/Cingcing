@@ -180,3 +180,85 @@ Final artifactId: `cingcing-arena-v1-444cuA`, with private logs/binaries/receipt
 Only selected allocator/counter/layout and direct-child disposal mechanics on this exact route are established. One Arena is not all process VM/RSS or baseline+256; large cases touch selected bytes only. Parent/compiler/libSystem/loader/TLS/default stacks/lazy allocations and ABI control are outside the arena and unaudited. No native OOB/UAF/syscall sandbox, malicious-pointer security boundary, CPU exhaustion bound, concurrency or descendant containment. No baseline size/codec closure certification.
 
 No old AS/arena/stack or guard run, fullrepo suite, plugin build, dependency/image/live SDK/API/model/credential/current-data/profile/deployment; installed Apple SDK/compiler use above is local and explicit. Root independently reviews these six exact files/hashes before accepting the canonical module. PNG/JPEG bridges, framing/EXIF/palette/entropy/decode/encode tests and execution-domain/baseline closure are separate assignments; no automatic follow-on.
+
+## Scoped JS controller review correction — current evidence
+
+The sections/tables/JSON above remain valid historical58a9eca observations. Root independently reviewed the allocator/header/probe clean; this correction changes ONLY controller, manual test and this report. Canonical h/c/probe bytes, API, layout,4096/1024,26 C cases and all old experiments/codecs/production remain unchanged. Current source identity and evidence are below; root rereview still precedes canonical acceptance.
+
+**Finding1 / literal return contracts.** Receipt previously checked milestone schema/IDs/monotonic counters but ignored actualCode(values[1]). Two actual bounded Node programs reproduce the original case1: code0/checks true/finalOK is the positive control; code5/checks true/finalOK was incorrectly ARENA_OK/checksMatched. New receipt uses a private frozen literal ordered code array for EACH of26 fixed cases, chosen from the reviewed probe/API contract, never from received code/check booleans. Body/close/negative facts are still retained; contradictions become INVALID_FRAME, not healed by later checks/exit.
+
+Representative contracts: case1[0]; case2[0,5]; live3[0,5]; live-free/grow4/5[0,5,0]; invalid6[2,2,4,4,4]; exhausted7[0,5,2,4,2,4,5]; calloc10[2,2,0]; null-contract11[2,2,1]; invalid-resize17[2,4,3,2,0]; poison18–20[7]; first-injection24[10]; last-injection25[0,10,5]; grow-injection26[10].21–23 have none. Live first0 is a known-healthy snapshot marker; case11 last1 is actual arena_open(NULL) UNAVAILABLE even though arena_stats of the existing arena is OK0. These meanings must not be conflated. All26 actual native transcripts match; original critical4096/4097 and live1024/1025 literal stats tests remain intact.
+
+Additional model counterexamples for2/11/24/25 use the same actual exited Node positive-control handle's physical fields, replacing only synthetic allocation frames: omitted budget denial, mistaken stats-return0 instead of open-return1, hidden injected failure and reordered injection/budget codes. Their independently literal valid milestone snapshots/code vectors are accepted as their expected negative bodies; wrong-code counterparts refuse. This is protocol validation, not Node allocation/physical fields fabricated as native allocator proof or a second allocator simulation.
+
+**Finding2 / same trusted manifest across awaits.** Build now takes one original per-build private trustedHashes snapshot before initial checks. Recaptured bytes after the four awaited discovery tools MUST match that same snapshot before any compile; postcompile bytes MUST also match it, never the newly observed baseline alone. No public hash override/repair/fallback. The private bad-compile fixture's pre-existing test-only allowlist customization occurs before its build starts and is not a production surface.
+
+The new deterministic source-drift fixture changes ONLY its owned temporary probe copy by a fixed persistent comment. An export-only test extension wraps the unchanged capture function in that private copy: it pauses the first SDK discovery result AFTER actual tool exit/process/stdout/stderr close, before build resumes discovery. The source edit completes while no child is owned, then the barrier resumes. Old code accepted a factory and compiled26 variants; the red fixture explicitly cleaned that known-disposed accepted test artifact before failing. New code returns SOURCE_MISMATCH after exactly4 physically closed discovery tools, zero compile labels/binaries, metadata still null, artifacts/record removed before lease release. The fixture operator restores its own original bytes (never changes the manifest); a new factory then builds with30 closed tools and cleans normally. It does not modify canonical worktree C/h/probe or any other worktree.
+
+The artificial barrier is test-copy-only and bounded; it grants no production scheduling/override API. Existing physical-unknown and deletion-failure retain/refuse behavior is unchanged and still covered by the full regressions. **Hash checks are fingerprint observations, not an atomic source snapshot or proof against malicious concurrent edit-and-restore/ABA changes**; no broader architecture/host-tamper claim follows.
+
+### Fresh scoped red/green and current acceptance
+
+```sh
+node --test --test-concurrency=1 --test-name-pattern='milestone actual|persistent private' scripts/fixtures/arena-v1.test.mjs
+node --test --test-concurrency=1 scripts/fixtures/arena-v1.test.mjs
+node scripts/qualify-arena-v1.mjs
+node --check scripts/qualify-arena-v1.mjs
+node --check scripts/fixtures/arena-v1.test.mjs
+git diff --check
+```
+
+| Private evidence                                     | Result                                                                                                             | Direct captured children      |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | ----------------------------- |
+| /tmp/cingcing-arena-v1-review-red.log                | Meaningful0/7 exit1: original milestone and four code models misaccepted; persistent discovery edit issued factory | 2 Node +30 tools,0 native     |
+| /tmp/cingcing-arena-v1-review-green.log              | 7/7 exit0,5260.48ms; drift refuses before compile, then restored private original builds normally                  | 2 Node +34 tools,0 native     |
+| /tmp/cingcing-arena-v1-review-full.log               | 17/17 exit0,35380.92ms,0 failures/skips/cancellations;12 parent tests+5 milestone subtests                         | 26 native +11 Node +109 tools |
+| /tmp/cingcing-arena-v1-controller-review-matrix.json | 26/26 expected case/code/check matches, exit0, all physical barriers;30 closed tools                               | 26 native +30 tools           |
+
+This scoped dispatch totals52 native,15 Node protocol and203 captured tool children; models add no children. A preliminary private fixture string-quoting syntax error was corrected before the meaningful red and spawned no controlled children; it is not behavioral red evidence. One targeted red/green pair, ONE current full manual test and ONE current catalog were run after the two corrections, without old matrices/guards/fullrepo/plugin build. Tool counts are direct captured handles, not all driver descendants/host processes. Full-test109 = original75 + source-drift refusal4 + next-factory30. Native26+Node11=37 protocol/native cases in that manual invocation, below64; serial captures remain enforced.
+
+Old /tmp/cingcing-arena-v1-matrix-header-final.json and /tmp/cingcing-arena-v1-manual-receipt.json are preserved untouched. New full-test evidence is /tmp/cingcing-arena-v1-manual-review-receipt.json, before its successful explicit artifact cleanup. New catalog artifacts remain private under the artifactId below. No historical table/code/hash was replaced or relabelled as codec failure.
+
+### Current fixed source/artifact identity
+
+Host/Node/compiler/SDK and fixed flags match the prior tested route. Current h/c/probe hashes below match58a9eca exactly; controller/test are the changed producer/verifier pair. These are evidence hashes awaiting root review, not enabled codec or production pins.
+
+| Current artifact    | SHA256                                                           |
+| ------------------- | ---------------------------------------------------------------- |
+| arena-v1.h          | 6acc8ef5d38f3d31dedb33c4db52b3c1c601bdc2768d8a47b46dc22a6622cb3d |
+| arena-v1.c          | 29ef20c0036a34afbddead4eb60102e62dff87c4d7255ad2efedd755e2f71d36 |
+| arena-v1-probe.c    | f5f99f32080a4f050ead7065d98338f152cb0844790d0dff6968c22f60a310a4 |
+| controller          | f6c7779d0cd5bf7e805887e67e3e97b54d5d44ee1fe6301910fe638791df002d |
+| manual test         | a146c7653e549c680bed28ad49916a6e5e8c79b6fa41d1e8ca95c4693a9f3825 |
+| source-set manifest | d250a81fe57f5021ed7ecb982226bd495bcb36f27c1ea1c9101e70f30d55de2b |
+
+| Current case | Executable SHA256                                                | Actual argv SHA256                                               |
+| -----------: | ---------------------------------------------------------------- | ---------------------------------------------------------------- |
+|            1 | b9edc7ebf78ad00277daccea185562631073a8b18b6053116dc43524c075954c | 8d6d7375d4b4c389f85d52df405c493e0d9b034a7b052b211fe4bd86db528f4c |
+|            2 | 0610fa791c48219fd7710729c4a82f253bf97fa7ff09bb50b9d1318be53dd648 | a6f0e9532760846fd32aada502823bc6d1423d2468064d077317832344bafbb3 |
+|            3 | 4b8d3f8bb2e33b09af5808668a060887fefd576105b15abca178b69a44883a48 | f02378991b91624d01dd3f3d807e663deef780d848d99c219633638fe40dc95c |
+|            4 | 2d2ea88dbcfb25db459a0b0dc2cf3e9dd952a0df9cb4b148c8c2493ca42dc046 | 231815afe0559fd71aa51dc4b5b4e80bf28cded8d7c7bdc19f50ff3d21c82602 |
+|            5 | 22dc5da7daff15993f8f898d3c850c28e61dcba0190ad8ff6c780d43eaf76fb0 | e0bd7b63f66463e037585d151f0b8915ac6fc9414ac306e382caf2e7a668656c |
+|            6 | 4362f473d4962d33b120f337479eed8811bbffc61ec046dd2a5fe3bdf20fcca8 | 310e4062154645e8c6de9e58e78139dc7686a87f63ed1704dee5cdc542d02b45 |
+|            7 | 1f14d04676f569b2d1d7200442dbd371aca096031fb3a21a4b82b8b7cb775f53 | 576f0812a3c4b7015e58e0c939e78453940881e553e8e789d5f71230ed17c694 |
+|            8 | 16d553f72cd95be1d8bdde9effe42a41353c1ec451099612231682dfbe16ae7d | 35e8caf7d5db9f011995757a630bc329ea6981b62bee00615662ae29768a2b00 |
+|            9 | fbd8f4d3bb356bce57109e35a328541bda29e448aa4ba5473496e89ee48d819e | dd13bc0a7be3e3f124c0311e340558d77c0d3145eee561461dba36f8f4d8c41a |
+|           10 | c444993e71c48891643ba64048a7b262010e5f8164634dddc861b975172bea7a | d1eea4537a8fa21fa69c9703fb9baee6f2d8a23c91fd65f186a877242a22f442 |
+|           11 | b3702c40c0c4b1675472b292538ce23229d1a6bbb8bb4092ac07f34f898a5101 | 30aec3fe17d0ddf9a61e146a1cd33011eea275a29eda2ed621718d9edc244277 |
+|           12 | 3ba54d6b457bb3864e4d893f5ccd1e4379b6c99695b3055db2a5604b1c0f4ce2 | 924679dee6a815540fafbda0f5cf6e4fc7d202e0d4297afc637d893adb1786be |
+|           13 | a1b2524830b9a906fafd2ccdfedbed908af0c32ae29890bb6cdbe2452c10c3bf | abb7b70b245ea0b805802a69afdfea41cfc3448e272226f86796c98b58ac3c91 |
+|           14 | 0694413341397d7e88fa23a7934cabbe79f5d71c0e3fb76be5fc02baac5a5e12 | d0a6906a1df475fee9ec32be89601e61cfe2b65239eed440d305b6a8a0413dc4 |
+|           15 | 861e0b5e90ef85c7b723d8a1980fbdf7701e87ef4612d1346c3b65537935669e | f13287854df2a21ea350d9d6f2814734eef8c2663c9d047fe8bb66ac627d5e09 |
+|           16 | 06f6cedb2c8a146490bf441f88484638090e32e8b31918e5968f623c557b9f03 | e10e437b2fd919ae840a7f8afa504a3982a2166215e1cfb9f55c8926f25172e4 |
+|           17 | 1d2289c916d32cbf7d1b529d79ca4128bb451aa99d6b5a0d0ea320536e077b3e | 55f833530a950a6e46b11b8834236f0cdc2b31a62b43081dec0be8b4772fa4f5 |
+|           18 | 1dc197553668607b41896aaf5d4ef5b1d6ef7cdb10d83e3b1d89780257556582 | 27b9d9ff3f55654b9386bbf5c0eec2ca87271ee02d72359e3488a5e116034023 |
+|           19 | 5690c0e63f044ff309138bdc32a6b393d2ce97bf4164dadcffa0ae5b123a34a8 | 141bdb65b58a7dc54390534fc4f63f1d0f6e8e8597ed3b698dccd18ac611d11b |
+|           20 | a73025b78381386a03bc84dfdb941e3c771ca11287dedf84f215bb79c1b128e8 | 16da4cff63031400aae72a6289a9cb162cb3a7145d5219ae1363041328f560a9 |
+|           21 | 548b35388b61f11b171ee749c331b0c6678a23a919e6cb98e7b08f10a93e50cd | 5ba64879655f1db7f0a710c0114b739a334a27fdde6e36d9db45a932c2f24edc |
+|           22 | ebcf093c59e29c14af4ce4d5f78da8a6534ace3a5d13606fbfd5190108603e9e | 9ca98b912c133b3fbaa8055df77214b68bdb575839dadad81454df5f51335257 |
+|           23 | 87fff014dfb56041ea72ca859850c6f8ffe3141d1cac208b9c7557318961fa2b | 62f64e2ae2416234a3c2e761d3d785f9efd167e5e05d8aa1dcc25ea059e932cb |
+|           24 | 79e72934502b0ed1d7daa7bdfa31b905dfd05f619cc278c29668189467d82719 | c13d6f9a4e0bb085b21db2390b0ed7133c28e6cf8b1e1de5506c8bfa71a8d689 |
+|           25 | 2100ce148ea1aa08a32619df49e7cdc7a197c447881bb4a5340cbc9a35c59b7b | e1bb16617acab0a41c2e9722667b5972d20c2b1a7df57178ba4f580dce23d4fc |
+|           26 | c1526e29a3e3bc4c5deb41de9428b0f7d6d310f0f7be4d6e0c3c6e31f660975d | 6802eaae5c48c0d21d2fc98d447898ed750da1941bb59096653da6c29f95c11c |
+
+Current artifactId: `cingcing-arena-v1-4w8z7v`. Full-test and catalog controller/test identity agree; all26 receipts and30 catalog tools have actual exit/process/captured-fd close. Baseline/codec flags remain false and all prior VM/RSS/native-corruption/descendant/other-runtime limitations remain. No source activation, PNG/JPEG assignment or production operation; stop for root independent rereview.

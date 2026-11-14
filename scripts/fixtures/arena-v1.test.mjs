@@ -22,7 +22,7 @@ after(async () => {
     const q = await factory;
     const report = await q.saveReport();
     await writeFile(
-      "/tmp/cingcing-arena-v1-manual-receipt.json",
+      "/tmp/cingcing-arena-v1-manual-review-receipt.json",
       JSON.stringify(report, null, 2),
       { mode: 0o600 },
     );
@@ -188,7 +188,7 @@ async function copyController(t, mode = "native") {
   await writeFile(
     path,
     text +
-      "\nexport {capture as testCapture,receipt as testReceipt,parseFrame as testParse,latch as testLatch,cleanupArtifacts as testCleanup,trustedHashes as testHashes};\nexport const testState=()=>({active,retained:[...retained],owned:[...owned]});\n",
+      "\nexport {capture as testCapture,receipt as testReceipt,parseFrame as testParse,latch as testLatch,cleanupArtifacts as testCleanup,trustedHashes as testHashes};\nexport const testState=()=>({active,retained:[...retained],owned:[...owned]});\nexport function testDiscoveryBarrier(){ const original=capture; let arrive,release; const reached=new Promise(r=>arrive=r),gate=new Promise(r=>release=r); let once=false; capture=async(...args)=>{const result=await original(...args);if(args[2]?.label==='sdk'&&!once){once=true;arrive(result);await gate;}return result;};return {reached,release};}\n",
     { mode: 0o600 },
   );
   const m = await import(pathToFileURL(path));
@@ -445,4 +445,178 @@ test("model admission cap is synchronous before spawn and source hashes refuse c
   });
   assert.equal(snapshot().retained.length, 0);
   assert.equal(snapshot().active, false);
+});
+
+test("milestone actual codes have fixed per-case contracts independently of true checks", async (t) => {
+  const { m, root } = await copyController(t),
+    entry = m.ARENA_V1_CASES[0],
+    stats = [268435456, 0, 0, 0, 268435328, 128, 65, 0];
+  const frame = (caseId, event, values) => ({ v: 1, caseId, event, values });
+  const raws = [];
+  for (const [i, code] of [0, 5].entries()) {
+    const frames = [
+      frame(1, 1, [1, code, ...stats]),
+      frame(1, 2, [1, 1]),
+      frame(1, 2, [2, 1]),
+      frame(1, 3, stats),
+      frame(1, 4, [0, 0]),
+      frame(1, 5, [0, 1, 0, 0]),
+    ];
+    const path = root + "/milestone-" + i + ".mjs";
+    await writeFile(
+      path,
+      'import fs from "node:fs";fs.writeSync(1,' +
+        JSON.stringify(frames.map((x) => JSON.stringify(x)).join("\n") + "\n") +
+        ");fs.closeSync(3);fs.closeSync(4);",
+    );
+    const raw = await m.testCapture(process.execPath, [path], {
+      native: true,
+      entry,
+      directory: root,
+      label: "milestone-" + i,
+      inputBytes: 0,
+    });
+    assert.equal(
+      raw.exitObserved &&
+        raw.processClosed &&
+        Object.values(raw.closed).every(Boolean),
+      true,
+    );
+    raws.push(raw);
+  }
+  const healthy = m.testReceipt(entry, raws[0], {}, "controlled-node");
+  assert.equal(healthy.code, "ARENA_OK");
+  assert.equal(healthy.checksMatched, true);
+  await t.test(
+    "original exhausted milestone cannot be healed by healthy final",
+    () => {
+      const r = m.testReceipt(entry, raws[1], {}, "controlled-node");
+      assert.equal(r.code, "INVALID_FRAME");
+      assert.equal(r.checksMatched, false);
+    },
+  );
+  // Models reuse actual exited Node physical fields, not claimed native allocations.
+  for (const spec of [
+    {
+      id: 2,
+      body: 5,
+      codes: [0, 5],
+      bad: [0, 0],
+      snapshots: [
+        [268435456, 0, 0, 0, 268435328, 128, 4096, 0],
+        [268435456, 0, 0, 0, 268435328, 128, 4096, 0],
+      ],
+    },
+    {
+      id: 11,
+      body: 2,
+      codes: [2, 2, 1],
+      bad: [2, 2, 0],
+      snapshots: Array(3).fill([268435456, 0, 0, 0, 268435328, 0, 0, 0]),
+    },
+    {
+      id: 24,
+      body: 10,
+      codes: [10],
+      bad: [0],
+      snapshots: [[268435456, 0, 0, 0, 268435328, 0, 1, 1]],
+    },
+    {
+      id: 25,
+      body: 10,
+      codes: [0, 10, 5],
+      bad: [0, 5, 10],
+      snapshots: [
+        [268435456, 0, 0, 0, 268435328, 128, 4095, 0],
+        [268435456, 0, 0, 0, 268435328, 128, 4096, 1],
+        [268435456, 0, 0, 0, 268435328, 128, 4096, 1],
+      ],
+    },
+  ])
+    await t.test("fixed return distinction case " + spec.id, () => {
+      const e = m.ARENA_V1_CASES[spec.id - 1];
+      const frames = spec.codes.map((c, i) =>
+        frame(spec.id, 1, [i + 1, c, ...spec.snapshots[i]]),
+      );
+      for (let i = 1; i <= e.checks; i++)
+        frames.push(frame(spec.id, 2, [i, 1]));
+      frames.push(
+        frame(spec.id, 3, spec.snapshots.at(-1)),
+        frame(spec.id, 4, [0, 0]),
+        frame(spec.id, 5, [spec.body, 1, 0, 0]),
+      );
+      for (const f of frames) m.testParse(JSON.stringify(f), spec.id);
+      const good = m.testReceipt(e, { ...raws[0], frames }, {}, "model");
+      assert.equal(good.code, e.expected);
+      assert.equal(good.checksMatched, true);
+      const wrong = structuredClone(frames);
+      for (let i = 0; i < spec.bad.length; i++)
+        wrong[i].values[1] = spec.bad[i];
+      const bad = m.testReceipt(e, { ...raws[0], frames: wrong }, {}, "model");
+      assert.equal(bad.code, "INVALID_FRAME");
+      assert.equal(bad.checksMatched, false);
+    });
+});
+
+test("persistent private source edit during discovery refuses before compile against original pins", async (t) => {
+  const { m, root, snapshot } = await copyController(t),
+    gate = m.testDiscoveryBarrier();
+  const probePath = root + "/scripts/fixtures/arena-v1-probe.c",
+    original = await readFile(probePath, "utf8");
+  const pending = m.createArenaV1Qualification();
+  let timer, result, error;
+  try {
+    const sdk = await Promise.race([
+      gate.reached,
+      new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error("bounded discovery barrier missed")),
+          5000,
+        );
+      }),
+    ]);
+    clearTimeout(timer);
+    assert.equal(
+      sdk.exitObserved &&
+        sdk.processClosed &&
+        sdk.closed.stdout &&
+        sdk.closed.stderr,
+      true,
+    );
+    const record = snapshot().retained[0];
+    assert.ok(record?.directory);
+    assert.equal(snapshot().owned.length, 0);
+    await writeFile(
+      probePath,
+      original + "\n/* FIXED_PERSISTENT_PRIVATE_DISCOVERY_EDIT */\n",
+    );
+    gate.release();
+    try {
+      result = await pending;
+    } catch (e) {
+      error = e;
+    }
+    // Old faulty implementation can issue a factory; clean only known physical test artifacts.
+    if (result) await result.cleanup();
+    assert.equal(error?.code, "SOURCE_MISMATCH");
+    assert.equal(record.tools.length, 4);
+    assert.equal(
+      record.tools.some((x) => x.label.startsWith("compile-")),
+      false,
+    );
+    assert.equal(Object.keys(record.binaries).length, 0);
+    assert.equal(record.metadata, null);
+    assert.equal(snapshot().retained.length, 0);
+    assert.equal(snapshot().active, false);
+    await assert.rejects(stat(record.directory), { code: "ENOENT" });
+    // Test operator restores its owned copy, without changing any trusted manifest.
+    await writeFile(probePath, original);
+    const next = await m.createArenaV1Qualification();
+    assert.equal(snapshot().retained[0].tools.length, 30);
+    await next.cleanup();
+    assert.equal(snapshot().active, false);
+  } finally {
+    clearTimeout(timer);
+    gate.release();
+  }
 });
