@@ -91,6 +91,16 @@ Journal.completeAck(intent,fulfilledProof): Promise<void>
 Journal.unreconciled(intent): Promise<void>
 Journal.drain(): Promise<void> // rejects while local durability fence is latched
 Journal.seal(): void
+// INTERNAL Task4 producer prelude; exact same-module factory provenance:
+assertCredentialJournalAssociation({journal,owner,domain,completionVerifier}): void
+credentialIntentIdentity({journal,owner,domain,intent}): Readonly<{key,epoch,writeId}>
+// Callback-free/no I/O; direct shared-fault/seal checks, allowed during verifying
+// and normal drain. Identity only, never active permission or disk-writing proof.
+
+// INTERNAL Task4 dispatch prelude; actual factory Tracker/proof only:
+assertAuthorityTrackerProofCurrent({tracker,proof,projectId}): void
+// Callback-free committed epoch/active/closed/broken check, no Store reads or I/O.
+// Identity/current projection only, not a standalone host-operation permit.
 
 createTransportCredentials({owner,journal,authority,hostSecrets,completionScope}): Credentials
 Credentials.get(key): Promise<string|null>
@@ -114,6 +124,19 @@ createPluginWsRegistry(): WsRegistry
 WsRegistry.track(host): void // before host.start; retain pending/active/retired
 WsRegistry.stopAndConfirm(): Promise<void>
 WsRegistry.isStopped(): boolean
+
+// Task 5 INTERNAL factory provenance prelude; no public host API or wire change.
+claimFeishuWsHostForRegistry(host, registryIdentity): CapturedHost
+// Same-module real factory WeakMap only; first claim refuses used/start-admitted,
+// fenced/unknown, foreign/copied/other-module hosts or another registry's claim.
+// registryIdentity is the registry constructor's private stable opaque object.
+// CapturedHost is frozen {dispose,getDisposalEvidence}, original closure captures.
+// Same-registry repeats return the original handle even after its host starts or
+// disposes; this grants no new start authority. track must refuse after drain.
+// not_started is acceptable ONLY after captured dispose fulfills and permanently
+// fences startup; its unconfirmed grade never becomes actual worker-exit proof.
+// A start-admitted factory failure/empty/false facade without a real owned handle
+// remains cleanup_unconfirmed; it is not evidence that no allocation occurred.
 ```
 
 `authority` is the existing shared `createAuthorityTracker(store)`, with unchanged
@@ -492,6 +515,16 @@ assert.equal(hostCalls.get, 0);
 - [ ] Run `node --test --test-concurrency=1 test/credential-completion.test.mjs test/transport-credentials.test.mjs` red.
 
 ### Task 4 normal-drain completion contract
+
+The separately reviewed producer prelude brands actual Journals in a private
+WeakMap. Association binds exact owner/domain and captured verifier function;
+intent identity accepts only that Journal's still-writing opaque token. Both
+synchronous ports reject getter/Proxy reentry without invoking callbacks, check
+shared fault/seal directly, and deliberately do not call ordinary assertUsable or
+reject solely because completionVerifier is running. Scope must independently
+read the serialized authoritative journal before admission; completeAck retains
+all disk/commit/retention checks. No public Journal/Owner method or I/O permit is
+added by these internal constructor-only identity ports.
 
 - [ ] Construct CompletionScope with the reviewed internal retention ports and
   the actual trusted hostSecrets port. Pass its verifyProof closure to the journal
