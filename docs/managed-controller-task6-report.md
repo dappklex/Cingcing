@@ -54,3 +54,35 @@ retry is modeled by discarding the first admission response and repeating the
 exact source, not a kernel IPC packet-loss test. Existing real-fork service and
 MCP tests use only temporary files and local loopback HTTP; there are no external
 network calls, credentials, production state or outgoing messages.
+
+## Independent-review correction after `f6d010b`
+
+Individual managed-token revoke now stops only the enrollment with the token's
+exact project/channel/agent scope. Explicit revokeChannel remains channel-wide.
+The two-agent fixture uses separate workspaces, independent handles/listeners and
+unique tokens: revoking A preserves B's enabled state, token and running child;
+channel revoke stops both.
+
+The parent classifies malformed response envelopes and invalid error receipts as
+outcome_unknown after send. Explicit code/outcome error receipts alone preserve
+not_submitted. Pending-request timeout, unknown-ID timeout, send callback error,
+synchronous send throw, disconnect, exit and error events now return fixed public
+errors with outcome_unknown. No automatic retry occurs, and send throw also
+cleans up its pending timer/entry. Pre-send validation/unavailable/capacity failure
+is not_submitted for that invocation only, never permission to replay an older
+uncertain mutation.
+
+Red evidence: `/tmp/task6-fix-red.log` (14 failures among 21 selected tests).
+The two unchanged independent probes, copied with import-path adjustment only,
+pass in `/tmp/task6-fix-independent.log` (2/2). Final serial command:
+
+```
+node --test --test-concurrency=1 test/context-process.test.mjs test/context-process-receipts.test.mjs test/context-control.test.mjs test/context-protocol.test.mjs test/managed-executor-build.test.mjs test/context-mcp-http.test.mjs
+```
+
+Result: 38/38; `/tmp/task6-fix-final.log`. The receipt fault matrix uses a mocked
+fork with synthetic commit counters and fake timeout clock, not a real IPC packet
+loss or SQLite crash. Two-agent scope checks retain real temporary SQLite.
+Production fixture rejection and the private-only admin surface remain unchanged;
+no full suite, live dist build, production state/auth/model/external sends or
+release/deployment was used. Syntax checks and git diff --check also passed.

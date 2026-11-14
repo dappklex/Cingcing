@@ -43,7 +43,7 @@ export function createContextControl({ store, service, managedOptions = {} }) {
 
   let closing,
     closed = false;
-  const stopScope = async (scope) => {
+  const stopScope = async (scope, channelWide = false) => {
     // Enrollment is a short admission operation, never a provider wait. Include
     // its receipt continuation when revoke races that same microtask.
     await Promise.allSettled([...pendingEnrollments]);
@@ -51,7 +51,8 @@ export function createContextControl({ store, service, managedOptions = {} }) {
     for (const [enrollmentId, e] of enrollments)
       if (
         e.scope.projectId === scope.projectId &&
-        e.scope.channelId === scope.channelId
+        e.scope.channelId === scope.channelId &&
+        (channelWide || e.scope.agentId === scope.agentId)
       )
         stops.push(controller.stop({ enrollmentId, reason: "revoked" }));
     const results = await Promise.allSettled(stops);
@@ -103,7 +104,7 @@ export function createContextControl({ store, service, managedOptions = {} }) {
       }
       if (action === "revokeChannel") {
         service.revokeChannel(args);
-        await stopScope(args);
+        await stopScope(args, true);
         return null;
       }
       if (action === "grant") return service.grant(args.scope, args.options);

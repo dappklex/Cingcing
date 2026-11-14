@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, realpathSync } from "node:fs";
+import { mkdtempSync, rmSync, realpathSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ChildProcess } from "node:child_process";
@@ -19,12 +19,14 @@ function fixture(t, { unconfirmed = false, defaultPolicy = false } = {}) {
     tokens = new Set();
   let submits = 0,
     opens = 0,
-    listener;
+    grants = 0;
   const service = {
     endpoint: "http://127.0.0.1:1",
     grant() {
-      tokens.add("PRIVATE_TOKEN");
-      return "PRIVATE_TOKEN";
+      const token =
+        grants++ === 0 ? "PRIVATE_TOKEN" : "PRIVATE_TOKEN_" + grants;
+      tokens.add(token);
+      return token;
     },
     revoke(token) {
       events.push("revoke");
@@ -64,6 +66,8 @@ function fixture(t, { unconfirmed = false, defaultPolicy = false } = {}) {
             policy: { check() {} },
             providerFactory: async (o) => {
               opens++;
+              const threadId = "thread-" + opens;
+              let listener;
               const child = new ChildProcess();
               child.pid = 123456;
               child.kill = () => true;
@@ -76,7 +80,7 @@ function fixture(t, { unconfirmed = false, defaultPolicy = false } = {}) {
                   images: false,
                   resume: false,
                 },
-                readTurn: () => ({ status: "ready", threadId: "thread" }),
+                readTurn: () => ({ status: "ready", threadId }),
                 subscribe(fn) {
                   listener = fn;
                   return () => {
@@ -87,7 +91,7 @@ function fixture(t, { unconfirmed = false, defaultPolicy = false } = {}) {
                   submits++;
                   listener({
                     status: "accepted",
-                    threadId: "thread",
+                    threadId,
                     turnId: "actual",
                   });
                   return new Promise(() => {});
@@ -234,3 +238,48 @@ test("channel revoke racing enrollment receipt disables that enrollment before a
   );
   assert.equal(f.opens, 0);
 });
+
+for (const action of ["revoke", "revokeChannel"])
+  test(`${action} uses the intended agent or channel boundary`, async (t) => {
+    const f = fixture(t);
+    f.store.registerAgent({ projectId: "p", agentId: "child" });
+    const first = await f.control.handle("managedEnroll", f.enroll);
+    const dir = join(f.enroll.workspacePath, "child");
+    mkdirSync(dir);
+    const second = await f.control.handle("managedEnroll", {
+      ...f.enroll,
+      scope: { ...f.scope, agentId: "child" },
+      approvalId: "child-approval",
+      workspacePath: dir,
+    });
+    await f.control.handle("managedDispatch", f.input(first.enrollmentId));
+    await tick();
+    await f.control.handle("managedDispatch", {
+      ...f.input(second.enrollmentId),
+      sourceKey: "child-source",
+    });
+    await tick();
+    assert.equal(f.submits, 2);
+    await f.control.handle(
+      action,
+      action === "revoke"
+        ? { token: "PRIVATE_TOKEN" }
+        : { projectId: "p", channelId: "new" },
+    );
+    const admin = f.store.managedExecutorState({
+      runtimeOwner: "fixture-boot",
+    });
+    assert.equal(
+      admin.getEnrollment({ enrollmentId: first.enrollmentId }).state,
+      "revoked",
+    );
+    assert.equal(
+      admin.getEnrollment({ enrollmentId: second.enrollmentId }).state,
+      action === "revoke" ? "enabled" : "revoked",
+    );
+    assert.equal(f.tokens.size, action === "revoke" ? 1 : 0);
+    assert.equal(
+      f.events.filter((e) => e === "child").length,
+      action === "revoke" ? 1 : 2,
+    );
+  });
