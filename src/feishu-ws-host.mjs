@@ -2,8 +2,15 @@
 // credential lease or production adapter wiring. workerFactory is trusted host
 // construction only, never an IPC/import/method selection capability.
 import { Worker } from "node:worker_threads";
+import { types } from "node:util";
+import { performance } from "node:perf_hooks";
 import { randomUUID } from "node:crypto";
 import { isCanonicalFeishuInbound } from "./feishu-inbound.mjs";
+const apply = Reflect.apply,
+  intrinsicThen = Promise.prototype.then,
+  nativePost = Worker.prototype.postMessage,
+  mapGet = Map.prototype.get,
+  monotonic = performance.now.bind(performance);
 const registryHosts = new WeakMap();
 // INTERNAL trusted registry constructor only. Neither an evidence JSON shape nor
 // a facade with identical methods establishes factory/physical-handle provenance.
@@ -81,6 +88,12 @@ function drainThenable(v, onValue = () => {}) {
   return true;
 }
 export function createFeishuWsHost(options) {
+  return createHost(options, false);
+}
+export function createFeishuWsAsyncHost(options) {
+  return createHost(options, true);
+}
+function createHost(options, asyncObservers) {
   const allowed = [
     "runId",
     "generation",
@@ -90,6 +103,14 @@ export function createFeishuWsHost(options) {
     "workerFactory",
     "startTimeoutMs",
     "disposalTimeoutMs",
+    ...(asyncObservers
+      ? [
+          "enterParentCallback",
+          "beforeStartPost",
+          "beforeAcknowledge",
+          "callbackTimeoutMs",
+        ]
+      : []),
   ];
   if (
     !options ||
@@ -107,6 +128,55 @@ export function createFeishuWsHost(options) {
   for (const k of ["onEvent", "onFault", "onHealth", "workerFactory"])
     if (options[k] !== undefined && typeof options[k] !== "function")
       throw error("invalid_options");
+  if (
+    asyncObservers &&
+    [
+      "onEvent",
+      "enterParentCallback",
+      "beforeStartPost",
+      "beforeAcknowledge",
+    ].some((k) => typeof options[k] !== "function")
+  )
+    throw error("invalid_options");
+  const callbackTimeoutMs = asyncObservers
+    ? (options.callbackTimeoutMs ?? 60000)
+    : 60000;
+  if (
+    asyncObservers &&
+    (!Number.isInteger(callbackTimeoutMs) ||
+      callbackTimeoutMs < 5 ||
+      callbackTimeoutMs > 60000)
+  )
+    throw error("invalid_options");
+  // Copy trusted ports once; later caller mutation is not authority.
+  if (asyncObservers) options = { ...options };
+  const enter = asyncObservers ? options.enterParentCallback : (fn) => fn();
+  const clean =
+    (fn) =>
+    (...args) =>
+      apply(enter, undefined, [() => fn(...args)]);
+  const observeNative = (promise, yes, no) =>
+    apply(intrinsicThen, promise, [clean(yes), clean(no)]);
+  const consumeNative = (value) => {
+    if (!types.isPromise(value)) return;
+    try {
+      apply(enter, undefined, [
+        () =>
+          observeNative(
+            value,
+            () => {},
+            () => {},
+          ),
+      ]);
+    } catch {}
+  };
+  const guard = (fn) => {
+    const result = fn();
+    if (result !== undefined) {
+      consumeNative(result);
+      throw error("callback_failed");
+    }
+  };
   const startTimeoutMs = options.startTimeoutMs ?? 10000,
     disposalTimeoutMs = options.disposalTimeoutMs ?? 5000;
   if (
@@ -138,12 +208,26 @@ export function createFeishuWsHost(options) {
     refreshPending = null,
     expiredRefresh = new Set(),
     stdoutBytes = 0;
+  const pending = new Map(),
+    lanes = { event: null, observation: null };
+  let terminalRecord, capturedTerminate;
+  const listeners = [];
+  const listen = (target, name, fn) => {
+    target.on(name, fn);
+    if (asyncObservers) listeners.push([target, name, fn]);
+  };
+  const detach = () => {
+    if (asyncObservers && exitObserved && terminationConfirmed)
+      for (const [target, name, fn] of listeners.splice(0))
+        target.removeListener(name, fn);
+  };
   let state = {
     state: "idle",
     ...context,
     faultCode: null,
     observedAt: null,
     receivedAt: null,
+    ...(asyncObservers ? { sdkState: null } : {}),
     sequence: null,
     capabilities: {
       messageEvents: true,
@@ -203,6 +287,23 @@ export function createFeishuWsHost(options) {
     state = { ...state, state: "failed", faultCode: code };
     openingReject?.(error(code));
     rejectRefresh(code);
+    if (asyncObservers) {
+      fenceCallbacks();
+      if (options.onFault && !terminalRecord) {
+        terminalRecord = { terminal: true, timer: null };
+        apply(enter, undefined, [
+          () =>
+            invokeAsync(terminalRecord, options.onFault, {
+              code,
+              runId: context.runId,
+              instanceId: context.instanceId,
+              generation: context.generation,
+            }),
+        ]);
+      }
+      consumeNative(dispose());
+      return;
+    }
     try {
       drainThenable(
         options.onFault?.({
@@ -218,7 +319,269 @@ export function createFeishuWsHost(options) {
   function send(type, payload) {
     const frame = JSON.stringify({ ...context, type, payload });
     if (Buffer.byteLength(frame) > MAX) throw error("frame_too_large");
-    worker.postMessage(frame);
+    if (asyncObservers) apply(nativePost, worker, [frame]);
+    else worker.postMessage(frame);
+  }
+  function fenceCallbacks() {
+    for (const [seq, record] of pending) {
+      clearTimeout(record.timer);
+      if (!record.entered) {
+        pending.delete(seq);
+        inFlightFrames--;
+        inFlightBytes -= record.size;
+      }
+    }
+    if (terminalRecord) clearTimeout(terminalRecord.timer);
+  }
+  function current(record) {
+    return (
+      !fenced &&
+      record.worker === worker &&
+      apply(mapGet, pending, [record.seq]) === record
+    );
+  }
+  function finishRecord(record) {
+    clearTimeout(record.timer);
+    record.original = null;
+    if (record.terminal) {
+      record.settled = true;
+      return;
+    }
+    if (apply(mapGet, pending, [record.seq]) === record) {
+      pending.delete(record.seq);
+      inFlightFrames--;
+      inFlightBytes -= record.size;
+    }
+    if (lanes[record.lane] === record) lanes[record.lane] = null;
+  }
+  function completeAsync(record, raw, rejected = false) {
+    if (rejected || raw !== undefined) {
+      finishRecord(record);
+      fail("callback_failed");
+      return;
+    }
+    if (record.terminal) {
+      finishRecord(record);
+      return;
+    }
+    if (!current(record)) {
+      finishRecord(record);
+      return;
+    }
+    if (monotonic() >= record.deadline) {
+      fail("callback_timeout");
+      finishRecord(record);
+      return;
+    }
+    try {
+      const ack = JSON.stringify({
+        ...context,
+        type: "ack",
+        payload: { seq: record.seq },
+      });
+      guard(options.beforeAcknowledge);
+      if (!current(record)) {
+        finishRecord(record);
+        return;
+      }
+      if (monotonic() >= record.deadline) {
+        fail("callback_timeout");
+        finishRecord(record);
+        return;
+      }
+      // Immutable ACK bytes and captured intrinsic: no callback/property lookup after the fence.
+      apply(nativePost, record.worker, [ack]);
+      const health = record.health;
+      finishRecord(record);
+      if (!fenced && health) {
+        if (
+          health.requestId !== null &&
+          refreshPending?.requestId === health.requestId
+        ) {
+          const r = refreshPending;
+          clearTimeout(r.timer);
+          refreshPending = null;
+          r.resolve({
+            ...snapshot(),
+            freshness: "refreshed",
+            requestId: health.requestId,
+          });
+        }
+        if (state.state === "connected") {
+          clearTimeout(startTimer);
+          openingResolve?.(snapshot());
+        }
+      }
+      pump();
+    } catch {
+      finishRecord(record);
+      fail("callback_failed");
+    }
+  }
+  function invokeAsync(record, fn, value) {
+    record.entered = true;
+    record.deadline = monotonic() + callbackTimeoutMs;
+    record.timer = setTimeout(
+      clean(() => fail("callback_timeout")),
+      callbackTimeoutMs,
+    );
+    if (!fn) {
+      completeAsync(record, undefined);
+      return;
+    }
+    let original;
+    try {
+      original = fn(value);
+      if (!types.isPromise(original)) {
+        finishRecord(record);
+        fail("callback_failed");
+        return;
+      }
+      record.original = original;
+      observeNative(
+        original,
+        (raw) => completeAsync(record, raw),
+        () => completeAsync(record, undefined, true),
+      );
+    } catch {
+      // An intrinsic observer may refuse during species/constructor reentry.
+      // Without a registered settlement observer the original remains unknown.
+      if (!record.original) finishRecord(record);
+      fail("callback_failed");
+    }
+  }
+  function pump() {
+    if (fenced) return;
+    for (const lane of ["event", "observation"]) {
+      if (lanes[lane]) continue;
+      let record;
+      for (const r of pending.values())
+        if (!r.entered && r.lane === lane) {
+          record = r;
+          break;
+        }
+      if (!record) continue;
+      lanes[lane] = record;
+      const f = JSON.parse(record.encoded);
+      if (f.type === "health") {
+        const p = f.payload;
+        if (p.requestId !== null && p.requestId !== refreshPending?.requestId) {
+          if (!expiredRefresh.has(p.requestId)) {
+            fail("protocol_error");
+            return;
+          }
+          expiredRefresh.delete(p.requestId);
+          invokeAsync(record, undefined, undefined);
+          continue;
+        }
+        state = {
+          ...state,
+          ...p,
+          sdkState: p.state,
+          state: p.state === "idle" ? "unknown" : p.state,
+          sequence: f.seq,
+          receivedAt: Date.now(),
+        };
+        record.health = p;
+        invokeAsync(record, options.onHealth, snapshot());
+      } else if (f.type === "fault") {
+        state = { ...state, faultCode: f.payload.code };
+        invokeAsync(record, options.onFault, { code: f.payload.code });
+      } else invokeAsync(record, options.onEvent, f.payload);
+    }
+  }
+  function receiveAsync(encoded) {
+    if (fenced) return;
+    try {
+      if (typeof encoded !== "string") throw error("protocol_error");
+      const size = Buffer.byteLength(encoded);
+      if (size > MAX) throw error("frame_too_large");
+      const f = JSON.parse(encoded);
+      tree(f);
+      if (
+        !exact(f, [
+          "v",
+          "runId",
+          "instanceId",
+          "generation",
+          "seq",
+          "type",
+          "payload",
+        ]) ||
+        f.v !== 2 ||
+        f.runId !== context.runId ||
+        f.instanceId !== context.instanceId ||
+        f.generation !== context.generation ||
+        !Number.isSafeInteger(f.seq) ||
+        f.seq !== received + 1
+      )
+        throw error("protocol_error");
+      if (f.type === "fault") {
+        if (!exact(f.payload, ["code"]) || !codes.has(f.payload.code))
+          throw error("protocol_error");
+        if (!["sdk_event_error", "event_invalid"].includes(f.payload.code)) {
+          if (size > 8192) throw error("frame_too_large");
+          received = f.seq;
+          fail(f.payload.code);
+          return;
+        }
+      } else if (f.type === "canonical-event") {
+        if (!isCanonicalFeishuInbound(f.payload)) throw error("protocol_error");
+      } else if (f.type === "health") {
+        const p = f.payload;
+        if (
+          !exact(p, [
+            "state",
+            "reconnectAttempts",
+            "lastConnectTime",
+            "nextConnectTime",
+            "lastCanonicalEventAt",
+            "observedAt",
+            "requestId",
+          ]) ||
+          ![
+            "idle",
+            "unknown",
+            "connecting",
+            "connected",
+            "reconnecting",
+            "failed",
+          ].includes(p.state) ||
+          [
+            p.reconnectAttempts,
+            p.lastConnectTime,
+            p.nextConnectTime,
+            p.lastCanonicalEventAt,
+          ].some((v) => v !== null && (!Number.isSafeInteger(v) || v < 0)) ||
+          !Number.isSafeInteger(p.observedAt) ||
+          p.observedAt < 0 ||
+          (p.requestId !== null && !id(p.requestId))
+        )
+          throw error("protocol_error");
+        if (
+          p.requestId !== null &&
+          p.requestId !== refreshPending?.requestId &&
+          !expiredRefresh.has(p.requestId)
+        )
+          throw error("protocol_error");
+      } else throw error("protocol_error");
+      if (inFlightFrames >= COUNT || inFlightBytes + size > TOTAL)
+        throw error("overload");
+      received = f.seq;
+      inFlightFrames++;
+      inFlightBytes += size;
+      pending.set(f.seq, {
+        encoded,
+        size,
+        seq: f.seq,
+        lane: f.type === "canonical-event" ? "event" : "observation",
+        worker,
+        entered: false,
+      });
+      pump();
+    } catch (e) {
+      fail(codes.has(e?.code) ? e.code : "protocol_error");
+    }
   }
   function receive(encoded) {
     if (fenced) return;
@@ -337,6 +700,7 @@ export function createFeishuWsHost(options) {
     clearTimeout(startTimer);
     openingReject?.(error("disposed"));
     rejectRefresh("disposed");
+    if (asyncObservers) fenceCallbacks();
     if (!worker) {
       state = {
         ...state,
@@ -349,19 +713,29 @@ export function createFeishuWsHost(options) {
       return evidence();
     }
     state = { ...state, state: "disposing" };
-    closing = (async () => {
+    const physicallyClose = async () => {
       try {
         send("dispose", {});
       } catch {}
       let finished;
       const completed = new Promise((r) => (finished = r));
       const check = () => {
-        if (exitObserved && terminationConfirmed) finished();
+        if (exitObserved && terminationConfirmed) {
+          detach();
+          finished();
+        }
       };
-      worker.once("exit", check);
+      const onCheck = clean(check);
+      worker.once("exit", onCheck);
       try {
-        const result = worker.terminate();
-        void Promise.resolve(result).then(
+        const result = asyncObservers
+          ? apply(capturedTerminate, worker, [])
+          : worker.terminate();
+        const attach = asyncObservers
+          ? observeNative
+          : (p, yes, no) => Promise.resolve(p).then(yes, no);
+        attach(
+          result,
           () => {
             terminationConfirmed = true;
             check();
@@ -374,18 +748,24 @@ export function createFeishuWsHost(options) {
       await Promise.race([
         completed,
         new Promise((r) => {
-          timeout = setTimeout(r, disposalTimeoutMs);
+          timeout = setTimeout(clean(r), disposalTimeoutMs);
         }),
       ]);
       clearTimeout(timeout);
-      worker.removeListener("exit", check);
+      worker.removeListener("exit", onCheck);
       const proof = evidence();
       state = { ...state, state: proof.state };
       return proof;
-    })();
+    };
+    // Assign the join before any trusted termination callback can reenter.
+    closing = asyncObservers
+      ? apply(enter, undefined, [
+          () => observeNative(Promise.resolve(), physicallyClose, () => {}),
+        ])
+      : physicallyClose();
     return closing;
   }
-  const host = Object.freeze({
+  const methods = {
     async start(input) {
       if (used) throw error("already_started");
       if (
@@ -419,40 +799,97 @@ export function createFeishuWsHost(options) {
         if (!(worker instanceof Worker)) {
           const candidate = worker;
           worker = undefined;
-          ownershipUnknown = drainThenable(candidate, (late) => {
+          const acceptLate = (late) => {
             if (!(late instanceof Worker)) return;
             // Invalid async factory: never start, but retain and retire a handle
             // that arrives after refusal rather than orphaning its resources.
             worker = late;
-            worker.on("error", () => {});
-            worker.once("exit", (code) => {
-              exitObserved = true;
-              exitCode = Number.isInteger(code) ? code : null;
-            });
-            void dispose().catch(() => {});
-          });
+            if (asyncObservers) capturedTerminate = worker.terminate;
+            listen(
+              worker,
+              "error",
+              clean(() => {}),
+            );
+            listen(
+              worker,
+              "exit",
+              clean((code) => {
+                exitObserved = true;
+                exitCode = Number.isInteger(code) ? code : null;
+                detach();
+              }),
+            );
+            if (asyncObservers) consumeNative(dispose());
+            else void dispose().catch(() => {});
+          };
+          if (asyncObservers) {
+            ownershipUnknown = types.isPromise(candidate);
+            if (ownershipUnknown)
+              apply(enter, undefined, [
+                () => observeNative(candidate, acceptLate, () => {}),
+              ]);
+          } else ownershipUnknown = drainThenable(candidate, acceptLate);
           throw Error();
         }
-        worker.on("message", receive);
-        worker.on("error", () => fail("worker_failed"));
-        worker.on("exit", (code) => {
-          exitObserved = true;
-          exitCode = Number.isInteger(code) ? code : null;
-          if (!fenced) fail("worker_exit");
-        });
+        if (asyncObservers) capturedTerminate = worker.terminate;
+        listen(
+          worker,
+          "message",
+          clean(asyncObservers ? receiveAsync : receive),
+        );
+        listen(
+          worker,
+          "error",
+          clean(() => fail("worker_failed")),
+        );
+        listen(
+          worker,
+          "exit",
+          clean((code) => {
+            exitObserved = true;
+            exitCode = Number.isInteger(code) ? code : null;
+            detach();
+            if (!fenced) fail("worker_exit");
+          }),
+        );
         for (const stream of [worker.stdout, worker.stderr])
-          stream?.on("data", (chunk) => {
-            stdoutBytes += chunk.length;
-            if (stdoutBytes > 65536) fail("overload");
+          if (stream)
+            listen(
+              stream,
+              "data",
+              clean((chunk) => {
+                stdoutBytes += chunk.length;
+                if (stdoutBytes > 65536) fail("overload");
+              }),
+            );
+        startTimer = setTimeout(
+          clean(() => fail("start_timeout")),
+          startTimeoutMs,
+        );
+        if (asyncObservers) {
+          const encoded = JSON.stringify({
+            ...context,
+            type: "start",
+            payload: {
+              appId: input.appId,
+              appSecret: input.appSecret,
+              botId: input.botId,
+            },
           });
-        startTimer = setTimeout(() => fail("start_timeout"), startTimeoutMs);
-        send("start", input);
+          if (fenced) throw error("host_unavailable");
+          guard(options.beforeStartPost);
+          if (fenced) throw error("host_unavailable");
+          apply(nativePost, worker, [encoded]);
+        } else send("start", input);
       } catch {
         clearTimeout(startTimer);
         state = { ...state, state: "failed", faultCode: "host_unavailable" };
         fenced = true;
         openingReject(error("host_unavailable"));
-        if (worker instanceof Worker) void dispose().catch(() => {});
+        if (worker instanceof Worker) {
+          if (asyncObservers) consumeNative(dispose());
+          else void dispose().catch(() => {});
+        }
       }
       return opening;
     },
@@ -473,12 +910,15 @@ export function createFeishuWsHost(options) {
         return Promise.reject(error("refresh_capacity"));
       const requestId = randomUUID();
       return new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-          if (refreshPending?.requestId !== requestId) return;
-          expiredRefresh.add(requestId);
-          refreshPending = null;
-          reject(error("refresh_timeout"));
-        }, timeoutMs);
+        const timer = setTimeout(
+          clean(() => {
+            if (refreshPending?.requestId !== requestId) return;
+            expiredRefresh.add(requestId);
+            refreshPending = null;
+            reject(error("refresh_timeout"));
+          }),
+          timeoutMs,
+        );
         refreshPending = { requestId, timer, resolve, reject };
         try {
           send("refresh", { requestId });
@@ -491,15 +931,30 @@ export function createFeishuWsHost(options) {
     dispose,
     getHealthSnapshot: snapshot,
     getDisposalEvidence: evidence,
-  });
+  };
+  if (asyncObservers)
+    for (const key of ["start", "refreshHealth", "dispose"]) {
+      const method = methods[key];
+      methods[key] = (...args) => {
+        // Invoke start/guards in the caller's actual admission, never trampoline it.
+        const result = apply(method, undefined, args);
+        consumeNative(result);
+        return result;
+      };
+    }
+  const host = Object.freeze(methods);
   registryHosts.set(host, {
     identity: null,
     claimable: () => !used && !fenced && !ownershipUnknown,
-    captured: Object.freeze({ dispose, getDisposalEvidence: evidence }),
+    captured: Object.freeze({
+      dispose: methods.dispose,
+      getDisposalEvidence: evidence,
+    }),
   });
   return host;
 }
-// v2 ACK releases only the exact sequence's stored byte cost. Synchronous-only
-// observers accept no async backlog. Trusted worker quotas bound in-flight clone
+// v2 ACK releases only the exact sequence's stored byte cost. Legacy synchronous
+// observers accept no async backlog; the separate async constructor retains a
+// bounded encoded ledger and at most one event plus one observation callback. Trusted worker quotas bound in-flight clone
 // traffic; a hostile custom Worker can allocate before receiver validation, so
 // this is not a hard pre-allocation sandbox. Disposal does not attest receipts.
