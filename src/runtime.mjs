@@ -751,6 +751,7 @@ export class Runtime {
             attempts.projects.get(id) === intent.observed &&
             !this.connections.has(id)
         : undefined;
+      if (intent) intent.failureCurrent = failureCurrent;
       // A stop or cancellation may win while invalidation is queued.
       if (previous && this.connecting.has(previous))
         await Promise.resolve()
@@ -869,15 +870,34 @@ export class Runtime {
       });
       check();
     } catch (error) {
+      // A failed current connect may already have retired its token, but only
+      // its exact failure projection can still publish initialization facts.
+      const failureCurrent = intent
+        ? () =>
+            runtimeIntentCurrent(this, intent) ||
+            intent.failureCurrent?.() === true
+        : undefined;
+      if (failureCurrent && !failureCurrent()) throw error;
       if (
         signal?.aborted ||
         this.closed ||
         error?.code === "ONBOARDING_SOURCE_INACTIVE"
       ) {
+        if (intent && runtimeIntentCurrent(this, intent)) {
+          const attempts = runtimeAttempts.get(this);
+          retireRuntimeIntent(attempts, p.id);
+          intent.failureCurrent = () =>
+            !attempts.closed &&
+            !attempts.broken &&
+            !attempts.intents.has(p.id) &&
+            attempts.projects.get(p.id) === intent.observed &&
+            !this.connections.has(p.id);
+        }
         const connection = this.connections.get(p.id);
         this.connections.delete(p.id);
         await Promise.resolve(connection?.close()).catch(() => {});
         await this.change((s) => {
+          if (failureCurrent && !failureCurrent()) throw error;
           const saved = s.projects.find((item) => item.id === p.id);
           saved.status = "paused";
           saved.connectionStatus = "offline";
@@ -903,7 +923,9 @@ export class Runtime {
       await this.markError(
         p.id,
         "初始化未完成，请检查目录、凭证与会话绑定，再重新连接。",
+        failureCurrent ? { guard: failureCurrent } : {},
       );
+      if (failureCurrent && !failureCurrent()) throw error;
     }
     return this.project(p.id);
   }
