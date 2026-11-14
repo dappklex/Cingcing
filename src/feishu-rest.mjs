@@ -194,8 +194,27 @@ async function bounded(operation, fn, timeoutMs = 20_000, onTimeout) {
     clearTimeout(timer);
   }
 }
-const intrinsicThen = Promise.prototype.then,
+const NativePromise = Promise,
+  intrinsicThen = NativePromise.prototype.then,
   apply = Reflect.apply;
+const nativeSpecies = Object.freeze(
+  Object.defineProperty(Object.create(null), Symbol.species, {
+    value: NativePromise,
+  }),
+);
+// Only promises CREATED HERE are hardened, before any SDK/port callback or
+// escape. Rejection ownership is installed before a caller can abandon handoff.
+// This is not a promise brand/API and gives no proof about an SDK original.
+function ownedPromise() {
+  let resolve, reject;
+  const promise = new NativePromise((a, b) => {
+    resolve = a;
+    reject = b;
+  });
+  Object.defineProperty(promise, "constructor", { value: nativeSpecies });
+  void apply(intrinsicThen, promise, [() => {}, () => {}]);
+  return { promise, resolve, reject };
+}
 function ownData(value, key) {
   if (
     !value ||
@@ -205,14 +224,10 @@ function ownData(value, key) {
     return;
   return Object.getOwnPropertyDescriptor(value, key)?.value;
 }
-function consumeNative(value) {
-  if (!types.isPromise(value)) return;
-  try {
-    void apply(intrinsicThen, value, [() => {}, () => {}]);
-  } catch {}
-}
 function sdkError(operation, error) {
-  consumeNative(error);
+  // A thrown promise is an unsupported SDK/port return contract. Its producer
+  // must own rejection from creation; do not retry observation, mutate arbitrary
+  // originals or claim generic consumption when intrinsic observation can fail.
   if (safeErrors.has(error)) return error;
   if (
     ownData(error, "message") === `Feishu ${operation} failed (TIMEOUT)` &&
@@ -344,6 +359,10 @@ export class FeishuRestClient {
     )
       throw failure("validation", "INVALID_INPUT");
     const state = { open: true, entered: false, original: null };
+    // Preallocate/harden before admission, leaving the final dispatch check next
+    // to the captured call and never replacing the first observation on reentry.
+    const observation = ownedPromise();
+    state.observation = observation.promise;
     const invoke = () => {
       if (!state.open) throw failure(operation, "TIMEOUT");
       if (state.entered) throw failure(operation);
@@ -352,63 +371,70 @@ export class FeishuRestClient {
       try {
         result = fn();
       } catch (error) {
-        throw sdkError(operation, error);
+        state.original = error;
+        const safe = sdkError(operation, error);
+        observation.reject(safe);
+        throw safe;
       }
       state.original = result;
-      if (!types.isPromise(result)) throw failure(operation);
-      // Attach directly to the original SDK native promise BEFORE returning a
-      // wrapper to the owner port. Raw response objects never enter a resolver.
-      let yes, no;
-      const observed = new Promise((a, b) => {
-        yes = a;
-        no = b;
-      });
+      if (!types.isPromise(result)) {
+        const safe = failure(operation);
+        observation.reject(safe);
+        throw safe;
+      }
+      // Trusted SDK producers retain rejection ownership from creation and
+      // hand off an OBSERVABLE native promise. Brand alone does not establish
+      // that: a poisoned/unobservable original refuses with unknown lifetime.
       try {
         void apply(intrinsicThen, result, [
           (raw) => {
             try {
-              yes(plainData(raw));
+              observation.resolve(plainData(raw));
             } catch {
-              no(failure(operation));
+              observation.reject(failure(operation));
             }
           },
-          (error) => no(sdkError(operation, error)),
+          (error) => observation.reject(sdkError(operation, error)),
         ]);
       } catch {
-        throw failure(operation);
+        const safe = failure(operation);
+        observation.reject(safe);
+        throw safe;
       }
-      return observed;
+      return observation.promise;
     };
     try {
       const response = await bounded(
         operation,
-        () =>
-          new Promise((yes, no) => {
-            if (!state.open) {
-              no(failure(operation, "TIMEOUT"));
-              return;
-            }
-            try {
-              // The trusted port records ownership BEFORE invoking this callback;
-              // that record outlives this wait on throw/unsupported/unknown lifetime.
-              const result = this.#ownRequest
-                ? this.#ownRequest(invoke)
-                : invoke();
-              if (!types.isPromise(result)) throw failure(operation);
-              void apply(intrinsicThen, result, [
-                (raw) => {
-                  try {
-                    yes(plainData(raw));
-                  } catch {
-                    no(failure(operation));
-                  }
-                },
-                (error) => no(sdkError(operation, error)),
-              ]);
-            } catch (error) {
-              no(sdkError(operation, error));
-            }
-          }),
+        () => {
+          const work = ownedPromise();
+          if (!state.open) {
+            work.reject(failure(operation, "TIMEOUT"));
+            return work.promise;
+          }
+          try {
+            // The trusted port owns a record BEFORE invoke and retains rejection
+            // ownership at creation for its own OBSERVABLE native result. Unknown
+            // I/O/handoff is retained, never converted into cleanup or a retry.
+            const result = this.#ownRequest
+              ? this.#ownRequest(invoke)
+              : invoke();
+            if (!types.isPromise(result)) throw failure(operation);
+            void apply(intrinsicThen, result, [
+              (raw) => {
+                try {
+                  work.resolve(plainData(raw));
+                } catch {
+                  work.reject(failure(operation));
+                }
+              },
+              (error) => work.reject(sdkError(operation, error)),
+            ]);
+          } catch (error) {
+            work.reject(sdkError(operation, error));
+          }
+          return work.promise;
+        },
         20000,
         () => {
           state.open = false;

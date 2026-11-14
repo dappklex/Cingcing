@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { FeishuConnection } from "../src/feishu.mjs";
 const moduleUrl = new URL("../src/feishu-rest.mjs", import.meta.url);
 let rest = {};
@@ -556,10 +558,12 @@ test("queued upload captures original bytes, method and receiver before admissio
   assert.equal(replacementCalls, 0);
 });
 
-test("thrown native rejection is consumed without exposing or adopting the thrown value", async () => {
+test("producer-owned thrown native rejection refuses without adopting the thrown value", async () => {
   const port = ownerPort(),
     f = await boundary({ ownRequest: port.ownRequest });
-  f.state.throw = Promise.reject(Error("PRIVATE"));
+  const original = Promise.reject(Error("PRIVATE"));
+  Reflect.apply(then, original, [() => {}, () => {}]);
+  f.state.throw = original;
   await assert.rejects(f.c.sendText({ receiveId: "o", text: "x" }), {
     code: "TRANSPORT_ERROR",
   });
@@ -621,3 +625,138 @@ test("a faulty admission callback cannot invoke one SDK request twice", async ()
   );
   assert.equal(f.calls.length, 1);
 });
+
+// A bounded standalone Node child is the ONLY place this suite observes the
+// deliberately unsupported unowned-original counterexample. No host/test-parent
+// unhandled handler, SDK/caller promise mutation by production, or live API use.
+// Supported-producer children use strict rejection mode: exit 0 is the measured
+// no-new-unhandled evidence; only unsupported cases report observed event counts.
+async function promiseHandoffProbe({
+  mode = "returned",
+  producerOwned = true,
+  port = "normal",
+} = {}) {
+  const source = `
+    import {FeishuRestClient} from ${JSON.stringify(moduleUrl.href)};
+    const mode=${JSON.stringify(mode)},producerOwned=${JSON.stringify(producerOwned)},port=${JSON.stringify(port)};
+    const nativeThen=Promise.prototype.then,events=[];
+    let original,calls=0,phase="entered",wrapper,blocked=false,attributes;
+    const preown=p=>{Reflect.apply(nativeThen,p,[()=>{},()=>{}]);return p;};
+    const observer=(reason,p)=>events.push({original:p===original,privateReason:reason?.message==="SYNTHETIC_PRIVATE_SENTINEL"});
+    if(!producerOwned)process.on("unhandledRejection",observer);
+    const sdk={Client:class {constructor(){this.im={message:{create(){
+      calls++;
+      original=mode==="success"?Promise.resolve({code:0,data:{message_id:"FAKE-MESSAGE"}}):Promise.reject(Error("SYNTHETIC_PRIVATE_SENTINEL"));
+      if(producerOwned)preown(original);
+      if(mode==="returned"||mode==="thrown")Object.defineProperty(original,"constructor",{get(){throw Error("SYNTHETIC_CONSTRUCTOR_SENTINEL");}});
+      if(mode==="thrown")throw original;
+      return original;
+    }}};}}};
+    const c=new FeishuRestClient({appId:"FAKE",appSecret:"FAKE",sdk,ownRequest(invoke){
+      try{
+        wrapper=invoke();
+        const d=Object.getOwnPropertyDescriptor(wrapper,"constructor");
+        attributes={fixed:!!d&&!d.writable&&!d.configurable,frozen:!!d&&Object.isFrozen(d.value),nativeSpecies:!!d&&Object.getOwnPropertyDescriptor(d.value,Symbol.species)?.value===Promise};
+        if(port==="throws")throw Error("SYNTHETIC_PORT_REFUSAL");
+        if(port==="unobservable-return"||port==="unobservable-throw") {
+          const produced=preown(Promise.reject(Error("SYNTHETIC_PORT_SENTINEL")));
+          Object.defineProperty(produced,"constructor",{get(){throw Error("SYNTHETIC_PORT_CONSTRUCTOR");}});
+          phase="unknown";
+          if(port==="unobservable-throw")throw produced;
+          return produced;
+        }
+        if(port==="poisons")try{Object.defineProperty(wrapper,"constructor",{get(){throw Error("SYNTHETIC_WRAPPER_SENTINEL");}});}catch{blocked=true;}
+        return wrapper;
+      }catch(error){phase="unknown";throw error;}
+    }});
+    let code,messageId;
+    try{messageId=(await c.sendText({receiveId:"FAKE",text:"FAKE"})).messageId;}catch(error){code=error.code;}
+    await new Promise(resolve=>setImmediate(resolve));
+    console.log(JSON.stringify({calls,code,messageId,phase,blocked,attributes,unhandled:producerOwned?null:events.length,originalUnhandled:producerOwned?null:events.filter(e=>e.original).length,privateUnhandled:producerOwned?null:events.filter(e=>e.privateReason).length}));
+    if(!producerOwned)process.off("unhandledRejection",observer);
+  `;
+  try {
+    const result = await promisify(execFile)(
+      process.execPath,
+      [
+        ...(producerOwned ? ["--unhandled-rejections=strict"] : []),
+        "--input-type=module",
+        "-e",
+        source,
+      ],
+      {
+        env: {},
+        shell: false,
+        timeout: 10000,
+        killSignal: "SIGKILL",
+        maxBuffer: 16384,
+      },
+    );
+    return { exit: 0, ...JSON.parse(result.stdout.trim()) };
+  } catch (error) {
+    // Fixed fixture-only diagnostics; never forward the generic exec error,
+    // full argv, arbitrary upstream reason, parent environment or customer data.
+    return {
+      exit: error.code,
+      signal: error.signal,
+      syntheticUnhandled: /triggerUncaughtException/.test(error.stderr ?? ""),
+    };
+  }
+}
+for (const mode of ["returned", "thrown"]) {
+  test(`unsupported unowned poisoned ${mode} original remains an honest child-only counterexample`, async () => {
+    const result = await promiseHandoffProbe({ mode, producerOwned: false });
+    assert.equal(result.exit, 0);
+    assert.equal(result.calls, 1);
+    assert.equal(result.code, "TRANSPORT_ERROR");
+    assert.equal(result.phase, "unknown");
+    assert.equal(result.unhandled, 1);
+    assert.equal(result.originalUnhandled, 1);
+    assert.equal(result.privateUnhandled, 1);
+  });
+  test(`producer-owned then poisoned ${mode} original refuses with no new unhandled`, async () => {
+    const result = await promiseHandoffProbe({ mode });
+    assert.equal(result.exit, 0);
+    assert.equal(result.calls, 1);
+    assert.equal(result.code, "TRANSPORT_ERROR");
+    assert.equal(result.phase, "unknown");
+  });
+}
+for (const port of ["throws", "poisons"])
+  test(`private wrapper retains rejection ownership when admitted port ${port}`, async () => {
+    const result = await promiseHandoffProbe({ mode: "ordinary", port });
+    assert.equal(
+      result.exit,
+      0,
+      "synthetic private wrapper must not leak a new rejection",
+    );
+    assert.equal(result.calls, 1);
+    assert.equal(result.code, "TRANSPORT_ERROR");
+    assert.deepEqual(result.attributes, {
+      fixed: true,
+      frozen: true,
+      nativeSpecies: true,
+    });
+    if (port === "poisons") assert.equal(result.blocked, true);
+    else assert.equal(result.phase, "unknown");
+  });
+test("private observable wrapper has fixed native species before successful handoff", async () => {
+  const result = await promiseHandoffProbe({ mode: "success" });
+  assert.equal(result.exit, 0);
+  assert.equal(result.calls, 1);
+  assert.equal(result.messageId, "FAKE-MESSAGE");
+  assert.deepEqual(result.attributes, {
+    fixed: true,
+    frozen: true,
+    nativeSpecies: true,
+  });
+});
+
+for (const port of ["unobservable-return", "unobservable-throw"])
+  test(`producer-owned port ${port} retains unknown without abandoning its private SDK observation`, async () => {
+    const result = await promiseHandoffProbe({ mode: "ordinary", port });
+    assert.equal(result.exit, 0);
+    assert.equal(result.calls, 1);
+    assert.equal(result.code, "TRANSPORT_ERROR");
+    assert.equal(result.phase, "unknown");
+  });
