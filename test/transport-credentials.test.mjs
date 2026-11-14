@@ -1,4 +1,6 @@
 import test from "node:test";
+import fs from "node:fs/promises";
+import { join } from "node:path";
 import assert from "node:assert/strict";
 import { createTransportCredentials } from "../src/transport-credentials.mjs";
 import { fixture, deferred } from "./fixtures/credential-boundary.mjs";
@@ -264,23 +266,20 @@ test("authority synchronous callback reentry invalidates outer lease publication
   let c,
     armed = false,
     nested = 0;
-  const auth = {
-    assertCurrent() {
-      if (armed) {
-        nested++;
-        assert.throws(() => c.assertCurrent(lease));
-      }
-      return { id: "p", status: "active" };
-    },
+  const originalAssert = f.authority.assertCurrent;
+  f.authority.assertCurrent = function (proof) {
+    const project = originalAssert(proof);
+    if (armed) {
+      nested++;
+      assert.throws(() => c.assertCurrent(lease));
+    }
+    return project;
   };
-  c = createTransportCredentials({
-    owner: f.owner,
-    journal: f.journal,
-    hostSecrets: f.hostSecrets,
-    completionScope: f.scope,
-    authority: auth,
+  c = another(f);
+  const lease = await c.capture({
+    projectId: "p",
+    authorityProof: f.authority.capture("p"),
   });
-  const lease = await c.capture({ projectId: "p", authorityProof: {} });
   armed = true;
   assert.throws(() => c.assertCurrent(lease));
   assert.equal(nested, 1);
@@ -463,3 +462,168 @@ test(
     );
   },
 );
+for (const converted of ["FAKE-FORGED", null])
+  test(`raw native host get object is rejected before mutable then can produce ${converted === null ? "null" : "text"}`, async (t) => {
+    let thenCalls = 0;
+    const f = await fixture(t, {
+      hostSecrets: {
+        get() {
+          const receipt = { accepted: true },
+            result = Promise.resolve(receipt);
+          receipt.then = (resolve) => {
+            thenCalls++;
+            resolve(converted);
+          };
+          return result;
+        },
+        async set() {},
+      },
+    });
+    await assert.rejects(f.credentials.get("app:p"), {
+      code: "credential_unavailable",
+    });
+    assert.equal(thenCalls, 0);
+  });
+for (const transition of [
+  "pause",
+  "ownerABA",
+  "groupRevoke",
+  "trackerClose",
+  "ownerClose",
+])
+  test(`capture revalidates before host read after paused metadata: ${transition}`, async (t) => {
+    const f = await fixture(t);
+    if (transition === "groupRevoke")
+      await f.store.transact((s) => {
+        s.projects[0].allowedChatIds = ["FAKE-ENABLED-GROUP"];
+      });
+    await f.journal.read();
+    const proof = f.authority.capture("p"),
+      entered = deferred(),
+      release = deferred(),
+      open = fs.open;
+    let paused = false,
+      closing;
+    fs.open = async (...a) => {
+      const h = await open(...a);
+      if (
+        !paused &&
+        a[0] === join(f.domain.namespaceRoot, "credential-intents.json")
+      ) {
+        paused = true;
+        entered.resolve();
+        await release.promise;
+      }
+      return h;
+    };
+    const run = f.credentials.capture({
+      projectId: "p",
+      authorityProof: proof,
+    });
+    void run.catch(() => {});
+    try {
+      await entered.promise;
+      if (transition === "pause")
+        await f.store.transact((s) => {
+          s.projects[0].status = "paused";
+        });
+      if (transition === "ownerABA") {
+        await f.store.transact((s) => {
+          s.projects[0].ownerId = "FAKE-OTHER";
+        });
+        await f.store.transact((s) => {
+          s.projects[0].ownerId = "fake-owner";
+        });
+      }
+      if (transition === "groupRevoke")
+        await f.store.transact((s) => {
+          s.projects[0].allowedChatIds = [];
+        });
+      if (transition === "trackerClose") f.authority.close();
+      if (transition === "ownerClose") {
+        closing = f.owner.close();
+        void closing.catch(() => {});
+      }
+      release.resolve();
+      await assert.rejects(run);
+      assert.equal(f.calls.get, 0);
+    } finally {
+      release.resolve();
+      await run.catch(() => {});
+      fs.open = open;
+      await closing;
+    }
+  });
+for (const boundary of [
+  "lastOwnerClosesTracker",
+  "authorityDrainsOwner",
+  "authoritySealsJournal",
+])
+  test(`capture final coupled checks prevent dispatch: ${boundary}`, async (t) => {
+    const f = await fixture(t);
+    await f.journal.read();
+    let readClosed = false,
+      authorityReturned = false;
+    const originalAssert = f.authority.assertCurrent;
+    f.authority.assertCurrent = function (proof) {
+      const p = originalAssert(proof);
+      authorityReturned = true;
+      if (readClosed && boundary === "authorityDrainsOwner")
+        f.owner.beginDrain();
+      if (readClosed && boundary === "authoritySealsJournal") f.journal.seal();
+      return p;
+    };
+    const c = another(f),
+      proof = f.authority.capture("p"),
+      open = fs.open;
+    fs.open = async (...a) => {
+      const h = await open(...a);
+      if (a[0] === join(f.domain.namespaceRoot, "credential-intents.json")) {
+        const close = h.close.bind(h);
+        h.close = async () => {
+          await close();
+          readClosed = true;
+        };
+      }
+      return h;
+    };
+    f.setQualificationHook(() => {
+      if (!readClosed) authorityReturned = false;
+      else if (boundary === "lastOwnerClosesTracker" && authorityReturned)
+        f.authority.close();
+    });
+    try {
+      await assert.rejects(
+        c.capture({ projectId: "p", authorityProof: proof }),
+      );
+      assert.equal(f.calls.get, 0);
+    } finally {
+      fs.open = open;
+      f.setQualificationHook(() => {});
+    }
+  });
+
+test("generic owner get remains unbound to project proof and fresh actual capture stays supported", async (t) => {
+  const f = await fixture(t),
+    proof = f.authority.capture("p");
+  await f.store.transact((s) => {
+    s.projects[0].status = "paused";
+  });
+  assert.equal(await f.credentials.get("token:p"), "FAKE-TOKEN");
+  const before = f.calls.get;
+  await assert.rejects(
+    f.credentials.capture({ projectId: "p", authorityProof: proof }),
+  );
+  assert.equal(f.calls.get, before);
+  await f.store.transact((s) => {
+    s.projects[0].status = "active";
+  });
+  const lease = await f.credentials.capture({
+    projectId: "p",
+    authorityProof: f.authority.capture("p"),
+  });
+  assert.equal(
+    await f.credentials.withValue(lease, (v) => v === "FAKE-A"),
+    true,
+  );
+});

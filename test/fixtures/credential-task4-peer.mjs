@@ -132,6 +132,7 @@ async function allRefuse(f, lease, counters, residue = false) {
 }
 async function run({ base, scenario }) {
   const counts = { get: 0, set: 0, handoff: 0 };
+  let thenCalls = 0;
   const gate = deferred(),
     entered = deferred();
   const host = {
@@ -144,6 +145,15 @@ async function run({ base, scenario }) {
       if (scenario === "crash-wait")
         process.send({ hostRequest: true, key, value });
       entered.resolve();
+      if (scenario === "mutable-receipt") {
+        const receipt = { accepted: true },
+          result = Promise.resolve(receipt);
+        receipt.then = (resolve) => {
+          thenCalls++;
+          resolve();
+        };
+        return result;
+      }
       if (scenario === "rejected") return Promise.reject(ownError());
       if (scenario === "sync-throw") throw ownError();
       if (scenario === "dispatch-only")
@@ -257,6 +267,27 @@ async function run({ base, scenario }) {
   void task.catch(() => {});
   await entered.promise;
   enableFault = true;
+  if (scenario === "mutable-receipt") {
+    let outcome = "accepted";
+    try {
+      await task;
+    } catch (e) {
+      outcome = e.code;
+    }
+    const phase = JSON.parse(await fs.readFile(path, "utf8")).keys["app:p"]
+      .phase;
+    let close = "released";
+    try {
+      await f.owner.close();
+    } catch {
+      close = "retained";
+    }
+    if (outcome !== "accepted") {
+      await allRefuse(f, lease, counts);
+      await retained(f);
+    }
+    return { ok: true, outcome, phase, close, thenCalls, counts };
+  }
   if (scenario === "unknown") {
     const closed = f.owner.close();
     void closed.catch(() => {});

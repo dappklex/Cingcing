@@ -2,6 +2,8 @@
 import { types } from "node:util";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { assertCredentialCompletionScopeAssociation } from "./credential-completion.mjs";
+import { assertAuthorityTrackerProofCurrent } from "./authority-tracker.mjs";
+const apply = Reflect.apply;
 const groups = new WeakMap(),
   leases = new WeakMap(),
   errors = new WeakSet(),
@@ -84,7 +86,26 @@ function keyOK(k) {
 function nativeResult(v) {
   return new Promise((a, b) => {
     try {
-      void Promise.prototype.then.call(v, a, b);
+      void Promise.prototype.then.call(
+        v,
+        (raw) => {
+          // Never assimilate unsupported raw objects into a text/null result.
+          try {
+            if (
+              raw === null ||
+              (typeof raw === "string" &&
+                raw.isWellFormed() &&
+                Buffer.byteLength(raw) <= 1048576)
+            )
+              a(raw);
+            else b(fail());
+          } catch (e) {
+            consume(e);
+            b(fail());
+          }
+        },
+        b,
+      );
     } catch (e) {
       consume(v);
       consume(e);
@@ -225,6 +246,13 @@ export function createTransportCredentials(input) {
         group.authorityChecking = false;
       }
       check();
+      // LAST: the preceding Owner qualification callbacks may have closed or
+      // revoked this exact real Tracker. This port cannot call back into Owner.
+      assertAuthorityTrackerProofCurrent({
+        tracker: authority,
+        proof,
+        projectId,
+      });
       return p;
     }
     function queue(fn) {
@@ -251,11 +279,15 @@ export function createTransportCredentials(input) {
       group.queue = job.catch(() => {});
       return job;
     }
-    async function metadata(key) {
+    function checked(guard) {
+      check();
+      if (guard) guard();
+    }
+    async function metadata(key, guard) {
       if (!keyOK(key)) throw fail("credential_invalid");
-      check();
+      checked(guard);
       const s = await journal.read();
-      check();
+      checked(guard);
       const entry = Object.hasOwn(s.keys, key) ? s.keys[key] : null;
       if (Object.values(s.keys).some((item) => item.phase !== "acknowledged"))
         throw fail("credential_write_unreconciled");
@@ -282,9 +314,7 @@ export function createTransportCredentials(input) {
         group.generations.get(r.key) !== r.generation
       )
         throw fail("credential_lease_unavailable");
-      check();
       currentAuthority(r.proof, r.projectId);
-      check();
       if (
         r.invalid ||
         r.released ||
@@ -301,11 +331,13 @@ export function createTransportCredentials(input) {
         throw fail("credential_lease_unavailable");
       return r;
     }
-    async function value(key) {
-      const m = await metadata(key);
-      check();
-      const v = await nativeResult(Reflect.apply(hostGet, hostSecrets, [key]));
-      check();
+    async function value(key, guard) {
+      const m = await metadata(key, guard);
+      checked(guard);
+      // No await or callback-capable property lookup between the final passive
+      // capture proof check above and this one captured host invocation.
+      const v = await nativeResult(apply(hostGet, hostSecrets, [key]));
+      checked(guard);
       if (
         v !== null &&
         (typeof v !== "string" ||
@@ -315,7 +347,8 @@ export function createTransportCredentials(input) {
         consume(v);
         throw fail();
       }
-      const after = await metadata(key);
+      const after = await metadata(key, guard);
+      checked(guard);
       if (m.epoch !== after.epoch || m.writeId !== after.writeId) throw fail();
       return { v, m };
     }
@@ -354,7 +387,9 @@ export function createTransportCredentials(input) {
           const { projectId, authorityProof } = args;
           currentAuthority(authorityProof, projectId);
           const key = "app:" + projectId,
-            { v, m } = await value(key);
+            { v, m } = await value(key, () =>
+              currentAuthority(authorityProof, projectId),
+            );
           currentAuthority(authorityProof, projectId);
           if (v === null) throw fail("credential_lease_unavailable");
           if (!group.generations.has(key)) group.generations.set(key, Symbol());
@@ -395,7 +430,7 @@ export function createTransportCredentials(input) {
           local(lease);
           let result;
           try {
-            result = Reflect.apply(fn, undefined, [r.value]);
+            result = apply(fn, undefined, [r.value]);
             const answer = await result;
             await verified(lease);
             local(lease);
