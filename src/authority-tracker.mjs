@@ -1,5 +1,10 @@
 // Process-local proofs: no persistence, credentials, message bodies, or logging.
 // Every committed authority transition replaces the epoch, including A -> B -> A.
+import { types } from "node:util";
+// INTERNAL passive provenance for trusted dispatch/publication boundaries.
+const trackers = new WeakMap();
+const wellFormed = String.prototype.isWellFormed,
+  byteLength = Buffer.byteLength;
 const fields = [
   "id",
   "status",
@@ -31,8 +36,7 @@ const changed = () =>
 export function createAuthorityTracker(store) {
   const current = new Map(),
     proofs = new WeakMap();
-  let closed = false,
-    broken = false;
+  const state = { current, proofs, closed: false, broken: false };
   const observe = () => {
     try {
       const projects = store.snapshot().projects;
@@ -41,20 +45,24 @@ export function createAuthorityTracker(store) {
       for (const p of projects) {
         const next = signature(p);
         if (current.get(p.id)?.signature !== next)
-          current.set(p.id, { signature: next, epoch: Symbol() });
+          current.set(p.id, {
+            signature: next,
+            epoch: Symbol(),
+            active: p.status === "active",
+          });
       }
     } catch {
-      broken = true;
+      state.broken = true;
       current.clear();
     }
   };
   observe();
   const unsubscribe = store.subscribeCommitted(observe);
-  return {
+  const tracker = {
     capture(projectId) {
       if (
-        closed ||
-        broken ||
+        state.closed ||
+        state.broken ||
         !current.has(projectId) ||
         store.snapshot().projects.find((p) => p.id === projectId)?.status !==
           "active"
@@ -71,8 +79,8 @@ export function createAuthorityTracker(store) {
         saved &&
         store.snapshot().projects.find((p) => p.id === saved.projectId);
       if (
-        closed ||
-        broken ||
+        state.closed ||
+        state.broken ||
         !p ||
         p.status !== "active" ||
         current.get(saved.projectId)?.epoch !== saved.epoch ||
@@ -82,10 +90,52 @@ export function createAuthorityTracker(store) {
       return p;
     },
     close() {
-      if (closed) return;
-      closed = true;
+      if (state.closed) return;
+      state.closed = true;
       unsubscribe();
       current.clear();
     },
   };
+  trackers.set(tracker, state);
+  return tracker;
+}
+
+// INTERNAL identity/current-COMMITTED-projection only, never an I/O permit.
+// No callbacks, Store reads, signature/toJSON, promise observation or I/O here.
+export function assertAuthorityTrackerProofCurrent(input) {
+  if (
+    !input ||
+    types.isProxy(input) ||
+    Object.getPrototypeOf(input) !== Object.prototype ||
+    Reflect.ownKeys(input).length !== 3
+  )
+    throw changed();
+  const fields = ["tracker", "proof", "projectId"];
+  for (const key of fields) {
+    const d = Object.getOwnPropertyDescriptor(input, key);
+    if (!d || !Object.hasOwn(d, "value")) throw changed();
+  }
+  const { tracker, proof, projectId } = input;
+  if (
+    typeof projectId !== "string" ||
+    projectId.length === 0 ||
+    projectId.length > 512 ||
+    !Reflect.apply(wellFormed, projectId, []) ||
+    byteLength(projectId, "utf8") > 512
+  )
+    throw changed();
+  const state = trackers.get(tracker),
+    saved = state?.proofs.get(proof),
+    current = state?.current.get(projectId);
+  if (
+    !state ||
+    state.closed ||
+    state.broken ||
+    !saved ||
+    saved.projectId !== projectId ||
+    !current ||
+    current.active !== true ||
+    current.epoch !== saved.epoch
+  )
+    throw changed();
 }

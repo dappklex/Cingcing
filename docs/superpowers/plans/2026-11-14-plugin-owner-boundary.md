@@ -97,6 +97,11 @@ credentialIntentIdentity({journal,owner,domain,intent}): Readonly<{key,epoch,wri
 // Callback-free/no I/O; direct shared-fault/seal checks, allowed during verifying
 // and normal drain. Identity only, never active permission or disk-writing proof.
 
+// INTERNAL Task4 dispatch prelude; actual factory Tracker/proof only:
+assertAuthorityTrackerProofCurrent({tracker,proof,projectId}): void
+// Callback-free committed epoch/active/closed/broken check, no Store reads or I/O.
+// Identity/current projection only, not a standalone host-operation permit.
+
 createTransportCredentials({owner,journal,authority,hostSecrets,completionScope}): Credentials
 Credentials.get(key): Promise<string|null>
 Credentials.set(key,value): Promise<void>
