@@ -92,7 +92,8 @@ await copyFile("src/cli.mjs", `${out}/cli.mjs`);
 // The independent worker cannot resolve dependencies from the plugin install's
 // parent checkout. Bundle its SDK transports and ledger; node:sqlite remains a
 // built-in dependency of the explicitly selected Node >=24 service runtime.
-await build({
+const workerBuild = await build({
+  metafile: true,
   entryPoints: ["src/context-worker.mjs"],
   outfile: `${out}/context-worker.mjs`,
   bundle: true,
@@ -103,6 +104,21 @@ await build({
     js: "import { createRequire as __cingcingCreateRequire } from 'node:module'; import { fileURLToPath as __cingcingFileURLToPath } from 'node:url'; import { dirname as __cingcingDirname } from 'node:path'; const require = __cingcingCreateRequire(import.meta.url); const __filename = __cingcingFileURLToPath(import.meta.url); const __dirname = __cingcingDirname(__filename);",
   },
 });
+// The private worker must carry its controller and adapter/MCP dependencies;
+// it cannot import them from the checkout after installation.
+for (const input of [
+  "managed-conversation-executor.mjs",
+  "managed-provider-config.mjs",
+  "managed-process-registry.mjs",
+  "codex-managed.mjs",
+  "codex-context-mcp.mjs",
+])
+  if (
+    !Object.keys(workerBuild.metafile.inputs).some((path) =>
+      path.endsWith("src/" + input),
+    )
+  )
+    throw new Error("Incomplete private worker bundle");
 for (const file of ["context-service.mjs", "conversation-store.mjs"])
   await rm(join(out, file), { force: true });
 for (const file of ["panel.html", "panel.css", "panel.mjs"])

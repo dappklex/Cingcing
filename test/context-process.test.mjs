@@ -106,3 +106,85 @@ test("shutdown confirms a stopped worker exits before returning an error", async
   await assert.rejects(service.close(), /timeout/);
   assert.throws(() => process.kill(service.pid, 0), { code: "ESRCH" });
 });
+
+test("managed private commands reject default policy and config/proof injection without starting work", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "managed-private-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const service = await startContextProcess({ databasePath: join(dir, "db") });
+  t.after(() => service.close());
+  const scope = { projectId: "p", channelId: "new", agentId: "owner" };
+  await service.control("registerAgent", { projectId: "p", agentId: "owner" });
+  await service.control("registerChannel", {
+    ...scope,
+    kind: "group",
+    mainAgentId: "owner",
+  });
+  const args = {
+    scope,
+    approvalId: "approval",
+    authorizationVersion: 1,
+    workspacePath: dir,
+    providerProfileId: "fixture",
+    origin: "new-owned",
+    accessMode: "read-only",
+    audience: "new",
+  };
+  await assert.rejects(service.control("managedEnroll", args), {
+    code: "policy_unavailable",
+    outcome: "not_submitted",
+    message: "Context service control failed",
+  });
+  for (const [action, input] of [
+    ["managedEnroll", { ...args, executable: "/private" }],
+    ["managedStatus", { dispatchId: "x", proof: { token: "PRIVATE" } }],
+    ["managedStop", { enrollmentId: "x", reason: "revoked", env: {} }],
+    ["newAdmin", {}],
+    ["close", { token: "private" }],
+  ])
+    await assert.rejects(service.control(action, input));
+  await assert.rejects(
+    service.control("managedStatus", { dispatchId: "x" }),
+    (e) => !e.message.includes("SQLite") && !e.message.includes("private"),
+  );
+});
+
+test("raw private IPC enforces init whitelist and does not execute injected configuration", async (t) => {
+  const { fork } = await import("node:child_process");
+  const child = fork(
+    new URL("../src/context-worker.mjs", import.meta.url),
+    [],
+    {
+      execArgv: [],
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
+      env: { PATH: process.env.PATH ?? "", LANG: "C.UTF-8" },
+    },
+  );
+  t.after(
+    () =>
+      new Promise((resolve) => {
+        if (child.exitCode !== null) return resolve();
+        child.once("exit", resolve);
+        child.disconnect();
+      }),
+  );
+  const dir = await mkdtemp(join(tmpdir(), "managed-raw-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const response = new Promise((resolve) => child.once("message", resolve));
+  child.send({
+    id: "init-1",
+    action: "init",
+    args: {
+      databasePath: join(dir, "db"),
+      factory: "PRIVATE_FACTORY",
+      executable: "/never",
+      env: { PRIVATE_TOKEN: "secret" },
+      importPath: "/never",
+    },
+  });
+  assert.deepEqual(await response, {
+    id: "init-1",
+    error: { code: "context_control_failed", outcome: "not_submitted" },
+  });
+  const { readdir } = await import("node:fs/promises");
+  assert.deepEqual(await readdir(dir), []);
+});
