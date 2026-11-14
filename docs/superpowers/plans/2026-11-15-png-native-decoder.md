@@ -124,7 +124,7 @@ Run `node --test --test-concurrency=1 --test-name-pattern='callback|storage|caps
 const CC = '/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin/clang';
 const base = ['-std=c11','-O1','-Wall','-Wextra','-Werror','-fno-common',
   '-fstack-usage','-isysroot',verifiedSdk,'-Inative/png/config',
-  '-Inative/png','-Inative/png/vendor/libpng','-Inative/png/vendor/zlib',
+  '-Inative/png','-Inative/image','-Inative/png/vendor/libpng','-Inative/png/vendor/zlib',
   '-DZ_SOLO'];
 const pngFlags = ['-DPNG_ARM_NEON_OPT=0','-DPNG_INTEL_SSE_OPT=0',
   '-DPNG_RISCV_RVV_OPT=0','-DPNG_MIPS_MSA_OPT=0','-DPNG_MIPS_MMI_OPT=0',
