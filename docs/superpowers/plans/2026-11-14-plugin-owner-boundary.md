@@ -66,6 +66,9 @@ BootstrapIssuer.assertCurrent(proof,{owner,domain}): void
 BootstrapIssuer.consume(proof,{owner,domain}): void // once, no clearing/reset
 
 // Task 3 prelude: INTERNAL owner-module follow-up, not public Owner methods.
+assertPluginOwnerDomainActive({owner,domain}): void
+// Exact issued Owner/Domain, active and physically held before/after verifiers;
+// trusted constructor association only, never an I/O permit or retention proof.
 retainOwnerForCompletion(owner, completionPromise): OpaqueOwnerRetention
 assertOwnerCompletionRetained(retention): void
 
@@ -260,11 +263,30 @@ Owner method. The private owner module is the producer; credential-completion
 assembly in Task 4 is its sole credential consumer. Do not pretend assertActive
 can distinguish normal draining from released/lost ownership.
 
-- [ ] Specify and test the two internal ports above. While Owner is still active,
+The offline bootstrap issuer additionally consumes the internal
+`assertPluginOwnerDomainActive({owner,domain}):void` producer from this same module
+instance. Public `owner.assertActive()` alone cannot establish the supplied
+Domain's association with that actual issued Owner. This adds no public Owner
+method, route, raw handle, domain override or host-I/O authority.
+
+- [ ] Provide/test the active-only association assertion: validate actual Owner
+  WeakMap provenance and `record.domain === domain`, current Task1 qualification,
+  phase owned and physically held/listening reservations before **and after**
+  synchronous verifier callbacks. Reject forged/copied/cross-module owners,
+  foreign/equal-but-distinct Domains, loss/drain/release and callback reentry.
+  Wrong tuple/provenance is `owner_capability_unavailable`; current lifecycle or
+  qualification refusal is `owner_not_active`, with admission fenced. Keep this
+  separate from the existing read-only retention assertion: normal drain may
+  still complete an already-admitted pin, but never passes this active-only gate.
+- [ ] Specify and test the two completion ports above. While Owner is still active,
   retainOwnerForCompletion registers an opaque pin against that exact acquired
   owner/domain and a private completion Promise **before any host I/O**. Reject
   admission after drain, seal/release initiation or known ownership loss. The
   Promise's private resolve/reject functions never leave the completion assembly.
+  Revalidate current qualification after native/custom observer setup, then check
+  active phase and pending pin again before returning it; a then getter/callback
+  can synchronously invalidate evidence. Failed registration retains the failed
+  pin rather than publishing permission or silently deleting unknown work.
 - [ ] assertOwnerCompletionRetained checks the original owner/domain and live
   reservation lifecycle during normal draining; it refuses known loss, release
   initiation, foreign/forged retention or a settled/invalid pin. It never returns
