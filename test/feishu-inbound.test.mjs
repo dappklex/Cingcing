@@ -592,31 +592,32 @@ for (const field of ["container", "open_id", "union_id", "user_id"])
     ["number", 7],
     ["boolean", false],
   ])
-    test(`sender-id fixed detail distinguishes ${field}/${type} without relaxing validation`, () => {
-      const r = raw("text", { text: "PRIVATE_BODY" });
-      if (field === "container") r.sender.sender_id = value;
-      else r.sender.sender_id[field] = value;
-      assert.throws(
-        () => parse(r),
-        (e) => {
-          const d = inboundFailureDiagnostic(e);
-          assert.equal(d.path, "sender_id");
-          const missingOpenId = field === "container" && type === "object";
-          assert.equal(
-            d.reason,
-            missingOpenId ? "missing_identity" : "invalid_type",
-          );
-          assert.deepEqual(
-            d.detail,
-            missingOpenId
-              ? { field: "open_id", type: "undefined" }
-              : { field, type },
-          );
-          assert.equal(JSON.stringify(d).includes("PRIVATE"), false);
-          return true;
-        },
-      );
-    });
+    if (!(type === "null" && ["user_id", "union_id"].includes(field)))
+      test(`sender-id fixed detail distinguishes ${field}/${type} without relaxing validation`, () => {
+        const r = raw("text", { text: "PRIVATE_BODY" });
+        if (field === "container") r.sender.sender_id = value;
+        else r.sender.sender_id[field] = value;
+        assert.throws(
+          () => parse(r),
+          (e) => {
+            const d = inboundFailureDiagnostic(e);
+            assert.equal(d.path, "sender_id");
+            const missingOpenId = field === "container" && type === "object";
+            assert.equal(
+              d.reason,
+              missingOpenId ? "missing_identity" : "invalid_type",
+            );
+            assert.deepEqual(
+              d.detail,
+              missingOpenId
+                ? { field: "open_id", type: "undefined" }
+                : { field, type },
+            );
+            assert.equal(JSON.stringify(d).includes("PRIVATE"), false);
+            return true;
+          },
+        );
+      });
 for (const field of ["container", "open_id", "union_id", "user_id"])
   test(`sender-id getter exception reports only fixed ${field}/unreadable`, () => {
     const r = raw("text", { text: "PRIVATE_BODY" });
@@ -762,4 +763,44 @@ test("sender-id diagnostic detail accepts only fixed own-data fields and type en
     false,
   );
   assert.equal(reads, 0);
+});
+
+for (const auxiliary of [
+  { user_id: null },
+  { union_id: null },
+  { user_id: null, union_id: null },
+])
+  test(`nullable auxiliary sender IDs ${Object.keys(auxiliary).join("+")} equal absent metadata`, () => {
+    for (const [kind, content] of [
+      ["text", { text: "literal" }],
+      ["image", { image_key: "PRIVATE_RESOURCE" }],
+    ]) {
+      const r = raw(kind, content),
+        baseline = parse(r);
+      Object.assign(r.sender.sender_id, auxiliary);
+      assert.deepEqual(parse(r), baseline);
+      r.message.chat_type = "group";
+      const group = raw(kind, content);
+      group.message.chat_type = "group";
+      assert.deepEqual(parse(r), parse(group));
+    }
+  });
+test("sender auxiliary null normalization never changes other optional ID boundaries", () => {
+  const tenant = raw("text", { text: "literal" });
+  tenant.sender.sender_id.user_id = null;
+  tenant.sender.tenant_key = null;
+  assert.throws(() => parse(tenant), { code: "INVALID_INPUT" });
+  const mention = raw("text", { text: "literal" });
+  mention.sender.sender_id.user_id = null;
+  mention.message.mentions = [{ id: { open_id: "bot", user_id: null } }];
+  assert.throws(() => parse(mention), { code: "INVALID_INPUT" });
+  for (const value of [null, undefined, "", {}, []]) {
+    const r = raw("text", { text: "literal" });
+    Object.assign(r.sender.sender_id, {
+      open_id: value,
+      user_id: null,
+      union_id: null,
+    });
+    assert.throws(() => parse(r), { code: "INVALID_INPUT" });
+  }
 });

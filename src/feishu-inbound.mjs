@@ -361,8 +361,12 @@ function parseInbound(raw, botId) {
       senderIdentity(field, () => senderId[field]),
     ]),
   );
-  for (const [field, value] of identityValues)
+  for (const [field, value] of identityValues) {
+    // Observed wire user_id can be null despite SDK optional-string typing.
+    // Both unused auxiliary IDs treat only null as absent; open_id stays strict.
+    if (value === null && ["user_id", "union_id"].includes(field)) continue;
     at("sender_id", () => senderIdentity(field, () => value, optionalId));
+  }
   at("sender", () => optionalId(sender.tenant_key));
   const m = raw.message;
   at("message", () =>

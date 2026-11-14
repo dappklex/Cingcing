@@ -6778,3 +6778,101 @@ test("projected sender metadata cannot enter journal/model input or bypass forei
     false,
   );
 });
+
+test("observed nullable sender user_id crosses actual SDK and Runtime only for authorized owner", async (t) => {
+  const f = await fixture(t),
+    actual = await import("@larksuiteoapi/node-sdk"),
+    { FeishuConnection } = await import("../src/feishu.mjs");
+  let waiter;
+  const c = new FeishuConnection({
+    appId: "fake",
+    appSecret: "fake-secret",
+    sdk: {
+      EventDispatcher: actual.EventDispatcher,
+      Client: class {
+        request = async () => ({ code: 0, bot: { open_id: "bot" } });
+      },
+      WSClient: class {
+        constructor(o) {
+          this.o = o;
+        }
+        start({ eventDispatcher }) {
+          this.dispatcher = eventDispatcher;
+          this.o.onReady();
+        }
+        close() {}
+      },
+    },
+    onMessage: async (event) => {
+      const result = await f.runtime.incoming("p1", event);
+      waiter({ result, event });
+    },
+    onError: (e) => waiter({ error: e.code, diagnostic: e.ingressDiagnostic }),
+  });
+  t.after(() => c.close());
+  await c.connect();
+  const raw = (actor, id, chatType = "p2p") => ({
+    event_id: id,
+    sender: {
+      sender_type: "user",
+      sender_id: { open_id: actor, user_id: null, union_id: null },
+    },
+    message: {
+      message_id: id,
+      chat_id: "chat1",
+      chat_type: chatType,
+      message_type: "text",
+      content: '{"text":"synthetic owner input"}',
+    },
+  });
+  const deliver = async (event) => {
+    let timer;
+    const completed = new Promise((resolve, reject) => {
+      waiter = resolve;
+      timer = setTimeout(() => reject(Error("SDK event deadline")), 2000);
+    });
+    try {
+      await c.ws.dispatcher.invoke(
+        {
+          schema: "2.0",
+          header: {
+            event_id: event.event_id,
+            event_type: "im.message.receive_v1",
+          },
+          event,
+        },
+        { needCheck: false },
+      );
+      return await completed;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const before = f.prompts.length;
+  const owner = await deliver(raw("ou_owner", "nullable-owner"));
+  assert.equal(owner.result?.status, "received");
+  assert.equal(f.prompts.length, before + 1);
+  const absent = raw("ou_owner", "nullable-owner");
+  delete absent.sender.sender_id.user_id;
+  delete absent.sender.sender_id.union_id;
+  assert.deepEqual(owner.event, parseFeishuInbound(absent, "bot"));
+  const foreign = await deliver(raw("stranger", "nullable-foreign"));
+  assert.equal(foreign.result?.status, "ignored");
+  const group = await deliver(raw("ou_owner", "nullable-group", "group"));
+  assert.equal(group.result?.status, "ignored");
+  await deliver(raw("ou_owner", "nullable-owner"));
+  assert.equal(f.prompts.length, before + 1);
+  const invalid = await deliver(raw(null, "nullable-required-invalid"));
+  assert.equal(invalid.error, "EVENT_ERROR");
+  assert.deepEqual(invalid.diagnostic.detail, {
+    field: "open_id",
+    type: "null",
+  });
+  assert.equal(f.prompts.length, before + 1);
+  const inbound = f.store
+    .snapshot()
+    .messages.filter((m) => m.direction === "inbound");
+  assert.equal(inbound.length, 1);
+  assert.equal(JSON.stringify(inbound).includes('"user_id"'), false);
+  assert.equal(JSON.stringify(inbound).includes('"union_id"'), false);
+});
