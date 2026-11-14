@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { FeishuConnection } from "../src/feishu.mjs";
+import { panelSnapshot } from "../src/panel-snapshot.mjs";
 import { Runtime } from "../src/runtime.mjs";
 import * as actual from "@larksuiteoapi/node-sdk";
 const turn = () => new Promise((r) => setImmediate(r));
@@ -537,4 +538,32 @@ test("actual SDK sender metadata is discarded without changing canonical identit
   assert.equal(JSON.stringify(d).includes("PRIVATE"), false);
   assert.equal(JSON.stringify([events, d]).includes("PRIVATE_OTHER"), false);
   assert.equal(JSON.stringify([events, d]).includes("PRIVATE_RESOURCE"), false);
+});
+
+test("actual SDK sender-id detail survives Runtime and main panel projection without values", async (t) => {
+  const f = await fixture(t, true),
+    r = diagnosticRaw();
+  r.sender.sender_id.union_id = null;
+  await f.adapter.ws.dispatcher.invoke(sdkEnvelope(r), { needCheck: false });
+  await turn();
+  await f.store.drain();
+  const d = f.runtime.project("p").componentHealth.ingress.diagnostics;
+  assert.equal(d.last.path, "sender_id");
+  assert.equal(d.last.reason, "invalid_type");
+  assert.deepEqual(d.last.detail, { field: "union_id", type: "null" });
+  assert.equal(d.counters.message.parsed, 0);
+  assert.equal(d.counters.message.parse_rejected, 1);
+  const view = panelSnapshot(f.runtime.healthSnapshot(f.store.snapshot()));
+  assert.deepEqual(
+    view.projects[0].componentHealth.ingress.diagnostics.last.detail,
+    d.last.detail,
+  );
+  assert.equal(
+    JSON.stringify(view.projects[0].componentHealth).includes("PRIVATE"),
+    false,
+  );
+  assert.equal(
+    f.runtime.project("p").componentHealth.transport.state,
+    "connected",
+  );
 });
