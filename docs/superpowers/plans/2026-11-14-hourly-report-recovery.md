@@ -20,3 +20,9 @@ Use TDD for policy validation/persistence, independent project quotas, budget ex
 - Only project18a97764-1ab7-4c5d-8a0c-2ce47344570e configured with progressDailyBudget24. Global budget stays10; checks60min/reports60min/reminders1440min; quiet22–08 remains unchanged.
 - Fresh report a1e6b6c5-7cfc-4a31-9f67-0a1007015818 queued after configuration. Do not interpret that as a send receipt. A same-project reconnect attempt returned `Feishu identity failed (TIMEOUT)`; no credentials, TLS rules, proxy or network settings were changed.
 - Real followup arrivals at10:58 and11:58 prove restored native wakeups. They do not prove Feishu report delivery; network reconnection and the final receipt remain a separate gate.
+
+## Final handoff of this recovery turn
+
+Two real same-project reconnect attempts returned identity TIMEOUT. Later IPv4/IPv6 HTTPS probes reached open.feishu.cn with404, so transport is intermittent and those probes do not establish authenticated API readiness. Draft a1e6b6c5 was still never attempted and its13:35 forecast had expired; it was cancelled rather than eventually sending stale information. Six unsent drafts total are now retired. The single consolidated blocked notice3472278e-359f-460a-a26c-ef91360e5398 is queued, not sent. A native recovery check is scheduled2026-11-14 14:23:17 Asia/Shanghai. Reconnect only this project, then inspect this existing message before any new send; never retry uncertain materials or call queued delivery successful.
+
+The shared Cingcing index changed concurrently: commit a51c4b9 also included already-staged Feishu ingress recovery changes and overlapping runtime edits from another workstream. Those edits were retained; do not attribute their scope or validation to the hourly-budget change, and do not rewrite shared history to split them without coordinating with that workstream.
