@@ -148,8 +148,29 @@ class Store {
   #tail = Promise.resolve();
   #loaded = false;
   #committed = new Set();
-  constructor(file) {
+  #runWrite;
+  constructor(file, options = {}) {
     this.file = text(file, "file");
+    if (
+      !options ||
+      Object.getPrototypeOf(options) !== Object.prototype ||
+      Reflect.ownKeys(options).some(
+        (key) =>
+          key !== "writeGate" ||
+          !Object.hasOwn(
+            Object.getOwnPropertyDescriptor(options, key),
+            "value",
+          ),
+      )
+    )
+      throw new TypeError("Invalid Store options");
+    if (options.writeGate !== undefined) {
+      // Trusted construction port, captured once. It tracks ownership, not
+      // business admission: already-owned final receipts can write during drain.
+      if (typeof options.writeGate?.runWrite !== "function")
+        throw new TypeError("Invalid Store write gate");
+      this.#runWrite = options.writeGate.runWrite.bind(options.writeGate);
+    }
   }
   async load() {
     return this.#enqueue(async () => {
@@ -187,38 +208,42 @@ class Store {
   async drain() {
     await this.#tail;
   }
-  async transact(fn) {
-    return this.#enqueue(async () => {
-      if (!this.#loaded) throw Error("Store must be loaded");
-      const draft = clone(this.#state);
-      const result = await fn(draft);
-      validate(draft);
-      const serialized = JSON.stringify(draft);
-      await mkdir(dirname(this.file), { recursive: true });
-      const temporary = `${this.file}.${randomUUID()}.tmp`;
-      let handle;
-      try {
-        handle = await open(temporary, "wx", 0o600);
-        await handle.writeFile(serialized);
-        await handle.sync();
-        await handle.close();
-        handle = null;
-        await rename(temporary, this.file);
-      } catch (error) {
-        await handle?.close().catch(() => {});
-        await unlink(temporary).catch(() => {});
-        throw error;
-      }
-      this.#state = clone(draft);
-      for (const listener of this.#committed) {
+  transact(fn) {
+    const admitted = () =>
+      this.#enqueue(async () => {
+        if (!this.#loaded) throw Error("Store must be loaded");
+        const draft = clone(this.#state);
+        const result = await fn(draft);
+        validate(draft);
+        const serialized = JSON.stringify(draft);
+        await mkdir(dirname(this.file), { recursive: true });
+        const temporary = `${this.file}.${randomUUID()}.tmp`;
+        let handle;
         try {
-          Promise.resolve(listener()).catch(() => {});
-        } catch {
-          /* An observer failure cannot change a committed result. */
+          handle = await open(temporary, "wx", 0o600);
+          await handle.writeFile(serialized);
+          await handle.sync();
+          await handle.close();
+          handle = null;
+          await rename(temporary, this.file);
+        } catch (error) {
+          await handle?.close().catch(() => {});
+          await unlink(temporary).catch(() => {});
+          throw error;
         }
-      }
-      return clone(result);
-    });
+        this.#state = clone(draft);
+        for (const listener of this.#committed) {
+          try {
+            Promise.resolve(listener()).catch(() => {});
+          } catch {
+            /* An observer failure cannot change a committed result. */
+          }
+        }
+        return clone(result);
+      });
+    // Register before enqueueing, so sealing also owns transactions whose draft
+    // callback has not run yet, through write/fsync/rename and publication.
+    return this.#runWrite ? this.#runWrite(admitted) : admitted();
   }
 }
 function applyDecision(state, action, now = Date.now()) {

@@ -76,6 +76,19 @@ if (
       }
       start({ eventDispatcher }) {
         if (scenario === "never") return new Promise(() => {});
+        if (scenario === "held-handshake") {
+          this.o.onReconnecting(); // Second health frame proves SDK start entry.
+          return new Promise((resolve) => {
+            const timer = setInterval(() => {
+              if (!Atomics.load(gate, 0)) return;
+              clearInterval(timer);
+              writeFileSync(marker, "late");
+              this.state = "connected";
+              this.o.onReady();
+              resolve();
+            }, 10);
+          });
+        }
         if (scenario === "delayed")
           return new Promise((resolve) =>
             setTimeout(() => {
