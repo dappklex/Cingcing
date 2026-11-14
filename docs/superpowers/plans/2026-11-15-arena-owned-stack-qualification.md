@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans and TDD only after root explicitly assigns this experiment. One worker; no helper workers unless assigned. Checkboxes describe future steps, not execution performed by this documentation dispatch.
 
-**Status:** proposal pending root independent review. No thread/codec implementation is authorized by this plan. The corrected PNG plan remains PENDING resource-execution-domain qualification/root re-review; passing this experiment would not automatically assign PNG or establish codec/baseline closure.
+**Status:** independently reviewed and approved only for the four-file synthetic qualification task below. No codec implementation or activation is authorized. The corrected PNG plan remains PENDING resource-execution-domain qualification/root re-review; passing this experiment would not automatically assign PNG or establish codec/baseline closure.
 
 **Goal:** Determine whether one joinable pthread can actually run bounded synthetic work/setjmp on an arena-owned8MiB stack with charged guards/slop and honest join/physical-cleanup facts on the exact tested macOS build.
 
