@@ -159,3 +159,4 @@
 - 原生资源实验已复审合并（`14eb87b`）：本机合成测试中，精确 256 MiB 的 `RLIMIT_AS` 设置被系统以 EINVAL 拒绝，读回仍无限；10 个实际子进程完成退出及管道关闭，2 个依赖成功设置限额的 exec 用例明确跳过，手动 runner 3/3 通过。[实验报告](superpowers/reports/2026-11-15-image-resource-limit-qualification.md)没有宣称进程内存限额成立。
 - 下一步先审查有界原生工作内存的契约和合成分配实验计划，明确区分工作池与整个进程 VM/RSS。真实 decoder、SDK 下载适配器、provider 图片输入及线上启用仍未完成；本轮没有构建、部署或处理用户图片。
 - [工作内存契约](superpowers/specs/2026-11-15-native-image-memory-contract.md)与[合成实验计划](superpowers/plans/2026-11-15-native-image-arena-experiment.md)已独立复审并批准仅实施分配器实验。268435456-byte 工作池包含元数据、对齐、碎片和重新分配峰值；固定运行时开销另行审计，不声称整个进程 VM/RSS 或 native 内存破坏隔离已受限。实验不引入 codec、依赖安装或图片消费，完成后另行审查。
+- 合成分配器及控制器已完成两路复审并合并（`a64e6fb`、`4b25193`）。C 分配器额外边界探针通过；控制器的异常关闭/意外输出误判已用原失败探针复验，根目录相关协议测试 4/4 通过。工作区手动测试 6/6、固定原生矩阵 59/59 符合各自预期错误码，其中仅 3 项健康、56 项保留预期失败事实，不能当成 59 次成功解码。[报告](superpowers/reports/2026-11-15-native-image-arena-experiment.md)明确未完成真实 codec、固定 baseline 或进程级内存上限验证。下一步分别核对 PNG/zlib 与 JPEG 的固定源码、分配闭包、许可及解码实施计划，仍不启用图片输入。
