@@ -2,7 +2,7 @@
 
 **Status: static source audit and proposed implementation boundary; ready for root review only. No codec was built, run, qualified or activated.** Lookup date: **2026-11-15**. This selects a concrete future source input, not a production capability. The existing real decoder remains unavailable and provider `images=false` remains unchanged.
 
-The reviewed root `4b25193bccc10330d522a015d0446c67a8ff51e1` was integrated by normal merge `b8b2be1f0fad909979a68d05910c8f85e80533cc`, preserving the group/image history. The allocator experiment and its corrected close/output protocol were read, not rerun or edited. Its historical results are not JPEG results. This report and the [implementation plan](../plans/2026-11-15-jpeg-native-decoder.md) are the only new tracked artifacts.
+The reviewed root `4b25193bccc10330d522a015d0446c67a8ff51e1` was integrated by normal merge `b8b2be1f0fad909979a68d05910c8f85e80533cc`, preserving the group/image history. The allocator experiment and its corrected close/output protocol were read, not rerun or edited. Its historical results are not JPEG results. The initial audit added only this report and the [implementation plan](../plans/2026-11-15-jpeg-native-decoder.md); follow-up primary-layout evidence is linked below.
 
 ## 1. Immutable selection and provenance
 
@@ -129,7 +129,7 @@ Future tests must pair63-valid/64-invalid and ZRL-exact-end/overrun, at first/in
 
 The finite proposal is detailed in the plan: one SOI/frame/scan/EOI, no prefix/trailing bytes (including whitespace), concatenated JPEG, MPO/MPF, extra SOF/SOS, DNL or unsupported frame modes; checked dimensions <=8192 each and product<=20000000 before allocation and after native header cross-check. EXIF orientation 1..8 is parsed with bounded checked offsets before stripping, then actually applied. Malformed/ambiguous metadata is rejected rather than defaulted. ICC/GPS/COM/XMP/source identifiers are not copied to the fresh encoder. No raw metadata, resource key, path or diagnostic prose crosses the controller.
 
-CIPA's official [standards history](https://www.cipa.jp/e/std/history_sec.html) was found, but direct standard/PDF fetches timed out in this lookup. Therefore the exact EXIF parser policy below is a proposed bounded subset, not a claim of complete conformance to the newest CIPA edition. A pinned primary edition and tag/layout cross-check remain an implementation prerequisite, not another user/account permission gate.
+The original direct CIPA fetches failed; follow-up [primary layout evidence](2026-11-15-exif-layout-evidence.md) now pins the complete official CIPA DC-008-Translation-2024 / Exif3.0 corrected edition (4025517 bytes, SHA-256 `0ae2ad6094748979560dd665abe25e5c80e134492a8ce1a5af607ed152ae1f80`) and printed/PDF pages for TIFF/header/IFD/inline/orientation/Exif-GPS-Interop pointers. This closes the narrow layout research gap, without claiming current/full Exif compliance or implemented parser behavior. Existing bounds and duplicate/overlap/thumbnail/type refusals remain our stricter profile policy, not new standard mandates.
 
 Normalized JPEG is freshly encoded within 10000000 bytes; tool JPEG within 1600 longest edge and 600000 bytes. A fixed-quality over-budget output is rejected. Output FD must start regular/singly linked/empty, preserve its exact identity, and end with actual fstat size equal to counted writes/receipt; short write, extra byte, stale pre-existing data or fsync failure invalidates the whole output. No partial result is ready.
 
