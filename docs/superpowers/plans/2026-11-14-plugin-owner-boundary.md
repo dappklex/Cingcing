@@ -1,0 +1,497 @@
+# Same-Plugin Parent Ownership Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking. A dispatched worker must follow its assigned scope and report to root; no helper agents without an explicit dispatch.
+
+**Goal:** Introduce the approved atomic plugin-parent ownership boundary and namespace credential journal without activating them or disturbing the running legacy plugin.
+
+**Architecture:** A private parent-owned deterministic IPv4 TCP reservation excludes all participating writers. One immutable namespace root holds credential intents across actual state-directory changes. Normal release requires writer seal/drain and actual exit of every parent-owned WS worker; successor bind proves only that covered local cessation under the verified protocol.
+
+**Tech Stack:** Existing Node ESM, node:net/fs/crypto/worker_threads, node:test, bounded IPC fixtures and fake host secrets; no new dependency or SQLite parent lock.
+
+## Global Constraints
+
+- Implement exactly [approved design 595cb42](../specs/2026-11-14-plugin-owner-boundary-design.md). Read its evidence, migration and resource exclusions first. Root source navigation baseline is `6a7006f`; before each implementation task integrate root's current reviewed dependencies in the assigned child, preserving unrelated work. Do not overwrite the parallel sender metadata/parser fix.
+- This assignment writes this plan only. Future implementation steps are authorized engineering work, not commands run while writing this plan. Current production remains untouched throughout offline tasks.
+- Immutable mapping: `49152 + SHA256(UTF8("cingcing-owner-v1\0" + canonicalRoot)).readUInt32BE(0) % 16384`; numeric `127.0.0.1`, `exclusive:true`, no reusePort, handle adoption/sharing or independent abort-signal disposal. Acquisition deadline 10000ms. Hash collisions intentionally refuse availability.
+- No alternate port/address/backend, PID stale unlink/TTL authority, SQLite parent fallback, lock-only child, raw close route or host-global secrets lease. Same-namespace custom actual roots share the namespace reservation and journal.
+- Host evidence is Electron43.8.6/Node24.22.1/macOS arm64 RunAsNode, not actual plugin-loader qualification. SQLite3.53.4 capability exists but same-process raw-FD close defeats its owner role; other OS-process raw readers do not cause that observed release. Do not change engines or create an all-FD audit prerequisite.
+- No real credentials/messages/model/API/external network, live/config changes, cleanup/migration/deploy, full suite or build in these offline tasks. Test only temporary private files, local loopback and fake hosts. Run each targeted command serially with `--test-concurrency=1`; do not overlap commands.
+- Real loader ownership qualification and one-time quiescent legacy migration are separate activation gates. A technical implementation choice does not require another user permission question; root review at task boundaries and actual activation evidence remain required by the approved design.
+- No observation of a bind, timer, SDK close, kill ACK or equal secret settles a remote effect. Preserve accepted/uncertain tasks, original targets, credential residue and transport budgets.
+
+## Files and dependency map
+
+| File | Responsibility |
+| --- | --- |
+| New `src/plugin-owner-domain.mjs`, `test/plugin-owner-domain.test.mjs` | Trusted namespace/actual-root identity, fixed port mapping and qualification gates |
+| New `src/plugin-owner.mjs`, `test/plugin-owner.test.mjs`, `test/fixtures/plugin-owner-peer.mjs` | Private real TCP reservations and single close orchestrator |
+| New `src/credential-journal.mjs`, `test/credential-journal.test.mjs` | Namespace-root-only nonsecret durable intent/ack/unreconciled state |
+| New `src/transport-credentials.mjs`, `test/transport-credentials.test.mjs` | All-key get/set wrapper, local leases and acknowledged write epochs |
+| New `src/plugin-write-gate.mjs`, `src/plugin-ws-registry.mjs`, respective `.test.mjs` files | Direct writer sealing/drain and retained actual WS exit evidence |
+| Modify `src/core.mjs`, `src/main.mjs`, `src/runtime.mjs`, `src/lifecycle.mjs`; tests `test/core.test.mjs`, `test/plugin.test.mjs`, new `test/plugin-owner-integration.test.mjs` | Optional Store gate, all-writer audit, closed callbacks, disabled atomic composition |
+| Modify `src/feishu-ws-host.mjs` only if a focused disposal test proves a missing exit field/contract; existing `test/feishu-ws-host.test.mjs`, `test/feishu-ws-worker.test.mjs` | Reuse existing offline WS host evidence; no adapter/parser/protocol rewrite |
+| New `docs/superpowers/reports/2026-11-14-plugin-owner-acceptance.md` | Actual evidence, remaining activation gates and no-livewire status |
+
+No changes to native sessions, managed controller/SQLite schema, incoming routing,
+card behavior, sender parser or WS frame schema. Existing transport-only adapter
+wiring/packaging remains the separately reviewed transport plan; do not silently
+claim the offline WS host replaces today's in-process Feishu SDK.
+
+## Shared interfaces (trusted module construction only)
+
+Define these names in the tasks below; do not expose them through HTTP/CLI/panels.
+No public argument may select an owner root, qualification or shutdown callback.
+
+```ts
+createOwnerDomainResolver({verifyPlatformEvidence,verifyMigrationEvidence}):
+  {resolveOwnerDomain, qualifyOwnerDomain}
+resolveOwnerDomain({namespaceOwnerRoot, stateDirectory}): Promise<Domain>
+// Domain is frozen/private: canonical namespaceRoot, actualRoot, distinct ports.
+qualifyOwnerDomain({domain, platformEvidence, migrationEvidence}): Qualification
+// Evidence comes from trusted installation/test ports; forged/plain JSON rejected.
+
+acquirePluginOwner({domain, qualification, shutdown}): Promise<Owner>
+// namespace reservation first; optional actual-root reservation second.
+Owner.assertActive(): void
+Owner.beginDrain(): void // synchronous/idempotent; permanently rejects new work
+Owner.close(): Promise<void> // joins; only method that can finally close sockets
+// shutdown is trusted assembly with the six methods specified in Task 2.
+
+createCredentialJournal({owner, domain, bootstrapProof?}): Journal
+Journal.read(): Promise<Snapshot>
+Journal.begin(key): Promise<Intent> // serialized durable write before host set
+Journal.ack(intent): Promise<void> // exact matching pending write only
+Journal.unreconciled(intent): Promise<void>
+Journal.drain(): Promise<void>
+Journal.seal(): void
+
+createTransportCredentials({owner,journal,authority,hostSecrets}): Credentials
+Credentials.get(key): Promise<string|null>
+Credentials.set(key,value): Promise<void>
+Credentials.capture({projectId,authorityProof}): Promise<OpaqueLease>
+Credentials.verify(lease): Promise<void> // shared journal read + synchronous check
+Credentials.assertCurrent(lease): void
+Credentials.withValue(lease,fn): Promise<unknown> // trusted private WS init only
+Credentials.release(lease): void
+Credentials.close(): Promise<void>
+
+createPluginWriteGate(): WriteGate
+WriteGate.assertAdmission(): void
+WriteGate.beginDrain(): void // stops new work, permits draining owned writes
+WriteGate.runWrite(fn): Promise<unknown> // tracked; refuses after sealing
+WriteGate.drain(): Promise<void>
+WriteGate.sealAndDrain(): Promise<void> // synchronously seals before await
+WriteGate.isSealed(): boolean
+
+createPluginWsRegistry(): WsRegistry
+WsRegistry.track(host): void // before host.start; retain pending/active/retired
+WsRegistry.stopAndConfirm(): Promise<void>
+WsRegistry.isStopped(): boolean
+```
+
+`authority` is the existing shared `createAuthorityTracker(store)`, with unchanged
+capture/assertCurrent/close API. Credentials leases are opaque WeakMap identities,
+not provider revisions or persisted secrets. Snapshot/Intent use Task 3's exact
+format. Lifecycle hooks are internal ports, not caller-supplied “sealed” Booleans.
+
+## Task 1: Immutable domains and explicit installation gates
+
+**Files:** create `src/plugin-owner-domain.mjs`, `test/plugin-owner-domain.test.mjs`.
+**Produces:** Domain and Qualification consumed by owner/journal; qualification is
+an opaque module identity tied to exact domain, backend v1 and installed runtime.
+Trusted proof verifiers are injected only through createOwnerDomainResolver at
+trusted construction, not via routes. Each verifier returns true only for its
+recognized evidence, with unknown/throw/thenable treated as unavailable.
+The namespace root is installation-configured, normally the canonical existing
+default state root; `options.stateDirectory` cannot redefine the secrets namespace.
+
+- [ ] Write red tests for realpath relative/symlink aliases, two distinct actual
+  roots sharing one namespace, same-port hash collision, wrong/unknown backend,
+  forged/stale qualification and absent migration/platform evidence. Test case
+  aliases on the target filesystem; skip unsupported OS-specific alias creation
+  explicitly, never infer coverage from a skip.
+
+```js
+const platformProof = Object.freeze({}), migrationProof = Object.freeze({});
+const {resolveOwnerDomain,qualifyOwnerDomain} = createOwnerDomainResolver({
+  verifyPlatformEvidence: p => p === platformProof,
+  verifyMigrationEvidence: p => p === migrationProof,
+}); // fake trusted ports; real loader/migration are Task 7 activation gates
+const a = await resolveOwnerDomain({namespaceOwnerRoot: ns, stateDirectory: rootA});
+const b = await resolveOwnerDomain({namespaceOwnerRoot: ns, stateDirectory: rootB});
+assert.equal(a.namespaceRoot, b.namespaceRoot);
+assert.equal(a.ports[0], b.ports[0]); // same namespace is always acquired first
+assert.throws(() => qualifyOwnerDomain({domain:a,
+  platformEvidence:{ok:true}, migrationEvidence:{ok:true}}),
+  {code:'owner_capability_unavailable'}); // untrusted lookalikes
+```
+
+  Tests create ns/rootA/rootB with mkdtemp/mkdir and cleanup through t.after.
+- [ ] Run `node --test --test-concurrency=1 test/plugin-owner-domain.test.mjs`;
+  confirm failure is missing domain/gate behavior, not a fixture error.
+- [ ] Implement realpath/mkdir checks and the exact v1 hash; reject non-directories,
+  canonicalization uncertainty and runtime move/retarget. Deduplicate identical
+  ports within this same owner's required set only; never deduplicate another
+  occupant into permission. Unsupported cross-network-namespace state sharing
+  refuses. Do not add normalization by unconditional lowercasing.
+- [ ] Implement qualification using trusted verifier ports and private proof
+  identity. Existing legacy worker.lock, alive or apparently dead, cannot authorize
+  migration. An explicit fake verified quiescent proof is required in tests; no
+  unlink, kill(pid,0), TTL or marker deletion in the module.
+- [ ] Run the same command green; verify zero secret/Store/network operations
+  during refused qualification. Commit only this task's files with message
+  `feat: define immutable plugin ownership domains and gates`.
+
+## Task 2: Private parent TCP owner capability
+
+**Files:** create `src/plugin-owner.mjs`, `test/plugin-owner.test.mjs`,
+`test/fixtures/plugin-owner-peer.mjs`.
+**Consumes:** qualified Domain. **Produces:** Owner, with no raw server property,
+raw close method, release endpoint or serialization-based ownership evidence.
+`shutdown` has these exact internal methods, implemented for real in Task 5:
+`stopAdmission():void`, `drainOwnedWork():Promise<void>`,
+`stopWsAndConfirm():Promise<void>`, `persistFinalFacts():Promise<void>`,
+`sealAndDrain():Promise<void>`. It also provides synchronous
+`assertReleaseReady():void`, which verifies the real gate and registry, not route
+input. Missing hooks refuse before listening. Test ports are explicit fake
+construction; real integration must use Task 5's assembly.
+
+- [ ] Write red tests with actual net.Server and subprocess peers: two same-PID
+  instances, two processes synchronized at acquisition, worker_thread contender,
+  unrelated occupied port and forced hash collision. Assert one owner only and
+  no fallback factory invocation. Peer fixtures import this actual module, use
+  the same derived port, bounded stderr and IPC deadlines, and await close/exit.
+
+```js
+const owner = await acquirePluginOwner({domain, qualification, shutdown});
+await assert.rejects(acquirePluginOwner({domain, qualification, shutdown}),
+  {code:'owner_busy'});
+assert.equal(Object.hasOwn(owner,'server'), false);
+owner.beginDrain();
+assert.throws(() => owner.assertActive(), {code:'owner_not_active'});
+```
+
+- [ ] Run `node --test --test-concurrency=1 test/plugin-owner.test.mjs` red.
+- [ ] Bind numeric 127.0.0.1/exclusive:true, namespace first, no reusePort/abort
+  signal/handle adoption. Accept and immediately destroy clients without payload
+  parsing or replies. Fail EADDRINUSE as owner_busy; bind errors as owner_bind_failed.
+  Partial acquisition closes only never-published startup handles. Ten-second
+  timeout fences late listening and retains unresolved handles until actual close;
+  it cannot return an owned capability or start a second reservation.
+- [ ] Implement close ordering: synchronously beginDrain/stopAdmission, await
+  drainOwnedWork and stopWsAndConfirm, persistFinalFacts, sealAndDrain, then call
+  assertReleaseReady before private listener close. Reject and retain listeners
+  and module-owned references on any unknown drain/exit/seal result; repeated
+  close joins the same Promise, with no automatic release on timeout. No error
+  handler may call raw close on an active owner. Startup abort before publication
+  is the only partial-acquisition path without initialized writers/workers.
+
+```js
+// Private close path; beginDrain/stopAdmission run before the first await.
+owner.beginDrain(); shutdown.stopAdmission();
+await shutdown.drainOwnedWork();
+await shutdown.stopWsAndConfirm();
+await shutdown.persistFinalFacts();
+await shutdown.sealAndDrain();
+shutdown.assertReleaseReady();
+// Only module-private code can now close its retained reservation servers.
+```
+
+- [ ] Add red→green deferred-hook tests: each hook blocks while a contender stays
+  refused; after final seal and actual exits, new owner succeeds. Test listen/error
+  races, normal close, confirmed owner-process kill, late callback fencing,
+  client connect/close and ordinary same-process file open/close. Empty shutdown
+  ports in the TCP fixture still implement all six methods; integration does not
+  assume that proves writer/WS behavior.
+- [ ] Re-run green. Commit `feat: reserve plugin ownership in the parent process`.
+  No main wiring, no production mode change, no SQLite/PID fallback.
+
+## Task 3: Namespace-root journal with explicit filesystem durability
+
+**Files:** create `src/credential-journal.mjs`, `test/credential-journal.test.mjs`.
+**Consumes:** active owner and exact Domain; **produces:** Journal. Fixed path is
+`domain.namespaceRoot/credential-intents.json`, never domain.actualRoot. Metadata:
+
+```ts
+Snapshot = {version:1, keys:Record<string, {
+  epoch:number, writeId:string|null,
+  phase:'acknowledged'|'writing'|'unreconciled'
+}>}
+Intent = opaque // private key, epoch, writeId and owner-instance association
+```
+
+Keys at most 512 UTF-8 bytes, epochs nonnegative safe integers (exhaustion refuses),
+write IDs UUIDs, journal envelope at most 1MiB; reject capacity rather than evict
+entries or reset epochs. No secret, secret hash, host error prose or fabricated
+provider revision. Fresh initialization needs Task 1's trusted bootstrap proof and evidence that
+pre-journal host writes have settled (or that this is a genuinely fresh namespace);
+missing/corrupt/unknown journal in an existing namespace refuses.
+
+- [ ] Red tests use two actual roots with one namespace root and same fake key:
+  begin from rootA, reopen under rootB, see same writing intent. Assert no rootB
+  journal exists. Cover symlink journal, invalid version/epoch/shape, missing file,
+  capacity, two in-process begin calls serialized, and forged/old Intent ack.
+  Parse only strict own-data metadata fields; use prototype-safe key storage and
+  Object.hasOwn, so a key such as __proto__ cannot mutate journal structure.
+
+```js
+const intent = await journalA.begin('app:shared-fake-id');
+const snapshot = await journalB.read(); // owner handoff, not two live owners
+assert.equal(snapshot.keys['app:shared-fake-id'].phase, 'writing');
+await assert.rejects(journalB.ack(intent)); // old owner's opaque identity
+```
+
+- [ ] Run `node --test --test-concurrency=1 test/credential-journal.test.mjs` red.
+- [ ] Implement a private serialized journal writer: reread authoritative journal,
+  validate, reserve next epoch/writeId and atomically commit writing before host
+  I/O; never hold the journal filesystem transaction across the host await.
+  Use a unique temp in the same namespace directory with wx/0600, write full
+  bytes, fsync file, close, rename over the journal, then fsync the containing
+  directory. No cross-filesystem replace or reuse of a temp pathname. Publish
+  acknowledgment only after all required durability operations succeed.
+
+```js
+import * as fs from 'node:fs/promises';
+const file = await fs.open(tempPath, 'wx', 0o600);
+try { await file.writeFile(serialized); await file.sync(); }
+finally { await file.close(); }
+await fs.rename(tempPath, journalPath); // same canonical namespace directory
+const directory = await fs.open(namespaceRoot, 'r');
+try { await directory.sync(); } finally { await directory.close(); }
+// A failed stage must not return a committed acknowledgment or permit host I/O.
+```
+
+- [ ] Inject failures at open/write/file-sync/close/rename/directory-sync. Before
+  rename failure leaves old state; after rename but failed/unknown directory sync
+  is unreconciled durability, never permission for host set or a claimed ack.
+  Consume errors without logging bytes/key values. Preserve the namespace owner
+  reservation while recording/draining failures. Do not “repair” by overwriting
+  a corrupt/unknown file with empty state.
+- [ ] Add subprocess crash boundaries before/after durable intent and ack commit;
+  a successor sees old acknowledged state, a blocking writing/unreconciled state,
+  or an exact new acknowledgment recorded only after fulfilled host completion.
+  Recover actual verified commits; never invent a new ack from a dropped response
+  or retry a host set. Unknown commit grants the current caller no permission. This tests process crash,
+  not proof against power loss. Qualify actual filesystem atomic replace/fsync
+  semantics; unsupported directory fsync/rename durability is
+  journal_durability_unavailable, not a swallowed warning or weaker fallback.
+- [ ] Re-run green. Commit `feat: persist credential intents at the namespace root`.
+  No host credential calls or settlement/reset route in this task.
+
+## Task 4: All-writer credential wrapper and local leases
+
+**Files:** create `src/transport-credentials.mjs`,
+`test/transport-credentials.test.mjs`; audit integration sites for Task 6.
+**Consumes:** owner, Journal, existing authority tracker, trusted hostSecrets
+`{get(key):Promise<string|null>,set(key,value):Promise<void>}`.
+**Produces:** existing get/set compatibility plus the lease API above; no host-
+global lease or claimed provider revision. Apply to every namespace key, including
+app secrets, bridge token:<id> and lifecycle credentialRef keys, not app: only.
+
+- [ ] Red tests have fake host call counters and barriers: read journal immediately
+  before every get/set/capture/withValue; block key with writing/unreconciled state
+  before any host call. Reject reconnect/set replacement attempts under residue.
+  Assert local A→B→A writes invalidate the original lease before the first host
+  await and failed writes never acknowledge. Unknown epoch/capacity/owner/source
+  refuses without a worker or host write.
+
+```js
+await journal.begin('app:shared-fake-id');
+await assert.rejects(credentials.set('app:shared-fake-id','FAKE-REPLACEMENT'),
+  {code:'credential_write_unreconciled'});
+assert.equal(hostCalls.set, 0);
+await assert.rejects(credentials.get('app:shared-fake-id'));
+assert.equal(hostCalls.get, 0);
+```
+
+- [ ] Run `node --test --test-concurrency=1 test/transport-credentials.test.mjs` red.
+- [ ] Implement namespace serialization for host operations: owner.assertActive,
+  durable journal read/validation, immediate local lease invalidation, durable
+  intent, host set once, then exact-intent durable ack. Host reject/unknown result
+  or ack failure blocks the key; a failed attempt to persist unreconciled cannot
+  erase the already durable writing intent. Never retry possibly completed set.
+  get/capture/withValue also reread; leases hold values privately for trusted
+  consumption only, never argv/env/logs/error payloads. verify rereads and then
+  calls synchronous assertCurrent; all publish/WS handoff sites recheck after
+  awaits. Fresh get after restart captures new local proof, not persisted proof.
+
+```js
+// Inside the serialized namespace wrapper; all values remain private.
+owner.assertActive();
+await journal.read();                 // validate/block existing pending key
+invalidateLocalLeases(key);           // module-private helper, before host await
+const intent = await journal.begin(key);
+try {
+  await hostSecrets.set(key, value);  // exactly once
+  await journal.ack(intent);
+} catch (error) {
+  try { await journal.unreconciled(intent); } catch { /* writing remains blocking */ }
+  throw credentialFailure('credential_write_unreconciled');
+}
+```
+
+  Define invalidateLocalLeases and
+  `credentialFailure = code => Object.assign(new Error("Credential unavailable"), {code})`
+  privately in transport-credentials.mjs; neither is a public route/API.
+- [ ] Cross-root crash regression: subprocess A begins fake set, fake provider
+  outside A retains the pending request, kill A and observe exit, then B selects
+  a different actual root and reused fake project ID. Journal read blocks every
+  credential operation/WS capture. Complete old fake host request late; B cannot
+  manufacture an ack. Also simulate host success with failed ack persistence.
+- [ ] Explicitly implement **no general residue clearing API**. Settlement remains
+  unavailable without independently reviewed exact host-operation completion
+  evidence; ordinary set/reconnect, equal value and successful bind are not it.
+  This is safe incomplete activation capability, not a fabricated implementation.
+- [ ] Re-run green; commit `feat: fence every namespace credential writer`.
+
+## Task 5: Actual WS exits and direct main writer drain/seal
+
+**Files:** create `src/plugin-write-gate.mjs`, `src/plugin-ws-registry.mjs`,
+`test/plugin-write-gate.test.mjs`, `test/plugin-ws-registry.test.mjs`;
+modify `src/core.mjs` and `test/core.test.mjs` for an optional constructor gate.
+Reuse existing `src/feishu-ws-host.mjs` and its two test files.
+**Produces:** real shutdown ports for Task 2; do not substitute a callback-only
+“stopped” receipt. Existing Store(file) callers remain compatible when the new
+mode is not composed; new-mode main must always supply the gate.
+
+- [ ] Red tests run real temporary file transactions with a deferred write/rename
+  and two processes: beginDrain rejects new work, but pending writes can finish
+  under retained owner; sealAndDrain prevents all later runWrite calls and waits
+  already tracked writes. Throwing/late callbacks cannot escape into a post-seal
+  write. Store.transact delegates the entire queued draft/write/sync/rename/
+  publication lifecycle to runWrite, not just the draft callback.
+
+```js
+const gate = createPluginWriteGate();
+const store = new Store(file,{writeGate:gate});
+await store.load();
+await gate.sealAndDrain();
+await assert.rejects(store.transact(s => {s.worker={status:'late'}}));
+```
+
+- [ ] Run `node --test --test-concurrency=1 test/plugin-write-gate.test.mjs test/core.test.mjs` red.
+- [ ] Implement gate as tracked promises, not a network mutex. beginDrain closes
+  ordinary operation admission synchronously; runWrite remains available for
+  already-owned receipt/finalization paths until sealing. Runtime/main entry and
+  async I/O checks must prevent new business/credential work during this phase;
+  runWrite itself is not authorization. sealAndDrain seals synchronously and
+  waits tracked writes; no new diagnostic writes after that point.
+- [ ] Red WS tests register the actual offline host **before** start, exercise
+  actual Node Workers with fake SDK, and hold active/pending/retired exits. Registry
+  retains every host; dispose Promise fulfillment alone with no exit evidence
+  stays blocked, as does exit alone without requested termination fulfillment.
+  Use existing getDisposalEvidence fields: state, grade, runId, instanceId,
+  generation, exitObserved, terminationConfirmed, exitCode. A not_started host
+  qualifies only after disposed startup is permanently fenced and cannot later
+  create a Worker; never convert its unconfirmed grade to a made-up exit.
+- [ ] Run `node --test --test-concurrency=1 test/plugin-ws-registry.test.mjs test/feishu-ws-host.test.mjs test/feishu-ws-worker.test.mjs` red.
+- [ ] Implement stopAndConfirm with retained identities and actual trusted host
+  evidence. Created workers require grade isolated_worker_terminated plus exit
+  and termination confirmation. Cleanup deadline rejects/retains registry and
+  owner, never drops references or releases a reservation. New registration after
+  draining refuses before start. Do not parse SDK logger prose or private fields.
+- [ ] Re-run both commands green and compose the real six shutdown ports from
+  gate/registry in a private test assembly. owner.close must remain blocked while
+  any real worker or write remains unresolved; once all exits/final writes settle,
+  successor can acquire and late old callbacks perform zero mutations.
+- [ ] Commit `feat: seal plugin writers and require actual owned WS exits`.
+
+## Task 6: Disabled integration and exact writer audit
+
+**Files:** modify `src/main.mjs`, `src/runtime.mjs`, `src/lifecycle.mjs` only where
+needed for the wrapper/gate/retained resources; tests `test/plugin.test.mjs`,
+new `test/plugin-owner-integration.test.mjs`; retain all parser/routing behavior.
+**Consumes:** all earlier modules. **Produces:** a trusted internally selected
+atomic composition, production-disabled until Task 7. No user/model-facing flag.
+
+- [ ] Red integration fixtures inject a fake qualified namespace and explicitly
+  select atomic composition through trusted test construction. Start listener
+  ownership before Store.load/secrets/Runtime/lifecycle/bridge/registration.
+  Assert an unqualified fixture has zero calls/writes. Legacy production entry
+  remains unchanged during offline development; do not actually start it here.
+- [ ] Run `node --test --test-concurrency=1 test/plugin-owner-integration.test.mjs` red.
+- [ ] Route the existing main secrets adapter through Credentials. Audit at least
+  main reconnect appSecret, Runtime.recover token get/set, Runtime.connectNow app
+  get, Runtime.bindNow app/token set, Lifecycle checkpoint credentialRef set and
+  binding get. Audit with `rg -n 'secrets\.(get|set)' src` and
+  direct host calls with `rg -n 'secrets.get|secrets.set' src`; only the trusted main
+  host port may perform raw host credential calls. Registration checkpoint status
+  cannot overwrite or acknowledge shared journal residue in a per-root Store.
+- [ ] Wire the gated Store and guard direct writes: main refreshHealth, diagnostic,
+  startup settings, context-service settings/failure facts and final lifecycle;
+  Runtime.change, writeConnection and async connection/native callbacks; lifecycle
+  registration/cancellation callbacks; bridge and panel/event/timer entry paths.
+  Write guarded connection-file receipts under the same retained write gate.
+  Add fake host/Store counters to prove every refusal has zero bypass calls.
+- [ ] Make release synchronously stop admission/authority/timers/routes, then join
+  recovery/nativePoll/health jobs, Runtime/lifecycle/bridge/context cleanup and
+  Credentials.close/Journal.drain while ownership is held. Registry supplies actual
+  WS exits. Persist final facts only through private finalization, seal Journal
+  and gate, drain, then assertReleaseReady. Unknown jobs/exits/host writes or fence
+  persistence retain the owner and explicit diagnostics; no finally raw close.
+- [ ] Real existing in-process Feishu connections are **not** relabeled worker
+  isolation. New-mode WS constructions must register the reviewed host factory
+  before start. Actual adapter async callback/ACK adaptation and worker packaging
+  are prerequisites from the transport plan, not implemented implicitly here.
+  With that wiring absent, keep integration disabled/capability-unavailable; do
+  not claim testing an offline host equals stopping all production WS resources.
+- [ ] Red→green tests: old callbacks after successor acquisition, failed health
+  persistence, pending credential set, rootA/rootB reused key, two activation
+  instances, close/reload before listening, stale marker/quiescent gate, bypass
+  attempts from HTTP/CLI/panels and direct Store paths. Preserve accepted/uncertain
+  records, default/chat selections, budgets and original outbound origins exactly.
+- [ ] Re-run the integration file; then serial targeted legacy compatibility:
+  `node --test --test-concurrency=1 --test-name-pattern='close|worker lock|startup|reconnect|registration' test/plugin.test.mjs`.
+  No full suite/build. Commit `feat: compose disabled atomic plugin ownership`.
+
+## Task 7: Separate qualification and activation acceptance report
+
+**Files:** create `docs/superpowers/reports/2026-11-14-plugin-owner-acceptance.md`;
+fixtures/tests from Tasks 1–6 only for failed evidence. No production activation,
+legacy cleanup, permission changes, config or build command is part of this task.
+
+- [ ] Record exact tested code/runtime/OS/filesystem and red/green counts per task;
+  distinguish temporary RunAsNode/socket evidence from actual loader integration.
+  Reference design probes without claiming they qualify the new implementation.
+- [ ] Run implemented owner fixture serially under bundled Electron, for example
+  `ELECTRON_RUN_AS_NODE=1 /Applications/Orca.app/Contents/MacOS/Orca --test --test-concurrency=1 test/plugin-owner-domain.test.mjs test/plugin-owner.test.mjs`.
+  Additional supported OS/runtime claims require their own results; skips are not
+  passing evidence. Never run an actual plugin-loader qualification that would
+  stop/reload or alter the current legitimate production instance in this task.
+- [ ] Write the actual-loader acceptance procedure for a separately coordinated
+  isolated host: verify same-parent listener/resource ownership, no raw auto-close
+  on plugin context disposal, full worker exit/barrier and private namespace root
+  mapping. If no safe isolated loader exists, mark this gate unverified rather
+  than probing the running production plugin or inventing a Boolean attestation.
+- [ ] List remaining release prerequisites explicitly: supported filesystem file/
+  directory sync semantics; actual loader qualification; complete writer audit;
+  reviewed WS factory/async callback/packaging integration; trusted fresh journal
+  bootstrap or exact unresolved-intent settlement where residue exists; actual
+  operator/host verified stop of every legacy writer and prevention of relaunch.
+- [ ] Document the cutover rule: disabled atomic code remains nonparticipating
+  legacy operation, so it cannot coexist with an activated atomic writer. A future
+  participating production build must use TCP ownership for **every** entry path
+  and remove legacy fall-through before cutover; this is not a hot toggle. Rollback
+  to PID-only versions likewise needs full quiescence. Do not roll back Store,
+  journal, budgets, decisions or business receipts to make qualification pass.
+- [ ] Document trusted successor evidence: only actual acquired domain capability
+  may CAS a correctly attributed parent_ws_thread cessation fence; no fake JSON,
+  PID or host-process-attestation dependency. Independent child fences, host writes
+  and remote task/receipt uncertainty remain untouched. No bootstrap/resend/model
+  retry is triggered by owner acquisition or cleanup reconciliation.
+- [ ] Commit report `docs: record atomic owner offline acceptance and activation gates`;
+  report remaining gates to root. Root assigns activation acceptance/cutover
+  separately; do not invent another general user approval step for ordinary code.
+
+## Finite stop conditions and genuine interventions
+
+There is no unresolved product choice blocking offline Tasks 1–6. Internal file
+names, caps and lifecycle ports above are implementation choices, not new user
+permission gates. Fail the current task and report a genuine unsupported contract
+instead of adding fallback architecture when actual filesystem/loader behavior
+violates the approved protocol. Unresolved credential settlement has no safe
+universal automatic recipe: leave that key unavailable unless root separately
+reviews exact completion evidence; an arbitrary reset action is not an answer.
+The installation's real namespace identity and verified quiescent cutover require
+actual host/operator evidence. Those are uncovered **activation** gates, not a
+reason to stop writing/testing the offline modules or to touch production now.
