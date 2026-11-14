@@ -6876,3 +6876,119 @@ test("observed nullable sender user_id crosses actual SDK and Runtime only for a
   assert.equal(JSON.stringify(inbound).includes('"user_id"'), false);
   assert.equal(JSON.stringify(inbound).includes('"union_id"'), false);
 });
+
+test("registered current SDK handler retires gen7 ingress display fault after gen8 authorized received", async (t) => {
+  const f = await fixture(t),
+    actual = await import("@larksuiteoapi/node-sdk"),
+    { FeishuConnection } = await import("../src/feishu.mjs");
+  let latest, notify;
+  const sdk = {
+    EventDispatcher: actual.EventDispatcher,
+    Client: class {
+      request = async () => ({ code: 0, bot: { open_id: "bot" } });
+    },
+    WSClient: class {
+      constructor(o) {
+        this.o = o;
+      }
+      start({ eventDispatcher }) {
+        this.dispatcher = eventDispatcher;
+        this.o.onReady();
+      }
+      getConnectionStatus() {
+        return { state: "connected" };
+      }
+      close() {}
+    },
+  };
+  f.runtime.clock = () => 1000;
+  f.runtime.connectionFactory = (options) =>
+    (latest = new FeishuConnection({
+      ...options,
+      sdk,
+      clock: () => 1000,
+      onMessage: async (e) => {
+        const result = await options.onMessage(e);
+        notify?.(result);
+        return result;
+      },
+    }));
+  await f.store.transact((s) => {
+    s.projects[0].componentHealth.transport.generation = 6;
+  });
+  await f.runtime.connectNow("p1");
+  await latest.handlers.onError({ stage: "ingress", code: "EVENT_ERROR" });
+  const old = f.runtime.project("p1").componentHealth.ingress.fault;
+  assert.equal(old.generation, 7);
+  await f.runtime.connectNow("p1");
+  t.after(() => f.runtime.close());
+  assert.equal(
+    f.runtime.project("p1").componentHealth.ingress.state,
+    "blocked",
+  );
+  const deliver = async (actorId, messageId) => {
+    let timer;
+    const handled = new Promise((resolve, reject) => {
+      notify = resolve;
+      timer = setTimeout(
+        () => reject(Error("registered handler deadline")),
+        2000,
+      );
+    });
+    const event = {
+      sender: {
+        sender_type: "user",
+        sender_id: { open_id: actorId, user_id: null },
+      },
+      message: {
+        message_id: messageId,
+        chat_id: "chat1",
+        chat_type: "p2p",
+        message_type: "text",
+        content: '{"text":"synthetic received message"}',
+      },
+    };
+    try {
+      await latest.ws.dispatcher.invoke(
+        {
+          schema: "2.0",
+          header: { event_id: messageId, event_type: "im.message.receive_v1" },
+          event,
+        },
+        { needCheck: false },
+      );
+      return await handled;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const before = f.prompts.length;
+  assert.equal(
+    (await deliver("stranger", "ignored-foreign-display")).status,
+    "ignored",
+  );
+  assert.equal(
+    f.runtime.project("p1").componentHealth.ingress.state,
+    "blocked",
+  );
+  assert.equal(f.prompts.length, before);
+  assert.equal(
+    (await deliver("ou_owner", "accepted-current-display")).status,
+    "received",
+  );
+  const health = f.runtime.project("p1").componentHealth;
+  assert.equal(health.transport.generation, 8);
+  assert.equal(health.ingress.state, "observing");
+  assert.equal(health.ingress.fault, null);
+  assert.deepEqual(health.ingress.lastFault, old);
+  assert.equal(f.prompts.length, before + 1);
+  assert.equal(
+    (await deliver("ou_owner", "accepted-current-display")).status,
+    "duplicate",
+  );
+  assert.equal(f.prompts.length, before + 1);
+  assert.deepEqual(
+    f.runtime.project("p1").componentHealth.ingress.lastFault,
+    old,
+  );
+});

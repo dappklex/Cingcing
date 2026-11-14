@@ -165,6 +165,7 @@ export function componentHealth(
           : "unknown",
       lastCanonicalEventAt,
       fault: fault(saved.ingress?.fault),
+      lastFault: fault(saved.ingress?.lastFault),
     },
     execution: {
       queuedCount: count(deliveries, "queued"),
