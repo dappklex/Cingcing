@@ -17,7 +17,7 @@ ALS at trusted construction; every later callback still admits a fresh owned job
 **Tech Stack:** ESM, existing Node Worker APIs, pinned Lark SDK 1.76.0, current
 Owner/Journal/Credentials/AuthorityTracker/Store, node:test, existing esbuild.
 
-**Root assignment:** Tasks 1 and 2 are independently assigned after design review. Task 1 implementation is under root review. Task 3 is separately assigned as an independent REST extraction; it may not edit Task 1's Runtime changes or consume an unreviewed producer. Tasks 4–6 remain unassigned; no automatic continuation into their consumers or activation.
+**Root assignment:** Tasks 1–3 have passed their scoped independent reviews and are merged as unmounted source foundations, including the retirement-epoch and qualified observable-producer corrections. Root integration at `2e8cb96` passed 244/244 selected tests plus syntax/manifest checks. Task 4 alone is now assigned for offline adapter composition with actual Workers and trusted fake ports. Actual pinned-SDK and Runtime producer ownership, Main/Credentials placement and activation remain unproved; fixture ownership is not that proof. Tasks 5–6 remain unassigned; no automatic continuation or activation.
 
 ## Global constraints
 
