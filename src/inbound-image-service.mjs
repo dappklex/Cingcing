@@ -61,6 +61,7 @@ export function createInboundImageService({
   connectionFor,
   catalog,
   clock,
+  download,
 } = {}) {
   if (
     !store ||
@@ -98,6 +99,7 @@ export function createInboundImageService({
   function invalidate(r) {
     if (r.unavailable) return;
     r.unavailable = true;
+    for (const ref of r.mediaRefs ?? []) download?.invalidate(ref);
     try {
       catalog.invalidate(r.anchorId, { code: "SOURCE_UNAVAILABLE" });
     } catch (e) {
@@ -462,10 +464,42 @@ export function createInboundImageService({
       // Only a successfully validated observation leaves the pending deadline.
       // Keep all authorization/source checks for later receipt queries and commits.
       r.observed = true;
+      r.mediaRefs = receipt.mediaRefs;
       return structuredClone(receipt);
     },
-    async ensure() {
-      fail("CAPABILITY_UNAVAILABLE");
+    async ensure({ mediaRef, signal } = {}) {
+      if (!download) fail("CAPABILITY_UNAVAILABLE");
+      start();
+      const r = [...records.values()].find((r) =>
+        r.mediaRefs?.includes(mediaRef),
+      );
+      if (!r || !r.observed || r.unavailable) fail("SOURCE_UNAVAILABLE");
+      const check = () => {
+        start();
+        try {
+          verify(r);
+        } catch {
+          invalidate(r);
+          fail("SOURCE_UNAVAILABLE");
+        }
+      };
+      check();
+      return download.run(
+        {
+          mediaRef,
+          canonical: r.canonical,
+          exactConnection: r.connection,
+          imageIndex: r.mediaRefs.indexOf(mediaRef),
+          verifyManifest: (manifest) =>
+            catalog.mac([
+              "receive",
+              r.canonicalJson,
+              manifest.map(({ index, key }) => [index, key]),
+            ]) === r.manifestMac,
+        },
+        check,
+        { signal },
+      );
     },
     async read() {
       fail("CAPABILITY_UNAVAILABLE");
@@ -483,11 +517,13 @@ export function createInboundImageService({
           invalidate(r);
     },
     async close() {
-      if (closed) return;
-      closed = true;
-      unsubscribe();
-      unsubscribeRoute();
-      records.clear();
+      if (!closed) {
+        closed = true;
+        unsubscribe();
+        unsubscribeRoute();
+        records.clear();
+      }
+      await download?.close();
     },
   });
 }

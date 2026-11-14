@@ -32,6 +32,24 @@ export const IMAGE_LIMITS = Object.freeze({
   maxControlBytes: 1048576,
   emergencyBytes: 1048576,
   witnessTtlMs: 30000,
+  maxImageBytes: 10000000,
+  maxMessageBytes: 20000000,
+  maxGlobalBytes: 268435456,
+  maxProjectBytes: 67108864,
+  maxActiveDownloads: 2,
+  maxProjectDownloads: 1,
+  maxDownloadQueue: 32,
+  maxProjectQueue: 8,
+  maxStagingFiles: 4,
+  downloadMs: 30000,
+  idleMs: 5000,
+  decodeMs: 5000,
+  assetTtlMs: 86400000,
+  gcIntervalMs: 60000,
+  maxDimension: 8192,
+  maxPixels: 20000000,
+  maxToolEdge: 1600,
+  maxToolBytes: 600000,
 });
 const codes = new Set([
   "INVALID_INPUT",
@@ -40,6 +58,14 @@ const codes = new Set([
   "CAPACITY_EXCEEDED",
   "CAPABILITY_UNAVAILABLE",
   "STORAGE_UNAVAILABLE",
+  "UNSUPPORTED_IMAGE",
+  "DOWNLOAD_FAILED",
+  "DECODE_FAILED",
+  "DEADLINE_EXCEEDED",
+  "TRANSPORT_UNCONFIRMED",
+  "CLEANUP_UNCONFIRMED",
+  "IMAGE_UNAVAILABLE",
+  "OUTCOME_UNKNOWN",
 ]);
 export function fixedImageError(code) {
   const safe = codes.has(code) ? code : "STORAGE_UNAVAILABLE";
@@ -171,6 +197,7 @@ export async function openInboundImageCatalog({
     ownerReleased = false,
     blocked = false,
     lastNow = -Infinity;
+  const holds = new Set();
   const boot = randomBytes(32).toString("base64url");
   const tick = () => {
     if (closed || blocked) fail("CONTEXT_CHANGED");
@@ -199,6 +226,12 @@ export async function openInboundImageCatalog({
     let total = 0,
       control = 0;
     for (const name of readdirSync(root)) {
+      if (name === "cache") {
+        const dir = lstatSync(join(root, name));
+        if (!dir.isDirectory() || dir.isSymbolicLink())
+          fail("STORAGE_UNAVAILABLE");
+        continue;
+      }
       if (
         ![
           "catalog.sqlite",
@@ -290,6 +323,23 @@ export async function openInboundImageCatalog({
         throw e;
       }
     }
+    // Additive private A2 state: still one bounded logical job per original asset.
+    // No canonical ledger change; old A1 code refuses the cache directory on open.
+    if (
+      !db
+        .prepare("PRAGMA table_info(jobs)")
+        .all()
+        .some((c) => c.name === "cache_record")
+    ) {
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        db.exec("ALTER TABLE jobs ADD COLUMN cache_record TEXT");
+        db.exec("COMMIT");
+      } catch (e) {
+        db.exec("ROLLBACK");
+        throw e;
+      }
+    }
     // Refuse a forged/corrupt v1 header before returning any callable catalog.
     for (const [table, columns] of Object.entries({
       sources:
@@ -330,6 +380,43 @@ export async function openInboundImageCatalog({
         "SELECT count(*) n,coalesce(sum(image_count),0) images,coalesce(sum(CASE WHEN state='pending' AND boot=? THEN 1 ELSE 0 END),0) pending FROM sources WHERE project=?",
       )
       .get(boot, project);
+  const cacheRows = () =>
+    db
+      .prepare(
+        "SELECT jobs.asset_ref,jobs.cache_record,sources.project,sources.boot,sources.state source_state,sources.id anchor_id,assets.image_index FROM jobs JOIN assets ON assets.ref=jobs.asset_ref JOIN sources ON sources.id=assets.anchor_id WHERE jobs.cache_record IS NOT NULL",
+      )
+      .all()
+      .map((r) => ({
+        ...JSON.parse(r.cache_record),
+        ref: r.asset_ref,
+        projectId: r.project,
+        anchorId: r.anchor_id,
+        index: r.image_index,
+        currentBoot: r.boot === boot,
+        sourceAvailable: r.source_state === "observed",
+      }));
+  const cacheGet = (ref) => cacheRows().find((r) => r.ref === ref);
+  const cacheCounts = () => {
+    const rows = cacheRows();
+    return {
+      activeDownloads: rows.filter(
+        (r) =>
+          ["active", "uncertain", "cleanup"].includes(r.phase) && r.currentBoot,
+      ).length,
+      queuedDownloads: rows.filter((r) => r.phase === "queued" && r.currentBoot)
+        .length,
+      reservedBytes: rows.reduce((n, r) => n + r.reservedBytes, 0),
+      cleanupHolds: holds.size,
+    };
+  };
+  const cacheWrite = (ref, value) => {
+    const encoded = JSON.stringify(value);
+    if (bytes(encoded) > 16384) fail("CAPACITY_EXCEEDED");
+    db.prepare("UPDATE jobs SET cache_record=? WHERE asset_ref=?").run(
+      encoded,
+      ref,
+    );
+  };
   const counts = () => {
     const s = db
       .prepare(
@@ -338,6 +425,7 @@ export async function openInboundImageCatalog({
       .get(boot);
     return {
       ...s,
+      ...cacheCounts(),
       assets: db.prepare("SELECT count(*) n FROM assets").get().n,
       jobs: db.prepare("SELECT count(*) n FROM jobs").get().n,
       tombstoneSlots: db.prepare("SELECT count(*) n FROM tombstones").get().n,
@@ -529,7 +617,9 @@ export async function openInboundImageCatalog({
               anchorId,
               i,
             );
-            db.prepare("INSERT INTO jobs VALUES(?,'idle')").run(ref);
+            db.prepare(
+              "INSERT INTO jobs(asset_ref,state) VALUES(?,'idle')",
+            ).run(ref);
           }
           db.prepare(
             "UPDATE sources SET state='observed',local_id=?,row_fingerprint=? WHERE id=?",
@@ -554,6 +644,154 @@ export async function openInboundImageCatalog({
         ).run(code, anchorId);
       });
     },
+    holdCleanup() {
+      tick();
+      const proof = Object.freeze({});
+      holds.add(proof);
+      return proof;
+    },
+    releaseCleanup(proof) {
+      if (!holds.delete(proof)) fail("INVALID_INPUT");
+    },
+    cacheRows() {
+      tick();
+      return cacheRows();
+    },
+    cacheJob(ref) {
+      tick();
+      return cacheGet(ref);
+    },
+    cacheReserve(ref, { bytes: reservedBytes, deadlineAt }) {
+      tick();
+      if (cacheGet(ref)) fail("OUTCOME_UNKNOWN");
+      const asset = db
+        .prepare(
+          "SELECT assets.image_index,sources.* FROM assets JOIN sources ON sources.id=assets.anchor_id WHERE ref=?",
+        )
+        .get(ref);
+      if (!asset || asset.boot !== boot || asset.state !== "observed")
+        fail("SOURCE_UNAVAILABLE");
+      if (
+        !Number.isSafeInteger(reservedBytes) ||
+        reservedBytes <= 0 ||
+        !Number.isFinite(deadlineAt)
+      )
+        fail("INVALID_INPUT");
+      const rows = cacheRows(),
+        q = rows.filter((r) => r.phase === "queued"),
+        project = rows.filter((r) => r.projectId === asset.project);
+      if (
+        q.length >= limits.maxDownloadQueue ||
+        q.filter((r) => r.projectId === asset.project).length >=
+          limits.maxProjectQueue ||
+        rows.reduce((n, r) => n + r.reservedBytes, 0) + reservedBytes >
+          limits.maxGlobalBytes ||
+        project.reduce((n, r) => n + r.reservedBytes, 0) + reservedBytes >
+          limits.maxProjectBytes ||
+        rows
+          .filter((r) => r.anchorId === asset.id)
+          .reduce((n, r) => n + (r.rawBytes ?? limits.maxImageBytes), 0) +
+          limits.maxImageBytes >
+          limits.maxMessageBytes
+      )
+        fail("CAPACITY_EXCEEDED");
+      const record = {
+        phase: "queued",
+        reservedBytes,
+        deadlineAt,
+        files: [],
+        rawBytes: null,
+        code: null,
+      };
+      transaction(
+        "cache-reserve",
+        { ref, record },
+        () => cacheWrite(ref, record),
+        { admit: true },
+      );
+      return cacheGet(ref);
+    },
+    cacheActivate(ref) {
+      tick();
+      const r = cacheGet(ref);
+      if (!r || r.phase !== "queued" || !r.currentBoot || !r.sourceAvailable)
+        fail("SOURCE_UNAVAILABLE");
+      const active = cacheRows().filter(
+        (r) =>
+          ["active", "uncertain", "cleanup"].includes(r.phase) && r.currentBoot,
+      );
+      if (
+        active.length >= limits.maxActiveDownloads ||
+        active.filter((x) => x.projectId === r.projectId).length >=
+          limits.maxProjectDownloads
+      )
+        return false;
+      transaction("cache-active", { ref }, () =>
+        cacheWrite(ref, { ...r, phase: "active" }),
+      );
+      return true;
+    },
+    cacheUpdate(ref, patch) {
+      tick();
+      const r = cacheGet(ref);
+      if (!r || !["active", "uncertain", "cleanup", "failed"].includes(r.phase))
+        fail("SOURCE_UNAVAILABLE");
+      if (patch.files && patch.files.length > 2) fail("CAPACITY_EXCEEDED");
+      transaction("cache-update", { ref, patch }, () =>
+        cacheWrite(ref, { ...r, ...patch }),
+      );
+    },
+    cacheFinish(ref, files, checkCurrent) {
+      tick();
+      checkCurrent();
+      const r = cacheGet(ref);
+      if (
+        !r ||
+        r.phase !== "active" ||
+        !r.currentBoot ||
+        !r.sourceAvailable ||
+        files.length !== 2
+      )
+        fail("SOURCE_UNAVAILABLE");
+      const expiresAt = lastNow + limits.assetTtlMs;
+      transaction("cache-finish", { ref, files }, () => {
+        cacheWrite(ref, {
+          ...r,
+          phase: "ready",
+          files,
+          reservedBytes: files.reduce((n, f) => n + f.bytes, 0),
+          expiresAt,
+        });
+      });
+      try {
+        faults?.("cache-finish-response");
+      } catch {
+        fail("OUTCOME_UNKNOWN");
+      }
+      return cacheGet(ref);
+    },
+    cacheCleanup(ref) {
+      tick();
+      const r = cacheGet(ref);
+      if (!r) return;
+      transaction("cache-cleanup", { ref }, () =>
+        cacheWrite(ref, { ...r, phase: "cleanup" }),
+      );
+    },
+    cacheCleaned(ref, code = "DOWNLOAD_FAILED") {
+      tick();
+      const r = cacheGet(ref);
+      if (!r) return;
+      transaction("cache-cleaned", { ref }, () =>
+        cacheWrite(ref, {
+          ...r,
+          phase: "failed",
+          files: [],
+          reservedBytes: 0,
+          code,
+        }),
+      );
+    },
     lookup(ref) {
       tick();
       if (typeof ref !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(ref))
@@ -563,12 +801,17 @@ export async function openInboundImageCatalog({
           "SELECT assets.ref,sources.boot,sources.state FROM assets JOIN sources ON assets.anchor_id=sources.id WHERE ref=?",
         )
         .get(ref);
+      const job = cacheGet(ref);
       return r
         ? {
             mediaRef: r.ref,
             state:
-              r.boot === boot && r.state === "observed"
-                ? "observed"
+              r.boot === boot &&
+              r.state === "observed" &&
+              (!job || (job.phase === "ready" && lastNow < job.expiresAt))
+                ? job
+                  ? "ready"
+                  : "observed"
                 : "unavailable",
           }
         : undefined;
@@ -583,6 +826,7 @@ export async function openInboundImageCatalog({
       // SQL close and owner unlink are separate physical completion receipts.
       closed = true;
       try {
+        if (holds.size) fail("CLEANUP_UNCONFIRMED");
         if (!sqlClosed) {
           faults?.("close");
           db.close();
@@ -593,9 +837,13 @@ export async function openInboundImageCatalog({
           releaseOwner();
           ownerReleased = true;
         }
-      } catch {
+      } catch (e) {
         blocked = true;
-        fail("STORAGE_UNAVAILABLE");
+        fail(
+          e.code === "CLEANUP_UNCONFIRMED"
+            ? "CLEANUP_UNCONFIRMED"
+            : "STORAGE_UNAVAILABLE",
+        );
       }
     },
   };
