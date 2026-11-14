@@ -30,15 +30,16 @@ export class ConversationStore {
       }
     }
     this.#db = new DatabaseSync(file);
-    if (file !== ":memory:") chmodSync(file, 0o600);
-    const version = this.#db.prepare("PRAGMA user_version").get().user_version;
-    if (![0, 1, 2, 3, 4].includes(version)) {
-      this.close();
-      throw new Error("Unsupported conversation schema version");
-    }
-    this.#db.exec("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;");
     let transactionStarted = false;
     try {
+      this.#db.exec("PRAGMA busy_timeout=5000;");
+      if (file !== ":memory:") chmodSync(file, 0o600);
+      const version = this.#db
+        .prepare("PRAGMA user_version")
+        .get().user_version;
+      if (![0, 1, 2, 3, 4].includes(version))
+        throw new Error("Unsupported conversation schema version");
+      this.#db.exec("PRAGMA foreign_keys=ON;");
       this.#db.exec("BEGIN IMMEDIATE");
       transactionStarted = true;
       this.#db.exec(`
