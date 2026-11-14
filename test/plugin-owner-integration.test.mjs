@@ -817,3 +817,224 @@ test("asynchronous route disposal remains owned after synchronous admission stop
   gate.resolve();
   await closing;
 });
+
+test("startup drain while the initial real Store rename is pending registers no routes and closes cleanly", async (t) => {
+  const f = await fixture(t),
+    entered = deferred(),
+    release = deferred(),
+    rename = fs.rename,
+    { syncBuiltinESMExports } = await import("node:module");
+  let paused = false,
+    registrations = 0;
+  for (const [object, key] of [
+    [f.host.panels, "handle"],
+    [f.host.commands, "register"],
+  ]) {
+    const original = object[key];
+    object[key] = function (...args) {
+      registrations++;
+      return original.apply(this, args);
+    };
+  }
+  fs.rename = async (...args) => {
+    if (!paused && args[1] === join(f.domain.actualRoot, "state.json")) {
+      paused = true;
+      entered.resolve();
+      await release.promise;
+    }
+    return rename(...args);
+  };
+  syncBuiltinESMExports();
+  const handle = f.start();
+  try {
+    await entered.promise;
+    const closing = handle.close();
+    release.resolve();
+    await assert.rejects(handle.ready, { code: "atomic_startup_cancelled" });
+    await closing;
+  } finally {
+    release.resolve();
+    fs.rename = rename;
+    syncBuiltinESMExports();
+  }
+  assert.equal(registrations, 0);
+  assert.equal(f.handlers.size, 0);
+  assert.equal(f.counts.workers, 0);
+  assert.equal(f.counts.models, 0);
+  assert.equal(f.counts.status, 0);
+  const successor = f.start();
+  await successor.ready;
+  await successor.close();
+});
+
+for (const kind of ["panel", "command"])
+  test(`synchronous ${kind} registration close disposes its late returned resource and stops startup`, async (t) => {
+    const f = await fixture(t),
+      issue = f.config.issueBootstrapProof;
+    let owner,
+      closing,
+      calls = 0,
+      disposed = 0,
+      afterDrain = 0;
+    f.config.issueBootstrapProof = (value) => {
+      owner = value;
+      return issue(value);
+    };
+    for (const [object, key] of [
+      [f.host.panels, "handle"],
+      [f.host.commands, "register"],
+    ]) {
+      const original = object[key];
+      object[key] = function (...args) {
+        if (closing) afterDrain++;
+        calls++;
+        const resource = original.apply(this, args);
+        if (!closing && (kind === "panel" || key === "register")) {
+          closing = owner.close();
+        }
+        return {
+          dispose() {
+            disposed++;
+            return resource.dispose();
+          },
+        };
+      };
+    }
+    const handle = f.start();
+    await assert.rejects(handle.ready, { code: "atomic_startup_cancelled" });
+    assert.ok(closing);
+    await closing;
+    assert.equal(afterDrain, 0);
+    assert.equal(disposed, calls);
+    if (kind === "panel") assert.equal(calls, 1);
+    assert.equal(f.counts.workers, 0);
+    assert.equal(f.counts.models, 0);
+    assert.equal(f.counts.status, 0);
+  });
+
+test("registration method lookup reentry cannot invoke the captured host method after drain", async (t) => {
+  const f = await fixture(t),
+    issue = f.config.issueBootstrapProof,
+    register = f.host.panels.handle;
+  let owner,
+    closing,
+    calls = 0;
+  f.config.issueBootstrapProof = (value) => {
+    owner = value;
+    return issue(value);
+  };
+  Object.defineProperty(f.host.panels, "handle", {
+    get() {
+      closing = owner.close();
+      return (...args) => {
+        calls++;
+        return register(...args);
+      };
+    },
+  });
+  const handle = f.start();
+  await assert.rejects(handle.ready, { code: "atomic_startup_cancelled" });
+  await closing;
+  assert.equal(calls, 0);
+});
+
+test("synchronous startup capability callback close cancels before Store.load and leaves no writer to finalize", async (t) => {
+  const f = await fixture(t),
+    issue = f.config.issueBootstrapProof,
+    load = Store.prototype.load;
+  let owner,
+    closing,
+    loads = 0;
+  f.config.issueBootstrapProof = (value) => {
+    owner = value;
+    return issue(value);
+  };
+  f.host.host.has = () => {
+    closing = owner.close();
+    return true;
+  };
+  Store.prototype.load = async function (...args) {
+    loads++;
+    return load.apply(this, args);
+  };
+  try {
+    const handle = f.start();
+    await assert.rejects(handle.ready, { code: "atomic_startup_cancelled" });
+    await closing;
+    assert.equal(loads, 0);
+    assert.equal(f.handlers.size, 0);
+    assert.equal(f.counts.get, 0);
+    assert.equal(f.counts.set, 0);
+    assert.equal(f.counts.workers, 0);
+  } finally {
+    Store.prototype.load = load;
+  }
+});
+
+for (const value of ["undefined", "null", "bad-close", "bad-control"])
+  test(`admitted context factory ${value} cannot release its live synthetic Worker`, async (t) => {
+    const base = await fs.mkdtemp(join(tmpdir(), "atomic-context-result-"));
+    const child = await peer(t, `context-invalid-${value}`, base),
+      result = await child.next();
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.close, "retained");
+    assert.equal(result.request, "refused");
+    assert.equal(result.exitAtClose, false);
+    assert.ok(result.threadIdAtClose > 0);
+    assert.equal(result.cleanupExited, true);
+    assert.equal(result.closeCalls, 0);
+    held({ ports: result.ports });
+    await child.stop();
+    await fs.rm(base, { recursive: true, force: true });
+  });
+
+for (const value of [
+  "missing",
+  "async",
+  "bad-dispose",
+  "throw",
+  "nonvoid",
+  "rejected",
+])
+  test(`unknown synchronous registration/disposal ${value} retains Owner without further registrations`, async (t) => {
+    const base = await fs.mkdtemp(
+      join(tmpdir(), "atomic-registration-result-"),
+    );
+    const child = await peer(t, `registration-invalid-${value}`, base),
+      result = await child.next();
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.ready, "refused");
+    assert.equal(result.close, "retained");
+    assert.equal(result.registrations, 1);
+    assert.equal(
+      result.disposed,
+      ["throw", "nonvoid", "rejected"].includes(value) ? 1 : 0,
+    );
+    assert.equal(child.stderr().includes("FAKE-PRIVATE"), false);
+    held({ ports: result.ports });
+    await child.stop();
+    await fs.rm(base, { recursive: true, force: true });
+  });
+
+for (const value of ["valid", "unknown-close"])
+  test(`pending valid-shaped context ${value} close requires its exact completion before owner release`, async (t) => {
+    const base = await fs.mkdtemp(join(tmpdir(), "atomic-context-completion-"));
+    const child = await peer(t, `context-invalid-${value}`, base),
+      result = await child.next();
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.request, "refused");
+    assert.equal(result.closeCalls, 1);
+    assert.equal(result.cleanupExited, true);
+    if (value === "valid") {
+      assert.equal(result.close, "released");
+      assert.equal(result.exitAtClose, true);
+      assert.equal(result.threadIdAtClose, -1);
+    } else {
+      assert.equal(result.close, "retained");
+      assert.equal(result.exitAtClose, false);
+      assert.ok(result.threadIdAtClose > 0);
+      held({ ports: result.ports });
+    }
+    await child.stop();
+    await fs.rm(base, { recursive: true, force: true });
+  });
