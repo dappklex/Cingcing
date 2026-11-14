@@ -320,3 +320,245 @@ test("nonfinite monotonic clock poisons the service even if clock is subsequentl
   f.clock.advance(NaN);
   assert.throws(() => f.capture(), { code: "CONTEXT_CHANGED" });
 });
+
+test("observed source leaves pending expiry and duplicate observes keep the same receipt", async (t) => {
+  const f = await imageFixture(t),
+    r = await f.receive();
+  f.clock.advance(30000);
+  await f.mutate((s) => {
+    s.projects[0].connectionStatus = "connected";
+  });
+  assert.equal(f.catalog.lookup(r.mediaRefs[0]).state, "observed");
+  assert.deepEqual(await f.observe(r.witness, r.row), {
+    state: "observed",
+    mediaRefs: r.mediaRefs,
+  });
+  assert.equal(f.capture(canonicalImage()), r.witness);
+  assert.equal(f.catalog.stats().pending, 0);
+  assert.equal(f.catalog.stats().tombstones, 0);
+});
+for (const change of ["owner", "row", "route", "retract"])
+  test(`late ${change} invalidates observed source after pending deadline`, async (t) => {
+    const f = await imageFixture(t),
+      r = await f.receive();
+    f.clock.advance(60000);
+    assert.equal((await f.observe(r.witness, r.row)).state, "observed");
+    if (change === "owner")
+      await f.mutate((s) => {
+        s.projects[0].ownerId = "other";
+      });
+    if (change === "row")
+      await f.mutate((s) => {
+        s.messages[0].source.chatId = "other";
+      });
+    if (change === "route") f.reRoute({ sessionGeneration: 2 });
+    if (change === "retract")
+      f.service.retract({
+        projectId: "p",
+        localInboundId: r.row.id,
+        sourceGeneration: 1,
+      });
+    await assert.rejects(f.observe(r.witness, r.row), unavailable);
+    assert.equal(f.catalog.lookup(r.mediaRefs[0]).state, "unavailable");
+  });
+test("committed but unobserved source still expires at original pending deadline", async (t) => {
+  const f = await imageFixture(t),
+    w = f.capture(),
+    row = await f.commit();
+  f.clock.advance(30000);
+  await f.mutate((s) => {
+    s.projects[0].connectionStatus = "connected";
+  });
+  await assert.rejects(f.observe(w, row), unavailable);
+  assert.equal(f.catalog.stats().assets, 0);
+  assert.equal(f.catalog.stats().tombstones, 1);
+});
+test("observation finishing after its pending deadline cannot publish a receipt", async (t) => {
+  let clock;
+  const f = await imageFixture(t, {
+    faults(point) {
+      if (point === "observe") clock.advance(30000);
+    },
+  });
+  clock = f.clock;
+  const w = f.capture(),
+    row = await f.commit();
+  await assert.rejects(f.observe(w, row), unavailable);
+  assert.equal(f.catalog.stats().tombstones, 1);
+});
+async function ownerFixture(t) {
+  const f = await imageFixture(t);
+  await f.mutate((s) => {
+    const p = s.projects[0];
+    delete p.targets;
+    delete p.defaultTarget;
+    delete p.bindingRevision;
+  });
+  f.reRoute({ targetId: "owner", bindingRevision: 0 });
+  return f;
+}
+test("normal project implicit owner and absent binding revision require no synthetic target fields", async (t) => {
+  const f = await ownerFixture(t),
+    p = f.store.snapshot().projects[0];
+  for (const name of ["targets", "defaultTarget", "bindingRevision"])
+    assert.equal(Object.hasOwn(p, name), false);
+  const r = await f.receive();
+  assert.equal(r.state, "observed");
+  assert.deepEqual(await f.observe(r.witness, r.row), {
+    state: "observed",
+    mediaRefs: r.mediaRefs,
+  });
+});
+test("explicit owner route does not require a targets entry", async (t) => {
+  const f = await ownerFixture(t);
+  await f.mutate((s) => {
+    s.projects[0].defaultTarget = "owner";
+  });
+  assert.equal((await f.receive()).state, "observed");
+});
+test("per-chat owner overrides unavailable custom default without borrowing other chat scope", async (t) => {
+  const f = await ownerFixture(t);
+  await f.mutate((s) => {
+    s.projects[0].defaultTarget = "missing-custom";
+    s.projects[0].chatTargets = { "chat-private": "owner" };
+  });
+  assert.equal((await f.receive()).state, "observed");
+  const c = canonicalImage({
+    messageId: "another",
+    eventId: "another",
+    chatId: "different-private",
+  });
+  f.reRoute({ audienceId: "private:different-private" });
+  assert.throws(() => f.capture(c), unavailable);
+});
+for (const targetId of ["owner", "missing-custom"])
+  test(`missing selected custom target cannot become ${targetId}`, async (t) => {
+    const f = await ownerFixture(t);
+    await f.mutate((s) => {
+      s.projects[0].defaultTarget = "missing-custom";
+    });
+    f.reRoute({ targetId });
+    assert.throws(() => f.capture(), unavailable);
+    assert.equal(f.catalog.stats().anchors, 0);
+  });
+test("custom target matching physical owner canonicalizes to owner just as Runtime does", async (t) => {
+  const f = await ownerFixture(t);
+  await f.mutate((s) => {
+    const p = s.projects[0];
+    p.targets = [
+      {
+        id: "owner-alias",
+        workspacePath: p.workspacePath,
+        worktreeId: p.worktreeId,
+        terminalHandle: p.terminalHandle,
+        harness: p.harness,
+      },
+    ];
+    p.defaultTarget = "owner-alias";
+  });
+  assert.equal((await f.receive()).state, "observed");
+});
+test("registered independent custom target remains exact and never aliases owner", async (t) => {
+  const f = await imageFixture(t);
+  await f.mutate((s) => {
+    s.projects[0].targets[0] = {
+      id: "target",
+      workspacePath: "/fixture/custom",
+      worktreeId: "custom-worktree",
+      terminalHandle: "custom-terminal",
+      harness: "codex",
+    };
+  });
+  assert.equal((await f.receive()).state, "observed");
+  f.reRoute({ targetId: "owner" });
+  assert.throws(
+    () =>
+      f.capture(
+        canonicalImage({ messageId: "new-custom", eventId: "new-custom" }),
+      ),
+    unavailable,
+  );
+});
+test("implicit owner still rejects wrong revision and invalid session identity", async (t) => {
+  const f = await ownerFixture(t);
+  for (const patch of [
+    { bindingRevision: 1 },
+    { bindingRevision: -1 },
+    { sessionGeneration: 0 },
+    { agentId: "" },
+    { sessionId: "" },
+  ]) {
+    const proof = f.routing.capture({
+      projectId: "p",
+      audienceId: "private:chat-private",
+      targetId: "owner",
+      bindingRevision: 0,
+      agentId: "agent",
+      sessionId: "session",
+      sessionGeneration: 1,
+      ...patch,
+    });
+    assert.throws(
+      () => f.capture(canonicalImage(), privateManifest(), proof),
+      unavailable,
+    );
+  }
+  assert.equal(f.catalog.stats().anchors, 0);
+});
+
+test("A1 connection accepts actual SDK-shaped options app identity without invented top-level fields", async (t) => {
+  const f = await imageFixture(t);
+  assert.equal(Object.hasOwn(f.connection, "appId"), false);
+  assert.equal(Object.hasOwn(f.connection, "brand"), false);
+  assert.equal(f.connection.options.appId, "app");
+  assert.equal((await f.receive()).state, "observed");
+});
+test("A1 connection defaults absent project brand to Feishu for the actual current connection", async (t) => {
+  const f = await ownerFixture(t);
+  await f.mutate((s) => {
+    delete s.projects[0].brand;
+  });
+  assert.equal(Object.hasOwn(f.store.snapshot().projects[0], "brand"), false);
+  const r = await f.receive();
+  assert.equal(r.state, "observed");
+  assert.equal((await f.observe(r.witness, r.row)).state, "observed");
+});
+for (const brand of ["lark", "unknown", "", null])
+  test(`A1 connection rejects unsupported project brand ${JSON.stringify(brand)}`, async (t) => {
+    const f = await imageFixture(t);
+    await f.mutate((s) => {
+      s.projects[0].brand = brand;
+    });
+    assert.throws(() => f.capture(), unavailable);
+    assert.equal(f.catalog.stats().anchors, 0);
+  });
+test("A1 connection rejects a wrong app option before reservation", async (t) => {
+  const f = await imageFixture(t);
+  f.replaceConnection("other-app");
+  assert.throws(() => f.capture(), unavailable);
+  assert.equal(f.catalog.stats().anchors, 0);
+});
+test("A1 connection options app change across await is absorbing even on same connection object", async (t) => {
+  const f = await imageFixture(t),
+    w = f.capture(),
+    row = await f.commit();
+  const same = f.connection,
+    pending = f.observe(w, row);
+  same.options.appId = "other-app";
+  await assert.rejects(pending, unavailable);
+  assert.equal(f.catalog.stats().assets, 0);
+  same.options.appId = "app";
+  assert.throws(() => f.capture(), unavailable);
+});
+test("A1 connection replacement keeps exact object fence with absent project brand", async (t) => {
+  const f = await imageFixture(t);
+  await f.mutate((s) => {
+    delete s.projects[0].brand;
+  });
+  const w = f.capture(),
+    row = await f.commit(),
+    pending = f.observe(w, row);
+  f.replaceConnection();
+  await assert.rejects(pending, unavailable);
+  assert.equal(f.catalog.stats().assets, 0);
+});

@@ -154,7 +154,8 @@ export async function imageFixture(t, { limits, faults } = {}) {
     sessionId: "session",
     sessionGeneration: 1,
   });
-  let connection = Object.freeze({ appId: "app", brand: "feishu" }),
+  // Match FeishuConnection: app identity lives in options, no top-level brand.
+  let connection = { options: { appId: "app" } },
     route = routing.capture();
   const catalogDirectory = join(directory, "media");
   let catalog, service;
@@ -184,6 +185,9 @@ export async function imageFixture(t, { limits, faults } = {}) {
     clock,
     get route() {
       return route;
+    },
+    get connection() {
+      return connection;
     },
     get catalog() {
       return catalog;
@@ -230,9 +234,9 @@ export async function imageFixture(t, { limits, faults } = {}) {
     mutate(fn) {
       return store.transact(fn);
     },
-    replaceConnection() {
+    replaceConnection(appId = "app") {
       const original = connection;
-      connection = Object.freeze({ appId: "app", brand: "feishu" });
+      connection = { options: { appId } };
       return () => {
         connection = original;
       };

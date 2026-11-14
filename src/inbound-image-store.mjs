@@ -167,6 +167,8 @@ export async function openInboundImageCatalog({
     ownerStat,
     key,
     closed = false,
+    sqlClosed = false,
+    ownerReleased = false,
     blocked = false,
     lastNow = -Infinity;
   const boot = randomBytes(32).toString("base64url");
@@ -576,14 +578,21 @@ export async function openInboundImageCatalog({
       return Object.freeze(counts());
     },
     close() {
-      if (closed) return;
-      // No active transport exists in A1. Close SQL before releasing its owner.
+      if (sqlClosed && ownerReleased) return;
+      // Fence business access immediately; unfinished cleanup remains retryable.
+      // SQL close and owner unlink are separate physical completion receipts.
+      closed = true;
       try {
-        faults?.("close");
-        db.close();
-        closed = true;
-        key.fill(0);
-        releaseOwner();
+        if (!sqlClosed) {
+          faults?.("close");
+          db.close();
+          sqlClosed = true;
+          key.fill(0);
+        }
+        if (!ownerReleased) {
+          releaseOwner();
+          ownerReleased = true;
+        }
       } catch {
         blocked = true;
         fail("STORAGE_UNAVAILABLE");

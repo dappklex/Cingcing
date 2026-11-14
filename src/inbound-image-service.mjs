@@ -109,6 +109,21 @@ export function createInboundImageService({
       );
     }
   }
+  // Match Runtime.selectedTarget/canonicalTargetId without importing Runtime.
+  // Missing/explicit owner is implicit; a missing custom selection never falls back.
+  function selectedTargetId(project, chatId) {
+    const selected = project.chatTargets?.[chatId] ?? project.defaultTarget;
+    if (!selected || selected === "owner") return "owner";
+    const target = Array.isArray(project.targets)
+      ? project.targets.find((item) => item?.id === selected)
+      : undefined;
+    if (!target) fail("SOURCE_UNAVAILABLE");
+    return ["terminalHandle", "workspacePath", "worktreeId", "harness"].every(
+      (key) => project[key] === target[key],
+    )
+      ? "owner"
+      : selected;
+  }
   function currentRoute(proof, project, canonical) {
     let route;
     try {
@@ -123,16 +138,14 @@ export function createInboundImageService({
         (k) => allowedId(route[k]),
       ) ||
       !Number.isSafeInteger(route.bindingRevision) ||
-      route.bindingRevision < 1 ||
+      route.bindingRevision < 0 ||
       !Number.isSafeInteger(route.sessionGeneration) ||
       route.sessionGeneration < 1 ||
       route.projectId !== project.id ||
-      route.bindingRevision !== project.bindingRevision ||
+      route.bindingRevision !== (project.bindingRevision ?? 0) ||
       route.audienceId !==
         `${canonical.chatType === "p2p" ? "private" : "group"}:${canonical.chatId}` ||
-      route.targetId !==
-        (project.chatTargets?.[canonical.chatId] ?? project.defaultTarget) ||
-      !project.targets?.some((t) => t.id === route.targetId)
+      route.targetId !== selectedTargetId(project, canonical.chatId)
     )
       fail("SOURCE_UNAVAILABLE");
     return Object.freeze(Object.fromEntries(fields.map((k) => [k, route[k]])));
@@ -143,6 +156,13 @@ export function createInboundImageService({
     } catch {
       fail("SOURCE_UNAVAILABLE");
     }
+  }
+  function effectiveBrand(project) {
+    // Runtime currently constructs the default Feishu SDK transport, not Lark.
+    // An omitted project brand is Feishu; no connection.brand property exists.
+    const brand = project.brand === undefined ? "feishu" : project.brand;
+    if (brand !== "feishu") fail("SOURCE_UNAVAILABLE");
+    return brand;
   }
   function authorized(p, c) {
     return (
@@ -162,8 +182,9 @@ export function createInboundImageService({
     if (
       !authorized(p, r.canonical) ||
       p.appId !== r.appId ||
-      p.brand !== r.brand ||
+      effectiveBrand(p) !== r.brand ||
       connectionFor(r.projectId) !== r.connection ||
+      r.connection.options?.appId !== p.appId ||
       stable(currentRoute(r.routingProof, p, r.canonical)) !== r.routeJson
     )
       fail("SOURCE_UNAVAILABLE");
@@ -195,7 +216,7 @@ export function createInboundImageService({
   }
   function expire(now) {
     for (const r of records.values())
-      if (!r.unavailable && now >= r.deadline) invalidate(r);
+      if (!r.observed && !r.unavailable && now >= r.deadline) invalidate(r);
   }
   function start() {
     const now = tick();
@@ -268,6 +289,7 @@ export function createInboundImageService({
       } catch {
         fail("SOURCE_UNAVAILABLE");
       }
+      const brand = effectiveBrand(p);
       const sourceKey = catalog.sourceKey(
         projectId,
         p.appId,
@@ -359,11 +381,7 @@ export function createInboundImageService({
       )
         fail("SOURCE_UNAVAILABLE");
       const connection = connectionFor(projectId);
-      if (
-        !connection ||
-        connection.appId !== p.appId ||
-        connection.brand !== p.brand
-      )
+      if (!connection || connection.options?.appId !== p.appId)
         fail("SOURCE_UNAVAILABLE");
       const deadline = now + catalog.limits.witnessTtlMs;
       const saved = catalog.reserveSource({
@@ -383,7 +401,7 @@ export function createInboundImageService({
         anchorId: saved.id,
         projectId,
         appId: p.appId,
-        brand: p.brand,
+        brand,
         projectProof,
         routingProof,
         routeJson,
@@ -395,6 +413,7 @@ export function createInboundImageService({
         connection,
         deadline,
         witness,
+        observed: false,
         unavailable: false,
       };
       records.set(sourceKey, r);
@@ -440,6 +459,9 @@ export function createInboundImageService({
         invalidate(r);
         fail("SOURCE_UNAVAILABLE");
       }
+      // Only a successfully validated observation leaves the pending deadline.
+      // Keep all authorization/source checks for later receipt queries and commits.
+      r.observed = true;
       return structuredClone(receipt);
     },
     async ensure() {
