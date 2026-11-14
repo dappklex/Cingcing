@@ -4,8 +4,154 @@ import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { fixture, deferred } from "./plugin-atomic-fixture.mjs";
 import { FeishuConnection } from "../../src/feishu.mjs";
+import { Worker } from "node:worker_threads";
 async function run({ base, kind }) {
   const f = await fixture(null, { base });
+  if (kind.startsWith("registration-invalid-")) {
+    const original = f.host.panels.handle,
+      issue = f.config.issueBootstrapProof;
+    let owner,
+      closing,
+      registrations = 0,
+      disposed = 0;
+    f.config.issueBootstrapProof = (value) => {
+      owner = value;
+      return issue(value);
+    };
+    f.host.panels.handle = function (...args) {
+      registrations++;
+      original.apply(this, args);
+      closing = owner.close();
+      switch (kind.slice("registration-invalid-".length)) {
+        case "missing":
+          return undefined;
+        case "async":
+          return Promise.reject(Error("FAKE-PRIVATE-REGISTRATION"));
+        case "bad-dispose":
+          return { dispose: true };
+        case "throw":
+          return {
+            dispose() {
+              disposed++;
+              throw Error("FAKE-PRIVATE-DISPOSAL");
+            },
+          };
+        case "nonvoid":
+          return {
+            dispose() {
+              disposed++;
+              return true;
+            },
+          };
+        case "rejected":
+          return {
+            dispose() {
+              disposed++;
+              return Promise.reject(Error("FAKE-PRIVATE-DISPOSAL"));
+            },
+          };
+      }
+    };
+    const handle = f.start(),
+      ready = await handle.ready.then(
+        () => "accepted",
+        () => "refused",
+      ),
+      close = await closing.then(
+        () => "released",
+        () => "retained",
+      );
+    return {
+      ok: true,
+      ready,
+      close,
+      registrations,
+      disposed,
+      ports: f.domain.ports,
+    };
+  }
+  if (kind.startsWith("context-invalid-")) {
+    const store = await f.seed();
+    await store.transact((s) => {
+      s.projects[0].status = "paused";
+    });
+    const result = deferred(),
+      entered = deferred(),
+      live = deferred(),
+      exited = deferred();
+    let worker,
+      exitObserved = false,
+      closeCalls = 0;
+    const handle = f.start({
+      contextFactory() {
+        worker = new Worker(
+          "const {parentPort}=require('node:worker_threads');setInterval(()=>{},1000);parentPort.postMessage('ready');",
+          { eval: true, env: {} },
+        );
+        worker.once("message", () => live.resolve());
+        worker.once("exit", () => {
+          exitObserved = true;
+          exited.resolve();
+        });
+        entered.resolve();
+        return result.promise;
+      },
+    });
+    const instance = await handle.ready;
+    await instance.recovery;
+    const starting = f.handlers.get("context-service")({
+      nodeExecutable: process.execPath,
+      projectIds: ["p"],
+    });
+    void starting.catch(() => {});
+    await entered.promise;
+    await live.promise;
+    const closing = handle.close().then(
+      () => "released",
+      () => "retained",
+    );
+    const value = kind.slice("context-invalid-".length);
+    result.resolve(
+      value === "undefined"
+        ? undefined
+        : value === "null"
+          ? null
+          : {
+              endpoint: "http://127.0.0.1:1",
+              control: value === "bad-control" ? null : async () => {},
+              close:
+                value === "bad-close"
+                  ? null
+                  : async () => {
+                      closeCalls++;
+                      if (value === "valid") {
+                        await worker.terminate();
+                        await exited.promise;
+                      }
+                      if (value === "unknown-close") return true;
+                    },
+            },
+    );
+    const request = await starting.then(
+        () => "accepted",
+        () => "refused",
+      ),
+      close = await closing,
+      exitAtClose = exitObserved,
+      threadIdAtClose = worker.threadId;
+    await worker.terminate();
+    await exited.promise;
+    return {
+      ok: true,
+      close,
+      request,
+      exitAtClose,
+      threadIdAtClose,
+      cleanupExited: exitObserved,
+      closeCalls,
+      ports: f.domain.ports,
+    };
+  }
   let thenCalls = 0;
   if (kind === "rpc-receipt" || kind === "rpc-consent") {
     const original = f.host.host.call;

@@ -88,7 +88,10 @@ export async function activatePlugin(host, options = {}) {
   return composePlugin(host, options, null);
 }
 async function composePlugin(host, options, atomic) {
-  if (!host.host.has("statusBar.update"))
+  if (atomic) atomic.assertAdmission();
+  const supportsStatusBar = host.host.has("statusBar.update");
+  if (atomic) atomic.assertAdmission();
+  if (!supportsStatusBar)
     throw new Error("Cingcing 需要 Orca 1.4.248 或更新版本。");
   const directory =
     options.stateDirectory ?? join(homedir(), ".local", "share", "cingcing");
@@ -140,6 +143,21 @@ async function composePlugin(host, options, atomic) {
     healthJob,
     healthDirty = false;
   const disposables = [];
+  const registerResource = (create) => {
+    if (!atomic) {
+      const resource = create();
+      disposables.push(resource);
+      return resource;
+    }
+    atomic.assertAdmission();
+    const { resource, disposable } = atomic.registration(create);
+    // stop() may have run synchronously inside the host registration. Retain
+    // its late return before checking admission again; it still needs disposal.
+    disposables.push(disposable);
+    if (closed) atomic.dispose(disposable);
+    atomic.assertAdmission();
+    return resource;
+  };
   const postChanged = () => {
     if (!atomic) return host.panels.post("changed", {});
     const result = atomic.run(() => host.panels.post("changed", {}));
@@ -296,6 +314,7 @@ async function composePlugin(host, options, atomic) {
     if (atomic) atomic.assertAdmission();
     if (atomic) atomic.stage("store-load");
     await store.load();
+    if (atomic) atomic.storeLoaded();
     if (atomic) atomic.assertAdmission();
     // Shared by read diagnostics; committed epochs survive authorization ABA.
     authority = createAuthorityTracker(store);
@@ -385,20 +404,27 @@ async function composePlugin(host, options, atomic) {
         startup,
       );
     });
+    if (atomic) atomic.assertAdmission();
     if (atomic) atomic.stage("routes");
-    const handle = (name, fn) =>
-      disposables.push(
-        host.panels.handle(name, (input) => {
-          if (closed) throw new Error("Cingcing 已关闭。");
-          return atomic
-            ? atomic.run(async () => {
-                const result = await fn(input);
-                atomic.assertAdmission();
-                return result;
-              })
-            : fn(input);
-        }),
+    const handle = (name, fn) => {
+      const panels = host.panels,
+        register = panels.handle;
+      return registerResource(() =>
+        Reflect.apply(register, panels, [
+          name,
+          (input) => {
+            if (closed) throw new Error("Cingcing 已关闭。");
+            return atomic
+              ? atomic.run(async () => {
+                  const result = await fn(input);
+                  atomic.assertAdmission();
+                  return result;
+                })
+              : fn(input);
+          },
+        ]),
       );
+    };
     const startContextNow = async (config) => {
       const { nodeExecutable, projectIds } = config;
       if (
@@ -422,14 +448,16 @@ async function composePlugin(host, options, atomic) {
       else await contextProcess?.close();
       contextProcess = null;
       try {
-        const service = await (
-          atomic
-            ? atomic.critical(options.contextFactory ?? startContextProcess)
-            : (options.contextFactory ?? startContextProcess)
-        )({
+        const args = {
           databasePath: join(directory, "conversations.sqlite"),
           nodeExecutable,
-        });
+        };
+        const service = await (atomic
+          ? atomic.startContext(
+              options.contextFactory ?? startContextProcess,
+              args,
+            )
+          : (options.contextFactory ?? startContextProcess)(args));
         if (closed) {
           if (atomic) await atomic.cleanup(service);
           else await service.close();
@@ -795,8 +823,9 @@ async function composePlugin(host, options, atomic) {
         reject(code);
       }
     });
-    const inbox = createInboxRecovery({ runtime, store, authority });
-    disposables.push(inbox);
+    const inbox = registerResource(() =>
+      createInboxRecovery({ runtime, store, authority }),
+    );
     handle("inspect-inbox", (input) => inbox.inspect(input));
     handle("inspect-legacy-inbox", (input) => inbox.inspectLegacy(input));
     handle("recover-inbox", (input) => inbox.recover(input));
@@ -979,14 +1008,20 @@ async function composePlugin(host, options, atomic) {
       await runtime.tick();
       return { ok: true };
     });
-    disposables.push(
-      host.commands.register("cingcing.check", () => {
-        if (closed) throw new Error("Cingcing 已关闭。");
-        return runtime.tick();
-      }),
+    const commands = host.commands,
+      registerCommand = commands.register;
+    registerResource(() =>
+      Reflect.apply(registerCommand, commands, [
+        "cingcing.check",
+        () => {
+          if (closed) throw new Error("Cingcing 已关闭。");
+          return runtime.tick();
+        },
+      ]),
     );
     // Register all handlers before starting external connections. Orca's worker
     // ready timeout is shorter than recovering multiple project bots.
+    if (atomic) atomic.assertAdmission();
     recovery = atomic ? atomic.run(() => recoverAll()) : recoverAll();
     function recoverAll() {
       return Promise.resolve()
@@ -1019,6 +1054,7 @@ async function composePlugin(host, options, atomic) {
           );
         });
     }
+    if (atomic) atomic.assertAdmission();
     timer = setInterval(() => {
       if (!closed)
         runtime
@@ -1035,6 +1071,7 @@ async function composePlugin(host, options, atomic) {
       void syncNative();
     }, 10000);
     nativeTimer.unref?.();
+    if (atomic) atomic.assertAdmission();
     return { runtime, store, recovery, close: release };
   } catch (error) {
     if (!atomic) await release();
@@ -1100,6 +1137,7 @@ export function createAtomicPlugin(host, config, options = {}) {
     credentials,
     scope,
     rawStore,
+    storeLoaded = false,
     authorityTracker,
     main,
     runtimeControl,
@@ -1258,6 +1296,9 @@ export function createAtomicPlugin(host, config, options = {}) {
         },
       });
     },
+    storeLoaded() {
+      storeLoaded = true;
+    },
     attachMain(control) {
       main = control;
     },
@@ -1295,6 +1336,98 @@ export function createAtomicPlugin(host, config, options = {}) {
     },
     close() {
       return owner.close();
+    },
+    registration(create) {
+      let resource;
+      try {
+        resource = create();
+        const descriptor =
+          resource &&
+          !types.isProxy(resource) &&
+          Object.getOwnPropertyDescriptor(resource, "dispose");
+        if (
+          !descriptor ||
+          !Object.hasOwn(descriptor, "value") ||
+          typeof descriptor.value !== "function" ||
+          types.isPromise(resource)
+        )
+          throw failure();
+        const dispose = descriptor.value;
+        return {
+          resource,
+          disposable: Object.freeze({
+            dispose: () => apply(dispose, resource, []),
+          }),
+        };
+      } catch {
+        if (types.isPromise(resource)) {
+          try {
+            void apply(then, resource, [() => {}, () => {}]);
+          } catch {}
+        }
+        // Once a host registration was attempted, a missing/unsupported return
+        // or a throw cannot attest that no resource was allocated.
+        fault = true;
+        owner.beginDrain();
+        throw failure();
+      }
+    },
+    startContext(factory, args) {
+      return run(
+        () =>
+          new Promise((yes, no) => {
+            try {
+              const pending = apply(factory, undefined, [args]);
+              void apply(then, pending, [
+                (raw) => {
+                  try {
+                    if (
+                      !raw ||
+                      types.isProxy(raw) ||
+                      Object.getPrototypeOf(raw) !== Object.prototype
+                    )
+                      throw failure();
+                    const fields = Object.fromEntries(
+                      ["endpoint", "control", "close"].map((key) => {
+                        const descriptor = Object.getOwnPropertyDescriptor(
+                          raw,
+                          key,
+                        );
+                        if (!descriptor || !Object.hasOwn(descriptor, "value"))
+                          throw failure();
+                        return [key, descriptor.value];
+                      }),
+                    );
+                    if (
+                      typeof fields.endpoint !== "string" ||
+                      !fields.endpoint ||
+                      fields.endpoint.length > 4096 ||
+                      typeof fields.control !== "function" ||
+                      typeof fields.close !== "function"
+                    )
+                      throw failure();
+                    // Validate inside the retained startup's FIRST native observer,
+                    // before either Promise assimilation or optional cleanup. Keep
+                    // exact methods, without forwarding a raw thenable service.
+                    yes(
+                      Object.freeze({
+                        endpoint: fields.endpoint,
+                        control: (...a) => apply(fields.control, raw, a),
+                        close: () => apply(fields.close, raw, []),
+                      }),
+                    );
+                  } catch {
+                    no(failure());
+                  }
+                },
+                () => no(failure()),
+              ]);
+            } catch {
+              no(failure());
+            }
+          }),
+        { critical: true, effect: true },
+      );
     },
     dispose(resource) {
       if (!resource) return;
@@ -1474,7 +1607,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       await (wsStopping ?? registry.stopAndConfirm());
     },
     async persistFinalFacts() {
-      if (rawStore) {
+      if (rawStore && storeLoaded) {
         await mutation.run(atomic, () =>
           rawStore.transact((s) => {
             if (s.worker)
@@ -1596,13 +1729,15 @@ export function createAtomicPlugin(host, config, options = {}) {
       // No Store load/business write/secret invocation before bootstrap admission.
       await run(() => journal.read());
       assertAdmission();
-      return run(() =>
+      const instance = await run(() =>
         composePlugin(
           host,
           { ...options, stateDirectory: config.domain.actualRoot },
           atomic,
         ),
       );
+      assertAdmission();
+      return instance;
     })
     .catch(async (error) => {
       if (types.isPromise(error)) {
@@ -1618,7 +1753,16 @@ export function createAtomicPlugin(host, config, options = {}) {
         throw Object.assign(new Error("Atomic namespace unavailable"), {
           code: "atomic_owner_busy",
         });
+      const cancelled = owner && !fault && (closed || requested);
       if (owner) await owner.close();
+      // Report a known startup cancellation only AFTER cleanup actually joined.
+      // Any unknown disposer/startup/close failure still rejects above and holds
+      // ownership; a caller cannot turn it into a cancellation certificate.
+      if (cancelled)
+        throw Object.assign(new Error("Atomic startup cancelled"), {
+          code: "atomic_startup_cancelled",
+          stage,
+        });
       throw failure();
     });
   void ready.catch(() => {});

@@ -122,7 +122,8 @@ Adding the final preservation assertion initially produced 23/24 because the
 test seed had not created settings before assigning dailyBudget; the fixture
 now initializes that complete metadata record. This was a test setup failure.
 
-Final serial verification (all commands exited 0):
+Original implementation verification before the main correction below (all
+commands exited 0; these passing tests did not cover the newly reviewed gaps):
 
 | Command                                                                                                                            | Result                                                                          | Log                                              |
 | ---------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ------------------------------------------------ |
@@ -137,6 +138,108 @@ deployment, real host credential call, customer state or remote API was used.
 
 Earlier Task4 281/282 and reviewer 42/43 initial owner_busy disclosures remain
 historical; this report does not turn those runs into all-green claims.
+
+## Main correction after independent review
+
+The independently reviewed Runtime/Lifecycle half is unchanged. The original
+three main probes were rerun against this worktree before correction, using
+only their fixture import redirected to the current checkout. They confirmed:
+
+- While initial Store.rename was held, close stopped admission but startup then
+  registered 22 routes, ready fulfilled, and close retained the Owner in error.
+- Synchronous first registration closing the genuine Owner was followed by 21
+  more registrations; none of the 22 returned resources had been disposed.
+- An admitted context factory returning undefined during close allowed listener
+  release with its actual synthetic Worker still alive.
+
+The private main composition now checks admission after initial-state persistence
+and every startup await, before/after registration, before recovery/timers, and
+before ready publication. Registration methods are captured before the final
+admission check, so a method getter closing the Owner cannot dispatch afterward.
+The synchronous startup capability callback is also bracketed by admission
+checks; final facts are only attempted for a Store whose load actually completed,
+so cancelling before any loaded writer does not fabricate a final transaction.
+An exact synchronous registration return must contain an own data `dispose`
+function; it is captured immediately and retained even when stop already ran
+inside the call. Its late return is disposed and joined. Missing/async/unsupported
+returns or failed/unknown disposal latch failure; they cannot attest no resource.
+Disposal still requires void or a native Promise fulfilled with void.
+
+Known startup cancellation rejects ready with `atomic_startup_cancelled` **only
+after** Owner.close actually succeeds; failure cannot be converted into that
+code or a release certificate. Pre-resource cancellation performs zero later
+registrations/host calls/model starts. The same constructor/legacy default and
+options remain, with no activation toggle or fallback.
+
+Context factory results are validated in the retained critical startup's first
+native Promise fulfillment observer. The supported result is a plain non-Proxy
+object with own data endpoint (nonempty string, at most 4096 characters), control
+and close functions. Captured methods are bound to that exact result and forwarded
+through a private wrapper, without assimilating a raw thenable result. Missing,
+null or malformed service results after an admitted factory attempt are unknown
+allocation outcomes, **not** the optional not-started cleanup case: they latch
+failure and retain the Owner. Supported cleanup must still return a native
+Promise fulfilled with void; unknown completion holds ownership. This is shape
+validation, not a new production context provenance/exit qualification API.
+
+Permanent tests include the real initial Store.rename barrier, synchronous panel
+and command reentry, lookup reentry, six unsupported registration/disposal cases,
+and actual isolated synthetic Worker context cases (undefined/null/bad-close/
+bad-control, valid awaited exit, unknown close). Invalid-return fixtures capture
+the live worker at Owner.close, then explicitly terminate and await **only their
+own Worker** for teardown. Independent port contenders prove owner retention;
+the fixtures never label a fake service as an actual production context process.
+
+Correction RED evidence: the first seven permanent cases recorded six failures
+and one existing bad-close pass, then kept the test process alive because the
+bugs retained owners; only that owned runner and test child were terminated.
+Those seven cases then passed 7/7. The additional lookup test failed 0/1 before
+capturing the method ahead of admission and passed 1/1 afterward. Explicit clean
+cancellation-code assertions failed 0/4 before the typed cancellation path and
+passed 4/4 afterward. Those targeted red/green runs had no initial owner_busy
+collision; the final larger run's collision is reported separately below.
+An added startup-capability callback case also failed before the early admission
+check (Owner incorrectly retained; only its own runner group was terminated) and
+passed 1/1 after it. Logs are
+`/tmp/cingcing-task6-correction-capability-{red,green}.log`.
+The six added registration/disposal contract cases were also checked against an
+untouched temporary `git archive 3ede745` snapshot with only current tests/fixture
+copied in: 0/6 as expected (ready incorrectly accepted). All six pass on corrected
+source, including in the final larger run. Baseline evidence is
+`/tmp/cingcing-task6-correction-registration-baseline-red.log`; the focused
+contract run passed 8/8 in `/tmp/cingcing-task6-correction-contracts.log`.
+
+Original probe outputs after correction (all three processes exited 0):
+
+- startup: ready cancelled, close released, zero late registrations/disposals;
+- registration: ready cancelled, close released, zero later calls, exactly one
+  returned resource disposed;
+- context empty: close retained with live Worker, followed by observed exit of
+  that fixture Worker during explicit teardown.
+
+Probe logs: `/tmp/cingcing-task6-correction-original/*.red.log` and `*.green.log`.
+Permanent red/green logs: `/tmp/cingcing-task6-correction-red.log`,
+`/tmp/cingcing-task6-correction-first-green.log`,
+`/tmp/cingcing-task6-correction-lookup-{red,green}.log`, and
+`/tmp/cingcing-task6-correction-cancel-code-{red,green}.log`.
+
+Final correction verification:
+
+- Integration command from Task6: **40/41**, with one initial
+  `atomic_owner_busy` before the synchronous-panel case reached registration;
+  `/tmp/cingcing-task6-correction-integration-final.log`, also preserved as
+  `/tmp/cingcing-task6-correction-integration-40of41-ownerbusy.log`.
+- That exact panel case was run once in isolation and passed 1/1;
+  `/tmp/cingcing-task6-correction-panel-isolated.log`. No occupant was killed,
+  alternate port selected, or full file repeated until green. An earlier
+  40-case run passed 40/40 before the last capability-callback case/guard was
+  added; the latest 41-case run is not described as all green.
+- Mandated serial legacy command, run afterward: 20/20;
+  `/tmp/cingcing-task6-correction-legacy-final.log`.
+- Prettier on the four changed files and `git diff --check` pass.
+
+No Runtime/Lifecycle, reviewed producer API, production loader or activation
+change is part of this correction. Existing limitations below remain gates.
 
 ## Remaining gates and limits
 
