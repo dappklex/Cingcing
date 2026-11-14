@@ -35,8 +35,15 @@ Owner/Journal/Credentials/AuthorityTracker/Store, node:test, existing esbuild.
   passed without trimming. Do not widen the reviewed generic credential API.
 - New callback timeout defaults to 60000ms, integer 5..60000, constructor-only.
   Existing start/disposal defaults and ranges, REST 20s and refresh limits remain.
-- Async observer completion requires native Promise raw fulfillment **void**,
-  checked in its first intrinsic observer. No thenable/raw-object assimilation.
+- Async observer completion requires a producer-owned **observable** native
+  Promise and raw fulfillment **void**, checked in its first intrinsic observer.
+  Creation-time rejection ownership is a producer obligation; native brand alone
+  is insufficient. No thenable/raw-object assimilation or generic promise repair.
+- Task4/5 normalizers (UNIMPLEMENTED) must create their private native promise,
+  pin its own non-writable/non-configurable constructor to a private frozen holder
+  with own Symbol.species=captured Promise, and preinstall a rejection observer
+  before invoking Runtime/callback/result code. Original Runtime/SDK rejection
+  ownership and observable handoff must be proved separately; wrapping is not proof.
 - Host→parent notifications and their boundary continuations enter the captured
   clean context before use.observe. Short withValue admissions alone do not clear
   inherited Credentials ALS; preserve its real nested-use refusal. The context is
@@ -201,7 +208,11 @@ receipt.then = (resolve) => {
 - [ ] Add synchronous throw/void, native reject/hidden then getter, custom
       thenable, raw object, observer-constructor getter reentry, close during callback
       invocation and microtask-before-ACK retirement. Required installed callbacks
-      must return native Promise<void>; absent optional observers are explicit absence.
+      must return producer-owned observable native Promise<void>; absent optional
+      observers are explicit absence. Shadowed then is supported by the intrinsic;
+      constructor/species installation failure fences/no ACK and retains unknown,
+      but cannot consume an already-unowned poisoned original. Keep the standalone
+      unsupported counterexample separate from supported-producer positive controls.
 - [ ] Enter the captured clean context on ALL asynchronous host→parent paths
       before observer invocation/continuation creation: Worker message/health/event/
       fault, error/exit/overflow, start/refresh/callback timers, native fulfillment/
@@ -230,7 +241,8 @@ node --test --test-concurrency=1 test/feishu-ws-async-host.test.mjs
 ```
 
 - [ ] Share a private core rather than copy the host. Charge exact seq/byte
-      records, validate/retain original native promises, and use captured intrinsics:
+      records, validate/retain original producer-owned observable native promises,
+      and use captured intrinsics (native-brand check is not observability proof):
 
 ```js
 // Inside a retained callback record, before any wrapper resolution:
@@ -245,7 +257,11 @@ apply(intrinsicThen, nativeResult, [
 
 The named helpers are private to the host core. `failCallback` fences once and
 disposes; `acknowledgeIfCurrent` never runs after timeout/dispose/retirement and
-cannot be called by routes. Guard nonvoid/thenable results also refuse/consume.
+cannot be called by routes. Guard nonvoid/thenable results refuse; native drains
+are best effort for trusted observable private ports. On intrinsic observer
+installation failure retain the unknown original; no retry-then/catch, caller
+promise mutation or global rejection handler. Producer ownership remains required,
+and physical WS disposal is never a parent-settlement receipt.
 
 - [ ] Invoke captured beforeStartPost after workerFactory and observer setup;
       recheck local state before initial credential post. Capture actual
@@ -296,10 +312,19 @@ node --test --test-concurrency=1 test/feishu-rest.test.mjs
       Timeout closes that dispatch state but not an already entered SDK operation.
       ownRequest registers the owned record BEFORE invocation, invokes the captured
       SDK function ONCE, then immediately observes its actual returned native Promise;
-      no SDK Promise exists to capture before the call. Sync throw, unsupported result
-      or unknown observation lifetime retains the documented failure/unknown record,
-      never a fabricated cleanup receipt. Test invocation count and pending lifetime
-      beyond the timeout, including each unsupported-return/throw branch.
+      no SDK Promise exists for the consumer to capture before the call. Separately
+      prove the actual SDK producer's creation-time rejection ownership and observable
+      private handoff; an owned job/consumer wrapper alone cannot supply it. Any new
+      private REST handoff is precreated with pinned constructor/species and a
+      rejection observer before SDK invocation, not a repair of its eventual original.
+      If not established, report that source-contract gap before wiring rather than claim
+      arbitrary poisoned SDK originals consumed. Sync throw, unsupported result or
+      observer-installation failure retains the documented failure/unknown record,
+      never a fabricated cleanup receipt, and a raw unowned rejection remains producer
+      responsibility. Keep a separate unknown original even if a private handoff
+      rejects; preserve actual known SDK result/error semantics without forced void.
+      Test invocation count/pending lifetime and preowned versus unowned poisoned
+      source controls beyond timeout, including unsupported-return/throw branches.
 - [ ] Preserve existing public operation code/message formatting, 20s wait,
       UUID and target semantics, media/file/document partial receipts, and quiet SDK
       configuration. Do not add any SDK retry wrapper or alter SDK retry settings.
@@ -352,6 +377,14 @@ node --test --test-concurrency=1 test/feishu-isolated.test.mjs
       Client, arbitrary property traversal or prototype method enumeration. The
       read facade requires the exact still-live private call context; delayed/direct
       get/list without it refuses before dispatch.
+- [ ] Before invoking any Runtime callback, create the actual private normalizer
+      native promise, pin own constructor non-writable/non-configurable to a private
+      frozen holder with own Symbol.species=captured native Promise, and preinstall
+      its rejection observer at controlled creation. This is unimplemented Task4
+      work, not fulfilled by Task2 fixture helpers. Do not mutate caller promises or
+      add a public repair API. Prove original Runtime/SDK producer ownership at
+      creation and observable handoff separately; otherwise refuse and retain an
+      unknown source record even after the private wrapper rejects.
 - [ ] Enter the clean context before use.observe and normalize captured Runtime
       results there. Message requires a native Promise; in its FIRST intrinsic
       fulfillment observer, own-data status received/duplicate/ignored → private void;
@@ -434,15 +467,19 @@ node --test --test-concurrency=1 test/plugin-isolated-adapter.test.mjs
       start and beforeStartPost stay synchronous INSIDE withValue, never enter the
       clean callback context. Awaiting readiness outside the queue is necessary but
       insufficient: Worker/MessagePort created there still inherit credential ALS.
-- [ ] Main request bridge registers the original SDK job before invoking it.
-      Short withValue admission invokes it and returns void immediately,
+- [ ] Main request bridge registers the original SDK job and creates/owns any
+      protected private handoff promise before invoking the SDK. Short withValue
+      admission invokes it and returns void immediately,
       then metadata completion and HTTP completion remain distinct. If post-admission
       checks refuse, do not discard a later real receipt from an already entered
       request; no second invocation follows. Queue/timeout before invocation refuses
       with zero SDK calls. No filesystem Journal transaction spans HTTP await.
       Unsupported return/observer failure after actual SDK invocation retains an
-      unknown request and blocks Owner release, rather than resolving a fake void;
-      test a real pending native request and an unsupported fake SDK return separately.
+      unknown request and blocks Owner release, rather than resolving a fake void.
+      SDK source creation-time rejection ownership/observable handoff must be proven
+      independently of Main's job or private wrapper; an unowned poisoned source is
+      unsupported, not repaired by later observation. Test a real pending observable
+      request, preowned poisoned source and unsupported fake SDK return separately.
 - [ ] Add the real queue-cycle AND inherited-ALS controls with actual Runtime,
       actual Credentials/Store/Tracker/Owner and actual Worker/fake SDK (not mocked
       Runtime callbacks or fake verify): emit an early canonical message waiting
@@ -458,8 +495,14 @@ node --test --test-concurrency=1 test/plugin-isolated-adapter.test.mjs
       each short-admission boundary still prevents a late initial credential post.
 - [ ] Main observe bridge owns the full promise before verify's first await,
       verifies then guards before captured callback, and lets normalization produce
-      only native void. Supply original captured Runtime functions, not current
-      generic run wrappers: normalization must inspect the raw native fulfillment
+      only native void. Wire and test the actual Task4 protected private normalizer:
+      own rejection and pin constructor/species before Runtime invocation, with no
+      await/resolve assimilation before the source raw check. Actual original
+      Runtime/SDK producers must satisfy ownership and observability too; do not
+      count fixture preownership or wrapper rejection as a production/source receipt.
+      Observer-installation failure preserves separate unknown source ownership and
+      blocks Owner release despite WS exit; no global rejection-handler substitute.
+      Supply original captured Runtime functions, not current generic run wrappers: normalization must inspect the raw native fulfillment
       before any owner-job resolver sees it. Test the mutable receipt through this
       real main→adapter path, not just the host in isolation.
       Add actual Runtime prepublication onHealth/onError synchronous-undefined

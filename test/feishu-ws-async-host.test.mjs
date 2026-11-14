@@ -19,6 +19,90 @@ const deferred = () => {
   });
   return { promise, resolve, reject };
 };
+// Fixture-only producer, not the unimplemented Task4/5 production normalizer.
+// Own rejection at controlled creation, before callback/result code can run.
+const fixturePromise = Promise,
+  fixtureThen = Promise.prototype.then,
+  fixtureApply = Reflect.apply;
+function fixtureOwnedPromise() {
+  let resolve,
+    reject,
+    rejected = 0;
+  const promise = new fixturePromise((yes, no) => {
+    resolve = yes;
+    reject = no;
+  });
+  const holder = Object.freeze(
+    Object.defineProperty(Object.create(null), Symbol.species, {
+      value: fixturePromise,
+    }),
+  );
+  Object.defineProperty(promise, "constructor", {
+    value: holder,
+    writable: false,
+    configurable: false,
+  });
+  fixtureApply(fixtureThen, promise, [
+    () => {},
+    () => {
+      rejected++;
+    },
+  ]);
+  return { promise, holder, resolve, reject, rejected: () => rejected };
+}
+async function ownershipChild(preowned) {
+  const hostUrl = new URL("../src/feishu-ws-host.mjs", import.meta.url).href;
+  const workerUrl = new URL("fixtures/feishu-ws-isolated.mjs", import.meta.url)
+    .href;
+  const source = `
+    import {Worker} from 'node:worker_threads';
+    import {AsyncResource} from 'node:async_hooks';
+    import {createFeishuWsAsyncHost} from '${hostUrl}';
+    const P=Promise, then=P.prototype.then, apply=Reflect.apply;
+    const resource=new AsyncResource('producer-contract-clean'), run=AsyncResource.prototype.runInAsyncScope;
+    const gate=new Int32Array(new SharedArrayBuffer(64));
+    let worker, notify, producerRejected=0, constructorReads=0;
+    const fault=new P(r=>notify=r);
+    const host=createFeishuWsAsyncHost({runId:'producer-contract',generation:1,
+      enterParentCallback:fn=>apply(run,resource,[fn]),beforeStartPost(){},beforeAcknowledge(){},
+      startTimeoutMs:2000,disposalTimeoutMs:100,
+      onHealth:()=>P.resolve(),
+      onFault(value){console.log(JSON.stringify({notice:value.code}));notify();return P.resolve();},
+      onEvent(){
+        const original=P.reject(new Error('UNOWNED_PRODUCER_REJECTION_SENTINEL'));
+        if (${preowned}) apply(then,original,[()=>{},()=>{producerRejected++;}]);
+        Object.defineProperty(original,'constructor',{configurable:false,get(){constructorReads++;throw Error('POISONED_CONSTRUCTOR_SENTINEL');}});
+        return original;
+      },
+      workerFactory(entry,opts){worker=new Worker(new URL('${workerUrl}'),{...opts,workerData:{scenario:'held-event',gate:gate.buffer}});return worker;}
+    });
+    try {
+      await host.start({appId:'fake-app',appSecret:'FAKE_SECRET_ONLY_IPC',botId:'fake-bot'});
+      Atomics.store(gate,0,1);Atomics.notify(gate,0);await fault;
+      const proof=await host.dispose();
+      await new P(r=>setImmediate(r));await new P(r=>setImmediate(r));
+      console.log(JSON.stringify({eventAcks:Atomics.load(gate,4),fault:host.getHealthSnapshot().faultCode,
+        sdkState:host.getHealthSnapshot().sdkState,producerRejected,constructorReads,threadId:worker.threadId,proof}));
+    } finally {await worker?.terminate();resource.emitDestroy();}
+  `;
+  try {
+    const r = await promisify(execFile)(
+      process.execPath,
+      [
+        "--unhandled-rejections=strict",
+        "--input-type=module",
+        "--eval",
+        source,
+      ],
+      { env: {}, timeout: 5000, maxBuffer: 65536 },
+    );
+    return { exitCode: 0, ...r };
+  } catch (e) {
+    if (e.code !== 1) throw e;
+    return { exitCode: e.code, stdout: e.stdout, stderr: e.stderr };
+  }
+}
+
 const tick = () => new Promise((r) => setImmediate(r));
 async function until(check) {
   const deadline = Date.now() + 4000;
@@ -771,4 +855,107 @@ test("initial secret and exact ACK use captured native post without Worker prope
   assert.equal(Atomics.load(f.gate, 5), 1);
   assert.equal((await f.host.dispose()).state, "disposed");
   assert.equal(reads, 0);
+});
+
+test("producer contract: unsupported unowned poisoned native rejects in the standalone child", async () => {
+  // Counterexample to the old guarantee, not a supported-host success. No
+  // parent/child global unhandled listener swallows it: Node must exit1.
+  const result = await ownershipChild(false);
+  assert.equal(result.exitCode, 1);
+  assert.match(result.stderr, /UNOWNED_PRODUCER_REJECTION_SENTINEL/);
+  assert.match(result.stdout, /"notice":"callback_failed"/);
+});
+test("producer contract: preowned then-poisoned source refuses with no new unhandled or ACK", async () => {
+  const result = await ownershipChild(true);
+  assert.equal(result.exitCode, 0);
+  assert.equal(result.stderr, "");
+  const lines = result.stdout
+    .trim()
+    .split("\n")
+    .map((s) => JSON.parse(s));
+  assert.deepEqual(lines[0], { notice: "callback_failed" });
+  const last = lines.at(-1);
+  assert.equal(last.fault, "callback_failed");
+  assert.equal(last.eventAcks, 0);
+  assert.equal(last.producerRejected, 1);
+  assert.equal(last.constructorReads, 1);
+  assert.equal(last.sdkState, "connected");
+  assert.equal(last.proof.state, "disposed");
+  assert.equal(last.proof.grade, "isolated_worker_terminated");
+  assert.equal(last.proof.exitObserved, true);
+  assert.equal(last.proof.terminationConfirmed, true);
+  assert.equal(last.threadId, -1);
+  // These are WS physical facts only. The unchanged source branch retains its
+  // unknown original record when observer installation fails; no inspection API
+  // or fabricated parent-settlement field is introduced for this regression.
+});
+test("producer contract: fixture-owned void stays observable after constructor/species mutation attempts", async (t) => {
+  const owned = fixtureOwnedPromise();
+  let invoked = 0,
+    poisonReads = 0;
+  const f = await fixture(t, {
+    onEvent() {
+      invoked++;
+      assert.equal(Reflect.set(owned.promise, "constructor", {}), false);
+      assert.equal(
+        Reflect.defineProperty(owned.promise, "constructor", {
+          get() {
+            poisonReads++;
+            throw Error("PRIVATE");
+          },
+        }),
+        false,
+      );
+      assert.equal(
+        Reflect.set(
+          owned.holder,
+          Symbol.species,
+          class {
+            constructor() {
+              throw Error("PRIVATE");
+            }
+          },
+        ),
+        false,
+      );
+      return owned.promise;
+    },
+  });
+  await f.start();
+  f.release();
+  await f.event;
+  assert.equal(f.eventAckCount(), 0);
+  owned.resolve();
+  await until(() => f.eventAckCount() === 1);
+  assert.equal(invoked, 1);
+  assert.equal(poisonReads, 0);
+  assert.equal(owned.rejected(), 0);
+});
+test("producer contract: fixture-owned reject has source ownership and fixed consumer refusal", async (t) => {
+  const owned = fixtureOwnedPromise(),
+    f = await fixture(t, { onEvent: () => owned.promise });
+  await f.start();
+  f.release();
+  await f.event;
+  owned.reject(Error("OWNED_SYNTHETIC_REJECTION"));
+  assert.equal((await f.fault).code, "callback_failed");
+  await f.host.dispose();
+  assert.equal(owned.rejected(), 1);
+  assert.equal(f.eventAckCount(), 0);
+});
+test("producer contract: fixture-owned mutable nonvoid cannot resolve to void", async (t) => {
+  const owned = fixtureOwnedPromise(),
+    receipt = {};
+  let thenCalls = 0;
+  owned.resolve(receipt);
+  receipt.then = (resolve) => {
+    thenCalls++;
+    resolve();
+  };
+  const f = await fixture(t, { onEvent: () => owned.promise });
+  await f.start();
+  f.release();
+  assert.equal((await f.fault).code, "callback_failed");
+  assert.equal(thenCalls, 0);
+  assert.equal(f.eventAckCount(), 0);
 });
