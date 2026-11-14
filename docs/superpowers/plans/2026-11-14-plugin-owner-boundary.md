@@ -125,6 +125,8 @@ claimFeishuWsHostForRegistry(host, registryIdentity): CapturedHost
 // disposes; this grants no new start authority. track must refuse after drain.
 // not_started is acceptable ONLY after captured dispose fulfills and permanently
 // fences startup; its unconfirmed grade never becomes actual worker-exit proof.
+// A start-admitted factory failure/empty/false facade without a real owned handle
+// remains cleanup_unconfirmed; it is not evidence that no allocation occurred.
 ```
 
 `authority` is the existing shared `createAuthorityTracker(store)`, with unchanged

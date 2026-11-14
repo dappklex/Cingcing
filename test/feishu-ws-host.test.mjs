@@ -490,3 +490,25 @@ test("captured not_started disposal permanently fences startup without invented 
   assert.equal(spawns, 0);
   assert.deepEqual(captured.getDisposalEvidence(), proof);
 });
+
+for (const kind of ["false-facade", "empty", "throw"])
+  test(`start-admitted ${kind} factory cannot claim never-started cleanup`, async () => {
+    const claim = await claimHost();
+    const host = createFeishuWsHost({
+      runId: "unconfirmed-factory",
+      generation: 1,
+      workerFactory() {
+        if (kind === "throw") throw Error("PRIVATE");
+        if (kind === "empty") return undefined;
+        return { terminate: () => Promise.resolve(0) };
+      },
+    });
+    const captured = claim(host, {});
+    await assert.rejects(host.start(start), { code: "host_unavailable" });
+    const proof = await captured.dispose();
+    assert.equal(proof.state, "cleanup_unconfirmed");
+    assert.equal(proof.grade, "unconfirmed");
+    assert.equal(proof.exitObserved, false);
+    assert.equal(proof.terminationConfirmed, false);
+    await assert.rejects(host.start(start), { code: "already_started" });
+  });

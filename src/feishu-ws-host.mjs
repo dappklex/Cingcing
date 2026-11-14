@@ -172,7 +172,7 @@ export function createFeishuWsHost(options) {
   };
   const evidence = () => ({
     state:
-      !worker && !ownershipUnknown
+      !worker && !ownershipUnknown && !used
         ? "not_started"
         : exitObserved && terminationConfirmed
           ? "disposed"
