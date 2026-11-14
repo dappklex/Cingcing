@@ -129,6 +129,11 @@ an error after replacement or a lost response may leave changed visible state.
 Readback establishes only a momentary value, with neither causality nor absence
 of an older delayed write.
 
+This fulfilled-set conclusion must not be generalized to delete. Q5.delete can
+return without removing an entry when read() returns null, while the adapter
+still reports success. A fulfilled delete therefore does not by itself prove
+that the physical entry was removed. No deletion or deletion probe was performed.
+
 Q5.get returns a decrypted present string or null; this is not key history or a
 lease. In particular Q5.read starts with an empty vault object and also returns
 that object for oversized files, malformed JSON/schema and some read failures;
