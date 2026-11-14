@@ -103,9 +103,11 @@ successful void. A shadowed throwing `then` property remains supported by the
 intrinsic observer. Unsupported custom thenables are not adopted as success.
 Fixed errors contain no raw event, SDK error, URL or credential.
 
-**Shared WS/REST producer-ownership contract:** the trusted Runtime/callback/SDK
-producer owns rejection at controlled promise creation, before callback/result
-code can poison metadata, and hands off a private observable native promise.
+**Shared WS/REST producer-ownership contract:** module-created private handoffs
+own rejection at controlled promise creation, before callback/result code can
+poison metadata. Original Runtime/SDK sources require a separately qualified
+observable handoff, using preinstalled ownership or the narrow controlled interval
+below; native brand alone proves neither route.
 Job registration/reference retention and native-brand detection do not install a
 rejection observer. `Promise.prototype.then` still performs SpeciesConstructor:
 a throwing constructor/species can fail **before** its handlers are installed.
@@ -124,6 +126,26 @@ handoff are separate prerequisites; a consumer-created wrapper alone proves
 neither. If the actual producer guarantee is unavailable, that integration stays
 unavailable rather than accepting a Boolean/DTO assertion of ownership.
 
+**Explicit contract refinement after the pinned SDK audit:** an original source
+may instead qualify a closed synchronous creation-to-first-observer interval.
+Before invocation, register and retain the real operation. The exact trusted
+producer must return its ordinary native Promise without an untrusted escape,
+callback, metadata mutation or microtask checkpoint before the captured intrinsic
+raw fulfillment/rejection observer is installed. Synchronous rejection is allowed
+if observation installs on that same stack before any unhandled-rejection
+checkpoint. This is not literal preinstallation at creation and must not be
+reported as such. Unknown observation still retains the original and refuses.
+
+This alternative requires pinned producer/configuration source evidence and
+actual-source tests with controlled HTTP, including cache hit/miss, early errors,
+uploads and pending work. It assumes trusted host intrinsics/instrumentation and
+no outside mutation of shared SDK/cache/HTTP hooks; arbitrary injected producers,
+custom hooks or hostile same-process code are not covered. Actual bundle selection
+and Main/Runtime ownership remain separate gates. The [source audit](../reports/2026-11-15-feishu-sdk-promise-handoff-audit.md)
+supports testing this route but does not qualify it. New module-created wrappers
+and normalizers still require pinned constructor/species and preinstalled rejection
+ownership before any producer invocation; the alternative does not relax that rule.
+
 On fulfillment, call captured `beforeAcknowledge`, recheck local fence/pending
 identity after that trusted callback, and post only the exact sequence ACK through
 the captured Worker postMessage intrinsic. No await, callback-capable property
@@ -141,8 +163,10 @@ notification is admitted; its own asynchronous parent work is also retained.
 Clear owned callback/start/refresh timers on their terminal paths and on dispose;
 clearing a timer never drops the original pending callback's ownership.
 
-`dispose()` continues to describe WS physical cleanup only. Its proof still
-requires actual exit AND terminate-promise fulfillment. It must not wait for a
+`dispose()` continues to describe WS physical cleanup only. After actual start
+admission its proof requires actual exit AND terminate-promise fulfillment. A
+distinct same-factory known-unused proof is allowed as specified below; it is not
+termination evidence. It must not wait for a
 parent callback that is queued behind the Runtime operation awaiting close; that
 would deadlock. Owner's separate parent-job drain joins those callback promises.
 Worker termination cannot settle parent Store, REST, host, Agent or model work.
@@ -167,8 +191,8 @@ app/credential and derive botId only from that identity result.
 A constructor-only `ownRequest(invoke)` port registers an owned request record
 **before calling the SDK**, invokes it exactly once, then immediately observes
 the actual returned native Promise, independently of the existing timeout race.
-The SDK producer must separately satisfy the shared creation-time rejection
-ownership and observable-handoff contract above; a registered request job and an
+The SDK producer must separately satisfy the shared observable-source contract
+above, through preinstalled ownership or a qualified controlled interval; a registered request job and an
 immediately attempted intrinsic observer cannot repair an already-poisoned SDK
 original. Task3 must establish that actual producer contract or report it as a
 blocked integration, not assert it from brand/fixtures. Any new private REST
@@ -403,8 +427,8 @@ at controlled creation, after pinning and before callback/result code. This
 protects only the newly created private promise; it is not mutation/repair of a
 caller original or a new public API/serialized ownership flag.
 
-Actual Runtime/SDK source promises must **also** have proven creation-time
-rejection ownership and observable handoff. Inspect source raw fulfillment in the
+Actual Runtime/SDK source promises must **also** have proven rejection ownership
+and observable handoff under one of the two original-source routes above. Inspect source raw fulfillment in the
 first intrinsic observer, without await/Promise.resolve assimilation; if source
 observer installation fails, reject/fence the private handoff but retain a
 separate unknown source record. Wrapper settlement is not source settlement or
@@ -474,6 +498,12 @@ can coexist with queued/uncertain downstream work: its flow ACK is not task succ
 be retried in this instance. `close()` fences synchronously and requests real
 host disposal; native Promise<void> is fulfilled only after the actual host's
 captured disposal evidence satisfies exit AND termination for this identity.
+The distinct exception is the actual same-host known-unused state accepted by the
+registry: both returned/current captured proofs match the private identity and
+have `state:not_started`, `grade:unconfirmed`, both exit/termination flags false
+and exitCode null. The host establishes no Worker, no unknown factory and no start
+admission; absent handle, local connect flags or a caller DTO are not substitutes.
+Every start-admitted or unknown factory still needs real termination proof.
 It does not claim parent callback/REST drain. Main independently reads that real
 host evidence before releasing its private lease, retaining a pending connect's
 lease until its own connect job settles. Never decode a fake proof from close's

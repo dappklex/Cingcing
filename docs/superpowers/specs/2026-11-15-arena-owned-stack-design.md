@@ -1,6 +1,6 @@
 # Arena-owned execution stack: conditional resource-domain design
 
-**Status: synthetic stack mechanics reviewed on the reported host; this platform-trust revision is PROPOSED for root independent review, with no codec assigned.** The [stack qualification report](../reports/2026-11-15-arena-owned-stack-qualification.md) records sources f622d20+0838335 / rootbb5438c+d5df1e6, actual placement/guard/join controls on macOS27.0 build26A428 arm64. This is not all-baseline or codec closure. Canonical allocator acceptance is a separate fact (root3739da6+c446d93 / d64af66); neither fact grants execution here. The original [qualification plan](../plans/2026-11-15-arena-owned-stack-qualification.md) and all old evidence remain unchanged; no thread/tool/measurement was run for this revision.
+**Status: synthetic stack mechanics reviewed on the reported host; this platform-trust revision is independently reviewed and accepted by root, with no codec native execution assigned.** The [stack qualification report](../reports/2026-11-15-arena-owned-stack-qualification.md) records sources f622d20+0838335 / rootbb5438c+d5df1e6, actual placement/guard/join controls on macOS27.0 build26A428 arm64. This is not all-baseline or codec closure. Canonical allocator acceptance is a separate fact (root3739da6+c446d93 / d64af66); neither fact grants execution here. The original [qualification plan](../plans/2026-11-15-arena-owned-stack-qualification.md) and all old evidence remain unchanged; no thread/tool/measurement was run for this revision.
 
 ## Decision and boundary
 

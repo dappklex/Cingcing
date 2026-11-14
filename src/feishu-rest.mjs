@@ -226,7 +226,7 @@ function ownData(value, key) {
 }
 function sdkError(operation, error) {
   // A thrown promise is an unsupported SDK/port return contract. Its producer
-  // must own rejection from creation; do not retry observation, mutate arbitrary
+  // must own rejection under the qualified source contract; do not retry observation, mutate arbitrary
   // originals or claim generic consumption when intrinsic observation can fail.
   if (safeErrors.has(error)) return error;
   if (
@@ -382,8 +382,8 @@ export class FeishuRestClient {
         observation.reject(safe);
         throw safe;
       }
-      // Trusted SDK producers retain rejection ownership from creation and
-      // hand off an OBSERVABLE native promise. Brand alone does not establish
+      // Trusted SDK producers supply a qualified OBSERVABLE native handoff,
+      // with preownership or a proved closed same-stack interval. Brand does not establish
       // that: a poisoned/unobservable original refuses with unknown lifetime.
       try {
         void apply(intrinsicThen, result, [
@@ -414,7 +414,7 @@ export class FeishuRestClient {
           }
           try {
             // The trusted port owns a record BEFORE invoke and retains rejection
-            // ownership at creation for its own OBSERVABLE native result. Unknown
+            // ownership for its own OBSERVABLE native result. Unknown
             // I/O/handoff is retained, never converted into cleanup or a retry.
             const result = this.#ownRequest
               ? this.#ownRequest(invoke)

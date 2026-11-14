@@ -1,6 +1,6 @@
 # Native image platform trust boundary — proposed contract revision
 
-**Status: root-chosen engineering direction, PROPOSED for independent root review. No codec Task1 is assigned.** This deliberately lowers the proof requirement for hidden platform internals, not a finding that the old all-platform baseline gate passed. The268435456-byte project/codec work budget, charged8388608-byte worker stack and all functional/disposal gates stay unchanged. No codec source/capsule, build, native execution or measurement occurred.
+**Status: independently reviewed and accepted by root. Only the separately assigned PNG source/static Task1A subphase is authorized; no helper/codec native execution is assigned.** This deliberately lowers the proof requirement for hidden platform internals, not a finding that the old all-platform baseline gate passed. The268435456-byte project/codec work budget, charged8388608-byte worker stack and all functional/disposal gates stay unchanged. No codec source/capsule, build, native execution or measurement occurred.
 
 ## Decision, prior evidence and scope
 
@@ -51,3 +51,9 @@ No alternative host, manual scratch migration, OS sandbox/cloud, profile/codesig
 Only memory contract, stack design, PNG plan, JPEG plan and this report are harmonized. Normal merge d64af66 took the reviewed acceptance append; its conflict was only that append, not a historical evidence rewrite. Old stack/arena/AS reports/sources/controllers/tests and production files stay unchanged relative to reviewed root.
 
 Checks: static repository reads, local link/anchor/hash/scope/diff/format validation only. No new C compiler/native/tool inspection, SDK/API/network call, source acquisition, test/experiment/baseline measurement, current-data/credential/model/Electron/profile/build/deployment. Root independent review is required before Task1 assignment; no PNG/JPEG follow-on here.
+
+## Root review and limited follow-up
+
+Root accepted this explicit contract revision after independent review of all five documents; source proposal `2f78935` is merged as `73251e0`. This is a changed platform trust requirement, not evidence that the prior universal quantitative baseline obligation passed. Work budgets, functional correctness and actual disposal obligations remain unchanged.
+
+Only PNG Task1A is assigned next: pinned source/config/callback capsule, actual project storage inventory, static-only compilation/link/stack evidence and Node capsule tests. No candidate helper or codec may execute until that actual capsule receives independent root review and a further explicit assignment. Full callback probes, framing, decoding, JPEG work and production activation remain unassigned.
