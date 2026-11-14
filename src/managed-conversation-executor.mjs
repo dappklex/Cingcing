@@ -89,7 +89,8 @@ export function createManagedConversationExecutor(options) {
     ledger = store.ownedSessions({ runtimeOwner });
   const sessions = new Map(),
     queues = new Map(),
-    touched = new Set();
+    touched = new Set(),
+    locallyDisabled = new Set();
   let closed = false,
     closing;
   const db = (fn) => {
@@ -102,7 +103,8 @@ export function createManagedConversationExecutor(options) {
   const enrollment = (enrollmentId) =>
     db(() => admin.getEnrollment({ enrollmentId }));
   const authorize = (e, d) => {
-    if (closed) throw error("enrollment_disabled");
+    if (closed || locallyDisabled.has(e.enrollmentId))
+      throw error("enrollment_disabled");
     const current = e.enrollmentId
       ? enrollment(e.enrollmentId)
       : { state: "enabled" };
@@ -165,43 +167,81 @@ export function createManagedConversationExecutor(options) {
         admin.blockDispatch({ dispatchId: ctx.d.dispatchId, code });
       } catch {}
   };
-  const cleanup = (s) =>
-    (s.cleanup ??= (async () => {
-      s.fenced = true;
-      clearTimeout(s.timer);
-      try {
-        s.context?.unsubscribe?.();
-      } catch {
-        /* The callback fence is already closed. */
-      }
-      s.halt.resolve();
+  const fence = (s) => {
+    s.fenced = true;
+    clearTimeout(s.timer);
+    try {
+      s.context?.unsubscribe?.();
+    } catch {
+      /* The local gate is closed. */
+    }
+    s.halt.resolve();
+  };
+  const cleanup = (s) => {
+    if (s.cleanup) return s.cleanup;
+    fence(s);
+    s.cleanup = (async () => {
+      let failure;
       try {
         revoke(s);
-        if (s.opening && !s.handle) s.handle = await s.opening;
-        if (s.handle) await s.handle.close();
-        const receipt = s.registry.assertStopped();
-        if (s.proof)
+      } catch {
+        failure = "provider_unavailable";
+      }
+      // Open rejection is not physical-stop evidence, in either direction.
+      if (s.opening && !s.handle) {
+        try {
+          s.handle = await s.opening;
+        } catch {
+          /* Still consult the registry. */
+        }
+      }
+      if (s.handle) {
+        try {
+          await s.handle.close();
+        } catch {
+          /* Registry is the stop authority. */
+        }
+      }
+      let receipt;
+      try {
+        receipt = s.registry.assertStopped();
+      } catch {
+        failure ??= "close_unconfirmed";
+      }
+      // Even confirmed exit cannot release ownership without a durable stop gate.
+      if (s.persistenceBlocked) failure = "store_unavailable";
+      if (!failure) {
+        try {
+          if (s.proof && !s.sessionStopped) {
+            db(() =>
+              ledger.confirmStopped(s.scope, s.proof, {
+                providerSessionId: s.threadId,
+                ...receipt,
+              }),
+            );
+            s.sessionStopped = true;
+          }
           db(() =>
-            ledger.confirmStopped(s.scope, s.proof, {
-              providerSessionId: s.threadId,
-              ...receipt,
+            admin.releaseLaunch({
+              launchId: s.launchId,
+              receiptId: receipt.receiptId,
             }),
           );
-        db(() =>
-          admin.releaseLaunch({
-            launchId: s.launchId,
-            receiptId: receipt.receiptId,
-          }),
-        );
-        sessions.delete(s.enrollmentId);
-        return { state: "stopped" };
-      } catch {
-        try {
-          admin.markOrphan({ launchId: s.launchId, code: "close_unconfirmed" });
-        } catch {}
-        return { state: "orphaned", code: "close_unconfirmed" };
+          sessions.delete(s.enrollmentId);
+          return { state: "stopped" };
+        } catch {
+          failure = "store_unavailable";
+        }
       }
-    })());
+      try {
+        admin.markOrphan({ launchId: s.launchId, code: failure });
+      } catch {}
+      return { state: "orphaned", code: failure };
+    })().finally(() => {
+      s.cleanup = undefined;
+    });
+    return s.cleanup;
+  };
   const status = ({ dispatchId }) => {
     const d = db(() => admin.getDispatch({ dispatchId: id(dispatchId) }));
     if (!d.session || !d.turnId)
@@ -480,12 +520,37 @@ export function createManagedConversationExecutor(options) {
   const stop = async (input) => {
     shape(input, ["enrollmentId", "reason"]);
     id(input.enrollmentId);
-    db(() => admin.disableEnrollment(input)); // Commit before any async cleanup.
-    touched.add(input.enrollmentId);
+    if (!["disabled", "revoked", "shutdown"].includes(input.reason))
+      throw error("invalid_arguments");
     const s = sessions.get(input.enrollmentId);
-    if (!s) return { state: "stopped" };
-    if (s.context?.permitted && !s.context.terminal) uncertain(s);
-    return cleanup(s);
+    let persistenceError;
+    try {
+      db(() => admin.disableEnrollment(input));
+    } catch (e) {
+      if (!s && !touched.has(input.enrollmentId))
+        throw safe(
+          e,
+          "store_unavailable",
+          e.code === "store_unavailable" ? "outcome_unknown" : "not_submitted",
+        );
+      persistenceError = error("store_unavailable", "outcome_unknown");
+    }
+    touched.add(input.enrollmentId);
+    locallyDisabled.add(input.enrollmentId);
+    if (!s) {
+      if (persistenceError) throw persistenceError;
+      return { state: "stopped" };
+    }
+    s.persistenceBlocked = !!persistenceError;
+    fence(s);
+    if (s.context?.permitted && !s.context.terminal)
+      uncertain(
+        s,
+        persistenceError ? "store_unavailable" : "provider_unavailable",
+      );
+    const result = await cleanup(s);
+    if (persistenceError) throw persistenceError;
+    return result;
   };
   return Object.freeze({
     async enroll(input) {
@@ -509,6 +574,8 @@ export function createManagedConversationExecutor(options) {
       const { origin, accessMode, audience, ...request } = input;
       const result = db(() => admin.enroll(request));
       touched.add(result.enrollmentId);
+      if (locallyDisabled.has(result.enrollmentId))
+        throw error("enrollment_disabled");
       return {
         enrollmentId: result.enrollmentId,
         conversationId: result.conversationId,
@@ -566,6 +633,13 @@ export function createManagedConversationExecutor(options) {
           const observed = s.handle.readTurn();
           const prior = ledger.turn(d.scope, s.proof, s.context.turnId);
           if (
+            observed.status === "running" &&
+            prior.providerTurnId &&
+            observed.threadId === s.threadId &&
+            observed.turnId === prior.providerTurnId
+          ) {
+            // A correlated progress snapshot preserves the durable acceptance.
+          } else if (
             prior.providerTurnId &&
             ["completed", "failed", "interrupted", "accepted"].includes(
               observed.status,
@@ -591,16 +665,25 @@ export function createManagedConversationExecutor(options) {
       if (closing) return closing;
       closed = true;
       closing = (async () => {
-        const results = [];
-        for (const enrollmentId of touched)
-          results.push(await stop({ enrollmentId, reason: "shutdown" }));
+        // Start all fences/cleanup attempts before waiting for any one process.
+        const results = await Promise.allSettled(
+          [...touched].map((enrollmentId) =>
+            stop({ enrollmentId, reason: "shutdown" }),
+          ),
+        );
         await Promise.all([...queues.values()]);
+        if (results.some((r) => r.status === "rejected"))
+          throw error("store_unavailable", "outcome_unknown");
         return {
-          state: results.some((r) => r.state === "orphaned")
+          state: results.some((r) => r.value.state === "orphaned")
             ? "orphaned"
             : "stopped",
         };
-      })();
+      })().catch((e) => {
+        // A storage outage must not permanently cache an incomplete close.
+        closing = undefined;
+        throw safe(e, "store_unavailable", "outcome_unknown");
+      });
       return closing;
     },
   });

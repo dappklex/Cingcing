@@ -2,7 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { ChildProcess } from "node:child_process";
-import { mkdtempSync, rmSync, readFileSync, realpathSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  readFileSync,
+  realpathSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ConversationStore } from "../src/conversation-store.mjs";
@@ -569,3 +575,241 @@ test("reconcile consumes a same-handle terminal snapshot only after persisted re
   );
   assert.equal(f.control.submits.length, 1);
 });
+
+test("reconcile preserves accepted work for correlated running state", async (t) => {
+  const f = await fixture(t),
+    e = await f.enroll(),
+    wait = f.nextSubmit(),
+    d = await f.ctl.dispatch(f.input(e.enrollmentId));
+  await wait;
+  f.emit({ status: "accepted", turnId: "real" });
+  f.emit({ status: "running", turnId: "real" });
+  assert.equal(
+    (await f.ctl.reconcile({ dispatchId: d.dispatchId })).state,
+    "accepted",
+  );
+  assert.equal(f.revoked.length, 0);
+  f.emit({ status: "completed", turnId: "real", text: "result" });
+  await tick();
+  assert.equal(f.ctl.status({ dispatchId: d.dispatchId }).state, "completed");
+});
+for (const stopped of [true, false])
+  test(`rejected open uses ${stopped ? "confirmed" : "unconfirmed"} child stop evidence`, async (t) => {
+    const f = await fixture(t);
+    let tracked;
+    f.control.onOpen = () => {
+      throw Error("PRIVATE_OPEN_ERROR");
+    };
+    const ctl = createManagedConversationExecutor({
+      ...f.options,
+      providerFactory: async (options) => {
+        const registry = options.processRegistry;
+        try {
+          return await f.options.providerFactory({
+            ...options,
+            processRegistry: {
+              track(info) {
+                tracked = info.child;
+                registry.track(info);
+              },
+            },
+          });
+        } catch (e) {
+          if (stopped) tracked.emit("close", 0, null);
+          throw e;
+        }
+      },
+    });
+    t.after(() => ctl.close());
+    const e = await ctl.enroll(f.enrollment),
+      d = await ctl.dispatch(f.input(e.enrollmentId));
+    await tick();
+    await tick();
+    assert.equal(ctl.status({ dispatchId: d.dispatchId }).state, "blocked");
+    assert.equal(
+      f.sql
+        .prepare("SELECT count(*) n FROM managed_workspace_reservations")
+        .get().n,
+      stopped ? 0 : 1,
+    );
+    assert.equal(
+      f.sql.prepare("SELECT state FROM managed_launches").get().state,
+      stopped ? "stopped" : "orphaned",
+    );
+    assert.equal(f.control.submits.length, 0);
+    await ctl.close(); // Finish while this fixture still owns its SQLite connection.
+  });
+
+test("tombstone failure still fences callbacks, revokes and closes but retains reservation", async (t) => {
+  const f = await fixture(t),
+    e = await f.enroll(),
+    wait = f.nextSubmit(),
+    d = await f.ctl.dispatch(f.input(e.enrollmentId));
+  await wait;
+  f.sql.exec(
+    "CREATE TRIGGER stop_fault BEFORE INSERT ON managed_enrollment_lifecycle BEGIN SELECT RAISE(ABORT,'PRIVATE_DB_ERROR'); END",
+  );
+  try {
+    await assert.rejects(
+      f.ctl.stop({ enrollmentId: e.enrollmentId, reason: "revoked" }),
+      (e) =>
+        e.code === "store_unavailable" &&
+        e.outcome === "outcome_unknown" &&
+        !e.message.includes("PRIVATE_DB_ERROR"),
+    );
+  } finally {
+    f.sql.exec("DROP TRIGGER stop_fault");
+  }
+  assert.equal(f.control.closed, 1);
+  assert.equal(f.revoked.length, 1);
+  f.emit({ status: "accepted", turnId: "late" });
+  assert.equal(f.ledger.sessions(f.scope)[0].acceptedCursor, 0);
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_workspace_reservations").get()
+      .n,
+    1,
+  );
+  assert.equal(f.ctl.status({ dispatchId: d.dispatchId }).state, "uncertain");
+  await assert.rejects(
+    f.ctl.enroll(f.enrollment),
+    (e) => e.code === "enrollment_disabled",
+  );
+  assert.equal(
+    (await f.ctl.stop({ enrollmentId: e.enrollmentId, reason: "revoked" }))
+      .state,
+    "stopped",
+  );
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_workspace_reservations").get()
+      .n,
+    0,
+  );
+});
+
+test("close attempts every owned enrollment after DB failures and can retry persistence", async (t) => {
+  const f = await fixture(t),
+    submitted = deferred(),
+    handles = [],
+    callbacks = [];
+  let count = 0;
+  const ctl = createManagedConversationExecutor({
+    ...f.options,
+    providerFactory: async (options) => {
+      const child = new ChildProcess();
+      child.pid = 223450 + count;
+      child.kill = () => true;
+      options.processRegistry.track({ role: "app-server", child });
+      const threadId = "multi-" + ++count,
+        listeners = new Set();
+      const h = {
+        capabilities: {
+          providerVersion: "0.167.0",
+          ownedThread: true,
+          tools: true,
+          images: false,
+          resume: false,
+        },
+        readTurn: () => ({ status: "ready", threadId }),
+        subscribe(fn) {
+          listeners.add(fn);
+          callbacks.push([threadId, fn]);
+          return () => listeners.delete(fn);
+        },
+        submit() {
+          if (count === 2) submitted.resolve();
+          return new Promise(() => {});
+        },
+        async close() {
+          h.closed = true;
+          child.emit("close", 0, null);
+        },
+      };
+      handles.push(h);
+      return h;
+    },
+  });
+  t.after(() => ctl.close().catch(() => {}));
+  const one = await ctl.enroll(f.enrollment);
+  const workspace = join(f.dir, "two");
+  mkdirSync(workspace);
+  const two = await ctl.enroll({
+    ...f.enrollment,
+    scope: { ...f.scope, channelId: "history" },
+    approvalId: "approval-two",
+    workspacePath: workspace,
+  });
+  await ctl.dispatch(f.input(one.enrollmentId));
+  await ctl.dispatch({ ...f.input(two.enrollmentId), sourceKey: "second" });
+  await submitted.promise;
+  f.sql.exec(
+    "CREATE TRIGGER all_stop_fault BEFORE INSERT ON managed_enrollment_lifecycle BEGIN SELECT RAISE(ABORT,'PRIVATE_DB_ERROR'); END",
+  );
+  try {
+    await assert.rejects(
+      ctl.close(),
+      (e) => e.code === "store_unavailable" && e.outcome === "outcome_unknown",
+    );
+  } finally {
+    f.sql.exec("DROP TRIGGER all_stop_fault");
+  }
+  assert.ok(handles.every((h) => h.closed));
+  assert.equal(f.revoked.length, 2);
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_workspace_reservations").get()
+      .n,
+    2,
+  );
+  for (const [threadId, fn] of callbacks)
+    fn({ status: "accepted", threadId, turnId: "late" });
+  assert.equal(
+    f.sql.prepare("SELECT max(accepted_cursor) n FROM owned_sessions").get().n,
+    0,
+  );
+  assert.equal((await ctl.close()).state, "stopped");
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_workspace_reservations").get()
+      .n,
+    0,
+  );
+});
+
+test("failed stop before launch still refuses new admission in this controller", async (t) => {
+  const f = await fixture(t),
+    e = await f.enroll();
+  f.sql.exec(
+    "CREATE TRIGGER empty_stop_fault BEFORE INSERT ON managed_enrollment_lifecycle BEGIN SELECT RAISE(ABORT,'PRIVATE'); END",
+  );
+  try {
+    await assert.rejects(
+      f.ctl.stop({ enrollmentId: e.enrollmentId, reason: "disabled" }),
+      (e) => e.code === "store_unavailable" && e.outcome === "outcome_unknown",
+    );
+  } finally {
+    f.sql.exec("DROP TRIGGER empty_stop_fault");
+  }
+  await assert.rejects(
+    f.ctl.dispatch(f.input(e.enrollmentId)),
+    (e) => e.code === "enrollment_disabled",
+  );
+  assert.equal(f.control.opens.length, 0);
+});
+
+for (const mismatch of ["thread", "turn"])
+  test(`running reconciliation rejects foreign ${mismatch} correlation`, async (t) => {
+    const f = await fixture(t),
+      e = await f.enroll(),
+      wait = f.nextSubmit(),
+      d = await f.ctl.dispatch(f.input(e.enrollmentId));
+    await wait;
+    f.emit({ status: "accepted", turnId: "real" });
+    f.control.snapshot = {
+      status: "running",
+      threadId: mismatch === "thread" ? "foreign" : "fixture-thread",
+      turnId: mismatch === "turn" ? "foreign" : "real",
+    };
+    assert.equal(
+      (await f.ctl.reconcile({ dispatchId: d.dispatchId })).state,
+      "uncertain",
+    );
+    assert.equal(f.revoked.length, 1);
+  });

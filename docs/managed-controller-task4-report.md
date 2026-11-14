@@ -72,7 +72,7 @@ node --test --test-concurrency=1 test/managed-conversation-executor.test.mjs
 Store: 23 passing cases, including v3/v4 preservation, injected migration rollback,
 v4 reopen, unsupported-version refusal, cross-connection tombstones, repeated
 stop/revoke escalation, immutable rows and post-disable cleanup/audit.
-Controller: 15 passing cases: durable permission, subscription ordering, real IDs,
+Controller: 23 passing cases: durable permission, subscription ordering, real IDs,
 one session/two current turns, duplicate refusal, reference IDs only, token absent
 from model items/SQLite/status, 100 historical tasks ignored, restart not adopted,
 revocation and uncertainty fences, stop tombstone before close, unconfirmed physical
@@ -84,3 +84,29 @@ integration remain separate work. This is not live readiness or a deployment app
 Before any v4 deployment, root must arrange a backup, full integration tests and
 compatibility checks. No full suite, dist build, production data/auth, external API,
 provider/model, outbound message or deployment was used here.
+
+
+## Task 4 independent-review corrections
+
+The three P2 reproductions were verified before correction. Correlated running
+snapshots after real acceptance preserve the accepted turn and context grant;
+foreign thread/turn snapshots still become uncertain. Rejected provider open is
+awaited without treating rejection as stop evidence: cleanup always consults the
+registry, releases a genuinely closed launch, and retains an unconfirmed orphan.
+
+When the tombstone transaction fails, stop fences locally, unsubscribes, revokes
+context and attempts physical close anyway. It throws fixed store_unavailable /
+outcome_unknown, retains reservation and unreleased ledger ownership, and refuses
+new local enrollment/admission. A later explicit stop/close can retry persistence.
+Close starts cleanup for every owned enrollment and reports a failure only after
+all attempts; a rejected close is not permanently cached. Confirmed ledger stop
+is retained in memory if a later release transaction needs retry.
+
+Serial validation after correction: managed controller 23/23, unchanged managed
+store 23/23, independent review reproduction 3/3. The reproduction is copied to
+`/tmp/review-managed-controller-local.test.mjs` with imports pointed at this branch;
+its extra controller is closed before the fixture closes SQLite, leaving all three
+review assertions unchanged. Logs: `/tmp/task4-review-final.log`,
+`/tmp/task4-store-final.log`, `/tmp/task4-independent-green.log`.
+No migration change, Task 5/6 expansion, live provider/model, IPC/main wiring,
+external API/network request, deployment, full suite or dist build was performed.
