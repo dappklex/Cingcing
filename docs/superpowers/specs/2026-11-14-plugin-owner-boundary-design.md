@@ -1,135 +1,153 @@
 # Same-plugin atomic owner boundary
 
-Date: 2026-11-14. Status: amended design only, awaiting root review before a
-separate implementation plan. Source baseline: root `6a7006f`; actual bundled
-Electron capability was probed offline on synthetic temporary files only.
+Date: 2026-11-14. Status: final amended design for root review before a separate
+implementation plan. Source baseline: root `6a7006f`; only synthetic offline
+probes were run, with no actual plugin or production state access.
 
 Read alongside [transport supervision](2026-11-14-transport-supervision-design.md)
-and its [plan](../plans/2026-11-14-transport-supervision.md). This proposal corrects
-their PID-lock premise and host-global credential-lease requirement. It does not
-change the production owner lock or enable transport supervision.
+and its [implementation plan](../plans/2026-11-14-transport-supervision.md).
+This proposal corrects their worker-lock premise and narrows Task0's former
+host-global credential-lease requirement using the reviewed plugin-private
+secrets namespace. It does not enable supervision or implement credentials.
 
-## Problem and guarantee
+## Problem and required guarantee
 
-`main.mjs:activatePlugin` reads a dead PID after open-wx fails, unlinks worker.lock,
-and reopens. Two contenders can read the same dead PID: B's delayed unlink removes
-A's newly acquired file, so both instantiate writers. PID rereads, TTLs, birth
-metadata and independently loaded JSON write epochs do not make this atomic.
+`src/main.mjs:activatePlugin` currently reads a PID after `open(worker.lock, wx)`
+fails, uses `kill(pid, 0)`, then unlinks and reopens. Two contenders can both read
+a dead PID: A removes the old file and opens its new file; B's delayed unlink
+removes A's new file, allowing B to open another one. Both can instantiate Store,
+Runtime and secrets writers. Fresh PID reads, birth metadata, TTLs, rename of the
+same pathname, and write epochs inside separately loaded JSON stores do not make
+this sequence atomic. The coordinator's independent ABA reproduction establishes
+the defect; this design did not rerun or operate that production path.
 
-Exactly one participating owner may initiate protected state/connection-file,
-credential, registration and controller mutations in a domain. All plugin entry
-paths, activatePlugin instances, panel/HTTP/CLI routes, background jobs and direct
-Store writers must honor one owner capability. A successor proceeds only after
-its predecessor seals/drains writers and **all parent-owned WS worker_threads
-actually exit**, or the whole parent OS process terminates. A lock-only child is
-insufficient: it can die while its parent keeps writing before notification.
+Required invariant: at most one participating plugin instance can initiate
+protected mutations in a single ownership domain. A successor starts those
+operations only after the predecessor has sealed/drained its writers and all
+parent-owned WS worker threads have actually exited, or the entire predecessor
+parent OS process has terminated. No guard living solely in an auxiliary
+child suffices: killing that child releases its OS lock while its parent can
+continue writing before receiving an asynchronous loss notification.
 
-## Updated evidence and alternatives
+Protected mutations include state/connection-file writes, credential get/set
+protocol operations, registration, worker/controller control calls and background
+callbacks that can initiate effects. Read-only diagnostics must not instantiate
+an alternate writer. The public plugin entry, internal `activatePlugin`, panel
+handlers, HTTP bridge/CLI actions, event handlers, timers and teardown all use
+one acquired owner capability. No new model-facing acquisition/recovery API.
 
-Root's new evidence is reproduced with the actual application executable:
-`ELECTRON_RUN_AS_NODE=1 /Applications/Orca.app/Contents/MacOS/Orca` reports Node
-24.22.1 / Electron 43.8.6 / darwin / arm64. Dynamic builtin `node:sqlite` import,
-DatabaseSync and SQLite 3.53.4 work in this mode. The earlier suggestion that this
-installed runtime was limited to Node22 was inaccurate; package engines >=22 and
-an external Node24 context service did not establish the actual plugin runtime.
-**RunAsNode does not prove acceptance inside the actual plugin module loader.**
+## Alternatives
 
-| Backend | Trade-off | Decision |
+| Approach | Safety and availability | Decision |
 | --- | --- | --- |
-| Same-parent dedicated SQLite ownership transaction | Bundled runtime has working builtin support; no TCP hash collisions or shared listener handle contract. Needs real-loader acceptance, stable file identity and audited same-process SQLite/VFS behavior. | Recommend as the single backend for all participating new builds, subject to gates below. |
-| Parent TCP reservation | Avoids SQLite loader dependence but adds finite port collisions, namespace/port mapping, exclusivity and unexpected-handle-close contracts. | Retired proposal, not a fallback. |
-| Refuse any existing PID marker | Conservative temporary crash-recovery policy only; manual recovery still needs verified quiescence and a version barrier. | No automatic stale unlink, TTL or PID-based takeover. |
+| Parent-owned deterministic IPv4 loopback TCP listener | OS arbitrates live binds. Hash collisions/unrelated listeners intentionally cause availability refusal, not another writer. Needs strict release ordering and actual host validation. | Selected sole backend for all participating new versions. |
+| Parent-owned SQLite transaction lock | Bundled Electron supports the builtin, but same-process raw-FD close demonstrably releases external exclusion while DatabaseSync still believes its transaction is held. A private wrapper cannot control unknown loader/library/worker readers in the plugin process. | Considered and rejected for this parent-owner role; no all-FD audit capability substituted for a host lease. |
+| Refuse every existing PID file, including apparently stale files | Removes automatic stale takeover but sacrifices crash recovery; manual recovery needs verified old-instance shutdown and a version barrier, not PID/TTL inference. Unlink-based normal release still cannot safely coexist with legacy stale-takeover code. | Temporary conservative operating policy, not the permanent automatic-owner protocol. |
 
-Unavailable builtin/loader/VFS capability means `owner_capability_unavailable`.
-The requirement is verified builtin/loader/VFS capability, not a guessed Node
-major-version cutoff; do not silently change package engines or substitute an
-external Node process for parent ownership. BUSY/LOCKED means `owner_busy`; other errors are sanitized refusal. Never retry
-through TCP, PID files, another database pathname, in-memory DB or an auxiliary
-lock process. Changing backend again requires a quiescent version migration.
+TCP is the only backend, with no alternate port, address, SQLite/PID path or
+auxiliary-process fallback. All participating versions share its immutable mapping.
+This choice is **not** based on a supposed Node22 host limitation. A backend change
+would require a new quiescent version migration, not a runtime fallback.
 
-### Offline probe evidence and its limits
+### Actual bundled Electron evidence
 
-Temporary script `/tmp/cingcing-owner-sqlite-evidence/probe.mjs` ran under that
-Electron executable; JSON results are at `/tmp/cingcing-owner-sqlite-evidence/results.json`.
-These are capability probes, not production implementation or acceptance tests.
-Reproduce with `ELECTRON_RUN_AS_NODE=1 /Applications/Orca.app/Contents/MacOS/Orca
-/tmp/cingcing-owner-sqlite-evidence/probe.mjs` (one command, joining the line).
-Script SHA-256: `18c4e8538c8d5cbf7fd3ce664eac60c3c4755c2067a3e31bacc0be83b16141f5`.
-All peers used bounded IPC, private temporary SQLite files, actual close/exit
-observations and an 8-second kill deadline; no network/model/auth/state calls.
+Root's capability evidence was independently reproduced using
+`ELECTRON_RUN_AS_NODE=1 /Applications/Orca.app/Contents/MacOS/Orca`: Node 24.22.1,
+Electron 43.8.6, darwin/arm64. Dynamic `node:sqlite` import and DatabaseSync succeed
+with SQLite 3.53.4 in this mode. RunAsNode is not definitive actual plugin-loader
+acceptance, and package engines >=22 does not establish the running host version.
+No package minimum or external Node requirement is changed by this design.
 
-- External process contender: refused with ERR_SQLITE_ERROR / errcode 5.
-- Symlink-directory alias of the same file: external contender also refused / 5;
-  realpath canonical roots were equal.
-- Same-process second SQLite connection: refused / 5.
-- A worker_thread's second connection: refused / 5, with actual worker exit 0.
-- After those failed SQLite contenders close, an external contender remains
-  refused / 5: these tested SQLite connection/worker closes did not drop ownership.
-- After clean owner close, a fresh external contender acquired.
-- After SIGKILL and confirmed owner-process close, a fresh external contender
-  acquired. Kill acknowledgment alone was not used as termination evidence.
-- **Negative control:** main still held BEGIN EXCLUSIVE, but an unrelated raw
-  `fs.openSync(ownerFile, 'r'); fs.closeSync(fd)` in that same process allowed an
-  external contender to acquire. The owning DatabaseSync object had not closed.
+**TCP probe:** `/tmp/cingcing-owner-tcp-evidence/probe.mjs`, results
+`/tmp/cingcing-owner-tcp-evidence/results.json`. Run the above executable with that
+script, on one command line. Script SHA-256:
+`4ac590f16d83b0a60da7bc1c0b6f0162b83633a7a476553456204e7034b4ffcd`.
+The probe hashes a canonical temporary root to the specified single port, never
+uses an alternate port, and binds numeric 127.0.0.1 with exclusive:true. Subprocess
+IPC and worker waits have 8-second termination deadlines, bounded stderr, and
+actual close/exit observations. Ten observations passed:
 
-Thus BEGIN EXCLUSIVE alone must not be advertised as universal same-process or
-whole-host exclusion. On this POSIX configuration, raw descriptor close can
-silently release record locks; an error callback or PRAGMA reread cannot repair
-that interval. The supported backend MUST prevent all legitimate same-process
-raw opens/closes or independent SQLite-library accesses to the ownership inode,
-including diagnostics, backup/indexing helpers and alias paths. Use only the
-single reviewed owner module and its tested builtin SQLite library. Test actual
-loader duplicate modules/isolate/worker behavior, not just module-local singleton
-state. If the host cannot establish that access boundary, fail capability review;
-do not hide this observed negative control or switch backend at runtime. Admin
-file replacement/descriptor tampering remains outside scope, but ordinary host
-access is not silently classified as hostile admin activity.
+| Temporary offline observation | Result |
+| --- | --- |
+| Same-process second server | EADDRINUSE |
+| Different process while parent owns listener | EADDRINUSE |
+| Same-process worker_thread second server; actual worker exit 0 | EADDRINUSE |
+| External contender after that worker exits | EADDRINUSE |
+| External contender after same-process ordinary file open/close | EADDRINUSE |
+| External contender after local client connect/close | EADDRINUSE |
+| External contender after parent normal listener close | Acquired |
+| Parent contender while another OS process holds listener | EADDRINUSE |
+| External contender after that holder's normal close and process exit | Acquired |
+| External contender after holder SIGKILL and confirmed process close | Acquired |
 
-## Canonical identity and parent acquisition
+These test OS reservation behavior under the installed Electron runtime, not
+production owner integration, shutdown barriers, plugin loader behavior or other
+OSes. The temporary child is a synthetic competing owner process, not a proposed
+child-held lock on behalf of an application parent. No host API, plugin loader,
+GUI, real state, credential, model or external network was exercised.
 
-Create/canonicalize private roots with fs.realpath; freeze their identity while
-owned. All state access uses resolved roots. Symlink-directory aliases must
-converge; do not naively lowercase case-sensitive paths. Reject ownership-file
-symlinks, nonregular files and multiple hard links; canonicalize existing files
-consistently and verify file identity through the supported non-opening metadata
-operations. Rename/retarget/move of a live root is unsupported. Network filesystems
-and unverified VFS locking semantics are capability-unavailable.
+**SQLite scope control:** the prior eight probes remain considered evidence;
+`/tmp/cingcing-owner-tcp-evidence/sqlite-process-scope.mjs` and its
+`sqlite-process-scope-results.json` rerun them and add a ninth observation.
+Script SHA-256: `c8f31ad4d300b1e8b1e1c50646df44bb61a40809d9add5c2ccf5cab2e849abc4`.
+Both use the same bundled runtime and synthetic files. Direct SQL contenders in
+other processes, the same process and a worker_thread were refused with
+ERR_SQLITE_ERROR/errcode 5; normal close and confirmed process death release locks.
+Crucially, a raw open/close by a **different OS process** left the holder's exclusion
+intact (the subsequent external contender still received BUSY 5).
+A raw open/close of that same inode by the **owning OS process** instead allowed
+an external contender to acquire while the original BEGIN EXCLUSIVE persisted.
+This is the process-scoped POSIX record-lock hazard observed here, not a claim
+that arbitrary external file readers release SQLite locks. SQLite's tested own
+second connections and worker-thread connection closes did not drop the lock.
+Those positive cases cannot establish control of unknown same-process readers.
+No asynchronous loss handler or transaction-state reread restores lost exclusion.
 
-A fixed lock file, e.g. `namespaceOwnerRoot/plugin-owner.sqlite`, belongs to the
-immutable namespace root. Two actual roots sharing one plugin-private secrets
-namespace must first acquire this same namespace lock. If actual state root is
-different, acquire its fixed directory ownership file too before any Store/secret
-work; acquire namespace first, and release partial startup acquisitions if another
-is refused. If canonical file identities coincide, own one handle, not a second
-connection to the same inode. Different namespace owner roots cannot legitimately
-share one secrets namespace. Caller/project/CLI/environment input cannot choose a
-new namespace owner root. Trusted tests can supply isolated fake namespaces.
+Master therefore rejects SQLite for plugin-parent ownership rather than treating
+an unprovable all-FD audit as a new prerequisite. This is not a general rejection
+of SQLite storage or the independent context service's existing ownership lock;
+that service has a separate OS process and its own resource/access contract.
+Ownership-file aliases, rollback-journal preservation and never manually unlinking
+SQLite files remain necessary for that separate contract, not a parent fallback.
 
-The lock database is dedicated to ownership, not conversations or the credential
-journal. Hold it **directly in the parent that runs Runtime**, never via context
-child, WS worker, inherited handle or request server. Proposed acquisition:
+## Recommended identity and acquisition
 
-1. Dynamically import `node:sqlite` through the supported loader; refuse if absent.
-2. Open the one fixed file through DatabaseSync and set busy_timeout=0 before any
-   database read. Check fixed rollback-journal mode DELETE, then BEGIN EXCLUSIVE.
-   Fresh-file setup and mode handling need focused bootstrap-race tests. Existing
-   WAL/unknown mode is refusal pending reviewed migration, not a silent rewrite or
-   fallback: EXCLUSIVE under WAL is not the selected rollback-journal contract.
-3. Publish owner capability only after every required transaction is held. Any
-   failed partial acquisition closes its own handles before starting writers.
-   Busy is immediate refusal, not broad retry or permission to initialize state.
-4. Keep the connection private, strongly referenced and transaction open for the
-   owner lifetime. Do not COMMIT/ROLLBACK, run DDL or borrow it for unrelated work.
+Canonicalize an existing private state directory using `fs.realpath` after
+bounded directory creation; use the resolved absolute path for all protected
+state access, not the original symlink spelling. Reject canonicalization errors,
+non-directories and unsupported storage/alias configurations before activation.
+Freeze the root for the owner's lifetime. Legitimate directory relocation or
+retargeting requires complete stop first; hostile administrator replacement,
+file descriptor tampering and arbitrary code injection are outside this model.
 
-Never unlink, truncate, atomically replace, rename or raw-open the ownership file
-while owned, even for status/backup. Never manually remove SQLite rollback
-journals/WAL/SHM artifacts as stale cleanup; engine recovery owns its artifacts.
-DELETE mode may remove its own rollback journal as part of SQLite's protocol;
-that is not an application stale-file deletion algorithm. Diagnostics expose
-fixed codes/phase only, not raw SQLite errors, paths, credentials or file contents.
-No PID/TTL file is authority. Synchronous disk/VFS I/O is not made cancellable by
-a JS timer: only verified local filesystems are eligible, and a startup watchdog
-must not claim a blocked native operation has stopped or transfer its ownership.
+For a directory domain, define the immutable mapping:
+`port = 49152 + SHA256(UTF8("cingcing-owner-v1\0" + canonicalRoot)).readUInt32BE(0) % 16384`.
+Bind the numeric IPv4 address `127.0.0.1`, never DNS, wildcard, IPv6 alternate
+address, ephemeral port or another hash on failure. All builds keep this v1
+mapping. A hash collision is an availability conflict, not permission to select
+another port; with N independent directories the birthday collision probability
+is approximately `1-exp(-N*(N-1)/(2*16384))`. Unrelated ephemeral listeners can
+also occupy this range. Do not identify/terminate the occupant or disclose the
+state path in an error. Different OS/network namespaces cannot coordinate this
+way and are unsupported for a shared state/secrets domain.
+
+**Namespace coverage is mandatory:** plugin-private secrets are not necessarily
+private to a caller-selected `stateDirectory`. Two real state directories sharing
+one plugin secrets namespace must not obtain separate secret-writer authority.
+Use one trusted installation-configured canonical namespace owner root (normally
+the existing default state directory) for *every* instance of that namespace.
+Acquire its deterministic listener first; if the actual canonical state directory
+is different, acquire its directory-domain listener too, before Store/secrets
+access. Failure of either releases any partially acquired listeners without
+starting writers. If the two keys hash to the same port, one exclusively owned
+listener covers both; this is never a collision fallback. Tests with isolated
+fake secret namespaces can inject isolated owner roots through trusted fixture
+construction. Production project/CLI/panel inputs, environment overrides and
+arbitrary custom state-directory options cannot select a different namespace
+owner root. If a supported deployment cannot establish this common root, refuse
+activation until its namespace mapping is specified; do not assume the keys are
+disjoint. This is a same-plugin lock, not a lease over other plugins or the host.
+
 
 ### Namespace credential journal is shared durable state
 
@@ -159,66 +177,131 @@ A successor must discover this regardless of its actual state root. Reconnect,
 ordinary get/set, registration and an explicit replacement secret cannot bypass
 or clear the residue: return `credential_write_unreconciled` before host credential
 I/O or WS construction for that key. Only a separately reviewed settlement path
-may resolve the exact outstanding intent; successful lock acquisition, equal secret value,
+may resolve the exact outstanding intent; a successful bind, equal secret value,
 healthy per-root Store or a new epoch written elsewhere is not settlement.
 
-## Release ordering and evidence
+Use `net.createServer` in the parent execution context that runs Runtime. Await
+`listening` on all required listeners before Store.load, secrets access, Runtime
+construction or registration. Use `exclusive:true` to avoid Node cluster handle
+sharing; do not enable `reusePort`, inherit/adopt/share handles, or pass an abort
+signal that can close the listener independently. Keep a strong private reference
+until final release. `exclusive:true` alone is not a cross-platform OS proof:
+two-process acceptance tests must establish live-bind exclusivity on each
+supported deployed Electron/macOS/Linux/Windows host configuration. Unsupported semantics
+mean `owner_capability_unavailable`, not weaker locking.
 
-Lifecycle: acquiring → owned → draining → sealed → released. Repeated shutdown
-joins one Promise; retained owners/workers survive module deactivation until
-cleanup finishes. No raw connection or release capability is exposed to callers.
+This is a reservation listener only: destroy accepted sockets immediately, retain
+no clients, parse no application data, send no identity/secret/path, expose no
+remote unlock endpoint. A local connection cannot grant or release ownership.
+Use fixed error codes such as `owner_busy`, `owner_bind_failed`,
+`owner_canonicalization_failed`, `owner_cleanup_unconfirmed`; no occupant probing.
+Bound acquisition (proposed 10s) but retain an unresolved bind handle and fence
+all work until its actual close is confirmed; timeout is not a successful release.
+No automatic alternate port or business retry. Acquisition failure creates zero
+Store mutations, credential operations, adapters or model submissions.
 
-1. Before any await, stop admission, revoke authority/credential generations,
-   unregister routes and clear owned timers. Fence late parent callbacks.
-2. Keep all ownership transactions held while Store, health, recovery, filesystem,
-   host credential and control jobs drain. Only private finalization may record
-   stopped/unconfirmed facts; it grants no new business or credential operation.
-3. Observe actual exits of **every active, pending and retired parent-owned WS
-   worker_thread**. When terminate is used, require its Promise fulfillment too.
-   Callback fencing, SDK close, advisory disposed, timeout or kill ACK is not exit.
-   Unknown exit retains SQLite ownership and worker references; persisting a WS
-   cleanup fence cannot waive this condition.
-4. Persist needed independent/unresolved fences, seal all Runtime and direct main
-   writers/wrappers, and await drain. Persist failure keeps ownership and reports
-   shutdown blocked. No cleanup timeout is an automatic release permission.
-5. Only this sealed finalizer may ROLLBACK/close the dedicated ownership handles.
-   Unlock may precede the caller's Promise resolution, which is safe because
-   writers and WS threads are already stopped. No old callback/finalizer may
-   mutate protected state, clear a successor's owner or unlink files afterward.
+## Ownership, errors and shutdown ordering
 
-All legitimate release paths must follow this order. Unexpected transaction end,
-handle closure, raw-FD lock loss or file replacement while the parent keeps
-writers alive violates the backend prerequisite; asynchronous detection cannot
-retroactively prove exclusion. Do not claim checking a local transaction flag
-attests the OS lock. Abnormal release in the supported protocol is only whole
-parent OS-process termination, not a helper or plugin-context death.
+Proposed internal lifecycle: `acquiring → owned → draining → sealed → released`;
+failed acquisition never reaches owned. The opaque instance capability and its
+synchronous admission check are not serialized, inferred from a PID, or supplied
+by route callers. Repeated close joins one shutdown Promise. A module-owned
+retired-instance reference survives reload/deactivation until cleanup finishes.
 
-After successful **new acquisition of the same canonical domain**, the supported
-backend/no-mixed-legacy/all-writer contract gives two cases: normal release already
-observed all prior parent WS exits, or whole parent death ended those threads.
-The opaque acquired-owner capability therefore attests no future JS from those
-prior parent-owned WS workers without a nonexistent host-process attestation API.
-This inference is conditional on the loader/VFS/access gates, including preventing
-the raw-FD negative control; mere SQL success under an unsupported host is not it.
+1. Acquire listeners and install error handlers before publishing this instance.
+2. On shutdown, synchronously stop admission, revoke ordinary capabilities,
+   authority/credential proofs and callback generations; clear owned timers and
+   route registrations. Do this before any await or global runtime-queue wait.
+3. While still holding listeners, drain owned Store/health/recovery/control jobs,
+   pending protected filesystem operations and credential operations. Permit only
+   a private bounded finalization path to record stopped/unconfirmed evidence;
+   it cannot authorize new registration, secrets changes, sends or tasks.
+4. Stop every parent-owned WS worker thread and observe its actual exit; when
+   termination is requested, also require the owned terminate Promise to fulfill.
+   Track all active, pending and retired WS workers from construction until this
+   evidence is established. Callback fencing, advisory disposed messages, SDK
+   close returns and timeout/kill acknowledgments do not satisfy this barrier.
+   Unknown exit retains the listener and owned worker references; it is not a
+   cleanup grade that permits release. Persisting a WS cleanup fence cannot waive
+   this exit barrier. Seal every direct Store writer and secret/control wrapper
+   and await its drain. Current `Runtime.close` seals Runtime writes, but main also writes directly for health,
+   diagnostics and final lifecycle: its writer needs the same final barrier.
+   Persist unresolved resource fences before sealing; if that fails, keep the
+   listeners and report shutdown blocked. A cleanup timeout never releases them.
+5. Only the sealed-owner finalizer, after all parent-owned WS worker exits, can
+   call listener close. Observe actual close completion and keep all gates sealed
+   permanently afterward. Kernel bind may
+   become available before the JS close event, which is safe because writers
+   were sealed/drained and those WS workers exited *before* calling close. No
+   old-instance diagnostic, callback, error handler or finalizer may initiate a
+   protected mutation after release; a late parent callback must be refused.
+   There is no stale unlink path.
 
-Use actual acquisition evidence only to CAS the exact persisted parent_ws_thread
-cessation fence bound to domain/protocol, prior run, worker and generation. No
-caller-provided Boolean/PID/JSON receipt; unknown/legacy attribution stays blocked.
-For this covered class this supersedes the transport spec/plan's hypothetical
-hostProcesses.verifyTermination requirement. It does not reset source authority,
-credential intents, spent budgets or accepted/uncertain tasks and never replays.
+Post-acquisition accept/listener errors synchronously enter draining and report
+sanitized failure; they must not call raw close before the barrier. The supported
+backend must establish that an owned listening handle is released only through
+this controlled path or termination of the **whole parent OS process**. Host
+plugin-context disposal alone is not an allowed abnormal listener release. Do not
+expose the raw server or register an independent auto-disposer. An unexpected
+`close` callback is too late to prove there was no interval of dual writers:
+fence immediately and report an invariant failure, never claim that notification
+alone repaired exclusion. If a host/platform can automatically drop this handle
+while its protected writer context keeps running, this backend is unsupported
+there; an asynchronous loss callback is not a substitute for that prerequisite.
 
-Acquisition does not settle independent context/service children, remote host
-writes, model tasks or provider receipts. Context child has its own SQLite owner
-boundary and needs its own termination/ownership evidence; the parent's lock does
-not clear it. Unknown host writes remain in the shared namespace journal. No
-auxiliary process may autonomously write parent state/secrets. A timeout is not a
-receipt and no remote successful/unsent outcome is inferred.
+Earlier Node25 bundled net source inspection established a useful distinction:
+close invokes handle closure before its later close event; accept errors do not
+necessarily close the listener, and exclusive bypasses cluster handle sharing.
+The actual Electron24 socket probes above now verify live exclusion and explicit
+release on this macOS runtime, but do not prove all host error/disposal paths.
+Validate the actual plugin-loader resource ownership and normal-release barrier
+before wiring. No private `_handle` access is proposed in production; unavailable
+supported semantics is refusal, with no SQLite or PID fallback.
+
+### What a successor bind proves
+
+Under the verified exclusive-bind backend, immutable domain mapping, all-writer
+participation and no-mixed-legacy migration contract, successful new acquisition
+of the same ownership domain has a precise two-case implication:
+
+- Normal release: the prior parent sealed/drained its writers and observed actual
+  exits of **all** its WS worker threads before listener close.
+- Abnormal release: the entire prior parent OS process terminated, which also
+  ends its worker threads. A helper child death, plugin callback cancellation or
+  lost notification cannot be an abnormal release path in this supported backend.
+
+Thus the new owned-listener capability can attest **no future JavaScript from
+those prior parent-owned WS workers**, without a nonexistent host-process
+attestation API. This is evidence of local cessation, not successful remote
+operation or clean shutdown. It is stronger than merely fencing callbacks and
+must not be weakened to “stop or fence” on a slow close path.
+
+Trusted cleanup reconciliation can use that actual acquisition evidence to CAS
+an exact persisted `parent_ws_thread` fence whose protocol/domain, prior owner
+run, worker/generation and resource kind match the protected predecessor. Do not
+accept a caller-provided bind Boolean, PID or generic JSON receipt; missing or
+legacy domain attribution is not covered. Clearing this local cessation fence
+never resets source authorization, credential intents, spent transport budgets,
+accepted/uncertain tasks or submission/receipt correlation. Subsequent transport
+starts still require Task0 and all ordinary supervision checks, with no replay.
+For this covered resource class, this replaces the transport spec/plan requirement
+for `hostProcesses.verifyTermination`: local ownership acquisition is the evidence
+under the stronger release contract. It does not replace independent-process
+termination evidence or waive the platform and legacy migration gates.
+
+A bind does **not** settle independent context/service children, outstanding host
+secrets.set, remote model tasks, transport/provider delivery or receipts. The
+context service has its own SQLite owner boundary; an orphan context child needs
+its own verified termination or service ownership/reconciliation evidence. Its
+fences cannot be cleared using the parent listener. Remote host writes are
+handled by the shared namespace journal above. Preserve every unrelated cleanup
+fence and accepted/uncertain outcome. Auxiliary processes must not autonomously
+write parent state/secrets or hold authority on the parent's behalf.
 
 ## Legacy migration and credential follow-up
 
-Old builds ignore this SQLite transaction. No new ownership protocol can exclude
-an unmodified legacy writer that still has permission to start. Require a deliberate
+Old builds ignore this listener. No new listener protocol can exclude an
+unmodified legacy writer that still has permission to start. Require a deliberate
 quiescent upgrade: host/operator verifies all legacy plugin instances stopped,
 prevents their relaunch/downgrade, then starts only participating builds. An
 existing legacy PID marker is a migration blocker until that verification, even
@@ -235,57 +318,80 @@ not need the previously proposed host-*global* all-plugin credential lease.
 All-writer coverage must be audited, including registration, reconnect, lifecycle,
 operator tools and restart paths; no direct secrets.set bypass. A restart drops
 opaque proofs, treats unresolved host writes as unreconciled and blocks affected
-automatic starts until a reviewed settlement protocol resolves them. New SQLite
-ownership does not establish whether an old host request committed; reading the
+automatic starts until a reviewed settlement protocol resolves them. A new owner
+listener does not establish whether an old host request committed; reading the
 same secret value does not settle ABA. That credential protocol remains a
 separate review and must not fabricate provider revision metadata.
 
-## Required acceptance tests before implementation enables ownership
+## Falsifiable implementation acceptance tests (not run here)
 
-The RunAsNode probes above have run; these integration tests have **not**. Use
-bounded IPC/barriers, temporary files/fake secrets and actual exits, serially;
-never sleeps as stop proof, external network or production state.
+Only the offline capability probes above have run. The following production-
+integration acceptance cases remain future work: temporary directories, fake host
+secrets and bounded IPC subprocesses, serial focused tests and local loopback only.
+Use handshakes/barriers and actual exits, not sleeps as stop proof. No external
+network, model, credentials or production state.
 
-- Run an actual-plugin-loader dynamic builtin import/open/transaction smoke test
-  through the deployed host's supported module entry and verify its process/
-  library/isolate access model. RunAsNode success alone cannot satisfy this gate.
-- Two processes synchronize stale PID-file observation; after the one-time fake
-  version barrier they race the fixed SQLite owner. Exactly one reaches owned;
-  loser performs zero Store/credential/business calls. Stale marker remains
-  non-authoritative; no unlink, secondary pathname, TCP or PID fallback.
-- Repeat with two instances/module copies in one parent and with worker_threads;
-  use real separate connections and after contender close/worker exit prove an
-  external process remains excluded. Audit raw file access and alternate SQLite
-  copies; preserve the raw-FD negative control as a backend qualification test.
-- Canonical relative/symlink/junction/case aliases map to one identity; hard links,
-  symlink ownership files, WAL/network FS and unsupported VFS behavior refuse.
-  Never replace the fixed inode/journal during release, crash recovery or backup.
-- Race first-file creation and empty-file recovery with all acquisition stages;
-  initial-mode/version/read/DDL error must close only its own incomplete handle,
-  not grant write permission or unlink another owner's SQLite artifacts.
-- Clean release and killed-owner recovery allow a new transaction only after
-  actual closure/exit. Killing a lock-only child while parent keeps writing is a
-  negative control, not an accepted backend. Test host/plugin-context disposal
-  cannot silently drop parent ownership while protected writers continue.
-- Block Store rename/drain, host writes and each active/pending/retired WS worker
-  exit independently. Contender remains refused until every release condition;
-  unknown worker exit holds the lock indefinitely with explicit diagnostic.
-  Old callbacks after successor acquisition cause zero writes, secret calls,
-  registrations or submissions, and cannot release the successor's connection.
-- rootA/rootB share a namespace root and reused fake app:<id> key. A journals an
-  intent, fake host set remains pending, then A actually exits. B's rootB Store is
-  empty but shared journal still blocks get/set/reconnect/registration/WS capture;
-  replacement set and late old host completion cannot acknowledge or clear it.
-  Include host-success/ack-write-failure, missing/corrupt journal, and per-operation
-  reread tests. Only separately reviewed exact-intent settlement can unblock.
-- New parent acquisition clears only a correctly attributed parent-WS cessation
-  fence under this verified backend, not independent child/credential/remote
-  uncertainty. Reject forged/mismatched domain/run/generation/resource evidence;
-  preserve all business correlation, budgets and no-replay behavior.
-- Validate actual supported macOS host loader first, then every additional OS/VFS
-  claimed supported. Unknown capability is refusal, not a successful ownership
-  claim. Mixed old PID/TCP/SQLite versions are not a rolling-upgrade protocol.
+- Reproduce the legacy two-reader stale PID ABA with barriers; the new protocol
+  with the same stale marker either refuses migration entirely or, after a fake
+  verified version barrier, allows exactly one of two parents to reach owned.
+  Losing process records zero Store/secret/business operations. Repeat with
+  synchronized acquisition and after A has reached listening, including two
+  activatePlugin instances inside the same parent process.
+- Hold A owned while B binds the exact port: B gets owner_busy and cannot select
+  another address/port/backend. Force two distinct roots to hash to the same port
+  and occupy it with an unrelated listener; both are refusal, not adoption.
+- Two different actual state dirs sharing one fake plugin-secret namespace use
+  the same namespace owner root and cannot both write. Separate fake namespaces
+  can run independently unless their deterministic ports collide.
+- Crash handoff across actual roots: A at rootA and B at distinct rootB share a
+  fake namespace owner root and the same fake `app:<id>` key (reuse the project
+  ID). A durably writes an intent there; block fake host set completion, terminate
+  A and observe its exit. B acquires ownership with an otherwise empty rootB Store
+  but reads A's pending intent. Assert get/set/reconnect/registration/WS capture
+  perform zero host credential or WS operations and cannot clear it, including
+  when rootB supplies a replacement secret. Release the old fake host write late:
+  no local acknowledgment or healthy label may be invented. Only reviewed exact
+  intent settlement can unblock. Test host-success/ack-write-failure as well as
+  death before host completion; unknown/missing shared journal must not create a
+  rootB-local replacement. Separate tests prove each operation rereads this same
+  journal, rather than relying on startup's cached state.
+- Relative paths, symlink/junction aliases, case aliases on insensitive volumes
+  and Windows path spellings must yield identical canonical domains where they
+  address the same root. Distinct directories on case-sensitive volumes must not
+  be collapsed by naive lowercasing. Unsupported canonical aliases refuse.
+- Kill the actual owning parent, observe its exit, then a new process can bind;
+  keep stale PID metadata intact. Conversely kill a lock-only child while its
+  parent is blocked before processing exit: a negative control demonstrates why
+  that architecture cannot grant another writer. Do not infer stop from kill ACK.
+- Block Store rename/drain, host secret completion, health persistence and cleanup
+  individually. Start close and a contender: the contender remains refused until
+  every protected writer is sealed/drained **and all parent-owned WS workers
+  have exited**. Include active, pending and retired workers, delayed exit and
+  never-confirmed termination: B remains refused and owner references retained
+  until actual exits, not a timer. Inject late old callbacks after B
+  acquires and prove zero state writes, secret calls, registrations and task
+  submissions; the old finalizer cannot close B's listener or unlink B's files.
+- Acquisition errors/timeouts, post-listen accept errors, connection attempts and
+  repeated disposal cannot release the listener early. Real close invocation
+  through the only exported finalizer asserts sealed first. A negative raw-close
+  fixture must demonstrate that close-event notification alone is not exclusion.
+- Test abrupt death with an outstanding fake host write and a surviving fake
+  child: new bind succeeds, but neither uncertain credential intent nor the
+  independent child fence is silently cleared. Separately, under the verified
+  participating backend, new ownership permits clearing only the correctly bound
+  prior parent-WS cessation fence without host process attestation. Wrong domain,
+  run, generation, resource kind or caller-forged evidence fails; budgets and all
+  accepted/uncertain business records stay unchanged and no replay occurs.
+- Reject all unauthorized/direct writer entry paths before acquisition and after
+  draining, including activatePlugin custom-directory injection with a real
+  shared namespace. No routes accept owner handles, raw server or release input.
+- Validate exclusive-bind/crash/close-order through the deployed plugin-loader
+  and target OS/runtime contract. RunAsNode Electron24 probes are evidence for
+  the listed cases only, not blanket integration or cross-platform acceptance.
+  Unknown semantics refuse with capability-unavailable, without another backend.
 
-Only this design document changes. No production lock, implementation, plugin
-loader, GUI, state, credential, API, model or network operation was exercised.
-Temporary SQLite/worker/process probes and their limits are disclosed above.
+Only this design document is changed. Temporary offline local TCP and SQLite
+probes are disclosed above; no production implementation/lock switch, actual
+plugin/GUI/parent checkout/state/host API/credential/model/external network or
+deployment change occurred. Master reviews this final design before a separate
+implementation plan; no further architecture backend is being introduced.
