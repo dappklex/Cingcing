@@ -1,6 +1,6 @@
 # Isolated Feishu adapter: bounded asynchronous parent completion
 
-Status: design for root review, not implementation or activation. Baseline root
+Status: independently reviewed; only Tasks 1–2 are assigned for implementation. Later consumers require separate root review; no activation is authorized. Baseline root
 `e5f0fac` was normally merged as `9fabca3`. This document consumes the amended
 [transport design](2026-11-14-transport-supervision-design.md), reviewed
 [Owner protocol](2026-11-14-plugin-owner-boundary-design.md), and

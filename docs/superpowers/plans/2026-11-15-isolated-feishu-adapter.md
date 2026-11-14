@@ -17,6 +17,8 @@ ALS at trusted construction; every later callback still admits a fresh owned job
 **Tech Stack:** ESM, existing Node Worker APIs, pinned Lark SDK 1.76.0, current
 Owner/Journal/Credentials/AuthorityTracker/Store, node:test, existing esbuild.
 
+**Root assignment:** Tasks 1 and 2 are independently assigned after design review. Tasks 3–6 remain unassigned; no automatic continuation into their consumers or activation.
+
 ## Global constraints
 
 - Implement the [design](../specs/2026-11-15-isolated-feishu-adapter-design.md)
