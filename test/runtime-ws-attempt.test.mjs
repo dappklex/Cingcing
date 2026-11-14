@@ -77,7 +77,7 @@ async function setup(t) {
       }
       return {
         async connect() {
-          events.push(["connect"]);
+          events.push(["connect", c.attempt]);
           if (connectBarrier) {
             const b = connectBarrier;
             connectBarrier = null;
@@ -86,7 +86,7 @@ async function setup(t) {
           }
         },
         async close() {
-          events.push(["close"]);
+          events.push(["close", c.attempt]);
         },
         async sendText() {
           events.push(["text"]);
@@ -602,4 +602,69 @@ test("already-aborted or refused direct initialization cannot retire a live conn
   );
   current(f.runtime, attempt);
   assert.equal(f.callbacks.length, 1);
+});
+
+for (const stage of ["factory", "handshake"])
+  for (const result of ["fulfilled", "rejected"]) {
+    test(`stale direct ${stage} ${result} cannot erase a published successor or its health`, async (t) => {
+      const f = await setup(t),
+        b = stage === "factory" ? f.holdFactory() : f.holdConnect();
+      const a = f.runtime.connectNow("p");
+      void a.catch(() => {});
+      await b.entered.promise;
+      const old = f.callbacks[0].attempt;
+      await f.runtime.connectNow("p");
+      const newer = f.callbacks.at(-1).attempt,
+        connection = f.runtime.connections.get("p");
+      current(f.runtime, newer);
+      const health = f.snapshot().projects[0].componentHealth;
+      if (result === "fulfilled") b.release.resolve();
+      else b.release.reject(Error("FAKE old allocation failed"));
+      await assert.rejects(a);
+      assert.equal(f.runtime.connections.get("p"), connection);
+      assert.equal(f.runtime.unreadyProjects.has("p"), false);
+      current(f.runtime, newer);
+      assert.deepEqual(f.snapshot().projects[0].componentHealth, health);
+      assert.equal(
+        f.events.filter((e) => e[0] === "close" && e[1] === newer).length,
+        0,
+      );
+      assert.equal(
+        f.events.filter((e) => e[0] === "close" && e[1] === old).length,
+        stage === "handshake"
+          ? result === "fulfilled"
+            ? 2
+            : 1
+          : result === "fulfilled"
+            ? 1
+            : 0,
+      );
+    });
+  }
+
+test("failed current connect diagnostic rechecks its exact intent inside later Store publication", async (t) => {
+  const f = await setup(t),
+    b = f.holdFactory(),
+    entered = deferred(),
+    publish = deferred();
+  const mark = f.runtime.markError.bind(f.runtime);
+  f.runtime.markError = (...args) => {
+    entered.resolve();
+    return publish.promise.then(() => mark(...args));
+  };
+  const a = f.runtime.connectNow("p");
+  void a.catch(() => {});
+  await b.entered.promise;
+  b.release.reject(Error("FAKE current failure"));
+  await entered.promise;
+  await f.runtime.connectNow("p");
+  const newer = f.callbacks.at(-1).attempt,
+    connection = f.runtime.connections.get("p");
+  const healthy = f.snapshot().projects[0].componentHealth;
+  publish.resolve();
+  await assert.rejects(a);
+  assert.equal(f.runtime.connections.get("p"), connection);
+  assert.equal(f.runtime.unreadyProjects.has("p"), false);
+  current(f.runtime, newer);
+  assert.deepEqual(f.snapshot().projects[0].componentHealth, healthy);
 });

@@ -729,10 +729,28 @@ export class Runtime {
       });
     } catch (error) {
       const attempts = runtimeAttempts.get(this);
-      if (intent && attempts.intents.get(id) === intent)
-        retireRuntimeIntent(attempts, id);
-      this.connections.delete(id);
-      this.unreadyProjects.add(id);
+      const failedCurrent = !intent || runtimeIntentCurrent(this, intent);
+      if (intent && failedCurrent) retireRuntimeIntent(attempts, id);
+      // A direct newer connectNow may already have published while this factory
+      // or handshake was pending. Cleanup owns its handles, not a successor slot.
+      if (
+        failedCurrent &&
+        (!intent ||
+          !this.connections.has(id) ||
+          this.connections.get(id) === connection)
+      ) {
+        this.connections.delete(id);
+        this.unreadyProjects.add(id);
+      }
+      const failureCurrent = intent
+        ? () =>
+            failedCurrent &&
+            !attempts.closed &&
+            !attempts.broken &&
+            !attempts.intents.has(id) &&
+            attempts.projects.get(id) === intent.observed &&
+            !this.connections.has(id)
+        : undefined;
       // A stop or cancellation may win while invalidation is queued.
       if (previous && this.connecting.has(previous))
         await Promise.resolve()
@@ -748,12 +766,14 @@ export class Runtime {
       if (
         !this.closed &&
         !signal?.aborted &&
+        (!failureCurrent || failureCurrent()) &&
         !(intent && error?.code === "transport_attempt_unavailable") &&
         error?.code !== "ONBOARDING_SOURCE_INACTIVE"
       )
         await this.markError(id, "无法恢复连接，请检查凭证与项目目录。", {
           stage: "transport",
           code: "CONNECT_FAILED",
+          ...(failureCurrent ? { guard: failureCurrent } : {}),
         });
       throw error;
     }
