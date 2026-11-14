@@ -166,15 +166,30 @@ with no host capabilities, temporary roots and an in-memory fake host-work port.
 Only subsequent explicitly scoped acceptance may run local sockets/lifecycle
 operations; none are authorized or executed as part of this report.
 
-1. **Trusted observation seam:** before the actual installed fork, attach a
-   reviewed host-side observer to the exact ChildProcess object and its exit
-   event; record fresh incarnation IDs, bounded synthetic IPC, entry/build hashes,
-   not argv/env/user data. The current public status/restart reply is insufficient
-   to manufacture this seam. If installed host offers no supported observer,
-   root must choose a separately reviewed qualification harness/diagnostic hook;
-   label any instrumented artifact and the remaining stock-artifact gap. Merely
-   importing W with fork in a stand-alone script only tests the entry sublayer,
-   not the service's actual lifecycle orchestration.
+1. **Trusted exact-incarnation exit evidence:** require an independently
+   trustworthy exit observation bound to the fixture incarnation, without making
+   access to the supervisor's private ChildProcess object mandatory. A reviewed
+   host observer on that exact object is one option. A read-only documented macOS
+   candidate is kqueue EVFILT_PROC/NOTE_EXIT: the installed SDK manual says a
+   normally visible process can be watched, and distinguishes NOTE_EXIT from
+   child-only NOTE_EXITSTATUS. Use EV_RECEIPT and require a successful registration
+   receipt (EV_ERROR with data=0), then a fresh held-fixture challenge/response
+   proving that same incarnation is live **after registration and before the
+   lifecycle trigger**. Keep that observation armed through the trigger; only its
+   NOTE_EXIT event, bound to that held incarnation, supplies death evidence.
+   Registration failure, missing receipt, identity race, observer loss or failure
+   of the post-registration handshake is inconclusive. PID lookup, ESRCH,
+   callback silence, timeout and a restart reply are not substitutes. No process
+   event registration or probe was performed for this revision.
+   The manual is
+   `/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/share/man/man2/kqueue.2`,
+   lines 326–331, 539–550 and 706–728; SHA-256
+   `48302f5a7c664d9323dca51593253a30e7263161a6ea514fcb89cdcedd03d2a4`. This is a candidate procedure, not proof the actual observer
+   has permission or correctly handles incarnation races in the installed host.
+   Record bounded synthetic identities/IPC and entry/build hashes, not argv/env
+   or user data. If instrumentation is chosen instead, label its artifact and
+   remaining stock-artifact gap. Merely importing W with fork in a stand-alone
+   script tests the entry sublayer, not actual service lifecycle orchestration.
 2. **Actual entry and live exclusion:** load only that fixture through the real
    loader, verify node:net and node:worker_threads imports and that listener
    creation is in main thread of the observed plugin child, distinct from host.
