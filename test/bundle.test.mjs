@@ -157,7 +157,7 @@ test(
       });
       const control = (action, args = {}) =>
         new Promise((resolve, reject) => {
-          const key = ++id,
+          const key = `request-${++id}`,
             timer = setTimeout(() => {
               pending.delete(key);
               reject(Error("Worker control timeout"));
