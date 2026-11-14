@@ -294,3 +294,53 @@ test("scope drain prevents reopening another scope on the same owner without all
   await assert.rejects(f.credentials.get("app:p"));
   assert.equal(f.calls.get, 0);
 });
+test("raw native nonvoid fulfillment cannot become a fulfilled proof through mutable then assimilation", async (t) => {
+  const { peer } = await import("./fixtures/credential-peer-client.mjs"),
+    p = await peer(t, "mutable-receipt"),
+    result = await p.next();
+  assert.equal(result.ok, true);
+  assert.equal(
+    result.outcome,
+    "credential_settlement_unavailable",
+    JSON.stringify(result),
+  );
+  assert.equal(result.thenCalls, 0);
+  assert.equal(result.phase, "writing");
+  assert.equal(result.close, "retained");
+  assert.equal(result.counts.set, 1);
+});
+
+test("synchronous normal close inside captured host set cannot outrun an admitted actual pin", async (t) => {
+  const gate = deferred(),
+    entered = deferred();
+  let f,
+    closing,
+    closed = false,
+    sets = 0;
+  f = await fixture(t, {
+    skipScopeDrain: true,
+    hostSecrets: {
+      async get() {
+        return null;
+      },
+      set() {
+        sets++;
+        closing = f.owner.close().then(() => {
+          closed = true;
+        });
+        entered.resolve();
+        return gate.promise;
+      },
+    },
+  });
+  const intent = await f.journal.begin("app:p"),
+    run = f.scope.setWithIntent(intent, { key: "app:p", value: "FAKE" });
+  await entered.promise;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(closed, false);
+  gate.resolve();
+  await run;
+  await closing;
+  assert.equal(closed, true);
+  assert.equal(sets, 1);
+});

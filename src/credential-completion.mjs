@@ -136,7 +136,17 @@ function same(a, b) {
 function nativeResult(value) {
   return new Promise((resolve, reject) => {
     try {
-      void Promise.prototype.then.call(value, resolve, reject);
+      void Promise.prototype.then.call(
+        value,
+        (raw) => {
+          // Validate the ORIGINAL fulfillment before using a Promise resolver:
+          // resolving a nonvoid object would re-assimilate a subsequently added
+          // then method and manufacture host-completed evidence.
+          if (raw === undefined) resolve();
+          else reject(fail("credential_settlement_unavailable"));
+        },
+        reject,
+      );
     } catch (e) {
       consume(value);
       consume(e);
