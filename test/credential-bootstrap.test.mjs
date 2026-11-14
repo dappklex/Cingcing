@@ -6,6 +6,14 @@ import { join } from "node:path";
 import { createOwnerDomainResolver } from "../src/plugin-owner-domain.mjs";
 import { acquirePluginOwner } from "../src/plugin-owner.mjs";
 import { createCredentialBootstrapIssuer as issuer } from "../src/credential-bootstrap.mjs";
+import * as bootstrapModule from "../src/credential-bootstrap.mjs";
+const consumeInternal = (input) => {
+  assert.equal(
+    typeof bootstrapModule.consumeCredentialBootstrapProof,
+    "function",
+  );
+  return bootstrapModule.consumeCredentialBootstrapProof(input);
+};
 
 const unavailable = { code: "credential_bootstrap_unavailable" };
 const token = () => Object.freeze(Object.create(null));
@@ -643,4 +651,129 @@ test("invalid async verifier ports and constructor-thrown promises are consumed 
   );
   assert.throws(() => issuer(options), unavailable);
   await turn();
+});
+
+test("internal consumption accepts only the factory-issued issuer and consumes once", async (t) => {
+  const f = await fixture(t),
+    i = issuer(f.options),
+    proof = i.issue(input(f));
+  assert.deepEqual(Object.keys(i).sort(), [
+    "assertCurrent",
+    "consume",
+    "issue",
+  ]);
+  assert.equal(consumeInternal({ issuer: i, proof, ...tuple(f) }), undefined);
+  assert.throws(
+    () => consumeInternal({ issuer: i, proof, ...tuple(f) }),
+    unavailable,
+  );
+  assert.throws(() => i.consume(proof, tuple(f)), unavailable);
+});
+test("internal consumption rejects ducktype, copy and foreign issuer without calling their methods", async (t) => {
+  const f = await fixture(t),
+    i = issuer(f.options),
+    proof = i.issue(input(f));
+  let called = 0;
+  const fake = {
+    consume() {
+      called++;
+    },
+  };
+  for (const candidate of [fake, { ...i }, issuer(f.options), null])
+    assert.throws(
+      () => consumeInternal({ issuer: candidate, proof, ...tuple(f) }),
+      unavailable,
+    );
+  assert.equal(called, 0);
+  consumeInternal({ issuer: i, proof, ...tuple(f) });
+});
+test("internal issuer proof consumer rejects foreign module brands in both directions", async (t) => {
+  const f = await fixture(t),
+    i = issuer(f.options),
+    proof = i.issue(input(f));
+  const foreign = await import(
+    "../src/credential-bootstrap.mjs?internal-foreign"
+  );
+  assert.throws(
+    () =>
+      foreign.consumeCredentialBootstrapProof({
+        issuer: i,
+        proof,
+        ...tuple(f),
+      }),
+    unavailable,
+  );
+  const other = foreign.createCredentialBootstrapIssuer(f.options),
+    otherProof = other.issue(input(f));
+  assert.throws(
+    () => consumeInternal({ issuer: other, proof: otherProof, ...tuple(f) }),
+    unavailable,
+  );
+  consumeInternal({ issuer: i, proof, ...tuple(f) });
+});
+test("internal consumer validates exact tuples and descriptors without burning a good proof", async (t) => {
+  const f = await fixture(t),
+    i = issuer(f.options),
+    proof = i.issue(input(f));
+  let called = 0;
+  for (const args of [
+    null,
+    { issuer: i, proof },
+    { issuer: i, proof, ...tuple(f), extra: true },
+    { issuer: i, proof, owner: { ...f.owner }, domain: f.domain },
+    {
+      proof,
+      ...tuple(f),
+      get issuer() {
+        called++;
+        return i;
+      },
+    },
+  ])
+    assert.throws(() => consumeInternal(args), unavailable);
+  assert.equal(called, 0);
+  consumeInternal({ issuer: i, proof, ...tuple(f) });
+});
+test("internal consume reentry from verifier cannot bypass private issuer operation fence", async (t) => {
+  const f = await fixture(t);
+  let i,
+    proof,
+    enter = false;
+  i = issuer({
+    verifyFreshNamespaceEvidence() {
+      if (enter)
+        assert.throws(
+          () => consumeInternal({ issuer: i, proof, ...tuple(f) }),
+          unavailable,
+        );
+      return true;
+    },
+  });
+  proof = i.issue(input(f));
+  enter = true;
+  assert.throws(
+    () => consumeInternal({ issuer: i, proof, ...tuple(f) }),
+    unavailable,
+  );
+  enter = false;
+  assert.throws(
+    () => consumeInternal({ issuer: i, proof, ...tuple(f) }),
+    unavailable,
+  );
+});
+test("issuer reentry through internal consumer while issuing cannot publish a new proof", async (t) => {
+  const f = await fixture(t);
+  let i, nested;
+  i = issuer({
+    verifyFreshNamespaceEvidence() {
+      try {
+        consumeInternal({ issuer: i, proof: {}, ...tuple(f) });
+      } catch (error) {
+        nested = error;
+      }
+      return true;
+    },
+  });
+  assert.throws(() => i.issue(input(f)), unavailable);
+  assert.equal(nested?.code, unavailable.code);
 });
