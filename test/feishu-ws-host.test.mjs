@@ -133,7 +133,7 @@ test("unknown termination retains the same owned worker and refuses a second spa
     (e) => e.code === "already_started",
   );
 });
-test("sender lifetime and receiver backlog quotas fail visibly closed", async (t) => {
+test("sender outstanding and receiver backlog quotas fail visibly closed", async (t) => {
   const f = await fixture(t, "burst");
   await assert.rejects(f.host.start(start));
   assert.ok(f.events.length < 300);
@@ -223,4 +223,136 @@ test("an unsupported async factory's late owned handle is retained and terminate
   await delay(30);
   assert.equal((await h.dispose()).state, "disposed");
   assert.equal(worker.threadId, -1);
+});
+
+test("drained long-lived transport exceeds old lifetime frame and byte quotas", async (t) => {
+  let done;
+  const complete = new Promise((r) => (done = r));
+  let count = 0;
+  const f = await fixture(t, "drained", {
+    onEvent: () => {
+      if (++count === 400) done();
+    },
+  });
+  await f.host.start(start);
+  await Promise.race([
+    complete,
+    delay(3000).then(() => {
+      throw new Error("drain timeout");
+    }),
+  ]);
+  assert.equal(count, 400);
+  assert.equal(f.host.getHealthSnapshot().state, "connected");
+});
+test("health refresh correlates a new sample and cached reads keep sample sequence/time", async (t) => {
+  const f = await fixture(t, "changing-health");
+  await f.host.start(start);
+  const old = f.host.getHealthSnapshot();
+  await delay(50);
+  const fresh = await f.host.refreshHealth({ timeoutMs: 500 });
+  assert.equal(fresh.freshness, "refreshed");
+  assert.equal(fresh.state, "failed");
+  assert.ok(fresh.sequence > old.sequence);
+  assert.ok(fresh.observedAt >= old.observedAt);
+  assert.equal(f.host.getHealthSnapshot().freshness, "cached");
+});
+test("refresh timeout fences its late reply and cannot masquerade as a new sample", async (t) => {
+  const f = await fixture(t, "refresh-late");
+  await f.host.start(start);
+  const before = f.host.getHealthSnapshot();
+  await assert.rejects(
+    f.host.refreshHealth({ timeoutMs: 10 }),
+    (e) => e.code === "refresh_timeout",
+  );
+  await delay(150);
+  assert.equal(f.host.getHealthSnapshot().sequence, before.sequence);
+  assert.equal(f.host.getHealthSnapshot().observedAt, before.observedAt);
+  assert.equal(f.host.getHealthSnapshot().freshness, "cached");
+});
+
+for (const scenario of ["refresh-stale", "refresh-foreign", "refresh-forged"])
+  test(`${scenario} cannot satisfy a refresh request`, async (t) => {
+    const f = await fixture(t, scenario);
+    await f.host.start(start);
+    await assert.rejects(
+      f.host.refreshHealth({ timeoutMs: 500 }),
+      (e) => e.code === "protocol_error",
+    );
+  });
+test("one refresh in flight is bounded and dispose fences its late reply", async (t) => {
+  const f = await fixture(t, "refresh-late");
+  await f.host.start(start);
+  const first = f.host.refreshHealth({ timeoutMs: 500 });
+  const rejected = assert.rejects(first);
+  await assert.rejects(
+    f.host.refreshHealth(),
+    (e) => e.code === "refresh_busy",
+  );
+  await f.host.dispose();
+  await rejected;
+  await assert.rejects(
+    f.host.refreshHealth(),
+    (e) => e.code === "session_unavailable",
+  );
+});
+test("health coalescing cannot starve drained canonical traffic", async (t) => {
+  let done,
+    count = 0;
+  const complete = new Promise((r) => (done = r));
+  const f = await fixture(t, "health-burst-drained", {
+    onEvent: () => {
+      if (++count === 400) done();
+    },
+  });
+  await f.host.start(start);
+  await Promise.race([
+    complete,
+    delay(3000).then(() => {
+      throw new Error("health starvation");
+    }),
+  ]);
+  assert.equal(count, 400);
+});
+
+test("refresh has a strict typed boundary without reading accessor options", async (t) => {
+  const f = await fixture(t);
+  await f.host.start(start);
+  let reads = 0;
+  const accessor = Object.defineProperty({}, "timeoutMs", {
+    enumerable: true,
+    get() {
+      reads++;
+      throw new Error("untrusted");
+    },
+  });
+  for (const input of [
+    null,
+    [],
+    { requestId: "foreign" },
+    accessor,
+    { timeoutMs: 0 },
+  ])
+    await assert.rejects(
+      async () => f.host.refreshHealth(input),
+      (e) => e.code === "invalid_refresh",
+    );
+  assert.equal(reads, 0);
+});
+
+test("withheld refresh replies exhaust a bounded request ledger without creating more requests", async (t) => {
+  const f = await fixture(t, "refresh-withheld");
+  await f.host.start(start);
+  const before = f.host.getHealthSnapshot();
+  for (let i = 0; i < 16; i++)
+    await assert.rejects(
+      f.host.refreshHealth({ timeoutMs: 5 }),
+      (e) => e.code === "refresh_timeout",
+    );
+  await assert.rejects(
+    f.host.refreshHealth(),
+    (e) => e.code === "refresh_capacity",
+  );
+  assert.equal(f.host.getHealthSnapshot().sequence, before.sequence);
+  assert.equal(f.host.getHealthSnapshot().observedAt, before.observedAt);
+  assert.equal((await f.host.dispose()).state, "disposed");
 });

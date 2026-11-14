@@ -20,6 +20,7 @@ const codes = new Set([
   "callback_failed",
   "start_timeout",
   "cleanup_unconfirmed",
+  "sequence_exhausted",
 ]);
 const error = (code) =>
   Object.assign(new Error(`Feishu WS host: ${code}`), { code });
@@ -102,7 +103,7 @@ export function createFeishuWsHost(options) {
   )
     throw error("invalid_options");
   const context = {
-    v: 1,
+    v: 2,
     runId: options.runId,
     instanceId: randomUUID(),
     generation: options.generation,
@@ -119,23 +120,43 @@ export function createFeishuWsHost(options) {
     terminationConfirmed = false,
     exitCode = null,
     received = 0,
-    bytes = 0,
+    inFlightFrames = 0,
+    inFlightBytes = 0,
+    refreshPending = null,
+    expiredRefresh = new Set(),
     stdoutBytes = 0;
   let state = {
     state: "idle",
     ...context,
     faultCode: null,
+    observedAt: null,
+    receivedAt: null,
+    sequence: null,
     capabilities: {
       messageEvents: true,
       cardEvents: false,
       commentEvents: false,
       frameBytes: MAX,
-      lifetimeFrames: COUNT,
-      lifetimeBytes: TOTAL,
-      flowControl: "lifetime-quota",
+      inFlightFrames: COUNT,
+      inFlightBytes: TOTAL,
+      flowControl: "exact-ack",
     },
   };
-  const snapshot = () => structuredClone(state);
+  const snapshot = () => ({
+    ...structuredClone(state),
+    freshness: state.observedAt === null ? "unavailable" : "cached",
+    ageMs:
+      state.observedAt === null
+        ? null
+        : Math.max(0, Date.now() - state.observedAt),
+  });
+  const rejectRefresh = (code) => {
+    if (refreshPending) {
+      clearTimeout(refreshPending.timer);
+      refreshPending.reject(error(code));
+      refreshPending = null;
+    }
+  };
   const evidence = () => ({
     state:
       !worker && !ownershipUnknown
@@ -168,6 +189,7 @@ export function createFeishuWsHost(options) {
     clearTimeout(startTimer);
     state = { ...state, state: "failed", faultCode: code };
     openingReject?.(error(code));
+    rejectRefresh(code);
     try {
       drainThenable(
         options.onFault?.({
@@ -191,8 +213,9 @@ export function createFeishuWsHost(options) {
       if (typeof encoded !== "string") throw error("protocol_error");
       const size = Buffer.byteLength(encoded);
       if (size > MAX) throw error("frame_too_large");
-      if (++received > COUNT || bytes + size > TOTAL) throw error("overload");
-      bytes += size;
+      if (++inFlightFrames > COUNT || inFlightBytes + size > TOTAL)
+        throw error("overload");
+      inFlightBytes += size;
       const f = JSON.parse(encoded);
       tree(f);
       if (
@@ -201,15 +224,19 @@ export function createFeishuWsHost(options) {
           "runId",
           "instanceId",
           "generation",
+          "seq",
           "type",
           "payload",
         ]) ||
-        f.v !== 1 ||
+        f.v !== 2 ||
         f.runId !== context.runId ||
         f.instanceId !== context.instanceId ||
-        f.generation !== context.generation
+        f.generation !== context.generation ||
+        !Number.isSafeInteger(f.seq) ||
+        f.seq !== received + 1
       )
         throw error("protocol_error");
+      received = f.seq;
       if (f.type === "health") {
         const p = f.payload;
         if (
@@ -219,6 +246,8 @@ export function createFeishuWsHost(options) {
             "lastConnectTime",
             "nextConnectTime",
             "lastCanonicalEventAt",
+            "observedAt",
+            "requestId",
           ]) ||
           ![
             "idle",
@@ -233,15 +262,38 @@ export function createFeishuWsHost(options) {
             p.lastConnectTime,
             p.nextConnectTime,
             p.lastCanonicalEventAt,
-          ].some((v) => v !== null && (!Number.isSafeInteger(v) || v < 0))
+          ].some((v) => v !== null && (!Number.isSafeInteger(v) || v < 0)) ||
+          !Number.isSafeInteger(p.observedAt) ||
+          p.observedAt < 0 ||
+          (p.requestId !== null && !id(p.requestId))
         )
           throw error("protocol_error");
+        if (p.requestId !== null && p.requestId !== refreshPending?.requestId) {
+          if (!expiredRefresh.has(p.requestId)) throw error("protocol_error");
+          expiredRefresh.delete(p.requestId);
+          send("ack", { seq: f.seq });
+          inFlightFrames--;
+          inFlightBytes -= size;
+          return;
+        }
         state = {
           ...state,
           ...p,
           state: p.state === "idle" ? "unknown" : p.state,
+          sequence: f.seq,
+          receivedAt: Date.now(),
         };
         notify(options.onHealth, snapshot());
+        if (!fenced && p.requestId !== null && refreshPending) {
+          const current = refreshPending;
+          clearTimeout(current.timer);
+          refreshPending = null;
+          current.resolve({
+            ...snapshot(),
+            freshness: "refreshed",
+            requestId: p.requestId,
+          });
+        }
         if (!fenced && state.state === "connected") {
           clearTimeout(startTimer);
           openingResolve?.(snapshot());
@@ -257,6 +309,11 @@ export function createFeishuWsHost(options) {
           notify(options.onFault, { code: f.payload.code });
         } else fail(f.payload.code);
       } else throw error("protocol_error"); // Unsolicited disposed is not exit proof.
+      if (!fenced) {
+        send("ack", { seq: f.seq });
+        inFlightFrames--;
+        inFlightBytes -= size;
+      }
     } catch (e) {
       fail(codes.has(e?.code) ? e.code : "protocol_error");
     }
@@ -266,6 +323,7 @@ export function createFeishuWsHost(options) {
     fenced = true;
     clearTimeout(startTimer);
     openingReject?.(error("disposed"));
+    rejectRefresh("disposed");
     if (!worker) {
       state = {
         ...state,
@@ -385,13 +443,44 @@ export function createFeishuWsHost(options) {
       }
       return opening;
     },
+    refreshHealth(input = {}) {
+      if (
+        !input ||
+        !exact(input, Object.keys(input)) ||
+        Object.keys(input).some((k) => k !== "timeoutMs")
+      )
+        return Promise.reject(error("invalid_refresh"));
+      const timeoutMs = input.timeoutMs ?? 1000;
+      if (!Number.isInteger(timeoutMs) || timeoutMs < 5 || timeoutMs > 10000)
+        return Promise.reject(error("invalid_refresh"));
+      if (!used || fenced || !worker)
+        return Promise.reject(error("session_unavailable"));
+      if (refreshPending) return Promise.reject(error("refresh_busy"));
+      if (expiredRefresh.size >= 16)
+        return Promise.reject(error("refresh_capacity"));
+      const requestId = randomUUID();
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          if (refreshPending?.requestId !== requestId) return;
+          expiredRefresh.add(requestId);
+          refreshPending = null;
+          reject(error("refresh_timeout"));
+        }, timeoutMs);
+        refreshPending = { requestId, timer, resolve, reject };
+        try {
+          send("refresh", { requestId });
+        } catch {
+          rejectRefresh("protocol_error");
+          fail("protocol_error");
+        }
+      });
+    },
     dispose,
     getHealthSnapshot: snapshot,
     getDisposalEvidence: evidence,
   });
 }
-// Lifetime sender quotas bound trusted production in-flight IPC without adding
-// ACK/import commands to v1. A hostile custom Worker can clone before receiver
-// validation: this is not a hard pre-allocation memory sandbox. Callbacks are
-// synchronous (thenables are consumed and refused), so no async event backlog is
-// accepted. No disposal evidence claims remote disconnect or receipt settlement.
+// v2 ACK releases only the exact sequence's stored byte cost. Synchronous-only
+// observers accept no async backlog. Trusted worker quotas bound in-flight clone
+// traffic; a hostile custom Worker can allocate before receiver validation, so
+// this is not a hard pre-allocation sandbox. Disposal does not attest receipts.

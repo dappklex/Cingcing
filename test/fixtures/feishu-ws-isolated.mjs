@@ -17,7 +17,8 @@ if (
   parentPort.once("message", (encoded) => {
     const f = JSON.parse(encoded);
     const frame = {
-      v: 1,
+      v: 2,
+      seq: 1,
       runId: f.runId,
       instanceId: f.instanceId,
       generation: f.generation,
@@ -62,6 +63,8 @@ if (
         this.state = "connecting";
       }
       getConnectionStatus() {
+        if (scenario === "changing-health" && this.changed)
+          this.state = "failed";
         return {
           state: this.state,
           reconnectAttempts: 0,
@@ -97,6 +100,26 @@ if (
             content: '{"text":"synthetic"}',
           },
         };
+        if (scenario === "credit-probe") {
+          this.state = "connected";
+          this.o.onReady();
+          let triggered = false;
+          parentPort.on("message", (encoded) => {
+            if (JSON.parse(encoded).type === "ack" && !triggered) {
+              triggered = true;
+              setTimeout(() => {
+                try {
+                  for (let i = 0; i < 300; i++)
+                    eventDispatcher.h["im.message.receive_v1"]({
+                      ...raw,
+                      event_id: `credit${i}`,
+                    });
+                } catch {}
+              }, 20);
+            }
+          });
+          return;
+        }
         if (["burst", "byte-burst"].includes(scenario)) {
           if (scenario === "byte-burst")
             raw.message.content = JSON.stringify({ text: "x".repeat(40000) });
@@ -110,6 +133,29 @@ if (
         }
         this.state = "connected";
         this.o.onReady();
+        if (scenario === "changing-health")
+          setTimeout(() => (this.changed = true), 20);
+        if (["drained", "health-burst-drained"].includes(scenario)) {
+          let n = 0;
+          parentPort.on("message", (encoded) => {
+            const f = JSON.parse(encoded);
+            if (f.type === "ack" && f.payload.seq >= 2 && n < 400) {
+              n++;
+              if (scenario === "health-burst-drained")
+                for (let k = 0; k < 50; k++) this.o.onReady();
+              eventDispatcher.h["im.message.receive_v1"]({
+                ...raw,
+                event_id: `drained${n}`,
+                message: {
+                  ...raw.message,
+                  message_id: `drained${n}`,
+                  content: JSON.stringify({ text: "x".repeat(10000) }),
+                },
+              });
+            }
+          });
+          return;
+        }
         this.eventTimer = setTimeout(
           () => eventDispatcher.h["im.message.receive_v1"](raw),
           1,
@@ -121,5 +167,46 @@ if (
       }
     },
   };
-  runFeishuWsWorker({ port: parentPort, sdk });
+  let delayed = false,
+    withheld = false,
+    queued = [];
+  const port = [
+    "refresh-late",
+    "refresh-withheld",
+    "refresh-stale",
+    "refresh-foreign",
+    "refresh-forged",
+  ].includes(scenario)
+    ? {
+        on: (...args) => parentPort.on(...args),
+        close: () => parentPort.close(),
+        postMessage: (encoded) => {
+          if (withheld) return;
+          const f = JSON.parse(encoded);
+          if (f.type === "health" && f.payload.requestId) {
+            if (scenario === "refresh-withheld") {
+              withheld = true;
+              return;
+            }
+            if (scenario === "refresh-stale") f.generation--;
+            if (scenario === "refresh-foreign") f.runId = "foreign";
+            if (scenario === "refresh-forged")
+              f.payload.requestId = "unknown-request";
+            encoded = JSON.stringify(f);
+            if (scenario === "refresh-late" && !delayed) {
+              delayed = true;
+              setTimeout(() => {
+                const frames = queued;
+                queued = [];
+                delayed = false;
+                for (const frame of frames) parentPort.postMessage(frame);
+              }, 80);
+            }
+          }
+          if (delayed) queued.push(encoded);
+          else parentPort.postMessage(encoded);
+        },
+      }
+    : parentPort;
+  runFeishuWsWorker({ port, sdk });
 }
