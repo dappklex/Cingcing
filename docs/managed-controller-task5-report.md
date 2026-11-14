@@ -73,3 +73,39 @@ refusal uses fixture open/capability evidence, not external MCP transport. No
 constructor-lock claim is made here. Cross-database global reservation, real
 credential plumbing and deployment/backup/compatibility gates remain unchanged.
 Task 6 wiring/build/live rollout is not implemented or authorized by these tests.
+
+## Independent-review correction (after `a0e4431`)
+
+The original grant deadline now governs opening as well as active use. The timer
+is armed immediately with the grant for the remaining deadline, and the actual
+factory microtask checks expiry before opening. Expiry fences callbacks/submission,
+revokes context and starts stop without waiting for an unresolved open. Such an
+open remains orphaned with its workspace reservation; neither TTL nor a pending
+factory is physical-exit evidence. A handle returned after the fence is closed
+without submitting. A factory that never returns cannot supply a close handle:
+shutdown reports orphaned and retains ownership rather than falsely reporting stop.
+
+For a terminal matching the actual accepted thread/turn, authorization failure
+still blocks further use. A failing context revoke retains the private token for
+cleanup retry but no longer prevents the proven completed/failed/interrupted fact
+from committing. The dispatch keeps its fixed authorization error; successful
+later revoke and physical-stop evidence are still required to release ownership.
+
+Red evidence: `/tmp/task5-correction-red.log` (five original-deadline/terminal
+failures) and `/tmp/task5-never-open-red.log` (shutdown blocked by pending open).
+Seven added regressions cover those cases plus permanently unresolved and late
+returning opens. Serial validation:
+
+```
+node --test --test-concurrency=1 test/managed-conversation-executor.test.mjs
+node --test --test-concurrency=1 test/managed-executor-store.test.mjs
+node --test --test-concurrency=1 /tmp/review-task5-local.test.mjs
+node --check src/managed-conversation-executor.mjs
+```
+
+Controller 69/69, managed store 24/24, independent review probes 3/3. Logs:
+`/tmp/task5-correction-final.log`, `/tmp/task5-correction-store.log`,
+`/tmp/task5-correction-independent.log`. The review file was copied unchanged
+except for import paths to this worktree. Only controller, its test and this report
+change in the correction; no store/schema, IPC/main or live integration changes.
+All fixture and validation limits above still apply.
