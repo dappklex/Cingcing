@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans and test-driven-development only after root explicitly assigns this single prerequisite task. One worker, no helper workers unless assigned; checkboxes are future actions, not work performed by this documentation dispatch.
 
-**Status:** proposal for root independent review; implementation is not assigned by this document. No allocator, codec or production capability is activated. Root must separately assign and independently review this shared module before either PNG Task1 or JPEG Task1.
+**Status:** independently reviewed plan; root now assigns only the single six-file prerequisite task below. No allocator, codec or production capability is activated. Root must independently review the completed shared module and exact hashes before either PNG Task1 or JPEG Task1; neither codec task is assigned here.
 
 **Goal:** Produce one canonical, narrowly derived allocator with fixed4096 admitted valid allocation attempts and1024 simultaneous live blocks, preserving the reviewed Arena API, enum, eight stats, layout, capacity and physical-disposal rules.
 
