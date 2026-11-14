@@ -750,3 +750,132 @@ test("initialization source cancellation retires its published token before wait
     "paused",
   );
 });
+
+for (const action of ["paused", "archived", "rebind", "close"])
+  test(`failure projection is retired by later ${action} even with no live intent`, async (t) => {
+    const f = await setup(t),
+      b = f.holdFactory(),
+      entered = deferred(),
+      publish = deferred();
+    const mark = f.runtime.markError.bind(f.runtime);
+    f.runtime.markError = (...args) => {
+      entered.resolve();
+      return publish.promise.then(() => mark(...args));
+    };
+    const a = f.runtime.connectNow("p");
+    void a.catch(() => {});
+    await b.entered.promise;
+    b.release.reject(Error("FAKE current failure"));
+    await entered.promise;
+    let closing;
+    if (action === "close") closing = f.runtime.close();
+    else if (action === "rebind") await f.runtime.rebind("p", "t");
+    else await f.runtime.setStatus("p", action);
+    const before = f.snapshot().projects[0];
+    publish.resolve();
+    await assert.rejects(a);
+    await closing;
+    assert.deepEqual(f.snapshot().projects[0], before);
+  });
+
+for (const action of ["paused", "rebind"])
+  test(`outer bind failure cannot publish after later ${action} with an empty intent map`, async (t) => {
+    const f = await setup(t),
+      b = f.holdFactory(),
+      entered = deferred(),
+      publish = deferred();
+    const mark = f.runtime.markError.bind(f.runtime);
+    f.runtime.markError = (...args) => {
+      if (args[0] === "new" && !args[2]?.stage) {
+        entered.resolve();
+        return publish.promise.then(() => mark(...args));
+      }
+      return mark(...args);
+    };
+    const a = f.runtime.bind({
+      id: "new",
+      name: "Fake New",
+      workspacePath: f.base,
+      worktreeId: "new-worktree",
+      terminalHandle: "new-terminal",
+      appId: "fake-new-app",
+      appSecret: "FAKE-SECRET",
+      ownerId: "fake-owner",
+      introductionEstablished: true,
+    });
+    void a.catch(() => {});
+    await b.entered.promise;
+    b.release.reject(Error("FAKE current bind failure"));
+    await entered.promise;
+    if (action === "paused") await f.runtime.setStatusNow("new", "paused");
+    else await f.runtime.rebindNow("new", "new-terminal");
+    const before = f.snapshot().projects.find((p) => p.id === "new");
+    publish.resolve();
+    await assert.rejects(a);
+    assert.deepEqual(
+      f.snapshot().projects.find((p) => p.id === "new"),
+      before,
+    );
+  });
+
+test("pending bind cancellation facts are retired by a later same-target rebind", async (t) => {
+  const f = await setup(t),
+    b = f.holdClose(),
+    connect = f.runtime.connectNow.bind(f.runtime);
+  f.runtime.connectNow = async (...args) => {
+    await connect(...args);
+    await f.store.transact((s) => {
+      s.projects.find((p) => p.id === "p").status = "paused";
+    });
+  };
+  const a = f.runtime.bind(
+    {
+      id: "new",
+      name: "Fake New",
+      workspacePath: f.base,
+      worktreeId: "new-worktree",
+      terminalHandle: "new-terminal",
+      appId: "fake-new-app",
+      appSecret: "FAKE-SECRET",
+      ownerId: "fake-owner",
+      introductionEstablished: true,
+    },
+    { sourceProjectId: "p" },
+  );
+  void a.catch(() => {});
+  await b.entered.promise;
+  await f.runtime.rebindNow("new", "new-terminal");
+  const before = f.snapshot().projects.find((p) => p.id === "new");
+  b.release.resolve();
+  await assert.rejects(a, { code: "ONBOARDING_SOURCE_INACTIVE" });
+  assert.deepEqual(
+    f.snapshot().projects.find((p) => p.id === "new"),
+    before,
+  );
+});
+
+test("exact current failure still publishes after invalid operations that retire nothing", async (t) => {
+  const f = await setup(t),
+    b = f.holdFactory(),
+    entered = deferred(),
+    publish = deferred();
+  const mark = f.runtime.markError.bind(f.runtime);
+  f.runtime.markError = (...args) => {
+    entered.resolve();
+    return publish.promise.then(() => mark(...args));
+  };
+  const a = f.runtime.connectNow("p");
+  void a.catch(() => {});
+  await b.entered.promise;
+  b.release.reject(Error("FAKE current failure"));
+  await entered.promise;
+  await assert.rejects(f.runtime.setStatus("p", "invalid"));
+  await assert.rejects(f.runtime.rebind("p", ""));
+  await assert.rejects(f.runtime.connect("missing"));
+  publish.resolve();
+  await assert.rejects(a);
+  const p = f.snapshot().projects[0];
+  assert.equal(p.connectionStatus, "error");
+  assert.equal(p.componentHealth.transport.state, "blocked");
+  assert.equal(p.componentHealth.transport.fault.code, "CONNECT_FAILED");
+});

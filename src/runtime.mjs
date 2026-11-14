@@ -170,6 +170,7 @@ export class Runtime {
       broken: false,
       projects: new Map(),
       intents: new Map(),
+      retirements: new Map(),
     });
   }
   assertOpen() {
@@ -730,7 +731,8 @@ export class Runtime {
     } catch (error) {
       const attempts = runtimeAttempts.get(this);
       const failedCurrent = !intent || runtimeIntentCurrent(this, intent);
-      if (intent && failedCurrent) retireRuntimeIntent(attempts, id);
+      const failureEpoch =
+        intent && failedCurrent ? retireRuntimeIntent(attempts, id) : undefined;
       // A direct newer connectNow may already have published while this factory
       // or handshake was pending. Cleanup owns its handles, not a successor slot.
       if (
@@ -747,6 +749,7 @@ export class Runtime {
             failedCurrent &&
             !attempts.closed &&
             !attempts.broken &&
+            attempts.retirements.get(id) === failureEpoch &&
             !attempts.intents.has(id) &&
             attempts.projects.get(id) === intent.observed &&
             !this.connections.has(id)
@@ -885,10 +888,11 @@ export class Runtime {
       ) {
         if (intent && runtimeIntentCurrent(this, intent)) {
           const attempts = runtimeAttempts.get(this);
-          retireRuntimeIntent(attempts, p.id);
+          const failureEpoch = retireRuntimeIntent(attempts, p.id);
           intent.failureCurrent = () =>
             !attempts.closed &&
             !attempts.broken &&
+            attempts.retirements.get(p.id) === failureEpoch &&
             !attempts.intents.has(p.id) &&
             attempts.projects.get(p.id) === intent.observed &&
             !this.connections.has(p.id);
@@ -3893,9 +3897,14 @@ const attemptUnavailable = () =>
     code: "transport_attempt_unavailable",
   });
 function retireRuntimeIntent(state, id) {
+  // Empty is not a stable identity: later valid operations must also revoke
+  // failure/finalization projections whose live intent has already been removed.
+  const epoch = Symbol();
+  state.retirements.set(id, epoch);
   const intent = state.intents.get(id);
   if (intent) intent.cancelled = true;
   state.intents.delete(id);
+  return epoch;
 }
 function stopRuntimeAttempts(runtime) {
   const state = runtimeAttempts.get(runtime);
