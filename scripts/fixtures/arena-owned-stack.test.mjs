@@ -1,7 +1,16 @@
 // MANUAL ONLY; no package test glob or production imports.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, chmod, readFile, writeFile, rm } from "node:fs/promises";
+import {
+  mkdtemp,
+  chmod,
+  readFile,
+  writeFile,
+  rm,
+  mkdir,
+  copyFile,
+  stat,
+} from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 const load = () => import("../qualify-arena-owned-stack.mjs").catch(() => ({}));
 test("geometry model refuses overflow and keeps both guards inside charged payload", async () => {
@@ -320,4 +329,176 @@ test("artifact deletion failure cannot resolve on a repeated cleanup", async (t)
   assert.equal(normal.cleanupDone, true);
   await m.testCleanupArtifacts(normal);
   await assert.rejects(readFile(childDirectory), { code: "ENOENT" });
+});
+
+// Export-only private copies: no production injection, spawn or reset port.
+async function reviewModule(t, mode = "native") {
+  const directory = await mkdtemp("/private/tmp/cingcing-stack-review-");
+  await chmod(directory, 0o700);
+  await mkdir(directory + "/fixtures");
+  if (mode !== "missing") {
+    for (const name of ["native-image-arena.h", "native-image-arena.c"])
+      await copyFile(
+        new URL("./" + name, import.meta.url),
+        directory + "/fixtures/" + name,
+      );
+    if (mode === "native")
+      await copyFile(
+        new URL("./native-image-stack-probe.c", import.meta.url),
+        directory + "/fixtures/native-image-stack-probe.c",
+      );
+    else
+      await writeFile(
+        directory + "/fixtures/native-image-stack-probe.c",
+        "#error FIXED_BOUNDED_COMPILE_FAILURE\n",
+      );
+  }
+  const source = await readFile(
+    new URL("../qualify-arena-owned-stack.mjs", import.meta.url),
+    "utf8",
+  );
+  const file = directory + "/controller.mjs";
+  await writeFile(
+    file,
+    source +
+      "\nexport {capture as testCapture,receipt as testReceipt};\nexport const testState=()=>({active,retained:[...retained],owned:[...owned]});\n",
+  );
+  const m = await import(pathToFileURL(file));
+  const artifacts = new Set();
+  const snapshot = () => {
+    const state = m.testState();
+    for (const r of state.retained)
+      if (r.directory && !r.directory.includes("\0"))
+        artifacts.add(r.directory);
+    return state;
+  };
+  t.after(async () => {
+    const state = snapshot();
+    assert.equal(
+      state.owned.length,
+      0,
+      "unknown physical child retains artifacts",
+    );
+    // Fixture-only deletion of known private artifacts, never a module lease reset.
+    for (const path of artifacts)
+      await rm(path, { recursive: true, force: true });
+    await rm(directory, { recursive: true, force: true });
+  });
+  return { m, snapshot };
+}
+test("guard transcript rejects extra failure, early ready, duplicate and reordered checks using actual native exit evidence", async (t) => {
+  const { m, snapshot } = await reviewModule(t);
+  const q = await m.createArenaStackQualification();
+  t.after(() => q.cleanup());
+  const state = snapshot(),
+    record = state.retained[0],
+    entry = m.STACK_CASES[2];
+  const raw = await m.testCapture(record.binaries[3].path, [], {
+    native: true,
+    entry,
+    directory: record.directory,
+    label: "guard-review",
+    inputBytes: 0,
+  });
+  assert.equal(
+    raw.exitObserved &&
+      raw.processClosed &&
+      Object.values(raw.closed).every(Boolean),
+    true,
+  );
+  assert.ok(["SIGBUS", "SIGSEGV"].includes(raw.signal));
+  assert.equal(
+    m.testReceipt(entry, raw, "native", "native").code,
+    "GUARD_FAULT",
+  );
+  const variants = {
+    extraFailure: [
+      ...raw.frames.slice(0, -1),
+      { v: 1, caseId: 3, event: 2, values: [9, 0] },
+      raw.frames.at(-1),
+    ],
+    earlyReady: [raw.frames.at(-1), ...raw.frames.slice(0, -1)],
+    duplicateCheck: [
+      ...raw.frames.slice(0, -1),
+      raw.frames[1],
+      raw.frames.at(-1),
+    ],
+    reorderedChecks: [
+      raw.frames[0],
+      raw.frames[2],
+      raw.frames[1],
+      ...raw.frames.slice(3),
+    ],
+  };
+  for (const [name, frames] of Object.entries(variants))
+    await t.test(name, () => {
+      // Protocol mutation only; the physical signal/exit/pipe facts above are real.
+      const r = m.testReceipt(entry, { ...raw, frames }, "native", "native");
+      assert.equal(r.code, "INVALID_FRAME");
+      assert.equal(r.mechanicsAvailable || r.regionReusable, false);
+    });
+});
+test("known disposed build failures remove private artifacts before second factory admission", async (t) => {
+  const { m, snapshot } = await reviewModule(t, "compile-failure");
+  for (let i = 0; i < 2; i++) {
+    const pending = m.createArenaStackQualification();
+    let path;
+    const stop = performance.now() + 5000;
+    while (!path && performance.now() < stop) {
+      path = snapshot().retained[0]?.directory;
+      if (!path) await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.ok(path);
+    await assert.rejects(pending, { code: "COMPILE_FAILED" });
+    const state = snapshot();
+    assert.equal(state.owned.length, 0);
+    await assert.rejects(stat(path), { code: "ENOENT" });
+    assert.equal(state.retained.length, 0);
+    assert.equal(state.active, false);
+  }
+});
+test("build failure before directory creation releases lease without retained orphan", async (t) => {
+  const { m, snapshot } = await reviewModule(t, "missing");
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(m.createArenaStackQualification(), {
+      code: "CAPABILITY_UNAVAILABLE",
+    });
+    const state = snapshot();
+    assert.equal(state.retained.length, 0);
+    assert.equal(state.active, false);
+    assert.equal(state.owned.length, 0);
+  }
+});
+test("rejected build-artifact deletion retains lease and refuses subsequent factory", async (t) => {
+  const { m, snapshot } = await reviewModule(t, "compile-failure");
+  const unhandled = [];
+  const listener = (e) => unhandled.push(e);
+  process.on("unhandledRejection", listener);
+  t.after(() => process.off("unhandledRejection", listener));
+  const pending = m.createArenaStackQualification();
+  let record;
+  const stop = performance.now() + 5000;
+  while (!record?.directory && performance.now() < stop) {
+    record = snapshot().retained[0];
+    if (!record?.directory)
+      await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.ok(record?.directory);
+  const original = record.directory;
+  // Private export-only fixture control: force a real fs.rm rejection, not OS exhaustion.
+  record.directory = "\0";
+  await assert.rejects(pending, { code: "CLEANUP_UNCONFIRMED" });
+  const state = snapshot();
+  assert.equal(state.owned.length, 0);
+  assert.equal(state.retained.length, 1);
+  assert.equal(state.active, true);
+  assert.equal(record.closed, true);
+  assert.equal(record.cleanupDone, false);
+  assert.equal((await stat(original)).isDirectory(), true);
+  void m.createArenaStackQualification();
+  await assert.rejects(m.createArenaStackQualification(), {
+    code: "CHILD_BUSY",
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(unhandled, []);
 });
