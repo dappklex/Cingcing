@@ -387,3 +387,37 @@ test("control and journal budgets cannot be too small for their bounded formats"
       { code: "INVALID_INPUT" },
     );
 });
+
+test("actual permission failure releasing owner can be retried after SQL is closed", async (t) => {
+  const { chmod } = await import("node:fs/promises");
+  const f = await imageFixture(t),
+    owner = join(f.catalogDirectory, "owner");
+  const marker = await readFile(owner, "utf8");
+  await f.service.close();
+  await chmod(f.catalogDirectory, 0o500);
+  try {
+    // Confirm this user's real filesystem rejects unlink, not only an injected error.
+    await assert.rejects(
+      unlink(owner),
+      (e) => e.code === "EACCES" || e.code === "EPERM",
+    );
+    assert.throws(() => f.catalog.close(), { code: "STORAGE_UNAVAILABLE" });
+    assert.equal(await readFile(owner, "utf8"), marker);
+    assert.throws(() => f.catalog.stats(), { code: "CONTEXT_CHANGED" });
+  } finally {
+    await chmod(f.catalogDirectory, 0o700);
+  }
+  f.catalog.close();
+  await assert.rejects(readFile(owner), { code: "ENOENT" });
+  const next = await openInboundImageCatalog({
+    directory: f.catalogDirectory,
+    clock: f.clock,
+  });
+  try {
+    const nextMarker = await readFile(owner, "utf8");
+    f.catalog.close();
+    assert.equal(await readFile(owner, "utf8"), nextMarker);
+  } finally {
+    next.close();
+  }
+});
