@@ -4,10 +4,10 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 const supported = Number(process.versions.node.split(".")[0]) >= 24;
-const test = (name, fn) =>
+const test = (name, fn, options = {}) =>
   nodeTest(
     name,
-    { skip: supported ? false : "Owned ledger requires Node >=24" },
+    { skip: supported ? false : "Owned ledger requires Node >=24", ...options },
     fn,
   );
 const { DatabaseSync } = supported ? await import("node:sqlite") : {};
@@ -966,15 +966,17 @@ test("a provider label alias cannot bind the same physical session ID to another
   );
 });
 
-test("simultaneous controller processes receive exactly one durable submit permission", async (t) => {
-  const { fork } = await import("node:child_process");
-  const { writeFile } = await import("node:fs/promises");
-  const f = await fixture(t),
-    x = prepared(f);
-  const runner = join(f.dir, "sqlite-contender.mjs");
-  await writeFile(
-    runner,
-    `
+test(
+  "simultaneous controller processes receive exactly one durable submit permission",
+  async (t) => {
+    const { fork } = await import("node:child_process");
+    const { writeFile } = await import("node:fs/promises");
+    const f = await fixture(t),
+      x = prepared(f);
+    const runner = join(f.dir, "sqlite-contender.mjs");
+    await writeFile(
+      runner,
+      `
     import { ConversationStore } from ${JSON.stringify(new URL("../src/conversation-store.mjs", import.meta.url).href)};
     const store = new ConversationStore(process.argv[2]);
     process.send({ready:true});
@@ -985,45 +987,35 @@ test("simultaneous controller processes receive exactly one durable submit permi
       } catch(error) {store.close();process.send({error:String(error)},()=>process.exit(1));}
     });
   `,
-  );
-  const contenders = [0, 1].map(() => {
-    const child = fork(runner, [f.file], {
-      stdio: ["ignore", "ignore", "ignore", "ipc"],
-    });
-    t.after(() => {
-      if (child.exitCode === null) child.kill();
-    });
-    let ready, finish;
-    const started = new Promise((resolve) => {
-      ready = resolve;
-    });
-    const completed = new Promise((resolve, reject) => {
-      finish = resolve;
-      child.on("error", reject);
-      child.on("exit", (code) => {
-        if (code !== 0) reject(new Error(`SQLite contender exited ${code}`));
-      });
-    });
-    child.on("message", (m) => {
-      if (m.ready) ready();
-      else finish(m);
-    });
-    return { child, started, completed };
-  });
-  await Promise.all(contenders.map((c) => c.started));
-  for (const c of contenders)
-    c.child.send({
-      scope: scope(),
-      proof: proof(x.session),
-      args: { turnId: x.turn.id, submissionId: "same-actual-request" },
-    });
-  const results = await Promise.all(contenders.map((c) => c.completed));
-  assert.deepEqual(results.map((r) => r.permission).sort(), [false, true]);
-  assert.equal(
-    f.ctl.turn(scope(), proof(x.session), x.turn.id).status,
-    "submitting",
-  );
-});
+    );
+    const contenders = await Promise.all(
+      [0, 1].map(() => ledgerContender(runner, [f.file])),
+    );
+    let results;
+    try {
+      await Promise.all(contenders.map((c) => c.started));
+      for (const c of contenders)
+        c.child.send({
+          scope: scope(),
+          proof: proof(x.session),
+          args: { turnId: x.turn.id, submissionId: "same-actual-request" },
+        });
+      results = await Promise.all(contenders.map((c) => c.completed));
+    } finally {
+      await Promise.allSettled(contenders.map((c) => c.stop()));
+      await Promise.allSettled(
+        contenders.flatMap((c) => [c.started, c.completed]),
+      );
+    }
+
+    assert.deepEqual(results.map((r) => r.permission).sort(), [false, true]);
+    assert.equal(
+      f.ctl.turn(scope(), proof(x.session), x.turn.id).status,
+      "submitting",
+    );
+  },
+  { timeout: 20000 },
+);
 
 test("physical stop before submission interrupts prepared work without advancing accepted cursor", async (t) => {
   const f = await fixture(t),
@@ -1131,3 +1123,104 @@ for (const boundary of [
     assert.equal(f.ctl.outbox(scope(), proof(x.session), x.turn.id), null);
   });
 }
+
+// Every promise is observed immediately: one failed peer cannot leak concurrent
+// rejections while its sibling is still running or waiting for permission.
+async function ledgerContender(runner, args = [], options = {}) {
+  const { fork } = await import("node:child_process");
+  const child = fork(runner, args, {
+    stdio: ["ignore", "ignore", "pipe", "ipc"],
+    ...options,
+  });
+  let stderr = "",
+    result,
+    ready = false,
+    start,
+    failStart,
+    finish,
+    failFinish;
+  const started = new Promise((resolve, reject) => {
+    start = resolve;
+    failStart = reject;
+  });
+  const completed = new Promise((resolve, reject) => {
+    finish = resolve;
+    failFinish = reject;
+  });
+  started.catch(() => {});
+  completed.catch(() => {});
+  const fail = (error) => {
+    failStart(error);
+    failFinish(error);
+  };
+  child.stderr.on("data", (chunk) => {
+    stderr = (stderr + chunk.toString()).slice(-8192);
+  });
+  child.once("error", fail);
+  child.on("message", (m) => {
+    if (m.ready) {
+      ready = true;
+      start();
+    } else result = m;
+  });
+  const closed = new Promise((resolve) =>
+    child.once("close", (code, signal) => {
+      clearTimeout(deadline);
+      if (code !== 0 || !ready || !result)
+        fail(new Error(`SQLite contender closed ${code}/${signal}: ${stderr}`));
+      else finish(result);
+      resolve();
+    }),
+  );
+  const deadline = setTimeout(() => {
+    fail(new Error(`SQLite contender deadline: ${stderr}`));
+    child.kill("SIGKILL");
+  }, 12000);
+  return {
+    child,
+    started,
+    completed,
+    async stop() {
+      if (child.exitCode === null && child.signalCode === null)
+        child.kill("SIGKILL");
+      await closed;
+    },
+  };
+}
+
+test("contender pre-ready failure rejects both promises with bounded stderr and settles teardown", async (t) => {
+  const { writeFile } = await import("node:fs/promises");
+  const f = await fixture(t),
+    runner = join(f.dir, "failed-contender.mjs");
+  await writeFile(
+    runner,
+    `process.stderr.write('x'.repeat(20000)+'TAIL'); process.exit(9);`,
+  );
+  const peer = await ledgerContender(runner);
+  try {
+    const results = await Promise.allSettled([peer.started, peer.completed]);
+    for (const r of results) {
+      assert.equal(r.status, "rejected");
+      assert.match(r.reason.message, /9.*TAIL/s);
+      assert.ok(r.reason.message.length < 8500);
+    }
+  } finally {
+    await peer.stop();
+  }
+});
+
+test("contender spawn error rejects readiness and completion and confirms close", async (t) => {
+  const f = await fixture(t);
+  const peer = await ledgerContender(join(f.dir, "unused.mjs"), [], {
+    execPath: join(f.dir, "missing-node"),
+  });
+  try {
+    const results = await Promise.allSettled([peer.started, peer.completed]);
+    for (const result of results) {
+      assert.equal(result.status, "rejected");
+      assert.equal(result.reason.code, "ENOENT");
+    }
+  } finally {
+    await peer.stop();
+  }
+});
