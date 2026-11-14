@@ -1456,3 +1456,181 @@ test("Task5 unproven MCP inventory capability closes the fixture without a turn"
     "capability_unavailable",
   );
 });
+
+test("fixed grant deadline includes slow open time and stops at the original expiry", async (t) => {
+  let now = Date.now();
+  const f = await fixture(t, { clock: () => now }),
+    e = await f.enroll();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  f.control.onOpen = () => {
+    now += 600000;
+    t.mock.timers.tick(600000);
+  };
+  const wait = f.nextSubmit();
+  await f.ctl.dispatch(f.input(e.enrollmentId));
+  await wait;
+  now += 300001;
+  t.mock.timers.tick(300001);
+  await tick();
+  await tick();
+  t.mock.timers.reset();
+  assert.equal(
+    f.admin.getEnrollment({ enrollmentId: e.enrollmentId }).state,
+    "revoked",
+  );
+  assert.equal(f.control.closed, 1);
+  assert.equal(f.revoked.length, 1);
+});
+test("grant expiry immediately before the factory microtask prevents any provider open", async (t) => {
+  let now = Date.now();
+  const f = await fixture(t, { clock: () => now }),
+    e = await f.enroll();
+  const grant = f.options.contextService.grant;
+  f.options.contextService.grant = (...args) => {
+    const token = grant(...args);
+    queueMicrotask(() => {
+      now += 900001;
+    });
+    return token;
+  };
+  await f.ctl.dispatch(f.input(e.enrollmentId));
+  await tick();
+  await tick();
+  assert.equal(f.control.opens.length, 0);
+  assert.equal(f.control.submits.length, 0);
+  assert.equal(f.revoked.length, 1);
+});
+for (const terminal of ["completed", "failed", "interrupted"])
+  test(`proven ${terminal} fact survives authorization and context-revoke failure`, async (t) => {
+    const f = await fixture(t),
+      e = await f.enroll(),
+      wait = f.nextSubmit(),
+      d = await f.ctl.dispatch(f.input(e.enrollmentId));
+    await wait;
+    f.emit({ status: "accepted", turnId: "real" });
+    f.control.authorized = false;
+    const revoke = f.options.contextService.revoke;
+    f.options.contextService.revoke = () => {
+      throw Error("PRIVATE_REVOKE");
+    };
+    try {
+      assert.doesNotThrow(() =>
+        f.emit({
+          status: terminal,
+          turnId: "real",
+          text: "Proven executed fact",
+        }),
+      );
+      await tick();
+      assert.equal(f.ctl.status({ dispatchId: d.dispatchId }).state, terminal);
+      assert.equal(
+        f.ctl.status({ dispatchId: d.dispatchId }).code,
+        "authorization_revoked",
+      );
+      assert.equal(
+        f.sql.prepare("SELECT count(*) n FROM managed_results").get().n,
+        terminal === "completed" ? 1 : 0,
+      );
+      assert.equal(f.revoked.length, 0);
+      assert.equal(
+        f.sql
+          .prepare("SELECT count(*) n FROM managed_workspace_reservations")
+          .get().n,
+        1,
+      );
+    } finally {
+      f.options.contextService.revoke = revoke;
+    }
+    assert.equal(
+      (await f.ctl.stop({ enrollmentId: e.enrollmentId, reason: "revoked" }))
+        .state,
+      "stopped",
+    );
+    assert.equal(f.revoked.length, 1);
+    assert.equal(f.control.submits.length, 1);
+  });
+
+test("expiry fences a never-settling open and shutdown retains unconfirmed ownership", async (t) => {
+  let now = Date.now();
+  const f = await fixture(t, { clock: () => now }),
+    e = await f.enroll(),
+    started = deferred(),
+    gate = deferred();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  f.control.onOpen = () => {
+    started.resolve();
+    return gate.promise;
+  };
+  await f.ctl.dispatch(f.input(e.enrollmentId));
+  await started.promise;
+  now += 900001;
+  t.mock.timers.tick(900001);
+  await tick();
+  const closing = f.ctl.close();
+  const result = await Promise.race([
+    closing,
+    tick().then(() => ({ state: "pending" })),
+  ]);
+  try {
+    assert.equal(result.state, "orphaned");
+    assert.equal(
+      f.admin.getEnrollment({ enrollmentId: e.enrollmentId }).state,
+      "revoked",
+    );
+    assert.equal(f.revoked.length, 1);
+    assert.equal(f.control.submits.length, 0);
+    assert.equal(
+      f.sql
+        .prepare("SELECT count(*) n FROM managed_workspace_reservations")
+        .get().n,
+      1,
+    );
+  } finally {
+    gate.resolve();
+    t.mock.timers.reset();
+    await closing;
+    await tick();
+  }
+  assert.equal(f.control.submits.length, 0);
+  assert.ok(f.control.closed >= 1);
+});
+
+test("an open that never resolves remains orphaned without blocking expiry shutdown", async (t) => {
+  let now = Date.now();
+  const f = await fixture(t, { clock: () => now }),
+    e = await f.enroll(),
+    started = deferred();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  f.control.onOpen = () => {
+    started.resolve();
+    return new Promise(() => {});
+  };
+  await f.ctl.dispatch(f.input(e.enrollmentId));
+  await started.promise;
+  now += 900001;
+  t.mock.timers.tick(900001);
+  await tick();
+  const result = await Promise.race([
+    f.ctl.close(),
+    tick().then(() => ({ state: "blocked-by-open" })),
+  ]);
+  t.mock.timers.reset();
+  assert.equal(result.state, "orphaned");
+  assert.equal(
+    f.admin.getEnrollment({ enrollmentId: e.enrollmentId }).state,
+    "revoked",
+  );
+  assert.equal(f.revoked.length, 1);
+  assert.equal(f.control.closed, 0);
+  assert.equal(f.control.submits.length, 0);
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_workspace_reservations").get()
+      .n,
+    1,
+  );
+  assert.equal(
+    f.sql.prepare("SELECT exit_receipt FROM managed_processes").get()
+      .exit_receipt,
+    null,
+  );
+});

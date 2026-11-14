@@ -187,26 +187,24 @@ export function createManagedConversationExecutor(options) {
       } catch {
         failure = "provider_unavailable";
       }
-      // Open rejection is not physical-stop evidence, in either direction.
-      if (s.opening && !s.handle) {
-        try {
-          s.handle = await s.opening;
-        } catch {
-          /* Still consult the registry. */
-        }
-      }
+      // An unresolved open may still spawn/return a handle later. Fence it now,
+      // but retain ownership instead of waiting forever or asserting final exit.
+      const pendingOpen = s.opening && !s.openSettled;
       if (s.handle) {
         try {
           await s.handle.close();
         } catch {
-          /* Registry is the stop authority. */
+          /* Registry remains authoritative. */
         }
       }
       let receipt;
-      try {
-        receipt = s.registry.assertStopped();
-      } catch {
-        failure ??= "close_unconfirmed";
+      if (pendingOpen) failure ??= "close_unconfirmed";
+      else {
+        try {
+          receipt = s.registry.assertStopped();
+        } catch {
+          failure ??= "close_unconfirmed";
+        }
       }
       // Even confirmed exit cannot release ownership without a durable stop gate.
       if (s.persistenceBlocked) failure = "store_unavailable";
@@ -302,7 +300,11 @@ export function createManagedConversationExecutor(options) {
             code: safe(e, "policy_unavailable").code,
           });
           s.blocked = true;
-          revoke(s);
+          try {
+            revoke(s);
+          } catch {
+            /* Retain the token for cleanup, not a reason to erase a terminal fact. */
+          }
         }
         const common = {
           turnId: ctx.turnId,
@@ -338,6 +340,16 @@ export function createManagedConversationExecutor(options) {
       throw error("controller_callback_failed", "outcome_unknown");
     }
   };
+  const checkLease = (s) => {
+    if (s.expires <= clock()) {
+      // Stop starts its durable/local fences synchronously before this throws.
+      void stop({ enrollmentId: s.enrollmentId, reason: "revoked" }).catch(
+        () => {},
+      );
+      throw error("session_conflict");
+    }
+    if (s.fenced || s.blocked) throw error("session_conflict");
+  };
   const run = async (dispatchId) => {
     let s, ctx;
     try {
@@ -361,6 +373,7 @@ export function createManagedConversationExecutor(options) {
         references: d.references,
       });
       s = sessions.get(e.enrollmentId);
+      if (s) checkLease(s);
       if (
         s &&
         (s.blocked ||
@@ -388,29 +401,63 @@ export function createManagedConversationExecutor(options) {
           contractVersion: config.contractVersion,
         };
         sessions.set(e.enrollmentId, s);
+        // Capture/arm the original grant deadline before asynchronous opening.
+        s.expires = clock() + 900000;
         s.token = contextService.grant(
           { ...d.scope, canReadPeers: false },
           { ttlMs: 900000 },
         );
-        s.expires = clock() + 900000;
-        s.opening = Promise.resolve().then(() => {
-          authorize(e, d);
-          return providerFactory({
-            executable: config.executable,
-            cwd: config.cwd,
-            model: config.model,
-            contract: config.contract,
-            contextMcp: {
-              endpoint: contextService.endpoint + "/mcp",
-              token: s.token,
+        s.timer = setTimeout(
+          () => {
+            void stop({
+              enrollmentId: e.enrollmentId,
+              reason: "revoked",
+            }).catch(() => {});
+          },
+          Math.max(0, s.expires - clock()),
+        );
+        s.timer.unref?.();
+        s.opening = Promise.resolve()
+          .then(() => {
+            checkLease(s);
+            authorize(e, d);
+            checkLease(s);
+            return providerFactory({
+              executable: config.executable,
+              cwd: config.cwd,
+              model: config.model,
+              contract: config.contract,
+              contextMcp: {
+                endpoint: contextService.endpoint + "/mcp",
+                token: s.token,
+              },
+              processRegistry: registry,
+            });
+          })
+          .then(
+            (handle) => {
+              s.openSettled = true;
+              s.handle = handle;
+              // A late handle belongs to the expired/stopped launch, never a new turn.
+              if (s.fenced)
+                void Promise.resolve()
+                  .then(() => handle.close())
+                  .catch(() => {});
+              return handle;
             },
-            processRegistry: registry,
-          });
-        });
-        s.handle = await s.opening;
+            (failure) => {
+              s.openSettled = true;
+              throw failure;
+            },
+          );
+        s.handle = await Promise.race([
+          s.opening,
+          s.halt.promise.then(() => {
+            throw error("session_conflict");
+          }),
+        ]);
         authorize(e, d);
-        if (s.fenced || s.blocked || s.expires <= clock())
-          throw error("session_conflict");
+        checkLease(s);
         providerConfig.assertCapabilities(s.handle.capabilities, {
           origin: "new-owned",
           accessMode: "read-only",
@@ -440,12 +487,6 @@ export function createManagedConversationExecutor(options) {
             receiptId: id(idFactory()),
           }),
         );
-        s.timer = setTimeout(() => {
-          void stop({ enrollmentId: e.enrollmentId, reason: "revoked" }).catch(
-            () => {},
-          );
-        }, 900000);
-        s.timer.unref?.();
       }
       authorize(e, d);
       providerConfig.assertCapabilities(s.handle.capabilities, {
@@ -497,8 +538,7 @@ export function createManagedConversationExecutor(options) {
       await Promise.race([
         Promise.resolve().then(() => {
           authorize(e, d);
-          if (s.fenced || s.blocked || s.expires <= clock())
-            throw error("session_conflict");
+          checkLease(s);
           ctx.invoked = true;
           return s.handle.submit(items);
         }),
