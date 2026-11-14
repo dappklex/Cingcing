@@ -341,6 +341,7 @@ export async function fixture(t, options = {}) {
     };
     if (gate) void apply(then, gate.promise, [invoke, (e) => d.reject(e)]);
     else invoke();
+    options.afterPort?.(kind, d.promise);
     return d.promise;
   }
   const use = Object.freeze({
@@ -389,6 +390,7 @@ export async function fixture(t, options = {}) {
     assertCurrent,
     beforeStartPost() {
       assert.equal(als.getStore(), "credential");
+      options.beforeStartPost?.();
       assertCurrent();
     },
   });

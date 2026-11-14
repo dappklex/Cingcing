@@ -241,10 +241,21 @@ export function createIsolatedFeishuAdapter(input) {
       throw failure("CONNECTION_UNCONFIRMED");
     }
   }
+  function invokeAsyncPort(invoke, kind) {
+    try {
+      return invoke();
+    } catch (error) {
+      // An async port may have admitted work before losing its handoff. Keep
+      // the exact thrown source and fence; WS disposal cannot settle that work.
+      // Passive synchronous guards do not pass through this boundary.
+      retainUnknown({ kind: `${kind}-throw`, original: error });
+      throw safe(error);
+    }
+  }
   function voidPort(invoke, done, kind) {
     const d = owned();
     try {
-      const original = invoke();
+      const original = invokeAsyncPort(invoke, kind);
       observe(
         original,
         (raw) => {
@@ -347,10 +358,14 @@ export function createIsolatedFeishuAdapter(input) {
   function callback(kind, fn, value, allowFault = false) {
     const d = owned();
     try {
-      const original = use.observe(() => {
-        check(allowFault);
-        return normalize(kind, fn, value);
-      });
+      const original = invokeAsyncPort(
+        () =>
+          use.observe(() => {
+            check(allowFault);
+            return normalize(kind, fn, value);
+          }),
+        "observe",
+      );
       observe(
         original,
         (raw) => {
@@ -494,7 +509,7 @@ export function createIsolatedFeishuAdapter(input) {
       d.reject(failure("CONNECTION_UNCONFIRMED"));
     }
     // No join of parent callback/REST sources here: Main owns their independent
-    // drain. Unknown source installation is sticky and cannot mint cleanup.
+    // drain. Unknown source invocation/installation is sticky and cannot mint cleanup.
     return closing;
   }
   function install(secret) {

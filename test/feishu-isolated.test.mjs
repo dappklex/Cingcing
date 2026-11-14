@@ -778,3 +778,140 @@ test("unknown terminate completion refuses close even after actual Worker exit",
   });
   t.mock.timers.reset();
 });
+
+for (const settlement of ["fulfill", "reject"])
+  test(`observe invoke-then-throw retains the entered original through WS disposal and later ${settlement}`, async (t) => {
+    const original = deferred({ status: "received" });
+    let entered = false,
+      lostHandoff;
+    const f = await fixture(t, {
+      controls: [original],
+      onMessage() {
+        entered = true;
+        return original.promise;
+      },
+      afterPort(kind, work) {
+        if (kind === "observe" && entered && !lostHandoff) {
+          lostHandoff = work;
+          throw Error("SYNTHETIC_PRIVATE_OBSERVE_AFTER_ENTRY");
+        }
+      },
+    });
+    await f.connection.connect();
+    f.emit();
+    await until(() => lostHandoff !== undefined && f.errors.length > 0);
+    const proof = await f.wsHost.dispose();
+    assert.equal(proof.grade, "isolated_worker_terminated");
+    assert.equal(proof.exitObserved, true);
+    assert.equal(proof.terminationConfirmed, true);
+    assert.equal(f.worker.threadId, -1);
+    assert(f.pending.has(lostHandoff));
+    assert.equal(f.ackCount(), 0);
+    await assert.rejects(f.connection.close(), {
+      code: "CONNECTION_UNCONFIRMED",
+    });
+    const requests = f.counts.requests;
+    await assert.rejects(
+      f.connection.sendText({ receiveId: "owner", text: "late" }),
+    );
+    assert.equal(f.counts.requests, requests);
+    assert.equal(f.messages.length, 1);
+    assert.equal(f.errors.length, 1);
+    assert(
+      f.errors.every((e) => !JSON.stringify(e).includes("SYNTHETIC_PRIVATE")),
+    );
+    if (settlement === "fulfill") original.resolve({ status: "received" });
+    else original.reject(Error("SYNTHETIC_PRIVATE_LATE_REJECTION"));
+    if (settlement === "fulfill") assert.equal(await lostHandoff, undefined);
+    else await assert.rejects(lostHandoff);
+    await until(() => !f.pending.has(lostHandoff));
+    await assert.rejects(f.connection.close(), {
+      code: "CONNECTION_UNCONFIRMED",
+    });
+    assert.equal(f.ackCount(), 0);
+    assert.equal(f.messages.length, 1);
+  });
+
+for (const stage of ["prepareRest", "startWs"])
+  test(`${stage} pending thrown original is unknown despite genuine unused WS evidence`, async (t) => {
+    const original = deferred();
+    const f = await fixture(t, { controls: [original] });
+    let settled = false;
+    Reflect.apply(Promise.prototype.then, original.promise, [
+      () => {
+        settled = true;
+      },
+      () => {
+        settled = true;
+      },
+    ]);
+    const pair = f.create({
+      ...f.config,
+      use: {
+        ...f.use,
+        [stage](arg) {
+          if (stage === "prepareRest") arg("FAKE-SECRET");
+          throw original.promise;
+        },
+      },
+    });
+    f.registry.track(pair.wsHost);
+    t.after(async () => {
+      original.resolve();
+      await pair.wsHost.dispose();
+    });
+    await assert.rejects(
+      pair.connection.connect(),
+      (e) =>
+        e.code === "TRANSPORT_ERROR" && !JSON.stringify(e).includes("PRIVATE"),
+    );
+    const proof = await pair.wsHost.dispose();
+    assert.equal(proof.state, "not_started");
+    assert.equal(proof.grade, "unconfirmed");
+    assert.equal(proof.exitObserved, false);
+    assert.equal(proof.terminationConfirmed, false);
+    assert.equal(settled, false);
+    assert.equal(f.counts.workers, 0);
+    await assert.rejects(pair.connection.close(), {
+      code: "CONNECTION_UNCONFIRMED",
+    });
+    const requests = f.counts.requests;
+    await assert.rejects(
+      pair.connection.sendText({ receiveId: "owner", text: "late" }),
+    );
+    assert.equal(f.counts.requests, requests);
+    original.reject(Error("SYNTHETIC_PRIVATE_LATE_PORT_REJECTION"));
+    await tick();
+    assert.equal(settled, true);
+    await assert.rejects(pair.connection.close(), {
+      code: "CONNECTION_UNCONFIRMED",
+    });
+    await assert.rejects(pair.connection.connect());
+    assert.equal(f.counts.workers, 0);
+  });
+
+test("passive preflight refusal before async admission permits genuine unused WS close", async (t) => {
+  const f = await fixture(t);
+  f.revoke();
+  await assert.rejects(f.connection.connect());
+  assert.equal(f.counts.prepares, 0);
+  assert.equal(f.counts.workers, 0);
+  assert.equal(await f.connection.close(), undefined);
+  assert.equal(f.wsHost.getDisposalEvidence().state, "not_started");
+});
+
+test("passive beforeStartPost throw does not fabricate an unknown async source", async (t) => {
+  const f = await fixture(t, {
+    beforeStartPost() {
+      throw Error("SYNTHETIC_VALID_GUARD_REFUSAL");
+    },
+  });
+  await assert.rejects(f.connection.connect());
+  assert.equal(f.counts.workers, 1);
+  assert.equal(Atomics.load(f.gate, 5), 0);
+  assert.equal(await f.connection.close(), undefined);
+  const proof = f.wsHost.getDisposalEvidence();
+  assert.equal(proof.grade, "isolated_worker_terminated");
+  assert.equal(proof.exitObserved, true);
+  assert.equal(proof.terminationConfirmed, true);
+});
