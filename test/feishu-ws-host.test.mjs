@@ -11,20 +11,50 @@ const start = {
   botId: "fake-bot",
 };
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+const deferred = () => {
+  let resolve;
+  const promise = new Promise((r) => (resolve = r));
+  return { promise, resolve };
+};
+async function within(promise, label) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`deadline: ${label}`)), 3000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 async function fixture(t, scenario = "normal", extra = {}) {
   const dir = await mkdtemp(join(tmpdir(), "ws-isolation-"));
+  const gate = new Int32Array(new SharedArrayBuffer(8));
   let worker, originalTerminate;
   const events = [],
     faults = [];
-  let connected;
-  const ready = new Promise((r) => (connected = r));
+  const event = deferred(),
+    fault = deferred(),
+    connecting = deferred();
+  const { onEvent, onFault, onHealth, ...settings } = extra;
   const host = createFeishuWsHost({
     runId: "fake-run",
     generation: 7,
-    onEvent: (e) => events.push(e),
-    onFault: (f) => faults.push(f),
+    onEvent: (e) => {
+      events.push(e);
+      event.resolve(e);
+      return onEvent?.(e);
+    },
+    onFault: (f) => {
+      faults.push(f);
+      fault.resolve(f);
+      return onFault?.(f);
+    },
     onHealth: (h) => {
-      if (h.state === "connecting") connected();
+      if (h.state === "connecting") connecting.resolve(h);
+      return onHealth?.(h);
     },
     startTimeoutMs: 1000,
     disposalTimeoutMs: 100,
@@ -33,7 +63,14 @@ async function fixture(t, scenario = "normal", extra = {}) {
       assert.deepEqual(options.argv, []);
       worker = new Worker(
         new URL("fixtures/feishu-ws-isolated.mjs", import.meta.url),
-        { ...options, workerData: { scenario, marker: join(dir, "marker") } },
+        {
+          ...options,
+          workerData: {
+            scenario,
+            marker: join(dir, "marker"),
+            gate: gate.buffer,
+          },
+        },
       );
       originalTerminate = worker.terminate.bind(worker);
       if (scenario === "unknown-termination")
@@ -47,7 +84,7 @@ async function fixture(t, scenario = "normal", extra = {}) {
         };
       return worker;
     },
-    ...extra,
+    ...settings,
   });
   t.after(async () => {
     await originalTerminate?.();
@@ -56,9 +93,18 @@ async function fixture(t, scenario = "normal", extra = {}) {
   });
   return {
     host,
+    releaseEvent() {
+      Atomics.store(gate, 0, 1);
+      Atomics.notify(gate, 0);
+    },
+    setHealthFailed() {
+      Atomics.store(gate, 1, 1);
+    },
     events,
     faults,
-    ready,
+    ready: connecting.promise,
+    event: event.promise,
+    fault: fault.promise,
     dir,
     get worker() {
       return worker;
@@ -67,14 +113,18 @@ async function fixture(t, scenario = "normal", extra = {}) {
 }
 
 test("owned worker starts through private encoded IPC and only termination plus exit attests disposal", async (t) => {
-  const f = await fixture(t);
+  const f = await fixture(t, "held-event");
   await f.host.start(start);
-  await delay(10);
+  // Ready is not a canonical-event receipt: the fake SDK is still gated.
+  assert.equal(f.events.length, 0);
+  f.releaseEvent();
+  const received = await within(f.event, "canonical event after ready");
   assert.equal(f.host.getHealthSnapshot().state, "connected");
   assert.equal(f.host.getHealthSnapshot().capabilities.cardEvents, false);
   assert.equal(f.host.getHealthSnapshot().capabilities.commentEvents, false);
   assert.equal(f.events.length, 1);
-  assert.equal(f.events[0].text, "synthetic");
+  assert.equal(received.text, "synthetic");
+  assert.equal(received, f.events[0]);
   const result = await f.host.dispose();
   assert.equal(result.state, "disposed");
   assert.equal(result.grade, "isolated_worker_terminated");
@@ -92,7 +142,7 @@ for (const scenario of ["delayed", "never"])
     const f = await fixture(t, scenario);
     const opening = f.host.start(start);
     const rejected = assert.rejects(opening);
-    await f.ready;
+    await within(f.ready, "handshake entered");
     const proof = await f.host.dispose();
     await rejected;
     assert.equal(proof.state, "disposed");
@@ -147,11 +197,15 @@ test("SDK logs/errors and extra status properties never escape into replies", as
   assert.equal(JSON.stringify(f.faults).includes(start.appSecret), false);
 });
 test("async observer rejection is consumed and closes the worker", async (t) => {
-  const f = await fixture(t, "normal", {
+  const f = await fixture(t, "held-event", {
     onEvent: () => Promise.reject(new Error("synthetic")),
   });
   await f.host.start(start);
-  await delay(30);
+  f.releaseEvent();
+  assert.equal(
+    (await within(f.fault, "observer refusal")).code,
+    "callback_failed",
+  );
   assert.equal(f.host.getHealthSnapshot().faultCode, "callback_failed");
   assert.equal((await f.host.dispose()).state, "disposed");
 });
@@ -206,6 +260,7 @@ test("unsupported asynchronous factory rejection is consumed without disposal cl
 
 test("an unsupported async factory's late owned handle is retained and terminated", async (t) => {
   let worker;
+  const exited = deferred();
   const h = createFeishuWsHost({
     runId: "r",
     generation: 1,
@@ -215,12 +270,13 @@ test("an unsupported async factory's late owned handle is retained and terminate
         new URL("fixtures/feishu-ws-isolated.mjs", import.meta.url),
         { ...options, workerData: { scenario: "never" } },
       );
+      worker.once("exit", exited.resolve);
       return Promise.resolve(worker);
     },
   });
   t.after(() => worker?.terminate());
   await assert.rejects(h.start(start), (e) => e.code === "host_unavailable");
-  await delay(30);
+  await within(exited.promise, "late owned worker exit");
   assert.equal((await h.dispose()).state, "disposed");
   assert.equal(worker.threadId, -1);
 });
@@ -235,12 +291,7 @@ test("drained long-lived transport exceeds old lifetime frame and byte quotas", 
     },
   });
   await f.host.start(start);
-  await Promise.race([
-    complete,
-    delay(3000).then(() => {
-      throw new Error("drain timeout");
-    }),
-  ]);
+  await within(complete, "400 drained events");
   assert.equal(count, 400);
   assert.equal(f.host.getHealthSnapshot().state, "connected");
 });
@@ -248,7 +299,7 @@ test("health refresh correlates a new sample and cached reads keep sample sequen
   const f = await fixture(t, "changing-health");
   await f.host.start(start);
   const old = f.host.getHealthSnapshot();
-  await delay(50);
+  f.setHealthFailed();
   const fresh = await f.host.refreshHealth({ timeoutMs: 500 });
   assert.equal(fresh.freshness, "refreshed");
   assert.equal(fresh.state, "failed");
@@ -305,12 +356,7 @@ test("health coalescing cannot starve drained canonical traffic", async (t) => {
     },
   });
   await f.host.start(start);
-  await Promise.race([
-    complete,
-    delay(3000).then(() => {
-      throw new Error("health starvation");
-    }),
-  ]);
+  await within(complete, "400 events amid health notifications");
   assert.equal(count, 400);
 });
 

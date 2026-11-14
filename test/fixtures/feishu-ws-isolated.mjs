@@ -2,6 +2,8 @@ import { parentPort, workerData } from "node:worker_threads";
 import { writeFileSync } from "node:fs";
 import { runFeishuWsWorker } from "../../src/feishu-ws-worker.mjs";
 const { scenario, marker } = workerData;
+// Test-only shared gate, never the production IPC or credentials channel.
+const gate = workerData.gate ? new Int32Array(workerData.gate) : null;
 if (
   [
     "foreign",
@@ -63,7 +65,7 @@ if (
         this.state = "connecting";
       }
       getConnectionStatus() {
-        if (scenario === "changing-health" && this.changed)
+        if (scenario === "changing-health" && Atomics.load(gate, 1))
           this.state = "failed";
         return {
           state: this.state,
@@ -133,8 +135,7 @@ if (
         }
         this.state = "connected";
         this.o.onReady();
-        if (scenario === "changing-health")
-          setTimeout(() => (this.changed = true), 20);
+
         if (["drained", "health-burst-drained"].includes(scenario)) {
           let n = 0;
           parentPort.on("message", (encoded) => {
@@ -154,6 +155,15 @@ if (
               });
             }
           });
+          return;
+        }
+        if (scenario === "held-event") {
+          void Promise.resolve(Atomics.waitAsync(gate, 0, 0).value)
+            .then(() => {
+              if (this.state !== "idle")
+                eventDispatcher.h["im.message.receive_v1"](raw);
+            })
+            .catch(() => {});
           return;
         }
         this.eventTimer = setTimeout(
