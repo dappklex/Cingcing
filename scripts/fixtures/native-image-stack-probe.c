@@ -103,8 +103,14 @@ static void *worker(void *context) {
   c->checks[6]=local[16383]==255 && palette[767]==255 && rawpalette[767]==0;
   unsigned char *in=NULL,*out=NULL;
   size_t count=K==24?65536:256;
-  if(arena_alloc(c->arena,1,count,64,(void**)&in)!=ARENA_OK) c->code=LIMIT;
-  if(c->code==OK && K==2 && arena_alloc(c->arena,1,256,64,(void**)&out)!=ARENA_OK)c->code=LIMIT;
+  void *inputRaw=NULL;
+  if(arena_alloc(c->arena,1,count,64,&inputRaw)!=ARENA_OK) c->code=LIMIT;
+  else in=inputRaw;
+  if(c->code==OK && K==2) {
+    void *outputRaw=NULL;
+    if(arena_alloc(c->arena,1,256,64,&outputRaw)!=ARENA_OK)c->code=LIMIT;
+    else out=outputRaw;
+  }
   c->checks[7]=c->code==OK;
   if(c->code==OK) {
     if(K==2) {
@@ -162,7 +168,9 @@ int main(void) {
   int createCalled=0,created=0,joinCalled=0,joinReturned=0,joined=0;
   uint64_t outbytes=0,sum=0;
   if(arena_open(&arena)!=ARENA_OK){fault(1,0);(void)close(3);(void)close(4);final(LIMIT,0,0);return 0;}
-  if(arena_calloc(arena,1,sizeof *c,64,(void**)&c)!=ARENA_OK){code=LIMIT;goto cleanup;}
+  void *controlRaw=NULL;
+  if(arena_calloc(arena,1,sizeof *c,64,&controlRaw)!=ARENA_OK){code=LIMIT;goto cleanup;}
+  c=controlRaw;
   c->arena=arena;c->page=p;c->payload=r;
   if(arena_stats(arena,&before)!=ARENA_OK){code=CORRUPT;goto cleanup;}
   ArenaCode allocated=arena_alloc(arena,1,r,64,&stack);

@@ -2,6 +2,8 @@
 
 Status: implementation evidence for root independent review; **synthetic mechanics available on this tested route only**. `codecQualified=false` and `baselineQualified=false` remain unconditional. No codec/image, production integration or feature activation was exercised. The approved [plan](../plans/2026-11-15-arena-owned-stack-qualification.md) and [design](../specs/2026-11-15-arena-owned-stack-design.md) remain the scope boundary.
 
+The original sections below preserve the initial `f622d20` evidence and hashes; the final **Review corrections and current-source verification** section records the subsequent three P2 fixes and superseding source verification without rewriting the earlier observed matrix.
+
 ## Result and measured boundary
 
 On macOS27.0 build26A428, arm64, Apple clang21.0.0 (clang-2100.4.1.1), SDK27.2, both positive children used one explicit joinable pthread with an arena-owned usable8388608-byte stack. Actual `sysconf(_SC_PAGESIZE)` was16384. Installed `limits.h:114–118` selects `PTHREAD_STACK_MIN=16384` for arm64; this is a header/build fact, not an assertion about other OS versions. Installed `pthread/pthread.h:285,546,549` declares the setstack/NP range APIs used. Their hashes below identify the actual headers inspected and compiled.
@@ -144,3 +146,103 @@ Full matrix artifactId: `cingcing-arena-stack-v8FtSW` (private temporary build/l
 pthread control/TLS, lazy libSystem/dyld/OS allocations, fixed main/API-control snapshots and controller runtime are outside the charged arena and remain **baseline unaudited**. Their size/input independence has not been established. No count of all process maps, VM/RSS cap, OS sandbox, full OOB/UAF/syscall containment, CPU-time limit or hostile-byte safety follows from guards and a wall fence. The stack is a charged8MiB reservation; only fixed controlled regions were touched, not proof of full residency, codec depth sufficiency or every future error path. Actual unsupported mechanics on another host must fail/skip honestly with no default stack, raised limit or alternate backend.
 
 Current arena remains the reviewed64-attempt synthetic allocator, not a generic production codec allocator. No codec allocation closure, png/zlib/JPEG stack/baseline audit, malformed image handling, output framing or production resource-domain capability is established. PNG pre-expansion palette validation and JPEG entropy fixes remain separate work. Root independent review of these four files and exact-host evidence is required before any subsequent source/codec assignment; there is no automatic follow-on.
+
+## Review corrections and current-source verification
+
+This correction is limited to the same four assigned files, unchanged64-attempt arena pins and synthetic route. No PNG/codec or common-arena task was executed. The earlier observed mechanics stay historical measurements; the C aliasing issue is a static language-correctness defect, **not an observed O1 miscompilation**, and no sanitizer red/run is claimed.
+
+1. The two worker allocator calls and main control calloc formerly passed cast `unsigned char **`/`Control **` as `void **`. Each now receives into a real `void *` local and assigns the typed pointer only after a checked successful return. Arena API, Control layout, fixed capacities, mapping count, lifecycle and build flags are unchanged. Fresh compilation/execution below, rather than an invented dynamic failure, verifies this small source correction.
+2. Guard acceptance now requires exactly10 records: geometry first; checks1 through8 exactly once, in order, all true; matching side-ready last. Check9, duplicated/reordered checks, early ready and any lifecycle/fault/stats/close/final/extra record cannot qualify as GUARD_FAULT. Actual captured SIGBUS/SIGSEGV, process exit, ChildProcess close and every fd close are still independently required. JSON never creates physical evidence. The aggregation therefore only counts a guard with this exact transcript.
+3. Build acquisition now creates a retained record only after obtaining its private directory. A failure before that acquisition releases the lease without a fake/orphan record. A later known-physically-disposed failure awaits actual artifact removal and record retirement **before** releasing the lease. Any owned physical uncertainty or directory-delete rejection retains record and lease and refuses the next factory; a sealed/closed flag cannot stand in for removal. Existing fixed diagnostics/observed rejection behavior is preserved; no public injection/path/reset option was added.
+
+Permanent review tests use export-only copies of the unchanged capture/receipt/build code. For guard protocol mutation, one real fixed native lower-guard child (core0) supplies the actual signal/exit/pipe facts and valid10-record positive control; only frames are mutated for the four parser cases. The recorded physical evidence is not replaced by test booleans or a fabricated Node signal. Test hash labels are not production authority. Separate build fixtures copy the pinned arena sources and supply the fixed tiny `#error FIXED_BOUNDED_COMPILE_FAILURE` source: the installed compiler really exits, all captured descriptors close, the original build path must be absent and the next factory must reach another COMPILE_FAILED instead of CHILD_BUSY. A missing-source fixture checks pre-directory failure without spawning a child. The deletion-negative test privately changes only its export-only record's path to a NUL path to induce a real fs.rm rejection; this is a deterministic fixture boundary fault, not OS exhaustion or a production selector. It verifies retained references/lease and refusal of a discarded and awaited next factory with zero unhandled rejections. Fixture-only teardown removes known artifacts only after asserting no captured child remains, without resetting the retained module lease.
+
+### Fresh red/green commands and exact counts
+
+```sh
+node --test --test-concurrency=1 --test-name-pattern='guard transcript|build fail|build-artifact' scripts/fixtures/arena-owned-stack.test.mjs
+node --test --test-concurrency=1 scripts/fixtures/arena-owned-stack.test.mjs
+node scripts/qualify-arena-owned-stack.mjs
+node --check scripts/qualify-arena-owned-stack.mjs
+node --check scripts/fixtures/arena-owned-stack.test.mjs
+./node_modules/.bin/prettier --check scripts/qualify-arena-owned-stack.mjs scripts/fixtures/arena-owned-stack.test.mjs docs/superpowers/reports/2026-11-15-arena-owned-stack-qualification.md
+git diff --check
+```
+
+- Review RED `/tmp/cingcing-stack-review-red.log`: exit1,8 tests (including4 guard subtests),1 pass/7 fail. Extra check9=false, early ready and reordered checks wrongly returned GUARD_FAULT; duplicate-check refusal already passed. Directory absence, pre-acquisition empty retention and delete-failure lease tests failed at their expected behavior assertions. One actual native guard child supplied the existing-source transcript; two controlled real compiler failures ran. These are meaningful observed reds for receipt/build behavior, not a sanitizer or alias-miscompile red.
+- Targeted review GREEN `/tmp/cingcing-stack-review-green.log`: exit0,8/8,0 failures/skips/cancellations,7162.86ms. One current-source actual guard child plus three controlled real compiler failures; no extra protocol signal/stop truth was invented.
+- Current-source full manual GREEN `/tmp/cingcing-stack-review-full-green.log`: exit0,**14/14**,0 failures/skips/cancellations,46278.80ms. Includes the24-case native matrix, one additional native guard positive/derived-frame negatives,8 actual bounded Node protocol children and three controlled compiler-failure runs. No unknown child was force-cleaned by fixture teardown.
+- Current-source standalone CLI `/tmp/cingcing-stack-review-matrix.json`: **exit0,24/24 expected results**, checksMatched=true and mechanicsAvailable=true, codecQualified=false/baselineQualified=false. This is one fresh catalog run after the C source correction. It is separate from the preserved historical catalog and from the full manual test's24-case run, as authorized for this source change.
+
+There was one targeted review red/green pair, one current-source full manual run and one fresh CLI catalog; no rerun-until-green, old AS/arena experiment, full repository suite, production build or codec build. The current-source verification phase's native children are1 targeted-green guard +25 full-manual +24 CLI=50 (the red's1 guard used the old C). All native cases remain serial and below128 per invocation; ordinary metadata/compiler children are separately supervised fixed tools, not image/codec work.
+
+### Current catalog facts and source identity
+
+Host/SDK/compiler/header hashes and fixed flags match the original report. Actual P remains16384, R8437759, measured stack span8437824. Both positives again have actual join0, all range/setjmp checks, both actual guard restores with read/write checks, final0 live blocks and ARENA_OK; peak spans remain8438464 and8438784, I/O256 bytes/checksum32640. Both guard cases again produced SIGBUS with the exact10-frame transcript. All24 CLI receipts again have actual exit/process close/all four fd closes. Restore14/15 remain RESTORE_FAILED+ARENA_LEAK; join16/17 remain WALL_TIMEOUT+join_unconfirmed without stats/join/free claims. Negative receipts do not become healthy via physical exit/unmap.
+
+|   # | Current result              | Signal  | Wall ms |
+| --: | --------------------------- | ------- | ------: |
+|   1 | `STACK_OK`                  | none    |     473 |
+|   2 | `STACK_OK`                  | none    |     395 |
+|   3 | `GUARD_FAULT`               | SIGBUS  |     423 |
+|   4 | `GUARD_FAULT`               | SIGBUS  |     495 |
+|   5 | `WALL_TIMEOUT`              | SIGKILL |    5003 |
+|   6 | `ATTR_FAILED`               | none    |     397 |
+|   7 | `ATTR_FAILED`               | none    |     471 |
+|   8 | `ATTR_FAILED`               | none    |     393 |
+|   9 | `ATTR_FAILED`               | none    |     396 |
+|  10 | `ATTR_FAILED`               | none    |     399 |
+|  11 | `CREATE_FAILED`             | none    |     401 |
+|  12 | `PROTECT_FAILED`            | none    |     395 |
+|  13 | `PROTECT_FAILED`            | none    |     398 |
+|  14 | `RESTORE_FAILED`            | none    |     397 |
+|  15 | `RESTORE_FAILED`            | none    |     473 |
+|  16 | `WALL_TIMEOUT`              | SIGKILL |    5002 |
+|  17 | `WALL_TIMEOUT`              | SIGKILL |    5003 |
+|  18 | `PAGE_UNSUPPORTED`          | none    |     411 |
+|  19 | `ARENA_LIMIT`               | none    |     475 |
+|  20 | `RANGE_MISMATCH`            | none    |     442 |
+|  21 | `RANGE_MISMATCH`            | none    |     397 |
+|  22 | `ARENA_CLEANUP_UNCONFIRMED` | none    |     396 |
+|  23 | `INVALID_FRAME`             | none    |     468 |
+|  24 | `OUTPUT_LIMIT`              | SIGKILL |     397 |
+
+Current artifactId: `cingcing-arena-stack-ZaphFg` (private bounded raw artifacts). The source-set manifest includes unchanged arena.h/c and the corrected C probe; binary hashes below are from this fresh standalone catalog, not the earlier table.
+
+| Current artifact             | SHA256                                                             |
+| ---------------------------- | ------------------------------------------------------------------ |
+| `native-image-arena.h`       | `a51c4debd0df06365d69c5c2178df320e78a5eb1c90202083e317d5d4a8213a0` |
+| `native-image-arena.c`       | `28335b2dfb7761a16929febae6cb51549f2bc6e76898ebaf721ca0789e3fa112` |
+| `native-image-stack-probe.c` | `ace182cfb90ff59a44e9cec8eb7d06ba8964bbbb589a91febcff45531b394974` |
+| `source-set manifest`        | `bf29ac11b667eba9fcc68760b31d32b0188bfd27afbca48bd32feb9b66d2a93b` |
+| `controller`                 | `aa3622553a4d6bfc8efe09b596e75a684f69517c71bc642b9ec7d445e995838a` |
+| `manual tests`               | `0f9576fe65ce15f7320ba9ed062289e8bba5a2d5c7a0c34026ee2401073a8177` |
+
+| Current catalog case | Executable SHA256                                                  |
+| -------------------: | ------------------------------------------------------------------ |
+|                    1 | `39d6c37f1c42df8af2d2643fe77758ac8806dfb9b725778498e86f735aea8ad8` |
+|                    2 | `8d3fe2c509ccb6d80124f88ba868d676812ee93d633eaaa4ab68db970499ae7a` |
+|                    3 | `44254e2fbd90f551071d324f3a3083208d4ffebf71415bf61217f75099ccaf25` |
+|                    4 | `987aa7545ae71c9eb073f47eae23cb4473622566b24decd6549831a6dc81e4f6` |
+|                    5 | `6c999c22adf19c09bcfb7c433313ab04ee9bbc3a87880e8ee3e3c9bb11ca2d12` |
+|                    6 | `9e82014b58961384fbfbe1a61d28edb581f12140720d247cdcc8f926f270d176` |
+|                    7 | `98a50661666cb29c67e6135d418fd1046ec03e88ff422e39568ab709d6a621eb` |
+|                    8 | `b08e4c4a4546f4529fc90585a44d2a4be9431238710af022799a8c08151b876b` |
+|                    9 | `52222bffda9c14d4ba588e7b48759f2fd93319084c32538da20ae074e6cd4502` |
+|                   10 | `ebb590338886558010dbd4aa379d44f91f8f260c2e1b4eda7129fcb88bf3575a` |
+|                   11 | `9dfa1d18142210e29c18c5b13006925ebb293ef614e7bb4a4e651ffe0a6850e4` |
+|                   12 | `2e2386965ec621d70fd83ace944345c6f72d47fffafc08afcfaad5fb99f34328` |
+|                   13 | `4e483e33bcc13f8231bf6da4761dc144b28bddcc545f8087f3b9a5a2f8d04198` |
+|                   14 | `519ff457fceb5ed435325b908b24d1bab83c682e39128b257dd9ca3394e02f2e` |
+|                   15 | `81a5aa8f492ea88d382d18340ea33b13734579414044cfbaa432fa8af52a69ec` |
+|                   16 | `90a0fa5635a1d4eee3357c55dcb1eb5506ab178d6555bd2eae9f52196ab0a1fe` |
+|                   17 | `cfaaf5d4795fea165b67efba4ac6f28c6c927dee4739dd1d6f757ded92617492` |
+|                   18 | `57343d82451abccc37e850962df329228f3ab45502593f6f213198285e8ddf9b` |
+|                   19 | `eb19402ea6f01f9a8d7356b7faac9e5c50df4801ac945deb2e29a32469d152bb` |
+|                   20 | `9ab03f467a6b20e51a51486b49c92b79119a77439296a50f284f11595f9cb6d6` |
+|                   21 | `79c1376341cc99aad18f2de2203381d170cdf18e88d192ede9ca32ce761ee4f8` |
+|                   22 | `3f558a35b5e2b71e104b07eb71504369cf4bafb107613784d3e0f0b89f2cba50` |
+|                   23 | `8729380071f7b99c70841f0849ee361fbd53b8e963474ada4b4e2e9271685bb3` |
+|                   24 | `2f5ad5859190399fda5878a1159b77a9d5ce99740cf87f1ebcba32ffb065bdf3` |
+
+Review stop and all earlier limitations are unchanged: synthetic exact-host mechanics only, unaudited pthread/TLS/runtime/fixed-main baseline outside the arena, no codec closure/whole-VM/RSS cap/native-corruption isolation. Actual unknown physical cleanup remains a refusal/retention branch, not an experimentally induced stuck-kernel success. Root must re-review the correction before merge or any separate common-arena/codec assignment.

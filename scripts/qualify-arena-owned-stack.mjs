@@ -496,7 +496,18 @@ function receipt(entry, r, sourceSha256, binarySha256) {
   const unique =
     [1, 3, 4, 5, 6, 7, 8].every((e) => count(e) <= 1) &&
     checks.size === count(2);
+  const exactGuardTranscript =
+    frames.length === 10 &&
+    frames[0].event === 1 &&
+    frames
+      .slice(1, 9)
+      .every(
+        (f, i) => f.event === 2 && f.values[0] === i + 1 && f.values[1] === 1,
+      ) &&
+    frames[9].event === 7 &&
+    frames[9].values[0] === entry.id - 2;
   const guardOK =
+    exactGuardTranscript &&
     !r.status &&
     [3, 4].includes(entry.id) &&
     guard?.[0] === entry.id - 2 &&
@@ -721,24 +732,23 @@ async function build() {
     throw error("CAPABILITY_UNAVAILABLE");
   if (active || owned.size) throw error("CHILD_BUSY");
   active = true;
-  const record = {
-    busy: false,
-    closed: false,
-    cleanupDone: false,
-    rows: [],
-    evidence: [],
-    binaries: {},
-    directory: null,
-    metadata: null,
-  };
-  retained.add(record);
+  let record;
   try {
     for (let i = 0; i < 2; i++)
       if ((await fileHash(sources[i])) !== pinned[i])
         throw error("SOURCE_MISMATCH");
-    const directory = (record.directory = await mkdtemp(
-      "/private/tmp/cingcing-arena-stack-",
-    ));
+    const directory = await mkdtemp("/private/tmp/cingcing-arena-stack-");
+    record = {
+      busy: false,
+      closed: false,
+      cleanupDone: false,
+      rows: [],
+      evidence: [],
+      binaries: {},
+      directory,
+      metadata: null,
+    };
+    retained.add(record);
     await chmod(directory, 0o700);
     const tool = (command, args, label) =>
       capture(command, args, { directory, label });
@@ -897,7 +907,10 @@ async function build() {
       },
     });
   } catch (e) {
-    if (!owned.size) active = false;
+    // A build has no caller cleanup handle: retire known artifacts before lease
+    // release, or retain both record and lease on any physical/deletion doubt.
+    if (record) await cleanupArtifacts(record);
+    else active = false; // No directory/child was acquired before this point.
     throw error(
       [
         "CHILD_BUSY",
