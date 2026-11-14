@@ -136,9 +136,9 @@ export function createManagedConversationExecutor(options) {
   const revoke = (s) => {
     if (s.token) {
       const token = s.token;
-      s.token = null;
       try {
         contextService.revoke(token);
+        s.token = null;
       } catch {
         throw error("provider_unavailable", "outcome_unknown");
       }
@@ -409,7 +409,8 @@ export function createManagedConversationExecutor(options) {
         });
         s.handle = await s.opening;
         authorize(e, d);
-        if (s.fenced || s.blocked) throw error("session_conflict");
+        if (s.fenced || s.blocked || s.expires <= clock())
+          throw error("session_conflict");
         providerConfig.assertCapabilities(s.handle.capabilities, {
           origin: "new-owned",
           accessMode: "read-only",
@@ -482,6 +483,7 @@ export function createManagedConversationExecutor(options) {
       if (typeof ctx.unsubscribe !== "function")
         throw error("controller_callback_failed");
       authorize(e, d);
+      ctx.permissionAttempted = true;
       const permitted = db(() =>
         ledger.markSubmitting(d.scope, s.proof, {
           turnId: turn.id,
@@ -495,7 +497,8 @@ export function createManagedConversationExecutor(options) {
       await Promise.race([
         Promise.resolve().then(() => {
           authorize(e, d);
-          if (s.fenced || s.blocked) throw error("session_conflict");
+          if (s.fenced || s.blocked || s.expires <= clock())
+            throw error("session_conflict");
           ctx.invoked = true;
           return s.handle.submit(items);
         }),
@@ -511,7 +514,7 @@ export function createManagedConversationExecutor(options) {
       try {
         admin.blockDispatch({ dispatchId, code });
       } catch {}
-      if (ctx?.permitted) uncertain(s, code);
+      if (ctx?.permitted || ctx?.permissionAttempted) uncertain(s, code);
       else if (s) await cleanup(s);
     } finally {
       ctx?.unsubscribe?.();
@@ -539,6 +542,16 @@ export function createManagedConversationExecutor(options) {
     locallyDisabled.add(input.enrollmentId);
     if (!s) {
       if (persistenceError) throw persistenceError;
+      const prior = enrollment(input.enrollmentId).launch;
+      if (prior) {
+        db(() =>
+          admin.markOrphan({
+            launchId: prior.launchId,
+            code: "close_unconfirmed",
+          }),
+        );
+        return { state: "orphaned", code: "close_unconfirmed" };
+      }
       return { state: "stopped" };
     }
     s.persistenceBlocked = !!persistenceError;
