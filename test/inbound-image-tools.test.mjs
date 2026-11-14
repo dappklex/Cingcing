@@ -1057,7 +1057,14 @@ test(
   },
 );
 
-for (const change of ["id", "root-envelope", "image-result"])
+for (const change of [
+  "id",
+  "root-envelope",
+  "image-result",
+  "rpc-version",
+  "rpc-error",
+  "rpc-method",
+])
   test(
     `final send revalidates ${change} after the trusted publication callback`,
     { timeout: 5000 },
@@ -1069,6 +1076,9 @@ for (const change of ["id", "root-envelope", "image-result"])
         grant: f.issueGrant({ refs: [ref] }),
         beforePublish() {
           if (change === "id") captured.id = "foreign-response";
+          if (change === "rpc-version") captured.jsonrpc = "1.0";
+          if (change === "rpc-error") captured.error = null;
+          if (change === "rpc-method") captured.method = "tools/call";
           if (change === "root-envelope")
             captured.extraPadding = "x".repeat(1048576);
           if (change === "image-result")
@@ -1152,4 +1162,232 @@ test("synchronous issuer checks consume the original grant deadline before armin
   f.clock.advance(60000 - (f.clock.now() - began));
   assert.equal(expired, true);
   await f.drain();
+});
+
+test("inherited array toJSON code is rejected without execution at final publication", async (t) => {
+  const f = await imageFixture(t, { pipeline: true }),
+    ref = await ready(f);
+  let captured,
+    calls = 0;
+  const tool = await f.connectTool({
+    grant: f.issueGrant({ refs: [ref] }),
+    beforePublish() {
+      const prototype = Object.create(Array.prototype);
+      Object.defineProperty(prototype, "toJSON", {
+        get() {
+          calls++;
+          f.routing.change({ sessionGeneration: 2 });
+          return function () {
+            return Array.from(this);
+          };
+        },
+      });
+      Object.setPrototypeOf(captured.result.content, prototype);
+    },
+  });
+  const send = tool.wrapped.send.bind(tool.wrapped);
+  tool.wrapped.send = (frame, options) => {
+    if (frame.result?.content?.[0]?.type === "image") captured = frame;
+    return send(frame, options);
+  };
+  assert.deepEqual(await call(tool, ref), unavailable);
+  assert.equal(calls, 0);
+  assert.equal(f.catalog.stats().cleanupHolds, 0);
+});
+
+test("malformed RPC roots never consume tickets or reads and a following actual client read succeeds", async (t) => {
+  const f = await imageFixture(t, { pipeline: true }),
+    ref = await ready(f),
+    tool = await f.connectTool({ grant: f.issueGrant({ refs: [ref] }) });
+  assert.equal((await call(tool, ref)).content[0].type, "image");
+  const before = f.transport.requests.length;
+  for (const jsonrpc of ["1.0", undefined]) {
+    const frame = request(jsonrpc === "1.0" ? 9000 : 9001, ref);
+    if (jsonrpc === undefined) delete frame.jsonrpc;
+    else frame.jsonrpc = jsonrpc;
+    await tool.clientTransport.send(frame);
+  }
+  await f.drain();
+  assert.equal(f.catalog.stats().cleanupHolds, 0);
+  assert.equal(f.cache.stats().pendingReads, 0);
+  assert.equal(f.transport.requests.length, before);
+  assert.equal((await call(tool, ref)).content[0].type, "image");
+});
+
+test(
+  "a plain array cannot be an RPC envelope even with named request fields",
+  { timeout: 5000 },
+  async (t) => {
+    const { isImageEnvelopeWithinLimit } = await import(
+      "../src/inbound-image-tools.mjs"
+    );
+    const f = await imageFixture(t, { pipeline: true }),
+      ref = await ready(f),
+      tool = await f.connectTool({ grant: f.issueGrant({ refs: [ref] }) }),
+      w = await wire(tool);
+    assert.equal(isImageEnvelopeWithinLimit([]), false);
+    for (let n = 0; n < 2; n++) {
+      await w.send(Object.assign([], request(`array-${n}`, ref)));
+      assert.equal(f.catalog.stats().cleanupHolds, 0);
+    }
+    await w.send(request("valid-after-arrays", ref));
+    assert.equal(
+      (await w.wait((x) => x.id === "valid-after-arrays")).result.content[0]
+        .type,
+      "image",
+    );
+  },
+);
+
+test(
+  "SDK request correlation is isolated from the sender's original frame alias",
+  { timeout: 5000 },
+  async (t) => {
+    const f = await imageFixture(t, { pipeline: true }),
+      ref = await ready(f),
+      tool = await f.connectTool({ grant: f.issueGrant({ refs: [ref] }) }),
+      w = await wire(tool);
+    const frame = request("original-id", ref);
+    await w.send(frame);
+    frame.id = "mutated-id";
+    frame.params.arguments.mediaRef = "z".repeat(43);
+    const reply = await w.wait();
+    assert.equal(reply.id, "original-id");
+    assert.deepEqual(reply.result.content, [
+      {
+        type: "image",
+        mimeType: "image/png",
+        data: PNG_BYTES.toString("base64"),
+      },
+    ]);
+    await f.drain();
+    assert.equal(f.catalog.stats().cleanupHolds, 0);
+  },
+);
+
+test(
+  "the final authority callback cannot mutate the private validated send snapshot",
+  { timeout: 5000 },
+  async (t) => {
+    const f = await imageFixture(t, { pipeline: true }),
+      ref = await ready(f);
+    let captured;
+    const caller = f.routing.assertCaller.bind(f.routing);
+    const tool = await f.connectTool({
+      grant: f.issueGrant({ refs: [ref] }),
+      beforePublish() {
+        f.routing.assertCaller = (...args) => {
+          f.routing.assertCaller = caller;
+          captured.id = "changed-after-snapshot";
+          captured.result.content[0].data = "unbound image";
+          captured.extraPadding = "x".repeat(1048576);
+          return caller(...args);
+        };
+      },
+    });
+    const send = tool.wrapped.send.bind(tool.wrapped);
+    tool.wrapped.send = (frame, options) => {
+      if (frame.result?.content?.[0]?.type === "image") captured = frame;
+      return send(frame, options);
+    };
+    const w = await wire(tool);
+    await w.send(request("snapshot-id", ref));
+    const reply = await w.wait();
+    assert.equal(reply.id, "snapshot-id");
+    assert.deepEqual(reply.result.content, [
+      {
+        type: "image",
+        mimeType: "image/png",
+        data: PNG_BYTES.toString("base64"),
+      },
+    ]);
+    await f.drain();
+    assert.equal(f.catalog.stats().cleanupHolds, 0);
+  },
+);
+
+test(
+  "noncanonical method and params are rejected before ticket admission",
+  { timeout: 5000 },
+  async (t) => {
+    const f = await imageFixture(t, { pipeline: true }),
+      ref = await ready(f),
+      tool = await f.connectTool({ grant: f.issueGrant({ refs: [ref] }) }),
+      w = await wire(tool);
+    for (const patch of [
+      { method: null },
+      { method: "" },
+      { params: [] },
+      { params: "invalid" },
+      { params: null },
+      { extraRoot: "unsupported" },
+    ]) {
+      await w.send({ ...request(`bad-${w.frames.length}`, ref), ...patch });
+      assert.equal(f.cache.stats().pendingReads, 0);
+      assert.equal(f.catalog.stats().cleanupHolds, 0);
+    }
+    await w.send(request("after-malformed", ref));
+    assert.equal(
+      (await w.wait((x) => x.id === "after-malformed")).result.content[0].type,
+      "image",
+    );
+  },
+);
+
+test(
+  "proxy metadata traps are not evaluated during envelope rejection",
+  { timeout: 5000 },
+  async (t) => {
+    const f = await imageFixture(t, { pipeline: true }),
+      ref = await ready(f),
+      tool = await f.connectTool({ grant: f.issueGrant({ refs: [ref] }) }),
+      w = await wire(tool);
+    let traps = 0;
+    const proxy = new Proxy(request("proxy", ref), {
+      getPrototypeOf() {
+        traps++;
+        return Object.prototype;
+      },
+      ownKeys(target) {
+        traps++;
+        return Reflect.ownKeys(target);
+      },
+      get(target, key) {
+        traps++;
+        return Reflect.get(target, key);
+      },
+    });
+    await w.send(proxy);
+    assert.equal(traps, 0);
+    assert.equal(f.catalog.stats().cleanupHolds, 0);
+    await w.send(request("after-proxy", ref));
+    assert.equal(
+      (await w.wait((x) => x.id === "after-proxy")).result.content[0].type,
+      "image",
+    );
+  },
+);
+
+test("descriptor-safe envelope accounting matches escaped UTF8 and optional SDK fields", async () => {
+  const { isImageEnvelopeWithinLimit } = await import(
+    "../src/inbound-image-tools.mjs"
+  );
+  const frame = {
+    jsonrpc: "2.0",
+    id: "é".repeat(256),
+    result: { content: [] },
+    _meta: {
+      'quote"\n': "💡\\\n",
+      optional: undefined,
+      values: [undefined, -0, false, null],
+      padding: "",
+    },
+  };
+  frame._meta.padding = "x".repeat(
+    1048576 - Buffer.byteLength(JSON.stringify(frame)),
+  );
+  assert.equal(Buffer.byteLength(JSON.stringify(frame)), 1048576);
+  assert.equal(isImageEnvelopeWithinLimit(frame), true);
+  frame._meta.padding += "x";
+  assert.equal(isImageEnvelopeWithinLimit(frame), false);
 });
