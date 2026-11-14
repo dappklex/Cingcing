@@ -6,6 +6,18 @@ import { parseFeishuInbound } from "./feishu-inbound.mjs";
 const MAX = 1024 * 1024,
   COUNT = 128,
   TOTAL = 2 * MAX;
+export function nextFeishuWsSequence(last) {
+  if (
+    !Number.isSafeInteger(last) ||
+    last < 0 ||
+    last >= Number.MAX_SAFE_INTEGER
+  ) {
+    throw Object.assign(new Error("WS sequence exhausted"), {
+      code: "sequence_exhausted",
+    });
+  }
+  return last + 1;
+}
 const exact = (o, keys) =>
   o &&
   typeof o === "object" &&
@@ -55,21 +67,33 @@ export function runFeishuWsWorker({
     started = false,
     closed = false,
     sent = 0,
+    outstanding = new Map(),
+    pendingHealth = null,
     bytes = 0,
     overflow = false,
+    disposedSent = false,
     lastCanonicalEventAt = null;
   const send = (type, payload, reserved = false) => {
     if (!context) return;
-    const frame = JSON.stringify({ ...context, type, payload });
+    if (!reserved && sent >= Number.MAX_SAFE_INTEGER - 1) {
+      overload("sequence_exhausted");
+      return false;
+    }
+    const seq = nextFeishuWsSequence(sent);
+    const frame = JSON.stringify({ ...context, seq, type, payload });
     const size = Buffer.byteLength(frame);
-    if (size > MAX || (!reserved && (sent >= COUNT || bytes + size > TOTAL))) {
+    if (
+      size > (reserved ? 8192 : MAX) ||
+      (!reserved && (outstanding.size >= COUNT || bytes + size > TOTAL))
+    ) {
       overload();
       return false;
     }
     if (!reserved) {
-      sent++;
+      outstanding.set(seq, { size, type });
       bytes += size;
     }
+    sent = seq;
     port.postMessage(frame);
     return true; // String-only, no transfer list, checked before clone.
   };
@@ -84,16 +108,38 @@ export function runFeishuWsWorker({
       closed = true;
       closeSdk();
     }
-    send("fault", { code });
+    send("fault", { code }, fatal);
   };
-  const overload = () => {
+  const overload = (code = "overload") => {
     if (overflow) return;
     overflow = true;
     closed = true;
     closeSdk();
-    send("fault", { code: "overload" }, true);
+    send("fault", { code }, true);
   };
-  const health = () => {
+  const flushHealth = () => {
+    if (
+      closed ||
+      !pendingHealth ||
+      [...outstanding.values()].some((f) => f.type === "health")
+    )
+      return;
+    // One coalesced health slot, and never consume the last frame/4KiB
+    // reserved for event progress. No health production loop or event queue.
+    const size = Buffer.byteLength(
+      JSON.stringify({
+        ...context,
+        seq: sent + 1,
+        type: "health",
+        payload: pendingHealth,
+      }),
+    );
+    if (outstanding.size >= COUNT - 1 || bytes + size > TOTAL - 4096) return;
+    const payload = pendingHealth;
+    pendingHealth = null;
+    send("health", payload);
+  };
+  const health = (requestId = null) => {
     if (closed) return;
     let raw;
     try {
@@ -112,13 +158,17 @@ export function runFeishuWsWorker({
     ].includes(raw?.state)
       ? raw.state
       : "unknown";
-    send("health", {
+    const payload = {
       state,
       reconnectAttempts: time(raw?.reconnectAttempts),
       lastConnectTime: time(raw?.lastConnectTime),
       nextConnectTime: time(raw?.nextConnectTime),
       lastCanonicalEventAt,
-    });
+      observedAt: Date.now(),
+      requestId,
+    };
+    if (requestId || !pendingHealth?.requestId) pendingHealth = payload;
+    flushHealth();
   };
   async function handle(encoded) {
     if (typeof encoded !== "string" || Buffer.byteLength(encoded) > MAX)
@@ -134,7 +184,7 @@ export function runFeishuWsWorker({
         "type",
         "payload",
       ]) ||
-      f.v !== 1 ||
+      f.v !== 2 ||
       !id(f.runId) ||
       !id(f.instanceId) ||
       !Number.isSafeInteger(f.generation) ||
@@ -150,16 +200,48 @@ export function runFeishuWsWorker({
       throw Error();
     if (!context)
       context = {
-        v: 1,
+        v: 2,
         runId: f.runId,
         instanceId: f.instanceId,
         generation: f.generation,
       };
+    if (f.type === "ack") {
+      if (
+        !started ||
+        !exact(f.payload, ["seq"]) ||
+        !Number.isSafeInteger(f.payload.seq) ||
+        f.payload.seq < 1 ||
+        f.payload.seq > sent
+      )
+        throw Error();
+      const pending = outstanding.get(f.payload.seq);
+      if (pending) {
+        outstanding.delete(f.payload.seq);
+        bytes -= pending.size;
+      }
+      // Exact duplicate ACKs do not grant credit. Old entries need no tombstones.
+      flushHealth();
+      return;
+    }
+    if (f.type === "refresh") {
+      if (
+        !started ||
+        closed ||
+        !exact(f.payload, ["requestId"]) ||
+        !id(f.payload.requestId)
+      )
+        throw Error();
+      health(f.payload.requestId);
+      return;
+    }
     if (f.type === "dispose") {
       if (!exact(f.payload, [])) throw Error();
       closed = true;
       closeSdk();
-      send("disposed", { state: "closed" });
+      if (!disposedSent) {
+        disposedSent = true;
+        send("disposed", { state: "closed" }, true);
+      }
       return;
     }
     if (
@@ -202,9 +284,9 @@ export function runFeishuWsWorker({
       appSecret,
       logger,
       wsConfig: { pingTimeout: 30 },
-      onReady: health,
-      onReconnected: health,
-      onReconnecting: health,
+      onReady: () => health(),
+      onReconnected: () => health(),
+      onReconnecting: () => health(),
       onError: () => fault("sdk_failed"),
     });
     health();
