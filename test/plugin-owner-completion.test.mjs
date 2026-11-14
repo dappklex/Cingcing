@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { createOwnerDomainResolver } from "../src/plugin-owner-domain.mjs";
 import {
   acquirePluginOwner,
+  assertPluginOwnerDomainActive,
   retainOwnerForCompletion,
   assertOwnerCompletionRetained,
 } from "../src/plugin-owner.mjs";
@@ -380,3 +381,173 @@ test("failed owned-work drain is not normal draining for an admitted pin", async
   assert.equal((await peer.next()).type, "pin_invalid");
   await assert.rejects(f.acquire(), { code: "owner_busy" });
 });
+
+for (const kind of [
+  "then-getter-revoke",
+  "then-revoke",
+  "native-constructor-revoke",
+])
+  test(`observer setup ${kind} cannot publish pin permission after qualification revocation`, async (t) => {
+    const f = await fixture(t),
+      peer = await child(t, f, kind);
+    peer.send("retain");
+    const result = await peer.next();
+    let simulatedNewHostCalls = 0;
+    if (result.type === "pin_retained") simulatedNewHostCalls++;
+    assert.equal(result.type, "pin_refused");
+    assert.equal(result.code, "owner_completion_unavailable");
+    assert.equal(simulatedNewHostCalls, 0);
+    peer.send("assert");
+    assert.equal((await peer.next()).type, "inactive");
+    peer.send("begin-close");
+    assert.equal((await peer.next()).type, "close_started");
+    assert.deepEqual(await peer.next(), {
+      type: "close_failed",
+      code: "owner_cleanup_unconfirmed",
+    });
+    await assert.rejects(f.acquire(), { code: "owner_busy" });
+  });
+
+test("internal active association requires exact issued Owner and Domain provenance", async (t) => {
+  const f = await fixture(t),
+    g = await fixture(t),
+    owner = await f.acquire(),
+    other = await g.acquire();
+  t.after(async () => {
+    await Promise.all([owner.close(), other.close()]);
+  });
+  assert.equal(
+    assertPluginOwnerDomainActive({ owner, domain: f.domain }),
+    undefined,
+  );
+  const capability = { code: "owner_capability_unavailable" };
+  for (const input of [
+    { owner: { ...owner }, domain: f.domain },
+    { owner: other, domain: f.domain },
+    { owner, domain: g.domain },
+    { owner, domain: { ...f.domain } },
+    { owner, domain: f.domain, held: true },
+  ])
+    assert.throws(() => assertPluginOwnerDomainActive(input), capability);
+  const r = createOwnerDomainResolver({
+    verifyPlatformEvidence: () => true,
+    verifyMigrationEvidence: () => true,
+  });
+  const equalDomain = await r.resolveOwnerDomain({
+    namespaceOwnerRoot: f.namespace,
+    stateDirectory: f.actual,
+  });
+  assert.deepEqual(equalDomain, f.domain);
+  assert.throws(
+    () => assertPluginOwnerDomainActive({ owner, domain: equalDomain }),
+    capability,
+  );
+  const foreign = await import("../src/plugin-owner.mjs?active-domain-foreign");
+  assert.throws(
+    () => foreign.assertPluginOwnerDomainActive({ owner, domain: f.domain }),
+    capability,
+  );
+  let reads = 0;
+  assert.throws(
+    () =>
+      assertPluginOwnerDomainActive({
+        get owner() {
+          reads++;
+          return owner;
+        },
+        domain: f.domain,
+      }),
+    capability,
+  );
+  assert.equal(reads, 0);
+  assertPluginOwnerDomainActive({ owner, domain: f.domain });
+  assertPluginOwnerDomainActive({ owner: other, domain: g.domain });
+});
+test("internal active association refuses drain/release without poisoning retained normal completion", async (t) => {
+  const f = await fixture(t),
+    commit = deferred(),
+    owner = await f.acquire();
+  const pin = retainOwnerForCompletion(owner, commit.promise);
+  t.after(async () => {
+    commit.resolve();
+    await owner.close();
+  });
+  owner.beginDrain();
+  assert.throws(
+    () => assertPluginOwnerDomainActive({ owner, domain: f.domain }),
+    { code: "owner_not_active" },
+  );
+  assertOwnerCompletionRetained(pin);
+  commit.resolve();
+  await owner.close();
+  assert.throws(
+    () => assertPluginOwnerDomainActive({ owner, domain: f.domain }),
+    { code: "owner_not_active" },
+  );
+});
+for (const action of ["beginDrain", "close"])
+  test(`internal active association rechecks phase after verifier ${action}`, async (t) => {
+    let onCheck = () => {};
+    const f = await fixture(t, () => onCheck()),
+      commit = deferred(),
+      owner = await f.acquire();
+    const pin = retainOwnerForCompletion(owner, commit.promise);
+    t.after(async () => {
+      commit.resolve();
+      await owner.close();
+    });
+    onCheck = () => {
+      owner[action]();
+    };
+    let simulatedNewIO = 0;
+    assert.throws(
+      () => {
+        assertPluginOwnerDomainActive({ owner, domain: f.domain });
+        simulatedNewIO++;
+      },
+      { code: "owner_not_active" },
+    );
+    assert.equal(simulatedNewIO, 0);
+    onCheck = () => {};
+    assertOwnerCompletionRetained(pin);
+    commit.resolve();
+    await bounded(owner.close());
+  });
+test("internal active association fences current qualification expiry", async (t) => {
+  const f = await fixture(t);
+  let valid = true;
+  const r = createOwnerDomainResolver({
+    verifyPlatformEvidence: () => valid,
+    verifyMigrationEvidence: () => true,
+  });
+  const domain = await r.resolveOwnerDomain({
+    namespaceOwnerRoot: f.namespace,
+    stateDirectory: f.actual,
+  });
+  const qualification = r.qualifyOwnerDomain({ domain });
+  const owner = await acquirePluginOwner({
+    domain,
+    qualification,
+    shutdown: hooks(),
+  });
+  t.after(() => owner.close());
+  valid = false;
+  assert.throws(() => assertPluginOwnerDomainActive({ owner, domain }), {
+    code: "owner_not_active",
+  });
+  assert.throws(() => owner.assertActive(), { code: "owner_not_active" });
+});
+for (const event of ["error", "loss-before-active-assert"])
+  test(`internal active association rejects ${event} with real listeners`, async (t) => {
+    const f = await fixture(t),
+      peer = await child(t, f, "never");
+    if (event === "error") {
+      peer.send("error");
+      assert.equal((await peer.next()).type, "injected");
+      peer.send("assert-domain");
+    } else peer.send(event);
+    assert.deepEqual(await peer.next(), {
+      type: "domain_inactive",
+      code: "owner_not_active",
+    });
+  });

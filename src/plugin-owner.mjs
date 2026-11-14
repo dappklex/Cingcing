@@ -115,6 +115,28 @@ function checkCompletionOwner(record) {
     throw failure("owner_completion_unavailable");
   }
 }
+// INTERNAL trusted-constructor association check; not a route or I/O permit.
+// Unlike retention, this deliberately never accepts normal draining.
+export function assertPluginOwnerDomainActive(input) {
+  if (!exact(input, ["owner", "domain"]))
+    throw failure("owner_capability_unavailable");
+  const record = owners.get(input.owner);
+  if (!record || record.domain !== input.domain)
+    throw failure("owner_capability_unavailable");
+  try {
+    if (record.phase !== "owned" || !heldForCompletion(record))
+      throw failure("owner_not_active");
+    assertOwnerDomainQualification({
+      domain: record.domain,
+      qualification: record.qualification,
+    });
+    if (record.phase !== "owned" || !heldForCompletion(record))
+      throw failure("owner_not_active");
+  } catch {
+    beginDrain(record);
+    throw failure("owner_not_active");
+  }
+}
 // INTERNAL producer ports: only trusted CompletionScope may pass its private
 // pending durable-completion Promise. These proofs authorize no new host I/O.
 export function retainOwnerForCompletion(owner, completionPromise) {
@@ -184,6 +206,8 @@ export function retainOwnerForCompletion(owner, completionPromise) {
         ]),
       );
     }
+    // Observer installation itself may run trusted/custom synchronous callbacks.
+    checkCompletionOwner(record);
     if (
       record.phase !== "owned" ||
       !heldForCompletion(record) ||
