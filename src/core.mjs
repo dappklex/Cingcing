@@ -77,6 +77,14 @@ function createProject(input, now = Date.now()) {
   )
     throw new TypeError("Invalid project status or harness");
   communicationPolicy(p.profile);
+  if (p.nextReportAt !== undefined) time(p.nextReportAt);
+  if (
+    p.progressDailyBudget !== undefined &&
+    (!Number.isInteger(p.progressDailyBudget) ||
+      p.progressDailyBudget < 1 ||
+      p.progressDailyBudget > 96)
+  )
+    throw new TypeError("Invalid project progress daily budget");
   if (p.policy !== undefined) {
     if (!p.policy || typeof p.policy !== "object" || Array.isArray(p.policy))
       throw new TypeError("Invalid policy");
@@ -257,8 +265,8 @@ function nextFollowUps(state, now = Date.now()) {
       (p) =>
         p.status === "active" &&
         (!p.snoozedUntil || p.snoozedUntil <= now) &&
-        Number.isFinite(p.nextCheckAt) &&
-        p.nextCheckAt <= now,
+        ((Number.isFinite(p.nextCheckAt) && p.nextCheckAt <= now) ||
+          (Number.isFinite(p.nextReportAt) && p.nextReportAt <= now)),
     )
     .map(clone);
 }
@@ -297,16 +305,26 @@ function canNotify(
       return false;
   }
   const day = (p) => `${p.year}-${p.month}-${p.day}`;
+  const separate = new Set(
+    state.projects
+      .filter((p) => p.progressDailyBudget !== undefined)
+      .map((p) => p.id),
+  );
+  const ownBudget = project.progressDailyBudget !== undefined;
   const count = state.messages.filter(
     (m) =>
       m.direction === "outbound" &&
       m.status === "sent" &&
       m.urgency !== "urgent" &&
       !["reply", "decision", "introduction"].includes(m.purpose ?? m.kind) &&
+      (ownBudget ? m.projectId === project.id : !separate.has(m.projectId)) &&
       Number.isFinite(m.sentAt ?? m.createdAt) &&
       day(parts(m.sentAt ?? m.createdAt)) === day(local),
   ).length;
-  return count < (settings.dailyBudget ?? 10);
+  return (
+    count <
+    (ownBudget ? project.progressDailyBudget : (settings.dailyBudget ?? 10))
+  );
 }
 function decisionCard(decision, project) {
   if (decision.projectId !== project.id)

@@ -2,23 +2,51 @@
 // posts use {title?,content:Node[][]}; send-side locale wrappers are rejected.
 // Non-text parts are observation only and MUST NOT be submitted as caption text.
 const object = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
-const fail = () => {
-  throw Object.assign(new Error("Invalid Feishu inbound message"), {
+const failures = new WeakMap();
+const fail = (reason = "invalid_type") => {
+  const error = Object.assign(new Error("Invalid Feishu inbound message"), {
     code: "INVALID_INPUT",
   });
+  failures.set(error, { reason });
+  throw error;
 };
-const string = (v, max = 512, empty = false) =>
-  typeof v === "string" &&
-  v.length <= max &&
-  (empty || Boolean(v.trim())) &&
-  v.isWellFormed() &&
-  !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(v);
+const at = (path, fn) => {
+  try {
+    return fn();
+  } catch (error) {
+    if (!failures.get(error)?.path)
+      failures.set(error, {
+        path,
+        reason: failures.get(error)?.reason ?? "internal_exception",
+      });
+    throw error;
+  }
+};
+export const inboundFailureDiagnostic = (error) => ({
+  path: failures.get(error)?.path ?? "raw",
+  reason: failures.get(error)?.reason ?? "internal_exception",
+});
+const string = (v, max = 512, empty = false) => {
+  if (typeof v === "string" && typeof v.isWellFormed !== "function")
+    fail("unsupported_runtime");
+  if (typeof v === "string" && v.length > max) fail("size_limit");
+  return (
+    typeof v === "string" &&
+    v.length <= max &&
+    (empty || Boolean(v.trim())) &&
+    v.isWellFormed() &&
+    !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(v)
+  );
+};
 const id = (v) => string(v) && !/[\r\n\t]/.test(v);
 function fields(v, allowed) {
-  if (!object(v) || Object.keys(v).some((k) => !allowed.includes(k))) fail();
+  if (!object(v)) fail();
+  if (Object.keys(v).some((k) => !allowed.includes(k)))
+    fail("unexpected_field");
 }
 const requireId = (v) => {
-  if (!id(v)) fail();
+  if (!id(v))
+    fail(v === undefined || v === "" ? "missing_identity" : "invalid_type");
   return v;
 };
 // SDK 1.76.0 receive_v1 optional string metadata may be empty. Normalize
@@ -204,7 +232,24 @@ function partsFor(type, content) {
   return parts;
 }
 
+// Sender is an extensible SDK boundary, not an authorization proof. Inspect
+// the own field count (including non-enumerable/symbol keys), reject >32, then read
+// only consumed fields. Unknown metadata is never traversed, copied or logged.
+// sender_id remains strict; Runtime still authorizes the resulting actorId.
+function projectSender(value) {
+  if (!object(value)) fail();
+  if (Reflect.ownKeys(value).length > 32) fail("size_limit");
+  return {
+    sender_type: value.sender_type,
+    sender_id: value.sender_id,
+    tenant_key: value.tenant_key,
+  };
+}
+
 export function parseFeishuInbound(raw, botId) {
+  return at("raw", () => parseInbound(raw, botId));
+}
+function parseInbound(raw, botId) {
   if (!object(raw)) fail();
   if (raw.sender?.sender_type !== "user") return null;
   requireId(botId);
@@ -226,33 +271,44 @@ export function parseFeishuInbound(raw, botId) {
     (k) => !["sender", "message"].includes(k),
   ))
     if (!string(raw[k], 4096, true)) fail();
-  fields(raw.sender, ["sender_type", "sender_id", "tenant_key"]);
-  fields(raw.sender.sender_id, ["open_id", "union_id", "user_id"]);
-  for (const value of Object.values(raw.sender.sender_id)) optionalId(value);
-  optionalId(raw.sender.tenant_key);
+  const sender = at("sender", () => projectSender(raw.sender));
+  at("sender_id", () =>
+    fields(sender.sender_id, ["open_id", "union_id", "user_id"]),
+  );
+  for (const value of Object.values(sender.sender_id))
+    at("sender_id", () => optionalId(value));
+  at("sender", () => optionalId(sender.tenant_key));
   const m = raw.message;
-  fields(m, [
-    "message_id",
-    "root_id",
-    "parent_id",
-    "create_time",
-    "update_time",
-    "chat_id",
-    "thread_id",
-    "chat_type",
-    "message_type",
-    "content",
-    "mentions",
-    "user_agent",
-    "lark_agent_context",
-  ]);
-  if (!["p2p", "group"].includes(m.chat_type)) fail();
+  at("message", () =>
+    fields(m, [
+      "message_id",
+      "root_id",
+      "parent_id",
+      "create_time",
+      "update_time",
+      "chat_id",
+      "thread_id",
+      "chat_type",
+      "message_type",
+      "content",
+      "mentions",
+      "user_agent",
+      "lark_agent_context",
+    ]),
+  );
+  if (!["p2p", "group"].includes(m.chat_type)) at("message", () => fail());
   for (const k of ["create_time", "update_time", "user_agent"])
     if (m[k] !== undefined && !string(m[k], 4096, true)) fail();
   if (m.lark_agent_context !== undefined) {
-    fields(m.lark_agent_context, ["active_chat_id"]);
-    optionalId(m.lark_agent_context.active_chat_id);
+    at("client_context", () => {
+      fields(m.lark_agent_context, ["active_chat_id"]);
+      optionalId(m.lark_agent_context.active_chat_id);
+    });
   }
+  at("content", () => {
+    if (typeof m.content === "string" && Buffer.byteLength(m.content) > 1048576)
+      fail("size_limit");
+  });
   if (
     !id(m.message_type) ||
     !/^[a-z_]+$/.test(m.message_type) ||
@@ -260,21 +316,24 @@ export function parseFeishuInbound(raw, botId) {
     Buffer.byteLength(m.content) > 1048576
   )
     fail();
-  let content;
-  try {
-    content = JSON.parse(m.content);
-  } catch {
-    fail();
-  }
+  const content = at("content", () => {
+    try {
+      return JSON.parse(m.content);
+    } catch {
+      fail("invalid_json");
+    }
+  });
   const type = types.includes(m.message_type) ? m.message_type : "unknown";
-  const parts = partsFor(type, content);
-  const metadata = mentions(m.mentions);
+  const parts = at(type === "post" ? "post_node" : "content", () =>
+    partsFor(type, content),
+  );
+  const metadata = at("mentions", () => mentions(m.mentions));
   const event = {
-    eventId: requireId(raw.event_id),
-    messageId: requireId(m.message_id),
-    chatId: requireId(m.chat_id),
+    eventId: at("raw", () => requireId(raw.event_id)),
+    messageId: at("message", () => requireId(m.message_id)),
+    chatId: at("message", () => requireId(m.chat_id)),
     chatType: m.chat_type,
-    actorId: requireId(raw.sender.sender_id.open_id),
+    actorId: at("sender_id", () => requireId(sender.sender_id.open_id)),
     senderType: "user",
     source: "feishu",
     mentions: metadata,
@@ -354,4 +413,68 @@ export function isCanonicalFeishuInbound(event) {
   } catch {
     return false;
   }
+}
+
+export const ingressChannels = ["message", "card", "comment"];
+export const ingressPhases = [
+  "seen",
+  "ignored",
+  "parse_rejected",
+  "parsed",
+  "handler_failed",
+];
+const diagnosticPaths = [
+  "raw",
+  "sender",
+  "sender_id",
+  "message",
+  "client_context",
+  "mentions",
+  "content",
+  "post_node",
+];
+const diagnosticReasons = [
+  "invalid_type",
+  "unexpected_field",
+  "missing_identity",
+  "invalid_json",
+  "size_limit",
+  "unsupported_runtime",
+  "internal_exception",
+];
+const safeCount = (v) => (Number.isSafeInteger(v) && v >= 0 ? v : 0);
+export function sanitizeIngressDiagnostics(value) {
+  if (!value || typeof value !== "object") return null;
+  const last = value.last;
+  const receipt =
+    last &&
+    ingressChannels.includes(last.channel) &&
+    ingressPhases.includes(last.phase)
+      ? {
+          channel: last.channel,
+          phase: last.phase,
+          path: diagnosticPaths.includes(last.path) ? last.path : null,
+          reason: diagnosticReasons.includes(last.reason) ? last.reason : null,
+          at: safeCount(last.at),
+          generation: safeCount(last.generation),
+        }
+      : null;
+  const version = (v) =>
+    typeof v === "string" && /^[0-9][0-9A-Za-z.+-]{0,63}$/.test(v) ? v : null;
+  return {
+    counters: Object.fromEntries(
+      ingressChannels.map((c) => [
+        c,
+        Object.fromEntries(
+          ingressPhases.map((p) => [p, safeCount(value.counters?.[c]?.[p])]),
+        ),
+      ]),
+    ),
+    last: receipt,
+    runtime: {
+      node: version(value.runtime?.node),
+      v8: version(value.runtime?.v8),
+      isWellFormed: value.runtime?.isWellFormed === true,
+    },
+  };
 }
