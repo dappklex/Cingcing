@@ -1,6 +1,8 @@
 // Offline isolation foundation. No HTTP/send client, retries, source authority,
 // credential lease or production adapter wiring. workerFactory is trusted host
 // construction only, never an IPC/import/method selection capability.
+// Async producers must own rejection at creation and hand off observable native
+// promises. Native brand alone cannot make a poisoned original observable.
 import { Worker } from "node:worker_threads";
 import { types } from "node:util";
 import { performance } from "node:perf_hooks";
@@ -157,6 +159,10 @@ function createHost(options, asyncObservers) {
       apply(enter, undefined, [() => fn(...args)]);
   const observeNative = (promise, yes, no) =>
     apply(intrinsicThen, promise, [clean(yes), clean(no)]);
+  // Best-effort drain for trusted, observable private ports. Intrinsic then
+  // bypasses a shadowed then property, but SpeciesConstructor can throw before
+  // any rejection handler is installed. This cannot repair an already-poisoned,
+  // unowned caller promise; its producer retains that rejection responsibility.
   const consumeNative = (value) => {
     if (!types.isPromise(value)) return;
     try {
@@ -446,6 +452,9 @@ function createHost(options, asyncObservers) {
     } catch {
       // An intrinsic observer may refuse during species/constructor reentry.
       // Without a registered settlement observer the original remains unknown.
+      // Keep its record: reference retention is neither rejection consumption
+      // nor a settlement receipt. The source producer must already own rejection;
+      // do not retry observers, mutate its promise or use a global error handler.
       if (!record.original) finishRecord(record);
       fail("callback_failed");
     }

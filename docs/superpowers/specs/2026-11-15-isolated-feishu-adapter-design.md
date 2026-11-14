@@ -94,13 +94,35 @@ fault and advisory-disposed slots stay at most 8KiB each; they cannot create mor
 event credit. Terminal failure fences immediately, outside the ordinary lanes;
 an advisory disposed frame never proves physical exit.
 
-For an installed callback, require an actual native Promise. Observe it using
-captured intrinsic `Promise.prototype.then`, validating **raw fulfillment is
-primitive undefined inside that first fulfillment callback**, before resolving
-any wrapper. A mutable fulfilled object with a new `then` must never execute that
-`then` or become successful void. Consume rejected native promises even with a
-shadowing throwing `then` accessor; unsupported custom thenables are not adopted
-as success. Fixed errors contain no raw event, SDK error, URL or credential.
+For an installed callback, require a **producer-owned, observable native
+Promise**, not merely a native brand. Observe it using captured intrinsic
+`Promise.prototype.then`, validating **raw fulfillment is primitive undefined
+inside that first fulfillment callback**, before resolving any wrapper. A mutable
+fulfilled object with a new `then` must never execute that `then` or become
+successful void. A shadowed throwing `then` property remains supported by the
+intrinsic observer. Unsupported custom thenables are not adopted as success.
+Fixed errors contain no raw event, SDK error, URL or credential.
+
+**Shared WS/REST producer-ownership contract:** the trusted Runtime/callback/SDK
+producer owns rejection at controlled promise creation, before callback/result
+code can poison metadata, and hands off a private observable native promise.
+Job registration/reference retention and native-brand detection do not install a
+rejection observer. `Promise.prototype.then` still performs SpeciesConstructor:
+a throwing constructor/species can fail **before** its handlers are installed.
+An already-unowned poisoned rejected promise is unsupported and can still cause
+an unhandled rejection despite the host's fixed `callback_failed`, zero ACK and
+successful physical WS termination. `consumeNative` is best effort for trusted
+observable private ports, not a generic consumption guarantee.
+
+On observer-installation failure, fence/refuse/no ACK and retain the original as
+unknown; do not fabricate settlement, parent drain or cleanup from the private
+wrapper's rejection or WS exit. The original remains the producer's ownership
+responsibility; that is not evidence an unsupported unowned original already has
+a rejection handler. Never retry then/catch, mutate arbitrary caller promises, or install a production/global
+unhandledRejection handler as repair. Source rejection ownership and observable
+handoff are separate prerequisites; a consumer-created wrapper alone proves
+neither. If the actual producer guarantee is unavailable, that integration stays
+unavailable rather than accepting a Boolean/DTO assertion of ownership.
 
 On fulfillment, call captured `beforeAcknowledge`, recheck local fence/pending
 identity after that trusted callback, and post only the exact sequence ACK through
@@ -144,8 +166,16 @@ app/credential and derive botId only from that identity result.
 
 A constructor-only `ownRequest(invoke)` port registers an owned request record
 **before calling the SDK**, invokes it exactly once, then immediately observes
-the actual returned native Promise, independently of the existing timeout race. A
-timeout does not authorize retry or release ownership. Capture each SDK method,
+the actual returned native Promise, independently of the existing timeout race.
+The SDK producer must separately satisfy the shared creation-time rejection
+ownership and observable-handoff contract above; a registered request job and an
+immediately attempted intrinsic observer cannot repair an already-poisoned SDK
+original. Task3 must establish that actual producer contract or report it as a
+blocked integration, not assert it from brand/fixtures. Any new private REST
+handoff promise is owned before invoking the SDK, with protected constructor/
+species and its creation-time rejection observer as specified for private
+handoffs below; this neither precreates nor repairs the SDK original. A timeout
+does not authorize retry or release ownership. Capture each SDK method,
 receiver and validated plain args before its final admission guard; no late
 getter may revoke authority and still dispatch. WS SDK discovery/handshake HTTP
 inside the worker is allowed; parent business REST Client/send/read operations
@@ -331,7 +361,12 @@ completion capability or credential-set retry/redispatch facility.
 If an invoked SDK function supplies no observable native Promise, or observer
 installation cannot establish its lifetime, retain an unknown parent request and
 block Owner release; a throw/unsupported return is not a fabricated cleanup
-receipt. Ordinary validated native response/error handling keeps legacy outcomes.
+receipt. Observer-installation refusal also does not consume an unowned raw SDK
+rejection: it remains the SDK producer's responsibility. Preserve a separate
+unknown original request even when a private handoff rejects; Owner release
+cannot be inferred from that wrapper. Ordinary validated native response/error
+handling keeps legacy outcomes; no REST receipt is converted into a void
+completion or a generic promise-repair capability.
 prepareRest's constructor callback cannot invoke request/start or nest another
 credential use. Neither identity nor readiness nor any HTTP result await keeps
 the namespace queue held. The private start record is also required by
@@ -358,9 +393,27 @@ ownership is registered first and only normalized native void reaches its job
 resolver. Synchronous guard ports accept primitive void only; a truthy/async
 guard result is refusal, not authority.
 
-Normalizers return a private native Promise<void> in every accepted case. For
-health/error, exact **synchronous undefined** (the actual prepublication guard
-no-op) is accepted and explicitly resolves that new native Promise with void.
+**Unimplemented Task4/5 gate:** normalizers are plain private functions that
+create their own native Promise<void> **before invoking the Runtime callback or
+handling any untrusted result**. Capture the native Promise constructor and first
+intrinsic then; pin the private promise's own `constructor` as a non-writable,
+non-configurable data property pointing to a private frozen holder whose own
+`Symbol.species` is that captured constructor. Preinstall a rejection observer
+at controlled creation, after pinning and before callback/result code. This
+protects only the newly created private promise; it is not mutation/repair of a
+caller original or a new public API/serialized ownership flag.
+
+Actual Runtime/SDK source promises must **also** have proven creation-time
+rejection ownership and observable handoff. Inspect source raw fulfillment in the
+first intrinsic observer, without await/Promise.resolve assimilation; if source
+observer installation fails, reject/fence the private handoff but retain a
+separate unknown source record. Wrapper settlement is not source settlement or
+an Owner-release receipt. Fixture preownership/pinning alone does not qualify
+these future production normalizers/producers.
+
+Normalizers return that preowned private native Promise<void> in every accepted
+case. For health/error, exact **synchronous undefined** (the actual prepublication
+guard no-op) is accepted and explicitly resolves it with void.
 If the callback returns a native Promise, inspect its original raw fulfillment
 inside the first intrinsic observer: health/error require raw undefined. Never
 await/resolve an arbitrary raw value first. Message requires a native Promise;
