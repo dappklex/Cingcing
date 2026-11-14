@@ -22,7 +22,7 @@ import {
 } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { promisify, types } from "node:util";
 import {
   createProject,
   communicationPolicy,
@@ -164,6 +164,13 @@ export class Runtime {
     this.stopped = new Promise((resolve) => {
       this.signalStop = resolve;
     });
+    runtimeAttempts.set(this, {
+      attached: false,
+      closed: false,
+      broken: false,
+      projects: new Map(),
+      intents: new Map(),
+    });
   }
   assertOpen() {
     if (this.closed) throw new Error("通讯服务已关闭。");
@@ -255,9 +262,14 @@ export class Runtime {
     });
   }
   async start() {
-    return this.serial(() => this.startNow());
+    if (!ownedRuntimes.has(this)) return this.serial(() => this.startNow());
+    const intents = startupIntents(this);
+    return this.serial(() => this.#startNow(intents));
   }
   async startNow() {
+    return this.#startNow(startupIntents(this));
+  }
+  async #startNow(intents) {
     this.assertOpen();
     await this.recover();
     const prepared = [];
@@ -268,11 +280,17 @@ export class Runtime {
     for (const p of projects) {
       this.assertOpen();
       try {
+        if (p.status === "active")
+          assertRuntimeIntent(this, intents?.get(p.id));
         let token = await this.secrets.get(`token:${p.id}`);
         this.assertOpen();
+        if (p.status === "active")
+          assertRuntimeIntent(this, intents?.get(p.id));
         if (!token) {
           token = randomBytes(32).toString("hex");
           await this.secrets.set(`token:${p.id}`, token);
+          if (p.status === "active")
+            assertRuntimeIntent(this, intents?.get(p.id));
         }
         this.tokens.set(p.id, token);
         if (p.status === "active") {
@@ -281,6 +299,7 @@ export class Runtime {
         }
       } catch {
         this.assertOpen();
+        if (!runtimeIntentCurrent(this, intents?.get(p.id))) continue;
         await this.markError(
           p.id,
           "无法恢复本机连接配置，请检查凭证与项目目录。",
@@ -290,16 +309,25 @@ export class Runtime {
     for (const id of prepared) {
       this.assertOpen();
       try {
-        await this.connectNow(id);
+        await this.connectNow(id, { [connectionIntent]: intents?.get(id) });
+        assertRuntimeIntent(this, intents?.get(id));
         await this.ensureBootstrapNow(id);
       } catch {
         this.assertOpen();
+        if (!runtimeIntentCurrent(this, intents?.get(id))) continue;
         await this.markError(id, "无法恢复连接，请检查凭证与项目目录。", {
           stage: "transport",
           code: "CONNECT_FAILED",
         });
       }
     }
+    if (
+      intents &&
+      [...intents.values()].some(
+        (intent) => !runtimeIntentCurrent(this, intent),
+      )
+    )
+      return;
     await this.flushNow();
   }
   async markError(
@@ -336,17 +364,31 @@ export class Runtime {
     });
   }
   async connect(id) {
+    const intent = captureRuntimeIntent(this, id);
     return this.serial(async () => {
+      assertRuntimeIntent(this, intent);
       await this.writeConnection(this.project(id));
-      await this.connectNow(id);
+      assertRuntimeIntent(this, intent);
+      await this.connectNow(id, { [connectionIntent]: intent });
+      assertRuntimeIntent(this, intent);
       await this.ensureBootstrapNow(id);
+      assertRuntimeIntent(this, intent);
       await this.flushNow();
     });
   }
-  async connectNow(id, { signal, check } = {}) {
+  async connectNow(id, options = {}) {
+    const { signal, check: suppliedCheck } = options;
     this.assertOpen();
     signal?.throwIfAborted();
-    check?.();
+    suppliedCheck?.();
+    const intent = options[connectionIntent] ?? captureRuntimeIntent(this, id);
+    const check = intent
+      ? (state) => {
+          suppliedCheck?.(state);
+          assertRuntimeIntent(this, intent);
+        }
+      : suppliedCheck;
+    if (intent) assertRuntimeIntent(this, intent);
     this.unreadyProjects.add(id);
     const p = this.project(id);
     // Retire the old observation before teardown can yield or emit callbacks.
@@ -355,7 +397,8 @@ export class Runtime {
     if (previous) this.connecting.add(previous);
     let connection;
     const observation = { faultEpoch: Symbol() };
-    const generation = (p.componentHealth?.transport?.generation ?? 0) + 1;
+    const generation =
+      intent?.generation ?? (p.componentHealth?.transport?.generation ?? 0) + 1;
     const current = (s = this.store.snapshot()) =>
       !this.closed &&
       this.connections.get(id) === connection &&
@@ -363,20 +406,25 @@ export class Runtime {
       s.projects.find((p) => p.id === id)?.componentHealth?.transport
         ?.generation === generation;
     try {
-      await this.change((s) => {
-        this.assertOpen();
-        signal?.throwIfAborted();
-        check?.(s);
-        const item = s.projects.find((p) => p.id === id);
-        item.connectionStatus = "reconnecting";
-        item.componentHealth ??= {};
-        item.componentHealth.transport = {
-          state: "reconnecting",
-          generation,
-          lastTransitionAt: this.clock(),
-          fault: null,
-        };
-      });
+      try {
+        await this.change((s) => {
+          this.assertOpen();
+          signal?.throwIfAborted();
+          check?.(s);
+          const item = s.projects.find((p) => p.id === id);
+          if (intent) intent.publishing = "generation";
+          item.connectionStatus = "reconnecting";
+          item.componentHealth ??= {};
+          item.componentHealth.transport = {
+            state: "reconnecting",
+            generation,
+            lastTransitionAt: this.clock(),
+            fault: null,
+          };
+        });
+      } finally {
+        if (intent) intent.publishing = null;
+      }
       if (previous) {
         await previous.close();
         this.connecting.delete(previous);
@@ -423,6 +471,7 @@ export class Runtime {
       const allocated = this.connectionFactory({
         appId: p.appId,
         appSecret,
+        ...(intent ? { attempt: issueRuntimeAttempt(this, intent) } : {}),
         onMessage: async (e) => {
           const eligible =
             Boolean(connection) &&
@@ -580,6 +629,7 @@ export class Runtime {
       });
       connection = ownedRuntimes.has(this) ? await allocated : allocated;
       this.assertOpen();
+      if (intent) check();
       this.#ingressObservations.set(connection, observation);
       this.connecting.add(connection);
       const connecting = Promise.resolve().then(() => {
@@ -593,7 +643,12 @@ export class Runtime {
       connecting
         .then(
           () => {
-            if (this.closed || signal?.aborted) return connection.close();
+            if (
+              this.closed ||
+              signal?.aborted ||
+              !runtimeIntentCurrent(this, intent)
+            )
+              return connection.close();
           },
           () => {},
         )
@@ -673,6 +728,9 @@ export class Runtime {
         });
       });
     } catch (error) {
+      const attempts = runtimeAttempts.get(this);
+      if (intent && attempts.intents.get(id) === intent)
+        retireRuntimeIntent(attempts, id);
       this.connections.delete(id);
       this.unreadyProjects.add(id);
       // A stop or cancellation may win while invalidation is queued.
@@ -690,6 +748,7 @@ export class Runtime {
       if (
         !this.closed &&
         !signal?.aborted &&
+        !(intent && error?.code === "transport_attempt_unavailable") &&
         error?.code !== "ONBOARDING_SOURCE_INACTIVE"
       )
         await this.markError(id, "无法恢复连接，请检查凭证与项目目录。", {
@@ -713,12 +772,14 @@ export class Runtime {
     return this.serial(() => this.bindNow(input, { signal, sourceProjectId }));
   }
   async bindNow(input, { signal, sourceProjectId } = {}) {
+    let intent;
     // Authorization is execution-time state, not admission-time evidence. Keep
     // the source outside persisted project input and check each initialization
     // boundary; already-submitted side effects retain their actual receipts.
     const check = (state = this.store.snapshot()) => {
       this.assertOpen();
       signal?.throwIfAborted();
+      if (intent) assertRuntimeIntent(this, intent);
       if (
         sourceProjectId &&
         !state.projects.some(
@@ -730,7 +791,10 @@ export class Runtime {
         });
     };
     check();
-    const initialization = { signal, ...(sourceProjectId ? { check } : {}) };
+    const initialization = {
+      signal,
+      ...(sourceProjectId || ownedRuntimes.has(this) ? { check } : {}),
+    };
     const { appSecret, ...details } = input;
     nonempty(appSecret, "App Secret", 512);
     const p = createProject(
@@ -748,19 +812,29 @@ export class Runtime {
         )
     )
       throw new Error("项目、工作区或机器人已绑定。");
+    intent = captureRuntimeIntent(this, p.id, p);
+    initialization[connectionIntent] = intent;
     await this.secrets.set(`app:${p.id}`, appSecret);
     check();
     const token = randomBytes(32).toString("hex");
     await this.secrets.set(`token:${p.id}`, token);
     check();
     this.tokens.set(p.id, token);
-    await this.change((s) => {
-      check(s);
-      s.projects.push(p);
-      const onboarding = s.onboardings?.find((row) => row.id === p.id);
-      if (onboarding)
-        Object.assign(onboarding, { projectId: p.id, resourcesCreated: true });
-    });
+    try {
+      await this.change((s) => {
+        check(s);
+        if (intent) intent.publishing = "initial";
+        s.projects.push(p);
+        const onboarding = s.onboardings?.find((row) => row.id === p.id);
+        if (onboarding)
+          Object.assign(onboarding, {
+            projectId: p.id,
+            resourcesCreated: true,
+          });
+      });
+    } finally {
+      if (intent) intent.publishing = null;
+    }
     try {
       check();
       await this.writeConnection(p);
@@ -3670,12 +3744,19 @@ export class Runtime {
     });
   }
   async setStatus(id, status) {
-    return this.serial(() => this.setStatusNow(id, status));
+    if (!ownedRuntimes.has(this))
+      return this.serial(() => this.setStatusNow(id, status));
+    const intent = statusIntent(this, id, status);
+    return this.serial(() => this.#setStatusNow(id, status, intent));
   }
   async setStatusNow(id, status) {
+    return this.#setStatusNow(id, status, statusIntent(this, id, status));
+  }
+  async #setStatusNow(id, status, intent) {
     if (!["active", "paused", "archived"].includes(status))
       throw new Error("无效状态。");
     await this.change((s) => {
+      if (intent) assertRuntimeIntent(this, intent);
       const p = s.projects.find((p) => p.id === id);
       if (!p) throw new Error("项目不存在。");
       p.status = status;
@@ -3689,16 +3770,27 @@ export class Runtime {
         s.projects.find((p) => p.id === id).connectionStatus = "offline";
       });
     } else {
+      assertRuntimeIntent(this, intent);
       await this.writeConnection(this.project(id));
-      await this.connectNow(id);
+      assertRuntimeIntent(this, intent);
+      await this.connectNow(id, { [connectionIntent]: intent });
+      assertRuntimeIntent(this, intent);
       await this.ensureBootstrapNow(id, true);
+      assertRuntimeIntent(this, intent);
       await this.flushNow();
     }
   }
   async rebind(id, terminalHandle) {
-    return this.serial(() => this.rebindNow(id, terminalHandle));
+    if (!ownedRuntimes.has(this))
+      return this.serial(() => this.rebindNow(id, terminalHandle));
+    retireForRebind(this, id, terminalHandle);
+    return this.serial(() => this.#rebindNow(id, terminalHandle));
   }
   async rebindNow(id, terminalHandle) {
+    retireForRebind(this, id, terminalHandle);
+    return this.#rebindNow(id, terminalHandle);
+  }
+  async #rebindNow(id, terminalHandle) {
     nonempty(terminalHandle, "会话");
     await this.change((s) => {
       const p = s.projects.find((p) => p.id === id);
@@ -3719,6 +3811,7 @@ export class Runtime {
     await this.flushNow();
   }
   async close() {
+    stopRuntimeAttempts(this);
     const ownership = ownedRuntimes.get(this);
     if (ownership) return ownership.close();
     if (this.closing) return this.closing;
@@ -3750,12 +3843,201 @@ export class Runtime {
 }
 
 const ownedRuntimes = new WeakMap();
+const runtimeAttempts = new WeakMap(),
+  issuedAttempts = new WeakMap();
+const connectionIntent = Symbol("owned connection intent");
+const attemptUnavailable = () =>
+  Object.assign(new Error("Transport attempt unavailable"), {
+    code: "transport_attempt_unavailable",
+  });
+function retireRuntimeIntent(state, id) {
+  const intent = state.intents.get(id);
+  if (intent) intent.cancelled = true;
+  state.intents.delete(id);
+}
+function stopRuntimeAttempts(runtime) {
+  const state = runtimeAttempts.get(runtime);
+  if (!state || state.closed) return;
+  state.closed = true;
+  for (const id of state.intents.keys()) retireRuntimeIntent(state, id);
+  state.unsubscribe?.();
+}
+function observeRuntimeGenerations(state, snapshot) {
+  // Observe committed transport identity only. Owner/status/group/binding policy
+  // remains the shared AuthorityTracker's responsibility, not this projection's.
+  try {
+    const projects = new Map();
+    for (const p of snapshot().projects) {
+      const generation = p.componentHealth?.transport?.generation ?? 0;
+      if (
+        typeof p.id !== "string" ||
+        typeof p.appId !== "string" ||
+        !Number.isSafeInteger(generation) ||
+        generation < 0 ||
+        projects.has(p.id)
+      )
+        throw attemptUnavailable();
+      const previous = state.projects.get(p.id);
+      const next =
+        previous?.generation === generation && previous.appId === p.appId
+          ? previous
+          : { appId: p.appId, generation };
+      projects.set(p.id, next);
+      if (next !== previous) {
+        const intent = state.intents.get(p.id);
+        // Only our exact pending Store mutation may advance its own projection.
+        // External generation/app ABA retires it, even when final bytes match.
+        if (
+          intent &&
+          intent.appId === p.appId &&
+          ((intent.publishing === "initial" && !previous && generation === 0) ||
+            (intent.publishing === "generation" &&
+              previous === intent.observed &&
+              generation === intent.generation))
+        ) {
+          intent.observed = next;
+          intent.unpublished = false;
+        } else retireRuntimeIntent(state, p.id);
+      }
+    }
+    for (const id of state.projects.keys())
+      if (!projects.has(id)) retireRuntimeIntent(state, id);
+    state.projects = projects;
+  } catch {
+    state.broken = true;
+    for (const id of state.intents.keys()) retireRuntimeIntent(state, id);
+    state.projects.clear();
+  }
+}
+function captureRuntimeIntent(runtime, id, initialProject) {
+  if (!ownedRuntimes.has(runtime)) return;
+  const state = runtimeAttempts.get(runtime),
+    observed = state?.projects.get(id);
+  if (!state || state.closed || state.broken) throw attemptUnavailable();
+  if (!observed && !initialProject) throw new Error("项目不存在。");
+  if (observed?.generation === Number.MAX_SAFE_INTEGER)
+    throw attemptUnavailable();
+  retireRuntimeIntent(state, id);
+  const intent = {
+    projectId: id,
+    appId: observed?.appId ?? initialProject.appId,
+    generation: (observed?.generation ?? 0) + 1,
+    observed,
+    unpublished: !observed,
+    cancelled: false,
+    publishing: null,
+  };
+  state.intents.set(id, intent);
+  return intent;
+}
+function assertRuntimeIntent(runtime, intent) {
+  // Passive private records only: no public Runtime fields or trusted callbacks.
+  if (!ownedRuntimes.has(runtime)) return;
+  const state = runtimeAttempts.get(runtime);
+  if (
+    !state ||
+    !state.attached ||
+    state.closed ||
+    state.broken ||
+    !intent ||
+    intent.cancelled ||
+    state.intents.get(intent.projectId) !== intent ||
+    (!intent.unpublished &&
+      state.projects.get(intent.projectId) !== intent.observed)
+  )
+    throw attemptUnavailable();
+}
+function runtimeIntentCurrent(runtime, intent) {
+  try {
+    assertRuntimeIntent(runtime, intent);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function startupIntents(runtime) {
+  if (!ownedRuntimes.has(runtime)) return;
+  const intents = new Map();
+  for (const p of runtime.store.snapshot().projects)
+    if (p.status === "active")
+      intents.set(p.id, captureRuntimeIntent(runtime, p.id));
+  return intents;
+}
+function statusIntent(runtime, id, status) {
+  if (!ownedRuntimes.has(runtime)) return;
+  if (!["active", "paused", "archived"].includes(status))
+    throw new Error("无效状态。");
+  const state = runtimeAttempts.get(runtime);
+  if (!state?.projects.has(id)) throw new Error("项目不存在。");
+  if (status === "active") return captureRuntimeIntent(runtime, id);
+  retireRuntimeIntent(state, id);
+}
+function retireForRebind(runtime, id, terminalHandle) {
+  if (!ownedRuntimes.has(runtime)) return;
+  nonempty(terminalHandle, "会话");
+  const state = runtimeAttempts.get(runtime);
+  if (!state?.projects.has(id)) throw new Error("项目不存在。");
+  retireRuntimeIntent(state, id);
+}
+function issueRuntimeAttempt(runtime, intent) {
+  assertRuntimeIntent(runtime, intent);
+  if (intent.unpublished || intent.observed.generation !== intent.generation)
+    throw attemptUnavailable();
+  const attempt = Object.freeze({});
+  issuedAttempts.set(attempt, {
+    runtime,
+    intent,
+    identity: Object.freeze({
+      projectId: intent.projectId,
+      appId: intent.appId,
+      generation: intent.generation,
+    }),
+  });
+  return attempt;
+}
+function runtimeAttempt(input) {
+  if (
+    !input ||
+    types.isProxy(input) ||
+    Object.getPrototypeOf(input) !== Object.prototype ||
+    Reflect.ownKeys(input).length !== 2
+  )
+    throw attemptUnavailable();
+  const r = Object.getOwnPropertyDescriptor(input, "runtime"),
+    a = Object.getOwnPropertyDescriptor(input, "attempt");
+  if (!r || !Object.hasOwn(r, "value") || !a || !Object.hasOwn(a, "value"))
+    throw attemptUnavailable();
+  const saved = issuedAttempts.get(a.value);
+  if (!saved || saved.runtime !== r.value || !ownedRuntimes.has(r.value))
+    throw attemptUnavailable();
+  assertRuntimeIntent(r.value, saved.intent);
+  return saved;
+}
+// INTERNAL passive identity/current intent only, not an I/O or authority permit.
+export function runtimeWsAttemptIdentity(input) {
+  return runtimeAttempt(input).identity;
+}
+export function assertRuntimeWsAttemptCurrent(input) {
+  runtimeAttempt(input);
+}
 // INTERNAL trusted composition. Ports stay in module-private closures; no flag,
 // route field or public receipt/owner capability is added to Runtime.
 export function attachRuntimeOwnership(runtime, ports) {
+  const state = runtimeAttempts.get(runtime);
+  if (!state) throw attemptUnavailable();
   if (ownedRuntimes.has(runtime))
     throw new Error("Runtime ownership already attached");
   ownedRuntimes.set(runtime, ports);
+  state.attached = true;
+  const snapshot = runtime.store.snapshot.bind(runtime.store);
+  observeRuntimeGenerations(state, snapshot);
+  try {
+    state.unsubscribe = runtime.store.subscribeCommitted(() =>
+      observeRuntimeGenerations(state, snapshot),
+    );
+  } catch {
+    state.broken = true;
+  }
   const assertOpen = runtime.assertOpen.bind(runtime),
     change = runtime.change.bind(runtime);
   runtime.assertOpen = () => {
@@ -3774,9 +4056,13 @@ export function attachRuntimeOwnership(runtime, ports) {
   }
 
   runtime.change = (fn) => ports.receipt(() => change(fn));
-  runtime.close = () => ports.close();
+  runtime.close = () => {
+    stopRuntimeAttempts(runtime);
+    return ports.close();
+  };
   return Object.freeze({
     stop() {
+      stopRuntimeAttempts(runtime);
       runtime.closed = true;
       runtime.signalStop();
     },
