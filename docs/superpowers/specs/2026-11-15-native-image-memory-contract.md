@@ -1,6 +1,6 @@
 # Native image working-memory contract proposal
 
-**Status: proposal pending root independent review, not approved implementation or activation.** This revises the proposed memory quantity; no helper/codec is implemented by this document. The next assignable work is the [manual synthetic arena experiment](../plans/2026-11-15-native-image-arena-experiment.md). Real decoder capability stays `CAPABILITY_UNAVAILABLE` until allocator closure, fixed baseline and hostile-byte validation are reviewed. No new user allocator choice, permission, sandbox/cloud deployment or OS-profile action is requested.
+**Status: independently reviewed; approved for the synthetic allocator experiment only.** This revises the proposed memory quantity; no helper/codec is implemented by this document. The next assignable work is the [manual synthetic arena experiment](../plans/2026-11-15-native-image-arena-experiment.md). Real decoder capability stays `CAPABILITY_UNAVAILABLE` until allocator closure, fixed baseline and hostile-byte validation are reviewed. No new user allocator choice, permission, sandbox/cloud deployment or OS-profile action is requested.
 
 ## Evidence and alternatives
 
