@@ -91,6 +91,11 @@ Journal.completeAck(intent,fulfilledProof): Promise<void>
 Journal.unreconciled(intent): Promise<void>
 Journal.drain(): Promise<void> // rejects while local durability fence is latched
 Journal.seal(): void
+// INTERNAL Task4 producer prelude; exact same-module factory provenance:
+assertCredentialJournalAssociation({journal,owner,domain,completionVerifier}): void
+credentialIntentIdentity({journal,owner,domain,intent}): Readonly<{key,epoch,writeId}>
+// Callback-free/no I/O; direct shared-fault/seal checks, allowed during verifying
+// and normal drain. Identity only, never active permission or disk-writing proof.
 
 createTransportCredentials({owner,journal,authority,hostSecrets,completionScope}): Credentials
 Credentials.get(key): Promise<string|null>
@@ -492,6 +497,16 @@ assert.equal(hostCalls.get, 0);
 - [ ] Run `node --test --test-concurrency=1 test/credential-completion.test.mjs test/transport-credentials.test.mjs` red.
 
 ### Task 4 normal-drain completion contract
+
+The separately reviewed producer prelude brands actual Journals in a private
+WeakMap. Association binds exact owner/domain and captured verifier function;
+intent identity accepts only that Journal's still-writing opaque token. Both
+synchronous ports reject getter/Proxy reentry without invoking callbacks, check
+shared fault/seal directly, and deliberately do not call ordinary assertUsable or
+reject solely because completionVerifier is running. Scope must independently
+read the serialized authoritative journal before admission; completeAck retains
+all disk/commit/retention checks. No public Journal/Owner method or I/O permit is
+added by these internal constructor-only identity ports.
 
 - [ ] Construct CompletionScope with the reviewed internal retention ports and
   the actual trusted hostSecrets port. Pass its verifyProof closure to the journal
