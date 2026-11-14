@@ -422,3 +422,260 @@ test("bounded GC timer starts expiry collection and is fenced by cache close", a
   await f.cache.drainGc();
   assert.equal(f.cache.stats().gcRunning, false);
 });
+
+test("pending real read FD prevents GC quota release and owner release until confirmed close", async (t) => {
+  const { deferred } = await import("./helpers/inbound-image-fixtures.mjs");
+  const gate = deferred(),
+    entered = deferred();
+  let fd;
+  const f = await imageFixture(t, {
+      pipeline: true,
+      cacheFaults: async (point, detail) => {
+        if (point === "read") {
+          fd = detail?.fh;
+          entered.resolve();
+          await gate.promise;
+        }
+      },
+    }),
+    r = await f.receive();
+  await f.service.ensure({ mediaRef: r.mediaRefs[0] });
+  const pending = f.cache.openValidated(r.mediaRefs[0], () => {});
+  pending.catch(() => {});
+  await entered.promise;
+  try {
+    assert.ok(f.catalog.stats().cleanupHolds > 0);
+    assert.equal((await fd.stat()).size, PNG_BYTES.length);
+    const reserved = f.catalog.stats().reservedBytes;
+    f.clock.advance(86400000);
+    await assert.rejects(f.cache.gc(), { code: "CLEANUP_UNCONFIRMED" });
+    assert.equal(f.catalog.stats().reservedBytes, reserved);
+    assert.equal(
+      (await readdir(join(f.catalogDirectory, "cache", "blobs"))).length,
+      2,
+    );
+    assert.equal((await fd.stat()).size, PNG_BYTES.length);
+    await f.service.close();
+    await assert.rejects(f.cache.close(), { code: "CLEANUP_UNCONFIRMED" });
+    assert.throws(() => f.catalog.close(), { code: "CLEANUP_UNCONFIRMED" });
+    assert.ok((await readFile(join(f.catalogDirectory, "owner"))).length > 0);
+  } finally {
+    gate.resolve();
+    try {
+      const out = await pending;
+      out.dispose();
+    } catch {}
+  }
+  if (fd) await assert.rejects(fd.stat(), { code: "EBADF" });
+  assert.equal(f.cache.stats().pendingReads, 0);
+  await f.cache.close();
+  f.catalog.close();
+});
+for (const phase of ["read-open", "read-opened", "read-close"])
+  test(`cache close fences ${phase} callbacks and retains pending ownership`, async (t) => {
+    const { deferred } = await import("./helpers/inbound-image-fixtures.mjs");
+    const gate = deferred(),
+      entered = deferred();
+    let published,
+      opened = 0,
+      fd;
+    const f = await imageFixture(t, {
+        pipeline: true,
+        cacheFaults: async (point, detail) => {
+          if (point === "read-opened") {
+            opened++;
+            fd = detail?.fh;
+          }
+          if (point === phase) {
+            entered.resolve();
+            await gate.promise;
+          }
+        },
+      }),
+      r = await f.receive();
+    await f.service.ensure({ mediaRef: r.mediaRefs[0] });
+    const pending = f.cache.openValidated(r.mediaRefs[0], () => {});
+    pending.catch(() => {});
+    try {
+      assert.equal(
+        await Promise.race([
+          entered.promise.then(() => "paused"),
+          pending.then((out) => {
+            published = out;
+            return "untracked publication";
+          }),
+        ]),
+        "paused",
+      );
+      assert.equal(f.cache.stats().pendingReads, 1);
+      assert.ok(f.catalog.stats().cleanupHolds > 0);
+      const tick = () => new Promise((resolve) => setImmediate(resolve));
+      assert.equal(
+        await Promise.race([
+          f.cache.close().then(
+            () => "closed",
+            (e) => e.code,
+          ),
+          tick()
+            .then(tick)
+            .then(() => "blocked"),
+        ]),
+        "CLEANUP_UNCONFIRMED",
+      );
+      assert.throws(() => f.catalog.close(), { code: "CLEANUP_UNCONFIRMED" });
+    } finally {
+      gate.resolve();
+      try {
+        const out = await pending;
+        out.dispose();
+      } catch {}
+      published?.dispose();
+    }
+    assert.equal(opened, phase === "read-open" ? 0 : 1);
+    if (fd) await assert.rejects(fd.stat(), { code: "EBADF" });
+    assert.equal(f.cache.stats().pendingReads, 0);
+    await f.cache.close();
+    f.catalog.close();
+  });
+for (const mode of ["reject", "false-ack"])
+  test(`failed real FD close (${mode}) retains read until retry confirms physical close`, async (t) => {
+    let handle,
+      realClose,
+      intercept = true;
+    const f = await imageFixture(t, {
+        pipeline: true,
+        cacheFaults: async (point, detail) => {
+          if (point === "read-opened" && intercept) {
+            handle = detail.fh;
+            realClose = handle.close.bind(handle);
+            handle.close = async () => {
+              if (mode === "reject") throw Error("private close failure");
+            };
+          }
+        },
+      }),
+      r = await f.receive();
+    await f.service.ensure({ mediaRef: r.mediaRefs[0] });
+    try {
+      await assert.rejects(
+        f.cache.openValidated(r.mediaRefs[0], () => {}),
+        { code: "CLEANUP_UNCONFIRMED" },
+      );
+      assert.equal((await handle.stat()).size, PNG_BYTES.length);
+      assert.equal(f.cache.stats().pendingReads, 1);
+      assert.ok(f.catalog.stats().cleanupHolds > 0);
+    } finally {
+      intercept = false;
+      if (handle) handle.close = realClose;
+      await f.cache.close().catch(() => {});
+      await f.cache.drainReadCleanup?.();
+      await f.cache.close();
+      if (handle) await realClose();
+    }
+    assert.equal(f.cache.stats().pendingReads, 0);
+    assert.equal(f.catalog.stats().cleanupHolds, 0);
+    await assert.rejects(handle.stat(), { code: "EBADF" });
+  });
+test("published private buffers retain bounded ownership until disposal or synchronous close fence", async (t) => {
+  const f = await imageFixture(t, { pipeline: true }),
+    r = await f.receive();
+  await f.service.ensure({ mediaRef: r.mediaRefs[0] });
+  const out = await f.cache.openValidated(r.mediaRefs[0], () => {});
+  try {
+    assert.equal(f.cache.stats().bufferLeases, 1);
+    assert.ok(f.catalog.stats().cleanupHolds > 0);
+    await assert.rejects(
+      f.cache.openValidated(r.mediaRefs[0], () => {}),
+      { code: "CAPACITY_EXCEEDED" },
+    );
+  } finally {
+    out.dispose();
+  }
+  assert.equal(f.catalog.stats().cleanupHolds, 0);
+  const next = await f.cache.openValidated(r.mediaRefs[0], () => {});
+  await f.cache.close();
+  assert.equal(f.cache.stats().bufferLeases, 0);
+  assert.equal(f.catalog.stats().cleanupHolds, 0);
+  assert.ok(next.bytes.every((b) => b === 0));
+  assert.throws(() => next.checkCurrent(), { code: "CONTEXT_CHANGED" });
+  next.dispose();
+});
+test("restart GC refuses substituted persisted blob inode and retains its accounting", async (t) => {
+  const { rename, stat } = await import("node:fs/promises");
+  const f = await imageFixture(t, { pipeline: true }),
+    r = await f.receive();
+  await f.service.ensure({ mediaRef: r.mediaRefs[0] });
+  const metadata = f.catalog.cacheJob(r.mediaRefs[0]).files[0],
+    file = join(f.catalogDirectory, "cache", "blobs", metadata.id),
+    replacement = join(f.directory, "replacement");
+  await f.service.close();
+  await f.cache.close();
+  f.catalog.close();
+  await writeFile(replacement, "unknown regular replacement", { mode: 0o600 });
+  const before = await stat(replacement);
+  assert.equal(before.nlink, 1);
+  assert.notEqual(before.ino, metadata.ino);
+  await rename(replacement, file);
+  await assert.rejects(f.restart(), { code: "CLEANUP_UNCONFIRMED" });
+  assert.equal(await readFile(file, "utf8"), "unknown regular replacement");
+  assert.equal((await stat(file)).ino, before.ino);
+  assert.ok(f.catalog.stats().reservedBytes > 0);
+  assert.equal(f.catalog.cacheJob(r.mediaRefs[0]).files[0].ino, metadata.ino);
+});
+
+test("two global read leases admit independent projects and reject a third until disposal", async (t) => {
+  const { canonicalImage } = await import(
+    "./helpers/inbound-image-fixtures.mjs"
+  );
+  const f = await imageFixture(t, { pipeline: true });
+  const refs = [(await f.receive()).mediaRefs[0]];
+  for (const id of ["p2", "p3"]) {
+    const proof = await f.addProject(id);
+    refs.push(
+      (
+        await f.receiveInProject(
+          id,
+          proof,
+          canonicalImage({ messageId: id, eventId: id }),
+        )
+      ).mediaRefs[0],
+    );
+  }
+  for (const ref of refs) await f.service.ensure({ mediaRef: ref });
+  const first = await f.cache.openValidated(refs[0], () => {});
+  let second, third;
+  try {
+    second = await f.cache.openValidated(refs[1], () => {});
+    assert.equal(f.cache.stats().bufferLeases, 2);
+    await assert.rejects(
+      f.cache.openValidated(refs[2], () => {}),
+      { code: "CAPACITY_EXCEEDED" },
+    );
+    first.dispose();
+    third = await f.cache.openValidated(refs[2], () => {});
+    assert.deepEqual(third.bytes, PNG_BYTES);
+    assert.equal(f.catalog.stats().cleanupHolds, 2);
+  } finally {
+    first.dispose();
+    second?.dispose();
+    third?.dispose();
+  }
+  assert.equal(f.catalog.stats().cleanupHolds, 0);
+});
+
+test("failed real open surrenders only its own empty reservation", async (t) => {
+  const f = await imageFixture(t, { pipeline: true });
+  const r = await f.receive();
+  await f.service.ensure({ mediaRef: r.mediaRefs[0] });
+  const tool = f.catalog
+    .cacheJob(r.mediaRefs[0])
+    .files.find((x) => x.role === "tool");
+  await unlink(join(f.catalogDirectory, "cache", "blobs", tool.id));
+  await assert.rejects(
+    f.cache.openValidated(r.mediaRefs[0], () => {}),
+    { code: "STORAGE_UNAVAILABLE" },
+  );
+  assert.equal(f.cache.stats().pendingReads, 0);
+  assert.equal(f.catalog.stats().cleanupHolds, 0);
+  assert.ok(f.catalog.stats().reservedBytes > 0);
+});

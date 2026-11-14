@@ -38,6 +38,8 @@ export const IMAGE_LIMITS = Object.freeze({
   maxProjectBytes: 67108864,
   maxActiveDownloads: 2,
   maxProjectDownloads: 1,
+  maxCacheReads: 2,
+  maxProjectCacheReads: 1,
   maxDownloadQueue: 32,
   maxProjectQueue: 8,
   maxStagingFiles: 4,
