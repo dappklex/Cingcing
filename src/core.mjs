@@ -181,7 +181,57 @@ const sourceTransitions = {
   blocked: ["blocked"],
   unknown: ["unknown", "admitted"], // A known late receipt, never new permission.
 };
+// Deny-only canonical publication barrier. Metadata never grants managed I/O.
+// Existing records may receive their ORIGINAL late receipt; new legacy rows for
+// a fenced audience (or unattributable project-wide work) cannot publish.
+function validateManagedLegacyAdmission(state, before) {
+  const activations =
+    state.managedRuntimeRoutes?.activations ??
+    before.managedRuntimeRoutes?.activations ??
+    [];
+  if (!Array.isArray(activations) || !activations.length) return;
+  const same = (r, a) =>
+    !r.projectId ||
+    (r.projectId === a.scope.projectId &&
+      (!r.source?.chatId ||
+        r.source.chatId === a.sourceAudience.externalChatId));
+  const added = [];
+  for (const key of ["messages", "deliveries", "events"]) {
+    const old = new Map((before[key] ?? []).map((r) => [r.id, r])),
+      seen = new Set();
+    for (const row of state[key] ?? []) {
+      const previous = old.get(row.id),
+        duplicate = seen.has(row.id);
+      seen.add(row.id);
+      const changed =
+        previous &&
+        ["projectId", "source", "kind", "target", "text", "direction"].some(
+          (k) => !isDeepStrictEqual(previous[k], row[k]),
+        );
+      if (!previous || duplicate || changed) {
+        if (key === "messages" && row.direction === "outbound") continue;
+        let item = row;
+        if (key === "events") {
+          const linked = (state.messages ?? []).find(
+            (m) =>
+              m.projectId === row.projectId &&
+              m.source &&
+              row.id ===
+                `${row.projectId}:message:${m.source.messageId ?? m.source.eventId}`,
+          );
+          if (linked) item = { ...row, source: linked.source };
+        }
+        added.push(item);
+      }
+    }
+  }
+  if (activations.some((a) => added.some((r) => same(r, a))))
+    throw Object.assign(new Error("Legacy audience is fenced"), {
+      code: "MANAGED_LEGACY_FENCED",
+    });
+}
 function validateManagedRuntimeRoutes(state, before) {
+  if (before) validateManagedLegacyAdmission(state, before);
   const present = Object.hasOwn(state, "managedRuntimeRoutes");
   const old = before?.managedRuntimeRoutes;
   if (!present) {

@@ -1,6 +1,6 @@
 // Dedicated fixed controlled child. Production has no entry/factory/env override.
 import { ConversationStore } from "../../src/conversation-store.mjs";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { fork } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -34,6 +34,7 @@ if (process.argv[2] === "provider") {
     orphanClose = false,
     closeId,
     physicalRelease;
+  const inputs = [];
   let opens = 0,
     submits = 0,
     control,
@@ -139,6 +140,7 @@ if (process.argv[2] === "provider") {
           closeRequested,
           opens,
           submits,
+          inputs,
           tokens: tokens.size,
           providerAlive:
             !!providerChild &&
@@ -280,7 +282,22 @@ if (process.argv[2] === "provider") {
                   listener = null;
                 };
               },
-              submit() {
+              submit(items) {
+                if (inputs.length < 2) {
+                  const parsed = JSON.parse(items[0].text);
+                  inputs.push({
+                    itemCount: items.length,
+                    type: items[0].type,
+                    keys: Object.keys(parsed).sort(),
+                    currentKeys: Object.keys(parsed.current).sort(),
+                    bodyHash: createHash("sha256")
+                      .update(parsed.current.body)
+                      .digest("hex"),
+                    bodyBytes: Buffer.byteLength(parsed.current.body),
+                    referenceCount: parsed.references.length,
+                    wireBytes: Buffer.byteLength(JSON.stringify(items)),
+                  });
+                }
                 submits++;
                 listener?.({
                   status: "accepted",
@@ -335,7 +352,7 @@ if (process.argv[2] === "provider") {
       return;
     }
     void control.handle(m.action, m.args).then(
-      (result) => post({ id: m.id, result }),
+      (result) => post({ id: m.id, result: result ?? null }),
       (e) => post({ id: m.id, error: publicControlError(e) }),
     );
   });
