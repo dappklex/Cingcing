@@ -325,3 +325,117 @@ test('a thrown pending native guard source stays owned despite zero auth request
   assert.equal(f.calls.length, 0); assert.equal(a.status().pendingSources, 1); assert.equal(a.close().cleanup, 'unconfirmed');
   d.reject(Error('synthetic late guard failure')); await drain(); assert.equal(a.close().cleanup, 'confirmed');
 });
+
+// Causal timer faults: distinguish an install that never returned a handle
+// from an actually delivered one-shot callback, not elapsed-time cleanup.
+function timerFaultClock(f, {installAt, afterInstall = false, clearAt = []} = {}) {
+  let installs = 0, clears = 0;
+  return {
+    port: {
+      now: f.time.now,
+      setTimeout(fn, ms) {
+        installs++;
+        if (installs === installAt && !afterInstall) throw Error('synthetic private install error');
+        const handle = f.time.setTimeout(fn, ms);
+        if (installs === installAt) throw Error('synthetic private install error');
+        return handle;
+      },
+      clearTimeout(handle) {
+        clears++;
+        if (clearAt.includes(clears)) throw Error('synthetic private clear error');
+        f.time.clearTimeout(handle);
+      },
+    },
+    installs: () => installs,
+    clears: () => clears,
+  };
+}
+
+for (const installAt of [1, 2]) for (const afterInstall of [false, true]) {
+  test(`timer install ${installAt} failure ${afterInstall ? 'after' : 'before'} scheduling returns fenced control and retains unknown ownership`, async () => {
+    const f = fakeOwnedAppServer(), fault = timerFaultClock(f, {installAt, afterInstall}); let a;
+    assert.doesNotThrow(() => { a = create(f, {clock: fault.port}); });
+    await fails(a.start(), 'CLOCK_UNAVAILABLE'); await drain();
+    assert.equal(f.calls.length, 0); assert.equal(f.closeCount(), 1);
+    assert.equal(fault.installs(), installAt);
+    assert.equal(a.status().physicalStopped, true);
+    assert.equal(a.status().pendingTimers, 1);
+    assert.equal(a.close().cleanup, 'unconfirmed');
+    assert.throws(() => create(f), {code: 'AUTH_SOURCE_UNSUPPORTED'});
+    if (afterInstall) {
+      f.time.advance(installAt === 1 ? 300000 : 900000); await drain();
+      assert.equal(a.status().pendingTimers, 0);
+      assert.equal(a.close().cleanup, 'confirmed');
+      assert.equal(f.calls.length, 0);
+    } else {
+      // The exception cannot prove no scheduling effect; no invented receipt.
+      f.time.advance(900000); await drain();
+      assert.equal(a.status().pendingTimers, 1);
+      assert.equal(a.close().cleanup, 'unconfirmed');
+    }
+  });
+}
+
+for (const [action, want] of [['cancel', 'AUTH_CANCELLED'], ['revoke', 'AUTH_REVOKED'], ['close', 'AUTH_FLOW_CLOSED']]) {
+  test(`${action} rejects pending start and attempts subscription/physical cleanup even when both timer clears throw`, async () => {
+    const f = fakeOwnedAppServer({'hold:account/login/start': true, autoClose: false}), fault = timerFaultClock(f, {clearAt: [1, 2]}), a = create(f, {clock: fault.port}), r = a.start();
+    assert.doesNotThrow(() => a[action]());
+    await fails(r, want);
+    assert.equal(fault.clears(), 2); assert.equal(f.unsubscribed(), true); assert.equal(f.closeCount(), 1);
+    assert.equal(a.status().pendingTimers, 2);
+    f.signalExit(); await drain(); assert.equal(a.status().physicalStopped, false);
+    f.closePipes(); await drain(); assert.equal(a.status().physicalStopped, true);
+    assert.equal(a.close().cleanup, 'unconfirmed'); assert.equal(fault.clears(), 2);
+    f.calls[0].source.resolve(login()); await drain();
+    assert.equal(a.status().pendingRequests, 0); assert.equal(a.close().cleanup, 'unconfirmed');
+    f.time.advance(300000); await drain(); assert.equal(a.status().pendingTimers, 1);
+    f.time.advance(600000); await drain(); assert.equal(a.status().pendingTimers, 0);
+    assert.equal(a.close().cleanup, 'confirmed'); assert.equal(f.calls.length, 1); assert.equal(f.challenges.length, 0);
+  });
+}
+
+test('one throwing timer clear does not skip clearing the other timer', async () => {
+  const f = fakeOwnedAppServer(), fault = timerFaultClock(f, {clearAt: [1]}), a = create(f, {clock: fault.port}), r = a.start(); await drain();
+  assert.doesNotThrow(() => a.cancel()); await fails(r, 'AUTH_CANCELLED'); await drain();
+  assert.equal(fault.clears(), 2); assert.equal(f.time.count(), 1);
+  assert.equal(f.unsubscribed(), true); assert.equal(f.closeCount(), 1);
+  assert.equal(a.status().pendingTimers, 1); assert.equal(a.close().cleanup, 'unconfirmed');
+  f.time.advance(300000); await drain(); assert.equal(a.close().cleanup, 'confirmed');
+});
+
+test('timer clear failure during successful account checks rejects configured publication with a fixed error', async () => {
+  const f = fakeOwnedAppServer(), fault = timerFaultClock(f, {clearAt: [1]}), a = create(f, {clock: fault.port}), r = a.start(); await drain(); f.emit();
+  await fails(r, 'CLOCK_UNAVAILABLE'); await drain();
+  assert.equal(f.unsubscribed(), true); assert.equal(f.closeCount(), 1);
+  assert.equal(a.status().flowCompleted, true); assert.equal(a.status().pendingTimers, 1);
+  assert.equal(a.close().cleanup, 'unconfirmed');
+  f.time.advance(300000); await drain(); assert.equal(a.close().cleanup, 'confirmed');
+});
+
+test('thrown native timer source stays owned independently of its late one-shot timer callback', async () => {
+  const d = ownedDeferred(), f = fakeOwnedAppServer(); let clears = 0;
+  const timer = {
+    now: f.time.now,
+    setTimeout: f.time.setTimeout,
+    clearTimeout(handle) { if (++clears === 1) throw d.promise; f.time.clearTimeout(handle); },
+  };
+  const a = create(f, {clock: timer}), r = a.start(); await drain();
+  assert.doesNotThrow(() => a.cancel()); await fails(r, 'AUTH_CANCELLED'); await drain();
+  assert.equal(a.status().pendingSources, 1); assert.equal(a.status().pendingTimers, 1);
+  d.reject(Error('synthetic private timer source')); await drain();
+  assert.equal(a.status().pendingSources, 0); assert.equal(a.close().cleanup, 'unconfirmed');
+  f.time.advance(300000); await drain(); assert.equal(a.close().cleanup, 'confirmed');
+});
+
+test('trusted timer clear crossing the original auth deadline cannot publish configured success', async () => {
+  const f = fakeOwnedAppServer(); let clears = 0;
+  const timer = {
+    now: f.time.now,
+    setTimeout: f.time.setTimeout,
+    clearTimeout(handle) { if (++clears === 1) f.time.advance(300000); f.time.clearTimeout(handle); },
+  };
+  const a = create(f, {clock: timer}), r = a.start(); await drain(); f.emit();
+  await fails(r, 'AUTH_EXPIRED'); await drain();
+  assert.equal(a.status().status, 'expired'); assert.equal(a.status().flowCompleted, true);
+  assert.equal(a.close().cleanup, 'confirmed'); assert.equal(f.closeCount(), 1);
+});

@@ -110,7 +110,7 @@ export function createCodexDeviceAuth(options) {
   claimedIncarnations.add(incarnation);
   const authDeadline = last + AUTH_MS, result = deferred(), jobs = new Set();
   let phase = 'idle', code, fenced = false, started = false, sent = false, startSent = false, loginId, early,
-    completed = false, checking = false, terminal, physicalStarted = false, physicalStopped = false,
+    completed = false, published = false, checking = false, terminal, physicalStarted = false, physicalStopped = false,
     subscribed = false, unsubscribe, authTimer, grantTimer, events = 0;
 
   function local() {
@@ -120,7 +120,7 @@ export function createCodexDeviceAuth(options) {
     if (!Number.isFinite(t) || t < last) { fail('CLOCK_UNAVAILABLE'); return false; }
     last = t;
     if (t >= grantDeadline) { fail('GRANT_EXPIRED'); return false; }
-    if (!completed && t >= authDeadline) { fail('AUTH_EXPIRED'); return false; }
+    if (!published && t >= authDeadline) { fail('AUTH_EXPIRED'); return false; }
     return !fenced;
   }
   function observe(original, kind, done, rejected, existing) {
@@ -148,6 +148,43 @@ export function createCodexDeviceAuth(options) {
     // guard work, not an unobservable async source. Thrown promises/opaque
     // sources still retain their distinct original ownership.
     if (!types.isNativeError(value)) unsupported(value);
+  }
+  function clearTimer(timer) {
+    if (!timer || timer.settled) return true;
+    if (!timer.installed || timer.clearAttempted) return false;
+    // One cleanup attempt only. A throwing/nonvoid clear is not cancellation
+    // evidence, even if the clock happened to remove its own timer already.
+    timer.clearAttempted = true;
+    try {
+      const value = apply(clear, clock, [timer.handle]);
+      if (value !== undefined) { unsupported(value); return false; }
+      if (!timer.running) { timer.settled = true; jobs.delete(timer); }
+      return true;
+    } catch (e) { thrown(e); return false; }
+  }
+  function installTimer(deadline, fire) {
+    // Register BEFORE the trusted port: it can schedule then throw without
+    // handing back a handle. Keep the returned controller to expose that hold.
+    const timer = {kind: 'timer', installed: false, clearAttempted: false, running: false, settled: false};
+    jobs.add(timer);
+    const callback = () => {
+      if (timer.settled || timer.running) return;
+      timer.running = true;
+      try { fire(); }
+      catch (e) { thrown(e); fail('CLOCK_UNAVAILABLE'); }
+      finally {
+        // Only this original one-shot callback actually ending is a receipt;
+        // elapsed wall time, another timer or physical child exit is not.
+        timer.running = false; timer.settled = true; jobs.delete(timer);
+      }
+    };
+    try {
+      const handle = apply(set, clock, [callback, Math.max(0, deadline - last)]);
+      if (handle === undefined || types.isPromise(handle)) { unsupported(handle); fail('CLOCK_UNAVAILABLE'); }
+      else { timer.handle = handle; timer.installed = true; }
+    } catch (e) { thrown(e); fail('CLOCK_UNAVAILABLE'); }
+    if (fenced) clearTimer(timer);
+    return timer;
   }
   function primitive(port, receiver, args, failureCode) {
     let value;
@@ -192,10 +229,12 @@ export function createCodexDeviceAuth(options) {
   function fence(nextCode, nextPhase) {
     if (fenced) return;
     fenced = true; phase = nextPhase; code = nextCode; early = undefined;
-    if (authTimer !== undefined) apply(clear, clock, [authTimer]);
-    if (grantTimer !== undefined) apply(clear, clock, [grantTimer]);
+    // Reject before any cleanup port. Each independent attempt must survive
+    // another port throwing; the absorbing fence must not hide unfinished work.
     result.reject(error(nextCode, sent));
-    releaseSubscription(); sendCancel(); stopPhysical();
+    for (const step of [() => clearTimer(authTimer), () => clearTimer(grantTimer), releaseSubscription, sendCancel, stopPhysical]) {
+      try { step(); } catch (e) { thrown(e); }
+    }
   }
   function fail(nextCode) {
     const nextPhase = nextCode === 'AUTH_CANCELLED' ? 'cancelled' : nextCode === 'AUTH_REVOKED' ? 'revoked' : nextCode === 'AUTH_FLOW_CLOSED' ? 'closed' : ['AUTH_EXPIRED', 'GRANT_EXPIRED'].includes(nextCode) ? 'expired' : 'failed';
@@ -219,8 +258,10 @@ export function createCodexDeviceAuth(options) {
   function finishAccount(v) {
     if (!accountResult(v)) { fail('AUTH_ACCOUNT_UNQUALIFIED'); return; }
     if (!primitive(checkAccount, undefined, [v], 'AUTH_ACCOUNT_UNQUALIFIED') || !guard()) return;
-    completed = true; phase = 'completed';
-    if (authTimer !== undefined) apply(clear, clock, [authTimer]);
+    completed = true; // Preserve the proven checks even if timer cleanup fails.
+    if (!clearTimer(authTimer)) { fail('CLOCK_UNAVAILABLE'); return; }
+    if (!guard()) return;
+    phase = 'completed'; published = true;
     result.resolve(Object.freeze({status: 'auth-flow-completed', configuration: 'configured', productionEligibility: 'unqualified'}));
   }
   function completion(v) {
@@ -288,9 +329,10 @@ export function createCodexDeviceAuth(options) {
     return Object.freeze({status: phase, ...(code ? {code} : {}), flowCompleted: completed, physicalStopped,
       pendingRequests: [...jobs].filter(x => x.kind === 'request').length,
       pendingSources: [...jobs].filter(x => x.kind === 'source').length + Number(subscribed),
+      pendingTimers: [...jobs].filter(x => x.kind === 'timer').length,
       cleanup: fenced && physicalStopped && jobs.size === 0 && !subscribed ? 'confirmed' : 'unconfirmed'});
   }
-  authTimer = apply(set, clock, [() => { if (!completed) fail('AUTH_EXPIRED'); }, Math.max(0, authDeadline - last)]);
-  grantTimer = apply(set, clock, [() => fail('GRANT_EXPIRED'), Math.max(0, grantDeadline - last)]);
+  authTimer = installTimer(authDeadline, () => { if (!published) fail('AUTH_EXPIRED'); });
+  if (!fenced) grantTimer = installTimer(grantDeadline, () => fail('GRANT_EXPIRED'));
   return Object.freeze({start, status, cancel() { fail('AUTH_CANCELLED'); return status(); }, revoke() { fail('AUTH_REVOKED'); return status(); }, close() { fail('AUTH_FLOW_CLOSED'); return status(); }});
 }
