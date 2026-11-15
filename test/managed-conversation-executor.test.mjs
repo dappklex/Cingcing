@@ -1,4 +1,5 @@
 import test from "node:test";
+import * as executorModule from "../src/managed-conversation-executor.mjs";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { ChildProcess } from "node:child_process";
@@ -1664,4 +1665,591 @@ test("controller forwards the complete C1 sendTarget unchanged into atomic admis
     turnId: "fixture-turn",
     text: "fixture result",
   });
+});
+
+// Private controller producer tests: real temporary SQLite + existing controlled
+// provider fixture only. These checks never qualify live auth or physical exit.
+function privatePilot(f, controller = f.ctl, check = () => {}) {
+  const scope = { projectId: "p", channelId: "group:pilot", agentId: "owner" };
+  f.store.registerChannel({ ...scope, kind: "group", mainAgentId: "owner" });
+  const request = {
+    activationId: "activation",
+    scope,
+    workspacePath: f.dir,
+    approvalId: "approval",
+    approvalRevision: 1,
+    authorizationVersion: 1,
+    providerProfileId: "fixture",
+    actorId: "human",
+    target: { ownerId: "human", endpointId: "endpoint" },
+    sendTarget: {
+      approvalId: "approval",
+      approvalRevision: 1,
+      appId: "app",
+      brand: "feishu",
+      externalChatId: "pilot",
+      chatType: "group",
+      targetId: "owner",
+      bindingRevision: 0,
+    },
+  };
+  const port = executorModule.claimManagedPilotController(controller);
+  const observed = port.inspect(request, check);
+  const input = (enrollmentId, sourceKey = "source") => ({
+    ...f.input(enrollmentId),
+    sourceKey,
+    sendTarget: { ...request.sendTarget },
+  });
+  return { scope, request, port, observed, input };
+}
+test("private pilot controller claim rejects facades foreign modules and preserves ordinary public surface", async (t) => {
+  const f = await fixture(t);
+  assert.equal(typeof executorModule.claimManagedPilotController, "function");
+  const port = executorModule.claimManagedPilotController(f.ctl);
+  assert.ok(Object.isFrozen(port));
+  for (const method of Object.values(port)) assert.ok(Object.isFrozen(method));
+  assert.equal(f.ctl.inspect, undefined);
+  assert.equal(f.ctl.enrollFresh, undefined);
+  assert.equal(f.ctl.dispatchPilot, undefined);
+  for (const forged of [{}, { ...f.ctl }, Object.create(f.ctl)])
+    assert.throws(
+      () => executorModule.claimManagedPilotController(forged),
+      (e) => e.code === "capability_unavailable",
+    );
+  const foreign = await import(
+    "../src/managed-conversation-executor.mjs?private-pilot-foreign"
+  );
+  assert.throws(
+    () => foreign.claimManagedPilotController(f.ctl),
+    (e) => e.code === "capability_unavailable",
+  );
+});
+test("private pilot association belongs to original actual controller and is not copied or restored", async (t) => {
+  const f = await fixture(t),
+    p = privatePilot(f),
+    other = f.controller(),
+    otherPort = executorModule.claimManagedPilotController(other);
+  for (const association of [
+    {},
+    { ...p.observed.association },
+    JSON.parse(JSON.stringify(p.observed.association)),
+  ])
+    assert.throws(
+      () => p.port.enrollFresh(association),
+      (e) => e.code === "activation_unconfirmed",
+    );
+  assert.throws(
+    () => otherPort.enrollFresh(p.observed.association),
+    (e) => e.code === "activation_unconfirmed",
+  );
+  const e = p.port.enrollFresh(p.observed.association);
+  assert.ok(e.enrollmentId);
+  assert.throws(
+    () => p.port.enrollFresh(p.observed.association),
+    (e) => e.code === "activation_unconfirmed",
+  );
+  await assert.rejects(
+    f.ctl.enroll({ ...f.enrollment, scope: p.scope }),
+    (e) => e.code === "activation_claimed",
+  );
+  await assert.rejects(
+    f.ctl.dispatch(p.input(e.enrollmentId)),
+    (e) => e.code === "activation_claimed",
+  );
+});
+test("private pilot two committed unique inputs reuse one thread and contract without duplicate or third submit", async (t) => {
+  const f = await fixture(t),
+    p = privatePilot(f),
+    e = p.port.enrollFresh(p.observed.association);
+  let wait = f.nextSubmit();
+  const a = p.port.dispatchPilot(
+    p.observed.association,
+    p.input(e.enrollmentId),
+  );
+  await wait;
+  assert.equal(
+    p.port.dispatchPilot(p.observed.association, p.input(e.enrollmentId)).state,
+    "duplicate",
+  );
+  f.emit({ status: "accepted", turnId: "pilot-one" });
+  f.emit({ status: "completed", turnId: "pilot-one", text: "one" });
+  await tick();
+  wait = f.nextSubmit();
+  const second = {
+    ...p.input(e.enrollmentId, "second"),
+    body: " second exact ",
+    references: [
+      {
+        messageId: a.messageId,
+        version: 1,
+        authorizationId: "reference",
+        authorizationVersion: 1,
+      },
+    ],
+  };
+  const b = p.port.dispatchPilot(p.observed.association, second);
+  await wait;
+  assert.throws(
+    () =>
+      p.port.dispatchPilot(
+        p.observed.association,
+        p.input(e.enrollmentId, "third"),
+      ),
+    (e) => e.code === "dispatch_budget",
+  );
+  f.emit({ status: "accepted", turnId: "pilot-two" });
+  f.emit({ status: "completed", turnId: "pilot-two", text: "two" });
+  await tick();
+  assert.equal(f.control.opens.length, 1);
+  assert.equal(f.control.submits.length, 2);
+  assert.equal(
+    f.sql
+      .prepare("SELECT count(*) n FROM managed_receipts WHERE kind='contract'")
+      .get().n,
+    1,
+  );
+  assert.equal(
+    JSON.parse(f.control.submits[1][0].text).current.body,
+    " second exact ",
+  );
+  assert.equal(f.ctl.status({ dispatchId: b.dispatchId }).state, "completed");
+  assert.deepEqual(
+    f.admin.getDispatch({ dispatchId: a.dispatchId }).sendTarget,
+    p.request.sendTarget,
+  );
+});
+test("private pilot cannot enroll with absent policy even though its identity port can be claimed", async (t) => {
+  const f = await fixture(t),
+    c = f.controller({ policy: undefined }),
+    p = privatePilot(f, c);
+  assert.throws(
+    () => p.port.enrollFresh(p.observed.association),
+    (e) => e.code === "policy_unavailable",
+  );
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_enrollments").get().n,
+    0,
+  );
+  assert.equal(f.control.opens.length, 0);
+});
+test("private pilot final enrollment detects original guard retirement during trusted policy callback", async (t) => {
+  const f = await fixture(t);
+  let active = true;
+  const c = f.controller({
+      policy: {
+        check() {
+          active = false;
+        },
+      },
+    }),
+    p = privatePilot(f, c, () => {
+      if (!active)
+        throw Object.assign(Error("retired"), {
+          code: "authorization_revoked",
+        });
+    });
+  assert.throws(
+    () => p.port.enrollFresh(p.observed.association),
+    (e) => e.code === "authorization_revoked",
+  );
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_enrollments").get().n,
+    0,
+  );
+  assert.throws(
+    () => p.port.enrollFresh(p.observed.association, () => {}),
+    (e) => e.code === "activation_unconfirmed",
+  );
+});
+test("private pilot rejects controller close reentry before enrollment can return permission", async (t) => {
+  const f = await fixture(t);
+  let c;
+  c = f.controller({
+    policy: {
+      check() {
+        void c.close().catch(() => {});
+      },
+    },
+  });
+  const p = privatePilot(f, c);
+  assert.throws(
+    () => p.port.enrollFresh(p.observed.association),
+    (e) => e.code === "enrollment_disabled",
+  );
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_enrollments").get().n,
+    0,
+  );
+});
+test("private pilot final dispatch rechecks original guard after policy and never admits on retirement", async (t) => {
+  const f = await fixture(t);
+  let active = true,
+    retire = false;
+  const c = f.controller({
+      policy: {
+        check() {
+          if (retire) active = false;
+        },
+      },
+    }),
+    p = privatePilot(f, c, () => {
+      if (!active)
+        throw Object.assign(Error("retired"), {
+          code: "authorization_revoked",
+        });
+    }),
+    e = p.port.enrollFresh(p.observed.association);
+  retire = true;
+  assert.throws(
+    () => p.port.dispatchPilot(p.observed.association, p.input(e.enrollmentId)),
+    (e) => e.code === "authorization_revoked",
+  );
+  assert.equal(f.sql.prepare("SELECT count(*) n FROM messages").get().n, 0);
+  assert.equal(f.control.submits.length, 0);
+});
+test("private pilot dispatch captures complete original input before original guard callback mutates caller", async (t) => {
+  const f = await fixture(t);
+  let mutate = () => {};
+  const p = privatePilot(f, f.ctl, () => mutate()),
+    e = p.port.enrollFresh(p.observed.association),
+    input = p.input(e.enrollmentId),
+    wait = f.nextSubmit();
+  mutate = () => {
+    input.body = "changed";
+    input.sendTarget.appId = "foreign";
+    input.target.ownerId = "foreign";
+    input.references.push({});
+    input.sourceKey = "changed";
+  };
+  const d = p.port.dispatchPilot(p.observed.association, input);
+  await wait;
+  assert.equal(
+    f.admin.getDispatch({ dispatchId: d.dispatchId }).body,
+    "Current synthetic input",
+  );
+  assert.deepEqual(
+    f.admin.getDispatch({ dispatchId: d.dispatchId }).sendTarget,
+    p.request.sendTarget,
+  );
+  assert.equal(
+    f.admin.getDispatch({ dispatchId: d.dispatchId }).sourceKey,
+    "source",
+  );
+  f.emit({ status: "accepted", turnId: "capture" });
+  f.emit({ status: "completed", turnId: "capture", text: "done" });
+});
+test("private pilot enrollment policy executes inside canonical transaction", async (t) => {
+  const f = await fixture(t);
+  let phase = "enroll";
+  const c = f.controller({
+      policy: {
+        check() {
+          // This write must roll back with the enclosing canonical admission, not
+          // survive a policy callback invoked before the transaction.
+          f.store.registerAgent({ projectId: "policy-write", agentId: phase });
+          throw Object.assign(Error("fixture"), {
+            code: "authorization_changed",
+          });
+        },
+      },
+    }),
+    p = privatePilot(f, c);
+  assert.throws(
+    () => p.port.enrollFresh(p.observed.association),
+    (e) => e.code === "authorization_changed",
+  );
+  assert.equal(
+    f.sql
+      .prepare("SELECT count(*) n FROM agents WHERE project='policy-write'")
+      .get().n,
+    0,
+  );
+});
+test("private pilot policy async return is unavailable and native rejection is consumed", async (t) => {
+  const f = await fixture(t),
+    unhandled = [];
+  const onUnhandled = (e) => unhandled.push(e);
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => process.off("unhandledRejection", onUnhandled));
+  const c = f.controller({
+      policy: {
+        check() {
+          return Promise.reject(Error("fixture"));
+        },
+      },
+    }),
+    p = privatePilot(f, c);
+  assert.throws(
+    () => p.port.enrollFresh(p.observed.association),
+    (e) => e.code === "policy_unavailable",
+  );
+  await tick();
+  assert.deepEqual(unhandled, []);
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_enrollments").get().n,
+    0,
+  );
+});
+test("private pilot canonical target commit failure leaves no half admission or queued provider work", async (t) => {
+  const f = await fixture(t),
+    p = privatePilot(f),
+    e = p.port.enrollFresh(p.observed.association);
+  f.sql.exec(
+    "CREATE TRIGGER fail_pilot_target BEFORE INSERT ON managed_send_targets BEGIN SELECT RAISE(ABORT,'fixture'); END",
+  );
+  assert.throws(
+    () => p.port.dispatchPilot(p.observed.association, p.input(e.enrollmentId)),
+    (e) => e.code === "store_unavailable",
+  );
+  await tick();
+  for (const table of [
+    "messages",
+    "tasks",
+    "managed_dispatches",
+    "managed_dispatch_targets",
+    "managed_send_targets",
+  ])
+    assert.equal(f.sql.prepare("SELECT count(*) n FROM " + table).get().n, 0);
+  assert.equal(f.control.opens.length, 0);
+  assert.equal(f.control.submits.length, 0);
+});
+test("private pilot dispatch policy mutation rolls back inside the same canonical transaction", async (t) => {
+  const f = await fixture(t);
+  let fail = false;
+  const c = f.controller({
+      policy: {
+        check() {
+          if (fail) {
+            f.store.registerAgent({
+              projectId: "dispatch-policy",
+              agentId: "new",
+            });
+            throw Object.assign(Error("fixture"), {
+              code: "authorization_changed",
+            });
+          }
+        },
+      },
+    }),
+    p = privatePilot(f, c),
+    e = p.port.enrollFresh(p.observed.association);
+  fail = true;
+  assert.throws(
+    () => p.port.dispatchPilot(p.observed.association, p.input(e.enrollmentId)),
+    (e) => e.code === "authorization_changed",
+  );
+  assert.equal(
+    f.sql
+      .prepare("SELECT count(*) n FROM agents WHERE project='dispatch-policy'")
+      .get().n,
+    0,
+  );
+  assert.equal(f.sql.prepare("SELECT count(*) n FROM messages").get().n, 0);
+});
+test("private pilot rejects getter-bearing input before the original guard and never invokes unknown metadata", async (t) => {
+  const f = await fixture(t);
+  let checks = 0,
+    getters = 0;
+  const p = privatePilot(f, f.ctl, () => {
+      checks++;
+    }),
+    e = p.port.enrollFresh(p.observed.association),
+    input = p.input(e.enrollmentId),
+    before = checks;
+  Object.defineProperty(input.sendTarget, "appId", {
+    enumerable: true,
+    get() {
+      getters++;
+      throw Error("private");
+    },
+  });
+  assert.throws(
+    () => p.port.dispatchPilot(p.observed.association, input),
+    (e) => e.code === "invalid_arguments",
+  );
+  assert.equal(getters, 0);
+  assert.equal(checks, before);
+  assert.equal(f.sql.prepare("SELECT count(*) n FROM messages").get().n, 0);
+});
+test("private pilot rejects unsupported original guard Promise and consumes rejection without replacing it", async (t) => {
+  const f = await fixture(t);
+  let asyncGuard = false;
+  const unhandled = [],
+    listener = (e) => unhandled.push(e);
+  process.on("unhandledRejection", listener);
+  t.after(() => process.off("unhandledRejection", listener));
+  const p = privatePilot(f, f.ctl, () =>
+    asyncGuard ? Promise.reject(Error("fixture")) : undefined,
+  );
+  asyncGuard = true;
+  assert.throws(
+    () => p.port.enrollFresh(p.observed.association, () => {}),
+    (e) => e.code === "activation_unconfirmed",
+  );
+  await tick();
+  assert.deepEqual(unhandled, []);
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_enrollments").get().n,
+    0,
+  );
+});
+test("private pilot policy then getter is never read and thenable is never assimilated", async (t) => {
+  const f = await fixture(t);
+  let getters = 0;
+  const c = f.controller({
+      policy: {
+        check() {
+          return Object.defineProperty({}, "then", {
+            get() {
+              getters++;
+              throw Error("private");
+            },
+          });
+        },
+      },
+    }),
+    p = privatePilot(f, c);
+  assert.throws(
+    () => p.port.enrollFresh(p.observed.association),
+    (e) => e.code === "policy_unavailable",
+  );
+  assert.equal(getters, 0);
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_enrollments").get().n,
+    0,
+  );
+});
+test("private pilot retains finite inspection history and refuses the 65th association before new storage claim", async (t) => {
+  const f = await fixture(t),
+    port = executorModule.claimManagedPilotController(f.ctl);
+  for (let i = 0; i < 64; i++) {
+    const scope = {
+      projectId: "p",
+      channelId: "group:capacity" + i,
+      agentId: "owner",
+    };
+    f.store.registerChannel({ ...scope, kind: "group", mainAgentId: "owner" });
+    const request = {
+      activationId: "a" + i,
+      scope,
+      workspacePath: f.dir,
+      approvalId: "a" + i,
+      approvalRevision: 1,
+      authorizationVersion: 1,
+      providerProfileId: "fixture",
+      actorId: "human",
+      target: { ownerId: "human", endpointId: "endpoint" },
+      sendTarget: {
+        approvalId: "a" + i,
+        approvalRevision: 1,
+        appId: "app",
+        brand: "feishu",
+        externalChatId: "capacity" + i,
+        chatType: "group",
+        targetId: "owner",
+        bindingRevision: 0,
+      },
+    };
+    assert.equal(port.inspect(request, () => {}).snapshot.counts.messages, 0);
+  }
+  assert.throws(
+    () =>
+      port.inspect({}, () => {
+        throw Error("must not run");
+      }),
+    (e) => e.code === "activation_unconfirmed",
+  );
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_enrollments").get().n,
+    0,
+  );
+  assert.equal(f.control.opens.length, 0);
+});
+test("private pilot original guard exception is fixed-code sanitized before any inspection write", async (t) => {
+  const f = await fixture(t),
+    port = executorModule.claimManagedPilotController(f.ctl);
+  assert.throws(
+    () =>
+      port.inspect({}, () => {
+        throw Error("PRIVATE_GUARD_VALUE");
+      }),
+    (e) =>
+      e.code === "activation_unconfirmed" &&
+      !e.message.includes("PRIVATE_GUARD_VALUE"),
+  );
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_enrollments").get().n,
+    0,
+  );
+});
+test("private pilot descriptor capture refuses sparse arrays with out-of-range numeric fields", async (t) => {
+  const f = await fixture(t),
+    p = privatePilot(f),
+    e = p.port.enrollFresh(p.observed.association),
+    input = p.input(e.enrollmentId);
+  input.references = new Array(1);
+  input.references["4294967295"] = null;
+  assert.throws(
+    () => p.port.dispatchPilot(p.observed.association, input),
+    (e) => e.code === "invalid_arguments",
+  );
+  assert.equal(f.sql.prepare("SELECT count(*) n FROM messages").get().n, 0);
+});
+test("private pilot retains original activation scope approval and profile when caller DTO changes after inspection", async (t) => {
+  const f = await fixture(t),
+    p = privatePilot(f);
+  p.request.scope.channelId = "group:foreign";
+  p.request.approvalId = "foreign";
+  p.request.approvalRevision = 9;
+  p.request.providerProfileId = "foreign";
+  p.request.workspacePath = "/unconfigured";
+  p.request.sendTarget.appId = "foreign";
+  const e = p.port.enrollFresh(p.observed.association),
+    stored = f.admin.getEnrollment({ enrollmentId: e.enrollmentId });
+  assert.deepEqual(stored.scope, {
+    projectId: "p",
+    channelId: "group:pilot",
+    agentId: "owner",
+  });
+  assert.equal(stored.approvalId, "approval");
+  assert.equal(stored.providerProfileId, "fixture");
+  assert.equal(stored.workspacePath, f.dir);
+  assert.throws(
+    () => p.port.dispatchPilot(p.observed.association, p.input(e.enrollmentId)),
+    (e) => e.code === "target_denied",
+  );
+  assert.equal(f.sql.prepare("SELECT count(*) n FROM messages").get().n, 0);
+});
+test("private pilot policy keeps captured activation authority even if durable enrollment scope is corrupted", async (t) => {
+  const f = await fixture(t),
+    seen = [],
+    c = f.controller({
+      policy: {
+        check(input) {
+          seen.push(structuredClone(input.scope));
+        },
+      },
+    }),
+    p = privatePilot(f, c),
+    e = p.port.enrollFresh(p.observed.association);
+  f.store.registerChannel({
+    projectId: "p",
+    channelId: "group:foreign",
+    kind: "group",
+    mainAgentId: "owner",
+  });
+  // Controlled direct-SQL corruption, not an admission or authority port.
+  f.sql
+    .prepare("UPDATE conversations SET channel=? WHERE id=?")
+    .run("group:foreign", e.conversationId);
+  assert.throws(
+    () => p.port.dispatchPilot(p.observed.association, p.input(e.enrollmentId)),
+    (e) => e.code === "target_denied",
+  );
+  assert.deepEqual(seen.at(-1), {
+    projectId: "p",
+    channelId: "group:pilot",
+    agentId: "owner",
+  });
+  assert.equal(f.sql.prepare("SELECT count(*) n FROM messages").get().n, 0);
 });
