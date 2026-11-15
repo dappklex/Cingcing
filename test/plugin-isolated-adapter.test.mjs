@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHook } from "node:async_hooks";
@@ -141,6 +141,7 @@ export async function integrated(t, settings = {}) {
             },
           },
         };
+        settings.restSetup?.(this, options, f);
       }
     },
   };
@@ -185,7 +186,10 @@ export async function integrated(t, settings = {}) {
           {
             ...opts,
             workerData: {
-              gate: f.gate.buffer,
+              gate:
+                settings.splitWorkerGates && c.appId !== "FAKE-APP"
+                  ? new SharedArrayBuffer(64)
+                  : f.gate.buffer,
               early: settings.early ?? false,
               raw: {
                 event_id: "actual-main",
@@ -1201,6 +1205,299 @@ process.exit(0);
       } finally {
         await rm(base, { recursive: true, force: true });
       }
+    },
+  );
+  for (const heldStage of ["create", "metadata", "link"])
+    test(
+      `source A retirement ${heldStage === "link" ? "preserves entered B link receipt" : "stops later B document REST"} at ${heldStage} await`,
+      { timeout: 20000 },
+      async (t) => {
+        const held = deferred(),
+          stages = [];
+        const response = (stage) => ({
+          code: 0,
+          data:
+            stage === "create"
+              ? { document: { document_id: "SYNTHETIC-DOC" } }
+              : stage === "members"
+                ? {
+                    items: [
+                      {
+                        member_type: "openid",
+                        member_id: "FAKE-OWNER",
+                        perm: "view",
+                        type: "user",
+                      },
+                    ],
+                  }
+                : stage === "link"
+                  ? { message_id: "SYNTHETIC-LATE-LINK" }
+                  : stage === "metadata"
+                    ? {
+                        metas: [
+                          {
+                            doc_token: "SYNTHETIC-DOC",
+                            url: "https://example.feishu.cn/docx/SYNTHETIC-DOC",
+                          },
+                        ],
+                      }
+                    : {},
+        });
+        const f = await integrated(t, {
+          splitWorkerGates: true,
+          restSetup(client, options, f) {
+            if (options.appId !== "FAKE-B-APP") return;
+            const call = (stage) => {
+              stages.push(stage);
+              return stage === heldStage
+                ? held.promise
+                : Promise.resolve(response(stage));
+            };
+            client.im.message.create = (args) => {
+              f.rest.push(["send", args]);
+              return call("link");
+            };
+            client.docx = {
+              document: { create: () => call("create") },
+              documentBlockDescendant: { create: () => call("write") },
+            };
+            client.drive = {
+              permissionMember: {
+                list: () => call("members"),
+                create: () => call("share"),
+              },
+              meta: { batchQuery: () => call("metadata") },
+            };
+          },
+        });
+        f.controls.push(held);
+        await mkdir(join(f.base, "peer"));
+        await f.seedStore.transact((s) => {
+          s.projects.push(
+            createProject({
+              id: "q",
+              name: "Fake B",
+              appId: "FAKE-B-APP",
+              ownerId: "FAKE-OWNER",
+              workspacePath: join(f.base, "peer"),
+              worktreeId: "q",
+              terminalHandle: "qt",
+              introductionEstablished: true,
+              bootstrapStatus: "delivered",
+            }),
+          );
+        });
+        f.values.set("app:q", "FAKE-APP-SECRET");
+        f.values.set("token:q", "d".repeat(64));
+        const live = await f.launch();
+        assert.equal(f.counts.workers, 2);
+        const bUse = f.configurations.find((c) => c.appId === "FAKE-B-APP").use;
+        await live.store.transact((s) =>
+          s.messages.push({
+            id: "queued-B-document",
+            projectId: "q",
+            direction: "outbound",
+            kind: "document",
+            purpose: "report",
+            title: "Synthetic B",
+            markdown: "SYNTHETIC_BODY",
+            ownerId: "FAKE-OWNER",
+            status: "queued",
+            urgency: "urgent",
+            createdAt: 1,
+          }),
+        );
+        f.emit();
+        await until(() => stages.includes(heldStage));
+        const pause = live.runtime.setStatus("p", "paused");
+        void pause.catch(() => {});
+        assert.equal(bUse.assertCurrent(), undefined);
+        held.resolve(response(heldStage));
+        await pause;
+        await f.handle.close();
+        assert.deepEqual(
+          stages,
+          heldStage === "create"
+            ? ["create"]
+            : heldStage === "metadata"
+              ? ["create", "write", "members", "metadata"]
+              : ["create", "write", "members", "metadata", "link"],
+        );
+        assert.equal(
+          f.rest.filter((r) => r[0] === "send").length,
+          heldStage === "link" ? 1 : 0,
+          "no new B link dispatch after source A retirement",
+        );
+        const m = live.store
+          .snapshot()
+          .messages.find((m) => m.id === "queued-B-document");
+        if (heldStage !== "create")
+          assert.equal(
+            m.document.url,
+            "https://example.feishu.cn/docx/SYNTHETIC-DOC",
+            "exact entered metadata receipt survives",
+          );
+        if (heldStage === "link") {
+          assert.equal(m.status, "sent");
+          assert.equal(m.externalId, "SYNTHETIC-LATE-LINK");
+        }
+        assert.equal(f.acks(), 0);
+        assert.equal(live.runtime.project("p").status, "paused");
+      },
+    );
+
+  test(
+    "context failure draft queued behind retirement cannot write or enqueue its notice",
+    { timeout: 15000 },
+    async (t) => {
+      const f = await integrated(t),
+        context = deferred(),
+        prior = deferred(),
+        priorEntered = deferred(),
+        queued = deferred();
+      f.controls.push(context, prior);
+      let calls = 0;
+      const live = await f.launch({
+        contextFactory: async () => ({
+          endpoint: "http://127.0.0.1:1",
+          async control() {
+            calls++;
+            await context.promise;
+          },
+          async close() {},
+        }),
+      });
+      await f.handlers.get("context-service")({
+        nodeExecutable: process.execPath,
+        projectIds: ["p"],
+      });
+      f.emit();
+      await until(() => calls === 1);
+      const preceding = live.store.transact(async (s) => {
+        priorEntered.resolve();
+        await prior.promise;
+        s.projects[0].ownerId = "FAKE-REVOKED";
+      });
+      await priorEntered.promise;
+      const change = live.runtime.change;
+      live.runtime.change = function (fn) {
+        const result = Reflect.apply(change, this, [fn]);
+        queued.resolve();
+        return result;
+      };
+      context.reject(Error("SYNTHETIC_CONTEXT_FAILURE"));
+      await queued.promise;
+      prior.resolve();
+      await preceding;
+      await f.handle.close();
+      const state = live.store.snapshot(),
+        item = state.deliveries.find(
+          (d) => d.source?.messageId === "actual-input",
+        );
+      assert(item);
+      assert.equal(item.contextError, undefined);
+      assert.equal(item.contextNoticeSent, undefined);
+      assert.equal(
+        state.messages.filter(
+          (m) => m.direction === "outbound" && m.purpose === "reply",
+        ).length,
+        0,
+      );
+      assert.equal(f.acks(), 0);
+      assert.equal(f.counts.models, 0);
+    },
+  );
+
+  test(
+    "current context failure still persists its bounded diagnostic and exactly one notice",
+    { timeout: 15000 },
+    async (t) => {
+      const f = await integrated(t),
+        live = await f.launch({
+          contextFactory: async () => ({
+            endpoint: "http://127.0.0.1:1",
+            async control() {
+              throw Error("SYNTHETIC_CONTEXT_FAILURE");
+            },
+            async close() {},
+          }),
+        });
+      await f.handlers.get("context-service")({
+        nodeExecutable: process.execPath,
+        projectIds: ["p"],
+      });
+      f.emit();
+      await until(() => f.acks() === 1);
+      await f.handle.close();
+      const s = live.store.snapshot(),
+        item = s.deliveries.find((d) => d.source?.messageId === "actual-input");
+      assert.equal(item.status, "queued");
+      assert.equal(item.contextNoticeSent, true);
+      assert.equal(typeof item.contextError, "string");
+      assert.equal(
+        s.messages.filter(
+          (m) => m.direction === "outbound" && m.purpose === "reply",
+        ).length,
+        1,
+      );
+      assert.equal(f.rest.filter((r) => r[0] === "send").length, 1);
+      assert.equal(f.counts.models, 0);
+    },
+  );
+  test(
+    "context notice queued behind a later retirement preserves prior diagnostic but creates no reply",
+    { timeout: 15000 },
+    async (t) => {
+      const f = await integrated(t),
+        context = deferred(),
+        prior = deferred(),
+        queued = deferred();
+      f.controls.push(context, prior);
+      const live = await f.launch({
+        contextFactory: async () => ({
+          endpoint: "http://127.0.0.1:1",
+          async control() {
+            await context.promise;
+          },
+          async close() {},
+        }),
+      });
+      await f.handlers.get("context-service")({
+        nodeExecutable: process.execPath,
+        projectIds: ["p"],
+      });
+      const notice = live.runtime.sessionNotice;
+      let preceding;
+      live.runtime.sessionNotice = function (...args) {
+        preceding = live.store.transact(async (s) => {
+          await prior.promise;
+          s.projects[0].ownerId = "FAKE-REVOKED";
+        });
+        const result = Reflect.apply(notice, this, args);
+        queued.resolve();
+        return result;
+      };
+      f.emit();
+      context.reject(Error("SYNTHETIC_CONTEXT_FAILURE"));
+      await queued.promise;
+      prior.resolve();
+      await preceding;
+      await f.handle.close();
+      const s = live.store.snapshot(),
+        item = s.deliveries.find((d) => d.source?.messageId === "actual-input");
+      assert.equal(
+        typeof item.contextError,
+        "string",
+        "earlier admitted diagnostic is preserved",
+      );
+      assert.equal(
+        s.messages.filter(
+          (m) => m.direction === "outbound" && m.purpose === "reply",
+        ).length,
+        0,
+      );
+      assert.equal(f.rest.filter((r) => r[0] === "send").length, 0);
+      assert.equal(f.acks(), 0);
     },
   );
 }
