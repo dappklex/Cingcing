@@ -1399,8 +1399,16 @@ export class Runtime {
       return true;
     });
   }
-  async sessionNotice(p, event, text) {
-    await this.change((s) =>
+  async sessionNotice(p, event, text, { check } = {}) {
+    check?.();
+    let refusal;
+    await this.change((s) => {
+      try {
+        check?.();
+      } catch (error) {
+        refusal = { error };
+        return;
+      }
       s.messages.push({
         id: randomUUID(),
         projectId: p.id,
@@ -1413,8 +1421,9 @@ export class Runtime {
         status: "queued",
         urgency: "normal",
         createdAt: this.clock(),
-      }),
-    );
+      });
+    });
+    if (refusal) throw refusal.error;
   }
   cardAuthorized(p, event, d) {
     if (
@@ -3346,8 +3355,17 @@ export class Runtime {
           });
         } catch (error) {
           check?.();
-          let notify = false;
+          let notify = false,
+            refusal;
           await this.change((s) => {
+            // A known pre-mutation authority refusal changes no draft fields.
+            // Propagate outside Store so it is not misclassified as failed I/O.
+            try {
+              check?.();
+            } catch (error) {
+              refusal = { error };
+              return;
+            }
             const item = s.deliveries.find((d) => d.id === delivery.id);
             item.contextError = "会话记录服务尚未确认收件，原任务保持排队。";
             if (error.code === "context_input_invalid") {
@@ -3361,6 +3379,8 @@ export class Runtime {
               notify = true;
             }
           });
+          if (refusal) throw refusal.error;
+          check?.();
           if (notify && delivery.source?.chatId)
             await this.sessionNotice(
               p,
@@ -3368,6 +3388,7 @@ export class Runtime {
               error.code === "context_input_invalid"
                 ? "消息包含无法无损保存的字符或超过大小限制，请修正后重新发送。【阻塞】"
                 : "消息已收到，会话记录服务暂未确认；原任务保持排队，恢复后按原消息继续，无需重发。【阻塞】",
+              { check },
             );
           continue;
         }

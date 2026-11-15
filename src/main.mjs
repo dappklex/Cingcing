@@ -1936,6 +1936,18 @@ export function createAtomicPlugin(host, config, options = {}) {
           });
         },
         request(invoke) {
+          const sourceCheck = context.getStore()?.dispatchCheck;
+          const dispatchCurrent = () => {
+            guard();
+            if (sourceCheck && sourceCheck !== guard) sourceCheck();
+            // The source guard can run trusted callbacks which retire this
+            // destination. Couple both checks without another callback/await.
+            local();
+            assertRuntimeWsAttemptCurrent({
+              runtime: actualRuntime,
+              attempt: group.attempt,
+            });
+          };
           return run(() => {
             const d = protectedPromise(),
               source = {
@@ -1957,9 +1969,9 @@ export function createAtomicPlugin(host, config, options = {}) {
               else d.reject(error ?? failure());
             };
             try {
-              guard();
+              dispatchCurrent();
               const admission = credentials.withValue(group.lease, () => {
-                guard();
+                dispatchCurrent();
                 source.entered = true;
                 try {
                   const original = invoke();
@@ -2175,9 +2187,15 @@ export function createAtomicPlugin(host, config, options = {}) {
           // Atomic synthetic fixtures also implement the exact literal contract.
           const fn = capture(name);
           literal[name] = (...args) =>
-            run(() => fn(...args), {
-              effect: /^(send|publish|finish|reply)/.test(name),
-            });
+            run(
+              () => {
+                context.getStore()?.dispatchCheck?.();
+                return fn(...args);
+              },
+              {
+                effect: /^(send|publish|finish|reply)/.test(name),
+              },
+            );
         }
         for (const name of ["getConnectionSnapshot", "getHealthSnapshot"])
           literal[name] = capture(name);
