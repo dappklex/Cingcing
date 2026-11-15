@@ -46,7 +46,7 @@ function decide(
   assert.equal(core.canNotify(s, p, urgency, now, purpose), result.eligible);
   return result;
 }
-test("shared10 and own24 budgets explain the actual independent buckets and next local eligible time", () => {
+test("legacy shared10 and own24 quotas are inert and do not delay policy eligibility", () => {
   const s = fixture(),
     now = at("2026-11-15T12:46:00Z");
   sent(s, "a", 4, now);
@@ -55,13 +55,13 @@ test("shared10 and own24 budgets explain the actual independent buckets and next
   sent(s, "own", 24, now);
   for (const p of s.projects)
     assert.deepEqual(decide(s, p, now), {
-      eligible: false,
-      reason: "daily_budget",
-      nextPolicyEligibleAt: at("2026-11-16T00:00:00Z"),
+      eligible: true,
+      reason: "eligible",
+      nextPolicyEligibleAt: now,
     });
   s.messages = s.messages.filter((m) => m.projectId !== "own");
   assert.equal(decide(s, s.projects[3], now).reason, "eligible");
-  assert.equal(decide(s).reason, "daily_budget");
+  assert.equal(decide(s).reason, "eligible");
   s.messages = s.messages.filter((m) => m.projectId !== "c");
   assert.equal(decide(s).reason, "eligible");
 });
@@ -127,13 +127,18 @@ test("reply exemption follows existing purpose policy, never infers a reply from
     nextPolicyEligibleAt: null,
   });
 });
-test("next local budget day handles DST23 and25 hour days rather than adding24 hours", () => {
+test("quiet opening follows actual DST transitions without any budget-day delay", () => {
   for (const [now, next] of [
-    ["2026-03-08T06:30:00Z", "2026-03-09T04:00:00Z"],
-    ["2026-11-01T05:30:00Z", "2026-11-02T05:00:00Z"],
+    ["2026-03-08T06:30:00Z", "2026-03-08T12:00:00Z"],
+    ["2026-11-01T05:30:00Z", "2026-11-01T13:00:00Z"],
   ]) {
     const s = fixture();
-    s.settings = { timezone: "America/New_York", dailyBudget: 1 };
+    s.settings = {
+      timezone: "America/New_York",
+      quietStart: 22,
+      quietEnd: 8,
+      dailyBudget: 1,
+    };
     sent(s, "a", 1, at(now));
     assert.equal(
       decide(s, s.projects[0], at(now)).nextPolicyEligibleAt,
@@ -173,7 +178,7 @@ test("unknown timing and invalid policy cannot expose arbitrary policy strings o
     RangeError,
   );
 });
-test("only actual nonexempt sent records count and the producer leaves the snapshot unchanged", () => {
+test("history status and legacy quota metadata never gate eligibility or mutate the snapshot", () => {
   const s = fixture(),
     now = at("2026-11-15T12:46:00Z");
   sent(s, "a", 9, now);
@@ -206,5 +211,5 @@ test("only actual nonexempt sent records count and the producer leaves the snaps
     sentAt: now,
     createdAt: now - 864e5,
   });
-  assert.equal(decide(s).reason, "daily_budget");
+  assert.equal(decide(s).reason, "eligible");
 });
