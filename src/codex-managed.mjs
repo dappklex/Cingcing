@@ -8,6 +8,7 @@ import {
   probeCodexVersion,
 } from "./codex-stdio.mjs";
 import { contextMcpGuard } from "./codex-context-mcp.mjs";
+import { claimCodexInteractiveAuth } from "./codex-interactive-auth.mjs";
 import {
   MAX_MCP_ITEM_BYTES,
   MAX_MCP_TURN_BYTES,
@@ -79,6 +80,7 @@ export async function openCodexSession(options) {
       "turnTimeoutMs",
       "contextMcp",
       "processRegistry",
+      "interactiveAuth",
     ])
   )
     throw protocolError("capability_unavailable", "not_submitted");
@@ -89,6 +91,16 @@ export async function openCodexSession(options) {
   )
     throw protocolError("invalid_options", "not_submitted");
   const { executable, model, contract } = options;
+  const interactive =
+    options.interactiveAuth === undefined
+      ? null
+      : claimCodexInteractiveAuth(options.interactiveAuth, {
+          executable,
+          cwd: options.cwd,
+          model,
+          contract,
+          processRegistry: options.processRegistry,
+        });
   if (
     !string(executable) ||
     !isAbsolute(executable) ||
@@ -114,15 +126,24 @@ export async function openCodexSession(options) {
     );
     await chmod(home, 0o700);
   } catch {
-    if (home) await rm(home, { recursive: true, force: true }).catch(() => {});
+    if (home) {
+      const cleanup = rm(home, { recursive: true, force: true });
+      if (interactive) await cleanup;
+      else await cleanup.catch(() => {});
+    }
+    interactive?.cleaned();
     throw protocolError("private_workspace_unavailable", "not_submitted");
   }
   const env = {
-    PATH: process.env.PATH ?? "",
+    PATH: interactive
+      ? "/opt/homebrew/bin:/usr/bin:/bin"
+      : (process.env.PATH ?? ""),
     LANG: "C.UTF-8",
     CODEX_HOME: home,
+    ...(interactive ? { HOME: home } : {}),
   };
-  if (process.env.SystemRoot) env.SystemRoot = process.env.SystemRoot;
+  if (!interactive && process.env.SystemRoot)
+    env.SystemRoot = process.env.SystemRoot;
   const context =
     contextDescriptor === undefined
       ? null
@@ -130,7 +151,7 @@ export async function openCodexSession(options) {
   let contextReady = false,
     contextThread,
     startupEvents = 0;
-  let transport, closing, threadId, active, threadNotice;
+  let transport, closing, threadId, active, threadNotice, stopOwnedProbe;
   let state = { status: "opening" },
     failure;
   const listeners = new Set(),
@@ -424,6 +445,7 @@ export async function openCodexSession(options) {
     return text;
   };
   const notification = ({ method, params }) => {
+    interactive?.guard();
     if (active) checkEnvelope(method, params);
     if (method === "mcpServer/startupStatus/updated") {
       if (!context || ++startupEvents > 32)
@@ -548,31 +570,63 @@ export async function openCodexSession(options) {
       }
     }
   };
-  const close = () =>
-    (closing ??= (async () => {
+  const close = () => {
+    if (closing) return closing;
+    let resolve, reject;
+    closing = new Promise((a, b) => {
+      resolve = a;
+      reject = b;
+    });
+    void closing.catch(() => {});
+    interactive?.close();
+    void (async () => {
+      if (stopOwnedProbe) await stopOwnedProbe();
       if (transport) await transport.close();
       try {
         await rm(home, { recursive: true, force: true });
       } catch {
         throw protocolError("private_cleanup_failed");
       }
-    })());
+      interactive?.cleaned();
+    })().then(resolve, reject);
+    return closing;
+  };
+  interactive?.bindClose(close);
   try {
+    if (interactive) {
+      interactive.guard();
+      await interactive.verifyExecutable();
+      interactive.guard();
+    }
     const version = await probeCodexVersion({
       executable,
       cwd,
       env,
       timeoutMs: requestTimeoutMs,
       processRegistry: options.processRegistry,
+      ...(interactive
+        ? {
+            beforeSpawn: interactive.guard,
+            onOwnedProbe(stop) {
+              stopOwnedProbe = stop;
+            },
+          }
+        : {}),
     });
+    interactive?.guard();
     if (version.trim() !== "codex-cli 0.167.0")
       throw protocolError("unsupported_version", "not_submitted");
-    if (context) {
-      await writeFile(join(home, "config.toml"), context.config, {
-        flag: "wx",
-        mode: 0o600,
-      });
-      Object.assign(env, context.env);
+    if (context || interactive) {
+      await writeFile(
+        join(home, "config.toml"),
+        (interactive?.config ?? "") + (context?.config ?? ""),
+        {
+          flag: "wx",
+          mode: 0o600,
+        },
+      );
+      interactive?.guard();
+      if (context) Object.assign(env, context.env);
     }
     transport = new CodexStdio({
       executable,
@@ -580,6 +634,7 @@ export async function openCodexSession(options) {
       env,
       timeoutMs: requestTimeoutMs,
       processRegistry: options.processRegistry,
+      interactiveAuth: options.interactiveAuth,
       onNotification: notification,
       onFailure: fail,
       onBytes: (bytes) => {
@@ -590,6 +645,7 @@ export async function openCodexSession(options) {
         }
       },
     });
+    interactive?.guard();
     const initialized = await transport.request("initialize", {
       clientInfo: {
         name: "cingcing-owned",
@@ -598,6 +654,7 @@ export async function openCodexSession(options) {
       },
       capabilities: { experimentalApi: false, requestAttestation: false },
     });
+    interactive?.guard();
     if (
       !object(initialized) ||
       !string(initialized.userAgent) ||
@@ -607,6 +664,10 @@ export async function openCodexSession(options) {
     )
       throw protocolError("invalid_initialize");
     transport.notify("initialized");
+    if (interactive) {
+      await interactive.authenticate(transport, cwd);
+      interactive.guard();
+    }
     if (context)
       context.checkConfig(
         await transport.request("config/read", { cwd, includeLayers: false }),
@@ -619,6 +680,7 @@ export async function openCodexSession(options) {
       sandbox: "read-only",
       ephemeral: true,
     });
+    interactive?.guard();
     const thread = response?.thread;
     if (
       failure ||
@@ -627,6 +689,7 @@ export async function openCodexSession(options) {
       thread.cwd !== cwd ||
       response.cwd !== cwd ||
       response.model !== model ||
+      (interactive && response.modelProvider !== "openai") ||
       thread.model !== model ||
       thread.cliVersion !== "0.167.0" ||
       thread.forkedFromId !== null ||
@@ -671,10 +734,14 @@ export async function openCodexSession(options) {
           "unsupported_version",
           "version_probe_failed",
           "process_registry_failed",
-        ].includes(error.code)
+        ].includes(error.code) ||
+        (interactive &&
+          /^(AUTH_|GRANT_|CLOCK_|CLEANUP_)/.test(error.code ?? ""))
         ? error.code
         : "open_failed",
-      "not_submitted",
+      interactive && error.outcome === "outcome_unknown"
+        ? "outcome_unknown"
+        : "not_submitted",
     );
   }
   return {
@@ -687,6 +754,7 @@ export async function openCodexSession(options) {
     }),
     readTurn: () => structuredClone(state),
     readCapacity() {
+      interactive?.guard();
       const capacity = transport.readCapacity();
       return {
         ...capacity,
@@ -704,6 +772,7 @@ export async function openCodexSession(options) {
       };
     },
     subscribe(fn) {
+      interactive?.guard();
       if (typeof fn !== "function")
         throw protocolError("invalid_listener", "not_submitted");
       if (failure || closing)
@@ -712,6 +781,12 @@ export async function openCodexSession(options) {
       return () => listeners.delete(fn);
     },
     submit(items) {
+      try {
+        interactive?.guard();
+      } catch (error) {
+        void close().catch(() => {});
+        return Promise.reject(error);
+      }
       if (failure || closing)
         return Promise.reject(
           protocolError("session_unavailable", "not_submitted"),

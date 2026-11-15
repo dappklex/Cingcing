@@ -1,5 +1,20 @@
 // Private transport for one owned app-server process. No reconnect or replay.
 import { spawn } from "node:child_process";
+import { codexInteractiveStartup } from "./codex-interactive-auth.mjs";
+const NativePromise = Promise,
+  nativeThen = Promise.prototype.then,
+  nativeApply = Reflect.apply;
+const promiseSpecies = Object.freeze({ [Symbol.species]: NativePromise });
+function ownedDeferred() {
+  let resolve, reject;
+  const promise = new NativePromise((a, b) => {
+    resolve = a;
+    reject = b;
+  });
+  Object.defineProperty(promise, "constructor", { value: promiseSpecies });
+  nativeApply(nativeThen, promise, [() => {}, () => {}]);
+  return { promise, resolve, reject };
+}
 import {
   MAX_FRAME_BYTES,
   MAX_PROCESS_WIRE_BYTES,
@@ -73,9 +88,12 @@ export async function probeCodexVersion({
   env,
   timeoutMs,
   processRegistry,
+  beforeSpawn,
+  onOwnedProbe,
 }) {
   let child;
   try {
+    beforeSpawn?.();
     child = spawn(executable, ["--version"], {
       cwd,
       env,
@@ -85,8 +103,13 @@ export async function probeCodexVersion({
   } catch {
     throw protocolError("version_probe_failed", "not_submitted");
   }
+  let physicallyClosed = false,
+    stopping;
   const exited = new Promise((resolve) => {
-    child.once("close", (code, signal) => resolve({ code, signal }));
+    child.once("close", (code, signal) => {
+      physicallyClosed = true;
+      resolve({ code, signal });
+    });
   });
   let failed = false,
     failProbe;
@@ -111,17 +134,38 @@ export async function probeCodexVersion({
     stderrBytes += chunk.length;
     if (stderrBytes > 4096) failProbe();
   });
+  // Private A3 cancellation owns this SAME probe, before registry callbacks.
+  // A pending version request cannot be mistaken for an absent app-server.
+  const stopOwned = () => {
+    if (!stopping) {
+      const owned = ownedDeferred();
+      stopping = owned.promise;
+      if (physicallyClosed) owned.resolve();
+      else
+        nativeApply(nativeThen, stopChild(child, exited, processRegistry), [
+          owned.resolve,
+          owned.reject,
+        ]);
+    }
+    return stopping;
+  };
+  try {
+    if (onOwnedProbe && onOwnedProbe(stopOwned) !== undefined) throw Error();
+  } catch {
+    await stopOwned();
+    throw protocolError("process_registry_failed", "not_submitted");
+  }
   try {
     trackProcess(processRegistry, { role: "probe", child });
   } catch {
-    await stopChild(child, exited, processRegistry);
+    await stopOwned();
     throw protocolError("process_registry_failed", "not_submitted");
   }
   const timer = setTimeout(failProbe, timeoutMs);
   const result = await Promise.race([exited, failure]);
   clearTimeout(timer);
   if (failed || !result) {
-    await stopChild(child, exited, processRegistry);
+    await stopOwned();
     throw protocolError("version_probe_failed", "not_submitted");
   }
   if (result.code !== 0 || result.signal)
@@ -143,6 +187,10 @@ export class CodexStdio {
   #closing;
   #exited;
   #processRegistry;
+  #interactive;
+  #authListeners = new Set();
+  #incarnation = Object.freeze({});
+  #authPort;
   constructor({
     executable,
     cwd,
@@ -152,18 +200,28 @@ export class CodexStdio {
     onFailure,
     onBytes,
     processRegistry,
+    interactiveAuth,
   }) {
     this.#processRegistry = processRegistry;
     this.timeoutMs = timeoutMs;
     this.onNotification = onNotification;
     this.onFailure = onFailure;
     this.onBytes = onBytes;
-    this.#child = spawn(executable, ["app-server", "--listen", "stdio://"], {
-      cwd,
-      env,
-      shell: false,
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+    this.#interactive =
+      interactiveAuth === undefined
+        ? null
+        : codexInteractiveStartup(interactiveAuth);
+    this.#interactive?.guard();
+    this.#child = spawn(
+      executable,
+      this.#interactive?.argv ?? ["app-server", "--listen", "stdio://"],
+      {
+        cwd,
+        env,
+        shell: false,
+        stdio: ["pipe", "pipe", "pipe"],
+      },
+    );
     this.#exited = new Promise((resolve) => this.#child.once("close", resolve));
     this.#child.on("error", () => this.fail("process_error"));
     this.#child.on("exit", () => this.fail("process_exit"));
@@ -243,7 +301,12 @@ export class CodexStdio {
             });
             return this.fail("capability_unavailable");
           }
-          this.onNotification(value);
+          if (value.method.startsWith("account/") && this.#interactive) {
+            // Same original parsed frame and exact private transport incarnation.
+            // These events never enter the thread/turn reducer.
+            if (!this.#authListeners.size) throw Error();
+            for (const fn of this.#authListeners) fn(value, this.#incarnation);
+          } else this.onNotification(value);
         } else {
           const entry = this.#pending.get(value.id);
           if (
@@ -267,30 +330,67 @@ export class CodexStdio {
     const data = JSON.stringify(value) + "\n";
     if (Buffer.byteLength(data) > 256 * 1024)
       throw protocolError("input_budget", "not_submitted");
+    this.#interactive?.guard();
+    if (this.#failure || this.#closing)
+      throw this.#failure ?? protocolError("closed");
     this.#child.stdin.write(data, (error) => {
       if (error) this.fail("write_failed");
     });
   }
   request(method, params) {
-    if (this.#failure) return Promise.reject(this.#failure);
-    if (this.#pending.size >= 16)
-      return Promise.reject(protocolError("request_capacity", "not_submitted"));
-    return new Promise((resolve, reject) => {
-      const id = `cingcing-${++this.#id}`;
-      const timer = setTimeout(
-        () => this.fail("request_timeout"),
-        this.timeoutMs,
-      );
-      this.#pending.set(id, { resolve, reject, timer });
-      try {
-        this.#write({ id, method, params });
-      } catch (error) {
-        this.#pending.delete(id);
-        clearTimeout(timer);
-        reject(error);
-        this.fail("write_failed");
-      }
-    });
+    // Rejection ownership and protected species exist BEFORE any timer/write,
+    // callbacks or escape. JSON replies cannot contain callable then values.
+    const { promise, resolve, reject } = ownedDeferred();
+    if (this.#failure) {
+      reject(this.#failure);
+      return promise;
+    }
+    if (this.#pending.size >= 16) {
+      reject(protocolError("request_capacity", "not_submitted"));
+      return promise;
+    }
+    const id = `cingcing-${++this.#id}`;
+    const timer = setTimeout(
+      () => this.fail("request_timeout"),
+      this.timeoutMs,
+    );
+    this.#pending.set(id, { resolve, reject, timer });
+    try {
+      this.#write({ id, method, params });
+    } catch (error) {
+      this.#pending.delete(id);
+      clearTimeout(timer);
+      reject(error);
+      this.fail("write_failed");
+    }
+    return promise;
+  }
+  deviceAuthPort() {
+    if (!this.#interactive)
+      throw protocolError("capability_unavailable", "not_submitted");
+    return (this.#authPort ??= Object.freeze({
+      incarnation: this.#incarnation,
+      assertCurrent: (proof) => {
+        this.#interactive.guard();
+        if (proof !== this.#incarnation || this.#failure || this.#closing)
+          throw protocolError("session_unavailable");
+      },
+      subscribe: (fn) => {
+        if (
+          typeof fn !== "function" ||
+          this.#authListeners.size ||
+          this.#failure ||
+          this.#closing
+        )
+          throw protocolError("session_unavailable");
+        this.#authListeners.add(fn);
+        return () => {
+          this.#authListeners.delete(fn);
+        };
+      },
+      request: (method, params) => this.request(method, params),
+      close: () => this.close(),
+    }));
   }
   notify(method) {
     this.#write({ method });
@@ -316,9 +416,15 @@ export class CodexStdio {
     this.#child.kill("SIGTERM");
   }
   close() {
-    return (this.#closing ??= (async () => {
-      this.fail("closed");
-      await stopChild(this.#child, this.#exited, this.#processRegistry);
-    })());
+    if (!this.#closing) {
+      const source = ownedDeferred();
+      this.#closing = source.promise;
+      const job = (async () => {
+        this.fail("closed");
+        await stopChild(this.#child, this.#exited, this.#processRegistry);
+      })();
+      nativeApply(nativeThen, job, [source.resolve, source.reject]);
+    }
+    return this.#closing;
   }
 }
