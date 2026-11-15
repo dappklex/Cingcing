@@ -26,8 +26,23 @@ const fields = [
   "chatTargets",
   "defaultTarget",
 ];
-const signature = (p) =>
-  JSON.stringify(fields.map((key) => [key, p[key] ?? null]));
+// INTERNAL Core/relay projection. One field table, including the effective
+// per-project deny bit, rather than the whole global tombstone collection.
+export const managedProjectBlocked = (state, projectId) =>
+  state.managedAuthorityFence?.allBlocked === true ||
+  state.managedAuthorityFence?.blockedProjectIds.includes(projectId) === true;
+const signature = (p, state) =>
+  JSON.stringify([
+    fields.map((key) => [key, p[key] ?? null]),
+    managedProjectBlocked(state, p.id),
+  ]);
+export function managedAuthorityChanges(before, after) {
+  const a = new Map(before.projects.map((p) => [p.id, signature(p, before)]));
+  const b = new Map(after.projects.map((p) => [p.id, signature(p, after)]));
+  return [...new Set([...a.keys(), ...b.keys()])].filter(
+    (id) => a.get(id) !== b.get(id),
+  );
+}
 const changed = () =>
   Object.assign(new Error("授权或来源已变化，请重新检查。"), {
     code: "AUTHORITY_CHANGED",
@@ -39,16 +54,18 @@ export function createAuthorityTracker(store) {
   const state = { current, proofs, closed: false, broken: false };
   const observe = () => {
     try {
-      const projects = store.snapshot().projects;
+      const snapshot = store.snapshot(),
+        projects = snapshot.projects;
       const ids = new Set(projects.map((p) => p.id));
       for (const id of current.keys()) if (!ids.has(id)) current.delete(id);
       for (const p of projects) {
-        const next = signature(p);
+        const next = signature(p, snapshot);
         if (current.get(p.id)?.signature !== next)
           current.set(p.id, {
             signature: next,
             epoch: Symbol(),
-            active: p.status === "active",
+            active:
+              p.status === "active" && !managedProjectBlocked(snapshot, p.id),
           });
       }
     } catch {
@@ -63,7 +80,7 @@ export function createAuthorityTracker(store) {
       if (
         state.closed ||
         state.broken ||
-        !current.has(projectId) ||
+        !current.get(projectId)?.active ||
         store.snapshot().projects.find((p) => p.id === projectId)?.status !==
           "active"
       )
@@ -75,16 +92,17 @@ export function createAuthorityTracker(store) {
     assertCurrent(proof) {
       const saved =
         proof && typeof proof === "object" ? proofs.get(proof) : null;
+      const snapshot = store.snapshot();
       const p =
-        saved &&
-        store.snapshot().projects.find((p) => p.id === saved.projectId);
+        saved && snapshot.projects.find((p) => p.id === saved.projectId);
       if (
         state.closed ||
         state.broken ||
         !p ||
         p.status !== "active" ||
+        managedProjectBlocked(snapshot, p.id) ||
         current.get(saved.projectId)?.epoch !== saved.epoch ||
-        current.get(saved.projectId)?.signature !== signature(p)
+        current.get(saved.projectId)?.signature !== signature(p, snapshot)
       )
         throw changed();
       return p;

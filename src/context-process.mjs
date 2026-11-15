@@ -6,8 +6,19 @@ import {
   validateControl,
   publicControlError,
   controlError,
+  AUTHORITY_CHANNEL,
+  validateAuthorityFrame,
 } from "./context-protocol.mjs";
 
+const authorityServices = new WeakMap();
+const capturedThen = Promise.prototype.then;
+// Only a service actually constructed here can supply this private fixed port.
+// It exposes no raw postMessage, executable/factory override or public action.
+export function claimContextAuthorityService(service) {
+  const port = authorityServices.get(service);
+  if (!port) throw controlError();
+  return port;
+}
 // After attempting send, absent trustworthy receipt is never retry permission.
 const transportError = (message, outcome = "outcome_unknown") =>
   Object.assign(new Error(message), {
@@ -30,7 +41,27 @@ export async function startContextProcess({
       env: { PATH: process.env.PATH ?? "", LANG: "C.UTF-8" },
     },
   );
-  const pending = new Map();
+  const pending = new Map(),
+    authorityPending = new Map();
+  const post = child.send.bind(child);
+  let bootId,
+    childClosed = false,
+    closeAcknowledged = false,
+    finishPhysical;
+  const physical = new Promise((resolve) => {
+    finishPhysical = resolve;
+  });
+  Object.defineProperty(physical, "constructor", {
+    value: Object.freeze({ [Symbol.species]: Promise }),
+  });
+  Reflect.apply(capturedThen, physical, [() => {}, () => {}]);
+  const physicalCheck = () => {
+    if (childClosed && closeAcknowledged) finishPhysical();
+  };
+  child.once("close", () => {
+    childClosed = true;
+    physicalCheck();
+  });
   let stopped = false;
   function terminate() {
     if (!child.pid || child.exitCode !== null || child.signalCode !== null)
@@ -54,6 +85,13 @@ export async function startContextProcess({
   }
   const fail = () => {
     stopped = true;
+    for (const p of authorityPending.values()) {
+      clearTimeout(p.timer);
+      p.decide(false);
+    }
+    // Unknown originals remain retained separately from the bounded decision.
+    // Only actual acknowledged close + ChildProcess close releases physical.
+
     for (const { reject, timer } of pending.values()) {
       clearTimeout(timer);
       reject(
@@ -68,6 +106,24 @@ export async function startContextProcess({
   child.on("exit", fail);
   child.on("disconnect", fail);
   child.on("message", (message) => {
+    if (message?.channel === AUTHORITY_CHANNEL) {
+      const p = authorityPending.get(message.nonce);
+      if (!p) return;
+      if (
+        Object.getPrototypeOf(message) !== Object.prototype ||
+        Object.keys(message).length !== 7 ||
+        message.bootId !== bootId ||
+        message.attachmentId !== p.frame.attachmentId ||
+        message.action !== p.frame.action ||
+        message.digest !== p.digest ||
+        message.ok !== true
+      )
+        return;
+      clearTimeout(p.timer);
+      authorityPending.delete(message.nonce);
+      p.decide(performance.now() < p.deadline);
+      return;
+    }
     const item = pending.get(message?.id);
     if (!item) return;
     pending.delete(message.id);
@@ -129,7 +185,7 @@ export async function startContextProcess({
         }
       };
       try {
-        child.send({ id, action, args }, (error) => {
+        post({ id, action, args }, (error) => {
           if (error) sendFailed();
         });
       } catch {
@@ -139,24 +195,104 @@ export async function startContextProcess({
   }
   let endpoint;
   try {
-    ({ endpoint } = await control("init", { databasePath }));
+    ({ endpoint, bootId } = await control("init", { databasePath }));
   } catch (error) {
     await terminate();
     throw error;
   }
   let closing;
-  return {
+  const service = {
     pid: child.pid,
     endpoint,
     control,
     close() {
       return (closing ??= (async () => {
         try {
-          if (!stopped) await control("close");
+          if (!stopped) {
+            const receipt = await control("close");
+            closeAcknowledged =
+              receipt === true ||
+              (receipt &&
+                Object.getPrototypeOf(receipt) === Object.prototype &&
+                Object.keys(receipt).length === 1 &&
+                receipt.state === "stopped");
+            physicalCheck();
+          }
         } finally {
           await terminate();
         }
       })());
     },
   };
+  function request(frame, digest, guard, startedAt = performance.now()) {
+    validateAuthorityFrame(frame);
+    if (
+      frame.bootId !== bootId ||
+      stopped ||
+      closing ||
+      !child.connected ||
+      authorityPending.size >= 128
+    )
+      return Promise.resolve(false);
+    if (!Number.isFinite(startedAt) || startedAt > performance.now())
+      return Promise.resolve(false);
+    const deadline = startedAt + 5000;
+    return new Promise((resolve) => {
+      let decided = false;
+      const decide = (value) => {
+        if (!decided) {
+          decided = true;
+          resolve(value);
+        }
+      };
+      const timer = setTimeout(
+        () => decide(false),
+        Math.max(0, deadline - performance.now()),
+      );
+      authorityPending.set(frame.nonce, {
+        frame,
+        digest,
+        decide,
+        timer,
+        deadline,
+      });
+      try {
+        // Guard reentry cannot change the captured canonical frame or post.
+        // No property read/callback/await between the liveness recheck and post.
+        if (guard() !== undefined) throw controlError();
+        if (
+          stopped ||
+          closing ||
+          !child.connected ||
+          performance.now() >= deadline
+        )
+          throw controlError();
+        post(frame, (error) => {
+          if (error) {
+            clearTimeout(timer);
+            decide(false);
+          }
+        });
+      } catch {
+        clearTimeout(timer);
+        decide(false);
+      }
+    });
+  }
+  authorityServices.set(
+    service,
+    Object.freeze({
+      bootId,
+      physical,
+      request,
+      isCurrent: () =>
+        !stopped && !closing && child.connected && typeof bootId === "string",
+      stop: () =>
+        service.close().then(() => {
+          if (!closeAcknowledged)
+            throw transportError("Context cleanup unconfirmed");
+        }),
+    }),
+  );
+  return service;
 }
