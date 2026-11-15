@@ -1634,3 +1634,34 @@ test("an open that never resolves remains orphaned without blocking expiry shutd
     null,
   );
 });
+test("controller forwards the complete C1 sendTarget unchanged into atomic admission", async (t) => {
+  const f = await fixture(t),
+    e = await f.enroll(),
+    waiting = f.nextSubmit();
+  const sendTarget = {
+    approvalId: "approval",
+    approvalRevision: 1,
+    appId: "app",
+    brand: "feishu",
+    externalChatId: "chat",
+    chatType: "group",
+    targetId: "owner",
+    bindingRevision: 0,
+  };
+  const d = await f.ctl.dispatch({ ...f.input(e.enrollmentId), sendTarget });
+  await waiting;
+  assert.deepEqual(
+    f.admin.getDispatch({ dispatchId: d.dispatchId }).sendTarget,
+    sendTarget,
+  );
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_send_targets").get().n,
+    1,
+  );
+  f.emit({ status: "accepted", turnId: "fixture-turn" });
+  f.emit({
+    status: "completed",
+    turnId: "fixture-turn",
+    text: "fixture result",
+  });
+});

@@ -28,6 +28,10 @@ const codes = new Set([
   "enrollment_conflict",
   "provider_unavailable",
   "empty_result",
+  "activation_claimed",
+  "activation_unconfirmed",
+  "activation_nonfresh",
+  "dispatch_budget",
 ]);
 const error = (code, outcome = "not_submitted") =>
   Object.assign(new Error(`Managed controller: ${code}`), { code, outcome });
@@ -644,6 +648,7 @@ export function createManagedConversationExecutor(options) {
         "body",
         "references",
         "target",
+        "sendTarget",
       ]);
       const e = enrollment(input.enrollmentId);
       authorize(e, input);
