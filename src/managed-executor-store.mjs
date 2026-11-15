@@ -6,7 +6,7 @@ import {
 // assertions, not authentication or proof of physical stop. No execution here.
 // Reservations serialize one SQLite database only; cross-DB exclusion remains a
 // live deployment gate requiring a shared reservation authority.
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import { realpathSync, statSync } from "node:fs";
@@ -61,6 +61,7 @@ function workspace(v) {
   }
 }
 const json = JSON.stringify;
+const inputDigest = (value) => createHash("sha256").update(value).digest("hex");
 // Process-local deny-only claims, shared by genuine handles to the same file.
 // Not a host lease or restored auth. Canonical service ownership remains required.
 const databaseIdentities = new WeakMap(),
@@ -378,7 +379,13 @@ export class ManagedExecutorStore {
       namespace.scopes.size >= 64
     )
       fail("activation_unconfirmed");
-    const record = { request: r, namespace, used: false, enrollment: null };
+    const record = {
+      request: r,
+      namespace,
+      used: false,
+      enrollment: null,
+      sources: new Map(),
+    };
     // A failed inspection retains the deny fence. It never revives legacy input.
     namespace.scopes.set(key, record);
     const snapshot = this.#tx(() => this.#freshness(r));
@@ -508,6 +515,102 @@ export class ManagedExecutorStore {
     if (!record?.enrollment) fail("activation_unconfirmed");
     return this.#admit(a, record, check);
   }
+  // READ ONLY. A retained intent + current original association is mandatory;
+  // neither null nor the three canonical IDs issues admission/submission.
+  lookupPilotDispatch(a, association, check) {
+    const pilot = this.#inspections.get(association);
+    if (!pilot?.enrollment) fail("activation_unconfirmed");
+    shape(a, ["sourceKey"]);
+    const sourceKey = id(a.sourceKey),
+      intent = pilot.sources.get(sourceKey);
+    if (!intent) fail("activation_unconfirmed");
+    if (this.#db.isTransaction !== false) fail("activation_unconfirmed");
+    currentCheck(check);
+    if (this.#db.isTransaction !== false) fail("activation_unconfirmed");
+    const r = pilot.request;
+    if (
+      pilot.namespace.broken ||
+      pilot.namespace.scopes.get(audienceKey(r.scope)) !== pilot
+    )
+      fail("activation_unconfirmed");
+    // One SQLite read snapshot, no transaction/write/admit/COUNT or provider.
+    const row = this.#db
+      .prepare(
+        `SELECT e.id enrollment,e.owner,e.approval,e.authorization_version,e.workspace,e.profile,
+      c.id conversation,c.project,c.channel,c.agent,life.state lifecycle,
+      d.id dispatch,d.input_json,d.message,d.task,d.source_key dispatch_source,
+      m.id canonical_message,m.conversation message_conversation,m.project message_project,m.channel message_channel,m.agent message_agent,m.actor,m.body,m.source_key message_source,
+      t.id canonical_task,t.message task_message,rt.target_json router_target,st.target_json send_target,st.target_digest
+      FROM managed_enrollments e JOIN conversations c ON c.id=e.conversation
+      LEFT JOIN managed_enrollment_lifecycle life ON life.enrollment=e.id
+      LEFT JOIN managed_dispatches d ON d.enrollment=e.id AND d.source_key=?
+      LEFT JOIN messages m ON m.id=d.message LEFT JOIN tasks t ON t.id=d.task
+      LEFT JOIN managed_dispatch_targets rt ON rt.dispatch=d.id LEFT JOIN managed_send_targets st ON st.dispatch=d.id
+      WHERE e.id=?`,
+      )
+      .get(sourceKey, pilot.enrollment.enrollmentId);
+    if (
+      !row ||
+      row.owner !== this.#owner ||
+      row.approval !== r.approvalId ||
+      row.authorization_version !== r.authorizationVersion ||
+      row.workspace !== r.workspacePath ||
+      row.profile !== r.providerProfileId ||
+      row.conversation !== pilot.enrollment.conversationId ||
+      !isDeepStrictEqual(
+        { projectId: row.project, channelId: row.channel, agentId: row.agent },
+        r.scope,
+      )
+    )
+      fail("activation_unconfirmed");
+    if (row.lifecycle)
+      fail(
+        row.lifecycle === "revoked"
+          ? "authorization_revoked"
+          : "enrollment_disabled",
+      );
+    if (row.dispatch === null) return null;
+    const original = JSON.parse(intent.snapshot);
+    const expectedTarget = {
+      version: 1,
+      projectId: r.scope.projectId,
+      channelId: r.scope.channelId,
+      agentId: r.scope.agentId,
+      conversationId: row.conversation,
+      ownerId: r.target.ownerId,
+      endpointId: r.target.endpointId,
+      actorId: r.actorId,
+      sourceKey,
+      authorizationVersion: r.authorizationVersion,
+      ...r.sendTarget,
+    };
+    const targetJSON = json(expectedTarget),
+      targetDigest = inputDigest(targetJSON);
+    if (
+      row.input_json !== intent.snapshot ||
+      inputDigest(row.input_json) !== intent.digest ||
+      row.dispatch_source !== sourceKey ||
+      row.canonical_message !== row.message ||
+      row.message_conversation !== row.conversation ||
+      row.message_project !== r.scope.projectId ||
+      row.message_channel !== r.scope.channelId ||
+      row.message_agent !== r.scope.agentId ||
+      row.actor !== original.actorId ||
+      row.body !== original.body ||
+      row.message_source !== sourceKey ||
+      row.canonical_task !== row.task ||
+      row.task_message !== row.message ||
+      row.router_target !== json(original.target) ||
+      row.send_target !== targetJSON ||
+      row.target_digest !== targetDigest
+    )
+      fail("admission_conflict");
+    return Object.freeze({
+      dispatchId: id(row.dispatch),
+      messageId: id(row.message),
+      taskId: id(row.task),
+    });
+  }
   #admit(a, pilot, check) {
     shape(a, [
       "enrollmentId",
@@ -607,6 +710,17 @@ export class ManagedExecutorStore {
       }
       if (e.authorization_version !== captured.authorizationVersion)
         fail("authorization_changed");
+      if (pilot) {
+        const old = pilot.sources.get(captured.sourceKey);
+        if (old && old.snapshot !== snapshot) fail("admission_conflict");
+        if (!old) {
+          if (pilot.sources.size >= 2) fail("dispatch_budget");
+          pilot.sources.set(
+            captured.sourceKey,
+            Object.freeze({ snapshot, digest: inputDigest(snapshot) }),
+          );
+        }
+      }
       const old = this.#db
         .prepare(
           "SELECT * FROM managed_dispatches WHERE enrollment=? AND source_key=?",

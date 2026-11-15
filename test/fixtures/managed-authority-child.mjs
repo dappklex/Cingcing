@@ -24,7 +24,8 @@ if (process.argv[2] === "provider") {
 } else {
   const bootId = randomUUID(),
     scope = { projectId: "p", channelId: "private:chat", agentId: "owner" };
-  let holdRoute = false,
+  let holdDispatchRoute = false,
+    holdRoute = false,
     completeTurn,
     holdAck = false,
     holdAttach = false,
@@ -74,6 +75,21 @@ if (process.argv[2] === "provider") {
   };
   process.on("message", (m) => {
     if (m?.fixtureId) {
+      if (m.op === "holdDispatchRoute") holdDispatchRoute = true;
+      if (m.op === "loseDispatchReply") {
+        holdDispatchRoute = false;
+        for (let i = routeQueued.length - 1; i >= 0; i--)
+          if (routeQueued[i].action === "dispatch") {
+            const { result, ...header } = routeQueued.splice(i, 1)[0];
+            post({
+              ...header,
+              error: {
+                code: "context_control_failed",
+                outcome: "outcome_unknown",
+              },
+            });
+          }
+      }
       if (m.op === "holdRoute") holdRoute = true;
       if (m.op === "complete") completeTurn?.();
       if (m.op === "releaseRoute") {
@@ -155,7 +171,8 @@ if (process.argv[2] === "provider") {
       const reply = (value) => {
         const packet = { ...head, ...value };
         validateManagedRouteReply(packet);
-        if (holdRoute) routeQueued.push(packet);
+        if (holdRoute || (holdDispatchRoute && packet.action === "dispatch"))
+          routeQueued.push(packet);
         else post(packet);
       };
       void Promise.resolve()

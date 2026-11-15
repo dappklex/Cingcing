@@ -665,3 +665,65 @@ test("private fork control expired activation retains fence and cannot renew thr
     0,
   );
 });
+test("private fork readonly lookup returns only original IDs for already retained source and refuses retirement", async (t) => {
+  const f = fixture(t),
+    attached = f.frame("attach");
+  f.control.authorityFrame(attached);
+  await f.control.managedRouteFrame(privateRouteFrame(f, attached));
+  await f.control.managedRouteFrame(privateRouteFrame(f, attached, "enroll"));
+  const d = await f.control.managedRouteFrame(
+    privateRouteFrame(f, attached, "dispatch", currentSource()),
+  );
+  const found = await f.control.managedRouteFrame(
+    privateRouteFrame(f, attached, "lookup", { sourceKey: "source" }),
+  );
+  assert.deepEqual(found, {
+    dispatchId: d.dispatchId,
+    messageId: d.messageId,
+    taskId: d.taskId,
+  });
+  await assert.rejects(
+    async () =>
+      f.control.managedRouteFrame(
+        privateRouteFrame(f, attached, "lookup", { sourceKey: "unretained" }),
+      ),
+    (e) => e.code === "activation_unconfirmed",
+  );
+  await assert.rejects(f.control.handle("lookupPilotDispatch", {}));
+  f.control.authorityFrame(f.frame("retire"));
+  await assert.rejects(
+    async () =>
+      f.control.managedRouteFrame(
+        privateRouteFrame(f, attached, "lookup", { sourceKey: "source" }),
+      ),
+    (e) => e.code === "authorization_revoked",
+  );
+});
+test("private fork readonly null after rollback cannot restore the rejected dispatch or generic lane", async (t) => {
+  const f = fixture(t),
+    attached = f.frame("attach"),
+    sql = privateRouteSql(t, f);
+  f.control.authorityFrame(attached);
+  await f.control.managedRouteFrame(privateRouteFrame(f, attached));
+  await f.control.managedRouteFrame(privateRouteFrame(f, attached, "enroll"));
+  sql.exec(
+    "CREATE TRIGGER fail_lookup_rpc BEFORE INSERT ON managed_dispatch_targets BEGIN SELECT RAISE(ABORT,'fixture'); END",
+  );
+  const frame = privateRouteFrame(f, attached, "dispatch", currentSource());
+  await assert.rejects(
+    f.control.managedRouteFrame(frame),
+    (e) => e.code === "store_unavailable",
+  );
+  sql.exec("DROP TRIGGER fail_lookup_rpc");
+  assert.equal(
+    await f.control.managedRouteFrame(
+      privateRouteFrame(f, attached, "lookup", { sourceKey: "source" }),
+    ),
+    null,
+  );
+  await assert.rejects(
+    f.control.managedRouteFrame({ ...frame, nonce: randomUUID() }),
+    (e) => e.code === "store_unavailable",
+  );
+  assert.equal(sql.prepare("SELECT count(*) n FROM messages").get().n, 0);
+});

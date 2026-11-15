@@ -574,6 +574,16 @@ export async function startContextProcess({
       managedSend(p);
       return p.packet;
     },
+    lookupPilotDispatch(association, sourceKey) {
+      const r = managedAssociations.get(association),
+        source = r?.sources.get(sourceKey);
+      if (!r?.enrolled || !source) throw controlError("activation_unconfirmed");
+      if (source.lookupPacket) return source.lookupPacket;
+      const p = managedFlight(r, "lookup", { sourceKey });
+      source.lookupPacket = p.packet;
+      managedSend(p);
+      return p.packet;
+    },
   };
   for (const fn of Object.values(managedPort)) Object.freeze(fn);
   managedRouteServices.set(service, Object.freeze(managedPort));
