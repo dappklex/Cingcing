@@ -1,0 +1,392 @@
+{
+  "version": 1,
+  "scope": "png_task1a_static_only",
+  "upstreams": {
+    "libpng": {
+      "repository": "pnggroup/libpng",
+      "version": "1.6.59",
+      "commit": "cd952f49f95bb27154ae77dbb103032d95f6e580",
+      "archiveURL": "https://codeload.github.com/pnggroup/libpng/tar.gz/cd952f49f95bb27154ae77dbb103032d95f6e580",
+      "archiveSha256": "ef1bccad2b2a58eb3c09e06ffe3b72b8604abda8b5011e4c4bb5391989040f26",
+      "archiveBytes": 1601579,
+      "archiveMemberCount": 674,
+      "boundedArchivePlusRegularBytes": 7968228,
+      "units": [
+        "native/png/vendor/libpng/png.c",
+        "native/png/vendor/libpng/pngerror.c",
+        "native/png/vendor/libpng/pngget.c",
+        "native/png/vendor/libpng/pngmem.c",
+        "native/png/vendor/libpng/pngread.c",
+        "native/png/vendor/libpng/pngrio.c",
+        "native/png/vendor/libpng/pngrtran.c",
+        "native/png/vendor/libpng/pngrutil.c",
+        "native/png/vendor/libpng/pngset.c",
+        "native/png/vendor/libpng/pngtrans.c",
+        "native/png/vendor/libpng/pngwrite.c",
+        "native/png/vendor/libpng/pngwio.c",
+        "native/png/vendor/libpng/pngwtran.c",
+        "native/png/vendor/libpng/pngwutil.c"
+      ],
+      "selected": [
+        "png.c",
+        "pngerror.c",
+        "pngget.c",
+        "pngmem.c",
+        "pngread.c",
+        "pngrio.c",
+        "pngrtran.c",
+        "pngrutil.c",
+        "pngset.c",
+        "pngtrans.c",
+        "pngwrite.c",
+        "pngwio.c",
+        "pngwtran.c",
+        "pngwutil.c",
+        "png.h",
+        "pngconf.h",
+        "pngpriv.h",
+        "pngstruct.h",
+        "pnginfo.h",
+        "pngdebug.h",
+        "LICENSE"
+      ],
+      "advisoryLookup": {
+        "date": "2026-11-15",
+        "url": "https://api.github.com/repos/pnggroup/libpng/security-advisories?per_page=100",
+        "bytes": 122723,
+        "sha256": "e3f35577e8f43b634e27263b7755b5aa3c3e1622c87c0e1e92ccea2901ea491d",
+        "count": 13
+      }
+    },
+    "zlib": {
+      "repository": "madler/zlib",
+      "version": "1.4",
+      "commit": "99623ef7097352da7993ba614161fd6a311e046e",
+      "archiveURL": "https://codeload.github.com/madler/zlib/tar.gz/99623ef7097352da7993ba614161fd6a311e046e",
+      "archiveSha256": "f0d590dd90243a12f551ee13359bf6c634249c55b316fa2b7dbecabe7ae9a904",
+      "archiveBytes": 1569285,
+      "archiveMemberCount": 310,
+      "boundedArchivePlusRegularBytes": 5211196,
+      "units": [
+        "native/png/vendor/zlib/adler32.c",
+        "native/png/vendor/zlib/crc32.c",
+        "native/png/vendor/zlib/deflate.c",
+        "native/png/vendor/zlib/inflate.c",
+        "native/png/vendor/zlib/inffast.c",
+        "native/png/vendor/zlib/inftrees.c",
+        "native/png/vendor/zlib/trees.c",
+        "native/png/vendor/zlib/zutil.c"
+      ],
+      "selected": [
+        "adler32.c",
+        "crc32.c",
+        "deflate.c",
+        "inflate.c",
+        "inffast.c",
+        "inftrees.c",
+        "trees.c",
+        "zutil.c",
+        "zlib.h",
+        "zconf.h",
+        "zutil.h",
+        "deflate.h",
+        "inflate.h",
+        "inftrees.h",
+        "inffast.h",
+        "trees.h",
+        "crc32.h",
+        "inffixed.h",
+        "LICENSE"
+      ],
+      "advisoryLookup": {
+        "date": "2026-11-15",
+        "url": "https://api.github.com/repos/madler/zlib/security-advisories?per_page=100",
+        "bytes": 2,
+        "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+        "count": 0
+      }
+    }
+  },
+  "files": {
+    "native/png/vendor/libpng/LICENSE": {
+      "sha256": "bdb0a645ea18c60507d0368379b1ac5474b92255fcc2d115e07486a7672ba526",
+      "bytes": 5345,
+      "upstream": "libpng",
+      "original": "LICENSE",
+      "licenseFile": "native/png/vendor/libpng/LICENSE"
+    },
+    "native/png/vendor/libpng/png.c": {
+      "sha256": "741727b68e19a187bea802c64aea509fa64c78b09fecf4f19822a6a31c324159",
+      "bytes": 135428,
+      "upstream": "libpng",
+      "original": "png.c",
+      "licenseFile": "native/png/vendor/libpng/LICENSE"
+    },
+    "native/png/vendor/libpng/png.h": {
+      "sha256": "5758258cb691e429bafbf16057210e2d9bfa2c33b6c4636a6db562480f39b273",
+      "bytes": 148529,
+      "upstream": "libpng",
+      "original": "png.h",
+      "licenseFile": "native/png/vendor/libpng/LICENSE"
+    },
+    "native/png/vendor/libpng/pngconf.h": {
+      "sha256": "3f1d9e8b05ec5165b65744f99af0ef3d0d10d77d6866551715b80ac884a0bf47",
+      "bytes": 22673,
+      "upstream": "libpng",
+      "original": "pngconf.h",
+      "licenseFile": "native/png/vendor/libpng/LICENSE"
+    },
+    "native/png/vendor/libpng/pngdebug.h": {
+      "sha256": "923e849bded3f15a74fa943ed87b423d88ba5699feeed214872fea09997c44fc",
+      "bytes": 5342,
+      "upstream": "libpng",
+      "original": "pngdebug.h",
+      "licenseFile": "native/png/vendor/libpng/LICENSE"
+    },
+    "native/png/vendor/libpng/pngerror.c": {
+      "sha256": "6e8f475172d8c1e34982f4fa4130042110d5591dccdf95723345c2a7e5c7f761",
+      "bytes": 26366,
+      "upstream": "libpng",
+      "original": "pngerror.c",
+      "licenseFile": "native/png/vendor/libpng/LICENSE"
+    },
+    "native/png/vendor/libpng/pngget.c": {
+      "sha256": "3098a692f096c58b9c0f039fbfd38c29b0a86c464a498a9c775c22698a2bec95",
+      "bytes": 37561,
+      "upstream": "libpng",
+      "original": "pngget.c",
+      "licenseFile": "native/png/vendor/libpng/LICENSE"
+    },
+    "native/png/vendor/libpng/pnginfo.h": {
+      "sha256": "95fd19c965b86c6f279e426b9ee42c62e83af41a372b51fe8feb52a3427cb44d",
+      "bytes": 10964,
+      "upstream": "libpng",
+      "original": "pnginfo.h",
+      "licenseFile": "native/png/vendor/libpng/LICENSE"
+    },
+    "native/png/vendor/libpng/pngmem.c": {
+      "sha256": "2dcf91e5f7d4aaa11c53cdac246223f405e5cc3e1c7ccccb7a40650c41465b56",
+      "bytes": 8574,
+      "upstream": "libpng",
+      "original": "pngmem.c",
+      "licenseFile": "native/png/vendor/libpng/LICENSE"
+    },
+    "native/png/vendor/libpng/pngpriv.h": {
+      "sha256": "44f9ecf9664767ec55632f900bb6d59f81b63d24f0039258813695ef428f7c48",
+      "bytes": 94057,
+      "upstream": "libpng",
+      "original": "pngpriv.h",
+      "licenseFile": "native/png/vendor/libpng/LICENSE"
+    },
+    "native/png/vendor/libpng/pngread.c": {
+      "sha256": "8ff4bfc0218fb9f712ab5940baeb546b3bbf64abce4038572944716d5520fec8",
+      "bytes": 143487,
+      "upstream": "libpng",
+      "original": "pngread.c",
+      "licenseFile": "native/png/vendor/libpng/LICENSE"
+    },
+    "native/png/vendor/libpng/pngrio.c": {
+      "sha256": "3c710643f274fd2b4aa2bc154c9dc53a512edae773dda1434f205fb005f2e93e",
+      "bytes": 3898,
+      "upstream": "libpng",
+      "original": "pngrio.c",
+      "licenseFile": "native/png/vendor/libpng/LICENSE"
+    },
+    "native/png/vendor/libpng/pngrtran.c": {
+      "sha256": "0e3737046eb1523480e74ac1235ac8f2df541ca9e7f43c92431b1f0c8c8379d9",
+      "bytes": 172621,
+      "upstream": "libpng",
+      "original": "pngrtran.c",
+      "licenseFile": "native/png/vendor/libpng/LICENSE"
+    },
+    "native/png/vendor/libpng/pngrutil.c": {
+      "sha256": "a1d62bc61c118b225c60549ea8de3065ae84642af56dd3776bf4692fb0f6aa5e",
+      "bytes": 152477,
+      "upstream": "libpng",
+      "original": "pngrutil.c",
+      "licenseFile": "native/png/vendor/libpng/LICENSE"
+    },
+    "native/png/vendor/libpng/pngset.c": {
+      "sha256": "36153f08f34be63ca572d51dda7e0dcc534d4eca264f45041ceae6e83138fc9b",
+      "bytes": 60449,
+      "upstream": "libpng",
+      "original": "pngset.c",
+      "licenseFile": "native/png/vendor/libpng/LICENSE"
+    },
+    "native/png/vendor/libpng/pngstruct.h": {
+      "sha256": "46b48213ed1691ddb989cfa7844a272e13fe7a7eb67a97037ca96d76b242bac4",
+      "bytes": 19190,
+      "upstream": "libpng",
+      "original": "pngstruct.h",
+      "licenseFile": "native/png/vendor/libpng/LICENSE"
+    },
+    "native/png/vendor/libpng/pngtrans.c": {
+      "sha256": "38aa34b51567a06428b15be16c5819e6f2ae0d3bfce4e1f777ae6242f74eb6d4",
+      "bytes": 26220,
+      "upstream": "libpng",
+      "original": "pngtrans.c",
+      "licenseFile": "native/png/vendor/libpng/LICENSE"
+    },
+    "native/png/vendor/libpng/pngwio.c": {
+      "sha256": "a25def3351807ed3f2e12a02a7801d4208f0033516185f4ad524d804d2f00ce3",
+      "bytes": 5588,
+      "upstream": "libpng",
+      "original": "pngwio.c",
+      "licenseFile": "native/png/vendor/libpng/LICENSE"
+    },
+    "native/png/vendor/libpng/pngwrite.c": {
+      "sha256": "85533196464e11d7ee4602fc19c887bd3923636cff7c44c8c0dab97624a17797",
+      "bytes": 78819,
+      "upstream": "libpng",
+      "original": "pngwrite.c",
+      "licenseFile": "native/png/vendor/libpng/LICENSE"
+    },
+    "native/png/vendor/libpng/pngwtran.c": {
+      "sha256": "6355098f20b9058ab607cebd01f3130c61ac858dceb339c3a7d83407c1067b94",
+      "bytes": 15336,
+      "upstream": "libpng",
+      "original": "pngwtran.c",
+      "licenseFile": "native/png/vendor/libpng/LICENSE"
+    },
+    "native/png/vendor/libpng/pngwutil.c": {
+      "sha256": "a6e725ce8439edadea1e1f5092c4bcbf101d0a63cff0906271af6aceef89dfd3",
+      "bytes": 80258,
+      "upstream": "libpng",
+      "original": "pngwutil.c",
+      "licenseFile": "native/png/vendor/libpng/LICENSE"
+    },
+    "native/png/vendor/zlib/LICENSE": {
+      "sha256": "e32ff4e00d9d94930537635291da39e7e612703334bf6fde8c7f1686fe8a45a2",
+      "bytes": 1002,
+      "upstream": "zlib",
+      "original": "LICENSE",
+      "licenseFile": "native/png/vendor/zlib/LICENSE"
+    },
+    "native/png/vendor/zlib/adler32.c": {
+      "sha256": "9cd1443a24ff2a3053961695bd432035c58347386a420d3388232376ebabe211",
+      "bytes": 4964,
+      "upstream": "zlib",
+      "original": "adler32.c",
+      "licenseFile": "native/png/vendor/zlib/LICENSE"
+    },
+    "native/png/vendor/zlib/crc32.c": {
+      "sha256": "dd941a0a499a27517e3be0624c2e0dc683f0591bf29dd1ed54e65443cb19beb6",
+      "bytes": 29744,
+      "upstream": "zlib",
+      "original": "crc32.c",
+      "licenseFile": "native/png/vendor/zlib/LICENSE"
+    },
+    "native/png/vendor/zlib/crc32.h": {
+      "sha256": "9a2223575183ac2ee8a247f20bf3ac066e8bd0140369556bdbdffc777435749e",
+      "bytes": 591749,
+      "upstream": "zlib",
+      "original": "crc32.h",
+      "licenseFile": "native/png/vendor/zlib/LICENSE"
+    },
+    "native/png/vendor/zlib/deflate.c": {
+      "sha256": "f1d7780041bb7821cd6ddb3b95ae033b5e3b83cdb67c708973245932e42a316d",
+      "bytes": 84518,
+      "upstream": "zlib",
+      "original": "deflate.c",
+      "licenseFile": "native/png/vendor/zlib/LICENSE"
+    },
+    "native/png/vendor/zlib/deflate.h": {
+      "sha256": "21f4ea0973dab272fb26e93305ccf8628c8dc07e6c5df09a9861825b1920ba5d",
+      "bytes": 14213,
+      "upstream": "zlib",
+      "original": "deflate.h",
+      "licenseFile": "native/png/vendor/zlib/LICENSE"
+    },
+    "native/png/vendor/zlib/inffast.c": {
+      "sha256": "f96787a11bb7131ffd2221fb40db27f6a5a1dfb12f59c0bc388807010749c34a",
+      "bytes": 12982,
+      "upstream": "zlib",
+      "original": "inffast.c",
+      "licenseFile": "native/png/vendor/zlib/LICENSE"
+    },
+    "native/png/vendor/zlib/inffast.h": {
+      "sha256": "05cc5dc9ff1da7b8b52a4bd8bda0d8a5c236a2f39efe84b941516ea13857e6c5",
+      "bytes": 422,
+      "upstream": "zlib",
+      "original": "inffast.h",
+      "licenseFile": "native/png/vendor/zlib/LICENSE"
+    },
+    "native/png/vendor/zlib/inffixed.h": {
+      "sha256": "fd7c4b1dbdacb283421d0675744aaecda44e840e183b5131448bac94564f6adb",
+      "bytes": 5968,
+      "upstream": "zlib",
+      "original": "inffixed.h",
+      "licenseFile": "native/png/vendor/zlib/LICENSE"
+    },
+    "native/png/vendor/zlib/inflate.c": {
+      "sha256": "c91ab7595ba8ef11030af76a614fc3138d0ec4cf995f171a9f435e19b1e6d7bc",
+      "bytes": 53162,
+      "upstream": "zlib",
+      "original": "inflate.c",
+      "licenseFile": "native/png/vendor/zlib/LICENSE"
+    },
+    "native/png/vendor/zlib/inflate.h": {
+      "sha256": "7c58a1d5b5bd553493d58431c4dac031f99fb4b6c9890cc11ceab22d08e6bc2e",
+      "bytes": 6808,
+      "upstream": "zlib",
+      "original": "inflate.h",
+      "licenseFile": "native/png/vendor/zlib/LICENSE"
+    },
+    "native/png/vendor/zlib/inftrees.c": {
+      "sha256": "7ab9c04acc2e9888c8c1fddefc730a850f69a3d80a7a702433a35383e36efa9c",
+      "bytes": 16669,
+      "upstream": "zlib",
+      "original": "inftrees.c",
+      "licenseFile": "native/png/vendor/zlib/LICENSE"
+    },
+    "native/png/vendor/zlib/inftrees.h": {
+      "sha256": "97897f41e5d55b426b106c230111e99fec44cd5197a71e6a3750d2e7e17b16bc",
+      "bytes": 3180,
+      "upstream": "zlib",
+      "original": "inftrees.h",
+      "licenseFile": "native/png/vendor/zlib/LICENSE"
+    },
+    "native/png/vendor/zlib/trees.c": {
+      "sha256": "8807b9f4075fd7f0322361359bfd5001e2c3430a7f17aede8ae26c642892d5f8",
+      "bytes": 41037,
+      "upstream": "zlib",
+      "original": "trees.c",
+      "licenseFile": "native/png/vendor/zlib/LICENSE"
+    },
+    "native/png/vendor/zlib/trees.h": {
+      "sha256": "bb0a9d3ca88ee00c81adb7c636e73b97085f6ef1b52d6d58edbe2b6dc3adeb4d",
+      "bytes": 8472,
+      "upstream": "zlib",
+      "original": "trees.h",
+      "licenseFile": "native/png/vendor/zlib/LICENSE"
+    },
+    "native/png/vendor/zlib/zconf.h": {
+      "sha256": "1e91041e94e3f13a12b770be849c4c674e37caddf94e37acddf853bb54a09adf",
+      "bytes": 17304,
+      "upstream": "zlib",
+      "original": "zconf.h",
+      "licenseFile": "native/png/vendor/zlib/LICENSE"
+    },
+    "native/png/vendor/zlib/zlib.h": {
+      "sha256": "2c404dcaa08709c2a129aea18f3dad4fb5acc5cb52ef12b6223bf8e78c195801",
+      "bytes": 104881,
+      "upstream": "zlib",
+      "original": "zlib.h",
+      "licenseFile": "native/png/vendor/zlib/LICENSE"
+    },
+    "native/png/vendor/zlib/zutil.c": {
+      "sha256": "c195fe0ff472545b231542ab6a633a97117710cea64f98c5d468775ed89eff55",
+      "bytes": 7485,
+      "upstream": "zlib",
+      "original": "zutil.c",
+      "licenseFile": "native/png/vendor/zlib/LICENSE"
+    },
+    "native/png/vendor/zlib/zutil.h": {
+      "sha256": "a12243cc6d338ffad0c8e3500fbc05bc7fdcdc25a469393b1c2f7e5df307fff3",
+      "bytes": 8512,
+      "upstream": "zlib",
+      "original": "zutil.h",
+      "licenseFile": "native/png/vendor/zlib/LICENSE"
+    }
+  }
+}
