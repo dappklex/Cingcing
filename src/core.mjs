@@ -737,6 +737,140 @@ function nextFollowUps(state, now = Date.now()) {
     )
     .map(clone);
 }
+// One policy evaluator serves both dispatch's historical boolean API and the
+// read-only explanation/forecast. Neither output proves source authority or
+// transport readiness, and a future opening does not schedule a delivery.
+function notificationPolicy(state, project, urgency, purpose) {
+  let settings, formatter, counts;
+  const config = () => (settings ??= state.settings ?? {});
+  const day = (p) => `${p.year}-${p.month}-${p.day}`;
+  const parts = (value) => {
+    formatter ??= new Intl.DateTimeFormat("en-CA", {
+      timeZone: config().timezone ?? "UTC",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      hourCycle: "h23",
+    });
+    return Object.fromEntries(
+      formatter.formatToParts(value).map((p) => [p.type, p.value]),
+    );
+  };
+  const at = (now) => {
+    if (project.status !== "active")
+      return { eligible: false, reason: "inactive" };
+    if (["reply", "decision", "introduction"].includes(purpose))
+      return { eligible: true, reason: "eligible" };
+    if (project.snoozedUntil > now)
+      return {
+        eligible: false,
+        reason: "snoozed",
+        until: project.snoozedUntil,
+      };
+    if (urgency === "urgent") return { eligible: true, reason: "eligible" };
+    if (config().dndUntil > now)
+      return { eligible: false, reason: "dnd", until: config().dndUntil };
+    const local = parts(now),
+      start = config().quietStart,
+      end = config().quietEnd;
+    if (Number.isFinite(start) && Number.isFinite(end) && start !== end) {
+      const hour = Number(local.hour);
+      if (
+        start < end ? hour >= start && hour < end : hour >= start || hour < end
+      )
+        return { eligible: false, reason: "quiet_hours" };
+    }
+    const ownBudget = project.progressDailyBudget !== undefined;
+    if (!counts) {
+      counts = new Map();
+      const separate = new Set(
+        state.projects
+          .filter((p) => p.progressDailyBudget !== undefined)
+          .map((p) => p.id),
+      );
+      for (const m of state.messages) {
+        if (
+          m.direction !== "outbound" ||
+          m.status !== "sent" ||
+          m.urgency === "urgent" ||
+          ["reply", "decision", "introduction"].includes(m.purpose ?? m.kind) ||
+          (ownBudget
+            ? m.projectId !== project.id
+            : separate.has(m.projectId)) ||
+          !Number.isFinite(m.sentAt ?? m.createdAt)
+        )
+          continue;
+        const key = day(parts(m.sentAt ?? m.createdAt));
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+      }
+    }
+    const eligible =
+      (counts.get(day(local)) ?? 0) <
+      (ownBudget ? project.progressDailyBudget : (config().dailyBudget ?? 10));
+    return { eligible, reason: eligible ? "eligible" : "daily_budget" };
+  };
+  // Find a real Intl local hour/day boundary, not now+24h or a guessed UTC
+  // offset. Search is finite; unusual/unknown timing yields null, never a
+  // fabricated deadline. No state mutation, timers or send side effects.
+  const nextBoundary = (now, dateOnly, ceiling) => {
+    const key = (value) => {
+      const p = parts(value);
+      return `${day(p)}${dateOnly ? "" : `:${p.hour}`}`;
+    };
+    const original = key(now);
+    const limit = Math.min(ceiling, now + (dateOnly ? 30 : 3) * 3_600_000);
+    let low = now;
+    for (
+      let high = Math.min(now + 60_000, limit);
+      high > low;
+      high = Math.min(high + 60_000, limit)
+    ) {
+      if (key(high) !== original) {
+        while (high - low > 1) {
+          const mid = Math.floor((low + high) / 2);
+          if (key(mid) === original) low = mid;
+          else high = mid;
+        }
+        return high;
+      }
+      low = high;
+    }
+    return null;
+  };
+  const next = (now, first) => {
+    if (first.eligible) return now;
+    if (first.reason === "inactive" || !Number.isFinite(now)) return null;
+    const expiries = [now, project.snoozedUntil, config().dndUntil].filter(
+      Number.isFinite,
+    );
+    const ceiling = Math.min(8.64e15, Math.max(...expiries) + 72 * 3_600_000);
+    let candidate = now,
+      decision = first;
+    for (let i = 0; i < 96; i++) {
+      if (decision.eligible) return candidate;
+      if (decision.reason === "snoozed" || decision.reason === "dnd") {
+        if (!Number.isFinite(decision.until) || decision.until <= candidate)
+          return null;
+        candidate = decision.until;
+      } else if (
+        decision.reason === "quiet_hours" ||
+        decision.reason === "daily_budget"
+      ) {
+        candidate = nextBoundary(
+          candidate,
+          decision.reason === "daily_budget",
+          ceiling,
+        );
+        if (candidate === null) return null;
+      } else return null;
+      if (candidate > ceiling) return null;
+      decision = at(candidate);
+    }
+    return null;
+  };
+  return { at, next };
+}
 function canNotify(
   state,
   project,
@@ -744,54 +878,38 @@ function canNotify(
   now = Date.now(),
   purpose = "progress",
 ) {
-  if (project.status !== "active") return false;
-  if (["reply", "decision", "introduction"].includes(purpose)) return true;
-  if (project.snoozedUntil > now) return false;
-  if (urgency === "urgent") return true;
-  const settings = state.settings ?? {};
-  if (settings.dndUntil > now) return false;
-  const timezone = settings.timezone ?? "UTC";
-  const formatter = new Intl.DateTimeFormat("en-CA", {
-    timeZone: timezone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    hourCycle: "h23",
-  });
-  const parts = (value) =>
-    Object.fromEntries(
-      formatter.formatToParts(value).map((p) => [p.type, p.value]),
-    );
-  const local = parts(now);
-  const start = settings.quietStart,
-    end = settings.quietEnd;
-  if (Number.isFinite(start) && Number.isFinite(end) && start !== end) {
-    const hour = Number(local.hour);
-    if (start < end ? hour >= start && hour < end : hour >= start || hour < end)
-      return false;
+  return notificationPolicy(state, project, urgency, purpose).at(now).eligible;
+}
+function notificationPolicyDecision(
+  state,
+  project,
+  urgency = "normal",
+  now = Date.now(),
+  purpose = "progress",
+) {
+  try {
+    const policy = notificationPolicy(state, project, urgency, purpose),
+      decision = policy.at(now);
+    let nextPolicyEligibleAt = null;
+    try {
+      nextPolicyEligibleAt = policy.next(now, decision);
+    } catch {
+      /* Forecast unknown, present reason remains valid. */
+    }
+    return Object.freeze({
+      eligible: decision.eligible,
+      reason: decision.reason,
+      nextPolicyEligibleAt,
+    });
+  } catch {
+    // Diagnostics must not expose arbitrary timezone/config/error content.
+    // The ordinary boolean API above retains its existing validation errors.
+    return Object.freeze({
+      eligible: false,
+      reason: "policy_unknown",
+      nextPolicyEligibleAt: null,
+    });
   }
-  const day = (p) => `${p.year}-${p.month}-${p.day}`;
-  const separate = new Set(
-    state.projects
-      .filter((p) => p.progressDailyBudget !== undefined)
-      .map((p) => p.id),
-  );
-  const ownBudget = project.progressDailyBudget !== undefined;
-  const count = state.messages.filter(
-    (m) =>
-      m.direction === "outbound" &&
-      m.status === "sent" &&
-      m.urgency !== "urgent" &&
-      !["reply", "decision", "introduction"].includes(m.purpose ?? m.kind) &&
-      (ownBudget ? m.projectId === project.id : !separate.has(m.projectId)) &&
-      Number.isFinite(m.sentAt ?? m.createdAt) &&
-      day(parts(m.sentAt ?? m.createdAt)) === day(local),
-  ).length;
-  return (
-    count <
-    (ownBudget ? project.progressDailyBudget : (settings.dailyBudget ?? 10))
-  );
 }
 function decisionCard(decision, project) {
   if (decision.projectId !== project.id)
@@ -944,6 +1062,7 @@ export {
   Store,
   applyDecision,
   canNotify,
+  notificationPolicyDecision,
   communicationPolicy,
   createProject,
   decisionCard,
