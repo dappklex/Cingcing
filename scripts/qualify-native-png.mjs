@@ -23,7 +23,7 @@ const MAX = 65536,
 const fixedErrors = new WeakSet(),
   retained = new Set(),
   owned = new Set();
-let active = false;
+let activeOwner = null;
 const fail = (code) => {
   const e = Object.assign(new Error("PNG static qualification unavailable"), {
     code,
@@ -423,21 +423,29 @@ async function capture(command, args, record, label) {
   record.tools.push(receipt);
   return { receipt, raw };
 }
-async function cleanup(record) {
-  if (record.busy || owned.size) throw fail("CLEANUP_UNCONFIRMED");
-  if (record.cleanupDone) return;
+function cleanup(record) {
+  if (record.cleanupPromise) return record.cleanupPromise;
+  if (record.busy || owned.size)
+    return Promise.reject(fail("CLEANUP_UNCONFIRMED"));
+  if (record.cleanupDone) return Promise.resolve();
   // A rejected deletion is sticky: never release lease on a repeated call.
-  if (record.cleanupFailed) throw fail("CLEANUP_UNCONFIRMED");
-  try {
-    if (record.directory)
-      await rm(record.directory, { recursive: true, force: true });
-  } catch {
-    record.cleanupFailed = true;
-    throw fail("CLEANUP_UNCONFIRMED");
-  }
-  record.cleanupDone = true;
-  retained.delete(record);
-  active = false;
+  if (record.cleanupFailed) return Promise.reject(fail("CLEANUP_UNCONFIRMED"));
+  // Install the flight before rm can run/await/reenter. All concurrent and
+  // later callers join this same result, including a sticky deletion failure.
+  record.cleanupPromise = Promise.resolve().then(async () => {
+    try {
+      if (record.directory)
+        await rm(record.directory, { recursive: true, force: true });
+    } catch {
+      record.cleanupFailed = true;
+      throw fail("CLEANUP_UNCONFIRMED");
+    }
+    record.cleanupDone = true;
+    retained.delete(record);
+    if (activeOwner === record) activeOwner = null;
+  });
+  void record.cleanupPromise.catch(() => {});
+  return record.cleanupPromise;
 }
 async function collectStatic(record, profile) {
   const units = [];
@@ -507,7 +515,13 @@ async function collectStatic(record, profile) {
   };
 }
 async function buildStatic(record, profile) {
-  if (record.busy || record.built || record.cleanupDone || record.failed)
+  if (
+    record.busy ||
+    record.built ||
+    record.cleanupPromise ||
+    record.cleanupDone ||
+    record.failed
+  )
     throw fail("CAPABILITY_UNAVAILABLE");
   record.busy = true;
   try {
@@ -700,11 +714,10 @@ export const PNG_CASES = freeze([
 export function createPngQualification(...args) {
   return observed(async () => {
     if (args.length) throw fail("CAPABILITY_UNAVAILABLE");
-    if (active || owned.size) throw fail("TOOL_BUSY");
+    if (activeOwner || owned.size) throw fail("TOOL_BUSY");
     // Check sources BEFORE reserving resources or invoking any compiler/tool.
     const profile = await verifyCapsule();
-    if (active || owned.size) throw fail("TOOL_BUSY");
-    active = true;
+    if (activeOwner || owned.size) throw fail("TOOL_BUSY");
     const record = {
       directory: null,
       busy: false,
@@ -712,9 +725,11 @@ export function createPngQualification(...args) {
       failed: false,
       cleanupDone: false,
       cleanupFailed: false,
+      cleanupPromise: null,
       tools: [],
       evidence: null,
     };
+    activeOwner = record;
     retained.add(record);
     return Object.freeze({
       inspectCapsule: () =>

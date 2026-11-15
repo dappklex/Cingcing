@@ -81,3 +81,46 @@ export async function fixedNodeToolControl(name) {
     // module-owned captured refs. No test helper force-kills/releases them.
   }
 }
+
+// Private-only controlled filesystem boundary for cleanup scheduling tests.
+// Production cleanup/factory bodies are unchanged in this temporary module;
+// only its fs rm import is replaced and private identities are exported.
+// No child/tool/native candidate is started, and no physical-stop claim follows.
+export async function withCleanupControl(fn) {
+  return withPrivateCapsule(async (c) => {
+    const portPath = join(c.directory, "scripts/cleanup-port.mjs");
+    await writeFile(
+      portPath,
+      `
+import {rm as actualRm} from 'node:fs/promises';
+export const calls=[];
+export function controlledRm(path, options){
+  return new Promise((resolve,reject)=>{
+    const call={
+      succeed:()=>actualRm(path,options).then(resolve,reject),
+      fail:()=>reject(new Error('controlled deletion failure')),
+    };
+    calls.push(call);
+  });
+}
+`,
+    );
+    const sourcePath = join(c.directory, "scripts/qualify-native-png.mjs");
+    let source = await readFile(sourcePath, "utf8");
+    source = source.replace("  rm,", "  rm as unusedActualRm,");
+    source += "\nexport {cleanup, retained, owned};\n";
+    source =
+      'import {controlledRm as rm} from "./cleanup-port.mjs";\n' + source;
+    await writeFile(sourcePath, source);
+    const module = await import(
+      pathToFileURL(sourcePath).href + "?cleanup-control"
+    );
+    const port = await import(pathToFileURL(portPath));
+    const q = await module.createPngQualification();
+    const record = [...module.retained][0];
+    record.directory = join(c.directory, "owned-artifacts");
+    await mkdir(record.directory);
+    await writeFile(join(record.directory, "fixed-fact"), "1");
+    return fn({ module, q, record, calls: port.calls });
+  });
+}

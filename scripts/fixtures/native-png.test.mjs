@@ -175,3 +175,79 @@ test("static tool output overflow stays failed after actual Node exit and all pi
   assert.equal(r.processClosed, true);
   assert.deepEqual(r.closedFds, { stdout: true, stderr: true });
 });
+
+import { withCleanupControl } from "./native-png-controls.mjs";
+test("cleanup concurrency joins one deletion before admitting the next lease", async () => {
+  await withCleanupControl(async ({ module, q, record, calls }) => {
+    const p1 = module.cleanup(record),
+      p2 = module.cleanup(record);
+    await Promise.resolve();
+    assert.equal(
+      calls.length,
+      1,
+      "concurrent cleanup must not issue a second rm",
+    );
+    assert.equal(p1, p2, "the record owns one exact cleanup completion");
+    await assert.rejects(module.createPngQualification(), {
+      code: "TOOL_BUSY",
+    });
+    await calls[0].succeed();
+    await Promise.all([p1, p2]);
+    const next = await module.createPngQualification();
+    await q.cleanup();
+    await assert.rejects(module.createPngQualification(), {
+      code: "TOOL_BUSY",
+    });
+    await next.cleanup();
+  });
+});
+test("cleanup concurrency cannot bypass a failed deletion with another success", async () => {
+  await withCleanupControl(async ({ module, record, calls }) => {
+    const p1 = module.cleanup(record),
+      p2 = module.cleanup(record);
+    const outcomes = Promise.allSettled([p1, p2]);
+    await Promise.resolve();
+    calls[0].fail();
+    // Old implementation has a second rm; let it succeed to expose false release.
+    if (calls[1]) await calls[1].succeed();
+    const settled = await outcomes;
+    assert.deepEqual(
+      settled.map((r) => r.status),
+      ["rejected", "rejected"],
+    );
+    assert.equal(calls.length, 1);
+    assert.equal(record.cleanupFailed, true);
+    assert.equal(record.cleanupDone, false);
+    assert.equal(module.retained.has(record), true);
+    await assert.rejects(module.cleanup(record), {
+      code: "CLEANUP_UNCONFIRMED",
+    });
+    await assert.rejects(module.createPngQualification(), {
+      code: "TOOL_BUSY",
+    });
+    assert.equal(calls.length, 1, "failed cleanup is never retried implicitly");
+  });
+});
+test("cleanup concurrency preserves busy and unknown-tool disposal guards", async () => {
+  await withCleanupControl(async ({ module, record, calls }) => {
+    record.busy = true;
+    await assert.rejects(module.cleanup(record), {
+      code: "CLEANUP_UNCONFIRMED",
+    });
+    assert.equal(calls.length, 0);
+    record.busy = false;
+    const unknownToolReference = {};
+    module.owned.add(unknownToolReference);
+    await assert.rejects(module.cleanup(record), {
+      code: "CLEANUP_UNCONFIRMED",
+    });
+    assert.equal(calls.length, 0);
+    assert.equal(module.retained.has(record), true);
+    // Model-only reference: no child was created; this is NOT exit evidence.
+    module.owned.delete(unknownToolReference);
+    const completion = module.cleanup(record);
+    await Promise.resolve();
+    await calls[0].succeed();
+    await completion;
+  });
+});
