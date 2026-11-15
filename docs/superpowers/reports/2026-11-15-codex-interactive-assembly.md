@@ -16,7 +16,7 @@ Base history: normal root `86ccef0` merge `a35c89c`, then approved pinned-source
 
 The startup-input contract fixes source commit `086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a`, trusted stable administrator/cloud inputs and no independently configured config_server. These are explicit deployment assumptions, **not** RPC attestations or facts established about this computer. The source equation and managed-source precedence are the independently reviewed [source report](2026-11-15-codex-startup-policy-source-evidence.md). Unknown/contradictory declarations refuse. The runtime checks cannot exclude hostile concurrent administrator or executable replacement outside that trust contract.
 
-Before spawning the approved executable, the assembly checks its canonical path, bounded regular-file bytes (128MiB maximum), SHA-256 and same-FD identity/size/mtime, retaining the FD until confirmed close. The approved profile is immutable and must be exactly A1's profile. Version discovery still requires `codex-cli 0.167.0`. **Tests approve/hash only the synthetic executable**, not the installed native Codex; no real native binary was run or requalified.
+Before spawning the approved executable, the assembly checks its canonical path, bounded regular-file bytes (512MiB maximum after the executable-bound correction below), SHA-256 and same-FD identity/size/mtime, retaining the FD until confirmed close. The approved profile is immutable and must be exactly A1's profile. Version discovery still requires `codex-cli 0.167.0`. **Tests approve/hash only the synthetic executable**, not the installed native Codex; no real native binary was run or requalified.
 
 Interactive startup uses fixed supported argv:
 
@@ -96,3 +96,18 @@ Final reviewed-input/source hashes (SHA-256):
 | test/fixtures/codex-interactive-app-server.mjs | 02b1da92fa8a7ac21147209fa27f1fe738c44e431a0f2822698802deb858a7f1 |
 
 These are this offline integration's source hashes, **not** a new installed-native identity or hostile-decoder/runtime qualification.
+
+
+## Independent correction: executable artifact bound
+
+The reviewer identified a real integration blocker: the pinned installed Codex 0.167 Darwin arm64 native artifact is **270,815,376 bytes**, so the initial 128MiB admission ceiling rejected it before hashing. That size is the supplied independently reviewed artifact fact; this correction did not execute, re-read or rehash the installed binary, or claim a new native identity qualification.
+
+The internal fixed executable cap is now **536,870,912 bytes (512MiB), inclusive**. The cap has no constructor override and remains finite. This changes only executable-file size admission: it does not change any image arena, pixel, input, wire or process budgets. The exact approved canonical path/SHA-256 and same-FD dev/ino/size/mtime checks, 64KiB streaming buffer, actual FD close ownership, deadlines and source/authority guards are unchanged. A file being within this cap is not a trusted executable or permission to launch it; the original identity checks remain mandatory.
+
+New causal controls use the actual verifier through the same private assembly. Fixed-size metadata at 270,815,376 and 536,870,912 bytes must reach a controlled first-read barrier, whereas 536,870,913 bytes must refuse before reading; all close their original fake FD once. A virtual zero-stream of exactly 270,815,376 bytes additionally passes the complete streaming size/hash/identity path and reaches the existing fake app-server handshake, using at most the verifier's 65,536-byte read buffer rather than a giant allocation or large physical file. This is a deliberately synthetic FD/data source, not an OS FD or the actual native byte/hash proof. Separate real-file read controls corrupt the digest or change the observed inode, and still refuse before any version/app-server request. No real native executable was run.
+
+Before the source correction, the six new controls were **3 passed / 3 failed**: pinned-size metadata, exact-cap metadata and full pinned-size streaming were rejected by the old ceiling; +1, digest and inode refusals already passed. Log: `/tmp/cingcing-a3-executable-bound-red.log`. After the five-line source change, **6/6 passed** in `/tmp/cingcing-a3-executable-bound-green.log`; there was no assertion relaxation, timeout increase or broad source change.
+
+Current correction source SHA-256: `91b3fe23cd61d6669b08dcfd7f0ac9dbae6f6661a289e47857c88404f797934c`; test SHA-256: `2aaf97addcae2ea98eb7f247993bbad9e2c913486369ff3b35767221bc21c1b3`. Prior implementation hashes/counts above remain historical evidence for their original commit. Actual deployment, operator/account and worker assembly gates remain unqualified and unchanged; this correction authorizes no live test or activation.
+
+Correction final command: `node --test --test-concurrency=1 test/codex-interactive-auth.test.mjs` — **36/36 passed**, zero failed/cancelled/skipped, 19.87s, `/tmp/cingcing-a3-executable-bound-final.log`. Both changed modules passed `node --check`; local report links and `git diff --check` passed. No broader suite, real-native probe, build or deployment was run for this bounded correction.

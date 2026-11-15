@@ -22,6 +22,7 @@ import {
 } from "./helpers/managed-pilot-fixture.mjs";
 import { clock } from "./fixtures/codex-device-auth.mjs";
 import cp from "node:child_process";
+import fsPromises from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 const executable = fileURLToPath(
   new URL("./fixtures/codex-interactive-app-server.mjs", import.meta.url),
@@ -29,7 +30,7 @@ const executable = fileURLToPath(
 const childFixture = fileURLToPath(
   new URL("./fixtures/managed-authority-child.mjs", import.meta.url),
 );
-async function fixture(t, mode = "normal", patch = {}) {
+async function fixture(t, mode = "normal", patch = {}, executableSha256) {
   let baseCleanup, relay, session, control, service;
   const f = await createPilotFixture(
     {
@@ -51,9 +52,11 @@ async function fixture(t, mode = "normal", patch = {}) {
       profileRecord({
         executableIdentity: {
           realpath: executable,
-          sha256: createHash("sha256")
-            .update(await readFile(executable))
-            .digest("hex"),
+          sha256:
+            executableSha256 ??
+            createHash("sha256")
+              .update(await readFile(executable))
+              .digest("hex"),
         },
       }),
     ],
@@ -735,3 +738,173 @@ test("captured private clock and constructor inputs cannot be replaced from an O
   await c.close();
   assert.equal(c.status().cleanup, "confirmed");
 });
+
+// Sizes are artifact policy, independent of image/arena/input/wire limits.
+const pinnedNativeBytes = 270815376,
+  executableCapBytes = 512 * 1024 * 1024;
+for (const bytes of [
+  pinnedNativeBytes,
+  executableCapBytes,
+  executableCapBytes + 1,
+])
+  test(
+    "executable size policy reaches streaming read only within cap: " + bytes,
+    async (t) => {
+      const f = await fixture(t),
+        originalOpen = fsPromises.open;
+      let reads = 0,
+        closes = 0;
+      t.mock.method(fsPromises, "open", async (path, ...args) => {
+        if (path !== executable)
+          return Reflect.apply(originalOpen, fsPromises, [path, ...args]);
+        return {
+          async stat() {
+            return {
+              isFile: () => true,
+              size: bytes,
+              dev: 1,
+              ino: 2,
+              mtimeMs: 3,
+            };
+          },
+          async read() {
+            reads++;
+            throw Error("controlled first-read barrier");
+          },
+          async close() {
+            closes++;
+          },
+        };
+      });
+      syncBuiltinESMExports();
+      try {
+        await assert.rejects(
+          f.open(),
+          (e) =>
+            e.code ===
+            (bytes <= executableCapBytes
+              ? "open_failed"
+              : "AUTH_EXECUTABLE_MISMATCH"),
+        );
+        assert.equal(reads, bytes <= executableCapBytes ? 1 : 0);
+        assert.equal(closes, 1);
+        assert.deepEqual(await f.trace(), []);
+      } finally {
+        t.mock.restoreAll();
+        syncBuiltinESMExports();
+      }
+    },
+  );
+
+function virtualDigest(bytes) {
+  const hash = createHash("sha256"),
+    chunk = Buffer.alloc(65536);
+  for (let remaining = bytes; remaining > 0; remaining -= chunk.length)
+    hash.update(chunk.subarray(0, Math.min(remaining, chunk.length)));
+  return hash.digest("hex");
+}
+test("pinned-size virtual artifact passes full bounded streaming hash without giant allocation or native execution", async (t) => {
+  // The fake FD models a 270815376-byte zero stream using the verifier's one
+  // 64KiB buffer. It is not an OS FD or the real native bytes/hash qualification.
+  const f = await fixture(t, "normal", {}, virtualDigest(pinnedNativeBytes)),
+    originalOpen = fsPromises.open;
+  let position = 0,
+    reads = 0,
+    closes = 0,
+    maxRead = 0;
+  t.mock.method(fsPromises, "open", async (path, ...args) => {
+    if (path !== executable)
+      return Reflect.apply(originalOpen, fsPromises, [path, ...args]);
+    return {
+      async stat() {
+        return {
+          isFile: () => true,
+          size: pinnedNativeBytes,
+          dev: 1,
+          ino: 2,
+          mtimeMs: 3,
+        };
+      },
+      async read(buffer, offset, length) {
+        reads++;
+        maxRead = Math.max(maxRead, length);
+        const bytesRead = Math.min(length, pinnedNativeBytes - position);
+        buffer.fill(0, offset, offset + bytesRead);
+        position += bytesRead;
+        return { bytesRead };
+      },
+      async close() {
+        closes++;
+      },
+    };
+  });
+  syncBuiltinESMExports();
+  try {
+    const s = await f.open();
+    assert.equal(s.readTurn().status, "ready");
+    assert.equal(position, pinnedNativeBytes);
+    assert.equal(reads, Math.ceil(pinnedNativeBytes / 65536) + 1);
+    assert.equal(maxRead, 65536);
+    assert.equal(closes, 1);
+    await s.close();
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+});
+
+for (const fault of ["digest", "inode"])
+  test(
+    "executable bound correction retains " + fault + " verification",
+    async (t) => {
+      const f = await fixture(t),
+        originalOpen = fsPromises.open;
+      let stats = 0,
+        reads = 0,
+        closes = 0;
+      t.mock.method(fsPromises, "open", async (path, ...args) => {
+        const fd = await Reflect.apply(originalOpen, fsPromises, [
+          path,
+          ...args,
+        ]);
+        if (path !== executable) return fd;
+        return {
+          async stat() {
+            const s = await fd.stat();
+            stats++;
+            return {
+              isFile: () => s.isFile(),
+              size: s.size,
+              dev: s.dev,
+              ino: s.ino + (fault === "inode" && stats === 2 ? 1 : 0),
+              mtimeMs: s.mtimeMs,
+            };
+          },
+          async read(buffer, ...args) {
+            const result = await fd.read(buffer, ...args);
+            if (fault === "digest" && reads === 0 && result.bytesRead)
+              buffer[0] ^= 1;
+            reads++;
+            return result;
+          },
+          async close() {
+            await fd.close();
+            closes++;
+          },
+        };
+      });
+      syncBuiltinESMExports();
+      try {
+        await assert.rejects(
+          f.open(),
+          (e) => e.code === "AUTH_EXECUTABLE_MISMATCH",
+        );
+        assert.ok(reads > 0);
+        assert.equal(closes, 1);
+        assert.deepEqual(await f.trace(), []);
+      } finally {
+        t.mock.restoreAll();
+        syncBuiltinESMExports();
+      }
+    },
+  );
