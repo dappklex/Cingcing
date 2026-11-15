@@ -59,6 +59,12 @@ Actual public wire shapes include apiKey, managed chatgpt and chatgptDeviceCode 
 
 A0 completes schema characterization with auth_contract_unqualified/credential_storage_unqualified for A3: root needs separately pinned primary-source backend/configuration/lifetime evidence before selecting an eligible route. There is no qualified authMethodId/storage choice or live readiness capability yet, and no concrete user login action follows from this source gap.
 
+### 2.3 Pinned source follow-up: smallest recommended interactive branch
+
+The [bounded source report](../reports/2026-11-15-codex-auth-storage-source-evidence.md) ties installed 0.167.0 to official commit 086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a using the annotated release tag, matching full schemas and native embedded commit identity. It supplies the missing conditional semantics: cli_auth_credentials_store is a real config key; effective Ephemeral selects a process-local Map, bypasses persistent commit locks/fallback, and is used by managed device-code token save/refresh. Stronger managed requirements can override configured mode. This closes the primary-source lookup gap, not the actual producer qualification or all-process no-secret-write proof; see the report for exact hashes/lines and limits.
+
+Recommend public account/login/start(type=chatgptDeviceCode) with explicitly effective ephemeral storage on the same private owned app-server. Interactive login obtains credentials inside that child; it need not implement the optional host-secret export/custody branch below. Root must scope A3's next assignment accordingly after review. Correlated actual loginId/run/authority, effective config acceptance, intended-account/operator provenance and physical cancellation/stop remain necessary; no consumer or live gate changes occur here. The source-only experimental optional account/read.workspaceRouting is not a new stable required account-ID contract. No challenge exists yet and no user login is requested.
+
 ## 3. Options and selected path
 
 1. **Recommended: new-owned app-server + qualified auth exchange on THAT transport + trusted approval + exclusive route.** Reuses owned ledger, registry, MCP and result reducer; never imports old TUI auth/history or invents readiness. Authentication method is chosen only from A0 evidence and an already-approved account route.
