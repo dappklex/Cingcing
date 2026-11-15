@@ -1,7 +1,7 @@
 import { mkdir, readFile, open, rename, unlink } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, isAbsolute, normalize } from "node:path";
 import { randomUUID } from "node:crypto";
-import { types } from "node:util";
+import { types, isDeepStrictEqual } from "node:util";
 import { managedAuthorityChanges } from "./authority-tracker.mjs";
 const intrinsicThen = Promise.prototype.then;
 const storeHooks = new WeakMap(),
@@ -108,6 +108,243 @@ function validateFence(state, before) {
       old.blockedProjectIds.some((id) => !f.blockedProjectIds.includes(id)))
   )
     throw fenceError();
+}
+// Optional, bounded facts only. Persisted activation/source rows do NOT issue
+// freshness, original Runtime provenance, authentication or I/O permission.
+const routeInvalid = () => {
+  throw Object.assign(new TypeError("Invalid managed runtime route metadata"), {
+    code: "MANAGED_ROUTE_INVALID",
+  });
+};
+const routeShape = (v, keys) =>
+  v &&
+  !types.isProxy(v) &&
+  Object.getPrototypeOf(v) === Object.prototype &&
+  Reflect.ownKeys(v).length === keys.length &&
+  keys.every((k) => {
+    const d = Object.getOwnPropertyDescriptor(v, k);
+    return d && d.enumerable && Object.hasOwn(d, "value");
+  });
+const routeId = (v, original = false) =>
+  typeof v === "string" &&
+  v.trim() &&
+  v.isWellFormed() &&
+  !v.includes("\0") &&
+  Buffer.byteLength(v) <= 512 &&
+  !/[\x00-\x1f\x7f-\x9f]/u.test(v) &&
+  (original || v.trim() === v);
+const routeInteger = (v, min = 1) => Number.isSafeInteger(v) && v >= min;
+const activationIdentity = [
+  "activationId",
+  "approvalId",
+  "approvalRevision",
+  "scope",
+  "sourceAudience",
+  "actorId",
+  "endpoint",
+  "targetId",
+  "bindingRevision",
+  "workspaceRealpath",
+  "profileId",
+  "profileRevision",
+  "contractVersion",
+  "costApprovalId",
+];
+const sourceIdentity = ["sourceKey", "eventId", "inputDigest", "route"];
+const routeBlockedCodes = new Set([
+  "activation_pending",
+  "activation_nonfresh",
+  "activation_unconfirmed",
+  "authority_changed",
+  "profile_changed",
+  "account_changed",
+  "closed",
+  "capacity_exhausted",
+  "disabled",
+  "unsupported_input",
+  "source_conflict",
+  "target_denied",
+  "waiting_credentials",
+  "input_limit",
+  "reference_denied",
+  "store_unavailable",
+]);
+const activationTransitions = {
+  activating: ["activating", "enabled", "blocked", "activation_unknown"],
+  enabled: ["enabled", "blocked", "activation_unknown"],
+  blocked: ["blocked"],
+  activation_unknown: ["activation_unknown"],
+};
+const sourceTransitions = {
+  pending: ["pending", "admitted", "blocked", "unknown"],
+  admitted: ["admitted"],
+  blocked: ["blocked"],
+  unknown: ["unknown", "admitted"], // A known late receipt, never new permission.
+};
+function validateManagedRuntimeRoutes(state, before) {
+  const present = Object.hasOwn(state, "managedRuntimeRoutes");
+  const old = before?.managedRuntimeRoutes;
+  if (!present) {
+    if (old !== undefined) routeInvalid();
+    return;
+  }
+  const metadata = state.managedRuntimeRoutes;
+  if (
+    !routeShape(metadata, ["version", "activations"]) ||
+    metadata.version !== 1 ||
+    !Array.isArray(metadata.activations) ||
+    metadata.activations.length > 64 ||
+    (old && metadata.activations.length < old.activations.length)
+  )
+    routeInvalid();
+  const ids = new Set(),
+    audiences = new Set(),
+    approvals = new Set();
+  for (let i = 0; i < metadata.activations.length; ++i) {
+    const r = metadata.activations[i],
+      previous = old?.activations[i];
+    if (
+      !routeShape(r, [
+        ...activationIdentity,
+        "state",
+        "code",
+        "enrollmentId",
+        "sources",
+      ]) ||
+      ![
+        "activationId",
+        "approvalId",
+        "actorId",
+        "targetId",
+        "profileId",
+        "contractVersion",
+        "costApprovalId",
+      ].every((k) => routeId(r[k])) ||
+      !routeInteger(r.approvalRevision) ||
+      !routeInteger(r.profileRevision) ||
+      !routeInteger(r.bindingRevision, 0) ||
+      typeof r.workspaceRealpath !== "string" ||
+      !r.workspaceRealpath.isWellFormed() ||
+      r.workspaceRealpath.includes("\0") ||
+      Buffer.byteLength(r.workspaceRealpath) > 4096 ||
+      r.workspaceRealpath.trim() !== r.workspaceRealpath ||
+      /[\x00-\x1f\x7f-\x9f]/u.test(r.workspaceRealpath) ||
+      !isAbsolute(r.workspaceRealpath) ||
+      normalize(r.workspaceRealpath) !== r.workspaceRealpath ||
+      !routeShape(r.scope, ["projectId", "channelId", "agentId"]) ||
+      !Object.values(r.scope).every((v) => routeId(v)) ||
+      !routeShape(r.sourceAudience, ["externalChatId", "chatType"]) ||
+      !routeId(r.sourceAudience.externalChatId) ||
+      !["p2p", "group"].includes(r.sourceAudience.chatType) ||
+      r.scope.channelId !==
+        `${r.sourceAudience.chatType === "p2p" ? "private" : "group"}:${r.sourceAudience.externalChatId}` ||
+      !routeShape(r.endpoint, ["endpointId", "appId", "brand", "ownerId"]) ||
+      r.endpoint.brand !== "feishu" ||
+      !["endpointId", "appId", "ownerId"].every((k) =>
+        routeId(r.endpoint[k]),
+      ) ||
+      r.actorId !== r.endpoint.ownerId ||
+      typeof r.state !== "string" ||
+      !Object.hasOwn(activationTransitions, r.state) ||
+      !Array.isArray(r.sources) ||
+      r.sources.length > 2 ||
+      (r.enrollmentId !== null && !routeId(r.enrollmentId))
+    )
+      routeInvalid();
+    if (
+      (r.state === "activating" &&
+        (r.code !== "activation_pending" || r.enrollmentId !== null)) ||
+      (r.state === "enabled" &&
+        (r.code !== "enabled" || r.enrollmentId === null)) ||
+      (r.state === "blocked" && !routeBlockedCodes.has(r.code)) ||
+      (r.state === "activation_unknown" && r.code !== "activation_unconfirmed")
+    )
+      routeInvalid();
+    const audience = JSON.stringify([r.scope.projectId, r.scope.channelId]);
+    const approval = JSON.stringify([r.approvalId, r.approvalRevision]);
+    if (
+      ids.has(r.activationId) ||
+      audiences.has(audience) ||
+      approvals.has(approval)
+    )
+      routeInvalid();
+    ids.add(r.activationId);
+    audiences.add(audience);
+    approvals.add(approval);
+    if (before && !previous && r.state !== "activating") routeInvalid();
+    if (
+      previous &&
+      (activationIdentity.some((k) => !isDeepStrictEqual(previous[k], r[k])) ||
+        !activationTransitions[previous.state].includes(r.state) ||
+        (["blocked", "activation_unknown"].includes(previous.state) &&
+          previous.code !== r.code) ||
+        (previous.enrollmentId !== null &&
+          previous.enrollmentId !== r.enrollmentId) ||
+        r.sources.length < previous.sources.length)
+    )
+      routeInvalid();
+    const sources = new Set();
+    for (let j = 0; j < r.sources.length; ++j) {
+      const s = r.sources[j],
+        prior = previous?.sources[j];
+      if (
+        !routeShape(s, [...sourceIdentity, "state", "code", "dispatchId"]) ||
+        !routeId(s.sourceKey, true) ||
+        (s.eventId !== null && !routeId(s.eventId, true)) ||
+        typeof s.inputDigest !== "string" ||
+        !/^[a-f0-9]{64}$/.test(s.inputDigest) ||
+        !["managed", "legacy"].includes(s.route) ||
+        typeof s.state !== "string" ||
+        !Object.hasOwn(sourceTransitions, s.state) ||
+        (s.dispatchId !== null && !routeId(s.dispatchId)) ||
+        sources.has(s.sourceKey)
+      )
+        routeInvalid();
+      sources.add(s.sourceKey);
+      if (s.route === "legacy") {
+        if (
+          r.state === "enabled" ||
+          s.dispatchId !== null ||
+          s.code !==
+            {
+              pending: "legacy_pending",
+              admitted: "legacy_recorded",
+              blocked: "legacy_fenced",
+              unknown: "legacy_unknown",
+            }[s.state]
+        )
+          routeInvalid();
+      } else {
+        if (r.state === "activating" && s.state !== "blocked") routeInvalid();
+        if (
+          (s.state === "pending" &&
+            (s.code !== "managed_pending" || s.dispatchId !== null)) ||
+          (s.state === "admitted" &&
+            (s.code !== "managed_admitted" || s.dispatchId === null)) ||
+          (s.state === "unknown" && s.code !== "managed_unknown") ||
+          (s.state === "blocked" &&
+            (!routeBlockedCodes.has(s.code) || s.dispatchId !== null))
+        )
+          routeInvalid();
+        if (
+          before &&
+          !prior &&
+          s.state !== "blocked" &&
+          (r.state !== "enabled" || s.state !== "pending")
+        )
+          routeInvalid();
+      }
+      if (
+        prior &&
+        (sourceIdentity.some((k) => !isDeepStrictEqual(prior[k], s[k])) ||
+          !sourceTransitions[prior.state].includes(s.state) ||
+          (prior.state === s.state && prior.code !== s.code) ||
+          (prior.dispatchId !== null && prior.dispatchId !== s.dispatchId))
+      )
+        routeInvalid();
+    }
+  }
+  if (Buffer.byteLength(JSON.stringify(metadata)) > 1048576) routeInvalid();
 }
 function blockProjects(candidate, ids) {
   if (!ids.length) return;
@@ -247,6 +484,7 @@ function createProject(input, now = Date.now()) {
 }
 function validate(state) {
   validateFence(state);
+  validateManagedRuntimeRoutes(state);
   if (state.version !== 1) throw new TypeError("Unsupported store version");
   for (const key of [
     "projects",
@@ -366,6 +604,7 @@ class Store {
         let candidate = sealedData(draft);
         validate(candidate);
         validateFence(candidate, this.#state);
+        validateManagedRuntimeRoutes(candidate, this.#state);
         if (this.#beforeCommit) {
           const changes = managedAuthorityChanges(this.#state, candidate);
           let outcome;
@@ -415,6 +654,7 @@ class Store {
           candidate = sealedData(candidate);
           validate(candidate);
           validateFence(candidate, this.#state);
+          validateManagedRuntimeRoutes(candidate, this.#state);
         }
         const serialized = JSON.stringify(candidate);
         const published = JSON.parse(serialized);
