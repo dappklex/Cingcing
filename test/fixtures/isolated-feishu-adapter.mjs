@@ -381,6 +381,7 @@ export async function fixture(t, options = {}) {
       counts.observes++;
       contexts.push(als.getStore());
       return job("observe", () => {
+        options.onObserveInvoke?.(invoke);
         const original = invoke();
         options.onNormalizer?.(original);
         return original;

@@ -163,6 +163,28 @@ function readPayload(method, input) {
   };
 }
 
+// INTERNAL local dispatch evidence only. This exact one-use thunk refused its
+// own guard before entering the normalizer. Guard work and other adapter unknown
+// lifetimes are separate; this never grants I/O or adapter cleanup permission.
+const observationAttempts = new WeakMap();
+export function assertIsolatedFeishuObservationPredispatchRefusal(input) {
+  const refuse = () => {
+    throw failure("isolated_observation_predispatch_unproven");
+  };
+  if (
+    !input ||
+    types.isProxy(input) ||
+    Object.getPrototypeOf(input) !== Object.prototype ||
+    Reflect.ownKeys(input).length !== 1
+  )
+    return refuse();
+  const d = Object.getOwnPropertyDescriptor(input, "invoke");
+  if (!d || !Object.hasOwn(d, "value")) return refuse();
+  const state = observationAttempts.get(d.value);
+  if (!state || !state.attempted || !state.guardRefused || state.entered)
+    return refuse();
+}
+
 export function createIsolatedFeishuAdapter(input) {
   record(
     input,
@@ -357,15 +379,23 @@ export function createIsolatedFeishuAdapter(input) {
   }
   function callback(kind, fn, value, allowFault = false) {
     const d = owned();
+    const state = { attempted: false, guardRefused: false, entered: false };
+    const invoke = () => {
+      if (state.attempted) throw failure("CONTEXT_CHANGED");
+      state.attempted = true;
+      try {
+        check(allowFault);
+      } catch (error) {
+        state.guardRefused = true;
+        throw error;
+      }
+      // Record BEFORE any normalizer promise allocation or Runtime invocation.
+      state.entered = true;
+      return normalize(kind, fn, value);
+    };
+    observationAttempts.set(invoke, state);
     try {
-      const original = invokeAsyncPort(
-        () =>
-          use.observe(() => {
-            check(allowFault);
-            return normalize(kind, fn, value);
-          }),
-        "observe",
-      );
+      const original = invokeAsyncPort(() => use.observe(invoke), "observe");
       observe(
         original,
         (raw) => {

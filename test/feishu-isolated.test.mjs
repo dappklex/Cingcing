@@ -8,6 +8,7 @@ import {
   until,
 } from "./fixtures/isolated-feishu-adapter.mjs";
 import { FeishuConnection } from "../src/feishu.mjs";
+import * as isolated from "../src/feishu-isolated.mjs";
 
 test("synchronous factory creates actual claimable host and no client, request or Worker; unused close is distinct", async (t) => {
   const f = await fixture(t);
@@ -915,3 +916,285 @@ test("passive beforeStartPost throw does not fabricate an unknown async source",
   assert.equal(proof.exitObserved, true);
   assert.equal(proof.terminationConfirmed, true);
 });
+
+function observationRefused(invoke) {
+  assert.equal(
+    typeof isolated.assertIsolatedFeishuObservationPredispatchRefusal,
+    "function",
+    "Task5 exact observation producer must exist",
+  );
+  return isolated.assertIsolatedFeishuObservationPredispatchRefusal({ invoke });
+}
+
+test("observation predispatch proof records local guard refusal before normalizer and prevents replay", async (t) => {
+  assert.equal(
+    typeof isolated.assertIsolatedFeishuObservationPredispatchRefusal,
+    "function",
+  );
+  let armed = false,
+    thunk;
+  const f = await fixture(t, {
+    onObserveInvoke(invoke) {
+      if (!armed) return;
+      armed = false;
+      thunk = invoke;
+      assert.throws(() => observationRefused(thunk), {
+        code: "isolated_observation_predispatch_unproven",
+      });
+      f.state.assertHook = () => {
+        f.state.assertHook = null;
+        throw Error("SYNTHETIC_GUARD_REFUSAL");
+      };
+    },
+  });
+  await f.connection.connect();
+  armed = true;
+  f.emit();
+  await until(() => thunk && f.errors.length > 0);
+  assert.equal(observationRefused(thunk), undefined);
+  assert.equal(f.messages.length, 0);
+  assert.equal(f.ackCount(), 0);
+  assert.throws(thunk, { code: "CONTEXT_CHANGED" });
+  assert.equal(observationRefused(thunk), undefined);
+  await f.connection.close();
+});
+
+test("observation predispatch proof never accepts an entered pending normalizer or its later completion", async (t) => {
+  assert.equal(
+    typeof isolated.assertIsolatedFeishuObservationPredispatchRefusal,
+    "function",
+  );
+  const held = deferred({ status: "received" });
+  let armed = false,
+    thunk;
+  const f = await fixture(t, {
+    controls: [held],
+    onMessage: () => held.promise,
+    onObserveInvoke(invoke) {
+      if (armed) {
+        armed = false;
+        thunk = invoke;
+      }
+    },
+  });
+  await f.connection.connect();
+  armed = true;
+  f.emit();
+  await until(() => f.messages.length === 1);
+  assert.throws(() => observationRefused(thunk), {
+    code: "isolated_observation_predispatch_unproven",
+  });
+  assert.throws(thunk, { code: "CONTEXT_CHANGED" });
+  assert.equal(f.messages.length, 1);
+  held.resolve({ status: "received" });
+  await until(() => f.ackCount() === 1);
+  assert.throws(() => observationRefused(thunk), {
+    code: "isolated_observation_predispatch_unproven",
+  });
+});
+
+test("observation predispatch proof cannot reclassify invoke-then-port-throw and physical cleanup", async (t) => {
+  assert.equal(
+    typeof isolated.assertIsolatedFeishuObservationPredispatchRefusal,
+    "function",
+  );
+  const held = deferred({ status: "received" });
+  let armed = false,
+    thunk,
+    lost;
+  const f = await fixture(t, {
+    controls: [held],
+    onMessage: () => held.promise,
+    onObserveInvoke(invoke) {
+      if (armed) {
+        armed = false;
+        thunk = invoke;
+      }
+    },
+    afterPort(kind, p) {
+      if (thunk && kind === "observe" && !lost) {
+        lost = p;
+        throw Error("SYNTHETIC_PORT_AFTER_ENTRY");
+      }
+    },
+  });
+  await f.connection.connect();
+  armed = true;
+  f.emit();
+  await until(() => lost && f.errors.length > 0);
+  await f.wsHost.dispose();
+  assert.equal(
+    f.wsHost.getDisposalEvidence().grade,
+    "isolated_worker_terminated",
+  );
+  assert.throws(() => observationRefused(thunk), {
+    code: "isolated_observation_predispatch_unproven",
+  });
+  await assert.rejects(f.connection.close(), {
+    code: "CONNECTION_UNCONFIRMED",
+  });
+  held.resolve({ status: "received" });
+  await lost;
+  assert.throws(() => observationRefused(thunk), {
+    code: "isolated_observation_predispatch_unproven",
+  });
+});
+
+test("observation predispatch proof refuses foreign copied and trap identities without callbacks", async (t) => {
+  assert.equal(
+    typeof isolated.assertIsolatedFeishuObservationPredispatchRefusal,
+    "function",
+  );
+  let armed = false,
+    thunk,
+    reads = 0;
+  const f = await fixture(t, {
+    onObserveInvoke(invoke) {
+      if (armed) {
+        armed = false;
+        thunk = invoke;
+        f.state.assertHook = () => {
+          f.state.assertHook = null;
+          throw Error("SYNTHETIC_GUARD");
+        };
+      }
+    },
+  });
+  await f.connection.connect();
+  armed = true;
+  f.emit();
+  await until(() => thunk && f.errors.length > 0);
+  Object.defineProperty(thunk, "then", {
+    get() {
+      reads++;
+      throw Error("must not inspect");
+    },
+  });
+  const verify = isolated.assertIsolatedFeishuObservationPredispatchRefusal;
+  for (const input of [
+    { invoke: () => {} },
+    { invoke: thunk.bind(null) },
+    {
+      invoke: new Proxy(thunk, {
+        get() {
+          reads++;
+        },
+      }),
+    },
+    {
+      get invoke() {
+        reads++;
+        return thunk;
+      },
+    },
+    new Proxy(
+      { invoke: thunk },
+      {
+        get() {
+          reads++;
+        },
+        ownKeys() {
+          reads++;
+          return [];
+        },
+      },
+    ),
+    { invoke: thunk, extra: true },
+    Object.create({ invoke: thunk }),
+  ])
+    assert.throws(() => verify(input), {
+      code: "isolated_observation_predispatch_unproven",
+    });
+  const foreign = await import(
+    new URL("../src/feishu-isolated.mjs?observation-foreign", import.meta.url)
+  );
+  assert.throws(
+    () =>
+      foreign.assertIsolatedFeishuObservationPredispatchRefusal({
+        invoke: thunk,
+      }),
+    { code: "isolated_observation_predispatch_unproven" },
+  );
+  assert.equal(observationRefused(thunk), undefined);
+  assert.equal(reads, 0);
+});
+
+for (const kind of ["promise", "thenable"])
+  test(`observation predispatch local proof does not clear adapter unknown from ${kind} guard work`, async (t) => {
+    assert.equal(
+      typeof isolated.assertIsolatedFeishuObservationPredispatchRefusal,
+      "function",
+    );
+    const pending = deferred();
+    let armed = false,
+      thunk,
+      guardValue,
+      thenCalls = 0;
+    const f = await fixture(t, {
+      controls: [pending],
+      onObserveInvoke(invoke) {
+        if (armed) {
+          armed = false;
+          thunk = invoke;
+          guardValue =
+            kind === "promise"
+              ? pending.promise
+              : {
+                  then() {
+                    thenCalls++;
+                  },
+                };
+        }
+      },
+    });
+    let pair;
+    const use = {
+      ...f.use,
+      assertCurrent() {
+        f.use.assertCurrent();
+        const value = guardValue;
+        guardValue = undefined;
+        return value;
+      },
+      startWs(botId) {
+        const d = deferred();
+        let p;
+        f.als.run("credential", () => {
+          p = pair.wsHost.start({
+            appId: "FAKE-APP",
+            appSecret: "FAKE-SECRET",
+            botId,
+          });
+        });
+        Reflect.apply(Promise.prototype.then, p, [
+          () => d.resolve(),
+          (e) => d.reject(e),
+        ]);
+        return d.promise;
+      },
+    };
+    pair = f.create({ ...f.config, use });
+    f.registry.track(pair.wsHost);
+    await pair.connection.connect();
+    armed = true;
+    f.emit();
+    await until(() => thunk && f.errors.length > 0);
+    assert.equal(observationRefused(thunk), undefined);
+    assert.equal(f.messages.length, 0);
+    await pair.wsHost.dispose();
+    assert.equal(
+      pair.wsHost.getDisposalEvidence().grade,
+      "isolated_worker_terminated",
+    );
+    await assert.rejects(pair.connection.close(), {
+      code: "CONNECTION_UNCONFIRMED",
+    });
+    pending.resolve();
+    await tick();
+    assert.equal(observationRefused(thunk), undefined);
+    await assert.rejects(pair.connection.close(), {
+      code: "CONNECTION_UNCONFIRMED",
+    });
+    assert.equal(thenCalls, 0);
+    await f.registry.stopAndConfirm();
+  });
