@@ -760,3 +760,169 @@ for (const port of ["unobservable-return", "unobservable-throw"])
     assert.equal(result.code, "TRANSPORT_ERROR");
     assert.equal(result.phase, "unknown");
   });
+
+function proveNoDispatch(invoke) {
+  assert.equal(
+    typeof rest.assertFeishuRestPredispatchRefusal,
+    "function",
+    "Task5 internal dispatch-evidence producer must exist",
+  );
+  return rest.assertFeishuRestPredispatchRefusal({ invoke });
+}
+
+test("exact timed-out invoke proves local predispatch refusal only after its own zero-SDK guard", async (t) => {
+  assert.equal(typeof rest.assertFeishuRestPredispatchRefusal, "function");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const gate = deferred(),
+    port = ownerPort({ gate }),
+    f = await boundary({ ownRequest: port.ownRequest });
+  const send = f.c.sendText({ receiveId: "owner", text: "once" });
+  void send.catch(() => {});
+  await port.entered.promise;
+  const invoke = port.records[0].invoke;
+  assert.throws(() => proveNoDispatch(invoke), {
+    code: "rest_predispatch_unproven",
+  });
+  t.mock.timers.tick(20000);
+  await assert.rejects(send, { code: "TIMEOUT" });
+  assert.throws(() => proveNoDispatch(invoke), {
+    code: "rest_predispatch_unproven",
+  });
+  gate.resolve();
+  await port.finished.promise;
+  assert.equal(proveNoDispatch(invoke), undefined);
+  assert.equal(f.calls.length, 0);
+  assert.throws(invoke, { code: "TIMEOUT" });
+  assert.equal(proveNoDispatch(invoke), undefined);
+  assert.equal(f.calls.length, 0);
+});
+
+test("entered actual source remains unproven while pending, timed out and actually fulfilled", async (t) => {
+  assert.equal(typeof rest.assertFeishuRestPredispatchRefusal, "function");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pending = deferred(),
+    port = ownerPort(),
+    f = await boundary({ ownRequest: port.ownRequest });
+  f.state.result = pending.promise;
+  const send = f.c.sendText({ receiveId: "owner", text: "once" });
+  void send.catch(() => {});
+  await port.entered.promise;
+  const invoke = port.records[0].invoke;
+  assert.equal(f.calls.length, 1);
+  assert.throws(() => proveNoDispatch(invoke), {
+    code: "rest_predispatch_unproven",
+  });
+  t.mock.timers.tick(20000);
+  await assert.rejects(send, { code: "TIMEOUT" });
+  assert.throws(() => proveNoDispatch(invoke), {
+    code: "rest_predispatch_unproven",
+  });
+  pending.resolve({ code: 0, data: { message_id: "actual" } });
+  await port.finished.promise;
+  assert.throws(() => proveNoDispatch(invoke), {
+    code: "rest_predispatch_unproven",
+  });
+  assert.equal(f.calls.length, 1);
+});
+
+for (const mode of ["throw", "void", "thenable", "unobservable"])
+  test(`entered SDK ${mode} cannot become local predispatch refusal`, async () => {
+    assert.equal(typeof rest.assertFeishuRestPredispatchRefusal, "function");
+    const port = ownerPort(),
+      f = await boundary({ ownRequest: port.ownRequest });
+    let thenCalls = 0;
+    const original = Promise.reject(Error("SYNTHETIC_PRIVATE_SDK"));
+    Reflect.apply(Promise.prototype.then, original, [() => {}, () => {}]);
+    Object.defineProperty(original, "constructor", {
+      get() {
+        throw Error("SYNTHETIC_PRIVATE_POISON");
+      },
+    });
+    f.c.client.im.message.create = (p) => {
+      f.calls.push(["one", p]);
+      if (mode === "throw") throw original;
+      if (mode === "void") return undefined;
+      if (mode === "thenable")
+        return {
+          then() {
+            thenCalls++;
+          },
+        };
+      return original;
+    };
+    await assert.rejects(f.c.sendText({ receiveId: "owner", text: "once" }), {
+      code: "TRANSPORT_ERROR",
+    });
+    assert.throws(() => proveNoDispatch(port.records[0].invoke), {
+      code: "rest_predispatch_unproven",
+    });
+    assert.equal(f.calls.length, 1);
+    assert.equal(thenCalls, 0);
+  });
+
+test("dispatch evidence rejects copied, foreign and callback-bearing inputs without reads", async (t) => {
+  assert.equal(typeof rest.assertFeishuRestPredispatchRefusal, "function");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const gate = deferred(),
+    port = ownerPort({ gate }),
+    f = await boundary({ ownRequest: port.ownRequest });
+  const send = f.c.sendText({ receiveId: "owner", text: "one" });
+  void send.catch(() => {});
+  await port.entered.promise;
+  t.mock.timers.tick(20000);
+  await assert.rejects(send);
+  gate.resolve();
+  await port.finished.promise;
+  const invoke = port.records[0].invoke;
+  let reads = 0;
+  Object.defineProperty(invoke, "then", {
+    get() {
+      reads++;
+      throw Error("must not inspect");
+    },
+  });
+  assert.equal(proveNoDispatch(invoke), undefined);
+  for (const bad of [
+    { invoke: invoke.bind(null) },
+    { invoke: () => invoke() },
+    { invoke: new Proxy(invoke, {}) },
+    { invoke, extra: true },
+    Object.create({ invoke }),
+    {
+      get invoke() {
+        reads++;
+        return invoke;
+      },
+    },
+    new Proxy(
+      { invoke },
+      {
+        get() {
+          reads++;
+        },
+        ownKeys() {
+          reads++;
+          return [];
+        },
+      },
+    ),
+    {
+      invoke: {
+        then() {
+          reads++;
+        },
+      },
+    },
+  ])
+    assert.throws(() => rest.assertFeishuRestPredispatchRefusal(bad), {
+      code: "rest_predispatch_unproven",
+    });
+  const foreign = await import(
+    new URL("../src/feishu-rest.mjs?task5-foreign-producer", import.meta.url)
+  );
+  assert.throws(() => foreign.assertFeishuRestPredispatchRefusal({ invoke }), {
+    code: "rest_predispatch_unproven",
+  });
+  assert.equal(reads, 0);
+  assert.equal(f.calls.length, 0);
+});
