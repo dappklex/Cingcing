@@ -254,7 +254,10 @@ for (const mode of ["hold-update", "hold-ddl", "pending-commit"])
       seed.exec(
         "CREATE TABLE lock_probe(value INTEGER); INSERT INTO lock_probe VALUES(0)",
       );
-      if (mode === "pending-commit") seed.exec("PRAGMA user_version=3");
+      if (mode === "pending-commit")
+        seed.exec(
+          "DROP TABLE managed_delivery_capacity; DROP TABLE managed_deliveries; DROP TABLE managed_send_targets; DROP TABLE managed_enrollment_lifecycle; PRAGMA user_version=3",
+        );
       seed.close();
       let reader, holder;
       if (mode === "pending-commit") {

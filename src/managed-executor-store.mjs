@@ -1,3 +1,7 @@
+import {
+  managedSendTargetMetadata,
+  persistManagedSendTarget,
+} from "./managed-outbound-store.mjs";
 // Trusted service storage only. Identity/approval/exit receipts are controller
 // assertions, not authentication or proof of physical stop. No execution here.
 // Reservations serialize one SQLite database only; cross-DB exclusion remains a
@@ -276,6 +280,7 @@ export class ManagedExecutorStore {
       "body",
       "references",
       "target",
+      "sendTarget",
     ]);
     id(a.enrollmentId);
     positive(a.authorizationVersion);
@@ -316,7 +321,12 @@ export class ManagedExecutorStore {
         authorizationVersion: r.authorizationVersion,
       };
     });
+    const sendTarget =
+      a.sendTarget === undefined
+        ? undefined
+        : managedSendTargetMetadata(a.sendTarget);
     const snapshot = json({
+      ...(sendTarget ? { sendTarget } : {}),
       authorizationVersion: a.authorizationVersion,
       sourceKey: a.sourceKey,
       actorId: a.actorId,
@@ -345,7 +355,7 @@ export class ManagedExecutorStore {
       }
       const c = this.#db
         .prepare(
-          "SELECT c.*,ch.main_agent FROM conversations c JOIN channels ch ON ch.project=c.project AND ch.id=c.channel WHERE c.id=?",
+          "SELECT c.*,ch.main_agent,ch.kind FROM conversations c JOIN channels ch ON ch.project=c.project AND ch.id=c.channel WHERE c.id=?",
         )
         .get(e.conversation);
       if (
@@ -394,6 +404,17 @@ export class ManagedExecutorStore {
       this.#db
         .prepare("INSERT INTO managed_dispatch_targets VALUES(?,?)")
         .run(dispatchId, json(target));
+      if (sendTarget)
+        persistManagedSendTarget(this.#db, {
+          dispatchId,
+          conversation: c,
+          target,
+          actorId: a.actorId,
+          sourceKey: a.sourceKey,
+          authorizationVersion: a.authorizationVersion,
+          sendTarget,
+          approvalId: e.approval,
+        });
       return { dispatchId, ...record };
     });
   }
