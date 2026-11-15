@@ -1,5 +1,78 @@
 // Trusted service-only controller. No IPC, journal polling, sender or live auth.
 import { randomUUID } from "node:crypto";
+import { types } from "node:util";
+const pilotControllers = new WeakMap();
+const capturedThen = Promise.prototype.then;
+// INTERNAL identity/access only. No auth, source or submission proof is minted.
+export function claimManagedPilotController(controller) {
+  const port = pilotControllers.get(controller);
+  if (!port) throw error("capability_unavailable");
+  return port;
+}
+function consumeNativeRejection(value) {
+  if (types.isPromise(value)) {
+    try {
+      Reflect.apply(capturedThen, value, [() => {}, () => {}]);
+    } catch {}
+  }
+}
+// Descriptor-only copying before any trusted callback. No source/auth meaning.
+function capturePilotData(input) {
+  let nodes = 0,
+    bytes = 0;
+  const active = new WeakSet();
+  const visit = (v, depth = 0) => {
+    if (++nodes > 512 || depth > 8) throw error("invalid_arguments");
+    if (typeof v === "string") {
+      bytes += Buffer.byteLength(v);
+      if (bytes > 512 * 1024) throw error("invalid_arguments");
+      return v;
+    }
+    if (
+      v === null ||
+      typeof v === "boolean" ||
+      (typeof v === "number" && Number.isFinite(v))
+    )
+      return v;
+    if (!v || typeof v !== "object" || types.isProxy(v) || active.has(v))
+      throw error("invalid_arguments");
+    const array = Array.isArray(v),
+      keys = Reflect.ownKeys(v);
+    if (
+      array
+        ? Object.getPrototypeOf(v) !== Array.prototype ||
+          v.length > 32 ||
+          keys.length !== v.length + 1
+        : Object.getPrototypeOf(v) !== Object.prototype || keys.length > 64
+    )
+      throw error("invalid_arguments");
+    active.add(v);
+    const out = array ? [] : {};
+    let index = 0;
+    for (const k of keys) {
+      if (array && k === "length") continue;
+      const d = Object.getOwnPropertyDescriptor(v, k);
+      if (
+        typeof k !== "string" ||
+        !d ||
+        !Object.hasOwn(d, "value") ||
+        !d.enumerable ||
+        (array && k !== String(index++))
+      )
+        throw error("invalid_arguments");
+      Object.defineProperty(out, k, {
+        value: visit(d.value, depth + 1),
+        enumerable: true,
+      });
+    }
+    active.delete(v);
+    return Object.freeze(out);
+  };
+  const result = visit(input);
+  if (Buffer.byteLength(JSON.stringify(result)) > 2 * 1024 * 1024)
+    throw error("invalid_arguments");
+  return result;
+}
 const codes = new Set([
   "input_budget",
   "invalid_input",
@@ -91,6 +164,11 @@ export function createManagedConversationExecutor(options) {
   id(runtimeOwner);
   const admin = store.managedExecutorState({ runtimeOwner }),
     ledger = store.ownedSessions({ runtimeOwner });
+  const inspectFresh = admin.inspectManagedAudienceFreshness?.bind(admin),
+    enrollFresh = admin.enrollFresh?.bind(admin),
+    admitPilot = admin.admitPilot?.bind(admin);
+  const pilotAssociations = new WeakMap(),
+    pilotRecords = new Set();
   const sessions = new Map(),
     queues = new Map(),
     touched = new Set(),
@@ -106,7 +184,7 @@ export function createManagedConversationExecutor(options) {
   };
   const enrollment = (enrollmentId) =>
     db(() => admin.getEnrollment({ enrollmentId }));
-  const authorize = (e, d) => {
+  const authorize = (e, d, strict = false) => {
     if (closed || locallyDisabled.has(e.enrollmentId))
       throw error("enrollment_disabled");
     const current = e.enrollmentId
@@ -129,7 +207,10 @@ export function createManagedConversationExecutor(options) {
           ? { actorId: d.actorId, references: d.references, target: d.target }
           : {}),
       });
-      if (result?.then) {
+      if (strict && result !== undefined) {
+        consumeNativeRejection(result);
+        throw error("policy_unavailable");
+      } else if (!strict && result?.then) {
         Promise.resolve(result).catch(() => {});
         throw error("policy_unavailable");
       }
@@ -609,7 +690,25 @@ export function createManagedConversationExecutor(options) {
     if (persistenceError) throw persistenceError;
     return result;
   };
-  return Object.freeze({
+  const queueAdmission = (enrollmentId, a) => {
+    touched.add(enrollmentId);
+    if (!a.duplicate) {
+      const job = (queues.get(enrollmentId) ?? Promise.resolve()).then(() =>
+        run(a.dispatchId),
+      );
+      queues.set(
+        enrollmentId,
+        job.catch(() => {}),
+      );
+    }
+    return {
+      dispatchId: a.dispatchId,
+      messageId: a.messageId,
+      taskId: a.taskId,
+      state: a.duplicate ? "duplicate" : "admitted",
+    };
+  };
+  const controller = Object.freeze({
     async enroll(input) {
       shape(input, [
         "scope",
@@ -653,22 +752,7 @@ export function createManagedConversationExecutor(options) {
       const e = enrollment(input.enrollmentId);
       authorize(e, input);
       const a = db(() => admin.admit(input));
-      touched.add(e.enrollmentId);
-      if (!a.duplicate) {
-        const job = (queues.get(e.enrollmentId) ?? Promise.resolve()).then(() =>
-          run(a.dispatchId),
-        );
-        queues.set(
-          e.enrollmentId,
-          job.catch(() => {}),
-        );
-      }
-      return {
-        dispatchId: a.dispatchId,
-        messageId: a.messageId,
-        taskId: a.taskId,
-        state: a.duplicate ? "duplicate" : "admitted",
-      };
+      return queueAdmission(e.enrollmentId, a);
     },
     status(input) {
       shape(input, ["dispatchId"]);
@@ -745,4 +829,97 @@ export function createManagedConversationExecutor(options) {
       return closing;
     },
   });
+  const current = (check, record) => {
+    const active = () => {
+      if (
+        closed ||
+        (record?.enrollment &&
+          locallyDisabled.has(record.enrollment.enrollmentId))
+      )
+        throw error("enrollment_disabled");
+    };
+    active();
+    if (typeof check !== "function") throw error("activation_unconfirmed");
+    let result;
+    try {
+      result = check();
+    } catch (e) {
+      throw safe(e, "activation_unconfirmed");
+    }
+    if (result !== undefined) {
+      consumeNativeRejection(result);
+      throw error("activation_unconfirmed");
+    }
+    active();
+  };
+  const associated = (association, state) => {
+    const record = pilotAssociations.get(association);
+    if (!record || record.state !== state)
+      throw error("activation_unconfirmed");
+    return record;
+  };
+  const authorizePilot = (record, input) => {
+    current(record.check, record);
+    const e = record.enrollment
+      ? Object.freeze({
+          ...record.request,
+          enrollmentId: record.enrollment.enrollmentId,
+        })
+      : record.request;
+    authorize(e, input, true);
+    current(record.check, record);
+  };
+  const pilotPort = {
+    inspect(input, check) {
+      if (!inspectFresh || !enrollFresh || !admitPilot)
+        throw error("capability_unavailable");
+      if (pilotRecords.size >= 64) throw error("activation_unconfirmed");
+      const request = capturePilotData(input);
+      current(check);
+      const observed = db(() => inspectFresh(request));
+      const record = { request, check, state: "observed", enrollment: null };
+      pilotRecords.add(record);
+      pilotAssociations.set(observed.association, record);
+      try {
+        current(check, record);
+      } catch (e) {
+        record.state = "failed";
+        throw e;
+      }
+      return observed;
+    },
+    enrollFresh(association) {
+      const record = associated(association, "observed");
+      record.state = "enrolling";
+      try {
+        const result = db(() =>
+          enrollFresh(association, () => authorizePilot(record)),
+        );
+        record.enrollment = Object.freeze({ ...result });
+        record.state = "enrolled";
+        touched.add(result.enrollmentId);
+        return {
+          enrollmentId: result.enrollmentId,
+          conversationId: result.conversationId,
+          state: "enabled",
+        };
+      } catch (e) {
+        record.state = "failed";
+        throw safe(e);
+      }
+    },
+    dispatchPilot(association, input) {
+      const record = associated(association, "enrolled"),
+        captured = capturePilotData(input);
+      const result = db(() =>
+        admitPilot(captured, association, () =>
+          authorizePilot(record, captured),
+        ),
+      );
+      return queueAdmission(record.enrollment.enrollmentId, result);
+    },
+  };
+  for (const method of Object.values(pilotPort)) Object.freeze(method);
+  pilotControllers.set(controller, Object.freeze(pilotPort));
+  return controller;
 }
