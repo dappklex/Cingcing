@@ -122,3 +122,170 @@ test("message lookup uses the pinned capability and refuses private audience sub
     ),
   );
 });
+
+const sourceGuardFixture = () => ({
+  p: {
+    id: "guard-project",
+    ownerId: "human",
+    status: "active",
+    allowedChatIds: [],
+  },
+  d: {
+    kind: "message",
+    source: {
+      source: "feishu",
+      actorId: "human",
+      messageId: "original-source",
+      chatId: "chat",
+      chatType: "p2p",
+      text: " exact body ",
+    },
+  },
+});
+for (const boundary of [1, 2, 3])
+  test(`internal journal check fences append after registration await ${boundary}`, async () => {
+    const { p, d } = sourceGuardFixture(),
+      calls = [];
+    let release,
+      entered,
+      valid = true;
+    const atBoundary = new Promise((r) => (entered = r)),
+      gate = new Promise((r) => (release = r));
+    const journal = new ContextJournal(
+      {
+        async control(action, args) {
+          calls.push({ action, args });
+          if (calls.length === boundary) {
+            entered();
+            await gate;
+          }
+          return {};
+        },
+      },
+      [p.id],
+    );
+    const pending = journal.record(p, d, {
+      check() {
+        if (!valid)
+          throw Object.assign(new Error("source retired"), {
+            code: "AUTHORITY_CHANGED",
+          });
+      },
+    });
+    await atBoundary;
+    valid = false;
+    release();
+    await assert.rejects(pending, { code: "AUTHORITY_CHANGED" });
+    assert.equal(
+      calls.some((c) => c.action === "append"),
+      false,
+    );
+    assert.equal(calls.length, boundary);
+  });
+test("internal journal check runs after append arguments are captured and immediately before control", async () => {
+  const { p, d } = sourceGuardFixture(),
+    calls = [];
+  let valid = true,
+    reads = 0;
+  Object.defineProperty(d.source, "text", {
+    get() {
+      if (++reads === 2) valid = false;
+      return " exact body ";
+    },
+  });
+  const journal = new ContextJournal(
+    {
+      async control(action, args) {
+        calls.push({ action, args });
+        return {};
+      },
+    },
+    [p.id],
+  );
+  await assert.rejects(
+    journal.record(p, d, {
+      check() {
+        if (!valid)
+          throw Object.assign(Error("source retired"), {
+            code: "AUTHORITY_CHANGED",
+          });
+      },
+    }),
+    { code: "AUTHORITY_CHANGED" },
+  );
+  assert.deepEqual(
+    calls.map((c) => c.action),
+    ["registerAgent", "registerAgent", "registerChannel"],
+  );
+});
+test("internal journal absent-check compatibility preserves original key and body", async () => {
+  const { p, d } = sourceGuardFixture(),
+    calls = [];
+  const journal = new ContextJournal(
+    {
+      async control(action, args) {
+        calls.push({ action, args });
+        return { messageId: "m", taskId: "t" };
+      },
+    },
+    [p.id],
+  );
+  assert.equal((await journal.record(p, d)).messageId, "m");
+  assert.equal(calls.at(-1).action, "append");
+  assert.equal(calls.at(-1).args.input.sourceKey, "original-source");
+  assert.equal(calls.at(-1).args.input.body, " exact body ");
+});
+
+test("internal journal unsupported async or thenable guard never reaches registration", async () => {
+  const { p, d } = sourceGuardFixture();
+  let calls = 0,
+    thenReads = 0;
+  const journal = new ContextJournal(
+    {
+      async control() {
+        calls++;
+        return {};
+      },
+    },
+    [p.id],
+  );
+  const original = Promise.reject(Error("synthetic preowned rejection"));
+  original.catch(() => {});
+  const thenable = Object.defineProperty({}, "then", {
+    get() {
+      thenReads++;
+      throw Error("must not read");
+    },
+  });
+  for (const value of [true, original, thenable])
+    await assert.rejects(journal.record(p, d, { check: () => value }), {
+      code: "context_source_check_invalid",
+    });
+  assert.equal(calls, 0);
+  assert.equal(thenReads, 0);
+});
+test("internal journal posted append retains its known legacy receipt after source fence", async () => {
+  const { p, d } = sourceGuardFixture();
+  let valid = true,
+    appends = 0;
+  const journal = new ContextJournal(
+    {
+      async control(action) {
+        if (action === "append") {
+          appends++;
+          valid = false;
+          return { messageId: "known-original", taskId: "known-task" };
+        }
+        return {};
+      },
+    },
+    [p.id],
+  );
+  const receipt = await journal.record(p, d, {
+    check() {
+      if (!valid) throw Error("retired");
+    },
+  });
+  assert.equal(receipt.messageId, "known-original");
+  assert.equal(appends, 1);
+});
