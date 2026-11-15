@@ -77,7 +77,8 @@ if (entries.length) {
 }
 await mkdir(out, { recursive: true });
 await writeFile(marker, JSON.stringify({ format: "cingcing-build-v1" }));
-await build({
+const mainBuild = await build({
+  metafile: true,
   entryPoints: ["src/main.mjs"],
   outfile: `${out}/main.mjs`,
   bundle: true,
@@ -88,6 +89,8 @@ await build({
     js: "import { createRequire as __cingcingCreateRequire } from 'node:module'; import { fileURLToPath as __cingcingFileURLToPath } from 'node:url'; import { dirname as __cingcingDirname } from 'node:path'; const require = __cingcingCreateRequire(import.meta.url); const __filename = __cingcingFileURLToPath(import.meta.url); const __dirname = __cingcingDirname(__filename);",
   },
 });
+if (!Object.hasOwn(mainBuild.metafile.inputs, "src/feishu-isolated.mjs"))
+  throw new Error("Incomplete disabled isolated adapter bundle");
 await copyFile("src/cli.mjs", `${out}/cli.mjs`);
 // The independent worker cannot resolve dependencies from the plugin install's
 // parent checkout. Bundle its SDK transports and ledger; node:sqlite remains a
@@ -119,6 +122,34 @@ for (const input of [
     )
   )
     throw new Error("Incomplete private worker bundle");
+// Separate WS-only execution domain. Packaging does not select this adapter or
+// qualify the loader/Owner. SDK discovery HTTP remains inside the SDK bundle;
+// parent REST, Runtime, Store and model/provider modules must stay outside it.
+const wsBuild = await build({
+  metafile: true,
+  entryPoints: ["src/feishu-ws-worker.mjs"],
+  outfile: `${out}/feishu-ws-worker.mjs`,
+  bundle: true,
+  platform: "node",
+  target: "node22",
+  format: "esm",
+  banner: {
+    js: "import { createRequire as __cingcingCreateRequire } from 'node:module'; import { fileURLToPath as __cingcingFileURLToPath } from 'node:url'; import { dirname as __cingcingDirname } from 'node:path'; const require = __cingcingCreateRequire(import.meta.url); const __filename = __cingcingFileURLToPath(import.meta.url); const __dirname = __cingcingDirname(__filename);",
+  },
+});
+const wsInputs = Object.keys(wsBuild.metafile.inputs).map((p) =>
+  p.replaceAll("\\", "/"),
+);
+const wsSourceInputs = new Set([
+  "src/feishu-ws-worker.mjs",
+  "src/feishu-inbound.mjs",
+]);
+if (
+  [...wsSourceInputs].some((p) => !wsInputs.includes(p)) ||
+  !wsInputs.some((p) => p.includes("node_modules/@larksuiteoapi/node-sdk/")) ||
+  wsInputs.some((p) => !p.startsWith("node_modules/") && !wsSourceInputs.has(p))
+)
+  throw new Error("Invalid standalone Feishu WS worker dependency boundary");
 for (const file of ["context-service.mjs", "conversation-store.mjs"])
   await rm(join(out, file), { force: true });
 for (const file of ["panel.html", "panel.css", "panel.mjs"])
