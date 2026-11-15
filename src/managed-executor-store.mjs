@@ -7,6 +7,8 @@ import {
 // Reservations serialize one SQLite database only; cross-DB exclusion remains a
 // live deployment gate requiring a shared reservation authority.
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { DatabaseSync } from "node:sqlite";
 import { realpathSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 const fail = (code) => {
@@ -59,6 +61,65 @@ function workspace(v) {
   }
 }
 const json = JSON.stringify;
+// Process-local deny-only claims, shared by genuine handles to the same file.
+// Not a host lease or restored auth. Canonical service ownership remains required.
+const databaseIdentities = new WeakMap(),
+  memoryClaims = new WeakMap();
+const pathClaims = new Map(),
+  inodeClaims = new Map();
+let databaseClaimCount = 0;
+const nativePrepare = DatabaseSync.prototype.prepare;
+function databaseClaim(db, create = false) {
+  let identity = databaseIdentities.get(db);
+  if (!identity) {
+    const file = Reflect.apply(nativePrepare, db, ["PRAGMA database_list"])
+      .all()
+      .find((r) => r.name === "main")?.file;
+    if (file) {
+      const path = realpathSync(file),
+        stat = statSync(path);
+      identity = { path, inode: `${stat.dev}:${stat.ino}` };
+    } else identity = { memory: true };
+    databaseIdentities.set(db, identity);
+  }
+  const byPath = identity.memory ? undefined : pathClaims.get(identity.path);
+  const byInode = identity.memory ? undefined : inodeClaims.get(identity.inode);
+  if (byPath && byInode && byPath !== byInode) {
+    byPath.broken = true;
+    byInode.broken = true;
+  }
+  let claim = identity.memory ? memoryClaims.get(db) : (byPath ?? byInode);
+  if (claim && !identity.memory && claim.inode !== identity.inode)
+    claim.broken = true;
+  if (!claim && create) {
+    if (databaseClaimCount >= 64) fail("activation_unconfirmed");
+    databaseClaimCount++;
+    claim = { inode: identity.inode, scopes: new Map(), broken: false };
+    if (identity.memory) memoryClaims.set(db, claim);
+    else {
+      pathClaims.set(identity.path, claim);
+      inodeClaims.set(identity.inode, claim);
+    }
+  }
+  return claim;
+}
+const audienceKey = (s) => json([s.projectId, s.channelId]);
+// INTERNAL canonical storage only. No proof/permission is returned.
+export function assertManagedGenericAdmissionAllowed(db, scope) {
+  const claim = databaseClaim(db);
+  if (claim?.broken) fail("activation_unconfirmed");
+  if (claim?.scopes.has(audienceKey(scope))) fail("activation_claimed");
+}
+function currentCheck(check) {
+  if (typeof check !== "function") fail("activation_unconfirmed");
+  const value = check();
+  if (value !== undefined) {
+    try {
+      Reflect.apply(Promise.prototype.then, value, [() => {}, () => {}]);
+    } catch {}
+    fail("activation_unconfirmed");
+  }
+}
 export function migrateManagedExecutor(db) {
   db.exec(`
  CREATE TABLE IF NOT EXISTS managed_enrollments (
@@ -99,6 +160,7 @@ export class ManagedExecutorStore {
   #owner;
   #append;
   #conversation;
+  #inspections = new WeakMap();
   constructor(db, identity, { append, conversation }) {
     shape(identity, ["runtimeOwner"]);
     this.#owner = id(identity.runtimeOwner);
@@ -200,7 +262,172 @@ export class ManagedExecutorStore {
     this.#enrollment(r.enrollment);
     return r;
   }
+  #freshness(r) {
+    const s = r.scope,
+      db = this.#db;
+    const count = (sql, ...args) => db.prepare(sql).get(...args).n;
+    const channel = db
+      .prepare("SELECT kind,main_agent FROM channels WHERE project=? AND id=?")
+      .get(s.projectId, s.channelId);
+    const counts = Object.freeze({
+      messages: count(
+        "SELECT count(*) n FROM messages WHERE project=? AND channel=?",
+        s.projectId,
+        s.channelId,
+      ),
+      tasks: count(
+        "SELECT count(*) n FROM tasks t JOIN messages m ON m.id=t.message WHERE m.project=? AND m.channel=?",
+        s.projectId,
+        s.channelId,
+      ),
+      dispatches: count(
+        "SELECT count(*) n FROM managed_dispatches d JOIN managed_enrollments e ON e.id=d.enrollment JOIN conversations c ON c.id=e.conversation WHERE c.project=? AND c.channel=?",
+        s.projectId,
+        s.channelId,
+      ),
+      enrollments: count(
+        "SELECT count(*) n FROM managed_enrollments e JOIN conversations c ON c.id=e.conversation WHERE (c.project=? AND c.channel=?) OR e.approval=?",
+        s.projectId,
+        s.channelId,
+        r.approvalId,
+      ),
+      sessions: count(
+        "SELECT count(*) n FROM owned_sessions o JOIN conversations c ON c.id=o.conversation WHERE c.project=? AND c.channel=?",
+        s.projectId,
+        s.channelId,
+      ),
+      launches: count(
+        "SELECT count(*) n FROM managed_launches l JOIN managed_enrollments e ON e.id=l.enrollment JOIN conversations c ON c.id=e.conversation WHERE (c.project=? AND c.channel=?) OR l.workspace=?",
+        s.projectId,
+        s.channelId,
+        r.workspacePath,
+      ),
+      reservations: count(
+        "SELECT count(*) n FROM managed_workspace_reservations WHERE workspace=?",
+        r.workspacePath,
+      ),
+      processes: count(
+        "SELECT count(*) n FROM managed_processes p JOIN managed_launches l ON l.id=p.launch WHERE l.workspace=?",
+        r.workspacePath,
+      ),
+    });
+    return Object.freeze({
+      version: 1,
+      scope: Object.freeze({ ...s }),
+      workspacePath: r.workspacePath,
+      counts,
+      channel: channel ? Object.freeze({ ...channel }) : null,
+      dataVersion: db.prepare("PRAGMA data_version").get().data_version,
+      totalChanges: db.prepare("SELECT total_changes() n").get().n,
+      sourceMaxSeq: db
+        .prepare(
+          "SELECT coalesce(max(seq),0) n FROM messages WHERE project=? AND channel=?",
+        )
+        .get(s.projectId, s.channelId).n,
+    });
+  }
+  inspectManagedAudienceFreshness(a) {
+    shape(a, [
+      "activationId",
+      "scope",
+      "workspacePath",
+      "approvalId",
+      "approvalRevision",
+      "authorizationVersion",
+      "providerProfileId",
+      "actorId",
+      "target",
+      "sendTarget",
+    ]);
+    shape(a.scope, ["projectId", "channelId", "agentId"]);
+    shape(a.target, ["ownerId", "endpointId"]);
+    const r = {
+      activationId: id(a.activationId),
+      scope: {
+        projectId: id(a.scope.projectId),
+        channelId: id(a.scope.channelId),
+        agentId: id(a.scope.agentId),
+      },
+      workspacePath: workspace(a.workspacePath),
+      approvalId: id(a.approvalId),
+      approvalRevision: positive(a.approvalRevision),
+      authorizationVersion: positive(a.authorizationVersion),
+      providerProfileId: id(a.providerProfileId),
+      actorId: id(a.actorId),
+      target: {
+        ownerId: id(a.target.ownerId),
+        endpointId: id(a.target.endpointId),
+      },
+      sendTarget: managedSendTargetMetadata(a.sendTarget),
+    };
+    const t = r.sendTarget;
+    if (
+      r.actorId !== r.target.ownerId ||
+      t.approvalId !== r.approvalId ||
+      t.approvalRevision !== r.approvalRevision ||
+      t.targetId !== r.scope.agentId ||
+      r.scope.channelId !==
+        `${t.chatType === "group" ? "group" : "private"}:${t.externalChatId}`
+    )
+      fail("target_denied");
+    const namespace = databaseClaim(this.#db, true),
+      key = audienceKey(r.scope);
+    if (
+      namespace.broken ||
+      namespace.scopes.has(key) ||
+      namespace.scopes.size >= 64
+    )
+      fail("activation_unconfirmed");
+    const record = { request: r, namespace, used: false, enrollment: null };
+    // A failed inspection retains the deny fence. It never revives legacy input.
+    namespace.scopes.set(key, record);
+    const snapshot = this.#tx(() => this.#freshness(r));
+    record.snapshot = snapshot;
+    const association = Object.freeze({});
+    this.#inspections.set(association, record);
+    return Object.freeze({ snapshot, association });
+  }
+  enrollFresh(association, check) {
+    const record = this.#inspections.get(association);
+    if (!record || record.used) fail("activation_unconfirmed");
+    record.used = true;
+    const r = record.request;
+    const enrollment = this.#tx(() => {
+      currentCheck(check);
+      if (
+        record.namespace.broken ||
+        record.namespace.scopes.get(audienceKey(r.scope)) !== record ||
+        workspace(r.workspacePath) !== r.workspacePath
+      )
+        fail("activation_unconfirmed");
+      const snapshot = this.#freshness(r);
+      if (!isDeepStrictEqual(snapshot, record.snapshot))
+        fail("activation_unconfirmed");
+      if (
+        !snapshot.channel ||
+        snapshot.channel.kind !==
+          (r.sendTarget.chatType === "group" ? "group" : "private") ||
+        Object.values(snapshot.counts).some((n) => n !== 0)
+      )
+        fail("activation_nonfresh");
+      return this.#enroll(
+        {
+          scope: r.scope,
+          approvalId: r.approvalId,
+          authorizationVersion: r.authorizationVersion,
+          workspacePath: r.workspacePath,
+          providerProfileId: r.providerProfileId,
+        },
+        record,
+      );
+    });
+    record.enrollment = Object.freeze({ ...enrollment });
+    return enrollment;
+  }
   enroll(a) {
+    return this.#enroll(a);
+  }
+  #enroll(a, privateClaim) {
     shape(a, [
       "scope",
       "approvalId",
@@ -218,7 +445,8 @@ export class ManagedExecutorStore {
       version = positive(a.authorizationVersion),
       path = workspace(a.workspacePath),
       profile = id(a.providerProfileId);
-    return this.#tx(() => {
+    const write = () => {
+      if (!privateClaim) assertManagedGenericAdmissionAllowed(this.#db, scope);
       const c = this.#conversation(scope);
       const prior = this.#db
         .prepare(
@@ -269,9 +497,18 @@ export class ManagedExecutorStore {
           enabledAfterSeq,
         );
       return { enrollmentId, conversationId: c.id, enabledAfterSeq };
-    });
+    };
+    return privateClaim ? write() : this.#tx(write);
   }
   admit(a) {
+    return this.#admit(a);
+  }
+  admitPilot(a, association, check) {
+    const record = this.#inspections.get(association);
+    if (!record?.enrollment) fail("activation_unconfirmed");
+    return this.#admit(a, record, check);
+  }
+  #admit(a, pilot, check) {
     shape(a, [
       "enrollmentId",
       "authorizationVersion",
@@ -282,7 +519,7 @@ export class ManagedExecutorStore {
       "target",
       "sendTarget",
     ]);
-    id(a.enrollmentId);
+    const enrollmentId = id(a.enrollmentId);
     positive(a.authorizationVersion);
     id(a.sourceKey);
     id(a.actorId);
@@ -334,16 +571,47 @@ export class ManagedExecutorStore {
       references,
       target,
     });
+    const captured = JSON.parse(snapshot);
     return this.#tx(() => {
-      const e = this.#enrollment(a.enrollmentId);
+      const e = this.#enrollment(enrollmentId);
       this.#enabled(e);
-      if (e.authorization_version !== a.authorizationVersion)
+      const c = this.#db
+        .prepare(
+          "SELECT c.*,ch.main_agent,ch.kind FROM conversations c JOIN channels ch ON ch.project=c.project AND ch.id=c.channel WHERE c.id=?",
+        )
+        .get(e.conversation);
+      const scope = {
+        projectId: c.project,
+        channelId: c.channel,
+        agentId: c.agent,
+      };
+      if (!pilot) assertManagedGenericAdmissionAllowed(this.#db, scope);
+      else {
+        const r = pilot.request;
+        currentCheck(check);
+        if (
+          pilot.namespace.broken ||
+          pilot.namespace.scopes.get(audienceKey(r.scope)) !== pilot ||
+          pilot.enrollment.enrollmentId !== e.id ||
+          e.approval !== r.approvalId ||
+          e.authorization_version !== r.authorizationVersion ||
+          e.workspace !== r.workspacePath ||
+          e.profile !== r.providerProfileId ||
+          !isDeepStrictEqual(scope, r.scope) ||
+          captured.actorId !== r.actorId ||
+          !isDeepStrictEqual(target, r.target) ||
+          !sendTarget ||
+          !isDeepStrictEqual(sendTarget, r.sendTarget)
+        )
+          fail("target_denied");
+      }
+      if (e.authorization_version !== captured.authorizationVersion)
         fail("authorization_changed");
       const old = this.#db
         .prepare(
           "SELECT * FROM managed_dispatches WHERE enrollment=? AND source_key=?",
         )
-        .get(e.id, a.sourceKey);
+        .get(e.id, captured.sourceKey);
       if (old) {
         if (old.input_json !== snapshot) fail("admission_conflict");
         return {
@@ -353,17 +621,21 @@ export class ManagedExecutorStore {
           duplicate: true,
         };
       }
-      const c = this.#db
-        .prepare(
-          "SELECT c.*,ch.main_agent,ch.kind FROM conversations c JOIN channels ch ON ch.project=c.project AND ch.id=c.channel WHERE c.id=?",
-        )
-        .get(e.conversation);
+      if (
+        pilot &&
+        this.#db
+          .prepare(
+            "SELECT count(*) n FROM managed_dispatches d JOIN managed_enrollments e ON e.id=d.enrollment WHERE e.approval=?",
+          )
+          .get(e.approval).n >= 2
+      )
+        fail("dispatch_budget");
       if (
         this.#db
           .prepare(
             "SELECT 1 FROM messages WHERE project=? AND channel=? AND source_key=?",
           )
-          .get(c.project, c.channel, a.sourceKey)
+          .get(c.project, c.channel, captured.sourceKey)
       )
         fail("existing_journal_task");
       for (const r of references) {
@@ -375,10 +647,10 @@ export class ManagedExecutorStore {
       const record = this.#append(
         { projectId: c.project, channelId: c.channel, agentId: c.main_agent },
         {
-          sourceKey: a.sourceKey,
+          sourceKey: captured.sourceKey,
           targetAgentId: c.agent,
-          actorId: a.actorId,
-          body: a.body,
+          actorId: captured.actorId,
+          body: captured.body,
         },
       );
       if (
@@ -398,7 +670,7 @@ export class ManagedExecutorStore {
           e.id,
           record.taskId,
           record.messageId,
-          a.sourceKey,
+          captured.sourceKey,
           snapshot,
         );
       this.#db
@@ -409,9 +681,9 @@ export class ManagedExecutorStore {
           dispatchId,
           conversation: c,
           target,
-          actorId: a.actorId,
-          sourceKey: a.sourceKey,
-          authorizationVersion: a.authorizationVersion,
+          actorId: captured.actorId,
+          sourceKey: captured.sourceKey,
+          authorizationVersion: captured.authorizationVersion,
           sendTarget,
           approvalId: e.approval,
         });
