@@ -53,10 +53,10 @@ const attachmentAssociations = new WeakMap();
 // INTERNAL passive identity only. No Owner callbacks, reads, IO, permission or
 // new proof. Consumers must ALSO invoke the captured assertCurrent method.
 export function assertManagedAuthorityAttachmentAssociation(input) {
-  if (!pilotShape(input, ['relay','attachment','owner','domain','profileId','profileRevision','contractVersion','costApprovalId','workspaceRealpath'])) throw changed();
+  if (!pilotShape(input, ['relay','attachment','owner','domain','profile','profileId','profileRevision','contractVersion','costApprovalId','workspaceRealpath'])) throw changed();
   const state = attachmentAssociations.get(input.relay);
   const e = state?.proofs.get(input.attachment);
-  if (!state || !e || state.owner !== input.owner || state.domain !== input.domain || !state.active() || e.retired ||
+  if (!state || !e || e.profile !== input.profile || state.owner !== input.owner || state.domain !== input.domain || !state.active() || e.retired ||
     ['profileId','profileRevision','contractVersion','costApprovalId','workspaceRealpath'].some(k => e.binding[k] !== input[k])) throw changed();
 }
 // INTERNAL trusted construction only. No attach, permission or public DTO.
@@ -329,6 +329,7 @@ export function createManagedAuthorityRelay(options) {
           producer: approvals,
           proof: e.approvalProof,
         });
+        e.profile = projection.profile;
         if (
           closed ||
           e.retired ||
