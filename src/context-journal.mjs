@@ -1,4 +1,5 @@
 // Trusted controller adapter. Never accept project/channel/agent scope from tool arguments.
+const intrinsicThen = Promise.prototype.then;
 export class ContextJournal {
   constructor(service, projectIds) {
     this.service = service;
@@ -26,7 +27,27 @@ export class ContextJournal {
       agentId: d.target?.id ?? "owner",
     };
   }
-  async record(p, d) {
+  async record(p, d, { check } = {}) {
+    // Internal original-source/fence check, synchronous void only. This hook is
+    // not auth evidence and is never accepted from event/model/tool arguments.
+    const checkpoint = () => {
+      if (check === undefined) return;
+      const invalid = () =>
+        Object.assign(new Error("Journal source check unavailable"), {
+          code: "context_source_check_invalid",
+        });
+      if (typeof check !== "function") throw invalid();
+      const result = check();
+      if (result !== undefined) {
+        // Consume ordinary native rejection without thenable assimilation.
+        // Unsupported async results are never permission, even if fulfilled.
+        try {
+          Reflect.apply(intrinsicThen, result, [() => {}, () => {}]);
+        } catch {}
+        throw invalid();
+      }
+    };
+    checkpoint();
     const body = d.source?.text;
     if (
       typeof body !== "string" ||
@@ -42,14 +63,17 @@ export class ContextJournal {
     const scope = this.scope(p, d),
       control = this.service.control;
     await control("registerAgent", { projectId: p.id, agentId: "owner" });
+    checkpoint();
     await control("registerAgent", { projectId: p.id, agentId: scope.agentId });
+    checkpoint();
     await control("registerChannel", {
       projectId: p.id,
       channelId: scope.channelId,
       kind: d.source.chatType === "group" ? "group" : "private",
       mainAgentId: "owner",
     });
-    const record = await control("append", {
+    checkpoint();
+    const append = {
       scope: { ...scope, agentId: "owner" },
       input: {
         sourceKey: d.source.messageId ?? d.source.eventId,
@@ -57,7 +81,12 @@ export class ContextJournal {
         targetAgentId: scope.agentId,
         body: d.source.text,
       },
-    });
+    };
+    // Last guard AFTER argument reads, with no await before the actual append.
+    checkpoint();
+    const record = await control("append", append);
+    // An append already posted owns its late receipt. Do not turn a known
+    // legacy append into a missing/managed receipt after the boundary crossed.
     return { messageId: record.messageId, taskId: record.taskId, scope };
   }
   async grant(p, d) {
