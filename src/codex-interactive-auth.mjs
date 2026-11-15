@@ -23,6 +23,9 @@ const NativePromise = Promise,
 const species = Object.freeze({ [Symbol.species]: NativePromise });
 const entries = new WeakMap();
 const SOURCE = "086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a";
+// Executable artifact bound ONLY: pinned 0.167 Darwin arm64 is 270815376
+// bytes. Independent of image/arena/input/wire budgets; hashing remains 64KiB.
+const MAX_EXECUTABLE_BYTES = 512 * 1024 * 1024;
 const ARGV = Object.freeze([
   "-c",
   'cli_auth_credentials_store="ephemeral"',
@@ -385,7 +388,7 @@ export function createCodexInteractiveSession(options) {
         guard();
         const before = await fd.stat();
         guard();
-        if (!before.isFile() || before.size > 128 * 1024 * 1024)
+        if (!before.isFile() || before.size > MAX_EXECUTABLE_BYTES)
           throw fail("AUTH_EXECUTABLE_MISMATCH");
         const hash = createHash("sha256"),
           buf = Buffer.alloc(65536);
