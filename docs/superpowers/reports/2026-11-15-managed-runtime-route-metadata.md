@@ -1,0 +1,99 @@
+# Phase B Core metadata producer — independent review checkpoint
+
+Status: **producer only, consumer NOT implemented or authorized by these facts**. This is the separate small producer commit requested by root reply `msg_a51e920d6be7`, before the Runtime route consumer. Root86ccef0 was normally merged as2686680, preserving PNG and packaging history. It adds optional Core validation, a real temporary JSON Store test file and this exact contract; no SQLite schema, A2 barrier algorithm, Runtime/Main/controller/context/sender/auth code changed.
+
+## Data contract
+
+Existing Core store version stays1. Absent `managedRuntimeRoutes` stays absent and preserves legacy behavior. Once present the exact envelope is `{version:1, activations:[]}`. Maximum64 permanent activations and1048576 UTF-8 bytes of actual JSON encoding, including names, escaping and all nested fields; no truncation, pruning, capacity reset, caller limits or automatic migration. Invalid metadata fails with fixed `MANAGED_ROUTE_INVALID`, without values/error prose. Store load checks structure, transactions check structure plus monotone history before and after the existing A2 beforeCommit boundary. Existing fsync/rename/publication semantics are reused unchanged.
+
+Activation has exactly these18 fields:
+
+| Field                            | Contract                                                                                                                                                     |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| activationId                     | Nonsecret linkage ID, immutable; NOT the private process-local activation capability                                                                         |
+| approvalId / approvalRevision    | Immutable ID / safe integer>=1                                                                                                                               |
+| scope                            | Exact `{projectId,channelId,agentId}`; all immutable IDs                                                                                                     |
+| sourceAudience                   | Exact `{externalChatId,chatType}`; chatType p2p/group; channelId must be literal private:/group: plus this original externalChatId                           |
+| actorId                          | Immutable ID, equal to captured endpoint.ownerId                                                                                                             |
+| endpoint                         | Exact `{endpointId,appId,brand,ownerId}`; immutable IDs and fixed brand feishu (current A1 pilot contract)                                                   |
+| targetId / bindingRevision       | Immutable ID / safe integer>=0                                                                                                                               |
+| workspaceRealpath                | Immutable absolute normalized path, well-formed/NUL/control-free, no edge whitespace,<=4096 UTF-8 bytes; validation performs NO realpath or filesystem proof |
+| profileId / profileRevision      | Immutable ID / safe integer>=1                                                                                                                               |
+| contractVersion / costApprovalId | Immutable IDs                                                                                                                                                |
+| state / code                     | Exact states/codes below, never authority/freshness/auth Booleans                                                                                            |
+| enrollmentId                     | null or ID; known ID never cleared/replaced; a known late receipt can fill null on a non-activating record, including terminal records                       |
+| sources                          | Append-only array, maximum2 total original source intents over this activation's entire lifetime                                                             |
+
+IDs are nonempty well-formed/NUL/control-free strings<=512 UTF-8 bytes. Tuple/linkage IDs have no edge whitespace. Original sourceKey/eventId preserve ordinary leading/trailing spaces exactly, without normalizing or hashing the original store key. They still reject control characters, matching C1 metadata. There is no eventId substitution for messageId, tenant fabrication, source body, raw auth/token, ownerPrompt or model arguments in these rows.
+
+Activation array ordering is append-only. activationId, stable `(projectId,channelId)` audience and `(approvalId,approvalRevision)` incarnation are unique. Existing rows cannot disappear/reorder/change their14 identity fields, even after project deletion/recreation/restart. Stable audience uniqueness deliberately does not reset on Agent/target/app/actor changes. Arbitrary new scope/suffix JSON does NOT prove a real fresh audience; original A1/Runtime and both-store checks remain mandatory in the future consumer.
+
+## Activation transitions
+
+New transaction records must start `activating` with code `activation_pending` and null enrollmentId. Bulk import/creation of enabled, blocked or unknown records is refused. A loaded valid historical state is a fact only and does not reconstruct any private permission.
+
+| Old state          | Allowed next state                               |
+| ------------------ | ------------------------------------------------ |
+| activating         | activating, enabled, blocked, activation_unknown |
+| enabled            | enabled, blocked, activation_unknown             |
+| blocked            | blocked only, same code                          |
+| activation_unknown | activation_unknown only, same code               |
+
+`enabled` requires fixed code `enabled` and nonnull enrollmentId. `activation_unknown` requires fixed code `activation_unconfirmed`. `blocked` uses only a fixed code from the closed set below. Once known enrollmentId never changes; a late known enrollment receipt does not change terminal state or open admission. Existing accepted/admitted source facts remain recordable after close; this is not a stop/submission/replay permit.
+
+Closed blocked-code set (also used by managed blocked sources):
+
+```text
+activation_pending activation_nonfresh activation_unconfirmed
+authority_changed
+profile_changed account_changed closed capacity_exhausted disabled
+unsupported_input source_conflict target_denied waiting_credentials
+input_limit reference_denied store_unavailable
+```
+
+No SDK/model/error prose or dynamic status names enter the set.
+
+## Source intent contract and transitions
+
+Each source has exactly7 fields:
+
+```text
+sourceKey eventId inputDigest route state code dispatchId
+```
+
+sourceKey is the original verified messageId under this activation's fixed project/channel; eventId is null or original observed ID. inputDigest is immutable64-character lowercase SHA256 metadata for detecting exact immutable original input/target/reference conflicts; this producer does NOT compute or qualify it. The future source producer must derive it from its captured canonical input, never trust a caller's digest as provenance. route is managed or legacy and never changes. sourceKey/eventId/digest/route never change and source order cannot shrink/reorder; duplicate sourceKeys within the audience are refused.
+
+| Old source state | Allowed next state                     |
+| ---------------- | -------------------------------------- |
+| pending          | pending, admitted, blocked, unknown    |
+| admitted         | admitted only                          |
+| blocked          | blocked only                           |
+| unknown          | unknown, admitted (known receipt only) |
+
+Managed pending/admitted/unknown codes are respectively `managed_pending`, `managed_admitted`, `managed_unknown`; blocked uses the closed set. Pending/blocked require null dispatchId; admitted requires nonnull dispatchId; unknown may retain/fill an exact known dispatchId. A known ID cannot change/clear. Same-state code cannot change. New managed intents start pending or blocked only; pending can be created only under enabled activation. An activating record structurally contains only blocked managed arrivals, including on load. A terminal record can add only blocked new managed arrivals; already retained pending/unknown work can settle to an actual admission fact without reopening the activation.
+
+Legacy facts use `legacy_pending`, `legacy_recorded`, `legacy_fenced`, `legacy_unknown` for the four source states and always null managed dispatchId. Any legacy source fact prevents enabled activation. These rows may describe retained earlier legacy work, not authorize a new old-lane action. Future consumer provenance must distinguish the original retained legacy operation from a new arrival; schema validation cannot do that.
+
+At capacity do not delete or overwrite an old source/activation. The consumer must refuse new admission; scope/approval fencing must keep later sources from legacy fallback even when no per-source slot remains. The two-intent bound is conservative and includes blocked intents; it is not a promise that two later valid requests will still fit after unsupported inputs consumed slots. No budget/permission can be recovered by changing a status, project lifecycle or known receipt.
+
+## Not implemented / mandatory next producer work
+
+No metadata field or loaded state issues freshness, Runtime/attempt provenance, approval, auth, enrollment, shouldSubmit, provider acceptance, terminal completion, remote sent/ACK, physical stop or any I/O permission. In particular admitted means a locally recorded managed dispatch admission fact, not accepted Cursor or a provider result. Late known receipts do not authorize another dispatch. Even structurally valid hand-authored metadata cannot mint the original private proof.
+
+The future consumer still needs a synchronous exact-audience legacy admission/flush/journal/send fence, original verified Runtime input+attempt, retained original legacy operations,5000ms monotonic local barrier bound and same-authority Core/SQLite freshness reconciliation. Same canonical transaction must recheck freshness+enroll under the same private activation identity. No copied empty database or fake scope suffix, unknown response/restart adoption, legacy fallback, old task scan or replay. Persisted IDs/status never recreate process-local fence generations or proofs. Actual auth assertion is still unavailable; production route stays unavailable, with no fake-to-live alias.
+
+Root approved ownership of later narrow ContextControl/Process/Protocol freshness/enroll/dispatch plumbing, atomic max-two/sendTarget linkage and ContextJournal check after every registration await/immediately before append. NONE of these are part of this producer commit; C1 sendTarget and A2 algorithms remain unchanged. No auth/context/SQLite API was invented here.
+
+## Evidence
+
+Meaningful initial red: `node --test --test-concurrency=1 test/core-managed-runtime-routes.test.mjs`,11 failed/1 passed, including “Missing expected rejection” for a version2 field previously accepted by generic Core validation. Additional focused reds expose control-bearing workspace and impossible persisted activating/pending rows before their small strictness fixes. All logs are private under `/tmp/cingcing-managed-route-metadata-*.log`.
+
+Current serial command:
+
+```sh
+node --test --test-concurrency=1 test/core-managed-runtime-routes.test.mjs test/core.test.mjs test/core-managed-authority.test.mjs
+```
+
+Result:51/51 passed,0 failures/skips (15 new metadata +20 existing Core +16 existing A2 Core tests). Real private JSON files/fsync/rename/restart are used with synthetic fields; no Owner/socket/SQLite/provider/model/auth/SDK/network/user state/build/deployment was involved. Cases cover capacity64/+1 and2/+1, actual delete/recreate/restart, exact tuple/source/digest/route identity, late facts without revival, unknown schemas and typed states, source whitespace/control handling and JSON-escaping byte inflation (32 large rows fit,64 refuse without truncation). This is not Phase B ingress/activation qualification and does not claim Core+SQLite atomicity.
+
+The A2 hook/retirement algorithm is untouched; only private optional data validation is inserted at its existing validated-candidate boundaries. Legacy initial state and exported Store APIs are unchanged. Independent review of this exact metadata producer is required before route consumer implementation, as root explicitly requested; the overall Phase B task remains incomplete.
