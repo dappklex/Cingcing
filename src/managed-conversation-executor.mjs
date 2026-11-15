@@ -1,6 +1,6 @@
 // Trusted service-only controller. No IPC, journal polling, sender or live auth.
 import { randomUUID } from "node:crypto";
-import { types } from "node:util";
+import { types, isDeepStrictEqual } from "node:util";
 const pilotControllers = new WeakMap();
 const capturedThen = Promise.prototype.then;
 // INTERNAL identity/access only. No auth, source or submission proof is minted.
@@ -166,7 +166,8 @@ export function createManagedConversationExecutor(options) {
     ledger = store.ownedSessions({ runtimeOwner });
   const inspectFresh = admin.inspectManagedAudienceFreshness?.bind(admin),
     enrollFresh = admin.enrollFresh?.bind(admin),
-    admitPilot = admin.admitPilot?.bind(admin);
+    admitPilot = admin.admitPilot?.bind(admin),
+    lookupPilotDispatch = admin.lookupPilotDispatch?.bind(admin);
   const pilotAssociations = new WeakMap(),
     pilotRecords = new Set();
   const sessions = new Map(),
@@ -877,7 +878,13 @@ export function createManagedConversationExecutor(options) {
       const request = capturePilotData(input);
       current(check);
       const observed = db(() => inspectFresh(request));
-      const record = { request, check, state: "observed", enrollment: null };
+      const record = {
+        request,
+        check,
+        state: "observed",
+        enrollment: null,
+        sources: new Map(),
+      };
       pilotRecords.add(record);
       pilotAssociations.set(observed.association, record);
       try {
@@ -911,12 +918,32 @@ export function createManagedConversationExecutor(options) {
     dispatchPilot(association, input) {
       const record = associated(association, "enrolled"),
         captured = capturePilotData(input);
+      const sourceKey = id(captured.sourceKey),
+        old = record.sources.get(sourceKey);
+      if (old && !isDeepStrictEqual(old, captured))
+        throw error("admission_conflict");
+      if (!old) {
+        if (record.sources.size >= 2) throw error("dispatch_budget");
+        record.sources.set(sourceKey, captured);
+      }
       const result = db(() =>
         admitPilot(captured, association, () =>
           authorizePilot(record, captured),
         ),
       );
       return queueAdmission(record.enrollment.enrollmentId, result);
+    },
+    lookupPilotDispatch(association, sourceKey) {
+      const record = associated(association, "enrolled"),
+        captured = record.sources.get(id(sourceKey));
+      if (!captured) throw error("activation_unconfirmed");
+      if (!lookupPilotDispatch) throw error("capability_unavailable");
+      current(record.check, record);
+      return db(() =>
+        lookupPilotDispatch({ sourceKey }, association, () =>
+          authorizePilot(record, captured),
+        ),
+      );
     },
   };
   for (const method of Object.values(pilotPort)) Object.freeze(method);

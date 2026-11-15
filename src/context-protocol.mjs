@@ -272,7 +272,7 @@ function routeBase(v, extra) {
     !validControlId(v.nonce) ||
     !validControlId(v.attachmentId) ||
     !routeId(v.activationId) ||
-    !["inspect", "enroll", "dispatch"].includes(v.action)
+    !["inspect", "enroll", "dispatch", "lookup"].includes(v.action)
   )
     throw controlError();
 }
@@ -336,7 +336,10 @@ export function validateManagedRouteFrame(v) {
     binding: v.binding,
     reason: "attach",
   });
-  if (v.action !== "dispatch") {
+  if (v.action === "lookup") {
+    if (!routeOwn(v.input, ["sourceKey"]) || !routeId(v.input.sourceKey))
+      throw controlError();
+  } else if (v.action !== "dispatch") {
     if (v.input !== null) throw controlError();
   } else {
     const i = v.input;
@@ -413,6 +416,15 @@ export function validateManagedRouteReply(v) {
       !routeId(v.result.enrollmentId) ||
       !routeId(v.result.conversationId) ||
       v.result.state !== "enabled"
+    )
+      throw controlError();
+  } else if (v.action === "lookup") {
+    if (
+      v.result !== null &&
+      (!routeOwn(v.result, ["dispatchId", "messageId", "taskId"]) ||
+        !["dispatchId", "messageId", "taskId"].every((k) =>
+          routeId(v.result[k]),
+        ))
     )
       throw controlError();
   } else if (

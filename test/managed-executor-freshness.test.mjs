@@ -1,5 +1,6 @@
 // Offline canonical SQLite producer, not auth/freshness/Runtime permission.
 import test from "node:test";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync, mkdirSync, realpathSync, rmSync } from "node:fs";
@@ -318,6 +319,336 @@ test("unsupported async current checks refuse before enrollment and consume nati
   assert.deepEqual(unhandled, []);
   assert.equal(
     f.sql.prepare("SELECT count(*) n FROM managed_enrollments").get().n,
+    0,
+  );
+});
+test("readonly pilot lookup returns exact canonical IDs without writes or a third admission", (t) => {
+  const f = fixture(t),
+    o = f.admin.inspectManagedAudienceFreshness(f.request),
+    e = f.admin.enrollFresh(o.association, () => {}),
+    d = f.admin.admitPilot(f.input(e.enrollmentId), o.association, () => {});
+  assert.equal(typeof f.admin.lookupPilotDispatch, "function");
+  const before = f.sql.prepare("PRAGMA data_version").get().data_version;
+  assert.deepEqual(
+    f.admin.lookupPilotDispatch(
+      { sourceKey: "source" },
+      o.association,
+      () => {},
+    ),
+    { dispatchId: d.dispatchId, messageId: d.messageId, taskId: d.taskId },
+  );
+  assert.equal(f.sql.prepare("PRAGMA data_version").get().data_version, before);
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_dispatches").get().n,
+    1,
+  );
+  assert.throws(
+    () =>
+      f.admin.lookupPilotDispatch(
+        { sourceKey: "unretained" },
+        o.association,
+        () => {},
+      ),
+    code("activation_unconfirmed"),
+  );
+  assert.throws(
+    () => f.admin.lookupPilotDispatch({ sourceKey: "source" }, {}, () => {}),
+    code("activation_unconfirmed"),
+  );
+});
+test("readonly pilot lookup after canonical rollback returns null and never consumes or restores a grant", (t) => {
+  const f = fixture(t),
+    o = f.admin.inspectManagedAudienceFreshness(f.request),
+    e = f.admin.enrollFresh(o.association, () => {});
+  f.sql.exec(
+    "CREATE TRIGGER fail_lookup BEFORE INSERT ON managed_dispatch_targets BEGIN SELECT RAISE(ABORT,'fixture'); END",
+  );
+  assert.throws(() =>
+    f.admin.admitPilot(f.input(e.enrollmentId), o.association, () => {}),
+  );
+  f.sql.exec("DROP TRIGGER fail_lookup");
+  assert.equal(
+    f.admin.lookupPilotDispatch(
+      { sourceKey: "source" },
+      o.association,
+      () => {},
+    ),
+    null,
+  );
+  for (const table of [
+    "messages",
+    "tasks",
+    "managed_dispatches",
+    "managed_send_targets",
+  ])
+    assert.equal(f.sql.prepare("SELECT count(*) n FROM " + table).get().n, 0);
+});
+test("readonly pilot lookup validates original body references actor and router target digest against canonical facts", (t) => {
+  const f = fixture(t),
+    o = f.admin.inspectManagedAudienceFreshness(f.request),
+    e = f.admin.enrollFresh(o.association, () => {}),
+    d = f.admin.admitPilot(f.input(e.enrollmentId), o.association, () => {});
+  const original = f.sql
+    .prepare("SELECT input_json FROM managed_dispatches WHERE id=?")
+    .get(d.dispatchId).input_json;
+  for (const patch of [
+    { body: "foreign" },
+    {
+      references: [
+        {
+          messageId: "foreign",
+          version: 1,
+          authorizationId: "foreign",
+          authorizationVersion: 1,
+        },
+      ],
+    },
+    { actorId: "foreign" },
+  ]) {
+    f.sql
+      .prepare("UPDATE managed_dispatches SET input_json=? WHERE id=?")
+      .run(JSON.stringify({ ...JSON.parse(original), ...patch }), d.dispatchId);
+    assert.throws(
+      () =>
+        f.admin.lookupPilotDispatch(
+          { sourceKey: "source" },
+          o.association,
+          () => {},
+        ),
+      code("admission_conflict"),
+    );
+  }
+  f.sql
+    .prepare("UPDATE managed_dispatches SET input_json=? WHERE id=?")
+    .run(original, d.dispatchId);
+  f.sql
+    .prepare("UPDATE messages SET body=? WHERE id=?")
+    .run("foreign", d.messageId);
+  assert.throws(
+    () =>
+      f.admin.lookupPilotDispatch(
+        { sourceKey: "source" },
+        o.association,
+        () => {},
+      ),
+    code("admission_conflict"),
+  );
+  f.sql
+    .prepare("UPDATE messages SET body=? WHERE id=?")
+    .run(" exact current body ", d.messageId);
+  f.sql
+    .prepare(
+      "UPDATE managed_dispatch_targets SET target_json=? WHERE dispatch=?",
+    )
+    .run(
+      JSON.stringify({ ownerId: "foreign", endpointId: "endpoint" }),
+      d.dispatchId,
+    );
+  assert.throws(
+    () =>
+      f.admin.lookupPilotDispatch(
+        { sourceKey: "source" },
+        o.association,
+        () => {},
+      ),
+    code("admission_conflict"),
+  );
+});
+test("readonly pilot lookup refuses currentness loss and copied instance before returning any historical IDs", (t) => {
+  const f = fixture(t),
+    o = f.admin.inspectManagedAudienceFreshness(f.request),
+    e = f.admin.enrollFresh(o.association, () => {});
+  f.admin.admitPilot(f.input(e.enrollmentId), o.association, () => {});
+  assert.throws(
+    () =>
+      f.admin.lookupPilotDispatch(
+        { sourceKey: "source" },
+        o.association,
+        () => {
+          throw Object.assign(Error("retired"), {
+            code: "authorization_revoked",
+          });
+        },
+      ),
+    code("authorization_revoked"),
+  );
+  assert.throws(
+    () =>
+      f.store
+        .managedExecutorState({ runtimeOwner: "runtime" })
+        .lookupPilotDispatch({ sourceKey: "source" }, o.association, () => {}),
+    code("activation_unconfirmed"),
+  );
+  f.admin.disableEnrollment({
+    enrollmentId: e.enrollmentId,
+    reason: "revoked",
+  });
+  assert.throws(
+    () =>
+      f.admin.lookupPilotDispatch(
+        { sourceKey: "source" },
+        o.association,
+        () => {},
+      ),
+    code("authorization_revoked"),
+  );
+});
+
+test("readonly pilot lookup refuses a foreign canonical conversation even when denormalized fields match", (t) => {
+  const f = fixture(t),
+    o = f.admin.inspectManagedAudienceFreshness(f.request),
+    e = f.admin.enrollFresh(o.association, () => {}),
+    d = f.admin.admitPilot(f.input(e.enrollmentId), o.association, () => {});
+  const other = { ...f.scope, channelId: "private:other" };
+  f.store.registerChannel({ ...other, kind: "private", mainAgentId: "owner" });
+  const c = f.store.conversation(other);
+  f.sql
+    .prepare("UPDATE messages SET conversation=? WHERE id=?")
+    .run(c.id, d.messageId);
+  assert.throws(
+    () =>
+      f.admin.lookupPilotDispatch(
+        { sourceKey: "source" },
+        o.association,
+        () => {},
+      ),
+    code("admission_conflict"),
+  );
+});
+test("readonly pilot lookup checks complete original send target and digest under deliberate temporary DB corruption", (t) => {
+  const f = fixture(t),
+    o = f.admin.inspectManagedAudienceFreshness(f.request),
+    e = f.admin.enrollFresh(o.association, () => {}),
+    d = f.admin.admitPilot(f.input(e.enrollmentId), o.association, () => {});
+  const trigger = f.sql
+    .prepare(
+      "SELECT sql FROM sqlite_master WHERE name='managed_send_target_immutable'",
+    )
+    .get().sql;
+  // This trusted corruption fixture bypasses a protective trigger explicitly;
+  // normal service callers cannot update this table or select SQL/schema names.
+  f.sql.exec("DROP TRIGGER managed_send_target_immutable");
+  try {
+    const old = f.sql
+      .prepare(
+        "SELECT target_json,target_digest FROM managed_send_targets WHERE dispatch=?",
+      )
+      .get(d.dispatchId);
+    f.sql
+      .prepare(
+        "UPDATE managed_send_targets SET target_digest=? WHERE dispatch=?",
+      )
+      .run("0".repeat(64), d.dispatchId);
+    assert.throws(
+      () =>
+        f.admin.lookupPilotDispatch(
+          { sourceKey: "source" },
+          o.association,
+          () => {},
+        ),
+      code("admission_conflict"),
+    );
+    const wrong = JSON.stringify({
+        ...JSON.parse(old.target_json),
+        appId: "foreign",
+      }),
+      digest = createHash("sha256").update(wrong).digest("hex");
+    f.sql
+      .prepare(
+        "UPDATE managed_send_targets SET target_json=?,target_digest=? WHERE dispatch=?",
+      )
+      .run(wrong, digest, d.dispatchId);
+    assert.throws(
+      () =>
+        f.admin.lookupPilotDispatch(
+          { sourceKey: "source" },
+          o.association,
+          () => {},
+        ),
+      code("admission_conflict"),
+    );
+    const reordered = JSON.stringify(
+      Object.fromEntries(Object.entries(JSON.parse(old.target_json)).reverse()),
+    );
+    f.sql
+      .prepare(
+        "UPDATE managed_send_targets SET target_json=?,target_digest=? WHERE dispatch=?",
+      )
+      .run(
+        reordered,
+        createHash("sha256").update(reordered).digest("hex"),
+        d.dispatchId,
+      );
+    assert.throws(
+      () =>
+        f.admin.lookupPilotDispatch(
+          { sourceKey: "source" },
+          o.association,
+          () => {},
+        ),
+      code("admission_conflict"),
+    );
+  } finally {
+    f.sql.exec(trigger);
+  }
+});
+test("readonly pilot lookup refuses active-transaction reentry even for an earlier committed source", (t) => {
+  const f = fixture(t),
+    o = f.admin.inspectManagedAudienceFreshness(f.request),
+    e = f.admin.enrollFresh(o.association, () => {});
+  const first = f.admin.admitPilot(
+    f.input(e.enrollmentId, "first"),
+    o.association,
+    () => {},
+  );
+  const second = f.admin.admitPilot(
+    f.input(e.enrollmentId, "second"),
+    o.association,
+    () => {
+      assert.throws(
+        () =>
+          f.admin.lookupPilotDispatch(
+            { sourceKey: "first" },
+            o.association,
+            () => {},
+          ),
+        code("activation_unconfirmed"),
+      );
+    },
+  );
+  assert.equal(
+    f.admin.lookupPilotDispatch({ sourceKey: "first" }, o.association, () => {})
+      .dispatchId,
+    first.dispatchId,
+  );
+  assert.equal(
+    f.admin.lookupPilotDispatch(
+      { sourceKey: "second" },
+      o.association,
+      () => {},
+    ).dispatchId,
+    second.dispatchId,
+  );
+});
+test("pilot intent retention preserves original admission authorization and enrollment refusal codes", (t) => {
+  const f = fixture(t),
+    o = f.admin.inspectManagedAudienceFreshness(f.request),
+    e = f.admin.enrollFresh(o.association, () => {});
+  assert.throws(
+    () =>
+      f.admin.admitPilot(
+        { ...f.input(e.enrollmentId), authorizationVersion: 2 },
+        o.association,
+        () => {},
+      ),
+    code("authorization_changed"),
+  );
+  assert.throws(
+    () => f.admin.admitPilot(f.input("unknown"), o.association, () => {}),
+    code("enrollment_unknown"),
+  );
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_dispatches").get().n,
     0,
   );
 });

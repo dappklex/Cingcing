@@ -354,6 +354,12 @@ export function createContextControl({
         });
       if (!record.enrollment) throw controlError("activation_unconfirmed");
       const old = record.sources.get(frame.input.sourceKey);
+      if (frame.action === "lookup") {
+        if (!old) throw controlError("activation_unconfirmed");
+        return routeOnce(record.jobs, "lookup:" + frame.input.sourceKey, () =>
+          pilot.lookupPilotDispatch(record.association, frame.input.sourceKey),
+        );
+      }
       if (old) {
         if (!isDeepStrictEqual(old.input, frame.input))
           throw controlError("admission_conflict");

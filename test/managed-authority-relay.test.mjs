@@ -1664,3 +1664,182 @@ test("B fork producer captures source before callback mutations and reentrant du
   );
   assert.equal(sql.prepare("SELECT count(*) n FROM messages").get().n, 1);
 });
+test("B readonly fork lookup recovers deliberately lost committed reply without a second admission or submit", async (t) => {
+  const f = await fixture(t),
+    { port, open } = forkActivation(f),
+    activation = await open();
+  await activation.decision;
+  await port.enrollFresh(activation.association).decision;
+  assert.equal(typeof port.lookupPilotDispatch, "function");
+  await f.command("holdDispatchRoute");
+  const source = {
+      sourceKey: "lost",
+      body: " original lost reply ",
+      references: [],
+    },
+    sent = port.dispatchPilot(activation.association, source, () => {});
+  await waitFor(f, (s) => s.routeQueued === 1 && s.submits === 1);
+  await f.command("loseDispatchReply");
+  await assert.rejects(sent.decision, (e) => e.outcome === "outcome_unknown");
+  await assert.rejects(sent.completion, (e) => e.outcome === "outcome_unknown");
+  assert.equal(typeof port.lookupPilotDispatch, "function");
+  const query = port.lookupPilotDispatch(activation.association, "lost"),
+    found = await query.decision;
+  assert.deepEqual(await query.completion, found);
+  const sql = new DatabaseSync(join(f.base, "synthetic.sqlite"));
+  t.after(() => sql.close());
+  const row = sql
+    .prepare(
+      "SELECT id,message,task FROM managed_dispatches WHERE source_key=?",
+    )
+    .get("lost");
+  assert.deepEqual(found, {
+    dispatchId: row.id,
+    messageId: row.message,
+    taskId: row.task,
+  });
+  assert.deepEqual(Object.keys(found).sort(), [
+    "dispatchId",
+    "messageId",
+    "taskId",
+  ]);
+  assert.equal(
+    port.dispatchPilot(activation.association, source, () => {}),
+    sent,
+  );
+  assert.equal(port.lookupPilotDispatch(activation.association, "lost"), query);
+  assert.equal(
+    sql.prepare("SELECT count(*) n FROM managed_dispatches").get().n,
+    1,
+  );
+  assert.equal((await f.command("snapshot")).submits, 1);
+  await f.command("complete");
+  assert.equal(
+    sql.prepare("SELECT count(*) n FROM managed_results").get().n,
+    1,
+  );
+});
+test("B readonly fork lookup null after rolled-back intent never retries or resets either source slot", async (t) => {
+  const f = await fixture(t),
+    { port, open } = forkActivation(f),
+    activation = await open();
+  await activation.decision;
+  await port.enrollFresh(activation.association).decision;
+  const sql = new DatabaseSync(join(f.base, "synthetic.sqlite"));
+  t.after(() => sql.close());
+  sql.exec(
+    "CREATE TRIGGER fail_lookup_parent BEFORE INSERT ON managed_send_targets BEGIN SELECT RAISE(ABORT,'fixture'); END",
+  );
+  const source = { sourceKey: "rolled-back", body: "fixture", references: [] },
+    sent = port.dispatchPilot(activation.association, source, () => {});
+  await assert.rejects(sent.decision, (e) => e.code === "store_unavailable");
+  await assert.rejects(sent.completion);
+  sql.exec("DROP TRIGGER fail_lookup_parent");
+  assert.equal(
+    await port.lookupPilotDispatch(activation.association, "rolled-back")
+      .decision,
+    null,
+  );
+  assert.equal(
+    port.dispatchPilot(activation.association, source, () => {}),
+    sent,
+  );
+  assert.throws(
+    () => port.lookupPilotDispatch(activation.association, "unretained"),
+    (e) => e.code === "activation_unconfirmed",
+  );
+  assert.throws(
+    () => port.lookupPilotDispatch({}, "rolled-back"),
+    (e) => e.code === "activation_unconfirmed",
+  );
+  assert.equal(sql.prepare("SELECT count(*) n FROM messages").get().n, 0);
+  assert.equal((await f.command("snapshot")).submits, 0);
+  await port.dispatchPilot(
+    activation.association,
+    { sourceKey: "second", body: "second", references: [] },
+    () => {},
+  ).decision;
+  await waitFor(f, (s) => s.submits === 1);
+  assert.throws(
+    () =>
+      port.dispatchPilot(
+        activation.association,
+        { sourceKey: "third", body: "third", references: [] },
+        () => {},
+      ),
+    (e) => e.code === "dispatch_budget",
+  );
+  assert.equal(
+    sql.prepare("SELECT count(*) n FROM managed_dispatches").get().n,
+    1,
+  );
+});
+test("B readonly fork lookup refuses a new query after original authority retirement", async (t) => {
+  const f = await fixture(t),
+    { port, open } = forkActivation(f),
+    activation = await open();
+  await activation.decision;
+  await port.enrollFresh(activation.association).decision;
+  const sent = port.dispatchPilot(
+    activation.association,
+    { sourceKey: "old", body: "fixture", references: [] },
+    () => {},
+  );
+  await sent.decision;
+  await waitFor(f, (s) => s.submits === 1);
+  await f.relay.retireApproval({
+    approvalId: "approval",
+    reason: "operator_stop",
+  });
+  const query = port.lookupPilotDispatch(activation.association, "old");
+  await assert.rejects(
+    query.decision,
+    (e) => e.code === "authorization_changed",
+  );
+  await assert.rejects(query.completion, (e) => e.outcome === "not_submitted");
+});
+
+test("B readonly fork lookup admitted before retirement keeps late fact without reopening source admission", async (t) => {
+  const f = await fixture(t),
+    { port, open } = forkActivation(f),
+    activation = await open();
+  await activation.decision;
+  await port.enrollFresh(activation.association).decision;
+  const d = await port.dispatchPilot(
+    activation.association,
+    { sourceKey: "original", body: "fixture", references: [] },
+    () => {},
+  ).decision;
+  await waitFor(f, (s) => s.submits === 1);
+  await f.command("holdRoute");
+  const query = port.lookupPilotDispatch(activation.association, "original");
+  await waitFor(f, (s) => s.routeQueued === 1);
+  await f.relay.retireApproval({
+    approvalId: "approval",
+    reason: "operator_stop",
+  });
+  await f.command("releaseRoute");
+  await assert.rejects(query.decision, (e) => e.outcome === "outcome_unknown");
+  assert.deepEqual(await query.completion, {
+    dispatchId: d.dispatchId,
+    messageId: d.messageId,
+    taskId: d.taskId,
+  });
+  const newer = port.dispatchPilot(
+    activation.association,
+    { sourceKey: "newer", body: "newer", references: [] },
+    () => {},
+  );
+  await assert.rejects(
+    newer.decision,
+    (e) => e.code === "authorization_changed",
+  );
+  await assert.rejects(newer.completion, (e) => e.outcome === "not_submitted");
+  const sql = new DatabaseSync(join(f.base, "synthetic.sqlite"));
+  t.after(() => sql.close());
+  assert.equal(
+    sql.prepare("SELECT count(*) n FROM managed_dispatches").get().n,
+    1,
+  );
+  assert.equal((await f.command("snapshot")).submits, 1);
+});

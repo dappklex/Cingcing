@@ -2253,3 +2253,98 @@ test("private pilot policy keeps captured activation authority even if durable e
   });
   assert.equal(f.sql.prepare("SELECT count(*) n FROM messages").get().n, 0);
 });
+test("private pilot readonly lookup returns only original three IDs and never queues a provider again", async (t) => {
+  const f = await fixture(t),
+    p = privatePilot(f),
+    e = p.port.enrollFresh(p.observed.association),
+    waiting = f.nextSubmit(),
+    d = p.port.dispatchPilot(p.observed.association, p.input(e.enrollmentId));
+  await waiting;
+  assert.equal(typeof p.port.lookupPilotDispatch, "function");
+  assert.deepEqual(
+    p.port.lookupPilotDispatch(p.observed.association, "source"),
+    { dispatchId: d.dispatchId, messageId: d.messageId, taskId: d.taskId },
+  );
+  assert.equal(f.control.submits.length, 1);
+  assert.throws(
+    () => p.port.lookupPilotDispatch(p.observed.association, "unretained"),
+    (e) => e.code === "activation_unconfirmed",
+  );
+  assert.throws(
+    () => p.port.lookupPilotDispatch({}, "source"),
+    (e) => e.code === "activation_unconfirmed",
+  );
+  const other = executorModule.claimManagedPilotController(f.controller());
+  assert.throws(
+    () => other.lookupPilotDispatch(p.observed.association, "source"),
+    (e) => e.code === "activation_unconfirmed",
+  );
+  f.emit({ status: "accepted", turnId: "lookup" });
+  f.emit({ status: "completed", turnId: "lookup", text: "done" });
+  await tick();
+  assert.deepEqual(
+    p.port.lookupPilotDispatch(p.observed.association, "source"),
+    { dispatchId: d.dispatchId, messageId: d.messageId, taskId: d.taskId },
+  );
+  assert.equal(f.control.submits.length, 1);
+  await f.ctl.stop({ enrollmentId: e.enrollmentId, reason: "revoked" });
+  assert.throws(
+    () => p.port.lookupPilotDispatch(p.observed.association, "source"),
+    (e) => ["authorization_revoked", "enrollment_disabled"].includes(e.code),
+  );
+});
+test("private pilot readonly lookup null after rollback does not readmit or restore original source budget", async (t) => {
+  const f = await fixture(t),
+    p = privatePilot(f),
+    e = p.port.enrollFresh(p.observed.association);
+  f.sql.exec(
+    "CREATE TRIGGER fail_lookup_controller BEFORE INSERT ON managed_send_targets BEGIN SELECT RAISE(ABORT,'fixture'); END",
+  );
+  assert.throws(
+    () => p.port.dispatchPilot(p.observed.association, p.input(e.enrollmentId)),
+    (e) => e.code === "store_unavailable",
+  );
+  f.sql.exec("DROP TRIGGER fail_lookup_controller");
+  assert.equal(
+    p.port.lookupPilotDispatch(p.observed.association, "source"),
+    null,
+  );
+  await tick();
+  assert.equal(f.control.opens.length, 0);
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_dispatches").get().n,
+    0,
+  );
+});
+test("private pilot readonly lookup rechecks original authority after policy callback reentry", async (t) => {
+  const f = await fixture(t);
+  let active = true,
+    retire = false;
+  const c = f.controller({
+      policy: {
+        check() {
+          if (retire) active = false;
+        },
+      },
+    }),
+    p = privatePilot(f, c, () => {
+      if (!active)
+        throw Object.assign(Error("retired"), {
+          code: "authorization_revoked",
+        });
+    }),
+    e = p.port.enrollFresh(p.observed.association),
+    waiting = f.nextSubmit();
+  p.port.dispatchPilot(p.observed.association, p.input(e.enrollmentId));
+  await waiting;
+  f.emit({ status: "accepted", turnId: "lookup-current" });
+  f.emit({ status: "completed", turnId: "lookup-current", text: "done" });
+  await tick();
+  retire = true;
+  assert.throws(
+    () => p.port.lookupPilotDispatch(p.observed.association, "source"),
+    (e) => e.code === "authorization_revoked",
+  );
+  assert.equal(f.control.submits.length, 1);
+  assert.equal(f.sql.prepare("SELECT count(*) n FROM messages").get().n, 1);
+});

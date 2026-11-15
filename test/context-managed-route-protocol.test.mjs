@@ -204,3 +204,28 @@ test("private route errors contain only fixed code/outcome and cannot carry raw 
   ])
     assert.equal(protocol.publicControlError({ code }).code, code);
 });
+test("private route lookup is a fourth readonly source-only operation with null or three ID facts", () => {
+  const f = frame();
+  f.action = "lookup";
+  f.input = { sourceKey: "source" };
+  assert.equal(protocol.validateManagedRouteFrame(f), undefined);
+  const r = reply("dispatch");
+  r.action = "lookup";
+  r.result = null;
+  assert.equal(protocol.validateManagedRouteReply(r), undefined);
+  r.result = { dispatchId: "d", messageId: "m", taskId: "t" };
+  assert.equal(protocol.validateManagedRouteReply(r), undefined);
+  rejected(() =>
+    protocol.validateManagedRouteReply({
+      ...r,
+      result: { ...r.result, state: "admitted" },
+    }),
+  );
+  rejected(() =>
+    protocol.validateManagedRouteFrame({
+      ...f,
+      input: { sourceKey: "source", dispatchId: "caller-proof" },
+    }),
+  );
+  rejected(() => protocol.validateControl("lookupPilotDispatch", {}));
+});
