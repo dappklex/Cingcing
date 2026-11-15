@@ -49,6 +49,16 @@ const bindingFields = [
   "costApprovalId",
 ];
 const hooks = new WeakMap();
+const attachmentAssociations = new WeakMap();
+// INTERNAL passive identity only. No Owner callbacks, reads, IO, permission or
+// new proof. Consumers must ALSO invoke the captured assertCurrent method.
+export function assertManagedAuthorityAttachmentAssociation(input) {
+  if (!pilotShape(input, ['relay','attachment','owner','domain','profile','profileId','profileRevision','contractVersion','costApprovalId','workspaceRealpath'])) throw changed();
+  const state = attachmentAssociations.get(input.relay);
+  const e = state?.proofs.get(input.attachment);
+  if (!state || !e || e.profile !== input.profile || state.owner !== input.owner || state.domain !== input.domain || !state.active() || e.retired ||
+    ['profileId','profileRevision','contractVersion','costApprovalId','workspaceRealpath'].some(k => e.binding[k] !== input[k])) throw changed();
+}
 // INTERNAL trusted construction only. No attach, permission or public DTO.
 export function createManagedAuthorityRelayHook() {
   const state = { phase: "unbound", store: null, relay: null };
@@ -319,6 +329,7 @@ export function createManagedAuthorityRelay(options) {
           producer: approvals,
           proof: e.approvalProof,
         });
+        e.profile = projection.profile;
         if (
           closed ||
           e.retired ||
@@ -511,6 +522,7 @@ export function createManagedAuthorityRelay(options) {
     },
   };
   const result = Object.freeze(relay);
+  attachmentAssociations.set(result, {owner, domain, proofs, active: () => !closed && !allRetired && hookState.phase === 'bound'});
   // Final passive comparison + binding is one synchronous step. No callback or
   // await may intervene, and a constructor failure never unbinds/reopens it.
   try {
