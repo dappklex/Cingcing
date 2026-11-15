@@ -1,0 +1,586 @@
+// UNMOUNTED private interactive assembly. Successful mechanism != operator,
+// deployment-input, account approval or live Runtime eligibility qualification.
+import { open, realpath } from "node:fs/promises";
+import { constants } from "node:fs";
+import { createHash } from "node:crypto";
+import { performance } from "node:perf_hooks";
+import { types } from "node:util";
+import {
+  getManagedPilotProfile,
+  pilotShape,
+  copyPilotData,
+} from "./managed-pilot-profile.mjs";
+import { assertManagedAuthorityAttachmentAssociation } from "./managed-authority-relay.mjs";
+import { retainOwnerForCompletion } from "./plugin-owner.mjs";
+import {
+  createCodexDeviceAuth,
+  buildCodexDeviceAuthConfig,
+} from "./codex-device-auth.mjs";
+import { openCodexSession } from "./codex-managed.mjs";
+const NativePromise = Promise,
+  then = Promise.prototype.then,
+  apply = Reflect.apply;
+const species = Object.freeze({ [Symbol.species]: NativePromise });
+const entries = new WeakMap();
+const SOURCE = "086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a";
+const ARGV = Object.freeze([
+  "-c",
+  'cli_auth_credentials_store="ephemeral"',
+  "-c",
+  'forced_login_method="chatgpt"',
+  "-c",
+  'model_provider="openai"',
+  "app-server",
+  "--listen",
+  "stdio://",
+  "--strict-config",
+]);
+const CONFIG =
+  'cli_auth_credentials_store = "ephemeral"\nforced_login_method = "chatgpt"\nmodel_provider = "openai"\n';
+const fail = (code = "AUTH_CONFIG_UNAVAILABLE", outcome = "not_submitted") =>
+  Object.assign(new Error("Interactive Codex unavailable"), { code, outcome });
+const deferred = () => {
+  let resolve, reject;
+  const promise = new NativePromise((a, b) => {
+    resolve = a;
+    reject = b;
+  });
+  Object.defineProperty(promise, "constructor", { value: species });
+  apply(then, promise, [() => {}, () => {}]);
+  return { promise, resolve, reject };
+};
+function observe(source, yes, no) {
+  try {
+    apply(then, source, [yes, no]);
+  } catch {
+    no(fail("AUTH_SOURCE_UNSUPPORTED"));
+  }
+}
+const record = (v) => v && typeof v === "object" && !Array.isArray(v);
+function checkPolicy(configResponse, requirementsResponse) {
+  // Original JSON parse results, privately copied before invoking authority.
+  // Do not log/persist/forward full configuration, origins or policy prose.
+  const c = copyPilotData(configResponse, "AUTH_CONFIG_UNAVAILABLE");
+  const r = copyPilotData(requirementsResponse, "AUTH_CONFIG_UNAVAILABLE");
+  if (
+    !record(c.config) ||
+    !record(c.origins) ||
+    c.config.cli_auth_credentials_store !== "ephemeral" ||
+    c.config.forced_login_method !== "chatgpt" ||
+    c.config.model_provider !== "openai"
+  )
+    throw fail();
+  for (const k of [
+    "forced_chatgpt_workspace_id",
+    "chatgpt_base_url",
+    "openai_base_url",
+    "model_catalog_json",
+  ])
+    if (c.config[k] != null) throw fail();
+  if (
+    c.config.model_providers != null &&
+    (!record(c.config.model_providers) ||
+      Object.keys(c.config.model_providers).length)
+  )
+    throw fail();
+  buildCodexDeviceAuthConfig(r);
+  const p = r.requirements;
+  if (
+    p.allowedLoginMethods.length !== 1 ||
+    p.allowedLoginMethods[0] !== "chatgpt"
+  )
+    throw fail();
+  // Unknown non-null managed constraints are not silently treated as ready.
+  for (const [k, v] of Object.entries(p)) {
+    if (
+      v === null ||
+      ["cliAuthCredentialsStore", "allowedLoginMethods"].includes(k)
+    )
+      continue;
+    if (k === "modelProvider" && v === "openai") continue;
+    if (
+      k === "allowedApprovalPolicies" &&
+      Array.isArray(v) &&
+      v.includes("never")
+    )
+      continue;
+    if (
+      k === "allowedSandboxModes" &&
+      Array.isArray(v) &&
+      v.includes("read-only")
+    )
+      continue;
+    throw fail();
+  }
+  return r;
+}
+
+// Trusted construction, not public DTO/IPC. startupInputs is an explicit local
+// deployment assumption: stable trusted administrators + no independent config
+// server. It is NOT inferred from RPCs or an upstream atomic attestation. Actual
+// Main/worker/operator construction remains absent; default live path unchanged.
+export function createCodexInteractiveSession(options) {
+  if (
+    !options ||
+    types.isProxy(options) ||
+    Object.getPrototypeOf(options) !== Object.prototype
+  )
+    throw fail();
+  const keys = [
+    "profiles",
+    "profileId",
+    "workspaceRealpath",
+    "relay",
+    "attachment",
+    "owner",
+    "domain",
+    "processRegistry",
+    "startupInputs",
+    "onChallenge",
+    "checkAccount",
+  ];
+  if (
+    !options ||
+    !pilotShape(options, [
+      ...keys,
+      ...["clock", "requestTimeoutMs"].filter((k) => Object.hasOwn(options, k)),
+    ])
+  )
+    throw fail();
+  const values = Object.fromEntries(
+    Reflect.ownKeys(options).map((k) => [
+      k,
+      Object.getOwnPropertyDescriptor(options, k).value,
+    ]),
+  );
+  const {
+    relay,
+    attachment,
+    owner,
+    domain,
+    processRegistry,
+    onChallenge,
+    checkAccount,
+  } = values;
+  if (
+    values.requestTimeoutMs !== undefined &&
+    (!Number.isInteger(values.requestTimeoutMs) ||
+      values.requestTimeoutMs < 10 ||
+      values.requestTimeoutMs > 300000)
+  )
+    throw fail();
+  const profile = getManagedPilotProfile(values.profiles, values.profileId);
+  const inputs = copyPilotData(values.startupInputs, "AUTH_CONFIG_UNAVAILABLE");
+  if (
+    !pilotShape(inputs, [
+      "sourceCommit",
+      "stableAdministratorInputs",
+      "independentConfigServer",
+    ]) ||
+    inputs.sourceCommit !== SOURCE ||
+    inputs.stableAdministratorInputs !== true ||
+    inputs.independentConfigServer !== "absent" ||
+    profile.authMethodId !== "codex-device-code-ephemeral-v1" ||
+    typeof onChallenge !== "function" ||
+    typeof checkAccount !== "function"
+  )
+    throw fail();
+  const association = Object.freeze({
+    relay,
+    attachment,
+    owner,
+    domain,
+    profile,
+    profileId: profile.profileId,
+    profileRevision: profile.revision,
+    contractVersion: profile.contractVersion,
+    costApprovalId: profile.costApprovalId,
+    workspaceRealpath: values.workspaceRealpath,
+  });
+  assertManagedAuthorityAttachmentAssociation(association);
+  const assertCurrent = Object.getOwnPropertyDescriptor(
+    relay,
+    "assertCurrent",
+  )?.value;
+  if (
+    typeof assertCurrent !== "function" ||
+    !processRegistry ||
+    types.isProxy(processRegistry) ||
+    typeof Object.getOwnPropertyDescriptor(processRegistry, "track")?.value !==
+      "function"
+  )
+    throw fail();
+  const clockInput = values.clock ?? {
+    now: performance.now.bind(performance),
+    setTimeout,
+    clearTimeout,
+  };
+  if (!pilotShape(clockInput, ["now", "setTimeout", "clearTimeout"]))
+    throw fail();
+  const [now, set, clear] = ["now", "setTimeout", "clearTimeout"].map(
+    (k) => Object.getOwnPropertyDescriptor(clockInput, k)?.value,
+  );
+  if ([now, set, clear].some((x) => typeof x !== "function")) throw fail();
+  const time = Object.freeze({ now, setTimeout: set, clearTimeout: clear });
+  const cap = Object.freeze({}),
+    complete = deferred(),
+    closedReceipt = deferred(),
+    timers = new Set();
+  let opened = false,
+    fenced = false,
+    claimed = false,
+    last,
+    authDeadline,
+    grantDeadline,
+    auth,
+    closePort,
+    stopStarted = false,
+    cleanupDone = false,
+    openingSettled = false,
+    completeKnown = false,
+    code,
+    opening,
+    session,
+    authTimer;
+  const files = new Set();
+  function readNow() {
+    let n;
+    try {
+      n = apply(now, time, []);
+    } catch {
+      throw fail("CLOCK_UNAVAILABLE");
+    }
+    if (!Number.isFinite(n) || (last !== undefined && n < last))
+      throw fail("CLOCK_UNAVAILABLE");
+    last = n;
+    return n;
+  }
+  function guard() {
+    if (fenced) throw fail(code ?? "AUTH_REVOKED");
+    const n = readNow();
+    if (opened && (n >= grantDeadline || (!session && n >= authDeadline))) {
+      stop(n >= grantDeadline ? "GRANT_EXPIRED" : "AUTH_EXPIRED");
+      throw fail(code);
+    }
+    assertManagedAuthorityAttachmentAssociation(association);
+    apply(assertCurrent, relay, [attachment]);
+    // Owner verification can reenter/cancel/retire. Recheck local + passive
+    // association AFTER the last callback, with no await before the consumer.
+    assertManagedAuthorityAttachmentAssociation(association);
+    if (fenced) throw fail(code ?? "AUTH_REVOKED");
+  }
+  function clearTimer(t) {
+    if (!t || !timers.has(t) || !t.installed || t.attempted) return;
+    t.attempted = true;
+    try {
+      const v = apply(clear, time, [t.handle]);
+      if (v === undefined) {
+        if (!t.running) timers.delete(t);
+      } else {
+        t.source = v;
+        observe(
+          v,
+          () => {},
+          () => {},
+        );
+      }
+    } catch (e) {
+      t.source = e;
+    }
+  }
+  function arm(deadline, callback) {
+    const t = { installed: false, running: false };
+    timers.add(t);
+    try {
+      t.handle = apply(set, time, [
+        () => {
+          if (!timers.has(t) || t.running) return;
+          t.running = true;
+          try {
+            callback();
+          } finally {
+            t.running = false;
+            timers.delete(t);
+            finish();
+          }
+        },
+        Math.max(0, deadline - readNow()),
+      ]);
+      if (t.handle === undefined || t.handle instanceof NativePromise) throw 0;
+      t.installed = true;
+    } catch {
+      stop("CLOCK_UNAVAILABLE");
+    }
+    if (fenced) clearTimer(t);
+    return t;
+  }
+  function finish() {
+    if (!cleanupDone || !openingSettled) return;
+    if (
+      timers.size ||
+      files.size ||
+      (auth && auth.status().cleanup !== "confirmed")
+    ) {
+      closedReceipt.reject(fail("CLEANUP_UNCONFIRMED"));
+      return;
+    }
+    completeKnown = true;
+    complete.resolve();
+    closedReceipt.resolve();
+  }
+  function stop(reason) {
+    if (!fenced) {
+      fenced = true;
+      code = reason;
+      for (const t of timers) clearTimer(t);
+      auth?.close();
+    }
+    if (closePort && !stopStarted) {
+      stopStarted = true;
+      try {
+        observe(
+          closePort(),
+          () => {},
+          () => closedReceipt.reject(fail("CLEANUP_UNCONFIRMED")),
+        );
+      } catch {
+        closedReceipt.reject(fail("CLEANUP_UNCONFIRMED"));
+      }
+    }
+  }
+  const state = {
+    config: CONFIG,
+    argv: ARGV,
+    guard,
+    matches(v) {
+      if (
+        claimed ||
+        !opened ||
+        v.executable !== profile.executableIdentity.realpath ||
+        v.cwd !== values.workspaceRealpath ||
+        v.model !== profile.modelId ||
+        v.contract !== profile.contract ||
+        v.processRegistry !== processRegistry
+      )
+        throw fail();
+      guard();
+      claimed = true;
+    },
+    async verifyExecutable() {
+      guard();
+      let fd;
+      const file = {};
+      files.add(file);
+      try {
+        if (
+          (await realpath(profile.executableIdentity.realpath)) !==
+          profile.executableIdentity.realpath
+        )
+          throw fail("AUTH_EXECUTABLE_MISMATCH");
+        guard();
+        fd = await open(
+          profile.executableIdentity.realpath,
+          constants.O_RDONLY | constants.O_NOFOLLOW,
+        );
+        guard();
+        const before = await fd.stat();
+        guard();
+        if (!before.isFile() || before.size > 128 * 1024 * 1024)
+          throw fail("AUTH_EXECUTABLE_MISMATCH");
+        const hash = createHash("sha256"),
+          buf = Buffer.alloc(65536);
+        let size = 0;
+        for (;;) {
+          const { bytesRead } = await fd.read(buf, 0, buf.length, null);
+          guard();
+          if (!bytesRead) break;
+          size += bytesRead;
+          if (size > before.size) throw fail("AUTH_EXECUTABLE_MISMATCH");
+          hash.update(buf.subarray(0, bytesRead));
+        }
+        const after = await fd.stat();
+        guard();
+        if (
+          size !== before.size ||
+          before.dev !== after.dev ||
+          before.ino !== after.ino ||
+          before.size !== after.size ||
+          before.mtimeMs !== after.mtimeMs ||
+          hash.digest("hex") !== profile.executableIdentity.sha256
+        )
+          throw fail("AUTH_EXECUTABLE_MISMATCH");
+      } finally {
+        if (fd) {
+          await fd.close();
+          files.delete(file);
+        } else files.delete(file);
+      }
+      guard();
+    },
+    bindClose(fn) {
+      closePort = fn;
+      if (fenced) stop(code);
+    },
+    cleaned() {
+      cleanupDone = true;
+      finish();
+    },
+    close() {
+      stop("AUTH_FLOW_CLOSED");
+    },
+    async authenticate(transport, cwd) {
+      guard();
+      async function policy() {
+        const c = await transport.request("config/read", {
+          cwd,
+          includeLayers: false,
+        });
+        guard();
+        const r = await transport.request("configRequirements/read");
+        guard();
+        return checkPolicy(c, r);
+      }
+      const requirements = await policy();
+      guard();
+      auth = createCodexDeviceAuth({
+        transport: transport.deviceAuthPort(),
+        requirements,
+        assertEligible() {
+          guard();
+        },
+        onChallenge,
+        checkAccount,
+        clock: time,
+        grantDeadline,
+      });
+      guard();
+      await auth.start();
+      guard();
+      await policy();
+      guard();
+    },
+    authenticated() {
+      clearTimer(authTimer);
+      if (timers.has(authTimer)) {
+        stop("CLOCK_UNAVAILABLE");
+        throw fail("CLOCK_UNAVAILABLE");
+      }
+      guard();
+    },
+  };
+  entries.set(cap, state);
+  const control = Object.freeze({
+    open() {
+      if (opening) return opening;
+      if (fenced) {
+        const denied = deferred();
+        denied.reject(fail(code));
+        return denied.promise;
+      }
+      const result = deferred();
+      opening = result.promise;
+      opened = true;
+      try {
+        last = readNow();
+        authDeadline = last + 300000;
+        grantDeadline = last + 900000;
+        guard();
+        retainOwnerForCompletion(owner, complete.promise);
+        authTimer = arm(authDeadline, () => stop("AUTH_EXPIRED"));
+        if (!fenced) arm(grantDeadline, () => stop("GRANT_EXPIRED"));
+        guard();
+        const original = openCodexSession({
+          executable: profile.executableIdentity.realpath,
+          cwd: values.workspaceRealpath,
+          model: profile.modelId,
+          contract: profile.contract,
+          processRegistry,
+          interactiveAuth: cap,
+          ...(values.requestTimeoutMs === undefined
+            ? {}
+            : { requestTimeoutMs: values.requestTimeoutMs }),
+        });
+        observe(
+          original,
+          (s) => {
+            openingSettled = true;
+            try {
+              guard();
+              session = s;
+              state.authenticated();
+              result.resolve(s);
+            } catch (e) {
+              stop(e.code ?? "AUTH_REVOKED");
+              result.reject(fail(e.code));
+            }
+            finish();
+          },
+          (e) => {
+            openingSettled = true;
+            stop(e.code ?? "AUTH_REQUEST_FAILED");
+            if (!claimed) cleanupDone = true;
+            finish();
+            result.reject(
+              fail(
+                code && code !== "AUTH_FLOW_CLOSED" ? code : e.code,
+                e.outcome,
+              ),
+            );
+          },
+        );
+      } catch (e) {
+        openingSettled = true;
+        stop(e.code ?? "AUTH_CONFIG_UNAVAILABLE");
+        if (!claimed) cleanupDone = true;
+        finish();
+        result.reject(fail(e.code));
+      }
+      return opening;
+    },
+    cancel() {
+      stop("AUTH_CANCELLED");
+    },
+    revoke() {
+      stop("AUTH_REVOKED");
+    },
+    close() {
+      stop("AUTH_FLOW_CLOSED");
+      if (!opened) {
+        openingSettled = true;
+        cleanupDone = true;
+      }
+      finish();
+      return closedReceipt.promise;
+    },
+    status() {
+      finish();
+      return Object.freeze({
+        status: fenced
+          ? "fenced"
+          : session
+            ? "auth-flow-completed"
+            : opened
+              ? "opening"
+              : "idle",
+        ...(code ? { code } : {}),
+        productionEligibility: "unqualified",
+        cleanup: completeKnown ? "confirmed" : "unconfirmed",
+        ...(auth ? { auth: auth.status() } : {}),
+      });
+    },
+  });
+  return control;
+}
+// INTERNAL brand consumers; never exported through Main/IPC/MCP/provider config.
+export function claimCodexInteractiveAuth(cap, values) {
+  const s = entries.get(cap);
+  if (!s) throw fail();
+  s.matches(values);
+  return s;
+}
+export function codexInteractiveStartup(cap) {
+  const s = entries.get(cap);
+  if (!s) throw fail();
+  s.guard();
+  return { argv: s.argv, guard: s.guard };
+}
