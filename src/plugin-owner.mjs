@@ -137,8 +137,9 @@ export function assertPluginOwnerDomainActive(input) {
     throw failure("owner_not_active");
   }
 }
-// INTERNAL producer ports: only trusted CompletionScope may pass its private
-// pending durable-completion Promise. These proofs authorize no new host I/O.
+// INTERNAL producer ports: only reviewed private durable-completion scopes
+// (Credential CompletionScope or managed outbound sender) pass their preowned
+// pending completion Promise. These proofs authorize no new I/O.
 export function retainOwnerForCompletion(owner, completionPromise) {
   const record = owners.get(owner);
   try {
