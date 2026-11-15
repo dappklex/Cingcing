@@ -59,6 +59,17 @@ export function assertManagedAuthorityAttachmentAssociation(input) {
   if (!state || !e || e.profile !== input.profile || state.owner !== input.owner || state.domain !== input.domain || !state.active() || e.retired ||
     ['profileId','profileRevision','contractVersion','costApprovalId','workspaceRealpath'].some(k => e.binding[k] !== input[k])) throw changed();
 }
+// INTERNAL passive exact-original Store identity only. No read, callback,
+// permission, freshness or current-authority assertion is performed here.
+export function assertManagedAuthorityAttachmentStore(input) {
+  if (!pilotShape(input, ["relay", "attachment", "service", "store"]))
+    throw changed();
+  const state = attachmentAssociations.get(input.relay),
+    entry = state?.proofs.get(input.attachment);
+  if (!state || !entry || state.service !== input.service ||
+      state.store !== input.store || !state.active() || entry.retired)
+    throw changed();
+}
 // INTERNAL exact original association only, never auth/source/freshness or an
 // I/O permit. Consumers must call the captured check at each actual boundary.
 export function claimManagedAuthorityAttachment(input) {
@@ -573,6 +584,7 @@ export function createManagedAuthorityRelay(options) {
       owner,
       domain,
       proofs,
+      store,
       service,
       bootId: port.bootId,
       current,

@@ -1843,3 +1843,33 @@ test("B readonly fork lookup admitted before retirement keeps late fact without 
   );
   assert.equal((await f.command("snapshot")).submits, 1);
 });
+
+test('B passive attachment Store association requires the exact original Store and original service',async t=>{
+  const f=await fixture(t),attachment=await f.relay.attach({approvalProof:f.proof,authorizationVersion:1});
+  assert.equal(typeof relayModule.assertManagedAuthorityAttachmentStore,'function');
+  const check=patch=>relayModule.assertManagedAuthorityAttachmentStore({relay:f.relay,attachment,service:f.service,store:f.store,...patch});
+  assert.equal(check(),undefined);
+  const foreign=new Store(join(f.base,'equal-foreign.json'));await foreign.load();
+  const snapshot=f.store.snapshot();await foreign.transact(s=>{for(const k of Object.keys(s))delete s[k];Object.assign(s,snapshot);});
+  assert.deepEqual(foreign.snapshot(),f.store.snapshot());
+  for(const patch of [{store:foreign},{store:{...f.store}},{relay:{...f.relay}},{attachment:{}},{service:{...f.service}}])assert.throws(()=>check(patch),{code:'AUTHORITY_CHANGED'});
+  const other=await import('../src/managed-authority-relay.mjs?foreign-store-assertion');
+  assert.throws(()=>other.assertManagedAuthorityAttachmentStore({relay:f.relay,attachment,service:f.service,store:f.store}),{code:'AUTHORITY_CHANGED'});
+  await f.relay.retire({attachment,reason:'operator_stop'});assert.throws(()=>check(),{code:'AUTHORITY_CHANGED'});
+});
+test('B attachment Store assertion is descriptor-safe and does not read Store or invoke current verifiers',async t=>{
+  const f=await fixture(t),attachment=await f.relay.attach({approvalProof:f.proof,authorizationVersion:1});
+  assert.equal(typeof relayModule.assertManagedAuthorityAttachmentStore,'function');
+  let reads=0;const input={relay:f.relay,attachment,service:f.service,store:f.store};
+  const snapshot=f.store.snapshot;f.store.snapshot=()=>{reads++;throw Error('must remain passive');};
+  f.setVerify(()=>{reads++;throw Error('must remain passive');});
+  try{
+    assert.equal(relayModule.assertManagedAuthorityAttachmentStore(input),undefined);
+    for(const key of Object.keys(input)){
+      const bad={...input};Object.defineProperty(bad,key,{get(){reads++;throw Error('getter must not run');},enumerable:true});
+      assert.throws(()=>relayModule.assertManagedAuthorityAttachmentStore(bad),{code:'AUTHORITY_CHANGED'});
+    }
+    assert.throws(()=>relayModule.assertManagedAuthorityAttachmentStore(new Proxy(input,{get(){reads++;throw Error('proxy');}})),{code:'AUTHORITY_CHANGED'});
+    assert.equal(reads,0);
+  }finally{f.store.snapshot=snapshot;f.setVerify(()=>{});}
+});
