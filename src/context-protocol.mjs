@@ -1,3 +1,5 @@
+import { types } from "node:util";
+import { isAbsolute, normalize } from "node:path";
 // Private IPC data validation only; no provider or store imports.
 const fields = {
   registerAgent: ["projectId", "agentId"],
@@ -114,4 +116,111 @@ export function publicControlError(e) {
     outcome:
       e?.outcome === "outcome_unknown" ? "outcome_unknown" : "not_submitted",
   };
+}
+
+// INTERNAL fixed fork-only channel. Never included in CONTROL_ACTIONS, HTTP or
+// MCP. These records are nonsecret local association, NOT live eligibility.
+export const AUTHORITY_CHANNEL = "managed-authority-v1";
+export function validateAuthorityFrame(input) {
+  const own = (v, keys) =>
+    v &&
+    !types.isProxy(v) &&
+    Object.getPrototypeOf(v) === Object.prototype &&
+    Reflect.ownKeys(v).length === keys.length &&
+    keys.every((k) => {
+      const d = Object.getOwnPropertyDescriptor(v, k);
+      return d && Object.hasOwn(d, "value") && d.enumerable;
+    });
+  if (
+    !own(input, [
+      "channel",
+      "bootId",
+      "nonce",
+      "action",
+      "attachmentId",
+      "binding",
+      "reason",
+    ]) ||
+    input.channel !== AUTHORITY_CHANNEL ||
+    (input.action === "attach") !== (input.reason === "attach") ||
+    !validControlId(input.bootId) ||
+    !validControlId(input.nonce) ||
+    !validControlId(input.attachmentId) ||
+    !["attach", "retire"].includes(input.action) ||
+    ![
+      "attach",
+      "operator_stop",
+      "authority_changed",
+      "profile_changed",
+      "account_changed",
+      "cost_changed",
+      "closed",
+    ].includes(input.reason)
+  )
+    throw controlError();
+  const b = input.binding;
+  if (
+    !own(b, [
+      "approvalId",
+      "approvalRevision",
+      "authorizationVersion",
+      "scope",
+      "actorId",
+      "endpoint",
+      "sourceAudience",
+      "targetId",
+      "bindingRevision",
+      "workspaceRealpath",
+      "profileId",
+      "profileRevision",
+      "contractVersion",
+      "costApprovalId",
+    ]) ||
+    !own(b.scope, ["projectId", "channelId", "agentId"]) ||
+    !own(b.endpoint, ["endpointId", "appId", "brand", "ownerId"]) ||
+    !own(b.sourceAudience, ["externalChatId", "chatType"])
+  )
+    throw controlError();
+  const id = (v) =>
+    typeof v === "string" &&
+    v.length > 0 &&
+    v.trim() === v &&
+    v.isWellFormed() &&
+    !/[\x00-\x1f\x7f]/.test(v) &&
+    Buffer.byteLength(v) <= 512;
+  if (
+    !Object.values(b.scope).every(id) ||
+    ![
+      "approvalId",
+      "actorId",
+      "targetId",
+      "profileId",
+      "contractVersion",
+      "costApprovalId",
+    ].every((k) => id(b[k])) ||
+    !["endpointId", "appId", "ownerId"].every((k) => id(b.endpoint[k])) ||
+    b.endpoint.brand !== "feishu" ||
+    b.actorId !== b.endpoint.ownerId ||
+    !id(b.sourceAudience.externalChatId) ||
+    !["p2p", "group"].includes(b.sourceAudience.chatType) ||
+    b.scope.channelId !==
+      `${b.sourceAudience.chatType === "p2p" ? "private" : "group"}:${b.sourceAudience.externalChatId}` ||
+    !Number.isSafeInteger(b.approvalRevision) ||
+    b.approvalRevision < 1 ||
+    !Number.isSafeInteger(b.authorizationVersion) ||
+    b.authorizationVersion < 1 ||
+    !Number.isSafeInteger(b.profileRevision) ||
+    b.profileRevision < 1 ||
+    !Number.isSafeInteger(b.bindingRevision) ||
+    b.bindingRevision < 0 ||
+    typeof b.workspaceRealpath !== "string" ||
+    Buffer.byteLength(b.workspaceRealpath) > 4096 ||
+    !b.workspaceRealpath.isWellFormed() ||
+    /[\x00-\x1f\x7f]/.test(b.workspaceRealpath) ||
+    !isAbsolute(b.workspaceRealpath) ||
+    normalize(b.workspaceRealpath) !== b.workspaceRealpath
+  )
+    throw controlError();
+  if (Buffer.byteLength(JSON.stringify(input)) > 32768) throw controlError();
+  return input;
 }

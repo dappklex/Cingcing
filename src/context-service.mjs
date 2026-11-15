@@ -1,12 +1,102 @@
 import { createServer } from "node:http";
+import { types } from "node:util";
 import { randomBytes } from "node:crypto";
 import { createContextMcpHttp } from "./context-mcp-http.mjs";
 import { createContextHttpBudget } from "./context-http-budget.mjs";
 
+// INTERNAL exact producer provenance. Never exposed on service/HTTP/MCP/IPC.
+const services = new WeakMap();
+const unavailable = () =>
+  Object.assign(new Error("Context grant scope unavailable"), {
+    code: "context_control_failed",
+    outcome: "not_submitted",
+  });
+const denied = () =>
+  Object.assign(new Error("Context grant scope denied"), {
+    code: "authorization_revoked",
+    outcome: "not_submitted",
+  });
+function ownRecord(value, required, optional = []) {
+  if (
+    !value ||
+    types.isProxy(value) ||
+    Object.getPrototypeOf(value) !== Object.prototype ||
+    !required.every((k) => Object.hasOwn(value, k)) ||
+    Reflect.ownKeys(value).some(
+      (k) =>
+        ![...required, ...optional].includes(k) ||
+        !Object.hasOwn(Object.getOwnPropertyDescriptor(value, k), "value") ||
+        !Object.getOwnPropertyDescriptor(value, k).enumerable,
+    )
+  )
+    throw unavailable();
+}
+function scopeCopy(input, peers = false) {
+  ownRecord(
+    input,
+    ["projectId", "channelId", "agentId"],
+    peers ? ["canReadPeers"] : [],
+  );
+  const out = {};
+  for (const k of ["projectId", "channelId", "agentId"]) {
+    const v = input[k];
+    if (
+      typeof v !== "string" ||
+      !v.trim() ||
+      !v.isWellFormed() ||
+      v.includes("\0") ||
+      Buffer.byteLength(v) > 512
+    )
+      throw unavailable();
+    out[k] = v;
+  }
+  if (peers) out.canReadPeers = input.canReadPeers === true;
+  return Object.freeze(out);
+}
+const scopeKey = (s) => JSON.stringify([s.projectId, s.channelId, s.agentId]);
+function exactService(input) {
+  ownRecord(input, ["service", "scope"]);
+  const scope = scopeCopy(input.scope),
+    state = services.get(input.service);
+  if (!state || state.closed) throw unavailable();
+  return { state, scope };
+}
+function inventory(state, scope) {
+  // Deliberately no clock/expiry inference: include ALL retained grants.
+  return Object.freeze(
+    [...state.grants]
+      .filter(([, g]) => scopeKey(g.scope) === scopeKey(scope))
+      .map(([token, g]) => Object.freeze({ token, scope: g.scope })),
+  );
+}
+export function snapshotContextServiceGrants(input) {
+  const { state, scope } = exactService(input);
+  return inventory(state, scope);
+}
+export function bindContextServiceScope(input) {
+  const { state, scope } = exactService(input),
+    key = scopeKey(scope);
+  if (state.bindings.has(key) || state.bindings.size >= 64) throw unavailable();
+  // Snapshot and installation are one synchronous, callback-free operation.
+  const existing = inventory(state, scope),
+    record = { retired: false };
+  state.bindings.set(key, record);
+  return Object.freeze({
+    inventory: existing,
+    fence() {
+      record.retired = true;
+      for (const [token, g] of state.grants)
+        if (scopeKey(g.scope) === key) state.grants.delete(token);
+    },
+  });
+}
+
 // Only the trusted service controller receives this object. HTTP exposes reads,
 // never grant issuance, ingestion, registration or caller-supplied scope.
 export async function createContextService({ store, clock = Date.now }) {
-  const grants = new Map();
+  const grants = new Map(),
+    bindings = new Map(),
+    producer = { grants, bindings, closed: false };
   let closed = false;
   const mcp = createContextMcpHttp({ store });
   const budget = createContextHttpBudget();
@@ -128,24 +218,28 @@ export async function createContextService({ store, clock = Date.now }) {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", resolve);
   });
-  return {
+  const service = {
     endpoint: `http://127.0.0.1:${server.address().port}`,
-    grant(scope, { ttlMs = 900000 } = {}) {
-      if (closed) throw new Error("Service closed");
+    grant(scope, options = {}) {
+      const bound = scopeCopy(scope, true),
+        key = scopeKey(bound);
+      const current = () => {
+        if (closed || bindings.get(key)?.retired) throw denied();
+      };
+      current();
+      ownRecord(options, [], ["ttlMs"]);
+      const { ttlMs = 900000 } = options;
       for (const [token, grant] of grants)
         if (grant.expiresAt <= clock()) grants.delete(token);
       if (grants.size >= 512) throw new Error("Capability capacity reached");
       if (!Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > 86400000)
         throw new TypeError("Invalid grant duration");
-      const bound = Object.freeze({
-        projectId: scope.projectId,
-        channelId: scope.channelId,
-        agentId: scope.agentId,
-        canReadPeers: scope.canReadPeers === true,
-      });
       store.conversation(bound); // Validate membership before creating a capability.
-      const token = randomBytes(32).toString("hex");
-      grants.set(token, { scope: bound, expiresAt: clock() + ttlMs });
+      current();
+      const token = randomBytes(32).toString("hex"),
+        expiresAt = clock() + ttlMs;
+      current(); // clock/Store reentry cannot publish after a scope fence.
+      grants.set(token, { scope: bound, expiresAt });
       return token;
     },
     revoke(token) {
@@ -159,6 +253,7 @@ export async function createContextService({ store, clock = Date.now }) {
     async close() {
       if (closed) return;
       closed = true;
+      producer.closed = true;
       grants.clear();
       budget.close();
       await mcp.close();
@@ -168,4 +263,6 @@ export async function createContextService({ store, clock = Date.now }) {
       });
     },
   };
+  services.set(service, producer);
+  return service;
 }

@@ -1,3 +1,8 @@
+import {
+  ManagedOutboundStore,
+  migrateManagedOutbound,
+  joinManagedDelivery,
+} from "./managed-outbound-store.mjs";
 // Service-owned storage. Do not import this module into the Orca plugin worker.
 import {
   ManagedExecutorStore,
@@ -37,7 +42,7 @@ export class ConversationStore {
       const version = this.#db
         .prepare("PRAGMA user_version")
         .get().user_version;
-      if (![0, 1, 2, 3, 4].includes(version))
+      if (![0, 1, 2, 3, 4, 5].includes(version))
         throw new Error("Unsupported conversation schema version");
       this.#db.exec("PRAGMA foreign_keys=ON;");
       this.#db.exec("BEGIN IMMEDIATE");
@@ -67,6 +72,7 @@ export class ConversationStore {
     `);
       migrateOwnedLedger(this.#db);
       migrateManagedExecutor(this.#db);
+      migrateManagedOutbound(this.#db, version);
       this.#db.exec("COMMIT");
     } catch (error) {
       try {
@@ -87,6 +93,9 @@ export class ConversationStore {
       append: (scope, input) => this.#append(scope, input),
       conversation: (scope) => this.conversation(scope),
     });
+  }
+  managedOutboundState(identity) {
+    return new ManagedOutboundStore(this.#db, identity);
   }
   close() {
     if (this.#db) {
@@ -867,6 +876,10 @@ class OwnedSessionLedger {
         ["accepted", "uncertain"],
         status === "completed" ? "completed" : "uncertain",
       );
+      if (status === "completed") {
+        const outbox = this.#outbox(turn.id);
+        joinManagedDelivery(this.#db, outbox.id);
+      }
       return {
         turn: this.#turnView(this.#turn(session, turn.id)),
         outbox: this.#outbox(turn.id),

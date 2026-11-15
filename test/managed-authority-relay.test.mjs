@@ -1,0 +1,972 @@
+import test from "node:test";
+import { randomUUID } from "node:crypto";
+import {
+  AUTHORITY_CHANNEL,
+  validateAuthorityFrame,
+} from "../src/context-protocol.mjs";
+import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
+import { fileURLToPath } from "node:url";
+import { join } from "node:path";
+import { readFile, rm, mkdir } from "node:fs/promises";
+import { Store } from "../src/core.mjs";
+import { createAuthorityTracker } from "../src/authority-tracker.mjs";
+import * as relayModule from "../src/managed-authority-relay.mjs";
+const { createManagedAuthorityRelay } = relayModule;
+import {
+  startContextProcess,
+  claimContextAuthorityService,
+} from "../src/context-process.mjs";
+import { createPilotFixture } from "./helpers/managed-pilot-fixture.mjs";
+const tick = () => new Promise((r) => setImmediate(r));
+async function waitFor(f, predicate) {
+  const deadline = performance.now() + 2000;
+  while (!predicate(await f.command("snapshot"))) {
+    if (performance.now() >= deadline)
+      throw Error("controlled fixture phase not reached");
+    await tick();
+  }
+}
+const fixturePath = fileURLToPath(
+  new URL("./fixtures/managed-authority-child.mjs", import.meta.url),
+);
+async function fixture(t, options = {}) {
+  let baseCleanup, relay, service;
+  const f = await createPilotFixture(
+    {
+      diagnostic: (message) => t.diagnostic(message),
+      after: (fn) => {
+        baseCleanup = fn;
+      },
+    },
+    { make: false },
+  );
+  t.after(async () => {
+    try {
+      if (relay) await relay.close();
+      else await service?.close();
+    } finally {
+      await baseCleanup();
+    }
+  });
+  const hook =
+    options.hook ??
+    relayModule.createManagedAuthorityRelayHook?.() ??
+    ((input) => (relay ? relay.beforeCommit(input) : { kind: "allow" }));
+  const store = new Store(
+    join(f.base, "relay.json"),
+    options.unhooked ? {} : { beforeCommit: hook },
+  );
+  await store.load();
+  await store.transact((s) => s.projects.push(f.store.snapshot().projects[0]));
+  const tracker = createAuthorityTracker(store);
+  t.after(() => tracker.close());
+  const approvals = f.make({
+    store,
+    tracker,
+    approvedRecords: [
+      {
+        ...f.record,
+        approvalRevision: options.approvalRevision ?? f.record.approvalRevision,
+      },
+    ],
+    retire(projection, reason) {
+      return relay?.retireApproval({
+        approvalId: projection.approvalId,
+        reason,
+      });
+    },
+  });
+  const realFork = childProcess.fork;
+  let child;
+  t.mock.method(childProcess, "fork", (path, args, options) => {
+    assert.equal(
+      path,
+      fileURLToPath(new URL("../src/context-worker.mjs", import.meta.url)),
+    );
+    child = realFork(fixturePath, args, options);
+    return child;
+  });
+  syncBuiltinESMExports();
+  service = await startContextProcess({
+    databasePath: join(f.base, "synthetic.sqlite"),
+  });
+  t.mock.restoreAll();
+  syncBuiltinESMExports();
+  if (!options.serviceOnly)
+    relay = createManagedAuthorityRelay({
+      store,
+      tracker,
+      owner: f.owner,
+      domain: f.domain,
+      approvals,
+      service,
+    });
+
+  const command = async (op) => {
+    const id = "fixture-" + Math.random();
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => reject(Error("fixture timeout")), 2000);
+      const listen = (m) => {
+        if (m?.fixtureId === id) {
+          clearTimeout(timeout);
+          child.off("message", listen);
+          resolve(m.data);
+        }
+      };
+      child.on("message", listen);
+      child.send({ fixtureId: id, op });
+    });
+  };
+  const proof = approvals.capture({ approvalId: "approval" });
+  return {
+    ...f,
+    hook,
+    store,
+    tracker,
+    approvals,
+    service,
+    relay,
+    proof,
+    child,
+    command,
+  };
+}
+
+test("exact owned child attach is opaque, ACK precedes publish, and stale scope cannot regrant", async (t) => {
+  const f = await fixture(t);
+  const attachment = await f.relay.attach({
+    approvalProof: f.proof,
+    authorizationVersion: 1,
+  });
+  assert.deepEqual(Reflect.ownKeys(attachment), []);
+  assert.equal((await f.command("snapshot")).active, 1);
+  await f.command("holdAck");
+  const write = f.store.transact((s) => {
+    s.projects[0].ownerId = "other";
+  });
+  await waitFor(f, (s) => s.retired === 1);
+  assert.equal(f.store.snapshot().projects[0].ownerId, "human");
+  assert.throws(() => f.relay.assertCurrent(attachment), {
+    code: "AUTHORITY_CHANGED",
+  });
+  await f.command("releaseAck");
+  await write;
+  assert.equal(f.store.snapshot().projects[0].ownerId, "other");
+  assert.equal(f.store.snapshot().managedAuthorityFence, undefined);
+  await f.store.transact((s) => {
+    s.projects[0].ownerId = "human";
+  });
+  await assert.rejects(
+    f.relay.attach({ approvalProof: f.proof, authorizationVersion: 1 }),
+    {
+      code: "AUTHORITY_CHANGED",
+    },
+  );
+  assert.equal((await f.command("snapshot")).active, 0);
+});
+
+test("foreign proof, fake service, getters and cloned attachment cannot mint a relay capability", async (t) => {
+  const f = await fixture(t);
+  await assert.rejects(
+    f.relay.attach({ approvalProof: {}, authorizationVersion: 1 }),
+  );
+  let calls = 0;
+  await assert.rejects(
+    f.relay.attach(
+      Object.defineProperty({ authorizationVersion: 1 }, "approvalProof", {
+        enumerable: true,
+        get() {
+          calls++;
+          return f.proof;
+        },
+      }),
+    ),
+  );
+  assert.equal(calls, 0);
+  assert.throws(() =>
+    createManagedAuthorityRelay({
+      store: f.store,
+      tracker: f.tracker,
+      owner: f.owner,
+      domain: f.domain,
+      approvals: f.approvals,
+      service: { ...f.service },
+    }),
+  );
+  const a = await f.relay.attach({
+    approvalProof: f.proof,
+    authorizationVersion: 1,
+  });
+  assert.throws(() => f.relay.assertCurrent({ ...a }));
+  await f.relay.retire({ attachment: a, reason: "operator_stop" });
+  assert.throws(() => f.relay.assertCurrent(a));
+  await assert.rejects(
+    f.relay.attach({ approvalProof: f.proof, authorizationVersion: 1 }),
+  );
+});
+
+test("fixed 5s ACK deadline persists durable block without waiting pending model or physical stop; late ACK cannot revive", async (t) => {
+  const f = await fixture(t);
+  const a = await f.relay.attach({
+    approvalProof: f.proof,
+    authorizationVersion: 1,
+  });
+  await f.command("holdAck");
+  await f.command("holdClose");
+  const before = Date.now();
+  await f.store.transact((s) => {
+    s.projects[0].appId = "other";
+  });
+  assert.ok(Date.now() - before >= 4900);
+  assert.ok(Date.now() - before < 8000);
+  assert.deepEqual(f.store.snapshot().managedAuthorityFence, {
+    blockedProjectIds: ["p"],
+    allBlocked: false,
+  });
+  assert.throws(() => f.relay.assertCurrent(a));
+  const state = await f.command("snapshot");
+  assert.equal(state.active, 0);
+  assert.equal(state.closeRequested, true);
+  await f.command("releaseAck");
+  assert.throws(() => f.relay.assertCurrent(a));
+  await f.command("releaseClose");
+  await f.relay.close();
+  assert.equal(f.child.exitCode, 0);
+});
+
+test("failed Core publication still leaves local and worker retirement fenced", async (t) => {
+  const f = await fixture(t);
+  const a = await f.relay.attach({
+    approvalProof: f.proof,
+    authorizationVersion: 1,
+  });
+  const original = f.store.snapshot();
+  await rm(f.store.file);
+  await mkdir(f.store.file);
+  await assert.rejects(
+    f.store.transact((s) => {
+      s.projects[0].bindingRevision = 1;
+    }),
+  );
+  assert.deepEqual(f.store.snapshot(), original);
+  assert.throws(() => f.relay.assertCurrent(a));
+  assert.equal((await f.command("snapshot")).active, 0);
+});
+
+test("retained draft cannot mutate the sealed authority projection while exact ACK is pending", async (t) => {
+  const f = await fixture(t);
+  await f.relay.attach({ approvalProof: f.proof, authorizationVersion: 1 });
+  await f.command("holdAck");
+  let retained;
+  const write = f.store.transact((s) => {
+    retained = s;
+    s.projects[0].appId = "next";
+  });
+  await waitFor(f, (s) => s.retired === 1);
+  retained.projects[0].appId = "injected";
+  await f.command("releaseAck");
+  await write;
+  assert.equal(f.store.snapshot().projects[0].appId, "next");
+  assert.deepEqual(
+    JSON.parse(await readFile(f.store.file, "utf8")),
+    f.store.snapshot(),
+  );
+});
+
+test("A1 transition retires a pending attach before ACK without recursive Store writes", async (t) => {
+  const f = await fixture(t);
+  await f.command("holdAttach");
+  let committed = 0;
+  const unsub = f.store.subscribeCommitted(() => committed++);
+  t.after(unsub);
+  const opening = f.relay.attach({
+    approvalProof: f.proof,
+    authorizationVersion: 1,
+  });
+  opening.catch(() => {});
+  await waitFor(f, (s) => s.active === 1);
+  f.approvals.transition({ approvalId: "approval", status: "revoked" });
+  await waitFor(f, (s) => s.retired === 1);
+  assert.equal(committed, 0);
+  await f.command("releaseAttach");
+  await assert.rejects(opening, { code: "AUTHORITY_CHANGED" });
+  assert.equal(committed, 0);
+  await assert.rejects(
+    f.relay.attach({ approvalProof: f.proof, authorizationVersion: 1 }),
+  );
+});
+
+test("deny-only missing-record retirement and synchronous close reentry cannot publish a late attachment", async (t) => {
+  const f = await fixture(t);
+  assert.equal(
+    await f.relay.retireApproval({
+      approvalId: "approval",
+      reason: "authority_changed",
+    }),
+    undefined,
+  );
+  await assert.rejects(
+    f.relay.attach({ approvalProof: f.proof, authorizationVersion: 1 }),
+  );
+  assert.equal((await f.command("snapshot")).active, 0);
+});
+
+test("held attach ACK followed by close cannot publish and cleanup waits actual child close", async (t) => {
+  const f = await fixture(t);
+  await f.command("holdAttach");
+  await f.command("holdClose");
+  const opening = f.relay.attach({
+    approvalProof: f.proof,
+    authorizationVersion: 1,
+  });
+  opening.catch(() => {});
+  await waitFor(f, (s) => s.active === 1);
+  let done = false;
+  const closing = f.relay.close().then(() => {
+    done = true;
+  });
+  await waitFor(f, (s) => s.closeRequested);
+  assert.equal(done, false);
+  await f.command("releaseAttach");
+  await assert.rejects(opening, { code: "AUTHORITY_CHANGED" });
+  assert.equal(done, false);
+  await f.command("releaseClose");
+  await closing;
+  assert.equal(f.child.exitCode, 0);
+});
+
+test("wrong boot nonce attachment digest and extra ACK never authorize a pending commit", async (t) => {
+  const f = await fixture(t);
+  await f.relay.attach({ approvalProof: f.proof, authorizationVersion: 1 });
+  await f.command("holdAck");
+  let published = false;
+  const write = f.store
+    .transact((s) => {
+      s.projects[0].allowedChatIds = [];
+    })
+    .then(() => {
+      published = true;
+    });
+  await waitFor(f, (s) => s.retired === 1);
+  await f.command("badAck");
+  await tick();
+  assert.equal(published, false);
+  assert.deepEqual(f.store.snapshot().projects[0].allowedChatIds, ["group"]);
+  await f.command("releaseAck");
+  await write;
+  assert.equal(published, true);
+});
+
+const enrollment = (f) => ({
+  scope: f.record.scope,
+  approvalId: "approval",
+  authorizationVersion: 1,
+  workspacePath: f.workspace,
+  providerProfileId: "profile",
+  origin: "new-owned",
+  accessMode: "read-only",
+  audience: "new",
+});
+const input = (f, id) => ({
+  enrollmentId: id,
+  authorizationVersion: 1,
+  sourceKey: "synthetic-current-input",
+  actorId: "human",
+  body: "synthetic current input",
+  references: [],
+  target: { ownerId: "human", endpointId: "endpoint-local-ref" },
+});
+test("real temp SQLite/provider child: pending model cannot delay grant revoke or ACK, and physical owner stays held", async (t) => {
+  const f = await fixture(t);
+  const a = await f.relay.attach({
+    approvalProof: f.proof,
+    authorizationVersion: 1,
+  });
+  const e = await f.service.control("managedEnroll", enrollment(f));
+  const d = await f.service.control(
+    "managedDispatch",
+    input(f, e.enrollmentId),
+  );
+  await waitFor(f, (s) => s.submits === 1);
+  assert.equal(
+    (await f.service.control("managedStatus", { dispatchId: d.dispatchId }))
+      .state,
+    "accepted",
+  );
+  await f.command("holdClose");
+  await f.store.transact((s) => {
+    s.projects[0].bindingRevision = 1;
+  });
+  let s = await f.command("snapshot");
+  assert.equal(s.tokens, 0);
+  assert.equal(s.providerAlive, true);
+  assert.equal(s.active, 0);
+  assert.throws(() => f.relay.assertCurrent(a));
+  await assert.rejects(
+    f.service.control("managedDispatch", {
+      ...input(f, e.enrollmentId),
+      sourceKey: "not-a-retry",
+    }),
+  );
+  assert.equal((await f.command("snapshot")).submits, 1);
+  let done = false;
+  const closing = f.relay.close().then(() => {
+    done = true;
+  });
+  await waitFor(f, (s) => s.closeRequested);
+  await tick();
+  assert.equal(done, false);
+  assert.equal(f.child.exitCode, null);
+  await f.command("releaseClose");
+  await closing;
+  assert.equal(f.child.exitCode, 0);
+});
+
+test("worker binds actual actor/channel/agent/endpoint/version/workspace/profile, while unattached policy stays unavailable", async (t) => {
+  const f = await fixture(t);
+  await assert.rejects(f.service.control("managedEnroll", enrollment(f)), {
+    code: "authorization_revoked",
+  });
+  await f.relay.attach({ approvalProof: f.proof, authorizationVersion: 1 });
+  for (const patch of [
+    { authorizationVersion: 2 },
+    { scope: { ...f.record.scope, agentId: "other" } },
+    { scope: { ...f.record.scope, channelId: "private:other" } },
+    { workspacePath: f.base },
+    { providerProfileId: "unknown" },
+  ])
+    await assert.rejects(
+      f.service.control("managedEnroll", { ...enrollment(f), ...patch }),
+    );
+  const e = await f.service.control("managedEnroll", enrollment(f));
+  for (const patch of [
+    { actorId: "other" },
+    { target: { ownerId: "human", endpointId: "other" } },
+    { authorizationVersion: 2 },
+  ])
+    await assert.rejects(
+      f.service.control("managedDispatch", {
+        ...input(f, e.enrollmentId),
+        ...patch,
+      }),
+    );
+  assert.equal((await f.command("snapshot")).opens, 0);
+  await assert.rejects(f.service.control("attach", {}));
+  await assert.rejects(
+    f.service.control("managedEnroll", {
+      ...enrollment(f),
+      approvalProof: {},
+      authorizationVersion: 1,
+    }),
+  );
+});
+
+test("callback reentry closes relay before actual attach post; a large unrelated legacy transaction stays unchanged", async (t) => {
+  const f = await fixture(t);
+  await f.store.transact((s) => {
+    s.events.push({ kind: "legacy", body: "x".repeat(600000) });
+  });
+  assert.equal(f.store.snapshot().managedAuthorityFence, undefined);
+  let armed = true;
+  f.setVerify(() => {
+    if (armed) {
+      armed = false;
+      void f.relay.close();
+    }
+  });
+  await assert.rejects(
+    f.relay.attach({ approvalProof: f.proof, authorizationVersion: 1 }),
+  );
+  f.setVerify(() => {});
+  await f.relay.close();
+  assert.equal(f.child.exitCode, 0);
+});
+
+test("explicit durable revoke reports failed persistence truthfully without reenabling the old attachment", async (t) => {
+  const f = await fixture(t);
+  const a = await f.relay.attach({
+    approvalProof: f.proof,
+    authorizationVersion: 1,
+  });
+  await rm(f.store.file);
+  await mkdir(f.store.file);
+  await assert.rejects(
+    f.relay.retire({ attachment: a, reason: "operator_stop" }),
+    { code: "DURABILITY_UNKNOWN" },
+  );
+  assert.throws(() => f.relay.assertCurrent(a));
+  assert.equal(f.store.snapshot().managedAuthorityFence, undefined);
+  assert.equal((await f.command("snapshot")).active, 0);
+});
+
+test("an already local-retired approval still participates in the next Core ACK barrier", async (t) => {
+  const f = await fixture(t);
+  await f.relay.attach({ approvalProof: f.proof, authorizationVersion: 1 });
+  await f.command("holdAck");
+  const retired = f.relay.retireApproval({
+    approvalId: "approval",
+    reason: "authority_changed",
+  });
+  await waitFor(f, (s) => s.retired === 1);
+  const write = f.store.transact((s) => {
+    s.projects[0].appId = "new";
+  });
+  const observation = await Promise.race([
+    write.then(() => "published"),
+    new Promise((r) => setTimeout(() => r("held"), 100)),
+  ]);
+  await f.command("releaseAck");
+  await retired;
+  await write;
+  assert.equal(observation, "held");
+});
+
+test("actual child close and terminate cannot turn an orphaned cleanup receipt into physical completion", async (t) => {
+  const f = await fixture(t, { serviceOnly: true }),
+    port = claimContextAuthorityService(f.service);
+  let confirmed = false;
+  port.physical.then(() => {
+    confirmed = true;
+  });
+  await f.command("orphanClose");
+  await f.service.close();
+  if (f.child.exitCode === null)
+    await new Promise((r) => f.child.once("close", r));
+  await tick();
+  assert.equal(f.child.exitCode, 0);
+  assert.equal(confirmed, false);
+  await assert.rejects(port.stop(), { code: "context_control_failed" });
+});
+
+test("equal foreign Store/Tracker are rejected before any Owner callback at relay construction", async (t) => {
+  const f = await fixture(t),
+    other = new Store(join(f.base, "foreign.json"));
+  await other.load();
+  await other.transact((s) => {
+    s.projects = f.store.snapshot().projects;
+  });
+  const tracker = createAuthorityTracker(other);
+  t.after(() => tracker.close());
+  let calls = 0;
+  f.setVerify(() => {
+    calls++;
+  });
+  assert.throws(() =>
+    createManagedAuthorityRelay({
+      store: other,
+      tracker,
+      owner: f.owner,
+      domain: f.domain,
+      approvals: f.approvals,
+      service: f.service,
+    }),
+  );
+  assert.equal(calls, 0);
+  f.setVerify(() => {});
+});
+
+test("private fixed frame schema rejects contradictory identity/reason/path and never executes accessors", async (t) => {
+  const f = await fixture(t);
+  const keys = [
+    "approvalId",
+    "approvalRevision",
+    "scope",
+    "actorId",
+    "endpoint",
+    "sourceAudience",
+    "targetId",
+    "bindingRevision",
+    "workspaceRealpath",
+    "profileId",
+    "profileRevision",
+    "contractVersion",
+    "costApprovalId",
+  ];
+  const frame = {
+    channel: AUTHORITY_CHANNEL,
+    bootId: randomUUID(),
+    nonce: randomUUID(),
+    action: "attach",
+    attachmentId: randomUUID(),
+    binding: {
+      ...Object.fromEntries(keys.map((k) => [k, f.record[k]])),
+      authorizationVersion: 1,
+    },
+    reason: "attach",
+  };
+  assert.equal(validateAuthorityFrame(frame), frame);
+  let calls = 0;
+  for (const bad of [
+    { ...frame, reason: "closed" },
+    { ...frame, action: "retire" },
+    { ...frame, authReady: true },
+    { ...frame, binding: { ...frame.binding, actorId: "different-owner" } },
+    {
+      ...frame,
+      binding: { ...frame.binding, workspaceRealpath: "/tmp/../other" },
+    },
+  ])
+    assert.throws(() => validateAuthorityFrame(bad));
+  const getter = Object.defineProperty({ ...frame }, "nonce", {
+    enumerable: true,
+    get() {
+      calls++;
+      return frame.nonce;
+    },
+  });
+  assert.throws(() => validateAuthorityFrame(getter));
+  const proxy = new Proxy(frame.binding, {
+    getPrototypeOf() {
+      calls++;
+      throw Error("trap");
+    },
+  });
+  assert.throws(() => validateAuthorityFrame({ ...frame, binding: proxy }));
+  assert.equal(calls, 0);
+});
+
+for (const mode of ["unhooked", "plain"])
+  test(
+    "relay construction refuses a genuine " +
+      mode +
+      " Store before Owner callbacks",
+    async (t) => {
+      const f = await fixture(t, {
+        serviceOnly: true,
+        ...(mode === "unhooked"
+          ? { unhooked: true }
+          : { hook: () => ({ kind: "allow" }) }),
+      });
+      let calls = 0;
+      f.setVerify(() => {
+        calls++;
+      });
+      assert.throws(
+        () =>
+          createManagedAuthorityRelay({
+            store: f.store,
+            tracker: f.tracker,
+            owner: f.owner,
+            domain: f.domain,
+            approvals: f.approvals,
+            service: f.service,
+          }),
+        { code: "AUTHORITY_CHANGED" },
+      );
+      assert.equal(calls, 0);
+      f.setVerify(() => {});
+    },
+  );
+
+test("exact branded hook binds once; double binding and closed hook cannot reopen or fall back allow", async (t) => {
+  const f = await fixture(t);
+  assert.throws(
+    () =>
+      createManagedAuthorityRelay({
+        store: f.store,
+        tracker: f.tracker,
+        owner: f.owner,
+        domain: f.domain,
+        approvals: f.approvals,
+        service: f.service,
+      }),
+    { code: "AUTHORITY_CHANGED" },
+  );
+  await f.relay.attach({ approvalProof: f.proof, authorizationVersion: 1 });
+  await f.relay.close();
+  await f.store.transact((s) => {
+    s.projects[0].appId = "closed-switch";
+  });
+  assert.deepEqual(f.store.snapshot().managedAuthorityFence, {
+    blockedProjectIds: ["p"],
+    allBlocked: false,
+  });
+  assert.throws(() =>
+    createManagedAuthorityRelay({
+      store: f.store,
+      tracker: f.tracker,
+      owner: f.owner,
+      domain: f.domain,
+      approvals: f.approvals,
+      service: f.service,
+    }),
+  );
+});
+
+test("same hook captured by a second Store is permanently ambiguous, not a reusable constructor capability", async (t) => {
+  assert.equal(typeof relayModule.createManagedAuthorityRelayHook, "function");
+  const hook = relayModule.createManagedAuthorityRelayHook();
+  const f = await fixture(t, { serviceOnly: true, hook });
+  const other = new Store(join(f.base, "hook-copy.json"), {
+    beforeCommit: hook,
+  });
+  await other.load();
+  await other.transact((s) => {
+    s.events.push({ kind: "legacy-unbound" });
+  });
+  assert.throws(
+    () =>
+      createManagedAuthorityRelay({
+        store: f.store,
+        tracker: f.tracker,
+        owner: f.owner,
+        domain: f.domain,
+        approvals: f.approvals,
+        service: f.service,
+      }),
+    { code: "AUTHORITY_CHANGED" },
+  );
+});
+
+test("constructor reentry cannot bind the reserved hook twice", async (t) => {
+  const f = await fixture(t, { serviceOnly: true });
+  let armed = true,
+    nested;
+  const input = {
+    store: f.store,
+    tracker: f.tracker,
+    owner: f.owner,
+    domain: f.domain,
+    approvals: f.approvals,
+    service: f.service,
+  };
+  f.setVerify(() => {
+    if (armed) {
+      armed = false;
+      try {
+        createManagedAuthorityRelay(input);
+        nested = "accepted";
+      } catch (e) {
+        nested = e.code;
+      }
+    }
+  });
+  const relay = createManagedAuthorityRelay(input);
+  f.setVerify(() => {});
+  try {
+    assert.equal(nested, "AUTHORITY_CHANGED");
+    const attachment = await relay.attach({
+      approvalProof: f.proof,
+      authorizationVersion: 1,
+    });
+    assert.equal(
+      relay.assertCurrent(attachment).liveEligibility,
+      "unqualified",
+    );
+  } finally {
+    await relay.close();
+  }
+});
+
+test("foreign-module hook cannot satisfy the actual relay module constructor association", async (t) => {
+  const foreign = await import(
+    "../src/managed-authority-relay.mjs?foreign-hook-scope"
+  );
+  const f = await fixture(t, {
+    serviceOnly: true,
+    hook: foreign.createManagedAuthorityRelayHook(),
+  });
+  assert.throws(
+    () =>
+      createManagedAuthorityRelay({
+        store: f.store,
+        tracker: f.tracker,
+        owner: f.owner,
+        domain: f.domain,
+        approvals: f.approvals,
+        service: f.service,
+      }),
+    { code: "AUTHORITY_CHANGED" },
+  );
+});
+
+test("hook reuse during a constructor callback breaks binding permanently and still persists deny", async (t) => {
+  const f = await fixture(t, { serviceOnly: true });
+  let armed = true;
+  f.setVerify(() => {
+    if (armed) {
+      armed = false;
+      new Store(join(f.base, "reentrant-store.json"), { beforeCommit: f.hook });
+    }
+  });
+  try {
+    assert.throws(
+      () =>
+        createManagedAuthorityRelay({
+          store: f.store,
+          tracker: f.tracker,
+          owner: f.owner,
+          domain: f.domain,
+          approvals: f.approvals,
+          service: f.service,
+        }),
+      { code: "AUTHORITY_CHANGED" },
+    );
+  } finally {
+    f.setVerify(() => {});
+  }
+  await f.store.transact((s) => {
+    s.projects[0].ownerId = "new";
+  });
+  assert.deepEqual(f.store.snapshot().managedAuthorityFence, {
+    blockedProjectIds: ["p"],
+    allBlocked: false,
+  });
+  assert.throws(() =>
+    createManagedAuthorityRelay({
+      store: f.store,
+      tracker: f.tracker,
+      owner: f.owner,
+      domain: f.domain,
+      approvals: f.approvals,
+      service: f.service,
+    }),
+  );
+});
+
+test("retirement reentry while capturing the original Tracker proof cannot publish a not-yet-posted attachment", async (t) => {
+  const f = await fixture(t),
+    capture = f.tracker.capture;
+  f.tracker.capture = (projectId) => {
+    const proof = capture(projectId);
+    void f.relay.retireApproval({
+      approvalId: "approval",
+      reason: "authority_changed",
+    });
+    return proof;
+  };
+  await assert.rejects(
+    f.relay.attach({ approvalProof: f.proof, authorizationVersion: 1 }),
+    {
+      code: "AUTHORITY_CHANGED",
+    },
+  );
+  assert.equal((await f.command("snapshot")).active, 0);
+  assert.throws(() => f.approvals.assertCurrent(f.proof), {
+    code: "AUTHORITY_CHANGED",
+  });
+});
+
+test("trusted attachment keeps approval revision7 independent from actual enrollment version3", async (t) => {
+  const f = await fixture(t, { approvalRevision: 7 });
+  assert.equal(f.approvals.assertCurrent(f.proof).approvalRevision, 7);
+  const attachment = await f.relay.attach({
+    approvalProof: f.proof,
+    authorizationVersion: 3,
+  });
+  assert.equal(
+    await f.relay.attach({ approvalProof: f.proof, authorizationVersion: 3 }),
+    attachment,
+  );
+  await assert.rejects(
+    f.relay.attach({ approvalProof: f.proof, authorizationVersion: 7 }),
+  );
+  assert.equal(
+    f.relay.assertCurrent(attachment).liveEligibility,
+    "unqualified",
+  );
+  const e = await f.service.control("managedEnroll", {
+    ...enrollment(f),
+    authorizationVersion: 3,
+  });
+  await assert.rejects(
+    f.service.control("managedDispatch", {
+      ...input(f, e.enrollmentId),
+      authorizationVersion: 7,
+    }),
+  );
+  await f.service.control("managedDispatch", {
+    ...input(f, e.enrollmentId),
+    authorizationVersion: 3,
+  });
+  await waitFor(f, (s) => s.submits === 1);
+});
+
+test("trusted attachment requires an explicit positive authorization version without coercion", async (t) => {
+  const f = await fixture(t);
+  let callbacks = 0;
+  f.setVerify(() => {
+    callbacks++;
+  });
+  for (const v of [undefined, 0, -1, 3.5, "3", {}, Number.MAX_SAFE_INTEGER + 1])
+    await assert.rejects(
+      f.relay.attach({ approvalProof: f.proof, authorizationVersion: v }),
+    );
+  assert.equal(callbacks, 0);
+  f.setVerify(() => {});
+});
+
+for (const mutation of ["value mutation", "accessor replacement"])
+  test(
+    "attach captures caller fields before Owner reentry: " + mutation,
+    async (t) => {
+      const f = await fixture(t, { approvalRevision: 7 });
+      const args = { approvalProof: f.proof, authorizationVersion: 3 };
+      let armed = true,
+        verifications = 0,
+        versionGets = 0,
+        proofGets = 0;
+      f.setVerify(() => {
+        verifications++;
+        if (!armed) return;
+        armed = false;
+        if (mutation === "value mutation") {
+          args.authorizationVersion = 7;
+          args.approvalProof = {};
+        } else {
+          Object.defineProperty(args, "authorizationVersion", {
+            enumerable: true,
+            configurable: true,
+            get() {
+              versionGets++;
+              return 7;
+            },
+          });
+          Object.defineProperty(args, "approvalProof", {
+            enumerable: true,
+            configurable: true,
+            get() {
+              proofGets++;
+              throw Error("synthetic late proof accessor");
+            },
+          });
+        }
+      });
+      const opening = f.relay.attach(args);
+      const duplicate = f.relay.attach({
+        approvalProof: f.proof,
+        authorizationVersion: 3,
+      });
+      const [attachment, joined] = await Promise.all([opening, duplicate]);
+      f.setVerify(() => {});
+      assert.ok(verifications > 0);
+      assert.equal(versionGets, 0);
+      assert.equal(proofGets, 0);
+      assert.equal(joined, attachment);
+      assert.equal(
+        await f.relay.attach({
+          approvalProof: f.proof,
+          authorizationVersion: 3,
+        }),
+        attachment,
+      );
+      await assert.rejects(
+        f.relay.attach({ approvalProof: f.proof, authorizationVersion: 7 }),
+      );
+      // Assert what the actual child received, not merely the parent's record:
+      // only the originally captured version3 can enroll in real temp SQLite.
+      const e = await f.service.control("managedEnroll", {
+        ...enrollment(f),
+        authorizationVersion: 3,
+      });
+      assert.ok(e.enrollmentId);
+      await assert.rejects(
+        f.service.control("managedEnroll", {
+          ...enrollment(f),
+          authorizationVersion: 7,
+        }),
+      );
+    },
+  );
