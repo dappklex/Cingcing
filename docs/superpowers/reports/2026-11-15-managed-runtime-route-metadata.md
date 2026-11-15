@@ -162,3 +162,31 @@ node --test --test-concurrency=1 test/managed-executor-freshness.test.mjs test/m
 190/190 passed,0 failures/skips; private0600 log `/tmp/cingcing-managed-pilot-controller-final.log`. No actual Codex/provider/model/auth/SDK/user data/build/deployment/full suite or old native experiment ran. This checkpoint does not modify A3, A2 synchronization algorithms, ContextControl/Process/Protocol, Runtime/Main or SQLite schema. The existing production auth policy/fixture-only run gate remains unavailable; there is no fixture-to-live alias.
 
 Still required BEFORE Runtime consumer: original-attachment-associated private fork freshness/enroll/dispatch producer, then independent review, the actual per-audience durable legacy fence/current verified Runtime attempt and both-store activation reconciliation. The current relay `assertCurrent(attachment)` returns only `{liveEligibility:"unqualified"}` and does not assert that an arbitrary requested binding/service belongs to that attachment. The next producer needs a minimal internal exact attachment-to-service/binding association assertion or captured port, rather than reconstructing association by DTO/activationId. This report claims neither that missing association nor production eligibility, cross-process/restart exclusion, source provenance, remote receipt or full Phase B completion.
+
+## Original A2 attachment association prelude (root `msg_b7a1af1ca7ea`)
+
+Reviewed root8cbe9c4 was normally merged asd1fcfa1 to reuse its actual `attachmentAssociations` WeakMap/A3 passive producer. The only merge conflict was this report's already accepted prefix versus the two later B checkpoint appendices; both accepted evidence and later appendices were preserved. No reset, rewritten history, production/native execution or independently edited A3 source was used.
+
+New INTERNAL signature:
+
+```js
+claimManagedAuthorityAttachment({relay, attachment, service})
+// -> frozen {bootId, attachmentId, binding, assertCurrent}
+// captured assertCurrent(): void, at EVERY actual consumer boundary
+```
+
+Descriptor-safe exact input, original-module actual relay/proof WeakMap recognition and exact ORIGINAL genuine service reference are mandatory. The original existing association record now captures service, child boot and the relay's existing current function at construction. The extension reuses that record/proof entry, with one cached frozen claim per original entry; no second brand/lookup registry, independent phase, public relay method, options, action, HTTP/MCP/CLI port, auth readiness flag or route is added. Another relay/module/attachment/service, copied facade/proof, missing/unknown/getter/Proxy input, retired/closed/broken entry or service mismatch refuses fixed `AUTHORITY_CHANGED`. Input references are captured before callbacks, not reread afterward.
+
+The claim returns only original immutable nonsecret correlation data and an individually frozen bound check, without Owner, service, tracker, source proof or raw process handle. Original approval revision and authorization version remain independent (tested7 versus3), with no field repurposing. Returning the original recursively frozen binding leaks no mutable policy reference. The same entry claim is idempotent but every claim revalidates currentness; caching does not grant a later permission. Claiming and the captured check both invoke the existing relay current function and then recheck passive exact entry/service/boot/binding identity plus active/retired state after trusted callback reentry. Close/retire during verification cannot return a handle/current success. Snapshot IDs/full binding are NEVER a reconstructable proof; consumers must retain the exact original objects and invoke the captured current check again immediately at each actual boundary, and after other trusted callback reentry. This is identity/current association only, not operator/auth/source/freshness/submission or I/O eligibility.
+
+The original A2 attach/ACK/retire/deny barrier, methods, queues and stop algorithm are byte-identical after removing this new export and replacing the extended association initializer with the original initializer. The A3 passive association helper itself is byte-identical and keeps its no-callback contract. This does not introduce a live auth composition: root's reviewed auth modules remain separate and worker-local/source/operator qualification remains unavailable.
+
+Meaningful red:9/9 new producer tests fail for the absent internal export, log `/tmp/cingcing-managed-attachment-claim-red.log`. First green attempt was7/9: two tests failed INITIAL `owner_busy` in unchanged fixed-port Owner fixture setup before the claim, preserved in `/tmp/cingcing-managed-attachment-claim-green.log`; no occupied listener was inspected/killed, no alternate production port or acquisition fallback was selected. Exactly those two cases passed in one separate bounded availability recheck (`/tmp/cingcing-managed-attachment-claim-availability-recheck.log`). Do not relabel the first invocation as9/9.
+
+Final current-source serial regression:
+
+```sh
+node --test --test-concurrency=1 test/managed-authority-relay.test.mjs test/context-control-authority-correction.test.mjs
+```
+
+56/56 passed,0 failures/skips, including all9 new exact-service/foreign-relay/module/copied-proof/descriptor/immutable-binding/revoked/close/claim-reentry/current-reentry controls and the existing A3 passive association case; private0600 log `/tmp/cingcing-managed-attachment-claim-final.log`. These fixtures use synthetic metadata, temporary Core/SQLite, local Owner listeners and owned fixed fixture forks; no real SDK/auth/model/API/user messages/build/deploy or old native experiment. Actual fixture child close is awaited; JSON identity snapshots are not physical cleanup evidence. Static syntax/diff and the exact A2-body preservation check are performed before commit. Full Phase B remains incomplete: next is the original-fork-only private protocol/control producer consuming these exact objects, then Runtime consumer after independent checkpoints, never DTO-based association or live fallback.

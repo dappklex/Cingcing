@@ -986,3 +986,281 @@ test('A3 passive attachment association requires exact relay Owner/domain and im
   await f.relay.retire({attachment,reason:'operator_stop'});
   assert.throws(()=>relayModule.assertManagedAuthorityAttachmentAssociation(input),e=>e.code==='AUTHORITY_CHANGED');
 });
+
+// B private association producer only; synthetic local metadata/owned fixture
+// forks. These snapshots do not qualify operator/source/auth or live execution.
+test("B attachment claim captures exact original fork binding with approval revision independent from authorization version", async (t) => {
+  const f = await fixture(t, { approvalRevision: 7 });
+  let ack;
+  const observe = (m) => {
+    if (
+      m?.channel === AUTHORITY_CHANNEL &&
+      m.action === "attach" &&
+      m.ok === true
+    )
+      ack = m;
+  };
+  f.child.on("message", observe);
+  t.after(() => f.child.off("message", observe));
+  const attachment = await f.relay.attach({
+    approvalProof: f.proof,
+    authorizationVersion: 3,
+  });
+  assert.equal(typeof relayModule.claimManagedAuthorityAttachment, "function");
+  const claim = relayModule.claimManagedAuthorityAttachment({
+    relay: f.relay,
+    attachment,
+    service: f.service,
+  });
+  assert.ok(Object.isFrozen(claim));
+  assert.ok(Object.isFrozen(claim.assertCurrent));
+  assert.deepEqual(Object.keys(claim).sort(), [
+    "assertCurrent",
+    "attachmentId",
+    "binding",
+    "bootId",
+  ]);
+  assert.equal(claim.bootId, claimContextAuthorityService(f.service).bootId);
+  assert.equal(claim.attachmentId, ack.attachmentId);
+  assert.deepEqual(claim.binding, {
+    approvalId: "approval",
+    approvalRevision: 7,
+    scope: { projectId: "p", channelId: "private:chat", agentId: "owner" },
+    actorId: "human",
+    endpoint: {
+      endpointId: "endpoint-local-ref",
+      appId: "app",
+      brand: "feishu",
+      ownerId: "human",
+    },
+    sourceAudience: { externalChatId: "chat", chatType: "p2p" },
+    targetId: "owner",
+    bindingRevision: 0,
+    workspaceRealpath: f.workspace,
+    profileId: "profile",
+    profileRevision: 1,
+    contractVersion: "contract-v1",
+    costApprovalId: "cost-local-ref",
+    authorizationVersion: 3,
+  });
+  assert.equal(claim.assertCurrent(), undefined);
+  assert.throws(() => {
+    claim.binding.scope.channelId = "private:foreign";
+  }, TypeError);
+  assert.equal(
+    relayModule.claimManagedAuthorityAttachment({
+      relay: f.relay,
+      attachment,
+      service: f.service,
+    }),
+    claim,
+  );
+  assert.equal(f.relay.claimManagedAuthorityAttachment, undefined);
+  assert.equal((await f.command("snapshot")).submits, 0);
+});
+test("B attachment claim refuses exact-service mismatches copied proofs and foreign actual relays", async (t) => {
+  const f = await fixture(t),
+    other = await fixture(t);
+  const attachment = await f.relay.attach({
+    approvalProof: f.proof,
+    authorizationVersion: 1,
+  });
+  for (const patch of [
+    { relay: { ...f.relay } },
+    { relay: other.relay },
+    { attachment: {} },
+    { attachment: { ...attachment } },
+    { service: { ...f.service } },
+    { service: other.service },
+  ])
+    assert.throws(
+      () =>
+        relayModule.claimManagedAuthorityAttachment({
+          relay: f.relay,
+          attachment,
+          service: f.service,
+          ...patch,
+        }),
+      (e) => e.code === "AUTHORITY_CHANGED",
+    );
+  assert.equal((await f.command("snapshot")).submits, 0);
+  assert.equal((await other.command("snapshot")).submits, 0);
+});
+test("B attachment claim rejects getter Proxy and extra input without running unknown accessors", async (t) => {
+  const f = await fixture(t),
+    attachment = await f.relay.attach({
+      approvalProof: f.proof,
+      authorizationVersion: 1,
+    });
+  let getters = 0;
+  const input = { relay: f.relay, attachment, service: f.service },
+    getter = { ...input };
+  Object.defineProperty(getter, "service", {
+    enumerable: true,
+    get() {
+      getters++;
+      throw Error("PRIVATE");
+    },
+  });
+  for (const bad of [
+    getter,
+    { ...input, extra: true },
+    new Proxy(input, {
+      get() {
+        getters++;
+        throw Error("PRIVATE");
+      },
+    }),
+  ])
+    assert.throws(
+      () => relayModule.claimManagedAuthorityAttachment(bad),
+      (e) => e.code === "AUTHORITY_CHANGED",
+    );
+  assert.equal(getters, 0);
+});
+test("B attachment claim module provenance refuses a foreign module even with same original objects", async (t) => {
+  const f = await fixture(t),
+    attachment = await f.relay.attach({
+      approvalProof: f.proof,
+      authorizationVersion: 1,
+    }),
+    foreign = await import(
+      "../src/managed-authority-relay.mjs?foreign-B-attachment"
+    );
+  assert.throws(
+    () =>
+      foreign.claimManagedAuthorityAttachment({
+        relay: f.relay,
+        attachment,
+        service: f.service,
+      }),
+    (e) => e.code === "AUTHORITY_CHANGED",
+  );
+});
+test("B attachment identity snapshot never survives retirement or close as current permission", async (t) => {
+  const f = await fixture(t),
+    attachment = await f.relay.attach({
+      approvalProof: f.proof,
+      authorizationVersion: 1,
+    }),
+    input = { relay: f.relay, attachment, service: f.service },
+    claim = relayModule.claimManagedAuthorityAttachment(input);
+  await f.relay.retire({ attachment, reason: "operator_stop" });
+  assert.throws(
+    () => claim.assertCurrent(),
+    (e) => e.code === "AUTHORITY_CHANGED",
+  );
+  assert.throws(
+    () => relayModule.claimManagedAuthorityAttachment(input),
+    (e) => e.code === "AUTHORITY_CHANGED",
+  );
+  await f.relay.close();
+  assert.throws(
+    () => claim.assertCurrent.call({}, {}),
+    (e) => e.code === "AUTHORITY_CHANGED",
+  );
+  assert.equal(claim.binding.scope.channelId, "private:chat");
+});
+test("B attachment claim fences synchronous close callback before publishing a captured handle", async (t) => {
+  const f = await fixture(t),
+    attachment = await f.relay.attach({
+      approvalProof: f.proof,
+      authorizationVersion: 1,
+    });
+  let armed = true;
+  f.setVerify(() => {
+    if (armed) {
+      armed = false;
+      void f.relay.close();
+    }
+  });
+  assert.throws(
+    () =>
+      relayModule.claimManagedAuthorityAttachment({
+        relay: f.relay,
+        attachment,
+        service: f.service,
+      }),
+    (e) => e.code === "AUTHORITY_CHANGED",
+  );
+  f.setVerify(() => {});
+  await f.relay.close();
+  assert.equal(f.child.exitCode, 0);
+});
+test("B attachment captured current check fences its own close callback after an earlier successful claim", async (t) => {
+  const f = await fixture(t),
+    attachment = await f.relay.attach({
+      approvalProof: f.proof,
+      authorizationVersion: 1,
+    }),
+    claim = relayModule.claimManagedAuthorityAttachment({
+      relay: f.relay,
+      attachment,
+      service: f.service,
+    });
+  let armed = true;
+  f.setVerify(() => {
+    if (armed) {
+      armed = false;
+      void f.relay.close();
+    }
+  });
+  assert.throws(
+    () => claim.assertCurrent(),
+    (e) => e.code === "AUTHORITY_CHANGED",
+  );
+  f.setVerify(() => {});
+  await f.relay.close();
+  assert.equal(f.child.exitCode, 0);
+});
+test("B attachment claim captures descriptor values before verifier callback mutates caller input", async (t) => {
+  const f = await fixture(t),
+    attachment = await f.relay.attach({
+      approvalProof: f.proof,
+      authorizationVersion: 1,
+    }),
+    input = { relay: f.relay, attachment, service: f.service };
+  f.setVerify(() => {
+    input.relay = {};
+    input.attachment = {};
+    input.service = {};
+  });
+  const claim = relayModule.claimManagedAuthorityAttachment(input);
+  f.setVerify(() => {});
+  assert.equal(claim.binding.scope.channelId, "private:chat");
+  assert.equal(claim.assertCurrent(), undefined);
+  assert.throws(
+    () => relayModule.claimManagedAuthorityAttachment(input),
+    (e) => e.code === "AUTHORITY_CHANGED",
+  );
+});
+test("B attachment claim observes synchronous retirement callback before returning a handle", async (t) => {
+  const f = await fixture(t),
+    attachment = await f.relay.attach({
+      approvalProof: f.proof,
+      authorizationVersion: 1,
+    });
+  let armed = true,
+    retiring;
+  f.setVerify(() => {
+    if (armed) {
+      armed = false;
+      retiring = f.relay.retire({ attachment, reason: "operator_stop" });
+    }
+  });
+  assert.throws(
+    () =>
+      relayModule.claimManagedAuthorityAttachment({
+        relay: f.relay,
+        attachment,
+        service: f.service,
+      }),
+    (e) => e.code === "AUTHORITY_CHANGED",
+  );
+  f.setVerify(() => {});
+  await retiring;
+  assert.throws(
+    () => f.relay.assertCurrent(attachment),
+    (e) => e.code === "AUTHORITY_CHANGED",
+  );
+});
