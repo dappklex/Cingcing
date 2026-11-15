@@ -30,3 +30,16 @@
 仓库根目录是源码布局，manifest 入口需编译后才存在。当前只承诺从本地源码运行安装器；没有发布可安装资产前，不宣传 GitHub URL 直接安装，也不放占位下载地址冒充正式入口。
 
 发布说明应写清开发预览、确切测试环境、权限与数据位置、已知限制、升级步骤和回退/备份方式。未来如发布编译资产，需提供可核对版本与完整性信息，并单独验证其安装流程。所有检查完成后仍须由维护者明确决定公开范围和发布时点。
+
+### 独立飞书 worker 的离线包检查
+
+独立临时输出应包含 `main.mjs`、`context-worker.mjs` 和 `feishu-ws-worker.mjs`。main/WS 的 ESM 目标保持 node22，context-worker 保持 node24；包内不依赖源码检出的 node_modules。构建会核对 main 包含未启用的 adapter，并用 WS metafile 限制项目依赖仅为 worker/parser，SDK 自身 WS discovery HTTP 代码不在父侧模块排除规则之列。公开 docs 白名单不变，不打包内部规格、计划或报告。
+
+指定输出的离线验收命令：
+
+```sh
+node --test --test-concurrency=1 test/feishu-isolated-build.test.mjs
+node --test --test-concurrency=1 test/bundle.test.mjs test/managed-executor-build.test.mjs
+```
+
+新 smoke 只在自己的临时输出运行，使用固定假 SDK 与真实 Worker，核对异步 handler 完成后才返回 IPC credit，以及实际 exit 和 terminate 完成证据。它不调用默认插件入口，不提供启用选择，也不能证明真实 loader/Owner 或业务持久性。打包成功不授权安装、reload 或激活；这些仍需另行审查，当前默认保持 legacy。
