@@ -340,3 +340,137 @@ test("failed committed observer permanently breaks passive provenance even after
   });
   assert.throws(() => tracker.capture("p"), { code: "AUTHORITY_CHANGED" });
 });
+
+function healthyTracker(input) {
+  assert.equal(
+    typeof authorityProducer.assertAuthorityTrackerHealthy,
+    "function",
+    "Task5 passive Tracker health producer must exist",
+  );
+  return authorityProducer.assertAuthorityTrackerHealthy(input);
+}
+
+test("passive tracker health differs from ordinary revoked proof without Store access or recapture", async (t) => {
+  assert.equal(
+    typeof authorityProducer.assertAuthorityTrackerHealthy,
+    "function",
+  );
+  const { store, tracker } = await fixture(t),
+    proof = tracker.capture("p");
+  assert.equal(healthyTracker({ tracker }), undefined);
+  await store.transact((s) => {
+    s.projects[0].status = "paused";
+  });
+  assert.throws(() => passive(passiveArgs(tracker, proof)), {
+    code: "AUTHORITY_CHANGED",
+  });
+  const snapshot = store.snapshot;
+  let reads = 0;
+  store.snapshot = () => {
+    reads++;
+    throw Error("must not read");
+  };
+  assert.equal(healthyTracker({ tracker }), undefined);
+  store.snapshot = snapshot;
+  assert.equal(reads, 0);
+  tracker.close();
+  assert.throws(() => healthyTracker({ tracker }), {
+    code: "AUTHORITY_TRACKER_UNAVAILABLE",
+  });
+});
+
+test("passive tracker health detects sticky observer break before commit resolution and after recovery", async (t) => {
+  assert.equal(
+    typeof authorityProducer.assertAuthorityTrackerHealthy,
+    "function",
+  );
+  const { store, tracker } = await fixture(t),
+    snapshot = store.snapshot;
+  let notices = 0;
+  const off = store.subscribeCommitted(() => {
+    notices++;
+    assert.throws(() => healthyTracker({ tracker }), {
+      code: "AUTHORITY_TRACKER_UNAVAILABLE",
+    });
+  });
+  t.after(off);
+  store.snapshot = () => {
+    throw Error("SYNTHETIC_UNKNOWN_OBSERVATION");
+  };
+  await store.transact((s) => {
+    s.projects[0].ownerId = "other";
+  });
+  store.snapshot = snapshot;
+  await store.transact((s) => {
+    s.projects[0].ownerId = "fake-owner";
+  });
+  assert.equal(notices, 2);
+  assert.throws(() => healthyTracker({ tracker }), {
+    code: "AUTHORITY_TRACKER_UNAVAILABLE",
+  });
+});
+
+test("passive tracker health rejects fake copy foreign and trap inputs without callbacks", async (t) => {
+  assert.equal(
+    typeof authorityProducer.assertAuthorityTrackerHealthy,
+    "function",
+  );
+  const { store, tracker } = await fixture(t);
+  let calls = 0;
+  const foreign = await import(
+    new URL(
+      "../src/authority-tracker.mjs?health-foreign-producer",
+      import.meta.url,
+    )
+  );
+  const foreignTracker = foreign.createAuthorityTracker(store);
+  t.after(() => foreignTracker.close());
+  for (const input of [
+    { tracker: {} },
+    { tracker: { ...tracker } },
+    { tracker: foreignTracker },
+    {
+      tracker: new Proxy(tracker, {
+        get() {
+          calls++;
+        },
+      }),
+    },
+    new Proxy(
+      { tracker },
+      {
+        get() {
+          calls++;
+        },
+        ownKeys() {
+          calls++;
+          return [];
+        },
+      },
+    ),
+    {
+      get tracker() {
+        calls++;
+        return tracker;
+      },
+    },
+    { tracker, extra: true },
+    Object.create({ tracker }),
+    {
+      tracker: {
+        then() {
+          calls++;
+        },
+      },
+    },
+    undefined,
+  ])
+    assert.throws(() => healthyTracker(input), {
+      code: "AUTHORITY_TRACKER_UNAVAILABLE",
+    });
+  assert.throws(() => foreign.assertAuthorityTrackerHealthy({ tracker }), {
+    code: "AUTHORITY_TRACKER_UNAVAILABLE",
+  });
+  assert.equal(calls, 0);
+  assert.equal(healthyTracker({ tracker }), undefined);
+});
