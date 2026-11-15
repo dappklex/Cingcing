@@ -897,3 +897,76 @@ test("trusted attachment requires an explicit positive authorization version wit
   assert.equal(callbacks, 0);
   f.setVerify(() => {});
 });
+
+for (const mutation of ["value mutation", "accessor replacement"])
+  test(
+    "attach captures caller fields before Owner reentry: " + mutation,
+    async (t) => {
+      const f = await fixture(t, { approvalRevision: 7 });
+      const args = { approvalProof: f.proof, authorizationVersion: 3 };
+      let armed = true,
+        verifications = 0,
+        versionGets = 0,
+        proofGets = 0;
+      f.setVerify(() => {
+        verifications++;
+        if (!armed) return;
+        armed = false;
+        if (mutation === "value mutation") {
+          args.authorizationVersion = 7;
+          args.approvalProof = {};
+        } else {
+          Object.defineProperty(args, "authorizationVersion", {
+            enumerable: true,
+            configurable: true,
+            get() {
+              versionGets++;
+              return 7;
+            },
+          });
+          Object.defineProperty(args, "approvalProof", {
+            enumerable: true,
+            configurable: true,
+            get() {
+              proofGets++;
+              throw Error("synthetic late proof accessor");
+            },
+          });
+        }
+      });
+      const opening = f.relay.attach(args);
+      const duplicate = f.relay.attach({
+        approvalProof: f.proof,
+        authorizationVersion: 3,
+      });
+      const [attachment, joined] = await Promise.all([opening, duplicate]);
+      f.setVerify(() => {});
+      assert.ok(verifications > 0);
+      assert.equal(versionGets, 0);
+      assert.equal(proofGets, 0);
+      assert.equal(joined, attachment);
+      assert.equal(
+        await f.relay.attach({
+          approvalProof: f.proof,
+          authorizationVersion: 3,
+        }),
+        attachment,
+      );
+      await assert.rejects(
+        f.relay.attach({ approvalProof: f.proof, authorizationVersion: 7 }),
+      );
+      // Assert what the actual child received, not merely the parent's record:
+      // only the originally captured version3 can enroll in real temp SQLite.
+      const e = await f.service.control("managedEnroll", {
+        ...enrollment(f),
+        authorizationVersion: 3,
+      });
+      assert.ok(e.enrollmentId);
+      await assert.rejects(
+        f.service.control("managedEnroll", {
+          ...enrollment(f),
+          authorizationVersion: 7,
+        }),
+      );
+    },
+  );

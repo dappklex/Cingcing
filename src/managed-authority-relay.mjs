@@ -269,20 +269,27 @@ export function createManagedAuthorityRelay(options) {
         reject = no;
       });
       own(opening);
+      if (!pilotShape(input, ["approvalProof", "authorizationVersion"])) {
+        reject(changed());
+        return opening;
+      }
+      // Snapshot caller fields once, before any A1/Owner verifier can reenter.
+      // Neither pending lookup nor the wire binding may reread caller aliases.
+      const approvalProof = input.approvalProof,
+        authorizationVersion = input.authorizationVersion;
       if (
-        !pilotShape(input, ["approvalProof", "authorizationVersion"]) ||
-        !Number.isSafeInteger(input.authorizationVersion) ||
-        input.authorizationVersion < 1
+        !Number.isSafeInteger(authorizationVersion) ||
+        authorizationVersion < 1
       ) {
         reject(changed());
         return opening;
       }
-      const previous = pendingProofs.get(input.approvalProof);
+      const previous = pendingProofs.get(approvalProof);
       if (previous) {
         if (
           closed ||
           previous.retired ||
-          previous.authorizationVersion !== input.authorizationVersion
+          previous.authorizationVersion !== authorizationVersion
         )
           reject(changed());
         else {
@@ -295,8 +302,8 @@ export function createManagedAuthorityRelay(options) {
       // reentrant close/retire cannot miss an attachment awaiting its first ACK.
       const e = {
         id: randomUUID(),
-        approvalProof: input.approvalProof,
-        authorizationVersion: input.authorizationVersion,
+        approvalProof: approvalProof,
+        authorizationVersion: authorizationVersion,
         opening,
         retired: false,
       };
@@ -305,12 +312,12 @@ export function createManagedAuthorityRelay(options) {
         return opening;
       }
       pendingEntries.add(e);
-      if (input.approvalProof && typeof input.approvalProof === "object")
-        pendingProofs.set(input.approvalProof, e);
+      if (approvalProof && typeof approvalProof === "object")
+        pendingProofs.set(approvalProof, e);
       try {
         const projection = assertManagedPilotApprovalCurrent({
           producer: approvals,
-          proof: input.approvalProof,
+          proof: e.approvalProof,
         });
         if (
           closed ||
@@ -327,7 +334,7 @@ export function createManagedAuthorityRelay(options) {
         e.binding = copyPilotData(
           {
             ...Object.fromEntries(bindingFields.map((k) => [k, projection[k]])),
-            authorizationVersion: input.authorizationVersion,
+            authorizationVersion: e.authorizationVersion,
           },
           "AUTHORITY_CHANGED",
         );
