@@ -15,7 +15,13 @@ import { startContextProcess } from "./context-process.mjs";
 import { ContextJournal } from "./context-journal.mjs";
 import { createAuthorityTracker } from "./authority-tracker.mjs";
 import { createInboxRecovery } from "./inbox-recovery.mjs";
-import { AsyncLocalStorage } from "node:async_hooks";
+import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
+import {
+  createIsolatedFeishuAdapter,
+  assertIsolatedFeishuObservationPredispatchRefusal,
+} from "./feishu-isolated.mjs";
+import { assertFeishuRestPredispatchRefusal } from "./feishu-rest.mjs";
+export { createIsolatedFeishuAdapter };
 import { types } from "node:util";
 import {
   acquirePluginOwner,
@@ -26,8 +32,19 @@ import { createPluginWsRegistry } from "./plugin-ws-registry.mjs";
 import { createCredentialCompletionScope } from "./credential-completion.mjs";
 import { createCredentialJournal } from "./credential-journal.mjs";
 import { createTransportCredentials } from "./transport-credentials.mjs";
-import { attachRuntimeOwnership } from "./runtime.mjs";
+import {
+  attachRuntimeOwnership,
+  runtimeWsAttemptIdentity,
+  assertRuntimeWsAttemptCurrent,
+} from "./runtime.mjs";
+import {
+  assertAuthorityTrackerProofCurrent,
+  assertAuthorityTrackerHealthy,
+} from "./authority-tracker.mjs";
 import { attachLifecycleOwnership } from "./lifecycle.mjs";
+const CapturedPromise = Promise,
+  capturedThen = Promise.prototype.then,
+  capturedApply = Reflect.apply;
 
 // Legacy status/error remain the display aggregate. Host lifecycle, startup
 // completion and current project connections are independent evidence; connected
@@ -1131,7 +1148,94 @@ export function createAtomicPlugin(host, config, options = {}) {
     jobs = new Set(),
     context = new AsyncLocalStorage(),
     mutation = new AsyncLocalStorage(),
-    connections = new Set();
+    connections = new Set(),
+    uses = new Set(),
+    appKeys = new Map(),
+    boundaryJobs = new Set(),
+    unknownRuntimeSources = new Set();
+  const resource = context.exit(() =>
+      mutation.exit(() => new AsyncResource("cingcing-owned-ws-parent")),
+    ),
+    resourceRun = AsyncResource.prototype.runInAsyncScope,
+    resourceDestroy = AsyncResource.prototype.emitDestroy,
+    privateSpecies = Object.freeze(
+      Object.defineProperty(Object.create(null), Symbol.species, {
+        value: CapturedPromise,
+      }),
+    );
+  let resourceClosed = false,
+    entryDepth = 0,
+    actualRuntime,
+    unsubscribeRetirement;
+  function protectedPromise() {
+    let resolve, reject;
+    const promise = new CapturedPromise((a, b) => {
+      resolve = a;
+      reject = b;
+    });
+    Object.defineProperty(promise, "constructor", { value: privateSpecies });
+    capturedApply(capturedThen, promise, [() => {}, () => {}]);
+    return { promise, resolve, reject };
+  }
+  function inCleanContext(fn) {
+    if (resourceClosed) throw failure();
+    return Reflect.apply(resourceRun, resource, [
+      () => {
+        entryDepth++;
+        try {
+          return fn();
+        } finally {
+          entryDepth--;
+        }
+      },
+    ]);
+  }
+  function enterParentCallback(fn) {
+    return inCleanContext(() => {
+      const value = fn();
+      if (types.isPromise(value)) {
+        const record = { original: value, done: protectedPromise() };
+        boundaryJobs.add(record);
+        try {
+          Reflect.apply(Promise.prototype.then, value, [
+            () =>
+              inCleanContext(() => {
+                boundaryJobs.delete(record);
+                record.done.resolve();
+              }),
+            () =>
+              inCleanContext(() => {
+                boundaryJobs.delete(record);
+                record.done.resolve();
+              }),
+          ]);
+        } catch {
+          fault = true;
+          owner?.beginDrain();
+          throw failure();
+        }
+      }
+      return value;
+    });
+  }
+  async function drainBoundaries() {
+    while (boundaryJobs.size)
+      await Promise.all([...boundaryJobs].map((r) => r.done.promise));
+    if (fault || entryDepth) throw failure();
+  }
+  function retireUse(group) {
+    if (group.retired) return;
+    group.retired = true;
+    if (group.close) {
+      const p = inCleanContext(() => group.close());
+      if (types.isPromise(p))
+        void Reflect.apply(Promise.prototype.then, p, [() => {}, () => {}]);
+    }
+  }
+  function retireProject(id) {
+    for (const group of uses)
+      if (group.identity.projectId === id) retireUse(group);
+  }
   let owner,
     journal,
     credentials,
@@ -1174,16 +1278,20 @@ export function createAtomicPlugin(host, config, options = {}) {
       return p;
     }
     const caller = context.getStore(),
-      record = { pending: true, receipts: 0 },
+      record = {
+        pending: true,
+        receipts: 0,
+        dispatchCheck: caller?.dispatchCheck,
+      },
       outcome = {};
     let yes, no, finished;
     record.finished = new Promise((resolve) => {
       finished = resolve;
     });
-    outcome.promise = new Promise((a, b) => {
-      yes = a;
-      no = b;
-    });
+    const protectedOutcome = protectedPromise();
+    outcome.promise = protectedOutcome.promise;
+    yes = protectedOutcome.resolve;
+    no = protectedOutcome.reject;
     void outcome.promise.catch(() => {});
     record.promise = outcome.promise;
     jobs.add(record);
@@ -1303,7 +1411,15 @@ export function createAtomicPlugin(host, config, options = {}) {
       main = control;
     },
     attachRuntime(runtime) {
+      actualRuntime = runtime;
       runtimeControl = attachRuntimeOwnership(runtime, {
+        connectionFactory: atomic.connectionFactory,
+        retireConnection: retireProject,
+        retainConnectionSource(original) {
+          unknownRuntimeSources.add(original);
+          fault = true;
+          owner.beginDrain();
+        },
         run,
         assertAdmission,
         receipt,
@@ -1313,6 +1429,42 @@ export function createAtomicPlugin(host, config, options = {}) {
         },
         close: () => atomic.close(),
       });
+      // Registered AFTER the Tracker and Runtime generation observer. These
+      // passive identities cannot re-enter Owner/Store or manufacture authority.
+      try {
+        unsubscribeRetirement = rawStore.subscribeCommitted(() => {
+          try {
+            assertAuthorityTrackerHealthy({ tracker: authorityTracker });
+            for (const group of uses) {
+              if (group.retired) continue;
+              try {
+                assertAuthorityTrackerProofCurrent({
+                  tracker: authorityTracker,
+                  proof: group.proof,
+                  projectId: group.identity.projectId,
+                });
+                assertRuntimeWsAttemptCurrent({
+                  runtime,
+                  attempt: group.attempt,
+                });
+              } catch {
+                retireUse(group);
+              }
+            }
+          } catch {
+            fault = true;
+            try {
+              for (const group of uses) retireUse(group);
+            } finally {
+              owner.beginDrain();
+            }
+          }
+        });
+      } catch {
+        fault = true;
+        owner.beginDrain();
+        throw failure();
+      }
     },
     attachLifecycle(lifecycle) {
       lifecycleControl = attachLifecycleOwnership(lifecycle, {
@@ -1482,10 +1634,41 @@ export function createAtomicPlugin(host, config, options = {}) {
       });
       return Object.freeze({
         get: (key) => run(() => credentials.get(key)),
-        set: (key, value) => run(() => credentials.set(key, value)),
+        set: (key, value) => {
+          // Only the exact private app-key table is a retirement authority.
+          // Invalid input cannot retire a live scope; no prefix/key inference.
+          if (
+            typeof value === "string" &&
+            value.isWellFormed() &&
+            Buffer.byteLength(value) <= 1048576
+          ) {
+            for (const group of appKeys.get(key) ?? []) retireUse(group);
+          }
+          return run(() => credentials.set(key, value));
+        },
       });
     },
     port(object, kind) {
+      if (kind === "context") {
+        // startContext validates and freezes this private canonical service. A
+        // Proxy cannot replace its non-configurable methods without violating
+        // native invariants; capture the exact methods in a literal facade.
+        const control = object.control,
+          close = object.close;
+        return Object.freeze({
+          endpoint: object.endpoint,
+          control: (...args) =>
+            run(
+              () => {
+                context.getStore()?.dispatchCheck?.();
+                return apply(control, object, args);
+              },
+              { effect: true },
+            ),
+          close: () =>
+            atomic.cleanup({ close: () => apply(close, object, []) }),
+        });
+      }
       const cache = new WeakMap();
       const wrap = (target, path = []) => {
         if (!target || !["function", "object"].includes(typeof target))
@@ -1506,6 +1689,8 @@ export function createAtomicPlugin(host, config, options = {}) {
                       : kind === "context" && key === "control";
                 return run(
                   () => {
+                    if (effect && !cleanup)
+                      context.getStore()?.dispatchCheck?.();
                     const result = apply(value, t, args);
                     if (!cleanup) return result;
                     return new Promise((yes, no) => {
@@ -1530,53 +1715,542 @@ export function createAtomicPlugin(host, config, options = {}) {
       };
       return wrap(object);
     },
-    async connectionFactory(configured) {
+    connectionFactory(configured) {
       assertAdmission();
-      const projects = rawStore
-        .snapshot()
-        .projects.filter(
-          (p) => p.appId === configured.appId && p.status === "active",
-        );
-      if (projects.length !== 1) throw failure();
-      const proof = authorityTracker.capture(projects[0].id);
-      const lease = await credentials.capture({
-        projectId: projects[0].id,
-        authorityProof: proof,
+      const identity = runtimeWsAttemptIdentity({
+        runtime: actualRuntime,
+        attempt: configured.attempt,
+      });
+      if (identity.appId !== configured.appId) throw failure();
+      // Keep the existing disabled composition's ambiguity refusal. An exact
+      // project token identifies its owner; it does not authorize sharing one
+      // active bot between unrelated project ingress destinations.
+      let appProjects;
+      try {
+        appProjects = rawStore
+          .snapshot()
+          .projects.filter(
+            (p) => p.status === "active" && p.appId === identity.appId,
+          );
+      } catch {
+        throw failure();
+      }
+      if (appProjects.length !== 1 || appProjects[0].id !== identity.projectId)
+        throw failure();
+      const proof = authorityTracker.capture(identity.projectId);
+      const group = {
+        identity,
+        proof,
+        attempt: configured.attempt,
+        retired: false,
+        lease: null,
+        preparing: false,
+        starting: false,
+        startAdmission: false,
+        close: null,
+        closedProof: false,
+        sources: new Set(),
+      };
+      uses.add(group);
+      const key = `app:${identity.projectId}`;
+      if (!appKeys.has(key)) appKeys.set(key, new Set());
+      appKeys.get(key).add(group);
+      const local = () => {
+        if (group.retired || resourceClosed) throw failure();
+      };
+      const guard = () => {
+        assertAdmission();
+        if (group.lease) credentials.assertCurrent(group.lease);
+        local();
+        assertRuntimeWsAttemptCurrent({
+          runtime: actualRuntime,
+          attempt: group.attempt,
+        });
+      };
+      function nativeVoid(original, done, no) {
+        if (!types.isPromise(original)) throw failure();
+        Reflect.apply(then, original, [
+          (raw) => {
+            if (raw === undefined) done();
+            else no(failure());
+          },
+          no,
+        ]);
+      }
+      function failUnknown(source) {
+        source.unknown = true;
+        group.sources.add(source);
+        fault = true;
+        owner.beginDrain();
+      }
+      const callbackFns = Object.fromEntries(
+        ["onMessage", "onHealth", "onError"].map((name) => {
+          const d = Object.getOwnPropertyDescriptor(configured, name);
+          if (
+            !d ||
+            !Object.hasOwn(d, "value") ||
+            typeof d.value !== "function" ||
+            types.isProxy(d.value)
+          )
+            throw failure();
+          return [name, d.value];
+        }),
+      );
+      let start,
+        rawConnection,
+        wsHost,
+        factoryInvoked = false;
+      const use = Object.freeze({
+        enterParentCallback,
+        assertCurrent: guard,
+        beforeStartPost() {
+          guard();
+          if (!group.startAdmission || !group.starting || group.retired)
+            throw failure();
+          assertRuntimeWsAttemptCurrent({
+            runtime: actualRuntime,
+            attempt: group.attempt,
+          });
+        },
+        prepareRest(install) {
+          return run(async () => {
+            guard();
+            if (group.preparing || typeof install !== "function")
+              throw failure();
+            group.preparing = true;
+            group.lease = await credentials.capture({
+              projectId: identity.projectId,
+              authorityProof: proof,
+            });
+            guard();
+            await credentials.withValue(group.lease, (value) => {
+              guard();
+              if (
+                typeof value !== "string" ||
+                !value.trim() ||
+                !value.isWellFormed() ||
+                value.includes("\0") ||
+                Buffer.byteLength(value) > 8192
+              )
+                throw failure();
+              const source = { kind: "rest-construction", install };
+              group.sources.add(source);
+              try {
+                const result = install(value);
+                if (result !== undefined) {
+                  source.original = result;
+                  throw failure();
+                }
+                group.sources.delete(source);
+              } catch (error) {
+                source.original ??= error;
+                failUnknown(source);
+                throw failure();
+              }
+            });
+            guard();
+          });
+        },
+        startWs(botId) {
+          return run(() => {
+            const d = protectedPromise();
+            const source = {
+              kind: "start",
+              original: null,
+              entered: false,
+              settled: false,
+              admissionDone: false,
+            };
+            group.sources.add(source);
+            let ready = false,
+              error;
+            const finish = () => {
+              if (!source.settled || !source.admissionDone || source.unknown)
+                return;
+              group.sources.delete(source);
+              if (!ready) {
+                d.reject(error ?? failure());
+                return;
+              }
+              try {
+                guard();
+                d.resolve();
+              } catch {
+                d.reject(failure());
+              }
+            };
+            try {
+              guard();
+              if (group.starting) throw failure();
+              group.starting = true;
+              const admission = credentials.withValue(group.lease, (value) => {
+                guard();
+                group.startAdmission = true;
+                source.entered = true;
+                try {
+                  const original = start({
+                    appId: identity.appId,
+                    appSecret: value,
+                    botId,
+                  });
+                  source.original = original;
+                  if (!types.isPromise(original)) throw failure();
+                  Reflect.apply(then, original, [
+                    () => {
+                      ready = true;
+                      source.settled = true;
+                      finish();
+                    },
+                    () => {
+                      source.settled = true;
+                      finish();
+                    },
+                  ]);
+                } catch {
+                  failUnknown(source);
+                  d.reject(failure());
+                } finally {
+                  group.startAdmission = false;
+                }
+              });
+              nativeVoid(
+                admission,
+                () => {
+                  source.admissionDone = true;
+                  finish();
+                },
+                (e) => {
+                  source.admissionDone = true;
+                  error = e;
+                  if (!source.entered) source.settled = true;
+                  finish();
+                },
+              );
+            } catch {
+              source.admissionDone = true;
+              if (!source.entered) source.settled = true;
+              error = failure();
+              finish();
+            }
+            return d.promise;
+          });
+        },
+        request(invoke) {
+          const sourceCheck = context.getStore()?.dispatchCheck;
+          const dispatchCurrent = () => {
+            guard();
+            if (sourceCheck && sourceCheck !== guard) sourceCheck();
+            // The source guard can run trusted callbacks which retire this
+            // destination. Couple both checks without another callback/await.
+            local();
+            assertRuntimeWsAttemptCurrent({
+              runtime: actualRuntime,
+              attempt: group.attempt,
+            });
+          };
+          return run(() => {
+            const d = protectedPromise(),
+              source = {
+                kind: "request",
+                invoke,
+                entered: false,
+                settled: false,
+                admissionDone: false,
+              };
+            group.sources.add(source);
+            let ok = false,
+              result,
+              error;
+            const finish = () => {
+              if (!source.admissionDone || !source.settled || source.unknown)
+                return;
+              group.sources.delete(source);
+              if (ok) d.resolve(result);
+              else d.reject(error ?? failure());
+            };
+            try {
+              dispatchCurrent();
+              const admission = credentials.withValue(group.lease, () => {
+                dispatchCurrent();
+                source.entered = true;
+                try {
+                  const original = invoke();
+                  source.original = original;
+                  if (!types.isPromise(original)) throw failure();
+                  Reflect.apply(then, original, [
+                    (raw) => {
+                      // Actual REST invoke returns its protected plain-data
+                      // observation, never an arbitrary SDK original/raw receipt.
+                      const descriptor =
+                        raw && typeof raw === "object" && !types.isProxy(raw)
+                          ? Object.getOwnPropertyDescriptor(raw, "then")
+                          : null;
+                      if (
+                        types.isProxy(raw) ||
+                        (descriptor &&
+                          (!Object.hasOwn(descriptor, "value") ||
+                            typeof descriptor.value === "function"))
+                      ) {
+                        failUnknown(source);
+                        d.reject(failure());
+                        return;
+                      }
+                      result = raw;
+                      ok = true;
+                      source.settled = true;
+                      finish();
+                    },
+                    (e) => {
+                      error = e;
+                      source.settled = true;
+                      finish();
+                    },
+                  ]);
+                } catch (e) {
+                  try {
+                    assertFeishuRestPredispatchRefusal({ invoke });
+                    error = e;
+                    source.settled = true;
+                  } catch {
+                    failUnknown(source);
+                    d.reject(failure());
+                  }
+                }
+              });
+              nativeVoid(
+                admission,
+                () => {
+                  source.admissionDone = true;
+                  finish();
+                },
+                (e) => {
+                  source.admissionDone = true;
+                  // Revocation after dispatch cannot discard an actual receipt.
+                  if (!source.entered) {
+                    source.settled = true;
+                    error = e;
+                  }
+                  finish();
+                },
+              );
+            } catch {
+              source.admissionDone = true;
+              if (!source.entered) source.settled = true;
+              error = failure();
+              finish();
+            }
+            return d.promise;
+          });
+        },
+        observe(invoke) {
+          return run(() => {
+            // Inherit only this fresh notification's dispatch guard into nested
+            // owned work. Already-entered effects keep their receipt credits.
+            context.getStore().dispatchCheck = guard;
+            const d = protectedPromise();
+            const source = { kind: "notification", invoke, original: null };
+            group.sources.add(source);
+            const finish = (error) => {
+              group.sources.delete(source);
+              if (error) d.reject(error);
+              else d.resolve();
+            };
+            try {
+              guard();
+              nativeVoid(
+                credentials.verify(group.lease),
+                () => {
+                  try {
+                    guard();
+                  } catch {
+                    finish(failure());
+                    return;
+                  }
+                  try {
+                    const original = invoke();
+                    source.original = original;
+                    nativeVoid(
+                      original,
+                      () => finish(),
+                      (e) => finish(e),
+                    );
+                  } catch (error) {
+                    source.original ??= error;
+                    try {
+                      assertIsolatedFeishuObservationPredispatchRefusal({
+                        invoke,
+                      });
+                      // Only this exact thunk's Runtime normalizer was refused.
+                      // Other guard jobs and adapter unknown remain separately
+                      // retained; this does not acknowledge or clear them.
+                      finish(failure());
+                    } catch {
+                      failUnknown(source);
+                      d.reject(failure());
+                    }
+                  }
+                },
+                (e) => finish(e),
+              );
+            } catch {
+              group.sources.delete(source);
+              d.reject(failure());
+            }
+            return d.promise;
+          });
+        },
       });
       try {
-        return await credentials.withValue(lease, (value) => {
-          assertAdmission();
-          credentials.assertCurrent(lease);
-          const callbacks = Object.fromEntries(
-            Object.entries(configured).map(([key, value]) => [
-              key,
-              key.startsWith("on") && typeof value === "function"
-                ? (...args) => run(() => apply(value, undefined, args))
-                : value,
-            ]),
-          );
-          const created = config.connectionFactory({
-            ...callbacks,
-            appSecret: value,
-          });
-          if (!created || created.connection instanceof FeishuConnection) {
-            fault = true;
-            owner.beginDrain();
-            throw failure();
-          }
-          try {
-            registry.track(created.wsHost);
-          } catch {
-            fault = true;
-            owner.beginDrain();
-            throw failure();
-          } // Actual factory brand, BEFORE any start.
-          const connection = atomic.port(created.connection, "connection");
-          connections.add(connection);
-          return connection;
+        guard();
+        factoryInvoked = true;
+        const created = config.connectionFactory({
+          appId: identity.appId,
+          runId: randomUUID(),
+          generation: identity.generation,
+          callbacks: {
+            onMessage: (event) =>
+              apply(callbackFns.onMessage, undefined, [
+                event,
+                { check: guard },
+              ]),
+            onHealth: (health) =>
+              apply(callbackFns.onHealth, undefined, [
+                health,
+                { check: guard },
+              ]),
+            onError: (error) =>
+              apply(callbackFns.onError, undefined, [error, { check: guard }]),
+          },
+          use,
         });
-      } finally {
-        credentials.release(lease);
+        if (
+          !created ||
+          types.isPromise(created) ||
+          types.isProxy(created) ||
+          created.connection instanceof FeishuConnection
+        )
+          throw failure();
+        wsHost = created.wsHost;
+        registry.track(wsHost);
+        rawConnection = created.connection;
+        const capture = (name) => {
+          const d = Object.getOwnPropertyDescriptor(rawConnection, name);
+          if (!d || !Object.hasOwn(d, "value") || typeof d.value !== "function")
+            throw failure();
+          return (...args) => apply(d.value, rawConnection, args);
+        };
+        start = wsHost.start;
+        const close = capture("close"),
+          connect = capture("connect");
+        const literal = {};
+        group.close = () => {
+          group.retired = true;
+          return inCleanContext(() =>
+            run(
+              () => {
+                const d = protectedPromise();
+                try {
+                  nativeVoid(
+                    close(),
+                    () => {
+                      group.closedProof = true;
+                      d.resolve();
+                    },
+                    () => d.reject(failure()),
+                  );
+                } catch {
+                  d.reject(failure());
+                }
+                return d.promise;
+              },
+              { cleanup: true },
+            ),
+          );
+        };
+        literal.close = group.close;
+        literal.connect = () => run(connect);
+        for (const name of [
+          "send",
+          "sendText",
+          "uploadImage",
+          "sendImage",
+          "uploadFile",
+          "sendFile",
+          "publishDocument",
+          "finishDocument",
+          "inspectDocument",
+          "sendCard",
+          "updateCard",
+          "readComment",
+          "replyComment",
+        ]) {
+          // Atomic synthetic fixtures also implement the exact literal contract.
+          const fn = capture(name);
+          literal[name] = (...args) =>
+            run(
+              () => {
+                context.getStore()?.dispatchCheck?.();
+                return fn(...args);
+              },
+              {
+                effect: /^(send|publish|finish|reply)/.test(name),
+              },
+            );
+        }
+        for (const name of ["getConnectionSnapshot", "getHealthSnapshot"])
+          literal[name] = capture(name);
+        const refresh = capture("refreshHealth"),
+          call = capture("call");
+        literal.refreshHealth = (args) => run(() => refresh(args));
+        literal.call = (stage, fn) => run(() => call(stage, fn));
+        const data = (value, name) => {
+          if (!value || types.isProxy(value)) throw failure();
+          const d = Object.getOwnPropertyDescriptor(value, name);
+          if (!d || !Object.hasOwn(d, "value")) throw failure();
+          return d.value;
+        };
+        const message = data(
+          data(data(rawConnection, "client"), "im"),
+          "message",
+        );
+        const get = data(message, "get"),
+          list = data(message, "list");
+        if (
+          typeof get !== "function" ||
+          typeof list !== "function" ||
+          types.isProxy(get) ||
+          types.isProxy(list)
+        )
+          throw failure();
+        literal.client = Object.freeze({
+          im: Object.freeze({
+            message: Object.freeze({
+              get: (input) => apply(get, message, [input]),
+              list: (input) => apply(list, message, [input]),
+            }),
+          }),
+        });
+        literal.options = Object.freeze({ appId: identity.appId });
+        const connection = Object.freeze(literal);
+        connections.add(connection);
+        try {
+          guard();
+        } catch (error) {
+          // This exact pair/host and all its literal methods are already known.
+          // A synchronous retirement returns the fenced handle to Runtime so
+          // its existing stale-attempt cleanup retains that actual resource.
+          if (!group.retired) throw error;
+          group.close();
+        }
+        return connection;
+      } catch {
+        if (!factoryInvoked) {
+          group.retired = true;
+          throw failure();
+        }
+        fault = true;
+        owner.beginDrain();
+        throw failure();
       }
     },
   };
@@ -1586,47 +2260,68 @@ export function createAtomicPlugin(host, config, options = {}) {
       closed = true;
       gate.beginDrain();
       main?.stop();
+      unsubscribeRetirement?.();
+      for (const group of uses) retireUse(group);
       runtimeControl?.stop();
       lifecycleControl?.stop();
       // dispose synchronously fences every registered start before its first
       // await. The later WS hook joins this exact actual-exit proof.
-      wsStopping = registry.stopAndConfirm();
+      wsStopping = inCleanContext(() => registry.stopAndConfirm());
       void wsStopping.catch(() => {});
     },
-    async drainOwnedWork() {
-      await drainJobs();
-      await main?.cleanup();
-      await lifecycleControl?.drain();
-      await runtimeControl?.drain();
-      await Promise.all([...connections].map((c) => c.close()));
-      await credentials?.close();
-      await journal?.drain();
-      await gate.drain();
+    drainOwnedWork() {
+      return inCleanContext(async () => {
+        await drainJobs();
+        await main?.cleanup();
+        await lifecycleControl?.drain();
+        await runtimeControl?.drain();
+        await Promise.all([...connections].map((c) => c.close()));
+        await (wsStopping ?? registry.stopAndConfirm());
+        await drainJobs();
+        await drainBoundaries();
+        for (const group of uses) {
+          if (group.sources.size || (group.close && !group.closedProof))
+            throw failure();
+          if (group.lease) {
+            credentials.release(group.lease);
+            group.lease = null;
+          }
+        }
+        await credentials?.close();
+        await journal?.drain();
+        await gate.drain();
+      });
     },
-    async stopWsAndConfirm() {
-      await (wsStopping ?? registry.stopAndConfirm());
+    stopWsAndConfirm() {
+      return inCleanContext(async () => {
+        await (wsStopping ?? registry.stopAndConfirm());
+      });
     },
-    async persistFinalFacts() {
-      if (rawStore && storeLoaded) {
-        await mutation.run(atomic, () =>
-          rawStore.transact((s) => {
-            if (s.worker)
-              s.worker = {
-                ...s.worker,
-                lifecycle: "stopped",
-                startup: main?.finalize().startup ?? "interrupted",
-              };
-            lifecycleControl?.finalize(s);
-          }),
-        );
-        await rawStore.drain();
-      }
+    persistFinalFacts() {
+      return inCleanContext(async () => {
+        if (rawStore && storeLoaded) {
+          await mutation.run(atomic, () =>
+            rawStore.transact((s) => {
+              if (s.worker)
+                s.worker = {
+                  ...s.worker,
+                  lifecycle: "stopped",
+                  startup: main?.finalize().startup ?? "interrupted",
+                };
+              lifecycleControl?.finalize(s);
+            }),
+          );
+          await rawStore.drain();
+        }
+      });
     },
-    async sealAndDrain() {
-      journal?.seal();
-      await journal?.drain();
-      await gate.sealAndDrain();
-      sealed = true;
+    sealAndDrain() {
+      return inCleanContext(async () => {
+        journal?.seal();
+        await journal?.drain();
+        await gate.sealAndDrain();
+        sealed = true;
+      });
     },
     assertReleaseReady() {
       if (
@@ -1634,9 +2329,14 @@ export function createAtomicPlugin(host, config, options = {}) {
         !gate.isSealed() ||
         !registry.isStopped() ||
         jobs.size ||
+        boundaryJobs.size ||
+        entryDepth ||
+        unknownRuntimeSources.size ||
         fault
       )
         throw failure();
+      resourceClosed = true;
+      Reflect.apply(resourceDestroy, resource, []);
     },
   };
   const acquire = acquirePluginOwner({

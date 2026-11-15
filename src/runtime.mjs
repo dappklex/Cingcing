@@ -379,6 +379,7 @@ export class Runtime {
   }
   async connectNow(id, options = {}) {
     const { signal, check: suppliedCheck } = options;
+    const managedFactory = runtimeAttempts.get(this)?.connectionProducer;
     this.assertOpen();
     signal?.throwIfAborted();
     suppliedCheck?.();
@@ -402,6 +403,7 @@ export class Runtime {
       intent?.generation ?? (p.componentHealth?.transport?.generation ?? 0) + 1;
     const current = (s = this.store.snapshot()) =>
       !this.closed &&
+      (!managedFactory || Boolean(connection)) &&
       this.connections.get(id) === connection &&
       s.projects.find((p) => p.id === id)?.status === "active" &&
       s.projects.find((p) => p.id === id)?.componentHealth?.transport
@@ -433,23 +435,33 @@ export class Runtime {
       this.assertOpen();
       signal?.throwIfAborted();
       check?.();
-      const appSecret = await this.secrets.get(`app:${id}`);
-      this.assertOpen();
-      signal?.throwIfAborted();
-      check?.();
-      if (!appSecret) throw new Error("缺少飞书凭证。");
-      const handlerFailed = (channel, message) => {
+      // Owned Main captures the original lease/proof itself; never perform a
+      // second generic app get or put its value in the factory descriptor.
+      let appSecret;
+      if (!managedFactory) {
+        appSecret = await this.secrets.get(`app:${id}`);
+        this.assertOpen();
+        signal?.throwIfAborted();
+        check?.();
+        if (!appSecret) throw new Error("缺少飞书凭证。");
+      }
+      const handlerFailed = (channel, message, callbackCheck) => {
+        callbackCheck?.();
+        const diagnosticCurrent = (state) => {
+          callbackCheck?.();
+          return current(state);
+        };
         // Observe/persist failure before awaiting the diagnostic write so an old
         // in-flight success cannot erase it while that write is still queued.
         const failed = this.markError(id, message, {
           stage: "ingress",
           code: "HANDLER_FAILED",
-          guard: current,
+          guard: diagnosticCurrent,
         });
         return Promise.all([
           failed,
           this.change((s) => {
-            if (!current(s)) return;
+            if (!diagnosticCurrent(s)) return;
             const h = s.projects.find((item) => item.id === id).componentHealth;
             h.ingress ??= {};
             const d = sanitizeIngressDiagnostics(h.ingress.diagnostics ?? {});
@@ -469,49 +481,72 @@ export class Runtime {
           }),
         ]).then(() => undefined);
       };
-      const allocated = this.connectionFactory({
+      const descriptor = {
         appId: p.appId,
-        appSecret,
+        ...(!managedFactory ? { appSecret } : {}),
         ...(intent ? { attempt: issueRuntimeAttempt(this, intent) } : {}),
-        onMessage: async (e) => {
+        onMessage: (e, { check: callbackCheck } = {}) => {
+          callbackCheck?.();
           const eligible =
             Boolean(connection) &&
             current() &&
             this.#ingressObservations.get(connection) === observation;
           const faultEpoch = observation.faultEpoch;
-          let result;
-          try {
-            result = await this.incoming(id, e);
-          } catch {
-            return handlerFailed("message", "接收消息处理失败，请检查记录。");
+          const after = async (result) => {
+            if (
+              eligible &&
+              current() &&
+              ["received", "duplicate"].includes(result?.status) &&
+              this.store.snapshot().projects.find((p) => p.id === id)
+                ?.componentHealth?.ingress?.fault
+            ) {
+              await this.change((s) => {
+                callbackCheck?.();
+                if (!current(s) || observation.faultEpoch !== faultEpoch)
+                  return;
+                const item = s.projects.find((p) => p.id === id),
+                  h = item.componentHealth;
+                if (!h.ingress?.fault) return;
+                const old = h.ingress.fault;
+                h.ingress.lastFault = healthFault(
+                  "ingress",
+                  old.code,
+                  old.generation,
+                  old.at,
+                );
+                h.ingress.fault = null;
+                if (h.lastErrorStage === "ingress") {
+                  item.lastError = null;
+                  h.lastErrorStage = null;
+                }
+              });
+            }
+          };
+          if (managedFactory) {
+            return observeRuntimeIncoming(
+              this,
+              id,
+              e,
+              callbackCheck,
+              after,
+              () =>
+                handlerFailed(
+                  "message",
+                  "接收消息处理失败，请检查记录。",
+                  callbackCheck,
+                ),
+            );
           }
-          if (
-            eligible &&
-            current() &&
-            ["received", "duplicate"].includes(result?.status) &&
-            this.store.snapshot().projects.find((p) => p.id === id)
-              ?.componentHealth?.ingress?.fault
-          ) {
-            await this.change((s) => {
-              if (!current(s) || observation.faultEpoch !== faultEpoch) return;
-              const item = s.projects.find((p) => p.id === id),
-                h = item.componentHealth;
-              if (!h.ingress?.fault) return;
-              const old = h.ingress.fault;
-              h.ingress.lastFault = healthFault(
-                "ingress",
-                old.code,
-                old.generation,
-                old.at,
-              );
-              h.ingress.fault = null;
-              if (h.lastErrorStage === "ingress") {
-                item.lastError = null;
-                h.lastErrorStage = null;
-              }
-            });
-          }
-          return result;
+          return (async () => {
+            let result;
+            try {
+              result = await this.incoming(id, e);
+            } catch {
+              return handlerFailed("message", "接收消息处理失败，请检查记录。");
+            }
+            await after(result);
+            return result;
+          })();
         },
         onCard: (e) =>
           this.card(id, e).catch(() =>
@@ -521,9 +556,11 @@ export class Runtime {
           this.comment(id, e).catch(() =>
             handlerFailed("comment", "评论处理失败，请检查文档权限。"),
           ),
-        onHealth: (health) => {
+        onHealth: (health, { check: callbackCheck } = {}) => {
+          callbackCheck?.();
           if (!current()) return;
           return this.change((s) => {
+            callbackCheck?.();
             if (!current(s)) return;
             const item = s.projects.find((p) => p.id === id),
               h = item.componentHealth;
@@ -606,7 +643,8 @@ export class Runtime {
             }
           });
         },
-        onError: (error) => {
+        onError: (error, { check: callbackCheck } = {}) => {
+          callbackCheck?.();
           if (!current()) return;
           const stage =
             error?.stage === "transport" ||
@@ -624,10 +662,20 @@ export class Runtime {
             stage === "transport"
               ? "飞书连接失败，请检查连接状态。"
               : "飞书事件处理失败，请检查接收记录。",
-            { stage, code, guard: current },
+            {
+              stage,
+              code,
+              guard: (s) => {
+                callbackCheck?.();
+                return current(s);
+              },
+            },
           );
         },
-      });
+      };
+      const allocated = managedFactory
+        ? runtimeApply(managedFactory, this, [descriptor])
+        : this.connectionFactory(descriptor);
       connection = ownedRuntimes.has(this) ? await allocated : allocated;
       this.assertOpen();
       if (intent) check();
@@ -1177,10 +1225,12 @@ export class Runtime {
     const target = current.targets?.find((t) => t.id === p.targetId);
     return target ? this.targetProject(current, target) : null;
   }
-  async sessionInput(id, event, text) {
+  async sessionInput(id, event, text, { check } = {}) {
+    check?.();
     if (!["/sessions", "/agents", "/owner", "/clear", "/new"].includes(text))
       return false;
     return this.serial(async () => {
+      check?.();
       let p = this.project(id);
       const key = `${id}:message:${event.messageId || event.eventId}`;
       if (
@@ -1193,9 +1243,11 @@ export class Runtime {
         : null;
       // Discovery can yield while access changes. Reject before consuming the
       // event or creating a picker, changing selection, or claiming a command.
+      check?.();
       p = this.project(id);
       if (this.closed || !incomingAuthorized(p, event)) return true;
       const admitted = await this.change((s) => {
+        check?.();
         if (
           !incomingAuthorized(
             s.projects.find((p) => p.id === id),
@@ -1237,6 +1289,7 @@ export class Runtime {
         };
         if (!targets.length) throw new Error("本项目没有可用会话。");
         await this.change((s) => {
+          check?.();
           s.decisions.push(d);
           s.messages.push({
             id: randomUUID(),
@@ -1255,6 +1308,7 @@ export class Runtime {
         });
       } else if (text === "/owner") {
         await this.change((s) => {
+          check?.();
           const item = s.projects.find((x) => x.id === id);
           item.chatTargets ??= {};
           item.chatTargets[event.chatId] = "owner";
@@ -1273,7 +1327,11 @@ export class Runtime {
           status: "sending",
           createdAt: this.clock(),
         };
-        await this.change((s) => s.deliveries.push(delivery));
+        await this.change((s) => {
+          check?.();
+          s.deliveries.push(delivery);
+        });
+        check?.();
         let result;
         try {
           result = await this.orca.command(effective, text);
@@ -1336,12 +1394,21 @@ export class Runtime {
           `【${target?.label ?? "核心负责人"}】${text}：${["input_accepted", "turn_started"].includes(result.status) ? "原生命令已提交；后续消息使用新上下文。" : "未确认执行，请检查桌面；不会自动重发。"}`,
         );
       }
-      await this.flushMessagesNow();
+      check?.();
+      await this.flushMessagesNow({ check });
       return true;
     });
   }
-  async sessionNotice(p, event, text) {
-    await this.change((s) =>
+  async sessionNotice(p, event, text, { check } = {}) {
+    check?.();
+    let refusal;
+    await this.change((s) => {
+      try {
+        check?.();
+      } catch (error) {
+        refusal = { error };
+        return;
+      }
       s.messages.push({
         id: randomUUID(),
         projectId: p.id,
@@ -1354,8 +1421,9 @@ export class Runtime {
         status: "queued",
         urgency: "normal",
         createdAt: this.clock(),
-      }),
-    );
+      });
+    });
+    if (refusal) throw refusal.error;
   }
   cardAuthorized(p, event, d) {
     if (
@@ -1437,9 +1505,12 @@ export class Runtime {
       return { status: "applied" };
     });
   }
-  async incomingMedia(id, event, key) {
+  async incomingMedia(id, event, key, { check } = {}) {
+    check?.();
     return this.serial(async () => {
+      check?.();
       const result = await this.change((s) => {
+        check?.();
         const p = s.projects.find((p) => p.id === id);
         if (!incomingAuthorized(p, event) || !isCanonicalFeishuInbound(event))
           return { status: "ignored" };
@@ -1508,7 +1579,10 @@ export class Runtime {
         p.lastUserAt = this.clock();
         return { status: "unsupported", messageId: inbound.id };
       });
-      if (result.status === "unsupported") await this.flushMessagesNow();
+      if (result.status === "unsupported") {
+        check?.();
+        await this.flushMessagesNow({ check });
+      }
       return result;
     });
   }
@@ -1552,9 +1626,9 @@ export class Runtime {
     const key = `${id}:message:${event.messageId || event.eventId}`;
     if (!event.messageId && !event.eventId) return { status: "ignored" };
     if (event.messageType && event.messageType !== "text")
-      return this.incomingMedia(id, event, key);
+      return this.incomingMedia(id, event, key, { check });
     const text = nonempty(event.text, "消息", 50000);
-    if (await this.sessionInput(id, event, text.trim()))
+    if (await this.sessionInput(id, event, text.trim(), { check }))
       return { status: "received" };
     const accepted = await this.serial(async () => {
       check?.();
@@ -1620,7 +1694,7 @@ export class Runtime {
         return true;
       });
     });
-    if (accepted) await this.flush();
+    if (accepted) await this.flush({ check });
     return { status: accepted ? "received" : "duplicate" };
   }
   async card(id, event) {
@@ -3238,8 +3312,8 @@ export class Runtime {
       );
     }
   }
-  async flush() {
-    return this.serial(() => this.flushNow());
+  async flush({ check } = {}) {
+    return this.serial(() => this.flushNow({ check }));
   }
   async flushNow({ signal, projectId, check } = {}) {
     if (this.closed || signal?.aborted) return;
@@ -3280,8 +3354,18 @@ export class Runtime {
             delete item.contextError;
           });
         } catch (error) {
-          let notify = false;
+          check?.();
+          let notify = false,
+            refusal;
           await this.change((s) => {
+            // A known pre-mutation authority refusal changes no draft fields.
+            // Propagate outside Store so it is not misclassified as failed I/O.
+            try {
+              check?.();
+            } catch (error) {
+              refusal = { error };
+              return;
+            }
             const item = s.deliveries.find((d) => d.id === delivery.id);
             item.contextError = "会话记录服务尚未确认收件，原任务保持排队。";
             if (error.code === "context_input_invalid") {
@@ -3295,6 +3379,8 @@ export class Runtime {
               notify = true;
             }
           });
+          if (refusal) throw refusal.error;
+          check?.();
           if (notify && delivery.source?.chatId)
             await this.sessionNotice(
               p,
@@ -3302,6 +3388,7 @@ export class Runtime {
               error.code === "context_input_invalid"
                 ? "消息包含无法无损保存的字符或超过大小限制，请修正后重新发送。【阻塞】"
                 : "消息已收到，会话记录服务暂未确认；原任务保持排队，恢复后按原消息继续，无需重发。【阻塞】",
+              { check },
             );
           continue;
         }
@@ -3888,6 +3975,123 @@ export class Runtime {
   }
 }
 
+const RuntimePromise = Promise,
+  runtimeThen = Promise.prototype.then,
+  runtimeApply = Reflect.apply;
+const runtimeSpecies = Object.freeze(
+  Object.defineProperty(Object.create(null), Symbol.species, {
+    value: RuntimePromise,
+  }),
+);
+const rawOwnedMethods = new WeakMap();
+function observeRuntimeIncoming(runtime, id, event, check, after, failed) {
+  let yes, no;
+  const result = new RuntimePromise((a, b) => {
+    yes = a;
+    no = b;
+  });
+  Object.defineProperty(result, "constructor", { value: runtimeSpecies });
+  runtimeApply(runtimeThen, result, [() => {}, () => {}]);
+  const error = () =>
+    Object.assign(new Error("Runtime callback unavailable"), {
+      code: "runtime_callback_unavailable",
+    });
+  const retain = (original) =>
+    ownedRuntimes.get(runtime).retainConnectionSource(original);
+  let method;
+  try {
+    const d = Object.getOwnPropertyDescriptor(runtime, "incoming");
+    if (
+      !d ||
+      !Object.hasOwn(d, "value") ||
+      typeof d.value !== "function" ||
+      types.isProxy(d.value)
+    )
+      throw error();
+    const saved = rawOwnedMethods.get(d.value);
+    method = saved?.runtime === runtime ? saved.fn : d.value;
+    check?.();
+  } catch {
+    no(error());
+    return result;
+  }
+  let original;
+  try {
+    original = runtimeApply(method, runtime, [id, event, { check }]);
+  } catch (e) {
+    retain(e);
+    no(error());
+    return result;
+  }
+  if (!types.isPromise(original)) {
+    retain(original);
+    no(error());
+    return result;
+  }
+  try {
+    // Actual owned incoming is called directly under the fresh Main callback
+    // job, avoiding generic run/async-return assimilation before this observer.
+    // Its native source has a closed same-stack creation/observation interval.
+    runtimeApply(runtimeThen, original, [
+      (raw) => {
+        let safe;
+        try {
+          if (
+            !raw ||
+            types.isProxy(raw) ||
+            Object.getPrototypeOf(raw) !== Object.prototype
+          )
+            throw error();
+          const fields = Object.getOwnPropertyDescriptors(raw),
+            status = fields.status;
+          if (!status || !Object.hasOwn(status, "value")) throw error();
+          const keys = Reflect.ownKeys(fields);
+          if (
+            ["received", "duplicate", "ignored"].includes(status.value) &&
+            keys.length === 1
+          )
+            safe = { status: status.value };
+          else if (
+            status.value === "unsupported" &&
+            keys.length === 2 &&
+            fields.messageId &&
+            Object.hasOwn(fields.messageId, "value") &&
+            typeof fields.messageId.value === "string" &&
+            fields.messageId.value.trim() &&
+            fields.messageId.value.isWellFormed() &&
+            !fields.messageId.value.includes("\0") &&
+            Buffer.byteLength(fields.messageId.value) <= 512
+          )
+            safe = { status: "unsupported", messageId: fields.messageId.value };
+          else throw error();
+          const completion = after(safe);
+          runtimeApply(runtimeThen, completion, [
+            () => yes(safe),
+            () => no(error()),
+          ]);
+        } catch {
+          no(error());
+        }
+      },
+      () => {
+        try {
+          check?.();
+          const pending = failed();
+          runtimeApply(runtimeThen, pending, [
+            () => no(error()),
+            () => no(error()),
+          ]);
+        } catch {
+          no(error());
+        }
+      },
+    ]);
+  } catch {
+    retain(original);
+    no(error());
+  }
+  return result;
+}
 const ownedRuntimes = new WeakMap();
 const runtimeAttempts = new WeakMap(),
   issuedAttempts = new WeakMap();
@@ -3904,6 +4108,12 @@ function retireRuntimeIntent(state, id) {
   const intent = state.intents.get(id);
   if (intent) intent.cancelled = true;
   state.intents.delete(id);
+  try {
+    state.retireConnection?.(id);
+  } catch {
+    state.broken = true;
+    throw attemptUnavailable();
+  }
   return epoch;
 }
 function stopRuntimeAttempts(runtime) {
@@ -4078,7 +4288,30 @@ export function attachRuntimeOwnership(runtime, ports) {
   if (!state) throw attemptUnavailable();
   if (ownedRuntimes.has(runtime))
     throw new Error("Runtime ownership already attached");
+  if (!ports || types.isProxy(ports)) throw attemptUnavailable();
+  const producer = Object.getOwnPropertyDescriptor(ports, "connectionFactory");
+  let matchedProducer;
+  if (producer) {
+    const factory = Object.getOwnPropertyDescriptor(
+      runtime,
+      "connectionFactory",
+    );
+    if (
+      !Object.hasOwn(producer, "value") ||
+      typeof producer.value !== "function" ||
+      types.isProxy(producer.value) ||
+      !factory ||
+      !Object.hasOwn(factory, "value") ||
+      factory.value !== producer.value
+    )
+      throw attemptUnavailable();
+    matchedProducer = producer.value;
+  }
+  // Capture once. A public constructor flag, later ports mutation or a copied
+  // field cannot select a no-secret descriptor or a replacement factory.
+  state.connectionProducer = matchedProducer;
   ownedRuntimes.set(runtime, ports);
+  state.retireConnection = ports.retireConnection;
   state.attached = true;
   const snapshot = runtime.store.snapshot.bind(runtime.store);
   observeRuntimeGenerations(state, snapshot);
@@ -4103,7 +4336,9 @@ export function attachRuntimeOwnership(runtime, ports) {
       (fn.constructor.name !== "AsyncFunction" && name !== "serial")
     )
       continue;
-    runtime[name] = (...args) => ports.run(() => fn.apply(runtime, args));
+    const wrapped = (...args) => ports.run(() => fn.apply(runtime, args));
+    rawOwnedMethods.set(wrapped, { runtime, fn });
+    runtime[name] = wrapped;
   }
 
   runtime.change = (fn) => ports.receipt(() => change(fn));
