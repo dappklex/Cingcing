@@ -40,12 +40,12 @@
 
 ### Task A1: trusted profile and original-authority approval producer, unmounted
 
-**Files:** Create src/managed-pilot-profile.mjs, src/managed-pilot-authority.mjs, test/managed-pilot-profile.test.mjs, test/managed-pilot-authority.test.mjs, test/helpers/managed-pilot-fixture.mjs; narrowly modify src/core.mjs for explicit nonsecret collection validation/defaults. No Runtime/worker/provider gate enabled.
+**Files:** Create src/managed-pilot-profile.mjs, src/managed-pilot-authority.mjs, test/managed-pilot-profile.test.mjs, test/managed-pilot-authority.test.mjs, test/helpers/managed-pilot-fixture.mjs. No Core Store schema/collection additions, approval persistence, Runtime/worker/provider gate enabled.
 
-**Consumes:** Real Core Store, the original createAuthorityTracker instance and real Owner/domain association; trusted nonsecret operator approval records and manifest schema from spec §4.
-**Produces:** createManagedPilotProfiles({records}).get(profileId), createManagedPilotAuthority({store,tracker,owner,domain,profiles,retire}), capture({approvalId}), assertCurrent(proof), retire(proof,reason), close(). Private proof identity is module-local; source-input admission is only mounted in B.
+**Consumes:** Real Core Store, the original createAuthorityTracker instance and real Owner/domain association; nonsecret approvedRecords supplied only at unmounted trusted construction and manifest schema from spec §4; actual operator approval provenance is NOT supplied by this phase.
+**Produces:** createManagedPilotProfiles({records}).get(profileId), createManagedPilotAuthority({store,tracker,owner,domain,profiles,approvedRecords,retire}), capture({approvalId}), assertCurrent(proof), transition({approvalId,status}), retire(proof,reason), close(). Private proof identity is module-local; source-input admission is only mounted in B.
 
-The new fixture helper creates temporary real Core Store files, seeds only synthetic projects/approvals/manifests, uses actual AuthorityTracker and the existing Owner/domain qualification construction pattern, and exposes producer, tracker, store, approvalId and cleanup. It does not claim real credential/bootstrap readiness.
+The new fixture helper creates temporary real Core Store files, seeds only synthetic projects and passes synthetic approvedRecords/manifests directly through the unmounted constructor, uses actual AuthorityTracker and the existing Owner/domain qualification construction pattern, and exposes producer, tracker, store, approvalId and cleanup. It does not claim real credential/bootstrap readiness.
 
 - [ ] Write tests first for a correct implicit owner target/default effective Feishu brand and a foreign/cross-producer proof. Example after helper creation:
 
@@ -64,12 +64,12 @@ test("original authority ABA never revives a pilot approval", async t => {
 ```
 
 - [ ] Run node --test --test-concurrency=1 test/managed-pilot-profile.test.mjs test/managed-pilot-authority.test.mjs; verify missing producer/behavior is the relevant failure.
-- [ ] Implement spec §4 manifest bounds, exact schemas and no secrets; preserve old Core Store records with empty explicit defaults. Use existing assertPluginOwnerDomainActive({owner,domain}), original tracker capture/assert and private WeakMaps. Do not accept shape-only owner/proof/decision DTOs.
-- [ ] Approval records come only from the trusted operator/verified owner-decision boundary; persisted approvalId/decisionRef is metadata, not a credential. Capture never accepts a caller-provided arbitrary source scope or auth value. No new route/tool exposes this producer yet.
-- [ ] Add committed owner/app/brand/endpoint/actor/group/target/workspace/binding changes, profile/account/cost revision changes, ABA, revoked absorbing state, failed persistence, close/reentrant retire and boot-local proof tests. Unknown registry or decision evidence refuses.
+- [ ] Implement spec §4 manifest bounds, exact schemas and no secrets; add no persisted approval collections or live operator entry. approvedRecords requires status=approved|disabled|revoked and is privately copied at constructor time. Use existing assertPluginOwnerDomainActive({owner,domain}), original tracker capture/assert and private WeakMaps. Do not accept shape-only owner/proof/decision DTOs.
+- [ ] Prove only constructor association/current original authority: a decisionRef string, persisted JSON record, ID or revision cannot mint an approval. Real operator approval provenance stays approval_source_unqualified until a separately reviewed actual assembly provides it; no public DTO/MCP/IPC or live route exposes A1.
+- [ ] Add committed owner/app/brand/endpoint/actor/group/target/workspace/binding changes, profile/account/cost revision changes, ABA, missing/unknown status, exact absorbing lifecycle, rejected reapproval by same ID/new revision/copied JSON, failed underlying Store commit, close/reentrant retire and boot-local proof tests. Allowed transitions: approved→approved(same immutable record)/disabled/revoked, disabled→disabled/revoked, revoked→revoked; all other transitions refuse. Unknown registry or decision evidence refuses.
 - [ ] Verify constructor/manifest never spawns provider, reads host secrets, grants MCP or uses mode=fixture as live authorization. Run the same two files serially, syntax/diff checks; commit and STOP for review.
 
-**A1 review decision:** correctness of private producers and persisted metadata only. It does not qualify A2 cross-process retirement, real auth or managed dispatch. A0/A1 may be assigned independently by root; this worker creates no helpers.
+**A1 review decision:** correctness of unmounted private constructor association/current authority and absorbing status only; no persisted decisionRef or fixture is operator approval evidence. It does not qualify A2 cross-process retirement, real auth or managed dispatch. A0/A1 may be assigned independently by root; this worker creates no helpers.
 
 ## Phase A2: original-authority synchronization before live consumer wiring
 
@@ -96,7 +96,7 @@ test("original authority ABA never revives a pilot approval", async t => {
 
 **Files:** Create src/managed-provider-credentials.mjs, src/managed-provider-auth.mjs, src/codex-provider-auth.mjs, test/managed-provider-credentials.test.mjs, test/managed-provider-auth.test.mjs, test/codex-provider-auth.test.mjs and test/fixtures/fake-codex-auth.mjs; narrowly extend src/codex-managed.mjs / src/codex-stdio.mjs only for the qualified pre-thread auth step, plus test/codex-managed.test.mjs. No public init/control auth fields; the A2 attachment's private custody subprotocol is the only narrow control extension allowed.
 
-**Consumes:** Reviewed A0 wire/sink evidence, A1 approval/profile proofs, qualified A2 exact-boot attachment, existing process registry and controlled source/secret ownership. The concrete existing host-secret transport is Main host.call("secrets.get"/"secrets.set"), not an undocumented RuntimeClient token export; an approved interactive flow instead begins from explicit flow approval and its own qualified completion.
+**Consumes:** Reviewed A0 wire/sink evidence, A1 local association/profile proofs (actual operator provenance is an independent live-assembly prerequisite), qualified A2 exact-boot attachment, existing process registry and controlled source/secret ownership. The concrete existing host-secret transport is Main host.call("secrets.get"/"secrets.set"), not an undocumented RuntimeClient token export; an approved interactive flow instead begins from explicit flow approval and its own qualified completion.
 **Produces:** Parent credential lease and a DIFFERENT service-local auth-run capability associated with one owned child/boot/approval/profile; authenticated-process proof only after account readiness on the same transport/home. No opaque parent object crosses IPC.
 
 Proposed private interfaces, whose names/types are fixed for this plan:
@@ -189,6 +189,6 @@ Proposed private interfaces, whose names/types are fixed for this plan:
 
 Dependency order: A0/A1 → A2 → A3a/A3b → C1 → B → C2 → D; C1 is a separate ledger/migration review, not deferred behind the route that needs it.
 
-Spec coverage: A0 covers missing auth/config evidence; A1 covers profile/approval and original authority; A2 covers the real cross-process commit race; A3 covers actual-process auth/custody; B covers exclusive canonical incremental input; C covers durable original-target receipts; D covers user-specific real validation. No unsupported auth method payload or storage enum was invented. Parent and worker proof types are distinct and all new source ports are named explicitly.
+Spec coverage: A0 covers missing auth/config evidence; A1 covers trusted-construction local profile/record association and original authority, while actual operator provenance remains a future assembly gate; A2 covers the real cross-process commit race; A3 covers actual-process auth/custody; B covers exclusive canonical incremental input; C covers durable original-target receipts; D covers user-specific real validation. No unsupported auth method payload or storage enum was invented. Parent and worker proof types are distinct and all new source ports are named explicitly.
 
 **Next dispatch recommendation:** A0 source-contract freezing and A1 unmounted producer are the first review units; do not hand an implementer the whole switch at once. Root may assign their independent prerequisites in parallel using its own coordination, but this worker spawns none. Missing protocol/host-source evidence is an engineering finding with a fixed unavailable state; it does not become a user failure or permission to remove gates.
