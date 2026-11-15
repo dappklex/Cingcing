@@ -908,3 +908,67 @@ for (const fault of ["digest", "inode"])
       }
     },
   );
+
+for (const phase of ["pre", "post"])
+  for (const shape of [
+    "enabled",
+    "disabled",
+    "null",
+    "array",
+    "string",
+    "number",
+  ])
+    test(
+      "standalone MCP " +
+        phase +
+        " " +
+        shape +
+        " refuses before thread publication",
+      async (t) => {
+        const f = await fixture(t, `mcp-${phase}-${shape}`),
+          c = f.make();
+        await assert.rejects(
+          f.open(),
+          (e) => e.code === "AUTH_CONFIG_UNAVAILABLE",
+        );
+        const frames = await f.trace();
+        assert.equal(
+          frames.some((x) => x.method === "thread/start"),
+          false,
+        );
+        assert.equal(
+          frames.filter((x) => x.method === "account/login/start").length,
+          phase === "pre" ? 0 : 1,
+        );
+        assert.equal(
+          frames.filter((x) => x.method === "account/read").length,
+          phase === "pre" ? 0 : 1,
+        );
+        assert.equal(f.challenges.length, phase === "pre" ? 0 : 1);
+        if (phase === "post") assert.equal(c.status().auth.flowCompleted, true);
+        else assert.equal(c.status().auth, undefined);
+        assert.equal(
+          frames.filter((x) => x.method === "config/read").length,
+          phase === "pre" ? 1 : 2,
+        );
+        await c.close();
+        assert.equal(c.status().cleanup, "confirmed");
+        assert.equal(
+          f.registry.assertStopped().kind,
+          "physical-process-stopped",
+        );
+      },
+    );
+for (const mode of ["normal", "mcp-pre-empty", "mcp-post-empty"])
+  test("standalone MCP absent or empty stays eligible: " + mode, async (t) => {
+    const f = await fixture(t, mode),
+      c = f.make(),
+      s = await f.open();
+    assert.equal(s.capabilities.tools, false);
+    assert.equal(s.readTurn().status, "ready");
+    const frames = await f.trace();
+    assert.equal(frames.filter((x) => x.method === "thread/start").length, 1);
+    assert.equal(frames.filter((x) => x.method === "config/read").length, 2);
+    await c.close();
+    assert.equal(c.status().cleanup, "confirmed");
+  });

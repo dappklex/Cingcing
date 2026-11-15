@@ -73,6 +73,14 @@ function checkPolicy(configResponse, requirementsResponse) {
     c.config.model_provider !== "openai"
   )
     throw fail();
+  // This standalone path has no qualified ContextService descriptor/inventory.
+  // Fence BEFORE login/thread start, including disabled or malformed entries;
+  // future exact scoped MCP composition must be reviewed separately.
+  if (
+    Object.hasOwn(c.config, "mcp_servers") &&
+    (!record(c.config.mcp_servers) || Object.keys(c.config.mcp_servers).length)
+  )
+    throw fail();
   for (const k of [
     "forced_chatgpt_workspace_id",
     "chatgpt_base_url",
