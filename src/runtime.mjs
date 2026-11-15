@@ -30,10 +30,81 @@ import {
   decisionCard,
   nextFollowUps,
   canNotify,
+  notificationPolicyDecision,
   ownerPrompt,
 } from "./core.mjs";
 
 const execute = promisify(execFile);
+// SEND-only observational receipt. This does not claim, schedule or drain work;
+// only the latest durable status decides whether a queue explanation applies.
+function sendActionResult(runtime, projectId, messageId, originalProject) {
+  let now;
+  try {
+    now = runtime.clock();
+  } catch {
+    /* Unknown policy time. */
+  }
+  const snapshot = runtime.store.snapshot();
+  const message = snapshot.messages.find(
+    (m) => m.id === messageId && m.projectId === projectId,
+  );
+  if (!message || message.status !== "queued") return message;
+  const unknown = { reason: "unknown", nextPolicyEligibleAt: null };
+  let queue = unknown;
+  try {
+    const project = snapshot.projects.find((p) => p.id === projectId);
+    if (!project || runtime.closed) queue = unknown;
+    else if (project.status !== "active")
+      queue = { reason: "inactive", nextPolicyEligibleAt: null };
+    else if (
+      project.appId !== originalProject.appId ||
+      project.ownerId !== originalProject.ownerId ||
+      project.brand !== originalProject.brand ||
+      (project.bindingRevision ?? 0) !== (originalProject.bindingRevision ?? 0)
+    )
+      // Matching fields are not an authority/continuity proof; mismatches make
+      // even the conditional policy forecast inapplicable to this SEND source.
+      queue = { reason: "source_unknown", nextPolicyEligibleAt: null };
+    else if (runtime.unreadyProjects.has(projectId))
+      queue = { reason: "unready", nextPolicyEligibleAt: null };
+    else if (!runtime.connections.get(projectId))
+      queue = { reason: "missing_connection", nextPolicyEligibleAt: null };
+    else {
+      // Reuse the actual origin validator. A raw purpose/replyTo field is not
+      // proof, and diagnostics must never manufacture a reply exemption.
+      const origin = message.replyTo
+        ? runtime.replyOrigin(projectId, message.replyTo)
+        : null;
+      const sourceUnknown =
+        (message.purpose === "reply" && !origin) ||
+        (message.chatId &&
+          !project.allowedChatIds.includes(message.chatId) &&
+          !(
+            origin &&
+            origin.source?.chatType !== "group" &&
+            origin.source?.chatId === message.chatId
+          ));
+      if (sourceUnknown)
+        queue = { reason: "source_unknown", nextPolicyEligibleAt: null };
+      else if (Number.isFinite(now) && now >= 0) {
+        const policy = notificationPolicyDecision(
+          snapshot,
+          project,
+          message.urgency,
+          now,
+          message.purpose ?? message.kind,
+        );
+        queue = {
+          reason: policy.reason,
+          nextPolicyEligibleAt: policy.nextPolicyEligibleAt,
+        };
+      }
+    }
+  } catch {
+    queue = { reason: "source_unknown", nextPolicyEligibleAt: null };
+  }
+  return { ...message, queue: Object.freeze(queue) };
+}
 const clean = (value) => JSON.parse(JSON.stringify(value));
 const nonempty = (value, name, max = 16000) => {
   if (typeof value !== "string" || !value.trim() || value.length > max)
@@ -2472,7 +2543,7 @@ export class Runtime {
           : "") + nonempty(input.text, "消息");
     await this.change((s) => s.messages.push(message));
     await this.flush();
-    return this.store.snapshot().messages.find((m) => m.id === message.id);
+    return sendActionResult(this, id, message.id, p);
   }
   nativeBinding(p) {
     return JSON.stringify([
