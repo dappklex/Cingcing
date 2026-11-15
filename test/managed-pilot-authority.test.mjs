@@ -7,7 +7,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createAuthorityTracker} from '../src/authority-tracker.mjs';
 import {Store} from '../src/core.mjs';
-import {createManagedPilotAuthority,assertManagedPilotApprovalCurrent} from '../src/managed-pilot-authority.mjs';
+import {createManagedPilotAuthority,assertManagedPilotApprovalCurrent,assertManagedPilotAuthorityAssociation} from '../src/managed-pilot-authority.mjs';
 import {createManagedPilotProfiles} from '../src/managed-pilot-profile.mjs';
 import {createPilotFixture,profileRecord,deferred,flush} from './helpers/managed-pilot-fixture.mjs';
 const changed={code:'AUTHORITY_CHANGED'};
@@ -195,4 +195,21 @@ test('a real foreign Tracker with initially equal data cannot keep a proof curre
   await f.store.transact(s=>{s.projects[0].tenantId='changed-unlisted-association-field';});
   await f.store.transact(s=>{delete s.projects[0].tenantId;});
   assert.throws(()=>a.assertCurrent(proof),changed);assert.throws(()=>a.capture({approvalId:'approval'}),changed);
+});
+
+
+test('internal association proves exact captured references without callbacks or Store reads',async t=>{
+ const f=await createPilotFixture(t),other=new Store(join(f.base,'equal-state.json'));await other.load();await other.transact(s=>{s.projects=f.store.snapshot().projects;});
+ const foreign=createAuthorityTracker(other);t.after(()=>foreign.close());let calls=0;
+ f.setVerify(()=>{calls++;});const original=f.store.snapshot;f.store.snapshot=()=>{calls++;throw Error('must not read');};
+ const input={producer:f.producer,store:f.store,tracker:f.tracker,owner:f.owner,domain:f.domain};
+ assert.equal(assertManagedPilotAuthorityAssociation(input),undefined);assert.equal(calls,0);
+ for(const patch of [{producer:{...f.producer}},{store:other},{tracker:foreign},{owner:{}},{domain:{}}])assert.throws(()=>assertManagedPilotAuthorityAssociation({...input,...patch}),changed);
+ const getter=Object.defineProperty({...input},'store',{enumerable:true,get(){calls++;return f.store;}});assert.throws(()=>assertManagedPilotAuthorityAssociation(getter),changed);assert.equal(calls,0);
+ const proxy=new Proxy(input,{get(){calls++;throw Error('trap');},getPrototypeOf(){calls++;throw Error('trap');}});assert.throws(()=>assertManagedPilotAuthorityAssociation(proxy),changed);assert.equal(calls,0);
+ f.store.snapshot=original;f.setVerify(()=>{});
+ // Association is NOT current authority: it remains an identity statement
+ // after retirement, while the existing proof/current check still refuses.
+ const proof=f.producer.capture({approvalId:'approval'});await f.producer.retire(proof);
+ assert.equal(assertManagedPilotAuthorityAssociation(input),undefined);assert.throws(()=>f.producer.assertCurrent(proof),changed);
 });
