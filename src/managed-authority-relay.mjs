@@ -59,6 +59,51 @@ export function assertManagedAuthorityAttachmentAssociation(input) {
   if (!state || !e || e.profile !== input.profile || state.owner !== input.owner || state.domain !== input.domain || !state.active() || e.retired ||
     ['profileId','profileRevision','contractVersion','costApprovalId','workspaceRealpath'].some(k => e.binding[k] !== input[k])) throw changed();
 }
+// INTERNAL exact original association only, never auth/source/freshness or an
+// I/O permit. Consumers must call the captured check at each actual boundary.
+export function claimManagedAuthorityAttachment(input) {
+  if (!pilotShape(input, ["relay", "attachment", "service"])) throw changed();
+  const { relay, attachment, service } = input;
+  const state = attachmentAssociations.get(relay),
+    e = state?.proofs.get(attachment);
+  if (!state || !e || state.service !== service) throw changed();
+  const binding = e.binding,
+    attachmentId = e.id,
+    bootId = state.bootId;
+  const passive = () => {
+    if (
+      attachmentAssociations.get(relay) !== state ||
+      state.proofs.get(attachment) !== e ||
+      state.service !== service ||
+      !state.active() ||
+      e.retired ||
+      e.binding !== binding ||
+      e.id !== attachmentId ||
+      state.bootId !== bootId
+    )
+      throw changed();
+  };
+  const check = () => {
+    try {
+      passive();
+      state.current(e);
+      // Owner/approval/tracker callbacks may have synchronously retired/closed
+      // this exact entry. A prior check never authorizes publishing past that.
+      passive();
+    } catch {
+      throw changed();
+    }
+  };
+  check();
+  if (!e.pilotClaim)
+    e.pilotClaim = Object.freeze({
+      bootId,
+      attachmentId,
+      binding,
+      assertCurrent: Object.freeze(check),
+    });
+  return e.pilotClaim;
+}
 // INTERNAL trusted construction only. No attach, permission or public DTO.
 export function createManagedAuthorityRelayHook() {
   const state = { phase: "unbound", store: null, relay: null };
@@ -522,7 +567,18 @@ export function createManagedAuthorityRelay(options) {
     },
   };
   const result = Object.freeze(relay);
-  attachmentAssociations.set(result, {owner, domain, proofs, active: () => !closed && !allRetired && hookState.phase === 'bound'});
+  attachmentAssociations.set(
+    result,
+    Object.freeze({
+      owner,
+      domain,
+      proofs,
+      service,
+      bootId: port.bootId,
+      current,
+      active: () => !closed && !allRetired && hookState.phase === "bound",
+    }),
+  );
   // Final passive comparison + binding is one synchronous step. No callback or
   // await may intervene, and a constructor failure never unbinds/reopens it.
   try {
