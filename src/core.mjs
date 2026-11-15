@@ -1,6 +1,140 @@
 import { mkdir, readFile, open, rename, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
+import { types } from "node:util";
+import { managedAuthorityChanges } from "./authority-tracker.mjs";
+const intrinsicThen = Promise.prototype.then;
+const storeHooks = new WeakMap(),
+  hookStores = new WeakMap();
+// INTERNAL passive identity only: no Store read, callback, setter or proof.
+// Reusing one function for another Store makes its association ambiguous forever.
+export function getStoreBeforeCommitHook(input) {
+  if (
+    !input ||
+    types.isProxy(input) ||
+    Object.getPrototypeOf(input) !== Object.prototype ||
+    Reflect.ownKeys(input).length !== 1
+  )
+    throw fenceError();
+  const d = Object.getOwnPropertyDescriptor(input, "store");
+  if (
+    !d ||
+    !Object.hasOwn(d, "value") ||
+    !d.enumerable ||
+    !storeHooks.has(d.value)
+  )
+    throw fenceError();
+  const hook = storeHooks.get(d.value),
+    captured = hook && hookStores.get(hook);
+  if (hook && (!captured || captured.store !== d.value || captured.reused))
+    throw fenceError();
+  return hook;
+}
+const fenceError = () =>
+  Object.assign(new Error("Invalid managed authority fence"), {
+    code: "MANAGED_FENCE_INVALID",
+  });
+// Private descriptor-only JSON snapshot: caller drafts and hook results never
+// cross an await or publication by alias. No getter/toJSON/then assimilation.
+function sealedData(value, ancestors = new Set()) {
+  if (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "boolean" ||
+    (typeof value === "number" && Number.isFinite(value))
+  )
+    return value;
+  if (
+    !value ||
+    typeof value !== "object" ||
+    types.isProxy(value) ||
+    ancestors.has(value) ||
+    Object.getPrototypeOf(value) !==
+      (Array.isArray(value) ? Array.prototype : Object.prototype)
+  )
+    throw fenceError();
+  ancestors.add(value);
+  const out = Array.isArray(value) ? [] : {};
+  for (const key of Reflect.ownKeys(value)) {
+    if (Array.isArray(value) && key === "length") continue;
+    const d = Object.getOwnPropertyDescriptor(value, key);
+    if (
+      typeof key !== "string" ||
+      !Object.hasOwn(d, "value") ||
+      !d.enumerable ||
+      (Array.isArray(value) && !/^(0|[1-9][0-9]*)$/.test(key))
+    )
+      throw fenceError();
+    Object.defineProperty(out, key, {
+      value: sealedData(d.value, ancestors),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  if (Array.isArray(value) && out.length !== value.length) throw fenceError();
+  ancestors.delete(value);
+  return out;
+}
+function freezeData(value) {
+  if (value && typeof value === "object") {
+    for (const v of Object.values(value)) freezeData(v);
+    Object.freeze(value);
+  }
+  return value;
+}
+function validateFence(state, before) {
+  const f = state.managedAuthorityFence,
+    old = before?.managedAuthorityFence;
+  if (f !== undefined) {
+    if (
+      !f ||
+      Array.isArray(f) ||
+      Object.keys(f).length !== 2 ||
+      !Object.hasOwn(f, "blockedProjectIds") ||
+      !Object.hasOwn(f, "allBlocked") ||
+      typeof f.allBlocked !== "boolean" ||
+      !Array.isArray(f.blockedProjectIds) ||
+      f.blockedProjectIds.length > 64 ||
+      new Set(f.blockedProjectIds).size !== f.blockedProjectIds.length ||
+      f.blockedProjectIds.some((id) => typeof id !== "string" || !id.trim())
+    )
+      throw fenceError();
+  }
+  if (
+    old &&
+    (!f ||
+      (old.allBlocked && !f.allBlocked) ||
+      old.blockedProjectIds.some((id) => !f.blockedProjectIds.includes(id)))
+  )
+    throw fenceError();
+}
+function blockProjects(candidate, ids) {
+  if (!ids.length) return;
+  const f = candidate.managedAuthorityFence ?? {
+    blockedProjectIds: [],
+    allBlocked: false,
+  };
+  for (const id of ids)
+    if (!f.blockedProjectIds.includes(id)) {
+      if (f.blockedProjectIds.length < 64) f.blockedProjectIds.push(id);
+      else f.allBlocked = true;
+    }
+  candidate.managedAuthorityFence = f;
+}
+function hookResult(raw) {
+  const r = sealedData(raw);
+  if (r?.kind === "allow" && Object.keys(r).length === 1) return r;
+  if (
+    r?.kind !== "blocked" ||
+    Object.keys(r).length !== 2 ||
+    !Array.isArray(r.projectIds) ||
+    r.projectIds.some((id) => typeof id !== "string" || !id.trim()) ||
+    new Set(r.projectIds).size !== r.projectIds.length
+  )
+    throw fenceError();
+  return r;
+}
 const clone = (value) => structuredClone(value);
 const initial = () => ({
   version: 1,
@@ -112,6 +246,7 @@ function createProject(input, now = Date.now()) {
   return p;
 }
 function validate(state) {
+  validateFence(state);
   if (state.version !== 1) throw new TypeError("Unsupported store version");
   for (const key of [
     "projects",
@@ -149,14 +284,17 @@ class Store {
   #loaded = false;
   #committed = new Set();
   #runWrite;
+  #beforeCommit;
+  #unknownHooks = new Set();
   constructor(file, options = {}) {
     this.file = text(file, "file");
     if (
       !options ||
+      types.isProxy(options) ||
       Object.getPrototypeOf(options) !== Object.prototype ||
       Reflect.ownKeys(options).some(
         (key) =>
-          key !== "writeGate" ||
+          !["writeGate", "beforeCommit"].includes(key) ||
           !Object.hasOwn(
             Object.getOwnPropertyDescriptor(options, key),
             "value",
@@ -164,12 +302,23 @@ class Store {
       )
     )
       throw new TypeError("Invalid Store options");
+    if (options.beforeCommit !== undefined) {
+      if (typeof options.beforeCommit !== "function")
+        throw new TypeError("Invalid Store beforeCommit");
+      this.#beforeCommit = options.beforeCommit;
+    }
     if (options.writeGate !== undefined) {
       // Trusted construction port, captured once. It tracks ownership, not
       // business admission: already-owned final receipts can write during drain.
       if (typeof options.writeGate?.runWrite !== "function")
         throw new TypeError("Invalid Store write gate");
       this.#runWrite = options.writeGate.runWrite.bind(options.writeGate);
+    }
+    storeHooks.set(this, this.#beforeCommit);
+    if (this.#beforeCommit) {
+      const captured = hookStores.get(this.#beforeCommit);
+      if (captured) captured.reused = true;
+      else hookStores.set(this.#beforeCommit, { store: this, reused: false });
     }
   }
   async load() {
@@ -214,8 +363,61 @@ class Store {
         if (!this.#loaded) throw Error("Store must be loaded");
         const draft = clone(this.#state);
         const result = await fn(draft);
-        validate(draft);
-        const serialized = JSON.stringify(draft);
+        let candidate = sealedData(draft);
+        validate(candidate);
+        validateFence(candidate, this.#state);
+        if (this.#beforeCommit) {
+          const changes = managedAuthorityChanges(this.#state, candidate);
+          let outcome;
+          try {
+            if (this.#unknownHooks.size) throw fenceError();
+            const raw = this.#beforeCommit(
+              Object.freeze({
+                before: freezeData(clone(this.#state)),
+                draft: freezeData(clone(candidate)),
+              }),
+            );
+            if (!types.isPromise(raw)) outcome = hookResult(raw);
+            else {
+              this.#unknownHooks.add(raw);
+              outcome = await new Promise((resolve, reject) => {
+                const timer = setTimeout(() => reject(fenceError()), 5000);
+                try {
+                  Reflect.apply(intrinsicThen, raw, [
+                    (value) => {
+                      this.#unknownHooks.delete(raw);
+                      clearTimeout(timer);
+                      try {
+                        resolve(hookResult(value));
+                      } catch {
+                        reject(fenceError());
+                      }
+                    },
+                    () => {
+                      this.#unknownHooks.delete(raw);
+                      clearTimeout(timer);
+                      reject(fenceError());
+                    },
+                  ]);
+                } catch {
+                  clearTimeout(timer);
+                  reject(fenceError());
+                }
+              });
+            }
+          } catch {
+            // A deny-only hook cannot suppress unrelated legacy receipts.
+            // No changed authority projection means there is nothing to grant.
+            outcome = { kind: "blocked", projectIds: changes };
+          }
+          if (outcome.kind === "blocked")
+            blockProjects(candidate, outcome.projectIds);
+          candidate = sealedData(candidate);
+          validate(candidate);
+          validateFence(candidate, this.#state);
+        }
+        const serialized = JSON.stringify(candidate);
+        const published = JSON.parse(serialized);
         await mkdir(dirname(this.file), { recursive: true });
         const temporary = `${this.file}.${randomUUID()}.tmp`;
         let handle;
@@ -231,7 +433,7 @@ class Store {
           await unlink(temporary).catch(() => {});
           throw error;
         }
-        this.#state = clone(draft);
+        this.#state = published;
         for (const listener of this.#committed) {
           try {
             Promise.resolve(listener()).catch(() => {});
