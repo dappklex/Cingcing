@@ -573,22 +573,24 @@ test("initial connect preserves historical accepted/uncertain origins, choices a
   assert.equal(f.events.filter((e) => e[0] === "agent").length, 0);
 });
 
-test("existing disabled Main assembly passes exact Runtime-owned startup token to its trusted factory", async (t) => {
+test("existing disabled Main binds current Runtime generation privately and pause refuses its captured use synchronously", async (t) => {
   const f = await atomicFixture(t);
   await f.seed();
   const h = f.start(),
     live = await h.ready;
   await live.recovery;
   assert.equal(f.callbacks.length, 1);
-  const attempt = f.callbacks[0].attempt;
-  assert.deepEqual(identity(live.runtime, attempt), {
-    projectId: "p",
-    appId: "FAKE-APP",
-    generation: 1,
-  });
-  current(live.runtime, attempt);
+  const configured = f.callbacks[0];
+  assert.equal(configured.appId, "FAKE-APP");
+  assert.equal(
+    configured.generation,
+    live.runtime.project("p").componentHealth.transport.generation,
+  );
+  assert.equal(configured.generation, 1);
+  assert.equal(Object.hasOwn(configured, "attempt"), false);
+  assert.equal(configured.use.assertCurrent(), undefined);
   const pause = live.runtime.setStatus("p", "paused");
-  assert.throws(() => current(live.runtime, attempt), unavailable);
+  assert.throws(() => configured.use.assertCurrent());
   await pause;
   await h.close();
   assert.equal(f.counts.models, 0);

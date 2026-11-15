@@ -2,10 +2,12 @@ import fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Worker } from "node:worker_threads";
-import { createAtomicPlugin } from "../../src/main.mjs";
+import {
+  createAtomicPlugin,
+  createIsolatedFeishuAdapter,
+} from "../../src/main.mjs";
 import { createOwnerDomainResolver } from "../../src/plugin-owner-domain.mjs";
 import { createCredentialBootstrapIssuer } from "../../src/credential-bootstrap.mjs";
-import { createFeishuWsHost } from "../../src/feishu-ws-host.mjs";
 import { Store, createProject } from "../../src/core.mjs";
 export function deferred() {
   let resolve, reject;
@@ -107,28 +109,51 @@ export async function fixture(t, options = {}) {
     issueBootstrapProof: (owner) =>
       issuer.issue({ owner, domain, evidence: fresh }),
     connectionFactory(c) {
-      callbacks.push(c);
-      const host = createFeishuWsHost({
-        runId: "offline-task6",
-        generation: hosts.length + 1,
-        startTimeoutMs: 5000,
-        disposalTimeoutMs: 5000,
-        onEvent: async (event) => {
-          await c.onMessage(event);
+      callbacks.push({ ...c, ...c.callbacks });
+      const sdk = {
+        AppType: { SelfBuild: 0 },
+        WSClient: class {
+          constructor() {
+            throw Error("No parent WS");
+          }
         },
-        onHealth(h) {
-          void Promise.resolve(c.onHealth({ status: h.state })).catch(() => {});
+        Client: class {
+          constructor() {
+            this.request = () =>
+              Promise.resolve({ code: 0, bot: { open_id: "FAKE-BOT" } });
+            this.im = {
+              message: {
+                create: () => {
+                  counts.sends++;
+                  return Promise.resolve({
+                    code: 0,
+                    data: { message_id: "FAKE-RECEIPT" },
+                  });
+                },
+                get: () => Promise.resolve({ code: 0, data: { items: [] } }),
+                list: () =>
+                  Promise.resolve({
+                    code: 0,
+                    data: { items: [], has_more: false },
+                  }),
+              },
+            };
+            options.onRestClient?.(this);
+          }
         },
+      };
+      const pair = createIsolatedFeishuAdapter({
+        ...c,
+        sdk,
         workerFactory(entry, opts) {
           counts.workers++;
           const worker = new Worker(
-            new URL("./feishu-ws-isolated.mjs", import.meta.url),
+            new URL("./isolated-feishu-adapter.mjs", import.meta.url),
             {
               ...opts,
               workerData: {
-                scenario: "held-event",
-                gate: new SharedArrayBuffer(8),
-                marker: join(base, "fake-marker"),
+                scenario: "normal",
+                gate: new SharedArrayBuffer(64),
               },
             },
           );
@@ -142,56 +167,12 @@ export async function fixture(t, options = {}) {
               return termination.promise;
             };
           }
+          options.onWorker?.(worker);
           return worker;
         },
       });
-      hosts.push(host);
-      const connection = {
-        async connect() {
-          await host.start({
-            appId: c.appId,
-            appSecret: c.appSecret,
-            botId: "FAKE-BOT",
-          });
-        },
-        async close() {
-          await host.dispose();
-        },
-        getHealthSnapshot() {
-          const h = host.getHealthSnapshot();
-          return {
-            capability: "available",
-            state:
-              h.state === "connected"
-                ? "connected"
-                : h.state === "disposing"
-                  ? "closed"
-                  : "unknown",
-          };
-        },
-        async sendText() {
-          counts.sends++;
-          return { messageId: "FAKE-RECEIPT" };
-        },
-        async call(fn) {
-          return fn();
-        },
-        client: {
-          im: {
-            v1: {
-              message: {
-                async get() {
-                  return { code: 0, data: { items: [] } };
-                },
-                async list() {
-                  return { code: 0, data: { items: [], has_more: false } };
-                },
-              },
-            },
-          },
-        },
-      };
-      return { wsHost: host, connection };
+      hosts.push(pair.wsHost);
+      return pair;
     },
   };
   const f = {
@@ -281,6 +262,7 @@ export async function fixture(t, options = {}) {
   if (t)
     t.after(async () => {
       termination.resolve(0);
+      await options.beforeCleanup?.();
       await f.handle?.close();
       await fs.rm(base, { recursive: true, force: true });
     });

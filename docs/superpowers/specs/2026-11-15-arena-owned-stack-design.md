@@ -1,6 +1,6 @@
 # Arena-owned execution stack: conditional resource-domain design
 
-**Status: independently reviewed; approved solely for the bounded synthetic qualification task. No thread was created or joined, no guards installed, and no current-OS qualification was performed for this document.** This is a maintainability investigation before any PNG implementation; the [corrected PNG audit](../reports/2026-11-15-png-zlib-source-audit.md) and [PNG plan](../plans/2026-11-15-png-native-decoder.md) remain blocked. The [qualification plan](../plans/2026-11-15-arena-owned-stack-qualification.md) proposes one no-codec/no-image experiment, not implementation authorization.
+**Status: synthetic stack mechanics reviewed on the reported host; this platform-trust revision is independently reviewed and accepted by root, with no codec native execution assigned.** The [stack qualification report](../reports/2026-11-15-arena-owned-stack-qualification.md) records sources f622d20+0838335 / rootbb5438c+d5df1e6, actual placement/guard/join controls on macOS27.0 build26A428 arm64. This is not all-baseline or codec closure. Canonical allocator acceptance is a separate fact (root3739da6+c446d93 / d64af66); neither fact grants execution here. The original [qualification plan](../plans/2026-11-15-arena-owned-stack-qualification.md) and all old evidence remain unchanged; no thread/tool/measurement was run for this revision.
 
 ## Decision and boundary
 
@@ -8,33 +8,33 @@ Conditional preferred route: one joinable pthread executes all future codec/inpu
 
 It is an alternative to manual upstream scratch migration, not a second implementation to maintain silently. Do not enable either automatically or fall back to a default stack, another arena, malloc, backing file, larger capacity or a different host when qualification fails. The fatal de-filtered original palette-index check remains an independent functional patch: moving a bad algorithm's stack does not repair it.
 
-The target is **covered working-memory storage**, not whole-process VM/RSS or baseline+256 total. One arena mmap acquisition remains one owned region (not a claim about VM-region entry counts after protection changes); libpthread/libSystem may create separate control/TLS/runtime mappings, whose size/count/input independence must be audited separately. Do not advertise one mapping for the entire process. Guards demonstrate only the tested accesses; they do not contain arbitrary OOB/UAF, a jump over a guard, native code execution, syscalls, filesystem/network behavior or parent compromise.
+The target is covered project/codec working storage, not whole-process VM/RSS or baseline+256 total. ALL native project/codec input work, including this8MiB stack/guards/alignment/metadata and old+new peaks, stays inside the one canonical arena. Only known finite fixed project scalar/main control and readonly tables may remain outside, audited from the actual Task1 capsule/callmap/stack usage before first native execution. No extra project user threads or purposeful input-work use of platform heap/TLS/cache. System pthread control/TLS/dyld/libSystem/lazy internals are an explicitly TRUSTED PLATFORM DEPENDENCY, UNQUANTIFIED on the installed OS for size/count/error-path/total-memory behavior; not already fixed, bounded, closed or qualified. Guards prove only tested accesses, not OOB/UAF, code/syscall/parent/descendant confinement or concurrency safety. See the revised [memory contract](2026-11-15-native-image-memory-contract.md#proposed-evidence-order--no-prior-final-binary-cycle).
 
 ## Primary evidence checked on 2026-11-15
 
 Read-only SDK inspection: installed public SDK metadata says macOS27.2 (`CanonicalName=macosx27.2`). The prior experiment's OS27.0/build26A428 is historical context, not freshly measured or matched to an implementation by this docs task. Headers/API availability do not establish custom-stack mechanics on that installed OS.
 
-| Installed SDK-relative public file | SHA-256 | Inspected facts |
-| --- | --- | --- |
-| `usr/include/pthread/pthread.h` | `9d621c730d1d96b600893b0e3e4c45822a24d565e7b6b166973c41a6a2eb02e7` | lines135 JOINABLE;236–291 attr get/set stack/guard/detach;338–372 create/join;546–549 public stack-size/address np getters |
-| `usr/include/limits.h` | `4e09d7a2307887fe787c65e31d63747720c4d462b7ba3bf8f45e401d74f0b246` |114–118: PTHREAD_STACK_MIN16384 for arm/arm64,8192 on the other branch; do not generalize16384 to every architecture |
-| `usr/include/setjmp.h` | `189552c7f51dddec4e66603e21068df460e369178a9c1edafe46aeba14ee5615` |84–91: setjmp/longjmp and variants declared; no cross-thread longjmp is proposed |
+| Installed SDK-relative public file | SHA-256                                                            | Inspected facts                                                                                                            |
+| ---------------------------------- | ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
+| `usr/include/pthread/pthread.h`    | `9d621c730d1d96b600893b0e3e4c45822a24d565e7b6b166973c41a6a2eb02e7` | lines135 JOINABLE;236–291 attr get/set stack/guard/detach;338–372 create/join;546–549 public stack-size/address np getters |
+| `usr/include/limits.h`             | `4e09d7a2307887fe787c65e31d63747720c4d462b7ba3bf8f45e401d74f0b246` | 114–118: PTHREAD_STACK_MIN16384 for arm/arm64,8192 on the other branch; do not generalize16384 to every architecture       |
+| `usr/include/setjmp.h`             | `189552c7f51dddec4e66603e21068df460e369178a9c1edafe46aeba14ee5615` | 84–91: setjmp/longjmp and variants declared; no cross-thread longjmp is proposed                                           |
 
 SDK root inspected: `/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk`; no headers or OS settings modified. These file hashes distinguish this inspection from other SDK builds.
 
 Official Apple OSS [tag listing](https://api.github.com/repos/apple-oss-distributions/libpthread/tags?per_page=5) resolved `libpthread-539.100.4` to immutable commit **1f4f5265b319111142f1bf3a27d4484ef5a98314**. This source is implementation context, **not proved to be the installed macOS27 implementation**:
 
 - [setstack/getstack/guard setters][A-attr]: setstack receives the lowest address, requires page-aligned base/size and at least PTHREAD_STACK_MIN, internally stores HIGH; guardsize0 disables the default guard choice.
-- [custom-stack allocation][A-allocate]: supplied stack uses a separate PTHREAD_SIZE control allocation and guardsize0; default-stack allocation is a different branch. This is a concrete outside-arena baseline concern, not evidence it disappeared.
+- [custom-stack allocation][A-allocate]: the referenced implementation uses a separate PTHREAD_SIZE control allocation and guardsize0. This motivates the explicit platform dependency; it does not quantify the installed implementation or permit project work outside the arena.
 - [public np getters][A-get]: the worker-self getters return HIGH and HIGH−LOW size in this implementation. The experiment must compare actual return values/ranges exactly, rather than read private pthread fields.
-- [custom-stack join path][A-join-impl] uses a cached semaphore and waits for custom-stack termination; that cache/port/control lifetime is an additional baseline audit item. The [pinned pthread_join manual][A-join-man] describes successful return0 as thread termination. A done flag, pthread_create success, thread ID or nonzero join error is not that evidence.
+- [custom-stack join path][A-join-impl] uses a cached semaphore. Its installed-OS internals belong to the trusted, unquantified dependency, not a newly completed baseline audit. The [pinned pthread_join manual][A-join-man] supports actual return0 as termination evidence; done flags, IDs/create success/nonzero join still cannot substitute.
 
-| Downloaded official source data only | Bytes | SHA-256 |
-| --- | ---: | --- |
-| `src/pthread.c` |85414|`20dbfe99ea37add77c34da12d3590d267aacb4e92c862d649db4d43bc3274669`|
-| `src/pthread_cancelable.c` |12079|`982676f930ec0d7a3feb6279d653c8dd431ddd6b35be52b242169140bb214fda`|
-| `include/pthread/pthread.h` |28135|`c14ac88c6c17f6eaea94ecd5a6fed5bb2a509cc154be43bfea44e6a4430468ca`|
-| `man/pthread_join.3` |3372|`bdb73025a3d6c82284c9460b67f0a96e3654ca35cd3cb7a970916bfe934d1eb4`|
+| Downloaded official source data only | Bytes | SHA-256                                                            |
+| ------------------------------------ | ----: | ------------------------------------------------------------------ |
+| `src/pthread.c`                      | 85414 | `20dbfe99ea37add77c34da12d3590d267aacb4e92c862d649db4d43bc3274669` |
+| `src/pthread_cancelable.c`           | 12079 | `982676f930ec0d7a3feb6279d653c8dd431ddd6b35be52b242169140bb214fda` |
+| `include/pthread/pthread.h`          | 28135 | `c14ac88c6c17f6eaea94ecd5a6fed5bb2a509cc154be43bfea44e6a4430468ca` |
+| `man/pthread_join.3`                 |  3372 | `bdb73025a3d6c82284c9460b67f0a96e3654ca35cd3cb7a970916bfe934d1eb4` |
 
 Apple's [archived public pthread_join man page](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/pthread_join.3.html) independently documents the same success contract, but is old documentation. The direct `man/pthread_attr_setstack.3` URL was unavailable; no content is inferred from it. Relevant pinned source plus installed declarations are cited instead. Nothing from moving main is used as installed-proof or immutable implementation evidence. Sources were read as data, never built/executed; private snapshots are referenced by `/tmp/cingcing-arena-stack-doc-path`.
 
@@ -42,7 +42,7 @@ Apple's [archived public pthread_join man page](https://developer.apple.com/libr
 
 Constants: `B=268435456`, `S=8388608` usable bytes, existing arena alignment64/prefix128/block header64. Future child reads `long page=sysconf(_SC_PAGESIZE)` once. Require positive representable P, power-of-two P, S%P==0 and S>=the compiled PTHREAD_STACK_MIN; all additions/round-ups below checked in size_t/uintptr_t before use. Unsupported/error/overflow is a fixed refusal, never a raised limit. No page size was measured by this docs task;4096/16384 examples below are arithmetic controls.
 
-Allocate **payload R=S+2*P+(P−1)** through the existing actual `arena_alloc(arena,1,R,64,&raw)` after checked arithmetic. Do not request a second mmap, carve from raw OS addresses or count only S. For that exact owned allocation:
+Allocate **payload R=S+2\*P+(P−1)** through the existing actual `arena_alloc(arena,1,R,64,&raw)` after checked arithmetic. Do not request a second mmap, carve from raw OS addresses or count only S. For that exact owned allocation:
 
 ```text
 rawEnd = checked(raw + R)
@@ -56,12 +56,14 @@ lower guard [G,L), usable [L,H), upper guard [H,E)
 
 Round-up uses checked raw+(P−1) then a power-of-two mask, never wrap. `G−raw<=P−1` proves `E−raw<=S+2P+P−1=R`; any unused front/tail slop remains charged, not returned as spare work memory. The allocator separately charges header64+round_up(R,64), including an unsplittable tail if one occurs. Before protections/creation, obtain the actual stack charge from the delta of two successful arena_stats snapshots around its allocation, not by reading private block headers or treating requested R as the charged span. Guard alignment must not cover the allocator header, another block or arena control prefix. Existing allocator traversal reads headers outside the protected payload, not guard bytes; actual qualification must still check this path before relying on it.
 
-| Arithmetic-only page example | R payload bytes |64-rounded payload | Block span including header | Prefix + stack block, before other controls |
-| --- | ---: | ---: | ---: | ---: |
-|P4096|8400895|8400896|8400960|8401088|
-|P16384|8437759|8437760|8437824|8437952|
+| Arithmetic-only page example | R payload bytes | 64-rounded payload | Block span including header | Prefix + stack block, before other controls |
+| ---------------------------- | --------------: | -----------------: | --------------------------: | ------------------------------------------: |
+| P4096                        |         8400895 |            8400896 |                     8400960 |                                     8401088 |
+| P16384                       |         8437759 |            8437760 |                     8437824 |                                     8437952 |
 
-All persistent geometry/phase/attribute/result bookkeeping and synthetic input/output/state buffers are separate arena allocations and included in stats, so the last column is **not** the complete job total. Keep current allocator64-attempt policy unchanged; the bounded experiment fits it. No generic allocator evolution, PNG8192-attempt proposal or whole-array migration is part of this experiment.
+All persistent geometry/attribute/result and work/I/O bookkeeping is charged with the stack; the table is not the complete job total. Historical synthetic qualification used its original64-attempt allocator unchanged. Future codec source consumes the accepted canonical4096/1024 shared pair below; this revision neither migrates/retests the old experiment nor changes storage geometry.
+
+The canonical `native/image/arena-v1.h/.c` is accepted for **allocator-only source consumption**, root3739da6+c446d93 / acceptance d64af66, recorded in the [shared arena report](../reports/2026-11-15-shared-native-image-arena-v1.md#root-source-acceptance). Exact SHA256: h `6acc8ef5d38f3d31dedb33c4db52b3c1c601bdc2768d8a47b46dc22a6622cb3d`; c `29ef20c0036a34afbddead4eb60102e62dff87c4d7255ad2efedd755e2f71d36`. Both codecs consume that same pair/API, fixed4096 valid attempts/1024 live blocks and unchanged268435456 capacity; no private derivative, limit choice, reset or fallback. This acceptance is neither stack/codec/baseline closure nor codec assignment. Old64-attempt and stack/AS experiments remain unchanged.
 
 ## Ownership and execution protocol
 
@@ -93,9 +95,9 @@ If thread was **provably never created**, partial setup can restore each actuall
 
 Future fixed positive controls touch fixed arrays/setjmp (not every page of the8MiB reservation and not arbitrary future call depth) and use actual arena allocations plus fixed256-byte input/output on the worker; query range/address facts, not RSS. Separate children exercise each guard once, the6s late case and controlled attr/create/mprotect/restore/join failures. Injection is explicitly compile-time test scaffolding and does not claim an OS error was naturally reproduced. No hostile/unbounded allocation, actual image, codec/source build, dependency install or upstream scratch patch is needed.
 
-A positive result can qualify **only the tested stack placement/guard/join mechanics for the exact host/build/SDK/binary**. A negative/unsupported result is a valid experiment conclusion. Neither result completes pthread-control/TLS/runtime/baseline closure, arbitrary stack-capacity sufficiency or future codec callgraph/thread confinement. The final report must separate `mechanicsAvailable` from `codecQualified` (always false) and `baselineQualified` (false until independent audit). No automatic production import, helper adapter, PNG assignment or fallback follows.
+The recorded positive qualifies only tested placement/guard/join mechanics on its exact host/build/SDK/binary. It does not establish codec call-depth sufficiency or project allocation/fatal/pixel closure. Historical `baselineQualified=false` and `codecQualified=false` reports remain unchanged: platform trust is not permission to flip them true or claim the old all-platform audit passed. Future evidence separates project-controlled storage review from the always-unquantified system dependency; no production import, PNG/JPEG assignment or fallback follows.
 
-Before future codec work, root must independently review this evidence and every first-init/deferred/error/destroy/I/O path running on this exact stack, ensure no input-dependent heap outside arena callbacks, and bound fixed baseline/call depth separately. Existing PNG framing/CRC/Adler/original-index validation, fresh encoding, metadata policy, time/output budgets and authority gates remain necessary. A guarded stack is not a repair for any of those functional requirements.
+Before root can assign PNG/JPEG Task1, this revision requires independent review. Within the actual assigned Task1, audit all project main/control/readonly objects, sizes/counts, stack use and bounded callmap before first codec/helper native execution, including init/deferred/error/destroy/I/O reaching the charged worker. Authorized build-static evidence reconciles that inventory; final binary/linkmap/compiler proof is required after build before qualification, not before creating the capsule. Unknown project work outside arena blocks; platform internals remain trusted/unquantified. Fatal PNG index/CRC/consumption and JPEG entropy/framing, valid pixels/output/metadata, all fault cases and actual join/exit/fd facts remain independent gates. No automatic scratch-migration, OS sandbox/cloud/user-permission alternative is introduced.
 
 [A-attr]: https://github.com/apple-oss-distributions/libpthread/blob/1f4f5265b319111142f1bf3a27d4484ef5a98314/src/pthread.c#L490-L535
 [A-allocate]: https://github.com/apple-oss-distributions/libpthread/blob/1f4f5265b319111142f1bf3a27d4484ef5a98314/src/pthread.c#L599-L690
@@ -103,7 +105,6 @@ Before future codec work, root must independently review this evidence and every
 [A-join-impl]: https://github.com/apple-oss-distributions/libpthread/blob/1f4f5265b319111142f1bf3a27d4484ef5a98314/src/pthread_cancelable.c#L341-L400
 [A-join-man]: https://github.com/apple-oss-distributions/libpthread/blob/1f4f5265b319111142f1bf3a27d4484ef5a98314/man/pthread_join.3#L44-L93
 
-
 ## Checks performed for these documents
 
-Private log `/tmp/cingcing-arena-owned-stack-doc-validation.log` records local-link/reference checks, five pinned Apple source/man line ranges and four downloaded file hashes, three installed public SDK header hashes, literal page4096/16384 arithmetic and all320 permitted64-aligned residues in those two example pages, plus finite invalid/overflow arithmetic controls. These are static/document and integer-model checks, not pthread/mprotect/stack/codec experiments. Existing code/test/old experiment files remain unchanged; actual qualification and implementation await root review/assignment.
+Historical private documentation log /tmp/cingcing-arena-owned-stack-doc-validation.log covered source/man/header references and finite arithmetic only; it is not rerun or rewritten. Subsequent actual mechanics live in the separate stack qualification report cited above. This revision used repository reads, hashes, local-link/anchor/diff/format checks only; no SDK/compiler/native inspection or baseline measurement. Old experiment files are unchanged. The revised platform trust split awaits root independent review, and any codec source/build/execution still needs a separate assignment.

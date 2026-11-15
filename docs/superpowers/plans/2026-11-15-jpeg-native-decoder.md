@@ -4,21 +4,22 @@
 
 **Goal:** Qualify one finite, full-frame JPEG decode/orient/scale/fresh-encode helper whose covered working allocations stay inside one exact 268435456-byte arena, without activating it in the product.
 
-**Architecture:** Use the immutable libjpeg-turbo 3.2.1 libjpeg API with a private source overlay replacing its initial allocation backend, error and I/O managers, plus mandatory slow/fast AC-run strictness guards. Conditional on separate synthetic qualification and root review, one joinable worker runs all codec work on an arena-charged 8 MiB usable stack, covering upstream automatic work arrays without an automatic scratch-migration fallback. A fixed native child validates one bounded input and writes one bounded fresh JPEG through bound FDs; a manual parent preserves logical failures and waits for actual exit and all owned FD closes. Source closure, compiled baseline closure, pixel correctness and physical cleanup are independent acceptance checks.
+**Architecture:** Immutable libjpeg-turbo3.2.1 with audited project-owned allocation/error/I/O overlays and mandatory slow/fast AC strictness guards. One joinable worker executes all codec work on its arena-charged8MiB stack; reported mechanics do not qualify this future codec callgraph. The single native child/parent retains fixed work/time/output and actual-disposal requirements. Project-controlled static storage review precedes first helper/codec execution; final binary/link/compiler evidence follows an authorized build before qualification. System internals are trusted UNQUANTIFIED dependencies, not a compiled all-platform baseline proof.
 
 **Tech Stack:** C11; pinned libjpeg-turbo static sources; fixed reviewed compiler/SDK/CMake toolchain; a manual Node child supervisor and serial fixture tests outside the ordinary product test glob. No TurboJPEG, ImageIO, external image service or implicit fallback.
 
 ## Global Constraints
 
-- Status: **documentation only, proposed implementation scope, ready for root review**. No task below was run by this assignment. The [source audit](../reports/2026-11-15-jpeg-source-audit.md) is evidence for source facts, not a working binary or qualified capability.
+- Status: **platform-trust revision independently reviewed and accepted by root; no JPEG task assigned.** The [source audit](../reports/2026-11-15-jpeg-source-audit.md) is source evidence, not a working codec. Root must separately assign Task1; no source acquisition/build/native execution occurs here.
 - Pin **3.2.1 / `7b4993786d856cbccabfc0ed2f923ba000e326cc`**. Archive digest reported by the official release API: `c27ad72a68da151177929aa969ae773a2da5ac2af9ce946079314fdac8cece7f`. Archive/signature have not been independently verified here. Exact immutable source/line links and license/advisory lookup 2026-11-15 are in the audit.
 - Arena quantity and ownership are the [reviewed memory contract](../specs/2026-11-15-native-image-memory-contract.md): one 268435456-byte mapping, prefix 128, block header 64,64-byte spans, all input/pixel/metadata/transform/encoder/output work and allocator fragments charged. No heap fallback, second mapping, codec backing file or payload-plus-overhead cap.
-- Root separately assigns/reviews canonical `native/image/arena-v1.h/.c` before either codec Task1: fixed4096 admitted valid allocation attempts and1024 live blocks, exact original API/enum/eight stats/layout/capacity, consume-only exact reviewed hash. Neither codec creates a derivative or chooses limits. Existing64-attempt synthetic allocator and stack qualification stay unchanged.
+- The canonical arena pair has allocator-only source acceptance below (root3739da6+c446d93 / d64af66), fixed4096/1024, unchanged API/enum/eight stats/quantity/layout. Consume the exact accepted hashes, no derivative. Old64-attempt and stack/AS experiments stay unchanged. [Stack mechanics](../reports/2026-11-15-arena-owned-stack-qualification.md), rootbb5438c+d5df1e6, qualify only the reported host/placement/guards/join.
+- ALL native project/codec input work,8388608-byte worker stack/guards/alignment/metadata, I/O/frames/scratch and old+new peaks remain in one268435456-byte arena. Main only finite fixed scalar/control/readonly storage with known sizes/counts and bounded callgraph/stack use; no extra project user threads or purposeful platform heap/TLS/cache for work. System pthread control/TLS/dyld/libSystem/lazy internals are trusted UNQUANTIFIED installed-OS size/count/error-path/total dependencies. No whole VM/RSS/baseline+256, corruption/concurrency/descendant containment claim; no automatic alternative/migration/permission architecture.
 - Full main-frame decode, not a header, EXIF thumbnail or decoder-scaled preview, precedes transform/encode. Input<=10000000 bytes; dimensions1..8192 each; checked pixel product <=20000000. Decode at full resolution. Output normalized<=10000000 bytes; tool longest edge<=1600 and encoded bytes<=600000. Existing1048576-byte JSON/base64 envelope remains a separate later transport limit.
 - Whole operation has one fixed5000 ms monotonic parent deadline starting before spawn; no deadline refresh or retry. Timeout, kill ACK, rejected result or final JSON cannot release physical ownership. Actual captured exit, process close and every owned pipe/FD close are required. Late messages cannot restore success.
-- Memory-route dependency: internal proposal `c63cd7310b84c42f03b2afc35976908376c046cd` (`docs/superpowers/specs/2026-11-15-arena-owned-stack-design.md` and its qualification plan) is still under review, not qualified. The preferred route is conditional, consumes stack+guards/slop inside the same cap and adds no implicit implementation or default-stack fallback. Entropy strictness is mandatory regardless of storage route.
+- Memory-route dependency: original proposal c63cd73 is followed by the reviewed synthetic stack report (rootbb5438c+d5df1e6), not a platform-baseline proof. The future codec adapter consumes charged stack/guards/slop and still needs its actual project inventory/build/lifecycle evidence; no adapter/native task is assigned by this revision and no default-stack or scratch fallback is enabled. Entropy strictness remains independent.
 - First supported JPEG subset: SOF0, 8-bit Huffman, one scan, grayscale or unambiguous three-component YCbCr, strict complete framing. Unsupported images are refused explicitly. Warnings, truncation and metadata inconsistency are failures. Silent AC run recovery requires an explicit hash-bound fatal patch in both slow and fast paths; warnings-fatal and full-frame/EOI checks alone are insufficient.
-- No whole-process VM/RSS, baseline+256, native-corruption confinement or same-user sandbox claim. Unknown stack/TLS/lazy-runtime allocations block real capability; no new OS sandbox/cloud/user-decision architecture is introduced.
+- No whole-process VM/RSS, baseline+256, native-corruption, concurrency or descendant confinement guarantee. Unknown PROJECT work/stack placement blocks qualification; system TLS/lazy/runtime internals remain trusted UNQUANTIFIED rather than required to become fixed. No new OS/cloud/user-permission architecture.
 - Initial implementation is manual/offline qualification only. No existing parser/main/runtime/context-worker/provider/tool inventory, schema, package loader, plugin build or deployment changes. No real credentials, customer files, network/model calls or production activation. Future synthetic fixture generation and building require the separate implementation assignment, not this documentation task.
 
 ## Current seam and honest integration limit
@@ -30,10 +31,18 @@
 const q = await createJpegQualification(); // compiles fixed pin into private temp dir
 const decoder = q.decoderPort();
 const op = decoder.normalize({
-  inputFd, outputFd, expectedFormat: "jpeg", mode: "image", // or "tool"
-  maxWidth: 8192, maxHeight: 8192, maxPixels: 20000000,
+  inputFd,
+  outputFd,
+  expectedFormat: "jpeg",
+  mode: "image", // or "tool"
+  maxWidth: 8192,
+  maxHeight: 8192,
+  maxPixels: 20000000,
   maxOutputBytes: 10000000, // exactly 600000 in tool mode
-  toolMaxEdge: 1600, toolMaxBytes: 600000, deadlineMs: 5000, signal,
+  toolMaxEdge: 1600,
+  toolMaxBytes: 600000,
+  deadlineMs: 5000,
+  signal,
 });
 // normalize returns synchronously; abort cannot await a codec/model result.
 // op = { result: Promise<NormalizedOutput>, abort(): void,
@@ -60,31 +69,31 @@ These fields summarize validated native facts; a child's assertion alone cannot 
 
 All paths here are future files. There are no new source/test files in this documentation commit.
 
-| File | Single responsibility |
-| --- | --- |
-| `native/image/arena-v1.h`, `native/image/arena-v1.c` | Consume only: separately root-assigned/reviewed shared module before either codec Task1, fixed4096 attempts/1024 live blocks and exact reviewed hash |
-| `native/image/jpeg/pin.json` | Commit/archive/source/patch/license hashes, selected translation units, option manifest and toolchain provenance |
-| `native/image/jpeg/CMakeLists.txt` | Private explicit static target and overlay composition; no product install target |
-| `native/image/jpeg/memory.h`, `memory.c` | Eight jmemsys backend entry points, first-init arena context and explicit charged allocations |
-| `native/image/jpeg/worker-stack.h`, `worker-stack.c` | Conditional thin adapter to root-qualified shared stack mechanics; all codec work on one charged joinable worker, never an independent unqualified stack implementation |
-| `native/image/jpeg/error.h`, `error.c` | Fixed fatal/warning callbacks, setjmp/longjmp unwind and initialized-object destruction |
-| `native/image/jpeg/framing.h`, `framing.c` | Complete JPEG marker/scan framing and bounded EXIF/metadata policy |
-| `native/image/jpeg/io.h`, `io.c` | Arena input source and bounded output-FD destination; no FILE or memory-destination helper |
-| `native/image/jpeg/transform.h`, `transform.c` | Full-frame RGB orientation and one deterministic aspect-preserving tool downscale |
-| `native/image/jpeg/job.h`, `job.c` | One decode/transform/new-encode pipeline and fixed logical result |
-| `native/image/jpeg/child.c` | Fixed control protocol, borrowed fd3/fd4, one job and bounded numeric receipts |
-| `native/image/jpeg/test-driver.c` | Closed-case native assertion/fault driver; test variants never accepted from product inputs |
-| `native/image/jpeg/patches/0001-strict-ac-run.patch` | Mandatory hash-bound slow/fast AC nonzero-run and ZRL fatal bounds, including discard branches; preserves notices and marks changes |
-| `scripts/qualify-jpeg-native.mjs` | Manual fixed-source compiler/child ownership supervisor; no network/install/source-path override |
-| `scripts/fixtures/jpeg-native-cases.mjs` | Closed synthetic fixture catalog, input hashes, expected outcomes/golden pixel landmarks and provenance |
-| `scripts/fixtures/jpeg-native.test.mjs` | Serial manual protocol/allocation/framing/pixel/FD failure matrix |
-| `docs/superpowers/reports/2026-11-15-jpeg-native-qualification.md` | Future actual measurements, pin/toolchain/binary/baseline ledger and remaining failures; not created now |
+| File                                                               | Single responsibility                                                                                                                                                   |
+| ------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `native/image/arena-v1.h`, `native/image/arena-v1.c`               | Consume only accepted allocator-only hash pair below, fixed4096/1024; no private derivative or limit change                                                             |
+| `native/image/jpeg/pin.json`                                       | Commit/archive/source/patch/license hashes, selected translation units, option manifest and toolchain provenance                                                        |
+| `native/image/jpeg/CMakeLists.txt`                                 | Private explicit static target and overlay composition; no product install target                                                                                       |
+| `native/image/jpeg/memory.h`, `memory.c`                           | Eight jmemsys backend entry points, first-init arena context and explicit charged allocations                                                                           |
+| `native/image/jpeg/worker-stack.h`, `worker-stack.c`               | Conditional thin adapter to root-qualified shared stack mechanics; all codec work on one charged joinable worker, never an independent unqualified stack implementation |
+| `native/image/jpeg/error.h`, `error.c`                             | Fixed fatal/warning callbacks, setjmp/longjmp unwind and initialized-object destruction                                                                                 |
+| `native/image/jpeg/framing.h`, `framing.c`                         | Complete JPEG marker/scan framing and bounded EXIF/metadata policy                                                                                                      |
+| `native/image/jpeg/io.h`, `io.c`                                   | Arena input source and bounded output-FD destination; no FILE or memory-destination helper                                                                              |
+| `native/image/jpeg/transform.h`, `transform.c`                     | Full-frame RGB orientation and one deterministic aspect-preserving tool downscale                                                                                       |
+| `native/image/jpeg/job.h`, `job.c`                                 | One decode/transform/new-encode pipeline and fixed logical result                                                                                                       |
+| `native/image/jpeg/child.c`                                        | Fixed control protocol, borrowed fd3/fd4, one job and bounded numeric receipts                                                                                          |
+| `native/image/jpeg/test-driver.c`                                  | Closed-case native assertion/fault driver; test variants never accepted from product inputs                                                                             |
+| `native/image/jpeg/patches/0001-strict-ac-run.patch`               | Mandatory hash-bound slow/fast AC nonzero-run and ZRL fatal bounds, including discard branches; preserves notices and marks changes                                     |
+| `scripts/qualify-jpeg-native.mjs`                                  | Manual fixed-source compiler/child ownership supervisor; no network/install/source-path override                                                                        |
+| `scripts/fixtures/jpeg-native-cases.mjs`                           | Closed synthetic fixture catalog, input hashes, expected outcomes/golden pixel landmarks and provenance                                                                 |
+| `scripts/fixtures/jpeg-native.test.mjs`                            | Serial manual protocol/allocation/framing/pixel/FD failure matrix                                                                                                       |
+| `docs/superpowers/reports/2026-11-15-jpeg-native-qualification.md` | Future actual measurements, pin/toolchain/binary/project-storage and platform-trust ledger and remaining failures; not created now                                      |
 
 The build expects the fixed private cache `native/image/jpeg/.private/upstream/7b4993786d856cbccabfc0ed2f923ba000e326cc` containing the exact verified release (untracked0700 staging, no symlink/path override); it never fetches as an implicit build step. No vendor tree/license copies or compiled binaries enter this documentation commit. Later distribution must include retained upstream notices/README.ijg, modified-file notices and required IJG product attribution; source cache and emitted private artifacts have0700 directories/0600 files.
 
 ## Native internal interfaces
 
-These are private C interfaces, not public authority inputs or arbitrary pointer/command protocols. `JpegJob` lives in the arena and includes both JPEG structs, custom error/source/destination managers and bounded scratch. The only outside-arena copies are fixed scalar ABI/control snapshots subject to the baseline ledger. No global/TLS context registry. On the conditional preferred route, all public native calls execute in the same charged worker; bootstrap main handles scalar lifecycle control only. All public native calls establish a fresh live error-unwind frame; an arena-resident jmp_buf does not extend the lifetime of a returned C stack frame.
+These are private C interfaces, not public authority inputs or arbitrary pointer/command protocols. `JpegJob` lives in the arena and includes both JPEG structs, custom error/source/destination managers and bounded scratch. The only outside-arena copies are fixed scalar ABI/control snapshots subject to the project-controlled storage ledger; finite readonly tables also require known size/count and callgraph evidence. No global/TLS context registry. On the conditional preferred route, all public native calls execute in the same charged worker; bootstrap main handles scalar lifecycle control only. All public native calls establish a fresh live error-unwind frame; an arena-resident jmp_buf does not extend the lifetime of a returned C stack frame.
 
 ```c
 /* job.h; includes arena-v1.h and fixed stdint/size declarations */
@@ -137,7 +146,7 @@ For each AC iteration, preserve the loop's current `1<=k<=63` invariant. Before 
 
 Future fixed fixture catalog (generated only under the later implementation assignment): grayscale baseline, explicit DC table with category0 code0 length1, AC symbols `[0x00,0xF0,0xF1,0xE1,0x01]` assigned canonical length3 codes000..100, legal amplitudes1, checked segment lengths/stuffing/end padding and genuine single EOI. Nonzero63-valid sequence is F1,F1,F1,E1 (indices16/32/48/63);64-invalid is four F1 (16/32/48/64). ZRL-exact-end is F1,F1,E1,F0 (next k48 before16 zeros); ZRL-overrun is F1,F1,F1,F0 (next k49). Add ordinary EOB and last-coefficient-without-extra-EOB positive controls. These are static symbol descriptions, not images run or a substitute for future actual decoder tests.
 
-The [actual selector767–805](https://github.com/libjpeg-turbo/libjpeg-turbo/blob/7b4993786d856cbccabfc0ed2f923ba000e326cc/src/jdhuff.c#L767-L805) requires buffered bytes>=512*blocks_in_MCU, no restart interval and no unread marker for fast. Use a fixed 1024x8 grayscale frame (128 one-block MCUs), no restart, dense valid neighboring blocks (63 symbols0x01/amplitude1 per block). A compile-time **test-only** source window 1 byte forces the real slow path at MCU0/64/127 of that frame; separately use window 8192 bytes for the fast controls. Their 253 bits/block provide >512 remaining bytes at target MCU0 and MCU64 (zero-based) without trailing junk; place each malformed/valid-neighbor pattern there. Record actual entry bytes/blocks/restart/marker and fixed counters at the real slow/fast entry and specific fatal guard, plus target/rejected MCU ordinal and maximum actual lookup index. Tests require the **offending guard** to fire in the selected branch, not merely fast entry followed by slow fallback at EOI. A last-MCU single-block remainder naturally falls below512; qualify that through actual slow execution rather than appending illegal tail bytes to fabricate fast coverage. The exact complete fixture bytes/hash and observed entry counts must be reported at implementation time; an unexpected branch is a failing/uncovered case, never `fastCovered:true` supplied by a fixture. Closed compile-time native driver cases also exercise the actual storing/discard guards with real decoder state and MCU_data NULL for discard, recording those as internal branch tests separately from full-frame RGB results; they expose no arbitrary pointer or runtime selector.
+The [actual selector767–805](https://github.com/libjpeg-turbo/libjpeg-turbo/blob/7b4993786d856cbccabfc0ed2f923ba000e326cc/src/jdhuff.c#L767-L805) requires buffered bytes>=512\*blocks_in_MCU, no restart interval and no unread marker for fast. Use a fixed 1024x8 grayscale frame (128 one-block MCUs), no restart, dense valid neighboring blocks (63 symbols0x01/amplitude1 per block). A compile-time **test-only** source window 1 byte forces the real slow path at MCU0/64/127 of that frame; separately use window 8192 bytes for the fast controls. Their 253 bits/block provide >512 remaining bytes at target MCU0 and MCU64 (zero-based) without trailing junk; place each malformed/valid-neighbor pattern there. Record actual entry bytes/blocks/restart/marker and fixed counters at the real slow/fast entry and specific fatal guard, plus target/rejected MCU ordinal and maximum actual lookup index. Tests require the **offending guard** to fire in the selected branch, not merely fast entry followed by slow fallback at EOI. A last-MCU single-block remainder naturally falls below512; qualify that through actual slow execution rather than appending illegal tail bytes to fabricate fast coverage. The exact complete fixture bytes/hash and observed entry counts must be reported at implementation time; an unexpected branch is a failing/uncovered case, never `fastCovered:true` supplied by a fixture. Closed compile-time native driver cases also exercise the actual storing/discard guards with real decoder state and MCU_data NULL for discard, recording those as internal branch tests separately from full-frame RGB results; they expose no arbitrary pointer or runtime selector.
 
 ### EXIF, ICC and discarded data
 
@@ -159,7 +168,7 @@ Peak estimates such as input 10 MB + two 20 MP RGB buffers 120 MB + tool<=7.68MB
 
 ## Shared allocator prerequisite — root assigns separately, not a codec task
 
-**Canonical shared arena decision (root,2026-11-15):** the only future codec allocator is `native/image/arena-v1.h` + `native/image/arena-v1.c`, separately assigned, implemented and independently reviewed by root **before either PNG Task1 or JPEG Task1**. Both codecs consume the exact same reviewed source hash and original `arena_open/alloc/calloc/realloc/free/stats/close` signatures and ArenaCode enum; neither creates/copies a private derivative or chooses another limit. Existing64-attempt synthetic allocator and stack qualification files remain unchanged.
+**Canonical shared arena source accepted (root,2026-11-15):** `native/image/arena-v1.h/.c` is accepted allocator-only under root3739da6+c446d93 / d64af66, per the [source acceptance report](../reports/2026-11-15-shared-native-image-arena-v1.md#root-source-acceptance). Exact SHA256 h `6acc8ef5d38f3d31dedb33c4db52b3c1c601bdc2768d8a47b46dc22a6622cb3d`; c `29ef20c0036a34afbddead4eb60102e62dff87c4d7255ad2efedd755e2f71d36`. Both codecs consume this same pair and original API/enum; no private copy/derivative or new limits. This prerequisite's source acceptance is complete, but no codec Task1 is assigned and no project/codec/platform baseline gate is thereby passed. Existing64-attempt allocator and stack/AS experiments stay byte-identical.
 
 Capacity/layout remain exactly268435456 bytes, prefix128, block header/alignment64, all eight scalar stats unchanged; checked arithmetic, charged metadata/slop/fragments, zero-size refusal, coalescing and simultaneous old+new realloc peaks remain mandatory. Compile-time fixed limits are **4096 valid admitted allocation attempts and1024 simultaneous live blocks**, not runtime flags/fields. Admission and inspect must agree: `allocation_attempts<=4096`, recomputed `live_blocks<=1024`, `denied_attempts<=allocation_attempts`, with the existing partition/layout checks. The attempt/denied/peak counters are monotonic; live byte/block gauges track the real partition. No allocation-history heap/list or growing metadata.
 
@@ -169,11 +178,13 @@ The shared prerequisite's literal boundary tests cover attempt4096/4097, live102
 
 ## Task 1: Reproducible pin, private target and fail-closed harness
 
-**Prerequisite:** root has already independently reviewed the canonical shared allocator and published its exact source hash; otherwise stop before this task. Do not implement it here or in Task2.
+**Prerequisite:** accepted canonical source hashes below, independent root review of this [platform-trust revision](../reports/2026-11-15-native-image-platform-trust-boundary.md), then a separate Task1 assignment. The old all-platform quantitative closure gate has not passed; it is explicitly narrowed. Source-capsule creation does not require a nonexistent final codec binary. All actual project storage/callmap/stack-use gaps must close before first codec/helper native execution; incomplete later units may leave a pin-only deliverable explicitly execution-blocked.
 
 **Files:** Create `native/image/jpeg/pin.json`, `CMakeLists.txt`, `test-driver.c`; `scripts/qualify-jpeg-native.mjs`; `scripts/fixtures/jpeg-native-cases.mjs`, `jpeg-native.test.mjs`. Later tasks extend these same files.
 
 **Interfaces:** `createJpegQualification()` has no arguments and returns `{decoderPort(), runCase(caseId), saveReport(), cleanup()}`. `runCase` accepts only exported readonly `JPEG_CASES` names; one captured child at a time, at most 64 runs/instance, no queued retries. Before Task5 it cannot expose a resolving decoder port. `saveReport` returns a fixed own-data summary with no source bytes/private paths/prose. A test-only closed-case native driver has no arbitrary command/pointer/address capability.
+
+- [ ] Establish Task1's actual-capsule project inventory as source is created: selected vendor/config/project units, object/symbol storage/owner, finite outside-control/readonly sizes/counts, work-array arena/worker placement, init/error/destroy lifetimes, bounded static callmap/stack usage. No main-stack work buffer, TLS context/cache, extra project threads or unknown project allocation. Pure Node pin/manifest tests may run first; an authorized build can supply static compiler/import/stack facts, reconciled before helper execution. Missing Task2 project units are not imagined closed: pin-only Task1 can stop, and any later source extension updates this gate before its first execution. System internals are recorded separately as trusted UNQUANTIFIED, not required to become fixed/fully closed.
 
 - [ ] Write tests that fail when pin/source/patch hash or fixed toolchain provenance is missing, source path escapes its private cache, or an unrecognized case/argument is accepted. Add an explicit pre-qualification `decoderPort` refusal. Example permanent test (the helper creates only bounded synthetic inputs in its private directory):
 
@@ -182,8 +193,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createJpegQualification } from "../qualify-jpeg-native.mjs";
 test("unqualified build and caller override cannot open decoder", async () => {
-  await assert.rejects(createJpegQualification({ binary: "/tmp/other" }),
-    { code: "INVALID_INPUT" });
+  await assert.rejects(createJpegQualification({ binary: "/tmp/other" }), {
+    code: "INVALID_INPUT",
+  });
   // A separate closed-case fixture supplies an absent/mismatched source cache.
   // Its constructor must fail before spawn with CAPABILITY_UNAVAILABLE.
 });
@@ -198,7 +210,7 @@ test("unqualified build and caller override cannot open decoder", async () => {
 
 **Files:** consume-only `native/image/arena-v1.h/.c` at root's exact reviewed hash; create JPEG `job.h`, `memory.h/c`, `error.h/c`, `worker-stack.h/c` (conditional adapter only), `patches/0001-strict-ac-run.patch`; extend target/driver/manual tests/case catalog.
 
-**Interfaces:** Preserve the memory contract's `arena_open/alloc/calloc/realloc/free/stats/close` signatures and enum exactly. Consume the already-qualified fixed4096-attempt/1024-live-block policy and matching inspect checks without editing the shared module. `job.h` declares the native interfaces above; `memory.c` initially implements `jpeg_job_create`/`jpeg_job_destroy`, while Task4 adds `jpeg_job_run` in `job.c`. `jpeg_job_create(Arena*,JpegJob**)` installs context/error before Create. All eight pinned backend functions use `cinfo->client_data` to recover that arena, even while `cinfo->mem==NULL`. Assert selected pool ALIGN_SIZE<=64 and check all size_t/long/backend-size conversions; do not truncate an arena request into a smaller successful allocation. Backend mem_init returns a policy value without system allocation; mem_term does not unmap context. `jpeg_open_backing_store` is always a fatal fixed failure; mem_available is a hint, never the cap.
+**Interfaces:** Preserve the memory contract's `arena_open/alloc/calloc/realloc/free/stats/close` signatures and enum exactly. Consume the accepted allocator-only fixed4096-attempt/1024-live-block policy and matching inspect checks without editing the shared module. `job.h` declares the native interfaces above; `memory.c` initially implements `jpeg_job_create`/`jpeg_job_destroy`, while Task4 adds `jpeg_job_run` in `job.c`. `jpeg_job_create(Arena*,JpegJob**)` installs context/error before Create. All eight pinned backend functions use `cinfo->client_data` to recover that arena, even while `cinfo->mem==NULL`. Assert selected pool ALIGN_SIZE<=64 and check all size_t/long/backend-size conversions; do not truncate an arena request into a smaller successful allocation. Backend mem_init returns a policy value without system allocation; mem_term does not unmap context. `jpeg_open_backing_store` is always a fatal fixed failure; mem_available is a hint, never the cap.
 
 - [ ] Add closed-case REDs `bootstrap-context-oom`, `first-init-oom`, `pool-small-oom`, `pool-large-oom`, `virtual-no-backing`, `warning-fatal`, `codec-work-on-charged-stack`, `strict-ac63-neighbor`, `strict-ac64-reject`, `strict-zrl-exact-end`, `strict-zrl-overrun`, `arena-exact`, `arena-plus-one`, `attempt4096`, `attempt4097`, `realloc-old-new-peak` and `leak-close`. Check first-init failure at the initial manager allocation, not only allocations after replacing public hooks. Make physical cleanup and preserved logical failure independent assertions:
 
@@ -212,7 +224,9 @@ test("first allocation refusal cannot escape to system heap", async () => {
     assert.equal(r.fallbackCalls, 0);
     assert.equal(r.physicalClosed, true);
     assert.equal(r.outputBytes, 0);
-  } finally { await q.cleanup(); }
+  } finally {
+    await q.cleanup();
+  }
 });
 ```
 
@@ -240,9 +254,14 @@ test("true EOI does not permit trailing or a second frame", async () => {
   const q = await createJpegQualification();
   try {
     assert.equal((await q.runCase("frame-one-valid")).code, "JPEG_OK");
-    assert.equal((await q.runCase("frame-tail-one")).code, "JPEG_INVALID_FRAMING");
+    assert.equal(
+      (await q.runCase("frame-tail-one")).code,
+      "JPEG_INVALID_FRAMING",
+    );
     assert.equal((await q.runCase("frame-mpf")).code, "JPEG_UNSUPPORTED");
-  } finally { await q.cleanup(); }
+  } finally {
+    await q.cleanup();
+  }
 });
 ```
 
@@ -270,7 +289,9 @@ test("orientation 6 is applied to main pixels before fresh encoding", async () =
     assert.equal(r.pixelOracleMatched, true);
     assert.equal(r.sourceMarkersRetained, 0);
     assert.equal(r.physicalClosed, true);
-  } finally { await q.cleanup(); }
+  } finally {
+    await q.cleanup();
+  }
 });
 ```
 
@@ -299,13 +320,15 @@ test("timeout does not fabricate physical decoder close", async () => {
     assert.equal(r.outputPublished, false);
     assert.equal(r.ownerRetainedUntilClose, true);
     assert.equal(r.eventualPhysicalClosed, true); // controlled late close, not TTL
-  } finally { await q.cleanup(); }
+  } finally {
+    await q.cleanup();
+  }
 });
 ```
 
 - [ ] Run `--test-name-pattern='timeout|physical|receipt|late|discarded'` serial and record REDs with bounded held-FD fixture receipts. Never wait indefinitely for a deliberately paused test actor; the controller should reject truthfully while retaining the record.
 - [ ] Implement one fixed monotonic5000 ms admission-to-finish deadline. Install all subscriptions/latches before input release. Abort synchronously fences success and signals only the captured child; no PID search/process-group kill/unrelated ownership. Observe rejected internal Promises without converting rejection into success. No automatic retry/resubmit, restart/adopt or queue after uncertainty.
-- [ ] Use exact versioned numeric receipt schema, <=64 frames and512 bytes/frame, bounded stdout/stderr65536 bytes each; no paths, pointers, source bytes or arbitrary library prose. Use fixed numeric formatting without printf/locale/heap helpers; classify its fixed scalar control snapshots in the baseline ledger rather than hiding an image I/O buffer there. Separate fixed JPEG body code, arena logical close, returned close, output counters and native process exit; malformed/missing facts cannot pass. Fixed codes include INVALID_INPUT, CAPABILITY_UNAVAILABLE, INVALID_FRAME, WALL_TIMEOUT, OUTPUT_LIMIT, CHILD_FAILED, CLEANUP_UNCONFIRMED plus JPEG/arena enum outcomes. Do not replace an earlier logical error with later exit0/closed=true.
+- [ ] Use exact versioned numeric receipt schema, <=64 frames and512 bytes/frame, bounded stdout/stderr65536 bytes each; no paths, pointers, source bytes or arbitrary library prose. Use fixed numeric formatting without printf/locale/heap helpers; classify its finite fixed scalar control snapshots in the project-controlled ledger rather than hiding an image I/O buffer there. Separate fixed JPEG body code, arena logical close, returned close, output counters and native process exit; malformed/missing facts cannot pass. Fixed codes include INVALID_INPUT, CAPABILITY_UNAVAILABLE, INVALID_FRAME, WALL_TIMEOUT, OUTPUT_LIMIT, CHILD_FAILED, CLEANUP_UNCONFIRMED plus JPEG/arena enum outcomes. Do not replace an earlier logical error with later exit0/closed=true.
 - [ ] Preserve corrected arena close semantics: OK iff no live work, LEAK iff work remains, CORRUPT preserved regardless of live count; returned close may retain CLEANUP_UNCONFIRMED; otherwise require allowed consistent code pairs. Actual successful arena unmap does not erase a logical leak. Require exact output bytes/size identity in every completed receipt, not only successful cases; overflow or partial data remains failed even after physical cleanup.
 - [ ] Await captured exit AND ChildProcess close AND every owned pipe/dup close before settlement. fd3/fd4 are borrowed cache descriptors in the port and remain caller-owned; the child-owned copies die on actual exit, and parent-owned pipe/fixture copies need their own close acknowledgments. Do not invent stream close events for numeric inherited stdio. Manual fixture controller closes its own input/output handles before temp cleanup. If any close is unknown, reject cleanup with CLEANUP_UNCONFIRMED and retain its record; late acknowledgments may release resources but cannot publish a late image.
 - [ ] Rerun timeout and negative-receipt controls and then actual small JPEG positives. Commit only after both logical and physical predicates are independently asserted.
@@ -314,15 +337,16 @@ test("timeout does not fabricate physical decoder close", async () => {
 
 **Files:** Extend `pin.json`, private target/driver/manual tests; create the future qualification report. No new product wiring, authority tracker, grant, model capability or native image input admission.
 
-**Interfaces:** `saveReport()` yields fixed source/toolchain/build/baseline/matrix facts; test evidence never substitutes for a missing allocation route in the ledger. `decoderPort` may be used only in this unmounted manual qualification; product activation remains unavailable until a later adapter review.
+**Interfaces:** `saveReport()` yields fixed source/toolchain/build/project-storage/platform-trust/matrix facts; test evidence never substitutes for a missing allocation route in the ledger. `decoderPort` may be used only in this unmounted manual qualification; product activation remains unavailable until a later adapter review.
 
-- [ ] Add fail-closed ledger tests: unknown imported allocator/stdio/tempfile symbol, reachable working array outside the qualified charged stack/arena, missing or mismatched strict AC overlay, absent source hash, SIMD unexpectedly linked, stack-size unknown or source mode mismatch must refuse qualification. Include exact positive manifest neighbor. Example pure manifest assertion:
+- [ ] Add fail-closed ledger tests: unreviewed project/codec allocator/stdio/tempfile import, reachable working array outside the qualified charged stack/arena, missing or mismatched strict AC overlay, absent source hash, SIMD unexpectedly linked, stack-size unknown or source mode mismatch must refuse qualification. Include exact positive manifest neighbor. Example pure manifest assertion:
 
 ```js
-test("unknown compiled allocation route cannot be called fixed baseline", () => {
+test("unknown project allocation route cannot be hidden as platform baseline", () => {
   const bad = { ...reviewedFixtureManifest, unresolvedWorkingRoutes: 1 };
-  assert.throws(() => validateQualificationManifest(bad),
-    { code: "CAPABILITY_UNAVAILABLE" });
+  assert.throws(() => validateQualificationManifest(bad), {
+    code: "CAPABILITY_UNAVAILABLE",
+  });
 });
 ```
 
@@ -330,7 +354,7 @@ test("unknown compiled allocation route cannot be called fixed baseline", () => 
 
 - [ ] Run the serial `ledger|baseline|manifest` selection and capture RED before adding the validator.
 - [ ] Generate reachable TU/call/symbol/stack reports from the actual pinned compiled helper on its qualified charged worker stack. For every selected Create/init/marker/table/row/color/IDCT/FDCT/Huffman/finish/error/destroy path, record storage kind, allocation owner, size bound, lifetime, error cleanup and test/fault evidence. Check first-init and omitted stock helpers specifically. Audit generated wrappers/compiled-but-rejected modes and bounded call depth. No input-sized VLA/alloca or data recursion. Audit the active error-unwind frame and compiler setjmp behavior as well as normal call paths. Compiler spills and fixed stack frames require actual compiler-specific accounting, not source grep alone.
-- [ ] Enumerate outside-arena readonly tables/executable mappings, bootstrap-only fixed scalar ABI frames, libpthread control/TLS/cached-semaphore/lazy state, setjmp/longjmp and stack-protector/runtime/syscall-wrapper effects with compiler/OS/library identity, init timing and evidence of input independence. Lazy malloc/locale/logging/runtime caches are unknown until resolved, even before first image. Instrument direct/transitive allocation during init/error/cleanup and explain instrumentation blind spots. Any unresolved working allocation keeps real capability unavailable. No measured RSS/VM plot or arena counter alone proves this ledger.
+- [ ] Reconcile the project-controlled outside inventory against the final authorized binary: finite readonly tables and main scalar/control frames with actual sizes/counts, bounded reachable callgraph, compiler stack/spill evidence and source/config identity. All selected codec/project work arrays and error/cleanup storage belong to the charged worker/arena; unresolved PROJECT work blocks qualification. List system pthread control/TLS/cached semaphore/dyld/libSystem/lazy internals only as explicit trusted UNQUANTIFIED dependencies: no installed-OS size/count/error-path/aggregate guarantee, no claim source grep/instrumentation/RSS closes them. Do not purposefully delegate input work to their heap/TLS/cache. This final evidence follows build; it is not a prerequisite to creating the Task1 capsule.
 - [ ] Reconcile build hashes and retained licenses with the pin. Repeat exact same private build inputs in two clean directories and report whether outputs match; if build IDs/paths differ, explain bounded reproducibility limits and retain distinct hashes rather than claiming identity. Recheck official advisories against the pin without auto-upgrading. Retain IJG/Modified BSD/component notices and modified-file statements with the produced artifacts.
 - [ ] Run only the closed serial matrix in explicit groups<=64 cases per qualification instance, with no network/customer files. Fixed future commands are:
 
@@ -343,30 +367,30 @@ git diff --check
 
 These are proposed implementation verification commands, **not run in this audit**. The manual CLI accepts no execution arguments; it executes the fixed bounded qualification catalog, not arbitrary JPEG paths. Any total matrix larger than64 is explicitly split into independently reported instances; no silently refreshed unlimited queue.
 
-- [ ] Publish actual positive/expected-negative/failure/skip/physical-close counts separately, actual source/compiler/SDK/binary/patch hashes, covered allocation indices and gaps, complete pixel/metadata/framing matrix, peak arena spans and remaining baseline uncertainty. No skipped/expected-negative case is described as a successfully decoded image. Commit report plus final qualification corrections for independent root review, then stop before product adapter/activation.
+- [ ] Publish actual positive/expected-negative/failure/skip/physical-close counts separately, actual source/compiler/SDK/binary/patch hashes, covered allocation indices and gaps, complete pixel/metadata/framing matrix, peak spans, remaining project gaps and explicitly unquantified platform trust. No skipped/expected-negative case is described as a successfully decoded image. Commit report plus final qualification corrections for independent root review, then stop before product adapter/activation.
 
 ## Fault/test coverage map
 
-| Contract | Positive proof | Red/negative/fault boundary |
-| --- | --- | --- |
-| Initial allocation closure | Both Create routines use the same arena before mem methods exist | First manager allocation refused; no libc fallback; partial init destroy |
-| All selected work charged | Qualified charged stack range plus complete work/activation/pool ledger | Missing stack qualification, bad join/guard restoration, uncharged work or allocation refusal retains failure |
-| Exact cap/finite metadata | Shared prerequisite:268435264 payload, full partition,4096 attempts/1024 live blocks |+1 payload/attempt/live count, denial counters, free/reallocate, simultaneous realloc old+new, corrupt/free/leak; codecs consume exact reviewed hash |
-| Complete framing/full frame | Small grayscale/YCbCr valid EOI, full main rows and strict AC overlay qualified | Silent AC overflow, truncate/warnings, unknown marker, EOI tail/concat/MPO, header/thumbnail-only corruption |
-| Entropy semantics |63-valid, ZRL48..63 exact-end, genuine EOB; real guard-site branch counts |64-invalid, ZRL49..64; first/interior/last MCU, actual slow/fast coverage without invented last-MCU fast |
-| EXIF/privacy | All8 applied pixel orientations, no copied source markers | Duplicate/invalid/range/overflow/cycle/IFD bounds, ICC bad sequence, GPS/text no copy |
-| Geometry/scale | Full-resolution input then rational<=1600 tool output |8193,5001x4000>20 MP, checked product arithmetic at20 MP/+1, peak exhaustion, no decoder thumbnail shortcut |
-| Output bytes/FD | Valid JPEG below cap; exact-size same-manager I/O control |600001/10000001, short/extra/stale bytes, changed dev/ino/nlink, fsync failure |
-| Fixed deadline/cleanup | Actual exit+process+owned FD close after normal/error work | Hung codec, pending close after exit, late frame, kill ACK, timeout no receipt |
-| Receipt integrity | Consistent body/arena-close/output facts | Leak/corrupt/unknown close plus claimed OK, missing/duplicate/oversize final |
-| Baseline/supply chain | Fixed pin/patch/compiler/source ledger and retained notices | Unknown TLS/lazy/runtime allocation or patch/source mismatch refuses capability |
+| Contract                                    | Positive proof                                                                                                   | Red/negative/fault boundary                                                                                                                          |
+| ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Initial allocation closure                  | Both Create routines use the same arena before mem methods exist                                                 | First manager allocation refused; no libc fallback; partial init destroy                                                                             |
+| All selected work charged                   | Qualified charged stack range plus complete work/activation/pool ledger                                          | Missing stack qualification, bad join/guard restoration, uncharged work or allocation refusal retains failure                                        |
+| Exact cap/finite metadata                   | Shared prerequisite:268435264 payload, full partition,4096 attempts/1024 live blocks                             | +1 payload/attempt/live count, denial counters, free/reallocate, simultaneous realloc old+new, corrupt/free/leak; codecs consume exact reviewed hash |
+| Complete framing/full frame                 | Small grayscale/YCbCr valid EOI, full main rows and strict AC overlay qualified                                  | Silent AC overflow, truncate/warnings, unknown marker, EOI tail/concat/MPO, header/thumbnail-only corruption                                         |
+| Entropy semantics                           | 63-valid, ZRL48..63 exact-end, genuine EOB; real guard-site branch counts                                        | 64-invalid, ZRL49..64; first/interior/last MCU, actual slow/fast coverage without invented last-MCU fast                                             |
+| EXIF/privacy                                | All8 applied pixel orientations, no copied source markers                                                        | Duplicate/invalid/range/overflow/cycle/IFD bounds, ICC bad sequence, GPS/text no copy                                                                |
+| Geometry/scale                              | Full-resolution input then rational<=1600 tool output                                                            | 8193,5001x4000>20 MP, checked product arithmetic at20 MP/+1, peak exhaustion, no decoder thumbnail shortcut                                          |
+| Output bytes/FD                             | Valid JPEG below cap; exact-size same-manager I/O control                                                        | 600001/10000001, short/extra/stale bytes, changed dev/ino/nlink, fsync failure                                                                       |
+| Fixed deadline/cleanup                      | Actual exit+process+owned FD close after normal/error work                                                       | Hung codec, pending close after exit, late frame, kill ACK, timeout no receipt                                                                       |
+| Receipt integrity                           | Consistent body/arena-close/output facts                                                                         | Leak/corrupt/unknown close plus claimed OK, missing/duplicate/oversize final                                                                         |
+| Project storage/platform trust/supply chain | Actual capsule then final source/compiler/link/stack ledger and notices; explicit unquantified system dependency | Unknown PROJECT work outside arena or provenance/patch mismatch refuses; platform trust never supplies a total bound                                 |
 
 ## Source-backed decisions and unresolved prerequisites
 
 Known source facts and immutable line links live in the companion audit: first memory-manager allocation precedes public hooks; jmemnobs uses system malloc/free; max_memory_to_use is virtual-array policy, not a cap; default memory destination and ICC helper escape the backend; stock source repairs EOF with EOI; default warnings can continue; finish-to-EOI does not reject trailing bytes; slow/fast AC overflow can silently map through a padded natural-order entry; selected stack arrays hold working data. Strictness and memory closure are independent obligations. The plan responds to those exact paths, not only a header API.
 
-Concrete prerequisites remain: root's separately assigned/reviewed shared arena-v1 implementation and exact-hash receipt (one module, fixed4096/1024, unchanged capacity), separately qualified and root-reviewed charged-stack mechanics before that conditional route is implemented, actual compiled allocation/baseline/call-map closure including the mandatory entropy patch. No stack mechanics qualification is claimed by proposal commit c63cd73. The separate primary-layout report closes only the narrow EXIF research gap. The remaining prerequisites are technical evidence gaps for subsequent tasks, not new user/account/OS/cloud permission requests. A working linked overlay, native corruption safety, pixel correctness,5s behavior and provider image acceptance have not been proved here. No decoder version is mounted and no result from the old synthetic arena experiment counts as JPEG success.
+Concrete next gate: this revision is accepted; root may separately assign Task1. Canonical allocator-only source is already accepted and exact-host stack mechanics are recorded; neither proves this codec's project inventory. The actual Task1 capsule/callmap/stack-use inventory precedes first codec/helper execution, final binary/linkmap/compiler evidence follows authorized build before qualification, and actual allocation/fatal/pixel/fault/physical-disposal gates remain. The old universal platform-baseline requirement was not met: system internals are now explicitly trusted UNQUANTIFIED, not called bounded/qualified. No automatic scratch-migration/OS/cloud/user-permission alternative. No linked overlay, valid pixels,5s behavior, provider acceptance or mounted decoder is claimed; the separate EXIF report closes only its narrow research question.
 
 ## Documentation self-review
 
-Coverage: first-init/backend/pool/virtual/error/I/O/SIMD routes and baseline unknowns map to Tasks1/2/6; canonical allocator4096/1024 boundary/invariant qualification to the separately assigned prerequisite, consume-only integration to2; strict slow/fast AC-run/ZRL bounds and conditional stack/storage ledger to2, framing/EXIF/privacy to3; full-frame orientation/scale/new output/FD budgets plus actual guard-site branch matrix to4; fixed deadline/actual-stop and corrected close/output protocol to5; reproducible source/license/fault evidence to1/6. Every future file has one role, signatures agree with the unmounted operation seam, and fixed budgets are shared rather than enlarged. The task's current deliverables remain only this plan and its audit report. No implementation, fixture generation, build, tests, old experiment rerun or activation was performed.
+Coverage: first-init/backend/pool/virtual/error/I/O/SIMD routes and project storage audit and explicit platform trust map to Tasks1/2/6; canonical allocator4096/1024 boundary/invariant qualification to the separately assigned prerequisite, consume-only integration to2; strict slow/fast AC-run/ZRL bounds and conditional stack/storage ledger to2, framing/EXIF/privacy to3; full-frame orientation/scale/new output/FD budgets plus actual guard-site branch matrix to4; fixed deadline/actual-stop and corrected close/output protocol to5; reproducible source/license/fault evidence to1/6. Every future file has one role, signatures agree with the unmounted operation seam, and fixed budgets are shared rather than enlarged. The task's current deliverables remain only this plan and its audit report. No implementation, fixture generation, build, tests, old experiment rerun or activation was performed.

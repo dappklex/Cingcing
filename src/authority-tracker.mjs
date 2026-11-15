@@ -157,3 +157,24 @@ export function assertAuthorityTrackerProofCurrent(input) {
   )
     throw changed();
 }
+
+// INTERNAL health of this exact issued tracker only, not project authority or
+// dispatch permission. Ordinary proof revocation does not imply observer failure.
+export function assertAuthorityTrackerHealthy(input) {
+  const unavailable = () => {
+    throw Object.assign(new Error("Authority tracker unavailable"), {
+      code: "AUTHORITY_TRACKER_UNAVAILABLE",
+    });
+  };
+  if (
+    !input ||
+    types.isProxy(input) ||
+    Object.getPrototypeOf(input) !== Object.prototype ||
+    Reflect.ownKeys(input).length !== 1
+  )
+    return unavailable();
+  const field = Object.getOwnPropertyDescriptor(input, "tracker");
+  if (!field || !Object.hasOwn(field, "value")) return unavailable();
+  const state = trackers.get(field.value);
+  if (!state || state.closed || state.broken) return unavailable();
+}

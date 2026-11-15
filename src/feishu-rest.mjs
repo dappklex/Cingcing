@@ -322,6 +322,29 @@ function payloadJson(value) {
   }
 }
 
+// INTERNAL identity evidence only, never an I/O permission. The exact closure
+// must itself have refused before entering its captured SDK call. No current
+// error code, elapsed deadline, wrapper outcome or caller assertion proves this.
+const dispatchEvidence = new WeakMap();
+export function assertFeishuRestPredispatchRefusal(input) {
+  const refuse = () => {
+    throw Object.assign(new Error("REST predispatch evidence unavailable"), {
+      code: "rest_predispatch_unproven",
+    });
+  };
+  if (
+    !input ||
+    types.isProxy(input) ||
+    Object.getPrototypeOf(input) !== Object.prototype ||
+    Reflect.ownKeys(input).length !== 1
+  )
+    return refuse();
+  const field = Object.getOwnPropertyDescriptor(input, "invoke");
+  if (!field || !Object.hasOwn(field, "value")) return refuse();
+  const state = dispatchEvidence.get(field.value);
+  if (!state || state.entered || !state.predispatchRefused) return refuse();
+}
+
 export class FeishuRestClient {
   #ownRequest;
   constructor({ appId, appSecret, sdk = defaultSdk, ownRequest }) {
@@ -364,7 +387,10 @@ export class FeishuRestClient {
     const observation = ownedPromise();
     state.observation = observation.promise;
     const invoke = () => {
-      if (!state.open) throw failure(operation, "TIMEOUT");
+      if (!state.open) {
+        if (!state.entered) state.predispatchRefused = true;
+        throw failure(operation, "TIMEOUT");
+      }
       if (state.entered) throw failure(operation);
       state.entered = true;
       let result;
@@ -403,6 +429,7 @@ export class FeishuRestClient {
       }
       return observation.promise;
     };
+    dispatchEvidence.set(invoke, state);
     try {
       const response = await bounded(
         operation,
