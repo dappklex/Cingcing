@@ -434,7 +434,7 @@ test("failed v2 to v3 migration rolls back DDL and user version", (t) => {
   const db = new DatabaseSync(file);
   t.after(() => db.close());
   db.exec(
-    "PRAGMA foreign_keys=OFF; DROP TABLE managed_dispatch_targets; DROP TABLE managed_dispatches; DROP TABLE managed_processes; DROP TABLE managed_workspace_reservations; DROP TABLE managed_launches; DROP TABLE managed_enrollments; DROP TABLE managed_enrollment_lifecycle; PRAGMA user_version=2; CREATE VIEW managed_dispatches AS SELECT 1;",
+    "PRAGMA foreign_keys=OFF; DROP TABLE managed_delivery_capacity; DROP TABLE managed_deliveries; DROP TABLE managed_send_targets; DROP TABLE managed_dispatch_targets; DROP TABLE managed_dispatches; DROP TABLE managed_processes; DROP TABLE managed_workspace_reservations; DROP TABLE managed_launches; DROP TABLE managed_enrollments; DROP TABLE managed_enrollment_lifecycle; PRAGMA user_version=2; CREATE VIEW managed_dispatches AS SELECT 1;",
   );
   assert.throws(() => new ConversationStore(file));
   assert.equal(db.prepare("PRAGMA user_version").get().user_version, 2);
@@ -454,7 +454,7 @@ test("failed v2 to v3 migration rolls back DDL and user version", (t) => {
   db.exec("DROP VIEW managed_dispatches");
   const reopened = new ConversationStore(file);
   reopened.close();
-  assert.equal(db.prepare("PRAGMA user_version").get().user_version, 4);
+  assert.equal(db.prepare("PRAGMA user_version").get().user_version, 5);
 });
 
 test("an unbound active owned session also prevents releasing its launch", (t) => {
@@ -643,14 +643,14 @@ test("v4 tombstone is durable, absorbing and visible to another connection witho
   );
 });
 
-test("v3 to v4 preserves immutable rows, rolls back failed migration and reopens v4", (t) => {
+test("v3 migration preserves immutable rows, rolls back failure and reopens current schema", (t) => {
   const f = fixture(t),
     e = f.ctl.enroll(f.enrollment);
   f.ctl.admit(input(e.enrollmentId));
   const rows = f.sql.prepare("SELECT * FROM managed_enrollments").all(),
     dispatches = f.sql.prepare("SELECT * FROM managed_dispatches").all();
   f.sql.exec(
-    "DROP TABLE IF EXISTS managed_enrollment_lifecycle; PRAGMA user_version=3; CREATE VIEW managed_enrollment_lifecycle AS SELECT 1",
+    "DROP TABLE managed_delivery_capacity; DROP TABLE managed_deliveries; DROP TABLE managed_send_targets; DROP TABLE IF EXISTS managed_enrollment_lifecycle; PRAGMA user_version=3; CREATE VIEW managed_enrollment_lifecycle AS SELECT 1",
   );
   assert.throws(() => new ConversationStore(f.file));
   assert.equal(f.sql.prepare("PRAGMA user_version").get().user_version, 3);
@@ -661,7 +661,7 @@ test("v3 to v4 preserves immutable rows, rolls back failed migration and reopens
   f.sql.exec("DROP VIEW managed_enrollment_lifecycle");
   const migrated = new ConversationStore(f.file);
   migrated.close();
-  assert.equal(f.sql.prepare("PRAGMA user_version").get().user_version, 4);
+  assert.equal(f.sql.prepare("PRAGMA user_version").get().user_version, 5);
   assert.deepEqual(
     f.sql.prepare("SELECT * FROM managed_dispatches").all(),
     dispatches,
@@ -670,7 +670,7 @@ test("v3 to v4 preserves immutable rows, rolls back failed migration and reopens
   reopened.close();
   f.sql.exec("PRAGMA user_version=99");
   assert.throws(() => new ConversationStore(f.file), /Unsupported/);
-  f.sql.exec("PRAGMA user_version=4");
+  f.sql.exec("PRAGMA user_version=5");
 });
 
 test("dispatch audit exposes its persisted local turn without adopting unrelated tasks", (t) => {
