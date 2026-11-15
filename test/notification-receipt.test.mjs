@@ -86,7 +86,7 @@ function sent(s, projectId, n) {
       sentAt: now,
     });
 }
-test("SEND queued receipt explains shared budget using latest snapshot without persisting diagnostics", async (t) => {
+test("SEND no longer queues under exhausted shared budget compatibility metadata", async (t) => {
   const f = await fixture(t);
   await f.store.transact((s) => {
     sent(s, "other-a", 5);
@@ -96,12 +96,9 @@ test("SEND queued receipt explains shared budget using latest snapshot without p
     action: "send",
     text: "Synthetic progress",
   });
-  assert.equal(result.status, "queued");
-  assert.deepEqual(result.queue, {
-    reason: "daily_budget",
-    nextPolicyEligibleAt: Date.parse("2026-11-16T00:00:00Z"),
-  });
-  assert.equal(f.calls.length, 0);
+  assert.equal(result.status, "sent");
+  assert.equal(result.queue, undefined);
+  assert.equal(f.calls.length, 1);
   assert.equal(result.purpose, "progress");
   assert.equal(result.replyTo, undefined);
   assert.equal(
@@ -109,7 +106,7 @@ test("SEND queued receipt explains shared budget using latest snapshot without p
     undefined,
   );
 });
-test("SEND own24 budget remains independent of the shared10 bucket", async (t) => {
+test("SEND no longer queues under exhausted own24 compatibility metadata", async (t) => {
   const f = await fixture(t);
   await f.store.transact((s) => {
     s.projects[0].progressDailyBudget = 24;
@@ -120,9 +117,9 @@ test("SEND own24 budget remains independent of the shared10 bucket", async (t) =
     action: "send",
     text: "Own-budget progress",
   });
-  assert.equal(result.status, "queued");
-  assert.equal(result.queue.reason, "daily_budget");
-  assert.equal(f.calls.length, 0);
+  assert.equal(result.status, "sent");
+  assert.equal(result.queue, undefined);
+  assert.equal(f.calls.length, 1);
 });
 test("SEND readiness reasons never promise a future connection or expose the raw transport", async (t) => {
   const f = await fixture(t);
@@ -181,6 +178,7 @@ test("SEND cannot forecast policy time for a source group revoked while its acti
   const f = await fixture(t);
   await f.store.transact((s) => {
     s.projects[0].allowedChatIds = ["synthetic-group"];
+    s.settings.dndUntil = Date.parse("2026-11-15T15:00:00Z");
     sent(s, "p", 10);
   });
   let release, entered;
@@ -214,7 +212,10 @@ test("SEND cannot forecast policy time for a source group revoked while its acti
 for (const field of ["ownerId", "appId"])
   test(`SEND reports unknown source after ${field} changes during its persistence await`, async (t) => {
     const f = await fixture(t);
-    await f.store.transact((s) => sent(s, "p", 10));
+    await f.store.transact((s) => {
+      sent(s, "p", 10);
+      s.settings.dndUntil = Date.parse("2026-11-15T15:00:00Z");
+    });
     let release, entered;
     const held = new Promise((r) => {
         release = r;
@@ -244,7 +245,10 @@ for (const field of ["ownerId", "appId"])
   });
 test("SEND unknown final policy clock never invents an eligibility timestamp", async (t) => {
   const f = await fixture(t);
-  await f.store.transact((s) => sent(s, "p", 10));
+  await f.store.transact((s) => {
+    sent(s, "p", 10);
+    s.settings.dndUntil = Date.parse("2026-11-15T15:00:00Z");
+  });
   const flush = f.runtime.flush.bind(f.runtime);
   f.runtime.flush = async (...args) => {
     await flush(...args);
@@ -347,7 +351,10 @@ async function cli(file, input) {
 }
 test("actual CLI output retains queued policy metadata and exact sent/uncertain statuses", async (t) => {
   const f = await fixture(t);
-  await f.store.transact((s) => sent(s, "p", 10));
+  await f.store.transact((s) => {
+    sent(s, "p", 10);
+    s.settings.dndUntil = Date.parse("2026-11-15T15:00:00Z");
+  });
   const queued = await f.runtime.agentAction("p", {
     action: "send",
     text: "CLI synthetic progress",
@@ -395,7 +402,7 @@ test("actual CLI output retains queued policy metadata and exact sent/uncertain 
   );
   assert.equal(a.status, "queued");
   assert.deepEqual(a.queue, {
-    reason: "daily_budget",
+    reason: "dnd",
     nextPolicyEligibleAt: Date.parse("2026-11-16T00:00:00Z"),
   });
   for (const status of ["sent", "uncertain"]) {

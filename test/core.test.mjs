@@ -66,7 +66,7 @@ test("explicit report deadline wakes independently from the later check deadline
   assert.equal(nextFollowUps(s, now).length, 0);
   assert.throws(() => createProject({ ...project(), nextReportAt: -1 }, now));
 });
-test("explicit project progress budgets isolate hourly reporting without bypassing quiet or DND", () => {
+test("legacy project progress budgets are inert without bypassing quiet or DND", () => {
   const s = state(),
     p = s.projects[0];
   p.progressDailyBudget = 2;
@@ -82,7 +82,7 @@ test("explicit project progress budgets isolate hourly reporting without bypassi
   s.messages.push(sent("other"));
   assert.equal(canNotify(s, p, "normal", now), true);
   s.messages.push(sent(p.id), sent(p.id));
-  assert.equal(canNotify(s, p, "normal", now), false);
+  assert.equal(canNotify(s, p, "normal", now), true);
   s.messages = s.messages.filter((m) => m.projectId !== p.id);
   s.settings.dndUntil = now + 1;
   assert.equal(canNotify(s, p, "normal", now), false);
@@ -99,7 +99,7 @@ test("explicit project progress budgets isolate hourly reporting without bypassi
   p.status = "paused";
   assert.equal(canNotify(s, p, "normal", now), false);
 });
-test("separately budgeted projects do not consume the unchanged shared budget", () => {
+test("legacy shared and project budgets do not restrict notifications", () => {
   const s = state(),
     p = s.projects[0];
   s.projects.push(
@@ -119,7 +119,7 @@ test("separately budgeted projects do not consume the unchanged shared budget", 
     status: "sent",
     sentAt: now,
   });
-  assert.equal(canNotify(s, p, "normal", now), false);
+  assert.equal(canNotify(s, p, "normal", now), true);
   for (const value of [0, 97, 1.5, true, "24", NaN])
     assert.throws(() =>
       createProject({ ...project(), progressDailyBudget: value }, now),
@@ -219,7 +219,7 @@ test("follow-ups merge overdue checks and suppress inactive or snoozed projects"
   due[0].name = "mutated";
   assert.deepEqual(s, before);
 });
-test("notifications honor DND, budget, urgency and inactive status", () => {
+test("notifications honor DND, urgency and inactive status with inert budget metadata", () => {
   const s = state(),
     p = s.projects[0];
   s.settings = { dndUntil: now + 1, dailyBudget: 1 };
@@ -233,7 +233,7 @@ test("notifications honor DND, budget, urgency and inactive status", () => {
     urgency: "normal",
     createdAt: now,
   });
-  assert.equal(canNotify(s, p, "normal", now), false);
+  assert.equal(canNotify(s, p, "normal", now), true);
   p.status = "archived";
   assert.equal(canNotify(s, p, "urgent", now), false);
 });
@@ -435,7 +435,7 @@ test("native multi-question body keeps full numbered options beside each compact
   ]);
   assert.deepEqual(decision, before);
 });
-test("quiet hours and daily budgets follow configured timezone across UTC midnight", () => {
+test("quiet hours follow configured timezone while daily budgets remain inert across UTC midnight", () => {
   const s = state(),
     p = s.projects[0];
   s.settings = {
@@ -459,7 +459,7 @@ test("quiet hours and daily budgets follow configured timezone across UTC midnig
   });
   assert.equal(
     canNotify(s, p, "normal", Date.parse("2026-11-09T00:00:00Z")),
-    false,
+    true,
   );
 });
 test("store rejects malformed policy overrides rather than persisting unusable schedules", async () => {
@@ -477,7 +477,7 @@ test("store rejects malformed policy overrides rather than persisting unusable s
     await rm(dir, { recursive: true, force: true });
   }
 });
-test("budget counts actual send day rather than queued creation day", () => {
+test("legacy quota metadata ignores both actual send day and queued creation day", () => {
   const s = state();
   s.settings = { dailyBudget: 1, timezone: "UTC" };
   s.messages.push({
@@ -486,7 +486,7 @@ test("budget counts actual send day rather than queued creation day", () => {
     createdAt: now - 864e5,
     sentAt: now,
   });
-  assert.equal(canNotify(s, s.projects[0], "normal", now), false);
+  assert.equal(canNotify(s, s.projects[0], "normal", now), true);
   s.messages[0].createdAt = now;
   s.messages[0].sentAt = now - 864e5;
   assert.equal(canNotify(s, s.projects[0], "normal", now), true);

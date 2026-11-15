@@ -741,7 +741,7 @@ function nextFollowUps(state, now = Date.now()) {
 // read-only explanation/forecast. Neither output proves source authority or
 // transport readiness, and a future opening does not schedule a delivery.
 function notificationPolicy(state, project, urgency, purpose) {
-  let settings, formatter, counts;
+  let settings, formatter;
   const config = () => (settings ??= state.settings ?? {});
   const day = (p) => `${p.year}-${p.month}-${p.day}`;
   const parts = (value) => {
@@ -781,45 +781,20 @@ function notificationPolicy(state, project, urgency, purpose) {
       )
         return { eligible: false, reason: "quiet_hours" };
     }
-    const ownBudget = project.progressDailyBudget !== undefined;
-    if (!counts) {
-      counts = new Map();
-      const separate = new Set(
-        state.projects
-          .filter((p) => p.progressDailyBudget !== undefined)
-          .map((p) => p.id),
-      );
-      for (const m of state.messages) {
-        if (
-          m.direction !== "outbound" ||
-          m.status !== "sent" ||
-          m.urgency === "urgent" ||
-          ["reply", "decision", "introduction"].includes(m.purpose ?? m.kind) ||
-          (ownBudget
-            ? m.projectId !== project.id
-            : separate.has(m.projectId)) ||
-          !Number.isFinite(m.sentAt ?? m.createdAt)
-        )
-          continue;
-        const key = day(parts(m.sentAt ?? m.createdAt));
-        counts.set(key, (counts.get(key) ?? 0) + 1);
-      }
-    }
-    const eligible =
-      (counts.get(day(local)) ?? 0) <
-      (ownBudget ? project.progressDailyBudget : (config().dailyBudget ?? 10));
-    return { eligible, reason: eligible ? "eligible" : "daily_budget" };
+    // Legacy dailyBudget/progressDailyBudget remain compatibility metadata;
+    // no daily progress count is enforced or read.
+    return { eligible: true, reason: "eligible" };
   };
-  // Find a real Intl local hour/day boundary, not now+24h or a guessed UTC
+  // Find a real Intl local hour boundary, not now+24h or a guessed UTC
   // offset. Search is finite; unusual/unknown timing yields null, never a
   // fabricated deadline. No state mutation, timers or send side effects.
-  const nextBoundary = (now, dateOnly, ceiling) => {
+  const nextBoundary = (now, ceiling) => {
     const key = (value) => {
       const p = parts(value);
-      return `${day(p)}${dateOnly ? "" : `:${p.hour}`}`;
+      return `${day(p)}:${p.hour}`;
     };
     const original = key(now);
-    const limit = Math.min(ceiling, now + (dateOnly ? 30 : 3) * 3_600_000);
+    const limit = Math.min(ceiling, now + 3 * 3_600_000);
     let low = now;
     for (
       let high = Math.min(now + 60_000, limit);
@@ -853,15 +828,8 @@ function notificationPolicy(state, project, urgency, purpose) {
         if (!Number.isFinite(decision.until) || decision.until <= candidate)
           return null;
         candidate = decision.until;
-      } else if (
-        decision.reason === "quiet_hours" ||
-        decision.reason === "daily_budget"
-      ) {
-        candidate = nextBoundary(
-          candidate,
-          decision.reason === "daily_budget",
-          ceiling,
-        );
+      } else if (decision.reason === "quiet_hours") {
+        candidate = nextBoundary(candidate, ceiling);
         if (candidate === null) return null;
       } else return null;
       if (candidate > ceiling) return null;
