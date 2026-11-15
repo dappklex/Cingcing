@@ -1,4 +1,6 @@
 import test from "node:test";
+import * as processModule from "../src/context-process.mjs";
+import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import {
   AUTHORITY_CHANNEL,
@@ -80,14 +82,15 @@ async function fixture(t, options = {}) {
   });
   const realFork = childProcess.fork;
   let child;
-  t.mock.method(childProcess, "fork", (path, args, options) => {
-    assert.equal(
-      path,
-      fileURLToPath(new URL("../src/context-worker.mjs", import.meta.url)),
-    );
-    child = realFork(fixturePath, args, options);
-    return child;
-  });
+  if (!options.realWorker)
+    t.mock.method(childProcess, "fork", (path, args, options) => {
+      assert.equal(
+        path,
+        fileURLToPath(new URL("../src/context-worker.mjs", import.meta.url)),
+      );
+      child = realFork(fixturePath, args, options);
+      return child;
+    });
   syncBuiltinESMExports();
   service = await startContextProcess({
     databasePath: join(f.base, "synthetic.sqlite"),
@@ -971,20 +974,68 @@ for (const mutation of ["value mutation", "accessor replacement"])
     },
   );
 
-test('A3 passive attachment association requires exact relay Owner/domain and immutable profile/workspace', async t => {
+test("A3 passive attachment association requires exact relay Owner/domain and immutable profile/workspace", async (t) => {
   const f = await fixture(t);
-  const attachment = await f.relay.attach({approvalProof:f.proof, authorizationVersion:3});
-  const input = {relay:f.relay,attachment,owner:f.owner,domain:f.domain,profile:f.profiles.get('profile'),profileId:'profile',profileRevision:1,contractVersion:'contract-v1',costApprovalId:'cost-local-ref',workspaceRealpath:f.workspace};
-  let callbacks=0; f.setVerify(()=>{callbacks++;});
-  assert.equal(relayModule.assertManagedAuthorityAttachmentAssociation(input),undefined);
-  assert.equal(callbacks,0);
-  for(const patch of [{relay:{...f.relay}},{attachment:{}},{owner:{}},{domain:{}},{profile:{...input.profile}},{profileId:'foreign'},{profileRevision:2},{workspaceRealpath:f.base}])
-    assert.throws(()=>relayModule.assertManagedAuthorityAttachmentAssociation({...input,...patch}),e=>e.code==='AUTHORITY_CHANGED');
-  const getter={...input}; Object.defineProperty(getter,'owner',{get(){throw Error('must not run');},enumerable:true});
-  assert.throws(()=>relayModule.assertManagedAuthorityAttachmentAssociation(getter),e=>e.code==='AUTHORITY_CHANGED');
-  assert.equal(callbacks,0);
-  await f.relay.retire({attachment,reason:'operator_stop'});
-  assert.throws(()=>relayModule.assertManagedAuthorityAttachmentAssociation(input),e=>e.code==='AUTHORITY_CHANGED');
+  const attachment = await f.relay.attach({
+    approvalProof: f.proof,
+    authorizationVersion: 3,
+  });
+  const input = {
+    relay: f.relay,
+    attachment,
+    owner: f.owner,
+    domain: f.domain,
+    profile: f.profiles.get("profile"),
+    profileId: "profile",
+    profileRevision: 1,
+    contractVersion: "contract-v1",
+    costApprovalId: "cost-local-ref",
+    workspaceRealpath: f.workspace,
+  };
+  let callbacks = 0;
+  f.setVerify(() => {
+    callbacks++;
+  });
+  assert.equal(
+    relayModule.assertManagedAuthorityAttachmentAssociation(input),
+    undefined,
+  );
+  assert.equal(callbacks, 0);
+  for (const patch of [
+    { relay: { ...f.relay } },
+    { attachment: {} },
+    { owner: {} },
+    { domain: {} },
+    { profile: { ...input.profile } },
+    { profileId: "foreign" },
+    { profileRevision: 2 },
+    { workspaceRealpath: f.base },
+  ])
+    assert.throws(
+      () =>
+        relayModule.assertManagedAuthorityAttachmentAssociation({
+          ...input,
+          ...patch,
+        }),
+      (e) => e.code === "AUTHORITY_CHANGED",
+    );
+  const getter = { ...input };
+  Object.defineProperty(getter, "owner", {
+    get() {
+      throw Error("must not run");
+    },
+    enumerable: true,
+  });
+  assert.throws(
+    () => relayModule.assertManagedAuthorityAttachmentAssociation(getter),
+    (e) => e.code === "AUTHORITY_CHANGED",
+  );
+  assert.equal(callbacks, 0);
+  await f.relay.retire({ attachment, reason: "operator_stop" });
+  assert.throws(
+    () => relayModule.assertManagedAuthorityAttachmentAssociation(input),
+    (e) => e.code === "AUTHORITY_CHANGED",
+  );
 });
 
 // B private association producer only; synthetic local metadata/owned fixture
@@ -1263,4 +1314,353 @@ test("B attachment claim observes synchronous retirement callback before returni
     () => f.relay.assertCurrent(attachment),
     (e) => e.code === "AUTHORITY_CHANGED",
   );
+});
+
+function forkActivation(f, check = () => {}) {
+  const port = processModule.claimContextManagedRouteService(f.service);
+  return {
+    port,
+    open: async () => {
+      const attachment = await f.relay.attach({
+        approvalProof: f.proof,
+        authorizationVersion: 3,
+      });
+      return port.inspect(
+        { relay: f.relay, attachment, activationId: "activation" },
+        check,
+      );
+    },
+  };
+}
+test("B fork producer claims only actual factory service and actual original attachment association", async (t) => {
+  const f = await fixture(t);
+  assert.equal(
+    typeof processModule.claimContextManagedRouteService,
+    "function",
+  );
+  const { port, open } = forkActivation(f),
+    packet = await open();
+  assert.ok(Object.isFrozen(port));
+  assert.ok(Object.isFrozen(packet));
+  assert.ok(Object.isFrozen(packet.association));
+  assert.throws(
+    () => processModule.claimContextManagedRouteService({ ...f.service }),
+    (e) => e.code === "context_control_failed",
+  );
+  const result = await packet.decision;
+  assert.equal(result.snapshot.counts.messages, 0);
+  assert.deepEqual(await packet.completion, result);
+  assert.throws(
+    () => port.enrollFresh({ ...packet.association }),
+    (e) => e.code === "activation_unconfirmed",
+  );
+  await assert.rejects(f.service.control("managedRouteInspect", {}));
+});
+test("B fork producer real default worker keeps auth unavailable despite valid local fixture attachment", async (t) => {
+  const f = await fixture(t, { realWorker: true }),
+    attachment = await f.relay.attach({
+      approvalProof: f.proof,
+      authorizationVersion: 3,
+    });
+  await f.service.control("registerAgent", {
+    projectId: "p",
+    agentId: "owner",
+  });
+  await f.service.control("registerChannel", {
+    ...f.record.scope,
+    kind: "private",
+    mainAgentId: "owner",
+  });
+  const port = processModule.claimContextManagedRouteService(f.service),
+    p = port.inspect(
+      { relay: f.relay, attachment, activationId: "activation" },
+      () => {},
+    );
+  await p.decision;
+  const enrollment = port.enrollFresh(p.association);
+  await assert.rejects(
+    enrollment.decision,
+    (e) => e.code === "policy_unavailable",
+  );
+  await assert.rejects(
+    enrollment.completion,
+    (e) => e.code === "policy_unavailable",
+  );
+  const sql = new DatabaseSync(join(f.base, "synthetic.sqlite"));
+  t.after(() => sql.close());
+  assert.equal(
+    sql.prepare("SELECT count(*) n FROM managed_enrollments").get().n,
+    0,
+  );
+});
+test("B fork producer rejects foreign owned service association before any private source invocation", async (t) => {
+  const f = await fixture(t),
+    other = await fixture(t),
+    attachment = await f.relay.attach({
+      approvalProof: f.proof,
+      authorizationVersion: 3,
+    });
+  const port = processModule.claimContextManagedRouteService(other.service),
+    packet = port.inspect(
+      { relay: f.relay, attachment, activationId: "activation" },
+      () => {},
+    );
+  await assert.rejects(
+    packet.decision,
+    (e) => e.code === "authorization_changed",
+  );
+  await assert.rejects(
+    packet.completion,
+    (e) => e.code === "authorization_changed",
+  );
+  assert.equal((await f.command("snapshot")).submits, 0);
+  assert.equal((await other.command("snapshot")).submits, 0);
+});
+test("B fork producer late actual receipt is retained as fact but cannot enable final enrollment", async (t) => {
+  const f = await fixture(t);
+  await f.command("holdRoute");
+  const { port, open } = forkActivation(f),
+    packet = await open();
+  await waitFor(f, (s) => s.routeQueued === 1);
+  const actualNow = performance.now.bind(performance);
+  t.mock.method(performance, "now", () => actualNow() + 5001);
+  await f.command("releaseRoute");
+  await assert.rejects(packet.decision, (e) => e.outcome === "outcome_unknown");
+  t.mock.restoreAll();
+  assert.equal((await packet.completion).snapshot.counts.messages, 0);
+  assert.throws(
+    () => port.enrollFresh(packet.association),
+    (e) => e.code === "activation_unconfirmed",
+  );
+  assert.equal((await f.command("snapshot")).submits, 0);
+});
+test("B fork producer foreign malformed and stale replies cannot settle original packet before exact reply", async (t) => {
+  const f = await fixture(t);
+  await f.command("holdRoute");
+  const { open } = forkActivation(f),
+    packet = await open();
+  await waitFor(f, (s) => s.routeQueued === 1);
+  let settled = false;
+  packet.completion.then(
+    () => {
+      settled = true;
+    },
+    () => {
+      settled = true;
+    },
+  );
+  await f.command("badRoute");
+  assert.equal(settled, false);
+  await f.command("releaseRoute");
+  assert.equal((await packet.decision).snapshot.counts.messages, 0);
+  assert.equal(settled, true);
+});
+test("B fork producer two source packets share one actual fixture thread and never resend duplicates or conflicts", async (t) => {
+  const f = await fixture(t),
+    { port, open } = forkActivation(f),
+    packet = await open();
+  await packet.decision;
+  await port.enrollFresh(packet.association).decision;
+  const source = {
+      sourceKey: "source-one",
+      body: " first exact ",
+      references: [],
+    },
+    one = port.dispatchPilot(packet.association, source, () => {});
+  await one.decision;
+  await waitFor(f, (s) => s.submits === 1);
+  await f.command("complete");
+  assert.equal(
+    port.dispatchPilot(packet.association, { ...source }, () => {}),
+    one,
+  );
+  assert.throws(
+    () =>
+      port.dispatchPilot(
+        packet.association,
+        { ...source, body: "conflict" },
+        () => {},
+      ),
+    (e) => e.code === "admission_conflict",
+  );
+  const two = port.dispatchPilot(
+    packet.association,
+    { sourceKey: "source-two", body: " second exact ", references: [] },
+    () => {},
+  );
+  await two.decision;
+  await waitFor(f, (s) => s.submits === 2);
+  await f.command("complete");
+  assert.throws(
+    () =>
+      port.dispatchPilot(
+        packet.association,
+        { sourceKey: "third", body: "third", references: [] },
+        () => {},
+      ),
+    (e) => e.code === "dispatch_budget",
+  );
+  const sql = new DatabaseSync(join(f.base, "synthetic.sqlite"));
+  t.after(() => sql.close());
+  assert.equal(
+    sql.prepare("SELECT count(*) n FROM managed_dispatches").get().n,
+    2,
+  );
+  assert.equal(
+    sql
+      .prepare("SELECT count(*) n FROM managed_receipts WHERE kind='contract'")
+      .get().n,
+    1,
+  );
+  assert.equal(
+    sql.prepare("SELECT count(*) n FROM managed_results").get().n,
+    2,
+  );
+  assert.equal((await f.command("snapshot")).opens, 1);
+});
+test("B fork producer refuses missing per-source check before any new canonical invocation", async (t) => {
+  const f = await fixture(t),
+    { port, open } = forkActivation(f),
+    packet = await open();
+  await packet.decision;
+  await port.enrollFresh(packet.association).decision;
+  assert.throws(
+    () =>
+      port.dispatchPilot(packet.association, {
+        sourceKey: "unchecked",
+        body: "unchecked",
+        references: [],
+      }),
+    (e) => e.code === "activation_unconfirmed",
+  );
+  const sql = new DatabaseSync(join(f.base, "synthetic.sqlite"));
+  t.after(() => sql.close());
+  assert.equal(sql.prepare("SELECT count(*) n FROM messages").get().n, 0);
+});
+test("B fork producer shares immutable receipt facts between decision and completion observers", async (t) => {
+  const f = await fixture(t),
+    { open } = forkActivation(f),
+    packet = await open(),
+    fact = await packet.completion;
+  assert.ok(Object.isFrozen(fact));
+  assert.ok(Object.isFrozen(fact.snapshot.counts));
+  assert.throws(() => {
+    fact.snapshot.counts.messages = 99;
+  }, TypeError);
+  assert.equal((await packet.decision).snapshot.counts.messages, 0);
+});
+test("B fork producer original activation deadline cannot restart at final enrollment", async (t) => {
+  const f = await fixture(t),
+    { port, open } = forkActivation(f),
+    packet = await open();
+  await packet.decision;
+  const actualNow = performance.now.bind(performance);
+  t.mock.method(performance, "now", () => actualNow() + 5001);
+  assert.throws(
+    () => port.enrollFresh(packet.association),
+    (e) => e.code === "activation_unconfirmed",
+  );
+  t.mock.restoreAll();
+  assert.throws(
+    () => port.enrollFresh(packet.association),
+    (e) => e.code === "activation_unconfirmed",
+  );
+  const sql = new DatabaseSync(join(f.base, "synthetic.sqlite"));
+  t.after(() => sql.close());
+  assert.equal(
+    sql.prepare("SELECT count(*) n FROM managed_enrollments").get().n,
+    0,
+  );
+});
+test("B fork producer consumes rejected async source guard and cannot retry it with a new callback", async (t) => {
+  const f = await fixture(t),
+    { port, open } = forkActivation(f),
+    packet = await open();
+  await packet.decision;
+  await port.enrollFresh(packet.association).decision;
+  const unhandled = [],
+    listener = (e) => unhandled.push(e);
+  process.on("unhandledRejection", listener);
+  t.after(() => process.off("unhandledRejection", listener));
+  const source = { sourceKey: "async", body: "fixture", references: [] };
+  const sent = port.dispatchPilot(packet.association, source, () =>
+    Promise.reject(Error("PRIVATE_FIXTURE")),
+  );
+  await assert.rejects(
+    sent.decision,
+    (e) => e.code === "activation_unconfirmed",
+  );
+  await assert.rejects(
+    sent.completion,
+    (e) => e.code === "activation_unconfirmed",
+  );
+  await tick();
+  assert.deepEqual(unhandled, []);
+  assert.equal(
+    port.dispatchPilot(packet.association, source, () => {}),
+    sent,
+  );
+  const sql = new DatabaseSync(join(f.base, "synthetic.sqlite"));
+  t.after(() => sql.close());
+  assert.equal(sql.prepare("SELECT count(*) n FROM messages").get().n, 0);
+});
+test("B fork producer source callback retirement fences captured post and retains only failed original packet", async (t) => {
+  const f = await fixture(t),
+    { port, open } = forkActivation(f),
+    packet = await open();
+  await packet.decision;
+  await port.enrollFresh(packet.association).decision;
+  let retiring;
+  const source = { sourceKey: "retired", body: "fixture", references: [] },
+    sent = port.dispatchPilot(packet.association, source, () => {
+      retiring = f.relay.retireApproval({
+        approvalId: "approval",
+        reason: "operator_stop",
+      });
+    });
+  await assert.rejects(
+    sent.decision,
+    (e) => e.code === "authorization_changed",
+  );
+  await assert.rejects(sent.completion, (e) => e.outcome === "not_submitted");
+  await retiring;
+  const sql = new DatabaseSync(join(f.base, "synthetic.sqlite"));
+  t.after(() => sql.close());
+  assert.equal(sql.prepare("SELECT count(*) n FROM messages").get().n, 0);
+  assert.equal(
+    port.dispatchPilot(packet.association, source, () => {}),
+    sent,
+  );
+});
+test("B fork producer captures source before callback mutations and reentrant duplicates share one packet", async (t) => {
+  const f = await fixture(t),
+    { port, open } = forkActivation(f),
+    packet = await open();
+  await packet.decision;
+  await port.enrollFresh(packet.association).decision;
+  const source = {
+    sourceKey: "capture",
+    body: " original source ",
+    references: [],
+  };
+  let nested,
+    armed = true;
+  const sent = port.dispatchPilot(packet.association, source, () => {
+    if (armed) {
+      armed = false;
+      nested = port.dispatchPilot(packet.association, { ...source }, () => {});
+      source.body = "foreign";
+      source.references.push({});
+    }
+  });
+  assert.equal(nested, sent);
+  await sent.decision;
+  await waitFor(f, (s) => s.submits === 1);
+  const sql = new DatabaseSync(join(f.base, "synthetic.sqlite"));
+  t.after(() => sql.close());
+  assert.equal(
+    sql.prepare("SELECT body FROM messages").get().body,
+    " original source ",
+  );
+  assert.equal(sql.prepare("SELECT count(*) n FROM messages").get().n, 1);
 });

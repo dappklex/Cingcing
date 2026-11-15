@@ -9,9 +9,14 @@ import {
   validateControl,
   controlError,
   AUTHORITY_CHANNEL,
+  MANAGED_ROUTE_CHANNEL,
+  validateManagedRouteFrame,
+  validateManagedRouteReply,
 } from "./context-protocol.mjs";
 let service, store, ownership, control, initializing, closing;
 let inflight = 0;
+let routeInflight = 0,
+  routeBytes = 0;
 const ids = new Set();
 const bootId = randomUUID();
 function close() {
@@ -66,6 +71,55 @@ process.on("disconnect", () => {
     .finally(() => process.exit(0));
 });
 process.on("message", (message) => {
+  if (message?.channel === MANAGED_ROUTE_CHANNEL) {
+    // Fixed original-fork port, separate from generic/model control actions.
+    try {
+      validateManagedRouteFrame(message);
+    } catch {
+      return;
+    }
+    const frame = JSON.parse(JSON.stringify(message)),
+      bytes = Buffer.byteLength(JSON.stringify(frame));
+    const head = {
+      channel: MANAGED_ROUTE_CHANNEL,
+      version: 1,
+      bootId,
+      nonce: frame.nonce,
+      action: frame.action,
+      activationId: frame.activationId,
+      attachmentId: frame.attachmentId,
+    };
+    const reply = (value) => {
+      const packet = { ...head, ...value };
+      validateManagedRouteReply(packet);
+      if (process.connected) process.send(packet, () => {});
+    };
+    if (routeInflight >= 128 || routeBytes + bytes > 2 * 1024 * 1024) {
+      try {
+        reply({
+          error: publicControlError(controlError("activation_unconfirmed")),
+        });
+      } catch {}
+      return;
+    }
+    routeInflight++;
+    routeBytes += bytes;
+    void (async () => {
+      try {
+        if (initializing) await initializing;
+        if (!control || closing) throw controlError();
+        reply({ result: await control.managedRouteFrame(frame) });
+      } catch (e) {
+        try {
+          reply({ error: publicControlError(e) });
+        } catch {}
+      } finally {
+        routeInflight--;
+        routeBytes -= bytes;
+      }
+    })();
+    return;
+  }
   if (message?.channel === AUTHORITY_CHANNEL) {
     // Synchronous retirement bypasses the managed/model control queue.
     try {
