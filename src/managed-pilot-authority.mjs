@@ -171,10 +171,18 @@ export function createManagedPilotAuthority(options){
     for(const e of stale)notify(e,'authority_changed');
   };
   try{unsubscribe=apply(subscribeCommitted,store,[observe]);}catch{fail('PILOT_ASSOCIATION_UNAVAILABLE');}
-  Object.freeze(producer);producers.set(producer,{assert:producer.assertCurrent});return producer;
+  Object.freeze(producer);producers.set(producer,{assert:producer.assertCurrent,store,tracker,owner,domain});return producer;
 }
 // INTERNAL genuine local producer/proof association, never a live I/O permit.
 export function assertManagedPilotApprovalCurrent(input){
   if(!pilotShape(input,['producer','proof']))throw changed();
   const p=producers.get(input.producer);if(!p)throw changed();return p.assert(input.proof);
+}
+
+// INTERNAL reference association ONLY. No lifetime/current authority, public
+// method, Store read, caller getter, callback, I/O or new proof is involved.
+export function assertManagedPilotAuthorityAssociation(input){
+  if(!pilotShape(input,['producer','store','tracker','owner','domain']))throw changed();
+  const record=producers.get(input.producer);
+  if(!record || ['store','tracker','owner','domain'].some(k=>record[k]!==input[k]))throw changed();
 }
