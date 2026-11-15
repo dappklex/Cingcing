@@ -374,6 +374,7 @@ export function createManagedOutboundSender(input) {
           try {
             current(j);
           } catch {
+            j.knownNoDispatch = true; // This exact job will never enter invoke.
             disposition(j, "CONTEXT_CHANGED");
             handoff.reject(error("source_changed"));
             finish(j);
@@ -399,6 +400,7 @@ export function createManagedOutboundSender(input) {
           } catch (e) {
             try {
               assertFeishuRestPredispatchRefusal({ invoke });
+              j.knownNoDispatch = true; // Exact closure's positive non-entry proof.
               j.requestPending = false;
               disposition(j, "TIMEOUT");
               handoff.reject(error("not_dispatched"));
@@ -412,6 +414,7 @@ export function createManagedOutboundSender(input) {
         },
         () => {
           j.preparePending = false;
+          j.knownNoDispatch = true; // Rejected preparation cannot enter invoke.
           disposition(j, "CONTEXT_CHANGED");
           handoff.reject(error("source_changed"));
           finish(j);
@@ -488,6 +491,7 @@ export function createManagedOutboundSender(input) {
           }
           j.hasIntent = true;
         } catch {
+          j.knownNoDispatch = true; // Lost admission reply never enters sendText.
           try {
             const s = callStore("readStatus", { outboxId: j.outboxId });
             if (s.attemptId === j.attemptId) {
@@ -595,7 +599,9 @@ export function createManagedOutboundSender(input) {
               ? "source_unknown"
               : j.receipt
                 ? "sent"
-                : "not_sent",
+                : j.knownNoDispatch
+                  ? "not_sent"
+                  : "uncertain",
           outboxId: j.outboxId,
           attemptId: j.attemptId,
         });
