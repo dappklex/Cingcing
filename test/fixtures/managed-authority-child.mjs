@@ -9,6 +9,9 @@ import { createManagedProviderConfig } from "../../src/managed-provider-config.m
 import { buildCodexInput } from "../../src/codex-managed.mjs";
 import {
   AUTHORITY_CHANNEL,
+  MANAGED_ROUTE_CHANNEL,
+  validateManagedRouteFrame,
+  validateManagedRouteReply,
   publicControlError,
 } from "../../src/context-protocol.mjs";
 if (process.argv[2] === "provider") {
@@ -21,7 +24,9 @@ if (process.argv[2] === "provider") {
 } else {
   const bootId = randomUUID(),
     scope = { projectId: "p", channelId: "private:chat", agentId: "owner" };
-  let holdAck = false,
+  let holdRoute = false,
+    completeTurn,
+    holdAck = false,
     holdAttach = false,
     holdClose = false,
     closeRequested = false,
@@ -33,7 +38,8 @@ if (process.argv[2] === "provider") {
     control,
     store,
     providerChild;
-  const queued = [],
+  const routeQueued = [],
+    queued = [],
     active = new Set(),
     retired = new Set(),
     tokens = new Set(),
@@ -68,6 +74,23 @@ if (process.argv[2] === "provider") {
   };
   process.on("message", (m) => {
     if (m?.fixtureId) {
+      if (m.op === "holdRoute") holdRoute = true;
+      if (m.op === "complete") completeTurn?.();
+      if (m.op === "releaseRoute") {
+        holdRoute = false;
+        for (const r of routeQueued.splice(0)) post(r);
+      }
+      if (m.op === "badRoute")
+        for (const r of routeQueued)
+          for (const patch of [
+            { bootId: "foreign" },
+            { nonce: "foreign" },
+            { activationId: "foreign" },
+            { attachmentId: "foreign" },
+            { version: 2 },
+            { extra: "unknown" },
+          ])
+            post({ ...r, ...patch });
       if (m.op === "orphanClose") orphanClose = true;
       if (m.op === "holdAck") holdAck = true;
       if (m.op === "holdAttach") holdAttach = true;
@@ -94,6 +117,7 @@ if (process.argv[2] === "provider") {
       post({
         fixtureId: m.fixtureId,
         data: {
+          routeQueued: routeQueued.length,
           active: active.size,
           retired: retired.size,
           closeRequested,
@@ -111,6 +135,36 @@ if (process.argv[2] === "provider") {
         physicalRelease?.();
         if (closeRequested && !providerChild) finish();
       }
+      return;
+    }
+    if (m?.channel === MANAGED_ROUTE_CHANNEL) {
+      try {
+        validateManagedRouteFrame(m);
+      } catch {
+        return;
+      }
+      const head = {
+        channel: MANAGED_ROUTE_CHANNEL,
+        version: 1,
+        bootId,
+        nonce: m.nonce,
+        action: m.action,
+        activationId: m.activationId,
+        attachmentId: m.attachmentId,
+      };
+      const reply = (value) => {
+        const packet = { ...head, ...value };
+        validateManagedRouteReply(packet);
+        if (holdRoute) routeQueued.push(packet);
+        else post(packet);
+      };
+      void Promise.resolve()
+        .then(() => control.managedRouteFrame(m))
+        .then(
+          (result) => reply({ result }),
+          (e) => reply({ error: publicControlError(e) }),
+        )
+        .catch(() => {});
       return;
     }
     if (m?.channel === AUTHORITY_CHANNEL) {
@@ -214,9 +268,21 @@ if (process.argv[2] === "provider") {
                 listener?.({
                   status: "accepted",
                   threadId,
-                  turnId: "synthetic-actual-turn",
+                  turnId: "synthetic-actual-turn-" + submits,
                 });
-                return new Promise(() => {});
+                return new Promise((resolve) => {
+                  const turnId = "synthetic-actual-turn-" + submits;
+                  completeTurn = () => {
+                    const terminal = {
+                      status: "completed",
+                      threadId,
+                      turnId,
+                      text: "Synthetic fixed result",
+                    };
+                    listener?.(terminal);
+                    resolve(terminal);
+                  };
+                });
               },
               async close() {
                 if (holdClose)
