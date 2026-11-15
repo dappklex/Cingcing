@@ -269,13 +269,22 @@ export function createManagedAuthorityRelay(options) {
         reject = no;
       });
       own(opening);
-      if (!pilotShape(input, ["approvalProof"])) {
+      if (
+        !pilotShape(input, ["approvalProof", "authorizationVersion"]) ||
+        !Number.isSafeInteger(input.authorizationVersion) ||
+        input.authorizationVersion < 1
+      ) {
         reject(changed());
         return opening;
       }
       const previous = pendingProofs.get(input.approvalProof);
       if (previous) {
-        if (closed || previous.retired) reject(changed());
+        if (
+          closed ||
+          previous.retired ||
+          previous.authorizationVersion !== input.authorizationVersion
+        )
+          reject(changed());
         else {
           own(previous.opening);
           apply(then, previous.opening, [finish, reject]);
@@ -287,6 +296,7 @@ export function createManagedAuthorityRelay(options) {
       const e = {
         id: randomUUID(),
         approvalProof: input.approvalProof,
+        authorizationVersion: input.authorizationVersion,
         opening,
         retired: false,
       };
@@ -315,7 +325,10 @@ export function createManagedAuthorityRelay(options) {
           throw changed();
         if (records.has(projection.approvalId)) throw changed();
         e.binding = copyPilotData(
-          Object.fromEntries(bindingFields.map((k) => [k, projection[k]])),
+          {
+            ...Object.fromEntries(bindingFields.map((k) => [k, projection[k]])),
+            authorizationVersion: input.authorizationVersion,
+          },
           "AUTHORITY_CHANGED",
         );
         e.digest = createHash("sha256")

@@ -36,19 +36,26 @@ if (process.argv[2] === "provider") {
   const queued = [],
     active = new Set(),
     retired = new Set(),
-    tokens = new Set();
+    tokens = new Set(),
+    grantScopes = new Map(),
+    grantFences = new Map();
+  const scopeKey = (s) => JSON.stringify([s.projectId, s.channelId, s.agentId]);
   const service = {
     endpoint: "fixture-no-network",
-    grant() {
+    grant(s) {
+      if (grantFences.get(scopeKey(s))) throw Error("synthetic scope denied");
       const token = randomUUID();
       tokens.add(token);
+      grantScopes.set(token, { ...s });
       return token;
     },
     revoke(t) {
       tokens.delete(t);
+      grantScopes.delete(t);
     },
     revokeChannel() {
       tokens.clear();
+      grantScopes.clear();
     },
     async close() {},
   };
@@ -153,6 +160,25 @@ if (process.argv[2] === "provider") {
         store,
         service,
         authorityBoot: bootId,
+        scopeGrantBinding({ service: source, scope: s }) {
+          if (source !== service || grantFences.has(scopeKey(s)))
+            throw Error("synthetic producer mismatch");
+          const inventory = [...grantScopes]
+            .filter(([, g]) => scopeKey(g) === scopeKey(s))
+            .map(([token, scope]) => ({ token, scope }));
+          grantFences.set(scopeKey(s), false);
+          return {
+            inventory,
+            fence() {
+              grantFences.set(scopeKey(s), true);
+              for (const [token, g] of grantScopes)
+                if (scopeKey(g) === scopeKey(s)) {
+                  grantScopes.delete(token);
+                  tokens.delete(token);
+                }
+            },
+          };
+        },
         managedOptions: {
           providerConfig,
           policy: { check() {} },
