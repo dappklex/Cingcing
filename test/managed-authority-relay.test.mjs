@@ -970,3 +970,19 @@ for (const mutation of ["value mutation", "accessor replacement"])
       );
     },
   );
+
+test('A3 passive attachment association requires exact relay Owner/domain and immutable profile/workspace', async t => {
+  const f = await fixture(t);
+  const attachment = await f.relay.attach({approvalProof:f.proof, authorizationVersion:3});
+  const input = {relay:f.relay,attachment,owner:f.owner,domain:f.domain,profileId:'profile',profileRevision:1,contractVersion:'contract-v1',costApprovalId:'cost-local-ref',workspaceRealpath:f.workspace};
+  let callbacks=0; f.setVerify(()=>{callbacks++;});
+  assert.equal(relayModule.assertManagedAuthorityAttachmentAssociation(input),undefined);
+  assert.equal(callbacks,0);
+  for(const patch of [{relay:{...f.relay}},{attachment:{}},{owner:{}},{domain:{}},{profileId:'foreign'},{profileRevision:2},{workspaceRealpath:f.base}])
+    assert.throws(()=>relayModule.assertManagedAuthorityAttachmentAssociation({...input,...patch}),e=>e.code==='AUTHORITY_CHANGED');
+  const getter={...input}; Object.defineProperty(getter,'owner',{get(){throw Error('must not run');},enumerable:true});
+  assert.throws(()=>relayModule.assertManagedAuthorityAttachmentAssociation(getter),e=>e.code==='AUTHORITY_CHANGED');
+  assert.equal(callbacks,0);
+  await f.relay.retire({attachment,reason:'operator_stop'});
+  assert.throws(()=>relayModule.assertManagedAuthorityAttachmentAssociation(input),e=>e.code==='AUTHORITY_CHANGED');
+});
