@@ -360,6 +360,12 @@ if (!process.argv.includes("managed-sender-child")) {
     assert.equal((await sending).status, "uncertain");
     t.mock.timers.reset();
     assert.equal(
+      (await sender.retryPersistence({ outboxId: f.outbox.id })).status,
+      "uncertain",
+      "persisting timeout metadata cannot prove that the pending SDK did not send",
+    );
+    assert.equal(f.calls.length, 1);
+    assert.equal(
       f.outbound.readStatus({ outboxId: f.outbox.id }).state,
       "uncertain",
     );
@@ -559,6 +565,62 @@ if (!process.argv.includes("managed-sender-child")) {
       f.outbound.readStatus({ outboxId: f.outbox.id }).state,
       "sent",
     );
+  });
+  test("retry after proven local guard refusal remains not_sent without any SDK invocation", async (t) => {
+    const f = await fixture(t),
+      d = deferred();
+    f.controls.push(d);
+    f.prepareGate = d;
+    const sender = f.create();
+    f.sql.exec(
+      "CREATE TRIGGER fail_refusal BEFORE UPDATE ON managed_deliveries WHEN NEW.state='uncertain' BEGIN SELECT RAISE(ABORT,'PRIVATE_STORAGE');END",
+    );
+    const sending = sender.send({ outboxId: f.outbox.id });
+    await until(() => f.prepareCalls === 1);
+    f.current = false;
+    d.resolve();
+    assert.equal((await sending).status, "durability_unknown");
+    assert.equal(f.calls.length, 0);
+    f.sql.exec("DROP TRIGGER fail_refusal");
+    assert.equal(
+      (await sender.retryPersistence({ outboxId: f.outbox.id })).status,
+      "not_sent",
+    );
+    assert.equal(
+      f.outbound.readStatus({ outboxId: f.outbox.id }).state,
+      "uncertain",
+    );
+    assert.equal(f.calls.length, 0);
+  });
+  test("retry of rejected dispatched request metadata remains uncertain after storage recovers", async (t) => {
+    const f = await fixture(t),
+      sender = f.create();
+    f.sdkResult = () => Promise.reject(Error("PRIVATE_DISPATCHED_REJECTION"));
+    f.sql.exec(
+      "CREATE TRIGGER fail_uncertain BEFORE UPDATE ON managed_deliveries WHEN NEW.state='uncertain' BEGIN SELECT RAISE(ABORT,'PRIVATE_STORAGE');END",
+    );
+    const result = await sender.send({ outboxId: f.outbox.id });
+    assert.equal(result.status, "durability_unknown");
+    assert.equal(f.calls.length, 1);
+    assert.equal(
+      f.outbound.readStatus({ outboxId: f.outbox.id }).state,
+      "sending",
+    );
+    f.sql.exec("DROP TRIGGER fail_uncertain");
+    const retried = await sender.retryPersistence({ outboxId: f.outbox.id });
+    assert.equal(
+      retried.status,
+      "uncertain",
+      "a settled SDK rejection does not prove no remote effect",
+    );
+    assert.equal(
+      f.outbound.readStatus({ outboxId: f.outbox.id }).state,
+      "uncertain",
+    );
+    await assert.rejects(sender.send({ outboxId: f.outbox.id }), {
+      code: "sender_closed",
+    });
+    assert.equal(f.calls.length, 1);
   });
   for (const kind of [
     "missing",
