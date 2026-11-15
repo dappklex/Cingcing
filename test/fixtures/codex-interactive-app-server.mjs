@@ -132,6 +132,25 @@ for await (const line of createInterface({ input: process.stdin })) {
       origins: {},
       layers: null,
     };
+    const mcpMode =
+      /^mcp-(pre|post)-(enabled|disabled|null|array|string|number|empty)$/.exec(
+        mode,
+      );
+    if (mcpMode && (mcpMode[1] === "pre" || logged)) {
+      result.config.mcp_servers = {
+        enabled: {
+          foreign: { command: "/fake/never-executed", enabled: true },
+        },
+        disabled: {
+          foreign: { command: "/fake/never-executed", enabled: false },
+        },
+        null: null,
+        array: [],
+        string: "foreign",
+        number: 1,
+        empty: {},
+      }[mcpMode[2]];
+    }
     assertWire("response:config/read", result);
     reply(result);
   } else if (m.method === "configRequirements/read") {
