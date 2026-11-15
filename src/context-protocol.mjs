@@ -163,6 +163,7 @@ export function validateAuthorityFrame(input) {
     !own(b, [
       "approvalId",
       "approvalRevision",
+      "authorizationVersion",
       "scope",
       "actorId",
       "endpoint",
@@ -206,6 +207,8 @@ export function validateAuthorityFrame(input) {
       `${b.sourceAudience.chatType === "p2p" ? "private" : "group"}:${b.sourceAudience.externalChatId}` ||
     !Number.isSafeInteger(b.approvalRevision) ||
     b.approvalRevision < 1 ||
+    !Number.isSafeInteger(b.authorizationVersion) ||
+    b.authorizationVersion < 1 ||
     !Number.isSafeInteger(b.profileRevision) ||
     b.profileRevision < 1 ||
     !Number.isSafeInteger(b.bindingRevision) ||

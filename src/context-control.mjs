@@ -1,4 +1,6 @@
 // Private service construction only: dependencies are never accepted from IPC.
+import { types } from "node:util";
+import { bindContextServiceScope } from "./context-service.mjs";
 import { createHash } from "node:crypto";
 import { randomUUID } from "node:crypto";
 import { createManagedConversationExecutor } from "./managed-conversation-executor.mjs";
@@ -16,6 +18,7 @@ export function createContextControl({
   service,
   managedOptions = {},
   authorityBoot,
+  scopeGrantBinding = bindContextServiceScope,
 }) {
   const attachments = new Map(),
     stops = new Set();
@@ -32,9 +35,10 @@ export function createContextControl({
     const a = [...attachments.values()].find(
       (a) =>
         !a.retired &&
+        !a.admitting &&
         sameScope(a.binding.scope, input.scope) &&
         a.binding.approvalId === input.approvalId &&
-        a.binding.approvalRevision === input.authorizationVersion,
+        a.binding.authorizationVersion === input.authorizationVersion,
     );
     if (!a || closed) throw controlError("authorization_revoked");
     const b = a.binding;
@@ -58,29 +62,103 @@ export function createContextControl({
   const grants = new Map(),
     enrollments = new Map(),
     pendingEnrollments = new Set();
+  // Controller mapping is only for managed-session token revocation. The
+  // exact service producer owns ALL ordinary/raw/preexisting grant records.
+  function issueGrant(scope, options, managed = false) {
+    const attachment = authorityBoot
+      ? [...attachments.values()].find((a) => sameScope(a.binding.scope, scope))
+      : null;
+    if (
+      (managed && authorityBoot && !attachment) ||
+      (attachment && (attachment.retired || attachment.admitting || closed))
+    )
+      throw controlError("authorization_revoked");
+    const token = service.grant(scope, options);
+    if (managed) grants.set(token, Object.freeze({ ...scope }));
+    if (attachment && (attachment.retired || attachment.admitting || closed)) {
+      service.revoke(token);
+      grants.delete(token);
+      throw controlError("authorization_revoked");
+    }
+    return token;
+  }
   const contextService = {
     endpoint: service.endpoint,
     grant(scope, options) {
-      const attachment = authorityBoot
-        ? [...attachments.values()].find(
-            (a) => !a.retired && sameScope(a.binding.scope, scope),
-          )
-        : null;
-      if (authorityBoot && (!attachment || closed))
-        throw controlError("authorization_revoked");
-      const token = service.grant(scope, options);
-      grants.set(token, scope);
-      if (authorityBoot && (attachment.retired || closed)) {
-        contextService.revoke(token);
-        throw controlError("authorization_revoked");
-      }
-      return token;
+      return issueGrant(scope, options, true);
     },
     revoke(token) {
       service.revoke(token);
       grants.delete(token);
     },
   };
+  function bindGrantProducer(entry) {
+    const lease = scopeGrantBinding({ service, scope: entry.binding.scope });
+    const own = (v, keys) =>
+      v &&
+      !types.isProxy(v) &&
+      Object.getPrototypeOf(v) === Object.prototype &&
+      Reflect.ownKeys(v).length === keys.length &&
+      keys.every((k) => {
+        const d = Object.getOwnPropertyDescriptor(v, k);
+        return d && Object.hasOwn(d, "value") && d.enumerable;
+      });
+    if (
+      !own(lease, ["inventory", "fence"]) ||
+      typeof lease.fence !== "function"
+    )
+      throw controlError();
+    entry.fenceGrants = lease.fence;
+    const list = lease.inventory;
+    if (
+      !Array.isArray(list) ||
+      types.isProxy(list) ||
+      Object.getPrototypeOf(list) !== Array.prototype ||
+      list.length > 512 ||
+      Reflect.ownKeys(list).length !== list.length + 1
+    )
+      throw controlError();
+    const seen = new Set();
+    for (let i = 0; i < list.length; i++) {
+      const d = Object.getOwnPropertyDescriptor(list, String(i));
+      if (!d || !Object.hasOwn(d, "value") || !d.enumerable)
+        throw controlError();
+      const g = d.value;
+      if (
+        !own(g, ["token", "scope"]) ||
+        typeof g.token !== "string" ||
+        !g.token ||
+        g.token.length > 512 ||
+        seen.has(g.token)
+      )
+        throw controlError();
+      seen.add(g.token);
+      const s = g.scope;
+      if (
+        !s ||
+        types.isProxy(s) ||
+        Object.getPrototypeOf(s) !== Object.prototype ||
+        Reflect.ownKeys(s).some(
+          (k) =>
+            !["projectId", "channelId", "agentId", "canReadPeers"].includes(
+              k,
+            ) || !Object.hasOwn(Object.getOwnPropertyDescriptor(s, k), "value"),
+        ) ||
+        !["projectId", "channelId", "agentId"].every((k) =>
+          Object.hasOwn(s, k),
+        ) ||
+        (Object.hasOwn(s, "canReadPeers") &&
+          typeof s.canReadPeers !== "boolean") ||
+        !sameScope(s, entry.binding.scope)
+      )
+        throw controlError();
+    }
+  }
+  function fenceGrants(entry) {
+    if (!entry.fenceGrants) throw controlError();
+    if (Reflect.apply(entry.fenceGrants, undefined, []) !== undefined)
+      throw controlError();
+  }
   const unavailable = () => {
     throw controlError("policy_unavailable");
   };
@@ -124,6 +202,14 @@ export function createContextControl({
     (closing ??= (async () => {
       closed = true;
       let result, failure;
+      for (const entry of attachments.values()) {
+        entry.retired = true;
+        try {
+          if (entry.fenceGrants) fenceGrants(entry);
+        } catch {
+          failure = controlError("store_unavailable", "outcome_unknown");
+        }
+      }
       try {
         result = await controller.close();
       } catch {
@@ -148,7 +234,8 @@ export function createContextControl({
       let entry = attachments.get(frame.attachmentId),
         ok = false;
       if (frame.action === "attach") {
-        if (entry) ok = !entry.retired && entry.digest === digest;
+        if (entry)
+          ok = !entry.retired && !entry.admitting && entry.digest === digest;
         else if (
           attachments.size < 64 &&
           ![...attachments.values()].some(
@@ -163,13 +250,36 @@ export function createContextControl({
             binding: JSON.parse(JSON.stringify(frame.binding)),
             digest,
             retired: false,
+            admitting: true,
           };
           attachments.set(frame.attachmentId, entry);
-          ok = true;
+          try {
+            bindGrantProducer(entry);
+            if (
+              closed ||
+              entry.retired ||
+              attachments.get(frame.attachmentId) !== entry
+            )
+              throw controlError();
+            entry.admitting = false;
+            ok = true;
+          } catch {
+            entry.retired = true;
+            entry.admitting = false;
+            try {
+              fenceGrants(entry);
+            } catch {}
+          }
         }
       } else if (entry && entry.digest === digest) {
         entry.retired = true;
+        entry.admitting = false;
         ok = true;
+        try {
+          fenceGrants(entry);
+        } catch {
+          ok = false;
+        }
         for (const [token, scope] of grants)
           if (sameScope(scope, entry.binding.scope)) {
             try {
@@ -266,7 +376,7 @@ export function createContextControl({
         await stopScope(args, true);
         return null;
       }
-      if (action === "grant") return service.grant(args.scope, args.options);
+      if (action === "grant") return issueGrant(args.scope, args.options);
       if (action === "append") return store.append(args.scope, args.input);
       if (action === "registerAgent") return store.registerAgent(args);
       if (action === "registerChannel") return store.registerChannel(args);
