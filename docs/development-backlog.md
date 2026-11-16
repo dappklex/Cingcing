@@ -199,3 +199,5 @@
 - 验收：直接回复、普通进展、决策、免打扰、额度耗尽、插件重启和发送超时均有独立测试；恢复队列后逐条对账，已确认的逻辑交付最多发送一次。
 
 - 2026-11-15 用户明确取消普通进度每日条数限制。已基于线上0e9aaa8隔离构建/复审，仅将旧 Core 最后每日计数门禁改为 return true，部署 main SHA256 8ea398fc81f00f3037f65c623ceaf93f49302d6a168780017cab8c8bcb392d9e；context-worker保持05957d5a04ffb30962e8af2afaaedeaf926cc104fa9402704b9fc7755686329d，实际SQLite仍v4且cutover备份integrity ok。9,720对照为先前观测模块证据，取消额度补丁另有4/4旧baseline与6,480非配额等价；不混为同次测试。独立复审通过、manifest有效、已批准reload。切换前58条queued的首次核对为2sent/1sending/55queued，证明队列开始恢复，不表示全部送达。静默/暂停/独立检查汇报提醒周期及uncertain不重试规则保留，未部署开发树managed/v5/隔离模式。
+
+- 2026-11-16 已部署审查通过的b38085f完整包：9/9连接与ready，项目机器人外发取得sent回执；SQLite v4→v5、integrity ok，原Core ID及17个旧表记录保留。全串行2741/2742，唯一fixture_failed单例1/1但原原因未知，未伪称全绿。默认legacy，managed/auth/isolated/守卫/群路由仍未启用；详见2026-11-16部署报告及v5回退约束。
