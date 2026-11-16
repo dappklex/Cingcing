@@ -1322,3 +1322,66 @@ test("activation single-flight is installed before a trusted Store write-gate ca
     1,
   );
 });
+
+// Lifecycle review: a registered pre-activation native command is owned I/O,
+// even when every durable legacy row is later pruned from the Core store.
+for (const command of ["/clear", "/new"])
+  for (const outcome of ["rejected", "uncertain", "unknown"])
+    test(`native command ${command} ${outcome} remains unconfirmed after Core pruning`, async (t) => {
+      const f = await setup(t, { mount: false });
+      let calls = 0;
+      f.runtime.orca.command = async (_project, text) => {
+        calls++;
+        assert.equal(text, command);
+        if (outcome === "rejected") throw Error("fixed synthetic command failure");
+        return { status: outcome };
+      };
+      await f.input(f.event("old-command", command));
+      assert.equal(calls, 1);
+      await f.store.transact((s) => {
+        s.messages = [];
+        s.events = [];
+        s.deliveries = [];
+      });
+      assert.ok(f.store.snapshot().projects[0].nativeResetFences.owner);
+      const route = f.makeRoute();
+      assert.notEqual((await route.activate()).state, "enabled");
+      assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_enrollments").get().n, 0);
+      assert.equal((await f.command("snapshot")).submits, 0);
+      assert.equal(calls, 1, "unknown command is never replayed");
+    });
+
+test("held native command prevents activation even with pruned Core rows", async (t) => {
+  const f = await setup(t, { mount: false }), entered = deferred(), release = deferred();
+  f.runtime.orca.command = async () => {
+    entered.resolve();
+    await release.promise;
+    return { status: "input_accepted", requestId: "original-command-receipt" };
+  };
+  const work = f.input(f.event("held-command", "/clear"));
+  const settled = work.then(() => null, (error) => error);
+  t.after(async () => { release.resolve(); await settled; });
+  await entered.promise;
+  await f.store.transact((s) => {
+    s.messages = []; s.events = []; s.deliveries = [];
+  });
+  const route = f.makeRoute();
+  assert.notEqual((await route.activate()).state, "enabled");
+  release.resolve();
+  // Pruning the original delivery prevents recording its late receipt. That
+  // failure is observed, never converted to new managed authorization.
+  assert.ok(await settled);
+  assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_enrollments").get().n, 0);
+});
+
+test("known blocked native command receipt does not retain unknown I/O after Core pruning", async (t) => {
+  const f = await setup(t, { mount: false });
+  f.runtime.orca.command = async () => ({ status: "blocked", errorCode: "terminal_binding_missing" });
+  await f.input(f.event("blocked-command", "/new"));
+  await f.store.transact((s) => { s.messages = []; s.events = []; s.deliveries = []; });
+  assert.equal(f.store.snapshot().projects[0].nativeResetFences, undefined);
+  const route = f.makeRoute();
+  assert.equal((await route.activate()).state, "enabled");
+  assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_enrollments").get().n, 1);
+  assert.equal((await f.command("snapshot")).submits, 0);
+});
