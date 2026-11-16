@@ -70,6 +70,39 @@ export function assertManagedAuthorityAttachmentStore(input) {
       state.store !== input.store || !state.active() || entry.retired)
     throw changed();
 }
+// INTERNAL parent-realm capture only. This returns the actual immutable A1
+// profile and existing fork claim, never an operator/auth/live-ready permit.
+export function claimManagedAuthorityInteractiveProfile(input) {
+  if (!pilotShape(input, ["relay", "attachment", "service", "owner", "domain"]))
+    throw changed();
+  const { relay, attachment: proof, service, owner, domain } = input;
+  const state = attachmentAssociations.get(relay),
+    e = state?.proofs.get(proof);
+  const passive = () => {
+    if (
+      !state ||
+      !e ||
+      attachmentAssociations.get(relay) !== state ||
+      state.proofs.get(proof) !== e ||
+      state.service !== service ||
+      state.owner !== owner ||
+      state.domain !== domain ||
+      !state.active() ||
+      e.retired
+    )
+      throw changed();
+  };
+  passive();
+  const profile = e.profile,
+    attachment = claimManagedAuthorityAttachment({
+      relay,
+      attachment: proof,
+      service,
+    });
+  passive();
+  if (e.profile !== profile) throw changed();
+  return Object.freeze({ profile, attachment });
+}
 // INTERNAL exact original association only, never auth/source/freshness or an
 // I/O permit. Consumers must call the captured check at each actual boundary.
 export function claimManagedAuthorityAttachment(input) {
