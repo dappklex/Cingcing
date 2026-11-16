@@ -1,6 +1,427 @@
 import { mkdir, readFile, open, rename, unlink } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, isAbsolute, normalize } from "node:path";
 import { randomUUID } from "node:crypto";
+import { types, isDeepStrictEqual } from "node:util";
+import { managedAuthorityChanges } from "./authority-tracker.mjs";
+const intrinsicThen = Promise.prototype.then;
+const storeHooks = new WeakMap(),
+  hookStores = new WeakMap();
+// INTERNAL passive identity only: no Store read, callback, setter or proof.
+// Reusing one function for another Store makes its association ambiguous forever.
+export function getStoreBeforeCommitHook(input) {
+  if (
+    !input ||
+    types.isProxy(input) ||
+    Object.getPrototypeOf(input) !== Object.prototype ||
+    Reflect.ownKeys(input).length !== 1
+  )
+    throw fenceError();
+  const d = Object.getOwnPropertyDescriptor(input, "store");
+  if (
+    !d ||
+    !Object.hasOwn(d, "value") ||
+    !d.enumerable ||
+    !storeHooks.has(d.value)
+  )
+    throw fenceError();
+  const hook = storeHooks.get(d.value),
+    captured = hook && hookStores.get(hook);
+  if (hook && (!captured || captured.store !== d.value || captured.reused))
+    throw fenceError();
+  return hook;
+}
+const fenceError = () =>
+  Object.assign(new Error("Invalid managed authority fence"), {
+    code: "MANAGED_FENCE_INVALID",
+  });
+// Private descriptor-only JSON snapshot: caller drafts and hook results never
+// cross an await or publication by alias. No getter/toJSON/then assimilation.
+function sealedData(value, ancestors = new Set()) {
+  if (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "boolean" ||
+    (typeof value === "number" && Number.isFinite(value))
+  )
+    return value;
+  if (
+    !value ||
+    typeof value !== "object" ||
+    types.isProxy(value) ||
+    ancestors.has(value) ||
+    Object.getPrototypeOf(value) !==
+      (Array.isArray(value) ? Array.prototype : Object.prototype)
+  )
+    throw fenceError();
+  ancestors.add(value);
+  const out = Array.isArray(value) ? [] : {};
+  for (const key of Reflect.ownKeys(value)) {
+    if (Array.isArray(value) && key === "length") continue;
+    const d = Object.getOwnPropertyDescriptor(value, key);
+    if (
+      typeof key !== "string" ||
+      !Object.hasOwn(d, "value") ||
+      !d.enumerable ||
+      (Array.isArray(value) && !/^(0|[1-9][0-9]*)$/.test(key))
+    )
+      throw fenceError();
+    Object.defineProperty(out, key, {
+      value: sealedData(d.value, ancestors),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+  if (Array.isArray(value) && out.length !== value.length) throw fenceError();
+  ancestors.delete(value);
+  return out;
+}
+function freezeData(value) {
+  if (value && typeof value === "object") {
+    for (const v of Object.values(value)) freezeData(v);
+    Object.freeze(value);
+  }
+  return value;
+}
+function validateFence(state, before) {
+  const f = state.managedAuthorityFence,
+    old = before?.managedAuthorityFence;
+  if (f !== undefined) {
+    if (
+      !f ||
+      Array.isArray(f) ||
+      Object.keys(f).length !== 2 ||
+      !Object.hasOwn(f, "blockedProjectIds") ||
+      !Object.hasOwn(f, "allBlocked") ||
+      typeof f.allBlocked !== "boolean" ||
+      !Array.isArray(f.blockedProjectIds) ||
+      f.blockedProjectIds.length > 64 ||
+      new Set(f.blockedProjectIds).size !== f.blockedProjectIds.length ||
+      f.blockedProjectIds.some((id) => typeof id !== "string" || !id.trim())
+    )
+      throw fenceError();
+  }
+  if (
+    old &&
+    (!f ||
+      (old.allBlocked && !f.allBlocked) ||
+      old.blockedProjectIds.some((id) => !f.blockedProjectIds.includes(id)))
+  )
+    throw fenceError();
+}
+// Optional, bounded facts only. Persisted activation/source rows do NOT issue
+// freshness, original Runtime provenance, authentication or I/O permission.
+const routeInvalid = () => {
+  throw Object.assign(new TypeError("Invalid managed runtime route metadata"), {
+    code: "MANAGED_ROUTE_INVALID",
+  });
+};
+const routeShape = (v, keys) =>
+  v &&
+  !types.isProxy(v) &&
+  Object.getPrototypeOf(v) === Object.prototype &&
+  Reflect.ownKeys(v).length === keys.length &&
+  keys.every((k) => {
+    const d = Object.getOwnPropertyDescriptor(v, k);
+    return d && d.enumerable && Object.hasOwn(d, "value");
+  });
+const routeId = (v, original = false) =>
+  typeof v === "string" &&
+  v.trim() &&
+  v.isWellFormed() &&
+  !v.includes("\0") &&
+  Buffer.byteLength(v) <= 512 &&
+  !/[\x00-\x1f\x7f-\x9f]/u.test(v) &&
+  (original || v.trim() === v);
+const routeInteger = (v, min = 1) => Number.isSafeInteger(v) && v >= min;
+const activationIdentity = [
+  "activationId",
+  "approvalId",
+  "approvalRevision",
+  "scope",
+  "sourceAudience",
+  "actorId",
+  "endpoint",
+  "targetId",
+  "bindingRevision",
+  "workspaceRealpath",
+  "profileId",
+  "profileRevision",
+  "contractVersion",
+  "costApprovalId",
+];
+const sourceIdentity = ["sourceKey", "eventId", "inputDigest", "route"];
+const routeBlockedCodes = new Set([
+  "activation_pending",
+  "activation_nonfresh",
+  "activation_unconfirmed",
+  "authority_changed",
+  "profile_changed",
+  "account_changed",
+  "closed",
+  "capacity_exhausted",
+  "disabled",
+  "unsupported_input",
+  "source_conflict",
+  "target_denied",
+  "waiting_credentials",
+  "input_limit",
+  "reference_denied",
+  "store_unavailable",
+]);
+const activationTransitions = {
+  activating: ["activating", "enabled", "blocked", "activation_unknown"],
+  enabled: ["enabled", "blocked", "activation_unknown"],
+  blocked: ["blocked"],
+  activation_unknown: ["activation_unknown"],
+};
+const sourceTransitions = {
+  pending: ["pending", "admitted", "blocked", "unknown"],
+  admitted: ["admitted"],
+  blocked: ["blocked"],
+  unknown: ["unknown", "admitted"], // A known late receipt, never new permission.
+};
+// Deny-only canonical publication barrier. Metadata never grants managed I/O.
+// Existing records may receive their ORIGINAL late receipt; new legacy rows for
+// a fenced audience (or unattributable project-wide work) cannot publish.
+function validateManagedLegacyAdmission(state, before) {
+  const activations =
+    state.managedRuntimeRoutes?.activations ??
+    before.managedRuntimeRoutes?.activations ??
+    [];
+  if (!Array.isArray(activations) || !activations.length) return;
+  const same = (r, a) =>
+    !r.projectId ||
+    (r.projectId === a.scope.projectId &&
+      (!r.source?.chatId ||
+        r.source.chatId === a.sourceAudience.externalChatId));
+  const added = [];
+  for (const key of ["messages", "deliveries", "events"]) {
+    const old = new Map((before[key] ?? []).map((r) => [r.id, r])),
+      seen = new Set();
+    for (const row of state[key] ?? []) {
+      const previous = old.get(row.id),
+        duplicate = seen.has(row.id);
+      seen.add(row.id);
+      const changed =
+        previous &&
+        ["projectId", "source", "kind", "target", "text", "direction"].some(
+          (k) => !isDeepStrictEqual(previous[k], row[k]),
+        );
+      if (!previous || duplicate || changed) {
+        if (key === "messages" && row.direction === "outbound") continue;
+        let item = row;
+        if (key === "events") {
+          const linked = (state.messages ?? []).find(
+            (m) =>
+              m.projectId === row.projectId &&
+              m.source &&
+              row.id ===
+                `${row.projectId}:message:${m.source.messageId ?? m.source.eventId}`,
+          );
+          if (linked) item = { ...row, source: linked.source };
+        }
+        added.push(item);
+      }
+    }
+  }
+  if (activations.some((a) => added.some((r) => same(r, a))))
+    throw Object.assign(new Error("Legacy audience is fenced"), {
+      code: "MANAGED_LEGACY_FENCED",
+    });
+}
+function validateManagedRuntimeRoutes(state, before) {
+  if (before) validateManagedLegacyAdmission(state, before);
+  const present = Object.hasOwn(state, "managedRuntimeRoutes");
+  const old = before?.managedRuntimeRoutes;
+  if (!present) {
+    if (old !== undefined) routeInvalid();
+    return;
+  }
+  const metadata = state.managedRuntimeRoutes;
+  if (
+    !routeShape(metadata, ["version", "activations"]) ||
+    metadata.version !== 1 ||
+    !Array.isArray(metadata.activations) ||
+    metadata.activations.length > 64 ||
+    (old && metadata.activations.length < old.activations.length)
+  )
+    routeInvalid();
+  const ids = new Set(),
+    audiences = new Set(),
+    approvals = new Set();
+  for (let i = 0; i < metadata.activations.length; ++i) {
+    const r = metadata.activations[i],
+      previous = old?.activations[i];
+    if (
+      !routeShape(r, [
+        ...activationIdentity,
+        "state",
+        "code",
+        "enrollmentId",
+        "sources",
+      ]) ||
+      ![
+        "activationId",
+        "approvalId",
+        "actorId",
+        "targetId",
+        "profileId",
+        "contractVersion",
+        "costApprovalId",
+      ].every((k) => routeId(r[k])) ||
+      !routeInteger(r.approvalRevision) ||
+      !routeInteger(r.profileRevision) ||
+      !routeInteger(r.bindingRevision, 0) ||
+      typeof r.workspaceRealpath !== "string" ||
+      !r.workspaceRealpath.isWellFormed() ||
+      r.workspaceRealpath.includes("\0") ||
+      Buffer.byteLength(r.workspaceRealpath) > 4096 ||
+      r.workspaceRealpath.trim() !== r.workspaceRealpath ||
+      /[\x00-\x1f\x7f-\x9f]/u.test(r.workspaceRealpath) ||
+      !isAbsolute(r.workspaceRealpath) ||
+      normalize(r.workspaceRealpath) !== r.workspaceRealpath ||
+      !routeShape(r.scope, ["projectId", "channelId", "agentId"]) ||
+      !Object.values(r.scope).every((v) => routeId(v)) ||
+      !routeShape(r.sourceAudience, ["externalChatId", "chatType"]) ||
+      !routeId(r.sourceAudience.externalChatId) ||
+      !["p2p", "group"].includes(r.sourceAudience.chatType) ||
+      r.scope.channelId !==
+        `${r.sourceAudience.chatType === "p2p" ? "private" : "group"}:${r.sourceAudience.externalChatId}` ||
+      !routeShape(r.endpoint, ["endpointId", "appId", "brand", "ownerId"]) ||
+      r.endpoint.brand !== "feishu" ||
+      !["endpointId", "appId", "ownerId"].every((k) =>
+        routeId(r.endpoint[k]),
+      ) ||
+      r.actorId !== r.endpoint.ownerId ||
+      typeof r.state !== "string" ||
+      !Object.hasOwn(activationTransitions, r.state) ||
+      !Array.isArray(r.sources) ||
+      r.sources.length > 2 ||
+      (r.enrollmentId !== null && !routeId(r.enrollmentId))
+    )
+      routeInvalid();
+    if (
+      (r.state === "activating" &&
+        (r.code !== "activation_pending" || r.enrollmentId !== null)) ||
+      (r.state === "enabled" &&
+        (r.code !== "enabled" || r.enrollmentId === null)) ||
+      (r.state === "blocked" && !routeBlockedCodes.has(r.code)) ||
+      (r.state === "activation_unknown" && r.code !== "activation_unconfirmed")
+    )
+      routeInvalid();
+    const audience = JSON.stringify([r.scope.projectId, r.scope.channelId]);
+    const approval = JSON.stringify([r.approvalId, r.approvalRevision]);
+    if (
+      ids.has(r.activationId) ||
+      audiences.has(audience) ||
+      approvals.has(approval)
+    )
+      routeInvalid();
+    ids.add(r.activationId);
+    audiences.add(audience);
+    approvals.add(approval);
+    if (before && !previous && r.state !== "activating") routeInvalid();
+    if (
+      previous &&
+      (activationIdentity.some((k) => !isDeepStrictEqual(previous[k], r[k])) ||
+        !activationTransitions[previous.state].includes(r.state) ||
+        (["blocked", "activation_unknown"].includes(previous.state) &&
+          previous.code !== r.code) ||
+        (previous.enrollmentId !== null &&
+          previous.enrollmentId !== r.enrollmentId) ||
+        r.sources.length < previous.sources.length)
+    )
+      routeInvalid();
+    const sources = new Set();
+    for (let j = 0; j < r.sources.length; ++j) {
+      const s = r.sources[j],
+        prior = previous?.sources[j];
+      if (
+        !routeShape(s, [...sourceIdentity, "state", "code", "dispatchId"]) ||
+        !routeId(s.sourceKey, true) ||
+        (s.eventId !== null && !routeId(s.eventId, true)) ||
+        typeof s.inputDigest !== "string" ||
+        !/^[a-f0-9]{64}$/.test(s.inputDigest) ||
+        !["managed", "legacy"].includes(s.route) ||
+        typeof s.state !== "string" ||
+        !Object.hasOwn(sourceTransitions, s.state) ||
+        (s.dispatchId !== null && !routeId(s.dispatchId)) ||
+        sources.has(s.sourceKey)
+      )
+        routeInvalid();
+      sources.add(s.sourceKey);
+      if (s.route === "legacy") {
+        if (
+          r.state === "enabled" ||
+          s.dispatchId !== null ||
+          s.code !==
+            {
+              pending: "legacy_pending",
+              admitted: "legacy_recorded",
+              blocked: "legacy_fenced",
+              unknown: "legacy_unknown",
+            }[s.state]
+        )
+          routeInvalid();
+      } else {
+        if (r.state === "activating" && s.state !== "blocked") routeInvalid();
+        if (
+          (s.state === "pending" &&
+            (s.code !== "managed_pending" || s.dispatchId !== null)) ||
+          (s.state === "admitted" &&
+            (s.code !== "managed_admitted" || s.dispatchId === null)) ||
+          (s.state === "unknown" && s.code !== "managed_unknown") ||
+          (s.state === "blocked" &&
+            (!routeBlockedCodes.has(s.code) || s.dispatchId !== null))
+        )
+          routeInvalid();
+        if (
+          before &&
+          !prior &&
+          s.state !== "blocked" &&
+          (r.state !== "enabled" || s.state !== "pending")
+        )
+          routeInvalid();
+      }
+      if (
+        prior &&
+        (sourceIdentity.some((k) => !isDeepStrictEqual(prior[k], s[k])) ||
+          !sourceTransitions[prior.state].includes(s.state) ||
+          (prior.state === s.state && prior.code !== s.code) ||
+          (prior.dispatchId !== null && prior.dispatchId !== s.dispatchId))
+      )
+        routeInvalid();
+    }
+  }
+  if (Buffer.byteLength(JSON.stringify(metadata)) > 1048576) routeInvalid();
+}
+function blockProjects(candidate, ids) {
+  if (!ids.length) return;
+  const f = candidate.managedAuthorityFence ?? {
+    blockedProjectIds: [],
+    allBlocked: false,
+  };
+  for (const id of ids)
+    if (!f.blockedProjectIds.includes(id)) {
+      if (f.blockedProjectIds.length < 64) f.blockedProjectIds.push(id);
+      else f.allBlocked = true;
+    }
+  candidate.managedAuthorityFence = f;
+}
+function hookResult(raw) {
+  const r = sealedData(raw);
+  if (r?.kind === "allow" && Object.keys(r).length === 1) return r;
+  if (
+    r?.kind !== "blocked" ||
+    Object.keys(r).length !== 2 ||
+    !Array.isArray(r.projectIds) ||
+    r.projectIds.some((id) => typeof id !== "string" || !id.trim()) ||
+    new Set(r.projectIds).size !== r.projectIds.length
+  )
+    throw fenceError();
+  return r;
+}
 const clone = (value) => structuredClone(value);
 const initial = () => ({
   version: 1,
@@ -112,6 +533,8 @@ function createProject(input, now = Date.now()) {
   return p;
 }
 function validate(state) {
+  validateFence(state);
+  validateManagedRuntimeRoutes(state);
   if (state.version !== 1) throw new TypeError("Unsupported store version");
   for (const key of [
     "projects",
@@ -149,14 +572,17 @@ class Store {
   #loaded = false;
   #committed = new Set();
   #runWrite;
+  #beforeCommit;
+  #unknownHooks = new Set();
   constructor(file, options = {}) {
     this.file = text(file, "file");
     if (
       !options ||
+      types.isProxy(options) ||
       Object.getPrototypeOf(options) !== Object.prototype ||
       Reflect.ownKeys(options).some(
         (key) =>
-          key !== "writeGate" ||
+          !["writeGate", "beforeCommit"].includes(key) ||
           !Object.hasOwn(
             Object.getOwnPropertyDescriptor(options, key),
             "value",
@@ -164,12 +590,23 @@ class Store {
       )
     )
       throw new TypeError("Invalid Store options");
+    if (options.beforeCommit !== undefined) {
+      if (typeof options.beforeCommit !== "function")
+        throw new TypeError("Invalid Store beforeCommit");
+      this.#beforeCommit = options.beforeCommit;
+    }
     if (options.writeGate !== undefined) {
       // Trusted construction port, captured once. It tracks ownership, not
       // business admission: already-owned final receipts can write during drain.
       if (typeof options.writeGate?.runWrite !== "function")
         throw new TypeError("Invalid Store write gate");
       this.#runWrite = options.writeGate.runWrite.bind(options.writeGate);
+    }
+    storeHooks.set(this, this.#beforeCommit);
+    if (this.#beforeCommit) {
+      const captured = hookStores.get(this.#beforeCommit);
+      if (captured) captured.reused = true;
+      else hookStores.set(this.#beforeCommit, { store: this, reused: false });
     }
   }
   async load() {
@@ -214,8 +651,63 @@ class Store {
         if (!this.#loaded) throw Error("Store must be loaded");
         const draft = clone(this.#state);
         const result = await fn(draft);
-        validate(draft);
-        const serialized = JSON.stringify(draft);
+        let candidate = sealedData(draft);
+        validate(candidate);
+        validateFence(candidate, this.#state);
+        validateManagedRuntimeRoutes(candidate, this.#state);
+        if (this.#beforeCommit) {
+          const changes = managedAuthorityChanges(this.#state, candidate);
+          let outcome;
+          try {
+            if (this.#unknownHooks.size) throw fenceError();
+            const raw = this.#beforeCommit(
+              Object.freeze({
+                before: freezeData(clone(this.#state)),
+                draft: freezeData(clone(candidate)),
+              }),
+            );
+            if (!types.isPromise(raw)) outcome = hookResult(raw);
+            else {
+              this.#unknownHooks.add(raw);
+              outcome = await new Promise((resolve, reject) => {
+                const timer = setTimeout(() => reject(fenceError()), 5000);
+                try {
+                  Reflect.apply(intrinsicThen, raw, [
+                    (value) => {
+                      this.#unknownHooks.delete(raw);
+                      clearTimeout(timer);
+                      try {
+                        resolve(hookResult(value));
+                      } catch {
+                        reject(fenceError());
+                      }
+                    },
+                    () => {
+                      this.#unknownHooks.delete(raw);
+                      clearTimeout(timer);
+                      reject(fenceError());
+                    },
+                  ]);
+                } catch {
+                  clearTimeout(timer);
+                  reject(fenceError());
+                }
+              });
+            }
+          } catch {
+            // A deny-only hook cannot suppress unrelated legacy receipts.
+            // No changed authority projection means there is nothing to grant.
+            outcome = { kind: "blocked", projectIds: changes };
+          }
+          if (outcome.kind === "blocked")
+            blockProjects(candidate, outcome.projectIds);
+          candidate = sealedData(candidate);
+          validate(candidate);
+          validateFence(candidate, this.#state);
+          validateManagedRuntimeRoutes(candidate, this.#state);
+        }
+        const serialized = JSON.stringify(candidate);
+        const published = JSON.parse(serialized);
         await mkdir(dirname(this.file), { recursive: true });
         const temporary = `${this.file}.${randomUUID()}.tmp`;
         let handle;
@@ -231,7 +723,7 @@ class Store {
           await unlink(temporary).catch(() => {});
           throw error;
         }
-        this.#state = clone(draft);
+        this.#state = published;
         for (const listener of this.#committed) {
           try {
             Promise.resolve(listener()).catch(() => {});

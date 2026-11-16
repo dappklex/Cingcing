@@ -1,0 +1,546 @@
+// INTERNAL unmounted constructor. A genuine attachment is association/currentness
+// only; actual default worker policy/auth still refuses. No model/admin entry.
+import { createHash, randomUUID } from "node:crypto";
+import { claimRuntimeManagedRoute } from "./runtime.mjs";
+import {
+  claimManagedAuthorityAttachment,
+  assertManagedAuthorityAttachmentStore,
+} from "./managed-authority-relay.mjs";
+import { claimContextManagedRouteService } from "./context-process.mjs";
+import { pilotShape } from "./managed-pilot-profile.mjs";
+const then = Promise.prototype.then;
+const failure = (code) =>
+  Object.assign(new Error("Managed Runtime route unavailable"), { code });
+const fail = (code) => {
+  throw failure(code);
+};
+const immutableFields = [
+  "approvalId",
+  "approvalRevision",
+  "scope",
+  "sourceAudience",
+  "actorId",
+  "endpoint",
+  "targetId",
+  "bindingRevision",
+  "workspaceRealpath",
+  "profileId",
+  "profileRevision",
+  "contractVersion",
+  "costApprovalId",
+];
+function digest(e) {
+  const stable = (v) =>
+    Array.isArray(v)
+      ? v.map(stable)
+      : v && typeof v === "object"
+        ? Object.fromEntries(
+            Object.keys(v)
+              .sort()
+              .map((k) => [k, stable(v[k])]),
+          )
+        : v;
+  return createHash("sha256")
+    .update(JSON.stringify(stable(e)))
+    .digest("hex");
+}
+function canonicalAudience(binding, id, event) {
+  return (
+    id === binding.scope.projectId &&
+    event?.chatId === binding.sourceAudience.externalChatId &&
+    (event.chatType ?? "p2p") === binding.sourceAudience.chatType
+  );
+}
+function coreFresh(state, binding) {
+  const project = state.projects.find((p) => p.id === binding.scope.projectId);
+  if (!project || (project.history?.length ?? 0) > 0) return false;
+  // Missing/ambiguous source attribution in this project is never emptiness.
+  const relevant = (row) =>
+    !row?.projectId ||
+    (row.projectId === binding.scope.projectId &&
+      (!row.source?.chatId ||
+        !["p2p", "group"].includes(row.source.chatType) ||
+        row.source.chatId === binding.sourceAudience.externalChatId));
+  if (project.history !== undefined && !Array.isArray(project.history))
+    return false;
+  if (
+    ["messages", "deliveries", "history", "decisions"].some((k) =>
+      (state[k] ?? []).some(relevant),
+    )
+  )
+    return false;
+  for (const event of state.events ?? []) {
+    if (!event?.projectId) return false;
+    if (event.projectId !== binding.scope.projectId) continue;
+    const linked = (state.messages ?? []).find(
+      (m) =>
+        m.projectId === event.projectId &&
+        m.source &&
+        event.id ===
+          `${event.projectId}:message:${m.source.messageId ?? m.source.eventId}`,
+    );
+    if (!linked || relevant(linked)) return false;
+  }
+  return true;
+}
+function normalizeCode(error) {
+  if (
+    [
+      "activation_nonfresh",
+      "activation_unconfirmed",
+      "target_denied",
+      "store_unavailable",
+      "capacity_exhausted",
+      "closed",
+    ].includes(error?.code)
+  )
+    return error.code;
+  if (
+    [
+      "policy_unavailable",
+      "credentials_unavailable",
+      "provider_auth_unavailable",
+      "auth_unqualified",
+    ].includes(error?.code)
+  )
+    return "waiting_credentials";
+  if (
+    [
+      "AUTHORITY_CHANGED",
+      "authorization_changed",
+      "authorization_revoked",
+      "enrollment_disabled",
+      "transport_attempt_unavailable",
+    ].includes(error?.code)
+  )
+    return "authority_changed";
+  return "activation_unconfirmed";
+}
+export function createManagedRuntimeRoute(options) {
+  if (!pilotShape(options, ["runtime", "relay", "attachment", "service"]))
+    fail("capability_unavailable");
+  const { runtime, relay, attachment, service } = options;
+  const claim = claimManagedAuthorityAttachment({ relay, attachment, service }),
+    binding = claim.binding;
+  const fork = claimContextManagedRouteService(service);
+  let host,
+    barrier,
+    record,
+    association,
+    activation,
+    activationWork,
+    capacityBlock,
+    knownEnrollment,
+    closing,
+    closed = false,
+    broken = false,
+    expired = false,
+    expires = 0;
+  const sources = new Map(),
+    receipts = new Set();
+  const row = (s) =>
+    s.managedRuntimeRoutes?.activations.find(
+      (r) => r.activationId === record?.activationId,
+    );
+  function current({ fresh = false } = {}) {
+    if (closed || broken || expired || !barrier) fail("activation_unconfirmed");
+    claim.assertCurrent();
+    barrier.assertCurrent();
+    if (closed || broken) fail("activation_unconfirmed");
+    const persisted = row(host.snapshot());
+    if (!persisted || !["activating", "enabled"].includes(persisted.state))
+      fail("activation_unconfirmed");
+    if (fresh) {
+      if (performance.now() >= expires) fail("activation_unconfirmed");
+      barrier.assertNoLegacyWork();
+      if (!coreFresh(host.snapshot(), binding)) fail("activation_nonfresh");
+    }
+  }
+  async function write(fn) {
+    let refusal;
+    try {
+      return await host.transact((s) => {
+        try {
+          return fn(s);
+        } catch (e) {
+          refusal = e;
+          throw e;
+        }
+      });
+    } catch (e) {
+      if (refusal !== e) {
+        broken = true;
+        host.refuseWrites();
+      }
+      throw failure(normalizeCode(e));
+    }
+  }
+  function retain(promise, fn) {
+    // These are original native RPC receipt promises; do not assimilate unknowns.
+    const owned = Reflect.apply(then, promise, [
+      (value) =>
+        Promise.resolve()
+          .then(() => fn(value))
+          .catch(() => {
+            broken = true;
+          }),
+      () => {},
+    ]);
+    receipts.add(owned);
+    void owned.then(
+      () => receipts.delete(owned),
+      () => {
+        broken = true;
+      },
+    );
+  }
+  async function terminal(code, unknown = false) {
+    if (!record) return;
+    return write((s) => {
+      const r = row(s);
+      if (!r) return;
+      if (["activating", "enabled"].includes(r.state)) {
+        r.state = unknown ? "activation_unknown" : "blocked";
+        r.code = unknown ? "activation_unconfirmed" : code;
+      }
+      if (knownEnrollment && !r.enrollmentId)
+        r.enrollmentId = knownEnrollment.enrollmentId;
+    });
+  }
+  function activate() {
+    if (activation) return activation;
+    let resolveActivation, rejectActivation;
+    activation = new Promise((resolve, reject) => {
+      resolveActivation = resolve;
+      rejectActivation = reject;
+    });
+    void activation.catch(() => {});
+    try {
+      if (closed || broken) fail("activation_unconfirmed");
+      // Install same-stack deny fence before constructing/awaiting the transaction.
+      barrier = host.fence(binding);
+      expires = performance.now() + 5000;
+      record = {
+        activationId: randomUUID(),
+        ...Object.fromEntries(immutableFields.map((k) => [k, binding[k]])),
+        state: "activating",
+        code: "activation_pending",
+        enrollmentId: null,
+        sources: [],
+      };
+      activationWork = (async () => {
+        try {
+          await write((s) => {
+            claim.assertCurrent();
+            s.managedRuntimeRoutes ??= { version: 1, activations: [] };
+            if (
+              s.managedRuntimeRoutes.activations.length >= 64 ||
+              s.managedRuntimeRoutes.activations.some(
+                (r) =>
+                  r.scope.projectId === binding.scope.projectId &&
+                  r.scope.channelId === binding.scope.channelId,
+              )
+            )
+              fail("activation_unconfirmed");
+            s.managedRuntimeRoutes.activations.push(record);
+          });
+          current({ fresh: true });
+          const check = Object.freeze(() =>
+            current({ fresh: row(host.snapshot())?.state === "activating" }),
+          );
+          const packet = fork.inspect(
+            { relay, attachment, activationId: record.activationId },
+            check,
+          );
+          association = packet.association;
+          await packet.decision;
+          current({ fresh: true });
+          const enrolled = fork.enrollFresh(association);
+          retain(enrolled.completion, (e) => {
+            knownEnrollment = e;
+            if (row(host.snapshot())?.state !== "activating")
+              return write((s) => {
+                const r = row(s);
+                if (r && !r.enrollmentId) r.enrollmentId = e.enrollmentId;
+              });
+          });
+          const e = await enrolled.decision;
+          current({ fresh: true });
+          await write((s) => {
+            current({ fresh: true });
+            const r = row(s);
+            if (r.state !== "activating") fail("activation_unconfirmed");
+            r.enrollmentId = e.enrollmentId;
+            r.state = "enabled";
+            r.code = "enabled";
+          });
+          current();
+          return Object.freeze({
+            state: "enabled",
+            activationId: record.activationId,
+          });
+        } catch (error) {
+          const code = normalizeCode(error);
+          if (!broken)
+            await terminal(code, error?.outcome === "outcome_unknown");
+          const saved = row(host.snapshot());
+          return Object.freeze({
+            state:
+              saved && ["blocked", "activation_unknown"].includes(saved.state)
+                ? saved.state
+                : "activation_unknown",
+            code,
+          });
+        }
+      })();
+      // Deadline ends only the DECISION, never releases the original Store/RPC job.
+      const timer = setTimeout(
+        () => {
+          expired = true;
+          const pending = terminal("activation_unconfirmed", true);
+          receipts.add(pending);
+          void pending.then(
+            () => receipts.delete(pending),
+            () => {
+              broken = true;
+            },
+          );
+          resolveActivation(
+            Object.freeze({
+              state: "activation_unknown",
+              code: "activation_unconfirmed",
+            }),
+          );
+        },
+        Math.max(0, expires - performance.now()),
+      );
+      void activationWork.then(
+        (value) => {
+          clearTimeout(timer);
+          resolveActivation(value);
+        },
+        (error) => {
+          clearTimeout(timer);
+          rejectActivation(error);
+        },
+      );
+    } catch (error) {
+      rejectActivation(error);
+    }
+    return activation;
+  }
+  async function sourceReceipt(source, receipt) {
+    source.knownReceipt = receipt;
+    return write((s) => {
+      const r = row(s),
+        item = r?.sources.find((i) => i.sourceKey === source.event.messageId);
+      if (
+        !item ||
+        item.inputDigest !== source.digest ||
+        !["pending", "unknown", "admitted"].includes(item.state)
+      )
+        return;
+      if (item.dispatchId && item.dispatchId !== receipt.dispatchId)
+        fail("source_conflict");
+      item.state = "admitted";
+      item.code = "managed_admitted";
+      item.dispatchId = receipt.dispatchId;
+    });
+  }
+  async function consume(proof, id, event) {
+    if (!canonicalAudience(binding, id, event)) return null;
+    // Ineligible DTO/recovery/retired callbacks never mint source permission.
+    if (!barrier) return closed ? { status: "ignored" } : null;
+    if (!proof || closed || broken) return { status: "ignored" };
+    let original;
+    try {
+      original = barrier.readSource(proof);
+    } catch {
+      return { status: "ignored" };
+    }
+    const e = original.event;
+    if (e.actorId !== binding.actorId || e.senderType !== "user")
+      return { status: "ignored" };
+    const sourceKey = e.messageId,
+      inputDigest = digest(e),
+      old = sources.get(sourceKey);
+    if (old) {
+      if (old.digest !== inputDigest) fail("source_conflict");
+      try {
+        old.check();
+      } catch {
+        return { status: "ignored" };
+      }
+      return old.result.then(() => {
+        try {
+          old.check();
+        } catch {
+          return { status: "ignored" };
+        }
+        const item = row(host.snapshot())?.sources.find(
+          (s) => s.sourceKey === sourceKey,
+        );
+        return { status: item?.state === "admitted" ? "duplicate" : "ignored" };
+      });
+    }
+    const persisted = row(host.snapshot());
+    if (!persisted) return { status: "ignored" };
+    if (persisted.sources.some((s) => s.sourceKey === sourceKey))
+      return { status: "ignored" }; // restart facts grant no new permission
+    if (sources.size >= 2 || persisted.sources.length >= 2) {
+      if (!capacityBlock) {
+        let yes, no;
+        capacityBlock = new Promise((a, b) => {
+          yes = a;
+          no = b;
+        });
+        void capacityBlock.catch(() => {});
+        void terminal("capacity_exhausted").then(yes, no);
+      }
+      await capacityBlock;
+      return { status: "ignored" };
+    }
+    const valid =
+      e.source === "feishu" &&
+      e.messageType === "text" &&
+      typeof e.text === "string" &&
+      e.text.trim() &&
+      !/^\s*\//u.test(e.text) &&
+      !e.parentId &&
+      !e.rootId &&
+      !e.threadId;
+    const code = !valid
+      ? "unsupported_input"
+      : Buffer.byteLength(e.text) > 131072
+        ? "input_limit"
+        : persisted.state === "activating"
+          ? "activation_pending"
+          : persisted.state !== "enabled"
+            ? persisted.state === "activation_unknown"
+              ? "activation_unconfirmed"
+              : persisted.code
+            : null;
+    let yes, no;
+    const result = new Promise((a, b) => {
+      yes = a;
+      no = b;
+    });
+    void result.catch(() => {});
+    const source = {
+      event: e,
+      digest: inputDigest,
+      result,
+      check: () => {
+        current();
+        original.assertCurrent();
+        current();
+        if (row(host.snapshot())?.state !== "enabled")
+          fail("activation_unconfirmed");
+      },
+    };
+    sources.set(sourceKey, source); // Own immutable source BEFORE trusted callback or await.
+    void (async () => {
+      await write((s) => {
+        const r = row(s);
+        if (!r || r.sources.length >= 2) fail("capacity_exhausted");
+        if (!code) {
+          source.check();
+          if (r.state !== "enabled") fail("activation_unconfirmed");
+        }
+        r.sources.push({
+          sourceKey,
+          eventId: e.eventId ?? null,
+          inputDigest,
+          route: "managed",
+          state: code ? "blocked" : "pending",
+          code: code ?? "managed_pending",
+          dispatchId: null,
+        });
+      });
+      if (code) return { status: "ignored" };
+      source.check();
+      let packet;
+      try {
+        packet = fork.dispatchPilot(
+          association,
+          { sourceKey, body: e.text, references: [] },
+          Object.freeze(source.check),
+        );
+        retain(packet.completion, (receipt) => sourceReceipt(source, receipt));
+        const receipt = await packet.decision;
+        await sourceReceipt(source, receipt);
+        try {
+          source.check();
+        } catch {
+          return { status: "ignored" };
+        }
+        return { status: "received" };
+      } catch (error) {
+        await write((s) => {
+          const item = row(s)?.sources.find((i) => i.sourceKey === sourceKey);
+          if (item?.state === "pending") {
+            item.state = "unknown";
+            item.code = "managed_unknown";
+          }
+        });
+        // Read only SAME already-retained source. No re-dispatch or fallback.
+        if (packet) {
+          try {
+            const query = fork.lookupPilotDispatch(association, sourceKey);
+            retain(
+              query.completion,
+              (receipt) => receipt && sourceReceipt(source, receipt),
+            );
+            await query.decision;
+          } catch {}
+        }
+        return { status: "ignored" };
+      }
+    })().then(yes, no);
+    return result;
+  }
+  host = claimRuntimeManagedRoute({ runtime, consume });
+  try {
+    assertManagedAuthorityAttachmentStore({
+      relay,
+      attachment,
+      service,
+      store: host.store,
+    });
+  } catch {
+    closed = true;
+    broken = true;
+    host.refuseWrites();
+    throw failure("capability_unavailable");
+  }
+  return Object.freeze({
+    activate,
+    close() {
+      if (closing) return closing;
+      closed = true;
+      let yes, no;
+      closing = new Promise((a, b) => {
+        yes = a;
+        no = b;
+      });
+      void closing.catch(() => {});
+      try {
+        const source = relay.retire({ attachment, reason: "closed" });
+        Reflect.apply(then, source, [
+          () => yes(),
+          () => no(failure("activation_unconfirmed")),
+        ]);
+      } catch {
+        no(failure("activation_unconfirmed"));
+      }
+      return closing;
+    },
+    async drain() {
+      if (activationWork) await activationWork;
+      if (capacityBlock) await capacityBlock;
+      await Promise.allSettled([...sources.values()].map((s) => s.result));
+      await Promise.allSettled([...receipts]);
+      if (broken || receipts.size) fail("activation_unconfirmed");
+    },
+  });
+}
