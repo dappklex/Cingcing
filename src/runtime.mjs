@@ -1377,7 +1377,22 @@ export class Runtime {
         check?.();
         let result;
         try {
-          result = await this.orca.command(effective, text);
+          result = await trackLegacyRuntimeIO(
+            this,
+            id,
+            event,
+            () => {
+              check?.();
+              return this.orca.command(effective, text);
+            },
+            // A command submission receipt is not Agent turn completion. Only
+            // these existing adapter outcomes settle this invocation; unknown
+            // outcomes remain owned even if its Core rows are later pruned.
+            (receipt) =>
+              ["blocked", "input_accepted", "turn_started"].includes(
+                receipt?.status,
+              ),
+          );
         } catch {
           result = { status: "uncertain" };
         }
@@ -4129,7 +4144,13 @@ function beginLegacyRuntime(runtime, id, source) {
   state.operations.add(token);
   return token;
 }
-async function trackLegacyRuntimeIO(runtime, id, source, invoke) {
+async function trackLegacyRuntimeIO(
+  runtime,
+  id,
+  source,
+  invoke,
+  confirmed = (result) => result?.status !== "uncertain",
+) {
   const state = runtimeManaged.get(runtime),
     token = beginLegacyRuntime(runtime, id, source);
   if (!token) return await invoke();
@@ -4138,7 +4159,7 @@ async function trackLegacyRuntimeIO(runtime, id, source, invoke) {
     token.original = original;
     if (!types.isPromise(original)) throw managedRouteError();
     const result = await original;
-    if (result?.status !== "uncertain") state.operations.delete(token);
+    if (confirmed(result)) state.operations.delete(token);
     return result;
   } catch (error) {
     // Failure/rejection is not a native/journal cleanup receipt. Keep resources.
