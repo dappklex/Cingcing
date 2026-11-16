@@ -1246,7 +1246,7 @@ test("introduction is immediate and durable once across recovery", async (t) => 
   assert.equal(intros().length, 1);
 });
 
-test("direct replies and decisions bypass quiet budget and snooze but progress waits", async (t) => {
+test("direct replies and decisions bypass quiet DND and snooze but progress waits", async (t) => {
   const f = await fixture(t);
   f.sent.length = 0;
   await f.store.transact((s) => {
@@ -1307,7 +1307,8 @@ test("cancelled queued cards are cleaned before quiet gating", async (t) => {
   const f = await fixture(t);
   await f.store.transact((s) => {
     s.settings ??= {};
-    s.settings.dailyBudget = 0;
+    s.settings.dailyBudget = 0; // Inert legacy metadata.
+    s.settings.dndUntil = f.runtime.clock() + 999999;
     s.decisions.push({
       id: "old",
       projectId: "p1",

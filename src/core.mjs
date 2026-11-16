@@ -1,7 +1,7 @@
 import { mkdir, readFile, open, rename, unlink } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, isAbsolute, normalize } from "node:path";
 import { randomUUID } from "node:crypto";
-import { types } from "node:util";
+import { types, isDeepStrictEqual } from "node:util";
 import { managedAuthorityChanges } from "./authority-tracker.mjs";
 const intrinsicThen = Promise.prototype.then;
 const storeHooks = new WeakMap(),
@@ -108,6 +108,293 @@ function validateFence(state, before) {
       old.blockedProjectIds.some((id) => !f.blockedProjectIds.includes(id)))
   )
     throw fenceError();
+}
+// Optional, bounded facts only. Persisted activation/source rows do NOT issue
+// freshness, original Runtime provenance, authentication or I/O permission.
+const routeInvalid = () => {
+  throw Object.assign(new TypeError("Invalid managed runtime route metadata"), {
+    code: "MANAGED_ROUTE_INVALID",
+  });
+};
+const routeShape = (v, keys) =>
+  v &&
+  !types.isProxy(v) &&
+  Object.getPrototypeOf(v) === Object.prototype &&
+  Reflect.ownKeys(v).length === keys.length &&
+  keys.every((k) => {
+    const d = Object.getOwnPropertyDescriptor(v, k);
+    return d && d.enumerable && Object.hasOwn(d, "value");
+  });
+const routeId = (v, original = false) =>
+  typeof v === "string" &&
+  v.trim() &&
+  v.isWellFormed() &&
+  !v.includes("\0") &&
+  Buffer.byteLength(v) <= 512 &&
+  !/[\x00-\x1f\x7f-\x9f]/u.test(v) &&
+  (original || v.trim() === v);
+const routeInteger = (v, min = 1) => Number.isSafeInteger(v) && v >= min;
+const activationIdentity = [
+  "activationId",
+  "approvalId",
+  "approvalRevision",
+  "scope",
+  "sourceAudience",
+  "actorId",
+  "endpoint",
+  "targetId",
+  "bindingRevision",
+  "workspaceRealpath",
+  "profileId",
+  "profileRevision",
+  "contractVersion",
+  "costApprovalId",
+];
+const sourceIdentity = ["sourceKey", "eventId", "inputDigest", "route"];
+const routeBlockedCodes = new Set([
+  "activation_pending",
+  "activation_nonfresh",
+  "activation_unconfirmed",
+  "authority_changed",
+  "profile_changed",
+  "account_changed",
+  "closed",
+  "capacity_exhausted",
+  "disabled",
+  "unsupported_input",
+  "source_conflict",
+  "target_denied",
+  "waiting_credentials",
+  "input_limit",
+  "reference_denied",
+  "store_unavailable",
+]);
+const activationTransitions = {
+  activating: ["activating", "enabled", "blocked", "activation_unknown"],
+  enabled: ["enabled", "blocked", "activation_unknown"],
+  blocked: ["blocked"],
+  activation_unknown: ["activation_unknown"],
+};
+const sourceTransitions = {
+  pending: ["pending", "admitted", "blocked", "unknown"],
+  admitted: ["admitted"],
+  blocked: ["blocked"],
+  unknown: ["unknown", "admitted"], // A known late receipt, never new permission.
+};
+// Deny-only canonical publication barrier. Metadata never grants managed I/O.
+// Existing records may receive their ORIGINAL late receipt; new legacy rows for
+// a fenced audience (or unattributable project-wide work) cannot publish.
+function validateManagedLegacyAdmission(state, before) {
+  const activations =
+    state.managedRuntimeRoutes?.activations ??
+    before.managedRuntimeRoutes?.activations ??
+    [];
+  if (!Array.isArray(activations) || !activations.length) return;
+  const same = (r, a) =>
+    !r.projectId ||
+    (r.projectId === a.scope.projectId &&
+      (!r.source?.chatId ||
+        r.source.chatId === a.sourceAudience.externalChatId));
+  const added = [];
+  for (const key of ["messages", "deliveries", "events"]) {
+    const old = new Map((before[key] ?? []).map((r) => [r.id, r])),
+      seen = new Set();
+    for (const row of state[key] ?? []) {
+      const previous = old.get(row.id),
+        duplicate = seen.has(row.id);
+      seen.add(row.id);
+      const changed =
+        previous &&
+        ["projectId", "source", "kind", "target", "text", "direction"].some(
+          (k) => !isDeepStrictEqual(previous[k], row[k]),
+        );
+      if (!previous || duplicate || changed) {
+        if (key === "messages" && row.direction === "outbound") continue;
+        let item = row;
+        if (key === "events") {
+          const linked = (state.messages ?? []).find(
+            (m) =>
+              m.projectId === row.projectId &&
+              m.source &&
+              row.id ===
+                `${row.projectId}:message:${m.source.messageId ?? m.source.eventId}`,
+          );
+          if (linked) item = { ...row, source: linked.source };
+        }
+        added.push(item);
+      }
+    }
+  }
+  if (activations.some((a) => added.some((r) => same(r, a))))
+    throw Object.assign(new Error("Legacy audience is fenced"), {
+      code: "MANAGED_LEGACY_FENCED",
+    });
+}
+function validateManagedRuntimeRoutes(state, before) {
+  if (before) validateManagedLegacyAdmission(state, before);
+  const present = Object.hasOwn(state, "managedRuntimeRoutes");
+  const old = before?.managedRuntimeRoutes;
+  if (!present) {
+    if (old !== undefined) routeInvalid();
+    return;
+  }
+  const metadata = state.managedRuntimeRoutes;
+  if (
+    !routeShape(metadata, ["version", "activations"]) ||
+    metadata.version !== 1 ||
+    !Array.isArray(metadata.activations) ||
+    metadata.activations.length > 64 ||
+    (old && metadata.activations.length < old.activations.length)
+  )
+    routeInvalid();
+  const ids = new Set(),
+    audiences = new Set(),
+    approvals = new Set();
+  for (let i = 0; i < metadata.activations.length; ++i) {
+    const r = metadata.activations[i],
+      previous = old?.activations[i];
+    if (
+      !routeShape(r, [
+        ...activationIdentity,
+        "state",
+        "code",
+        "enrollmentId",
+        "sources",
+      ]) ||
+      ![
+        "activationId",
+        "approvalId",
+        "actorId",
+        "targetId",
+        "profileId",
+        "contractVersion",
+        "costApprovalId",
+      ].every((k) => routeId(r[k])) ||
+      !routeInteger(r.approvalRevision) ||
+      !routeInteger(r.profileRevision) ||
+      !routeInteger(r.bindingRevision, 0) ||
+      typeof r.workspaceRealpath !== "string" ||
+      !r.workspaceRealpath.isWellFormed() ||
+      r.workspaceRealpath.includes("\0") ||
+      Buffer.byteLength(r.workspaceRealpath) > 4096 ||
+      r.workspaceRealpath.trim() !== r.workspaceRealpath ||
+      /[\x00-\x1f\x7f-\x9f]/u.test(r.workspaceRealpath) ||
+      !isAbsolute(r.workspaceRealpath) ||
+      normalize(r.workspaceRealpath) !== r.workspaceRealpath ||
+      !routeShape(r.scope, ["projectId", "channelId", "agentId"]) ||
+      !Object.values(r.scope).every((v) => routeId(v)) ||
+      !routeShape(r.sourceAudience, ["externalChatId", "chatType"]) ||
+      !routeId(r.sourceAudience.externalChatId) ||
+      !["p2p", "group"].includes(r.sourceAudience.chatType) ||
+      r.scope.channelId !==
+        `${r.sourceAudience.chatType === "p2p" ? "private" : "group"}:${r.sourceAudience.externalChatId}` ||
+      !routeShape(r.endpoint, ["endpointId", "appId", "brand", "ownerId"]) ||
+      r.endpoint.brand !== "feishu" ||
+      !["endpointId", "appId", "ownerId"].every((k) =>
+        routeId(r.endpoint[k]),
+      ) ||
+      r.actorId !== r.endpoint.ownerId ||
+      typeof r.state !== "string" ||
+      !Object.hasOwn(activationTransitions, r.state) ||
+      !Array.isArray(r.sources) ||
+      r.sources.length > 2 ||
+      (r.enrollmentId !== null && !routeId(r.enrollmentId))
+    )
+      routeInvalid();
+    if (
+      (r.state === "activating" &&
+        (r.code !== "activation_pending" || r.enrollmentId !== null)) ||
+      (r.state === "enabled" &&
+        (r.code !== "enabled" || r.enrollmentId === null)) ||
+      (r.state === "blocked" && !routeBlockedCodes.has(r.code)) ||
+      (r.state === "activation_unknown" && r.code !== "activation_unconfirmed")
+    )
+      routeInvalid();
+    const audience = JSON.stringify([r.scope.projectId, r.scope.channelId]);
+    const approval = JSON.stringify([r.approvalId, r.approvalRevision]);
+    if (
+      ids.has(r.activationId) ||
+      audiences.has(audience) ||
+      approvals.has(approval)
+    )
+      routeInvalid();
+    ids.add(r.activationId);
+    audiences.add(audience);
+    approvals.add(approval);
+    if (before && !previous && r.state !== "activating") routeInvalid();
+    if (
+      previous &&
+      (activationIdentity.some((k) => !isDeepStrictEqual(previous[k], r[k])) ||
+        !activationTransitions[previous.state].includes(r.state) ||
+        (["blocked", "activation_unknown"].includes(previous.state) &&
+          previous.code !== r.code) ||
+        (previous.enrollmentId !== null &&
+          previous.enrollmentId !== r.enrollmentId) ||
+        r.sources.length < previous.sources.length)
+    )
+      routeInvalid();
+    const sources = new Set();
+    for (let j = 0; j < r.sources.length; ++j) {
+      const s = r.sources[j],
+        prior = previous?.sources[j];
+      if (
+        !routeShape(s, [...sourceIdentity, "state", "code", "dispatchId"]) ||
+        !routeId(s.sourceKey, true) ||
+        (s.eventId !== null && !routeId(s.eventId, true)) ||
+        typeof s.inputDigest !== "string" ||
+        !/^[a-f0-9]{64}$/.test(s.inputDigest) ||
+        !["managed", "legacy"].includes(s.route) ||
+        typeof s.state !== "string" ||
+        !Object.hasOwn(sourceTransitions, s.state) ||
+        (s.dispatchId !== null && !routeId(s.dispatchId)) ||
+        sources.has(s.sourceKey)
+      )
+        routeInvalid();
+      sources.add(s.sourceKey);
+      if (s.route === "legacy") {
+        if (
+          r.state === "enabled" ||
+          s.dispatchId !== null ||
+          s.code !==
+            {
+              pending: "legacy_pending",
+              admitted: "legacy_recorded",
+              blocked: "legacy_fenced",
+              unknown: "legacy_unknown",
+            }[s.state]
+        )
+          routeInvalid();
+      } else {
+        if (r.state === "activating" && s.state !== "blocked") routeInvalid();
+        if (
+          (s.state === "pending" &&
+            (s.code !== "managed_pending" || s.dispatchId !== null)) ||
+          (s.state === "admitted" &&
+            (s.code !== "managed_admitted" || s.dispatchId === null)) ||
+          (s.state === "unknown" && s.code !== "managed_unknown") ||
+          (s.state === "blocked" &&
+            (!routeBlockedCodes.has(s.code) || s.dispatchId !== null))
+        )
+          routeInvalid();
+        if (
+          before &&
+          !prior &&
+          s.state !== "blocked" &&
+          (r.state !== "enabled" || s.state !== "pending")
+        )
+          routeInvalid();
+      }
+      if (
+        prior &&
+        (sourceIdentity.some((k) => !isDeepStrictEqual(prior[k], s[k])) ||
+          !sourceTransitions[prior.state].includes(s.state) ||
+          (prior.state === s.state && prior.code !== s.code) ||
+          (prior.dispatchId !== null && prior.dispatchId !== s.dispatchId))
+      )
+        routeInvalid();
+    }
+  }
+  if (Buffer.byteLength(JSON.stringify(metadata)) > 1048576) routeInvalid();
 }
 function blockProjects(candidate, ids) {
   if (!ids.length) return;
@@ -247,6 +534,7 @@ function createProject(input, now = Date.now()) {
 }
 function validate(state) {
   validateFence(state);
+  validateManagedRuntimeRoutes(state);
   if (state.version !== 1) throw new TypeError("Unsupported store version");
   for (const key of [
     "projects",
@@ -366,6 +654,7 @@ class Store {
         let candidate = sealedData(draft);
         validate(candidate);
         validateFence(candidate, this.#state);
+        validateManagedRuntimeRoutes(candidate, this.#state);
         if (this.#beforeCommit) {
           const changes = managedAuthorityChanges(this.#state, candidate);
           let outcome;
@@ -415,6 +704,7 @@ class Store {
           candidate = sealedData(candidate);
           validate(candidate);
           validateFence(candidate, this.#state);
+          validateManagedRuntimeRoutes(candidate, this.#state);
         }
         const serialized = JSON.stringify(candidate);
         const published = JSON.parse(serialized);
@@ -497,6 +787,108 @@ function nextFollowUps(state, now = Date.now()) {
     )
     .map(clone);
 }
+// One policy evaluator serves both dispatch's historical boolean API and the
+// read-only explanation/forecast. Neither output proves source authority or
+// transport readiness, and a future opening does not schedule a delivery.
+function notificationPolicy(state, project, urgency, purpose) {
+  let settings, formatter;
+  const config = () => (settings ??= state.settings ?? {});
+  const day = (p) => `${p.year}-${p.month}-${p.day}`;
+  const parts = (value) => {
+    formatter ??= new Intl.DateTimeFormat("en-CA", {
+      timeZone: config().timezone ?? "UTC",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      hourCycle: "h23",
+    });
+    return Object.fromEntries(
+      formatter.formatToParts(value).map((p) => [p.type, p.value]),
+    );
+  };
+  const at = (now) => {
+    if (project.status !== "active")
+      return { eligible: false, reason: "inactive" };
+    if (["reply", "decision", "introduction"].includes(purpose))
+      return { eligible: true, reason: "eligible" };
+    if (project.snoozedUntil > now)
+      return {
+        eligible: false,
+        reason: "snoozed",
+        until: project.snoozedUntil,
+      };
+    if (urgency === "urgent") return { eligible: true, reason: "eligible" };
+    if (config().dndUntil > now)
+      return { eligible: false, reason: "dnd", until: config().dndUntil };
+    const local = parts(now),
+      start = config().quietStart,
+      end = config().quietEnd;
+    if (Number.isFinite(start) && Number.isFinite(end) && start !== end) {
+      const hour = Number(local.hour);
+      if (
+        start < end ? hour >= start && hour < end : hour >= start || hour < end
+      )
+        return { eligible: false, reason: "quiet_hours" };
+    }
+    // Legacy dailyBudget/progressDailyBudget remain compatibility metadata;
+    // no daily progress count is enforced or read.
+    return { eligible: true, reason: "eligible" };
+  };
+  // Find a real Intl local hour boundary, not now+24h or a guessed UTC
+  // offset. Search is finite; unusual/unknown timing yields null, never a
+  // fabricated deadline. No state mutation, timers or send side effects.
+  const nextBoundary = (now, ceiling) => {
+    const key = (value) => {
+      const p = parts(value);
+      return `${day(p)}:${p.hour}`;
+    };
+    const original = key(now);
+    const limit = Math.min(ceiling, now + 3 * 3_600_000);
+    let low = now;
+    for (
+      let high = Math.min(now + 60_000, limit);
+      high > low;
+      high = Math.min(high + 60_000, limit)
+    ) {
+      if (key(high) !== original) {
+        while (high - low > 1) {
+          const mid = Math.floor((low + high) / 2);
+          if (key(mid) === original) low = mid;
+          else high = mid;
+        }
+        return high;
+      }
+      low = high;
+    }
+    return null;
+  };
+  const next = (now, first) => {
+    if (first.eligible) return now;
+    if (first.reason === "inactive" || !Number.isFinite(now)) return null;
+    const expiries = [now, project.snoozedUntil, config().dndUntil].filter(
+      Number.isFinite,
+    );
+    const ceiling = Math.min(8.64e15, Math.max(...expiries) + 72 * 3_600_000);
+    let candidate = now,
+      decision = first;
+    for (let i = 0; i < 96; i++) {
+      if (decision.eligible) return candidate;
+      if (decision.reason === "snoozed" || decision.reason === "dnd") {
+        if (!Number.isFinite(decision.until) || decision.until <= candidate)
+          return null;
+        candidate = decision.until;
+      } else if (decision.reason === "quiet_hours") {
+        candidate = nextBoundary(candidate, ceiling);
+        if (candidate === null) return null;
+      } else return null;
+      if (candidate > ceiling) return null;
+      decision = at(candidate);
+    }
+    return null;
+  };
+  return { at, next };
+}
 function canNotify(
   state,
   project,
@@ -504,54 +896,38 @@ function canNotify(
   now = Date.now(),
   purpose = "progress",
 ) {
-  if (project.status !== "active") return false;
-  if (["reply", "decision", "introduction"].includes(purpose)) return true;
-  if (project.snoozedUntil > now) return false;
-  if (urgency === "urgent") return true;
-  const settings = state.settings ?? {};
-  if (settings.dndUntil > now) return false;
-  const timezone = settings.timezone ?? "UTC";
-  const formatter = new Intl.DateTimeFormat("en-CA", {
-    timeZone: timezone,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    hourCycle: "h23",
-  });
-  const parts = (value) =>
-    Object.fromEntries(
-      formatter.formatToParts(value).map((p) => [p.type, p.value]),
-    );
-  const local = parts(now);
-  const start = settings.quietStart,
-    end = settings.quietEnd;
-  if (Number.isFinite(start) && Number.isFinite(end) && start !== end) {
-    const hour = Number(local.hour);
-    if (start < end ? hour >= start && hour < end : hour >= start || hour < end)
-      return false;
+  return notificationPolicy(state, project, urgency, purpose).at(now).eligible;
+}
+function notificationPolicyDecision(
+  state,
+  project,
+  urgency = "normal",
+  now = Date.now(),
+  purpose = "progress",
+) {
+  try {
+    const policy = notificationPolicy(state, project, urgency, purpose),
+      decision = policy.at(now);
+    let nextPolicyEligibleAt = null;
+    try {
+      nextPolicyEligibleAt = policy.next(now, decision);
+    } catch {
+      /* Forecast unknown, present reason remains valid. */
+    }
+    return Object.freeze({
+      eligible: decision.eligible,
+      reason: decision.reason,
+      nextPolicyEligibleAt,
+    });
+  } catch {
+    // Diagnostics must not expose arbitrary timezone/config/error content.
+    // The ordinary boolean API above retains its existing validation errors.
+    return Object.freeze({
+      eligible: false,
+      reason: "policy_unknown",
+      nextPolicyEligibleAt: null,
+    });
   }
-  const day = (p) => `${p.year}-${p.month}-${p.day}`;
-  const separate = new Set(
-    state.projects
-      .filter((p) => p.progressDailyBudget !== undefined)
-      .map((p) => p.id),
-  );
-  const ownBudget = project.progressDailyBudget !== undefined;
-  const count = state.messages.filter(
-    (m) =>
-      m.direction === "outbound" &&
-      m.status === "sent" &&
-      m.urgency !== "urgent" &&
-      !["reply", "decision", "introduction"].includes(m.purpose ?? m.kind) &&
-      (ownBudget ? m.projectId === project.id : !separate.has(m.projectId)) &&
-      Number.isFinite(m.sentAt ?? m.createdAt) &&
-      day(parts(m.sentAt ?? m.createdAt)) === day(local),
-  ).length;
-  return (
-    count <
-    (ownBudget ? project.progressDailyBudget : (settings.dailyBudget ?? 10))
-  );
 }
 function decisionCard(decision, project) {
   if (decision.projectId !== project.id)
@@ -704,6 +1080,7 @@ export {
   Store,
   applyDecision,
   canNotify,
+  notificationPolicyDecision,
   communicationPolicy,
   createProject,
   decisionCard,

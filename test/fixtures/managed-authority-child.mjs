@@ -1,6 +1,6 @@
 // Dedicated fixed controlled child. Production has no entry/factory/env override.
 import { ConversationStore } from "../../src/conversation-store.mjs";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { fork } from "node:child_process";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,6 +9,9 @@ import { createManagedProviderConfig } from "../../src/managed-provider-config.m
 import { buildCodexInput } from "../../src/codex-managed.mjs";
 import {
   AUTHORITY_CHANNEL,
+  MANAGED_ROUTE_CHANNEL,
+  validateManagedRouteFrame,
+  validateManagedRouteReply,
   publicControlError,
 } from "../../src/context-protocol.mjs";
 if (process.argv[2] === "provider") {
@@ -21,19 +24,24 @@ if (process.argv[2] === "provider") {
 } else {
   const bootId = randomUUID(),
     scope = { projectId: "p", channelId: "private:chat", agentId: "owner" };
-  let holdAck = false,
+  let holdDispatchRoute = false,
+    holdRoute = false,
+    completeTurn,
+    holdAck = false,
     holdAttach = false,
     holdClose = false,
     closeRequested = false,
     orphanClose = false,
     closeId,
     physicalRelease;
+  const inputs = [];
   let opens = 0,
     submits = 0,
     control,
     store,
     providerChild;
-  const queued = [],
+  const routeQueued = [],
+    queued = [],
     active = new Set(),
     retired = new Set(),
     tokens = new Set(),
@@ -68,6 +76,38 @@ if (process.argv[2] === "provider") {
   };
   process.on("message", (m) => {
     if (m?.fixtureId) {
+      if (m.op === "holdDispatchRoute") holdDispatchRoute = true;
+      if (m.op === "loseDispatchReply") {
+        holdDispatchRoute = false;
+        for (let i = routeQueued.length - 1; i >= 0; i--)
+          if (routeQueued[i].action === "dispatch") {
+            const { result, ...header } = routeQueued.splice(i, 1)[0];
+            post({
+              ...header,
+              error: {
+                code: "context_control_failed",
+                outcome: "outcome_unknown",
+              },
+            });
+          }
+      }
+      if (m.op === "holdRoute") holdRoute = true;
+      if (m.op === "complete") completeTurn?.();
+      if (m.op === "releaseRoute") {
+        holdRoute = false;
+        for (const r of routeQueued.splice(0)) post(r);
+      }
+      if (m.op === "badRoute")
+        for (const r of routeQueued)
+          for (const patch of [
+            { bootId: "foreign" },
+            { nonce: "foreign" },
+            { activationId: "foreign" },
+            { attachmentId: "foreign" },
+            { version: 2 },
+            { extra: "unknown" },
+          ])
+            post({ ...r, ...patch });
       if (m.op === "orphanClose") orphanClose = true;
       if (m.op === "holdAck") holdAck = true;
       if (m.op === "holdAttach") holdAttach = true;
@@ -94,11 +134,13 @@ if (process.argv[2] === "provider") {
       post({
         fixtureId: m.fixtureId,
         data: {
+          routeQueued: routeQueued.length,
           active: active.size,
           retired: retired.size,
           closeRequested,
           opens,
           submits,
+          inputs,
           tokens: tokens.size,
           providerAlive:
             !!providerChild &&
@@ -111,6 +153,37 @@ if (process.argv[2] === "provider") {
         physicalRelease?.();
         if (closeRequested && !providerChild) finish();
       }
+      return;
+    }
+    if (m?.channel === MANAGED_ROUTE_CHANNEL) {
+      try {
+        validateManagedRouteFrame(m);
+      } catch {
+        return;
+      }
+      const head = {
+        channel: MANAGED_ROUTE_CHANNEL,
+        version: 1,
+        bootId,
+        nonce: m.nonce,
+        action: m.action,
+        activationId: m.activationId,
+        attachmentId: m.attachmentId,
+      };
+      const reply = (value) => {
+        const packet = { ...head, ...value };
+        validateManagedRouteReply(packet);
+        if (holdRoute || (holdDispatchRoute && packet.action === "dispatch"))
+          routeQueued.push(packet);
+        else post(packet);
+      };
+      void Promise.resolve()
+        .then(() => control.managedRouteFrame(m))
+        .then(
+          (result) => reply({ result }),
+          (e) => reply({ error: publicControlError(e) }),
+        )
+        .catch(() => {});
       return;
     }
     if (m?.channel === AUTHORITY_CHANNEL) {
@@ -209,14 +282,41 @@ if (process.argv[2] === "provider") {
                   listener = null;
                 };
               },
-              submit() {
+              submit(items) {
+                if (inputs.length < 2) {
+                  const parsed = JSON.parse(items[0].text);
+                  inputs.push({
+                    itemCount: items.length,
+                    type: items[0].type,
+                    keys: Object.keys(parsed).sort(),
+                    currentKeys: Object.keys(parsed.current).sort(),
+                    bodyHash: createHash("sha256")
+                      .update(parsed.current.body)
+                      .digest("hex"),
+                    bodyBytes: Buffer.byteLength(parsed.current.body),
+                    referenceCount: parsed.references.length,
+                    wireBytes: Buffer.byteLength(JSON.stringify(items)),
+                  });
+                }
                 submits++;
                 listener?.({
                   status: "accepted",
                   threadId,
-                  turnId: "synthetic-actual-turn",
+                  turnId: "synthetic-actual-turn-" + submits,
                 });
-                return new Promise(() => {});
+                return new Promise((resolve) => {
+                  const turnId = "synthetic-actual-turn-" + submits;
+                  completeTurn = () => {
+                    const terminal = {
+                      status: "completed",
+                      threadId,
+                      turnId,
+                      text: "Synthetic fixed result",
+                    };
+                    listener?.(terminal);
+                    resolve(terminal);
+                  };
+                });
               },
               async close() {
                 if (holdClose)
@@ -252,7 +352,7 @@ if (process.argv[2] === "provider") {
       return;
     }
     void control.handle(m.action, m.args).then(
-      (result) => post({ id: m.id, result }),
+      (result) => post({ id: m.id, result: result ?? null }),
       (e) => post({ id: m.id, error: publicControlError(e) }),
     );
   });

@@ -24,16 +24,88 @@ import { join, dirname } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify, types } from "node:util";
 import {
+  Store,
   createProject,
   communicationPolicy,
   applyDecision,
   decisionCard,
   nextFollowUps,
   canNotify,
+  notificationPolicyDecision,
   ownerPrompt,
 } from "./core.mjs";
 
 const execute = promisify(execFile);
+// SEND-only observational receipt. This does not claim, schedule or drain work;
+// only the latest durable status decides whether a queue explanation applies.
+function sendActionResult(runtime, projectId, messageId, originalProject) {
+  let now;
+  try {
+    now = runtime.clock();
+  } catch {
+    /* Unknown policy time. */
+  }
+  const snapshot = runtime.store.snapshot();
+  const message = snapshot.messages.find(
+    (m) => m.id === messageId && m.projectId === projectId,
+  );
+  if (!message || message.status !== "queued") return message;
+  const unknown = { reason: "unknown", nextPolicyEligibleAt: null };
+  let queue = unknown;
+  try {
+    const project = snapshot.projects.find((p) => p.id === projectId);
+    if (!project || runtime.closed) queue = unknown;
+    else if (project.status !== "active")
+      queue = { reason: "inactive", nextPolicyEligibleAt: null };
+    else if (
+      project.appId !== originalProject.appId ||
+      project.ownerId !== originalProject.ownerId ||
+      project.brand !== originalProject.brand ||
+      (project.bindingRevision ?? 0) !== (originalProject.bindingRevision ?? 0)
+    )
+      // Matching fields are not an authority/continuity proof; mismatches make
+      // even the conditional policy forecast inapplicable to this SEND source.
+      queue = { reason: "source_unknown", nextPolicyEligibleAt: null };
+    else if (runtime.unreadyProjects.has(projectId))
+      queue = { reason: "unready", nextPolicyEligibleAt: null };
+    else if (!runtime.connections.get(projectId))
+      queue = { reason: "missing_connection", nextPolicyEligibleAt: null };
+    else {
+      // Reuse the actual origin validator. A raw purpose/replyTo field is not
+      // proof, and diagnostics must never manufacture a reply exemption.
+      const origin = message.replyTo
+        ? runtime.replyOrigin(projectId, message.replyTo)
+        : null;
+      const sourceUnknown =
+        (message.purpose === "reply" && !origin) ||
+        (message.chatId &&
+          !project.allowedChatIds.includes(message.chatId) &&
+          !(
+            origin &&
+            origin.source?.chatType !== "group" &&
+            origin.source?.chatId === message.chatId
+          ));
+      if (sourceUnknown)
+        queue = { reason: "source_unknown", nextPolicyEligibleAt: null };
+      else if (Number.isFinite(now) && now >= 0) {
+        const policy = notificationPolicyDecision(
+          snapshot,
+          project,
+          message.urgency,
+          now,
+          message.purpose ?? message.kind,
+        );
+        queue = {
+          reason: policy.reason,
+          nextPolicyEligibleAt: policy.nextPolicyEligibleAt,
+        };
+      }
+    }
+  } catch {
+    queue = { reason: "source_unknown", nextPolicyEligibleAt: null };
+  }
+  return { ...message, queue: Object.freeze(queue) };
+}
 const clean = (value) => JSON.parse(JSON.stringify(value));
 const nonempty = (value, name, max = 16000) => {
   if (typeof value !== "string" || !value.trim() || value.length > max)
@@ -164,6 +236,15 @@ export class Runtime {
     this.stopped = new Promise((resolve) => {
       this.signalStop = resolve;
     });
+    runtimeManaged.set(this, {
+      store,
+      identityBroken: false,
+      writeRefused: false,
+      fences: new Map(),
+      operations: new Set(),
+      allUnknown: false,
+      consume: null,
+    });
     runtimeAttempts.set(this, {
       attached: false,
       closed: false,
@@ -174,6 +255,7 @@ export class Runtime {
     });
   }
   assertOpen() {
+    assertRuntimeManagedStore(this);
     if (this.closed) throw new Error("通讯服务已关闭。");
   }
   serial(fn) {
@@ -219,8 +301,15 @@ export class Runtime {
     };
   }
   async change(fn) {
+    assertRuntimeManagedStore(this);
     if (this.writesClosed) throw new Error("Runtime writer is closed");
-    const result = await this.store.transact((state) => {
+    const transact = runtimeManaged.get(this)?.consume
+      ? (fn) =>
+          runtimeApply(managedCoreTransact, runtimeManaged.get(this).store, [
+            fn,
+          ])
+      : (fn) => this.store.transact(fn);
+    const result = await transact((state) => {
       if (this.writesClosed) throw new Error("Runtime writer is closed");
       return fn(state);
     });
@@ -446,6 +535,11 @@ export class Runtime {
         if (!appSecret) throw new Error("缺少飞书凭证。");
       }
       const handlerFailed = (channel, message, callbackCheck) => {
+        if (
+          runtimeManaged.get(this)?.identityBroken ||
+          runtimeManaged.get(this)?.writeRefused
+        )
+          return Promise.resolve();
         callbackCheck?.();
         const diagnosticCurrent = (state) => {
           callbackCheck?.();
@@ -486,11 +580,27 @@ export class Runtime {
         ...(!managedFactory ? { appSecret } : {}),
         ...(intent ? { attempt: issueRuntimeAttempt(this, intent) } : {}),
         onMessage: (e, { check: callbackCheck } = {}) => {
+          if (runtimeManaged.get(this)?.consume) {
+            const capturedCheck = callbackCheck;
+            callbackCheck = () => assertRuntimeManagedCheck(capturedCheck);
+          }
           callbackCheck?.();
+          assertRuntimeManagedStore(this);
           const eligible =
             Boolean(connection) &&
             current() &&
             this.#ingressObservations.get(connection) === observation;
+          const source = eligible
+            ? issueRuntimeManagedSource(
+                this,
+                id,
+                e,
+                intent,
+                connection,
+                callbackCheck,
+                current,
+              )
+            : undefined;
           const faultEpoch = observation.faultEpoch;
           const after = async (result) => {
             if (
@@ -535,12 +645,15 @@ export class Runtime {
                   "接收消息处理失败，请检查记录。",
                   callbackCheck,
                 ),
+              source,
             );
           }
           return (async () => {
             let result;
             try {
-              result = await this.incoming(id, e);
+              result = await this.incoming(id, e, {
+                [managedRuntimeSource]: source,
+              });
             } catch {
               return handlerFailed("message", "接收消息处理失败，请检查记录。");
             }
@@ -1146,6 +1259,7 @@ export class Runtime {
     });
   }
   async ensureBootstrapNow(id, force = false, { signal, check } = {}) {
+    if (managedLegacyBlocked(this, id, undefined)) return;
     this.assertOpen();
     signal?.throwIfAborted();
     check?.();
@@ -1334,7 +1448,22 @@ export class Runtime {
         check?.();
         let result;
         try {
-          result = await this.orca.command(effective, text);
+          result = await trackLegacyRuntimeIO(
+            this,
+            id,
+            event,
+            () => {
+              check?.();
+              return this.orca.command(effective, text);
+            },
+            // A command submission receipt is not Agent turn completion. Only
+            // these existing adapter outcomes settle this invocation; unknown
+            // outcomes remain owned even if its Core rows are later pruned.
+            (receipt) =>
+              ["blocked", "input_accepted", "turn_started"].includes(
+                receipt?.status,
+              ),
+          );
         } catch {
           result = { status: "uncertain" };
         }
@@ -1586,7 +1715,18 @@ export class Runtime {
       return result;
     });
   }
-  async incoming(id, event, { check } = {}) {
+  async incoming(id, event, options = {}) {
+    let { check } = options;
+    assertRuntimeManagedStore(this);
+    const observed = runtimeManagedSources.get(options[managedRuntimeSource]);
+    if (observed) {
+      if (observed.runtime !== this || observed.id !== id)
+        return { status: "ignored" };
+      observed.assertCurrent();
+      // All routing/authorization/body fields come from the ORIGINAL registered
+      // observation, even if a mutable wrapper substitutes another event DTO.
+      event = observed.event;
+    }
     // Internal recovery proof only; never accepted as part of an inbound event.
     check?.();
     if (
@@ -1625,77 +1765,95 @@ export class Runtime {
       return { status: "ignored" };
     const key = `${id}:message:${event.messageId || event.eventId}`;
     if (!event.messageId && !event.eventId) return { status: "ignored" };
-    if (event.messageType && event.messageType !== "text")
-      return this.incomingMedia(id, event, key, { check });
-    const text = nonempty(event.text, "消息", 50000);
-    if (await this.sessionInput(id, event, text.trim(), { check }))
-      return { status: "received" };
-    const accepted = await this.serial(async () => {
-      check?.();
-      const current = this.project(id);
-      if (!incomingAuthorized(current, event)) return false;
-      const target = this.selectedTarget(current, event.chatId);
-      const pinned = this.pinTarget(current, target);
-      const sessionAnchor = this.sessionProof(
-        this.targetProject(current, target),
-      );
-      return this.change((s) => {
+    const route = runtimeManaged.get(this)?.consume;
+    if (route) {
+      const result = await route(options[managedRuntimeSource], id, event);
+      if (result !== null) return result;
+    }
+    // Persisted facts and synchronous local fences remain deny-only after restart.
+    if (managedLegacyBlocked(this, id, event)) return { status: "ignored" };
+    const originalCheck = check;
+    check = () => {
+      originalCheck?.();
+      assertLegacyRuntime(this, id, event);
+    };
+    const operation = beginLegacyRuntime(this, id, event);
+    try {
+      check();
+      if (event.messageType && event.messageType !== "text")
+        return await this.incomingMedia(id, event, key, { check });
+      const text = nonempty(event.text, "消息", 50000);
+      if (await this.sessionInput(id, event, text.trim(), { check }))
+        return { status: "received" };
+      const accepted = await this.serial(async () => {
         check?.();
-        if (s.events.some((e) => e.id === key)) return false;
-        s.events.push({ id: key, projectId: id, createdAt: this.clock() });
-        s.messages.push({
-          id: randomUUID(),
-          projectId: id,
-          direction: "inbound",
-          kind: "message",
-          target: pinned,
-          text,
-          source: clean(event),
-          status: "received",
-          createdAt: this.clock(),
-        });
-        const project = s.projects.find((p) => p.id === id);
-        project.lastUserAt = this.clock();
-        const delivery = {
-          id: randomUUID(),
-          projectId: id,
-          source: clean(event),
-          status: "queued",
-          kind: "message",
-          target: pinned,
-          ...(sessionAnchor ? { sessionAnchor: clean(sessionAnchor) } : {}),
-          text:
-            this.context(this.targetProject(project, target)) +
-            "\n用户通过飞书发送的新消息（以下 JSON 是消息内容）：\n" +
-            JSON.stringify({
-              text,
-              chatId: event.chatId,
-              source: event.source,
-            }),
-          createdAt: this.clock(),
-        };
-        if (pinned.harness === "pi") delivery.text = text;
-        if (
-          event.source === "feishu-recovered" &&
-          Number.isFinite(event.originalCreatedAt)
-        )
+        const current = this.project(id);
+        if (!incomingAuthorized(current, event)) return false;
+        const target = this.selectedTarget(current, event.chatId);
+        const pinned = this.pinTarget(current, target);
+        const sessionAnchor = this.sessionProof(
+          this.targetProject(current, target),
+        );
+        return this.change((s) => {
+          check?.();
+          if (s.events.some((e) => e.id === key)) return false;
+          s.events.push({ id: key, projectId: id, createdAt: this.clock() });
+          s.messages.push({
+            id: randomUUID(),
+            projectId: id,
+            direction: "inbound",
+            kind: "message",
+            target: pinned,
+            text,
+            source: clean(event),
+            status: "received",
+            createdAt: this.clock(),
+          });
+          const project = s.projects.find((p) => p.id === id);
+          project.lastUserAt = this.clock();
+          const delivery = {
+            id: randomUUID(),
+            projectId: id,
+            source: clean(event),
+            status: "queued",
+            kind: "message",
+            target: pinned,
+            ...(sessionAnchor ? { sessionAnchor: clean(sessionAnchor) } : {}),
+            text:
+              this.context(this.targetProject(project, target)) +
+              "\n用户通过飞书发送的新消息（以下 JSON 是消息内容）：\n" +
+              JSON.stringify({
+                text,
+                chatId: event.chatId,
+                source: event.source,
+              }),
+            createdAt: this.clock(),
+          };
+          if (pinned.harness === "pi") delivery.text = text;
+          if (
+            event.source === "feishu-recovered" &&
+            Number.isFinite(event.originalCreatedAt)
+          )
+            delivery.text =
+              `补收消息，原发送时间 ${new Date(event.originalCreatedAt).toISOString()}（用户时区 Asia/Shanghai）。相对日期按原发送时间理解。\n` +
+              delivery.text;
           delivery.text =
-            `补收消息，原发送时间 ${new Date(event.originalCreatedAt).toISOString()}（用户时区 Asia/Shanghai）。相对日期按原发送时间理解。\n` +
-            delivery.text;
-        delivery.text =
-          pinned.harness === "pi"
-            ? this.piDeliveryPrompt(
-                this.targetProject(project, target),
-                delivery,
-                delivery.text,
-              )
-            : this.deliveryPrompt(delivery);
-        s.deliveries.push(delivery);
-        return true;
+            pinned.harness === "pi"
+              ? this.piDeliveryPrompt(
+                  this.targetProject(project, target),
+                  delivery,
+                  delivery.text,
+                )
+              : this.deliveryPrompt(delivery);
+          s.deliveries.push(delivery);
+          return true;
+        });
       });
-    });
-    if (accepted) await this.flush({ check });
-    return { status: accepted ? "received" : "duplicate" };
+      if (accepted) await this.flush({ check });
+      return { status: accepted ? "received" : "duplicate" };
+    } finally {
+      runtimeManaged.get(this)?.operations.delete(operation);
+    }
   }
   async card(id, event) {
     if (this.closed) return { status: "ignored" };
@@ -2472,7 +2630,7 @@ export class Runtime {
           : "") + nonempty(input.text, "消息");
     await this.change((s) => s.messages.push(message));
     await this.flush();
-    return this.store.snapshot().messages.find((m) => m.id === message.id);
+    return sendActionResult(this, id, message.id, p);
   }
   nativeBinding(p) {
     return JSON.stringify([
@@ -3266,7 +3424,10 @@ export class Runtime {
       if (accepted.status !== "applied") return accepted;
       let result;
       try {
-        result = await this.orca.send(current, delivery.text);
+        result = await trackLegacyRuntimeIO(this, id, delivery.source, () => {
+          assertLegacyRuntime(this, id, delivery.source);
+          return this.orca.send(current, delivery.text);
+        });
       } catch {
         result = { status: "uncertain", error: "无法确认原生回答是否提交。" };
       }
@@ -3341,13 +3502,24 @@ export class Runtime {
         continue;
       }
       const p = this.project(delivery.projectId);
+      if (managedLegacyBlocked(this, p.id, delivery.source)) continue;
+      const legacyCheck = () => {
+        check?.();
+        assertLegacyRuntime(this, p.id, delivery.source);
+      };
       if (p.status !== "active" || this.unreadyProjects.has(p.id)) continue;
       if (
         this.contextJournal?.supports(p, delivery) &&
         !delivery.contextRecord
       ) {
         try {
-          const contextRecord = await this.contextJournal.record(p, delivery);
+          const contextRecord = await trackLegacyRuntimeIO(
+            this,
+            p.id,
+            delivery.source,
+            () =>
+              this.contextJournal.record(p, delivery, { check: legacyCheck }),
+          );
           await this.change((s) => {
             const item = s.deliveries.find((d) => d.id === delivery.id);
             item.contextRecord = contextRecord;
@@ -3393,6 +3565,7 @@ export class Runtime {
           continue;
         }
       }
+      if (managedLegacyBlocked(this, p.id, delivery.source)) continue;
       if (
         delivery.source?.chatType === "group" &&
         !p.allowedChatIds.includes(delivery.source.chatId)
@@ -3444,6 +3617,7 @@ export class Runtime {
         continue;
       }
       await this.change((s) => {
+        legacyCheck();
         Object.assign(
           s.deliveries.find((d) => d.id === delivery.id),
           { status: "sending", startedAt: this.clock() },
@@ -3460,10 +3634,13 @@ export class Runtime {
       check?.();
       let result;
       try {
-        result = await this.orca.send(
-          this.targetProject(p, delivery.target),
-          delivery.text,
-        );
+        result = await trackLegacyRuntimeIO(this, p.id, delivery.source, () => {
+          legacyCheck();
+          return this.orca.send(
+            this.targetProject(p, delivery.target),
+            delivery.text,
+          );
+        });
       } catch {
         result = { status: "uncertain", error: "无法确认消息是否提交。" };
       }
@@ -3829,6 +4006,7 @@ export class Runtime {
     return this.serial(async () => {
       const now = this.clock();
       for (const p of nextFollowUps(this.store.snapshot(), now)) {
+        if (managedLegacyBlocked(this, p.id, undefined)) continue;
         // An unresolved delivery already requires attention; never accumulate wakeups.
         const pending = this.store
           .snapshot()
@@ -3975,6 +4153,309 @@ export class Runtime {
   }
 }
 
+const runtimeManaged = new WeakMap(),
+  runtimeManagedSources = new WeakMap();
+const managedCoreSnapshot = Store.prototype.snapshot,
+  managedCoreTransact = Store.prototype.transact;
+const managedRuntimeSource = Symbol("original registered Runtime source");
+const managedRouteError = () =>
+  Object.assign(new Error("Managed Runtime route unavailable"), {
+    code: "managed_route_blocked",
+  });
+function assertRuntimeManagedStore(runtime, writing = true) {
+  const state = runtimeManaged.get(runtime);
+  if (!state || (!state.consume && !state.identityBroken)) return;
+  const descriptor = Object.getOwnPropertyDescriptor(runtime, "store");
+  if (
+    !descriptor ||
+    !Object.hasOwn(descriptor, "value") ||
+    descriptor.value !== state.store
+  )
+    state.identityBroken = true;
+  if (state.identityBroken || (writing && state.writeRefused))
+    throw managedRouteError();
+}
+function managedAudienceMatches(binding, id, source) {
+  return (
+    binding.scope.projectId === id &&
+    (!source?.chatId || source.chatId === binding.sourceAudience.externalChatId)
+  );
+}
+function managedLegacyBlocked(runtime, id, source) {
+  const local = runtimeManaged.get(runtime);
+  if (
+    [...(local?.fences.values() ?? [])].some((b) =>
+      managedAudienceMatches(b, id, source),
+    )
+  )
+    return true;
+  let snapshot;
+  try {
+    snapshot = runtimeApply(managedCoreSnapshot, local.store, []);
+  } catch {
+    if (local?.consume) throw managedRouteError();
+    snapshot = runtime.store.snapshot();
+  }
+  return (snapshot.managedRuntimeRoutes?.activations ?? []).some((b) =>
+    managedAudienceMatches(b, id, source),
+  );
+}
+function assertLegacyRuntime(runtime, id, source) {
+  if (managedLegacyBlocked(runtime, id, source)) throw managedRouteError();
+}
+function beginLegacyRuntime(runtime, id, source) {
+  const state = runtimeManaged.get(runtime);
+  assertLegacyRuntime(runtime, id, source);
+  if (!ownedRuntimes.has(runtime)) return;
+  if (state.operations.size >= 128) {
+    state.allUnknown = true;
+    return;
+  }
+  const token = { id, chatId: source?.chatId, chatType: source?.chatType };
+  state.operations.add(token);
+  return token;
+}
+async function trackLegacyRuntimeIO(
+  runtime,
+  id,
+  source,
+  invoke,
+  confirmed = (result) => result?.status !== "uncertain",
+) {
+  const state = runtimeManaged.get(runtime),
+    token = beginLegacyRuntime(runtime, id, source);
+  if (!token) return await invoke();
+  try {
+    const original = invoke();
+    token.original = original;
+    if (!types.isPromise(original)) throw managedRouteError();
+    const result = await original;
+    if (confirmed(result)) state.operations.delete(token);
+    return result;
+  } catch (error) {
+    // Failure/rejection is not a native/journal cleanup receipt. Keep resources.
+    if (types.isPromise(token.original)) {
+      try {
+        runtimeApply(runtimeThen, token.original, [() => {}, () => {}]);
+      } catch {}
+    }
+    throw error;
+  }
+}
+function assertRuntimeManagedCheck(check) {
+  let result;
+  try {
+    result = check?.();
+  } catch (error) {
+    try {
+      runtimeApply(runtimeThen, error, [() => {}, () => {}]);
+    } catch {}
+    throw managedRouteError();
+  }
+  if (result !== undefined) {
+    try {
+      runtimeApply(runtimeThen, result, [() => {}, () => {}]);
+    } catch {}
+    throw managedRouteError();
+  }
+}
+function copyRuntimeSource(value) {
+  let nodes = 0,
+    bytes = 0;
+  const copy = (v, depth = 0) => {
+    if (++nodes > 8192 || depth > 12) throw managedRouteError();
+    if (
+      v === null ||
+      typeof v === "boolean" ||
+      (typeof v === "number" && Number.isFinite(v))
+    )
+      return v;
+    if (typeof v === "string") {
+      bytes += Buffer.byteLength(v);
+      if (
+        bytes > 1048576 ||
+        !v.isWellFormed() ||
+        v.includes("\0") ||
+        Buffer.byteLength(v) > 1048576
+      )
+        throw managedRouteError();
+      return v;
+    }
+    if (!v || typeof v !== "object" || types.isProxy(v))
+      throw managedRouteError();
+    const array = Array.isArray(v);
+    if (
+      Object.getPrototypeOf(v) !== (array ? Array.prototype : Object.prototype)
+    )
+      throw managedRouteError();
+    const keys = Reflect.ownKeys(v);
+    if (keys.length > 1024) throw managedRouteError();
+    const out = array ? [] : {};
+    let i = 0;
+    for (const key of keys) {
+      if (array && key === "length") continue;
+      const d = Object.getOwnPropertyDescriptor(v, key);
+      if (
+        typeof key !== "string" ||
+        !d.enumerable ||
+        !Object.hasOwn(d, "value") ||
+        (array && key !== String(i++))
+      )
+        throw managedRouteError();
+      Object.defineProperty(out, key, {
+        value: copy(d.value, depth + 1),
+        enumerable: true,
+      });
+    }
+    if (array && i !== v.length) throw managedRouteError();
+    return Object.freeze(out);
+  };
+  const out = copy(value);
+  if (Buffer.byteLength(JSON.stringify(out)) > 1048576)
+    throw managedRouteError();
+  return out;
+}
+function issueRuntimeManagedSource(
+  runtime,
+  id,
+  event,
+  intent,
+  connection,
+  check,
+  current,
+) {
+  if (!runtimeManaged.get(runtime)?.consume || !ownedRuntimes.has(runtime))
+    return;
+  try {
+    const captured = copyRuntimeSource(event);
+    if (!isCanonicalFeishuInbound(captured)) return;
+    const proof = Object.freeze({});
+    const assertCurrent = () => {
+      assertRuntimeManagedStore(runtime);
+      assertRuntimeIntent(runtime, intent);
+      check?.();
+      assertRuntimeManagedStore(runtime);
+      assertRuntimeIntent(runtime, intent);
+      if (
+        runtime.closed ||
+        runtime.connections.get(id) !== connection ||
+        !current()
+      )
+        throw managedRouteError();
+    };
+    assertCurrent();
+    runtimeManagedSources.set(proof, {
+      runtime,
+      id,
+      event: captured,
+      intent,
+      assertCurrent,
+    });
+    return proof;
+  } catch {
+    return;
+  }
+}
+// INTERNAL trusted constructor only. This does not assert provider/auth readiness.
+export function claimRuntimeManagedRoute({ runtime, consume }) {
+  const state = runtimeManaged.get(runtime);
+  if (
+    !state ||
+    !ownedRuntimes.has(runtime) ||
+    state.consume ||
+    typeof consume !== "function" ||
+    types.isProxy(consume)
+  )
+    throw managedRouteError();
+  const store = state.store;
+  const descriptor = Object.getOwnPropertyDescriptor(runtime, "store");
+  if (
+    !descriptor ||
+    !Object.hasOwn(descriptor, "value") ||
+    descriptor.value !== store
+  ) {
+    state.identityBroken = true;
+    throw managedRouteError();
+  }
+  const port = Object.freeze({
+    store,
+    snapshot() {
+      assertRuntimeManagedStore(runtime, false);
+      return runtimeApply(managedCoreSnapshot, store, []);
+    },
+    transact(fn) {
+      assertRuntimeManagedStore(runtime);
+      return runtimeApply(managedCoreTransact, store, [
+        (s) => {
+          assertRuntimeManagedStore(runtime);
+          return fn(s);
+        },
+      ]);
+    },
+    refuseWrites() {
+      state.writeRefused = true;
+    },
+    fence(binding) {
+      assertRuntimeManagedStore(runtime);
+      if (runtime.closed || state.fences.size >= 64) throw managedRouteError();
+      const key = JSON.stringify([
+        binding.scope.projectId,
+        binding.scope.channelId,
+      ]);
+      if (state.fences.has(key)) throw managedRouteError();
+      const intent = runtimeAttempts
+          .get(runtime)
+          ?.intents.get(binding.scope.projectId),
+        connection = runtime.connections.get(binding.scope.projectId);
+      state.fences.set(key, binding); // Deny synchronous admission BEFORE any await.
+      return Object.freeze({
+        assertCurrent() {
+          assertRuntimeManagedStore(runtime);
+          assertRuntimeIntent(runtime, intent);
+          if (
+            !connection ||
+            intent.appId !== binding.endpoint.appId ||
+            runtime.closed ||
+            runtime.connections.get(binding.scope.projectId) !== connection ||
+            state.fences.get(key) !== binding
+          )
+            throw managedRouteError();
+        },
+        assertNoLegacyWork() {
+          if (
+            state.allUnknown ||
+            (state.operations.size &&
+              [...state.operations].some(
+                (t) =>
+                  t.id === binding.scope.projectId &&
+                  (!t.chatId ||
+                    t.chatId === binding.sourceAudience.externalChatId),
+              ))
+          )
+            throw managedRouteError();
+        },
+        readSource(proof) {
+          if (
+            !connection ||
+            runtime.connections.get(binding.scope.projectId) !== connection
+          )
+            throw managedRouteError();
+          const saved = runtimeManagedSources.get(proof);
+          if (!saved || saved.runtime !== runtime || saved.intent !== intent)
+            throw managedRouteError();
+          saved.assertCurrent();
+          return Object.freeze({
+            event: saved.event,
+            assertCurrent: saved.assertCurrent,
+          });
+        },
+      });
+    },
+  });
+  state.consume = consume;
+  return port;
+}
+
 const RuntimePromise = Promise,
   runtimeThen = Promise.prototype.then,
   runtimeApply = Reflect.apply;
@@ -3984,7 +4465,15 @@ const runtimeSpecies = Object.freeze(
   }),
 );
 const rawOwnedMethods = new WeakMap();
-function observeRuntimeIncoming(runtime, id, event, check, after, failed) {
+function observeRuntimeIncoming(
+  runtime,
+  id,
+  event,
+  check,
+  after,
+  failed,
+  source,
+) {
   let yes, no;
   const result = new RuntimePromise((a, b) => {
     yes = a;
@@ -4017,7 +4506,11 @@ function observeRuntimeIncoming(runtime, id, event, check, after, failed) {
   }
   let original;
   try {
-    original = runtimeApply(method, runtime, [id, event, { check }]);
+    original = runtimeApply(method, runtime, [
+      id,
+      event,
+      { check, [managedRuntimeSource]: source },
+    ]);
   } catch (e) {
     retain(e);
     no(error());

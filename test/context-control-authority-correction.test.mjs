@@ -2,6 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { mkdtempSync, rmSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -16,6 +17,7 @@ function fixture(
     revision = 1,
     version = 1,
     transform = (lease) => lease,
+    managedOptions = {},
   } = {},
 ) {
   const dir = realpathSync(
@@ -84,7 +86,13 @@ function fixture(
     service,
     authorityBoot: bootId,
     ...(!unknown ? { scopeGrantBinding: bind } : {}),
-    managedOptions: { policy: { check() {} } },
+    managedOptions: {
+      policy: { check() {} },
+      providerFactory() {
+        throw Error("fixture provider unavailable");
+      },
+      ...managedOptions,
+    },
   });
   const binding = {
     approvalId: "approval",
@@ -368,4 +376,354 @@ test("close fences the raw source synchronously before its controller cleanup jo
   assert.throws(() => f.service.grant(f.scope));
   assert.equal(f.tokens.size, 0);
   await closing;
+});
+
+function privateRouteFrame(f, attached, action = "inspect", input = null) {
+  return {
+    channel: "managed-route-v1",
+    version: 1,
+    bootId: attached.bootId,
+    nonce: randomUUID(),
+    action,
+    activationId: "activation",
+    attachmentId: attached.attachmentId,
+    binding: structuredClone(attached.binding),
+    input,
+  };
+}
+const currentSource = (sourceKey = "source") => ({
+  sourceKey,
+  body: " exact current body ",
+  references: [],
+});
+function privateRouteSql(t, f) {
+  const sql = new DatabaseSync(join(f.dir, "db"));
+  t.after(() => sql.close());
+  return sql;
+}
+test("private fork control retains actual controller association and returns only freshness facts", async (t) => {
+  const f = fixture(t),
+    attached = f.frame("attach");
+  assert.equal(f.control.authorityFrame(attached).ok, true);
+  assert.equal(typeof f.control.managedRouteFrame, "function");
+  const frame = privateRouteFrame(f, attached),
+    one = f.control.managedRouteFrame(frame),
+    two = f.control.managedRouteFrame({ ...frame, nonce: randomUUID() });
+  assert.equal(one, two);
+  const result = await one;
+  assert.deepEqual(Object.keys(result), ["snapshot"]);
+  assert.equal(result.snapshot.counts.messages, 0);
+  assert.equal(result.snapshot.scope.channelId, "private:chat");
+  const sql = privateRouteSql(t, f);
+  assert.equal(
+    sql.prepare("SELECT count(*) n FROM managed_enrollments").get().n,
+    0,
+  );
+  await assert.rejects(f.control.handle("managedRouteFrame", {}));
+});
+test("private fork control enrollment and full target admission fence all ordinary generic paths", async (t) => {
+  const f = fixture(t),
+    attached = f.frame("attach");
+  f.control.authorityFrame(attached);
+  const sql = privateRouteSql(t, f);
+  await f.control.managedRouteFrame(privateRouteFrame(f, attached));
+  await assert.rejects(
+    f.control.handle("managedEnroll", {
+      scope: f.scope,
+      approvalId: "approval",
+      authorizationVersion: 1,
+      workspacePath: f.dir,
+      providerProfileId: "profile",
+      origin: "new-owned",
+      accessMode: "read-only",
+      audience: "new",
+    }),
+    (e) => e.code === "activation_claimed",
+  );
+  const e = await f.control.managedRouteFrame(
+    privateRouteFrame(f, attached, "enroll"),
+  );
+  const one = await f.control.managedRouteFrame(
+    privateRouteFrame(f, attached, "dispatch", currentSource()),
+  );
+  const duplicate = await f.control.managedRouteFrame(
+    privateRouteFrame(f, attached, "dispatch", currentSource()),
+  );
+  assert.equal(duplicate.dispatchId, one.dispatchId);
+  assert.equal(
+    sql.prepare("SELECT count(*) n FROM managed_dispatches").get().n,
+    1,
+  );
+  const target = JSON.parse(
+    sql.prepare("SELECT target_json FROM managed_send_targets").get()
+      .target_json,
+  );
+  assert.equal(target.appId, "app");
+  assert.equal(target.externalChatId, "chat");
+  assert.equal(target.ownerId, "human");
+  assert.equal(target.authorizationVersion, 1);
+  await assert.rejects(
+    f.control.handle("append", {
+      scope: f.scope,
+      input: {
+        sourceKey: "legacy",
+        targetAgentId: "owner",
+        actorId: "human",
+        body: "legacy",
+      },
+    }),
+    (e) => e.code === "activation_claimed",
+  );
+  await assert.rejects(
+    f.control.handle("managedDispatch", {
+      enrollmentId: e.enrollmentId,
+      authorizationVersion: 1,
+      sourceKey: "generic",
+      actorId: "human",
+      body: "generic",
+      references: [],
+      target: { ownerId: "human", endpointId: "endpoint" },
+    }),
+    (e) => e.code === "activation_claimed",
+  );
+  await f.control.managedRouteFrame(
+    privateRouteFrame(f, attached, "dispatch", currentSource("two")),
+  );
+  await assert.rejects(
+    async () =>
+      f.control.managedRouteFrame(
+        privateRouteFrame(f, attached, "dispatch", currentSource("three")),
+      ),
+    (e) => e.code === "dispatch_budget",
+  );
+  assert.equal(sql.prepare("SELECT count(*) n FROM messages").get().n, 2);
+});
+test("private fork control requires actual original A2 entry and full immutable binding before claiming freshness", async (t) => {
+  const f = fixture(t),
+    attached = f.frame("attach");
+  f.control.authorityFrame(attached);
+  const sql = privateRouteSql(t, f);
+  for (const patch of [{ attachmentId: randomUUID() }, { bootId: "foreign" }])
+    await assert.rejects(
+      async () =>
+        f.control.managedRouteFrame({
+          ...privateRouteFrame(f, attached),
+          ...patch,
+        }),
+      (e) => e.code === "authorization_revoked",
+    );
+  for (const field of ["appId", "endpointId"]) {
+    const frame = privateRouteFrame(f, attached);
+    frame.binding.endpoint[field] = "foreign";
+    await assert.rejects(
+      async () => f.control.managedRouteFrame(frame),
+      (e) => e.code === "authorization_revoked",
+    );
+  }
+  const changed = privateRouteFrame(f, attached);
+  changed.binding.profileRevision = 2;
+  await assert.rejects(
+    async () => f.control.managedRouteFrame(changed),
+    (e) => e.code === "authorization_revoked",
+  );
+  assert.equal(
+    sql.prepare("SELECT count(*) n FROM managed_enrollments").get().n,
+    0,
+  );
+});
+test("private fork control refuses replacing an activation original attachment with another valid entry", async (t) => {
+  const f = fixture(t),
+    attached = f.frame("attach");
+  f.control.authorityFrame(attached);
+  await f.control.managedRouteFrame(privateRouteFrame(f, attached));
+  const other = {
+    ...f.frame("attach"),
+    attachmentId: randomUUID(),
+    binding: {
+      ...attached.binding,
+      approvalId: "other",
+      scope: { ...f.scope, channelId: "private:other" },
+      sourceAudience: { externalChatId: "other", chatType: "p2p" },
+    },
+  };
+  assert.equal(f.control.authorityFrame(other).ok, true);
+  await assert.rejects(
+    async () => f.control.managedRouteFrame(privateRouteFrame(f, other)),
+    (e) => e.code === "activation_unconfirmed",
+  );
+});
+test("private fork control policy retirement inside final freshness transaction cannot publish enrollment", async (t) => {
+  let f;
+  f = fixture(t, {
+    managedOptions: {
+      policy: {
+        check() {
+          f.control.authorityFrame(f.frame("retire"));
+        },
+      },
+    },
+  });
+  const attached = f.frame("attach");
+  f.control.authorityFrame(attached);
+  const sql = privateRouteSql(t, f);
+  await f.control.managedRouteFrame(privateRouteFrame(f, attached));
+  await assert.rejects(
+    f.control.managedRouteFrame(privateRouteFrame(f, attached, "enroll")),
+    (e) => e.code === "authorization_revoked",
+  );
+  assert.equal(
+    sql.prepare("SELECT count(*) n FROM managed_enrollments").get().n,
+    0,
+  );
+});
+test("private fork control preserves committed late enrollment fact and links it to synchronous retirement", async (t) => {
+  const f = fixture(t),
+    attached = f.frame("attach");
+  f.control.authorityFrame(attached);
+  const sql = privateRouteSql(t, f);
+  await f.control.managedRouteFrame(privateRouteFrame(f, attached));
+  const admitted = f.control.managedRouteFrame(
+    privateRouteFrame(f, attached, "enroll"),
+  );
+  assert.equal(f.control.authorityFrame(f.frame("retire")).ok, true);
+  const e = await admitted;
+  assert.ok(e.enrollmentId);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(
+    sql
+      .prepare(
+        "SELECT state FROM managed_enrollment_lifecycle WHERE enrollment=?",
+      )
+      .get(e.enrollmentId).state,
+    "revoked",
+  );
+  await assert.rejects(
+    async () =>
+      f.control.managedRouteFrame(
+        privateRouteFrame(f, attached, "dispatch", currentSource()),
+      ),
+    (e) => e.code === "authorization_revoked",
+  );
+  assert.equal(sql.prepare("SELECT count(*) n FROM messages").get().n, 0);
+});
+test("private fork control duplicate dispatch callback joins the already installed original promise", async (t) => {
+  let f,
+    reenter = false,
+    nested,
+    dispatchFrame;
+  f = fixture(t, {
+    managedOptions: {
+      policy: {
+        check() {
+          if (reenter) {
+            reenter = false;
+            nested = f.control.managedRouteFrame({
+              ...dispatchFrame,
+              nonce: randomUUID(),
+            });
+          }
+        },
+      },
+    },
+  });
+  const attached = f.frame("attach");
+  f.control.authorityFrame(attached);
+  await f.control.managedRouteFrame(privateRouteFrame(f, attached));
+  await f.control.managedRouteFrame(privateRouteFrame(f, attached, "enroll"));
+  dispatchFrame = privateRouteFrame(f, attached, "dispatch", currentSource());
+  reenter = true;
+  const original = f.control.managedRouteFrame(dispatchFrame);
+  assert.equal(nested, original);
+  await original;
+  assert.equal(
+    privateRouteSql(t, f).prepare("SELECT count(*) n FROM messages").get().n,
+    1,
+  );
+});
+test("private fork control expired activation retains fence and cannot renew through restored clock or repeated ID", async (t) => {
+  const f = fixture(t),
+    attached = f.frame("attach");
+  f.control.authorityFrame(attached);
+  await f.control.managedRouteFrame(privateRouteFrame(f, attached));
+  const actualNow = performance.now.bind(performance);
+  t.mock.method(performance, "now", () => actualNow() + 5001);
+  await assert.rejects(
+    async () =>
+      f.control.managedRouteFrame(privateRouteFrame(f, attached, "enroll")),
+    (e) => e.code === "activation_unconfirmed",
+  );
+  t.mock.restoreAll();
+  await assert.rejects(
+    async () =>
+      f.control.managedRouteFrame(privateRouteFrame(f, attached, "enroll")),
+    (e) => e.code === "activation_unconfirmed",
+  );
+  assert.equal(
+    privateRouteSql(t, f)
+      .prepare("SELECT count(*) n FROM managed_enrollments")
+      .get().n,
+    0,
+  );
+});
+test("private fork readonly lookup returns only original IDs for already retained source and refuses retirement", async (t) => {
+  const f = fixture(t),
+    attached = f.frame("attach");
+  f.control.authorityFrame(attached);
+  await f.control.managedRouteFrame(privateRouteFrame(f, attached));
+  await f.control.managedRouteFrame(privateRouteFrame(f, attached, "enroll"));
+  const d = await f.control.managedRouteFrame(
+    privateRouteFrame(f, attached, "dispatch", currentSource()),
+  );
+  const found = await f.control.managedRouteFrame(
+    privateRouteFrame(f, attached, "lookup", { sourceKey: "source" }),
+  );
+  assert.deepEqual(found, {
+    dispatchId: d.dispatchId,
+    messageId: d.messageId,
+    taskId: d.taskId,
+  });
+  await assert.rejects(
+    async () =>
+      f.control.managedRouteFrame(
+        privateRouteFrame(f, attached, "lookup", { sourceKey: "unretained" }),
+      ),
+    (e) => e.code === "activation_unconfirmed",
+  );
+  await assert.rejects(f.control.handle("lookupPilotDispatch", {}));
+  f.control.authorityFrame(f.frame("retire"));
+  await assert.rejects(
+    async () =>
+      f.control.managedRouteFrame(
+        privateRouteFrame(f, attached, "lookup", { sourceKey: "source" }),
+      ),
+    (e) => e.code === "authorization_revoked",
+  );
+});
+test("private fork readonly null after rollback cannot restore the rejected dispatch or generic lane", async (t) => {
+  const f = fixture(t),
+    attached = f.frame("attach"),
+    sql = privateRouteSql(t, f);
+  f.control.authorityFrame(attached);
+  await f.control.managedRouteFrame(privateRouteFrame(f, attached));
+  await f.control.managedRouteFrame(privateRouteFrame(f, attached, "enroll"));
+  sql.exec(
+    "CREATE TRIGGER fail_lookup_rpc BEFORE INSERT ON managed_dispatch_targets BEGIN SELECT RAISE(ABORT,'fixture'); END",
+  );
+  const frame = privateRouteFrame(f, attached, "dispatch", currentSource());
+  await assert.rejects(
+    f.control.managedRouteFrame(frame),
+    (e) => e.code === "store_unavailable",
+  );
+  sql.exec("DROP TRIGGER fail_lookup_rpc");
+  assert.equal(
+    await f.control.managedRouteFrame(
+      privateRouteFrame(f, attached, "lookup", { sourceKey: "source" }),
+    ),
+    null,
+  );
+  await assert.rejects(
+    f.control.managedRouteFrame({ ...frame, nonce: randomUUID() }),
+    (e) => e.code === "store_unavailable",
+  );
+  assert.equal(sql.prepare("SELECT count(*) n FROM messages").get().n, 0);
 });

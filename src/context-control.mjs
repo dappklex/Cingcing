@@ -1,9 +1,12 @@
 // Private service construction only: dependencies are never accepted from IPC.
-import { types } from "node:util";
+import { types, isDeepStrictEqual } from "node:util";
 import { bindContextServiceScope } from "./context-service.mjs";
 import { createHash } from "node:crypto";
 import { randomUUID } from "node:crypto";
-import { createManagedConversationExecutor } from "./managed-conversation-executor.mjs";
+import {
+  createManagedConversationExecutor,
+  claimManagedPilotController,
+} from "./managed-conversation-executor.mjs";
 import { createManagedProcessRegistry } from "./managed-process-registry.mjs";
 import { createManagedProviderConfig } from "./managed-provider-config.mjs";
 import { buildCodexInput, openCodexSession } from "./codex-managed.mjs";
@@ -12,6 +15,7 @@ import {
   controlError,
   AUTHORITY_CHANNEL,
   validateAuthorityFrame,
+  validateManagedRouteFrame,
 } from "./context-protocol.mjs";
 export function createContextControl({
   store,
@@ -21,7 +25,8 @@ export function createContextControl({
   scopeGrantBinding = bindContextServiceScope,
 }) {
   const attachments = new Map(),
-    stops = new Set();
+    stops = new Set(),
+    routeActivations = new Map();
   const sameScope = (a, b) =>
     a.projectId === b.projectId &&
     a.channelId === b.channelId &&
@@ -177,6 +182,7 @@ export function createContextControl({
     ...managedOptions,
     ...(authorityBoot ? { policy: gate } : {}),
   });
+  const pilot = claimManagedPilotController(controller);
   // Keep adapter/config/MCP dependencies in the independently installable worker.
   // No live profile or authorization is synthesized here.
 
@@ -220,8 +226,173 @@ export function createContextControl({
       if (failure) throw failure;
       return result;
     })());
+  const routeCheck = (record) => {
+    if (
+      closed ||
+      attachments.get(record.attachmentId) !== record.entry ||
+      record.entry.retired ||
+      record.entry.admitting ||
+      !isDeepStrictEqual(record.entry.binding, record.binding)
+    )
+      throw controlError("authorization_revoked");
+    if (
+      record.expired ||
+      (!record.enrollment && performance.now() >= record.expires)
+    ) {
+      record.expired = true;
+      throw controlError("activation_unconfirmed");
+    }
+  };
+  // One source-owned native promise, installed BEFORE synchronous callbacks.
+  // No provider/model await is part of this short canonical admission port.
+  const routeOnce = (jobs, key, fn) => {
+    if (jobs.has(key)) return jobs.get(key);
+    let resolve, reject;
+    const promise = new Promise((a, b) => {
+      resolve = a;
+      reject = b;
+    });
+    Object.defineProperty(promise, "constructor", {
+      value: Object.freeze({ [Symbol.species]: Promise }),
+    });
+    void promise.then(
+      () => {},
+      () => {},
+    );
+    jobs.set(key, promise);
+    try {
+      resolve(fn());
+    } catch (e) {
+      reject(e);
+    }
+    return promise;
+  };
   return Object.freeze({
     close,
+    // INTERNAL owned original fork only. No HTTP/MCP/generic action maps here.
+    managedRouteFrame(input) {
+      validateManagedRouteFrame(input);
+      const frame = JSON.parse(JSON.stringify(input));
+      if (!authorityBoot || frame.bootId !== authorityBoot || closed)
+        throw controlError("authorization_revoked");
+      const entry = attachments.get(frame.attachmentId);
+      if (
+        !entry ||
+        entry.retired ||
+        entry.admitting ||
+        !isDeepStrictEqual(entry.binding, frame.binding)
+      )
+        throw controlError("authorization_revoked");
+      let record = routeActivations.get(frame.activationId);
+      if (!record) {
+        if (frame.action !== "inspect" || routeActivations.size >= 64)
+          throw controlError("activation_unconfirmed");
+        record = {
+          entry,
+          attachmentId: frame.attachmentId,
+          binding: frame.binding,
+          jobs: new Map(),
+          sources: new Map(),
+          association: null,
+          enrollment: null,
+          expires: performance.now() + 5000,
+          expired: false,
+        };
+        routeActivations.set(frame.activationId, record);
+        record.check = Object.freeze(() => routeCheck(record));
+      }
+      if (
+        record.entry !== entry ||
+        record.attachmentId !== frame.attachmentId ||
+        !isDeepStrictEqual(record.binding, frame.binding)
+      )
+        throw controlError("activation_unconfirmed");
+      routeCheck(record);
+      const b = record.binding;
+      if (frame.action === "inspect")
+        return routeOnce(record.jobs, "inspect", () => {
+          const observed = pilot.inspect(
+            {
+              activationId: frame.activationId,
+              scope: b.scope,
+              workspacePath: b.workspaceRealpath,
+              approvalId: b.approvalId,
+              approvalRevision: b.approvalRevision,
+              authorizationVersion: b.authorizationVersion,
+              providerProfileId: b.profileId,
+              actorId: b.actorId,
+              target: {
+                ownerId: b.endpoint.ownerId,
+                endpointId: b.endpoint.endpointId,
+              },
+              sendTarget: {
+                approvalId: b.approvalId,
+                approvalRevision: b.approvalRevision,
+                appId: b.endpoint.appId,
+                brand: b.endpoint.brand,
+                externalChatId: b.sourceAudience.externalChatId,
+                chatType: b.sourceAudience.chatType,
+                targetId: b.targetId,
+                bindingRevision: b.bindingRevision,
+              },
+            },
+            record.check,
+          );
+          record.association = observed.association;
+          return { snapshot: observed.snapshot };
+        });
+      if (!record.association) throw controlError("activation_unconfirmed");
+      if (frame.action === "enroll")
+        return routeOnce(record.jobs, "enroll", () => {
+          const result = pilot.enrollFresh(record.association);
+          record.enrollment = result;
+          // Commit receipt linkage is synchronous before observers/retire can
+          // await. A later retired callback keeps this original fact, not a grant.
+          enrollments.set(result.enrollmentId, { scope: { ...b.scope } });
+          if (performance.now() >= record.expires) record.expired = true;
+          return result;
+        });
+      if (!record.enrollment) throw controlError("activation_unconfirmed");
+      const old = record.sources.get(frame.input.sourceKey);
+      if (frame.action === "lookup") {
+        if (!old) throw controlError("activation_unconfirmed");
+        return routeOnce(record.jobs, "lookup:" + frame.input.sourceKey, () =>
+          pilot.lookupPilotDispatch(record.association, frame.input.sourceKey),
+        );
+      }
+      if (old) {
+        if (!isDeepStrictEqual(old.input, frame.input))
+          throw controlError("admission_conflict");
+        return record.jobs.get("source:" + frame.input.sourceKey);
+      }
+      if (record.sources.size >= 2) throw controlError("dispatch_budget");
+      const source = { input: frame.input };
+      record.sources.set(frame.input.sourceKey, source);
+      return routeOnce(record.jobs, "source:" + frame.input.sourceKey, () =>
+        pilot.dispatchPilot(record.association, {
+          enrollmentId: record.enrollment.enrollmentId,
+          authorizationVersion: b.authorizationVersion,
+          sourceKey: frame.input.sourceKey,
+          actorId: b.actorId,
+          body: frame.input.body,
+          references: frame.input.references,
+          target: {
+            ownerId: b.endpoint.ownerId,
+            endpointId: b.endpoint.endpointId,
+          },
+          sendTarget: {
+            approvalId: b.approvalId,
+            approvalRevision: b.approvalRevision,
+            appId: b.endpoint.appId,
+            brand: b.endpoint.brand,
+            externalChatId: b.sourceAudience.externalChatId,
+            chatType: b.sourceAudience.chatType,
+            targetId: b.targetId,
+            bindingRevision: b.bindingRevision,
+          },
+        }),
+      );
+    },
     // Constructor-only fork handler, never a public control action. No model
     // or physical stop is awaited to establish the local deny/revoke ACK.
     authorityFrame(frame) {

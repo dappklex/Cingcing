@@ -107,7 +107,7 @@ test("shutdown confirms a stopped worker exits before returning an error", async
   assert.throws(() => process.kill(service.pid, 0), { code: "ESRCH" });
 });
 
-test("managed private commands reject default policy and config/proof injection without starting work", async (t) => {
+test("unattached managed private commands reject before policy and reject config/proof injection without starting work", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "managed-private-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const service = await startContextProcess({ databasePath: join(dir, "db") });
@@ -130,7 +130,7 @@ test("managed private commands reject default policy and config/proof injection 
     audience: "new",
   };
   await assert.rejects(service.control("managedEnroll", args), {
-    code: "policy_unavailable",
+    code: "authorization_revoked",
     outcome: "not_submitted",
     message: "Context service control failed",
   });

@@ -7,6 +7,7 @@ import {
 import {
   ManagedExecutorStore,
   migrateManagedExecutor,
+  assertManagedGenericAdmissionAllowed,
 } from "./managed-executor-store.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID, createHash } from "node:crypto";
@@ -90,7 +91,7 @@ export class ConversationStore {
   }
   managedExecutorState(identity) {
     return new ManagedExecutorStore(this.#db, identity, {
-      append: (scope, input) => this.#append(scope, input),
+      append: (scope, input) => this.#append(scope, input, true),
       conversation: (scope) => this.conversation(scope),
     });
   }
@@ -183,7 +184,7 @@ export class ConversationStore {
   append(scope, input) {
     return this.#transaction(() => this.#append(scope, input));
   }
-  #append(scope, { sourceKey, targetAgentId, actorId, body }) {
+  #append(scope, { sourceKey, targetAgentId, actorId, body }, managed = false) {
     const s = this.#scope(scope),
       source = id(sourceKey),
       target = id(targetAgentId),
@@ -198,6 +199,12 @@ export class ConversationStore {
       Buffer.byteLength(body) > 200000
     )
       throw new TypeError("Message body exceeds supported size or is empty");
+    if (!managed)
+      assertManagedGenericAdmissionAllowed(this.#db, {
+        projectId: s.project,
+        channelId: s.channel,
+        agentId: s.agent,
+      });
     const prior = this.#db
       .prepare(
         `SELECT m.id,m.agent,m.actor,m.body,t.id AS task

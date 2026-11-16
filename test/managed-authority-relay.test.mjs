@@ -1,4 +1,6 @@
 import test from "node:test";
+import * as processModule from "../src/context-process.mjs";
+import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import {
   AUTHORITY_CHANNEL,
@@ -80,14 +82,15 @@ async function fixture(t, options = {}) {
   });
   const realFork = childProcess.fork;
   let child;
-  t.mock.method(childProcess, "fork", (path, args, options) => {
-    assert.equal(
-      path,
-      fileURLToPath(new URL("../src/context-worker.mjs", import.meta.url)),
-    );
-    child = realFork(fixturePath, args, options);
-    return child;
-  });
+  if (!options.realWorker)
+    t.mock.method(childProcess, "fork", (path, args, options) => {
+      assert.equal(
+        path,
+        fileURLToPath(new URL("../src/context-worker.mjs", import.meta.url)),
+      );
+      child = realFork(fixturePath, args, options);
+      return child;
+    });
   syncBuiltinESMExports();
   service = await startContextProcess({
     databasePath: join(f.base, "synthetic.sqlite"),
@@ -971,18 +974,902 @@ for (const mutation of ["value mutation", "accessor replacement"])
     },
   );
 
-test('A3 passive attachment association requires exact relay Owner/domain and immutable profile/workspace', async t => {
+test("A3 passive attachment association requires exact relay Owner/domain and immutable profile/workspace", async (t) => {
   const f = await fixture(t);
-  const attachment = await f.relay.attach({approvalProof:f.proof, authorizationVersion:3});
-  const input = {relay:f.relay,attachment,owner:f.owner,domain:f.domain,profile:f.profiles.get('profile'),profileId:'profile',profileRevision:1,contractVersion:'contract-v1',costApprovalId:'cost-local-ref',workspaceRealpath:f.workspace};
-  let callbacks=0; f.setVerify(()=>{callbacks++;});
-  assert.equal(relayModule.assertManagedAuthorityAttachmentAssociation(input),undefined);
-  assert.equal(callbacks,0);
-  for(const patch of [{relay:{...f.relay}},{attachment:{}},{owner:{}},{domain:{}},{profile:{...input.profile}},{profileId:'foreign'},{profileRevision:2},{workspaceRealpath:f.base}])
-    assert.throws(()=>relayModule.assertManagedAuthorityAttachmentAssociation({...input,...patch}),e=>e.code==='AUTHORITY_CHANGED');
-  const getter={...input}; Object.defineProperty(getter,'owner',{get(){throw Error('must not run');},enumerable:true});
-  assert.throws(()=>relayModule.assertManagedAuthorityAttachmentAssociation(getter),e=>e.code==='AUTHORITY_CHANGED');
-  assert.equal(callbacks,0);
-  await f.relay.retire({attachment,reason:'operator_stop'});
-  assert.throws(()=>relayModule.assertManagedAuthorityAttachmentAssociation(input),e=>e.code==='AUTHORITY_CHANGED');
+  const attachment = await f.relay.attach({
+    approvalProof: f.proof,
+    authorizationVersion: 3,
+  });
+  const input = {
+    relay: f.relay,
+    attachment,
+    owner: f.owner,
+    domain: f.domain,
+    profile: f.profiles.get("profile"),
+    profileId: "profile",
+    profileRevision: 1,
+    contractVersion: "contract-v1",
+    costApprovalId: "cost-local-ref",
+    workspaceRealpath: f.workspace,
+  };
+  let callbacks = 0;
+  f.setVerify(() => {
+    callbacks++;
+  });
+  assert.equal(
+    relayModule.assertManagedAuthorityAttachmentAssociation(input),
+    undefined,
+  );
+  assert.equal(callbacks, 0);
+  for (const patch of [
+    { relay: { ...f.relay } },
+    { attachment: {} },
+    { owner: {} },
+    { domain: {} },
+    { profile: { ...input.profile } },
+    { profileId: "foreign" },
+    { profileRevision: 2 },
+    { workspaceRealpath: f.base },
+  ])
+    assert.throws(
+      () =>
+        relayModule.assertManagedAuthorityAttachmentAssociation({
+          ...input,
+          ...patch,
+        }),
+      (e) => e.code === "AUTHORITY_CHANGED",
+    );
+  const getter = { ...input };
+  Object.defineProperty(getter, "owner", {
+    get() {
+      throw Error("must not run");
+    },
+    enumerable: true,
+  });
+  assert.throws(
+    () => relayModule.assertManagedAuthorityAttachmentAssociation(getter),
+    (e) => e.code === "AUTHORITY_CHANGED",
+  );
+  assert.equal(callbacks, 0);
+  await f.relay.retire({ attachment, reason: "operator_stop" });
+  assert.throws(
+    () => relayModule.assertManagedAuthorityAttachmentAssociation(input),
+    (e) => e.code === "AUTHORITY_CHANGED",
+  );
+});
+
+// B private association producer only; synthetic local metadata/owned fixture
+// forks. These snapshots do not qualify operator/source/auth or live execution.
+test("B attachment claim captures exact original fork binding with approval revision independent from authorization version", async (t) => {
+  const f = await fixture(t, { approvalRevision: 7 });
+  let ack;
+  const observe = (m) => {
+    if (
+      m?.channel === AUTHORITY_CHANNEL &&
+      m.action === "attach" &&
+      m.ok === true
+    )
+      ack = m;
+  };
+  f.child.on("message", observe);
+  t.after(() => f.child.off("message", observe));
+  const attachment = await f.relay.attach({
+    approvalProof: f.proof,
+    authorizationVersion: 3,
+  });
+  assert.equal(typeof relayModule.claimManagedAuthorityAttachment, "function");
+  const claim = relayModule.claimManagedAuthorityAttachment({
+    relay: f.relay,
+    attachment,
+    service: f.service,
+  });
+  assert.ok(Object.isFrozen(claim));
+  assert.ok(Object.isFrozen(claim.assertCurrent));
+  assert.deepEqual(Object.keys(claim).sort(), [
+    "assertCurrent",
+    "attachmentId",
+    "binding",
+    "bootId",
+  ]);
+  assert.equal(claim.bootId, claimContextAuthorityService(f.service).bootId);
+  assert.equal(claim.attachmentId, ack.attachmentId);
+  assert.deepEqual(claim.binding, {
+    approvalId: "approval",
+    approvalRevision: 7,
+    scope: { projectId: "p", channelId: "private:chat", agentId: "owner" },
+    actorId: "human",
+    endpoint: {
+      endpointId: "endpoint-local-ref",
+      appId: "app",
+      brand: "feishu",
+      ownerId: "human",
+    },
+    sourceAudience: { externalChatId: "chat", chatType: "p2p" },
+    targetId: "owner",
+    bindingRevision: 0,
+    workspaceRealpath: f.workspace,
+    profileId: "profile",
+    profileRevision: 1,
+    contractVersion: "contract-v1",
+    costApprovalId: "cost-local-ref",
+    authorizationVersion: 3,
+  });
+  assert.equal(claim.assertCurrent(), undefined);
+  assert.throws(() => {
+    claim.binding.scope.channelId = "private:foreign";
+  }, TypeError);
+  assert.equal(
+    relayModule.claimManagedAuthorityAttachment({
+      relay: f.relay,
+      attachment,
+      service: f.service,
+    }),
+    claim,
+  );
+  assert.equal(f.relay.claimManagedAuthorityAttachment, undefined);
+  assert.equal((await f.command("snapshot")).submits, 0);
+});
+test("B attachment claim refuses exact-service mismatches copied proofs and foreign actual relays", async (t) => {
+  const f = await fixture(t),
+    other = await fixture(t);
+  const attachment = await f.relay.attach({
+    approvalProof: f.proof,
+    authorizationVersion: 1,
+  });
+  for (const patch of [
+    { relay: { ...f.relay } },
+    { relay: other.relay },
+    { attachment: {} },
+    { attachment: { ...attachment } },
+    { service: { ...f.service } },
+    { service: other.service },
+  ])
+    assert.throws(
+      () =>
+        relayModule.claimManagedAuthorityAttachment({
+          relay: f.relay,
+          attachment,
+          service: f.service,
+          ...patch,
+        }),
+      (e) => e.code === "AUTHORITY_CHANGED",
+    );
+  assert.equal((await f.command("snapshot")).submits, 0);
+  assert.equal((await other.command("snapshot")).submits, 0);
+});
+test("B attachment claim rejects getter Proxy and extra input without running unknown accessors", async (t) => {
+  const f = await fixture(t),
+    attachment = await f.relay.attach({
+      approvalProof: f.proof,
+      authorizationVersion: 1,
+    });
+  let getters = 0;
+  const input = { relay: f.relay, attachment, service: f.service },
+    getter = { ...input };
+  Object.defineProperty(getter, "service", {
+    enumerable: true,
+    get() {
+      getters++;
+      throw Error("PRIVATE");
+    },
+  });
+  for (const bad of [
+    getter,
+    { ...input, extra: true },
+    new Proxy(input, {
+      get() {
+        getters++;
+        throw Error("PRIVATE");
+      },
+    }),
+  ])
+    assert.throws(
+      () => relayModule.claimManagedAuthorityAttachment(bad),
+      (e) => e.code === "AUTHORITY_CHANGED",
+    );
+  assert.equal(getters, 0);
+});
+test("B attachment claim module provenance refuses a foreign module even with same original objects", async (t) => {
+  const f = await fixture(t),
+    attachment = await f.relay.attach({
+      approvalProof: f.proof,
+      authorizationVersion: 1,
+    }),
+    foreign = await import(
+      "../src/managed-authority-relay.mjs?foreign-B-attachment"
+    );
+  assert.throws(
+    () =>
+      foreign.claimManagedAuthorityAttachment({
+        relay: f.relay,
+        attachment,
+        service: f.service,
+      }),
+    (e) => e.code === "AUTHORITY_CHANGED",
+  );
+});
+test("B attachment identity snapshot never survives retirement or close as current permission", async (t) => {
+  const f = await fixture(t),
+    attachment = await f.relay.attach({
+      approvalProof: f.proof,
+      authorizationVersion: 1,
+    }),
+    input = { relay: f.relay, attachment, service: f.service },
+    claim = relayModule.claimManagedAuthorityAttachment(input);
+  await f.relay.retire({ attachment, reason: "operator_stop" });
+  assert.throws(
+    () => claim.assertCurrent(),
+    (e) => e.code === "AUTHORITY_CHANGED",
+  );
+  assert.throws(
+    () => relayModule.claimManagedAuthorityAttachment(input),
+    (e) => e.code === "AUTHORITY_CHANGED",
+  );
+  await f.relay.close();
+  assert.throws(
+    () => claim.assertCurrent.call({}, {}),
+    (e) => e.code === "AUTHORITY_CHANGED",
+  );
+  assert.equal(claim.binding.scope.channelId, "private:chat");
+});
+test("B attachment claim fences synchronous close callback before publishing a captured handle", async (t) => {
+  const f = await fixture(t),
+    attachment = await f.relay.attach({
+      approvalProof: f.proof,
+      authorizationVersion: 1,
+    });
+  let armed = true;
+  f.setVerify(() => {
+    if (armed) {
+      armed = false;
+      void f.relay.close();
+    }
+  });
+  assert.throws(
+    () =>
+      relayModule.claimManagedAuthorityAttachment({
+        relay: f.relay,
+        attachment,
+        service: f.service,
+      }),
+    (e) => e.code === "AUTHORITY_CHANGED",
+  );
+  f.setVerify(() => {});
+  await f.relay.close();
+  assert.equal(f.child.exitCode, 0);
+});
+test("B attachment captured current check fences its own close callback after an earlier successful claim", async (t) => {
+  const f = await fixture(t),
+    attachment = await f.relay.attach({
+      approvalProof: f.proof,
+      authorizationVersion: 1,
+    }),
+    claim = relayModule.claimManagedAuthorityAttachment({
+      relay: f.relay,
+      attachment,
+      service: f.service,
+    });
+  let armed = true;
+  f.setVerify(() => {
+    if (armed) {
+      armed = false;
+      void f.relay.close();
+    }
+  });
+  assert.throws(
+    () => claim.assertCurrent(),
+    (e) => e.code === "AUTHORITY_CHANGED",
+  );
+  f.setVerify(() => {});
+  await f.relay.close();
+  assert.equal(f.child.exitCode, 0);
+});
+test("B attachment claim captures descriptor values before verifier callback mutates caller input", async (t) => {
+  const f = await fixture(t),
+    attachment = await f.relay.attach({
+      approvalProof: f.proof,
+      authorizationVersion: 1,
+    }),
+    input = { relay: f.relay, attachment, service: f.service };
+  f.setVerify(() => {
+    input.relay = {};
+    input.attachment = {};
+    input.service = {};
+  });
+  const claim = relayModule.claimManagedAuthorityAttachment(input);
+  f.setVerify(() => {});
+  assert.equal(claim.binding.scope.channelId, "private:chat");
+  assert.equal(claim.assertCurrent(), undefined);
+  assert.throws(
+    () => relayModule.claimManagedAuthorityAttachment(input),
+    (e) => e.code === "AUTHORITY_CHANGED",
+  );
+});
+test("B attachment claim observes synchronous retirement callback before returning a handle", async (t) => {
+  const f = await fixture(t),
+    attachment = await f.relay.attach({
+      approvalProof: f.proof,
+      authorizationVersion: 1,
+    });
+  let armed = true,
+    retiring;
+  f.setVerify(() => {
+    if (armed) {
+      armed = false;
+      retiring = f.relay.retire({ attachment, reason: "operator_stop" });
+    }
+  });
+  assert.throws(
+    () =>
+      relayModule.claimManagedAuthorityAttachment({
+        relay: f.relay,
+        attachment,
+        service: f.service,
+      }),
+    (e) => e.code === "AUTHORITY_CHANGED",
+  );
+  f.setVerify(() => {});
+  await retiring;
+  assert.throws(
+    () => f.relay.assertCurrent(attachment),
+    (e) => e.code === "AUTHORITY_CHANGED",
+  );
+});
+
+function forkActivation(f, check = () => {}) {
+  const port = processModule.claimContextManagedRouteService(f.service);
+  return {
+    port,
+    open: async () => {
+      const attachment = await f.relay.attach({
+        approvalProof: f.proof,
+        authorizationVersion: 3,
+      });
+      return port.inspect(
+        { relay: f.relay, attachment, activationId: "activation" },
+        check,
+      );
+    },
+  };
+}
+test("B fork producer claims only actual factory service and actual original attachment association", async (t) => {
+  const f = await fixture(t);
+  assert.equal(
+    typeof processModule.claimContextManagedRouteService,
+    "function",
+  );
+  const { port, open } = forkActivation(f),
+    packet = await open();
+  assert.ok(Object.isFrozen(port));
+  assert.ok(Object.isFrozen(packet));
+  assert.ok(Object.isFrozen(packet.association));
+  assert.throws(
+    () => processModule.claimContextManagedRouteService({ ...f.service }),
+    (e) => e.code === "context_control_failed",
+  );
+  const result = await packet.decision;
+  assert.equal(result.snapshot.counts.messages, 0);
+  assert.deepEqual(await packet.completion, result);
+  assert.throws(
+    () => port.enrollFresh({ ...packet.association }),
+    (e) => e.code === "activation_unconfirmed",
+  );
+  await assert.rejects(f.service.control("managedRouteInspect", {}));
+});
+test("B fork producer real default worker keeps auth unavailable despite valid local fixture attachment", async (t) => {
+  const f = await fixture(t, { realWorker: true }),
+    attachment = await f.relay.attach({
+      approvalProof: f.proof,
+      authorizationVersion: 3,
+    });
+  await f.service.control("registerAgent", {
+    projectId: "p",
+    agentId: "owner",
+  });
+  await f.service.control("registerChannel", {
+    ...f.record.scope,
+    kind: "private",
+    mainAgentId: "owner",
+  });
+  const port = processModule.claimContextManagedRouteService(f.service),
+    p = port.inspect(
+      { relay: f.relay, attachment, activationId: "activation" },
+      () => {},
+    );
+  await p.decision;
+  const enrollment = port.enrollFresh(p.association);
+  await assert.rejects(
+    enrollment.decision,
+    (e) => e.code === "policy_unavailable",
+  );
+  await assert.rejects(
+    enrollment.completion,
+    (e) => e.code === "policy_unavailable",
+  );
+  const sql = new DatabaseSync(join(f.base, "synthetic.sqlite"));
+  t.after(() => sql.close());
+  assert.equal(
+    sql.prepare("SELECT count(*) n FROM managed_enrollments").get().n,
+    0,
+  );
+});
+test("B fork producer rejects foreign owned service association before any private source invocation", async (t) => {
+  const f = await fixture(t),
+    other = await fixture(t),
+    attachment = await f.relay.attach({
+      approvalProof: f.proof,
+      authorizationVersion: 3,
+    });
+  const port = processModule.claimContextManagedRouteService(other.service),
+    packet = port.inspect(
+      { relay: f.relay, attachment, activationId: "activation" },
+      () => {},
+    );
+  await assert.rejects(
+    packet.decision,
+    (e) => e.code === "authorization_changed",
+  );
+  await assert.rejects(
+    packet.completion,
+    (e) => e.code === "authorization_changed",
+  );
+  assert.equal((await f.command("snapshot")).submits, 0);
+  assert.equal((await other.command("snapshot")).submits, 0);
+});
+test("B fork producer late actual receipt is retained as fact but cannot enable final enrollment", async (t) => {
+  const f = await fixture(t);
+  await f.command("holdRoute");
+  const { port, open } = forkActivation(f),
+    packet = await open();
+  await waitFor(f, (s) => s.routeQueued === 1);
+  const actualNow = performance.now.bind(performance);
+  t.mock.method(performance, "now", () => actualNow() + 5001);
+  await f.command("releaseRoute");
+  await assert.rejects(packet.decision, (e) => e.outcome === "outcome_unknown");
+  t.mock.restoreAll();
+  assert.equal((await packet.completion).snapshot.counts.messages, 0);
+  assert.throws(
+    () => port.enrollFresh(packet.association),
+    (e) => e.code === "activation_unconfirmed",
+  );
+  assert.equal((await f.command("snapshot")).submits, 0);
+});
+test("B fork producer foreign malformed and stale replies cannot settle original packet before exact reply", async (t) => {
+  const f = await fixture(t);
+  await f.command("holdRoute");
+  const { open } = forkActivation(f),
+    packet = await open();
+  await waitFor(f, (s) => s.routeQueued === 1);
+  let settled = false;
+  packet.completion.then(
+    () => {
+      settled = true;
+    },
+    () => {
+      settled = true;
+    },
+  );
+  await f.command("badRoute");
+  assert.equal(settled, false);
+  await f.command("releaseRoute");
+  assert.equal((await packet.decision).snapshot.counts.messages, 0);
+  assert.equal(settled, true);
+});
+test("B fork producer two source packets share one actual fixture thread and never resend duplicates or conflicts", async (t) => {
+  const f = await fixture(t),
+    { port, open } = forkActivation(f),
+    packet = await open();
+  await packet.decision;
+  await port.enrollFresh(packet.association).decision;
+  const source = {
+      sourceKey: "source-one",
+      body: " first exact ",
+      references: [],
+    },
+    one = port.dispatchPilot(packet.association, source, () => {});
+  await one.decision;
+  await waitFor(f, (s) => s.submits === 1);
+  await f.command("complete");
+  assert.equal(
+    port.dispatchPilot(packet.association, { ...source }, () => {}),
+    one,
+  );
+  assert.throws(
+    () =>
+      port.dispatchPilot(
+        packet.association,
+        { ...source, body: "conflict" },
+        () => {},
+      ),
+    (e) => e.code === "admission_conflict",
+  );
+  const two = port.dispatchPilot(
+    packet.association,
+    { sourceKey: "source-two", body: " second exact ", references: [] },
+    () => {},
+  );
+  await two.decision;
+  await waitFor(f, (s) => s.submits === 2);
+  await f.command("complete");
+  assert.throws(
+    () =>
+      port.dispatchPilot(
+        packet.association,
+        { sourceKey: "third", body: "third", references: [] },
+        () => {},
+      ),
+    (e) => e.code === "dispatch_budget",
+  );
+  const sql = new DatabaseSync(join(f.base, "synthetic.sqlite"));
+  t.after(() => sql.close());
+  assert.equal(
+    sql.prepare("SELECT count(*) n FROM managed_dispatches").get().n,
+    2,
+  );
+  assert.equal(
+    sql
+      .prepare("SELECT count(*) n FROM managed_receipts WHERE kind='contract'")
+      .get().n,
+    1,
+  );
+  assert.equal(
+    sql.prepare("SELECT count(*) n FROM managed_results").get().n,
+    2,
+  );
+  assert.equal((await f.command("snapshot")).opens, 1);
+});
+test("B fork producer refuses missing per-source check before any new canonical invocation", async (t) => {
+  const f = await fixture(t),
+    { port, open } = forkActivation(f),
+    packet = await open();
+  await packet.decision;
+  await port.enrollFresh(packet.association).decision;
+  assert.throws(
+    () =>
+      port.dispatchPilot(packet.association, {
+        sourceKey: "unchecked",
+        body: "unchecked",
+        references: [],
+      }),
+    (e) => e.code === "activation_unconfirmed",
+  );
+  const sql = new DatabaseSync(join(f.base, "synthetic.sqlite"));
+  t.after(() => sql.close());
+  assert.equal(sql.prepare("SELECT count(*) n FROM messages").get().n, 0);
+});
+test("B fork producer shares immutable receipt facts between decision and completion observers", async (t) => {
+  const f = await fixture(t),
+    { open } = forkActivation(f),
+    packet = await open(),
+    fact = await packet.completion;
+  assert.ok(Object.isFrozen(fact));
+  assert.ok(Object.isFrozen(fact.snapshot.counts));
+  assert.throws(() => {
+    fact.snapshot.counts.messages = 99;
+  }, TypeError);
+  assert.equal((await packet.decision).snapshot.counts.messages, 0);
+});
+test("B fork producer original activation deadline cannot restart at final enrollment", async (t) => {
+  const f = await fixture(t),
+    { port, open } = forkActivation(f),
+    packet = await open();
+  await packet.decision;
+  const actualNow = performance.now.bind(performance);
+  t.mock.method(performance, "now", () => actualNow() + 5001);
+  assert.throws(
+    () => port.enrollFresh(packet.association),
+    (e) => e.code === "activation_unconfirmed",
+  );
+  t.mock.restoreAll();
+  assert.throws(
+    () => port.enrollFresh(packet.association),
+    (e) => e.code === "activation_unconfirmed",
+  );
+  const sql = new DatabaseSync(join(f.base, "synthetic.sqlite"));
+  t.after(() => sql.close());
+  assert.equal(
+    sql.prepare("SELECT count(*) n FROM managed_enrollments").get().n,
+    0,
+  );
+});
+test("B fork producer consumes rejected async source guard and cannot retry it with a new callback", async (t) => {
+  const f = await fixture(t),
+    { port, open } = forkActivation(f),
+    packet = await open();
+  await packet.decision;
+  await port.enrollFresh(packet.association).decision;
+  const unhandled = [],
+    listener = (e) => unhandled.push(e);
+  process.on("unhandledRejection", listener);
+  t.after(() => process.off("unhandledRejection", listener));
+  const source = { sourceKey: "async", body: "fixture", references: [] };
+  const sent = port.dispatchPilot(packet.association, source, () =>
+    Promise.reject(Error("PRIVATE_FIXTURE")),
+  );
+  await assert.rejects(
+    sent.decision,
+    (e) => e.code === "activation_unconfirmed",
+  );
+  await assert.rejects(
+    sent.completion,
+    (e) => e.code === "activation_unconfirmed",
+  );
+  await tick();
+  assert.deepEqual(unhandled, []);
+  assert.equal(
+    port.dispatchPilot(packet.association, source, () => {}),
+    sent,
+  );
+  const sql = new DatabaseSync(join(f.base, "synthetic.sqlite"));
+  t.after(() => sql.close());
+  assert.equal(sql.prepare("SELECT count(*) n FROM messages").get().n, 0);
+});
+test("B fork producer source callback retirement fences captured post and retains only failed original packet", async (t) => {
+  const f = await fixture(t),
+    { port, open } = forkActivation(f),
+    packet = await open();
+  await packet.decision;
+  await port.enrollFresh(packet.association).decision;
+  let retiring;
+  const source = { sourceKey: "retired", body: "fixture", references: [] },
+    sent = port.dispatchPilot(packet.association, source, () => {
+      retiring = f.relay.retireApproval({
+        approvalId: "approval",
+        reason: "operator_stop",
+      });
+    });
+  await assert.rejects(
+    sent.decision,
+    (e) => e.code === "authorization_changed",
+  );
+  await assert.rejects(sent.completion, (e) => e.outcome === "not_submitted");
+  await retiring;
+  const sql = new DatabaseSync(join(f.base, "synthetic.sqlite"));
+  t.after(() => sql.close());
+  assert.equal(sql.prepare("SELECT count(*) n FROM messages").get().n, 0);
+  assert.equal(
+    port.dispatchPilot(packet.association, source, () => {}),
+    sent,
+  );
+});
+test("B fork producer captures source before callback mutations and reentrant duplicates share one packet", async (t) => {
+  const f = await fixture(t),
+    { port, open } = forkActivation(f),
+    packet = await open();
+  await packet.decision;
+  await port.enrollFresh(packet.association).decision;
+  const source = {
+    sourceKey: "capture",
+    body: " original source ",
+    references: [],
+  };
+  let nested,
+    armed = true;
+  const sent = port.dispatchPilot(packet.association, source, () => {
+    if (armed) {
+      armed = false;
+      nested = port.dispatchPilot(packet.association, { ...source }, () => {});
+      source.body = "foreign";
+      source.references.push({});
+    }
+  });
+  assert.equal(nested, sent);
+  await sent.decision;
+  await waitFor(f, (s) => s.submits === 1);
+  const sql = new DatabaseSync(join(f.base, "synthetic.sqlite"));
+  t.after(() => sql.close());
+  assert.equal(
+    sql.prepare("SELECT body FROM messages").get().body,
+    " original source ",
+  );
+  assert.equal(sql.prepare("SELECT count(*) n FROM messages").get().n, 1);
+});
+test("B readonly fork lookup recovers deliberately lost committed reply without a second admission or submit", async (t) => {
+  const f = await fixture(t),
+    { port, open } = forkActivation(f),
+    activation = await open();
+  await activation.decision;
+  await port.enrollFresh(activation.association).decision;
+  assert.equal(typeof port.lookupPilotDispatch, "function");
+  await f.command("holdDispatchRoute");
+  const source = {
+      sourceKey: "lost",
+      body: " original lost reply ",
+      references: [],
+    },
+    sent = port.dispatchPilot(activation.association, source, () => {});
+  await waitFor(f, (s) => s.routeQueued === 1 && s.submits === 1);
+  await f.command("loseDispatchReply");
+  await assert.rejects(sent.decision, (e) => e.outcome === "outcome_unknown");
+  await assert.rejects(sent.completion, (e) => e.outcome === "outcome_unknown");
+  assert.equal(typeof port.lookupPilotDispatch, "function");
+  const query = port.lookupPilotDispatch(activation.association, "lost"),
+    found = await query.decision;
+  assert.deepEqual(await query.completion, found);
+  const sql = new DatabaseSync(join(f.base, "synthetic.sqlite"));
+  t.after(() => sql.close());
+  const row = sql
+    .prepare(
+      "SELECT id,message,task FROM managed_dispatches WHERE source_key=?",
+    )
+    .get("lost");
+  assert.deepEqual(found, {
+    dispatchId: row.id,
+    messageId: row.message,
+    taskId: row.task,
+  });
+  assert.deepEqual(Object.keys(found).sort(), [
+    "dispatchId",
+    "messageId",
+    "taskId",
+  ]);
+  assert.equal(
+    port.dispatchPilot(activation.association, source, () => {}),
+    sent,
+  );
+  assert.equal(port.lookupPilotDispatch(activation.association, "lost"), query);
+  assert.equal(
+    sql.prepare("SELECT count(*) n FROM managed_dispatches").get().n,
+    1,
+  );
+  assert.equal((await f.command("snapshot")).submits, 1);
+  await f.command("complete");
+  assert.equal(
+    sql.prepare("SELECT count(*) n FROM managed_results").get().n,
+    1,
+  );
+});
+test("B readonly fork lookup null after rolled-back intent never retries or resets either source slot", async (t) => {
+  const f = await fixture(t),
+    { port, open } = forkActivation(f),
+    activation = await open();
+  await activation.decision;
+  await port.enrollFresh(activation.association).decision;
+  const sql = new DatabaseSync(join(f.base, "synthetic.sqlite"));
+  t.after(() => sql.close());
+  sql.exec(
+    "CREATE TRIGGER fail_lookup_parent BEFORE INSERT ON managed_send_targets BEGIN SELECT RAISE(ABORT,'fixture'); END",
+  );
+  const source = { sourceKey: "rolled-back", body: "fixture", references: [] },
+    sent = port.dispatchPilot(activation.association, source, () => {});
+  await assert.rejects(sent.decision, (e) => e.code === "store_unavailable");
+  await assert.rejects(sent.completion);
+  sql.exec("DROP TRIGGER fail_lookup_parent");
+  assert.equal(
+    await port.lookupPilotDispatch(activation.association, "rolled-back")
+      .decision,
+    null,
+  );
+  assert.equal(
+    port.dispatchPilot(activation.association, source, () => {}),
+    sent,
+  );
+  assert.throws(
+    () => port.lookupPilotDispatch(activation.association, "unretained"),
+    (e) => e.code === "activation_unconfirmed",
+  );
+  assert.throws(
+    () => port.lookupPilotDispatch({}, "rolled-back"),
+    (e) => e.code === "activation_unconfirmed",
+  );
+  assert.equal(sql.prepare("SELECT count(*) n FROM messages").get().n, 0);
+  assert.equal((await f.command("snapshot")).submits, 0);
+  await port.dispatchPilot(
+    activation.association,
+    { sourceKey: "second", body: "second", references: [] },
+    () => {},
+  ).decision;
+  await waitFor(f, (s) => s.submits === 1);
+  assert.throws(
+    () =>
+      port.dispatchPilot(
+        activation.association,
+        { sourceKey: "third", body: "third", references: [] },
+        () => {},
+      ),
+    (e) => e.code === "dispatch_budget",
+  );
+  assert.equal(
+    sql.prepare("SELECT count(*) n FROM managed_dispatches").get().n,
+    1,
+  );
+});
+test("B readonly fork lookup refuses a new query after original authority retirement", async (t) => {
+  const f = await fixture(t),
+    { port, open } = forkActivation(f),
+    activation = await open();
+  await activation.decision;
+  await port.enrollFresh(activation.association).decision;
+  const sent = port.dispatchPilot(
+    activation.association,
+    { sourceKey: "old", body: "fixture", references: [] },
+    () => {},
+  );
+  await sent.decision;
+  await waitFor(f, (s) => s.submits === 1);
+  await f.relay.retireApproval({
+    approvalId: "approval",
+    reason: "operator_stop",
+  });
+  const query = port.lookupPilotDispatch(activation.association, "old");
+  await assert.rejects(
+    query.decision,
+    (e) => e.code === "authorization_changed",
+  );
+  await assert.rejects(query.completion, (e) => e.outcome === "not_submitted");
+});
+
+test("B readonly fork lookup admitted before retirement keeps late fact without reopening source admission", async (t) => {
+  const f = await fixture(t),
+    { port, open } = forkActivation(f),
+    activation = await open();
+  await activation.decision;
+  await port.enrollFresh(activation.association).decision;
+  const d = await port.dispatchPilot(
+    activation.association,
+    { sourceKey: "original", body: "fixture", references: [] },
+    () => {},
+  ).decision;
+  await waitFor(f, (s) => s.submits === 1);
+  await f.command("holdRoute");
+  const query = port.lookupPilotDispatch(activation.association, "original");
+  await waitFor(f, (s) => s.routeQueued === 1);
+  await f.relay.retireApproval({
+    approvalId: "approval",
+    reason: "operator_stop",
+  });
+  await f.command("releaseRoute");
+  await assert.rejects(query.decision, (e) => e.outcome === "outcome_unknown");
+  assert.deepEqual(await query.completion, {
+    dispatchId: d.dispatchId,
+    messageId: d.messageId,
+    taskId: d.taskId,
+  });
+  const newer = port.dispatchPilot(
+    activation.association,
+    { sourceKey: "newer", body: "newer", references: [] },
+    () => {},
+  );
+  await assert.rejects(
+    newer.decision,
+    (e) => e.code === "authorization_changed",
+  );
+  await assert.rejects(newer.completion, (e) => e.outcome === "not_submitted");
+  const sql = new DatabaseSync(join(f.base, "synthetic.sqlite"));
+  t.after(() => sql.close());
+  assert.equal(
+    sql.prepare("SELECT count(*) n FROM managed_dispatches").get().n,
+    1,
+  );
+  assert.equal((await f.command("snapshot")).submits, 1);
+});
+
+test('B passive attachment Store association requires the exact original Store and original service',async t=>{
+  const f=await fixture(t),attachment=await f.relay.attach({approvalProof:f.proof,authorizationVersion:1});
+  assert.equal(typeof relayModule.assertManagedAuthorityAttachmentStore,'function');
+  const check=patch=>relayModule.assertManagedAuthorityAttachmentStore({relay:f.relay,attachment,service:f.service,store:f.store,...patch});
+  assert.equal(check(),undefined);
+  const foreign=new Store(join(f.base,'equal-foreign.json'));await foreign.load();
+  const snapshot=f.store.snapshot();await foreign.transact(s=>{for(const k of Object.keys(s))delete s[k];Object.assign(s,snapshot);});
+  assert.deepEqual(foreign.snapshot(),f.store.snapshot());
+  for(const patch of [{store:foreign},{store:{...f.store}},{relay:{...f.relay}},{attachment:{}},{service:{...f.service}}])assert.throws(()=>check(patch),{code:'AUTHORITY_CHANGED'});
+  const other=await import('../src/managed-authority-relay.mjs?foreign-store-assertion');
+  assert.throws(()=>other.assertManagedAuthorityAttachmentStore({relay:f.relay,attachment,service:f.service,store:f.store}),{code:'AUTHORITY_CHANGED'});
+  await f.relay.retire({attachment,reason:'operator_stop'});assert.throws(()=>check(),{code:'AUTHORITY_CHANGED'});
+});
+test('B attachment Store assertion is descriptor-safe and does not read Store or invoke current verifiers',async t=>{
+  const f=await fixture(t),attachment=await f.relay.attach({approvalProof:f.proof,authorizationVersion:1});
+  assert.equal(typeof relayModule.assertManagedAuthorityAttachmentStore,'function');
+  let reads=0;const input={relay:f.relay,attachment,service:f.service,store:f.store};
+  const snapshot=f.store.snapshot;f.store.snapshot=()=>{reads++;throw Error('must remain passive');};
+  f.setVerify(()=>{reads++;throw Error('must remain passive');});
+  try{
+    assert.equal(relayModule.assertManagedAuthorityAttachmentStore(input),undefined);
+    for(const key of Object.keys(input)){
+      const bad={...input};Object.defineProperty(bad,key,{get(){reads++;throw Error('getter must not run');},enumerable:true});
+      assert.throws(()=>relayModule.assertManagedAuthorityAttachmentStore(bad),{code:'AUTHORITY_CHANGED'});
+    }
+    assert.throws(()=>relayModule.assertManagedAuthorityAttachmentStore(new Proxy(input,{get(){reads++;throw Error('proxy');}})),{code:'AUTHORITY_CHANGED'});
+    assert.equal(reads,0);
+  }finally{f.store.snapshot=snapshot;f.setVerify(()=>{});}
 });
