@@ -228,6 +228,7 @@ export function createManagedAuthorityRelay(options) {
     pendingProofs = new WeakMap(),
     pendingEntries = new Set(),
     records = new Map(),
+    durableRetirements = new Set(),
     sources = new Set(),
     retiredApprovals = new Set();
   let allRetired = false;
@@ -539,29 +540,43 @@ export function createManagedAuthorityRelay(options) {
       )
         throw changed();
       const e = input.attachment && proofs.get(input.attachment);
-      if (!e) throw changed();
-      await retireRecord(e, input.reason);
-      // Outside the Core hook only: same-store transaction, never recursive.
-      // Explicit retire is durable deny-only, regardless of physical cleanup.
-      try {
-        await apply(transact, store, [
-          (s) => {
-            const f = s.managedAuthorityFence ?? {
-              blockedProjectIds: [],
-              allBlocked: false,
-            };
-            if (!f.blockedProjectIds.includes(e.binding.scope.projectId)) {
-              if (f.blockedProjectIds.length < 64)
-                f.blockedProjectIds.push(e.binding.scope.projectId);
-              else f.allBlocked = true;
-            }
-            s.managedAuthorityFence = f;
-          },
-        ]);
-      } catch {
-        throw pilotFailure("DURABILITY_UNKNOWN");
-      }
-      return Object.freeze({ status: "blocked", physicalStop: "unconfirmed" });
+      if (!e || closed) throw changed();
+      if (e.durableRetirement) return e.durableRetirement;
+      // Own the COMPLETE explicit operation before retirement callbacks or ACK
+      // waits. The ACK alone cannot cover a Core write enqueued afterward.
+      let finish, reject;
+      const operation = new Promise((yes, no) => {
+        finish = yes;
+        reject = no;
+      });
+      e.durableRetirement = operation;
+      durableRetirements.add(operation); // At most one per original entry.
+      own(operation);
+      void (async () => {
+        await retireRecord(e, input.reason);
+        // Outside the Core hook only: same-store transaction, never recursive.
+        // Explicit retire is durable deny-only, regardless of physical cleanup.
+        try {
+          await apply(transact, store, [
+            (s) => {
+              const f = s.managedAuthorityFence ?? {
+                blockedProjectIds: [],
+                allBlocked: false,
+              };
+              if (!f.blockedProjectIds.includes(e.binding.scope.projectId)) {
+                if (f.blockedProjectIds.length < 64)
+                  f.blockedProjectIds.push(e.binding.scope.projectId);
+                else f.allBlocked = true;
+              }
+              s.managedAuthorityFence = f;
+            },
+          ]);
+        } catch {
+          throw pilotFailure("DURABILITY_UNKNOWN");
+        }
+        return Object.freeze({ status: "blocked", physicalStop: "unconfirmed" });
+      })().then(finish, reject);
+      return operation;
     },
     beforeCommit(input) {
       // Core supplies recursively frozen descriptor-only private snapshots. Do
@@ -596,17 +611,27 @@ export function createManagedAuthorityRelay(options) {
     close() {
       if (closing) return closing;
       closed = true;
+      let finish, reject;
+      closing = new Promise((yes, no) => {
+        finish = yes;
+        reject = no;
+      });
+      own(closing); // Publish the join before synchronous retirement callbacks.
       if (hookState.phase === "bound") hookState.phase = "closed";
       for (const e of pendingEntries) if (!e.binding) e.retired = true;
       const decisions = [...records.values()].map((e) =>
         retireRecord(e, "closed"),
       );
-      closing = (async () => {
+      void (async () => {
         await Promise.all(decisions);
+        // New explicit writes are fenced. Retain failed originals too, so a
+        // previous persistence rejection cannot become successful cleanup.
+        const writes = await Promise.allSettled([...durableRetirements]);
         await stop();
         await port.physical;
-      })();
-      own(closing);
+        if (writes.some((result) => result.status === "rejected"))
+          throw pilotFailure("DURABILITY_UNKNOWN");
+      })().then(finish, reject);
       return closing;
     },
   };
