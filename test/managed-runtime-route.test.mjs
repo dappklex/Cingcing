@@ -32,11 +32,18 @@ const routeModule = await import("../src/managed-runtime-route.mjs").catch(
 const tick = () => new Promise((r) => setImmediate(r));
 async function setup(
   t,
-  { mount = true, realWorker = false, group = false, writeGate } = {},
+  {
+    mount = true,
+    realWorker = false,
+    group = false,
+    writeGate,
+    drainFailure,
+  } = {},
 ) {
   assert.equal(typeof routeModule.createManagedRuntimeRoute, "function");
   let cleanup, relay, service, tracker, control, sql;
-  const pending = new Set();
+  const pending = new Set(),
+    routes = new Set();
   const f = await createPilotFixture(
     {
       after(fn) {
@@ -48,10 +55,18 @@ async function setup(
   t.after(async () => {
     control?.stop();
     await Promise.allSettled([...pending]);
+    // Route receipts use captured Core methods, outside Runtime's job queue.
+    // Join them before the Store drain and before removing the fixture tree.
+    for (const route of routes) {
+      if (drainFailure)
+        await assert.rejects(route.drain(), { code: drainFailure });
+      else await route.drain();
+    }
     if (control) await control.drain();
     sql?.close();
     if (relay) await relay.close();
     else await service?.close();
+    await store.drain();
     tracker?.close();
     await cleanup();
   });
@@ -198,13 +213,16 @@ async function setup(
       child.send({ fixtureId, op });
     });
   }
-  const makeRoute = () =>
-    routeModule.createManagedRuntimeRoute({
+  const makeRoute = () => {
+    const route = routeModule.createManagedRuntimeRoute({
       runtime,
       relay,
       attachment,
       service,
     });
+    routes.add(route);
+    return route;
+  };
   const route = mount ? makeRoute() : undefined;
   const event = (id = "one", text = " exact current text ", patch = {}) => ({
     ...parseFeishuInbound(
@@ -463,7 +481,7 @@ test("journal append held before canonical write prevents activation and late re
 test("persisted activation survives route absence and cannot be adopted by a second instance", async (t) => {
   const f = await setup(t);
   await f.route.activate();
-  f.route.close();
+  const closing = f.route.close();
   assert.deepEqual(await f.input(f.event()), { status: "ignored" });
   assert.throws(() =>
     routeModule.createManagedRuntimeRoute({
@@ -474,6 +492,7 @@ test("persisted activation survives route absence and cannot be adopted by a sec
     }),
   );
   assert.equal(f.legacy.length, 0);
+  await closing;
 });
 test("commands, recovered/media/reply and third intent stay managed blocked with no legacy effects", async (t) => {
   for (const patch of [
@@ -736,7 +755,7 @@ test("actual lost dispatch RPC receipt is queried once by original source and ne
   assert.equal(f.legacy.length, 0);
 });
 test("JSON managed source intent receipt loss never dispatches SQLite and retains disk fact without diagnostics", async (t) => {
-  const f = await setup(t);
+  const f = await setup(t, { drainFailure: "activation_unconfirmed" });
   await f.route.activate();
   const rename = fsPromises.rename;
   let lost = false;
@@ -1017,7 +1036,7 @@ test("actual group audience requires bot mention, rejects foreign actor and pres
 });
 for (const phase of ["intent", "enabled"])
   test(`Core ${phase} publication response failure retains deny fence without provider submit`, async (t) => {
-    const f = await setup(t),
+    const f = await setup(t, { drainFailure: "activation_unconfirmed" }),
       rename = fsPromises.rename;
     let lost = false;
     t.mock.method(fsPromises, "rename", async (src, dst) => {

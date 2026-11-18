@@ -46,7 +46,9 @@ async function fixture(t, options = {}) {
   );
   t.after(async () => {
     try {
-      if (relay) await relay.close();
+      if (relay && options.closeFailure)
+        await assert.rejects(relay.close(), { code: options.closeFailure });
+      else if (relay) await relay.close();
       else await service?.close();
     } finally {
       await baseCleanup();
@@ -58,7 +60,10 @@ async function fixture(t, options = {}) {
     ((input) => (relay ? relay.beforeCommit(input) : { kind: "allow" }));
   const store = new Store(
     join(f.base, "relay.json"),
-    options.unhooked ? {} : { beforeCommit: hook },
+    {
+      ...(options.unhooked ? {} : { beforeCommit: hook }),
+      ...(options.writeGate ? { writeGate: options.writeGate } : {}),
+    },
   );
   await store.load();
   await store.transact((s) => s.projects.push(f.store.snapshot().projects[0]));
@@ -74,6 +79,7 @@ async function fixture(t, options = {}) {
       },
     ],
     retire(projection, reason) {
+      options.onRetire?.(relay);
       return relay?.retireApproval({
         approvalId: projection.approvalId,
         reason,
@@ -488,7 +494,7 @@ test("callback reentry closes relay before actual attach post; a large unrelated
 });
 
 test("explicit durable revoke reports failed persistence truthfully without reenabling the old attachment", async (t) => {
-  const f = await fixture(t);
+  const f = await fixture(t, { closeFailure: "DURABILITY_UNKNOWN" });
   const a = await f.relay.attach({
     approvalProof: f.proof,
     authorizationVersion: 1,
@@ -1872,4 +1878,134 @@ test('B attachment Store assertion is descriptor-safe and does not read Store or
     assert.throws(()=>relayModule.assertManagedAuthorityAttachmentStore(new Proxy(input,{get(){reads++;throw Error('proxy');}})),{code:'AUTHORITY_CHANGED'});
     assert.equal(reads,0);
   }finally{f.store.snapshot=snapshot;f.setVerify(()=>{});}
+});
+
+for (const outcome of ["success", "failure"])
+  test(`explicit retirement ${outcome} persistence remains owned through relay close after ACK`, async (t) => {
+    let armed = false,
+      enteredResolve,
+      releaseResolve;
+    const entered = new Promise((r) => {
+      enteredResolve = r;
+    });
+    const release = new Promise((r) => {
+      releaseResolve = r;
+    });
+    const f = await fixture(t, {
+      ...(outcome === "failure" ? { closeFailure: "DURABILITY_UNKNOWN" } : {}),
+      writeGate: {
+        runWrite(fn) {
+          if (!armed) return fn();
+          armed = false;
+          enteredResolve();
+          return release.then(() => {
+            if (outcome === "failure")
+              throw Error("synthetic retirement persistence failure");
+            return fn();
+          });
+        },
+      },
+    });
+    const attachment = await f.relay.attach({
+      approvalProof: f.proof,
+      authorizationVersion: 1,
+    });
+    armed = true;
+    const retiring = f.relay.retire({ attachment, reason: "operator_stop" });
+    void retiring.catch(() => {});
+    let closing,
+      settled = false;
+    try {
+      await entered; // Core persistence can start only AFTER the actual retirement ACK.
+      closing = f.relay.close();
+      void closing.then(
+        () => {
+          settled = true;
+        },
+        () => {
+          settled = true;
+        },
+      );
+      // Actual child closure is insufficient while this parent Store job is held.
+      await f.service.close();
+      await claimContextAuthorityService(f.service).physical;
+      for (let i = 0; i < 12; i++) await Promise.resolve();
+      assert.equal(
+        settled,
+        false,
+        "child physical close must not release pending retirement persistence",
+      );
+    } finally {
+      releaseResolve();
+      await retiring.catch(() => {});
+      await closing?.catch(() => {});
+    }
+    if (outcome === "failure") {
+      await assert.rejects(retiring, { code: "DURABILITY_UNKNOWN" });
+      await assert.rejects(closing, { code: "DURABILITY_UNKNOWN" });
+      assert.equal(f.store.snapshot().managedAuthorityFence, undefined);
+    } else {
+      await closing;
+      assert.deepEqual(f.store.snapshot().managedAuthorityFence, {
+        blockedProjectIds: ["p"],
+        allBlocked: false,
+      });
+      const disk = JSON.parse(await readFile(f.store.file, "utf8"));
+      assert.deepEqual(disk.managedAuthorityFence, {
+        blockedProjectIds: ["p"],
+        allBlocked: false,
+      });
+    }
+  });
+
+test("relay close refuses a new explicit retirement write after closure", async (t) => {
+  let writes = 0;
+  const f = await fixture(t, {
+    writeGate: {
+      runWrite(fn) {
+        writes++;
+        return fn();
+      },
+    },
+  });
+  const attachment = await f.relay.attach({
+    approvalProof: f.proof,
+    authorizationVersion: 1,
+  });
+  await f.relay.close();
+  const before = writes;
+  await assert.rejects(
+    f.relay.retire({ attachment, reason: "operator_stop" }),
+    { code: "AUTHORITY_CHANGED" },
+  );
+  assert.equal(writes, before);
+  assert.equal(f.store.snapshot().managedAuthorityFence, undefined);
+});
+
+test("explicit retirement is registered before reentrant close and close keeps one join", async (t) => {
+  let closing, duplicate;
+  const f = await fixture(t, {
+    onRetire(relay) {
+      closing = relay.close();
+      duplicate = relay.close();
+    },
+  });
+  const attachment = await f.relay.attach({
+    approvalProof: f.proof,
+    authorizationVersion: 1,
+  });
+  const retiring = f.relay.retire({ attachment, reason: "operator_stop" });
+  assert.ok(
+    closing,
+    "actual A1 retirement callback reentered close synchronously",
+  );
+  assert.equal(closing, duplicate);
+  await closing;
+  await retiring;
+  const disk = JSON.parse(await readFile(f.store.file, "utf8"));
+  assert.deepEqual(disk.managedAuthorityFence, {
+    blockedProjectIds: ["p"],
+    allBlocked: false,
+  });
+  assert.equal(f.child.exitCode, 0);
 });
