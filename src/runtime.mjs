@@ -305,9 +305,7 @@ export class Runtime {
     if (this.writesClosed) throw new Error("Runtime writer is closed");
     const transact = runtimeManaged.get(this)?.consume
       ? (fn) =>
-          runtimeApply(managedCoreTransact, runtimeManaged.get(this).store, [
-            fn,
-          ])
+          managedRuntimeTransact(this, fn)
       : (fn) => this.store.transact(fn);
     const result = await transact((state) => {
       if (this.writesClosed) throw new Error("Runtime writer is closed");
@@ -4164,7 +4162,8 @@ const managedRouteError = () =>
   });
 function assertRuntimeManagedStore(runtime, writing = true) {
   const state = runtimeManaged.get(runtime);
-  if (!state || (!state.consume && !state.identityBroken)) return;
+  if (!state || (!state.consume && !state.storage && !state.identityBroken)) return;
+  state.storage?.assertIdentity();
   const descriptor = Object.getOwnPropertyDescriptor(runtime, "store");
   if (
     !descriptor ||
@@ -4174,6 +4173,24 @@ function assertRuntimeManagedStore(runtime, writing = true) {
     state.identityBroken = true;
   if (state.identityBroken || (writing && state.writeRefused))
     throw managedRouteError();
+}
+function managedRuntimeSnapshot(runtime) {
+  assertRuntimeManagedStore(runtime, false);
+  const state = runtimeManaged.get(runtime);
+  return runtimeApply(managedCoreSnapshot, state.storage?.store ?? state.store, []);
+}
+function managedRuntimeTransact(runtime, fn) {
+  assertRuntimeManagedStore(runtime);
+  const state = runtimeManaged.get(runtime);
+  const guarded = (draft) => {
+    assertRuntimeManagedStore(runtime);
+    const result = fn(draft);
+    assertRuntimeManagedStore(runtime);
+    return result;
+  };
+  return state.storage
+    ? state.storage.transact(guarded)
+    : runtimeApply(managedCoreTransact, state.store, [guarded]);
 }
 function managedAudienceMatches(binding, id, source) {
   return (
@@ -4191,9 +4208,10 @@ function managedLegacyBlocked(runtime, id, source) {
     return true;
   let snapshot;
   try {
-    snapshot = runtimeApply(managedCoreSnapshot, local.store, []);
+    snapshot = managedRuntimeSnapshot(runtime);
   } catch {
-    if (local?.consume) throw managedRouteError();
+    if (local?.consume || local?.storage || local?.identityBroken)
+      throw managedRouteError();
     snapshot = runtime.store.snapshot();
   }
   return (snapshot.managedRuntimeRoutes?.activations ?? []).some((b) =>
@@ -4381,16 +4399,11 @@ export function claimRuntimeManagedRoute({ runtime, consume }) {
     store,
     snapshot() {
       assertRuntimeManagedStore(runtime, false);
-      return runtimeApply(managedCoreSnapshot, store, []);
+      return managedRuntimeSnapshot(runtime);
     },
     transact(fn) {
       assertRuntimeManagedStore(runtime);
-      return runtimeApply(managedCoreTransact, store, [
-        (s) => {
-          assertRuntimeManagedStore(runtime);
-          return fn(s);
-        },
-      ]);
+      return managedRuntimeTransact(runtime, fn);
     },
     refuseWrites() {
       state.writeRefused = true;
@@ -4840,6 +4853,34 @@ export function attachRuntimeOwnership(runtime, ports) {
     return ports.close();
   };
   return Object.freeze({
+    // Only the original trusted ownership controller receives this capability.
+    // Main binds before returning its Runtime; no public Runtime option/method
+    // or later facade mutation can install or replace these captured operations.
+    bindManagedStore(input) {
+      const managed = runtimeManaged.get(runtime);
+      if (!input || types.isProxy(input) ||
+          Object.getPrototypeOf(input) !== Object.prototype ||
+          Reflect.ownKeys(input).length !== 3 ||
+          !["store", "transact", "assertIdentity"].every((k) => {
+            const d = Object.getOwnPropertyDescriptor(input, k);
+            return d && Object.hasOwn(d, "value");
+          }) || managed.storage || managed.consume || state.closed ||
+          runtime.store !== managed.store ||
+          typeof input.transact !== "function" || types.isProxy(input.transact) ||
+          typeof input.assertIdentity !== "function" || types.isProxy(input.assertIdentity) ||
+          types.isProxy(input.store) ||
+          (!types.isProxy(managed.store) && input.store !== managed.store))
+        throw managedRouteError();
+      const captured = Object.freeze({
+        store: input.store, transact: input.transact, assertIdentity: input.assertIdentity,
+      });
+      runtimeApply(managedCoreSnapshot, captured.store, []); // Actual Core private brand.
+      if (captured.assertIdentity() !== undefined || managed.storage || managed.consume ||
+          state.closed || runtime.store !== managed.store)
+        throw managedRouteError();
+      managed.storage = captured;
+      assertRuntimeManagedStore(runtime);
+    },
     stop() {
       stopRuntimeAttempts(runtime);
       runtime.closed = true;

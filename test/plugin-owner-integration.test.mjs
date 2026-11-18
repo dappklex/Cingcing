@@ -412,6 +412,8 @@ async function peer(t, kind, base) {
     reject = b;
   });
   void outcome.catch(() => {});
+  const closed = new Promise((r) => p.once("close", r));
+  const stderrClosed = new Promise((r) => p.stderr.once("close", r));
   const exited = new Promise((r) =>
     p.once("exit", (code, signal) => {
       done = true;
@@ -436,7 +438,7 @@ async function peer(t, kind, base) {
   };
   async function stop() {
     if (!done) p.kill("SIGKILL");
-    await bounded(exited);
+    await bounded(Promise.all([exited, closed, stderrClosed]));
   }
   t.after(stop);
   p.send({ base, kind });
@@ -1038,3 +1040,172 @@ for (const value of ["valid", "unknown-close"])
     await child.stop();
     await fs.rm(base, { recursive: true, force: true });
   });
+
+import { claimRuntimeManagedRoute } from "../src/runtime.mjs";
+import { startContextProcess } from "../src/context-process.mjs";
+import { createManagedPilotProfiles } from "../src/managed-pilot-profile.mjs";
+import { profileRecord } from "./helpers/managed-pilot-fixture.mjs";
+import { createManagedRuntimeRoute } from "../src/managed-runtime-route.mjs";
+
+async function actualManagedMain(t) {
+  const f = await fixture(t);
+  await f.seed();
+  const instance = await f.start({ contextFactory: startContextProcess }).ready;
+  await instance.recovery;
+  await f.handlers.get("context-service")({
+    nodeExecutable: process.execPath,
+    projectIds: ["p"],
+  });
+  const service = instance.runtime.contextJournal.service;
+  return { ...f, instance, service, workspaceRealpath: await fs.realpath(join(f.base, "workspace")) };
+}
+function mainApproval(f) {
+  return {
+    profiles: createManagedPilotProfiles({ records: [profileRecord()] }),
+    approvedRecords: [{
+      approvalId: "main-approval", approvalRevision: 1, status: "approved",
+      decisionRef: "offline-record-not-operator-proof",
+      scope: { projectId: "p", channelId: "private:new-main-chat", agentId: "owner" },
+      sourceAudience: { externalChatId: "new-main-chat", chatType: "p2p" },
+      actorId: "FAKE-OWNER",
+      endpoint: { endpointId: "main-endpoint", appId: "FAKE-APP", brand: "feishu", ownerId: "FAKE-OWNER" },
+      targetId: "owner", bindingRevision: 0,
+      workspaceRealpath: f.workspaceRealpath,
+      profileId: "profile", profileRevision: 1, contractVersion: "contract-v1",
+      costApprovalId: "cost-local-ref", maximumExplicitSubmissions: 2,
+    }],
+    approvalId: "main-approval", authorizationVersion: 1,
+  };
+}
+function mainClaim(f, patch = {}) {
+  assert.equal(typeof entry.claimAtomicManagedComposition, "function");
+  return entry.claimAtomicManagedComposition({
+    runtime: f.instance.runtime, store: f.instance.store, service: f.service,
+    ...patch,
+  });
+}
+
+test("actual Main managed Runtime uses original Store through its owned facade", async (t) => {
+  const f = await actualManagedMain(t);
+  const host = claimRuntimeManagedRoute({ runtime: f.instance.runtime, consume() { return null; } });
+  assert.equal(host.store, f.instance.store, "no raw Store is returned");
+  assert.equal(host.snapshot().projects[0].id, "p");
+  await host.transact((s) => { s.settings.dailyBudget = 19; });
+  assert.equal(JSON.parse(await fs.readFile(join(f.domain.actualRoot, "state.json"), "utf8")).settings.dailyBudget, 19);
+});
+
+test("actual Main exact service facade builds genuine local A1 A2 and a route claim without activation", async (t) => {
+  const f = await actualManagedMain(t), c = mainClaim(f);
+  assert.deepEqual(Object.keys(c).sort(), ["attachAuthority", "claimRoute", "snapshot", "transact"]);
+  const attached = await c.attachAuthority(mainApproval(f));
+  assert.deepEqual(Object.keys(attached).sort(), ["attachment", "relay"]);
+  const source = c.claimRoute(attached);
+  assert.equal(source.claim.binding.scope.channelId, "private:new-main-chat");
+  assert.equal(typeof source.fork.inspect, "function");
+  assert.equal(source.store, undefined);
+  assert.equal(source.service, undefined);
+  const route = createManagedRuntimeRoute({ runtime: f.instance.runtime, service: f.service, ...attached });
+  assert.equal(f.instance.store.snapshot().managedRuntimeRoutes, undefined, "constructor never activates");
+  assert.equal(typeof route.activate, "function");
+  assert.equal(f.counts.models, 0);
+  await f.handle.close();
+  assert.throws(() => c.snapshot());
+  assert.throws(() => c.claimRoute(attached));
+});
+
+test("actual Main claim rejects equal or foreign facades and descriptor getters without writes", async (t) => {
+  const f = await actualManagedMain(t), c = mainClaim(f);
+  const before = await fs.readFile(join(f.domain.actualRoot, "state.json"), "utf8");
+  let getters = 0;
+  for (const patch of [
+    { store: new Proxy(f.instance.store, {}) },
+    { service: { ...f.service } },
+    { runtime: Object.create(Object.getPrototypeOf(f.instance.runtime)) },
+    { runtime: new Runtime({ store: f.instance.store }) },
+  ]) assert.throws(() => mainClaim(f, patch));
+  const input = { runtime: f.instance.runtime, store: f.instance.store };
+  Object.defineProperty(input, "service", { enumerable: true, get() { getters++; return f.service; } });
+  assert.throws(() => entry.claimAtomicManagedComposition(input));
+  assert.equal(getters, 0);
+  const foreign = await import("../src/main.mjs?foreign-association-module");
+  assert.throws(() => foreign.claimAtomicManagedComposition({
+    runtime: f.instance.runtime, store: f.instance.store, service: f.service,
+  }));
+  assert.equal(await fs.readFile(join(f.domain.actualRoot, "state.json"), "utf8"), before);
+  assert.equal(c.snapshot().projects[0].id, "p", "wrong claim does not retire the actual association");
+});
+
+for (const kind of ["managed-association-swap", "managed-association-close"])
+  test(`actual Main ${kind} rejects publication and keeps failed write ownership`, async (t) => {
+    const base = await fs.mkdtemp(join(tmpdir(), "main-managed-negative-"));
+    const child = await peer(t, kind, base);
+    const result = await child.next();
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.close, "retained");
+    assert.equal(result.contextClosed, true);
+    held({ ports: result.ports });
+    await child.stop();
+    await fs.rm(base, { recursive: true, force: true });
+  });
+
+test("actual Main authority attach is one joined original operation and retirement denies new route claims", async (t) => {
+  const f = await actualManagedMain(t), c = mainClaim(f), input = mainApproval(f);
+  const first = c.attachAuthority(input);
+  assert.equal(c.attachAuthority(input), first);
+  const attached = await first;
+  assert.deepEqual(attached.relay.assertCurrent(attached.attachment), { liveEligibility: "unqualified" });
+  assert.throws(() => c.attachAuthority({ ...input, authorizationVersion: 2 }));
+  const captured = c.claimRoute(attached);
+  assert.throws(() => c.claimRoute({ ...attached, attachment: { ...attached.attachment } }));
+  const retirement = await attached.relay.retire({ attachment: attached.attachment, reason: "operator_stop" });
+  assert.equal(retirement.status, "blocked");
+  assert.throws(() => c.claimRoute(attached));
+  assert.throws(() => c.attachAuthority(input), "retirement cannot return a new successful attach decision");
+  assert.throws(() => captured.claim.assertCurrent());
+  assert.throws(() => captured.fork.inspect({}, () => {}));
+  assert.equal(f.counts.models, 0);
+});
+
+import { syncBuiltinESMExports } from "node:module";
+test("actual Main admitted original Store publication joins close and retains its exact ACK", async (t) => {
+  const f = await actualManagedMain(t), c = mainClaim(f);
+  const originalRename = fs.rename, entered = deferred(), release = deferred();
+  const file = join(f.domain.actualRoot, "state.json");
+  let armed = true;
+  fs.rename = async (from, to) => {
+    if (armed && to === file) {
+      armed = false;
+      entered.resolve();
+      await release.promise;
+    }
+    return originalRename(from, to);
+  };
+  syncBuiltinESMExports();
+  try {
+    const writing = c.transact((draft) => { draft.settings.dailyBudget = 735; return "original-store-result"; });
+    await entered.promise;
+    let finished = false;
+    const closing = f.handle.close().then(() => { finished = true; });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(finished, false, "pending original rename is retained, not physical stop evidence");
+    release.resolve();
+    assert.equal(await writing, "original-store-result");
+    await closing;
+    assert.equal(JSON.parse(await fs.readFile(file, "utf8")).settings.dailyBudget, 735);
+    assert.throws(() => c.snapshot());
+  } finally {
+    release.resolve();
+    fs.rename = originalRename;
+    syncBuiltinESMExports();
+  }
+});
+
+test("actual Main original service closed through A2 cannot be reclaimed by a still equal facade", async (t) => {
+  const f = await actualManagedMain(t), c = mainClaim(f);
+  const attached = await c.attachAuthority(mainApproval(f));
+  await attached.relay.close(); // Actual original service stop/physical completion.
+  assert.throws(() => c.snapshot());
+  assert.throws(() => mainClaim(f));
+  assert.throws(() => c.claimRoute(attached));
+  assert.equal(f.counts.models, 0);
+});

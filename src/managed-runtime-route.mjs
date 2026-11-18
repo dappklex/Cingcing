@@ -1,6 +1,8 @@
 // INTERNAL unmounted constructor. A genuine attachment is association/currentness
 // only; actual default worker policy/auth still refuses. No model/admin entry.
 import { createHash, randomUUID } from "node:crypto";
+import { types } from "node:util";
+import { claimAtomicManagedComposition } from "./main.mjs";
 import { claimRuntimeManagedRoute } from "./runtime.mjs";
 import {
   claimManagedAuthorityAttachment,
@@ -120,9 +122,15 @@ export function createManagedRuntimeRoute(options) {
   if (!pilotShape(options, ["runtime", "relay", "attachment", "service"]))
     fail("capability_unavailable");
   const { runtime, relay, attachment, service } = options;
-  const claim = claimManagedAuthorityAttachment({ relay, attachment, service }),
+  const originalStore = Object.getOwnPropertyDescriptor(runtime, "store");
+  const main = originalStore && Object.hasOwn(originalStore, "value") &&
+    types.isProxy(originalStore.value)
+      ? claimAtomicManagedComposition({ runtime, store: originalStore.value, service })
+          .claimRoute({ relay, attachment })
+      : null;
+  const claim = main?.claim ?? claimManagedAuthorityAttachment({ relay, attachment, service }),
     binding = claim.binding;
-  const fork = claimContextManagedRouteService(service);
+  const fork = main?.fork ?? claimContextManagedRouteService(service);
   let host,
     barrier,
     record,
@@ -501,7 +509,8 @@ export function createManagedRuntimeRoute(options) {
   }
   host = claimRuntimeManagedRoute({ runtime, consume });
   try {
-    assertManagedAuthorityAttachmentStore({
+    if (main) main.assertStore();
+    else assertManagedAuthorityAttachmentStore({
       relay,
       attachment,
       service,
