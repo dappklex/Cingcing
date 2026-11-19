@@ -1209,3 +1209,57 @@ test("actual Main original service closed through A2 cannot be reclaimed by a st
   assert.throws(() => c.claimRoute(attached));
   assert.equal(f.counts.models, 0);
 });
+
+for (const variant of ["valueOf", "injected"])
+  test(`actual Main Store facade ${variant} cannot leak raw this or redirect publication`, async (t) => {
+    const f = await actualManagedMain(t), facade = f.instance.store;
+    const file = join(f.domain.actualRoot, "state.json"), redirected = join(f.base, "redirected.json");
+    let leaked;
+    if (variant === "valueOf") {
+      try { leaked = facade.valueOf(); } catch {}
+    } else {
+      try { facade.rawSelf = function () { return this; }; } catch {}
+      try { leaked = facade.rawSelf?.(); } catch {}
+    }
+    assert.ok(leaked === undefined || leaked === facade, "only facade identity may escape");
+    if (leaked) assert.throws(() => { leaked.file = redirected; });
+    assert.throws(() => { facade.file = redirected; });
+    await facade.transact((s) => { s.settings.dailyBudget = 879; });
+    assert.equal(JSON.parse(await fs.readFile(file, "utf8")).settings.dailyBudget, 879);
+    await assert.rejects(fs.stat(redirected), { code: "ENOENT" });
+    assert.equal(mainClaim(f).snapshot().settings.dailyBudget, 879);
+  });
+
+test("actual Main facade never evaluates injected getters or prototype helpers", async (t) => {
+  const f = await actualManagedMain(t), facade = f.instance.store;
+  let reads = 0;
+  Object.defineProperty(Store.prototype, "rawGetter", {
+    configurable: true, get() { reads++; return this; },
+  });
+  try {
+    assert.equal(facade.rawGetter, undefined);
+    assert.equal(reads, 0);
+    assert.throws(() => Object.defineProperty(facade, "ownGetter", { get() { reads++; return this; } }));
+    assert.equal(facade.ownGetter, undefined);
+    assert.throws(() => Object.setPrototypeOf(facade, { rawSelf() { return this; } }));
+    assert.equal(facade.constructor, undefined);
+    assert.equal(Object.prototype.valueOf.call(facade), facade);
+    assert.equal(reads, 0);
+  } finally {
+    delete Store.prototype.rawGetter;
+  }
+});
+
+test("actual Main facade captures Store methods including load internal snapshot dispatch", async (t) => {
+  const f = await actualManagedMain(t), facade = f.instance.store;
+  const snapshot = Store.prototype.snapshot;
+  try {
+    Store.prototype.snapshot = function () { return this; };
+    assert.equal(facade.snapshot().projects[0].id, "p");
+    assert.equal((await facade.load()).projects[0].id, "p");
+    const method = Object.getOwnPropertyDescriptor(facade, "snapshot").value;
+    assert.equal(method.call({}).projects[0].id, "p");
+  } finally {
+    Store.prototype.snapshot = snapshot;
+  }
+});
