@@ -99,7 +99,10 @@ function workerHealth(state, startup) {
 
 const atomicManagedRuntimes = new WeakMap();
 const mainStoreSnapshot = Store.prototype.snapshot,
-  mainStoreTransact = Store.prototype.transact;
+  mainStoreTransact = Store.prototype.transact,
+  mainStoreLoad = Store.prototype.load,
+  mainStoreDrain = Store.prototype.drain,
+  mainStoreSubscribe = Store.prototype.subscribeCommitted;
 const managedCompositionError = () =>
   Object.assign(new Error("Atomic managed composition unavailable"), {
     code: "atomic_managed_unavailable",
@@ -1584,24 +1587,26 @@ export function createAtomicPlugin(host, config, options = {}) {
           return value;
         }]), { cleanup: permitted });
       };
-      storeFacade = new Proxy(store, {
-        set(target, key, value) {
-          if (key === "file") throw failure();
-          return Reflect.set(target, key, value, target);
-        },
-        defineProperty(target, key, descriptor) {
-          if (key === "file") throw failure();
-          return Reflect.defineProperty(target, key, descriptor);
-        },
-        deleteProperty(target, key) {
-          if (key === "file") throw failure();
-          return Reflect.deleteProperty(target, key);
-        },
-        get(target, key) {
-          if (key === "transact") return (fn) => storeTransaction(fn);
-          const value = Reflect.get(target, key, target);
-          return typeof value === "function" ? value.bind(target) : value;
-        },
+      // Never bind arbitrary properties/getters/prototype helpers to raw this.
+      // load() internally calls this.snapshot(); pin that dispatch as well.
+      const file = store.file;
+      Object.defineProperty(store, "file", { value: file, writable: false, configurable: false });
+      Object.defineProperty(store, "snapshot", {
+        value: mainStoreSnapshot, writable: false, configurable: false,
+      });
+      const methods = Object.freeze(Object.assign(Object.create(null), {
+        file,
+        load: () => apply(mainStoreLoad, store, []),
+        snapshot: () => apply(mainStoreSnapshot, store, []),
+        subscribeCommitted: (listener) => apply(mainStoreSubscribe, store, [listener]),
+        drain: () => apply(mainStoreDrain, store, []),
+        transact: (fn) => storeTransaction(fn),
+      }));
+      storeFacade = new Proxy(methods, {
+        set() { throw failure(); },
+        defineProperty() { throw failure(); },
+        deleteProperty() { throw failure(); },
+        setPrototypeOf() { throw failure(); },
       });
       return storeFacade;
     },
