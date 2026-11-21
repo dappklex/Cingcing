@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { promisify, types } from "node:util";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,16 +13,19 @@ import { Runtime, attachRuntimeOwnership } from "../src/runtime.mjs";
 import { acquirePluginOwner } from "../src/plugin-owner.mjs";
 import { createProject } from "../src/core.mjs";
 import { fixture, deferred } from "./fixtures/plugin-atomic-fixture.mjs";
+import { wakeFixtureWorker } from "./fixtures/isolated-feishu-ingress.mjs";
 const workerSource = `
 import {parentPort,workerData} from 'node:worker_threads';
 import {runFeishuWsWorker} from '${new URL("../src/feishu-ws-worker.mjs", import.meta.url).href}';
+import {createFixtureIngressCursor,fixtureWakeIndex,wakeFixtureWorker} from '${new URL("./fixtures/isolated-feishu-ingress.mjs", import.meta.url).href}';
 const gate=new Int32Array(workerData.gate), eventSeq=new Set();
 const wire={on:(...a)=>parentPort.on(...a),close:()=>parentPort.close(),postMessage(encoded){const frame=JSON.parse(encoded);if(['canonical-event','card-event','comment-event'].includes(frame.type)){eventSeq.add(frame.seq);Atomics.add(gate,6,1);}parentPort.postMessage(encoded);}};
 parentPort.on('message',encoded=>{const f=JSON.parse(encoded);if(f.type==='start')Atomics.add(gate,5,1);if(f.type==='ack'&&eventSeq.delete(f.payload.seq))Atomics.add(gate,4,1);});
 const sdk={EventDispatcher:class{register(h){this.h=h;return this;}},Client:class{constructor(){throw Error('no worker business REST');}},WSClient:class{
 constructor(o){this.o=o;this.state='connecting';}
 getConnectionStatus(){return {state:this.state};}
-start({eventDispatcher}){let stopped=false,last=0,health=0,fault=0;
+start({eventDispatcher}){let stopped=false,health=0,fault=0;
+const takeInput=createFixtureIngressCursor(gate,workerData.allocatedAt);
 const emit=(n=1)=>{
 const event=workerData.controlEvents?.[n-1];
 if(!event)return eventDispatcher.h['im.message.receive_v1'](structuredClone(workerData.raw));
@@ -30,8 +33,15 @@ const ack=eventDispatcher.h[event.type]?.(structuredClone(event.raw));
 Atomics.store(gate,12,JSON.stringify(ack)==='{}'?1:-1);
 };
 if(workerData.early)emit();this.state='connected';this.o.onReady();
-const loop=async()=>{while(!stopped){const n=Atomics.load(gate,0),h=Atomics.load(gate,15),f=Atomics.load(gate,14);if(n!==last){last=n;emit(n);}if(h!==health){health=h;this.o.onReconnected();}if(f!==fault){fault=f;this.o.onError();}if(!stopped)await Atomics.waitAsync(gate,0,last).value;}};
-this.stop=()=>{stopped=true;Atomics.add(gate,0,1);Atomics.notify(gate,0);};void loop().catch(()=>{});}
+const loop=async()=>{while(!stopped){
+const wake=Atomics.load(gate,fixtureWakeIndex);
+const n=takeInput(),h=Atomics.load(gate,15),f=Atomics.load(gate,14);
+if(n!==null)emit(n);
+if(h!==health){health=h;this.o.onReconnected();}
+if(f!==fault){fault=f;this.o.onError();}
+if(!stopped)await Atomics.waitAsync(gate,fixtureWakeIndex,wake).value;
+}};
+this.stop=()=>{stopped=true;wakeFixtureWorker(gate);};void loop().catch(()=>{});}
 close(){this.stop?.();this.state='idle';}
 }};
 runFeishuWsWorker({port:wire,sdk});
@@ -43,6 +53,50 @@ async function until(fn) {
     assert(Date.now() < deadline, "actual integration barrier");
     await new Promise((r) => setTimeout(r, 2));
   }
+}
+const recordSuccessor = (trace, entry) => {
+  if (trace.length < 32) trace.push(entry);
+};
+const diagnosticLabel = (v) =>
+  typeof v === "string" && /^[A-Za-z0-9_-]{1,64}$/u.test(v) ? v : null;
+function traceSuccessorObservers(callbacks, note) {
+  const observed = { ...callbacks };
+  const code = (error) =>
+    error && !types.isProxy(error)
+      ? diagnosticLabel(Object.getOwnPropertyDescriptor(error, "code")?.value)
+      : null;
+  for (const name of ["onHealth", "onCard", "onMessage", "onComment", "onError"]) {
+    const original = callbacks[name];
+    observed[name] = (...args) => {
+      note({
+        stage: "observer-entered",
+        observer: name,
+        status: diagnosticLabel(args[0]?.status),
+        code: name === "onError" ? code(args[0]) : null,
+      });
+      let result;
+      try {
+        result = Reflect.apply(original, callbacks, args);
+      } catch (error) {
+        note({ stage: "observer-threw", observer: name, code: code(error) });
+        throw error;
+      }
+      if (types.isPromise(result)) {
+        try {
+          void Reflect.apply(Promise.prototype.then, result, [
+            () => note({ stage: "observer-fulfilled", observer: name }),
+            (error) => note({ stage: "observer-rejected", observer: name, code: code(error) }),
+          ]);
+        } catch (error) {
+          note({ stage: "observer-unobservable", observer: name, code: code(error) });
+        }
+      } else {
+        note({ stage: "observer-returned", observer: name, void: result === undefined });
+      }
+      return result;
+    };
+  }
+  return observed;
 }
 export async function integrated(t, settings = {}) {
   const controls = [];
@@ -156,8 +210,13 @@ export async function integrated(t, settings = {}) {
     // RED baseline only: allow the existing reviewed Task6 fixture to finish
     // safely, then assert the missing real use/pair contract in each test body.
     if (!c.use) return originalFactory(c);
+    const trace = settings.successorTrace;
+    const note = trace && c.generation !== f.configurations[0].generation
+      ? (entry) => recordSuccessor(trace, { generation: c.generation, ...entry })
+      : null;
     const pair = main.createIsolatedFeishuAdapter({
       ...c,
+      ...(note && { callbacks: traceSuccessorObservers(c.callbacks, note) }),
       ...(settings.badEntry
         ? { use: { ...c.use, enterParentCallback: (fn) => fn() } }
         : {}),
@@ -186,15 +245,18 @@ export async function integrated(t, settings = {}) {
       sdk,
       workerFactory(entry, opts) {
         f.counts.workers++;
+        const gate = settings.splitWorkerGates && c.appId !== "FAKE-APP"
+          ? new Int32Array(new SharedArrayBuffer(64))
+          : f.gate;
+        const allocatedAt = Atomics.load(gate, 0);
+        note?.({ stage: "worker-allocated", inputCursor: allocatedAt });
         const w = new Worker(
           new URL("data:text/javascript," + encodeURIComponent(workerSource)),
           {
             ...opts,
             workerData: {
-              gate:
-                settings.splitWorkerGates && c.appId !== "FAKE-APP"
-                  ? new SharedArrayBuffer(64)
-                  : f.gate.buffer,
+              gate: gate.buffer,
+              allocatedAt,
               early: settings.early ?? false,
               controlEvents: settings.controlEvents,
               raw: {
@@ -223,6 +285,25 @@ export async function integrated(t, settings = {}) {
           },
         );
         f.workers.push(w);
+        if (note) {
+          w.on("message", (encoded) => {
+            if (trace.length >= 32 || typeof encoded !== "string" || encoded.length > 1048576)
+              return;
+            try {
+              const frame = JSON.parse(encoded);
+              note({
+                stage: "worker-frame",
+                type: diagnosticLabel(frame.type),
+                seq: Number.isSafeInteger(frame.seq) ? frame.seq : null,
+                status: diagnosticLabel(frame.payload?.state),
+                code: diagnosticLabel(frame.payload?.code),
+              });
+            } catch {
+              note({ stage: "worker-frame-invalid" });
+            }
+          });
+          w.once("exit", (exitCode) => note({ stage: "worker-exit", exitCode }));
+        }
         settings.onWorker?.(f, w);
         return w;
       },
@@ -232,15 +313,15 @@ export async function integrated(t, settings = {}) {
   };
   f.emit = () => {
     Atomics.add(f.gate, 0, 1);
-    Atomics.notify(f.gate, 0);
+    wakeFixtureWorker(f.gate);
   };
   f.notifyHealth = () => {
     Atomics.add(f.gate, 15, 1);
-    Atomics.notify(f.gate, 0);
+    wakeFixtureWorker(f.gate);
   };
   f.notifyFault = () => {
     Atomics.add(f.gate, 14, 1);
-    Atomics.notify(f.gate, 0);
+    wakeFixtureWorker(f.gate);
   };
   f.acks = () => Atomics.load(f.gate, 4);
   f.launch = async (overrides = {}) => {
@@ -1909,7 +1990,9 @@ if (!process.argv.includes("task5-child")) {
     { timeout: 15000 },
     async (t) => {
       t.diagnostic("picker phase: starting original Main and Worker");
+      const successorTrace = [];
       const { f, live, target } = await changingPicker(t, {
+        successorTrace,
         restSetup(client, fixture) {
           const patch = client.im.message.patch;
           client.im.message.patch = (args) => {
@@ -1921,38 +2004,68 @@ if (!process.argv.includes("task5-child")) {
       });
       const generation = live.runtime.getHealthSnapshot("p").transport.generation;
       t.diagnostic(`picker phase: original ready at generation ${generation}`);
-      t.after(() => {
-        const marker = live.store.snapshot().decisions[0]?.pickerContinuation;
+      function publication() {
+        const state = live.store.snapshot();
+        const project = state.projects.find((item) => item.id === "p");
+        const marker = state.decisions[0]?.pickerContinuation;
+        const slot = live.runtime.connections.get("p")?.getConnectionSnapshot();
+        return {
+          projectGeneration: project.componentHealth?.transport?.generation ?? null,
+          persistedTransport: project.componentHealth?.transport?.state ?? null,
+          connectionStatus: project.connectionStatus,
+          slotGeneration: slot?.generation ?? null,
+          slotState: slot?.state ?? null,
+          bindingRevision: project.bindingRevision ?? null,
+          card: marker?.card ?? null,
+          cardGeneration: marker?.cardGeneration ?? null,
+          notice: marker?.notice ?? null,
+          noticeGeneration: marker?.noticeGeneration ?? null,
+        };
+      }
+      let lastPublication = JSON.stringify(publication());
+      const unsubscribe = live.store.subscribeCommitted(() => {
+        const state = publication();
+        const fingerprint = JSON.stringify(state);
+        if (fingerprint === lastPublication) return;
+        lastPublication = fingerprint;
+        recordSuccessor(successorTrace, { stage: "committed-runtime", ...state });
+      });
+      try {
+        f.emit();
+        await until(() => f.workers[0].threadId === -1);
+        t.diagnostic("picker phase: original Worker physically exited");
+        let state = live.store.snapshot();
+        assert.equal(state.projects[0].chatTargets["FAKE-CHAT"], target.id);
+        assert.equal(state.decisions[0].status, "resolved");
+        assert.equal(state.decisions[0].pickerContinuation?.eventId, "control-sdk-card");
+        t.diagnostic("picker phase: exact original marker committed");
+        await until(() => live.store.snapshot().decisions[0].pickerContinuation.notice === "sent");
+        state = live.store.snapshot();
+        const marker = state.decisions[0].pickerContinuation;
+        assert.equal(marker.card, "sent");
+        assert.equal(marker.noticeMessageId, "FAKE-SEND");
+        assert.equal(marker.bindingRevision, state.projects[0].bindingRevision);
+        assert.equal(live.runtime.getHealthSnapshot("p").transport.generation, generation + 1);
+        assert.deepEqual(f.rest.map(([kind]) => kind), ["identity", "identity", "update", "send"]);
+        const sent = f.rest.at(-1)[1];
+        assert.equal(sent.params.receive_id_type, "chat_id");
+        assert.equal(sent.data.receive_id, "FAKE-CHAT");
+        assert.equal(sent.data.uuid, marker.id);
+        assert.equal(f.counts.models, 0);
+      } finally {
+        unsubscribe();
         t.diagnostic(JSON.stringify({
-          phase: "picker fixture cleanup",
+          phase: "picker before fixture teardown",
           workers: f.workers.length,
           oldExited: f.workers[0]?.threadId === -1,
-          rest: f.rest.map(([kind]) => kind),
-          card: marker?.card ?? null,
-          notice: marker?.notice ?? null,
+          startPosts: Atomics.load(f.gate, 5),
+          inputCounter: Atomics.load(f.gate, 0),
+          rest: f.rest.slice(0, 16).map(([kind]) => kind),
+          restCount: f.rest.length,
+          runtime: publication(),
+          successorTrace,
         }));
-      });
-      f.emit();
-      await until(() => f.workers[0].threadId === -1);
-      t.diagnostic("picker phase: original Worker physically exited");
-      let state = live.store.snapshot();
-      assert.equal(state.projects[0].chatTargets["FAKE-CHAT"], target.id);
-      assert.equal(state.decisions[0].status, "resolved");
-      assert.equal(state.decisions[0].pickerContinuation?.eventId, "control-sdk-card");
-      t.diagnostic("picker phase: exact original marker committed");
-      await until(() => live.store.snapshot().decisions[0].pickerContinuation.notice === "sent");
-      state = live.store.snapshot();
-      const marker = state.decisions[0].pickerContinuation;
-      assert.equal(marker.card, "sent");
-      assert.equal(marker.noticeMessageId, "FAKE-SEND");
-      assert.equal(marker.bindingRevision, state.projects[0].bindingRevision);
-      assert.equal(live.runtime.getHealthSnapshot("p").transport.generation, generation + 1);
-      assert.deepEqual(f.rest.map(([kind]) => kind), ["identity", "identity", "update", "send"]);
-      const sent = f.rest.at(-1)[1];
-      assert.equal(sent.params.receive_id_type, "chat_id");
-      assert.equal(sent.data.receive_id, "FAKE-CHAT");
-      assert.equal(sent.data.uuid, marker.id);
-      assert.equal(f.counts.models, 0);
+      }
       await f.handle.close();
       assert.equal(f.workers[1].threadId, -1);
     },
