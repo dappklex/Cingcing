@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import selectors
+import shutil
 import sqlite3
 import subprocess
 import tempfile
@@ -136,7 +137,7 @@ def read_startup(process, effects):
         return initialization, config, requirements, pre_inventory, inventory
 
 
-def run_case(root, mode):
+def run_case(root, mode, owned):
     home, cwd, tmp, state, logs = setup(root)
     args, env = launch_args(root, home, tmp, state, logs, mode)
     conf_before = (home / "config.toml").read_bytes()
@@ -149,6 +150,7 @@ def run_case(root, mode):
         cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
+    owned.append(process)
     try:
         init, config, requirements, pre_inventory, inventory = read_startup(process, effects)
     finally:
@@ -167,7 +169,7 @@ def run_case(root, mode):
         raise RuntimeError("unexpected synthetic credential path")
     remote = None
     if mode == "named":
-        remote = witness_remote_startup(args, env, cwd, state)
+        remote = witness_remote_startup(args, env, cwd, state, owned)
     return {
         "enabledInheritedMcp": config.get("mcp_servers", {}).get(INHERITED_MCP, {}).get("enabled", True)
             if INHERITED_MCP in config.get("mcp_servers", {}) else False,
@@ -187,7 +189,7 @@ def run_case(root, mode):
     }
 
 
-def witness_remote_startup(args, env, cwd, state):
+def witness_remote_startup(args, env, cwd, state, owned):
     # Use the actual schema created by the pinned native. The fake enrollment
     # cannot authenticate: the synthetic file backend has no credentials.
     with sqlite3.connect(state / "state_5.sqlite") as store:
@@ -204,13 +206,20 @@ def witness_remote_startup(args, env, cwd, state):
             child_env = env.copy()
             if not disable:
                 del child_env[REMOTE_DISABLE]
-            run = subprocess.run(
+            process = subprocess.Popen(
                 [*args, "app-server", "--strict-config", "--listen", "off"],
                 cwd=cwd, env=child_env, stdin=subprocess.DEVNULL,
-                capture_output=True, timeout=8,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             )
-            diagnostic = run.stdout + run.stderr
-            if run.returncode == 0 or b"no transport configured" not in diagnostic:
+            owned.append(process)
+            try:
+                stdout, stderr = process.communicate(timeout=8)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate(timeout=2)
+                raise
+            diagnostic = stdout + stderr
+            if process.returncode == 0 or b"no transport configured" not in diagnostic:
                 raise RuntimeError("remote-only refusal was not witnessed")
             evidence["disabled" if disable else "default"] = {
                 "attemptedPersistedResolution": (
@@ -258,14 +267,20 @@ def assert_evidence(evidence):
 
 def main():
     pinned.verify_binary()
-    with tempfile.TemporaryDirectory(prefix="cingcing-0170-inherited-") as directory:
+    directory = Path(tempfile.mkdtemp(prefix="cingcing-0170-inherited-")).resolve()
+    owned = []
+    try:
         evidence = {}
         for mode in ("baseline", "empty", "named"):
-            root = Path(directory).resolve() / mode
+            root = directory / mode
             root.mkdir(mode=0o700)
-            evidence[mode] = run_case(root, mode)
+            evidence[mode] = run_case(root, mode, owned)
         print(json.dumps(evidence, sort_keys=True))
         assert_evidence(evidence)
+    finally:
+        if any(process.poll() is None for process in owned):
+            raise RuntimeError(f"original child exit unconfirmed, scratch retained at {directory}")
+        shutil.rmtree(directory)
 
 
 if __name__ == "__main__":
