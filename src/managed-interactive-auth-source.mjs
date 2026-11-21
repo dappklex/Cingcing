@@ -73,6 +73,25 @@ function predicate(input) {
     throw failure();
   return p;
 }
+// INTERNAL bounded data validation only. Neither mints a source/entry/permit.
+export function snapshotManagedInteractiveAccountPredicate(input) {
+  return predicate(input);
+}
+export function snapshotManagedInteractiveStartupInputs(input) {
+  const startup = copyPilotData(input, "AUTH_SOURCE_UNAVAILABLE");
+  if (
+    !pilotShape(startup, [
+      "sourceCommit",
+      "stableAdministratorInputs",
+      "independentConfigServer",
+    ]) ||
+    startup.sourceCommit !== sourcePin ||
+    startup.stableAdministratorInputs !== true ||
+    startup.independentConfigServer !== "absent"
+  )
+    throw failure();
+  return startup;
+}
 // Pure exact-match data check only, not a worker entry or live authorization.
 export function assertManagedInteractiveAccountSelection(input) {
   if (!pilotShape(input, ["predicate", "account"])) throw failure();

@@ -1,10 +1,16 @@
 import { fork } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { isAbsolute } from "node:path";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { isDeepStrictEqual, types } from "node:util";
 import { claimManagedAuthorityAttachment } from "./managed-authority-relay.mjs";
 import { pilotShape, pilotId } from "./managed-pilot-profile.mjs";
+import { claimManagedInteractiveAuthSource } from "./managed-interactive-auth-source.mjs";
+import {
+  INTERACTIVE_AUTH_CHANNEL,
+  interactiveAuthFrame,
+  interactiveAuthWire,
+} from "./managed-interactive-auth-protocol.mjs";
 import {
   validateControl,
   publicControlError,
@@ -17,6 +23,12 @@ import {
 } from "./context-protocol.mjs";
 
 const authorityServices = new WeakMap();
+const interactiveServices = new WeakMap();
+export function claimContextInteractiveAuthService(service) {
+  const port = interactiveServices.get(service);
+  if (!port) throw controlError("policy_unavailable");
+  return port;
+}
 const managedRouteServices = new WeakMap();
 const capturedThen = Promise.prototype.then;
 const NativePromise = Promise,
@@ -79,6 +91,8 @@ export async function startContextProcess({
     managedAssociations = new WeakMap();
   let managedBytes = 0;
   const post = child.send.bind(child);
+  const authSources = new Map(),
+    authBySource = new WeakMap();
   let bootId,
     childClosed = false,
     closeAcknowledged = false,
@@ -121,6 +135,7 @@ export async function startContextProcess({
   }
   const fail = () => {
     stopped = true;
+    for (const r of authSources.values()) authFence(r);
     for (const p of managedPending.values())
       p.rejectDecision(
         controlError("context_control_failed", "outcome_unknown"),
@@ -146,6 +161,10 @@ export async function startContextProcess({
   child.on("exit", fail);
   child.on("disconnect", fail);
   child.on("message", (message) => {
+    if (message?.channel === INTERACTIVE_AUTH_CHANNEL) {
+      authMessage(message);
+      return;
+    }
     if (message?.channel === MANAGED_ROUTE_CHANNEL) {
       managedReply(message);
       return;
@@ -250,6 +269,7 @@ export async function startContextProcess({
     endpoint,
     control,
     close() {
+      for (const r of authSources.values()) authFence(r);
       return (closing ??= (async () => {
         try {
           if (!stopped) {
@@ -268,6 +288,198 @@ export async function startContextProcess({
       })());
     },
   };
+  function authHead(r, action, nonce = randomUUID()) {
+    return {
+      channel: INTERACTIVE_AUTH_CHANNEL,
+      version: 1,
+      bootId,
+      attachmentId: r.data.attachmentId,
+      sourceId: r.data.sourceId,
+      nonce,
+      action,
+    };
+  }
+  function authPost(r, frame) {
+    const canonical = interactiveAuthWire(frame);
+    r.port.assertCurrent();
+    if (r.closed || stopped || closing || !child.connected)
+      throw controlError("policy_unavailable");
+    if (frame.action === "declare") r.sent = true;
+    post(canonical, () => {});
+  }
+  function authFence(r) {
+    if (r.closed) {
+      r.port?.close();
+      return;
+    }
+    r.closed = true;
+    clearTimeout(r.timer);
+    r.port?.close();
+    r.pending.reject(
+      controlError(
+        "policy_unavailable",
+        r.sent ? "outcome_unknown" : "not_submitted",
+      ),
+    );
+    if (r.data && !stopped && child.connected) {
+      try {
+        post(interactiveAuthWire(authHead(r, "revoke")), () => {});
+      } catch {}
+    }
+  }
+  function authMessage(input) {
+    let frame;
+    try {
+      frame = interactiveAuthFrame(input);
+    } catch {
+      return;
+    }
+    const r = authSources.get(frame.sourceId);
+    if (
+      !r ||
+      r.closed ||
+      frame.bootId !== bootId ||
+      frame.attachmentId !== r.data.attachmentId
+    )
+      return;
+    if (frame.action === "revoke") {
+      authFence(r);
+      return;
+    }
+    if (frame.action === "declared") {
+      if (frame.nonce !== r.frame.nonce) return;
+      clearTimeout(r.timer);
+      if (!frame.ok || performance.now() >= r.deadline) {
+        authFence(r);
+        return;
+      }
+      try {
+        r.port.assertCurrent();
+        if (r.closed || closing || stopped) throw 0;
+        r.declared = true;
+        r.pending.resolve();
+      } catch {
+        authFence(r);
+      }
+      return;
+    }
+    if (frame.action !== "challenge") return;
+    // Keep correlation evidence, never the verification code itself. Only an
+    // identical original repeat can join without re-invoking the private sink.
+    const digest = createHash("sha256")
+      .update(JSON.stringify(interactiveAuthWire(frame)))
+      .digest("hex");
+    if (r.challenge) {
+      if (r.challenge.digest === digest) return;
+      authFence(r);
+      return;
+    }
+    r.challenge = {
+      nonce: frame.nonce,
+      runId: frame.runId,
+      loginId: frame.loginId,
+      digest,
+    };
+    let job;
+    try {
+      r.port.assertCurrent();
+      r.port.beginRun({
+        runId: frame.runId,
+        grantDeadline: frame.grantDeadline,
+      });
+      job = r.port.challenge({
+        runId: frame.runId,
+        loginId: frame.loginId,
+        verificationUrl: frame.verificationUrl,
+        userCode: frame.userCode,
+      });
+    } catch {
+      authFence(r);
+      return;
+    }
+    Reflect.apply(capturedThen, job.decision, [
+      () => {
+        const receipt = {
+          ...authHead(r, "challengeReceipt", frame.nonce),
+          runId: frame.runId,
+          loginId: frame.loginId,
+          outcome: "completed",
+        };
+        try {
+          authPost(r, receipt);
+        } catch {
+          authFence(r);
+        }
+      },
+      () => {
+        authFence(r);
+      },
+    ]);
+    // The source owns its original completion independently of this fork's
+    // decision/timeout/exit. No Promise wrapper can release that Owner hold.
+  }
+  interactiveServices.set(
+    service,
+    Object.freeze({
+      declare(source) {
+        if (!source || typeof source !== "object") {
+          const denied = routeDeferred();
+          denied.reject(controlError("policy_unavailable"));
+          return denied.promise;
+        }
+        const prior = authBySource.get(source);
+        if (prior) {
+          try {
+            if (prior.closed || stopped || closing || prior.checking) throw 0;
+            if (!prior.declared) return prior.pending.promise;
+            prior.checking = true;
+            try {
+              prior.port.assertCurrent();
+            } finally {
+              prior.checking = false;
+            }
+            if (prior.closed || stopped || closing) throw 0;
+            return prior.pending.promise;
+          } catch {
+            const denied = routeDeferred();
+            denied.reject(controlError("policy_unavailable"));
+            return denied.promise;
+          }
+        }
+        const r = { pending: routeDeferred(), closed: false };
+        authBySource.set(source, r);
+        try {
+          if (authSources.size >= 64) throw 0;
+          r.port = claimManagedInteractiveAuthSource({ source, service });
+          r.data = r.port.declaration;
+          if (
+            r.closed ||
+            r.data.bootId !== bootId ||
+            authSources.has(r.data.sourceId) ||
+            closing ||
+            stopped
+          )
+            throw 0;
+          authSources.set(r.data.sourceId, r);
+          r.deadline = performance.now() + 5000;
+          r.frame = interactiveAuthFrame({
+            ...authHead(r, "declare"),
+            declaration: r.data,
+          });
+          r.timer = setTimeout(() => authFence(r), 5000);
+          authPost(r, r.frame);
+        } catch {
+          authFence(r);
+        }
+        return r.pending.promise;
+      },
+      revoke(source) {
+        const r = authBySource.get(source);
+        if (!r) throw controlError("policy_unavailable");
+        authFence(r);
+      },
+    }),
+  );
   function managedRemove(p) {
     if (managedPending.get(p.frame.nonce) !== p) return;
     managedPending.delete(p.frame.nonce);
