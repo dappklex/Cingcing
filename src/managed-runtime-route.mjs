@@ -530,6 +530,7 @@ export function createManagedRuntimeRoute(options) {
         } catch {
           return { status: "ignored" };
         }
+        if (main && receipt.state === "admitted") main.registerOutbound({ proof });
         return { status: "received" };
       } catch (error) {
         await write((s) => {
