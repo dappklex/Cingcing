@@ -519,6 +519,8 @@ export function createManagedRuntimeRoute(options) {
           association,
           { sourceKey, body: e.text, references: [] },
           Object.freeze(source.check),
+          // The original Runtime proof is parent-only. Main strips it before IPC.
+          ...(main ? [proof] : []),
         );
         retain(packet.completion, (receipt) => sourceReceipt(source, receipt));
         const receipt = await packet.decision;
