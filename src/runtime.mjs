@@ -1670,17 +1670,31 @@ export class Runtime {
     return chatType !== "group" || p.allowedChatIds.includes(d.chatId);
   }
   async #changeWhileCurrent(check, mutate) {
+    if (!check) return this.change(mutate);
     let refusal;
-    const result = await this.change((state) => {
-      // A known refusal before mutating is not a failed/unknown Store write.
+    const current = () => {
       try {
-        check?.();
+        check();
+        return true;
       } catch (error) {
         refusal = { error };
-        return;
+        return false;
       }
-      return mutate(state);
+    };
+    const result = await this.change((state) => {
+      if (!current()) return;
+      // The real Store draft has not changed if a synchronous callback in
+      // mutate (for example the injected clock) retires this source.
+      const candidate = structuredClone(state);
+      const outcome = mutate(candidate);
+      if (!current()) return;
+      for (const key of Object.keys(state))
+        if (!Object.hasOwn(candidate, key)) delete state[key];
+      Object.assign(state, candidate);
+      return outcome;
     });
+    // Reject the caller outside the physical write gate. A refused candidate
+    // left the original draft intact and proved no business mutation.
     if (refusal) throw refusal.error;
     return result;
   }

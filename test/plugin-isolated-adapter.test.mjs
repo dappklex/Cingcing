@@ -1707,6 +1707,51 @@ if (!process.argv.includes("task5-child")) {
   );
 
   test(
+    "owned control draft cannot publish when its clock retires the source during mutation",
+    { timeout: 15000 },
+    async (t) => {
+      const f = await integrated(t, {
+        controlEvents: [sdkCard()],
+        restSetup: controlRest,
+      });
+      await seedControlCard(f);
+      const live = await f.launch();
+      const retired = deferred();
+      let inDraft = false, paused;
+      const change = live.runtime.change;
+      live.runtime.change = function (fn) {
+        return Reflect.apply(change, this, [(draft) => {
+          inDraft = true;
+          try {
+            return fn(draft);
+          } finally {
+            inDraft = false;
+          }
+        }]);
+      };
+      live.runtime.clock = () => {
+        if (inDraft && !paused) {
+          paused = live.runtime.setStatus("p", "paused");
+          retired.resolve();
+        }
+        return Date.now();
+      };
+      f.emit();
+      await retired.promise;
+      await paused;
+      await f.handle.close();
+      const state = live.store.snapshot();
+      assert.equal(state.projects[0].status, "paused");
+      assert.equal(state.decisions[0].status, "pending");
+      assert.deepEqual(state.events, []);
+      assert.equal(state.deliveries.length, 1);
+      assert.deepEqual(f.rest.map(([kind]) => kind), ["identity"]);
+      assert.equal(f.counts.models, 0);
+      assert.equal(f.acks(), 0);
+    },
+  );
+
+  test(
     "owned control ingress retains entered doc read on close and refuses late continuation",
     { timeout: 15000 },
     async (t) => {
