@@ -9,7 +9,7 @@ const identity = (runtime, attempt) =>
   module.runtimeWsAttemptIdentity({ runtime, attempt });
 const current = (runtime, attempt) =>
   module.assertRuntimeWsAttemptCurrent({ runtime, attempt });
-async function setup(t) {
+async function setup(t, { publishConnection } = {}) {
   assert.equal(typeof module.runtimeWsAttemptIdentity, "function");
   assert.equal(typeof module.assertRuntimeWsAttemptCurrent, "function");
   const f = await fixture(null),
@@ -114,6 +114,7 @@ async function setup(t) {
     return promise;
   }
   const control = module.attachRuntimeOwnership(runtime, {
+    ...(publishConnection && { connectionFactory: runtime.connectionFactory, publishConnection }),
     assertAdmission: () => f.owner.assertActive(),
     run,
     receipt: (fn) => fn(),
@@ -167,6 +168,45 @@ async function setup(t) {
   };
 }
 const noFactory = (f) => assert.equal(f.callbacks.length, 0);
+
+test("ready slot publication follows the actual connected commit and refuses a retired exact slot", async (t) => {
+  let f, checkSlot, published = 0;
+  f = await setup(t, {
+    publishConnection(connection, attempt, assertPublished, assertSlot) {
+      assertPublished();
+      assert.equal(f.snapshot().projects[0].connectionStatus, "connected");
+      assert.equal(f.snapshot().projects[0].componentHealth.transport.generation, 1);
+      assert.equal(attempt, f.callbacks[0].attempt);
+      assert.equal(connection, f.runtime.connections.get("p"));
+      published++;
+      checkSlot = assertSlot;
+    },
+  });
+  await f.runtime.connect("p");
+  assert.equal(published, 1);
+  checkSlot();
+  const paused = f.runtime.setStatus("p", "paused");
+  assert.throws(checkSlot, unavailable);
+  await paused;
+});
+
+test("ready slot commit observer retirement cannot publish its superseded slot", async (t) => {
+  let releases = 0, paused;
+  const f = await setup(t, { publishConnection() { releases++; } });
+  const unsubscribe = f.store.subscribeCommitted(() => {
+    if (paused || f.snapshot().projects[0].connectionStatus !== "connected") return;
+    paused = f.runtime.setStatus("p", "paused");
+  });
+  try {
+    await assert.rejects(f.runtime.connect("p"), unavailable);
+    assert.ok(paused);
+    await paused;
+    assert.equal(releases, 0);
+    assert.equal(f.snapshot().projects[0].status, "paused");
+  } finally {
+    unsubscribe();
+  }
+});
 
 test("owned pending-to-published attempt has frozen exact identity and health does not retire it", async (t) => {
   const f = await setup(t),

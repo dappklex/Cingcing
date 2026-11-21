@@ -48,6 +48,7 @@ import {
   claimIsolatedFeishuRestSource,
   claimIsolatedPickerSdkResult,
   createIsolatedFeishuAdapter,
+  holdIsolatedFeishuIngress,
   assertIsolatedFeishuObservationPredispatchRefusal,
 } from "./feishu-isolated.mjs";
 import { assertFeishuRestPredispatchRefusal } from "./feishu-rest.mjs";
@@ -1236,7 +1237,7 @@ export function createAtomicPlugin(host, config, options = {}) {
     outboundDispatches = new WeakMap(),
     outboundRequests = new AsyncLocalStorage(),
     pickerRequests = new AsyncLocalStorage(),
-    pickerConnections = new WeakMap(),
+    connectionGroups = new WeakMap(),
     pickerJobs = new Map();
   const monotonic = performance.now.bind(performance);
   const resource = context.exit(() =>
@@ -1437,7 +1438,7 @@ export function createAtomicPlugin(host, config, options = {}) {
         if (!entry.acknowledged || !entry.proof) return;
         assertPickerCurrent(entry);
         const connection = await reconnect(() => { assertPickerCurrent(entry); });
-        const group = pickerConnections.get(connection);
+        const group = connectionGroups.get(connection);
         if (
           !group || group === original ||
           group.identity.appId !== selection.appId ||
@@ -2706,6 +2707,12 @@ export function createAtomicPlugin(host, config, options = {}) {
       actualRuntime = runtime;
       runtimeControl = attachRuntimeOwnership(runtime, {
         connectionFactory: atomic.connectionFactory,
+        publishConnection(connection, attempt, assertPublished, assertSlot) {
+          const group = connectionGroups.get(connection);
+          if (!group || group.attempt !== attempt || group.outboundConnection !== connection)
+            throw failure();
+          group.publishIngress?.(assertPublished, assertSlot);
+        },
         retireConnection: retireProject,
         retainConnectionSource(original) {
           unknownRuntimeSources.add(original);
@@ -3626,7 +3633,27 @@ export function createAtomicPlugin(host, config, options = {}) {
         literal.options = Object.freeze({ appId: identity.appId });
         const connection = Object.freeze(literal);
         group.outboundConnection = connection;
-        pickerConnections.set(connection, group);
+        let assertIngressSlot;
+        const releaseIngress = holdIsolatedFeishuIngress(rawConnection, wsHost, use, () => {
+          if (closed || sealed || requested || fault || !group.lease || !assertIngressSlot)
+            throw failure();
+          local();
+          assertAuthorityTrackerProofCurrent({
+            tracker: authorityTracker, proof, projectId: identity.projectId,
+          });
+          assertTransportCredentialLeaseLocallyCurrent({
+            credentials, lease: group.lease, owner, projectId: identity.projectId,
+          });
+          assertIngressSlot();
+        });
+        if (releaseIngress) group.publishIngress = (assertPublished, assertSlot) => {
+          guard();
+          if (assertIngressSlot) throw failure();
+          assertPublished();
+          assertIngressSlot = assertSlot;
+          releaseIngress();
+        };
+        connectionGroups.set(connection, group);
         connections.add(connection);
         try {
           guard();

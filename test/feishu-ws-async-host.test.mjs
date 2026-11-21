@@ -138,9 +138,9 @@ async function fixture(t, extra = {}) {
     trackCallbacks = true,
     ...settings
   } = extra;
-  const observe = (fn, value) => {
+  const observe = (fn, ...args) => {
     contexts.push(als.getStore());
-    const p = fn(value); // Return the original, without async wrapping/assimilation.
+    const p = fn(...args); // Return the original, without async wrapping/assimilation.
     if (trackCallbacks && p instanceof Promise) {
       pending.add(p);
       Promise.prototype.then.call(
@@ -168,7 +168,7 @@ async function fixture(t, extra = {}) {
       event.resolve(e);
       return observe(onEvent, e);
     },
-    ...(onCard && { onCard: (e) => observe(onCard, e) }),
+    ...(onCard && { onCard: (e, deadline) => observe(onCard, e, deadline) }),
     ...(onComment && { onComment: (e) => observe(onComment, e) }),
     onHealth(h) {
       return observe(onHealth, h);
@@ -235,6 +235,141 @@ async function fixture(t, extra = {}) {
     },
   };
 }
+test("ready slot holds the original FIFO and deadline while health advances", async (t) => {
+  const entered = [], hold = deferred();
+  let cardDeadline;
+  const f = await fixture(t, {
+    scenario: "control-pre-ready",
+    onCard(card, deadline) {
+      entered.push(card.eventId);
+      cardDeadline = deadline;
+      return hold.promise;
+    },
+    onComment(comment) {
+      entered.push(comment.eventId);
+      return Promise.resolve();
+    },
+    onEvent(message) {
+      entered.push(message.eventId);
+      return Promise.resolve();
+    },
+  });
+  const publish = hosts.holdFeishuWsIngressForReadySlot(f.host, () => {});
+  assert.throws(() => hosts.holdFeishuWsIngressForReadySlot(f.host, () => {}), {
+    code: "ready_slot_unavailable",
+  });
+  try {
+    await f.start();
+    assert.equal(Atomics.load(f.gate, 12), 1);
+    assert.deepEqual(entered, []);
+    assert.equal(f.eventAckCount(), 0);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const publishedAt = performance.now();
+    publish();
+    assert.throws(publish, { code: "ready_slot_unavailable" });
+    await until(() => entered.length === 1);
+    assert.deepEqual(entered, ["card-event-1"]);
+    assert.ok(cardDeadline < publishedAt + 970, "held time counts toward the original observer budget");
+    assert.equal(f.eventAckCount(), 0);
+    hold.resolve();
+    await until(() => f.eventAckCount() === 3);
+    assert.deepEqual(entered, ["card-event-1", "comment-event-1", "e"]);
+  } finally {
+    hold.resolve();
+  }
+});
+
+test("ready slot refusal before the connected health ACK permanently fences its host", async (t) => {
+  const f = await fixture(t);
+  const publish = hosts.holdFeishuWsIngressForReadySlot(f.host, () => {});
+  assert.throws(publish, { code: "ready_slot_unavailable" });
+  await assert.rejects(f.start(), { code: "already_started" });
+  assert.equal((await f.host.dispose()).state, "not_started");
+  assert.equal(f.worker, undefined);
+});
+
+for (const stop of ["close", "expires", "retire before entry"])
+  test(`ready slot ${stop} never enters or credits an unentered frame`, async (t) => {
+    let entered = 0, current = true;
+    const f = await fixture(t, {
+      scenario: "control-pre-ready",
+      ...(stop === "expires" && { callbackTimeoutMs: 100 }),
+      onCard() {
+        entered++;
+        return Promise.resolve();
+      },
+    });
+    const publish = hosts.holdFeishuWsIngressForReadySlot(f.host, () => {
+      if (!current) throw Error("fixture retirement");
+    });
+    await f.start();
+    if (stop === "expires") assert.equal((await f.fault).code, "callback_timeout");
+    if (stop === "retire before entry") {
+      publish();
+      current = false;
+      await until(() => f.host.getDisposalEvidence().state === "disposed");
+    }
+    assert.equal((await f.host.dispose()).grade, "isolated_worker_terminated");
+    assert.throws(publish, { code: "ready_slot_unavailable" });
+    assert.equal(entered, 0);
+    assert.equal(f.eventAckCount(), 0);
+  });
+
+test("ready slot keeps the shared budget when startup events fill it", async (t) => {
+  let entered = 0;
+  const f = await fixture(t, {
+    scenario: "control-pre-ready-overload",
+    onCard() {
+      entered++;
+      return Promise.resolve();
+    },
+    onComment() {
+      entered++;
+      return Promise.resolve();
+    },
+  });
+  const publish = hosts.holdFeishuWsIngressForReadySlot(f.host, () => {});
+  await assert.rejects(f.start(), { code: "overload" });
+  assert.equal((await f.fault).code, "overload");
+  assert.equal((await f.host.dispose()).grade, "isolated_worker_terminated");
+  assert.throws(publish, { code: "ready_slot_unavailable" });
+  assert.equal(entered, 0);
+  assert.equal(f.eventAckCount(), 0);
+});
+
+test("ready slot close discards queued frames while an entered original remains pending", async (t) => {
+  const hold = deferred(), entered = [];
+  const f = await fixture(t, {
+    scenario: "control-pre-ready",
+    onCard(card) {
+      entered.push(card.eventId);
+      return hold.promise;
+    },
+    onComment(comment) {
+      entered.push(comment.eventId);
+      return Promise.resolve();
+    },
+    onEvent(event) {
+      entered.push(event.eventId);
+      return Promise.resolve();
+    },
+  });
+  try {
+    const publish = hosts.holdFeishuWsIngressForReadySlot(f.host, () => {});
+    await f.start();
+    publish();
+    await until(() => f.pending.size === 1);
+    assert.equal((await f.host.dispose()).grade, "isolated_worker_terminated");
+    assert.equal(f.pending.size, 1);
+    hold.resolve();
+    await until(() => f.pending.size === 0);
+    assert.deepEqual(entered, ["card-event-1"]);
+    assert.equal(f.eventAckCount(), 0);
+  } finally {
+    hold.resolve();
+  }
+});
+
 test("native async observer withholds exact event ACK until original void completion", async (t) => {
   const hold = deferred(),
     f = await fixture(t, { onEvent: () => hold.promise });
