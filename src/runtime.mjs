@@ -120,6 +120,47 @@ const incomingAuthorized = (p, event) =>
     (p.allowedChatIds.includes(event.chatId) && event.mentionedBot));
 const decisionChatType = (d) => d.chatType ?? (d.chatId ? "group" : "p2p");
 
+const scheduledReport = (delivery) =>
+  delivery.kind === "followup" && Number.isFinite(delivery.reportDueAt);
+
+function followUpBlocked(state, projectId, report, exceptId) {
+  return state.deliveries.some(
+    (delivery) =>
+      delivery.projectId === projectId &&
+      delivery.id !== exceptId &&
+      (["queued", "sending"].includes(delivery.status) ||
+        (["uncertain", "blocked"].includes(delivery.status) &&
+          (!report || delivery.kind !== "followup" || scheduledReport(delivery)))),
+  );
+}
+
+function reportWakeupDeferred(state, project, delivery, now) {
+  return (
+    delivery.reportDueAt > now ||
+    project.snoozedUntil > now ||
+    followUpBlocked(state, project.id, true, delivery.id)
+  );
+}
+
+function followUpPlan(state, project, now) {
+  if (project?.status !== "active" || project.snoozedUntil > now) return null;
+  const checkDue = project.nextCheckAt <= now;
+  const explicitSchedule = Number.isFinite(project.nextReportAt);
+  const explicitReport = explicitSchedule && project.nextReportAt <= now;
+  if (!checkDue && !explicitReport) return null;
+  const policy = { ...communicationPolicy(project.profile), ...project.policy };
+  return {
+    policy,
+    checkDue,
+    explicitReport,
+    reportDue: explicitSchedule
+      ? explicitReport
+      : !Number.isFinite(project.lastContactAt) ||
+        now - project.lastContactAt >= policy.reportMs,
+    wake: !followUpBlocked(state, project.id, explicitReport),
+  };
+}
+
 const inboundFields = new Set([
   "eventId",
   "messageId",
@@ -3478,6 +3519,16 @@ export class Runtime {
       );
     }
   }
+  #reportWakeupCurrent(project, delivery) {
+    return (
+      project?.status === "active" &&
+      project.nextReportAt === delivery.reportDueAt &&
+      (project.bindingRevision ?? 0) === delivery.reportBindingRevision &&
+      project.ownerId === delivery.reportOwnerId &&
+      delivery.target?.id === "owner" &&
+      this.sameTarget(project, delivery.target)
+    );
+  }
   async flush({ check } = {}) {
     return this.serial(() => this.flushNow({ check }));
   }
@@ -3513,6 +3564,25 @@ export class Runtime {
         assertLegacyRuntime(this, p.id, delivery.source);
       };
       if (p.status !== "active" || this.unreadyProjects.has(p.id)) continue;
+      const report = scheduledReport(delivery);
+      if (report) {
+        if (!this.#reportWakeupCurrent(p, delivery)) {
+          await this.change((s) => {
+            const queued = s.deliveries.find((item) => item.id === delivery.id);
+            const project = s.projects.find((item) => item.id === p.id);
+            if (
+              queued?.status === "queued" &&
+              !this.#reportWakeupCurrent(project, queued)
+            )
+              queued.status = "cancelled";
+          });
+          continue;
+        }
+        if (
+          reportWakeupDeferred(this.store.snapshot(), p, delivery, this.clock())
+        )
+          continue;
+      }
       if (
         this.contextJournal?.supports(p, delivery) &&
         !delivery.contextRecord
@@ -3621,14 +3691,26 @@ export class Runtime {
         await this.blockedNotice(p, delivery);
         continue;
       }
-      await this.change((s) => {
+      const claimed = await this.change((s) => {
         legacyCheck();
+        const queued = s.deliveries.find((d) => d.id === delivery.id);
+        if (report) {
+          const project = s.projects.find((item) => item.id === p.id);
+          if (
+            queued?.status !== "queued" ||
+            !this.#reportWakeupCurrent(project, queued) ||
+            reportWakeupDeferred(s, project, queued, this.clock())
+          )
+            return false;
+        }
         Object.assign(
-          s.deliveries.find((d) => d.id === delivery.id),
+          queued,
           { status: "sending", startedAt: this.clock() },
           ...(proof ? [{ sessionAnchor: clean(proof) }] : []),
         );
+        return true;
       });
+      if (!claimed) continue;
       if (signal?.aborted) {
         await this.change((s) => {
           s.deliveries.find((d) => d.id === delivery.id).status = "cancelled";
@@ -3641,6 +3723,20 @@ export class Runtime {
       try {
         result = await trackLegacyRuntimeIO(this, p.id, delivery.source, () => {
           legacyCheck();
+          if (report) {
+            const current = this.project(p.id);
+            if (!this.#reportWakeupCurrent(current, delivery))
+              return Promise.resolve({ status: "cancelled" });
+            if (
+              reportWakeupDeferred(
+                this.store.snapshot(),
+                current,
+                delivery,
+                this.clock(),
+              )
+            )
+              return Promise.resolve({ status: "queued" });
+          }
           return this.orca.send(
             this.targetProject(p, delivery.target),
             delivery.text,
@@ -3655,6 +3751,23 @@ export class Runtime {
           clean(result),
           { updatedAt: this.clock() },
         );
+        if (
+          report &&
+          ["input_accepted", "turn_started"].includes(result.status)
+        ) {
+          const project = s.projects.find((item) => item.id === p.id);
+          if (this.#reportWakeupCurrent(project, delivery)) {
+            const interval =
+              project.policy?.reportMs ??
+              communicationPolicy(project.profile).reportMs;
+            const elapsed = Math.max(0, this.clock() - delivery.reportDueAt);
+            // Advance only on the original owner wake receipt, skipping elapsed
+            // slots on the same cadence. Feishu delivery is tracked separately.
+            project.nextReportAt =
+              delivery.reportDueAt +
+              (Math.floor(elapsed / interval) + 1) * interval;
+          }
+        }
         if (delivery.kind === "bootstrap")
           s.projects.find((item) => item.id === p.id).bootstrapStatus = [
             "input_accepted",
@@ -3942,11 +4055,6 @@ export class Runtime {
           else {
             const project = s.projects.find((item) => item.id === p.id);
             project.lastContactAt = this.clock();
-            if (project.nextReportAt !== undefined)
-              project.nextReportAt =
-                project.lastContactAt +
-                { ...communicationPolicy(project.profile), ...project.policy }
-                  .reportMs;
           }
           if (decision)
             s.decisions.find((d) => d.id === decision.id).messageId =
@@ -4010,50 +4118,50 @@ export class Runtime {
   async tick() {
     return this.serial(async () => {
       const now = this.clock();
-      for (const p of nextFollowUps(this.store.snapshot(), now)) {
-        if (managedLegacyBlocked(this, p.id, undefined)) continue;
-        // An unresolved delivery already requires attention; never accumulate wakeups.
-        const pending = this.store
-          .snapshot()
-          .deliveries.some(
-            (d) =>
-              d.projectId === p.id &&
-              ["queued", "sending", "uncertain", "blocked"].includes(d.status),
-          );
-        const policy = { ...communicationPolicy(p.profile), ...p.policy };
-        const reportDue = Number.isFinite(p.nextReportAt)
-          ? p.nextReportAt <= now
-          : !Number.isFinite(p.lastContactAt) ||
-            now - p.lastContactAt >= policy.reportMs;
+      const snapshot = this.store.snapshot();
+      for (const candidate of nextFollowUps(snapshot, now)) {
+        if (managedLegacyBlocked(this, candidate.id, undefined)) continue;
+        const plan = followUpPlan(snapshot, candidate, now);
+        if (!plan || (!plan.checkDue && !plan.wake)) continue;
         await this.change((s) => {
-          const project = s.projects.find((item) => item.id === p.id);
-          if (p.nextCheckAt <= now) project.nextCheckAt = now + policy.checkMs;
-          if (reportDue && project.nextReportAt !== undefined)
-            project.nextReportAt = now + policy.reportMs;
-          if (!pending)
-            s.deliveries.push({
-              id: randomUUID(),
-              projectId: p.id,
-              kind: "followup",
-              status: "queued",
-              createdAt: now,
-              text:
-                this.context(p) +
-                "\n定期检查：跟进子 worktrees、未完成决策与项目风险。检查和汇报分别计时。" +
-                (reportDue
-                  ? "本轮已到配置的汇报时间；请通过绑定连接汇报实际进展、卡点和下一步，即使没有新增进展也简要说明。\n"
-                  : "尚未到汇报时间；有重要变化或阻塞及时联系，否则可以保持安静。\n") +
-                JSON.stringify({
-                  now,
-                  lastContactAt: p.lastContactAt,
-                  lastUserAt: p.lastUserAt,
-                  policy,
-                  reportDue,
-                  pendingDecisions: s.decisions.filter(
-                    (d) => d.projectId === p.id && d.status === "pending",
-                  ),
-                }),
-            });
+          assertLegacyRuntime(this, candidate.id, undefined);
+          const p = s.projects.find((item) => item.id === candidate.id);
+          const current = followUpPlan(s, p, now);
+          if (!current) return;
+          const { policy, checkDue, explicitReport, reportDue, wake } = current;
+          if (checkDue) p.nextCheckAt = now + policy.checkMs;
+          if (!wake) return;
+          s.deliveries.push({
+            id: randomUUID(),
+            projectId: p.id,
+            kind: "followup",
+            status: "queued",
+            createdAt: now,
+            ...(explicitReport
+              ? {
+                  reportDueAt: p.nextReportAt,
+                  reportBindingRevision: p.bindingRevision ?? 0,
+                  reportOwnerId: p.ownerId,
+                  target: this.pinTarget(p),
+                }
+              : {}),
+            text:
+              this.context(p) +
+              "\n定期检查：跟进子 worktrees、未完成决策与项目风险。检查和汇报分别计时。" +
+              (reportDue
+                ? "本轮已到配置的汇报时间；请通过绑定连接汇报实际进展、卡点和下一步，即使没有新增进展也简要说明。按 SEND 回执区分已发送、排队和结果不明。\n"
+                : "尚未到汇报时间；有重要变化或阻塞及时联系，否则可以保持安静。\n") +
+              JSON.stringify({
+                now,
+                lastContactAt: p.lastContactAt,
+                lastUserAt: p.lastUserAt,
+                policy,
+                reportDue,
+                pendingDecisions: s.decisions.filter(
+                  (d) => d.projectId === p.id && d.status === "pending",
+                ),
+              }),
+          });
         });
       }
       await this.flushNow();
@@ -4118,7 +4226,8 @@ export class Runtime {
         if (
           d.projectId === id &&
           d.status === "blocked" &&
-          !["native-answer", "command"].includes(d.kind)
+          !["native-answer", "command"].includes(d.kind) &&
+          !scheduledReport(d)
         )
           d.status = "queued";
     });
