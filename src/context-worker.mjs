@@ -4,6 +4,12 @@ import { chmodSync, lstatSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { createContextControl } from "./context-control.mjs";
 import {
+  INTERACTIVE_AUTH_CHANNEL,
+  interactiveAuthFrame,
+  interactiveAuthWire,
+} from "./managed-interactive-auth-protocol.mjs";
+const privatePost = process.send?.bind(process);
+import {
   validControlId,
   publicControlError,
   validateControl,
@@ -62,7 +68,18 @@ async function init(args) {
   ownership.exec("PRAGMA busy_timeout=0; BEGIN EXCLUSIVE");
   store = new ConversationStore(args.databasePath);
   service = await createContextService({ store });
-  control = createContextControl({ store, service, authorityBoot: bootId });
+  control = createContextControl({
+    store,
+    service,
+    authorityBoot: bootId,
+    interactivePost(frame, guard) {
+      const packet = interactiveAuthWire(frame);
+      if (guard() !== undefined) throw controlError("policy_unavailable");
+      if (closing || !process.connected || !privatePost)
+        throw controlError("policy_unavailable");
+      privatePost(packet, () => {});
+    },
+  });
   return { endpoint: service.endpoint, bootId };
 }
 process.on("disconnect", () => {
@@ -71,6 +88,19 @@ process.on("disconnect", () => {
     .finally(() => process.exit(0));
 });
 process.on("message", (message) => {
+  if (message?.channel === INTERACTIVE_AUTH_CHANNEL) {
+    try {
+      if (control && !closing && process.connected) {
+        const reply = control.interactiveFrame(message);
+        if (reply) {
+          const packet = interactiveAuthWire(reply);
+          control.assertInteractiveReply(reply);
+          if (!closing && process.connected) privatePost(packet, () => {});
+        }
+      }
+    } catch {}
+    return;
+  }
   if (message?.channel === MANAGED_ROUTE_CHANNEL) {
     // Fixed original-fork port, separate from generic/model control actions.
     try {

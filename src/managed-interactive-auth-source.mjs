@@ -73,6 +73,25 @@ function predicate(input) {
     throw failure();
   return p;
 }
+// INTERNAL bounded data validation only. Neither mints a source/entry/permit.
+export function snapshotManagedInteractiveAccountPredicate(input) {
+  return predicate(input);
+}
+export function snapshotManagedInteractiveStartupInputs(input) {
+  const startup = copyPilotData(input, "AUTH_SOURCE_UNAVAILABLE");
+  if (
+    !pilotShape(startup, [
+      "sourceCommit",
+      "stableAdministratorInputs",
+      "independentConfigServer",
+    ]) ||
+    startup.sourceCommit !== sourcePin ||
+    startup.stableAdministratorInputs !== true ||
+    startup.independentConfigServer !== "absent"
+  )
+    throw failure();
+  return startup;
+}
 // Pure exact-match data check only, not a worker entry or live authorization.
 export function assertManagedInteractiveAccountSelection(input) {
   if (!pilotShape(input, ["predicate", "account"])) throw failure();
@@ -181,6 +200,15 @@ export function createManagedInteractiveAuthSource(options) {
     }
   }
   check();
+  function checkAuth() {
+    check(); // Includes Owner/currentness callbacks and grant-clock checks.
+    // The worker grant starts at the original controller admission. Never
+    // restart the five-minute auth window when a delayed challenge arrives.
+    if (!run || Date.now() >= run.grantDeadline - 600000) {
+      fence();
+      throw failure();
+    }
+  }
   const port = Object.freeze({
     declaration,
     assertCurrent: check,
@@ -236,7 +264,7 @@ export function createManagedInteractiveAuthSource(options) {
       const digest = createHash("sha256")
         .update(JSON.stringify(value))
         .digest("hex");
-      check();
+      checkAuth();
       const key = value.runId + "/" + value.loginId,
         existing = jobs.get(key);
       if (existing) {
@@ -274,7 +302,7 @@ export function createManagedInteractiveAuthSource(options) {
         j.challenge = undefined;
         j.completion.resolve();
         try {
-          check();
+          checkAuth();
           j.decision.resolve();
         } catch {
           reject();
@@ -282,7 +310,7 @@ export function createManagedInteractiveAuthSource(options) {
       };
       try {
         retainOwnerForCompletion(owner, j.completion.promise);
-        check();
+        checkAuth();
         started = true;
         j.original = apply(onChallenge, undefined, [
           Object.freeze({

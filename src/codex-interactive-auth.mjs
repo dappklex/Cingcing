@@ -17,6 +17,7 @@ import {
   buildCodexDeviceAuthConfig,
 } from "./codex-device-auth.mjs";
 import { openCodexSession } from "./codex-managed.mjs";
+import { claimContextInteractiveRun } from "./context-control.mjs";
 const NativePromise = Promise,
   then = Promise.prototype.then,
   apply = Reflect.apply;
@@ -60,7 +61,7 @@ function observe(source, yes, no) {
   }
 }
 const record = (v) => v && typeof v === "object" && !Array.isArray(v);
-function checkPolicy(configResponse, requirementsResponse) {
+function checkPolicy(configResponse, requirementsResponse, context) {
   // Original JSON parse results, privately copied before invoking authority.
   // Do not log/persist/forward full configuration, origins or policy prose.
   const c = copyPilotData(configResponse, "AUTH_CONFIG_UNAVAILABLE");
@@ -73,10 +74,12 @@ function checkPolicy(configResponse, requirementsResponse) {
     c.config.model_provider !== "openai"
   )
     throw fail();
+  if (context) context.checkConfig(c);
   // This standalone path has no qualified ContextService descriptor/inventory.
   // Fence BEFORE login/thread start, including disabled or malformed entries;
   // future exact scoped MCP composition must be reviewed separately.
   if (
+    !context &&
     Object.hasOwn(c.config, "mcp_servers") &&
     (!record(c.config.mcp_servers) || Object.keys(c.config.mcp_servers).length)
   )
@@ -221,6 +224,46 @@ export function createCodexInteractiveSession(options) {
       "function"
   )
     throw fail();
+  return createInteractiveEngine({
+    values,
+    profile,
+    onChallenge,
+    checkAccount,
+    authorityGuard() {
+      assertManagedAuthorityAttachmentAssociation(association);
+      apply(assertCurrent, relay, [attachment]);
+      assertManagedAuthorityAttachmentAssociation(association);
+    },
+    retain: (source) => retainOwnerForCompletion(owner, source),
+  });
+}
+// INTERNAL: only the original ContextControl can mint this realm-local run.
+export function createWorkerCodexInteractiveSession(input) {
+  const r = claimContextInteractiveRun(input);
+  return createInteractiveEngine({
+    values: r,
+    profile: r.profile,
+    onChallenge: r.onChallenge,
+    checkAccount: r.checkAccount,
+    authorityGuard: r.assertCurrent,
+    retain: r.retain,
+    cancel: r.cancel,
+    beforeThread: r.beforeThread,
+    contextMcp: r.contextMcp,
+  });
+}
+function createInteractiveEngine({
+  values,
+  profile,
+  onChallenge,
+  checkAccount,
+  authorityGuard,
+  retain,
+  cancel,
+  beforeThread,
+  contextMcp,
+}) {
+  const processRegistry = values.processRegistry;
   const clockInput = values.clock ?? {
     now: performance.now.bind(performance),
     setTimeout,
@@ -273,11 +316,8 @@ export function createCodexInteractiveSession(options) {
       stop(n >= grantDeadline ? "GRANT_EXPIRED" : "AUTH_EXPIRED");
       throw fail(code);
     }
-    assertManagedAuthorityAttachmentAssociation(association);
-    apply(assertCurrent, relay, [attachment]);
-    // Owner verification can reenter/cancel/retire. Recheck local + passive
-    // association AFTER the last callback, with no await before the consumer.
-    assertManagedAuthorityAttachmentAssociation(association);
+    authorityGuard();
+    // Both genuine parent and worker guards recheck after their last callback.
     if (fenced) throw fail(code ?? "AUTH_REVOKED");
   }
   function clearTimer(t) {
@@ -344,6 +384,11 @@ export function createCodexInteractiveSession(options) {
       fenced = true;
       code = reason;
       for (const t of timers) clearTimer(t);
+      try {
+        cancel?.();
+      } catch {
+        closedReceipt.reject(fail("CLEANUP_UNCONFIRMED"));
+      }
       auth?.close();
     }
     if (closePort && !stopStarted) {
@@ -439,7 +484,7 @@ export function createCodexInteractiveSession(options) {
     close() {
       stop("AUTH_FLOW_CLOSED");
     },
-    async authenticate(transport, cwd) {
+    async authenticate(transport, cwd, context) {
       guard();
       async function policy() {
         const c = await transport.request("config/read", {
@@ -449,7 +494,7 @@ export function createCodexInteractiveSession(options) {
         guard();
         const r = await transport.request("configRequirements/read");
         guard();
-        return checkPolicy(c, r);
+        return checkPolicy(c, r, context);
       }
       const requirements = await policy();
       guard();
@@ -467,6 +512,10 @@ export function createCodexInteractiveSession(options) {
       guard();
       await auth.start();
       guard();
+      if (beforeThread) {
+        await beforeThread();
+        guard();
+      }
       await policy();
       guard();
     },
@@ -493,10 +542,17 @@ export function createCodexInteractiveSession(options) {
       opened = true;
       try {
         last = readNow();
-        authDeadline = last + 300000;
-        grantDeadline = last + 900000;
+        authDeadline = values.authDeadline ?? last + 300000;
+        grantDeadline = values.grantDeadline ?? last + 900000;
+        if (
+          !Number.isFinite(authDeadline) ||
+          !Number.isFinite(grantDeadline) ||
+          authDeadline > last + 300000 ||
+          grantDeadline > last + 900000
+        )
+          throw fail();
         guard();
-        retainOwnerForCompletion(owner, complete.promise);
+        retain(complete.promise);
         authTimer = arm(authDeadline, () => stop("AUTH_EXPIRED"));
         if (!fenced) arm(grantDeadline, () => stop("GRANT_EXPIRED"));
         guard();
@@ -507,6 +563,7 @@ export function createCodexInteractiveSession(options) {
           contract: profile.contract,
           processRegistry,
           interactiveAuth: cap,
+          ...(contextMcp ? { contextMcp } : {}),
           ...(values.requestTimeoutMs === undefined
             ? {}
             : { requestTimeoutMs: values.requestTimeoutMs }),

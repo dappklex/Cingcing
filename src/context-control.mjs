@@ -10,6 +10,30 @@ import {
 import { createManagedProcessRegistry } from "./managed-process-registry.mjs";
 import { createManagedProviderConfig } from "./managed-provider-config.mjs";
 import { buildCodexInput, openCodexSession } from "./codex-managed.mjs";
+import { createWorkerCodexInteractiveSession } from "./codex-interactive-auth.mjs";
+import {
+  pilotShape,
+  createManagedPilotProfiles,
+} from "./managed-pilot-profile.mjs";
+import { assertManagedInteractiveAccountSelection } from "./managed-interactive-auth-source.mjs";
+import {
+  interactiveAuthFrame,
+  INTERACTIVE_AUTH_CHANNEL,
+} from "./managed-interactive-auth-protocol.mjs";
+const interactiveProviders = new WeakMap(),
+  interactiveRuns = new WeakMap();
+export function claimContextInteractiveProvider(provider) {
+  const p = interactiveProviders.get(provider);
+  if (!p) throw controlError("policy_unavailable");
+  return p;
+}
+export function claimContextInteractiveRun(input) {
+  if (!pilotShape(input, ["run"])) throw controlError("policy_unavailable");
+  const r = interactiveRuns.get(input.run);
+  if (!r) throw controlError("policy_unavailable");
+  r.assertCurrent();
+  return r.view;
+}
 import {
   validateControl,
   controlError,
@@ -23,10 +47,209 @@ export function createContextControl({
   managedOptions = {},
   authorityBoot,
   scopeGrantBinding = bindContextServiceScope,
+  interactivePost,
 }) {
   const attachments = new Map(),
     stops = new Set(),
     routeActivations = new Map();
+  const interactiveEnabled =
+    authorityBoot &&
+    typeof interactivePost === "function" &&
+    Object.keys(managedOptions).length === 0;
+  const interactiveConfigs = new WeakMap();
+  const authDefer = () => {
+    let resolve, reject;
+    const promise = new Promise((a, b) => {
+      resolve = a;
+      reject = b;
+    });
+    Object.defineProperty(promise, "constructor", {
+      value: Object.freeze({ [Symbol.species]: Promise }),
+    });
+    Reflect.apply(Promise.prototype.then, promise, [() => {}, () => {}]);
+    return { promise, resolve, reject };
+  };
+  function authCurrent(a) {
+    if (
+      closed ||
+      a.retired ||
+      a.admitting ||
+      attachments.get(a.auth?.declaration.attachmentId) !== a ||
+      !a.auth ||
+      a.auth.fenced
+    )
+      throw controlError("policy_unavailable");
+  }
+  function stopAuthRun(r) {
+    if (r.closed) return;
+    r.closed = true;
+    for (const w of r.waits.values())
+      w.decision.reject(controlError("policy_unavailable"));
+    try {
+      r.postRevoke?.();
+    } catch {}
+    r.control?.cancel();
+  }
+  function fenceAuth(a) {
+    if (!a.auth || a.auth.fenced) return;
+    a.auth.fenced = true;
+    if (a.auth.run) stopAuthRun(a.auth.run);
+  }
+  const interactiveProvider = Object.freeze({});
+  if (interactiveEnabled)
+    interactiveProviders.set(
+      interactiveProvider,
+      Object.freeze({
+        resolve(request) {
+          const a = bound(request);
+          authCurrent(a);
+          const p = a.auth.profile;
+          if (
+            request.providerProfileId !== p.profileId ||
+            request.workspacePath !== a.binding.workspaceRealpath
+          )
+            throw controlError("policy_unavailable");
+          const config = Object.freeze({
+            mode: "interactive",
+            executable: p.executableIdentity.realpath,
+            cwd: a.binding.workspaceRealpath,
+            model: p.modelId,
+            contract: p.contract,
+            contractVersion: p.contractVersion,
+          });
+          interactiveConfigs.set(config, a);
+          return config;
+        },
+        prepare(config, options) {
+          const a = interactiveConfigs.get(config);
+          if (!a) throw controlError("policy_unavailable");
+          authCurrent(a);
+          if (a.auth.run) throw controlError("policy_unavailable");
+          const r = {
+            closed: false,
+            waits: new Map(),
+            runId: options.runId,
+            profile: a.auth.profile,
+            workspaceRealpath: config.cwd,
+            processRegistry: options.processRegistry,
+            contextMcp: Object.freeze({ ...options.contextMcp }),
+            grantDeadline: options.grantDeadline,
+            authDeadline: options.grantDeadline - 600000,
+            clock: Object.freeze({
+              now: options.clock,
+              setTimeout,
+              clearTimeout,
+            }),
+            startupInputs: a.auth.declaration.startupInputs,
+          };
+          a.auth.run = r;
+          const cap = Object.freeze({});
+          r.cap = cap;
+          r.assertCurrent = () => {
+            authCurrent(a);
+            if (
+              r.closed ||
+              !sameScope(grants.get(r.contextMcp.token) ?? {}, a.binding.scope)
+            )
+              throw controlError("policy_unavailable");
+          };
+          r.cancel = () => stopAuthRun(r);
+          r.postRevoke = () =>
+            interactivePost(
+              {
+                channel: INTERACTIVE_AUTH_CHANNEL,
+                version: 1,
+                bootId: authorityBoot,
+                attachmentId: a.auth.declaration.attachmentId,
+                sourceId: a.auth.declaration.sourceId,
+                nonce: randomUUID(),
+                action: "revoke",
+              },
+              () => {
+                if (attachments.get(a.auth.declaration.attachmentId) !== a)
+                  throw controlError("policy_unavailable");
+              },
+            );
+          r.onChallenge = (challenge) => {
+            r.assertCurrent();
+            if (r.waits.size) throw controlError("policy_unavailable");
+            const nonce = randomUUID(),
+              w = {
+                decision: authDefer(),
+                original: authDefer(),
+                loginId: challenge.loginId,
+              };
+            r.waits.set(nonce, w);
+            const frame = interactiveAuthFrame({
+              channel: INTERACTIVE_AUTH_CHANNEL,
+              version: 1,
+              bootId: authorityBoot,
+              attachmentId: a.auth.declaration.attachmentId,
+              sourceId: a.auth.declaration.sourceId,
+              nonce,
+              action: "challenge",
+              runId: options.runId,
+              grantDeadline: r.grantDeadline,
+              ...challenge,
+            });
+            r.assertCurrent();
+            if (interactivePost(frame, r.assertCurrent) !== undefined)
+              throw controlError("policy_unavailable");
+            r.assertCurrent();
+          };
+          r.checkAccount = (value) => {
+            assertManagedInteractiveAccountSelection({
+              predicate: a.auth.declaration.accountPredicate,
+              account: value,
+            });
+            r.assertCurrent();
+          };
+          r.beforeThread = async () => {
+            r.assertCurrent();
+            if (r.waits.size !== 1) throw controlError("policy_unavailable");
+            await [...r.waits.values()][0].decision.promise;
+            r.assertCurrent();
+          };
+          r.retain = (source) => {
+            r.physicalCompletion = source;
+          };
+          r.view = Object.freeze(
+            Object.fromEntries(
+              [
+                "profile",
+                "workspaceRealpath",
+                "processRegistry",
+                "contextMcp",
+                "grantDeadline",
+                "authDeadline",
+                "clock",
+                "startupInputs",
+                "assertCurrent",
+                "cancel",
+                "onChallenge",
+                "checkAccount",
+                "beforeThread",
+                "retain",
+              ].map((k) => [k, r[k]]),
+            ),
+          );
+          interactiveRuns.set(cap, r);
+          r.control = createWorkerCodexInteractiveSession({ run: cap });
+          return cap;
+        },
+        open(cap) {
+          const r = interactiveRuns.get(cap);
+          if (!r) throw controlError("policy_unavailable");
+          return r.control.open();
+        },
+        stop(cap) {
+          const r = interactiveRuns.get(cap);
+          if (!r) throw controlError("policy_unavailable");
+          stopAuthRun(r);
+          return r.control.close();
+        },
+      }),
+    );
   const sameScope = (a, b) =>
     a.projectId === b.projectId &&
     a.channelId === b.channelId &&
@@ -59,7 +282,7 @@ export function createContextControl({
   const gate = {
     check(input) {
       const a = bound(input);
-      const result = basePolicy.check(input);
+      const result = a.auth ? authCurrent(a) : basePolicy.check(input);
       if (a.retired || closed) throw controlError("authorization_revoked");
       return result;
     },
@@ -180,6 +403,7 @@ export function createContextControl({
     }),
     policy: { check: unavailable },
     ...managedOptions,
+    ...(interactiveEnabled ? { interactiveProvider } : {}),
     ...(authorityBoot ? { policy: gate } : {}),
   });
   const pilot = claimManagedPilotController(controller);
@@ -210,6 +434,7 @@ export function createContextControl({
       let result, failure;
       for (const entry of attachments.values()) {
         entry.retired = true;
+        fenceAuth(entry);
         try {
           if (entry.fenceGrants) fenceGrants(entry);
         } catch {
@@ -269,6 +494,80 @@ export function createContextControl({
   };
   return Object.freeze({
     close,
+    assertInteractiveReply(frame) {
+      const a = attachments.get(frame.attachmentId);
+      if (!a || a.auth?.declaration.sourceId !== frame.sourceId)
+        throw controlError("policy_unavailable");
+      authCurrent(a);
+    },
+    // Dedicated original-fork channel only; never a generic control action.
+    interactiveFrame(input) {
+      const frame = interactiveAuthFrame(input);
+      if (!interactiveEnabled || frame.bootId !== authorityBoot || closed)
+        throw controlError("policy_unavailable");
+      const a = attachments.get(frame.attachmentId);
+      if (!a || a.retired || a.admitting)
+        throw controlError("policy_unavailable");
+      if (frame.action === "declare") {
+        const d = frame.declaration;
+        if (!isDeepStrictEqual(d.binding, a.binding))
+          throw controlError("policy_unavailable");
+        if (a.auth) {
+          if (JSON.stringify(a.auth.declaration) !== JSON.stringify(d)) {
+            fenceAuth(a);
+            throw controlError("policy_unavailable");
+          }
+        } else
+          a.auth = {
+            declaration: d,
+            profile: createManagedPilotProfiles({ records: [d.profile] }).get(
+              d.profile.profileId,
+            ),
+            fenced: false,
+            run: null,
+          };
+        authCurrent(a);
+        return {
+          channel: INTERACTIVE_AUTH_CHANNEL,
+          version: 1,
+          bootId: authorityBoot,
+          attachmentId: frame.attachmentId,
+          sourceId: frame.sourceId,
+          nonce: frame.nonce,
+          action: "declared",
+          ok: true,
+        };
+      }
+      if (!a.auth || a.auth.declaration.sourceId !== frame.sourceId)
+        throw controlError("policy_unavailable");
+      if (frame.action === "revoke") {
+        fenceAuth(a);
+        return;
+      }
+      if (frame.action === "challengeReceipt") {
+        const r = a.auth.run,
+          w = r?.waits.get(frame.nonce);
+        if (!r || !w || r.runId !== frame.runId || w.loginId !== frame.loginId)
+          throw controlError("policy_unavailable");
+        if (w.receipt) {
+          if (w.receipt !== frame.outcome) fenceAuth(a);
+          return;
+        }
+        w.receipt = frame.outcome;
+        w.original.resolve();
+        try {
+          authCurrent(a);
+          r.assertCurrent();
+          if (frame.outcome !== "completed") throw 0;
+          w.decision.resolve();
+        } catch {
+          w.decision.reject(controlError("policy_unavailable"));
+          stopAuthRun(r);
+        }
+        return;
+      }
+      throw controlError("policy_unavailable");
+    },
     // INTERNAL owned original fork only. No HTTP/MCP/generic action maps here.
     managedRouteFrame(input) {
       validateManagedRouteFrame(input);
@@ -444,6 +743,7 @@ export function createContextControl({
         }
       } else if (entry && entry.digest === digest) {
         entry.retired = true;
+        fenceAuth(entry);
         entry.admitting = false;
         ok = true;
         try {

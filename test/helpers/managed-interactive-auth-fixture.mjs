@@ -12,7 +12,7 @@ import {
 } from "../../src/managed-authority-relay.mjs";
 import { startContextProcess } from "../../src/context-process.mjs";
 import { createPilotFixture } from "./managed-pilot-fixture.mjs";
-export async function interactiveSourceFixture(t) {
+export async function interactiveSourceFixture(t, options = {}) {
   let cleanup, relay, service;
   const sources = new Set();
   const f = await createPilotFixture(
@@ -33,19 +33,28 @@ export async function interactiveSourceFixture(t) {
   const approvals = f.make({
     store,
     tracker,
+    ...(options.profiles ? { profiles: options.profiles } : {}),
     retire: (p) =>
       relay?.retireApproval({ approvalId: p.approvalId, reason: "revoked" }),
   });
   const originalFork = childProcess.fork;
-  t.mock.method(childProcess, "fork", (_path, args, options) =>
-    originalFork(
-      fileURLToPath(
-        new URL("../fixtures/managed-authority-child.mjs", import.meta.url),
-      ),
-      args,
-      options,
-    ),
-  );
+  if (!options.realWorker || options.observeWorker)
+    t.mock.method(childProcess, "fork", (path, args, forkOptions) => {
+      const child = originalFork(
+        options.realWorker
+          ? path
+          : fileURLToPath(
+              new URL(
+                "../fixtures/managed-authority-child.mjs",
+                import.meta.url,
+              ),
+            ),
+        args,
+        forkOptions,
+      );
+      options.observeWorker?.(child);
+      return child;
+    });
   syncBuiltinESMExports();
   try {
     service = await startContextProcess({

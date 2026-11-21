@@ -6,6 +6,7 @@ import { ManagedOutboundStore } from "./managed-outbound-store.mjs";
 import { pilotShape } from "./managed-pilot-profile.mjs";
 import { validManagedRouteSourceKey } from "./context-protocol.mjs";
 
+import { claimContextInteractiveProvider } from "./context-control.mjs";
 const pilotControllers = new WeakMap();
 const outboundControllers = new WeakMap();
 const canonicalAdmin = ConversationStore.prototype.managedExecutorState;
@@ -179,6 +180,7 @@ export function createManagedConversationExecutor(options) {
     "runtimeOwner",
     "clock",
     "idFactory",
+    "interactiveProvider",
   ]);
   const {
     store,
@@ -191,6 +193,10 @@ export function createManagedConversationExecutor(options) {
     clock = Date.now,
     idFactory = randomUUID,
   } = options;
+  const interactive =
+    options.interactiveProvider === undefined
+      ? null
+      : claimContextInteractiveProvider(options.interactiveProvider);
   id(runtimeOwner);
   const hasCanonicalStore =
     !types.isProxy(store) &&
@@ -304,6 +310,14 @@ export function createManagedConversationExecutor(options) {
   };
   const fence = (s) => {
     s.fenced = true;
+    if (s.interactiveRun && !s.interactiveClosing) {
+      try {
+        s.interactiveClosing = interactive.stop(s.interactiveRun);
+        consumeNativeRejection(s.interactiveClosing);
+      } catch {
+        s.interactiveFailure = true;
+      }
+    }
     clearTimeout(s.timer);
     try {
       s.context?.unsubscribe?.();
@@ -317,6 +331,18 @@ export function createManagedConversationExecutor(options) {
     fence(s);
     s.cleanup = (async () => {
       let failure;
+      if (s.interactiveClosing) {
+        try {
+          await s.interactiveClosing;
+          // This genuine engine receipt requires its original open to have
+          // settled and physical/FD/timer cleanup. Join only that known terminal
+          // continuation; a rejected/unknown close never waits on the model.
+          if (s.opening) await s.opening.catch(() => {});
+        } catch {
+          failure = "close_unconfirmed";
+        }
+      }
+      if (s.interactiveFailure) failure = "close_unconfirmed";
       try {
         revoke(s);
       } catch {
@@ -491,11 +517,22 @@ export function createManagedConversationExecutor(options) {
       const d = db(() => admin.getDispatch({ dispatchId })),
         e = enrollment(d.enrollmentId);
       authorize(e, d);
-      const config = providerConfig.resolve({
-        providerProfileId: e.providerProfileId,
-        workspacePath: e.workspacePath,
-      });
-      if (config.mode !== "fixture" || config.auth !== "fixture")
+      const config = interactive
+        ? interactive.resolve({
+            scope: e.scope,
+            approvalId: e.approvalId,
+            authorizationVersion: d.authorizationVersion,
+            providerProfileId: e.providerProfileId,
+            workspacePath: e.workspacePath,
+          })
+        : providerConfig.resolve({
+            providerProfileId: e.providerProfileId,
+            workspacePath: e.workspacePath,
+          });
+      if (
+        !interactive &&
+        (config.mode !== "fixture" || config.auth !== "fixture")
+      )
         throw error("waiting_credentials");
       // Preflight canonical input before granting a token or launching anything.
       const canonical = db(() => store.message(d.scope, d.messageId));
@@ -552,11 +589,23 @@ export function createManagedConversationExecutor(options) {
           Math.max(0, s.expires - clock()),
         );
         s.timer.unref?.();
+        if (interactive)
+          s.interactiveRun = interactive.prepare(config, {
+            runId: launchId,
+            grantDeadline: s.expires,
+            clock,
+            contextMcp: {
+              endpoint: contextService.endpoint + "/mcp",
+              token: s.token,
+            },
+            processRegistry: registry,
+          });
         s.opening = Promise.resolve()
           .then(() => {
             checkLease(s);
             authorize(e, d);
             checkLease(s);
+            if (interactive) return interactive.open(s.interactiveRun);
             return providerFactory({
               executable: config.executable,
               cwd: config.cwd,
