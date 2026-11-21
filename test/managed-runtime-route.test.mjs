@@ -4,7 +4,9 @@ import assert from "node:assert/strict";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { tmpdir } from "node:os";
+import { promisify } from "node:util";
 import { readFile, writeFile } from "node:fs/promises";
 import fsPromises from "node:fs/promises";
 import { Store } from "../src/core.mjs";
@@ -15,9 +17,12 @@ import { createAuthorityTracker } from "../src/authority-tracker.mjs";
 import { Runtime, attachRuntimeOwnership } from "../src/runtime.mjs";
 import { parseFeishuInbound } from "../src/feishu-inbound.mjs";
 import {
+  bindManagedAuthorityScopedStop,
   createManagedAuthorityRelay,
   createManagedAuthorityRelayHook,
+  retireManagedAuthorityUnconfirmedReservation,
 } from "../src/managed-authority-relay.mjs";
+import { AUTHORITY_CHANNEL } from "../src/context-protocol.mjs";
 import { startContextProcess } from "../src/context-process.mjs";
 import {
   createPilotFixture,
@@ -38,6 +43,9 @@ async function setup(
     group = false,
     writeGate,
     drainFailure,
+    retainedScopedFailure,
+    onRetire,
+    onForkRequest,
   } = {},
 ) {
   assert.equal(typeof routeModule.createManagedRuntimeRoute, "function");
@@ -64,11 +72,14 @@ async function setup(
     }
     if (control) await control.drain();
     sql?.close();
-    if (relay) await relay.close();
+    if (retainedScopedFailure) {
+      await assert.rejects(relay.close());
+      await assert.rejects(f.owner.close(), { code: "owner_cleanup_unconfirmed" });
+    } else if (relay) await relay.close();
     else await service?.close();
     await store.drain();
     tracker?.close();
-    await cleanup();
+    if (!retainedScopedFailure) await cleanup();
   });
   const store = new Store(join(f.base, "route.json"), {
     beforeCommit: createManagedAuthorityRelayHook(),
@@ -94,6 +105,7 @@ async function setup(
     tracker,
     approvedRecords: [record],
     retire(p, reason) {
+      onRetire?.(reason);
       return relay?.retireApproval({ approvalId: p.approvalId, reason });
     },
   });
@@ -105,13 +117,21 @@ async function setup(
         path,
         fileURLToPath(new URL("../src/context-worker.mjs", import.meta.url)),
       );
-      return (child = fork(
+      child = fork(
         fileURLToPath(
           new URL("./fixtures/managed-authority-child.mjs", import.meta.url),
         ),
         args,
         options,
-      ));
+      );
+      if (onForkRequest) {
+        const send = child.send;
+        child.send = function (frame, ...rest) {
+          onForkRequest(frame);
+          return Reflect.apply(send, this, [frame, ...rest]);
+        };
+      }
+      return child;
     });
   syncBuiltinESMExports();
   try {
@@ -262,7 +282,9 @@ async function setup(
     input: (e) => descriptors.at(-1).onMessage(e, { check() {} }),
     async wait(predicate) {
       const until = performance.now() + 2500;
-      while (!predicate(await command("snapshot"))) {
+      for (;;) {
+        const state = await command("snapshot");
+        if (predicate(state)) return state;
         assert(performance.now() < until, "fixture phase deadline");
         await tick();
       }
@@ -1068,19 +1090,333 @@ for (const phase of ["intent", "enabled"])
       syncBuiltinESMExports();
     }
   });
-test("close stops original admission synchronously and joins the same actual A2 retirement", async (t) => {
-  const f = await setup(t);
-  await f.route.activate();
+test("qualified close joins original child ACK and scoped publication without retiring the owner callback", async (t) => {
+  let nested;
+  const f = await setup(t, {
+    onRetire(reason) {
+      if (reason === "closed") {
+        nested = f.route.close();
+        assert.throws(() => f.relay.assertCurrent(f.attachment), {
+          code: "AUTHORITY_CHANGED",
+        });
+      }
+    },
+  });
+  assert.equal((await f.route.activate()).state, "enabled");
+  const activationId = f.rows().activationId;
+  const ownerProof = f.tracker.capture("p");
+  const connection = f.runtime.connections.get("p");
+  const callback = f.descriptors.at(-1);
+  const publishing = deferred(), release = deferred();
+  const rename = fsPromises.rename;
+  t.mock.method(fsPromises, "rename", async (src, dst) => {
+    if (dst === f.store.file) {
+      const next = JSON.parse(await readFile(src, "utf8"));
+      if (next.managedRuntimeRoutes?.activations[0].code === "closed") {
+        assert.equal(f.route.close(), closing);
+        publishing.resolve();
+        await release.promise;
+      }
+    }
+    return rename(src, dst);
+  });
+  syncBuiltinESMExports();
+  await f.command("holdAck");
+  let settled = false;
   const closing = f.route.close();
-  assert.equal(f.route.close(), closing);
-  assert.deepEqual(await f.input(f.event()), { status: "ignored" });
-  await closing;
+  const completion = closing.then(() => { settled = true; });
+  try {
+    assert.equal(nested, closing);
+    assert.equal(f.route.close(), closing);
+    assert.deepEqual(await f.input(f.event()), { status: "ignored" });
+    await f.wait((s) => s.retired === 1);
+    assert.equal(settled, false);
+    assert.equal(f.rows().state, "enabled");
+    assert.equal(f.tracker.assertCurrent(ownerProof).id, "p");
+    await f.command("releaseAck");
+    const stage = await Promise.race([
+      publishing.promise.then(() => "publishing"),
+      completion.then(() => "finished"),
+    ]);
+    assert.equal(stage, "publishing");
+    assert.equal(settled, false);
+    assert.equal(f.rows().state, "enabled");
+  } finally {
+    await f.command("releaseAck");
+    release.resolve();
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    await completion;
+  }
+  assert.equal(f.rows().activationId, activationId);
+  assert.equal(f.rows().state, "blocked");
+  assert.equal(f.rows().code, "closed");
+  assert.equal(f.store.snapshot().managedAuthorityFence, undefined);
+  assert.equal(f.tracker.assertCurrent(ownerProof).id, "p");
+  assert.equal(f.runtime.connections.get("p"), connection);
+  assert.equal(f.descriptors.at(-1), callback);
+  await callback.onMessage(
+    f.event("owner-group", "owner remains connected", {
+      chatId: "group", chatType: "group", mentionedBot: true,
+    }),
+    { check() {} },
+  );
+  assert.equal(f.legacy.length, 1);
+  assert.equal((await f.command("snapshot")).closeRequested, false);
   assert.equal(
     f.sql.prepare("SELECT count(*) n FROM managed_dispatches").get().n,
     0,
   );
-  assert.equal(f.legacy.length, 0);
+  const restarted = new Store(f.store.file);
+  await restarted.load();
+  const runtime = new Runtime({ store: restarted });
+  runtime.sessionInput = async () => assert.fail("scoped stop fell back after restart");
+  assert.deepEqual(await runtime.incoming("p", f.event("restart", "/clear")), {
+    status: "ignored",
+  });
 });
+test("qualified close keeps the held original dispatch receipt after terminal publication", async (t) => {
+  const f = await setup(t);
+  await f.route.activate();
+  await f.command("holdDispatchRoute");
+  const input = f.input(f.event("held-scoped"));
+  await f.wait((s) => s.submits === 1);
+  try {
+    await f.route.close();
+    assert.equal(f.rows().code, "closed");
+    assert.equal(f.rows().sources[0].state, "pending");
+    assert.deepEqual(await f.input(f.event("fresh-scoped")), { status: "ignored" });
+    await f.command("releaseRoute");
+    assert.deepEqual(await input, { status: "ignored" });
+    await f.route.drain();
+    const source = f.rows().sources[0];
+    assert.equal(source.state, "admitted");
+    assert.equal(source.sourceKey, "held-scoped");
+    assert.equal(
+      f.sql.prepare("SELECT id FROM managed_dispatches").get().id,
+      source.dispatchId,
+    );
+    assert.equal((await f.command("snapshot")).submits, 1);
+    assert.equal(f.rows().sources.length, 1);
+  } finally {
+    await f.command("releaseRoute");
+  }
+});
+
+async function exerciseUnconfirmedReservation(t, fault) {
+  const entered = deferred(), release = deferred();
+  const forkActions = [];
+  let closing, reentered, originalRow;
+  const f = await setup(t, {
+    drainFailure: "activation_unconfirmed",
+    retainedScopedFailure: true,
+    onRetire(reason) {
+      if (reason === "closed") reentered = f.route.close();
+    },
+    onForkRequest(frame) {
+      if (frame.channel) forkActions.push([frame.channel, frame.action]);
+    },
+  });
+  await f.command("holdClose");
+  const rename = fsPromises.rename;
+  const mock = t.mock.method(fsPromises, "rename", async (src, dst) => {
+    if (dst === f.store.file) {
+      const next = JSON.parse(await readFile(src, "utf8"));
+      if (next.managedAuthorityFence) {
+        assert.equal(f.route.close(), closing);
+        if (fault === "reserve-emergency-write")
+          throw Error("controlled failed emergency publication");
+      }
+      const row = next.managedRuntimeRoutes?.activations[0];
+      if (!originalRow && row?.state === "activating") {
+        originalRow = row;
+        entered.resolve();
+        if (fault === "reserve-late") await release.promise;
+        else {
+          await rename(src, dst);
+          throw Error("controlled lost original reservation ACK");
+        }
+      }
+    }
+    return rename(src, dst);
+  });
+  syncBuiltinESMExports();
+  try {
+    const original = f.route.reserve();
+    await entered.promise;
+    await assert.rejects(original, { outcome: "outcome_unknown" });
+    assert.equal(f.store.snapshot().managedRuntimeRoutes, undefined);
+    if (fault !== "reserve-late") {
+      const disk = JSON.parse(await readFile(f.store.file, "utf8"));
+      assert.deepEqual(disk.managedRuntimeRoutes.activations, [originalRow]);
+    }
+    for (const retire of [
+      bindManagedAuthorityScopedStop,
+      retireManagedAuthorityUnconfirmedReservation,
+    ]) {
+      assert.throws(() => retire(Object.freeze({ ...originalRow })), {
+        code: "activation_unconfirmed",
+      });
+    }
+    let expected = [originalRow];
+    if (fault === "reserve-occupied" || fault === "reserve-full") {
+      expected = Array.from(
+        { length: fault === "reserve-full" ? 64 : 1 },
+        (_, i) => ({
+          ...originalRow,
+          activationId: "competing-activation-" + i,
+          approvalId: "competing-approval-" + i,
+          ...(fault === "reserve-full" ? {
+            scope: { ...originalRow.scope, channelId: "private:other-" + i },
+            sourceAudience: {
+              ...originalRow.sourceAudience, externalChatId: "other-" + i,
+            },
+          } : {}),
+        }),
+      );
+      await f.store.transact((s) => {
+        s.managedRuntimeRoutes = { version: 1, activations: expected };
+      });
+    }
+    closing = f.route.close();
+    assert.equal(f.route.close(), closing);
+    assert.equal(reentered, closing);
+    if (fault === "reserve-late")
+      assert.deepEqual(await f.input(f.event()), { status: "ignored" });
+    else
+      assert.throws(() => f.input(f.event()), { code: "managed_route_blocked" });
+    await f.wait((s) => s.retired === 1);
+    if (fault === "reserve-late") {
+      assert.equal(f.store.snapshot().managedRuntimeRoutes, undefined);
+      assert.equal((await f.command("snapshot")).closeRequested, false);
+    }
+    release.resolve();
+    await assert.rejects(closing, { code: "activation_unconfirmed" });
+    assert.equal(f.route.reserve(), original);
+    const originalWorker = await f.wait((s) => s.closeRequested);
+    assert.equal(originalWorker.opens, 0);
+    assert.equal(originalWorker.submits, 0);
+    assert.equal(f.legacy.length, 0);
+    assert.deepEqual(forkActions, [
+      [AUTHORITY_CHANNEL, "attach"],
+      [AUTHORITY_CHANNEL, "retire"],
+    ]);
+
+    const restarted = new Store(f.store.file);
+    await restarted.load();
+    const saved = restarted.snapshot();
+    assert.deepEqual(saved.managedRuntimeRoutes.activations, expected);
+    if (fault === "reserve-emergency-write")
+      assert.equal(saved.managedAuthorityFence, undefined);
+    else
+      assert.deepEqual(saved.managedAuthorityFence.blockedProjectIds, ["p"]);
+
+    const runtime = new Runtime({ store: restarted });
+    let legacy = 0;
+    runtime.sessionInput = async () => {
+      legacy++;
+      return true;
+    };
+    const result = await runtime.incoming("p", f.event("restart", "/clear"));
+    if (fault === "reserve-full") {
+      // When no selected row can be written, the global fence does not by
+      // itself guard plain Runtime's direct legacy handler after restart.
+      assert.equal(legacy, 1);
+    } else {
+      assert.deepEqual(result, { status: "ignored" });
+      assert.equal(legacy, 0);
+    }
+  } finally {
+    release.resolve();
+    mock.mock.restore();
+    syncBuiltinESMExports();
+    await f.command("releaseClose");
+  }
+}
+
+const retainedScopedFault = process.env.CINGCING_TEST_SCOPED_STOP_FAULT;
+const scopedFaultCase = "isolated unknown scoped stop keeps original Owner";
+const reservationFaults = [
+  "reserve-late", "reserve-lost", "reserve-occupied", "reserve-full",
+  "reserve-emergency-write",
+];
+if (retainedScopedFault) {
+  test(scopedFaultCase, { timeout: 24000 }, async (t) => {
+    if (reservationFaults.includes(retainedScopedFault))
+      return exerciseUnconfirmedReservation(t, retainedScopedFault);
+    assert(["child-ack", "before-rename", "after-rename"].includes(retainedScopedFault));
+    const f = await setup(t, {
+      drainFailure: "activation_unconfirmed",
+      retainedScopedFailure: true,
+    });
+    assert.equal((await f.route.activate()).state, "enabled");
+    const activationId = f.rows().activationId;
+    await f.command("holdClose");
+    let faulted = false;
+    if (retainedScopedFault === "child-ack") await f.command("holdAck");
+    else {
+      const rename = fsPromises.rename;
+      t.mock.method(fsPromises, "rename", async (src, dst) => {
+        if (!faulted && dst === f.store.file) {
+          const draft = JSON.parse(await readFile(src, "utf8"));
+          if (draft.managedRuntimeRoutes?.activations[0].code === "closed") {
+            faulted = true;
+            if (retainedScopedFault === "after-rename") await rename(src, dst);
+            throw Error("controlled scoped publication failure");
+          }
+        }
+        return rename(src, dst);
+      });
+      syncBuiltinESMExports();
+    }
+    const closing = f.route.close();
+    try {
+      await assert.rejects(closing, { code: "activation_unconfirmed" });
+      assert.equal(f.route.close(), closing);
+      assert.deepEqual(f.store.snapshot().managedAuthorityFence.blockedProjectIds, ["p"]);
+      assert.equal(f.rows().activationId, activationId);
+      assert.deepEqual(await f.input(f.event()), { status: "ignored" });
+      assert.equal(f.legacy.length, 0);
+      await f.wait((s) => s.closeRequested);
+      if (retainedScopedFault !== "child-ack") {
+        assert.equal(faulted, true);
+        assert.equal(f.rows().state, "blocked");
+        assert.equal(
+          JSON.parse(await readFile(f.store.file, "utf8")).managedRuntimeRoutes.activations[0].state,
+          "blocked",
+        );
+      }
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+      await f.command("releaseAck");
+      await f.command("releaseClose");
+    }
+  });
+} else {
+  for (const fault of [
+    "child-ack", "before-rename", "after-rename", ...reservationFaults,
+  ]) {
+    test(`scoped stop ${fault} uncertainty keeps original Owner through emergency containment`, { timeout: 32000 }, async (t) => {
+      const base = await fsPromises.mkdtemp(join(tmpdir(), "scoped-stop-fault-"));
+      t.after(() => fsPromises.rm(base, { recursive: true, force: true }));
+      const { stdout } = await promisify(childProcess.execFile)(
+        process.execPath,
+        ["--test", "--test-force-exit", "--test-name-pattern=^" + scopedFaultCase + "$", fileURLToPath(import.meta.url)],
+        {
+          timeout: 28000,
+          env: {
+            PATH: dirname(process.execPath) + ":/usr/bin:/bin",
+            TMPDIR: base,
+            CINGCING_TEST_SCOPED_STOP_FAULT: fault,
+          },
+        },
+      );
+      assert.match(stdout, /pass 1/);
+    });
+  }
+}
+
 test("legacy Agent request held across fence keeps original receipt and cannot grant managed freshness", async (t) => {
   const f = await setup(t),
     entered = deferred(),

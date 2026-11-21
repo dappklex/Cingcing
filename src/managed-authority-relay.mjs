@@ -24,6 +24,11 @@ import {
 } from "./plugin-owner.mjs";
 import { claimContextAuthorityService } from "./context-process.mjs";
 import {
+  canAppendManagedRuntimeReservation,
+  claimAcknowledgedRuntimeReservation,
+  claimAttemptedRuntimeReservation,
+} from "./managed-runtime-route.mjs";
+import {
   AUTHORITY_CHANNEL,
   validateAuthorityFrame,
   validControlId,
@@ -69,6 +74,24 @@ export function assertManagedAuthorityAttachmentStore(input) {
   if (!state || !entry || state.service !== input.service ||
       state.store !== input.store || !state.active() || entry.retired)
     throw changed();
+}
+// INTERNAL. An activation row on disk is deny evidence, never a reservation ACK.
+export function bindManagedAuthorityScopedStop(reservationProof) {
+  const { relay, attachment, claim, activationId } =
+    claimAcknowledgedRuntimeReservation(reservationProof);
+  const state = attachmentAssociations.get(relay),
+    entry = state?.proofs.get(attachment);
+  if (!entry || entry.pilotClaim !== claim) throw changed();
+  return state.bindScopedStop(entry, reservationProof, activationId);
+}
+// INTERNAL deny-only fallback. The proof exists only after the original
+// Runtime draft appended its activation to this attachment's original Store.
+export function retireManagedAuthorityUnconfirmedReservation(proof) {
+  const original = claimAttemptedRuntimeReservation(proof);
+  const state = attachmentAssociations.get(original.relay),
+    entry = state?.proofs.get(original.attachment);
+  if (!entry || entry.pilotClaim !== original.claim) throw changed();
+  return state.retireUnconfirmedReservation(entry, original);
 }
 // INTERNAL parent-realm capture only. This returns the actual immutable A1
 // profile and existing fork claim, never an operator/auth/live-ready permit.
@@ -203,6 +226,7 @@ export function createManagedAuthorityRelay(options) {
     owner,
     domain,
   });
+  const routeRetirementCompletions = new Set();
   let hook, hookState, port;
   try {
     hook = getStoreBeforeCommitHook({ store });
@@ -219,7 +243,13 @@ export function createManagedAuthorityRelay(options) {
     port = claimContextAuthorityService(service);
     if (!validControlId(port.bootId)) throw changed();
     assertPluginOwnerDomainActive({ owner, domain });
-    retainOwnerForCompletion(owner, port.physical);
+    const physical = apply(then, port.physical, [
+      async () => {
+        // Context exit does not confirm a pending or failed route Core write.
+        await Promise.all(routeRetirementCompletions);
+      },
+    ]);
+    retainOwnerForCompletion(owner, physical);
   } catch {
     hookState.phase = "broken";
     throw changed();
@@ -360,6 +390,154 @@ export function createManagedAuthorityRelay(options) {
       },
     ]);
     return e.retirement;
+  }
+  const sameBinding = (row, binding) =>
+    bindingFields.every((k) => isDeepStrictEqual(row[k], binding[k]));
+  function ownRouteRetirement(operation) {
+    durableRetirements.add(operation);
+    routeRetirementCompletions.add(operation);
+    own(operation);
+  }
+  function blockProject(e, preserveRoute) {
+    return apply(transact, store, [
+      (s) => {
+        const preserved = preserveRoute?.(s);
+        const f = s.managedAuthorityFence ?? {
+          blockedProjectIds: [],
+          allBlocked: false,
+        };
+        if (!f.blockedProjectIds.includes(e.binding.scope.projectId)) {
+          if (f.blockedProjectIds.length < 64)
+            f.blockedProjectIds.push(e.binding.scope.projectId);
+          else f.allBlocked = true;
+        }
+        s.managedAuthorityFence = f;
+        return preserved;
+      },
+    ]);
+  }
+  function retireUnconfirmedReservation(e, original) {
+    if (e.reservationEmergency) return e.reservationEmergency;
+    const { record, publication } = original;
+    if (!sameBinding(record, e.binding)) throw changed();
+    const owned = Promise.withResolvers();
+    e.reservationEmergency = owned.promise;
+    ownRouteRetirement(owned.promise);
+    void (async () => {
+      const childDecision = retireRecord(e, "closed");
+      // The bounded reserve decision is irrelevant here. Observe actual
+      // completion even when the original Store returned an error.
+      await Promise.all([publication, childDecision]);
+      let preserved;
+      try {
+        preserved = await blockProject(e, (s) => {
+          const rows = s.managedRuntimeRoutes?.activations ?? [];
+          const existing = rows.find(
+            (r) => r.activationId === record.activationId,
+          );
+          if (existing) return sameBinding(existing, e.binding);
+          if (!canAppendManagedRuntimeReservation(rows, record)) return false;
+          s.managedRuntimeRoutes ??= { version: 1, activations: [] };
+          s.managedRuntimeRoutes.activations.push(record);
+          return true;
+        });
+      } catch {
+        throw pilotFailure("DURABILITY_UNKNOWN");
+      } finally {
+        void stop();
+      }
+      // A confirmed emergency fence cannot settle the original uncertainty.
+      throw pilotFailure(
+        preserved === true ? "AUTHORITY_SYNC_UNCONFIRMED" : "DURABILITY_UNKNOWN",
+      );
+    })().then(owned.resolve, owned.reject);
+    return owned.promise;
+  }
+  function bindScopedStop(e, proof, activationId) {
+    const binding = e.binding;
+    const findRow = (s) => {
+      const row = s.managedRuntimeRoutes?.activations.find(
+        (r) => r.activationId === activationId,
+      );
+      if (row && sameBinding(row, binding)) return row;
+    };
+    const terminal = (row) => {
+      if (row.state === "activating" || row.state === "enabled") {
+        row.state = "blocked";
+        row.code = "closed";
+      }
+    };
+    if (
+      e.scopedStop || e.retired || closed || !port.isCurrent() ||
+      getStoreBeforeCommitHook({ store }) !== hook ||
+      !findRow(apply(snapshot, store, []))
+    )
+      throw changed();
+    let operation;
+    const scopedStop = () => {
+      if (operation) return operation;
+      const owned = Promise.withResolvers();
+      operation = owned.promise;
+      ownRouteRetirement(operation);
+      void (async () => {
+        let failureCode = "AUTHORITY_SYNC_UNCONFIRMED";
+        try {
+          const original = claimAcknowledgedRuntimeReservation(proof);
+          if (
+            original.claim !== e.pilotClaim ||
+            proofs.get(original.attachment) !== e ||
+            e.retired || closed || hookState.phase !== "bound" ||
+            !port.isCurrent() || getStoreBeforeCommitHook({ store }) !== hook ||
+            !findRow(apply(snapshot, store, []))
+          )
+            throw changed();
+          // Passive checks before retireRecord fences the exact entry. A1's
+          // original notification may synchronously reenter shutdown.
+          assertAuthorityTrackerProofCurrent({
+            tracker,
+            proof: e.original,
+            projectId: binding.scope.projectId,
+          });
+          if (await retireRecord(e, "closed") !== true)
+            throw changed();
+          failureCode = "DURABILITY_UNKNOWN";
+          const committed = await apply(transact, store, [
+            (s) => {
+              assertAuthorityTrackerProofCurrent({
+                tracker,
+                proof: e.original,
+                projectId: binding.scope.projectId,
+              });
+              const row = findRow(s);
+              if (!row) throw changed();
+              terminal(row);
+              return row.activationId;
+            },
+          ]);
+          if (committed !== activationId) throw changed();
+          return;
+        } catch {
+          // Retain failure even if the emergency project publication succeeds.
+          // Neither the child ACK nor ambiguous Core publication confirms stop.
+          void retireRecord(e, "authority_changed");
+          void stop();
+          try {
+            // If rename happened but its ACK was lost, the emergency write
+            // must not put the old enabled row back on disk.
+            await blockProject(e, (s) => {
+              const row = findRow(s);
+              if (row) terminal(row);
+            });
+          } catch {
+            failureCode = "DURABILITY_UNKNOWN";
+          }
+          throw pilotFailure(failureCode);
+        }
+      })().then(owned.resolve, owned.reject);
+      return operation;
+    };
+    e.scopedStop = Object.freeze(scopedStop);
+    return e.scopedStop;
   }
   const relay = {
     attach(input) {
@@ -557,20 +735,7 @@ export function createManagedAuthorityRelay(options) {
         // Outside the Core hook only: same-store transaction, never recursive.
         // Explicit retire is durable deny-only, regardless of physical cleanup.
         try {
-          await apply(transact, store, [
-            (s) => {
-              const f = s.managedAuthorityFence ?? {
-                blockedProjectIds: [],
-                allBlocked: false,
-              };
-              if (!f.blockedProjectIds.includes(e.binding.scope.projectId)) {
-                if (f.blockedProjectIds.length < 64)
-                  f.blockedProjectIds.push(e.binding.scope.projectId);
-                else f.allBlocked = true;
-              }
-              s.managedAuthorityFence = f;
-            },
-          ]);
+          await blockProject(e);
         } catch {
           throw pilotFailure("DURABILITY_UNKNOWN");
         }
@@ -646,6 +811,8 @@ export function createManagedAuthorityRelay(options) {
       service,
       bootId: port.bootId,
       current,
+      bindScopedStop,
+      retireUnconfirmedReservation,
       active: () => !closed && !allRetired && hookState.phase === "bound",
     }),
   );
