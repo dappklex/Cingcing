@@ -46,14 +46,38 @@ const ARGV = Object.freeze([
 ]);
 const CONFIG =
   'cli_auth_credentials_store = "ephemeral"\nforced_login_method = "chatgpt"\nmodel_provider = "openai"\n';
+// Source-backed settings are necessary, but are not a final tool allowlist.
+const disabled170Features = Object.freeze([
+  "plugins",
+  "hooks",
+  "apps",
+  "shell_tool",
+  "unified_exec",
+  "unified_exec_tty",
+  "view_image",
+  "sleep_tool",
+  "multi_agent",
+  "multi_agent_v2",
+  "multi_agent_v2_dynamic_tools",
+  "code_mode",
+  "code_mode_only",
+  "deferred_executor",
+  "request_permissions_tool",
+  "send_message_to_user_async",
+  "token_budget",
+  "current_time_reminder",
+  "recommended_plugins",
+  "image_generation",
+]);
 const ARGV170 = Object.freeze([
   ...ARGV.slice(0, 6),
+  ...disabled170Features.flatMap((key) => ["-c", `features.${key}=false`]),
   "-c",
-  "features.plugins=false",
+  "agents.enabled=false",
   "-c",
-  "features.hooks=false",
+  "tools.experimental_request_user_input.enabled=false",
   "-c",
-  "features.apps=false",
+  "tools.update_plan.enabled=false",
   "-c",
   'web_search="disabled"',
   ...ARGV.slice(6),
@@ -100,9 +124,10 @@ function checkPolicy(
   if (
     privateHome &&
     (!context ||
-      c.config.features?.plugins !== false ||
-      c.config.features?.hooks !== false ||
-      c.config.features?.apps !== false ||
+      disabled170Features.some((key) => c.config.features?.[key] !== false) ||
+      c.config.agents?.enabled !== false ||
+      c.config.tools?.experimental_request_user_input?.enabled !== false ||
+      c.config.tools?.update_plan?.enabled !== false ||
       c.config.web_search !== "disabled" ||
       c.config.sqlite_home !== join(privateHome, "sqlite") ||
       c.config.log_dir !== join(privateHome, "logs"))
@@ -650,6 +675,10 @@ function createInteractiveEngine({
         )
           throw fail();
         guard();
+        // The stock thread router registers native MCP resource handlers
+        // whenever the required MCP server is present. Its public thread
+        // interface cannot apply an exact final tool allowlist.
+        if (ephemeral170) throw fail("AUTH_TOOLSET_UNQUALIFIED");
         retain(complete.promise);
         authTimer = arm(authDeadline, () => stop("AUTH_EXPIRED"));
         if (!fenced) arm(grantDeadline, () => stop("GRANT_EXPIRED"));
