@@ -8,14 +8,14 @@
 
 | 接缝 | 已有边界及待闭合项 |
 | --- | --- |
-| 飞书 → Main → Runtime → 持久入站 | `src/main.mjs` 的 `claimAtomicManagedComposition({runtime,store,service})` 用原 Core Store、Owner、domain、Tracker、ContextProcess 完成 `attachAuthority` 和 `claimRoute`。`src/managed-runtime-route.mjs` 的 `createManagedRuntimeRoute` / `activate` 已实现，Main 的 `startAtomicManagedFixturePilot` 在原认证声明 ACK 后调用它，原始隔离入站在等待声明以及声明失败时已对该受众拒绝 legacy。沿用原 isolated 注册回调及 WS attempt、actor、应用和群授权校验。激活先装同栈排他 fence，再核对 Core/SQLite fresh、无 legacy 在途工作，走原 fork 的 `inspect → enrollFresh → dispatchPilot`。Core 先写精确外部 `sourceKey` 和摘要，再持久化原 dispatch 回执；查询只用于原来源对账。已圈定新受众在激活中、拒绝、撤权、容量耗尽及重启后均维持拒绝下沉的约束。普通文本保留原空白；当前 pilot 只接受同一 fresh 受众的两条顶层文本，命令、图片、回复/线程输入留在其受控拒绝路径。 |
+| 飞书 → Main → Runtime → 持久入站 | `src/main.mjs` 的 `claimAtomicManagedComposition({runtime,store,service})` 用原 Core Store、Owner、domain、Tracker、ContextProcess 完成 `attachAuthority` 和 `claimRoute`。`src/managed-runtime-route.mjs` 的 `createManagedRuntimeRoute` / `activate` 已实现，Main 的 `startAtomicManagedFixturePilot` 先通过同一个 route 的 `reserve()` 装同步 fence 并经原 Store 发布拒绝 legacy 的受众意向。仅在收到原事务确认后发送认证声明，再等原声明 ACK 后调用 `activate()`。已发布受众在声明失败及重启后继续拒绝 legacy。沿用原 isolated 注册回调及 WS attempt、actor、应用和群授权校验。激活先装同栈排他 fence，再核对 Core/SQLite fresh、无 legacy 在途工作，走原 fork 的 `inspect → enrollFresh → dispatchPilot`。Core 先写精确外部 `sourceKey` 和摘要，再持久化原 dispatch 回执；查询只用于原来源对账。已圈定新受众在激活中、拒绝、撤权、容量耗尽及重启后均维持拒绝下沉的约束。普通文本保留原空白；当前 pilot 只接受同一 fresh 受众的两条顶层文本，命令、图片、回复/线程输入留在其受控拒绝路径。 |
 | 原 A2 → 私有认证 → 原 provider thread | Main 用同一个 A2 attachment 构造 `createManagedInteractiveAuthSource`，由 `claimContextInteractiveAuthService(originalService).declare(source)` 在原 fork 收到关联 ACK 后再允许 route 激活。入口要求原 Runtime、原 Store/service facade、原 relay/attachment 和固定离线 app-server 路径及 SHA-256；Worker 在运行前重新验证 executable。普通启动没有认证声明。复用原注册 entry、launchId、registry、scope token 及 15 分钟租约、原五分钟认证截止。一次账户核验和 challenge，固定同进程 config/requirements、登录后账户/策略复查及精确两工具 inventory 全部满足后才可 `thread/start`。challenge 回调的原始 void 完成仅结清本地工作，账户与线程资格另据实际证据。生产边界仍缺经批准的操作者、精确 account predicate（email、planType、显式 workspaceName 或 null）、模型/费用授权和已验证的固定启动环境。 |
 | 同一 thread → 增量上下文 → canonical outbox | `managed-conversation-executor` 已串起 `prepareTurn → markSubmitting → submit` 及匹配 provider turn ID 的 accepted/terminal。短契约以 `thread/start.developerInstructions` 安装并记对应 session/generation/contractVersion 的确认；两轮复用同一个认证进程、handle、thread，第二轮无新认证或开线程。实际 `buildInput` 是一个 `{current:{messageId,seq,body},references}` 文本封套，pilot 的 references 为空。历史正文只经 scoped、分页有预算的 `conversation_read` 和精确引用的 `message_get` 读取，并作为非可信数据；准备游标与 provider 已接收游标分别核对。只有匹配的非空最终文本形成 canonical outbox。无需实现自动历史注入、第三种工具或通用 provider 迁移。 |
 | Canonical outbox → 原 fork → 原飞书目标 → 持久 receipt | `claimContextManagedOutboundSource` 保留 parent 原 association/source/admission，child 的 `claimManagedPilotOutboundSource` 与 `claimManagedPilotOutboundKernel` 核对同一来源、dispatch、scope 和唯一 outbox。C2 IPC worker `ctx_3c6a56736535` 负责接通 `managed-outbound-v1` 的 `prepare / begin / complete / uncertain / lookup` 及 executor consumer。Main 待接的是经 Root 验收后的私有 parent 接口和原 REST 连接/凭证租约/WS attempt 的组合，以及从原已准入来源到其已完成 outbox 的一次性调度。现有 `createManagedOutboundSender` 在 `f0b13d8` 直接调用同进程 `ManagedOutboundStore` 原型方法，不能用远端 DTO 冒充该 Store；Root 评审 C2 时确认 parent sender 入口及调度接口。跨 fork 以 child 持久 `sending` 和原 begin 许可为发送前提；原 REST 请求结果以同一 outboxId、attemptId、targetDigest、receiptId 和 externalMessageId 完成，最终以 child 持久读回为准。只有原请求已取得的回执可补记，迟到回执不产生第二次发送。 |
 
 ## 本次发送前检查点
 
-- `src/main.mjs` 仅增加内部 fixture 组合入口，原 `claimAtomicManagedComposition` 四方法及其身份校验沿用。等待声明 ACK、ACK 丢失或身份失效时，选定受众的原始隔离入口拒绝 legacy。关闭同步撤销认证许可和入站，再分别等待原 fork 的物理关闭、原 route drain 和父 challenge 工作。
+- `src/main.mjs` 仅增加内部 fixture 组合入口，原 `claimAtomicManagedComposition` 四方法及其身份校验沿用。等待 Store 发布、声明 ACK、ACK 丢失或身份失效时，选定受众的原始隔离入口拒绝 legacy。已发布意向跨重启保持这一限制。关闭同步撤销认证许可和入站，再分别等待原 fork 的物理关闭、原 route drain 和父 challenge 工作。
 - `test/prompt-integration.test.mjs` 使用真实 Main、隔离 WS Worker、ContextWorker 和临时 Core/SQLite，使用固定模拟 app-server 和 scoped MCP，观察两个尚未发送的 outbox。通过原 WS 的 ACK 证明两条消息走正式入口，用 SQLite 只读查询核实 Core 来源、dispatch、turn、provider turn、outbox 及目标关联。测试还覆盖同一事件重复、第三条拒绝、未声明及伪造输入、声明 ACK 未知及迟到、原 facade ABA、原 attachment 退休、实际 worker 退出和仍被持有的父 challenge。
 - 下一次接线须等 Root 审定现有 C2 的 parent 入口及生命周期。当前切片既无 sender/REST 发送，也无 `sending`、`sent` 或外部回执。后续仍用下表的完整验收条件。
 
@@ -53,3 +53,11 @@ node --test --test-concurrency=1 \
   test/managed-runtime-route.test.mjs test/context-worker-interactive-auth.test.mjs \
   test/managed-outbound-protocol.test.mjs
 ```
+
+## 重启受众栅栏复审
+
+- `667c43e` 的故障 RED（`/tmp/cingcing-prompt-restart-red.log`）在同一 Core 状态上关闭后重启真实 Main，经新一代原隔离入口触发了 1 次 legacy Agent 调用。第二组 RED 0/2（`/tmp/cingcing-prompt-reserve-red2.log`）在持有原 Store 发布时发现认证声明已发出。
+- `reserve()` 使用已有 Core 规则、原 attachment 绑定和原 Store 事务，只追加空来源且无 enrollment 的 `activating/activation_pending` 行。既有 64 条上限和同受众唯一性仍由原路径校验。已满或已选受众的原事务返回无 ACK 的确定拒绝。声明依赖原事务结果返回同一 activation ID，磁盘观察或迟到结果都不能恢复该决定。已有调用者仍由 `activate()` 隐式预留。预留决定、原发布完成、认证窗口和首次激活窗口各自沿原边界处理，未增加任何 Core 时间字段。
+- 原认证 ACK 丢失后的同一 Core 真重启验证为 0 次选定受众 legacy 调用。迟到的原 ACK 无法恢复权限，其他会话仍进入正常 legacy。另一个用例实际完成 Core rename 并扣留原事务结果，预留在 5 秒拒绝，物理 worker 退出先于 Main close，直到交回原结果才释放 Owner。再次重启读回同一拒绝意向，没有声明或 inspect/enroll。
+- 修正后 4 个重点回归 4/4（`/tmp/cingcing-prompt-reserve-specific-green.log`）。同一行的及时 ACK 后仍能完成两轮，已存在受众与满额均零声明。原无连接调用者仍记录 `blocked`，已准入的 legacy 在途回执仍由原路径收敛。
+- 复跑上文同一 7 文件串行命令，227/231 通过，10 个顶层用例全通过（`/tmp/cingcing-prompt-reserve-final.log`）。其余四个均在最初的 fixture Owner 获取阶段报 `owner_busy` 或 `atomic_owner_busy`，精确筛选复跑 4/4（`/tmp/cingcing-prompt-reserve-owner-isolated.log`）。保留两个运行结果。本次只使用离线夹具，未打包或部署。

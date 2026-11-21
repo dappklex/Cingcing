@@ -1517,14 +1517,18 @@ export function createAtomicPlugin(host, config, options = {}) {
         });
         exact();
         pilot.authFork = claimContextInteractiveAuthService(service.raw);
+        pilot.route = createManagedRuntimeRoute({
+          runtime: actualRuntime, relay, attachment, service: facade,
+        });
+        await pilot.route.reserve();
+        exact();
+        pilot.auth.assertCurrent();
+        exact();
         pilot.declarationAttempted = true;
         await pilot.authFork.declare(pilot.source);
         exact();
         pilot.auth.assertCurrent();
         exact();
-        pilot.route = createManagedRuntimeRoute({
-          runtime: actualRuntime, relay, attachment, service: facade,
-        });
         const outcome = await pilot.route.activate();
         exact();
         pilot.auth.assertCurrent();
