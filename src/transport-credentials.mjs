@@ -5,6 +5,7 @@ import { assertCredentialCompletionScopeAssociation } from "./credential-complet
 import { assertAuthorityTrackerProofCurrent } from "./authority-tracker.mjs";
 const apply = Reflect.apply;
 const groups = new WeakMap(),
+  wrappers = new WeakMap(),
   leases = new WeakMap(),
   errors = new WeakSet(),
   executing = new AsyncLocalStorage();
@@ -113,6 +114,31 @@ function nativeResult(v) {
     }
   });
 }
+
+// INTERNAL last-mile identity/invalidation only. An actual withValue admission,
+// original source and passive current authority/attempt checks are still required.
+export function assertTransportCredentialLeaseLocallyCurrent(input) {
+  if (!exact(input, ["credentials", "lease", "owner", "projectId"]))
+    throw fail("credential_lease_unavailable");
+  const { credentials, lease, owner, projectId } = input;
+  const context = wrappers.get(credentials);
+  const record = leases.get(lease);
+  if (
+    !context ||
+    !record ||
+    record.context !== context ||
+    context.owner !== owner ||
+    record.projectId !== projectId ||
+    groups.get(owner) !== context.group ||
+    context.group.closed ||
+    record.invalid ||
+    record.released ||
+    !context.group.live.has(lease) ||
+    context.group.generations.get(record.key) !== record.generation
+  )
+    throw fail("credential_lease_unavailable");
+}
+
 export function createTransportCredentials(input) {
   try {
     if (
@@ -473,6 +499,7 @@ export function createTransportCredentials(input) {
         return closing;
       },
     });
+    wrappers.set(credentials, context);
     check();
     return credentials;
   } catch (e) {
