@@ -11,6 +11,7 @@ import {
 import { claimContextManagedRouteService } from "./context-process.mjs";
 import { pilotShape } from "./managed-pilot-profile.mjs";
 const then = Promise.prototype.then;
+export const MANAGED_CURRENT_BODY_MAX_BYTES = 128 * 1024;
 const failure = (code) =>
   Object.assign(new Error("Managed Runtime route unavailable"), { code });
 const fail = (code) => {
@@ -31,7 +32,7 @@ const immutableFields = [
   "contractVersion",
   "costApprovalId",
 ];
-function digest(e) {
+export function managedRuntimeSourceDigest(e) {
   const stable = (v) =>
     Array.isArray(v)
       ? v.map(stable)
@@ -416,7 +417,7 @@ export function createManagedRuntimeRoute(options) {
     if (e.actorId !== binding.actorId || e.senderType !== "user")
       return { status: "ignored" };
     const sourceKey = e.messageId,
-      inputDigest = digest(e),
+      inputDigest = managedRuntimeSourceDigest(e),
       old = sources.get(sourceKey);
     if (old) {
       if (old.digest !== inputDigest) fail("source_conflict");
@@ -465,7 +466,7 @@ export function createManagedRuntimeRoute(options) {
       !e.threadId;
     const code = !valid
       ? "unsupported_input"
-      : Buffer.byteLength(e.text) > 131072
+      : Buffer.byteLength(e.text) > MANAGED_CURRENT_BODY_MAX_BYTES
         ? "input_limit"
         : persisted.state === "activating"
           ? "activation_pending"
@@ -493,10 +494,29 @@ export function createManagedRuntimeRoute(options) {
       },
     };
     sources.set(sourceKey, source); // Own immutable source BEFORE trusted callback or await.
+    const notice =
+      main && code === "input_limit" && persisted.state === "enabled"
+        ? {
+            id: randomUUID(),
+            activationId: record.activationId,
+            sourceKey,
+            inputDigest,
+            state: "queued",
+            externalMessageId: null,
+          }
+        : undefined;
     void (async () => {
-      await write((s) => {
+      const committed = await write((s) => {
         const r = row(s);
         if (!r || r.sources.length >= 2) fail("capacity_exhausted");
+        if (notice) {
+          try {
+            source.check();
+          } catch {
+            return false;
+          }
+          if (r.state !== "enabled") return false;
+        }
         if (!code) {
           source.check();
           if (r.state !== "enabled") fail("activation_unconfirmed");
@@ -510,7 +530,11 @@ export function createManagedRuntimeRoute(options) {
           code: code ?? "managed_pending",
           dispatchId: null,
         });
+        if (notice) (s.managedInputLimitNotices ??= []).push(notice);
+        return true;
       });
+      if (notice && committed === true)
+        main.registerInputLimitNotice({ proof, activationId: record.activationId });
       if (code) return { status: "ignored" };
       source.check();
       let packet;
