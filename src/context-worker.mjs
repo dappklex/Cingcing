@@ -8,6 +8,12 @@ import {
   interactiveAuthFrame,
   interactiveAuthWire,
 } from "./managed-interactive-auth-protocol.mjs";
+import {
+  MANAGED_OUTBOUND_CHANNEL,
+  OUTBOUND_LIMITS,
+  validateOutboundRequest,
+  validateOutboundReply,
+} from "./managed-outbound-protocol.mjs";
 const privatePost = process.send?.bind(process);
 import {
   validControlId,
@@ -25,9 +31,90 @@ let routeInflight = 0,
   routeBytes = 0;
 const ids = new Set();
 const bootId = randomUUID();
+const outboundReplies = new Map();
+let outboundReplyBytes = 0;
+function outboundReply(frame) {
+  try {
+    validateOutboundRequest(frame);
+  } catch {
+    return;
+  }
+  if (
+    !control ||
+    closing ||
+    !process.connected ||
+    !privatePost ||
+    frame.bootId !== bootId
+  )
+    return;
+  const reserved =
+    frame.action === "prepare"
+      ? OUTBOUND_LIMITS.prepareReplyBytes
+      : OUTBOUND_LIMITS.frameBytes;
+  if (
+    outboundReplies.has(frame.nonce) ||
+    outboundReplies.size >= OUTBOUND_LIMITS.flights ||
+    outboundReplyBytes + reserved > OUTBOUND_LIMITS.reservedBytes ||
+    [...outboundReplies.values()].filter((r) => r.claimId === frame.claimId)
+      .length >= OUTBOUND_LIMITS.flightsPerClaim
+  )
+    return;
+  let settle;
+  const done = new Promise((resolve) => {
+    settle = resolve;
+  });
+  const slot = { reserved, claimId: frame.claimId, done };
+  outboundReplies.set(frame.nonce, slot);
+  outboundReplyBytes += reserved;
+  const release = () => {
+    if (outboundReplies.get(frame.nonce) !== slot) return;
+    outboundReplies.delete(frame.nonce);
+    outboundReplyBytes -= reserved;
+    settle();
+  };
+  const { input, ...header } = frame;
+  try {
+    let outcome;
+    try {
+      outcome = { result: control.managedOutboundFrame(frame) };
+    } catch (e) {
+      const { code: raw, outcome: status } = e ?? {};
+      const code =
+        raw === "store_unavailable"
+          ? "storage_unavailable"
+          : [
+                "outbound_conflict",
+                "authorization_revoked",
+                "capacity_exhausted",
+                "delivery_blocked",
+                "target_conflict",
+                "attempt_conflict",
+                "receipt_conflict",
+                "owner_conflict",
+                "attempt_unknown",
+              ].includes(raw)
+            ? raw
+            : "context_control_failed";
+      outcome = {
+        error: {
+          code,
+          outcome:
+            status === "outcome_unknown" ? "outcome_unknown" : "not_submitted",
+        },
+      };
+    }
+    const reply = { ...header, ...outcome };
+    validateOutboundReply(reply);
+    privatePost(reply, release);
+  } catch {
+    release();
+  }
+}
+
 function close() {
   return (closing ??= (async () => {
     await initializing?.catch(() => {});
+    await Promise.all([...outboundReplies.values()].map((r) => r.done));
     let failure, result;
     try {
       if (control) result = await control.close();
@@ -88,6 +175,10 @@ process.on("disconnect", () => {
     .finally(() => process.exit(0));
 });
 process.on("message", (message) => {
+  if (message?.channel === MANAGED_OUTBOUND_CHANNEL) {
+    outboundReply(message);
+    return;
+  }
   if (message?.channel === INTERACTIVE_AUTH_CHANNEL) {
     try {
       if (control && !closing && process.connected) {
