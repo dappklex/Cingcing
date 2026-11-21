@@ -564,3 +564,52 @@ test("currentness rechecks original deadline after the final Owner callback", as
   });
   assert.equal(port.status().closed, true);
 });
+
+for (const phase of ["arrival", "owner-reentry", "completion"])
+  test(`original five-minute auth deadline fences ${phase} without extending the grant`, async (t) => {
+    const f = await interactiveSourceFixture(t);
+    let now = Date.now(),
+      calls = 0;
+    const start = now,
+      pending = deferred();
+    const { port } = make(f, {
+      onChallenge() {
+        calls++;
+        return pending.promise;
+      },
+    });
+    port.beginRun({ runId, grantDeadline: start + 900000 });
+    now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    let job;
+    try {
+      if (phase === "arrival") now = start + 360000;
+      if (phase === "owner-reentry")
+        f.setVerify(() => {
+          now = start + 300000;
+        });
+      if (phase === "completion") {
+        job = port.challenge(challenge);
+        assert.equal(calls, 1);
+        assert.equal(port.status().retainedParentJobs, 1);
+        now = start + 300000;
+        pending.resolve();
+        await job.completion;
+        await assert.rejects(job.decision, { code: "AUTH_SOURCE_UNAVAILABLE" });
+        assert.equal(port.status().retainedParentJobs, 0);
+      } else {
+        try {
+          job = port.challenge(challenge);
+        } catch (e) {
+          assert.equal(e.code, "AUTH_SOURCE_UNAVAILABLE");
+        }
+        pending.resolve();
+        if (job) await job.completion;
+        assert.equal(calls, 0);
+      }
+    } finally {
+      pending.resolve();
+      f.setVerify(() => {});
+      t.mock.restoreAll();
+    }
+  });

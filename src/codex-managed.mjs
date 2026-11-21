@@ -665,8 +665,17 @@ export async function openCodexSession(options) {
       throw protocolError("invalid_initialize");
     transport.notify("initialized");
     if (interactive) {
-      await interactive.authenticate(transport, cwd);
+      await interactive.authenticate(transport, cwd, context);
       interactive.guard();
+      if (context) {
+        context.checkInventory(
+          await transport.request("mcpServerStatus/list", {
+            detail: "full",
+            limit: 10,
+          }),
+        );
+        interactive.guard();
+      }
     }
     if (context)
       context.checkConfig(
