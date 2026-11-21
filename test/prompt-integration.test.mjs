@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import fsPromises, { readFile, realpath, writeFile } from "node:fs/promises";
@@ -61,7 +61,12 @@ async function eventually(read, accept, label) {
 
 async function setup(
   t,
-  { withholdAuthAck = false, executableDigest, mode = "worker-normal" } = {},
+  {
+    withholdAuthAck = false,
+    executableDigest,
+    mode = "worker-normal",
+    historyFixture = false,
+  } = {},
 ) {
   const f = await fixture(t);
   const seed = await f.seed();
@@ -114,35 +119,59 @@ async function setup(
   const physicalClose = deferred();
   const live = await f.start({
     async contextFactory(args) {
-      const mock = t.mock.method(childProcess, "fork", (...argv) => {
-        child = originalFork(...argv);
-        child.once("close", (code, signal) =>
-          physicalClose.resolve({ code, signal }),
-        );
-        const emit = child.emit;
-        child.emit = function (type, ...values) {
-          if (
-            type === "message" &&
-            values[0]?.channel === "managed-interactive-auth-v1"
-          ) {
-            authFrames.push(values[0].action);
-            if (values[0].action === "declared" && withholdAuthAck) {
-              withholdAuthAck(() =>
-                Reflect.apply(emit, this, [type, ...values]),
-              );
-              return true;
+      const mock = t.mock.method(
+        childProcess,
+        "fork",
+        (entry, argv, options) => {
+          child = originalFork(
+            entry,
+            argv,
+            historyFixture
+              ? {
+                  ...options,
+                  execArgv: [
+                    ...options.execArgv,
+                    "--import",
+                    new URL(
+                      "./fixtures/prompt-history-worker-preload.mjs",
+                      import.meta.url,
+                    ).href,
+                  ],
+                  env: {
+                    ...options.env,
+                    CINGCING_TEST_PROMPT_HISTORY_DB: args.databasePath,
+                  },
+                }
+              : options,
+          );
+          child.once("close", (code, signal) =>
+            physicalClose.resolve({ code, signal }),
+          );
+          const emit = child.emit;
+          child.emit = function (type, ...values) {
+            if (
+              type === "message" &&
+              values[0]?.channel === "managed-interactive-auth-v1"
+            ) {
+              authFrames.push(values[0].action);
+              if (values[0].action === "declared" && withholdAuthAck) {
+                withholdAuthAck(() =>
+                  Reflect.apply(emit, this, [type, ...values]),
+                );
+                return true;
+              }
             }
-          }
-          return Reflect.apply(emit, this, [type, ...values]);
-        };
-        const send = child.send.bind(child);
-        child.send = (frame, ...args) => {
-          if (frame?.channel)
-            forkFrames.push({ channel: frame.channel, action: frame.action });
-          return send(frame, ...args);
-        };
-        return child;
-      });
+            return Reflect.apply(emit, this, [type, ...values]);
+          };
+          const send = child.send.bind(child);
+          child.send = (frame, ...args) => {
+            if (frame?.channel)
+              forkFrames.push({ channel: frame.channel, action: frame.action });
+            return send(frame, ...args);
+          };
+          return child;
+        },
+      );
       syncBuiltinESMExports();
       try {
         return await startContextProcess(args);
@@ -165,10 +194,16 @@ async function setup(
     agentId: "owner",
   };
   await service.control("registerAgent", { projectId: "p", agentId: "owner" });
+  const routerAgent = historyFixture ? "router-peer" : "owner";
+  if (historyFixture)
+    await service.control("registerAgent", {
+      projectId: "p",
+      agentId: routerAgent,
+    });
   await service.control("registerChannel", {
     projectId: "p",
     channelId: scope.channelId,
-    mainAgentId: "owner",
+    mainAgentId: routerAgent,
     kind: "group",
   });
   const executable = await realpath(
@@ -248,14 +283,34 @@ async function setup(
       "original isolated ingress acknowledgment",
     );
   }
-  const sql = new DatabaseSync(
-    join(f.domain.actualRoot, "conversations.sqlite"),
-    {
-      readOnly: true,
-      timeout: 100,
-    },
-  );
-  t.after(() => sql.close());
+  const sql = historyFixture
+    ? null
+    : new DatabaseSync(join(f.domain.actualRoot, "conversations.sqlite"), {
+        readOnly: true,
+        timeout: 100,
+      });
+  t.after(() => sql?.close());
+  function historyEvidence(action, count) {
+    assert(historyFixture);
+    const nonce = randomUUID();
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        child.off("message", onReply);
+        reject(Error("history fixture child did not reply"));
+      }, 2000);
+      function onReply(message) {
+        const reply = message?.promptHistoryFixture;
+        if (reply?.nonce !== nonce) return;
+        child.off("message", onReply);
+        clearTimeout(timer);
+        if (reply.evidence.fixtureError)
+          reject(Error(reply.evidence.fixtureError));
+        else resolve(reply.evidence);
+      }
+      child.on("message", onReply);
+      child.send({ promptHistoryFixture: { nonce, action, count } });
+    });
+  }
   function rows() {
     return sql
       .prepare(
@@ -291,6 +346,8 @@ async function setup(
     ingress,
     rows,
     sql,
+    routerAgent,
+    historyEvidence,
     async restart() {
       wsAcks.clear();
       const restarted = await f.start().ready;
@@ -765,4 +822,308 @@ test("Main close fences original admission and joins the physical worker plus a 
   } finally {
     callbackFinished.resolve();
   }
+});
+
+async function addForeignWitness(f, { channelId, kind, agentId, label }) {
+  const projectId = f.approval.scope.projectId;
+  await f.service.control("registerAgent", { projectId, agentId });
+  await f.service.control("registerChannel", {
+    projectId,
+    channelId,
+    kind,
+    mainAgentId: agentId,
+  });
+  const receipt = await f.service.control("append", {
+    scope: { projectId, channelId, agentId },
+    input: {
+      sourceKey: "fixture-" + label,
+      targetAgentId: agentId,
+      actorId: "SYNTHETIC-FOREIGN-ACTOR",
+      body: "PRIVATE_FIXTURE_" + label,
+    },
+  });
+  assert.equal(receipt.duplicate, false);
+  return receipt.messageId;
+}
+
+async function observedProviderInput(f) {
+  const trace = await readFile(
+    join(f.workspace, ".interactive-trace.jsonl"),
+    "utf8",
+  );
+  return trace
+    .trimEnd()
+    .split("\n")
+    .map((line) => ({
+      frame: JSON.parse(line),
+      bytes: Buffer.byteLength(line + "\n"),
+    }));
+}
+
+async function exerciseStoredHistory(t, count) {
+  const f = await setup(t, { historyFixture: true });
+  assert.equal((await f.start(f.options)).state, "enabled");
+  // Use a genuine router scope: even trusted ordinary append cannot inject
+  // same-audience rows now that the existing pilot has claimed it.
+  await assert.rejects(
+    f.service.control("append", {
+      scope: { ...f.approval.scope, agentId: f.routerAgent },
+      input: {
+        sourceKey: "history-admission-probe",
+        targetAgentId: "owner",
+        actorId: "FAKE-OWNER",
+        body: "synthetic history outside the fixture seed",
+      },
+    }),
+    { code: "activation_claimed" },
+  );
+  const { first, second, peerId, peerSeq } = await f.historyEvidence(
+    "seed",
+    count,
+  );
+  const otherGroupId = await addForeignWitness(f, {
+    channelId: "group:fixture-other-group",
+    kind: "group",
+    agentId: "owner",
+    label: "other-group",
+  });
+  const privateId = await addForeignWitness(f, {
+    channelId: "private:fixture-private",
+    kind: "private",
+    agentId: "owner",
+    label: "private",
+  });
+  await writeFile(
+    join(f.workspace, ".prompt-history-mcp-plan.json"),
+    JSON.stringify({
+      ownId: first.id,
+      ownSeq: first.seq,
+      foreignAgentId: peerId,
+      foreignAgentSeq: peerSeq,
+      otherGroupId,
+      privateId,
+    }),
+    { flag: "wx", mode: 0o600 },
+  );
+
+  const firstCurrent = "  current T1 only  ";
+  const secondCurrent = "  current T2 only — 汉  ";
+  await f.ingress("history-T1", firstCurrent);
+  await eventually(
+    () => f.historyEvidence("observe"),
+    ({ deliveries }) => deliveries.length === 1,
+    "first historical-context turn terminal",
+  );
+  await f.ingress("history-T2", secondCurrent);
+  const ledger = await eventually(
+    () => f.historyEvidence("observe"),
+    ({ deliveries }) => deliveries.length === 2,
+    "second historical-context turn terminal",
+  );
+  assert.equal(ledger.seededMessages, count);
+  assert.equal(ledger.selectedMessages, count + 2);
+  assert.deepEqual(ledger.dispatches, ["history-T1", "history-T2"]);
+  assert.equal(ledger.sent, 0);
+  assert.deepEqual(
+    ledger.deliveries.map(({ messageId, seq, ...receipt }) => receipt),
+    [
+      {
+        sourceKey: "history-T1",
+        providerTurn: "turn-1",
+        state: "pending",
+        attemptId: null,
+        receiptId: null,
+      },
+      {
+        sourceKey: "history-T2",
+        providerTurn: "turn-2",
+        state: "pending",
+        attemptId: null,
+        receiptId: null,
+      },
+    ],
+  );
+  assert.equal(f.counts.models, 0);
+  assert.equal(f.counts.sends, 0);
+
+  const trace = await observedProviderInput(f);
+  const methods = trace.map(({ frame }) => frame.method);
+  assert.equal(
+    methods.filter((method) => method === "account/login/start").length,
+    1,
+  );
+  assert.equal(f.challenges.length, 1);
+  assert.equal(methods.filter((method) => method === "thread/start").length, 1);
+  assert.deepEqual(
+    trace
+      .filter(({ frame }) => frame.params?.developerInstructions)
+      .map(({ frame }) => frame.params.developerInstructions),
+    ["Read only the current authorized conversation."],
+  );
+  const requests = trace.filter(({ frame }) => frame.method === "turn/start");
+  assert.deepEqual(
+    ledger.turnWireBytes,
+    requests.map(({ bytes }) => bytes),
+  );
+  assert.deepEqual(
+    requests.map(({ frame }) => frame.params.threadId),
+    ["owned-thread", "owned-thread"],
+  );
+  for (const request of requests) {
+    assert.equal(request.frame.params.input.length, 1);
+    assert(
+      request.bytes < 1024,
+      "current envelope stays below 1 KiB in this fixture",
+    );
+    assert.doesNotMatch(
+      request.frame.params.input[0].text,
+      /(?:HISTORICAL|PRIVATE)_/u,
+    );
+  }
+  const one = JSON.parse(requests[0].frame.params.input[0].text);
+  const two = JSON.parse(requests[1].frame.params.input[0].text);
+  assert.equal(one.current.body, firstCurrent);
+  assert.equal(two.current.body, secondCurrent);
+  assert(!JSON.stringify(requests[1].frame).includes(firstCurrent.trim()));
+  assert.deepEqual(two.references, []);
+  assert.deepEqual(one.references, []);
+  for (const [index, envelope] of [one, two].entries()) {
+    assert.equal(
+      envelope.current.messageId,
+      ledger.deliveries[index].messageId,
+    );
+    assert.equal(envelope.current.seq, ledger.deliveries[index].seq);
+  }
+
+  const { turnId, results } = JSON.parse(
+    await readFile(
+      join(f.workspace, ".prompt-history-mcp-results.json"),
+      "utf8",
+    ),
+  );
+  assert.equal(turnId, "turn-2");
+  assert.deepEqual(
+    results.map(({ name }) => name),
+    [
+      "conversation_read",
+      "message_get",
+      "conversation_read",
+      "conversation_read",
+      "conversation_read",
+      "message_get",
+      "message_get",
+      "message_get",
+      "message_get",
+    ],
+  );
+  const [
+    page,
+    original,
+    continued,
+    afterPeer,
+    peerPage,
+    peerLookup,
+    deniedAgent,
+    deniedGroup,
+    deniedPrivate,
+  ] = results.map(({ result }) => result);
+  for (const result of [page, original, continued, afterPeer])
+    assert(!result.isError);
+  const { items, nextAfter, hasMore } = page.structuredContent;
+  assert(Buffer.byteLength(page.content[0].text) <= 4096);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].id, first.id);
+  assert.equal(items[0].body, null);
+  assert.equal(items[0].bodyBytes, Buffer.byteLength(first.body));
+  assert.equal(items[0].needsRead, true);
+  assert.equal(nextAfter, first.seq);
+  assert.equal(hasMore, true);
+  assert.equal(original.structuredContent.id, first.id);
+  assert.equal(original.structuredContent.body, first.body);
+  assert.equal(original.structuredContent.agent, "owner");
+  assert.equal(continued.structuredContent.items.length, 2);
+  assert.equal(continued.structuredContent.items[0].id, second.id);
+  assert.equal(continued.structuredContent.items[0].body, second.body);
+  assert(continued.structuredContent.nextAfter > first.seq);
+  assert.deepEqual(
+    afterPeer.structuredContent.items.map(({ id, body, agent }) => ({
+      id,
+      body,
+      agent,
+    })),
+    [
+      { id: one.current.messageId, body: firstCurrent, agent: "owner" },
+      { id: two.current.messageId, body: secondCurrent, agent: "owner" },
+    ],
+  );
+  assert(!JSON.stringify(afterPeer).includes(peerId));
+
+  for (const result of [
+    peerPage,
+    peerLookup,
+    deniedAgent,
+    deniedGroup,
+    deniedPrivate,
+  ]) {
+    assert.equal(result.isError, true);
+    assert.equal(result.structuredContent, undefined);
+    assert.doesNotMatch(JSON.stringify(result), /(?:HISTORICAL|PRIVATE)_/u);
+    assert.match(result.content[0].text, /outside the authorized scope/u);
+  }
+  await f.handle.close();
+  assert.deepEqual(await f.physicalClose.promise, { code: 0, signal: null });
+  return {
+    sequences: [one.current.seq, two.current.seq],
+    body: two.current.body,
+    bytes: ledger.turnWireBytes,
+  };
+}
+
+test(
+  "100 and 1000 own historical records keep original Main turn input bounded and real MCP scoped",
+  { timeout: 20000 },
+  async (t) => {
+    const measurements = [];
+    for (const count of [100, 1000]) {
+      const evidence = await exerciseStoredHistory(t, count);
+      t.diagnostic(
+        JSON.stringify({
+          history: count,
+          turnRequestBytes: evidence.bytes,
+          turnSequences: evidence.sequences,
+        }),
+      );
+      measurements.push(evidence);
+    }
+    const [small, large] = measurements;
+    assert.equal(large.body, small.body);
+    // Only the decimal sequence field grows by one digit across these profiles.
+    for (const index of [0, 1]) {
+      const encodingDelta =
+        String(large.sequences[index]).length -
+        String(small.sequences[index]).length;
+      assert.equal(encodingDelta, 1);
+      assert.equal(large.bytes[index] - small.bytes[index], encodingDelta);
+    }
+  },
+);
+
+test("over-cap canonical ingress records input_limit with zero provider, canonical material or user-facing send", async (t) => {
+  const f = await setup(t, { historyFixture: true });
+  assert.equal((await f.start(f.options)).state, "enabled");
+  await f.ingress("overlong-current", "汉".repeat(45_000));
+  const [source] =
+    f.live.store.snapshot().managedRuntimeRoutes.activations[0].sources;
+  assert.equal(source.sourceKey, "overlong-current");
+  assert.equal(source.code, "input_limit");
+  assert.equal(source.state, "blocked");
+  assert.equal(source.dispatchId, null);
+  assert.deepEqual(await f.trace(), []);
+  const ledger = await f.historyEvidence("observe");
+  assert.equal(ledger.selectedMessages, 0);
+  assert.deepEqual(ledger.dispatches, []);
+  assert.deepEqual(ledger.deliveries, []);
+  assert.deepEqual(ledger.turnWireBytes, []);
+  assert.equal(f.counts.sends, 0);
+  assert.equal(f.counts.models, 0);
 });
