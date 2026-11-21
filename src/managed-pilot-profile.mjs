@@ -2,7 +2,9 @@
 import {types} from 'node:util';
 import {isAbsolute, normalize} from 'node:path';
 import {CODEX_170_PATH, CODEX_170_RELEASE} from './codex-170-release.mjs';
+import {CODEX_RESTRICTED_170_LAUNCH} from './codex-restricted-app-server-profile.mjs';
 const registries = new WeakMap();
+const restrictedProfiles = new WeakSet();
 export const pilotFailure = code => Object.assign(new Error('Managed pilot unavailable'), {code});
 const fail = code => {throw pilotFailure(code);};
 export const pilotId = (v, max=512) => typeof v==='string' && v.length>0 && v.trim()===v && v.isWellFormed() && !/[\x00-\x1f\x7f]/.test(v) && Buffer.byteLength(v)<=max;
@@ -45,14 +47,15 @@ export function createManagedPilotProfiles(options) {
 export function createManagedCodex170PilotProfiles(options) {
   return createProfiles(options, CODEX_170_RELEASE.providerVersion);
 }
-// A separately reviewed restricted artifact must be registered at this boundary
-// before profile issuance. Caller-supplied paths, digests and version text are
-// not a registration. The stock registry is deliberately unrelated.
-export function createManagedCodexRestricted170PilotProfiles() {
-  fail('PILOT_RESTRICTED_ARTIFACT_UNQUALIFIED');
+export function createManagedCodexRestricted170PilotProfiles(options) {
+  return createProfiles(options, CODEX_RESTRICTED_170_LAUNCH.providerVersion, CODEX_RESTRICTED_170_LAUNCH);
 }
-function createProfiles(options, version) {
-  const code='PILOT_INVALID_PROFILE';
+// Internal profile brand. The attachment and current authority remain required.
+export function assertManagedCodexRestricted170Profile(profile) {
+  if(!restrictedProfiles.has(profile))fail('PILOT_RESTRICTED_ARTIFACT_UNQUALIFIED');
+}
+function createProfiles(options, version, restricted) {
+  const code=restricted?'PILOT_RESTRICTED_ARTIFACT_UNQUALIFIED':'PILOT_INVALID_PROFILE';
   if(!pilotShape(options,['records']))fail(code);
   const list=copyPilotData(options.records,code);
   if(!Array.isArray(list) || list.length>32)fail(code);
@@ -63,7 +66,12 @@ function createProfiles(options, version) {
       !pilotId(p.modelId,200) || /(^|[-_:./])latest($|[-_:./])/i.test(p.modelId) || ['auto','default'].includes(p.modelId) ||
       !['contractVersion','accountRef','authMethodId','costApprovalId'].every(k=>pilotId(p[k])) ||
       typeof p.contract!=='string' || !p.contract.trim() || Buffer.byteLength(p.contract)>8192)fail(code);
-    if(version===CODEX_170_RELEASE.providerVersion &&
+    if(restricted){
+      if(p.modelId!==restricted.modelId || p.authMethodId!==restricted.authMethodId ||
+        p.executableIdentity.realpath!==restricted.executableIdentity.realpath ||
+        p.executableIdentity.sha256!==restricted.executableIdentity.sha256)fail(code);
+      restrictedProfiles.add(p);
+    }else if(version===CODEX_170_RELEASE.providerVersion &&
       (p.modelId!==CODEX_170_RELEASE.modelId || p.executableIdentity.realpath!==CODEX_170_PATH ||
         p.executableIdentity.sha256!==CODEX_170_RELEASE.nativeSha256 || p.authMethodId!=='codex-device-code-ephemeral-0.170-v1'))fail(code);
     records.set(p.profileId,p);
