@@ -1,5 +1,5 @@
-// Internal parent-realm sender. Its trusted installer/admission ports require
-// separate Main composition review. The original fork owns canonical writes.
+// Internal parent-realm sender. The original fork owns canonical writes.
+import { AsyncLocalStorage } from "node:async_hooks";
 import { types } from "node:util";
 import {
   assertContextManagedOutboundSourceCurrent,
@@ -10,6 +10,7 @@ import {
   assertFeishuRestPredispatchRefusal,
   FeishuRestClient,
 } from "./feishu-rest.mjs";
+import { assertMainManagedOutboundSource } from "./main.mjs";
 import { pilotShape } from "./managed-pilot-profile.mjs";
 import {
   assertOwnerCompletionRetained,
@@ -82,24 +83,55 @@ export function claimForkManagedOutboundSenderDrain(input) {
 }
 
 export function createForkManagedOutboundSender(input) {
-  if (!pilotShape(input, ["owner", "domain", "service", "source", "assembly"]))
+  const fields = ["owner", "domain", "service", "source"];
+  const usesMain = pilotShape(input, [...fields, "mainSource"]);
+  if (!usesMain && !pilotShape(input, [...fields, "assembly"]))
     throw fail("source_unqualified");
-  const { owner, domain, service, source, assembly } = input;
-  if (!pilotShape(assembly, ["prepare", "admit", "assertDispatchCurrent"]))
-    throw fail("source_unqualified");
-  const { prepare, admit, assertDispatchCurrent } = assembly;
-  if (
-    ![prepare, admit, assertDispatchCurrent].every(
-      (fn) => typeof fn === "function" && !types.isProxy(fn),
+  const { owner, domain, service, source } = input;
+  let main, fixture;
+  if (usesMain) {
+    const { mainSource } = input;
+    let full;
+    try {
+      full = assertMainManagedOutboundSource({ mainSource, service, source });
+    } catch {
+      throw fail("source_unqualified");
+    }
+    // The producing module attests the exact object before its methods are
+    // captured. Keep the separate eight-field target by receiver identity.
+    const { target, prepare, assertCurrent, assertDispatchCurrent, bind } =
+      mainSource;
+    main = {
+      source: mainSource,
+      target,
+      prepare,
+      assertCurrent,
+      assertDispatchCurrent,
+      bind,
+      full,
+    };
+  } else {
+    const { assembly } = input;
+    if (!pilotShape(assembly, ["prepare", "admit", "assertDispatchCurrent"]))
+      throw fail("source_unqualified");
+    const { prepare, admit, assertDispatchCurrent } = assembly;
+    if (
+      ![prepare, admit, assertDispatchCurrent].every(
+        (fn) => typeof fn === "function" && !types.isProxy(fn),
+      )
     )
-  )
-    throw fail("source_unqualified");
+      throw fail("source_unqualified");
+    // Explicit standalone fixture assembly. A failed Main assertion never
+    // enters this path or constructs a replacement REST client.
+    fixture = { prepare, admit, assertDispatchCurrent };
+  }
 
   const originalBridge = claimContextManagedOutboundBridge({ service, source });
   const slots = ownerSlots.get(owner) ?? new Set();
   if (typeof owner !== "object" || owner === null || slots.size >= 2)
     throw fail("source_unqualified");
   const completion = deferred();
+  const mainRequest = main && new AsyncLocalStorage();
   let bridge,
     pin,
     job,
@@ -126,7 +158,7 @@ export function createForkManagedOutboundSender(input) {
     checking = true;
     reentered = false;
     try {
-      if (closed) throw fail("source_changed");
+      if (closed || j?.reentered) throw fail("source_changed");
       assertPluginOwnerDomainActive({ owner, domain });
       assertContextManagedOutboundSourceCurrent({
         owner,
@@ -135,16 +167,20 @@ export function createForkManagedOutboundSender(input) {
         source,
         bridge,
       });
-      if (closed || reentered || j?.unknown) throw fail("source_changed");
+      if (main) apply(main.assertCurrent, main.source, [main.target]);
+      if (closed || reentered || j?.reentered || j?.unknown)
+        throw fail("source_changed");
       if (dispatch) {
-        // Last, passive assembly assertion. Its trusted implementation checks
-        // the exact attachment, local lease and Runtime attempt together.
-        const result = apply(assertDispatchCurrent, undefined, [j.target]);
+        // Last, passive assertion before the captured original invocation.
+        const result = main
+          ? apply(main.assertDispatchCurrent, main.source, [main.target])
+          : apply(fixture.assertDispatchCurrent, undefined, [j.target]);
         if (result !== undefined) {
           unsupportedCallback(j, result);
           throw fail("source_unknown");
         }
-        if (closed || reentered || j.unknown) throw fail("source_changed");
+        if (closed || reentered || j.reentered || j.unknown)
+          throw fail("source_changed");
       }
     } finally {
       checking = false;
@@ -330,13 +366,16 @@ export function createForkManagedOutboundSender(input) {
     finish();
   }
 
-  function ownRequest(j, invoke) {
+  function ownRequest(j, invoke, assertPredispatchRefusal) {
     const handoff = deferred();
     if (
       j !== job ||
       j.requestSeen ||
       typeof invoke !== "function" ||
-      types.isProxy(invoke)
+      types.isProxy(invoke) ||
+      (main &&
+        (typeof assertPredispatchRefusal !== "function" ||
+          types.isProxy(assertPredispatchRefusal)))
     ) {
       unknown(j, invoke);
       handoff.reject(fail("source_unknown"));
@@ -344,6 +383,7 @@ export function createForkManagedOutboundSender(input) {
     }
     j.requestSeen = true;
     j.invoke = invoke;
+    j.assertPredispatchRefusal = assertPredispatchRefusal;
     j.admissionPending = true;
     let allowed = true,
       entered = false,
@@ -382,7 +422,10 @@ export function createForkManagedOutboundSender(input) {
         );
       } catch (error) {
         try {
-          assertFeishuRestPredispatchRefusal({ invoke });
+          // Main handed off its exact wrapper, not the original REST thunk.
+          // The wrapper's producer alone can prove that it refused entry.
+          if (main) apply(assertPredispatchRefusal, undefined, []);
+          else assertFeishuRestPredispatchRefusal({ invoke });
           j.nativePending = false;
           j.knownNoDispatch = true;
           recordDisposition(j, "TIMEOUT");
@@ -404,11 +447,18 @@ export function createForkManagedOutboundSender(input) {
       finish();
     };
     try {
-      original = apply(admit, undefined, [j.target, beginNative]);
+      original = main
+        ? apply(main.prepare, main.source, [main.target])
+        : apply(fixture.admit, undefined, [j.target, beginNative]);
       j.admission = original;
       observe(
         original,
-        (raw) => admitted(true, raw),
+        (raw) => {
+          // This native observer was installed inside the original Main
+          // ownRequest, preserving the producer's private request context.
+          if (main && raw === undefined) beginNative();
+          admitted(true, raw);
+        },
         () => admitted(false),
       );
     } catch (error) {
@@ -419,7 +469,7 @@ export function createForkManagedOutboundSender(input) {
     return handoff.promise;
   }
 
-  function constructRest(j) {
+  function constructFixtureRest(j) {
     const readyRest = deferred();
     let allowed = true,
       invoked = false,
@@ -453,7 +503,7 @@ export function createForkManagedOutboundSender(input) {
       }
     };
     try {
-      original = apply(prepare, undefined, [j.target, install]);
+      original = apply(fixture.prepare, undefined, [j.target, install]);
       j.preparation = original;
       observe(
         original,
@@ -493,9 +543,32 @@ export function createForkManagedOutboundSender(input) {
       }
       j.outboxId = original.outboxId;
       j.target = original.target;
+      if (main) {
+        const fields = Object.keys(main.full);
+        if (
+          fields.length !== Object.keys(j.target).length ||
+          !fields.every(
+            (key) =>
+              Object.hasOwn(j.target, key) && j.target[key] === main.full[key],
+          )
+        ) {
+          outcome(j, "not_sent", "target_conflict");
+          return;
+        }
+      }
       current(j);
-      const rest = constructRest(j);
-      await rest.ready;
+      let rest, bound, boundSend;
+      if (main) {
+        bound = apply(main.bind, main.source, [
+          {
+            ownRequest: (invoke, refusal) => ownRequest(j, invoke, refusal),
+          },
+        ]);
+        boundSend = field(bound, "sendText");
+      } else {
+        rest = constructFixtureRest(j);
+        await rest.ready;
+      }
       current(j);
       const begin = bridge.begin();
       j.begin = begin;
@@ -534,14 +607,24 @@ export function createForkManagedOutboundSender(input) {
       }
       j.publicPending = true;
       try {
-        const result = apply(sendText, rest.client(), [
-          {
-            receiveId: j.target.externalChatId,
-            receiveIdType: "chat_id",
-            uuid: j.outboxId,
-            text: original.text,
-          },
-        ]);
+        const result = main
+          ? mainRequest.run(j, () =>
+              apply(boundSend, bound, [
+                {
+                  target: main.target,
+                  uuid: j.outboxId,
+                  text: original.text,
+                },
+              ]),
+            )
+          : apply(sendText, rest.client(), [
+              {
+                receiveId: j.target.externalChatId,
+                receiveIdType: "chat_id",
+                uuid: j.outboxId,
+                text: original.text,
+              },
+            ]);
         j.publicOriginal = result;
         observe(
           result,
@@ -577,6 +660,12 @@ export function createForkManagedOutboundSender(input) {
 
   const sender = Object.freeze({
     send(...args) {
+      // A callback on the original Main request may run during async
+      // preparation, before the final synchronous guard becomes current.
+      if (job && mainRequest?.getStore() === job) {
+        job.reentered = true;
+        throw fail("source_changed");
+      }
       if (checking) {
         reentered = true;
         throw fail("source_changed");
