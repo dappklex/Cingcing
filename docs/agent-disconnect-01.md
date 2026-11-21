@@ -33,3 +33,5 @@ node scripts/inspect-agent-disconnect.mjs ctx_a4f259ae0e2f --request msg_5f49361
 `node --test --test-concurrency=1 test/agent-disconnect.test.mjs test/orca.test.mjs` 共 22 项通过，包括 9 个新用例。新用例覆盖正常等待、重复与外来告警、原身份变化、queued、完成回执顺序和 pane、退出/不可核实、读取失败及游标容量。先记录缺模块失败，增加来源、结算和游标断言时两轮分别有 2 项失败，修正后通过。另对上面的已结束 dispatch 做了只读实测。没有故障注入、登录、业务消息发送或部署。
 
 后续仍需宿主提供针对原活动聊天和原失败回合的定向继续/确认接口，以及经过授权的自动守卫事件订阅与通知路由。本次没有提交业务重试、自动续跑或持续监控的实现。
+
+周期检查缺少项目负责人和原 dispatch 的持久关联。后续[显式登记与负责人通知设计](agent-disconnect-registration.md)记录了宿主现场差异、最小核验入口及重启和结清条件。
