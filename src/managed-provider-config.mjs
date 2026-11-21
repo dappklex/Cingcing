@@ -2,6 +2,7 @@
 // tools or IPC options. This module opens no provider and reads no credentials.
 import { realpathSync, statSync } from "node:fs";
 import { isAbsolute, relative, sep } from "node:path";
+import { assertCodexWireContract } from "./codex-wire-contract.mjs";
 
 const fail = (code) => {
   throw Object.assign(new Error(`Managed provider: ${code}`), {
@@ -130,7 +131,8 @@ export function createManagedProviderConfig(options) {
     // Ownership/read-only are requested service policy, not advertised adapter
     // fields. The existing open() separately validates real thread/start sandbox
     // and freshness; passing this structural gate is not physical attestation.
-    assertCapabilities(capabilities, ownership) {
+    assertCapabilities(capabilities, ownership, selection) {
+      const wire = assertCodexWireContract(selection);
       if (
         !shape(ownership, ["origin", "accessMode"]) ||
         ownership.origin !== "new-owned" ||
@@ -142,7 +144,7 @@ export function createManagedProviderConfig(options) {
           "images",
           "resume",
         ]) ||
-        capabilities.providerVersion !== "0.167.0" ||
+        capabilities.providerVersion !== wire.providerVersion ||
         capabilities.ownedThread !== true ||
         capabilities.tools !== true ||
         capabilities.images !== false ||

@@ -11,6 +11,10 @@ import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
 import Ajv from "ajv";
 const mode = JSON.parse(await readFile(".fake-mode.json", "utf8")).mode;
+const wire170 = mode.startsWith("context-codex170");
+const fixtureVersion = wire170 ? "0.170.0" : "0.167.0";
+const fixtureModel = wire170 ? "gpt-6.1-sol" : "fake-model";
+const fixtureProvider = wire170 ? "openai" : "fake";
 if (process.argv.includes("--version")) {
   if (mode.startsWith("context-"))
     await writeFile(
@@ -44,7 +48,9 @@ if (process.argv.includes("--version")) {
     await new Promise(() => {});
   }
   process.stdout.write(
-    mode === "wrong-version" ? "codex-cli 0.168.0\n" : "codex-cli 0.167.0\n",
+    mode === "wrong-version" || mode === "context-codex170-wrong-version"
+      ? "codex-cli 0.168.0\n"
+      : `codex-cli ${fixtureVersion}\n`,
   );
   process.exit(0);
 }
@@ -276,8 +282,8 @@ const thread = () => ({
   sectionEnteredAt: null,
   projectId: null,
   historyMode: "paginated",
-  modelProvider: "fake",
-  model: "fake-model",
+  modelProvider: fixtureProvider,
+  model: fixtureModel,
   reasoningEffort: null,
   createdAt: 1,
   updatedAt: 1,
@@ -285,7 +291,7 @@ const thread = () => ({
   status: { type: "idle" },
   path: null,
   cwd: process.cwd(),
-  cliVersion: "0.167.0",
+  cliVersion: fixtureVersion,
   originator: "cingcing",
   source: { custom: "cingcing" },
   threadSource: null,
@@ -314,7 +320,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       continue;
     }
     const result = {
-      userAgent: "fake/0.167.0",
+      userAgent: "fake/" + fixtureVersion,
       codexHome: process.env.CODEX_HOME,
       platformFamily: "unix",
       platformOs: "macos",
@@ -343,8 +349,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     await context?.start(notify);
     const result = {
       thread: thread(),
-      model: "fake-model",
-      modelProvider: "fake",
+      model: fixtureModel,
+      modelProvider: fixtureProvider,
       serviceTier: null,
       disabledPluginIds: [],
       cwd: process.cwd(),
@@ -356,7 +362,12 @@ for await (const line of createInterface({ input: process.stdin })) {
     };
     if (mode === "inherited-thread")
       result.thread.forkedFromId = "existing-private-thread";
-    if (mode === "wrong-model") result.model = "unrequested-model";
+    if (mode === "wrong-model" || mode === "context-codex170-wrong-model")
+      result.model = "unrequested-model";
+    if (mode === "context-codex170-wrong-sandbox")
+      result.sandbox.networkAccess = true;
+    if (mode === "context-codex170-wrong-provider")
+      result.modelProvider = "other";
     check("ThreadStartResponse", result);
     if (mode === "thread-notifications") {
       notify("thread/started", { thread: thread() });
@@ -409,6 +420,28 @@ for await (const line of createInterface({ input: process.stdin })) {
         turn: turn(id, "completed", "result " + turns),
       };
       done.turn.items.unshift(...items);
+      if (wire170 || mode === "context-legacy-new-count") {
+        const completed = {
+          threadId: "owned-thread",
+          turnId: id,
+          item: done.turn.items.at(-1),
+          completedAtMs: 2000,
+        };
+        check("ItemCompletedNotification", completed);
+        notify("item/completed", {
+          ...completed,
+          ...(mode === "context-codex170-count-alias"
+            ? { content_token_count: 4 }
+            : {
+                contentTokenCount:
+                  mode === "context-codex170-invalid-count"
+                    ? -1
+                    : turns === 1
+                      ? 4
+                      : null,
+              }),
+        });
+      }
       if (mode === "context-tool-item-reuse") {
         const answer = { ...done.turn.items.at(-1), id: items[0].id };
         notify("item/completed", {

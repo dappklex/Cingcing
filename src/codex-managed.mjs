@@ -9,6 +9,7 @@ import {
 } from "./codex-stdio.mjs";
 import { contextMcpGuard } from "./codex-context-mcp.mjs";
 import { claimCodexInteractiveAuth } from "./codex-interactive-auth.mjs";
+import { assertCodexWireContract } from "./codex-wire-contract.mjs";
 import {
   MAX_MCP_ITEM_BYTES,
   MAX_MCP_TURN_BYTES,
@@ -28,6 +29,13 @@ const string = (v, max = 4096) =>
   Buffer.byteLength(v) <= max;
 const only = (o, keys) =>
   object(o) && Object.keys(o).every((k) => keys.includes(k));
+const completed170Fields = [
+  "threadId",
+  "turnId",
+  "item",
+  "completedAtMs",
+  "contentTokenCount",
+];
 function bound(n, fallback) {
   if (n === undefined) return fallback;
   if (!Number.isInteger(n) || n < 10 || n > 300000)
@@ -70,6 +78,12 @@ function validTurn(turn) {
   );
 }
 export async function openCodexSession(options) {
+  return openCodexWireSession(options);
+}
+// Only the default 0.167 caller is mounted. A future 0.170 caller must first
+// establish binary integrity and the separately reviewed inherited-store lease.
+async function openCodexWireSession(options, selection) {
+  const wire = assertCodexWireContract(selection);
   if (
     !only(options, [
       "executable",
@@ -91,6 +105,11 @@ export async function openCodexSession(options) {
   )
     throw protocolError("invalid_options", "not_submitted");
   const { executable, model, contract } = options;
+  if (
+    selection !== undefined &&
+    (model !== wire.modelId || options.interactiveAuth !== undefined)
+  )
+    throw protocolError("capability_unavailable", "not_submitted");
   const interactive =
     options.interactiveAuth === undefined
       ? null
@@ -548,6 +567,22 @@ export async function openCodexSession(options) {
         throw protocolError("invalid_tool_progress");
       observeDelta(params.itemId, "mcpToolCall", params.message);
     } else {
+      const completed170 =
+        selection !== undefined && method === "item/completed";
+      if (
+        completed170 &&
+        (!only(params, completed170Fields) ||
+          !Number.isSafeInteger(params.completedAtMs))
+      )
+        throw protocolError("invalid_item");
+      if (
+        Object.hasOwn(params, "contentTokenCount") &&
+        (!completed170 ||
+          (params.contentTokenCount !== null &&
+            (!Number.isSafeInteger(params.contentTokenCount) ||
+              params.contentTokenCount < 0)))
+      )
+        throw protocolError("invalid_item");
       checkItem(params.item);
       const item = params.item;
       observeItem(item, method === "item/started" ? "started" : "completed");
@@ -614,7 +649,7 @@ export async function openCodexSession(options) {
         : {}),
     });
     interactive?.guard();
-    if (version.trim() !== "codex-cli 0.167.0")
+    if (version.trim() !== `codex-cli ${wire.providerVersion}`)
       throw protocolError("unsupported_version", "not_submitted");
     if (context || interactive) {
       await writeFile(
@@ -698,9 +733,11 @@ export async function openCodexSession(options) {
       thread.cwd !== cwd ||
       response.cwd !== cwd ||
       response.model !== model ||
-      (interactive && response.modelProvider !== "openai") ||
+      ((interactive || selection !== undefined) &&
+        response.modelProvider !== "openai") ||
+      (selection !== undefined && thread.modelProvider !== "openai") ||
       thread.model !== model ||
-      thread.cliVersion !== "0.167.0" ||
+      thread.cliVersion !== wire.providerVersion ||
       thread.forkedFromId !== null ||
       thread.parentThreadId !== null ||
       thread.ephemeral !== true ||
@@ -755,7 +792,7 @@ export async function openCodexSession(options) {
   }
   return {
     capabilities: Object.freeze({
-      providerVersion: "0.167.0",
+      providerVersion: wire.providerVersion,
       ownedThread: true,
       tools: contextReady,
       images: false,
