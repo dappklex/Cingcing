@@ -7,6 +7,8 @@ import { createFeishuWsAsyncHost } from "./feishu-ws-host.mjs";
 const P = Promise,
   then = P.prototype.then,
   apply = Reflect.apply;
+const outboundAdapters = new WeakMap(),
+  outboundSendText = FeishuRestClient.prototype.sendText;
 const species = Object.freeze(
   Object.defineProperty(Object.create(null), Symbol.species, { value: P }),
 );
@@ -185,6 +187,21 @@ export function assertIsolatedFeishuObservationPredispatchRefusal(input) {
     return refuse();
 }
 
+// INTERNAL capture of this adapter's actual REST installation and original Main
+// use. The receiver remains in the captured send closure.
+export function claimIsolatedFeishuRestSource(input) {
+  record(input, ["connection", "use", "request", "receiveId"]);
+  const saved = outboundAdapters.get(input.connection);
+  if (
+    !saved ||
+    saved.use !== input.use ||
+    saved.request !== input.request ||
+    !id(input.receiveId)
+  )
+    throw failure("CAPABILITY_UNAVAILABLE");
+  return saved.capture(input.receiveId);
+}
+
 export function createIsolatedFeishuAdapter(input) {
   record(
     input,
@@ -209,12 +226,16 @@ export function createIsolatedFeishuAdapter(input) {
       (typeof workerFactory !== "function" || types.isProxy(workerFactory)))
   )
     throw failure("INVALID_INPUT");
-  const use = capture(input.use, portKeys),
+  const suppliedUse = input.use,
+    use = capture(suppliedUse, portKeys),
+    mainRequest = Object.getOwnPropertyDescriptor(suppliedUse, "request").value,
     callbacks = capture(input.callbacks, callbackKeys);
   const reads = new AsyncLocalStorage(),
+    managedRequests = new AsyncLocalStorage(),
     unknown = new Set(),
     sources = new Set();
   let rest,
+    restInstallation,
     methods,
     readMethods,
     opening,
@@ -225,6 +246,8 @@ export function createIsolatedFeishuAdapter(input) {
   const local = () => {
     if (closed || failed) throw failure("CONTEXT_CHANGED");
   };
+  const outsideManagedRequest = (fn) =>
+    managedRequests.getStore() ? managedRequests.exit(fn) : fn();
   function check(allowFault = false) {
     if (closed || (!allowFault && failed)) throw failure("CONTEXT_CHANGED");
     const value = use.assertCurrent();
@@ -298,6 +321,14 @@ export function createIsolatedFeishuAdapter(input) {
     return d.promise;
   }
   function request(invoke) {
+    const managed = managedRequests.getStore();
+    if (managed) {
+      local();
+      if (managed.installedOwnRequest !== request || managed.entered)
+        throw failure("CONTEXT_CHANGED");
+      managed.entered = true;
+      return managedRequests.exit(() => use.request(invoke, managed.source));
+    }
     check();
     const currentRead = reads.getStore();
     let original;
@@ -554,11 +585,12 @@ export function createIsolatedFeishuAdapter(input) {
     )
       throw failure("INVALID_INPUT");
     installed = true;
+    const ownRequest = request;
     const candidate = new FeishuRestClient({
       appId,
       appSecret: secret,
       sdk,
-      ownRequest: request,
+      ownRequest,
     });
     const client = candidate.client;
     readMethods = {
@@ -583,6 +615,11 @@ export function createIsolatedFeishuAdapter(input) {
     };
     check();
     rest = candidate;
+    restInstallation = Object.freeze({
+      receiver: candidate,
+      sendText: outboundSendText,
+      ownRequest,
+    });
   }
   function connect() {
     if (opening) return opening;
@@ -663,7 +700,7 @@ export function createIsolatedFeishuAdapter(input) {
     try {
       check();
       if (!rest || reads.getStore()) throw failure("CAPABILITY_UNAVAILABLE");
-      return apply(methods[name], rest, [args]);
+      return outsideManagedRequest(() => apply(methods[name], rest, [args]));
     } catch (e) {
       const d = owned();
       d.reject(safe(e));
@@ -721,7 +758,7 @@ export function createIsolatedFeishuAdapter(input) {
         types.isProxy(fn)
       )
         throw failure("INVALID_INPUT");
-      const original = rest.call(stage, () =>
+      const invoke = () =>
         reads.run(r, () => {
           local();
           if (!r.active) throw failure("CONTEXT_CHANGED");
@@ -733,8 +770,8 @@ export function createIsolatedFeishuAdapter(input) {
           } finally {
             r.executing = false;
           }
-        }),
-      );
+        });
+      const original = outsideManagedRequest(() => rest.call(stage, invoke));
       observe(
         original,
         (raw) => {
@@ -809,6 +846,36 @@ export function createIsolatedFeishuAdapter(input) {
     updateCard: (args) => business("updateCard", args),
     readComment: (args) => business("readComment", args),
     replyComment: (args) => business("replyComment", args),
+  });
+  outboundAdapters.set(connection, {
+    use: suppliedUse,
+    request: mainRequest,
+    capture(receiveId) {
+      local();
+      const installation = restInstallation;
+      if (!installation) throw failure("CAPABILITY_UNAVAILABLE");
+      const { receiver, sendText, ownRequest: installedOwnRequest } =
+          installation,
+        source = Object.freeze(Object.create(null));
+      const assertLocallyCurrent = () => {
+        local();
+        if (restInstallation !== installation || rest !== receiver)
+          throw failure("CONTEXT_CHANGED");
+      };
+      return Object.freeze({
+        source,
+        assertLocallyCurrent,
+        sendText(text, uuid) {
+          assertLocallyCurrent();
+          if (reads.getStore()) throw failure("CAPABILITY_UNAVAILABLE");
+          const payload = { receiveId, receiveIdType: "chat_id", text, uuid };
+          return managedRequests.run(
+            { installedOwnRequest, source, entered: false },
+            () => apply(sendText, receiver, [payload]),
+          );
+        },
+      });
+    },
   });
   return Object.freeze({ connection, wsHost });
 }
