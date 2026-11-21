@@ -105,6 +105,12 @@ test("only the pinned restricted identity enters the genuine profile registry", 
   assert.deepEqual(issued.executableIdentity, identity);
   assert.ok(Object.isFrozen(issued));
   for (const patch of [
+    {
+      realpath:
+        "/private/tmp/cingcing-f5f5a102-native-check.PUp745nT/volume/target/debug/codex-app-server",
+      sha256:
+        "b896dcddf5c2ca7aa75a8a50a02003d7a80127194a89b7cba6673fc6277ddf57",
+    },
     { realpath: "/private/tmp/replacement/codex-app-server" },
     {
       sha256:
