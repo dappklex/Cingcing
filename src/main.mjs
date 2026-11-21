@@ -16,6 +16,7 @@ import {
   claimContextAuthorityService,
   claimContextInteractiveAuthService,
   claimContextManagedRouteService,
+  claimContextManagedOutboundSource,
   readContextManagedOutboundEnrollment,
   waitContextManagedOutboundReady,
 } from "./context-process.mjs";
@@ -33,6 +34,7 @@ import {
 import { createManagedPilotAuthority } from "./managed-pilot-authority.mjs";
 import { pilotShape, copyPilotData } from "./managed-pilot-profile.mjs";
 import { createManagedRuntimeRoute } from "./managed-runtime-route.mjs";
+import { createForkManagedOutboundSender } from "./managed-outbound-fork-sender.mjs";
 import { ContextJournal } from "./context-journal.mjs";
 import { createAuthorityTracker } from "./authority-tracker.mjs";
 import { createInboxRecovery } from "./inbox-recovery.mjs";
@@ -1759,21 +1761,124 @@ export function createAtomicPlugin(host, config, options = {}) {
     if (pilot.declarationAttempted) pilot.authFork.revoke(pilot.source);
     else pilot.auth?.close();
   }
+  function closeManagedSender(entry) {
+    if (entry.draining) return entry.done.promise;
+    entry.draining = true;
+    try {
+      const original = entry.sender.close();
+      void apply(then, original, [
+        (raw) => {
+          if (raw === undefined) entry.done.resolve();
+          else entry.done.reject(failure());
+        },
+        () => entry.done.reject(failure()),
+      ]);
+    } catch {
+      entry.done.reject(failure());
+    }
+    return entry.done.promise;
+  }
+  function registerManagedOutbound(a, service, claim, proof, wait) {
+    const current = () =>
+      a === managedAssembly &&
+      a.service === service &&
+      service === currentManagedService &&
+      a.pilot?.active &&
+      !a.outboundClosing &&
+      !service.closed &&
+      !closed &&
+      !requested &&
+      !fault;
+    const dispatch = outboundDispatches.get(proof);
+    if (
+      !current() ||
+      dispatch?.service !== service ||
+      dispatch.binding !== claim.binding ||
+      !dispatch.packet ||
+      a.outboundDeliveries.has(dispatch) ||
+      a.outboundDeliveries.size >= 2
+    )
+      return;
+    const entry = { done: protectedPromise() };
+    a.outboundDeliveries.set(dispatch, entry);
+    // Own the parent job before any source callback. Readiness and the SDK
+    // continuation run independently of the old Runtime ingress job.
+    try {
+      inCleanContext(() => {
+        const source = claimContextManagedOutboundSource({
+          service: service.raw,
+          routeAssociation: dispatch.association,
+          sourceKey: dispatch.sourceKey,
+        });
+        entry.ready = wait({ proof, source });
+        void apply(then, entry.ready, [
+          (mainSource) => {
+            if (!current()) {
+              entry.done.resolve();
+              return;
+            }
+            const installed = protectedPromise();
+            entry.installing = installed.promise;
+            try {
+              entry.sender = createForkManagedOutboundSender({
+                owner,
+                domain: config.domain,
+                service: service.raw,
+                source,
+                mainSource,
+              });
+              if (!current()) {
+                closeManagedSender(entry);
+                return;
+              }
+              // The sender owns its native result. Keep its original handle
+              // until shutdown can join all work, including a late RPC ACK.
+              entry.original = entry.sender.send();
+            } catch {
+              entry.done.reject(failure());
+            } finally {
+              entry.installing = undefined;
+              installed.resolve();
+            }
+          },
+          () => entry.done.resolve(),
+        ]);
+      });
+    } catch {
+      if (entry.ready) entry.done.reject(failure());
+      else entry.done.resolve();
+    }
+  }
   function stopManagedAssembly() {
     const a = managedAssembly;
     if (!a || a.stopping) return a?.stopping;
     const done = protectedPromise();
     a.stopping = done.promise; // Single-flight before any trusted callback.
+    a.outboundClosing = true;
     try {
       fenceManagedPilot(a.pilot);
-      // Fence already-issued A2 entries synchronously. Construction may still
-      // be returning from a trusted callback; its retained barrier joins late
-      // resources without resetting a failed shutdown or losing their refs.
-      const immediate = a.relay ? a.relay.close() : Promise.resolve();
+      const deliveries = [...a.outboundDeliveries.values()];
+      const nativeStops = deliveries.flatMap((entry) => {
+        if (entry.sender) return [closeManagedSender(entry)];
+        if (entry.installing)
+          return [
+            entry.installing.then(() =>
+              entry.sender ? closeManagedSender(entry) : entry.done.promise,
+            ),
+          ];
+        return [];
+      });
+      // Join actual senders before closing the database they need for their
+      // original receipts. Relay retirement then ends any readiness-only jobs.
+      const stopRelay = () => a.relay?.close();
+      const immediate = nativeStops.length
+        ? Promise.all(nativeStops).then(stopRelay)
+        : stopRelay();
       const joining = (async () => {
         await immediate;
         await a.construction.promise;
         await a.relay?.close();
+        await Promise.all(deliveries.map((entry) => entry.done.promise));
         // The original relay's close is the physical worker stop. An explicit
         // route retirement would start a fresh Core write during write-gate drain.
         await a.pilot?.settled.promise;
@@ -1918,7 +2023,7 @@ export function createAtomicPlugin(host, config, options = {}) {
         const done = protectedPromise(),
           a = { service, profiles, identity, job: done.promise, pending: true,
             construction: protectedPromise(), outboundAssociations: new WeakMap(),
-            outboundInspectChecks: new WeakMap() };
+            outboundInspectChecks: new WeakMap(), outboundDeliveries: new Map() };
         managedAssembly = a; // Install BEFORE Owner/current callback reentry.
         const work = run(async () => {
           a.entered = true;
@@ -2068,39 +2173,46 @@ export function createAtomicPlugin(host, config, options = {}) {
             return packet;
           }]),
         ));
+        function waitOutboundReady(input) {
+          if (!pilotShape(input, ["proof", "source"]))
+            throw managedOutboundSourceError();
+          const { proof, source } = input;
+          const mainSource = claimManagedOutbound(service, claim, assertStore, {
+            proof,
+            source,
+          });
+          const identity = { mainSource, service: service.raw, source };
+          const pending = waitContextManagedOutboundReady({
+            service: identity.service,
+            source,
+          });
+          const ready = protectedPromise();
+          void apply(then, pending, [
+            () => {
+              try {
+                mainSource.assertCurrent(mainSource.target);
+                assertMainManagedOutboundSource(identity);
+                ready.resolve(mainSource);
+              } catch {
+                ready.reject(managedOutboundSourceError());
+              }
+            },
+            () => ready.reject(managedOutboundSourceError()),
+          ]);
+          return ready.promise;
+        }
         return Object.freeze({
           claim,
           fork,
           assertStore,
           claimOutboundSource: (input) =>
             claimManagedOutbound(service, claim, assertStore, input),
-          waitOutboundReady(input) {
-            if (!pilotShape(input, ["proof", "source"]))
-              throw managedOutboundSourceError();
-            const { proof, source } = input;
-            const mainSource = claimManagedOutbound(service, claim, assertStore, {
-              proof,
-              source,
-            });
-            const identity = { mainSource, service: service.raw, source };
-            const pending = waitContextManagedOutboundReady({
-              service: identity.service,
-              source,
-            });
-            const ready = protectedPromise();
-            void apply(then, pending, [
-              () => {
-                try {
-                  mainSource.assertCurrent(mainSource.target);
-                  assertMainManagedOutboundSource(identity);
-                  ready.resolve(mainSource);
-                } catch {
-                  ready.reject(managedOutboundSourceError());
-                }
-              },
-              () => ready.reject(managedOutboundSourceError()),
-            ]);
-            return ready.promise;
+          waitOutboundReady,
+          registerOutbound(input) {
+            if (!pilotShape(input, ["proof"])) throw managedOutboundSourceError();
+            registerManagedOutbound(
+              a, service, claim, input.proof, waitOutboundReady,
+            );
           },
         });
       },

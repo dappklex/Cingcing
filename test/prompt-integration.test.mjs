@@ -2,10 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import childProcess from "node:child_process";
+import { once } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
 import fsPromises, { readFile, realpath, writeFile } from "node:fs/promises";
 import { writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import { MessageChannel, Worker } from "node:worker_threads";
 import {
@@ -14,7 +18,13 @@ import {
   startAtomicManagedFixturePilot,
 } from "../src/main.mjs";
 import { startContextProcess } from "../src/context-process.mjs";
+import { MANAGED_OUTBOUND_READY_CHANNEL } from "../src/context-protocol.mjs";
+import {
+  MANAGED_OUTBOUND_CHANNEL,
+  OUTBOUND_LIMITS,
+} from "../src/managed-outbound-protocol.mjs";
 import { createManagedPilotProfiles } from "../src/managed-pilot-profile.mjs";
+import { acquirePluginOwner } from "../src/plugin-owner.mjs";
 import { deferred, fixture } from "./fixtures/plugin-atomic-fixture.mjs";
 import { profileRecord } from "./helpers/managed-pilot-fixture.mjs";
 
@@ -66,9 +76,13 @@ async function setup(
     executableDigest,
     mode = "worker-normal",
     historyFixture = false,
+    sdkReply,
+    onOutboundReady,
+    onOutboundReply,
+    retainedFailureFixture = false,
   } = {},
 ) {
-  const f = await fixture(t);
+  const f = await fixture(retainedFailureFixture ? undefined : t);
   const seed = await f.seed();
   await seed.transact((state) => state.projects[0].allowedChatIds.push(chatId));
   const workspace = await realpath(join(f.base, "workspace"));
@@ -80,22 +94,34 @@ async function setup(
     wsAcks = new Set(),
     authFrames = [],
     forkFrames = [],
+    sdkCalls = [],
+    clients = [],
+    closePosts = [],
     challenges = [];
-  let inputPort, child;
+  let inputPort, child, rawService;
   f.config.connectionFactory = (inputs) =>
     createIsolatedFeishuAdapter({
       ...inputs,
       sdk: {
         AppType: { SelfBuild: 0 },
         Client: class {
+          constructor() {
+            clients.push(this);
+          }
           request() {
             return Promise.resolve({ code: 0, bot: { open_id: "FAKE-BOT" } });
           }
           im = {
             message: {
-              create() {
-                f.counts.sends++;
-                throw Error("REST send outside pre-send fixture");
+              create(input) {
+                const index = f.counts.sends++;
+                sdkCalls.push({ receiver: this, input });
+                return sdkReply
+                  ? sdkReply(index)
+                  : Promise.resolve({
+                      code: 0,
+                      data: { message_id: "fixture-receipt-" + (index + 1) },
+                    });
               },
             },
           };
@@ -151,6 +177,26 @@ async function setup(
           child.emit = function (type, ...values) {
             if (
               type === "message" &&
+              values[0]?.channel === MANAGED_OUTBOUND_CHANNEL &&
+              onOutboundReply
+            ) {
+              onOutboundReply(values[0], () =>
+                Reflect.apply(emit, this, [type, ...values]),
+              );
+              return true;
+            }
+            if (
+              type === "message" &&
+              values[0]?.channel === MANAGED_OUTBOUND_READY_CHANNEL &&
+              onOutboundReady
+            ) {
+              onOutboundReady(values[0], () =>
+                Reflect.apply(emit, this, [type, ...values]),
+              );
+              return true;
+            }
+            if (
+              type === "message" &&
               values[0]?.channel === "managed-interactive-auth-v1"
             ) {
               authFrames.push(values[0].action);
@@ -167,6 +213,7 @@ async function setup(
           child.send = (frame, ...args) => {
             if (frame?.channel)
               forkFrames.push({ channel: frame.channel, action: frame.action });
+            if (frame?.action === "close") closePosts.push(frame.id);
             return send(frame, ...args);
           };
           return child;
@@ -174,7 +221,8 @@ async function setup(
       );
       syncBuiltinESMExports();
       try {
-        return await startContextProcess(args);
+        rawService = await startContextProcess(args);
+        return rawService;
       } finally {
         mock.mock.restore();
         syncBuiltinESMExports();
@@ -336,10 +384,14 @@ async function setup(
     claimed,
     original,
     service,
+    rawService,
     child,
     physicalClose,
     authFrames,
     forkFrames,
+    sdkCalls,
+    clients,
+    closePosts,
     workspace,
     approval,
     challenges,
@@ -402,113 +454,182 @@ async function setup(
   };
 }
 
-test("Main's original isolated ingress yields two same-thread canonical outboxes", async (t) => {
-  const f = await setup(t);
-  assert.equal((await f.start(f.options)).state, "enabled");
-  const first = "  first fixture body  ";
-  const second = "  second fixture body  ";
-  await f.ingress("T1", first);
-  await eventually(f.rows, (rows) => rows.length === 1, "first outbox");
-  await f.ingress("T1", first);
-  assert.equal(f.rows().length, 1);
-  await f.ingress("T2", second);
-  const rows = await eventually(
-    f.rows,
-    (value) => value.length === 2,
-    "second outbox",
-  );
-  await f.ingress("T3", "third fixture body");
-  const trace = await f.trace();
-  const turns = trace.filter((frame) => frame.method === "turn/start");
-  assert.equal(f.challenges.length, 1);
-  assert.equal(
-    trace.filter((frame) => frame.method === "account/login/start").length,
-    1,
-  );
-  assert.equal(
-    trace.filter((frame) => frame.method === "thread/start").length,
-    1,
-  );
-  const methods = trace.map((frame) => frame.method);
-  assert.ok(methods.indexOf("account/read") >= 0);
-  assert.ok(methods.indexOf("account/read") < methods.indexOf("thread/start"));
-  assert.ok(methods.indexOf("mcpServerStatus/list") >= 0);
-  assert.ok(
-    methods.indexOf("mcpServerStatus/list") < methods.indexOf("thread/start"),
-  );
-  assert.deepEqual(
-    trace
-      .filter((frame) => frame.params?.developerInstructions)
-      .map((frame) => frame.params.developerInstructions),
-    ["Read only the current authorized conversation."],
-  );
-  assert.deepEqual(
-    turns.map((frame) => frame.params.threadId),
-    ["owned-thread", "owned-thread"],
-  );
-  assert.equal(turns[1].params.input.length, 1);
-  assert.equal(JSON.stringify(turns[1]).includes(first.trim()), false);
-  const activation =
-    f.live.store.snapshot().managedRuntimeRoutes.activations[0];
-  assert.deepEqual(
-    activation.sources.map((s) => [s.sourceKey, s.state, s.dispatchId]),
-    rows.map((row) => [row.source_key, "admitted", row.dispatch]),
-  );
-  assert.equal(rows[0].session, rows[1].session);
-  assert.equal(rows[0].generation, rows[1].generation);
-  for (const key of ["dispatch", "message", "turn", "outbox", "logical_key"]) {
-    assert.ok(rows[0][key] && rows[1][key]);
-    assert.notEqual(rows[0][key], rows[1][key]);
-  }
-  for (const [i, row] of rows.entries()) {
-    const n = i + 1;
-    assert.equal(row.source_key, "T" + n);
-    assert.equal(row.provider_turn, "turn-" + n);
-    assert.equal(row.result, "answer turn-" + n);
-    const item = JSON.parse(turns[i].params.input[0].text);
-    assert.deepEqual(item, {
-      current: { messageId: row.message, seq: n, body: i ? second : first },
-      references: [],
+test(
+  "Main's original isolated ingress automatically sends two same-thread canonical outboxes",
+  { timeout: 20000 },
+  async (t) => {
+    const receipts = [deferred(), deferred()];
+    const notices = [];
+    t.after(() => {
+      for (const receipt of receipts)
+        receipt.resolve({ code: 0, data: { message_id: "fixture-cleanup" } });
     });
-    assert.deepEqual(JSON.parse(row.input_json), item);
-    const target = JSON.parse(row.target_json);
-    assert.equal(target.sourceKey, row.source_key);
-    assert.equal(target.externalChatId, chatId);
-    assert.equal(target.endpointId, "fixture-endpoint");
-    assert.equal(row.state, "pending");
-    assert.equal(row.attempt_id, null);
-    assert.equal(row.external_message_id, null);
-    assert.equal(row.receipt_id, null);
-  }
-  assert.equal(f.counts.models, 0);
-  assert.equal(f.counts.sends, 0);
-  assert.equal(
-    f.sql
-      .prepare(
-        "SELECT count(*) AS n FROM managed_deliveries WHERE state='sent'",
-      )
-      .get().n,
-    0,
-  );
-  assert.equal(
-    f.sql.prepare("SELECT count(*) AS n FROM managed_dispatches").get().n,
-    2,
-  );
-  await f.handle.close();
-  assert.deepEqual(await f.physicalClose.promise, { code: 0, signal: null });
-  const { home } = JSON.parse(
-    await readFile(join(f.workspace, ".interactive-process.json"), "utf8"),
-  );
-  await assert.rejects(readFile(join(home, "config.toml")), { code: "ENOENT" });
-  const stopped = f.sql
-    .prepare("SELECT role, exit_receipt FROM managed_processes")
-    .all();
-  assert.deepEqual(stopped.map((row) => row.role).sort(), [
-    "app-server",
-    "probe",
-  ]);
-  assert(stopped.every((row) => row.exit_receipt));
-});
+    const f = await setup(t, {
+      sdkReply(index) {
+        assert(index < receipts.length);
+        return receipts[index].promise;
+      },
+      onOutboundReady(packet, deliver) {
+        notices.push(packet.sourceKey);
+        deliver();
+        deliver(); // Same authenticated fork frame twice, still one source job.
+      },
+    });
+    assert.equal((await f.start(f.options)).state, "enabled");
+    const first = "  first fixture body  ";
+    const second = "  second fixture body  ";
+    await f.ingress("T1", first);
+    await eventually(
+      () => f.sdkCalls.length,
+      (n) => n === 1,
+      "first automatic original SDK call",
+    );
+    await f.ingress("T1", first);
+    assert.equal(f.rows().length, 1);
+    await f.ingress("T2", second);
+    await eventually(
+      () => f.sdkCalls.length,
+      (n) => n === 2,
+      "second automatic original SDK call",
+    );
+    assert.deepEqual(
+      f.rows().map((row) => row.state),
+      ["sending", "sending"],
+    );
+    receipts[1].resolve({
+      code: 0,
+      data: { message_id: "fixture-external-2" },
+    });
+    await eventually(
+      f.rows,
+      (value) => value[0]?.state === "sending" && value[1]?.state === "sent",
+      "the second receipt finishes while the first original request remains held",
+    );
+    receipts[0].resolve({
+      code: 0,
+      data: { message_id: "fixture-external-1" },
+    });
+    const rows = await eventually(
+      f.rows,
+      (value) =>
+        value.length === 2 && value.every((row) => row.state === "sent"),
+      "both exact canonical receipts",
+    );
+    await f.ingress("T3", "third fixture body");
+    const trace = await f.trace();
+    const turns = trace.filter((frame) => frame.method === "turn/start");
+    assert.equal(f.challenges.length, 1);
+    assert.equal(
+      trace.filter((frame) => frame.method === "account/login/start").length,
+      1,
+    );
+    assert.equal(
+      trace.filter((frame) => frame.method === "thread/start").length,
+      1,
+    );
+    const methods = trace.map((frame) => frame.method);
+    assert.ok(methods.indexOf("account/read") >= 0);
+    assert.ok(
+      methods.indexOf("account/read") < methods.indexOf("thread/start"),
+    );
+    assert.ok(methods.indexOf("mcpServerStatus/list") >= 0);
+    assert.ok(
+      methods.indexOf("mcpServerStatus/list") < methods.indexOf("thread/start"),
+    );
+    assert.deepEqual(
+      trace
+        .filter((frame) => frame.params?.developerInstructions)
+        .map((frame) => frame.params.developerInstructions),
+      ["Read only the current authorized conversation."],
+    );
+    assert.deepEqual(
+      turns.map((frame) => frame.params.threadId),
+      ["owned-thread", "owned-thread"],
+    );
+    assert.equal(turns[1].params.input.length, 1);
+    assert.equal(JSON.stringify(turns[1]).includes(first.trim()), false);
+    const activation =
+      f.live.store.snapshot().managedRuntimeRoutes.activations[0];
+    assert.deepEqual(
+      activation.sources.map((s) => [s.sourceKey, s.state, s.dispatchId]),
+      rows.map((row) => [row.source_key, "admitted", row.dispatch]),
+    );
+    assert.equal(rows[0].session, rows[1].session);
+    assert.equal(rows[0].generation, rows[1].generation);
+    for (const key of [
+      "dispatch",
+      "message",
+      "turn",
+      "outbox",
+      "logical_key",
+    ]) {
+      assert.ok(rows[0][key] && rows[1][key]);
+      assert.notEqual(rows[0][key], rows[1][key]);
+    }
+    for (const [i, row] of rows.entries()) {
+      const n = i + 1;
+      assert.equal(row.source_key, "T" + n);
+      assert.equal(row.provider_turn, "turn-" + n);
+      assert.equal(row.result, "answer turn-" + n);
+      const item = JSON.parse(turns[i].params.input[0].text);
+      assert.deepEqual(item, {
+        current: { messageId: row.message, seq: n, body: i ? second : first },
+        references: [],
+      });
+      assert.deepEqual(JSON.parse(row.input_json), item);
+      const target = JSON.parse(row.target_json);
+      assert.equal(target.sourceKey, row.source_key);
+      assert.equal(target.externalChatId, chatId);
+      assert.equal(target.endpointId, "fixture-endpoint");
+      assert.equal(row.state, "sent");
+      assert.ok(row.attempt_id && row.receipt_id);
+      assert.equal(row.external_message_id, "fixture-external-" + n);
+      const { receiver, input } = f.sdkCalls[i];
+      assert.equal(receiver, f.clients[0].im.message);
+      assert.equal(input.data.uuid, row.outbox);
+      assert.equal(input.data.receive_id, target.externalChatId);
+      assert.deepEqual(input.params, { receive_id_type: "chat_id" });
+      assert.deepEqual(JSON.parse(input.data.content), { text: row.result });
+    }
+    assert.equal(f.counts.models, 0);
+    assert.equal(f.counts.sends, 2);
+    assert.equal(f.clients.length, 1);
+    assert.deepEqual(notices, ["T1", "T2"]);
+    for (const action of ["prepare", "begin", "complete"])
+      assert.equal(
+        f.forkFrames.filter((frame) => frame.action === action).length,
+        2,
+      );
+    assert.equal(
+      f.sql
+        .prepare(
+          "SELECT count(*) AS n FROM managed_deliveries WHERE state='sent'",
+        )
+        .get().n,
+      2,
+    );
+    assert.equal(
+      f.sql.prepare("SELECT count(*) AS n FROM managed_dispatches").get().n,
+      2,
+    );
+    await f.handle.close();
+    assert.deepEqual(await f.physicalClose.promise, { code: 0, signal: null });
+    const { home } = JSON.parse(
+      await readFile(join(f.workspace, ".interactive-process.json"), "utf8"),
+    );
+    await assert.rejects(readFile(join(home, "config.toml")), {
+      code: "ENOENT",
+    });
+    const stopped = f.sql
+      .prepare("SELECT role, exit_receipt FROM managed_processes")
+      .all();
+    assert.deepEqual(stopped.map((row) => row.role).sort(), [
+      "app-server",
+      "probe",
+    ]);
+    assert(stopped.every((row) => row.exit_receipt));
+  },
+);
 
 const declarations = (f) =>
   f.forkFrames.filter((item) => item.action === "declare");
@@ -911,40 +1032,48 @@ async function exerciseStoredHistory(t, count) {
   await f.ingress("history-T1", firstCurrent);
   await eventually(
     () => f.historyEvidence("observe"),
-    ({ deliveries }) => deliveries.length === 1,
+    ({ deliveries }) =>
+      deliveries.length === 1 && deliveries[0].state === "sent",
     "first historical-context turn terminal",
   );
   await f.ingress("history-T2", secondCurrent);
   const ledger = await eventually(
     () => f.historyEvidence("observe"),
-    ({ deliveries }) => deliveries.length === 2,
+    ({ deliveries }) =>
+      deliveries.length === 2 &&
+      deliveries.every((row) => row.state === "sent"),
     "second historical-context turn terminal",
   );
   assert.equal(ledger.seededMessages, count);
   assert.equal(ledger.selectedMessages, count + 2);
   assert.deepEqual(ledger.dispatches, ["history-T1", "history-T2"]);
-  assert.equal(ledger.sent, 0);
+  assert.equal(ledger.sent, 2);
+  assert.ok(ledger.deliveries.every((row) => row.attemptId && row.receiptId));
+  assert.notEqual(
+    ledger.deliveries[0].receiptId,
+    ledger.deliveries[1].receiptId,
+  );
   assert.deepEqual(
-    ledger.deliveries.map(({ messageId, seq, ...receipt }) => receipt),
+    ledger.deliveries.map(({ sourceKey, providerTurn, state }) => ({
+      sourceKey,
+      providerTurn,
+      state,
+    })),
     [
       {
         sourceKey: "history-T1",
         providerTurn: "turn-1",
-        state: "pending",
-        attemptId: null,
-        receiptId: null,
+        state: "sent",
       },
       {
         sourceKey: "history-T2",
         providerTurn: "turn-2",
-        state: "pending",
-        attemptId: null,
-        receiptId: null,
+        state: "sent",
       },
     ],
   );
   assert.equal(f.counts.models, 0);
-  assert.equal(f.counts.sends, 0);
+  assert.equal(f.counts.sends, 2);
 
   const trace = await observedProviderInput(f);
   const methods = trace.map(({ frame }) => frame.method);
@@ -1127,3 +1256,257 @@ test("over-cap canonical ingress records input_limit with zero provider, canonic
   assert.equal(f.counts.sends, 0);
   assert.equal(f.counts.models, 0);
 });
+
+test(
+  "both Context close gates refuse an automatic held request and Main joins its exact late receipt",
+  { timeout: 16000 },
+  async (t) => {
+    const reply = deferred();
+    t.after(() =>
+      reply.resolve({ code: 0, data: { message_id: "fixture-cleanup" } }),
+    );
+    const f = await setup(t, { sdkReply: () => reply.promise });
+    assert.equal((await f.start(f.options)).state, "enabled");
+    await f.ingress("close-T1", "current request before stop");
+    await eventually(
+      () => f.sdkCalls.length,
+      (n) => n === 1,
+      "automatic SDK ownership",
+    );
+    assert.equal(f.rows()[0].state, "sending");
+    await assert.rejects(f.rawService.close(), {
+      code: "sender_cleanup_unconfirmed",
+    });
+    await assert.rejects(f.rawService.control("close"), {
+      code: "sender_cleanup_unconfirmed",
+    });
+    await f.original.relay.retire({
+      attachment: f.original.attachment,
+      reason: "closed",
+    });
+    const closing = f.handle.close();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(f.closePosts.length, 0);
+    assert.equal(f.child.connected, true);
+    reply.resolve({
+      code: 0,
+      data: { message_id: "fixture-receipt-after-stop" },
+    });
+    await closing;
+    assert.deepEqual(await f.physicalClose.promise, { code: 0, signal: null });
+    assert.equal(f.rows()[0].state, "sent");
+    assert.equal(f.rows()[0].external_message_id, "fixture-receipt-after-stop");
+    assert.equal(f.closePosts.length, 1);
+    assert.equal(f.counts.sends, 1);
+  },
+);
+
+test(
+  "retirement fences the original buffered readiness without a second registration",
+  { timeout: 16000 },
+  async (t) => {
+    const notice = deferred();
+    const f = await setup(t, {
+      onOutboundReady(_packet, deliver) {
+        notice.resolve(deliver);
+      },
+    });
+    assert.equal((await f.start(f.options)).state, "enabled");
+    await f.ingress("retire-T1", "accepted before original ready notice");
+    const deliver = await notice.promise;
+    assert.equal(f.rows()[0].state, "pending");
+    await f.ingress("retire-T1", "accepted before original ready notice");
+    await f.original.relay.retire({
+      attachment: f.original.attachment,
+      reason: "closed",
+    });
+    deliver();
+    deliver();
+    await f.handle.close();
+    assert.deepEqual(await f.physicalClose.promise, { code: 0, signal: null });
+    assert.equal(f.counts.sends, 0);
+    assert.equal(f.rows()[0].state, "pending");
+    assert.equal(
+      f.forkFrames.some((frame) => frame.action === "begin"),
+      false,
+    );
+    assert.equal(
+      routeRequests(f).filter((frame) => frame.action === "dispatch").length,
+      1,
+    );
+  },
+);
+
+const unknownOwnerCase =
+  "automatic unknown-source hold in its own fixture process";
+if (process.env.CINGCING_TEST_AUTOMATIC_UNKNOWN === "1") {
+  test(unknownOwnerCase, { timeout: 12000 }, async (t) => {
+    let thenCalls = 0;
+    const f = await setup(t, {
+      retainedFailureFixture: true,
+      sdkReply: () => ({
+        then() {
+          thenCalls++;
+        },
+      }),
+    });
+    try {
+      assert.equal((await f.start(f.options)).state, "enabled");
+      await f.ingress("unknown-T1", "controlled unsupported native source");
+      await eventually(
+        f.rows,
+        (rows) => rows[0]?.state === "uncertain",
+        "owned native refusal keeps the exact attempt",
+      );
+      await assert.rejects(f.handle.close(), {
+        code: "owner_cleanup_unconfirmed",
+      });
+      await assert.rejects(f.rawService.close(), {
+        code: "sender_cleanup_unconfirmed",
+      });
+      await assert.rejects(f.rawService.control("close"), {
+        code: "sender_cleanup_unconfirmed",
+      });
+      const shutdown = {
+        stopAdmission() {},
+        async drainOwnedWork() {},
+        async stopWsAndConfirm() {},
+        async persistFinalFacts() {},
+        async sealAndDrain() {},
+        assertReleaseReady() {},
+      };
+      await assert.rejects(
+        acquirePluginOwner({
+          domain: f.domain,
+          qualification: f.qualification,
+          shutdown,
+        }),
+        { code: "owner_busy" },
+      );
+      assert.equal(f.counts.sends, 1);
+      assert.equal(thenCalls, 0);
+      assert.equal(f.closePosts.length, 0);
+      assert.equal(f.child.connected, true);
+    } finally {
+      // Teardown of this deliberately retained fixture is not normal shutdown.
+      if (f.child.connected) {
+        const exited = once(f.child, "exit");
+        f.child.disconnect();
+        await exited;
+      }
+    }
+  });
+} else {
+  test(
+    "automatic unsupported SDK work retains the actual Owner and Context before teardown",
+    { timeout: 18000 },
+    async (t) => {
+      const base = await fsPromises.mkdtemp(
+        join(tmpdir(), "cingcing-automatic-unknown-test-"),
+      );
+      t.after(() => fsPromises.rm(base, { recursive: true, force: true }));
+      const executable = fileURLToPath(import.meta.url);
+      const { stdout } = await promisify(childProcess.execFile)(
+        process.execPath,
+        [
+          "--test",
+          "--test-force-exit",
+          "--test-name-pattern=^" + unknownOwnerCase + "$",
+          executable,
+        ],
+        {
+          timeout: 15000,
+          maxBuffer: 16384,
+          env: {
+            PATH: dirname(process.execPath) + ":/usr/bin:/bin",
+            TMPDIR: base,
+            CINGCING_TEST_AUTOMATIC_UNKNOWN: "1",
+          },
+        },
+      );
+      assert.match(stdout, /pass 1/);
+    },
+  );
+}
+
+test(
+  "an actual late automatic receipt ACK permits normal Main drain without a second send",
+  { timeout: 16000 },
+  async (t) => {
+    const held = deferred();
+    const f = await setup(t, {
+      onOutboundReady(_packet, deliver) {
+        t.mock.timers.enable({ apis: ["setTimeout"] });
+        deliver();
+      },
+      onOutboundReply(packet, deliver) {
+        if (packet.action === "complete") held.resolve(deliver);
+        else deliver();
+      },
+    });
+    assert.equal((await f.start(f.options)).state, "enabled");
+    await f.ingress("late-ack-T1", "current before receipt ACK deadline");
+    const deliver = await held.promise;
+    assert.equal(f.rows()[0].state, "sent");
+    t.mock.timers.tick(OUTBOUND_LIMITS.decisionMs + 1);
+    t.mock.timers.reset();
+    // The original bounded decision gets its turn before the real receipt ACK.
+    await new Promise((resolve) => setImmediate(resolve));
+    await assert.rejects(f.rawService.control("close"), {
+      code: "sender_cleanup_unconfirmed",
+    });
+    deliver();
+    await new Promise((resolve) => setImmediate(resolve));
+    await f.handle.close();
+    assert.deepEqual(await f.physicalClose.promise, { code: 0, signal: null });
+    assert.equal(f.rows()[0].external_message_id, "fixture-receipt-1");
+    assert.equal(f.counts.sends, 1);
+    assert.equal(f.closePosts.length, 1);
+  },
+);
+
+test(
+  "Main drains a started automatic send before closing a second readiness-only source",
+  { timeout: 16000 },
+  async (t) => {
+    const firstReply = deferred(),
+      secondReady = deferred();
+    t.after(() =>
+      firstReply.resolve({ code: 0, data: { message_id: "fixture-cleanup" } }),
+    );
+    const f = await setup(t, {
+      sdkReply: () => firstReply.promise,
+      onOutboundReady(packet, deliver) {
+        if (packet.sourceKey === "stop-T2") secondReady.resolve(deliver);
+        else deliver();
+      },
+    });
+    assert.equal((await f.start(f.options)).state, "enabled");
+    await f.ingress("stop-T1", "first original automatic request");
+    await eventually(
+      () => f.sdkCalls.length,
+      (n) => n === 1,
+      "first native SDK call before stop",
+    );
+    await f.ingress("stop-T2", "second accepted before stop with held notice");
+    const deliverSecond = await secondReady.promise;
+    assert.deepEqual(
+      f.rows().map((row) => row.state),
+      ["sending", "pending"],
+    );
+    const closing = f.handle.close();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(f.closePosts.length, 0);
+    firstReply.resolve({ code: 0, data: { message_id: "first-after-stop" } });
+    await closing;
+    assert.deepEqual(await f.physicalClose.promise, { code: 0, signal: null });
+    deliverSecond();
+    assert.deepEqual(
+      f.rows().map((row) => row.state),
+      ["sent", "pending"],
+    );
+    assert.equal(f.rows()[0].external_message_id, "first-after-stop");
+    assert.equal(f.counts.sends, 1);
+    assert.equal(f.closePosts.length, 1);
+  },
+);
