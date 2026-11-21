@@ -2858,6 +2858,64 @@ test("clear fences later inbound messages and removes historical context from fo
   assert.ok(!f.prompts.at(-1).text.includes("OLD_CONTEXT_MARKER"));
 });
 
+test("accepted owner reset persists its receipt and native fence beside an unknown report fault", async (t) => {
+  const f = await fixture(t, { git: false });
+  const project = f.runtime.project("p1");
+  const anchor = {
+    version: 1,
+    worktreeId: project.worktreeId,
+    workspacePath: project.workspacePath,
+    harness: project.harness,
+    providerId: "provider-before-reset",
+    providerKey: "session_id",
+    transcriptPath: join(f.dir, "fixture-transcript.jsonl"),
+  };
+  await f.store.transact((s) => {
+    s.projects[0].nativeSessions = {
+      owner: { anchor, terminalHandle: project.terminalHandle },
+    };
+  });
+  await f.runtime.incoming("p1", chatEvent("before-reset", "original message"));
+  const wake = await failReportWake(f);
+  const notices = reportNotices(f.store);
+  assert.equal(wake.status, "uncertain");
+  assert.ok(wake.reportFault);
+
+  const commands = [];
+  f.runtime.orca.command = async (target, text) => {
+    commands.push([target.terminalHandle, text]);
+    return { status: "input_accepted" };
+  };
+  assert.deepEqual(
+    await f.runtime.incoming("p1", chatEvent("reset-with-fault", "/clear")),
+    { status: "received" },
+  );
+  assert.deepEqual(commands, [[project.terminalHandle, "/clear"]]);
+
+  const store = new Store(f.store.file);
+  await store.load();
+  const saved = store.snapshot();
+  const reset = saved.deliveries.find(
+    (d) => d.source?.messageId === "reset-with-fault",
+  );
+  assert.equal(reset.status, "input_accepted");
+  assert.deepEqual(saved.projects[0].resetTargets.owner, {
+    at: f.runtime.clock(),
+    deliveryId: reset.id,
+  });
+  assert.deepEqual(saved.projects[0].nativeResetFences.owner, {
+    previousAnchor: anchor,
+  });
+  assert.equal(saved.projects[0].nativeSessions.owner, undefined);
+  assert.equal(
+    saved.deliveries.find((d) => d.source?.messageId === "before-reset")
+      .contextReset,
+    true,
+  );
+  assert.deepEqual(saved.deliveries.find((d) => d.id === wake.id), wake);
+  assert.deepEqual(reportNotices(store), notices);
+});
+
 test("child clear closes only that target native cards and native answer records target", async (t) => {
   const f = await fixture(t);
   await setChild(f);
@@ -4352,6 +4410,73 @@ test("verified terminal restoration retries only definitely unsubmitted anchored
   assert.equal(received.length, 1);
   assert.equal(received[0].p.terminalHandle, "term-restored");
   assert.match(received[0].text, /recover this original message/);
+});
+
+test("same-provider terminal recovery restores the original message beside a pinned report fault", async (t) => {
+  const f = await anchorFixture(t);
+  const original = f.runtime.project("p1");
+  f.runtime.orca.send = async () => ({
+    status: "blocked",
+    errorCode: "terminal_binding_missing",
+    error: "missing",
+  });
+  await f.runtime.agentAction("p1", { action: "policy", reportMinutes: 30 });
+  f.advance(reportInterval);
+  await f.runtime.tick();
+  const [fault] = scheduledFollowUps(f.store);
+  assert.equal(fault.status, "blocked");
+  assert.deepEqual(fault.sessionAnchor, f.anchor);
+  assert.equal(fault.errorCode, "terminal_binding_missing");
+  const acknowledgement = panelSnapshot(f.store.snapshot()).projects[0]
+    .reportFault.acknowledgement;
+  await f.runtime.incoming(
+    "p1",
+    chatEvent("ordinary-before-restore", "original business input"),
+  );
+  f.runtime.native.locate = async () => ({
+    terminalHandle: "restored-same-provider",
+    sessionAnchor: f.anchor,
+  });
+  assert.equal(await f.runtime.recoverNativeBinding(original), true);
+
+  const store = new Store(f.store.file);
+  await store.load();
+  const saved = store.snapshot();
+  assert.equal(saved.projects[0].terminalHandle, "restored-same-provider");
+  assert.equal(
+    saved.projects[0].nativeSessions.owner.terminalHandle,
+    "restored-same-provider",
+  );
+  assert.deepEqual(saved.projects[0].nativeSessions.owner.anchor, f.anchor);
+  assert.deepEqual(saved.deliveries.find((d) => d.id === fault.id), fault);
+  const ordinary = saved.deliveries.find(
+    (d) => d.source?.messageId === "ordinary-before-restore",
+  );
+  assert.equal(ordinary.status, "queued");
+  assert.equal(ordinary.target.terminalHandle, "restored-same-provider");
+  assert.equal(ordinary.restoredFrom, original.terminalHandle);
+  assert.equal(panelSnapshot(saved).projects[0].reportFault.acknowledgement, null);
+  await assert.rejects(
+    f.runtime.acknowledgeDelivery({
+      id: fault.id,
+      projectId: "p1",
+      reportFault: acknowledgement,
+    }),
+  );
+
+  const resumed = [];
+  f.runtime.orca.send = async (p, text) => {
+    resumed.push([p.terminalHandle, text]);
+    return { status: "input_accepted" };
+  };
+  await f.runtime.flush();
+  assert.equal(resumed.length, 1);
+  assert.equal(resumed[0][0], "restored-same-provider");
+  assert.match(resumed[0][1], /original business input/);
+  assert.deepEqual(
+    f.store.snapshot().deliveries.find((d) => d.id === fault.id),
+    fault,
+  );
 });
 
 test("missing or mismatched recovery proof cannot move a project binding", async (t) => {
