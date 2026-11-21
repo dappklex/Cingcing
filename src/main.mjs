@@ -11,17 +11,32 @@ import { createBridge } from "./server.mjs";
 import { Lifecycle } from "./lifecycle.mjs";
 import { NativeSessionAdapter } from "./native.mjs";
 import { panelSnapshot } from "./panel-snapshot.mjs";
-import { startContextProcess, claimContextAuthorityService,
-  claimContextManagedRouteService } from "./context-process.mjs";
-import { createManagedAuthorityRelayHook, createManagedAuthorityRelay,
-  claimManagedAuthorityAttachment, assertManagedAuthorityAttachmentStore } from "./managed-authority-relay.mjs";
+import {
+  startContextProcess,
+  claimContextAuthorityService,
+  claimContextInteractiveAuthService,
+  claimContextManagedRouteService,
+} from "./context-process.mjs";
+import {
+  createManagedAuthorityRelayHook,
+  createManagedAuthorityRelay,
+  claimManagedAuthorityAttachment,
+  claimManagedAuthorityInteractiveProfile,
+  assertManagedAuthorityAttachmentStore,
+} from "./managed-authority-relay.mjs";
+import {
+  claimManagedInteractiveAuthSource,
+  createManagedInteractiveAuthSource,
+} from "./managed-interactive-auth-source.mjs";
 import { createManagedPilotAuthority } from "./managed-pilot-authority.mjs";
 import { pilotShape, copyPilotData } from "./managed-pilot-profile.mjs";
+import { createManagedRuntimeRoute } from "./managed-runtime-route.mjs";
 import { ContextJournal } from "./context-journal.mjs";
 import { createAuthorityTracker } from "./authority-tracker.mjs";
 import { createInboxRecovery } from "./inbox-recovery.mjs";
 import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
 import {
+  claimIsolatedFeishuRestSource,
   createIsolatedFeishuAdapter,
   assertIsolatedFeishuObservationPredispatchRefusal,
 } from "./feishu-isolated.mjs";
@@ -36,9 +51,13 @@ import { createPluginWriteGate } from "./plugin-write-gate.mjs";
 import { createPluginWsRegistry } from "./plugin-ws-registry.mjs";
 import { createCredentialCompletionScope } from "./credential-completion.mjs";
 import { createCredentialJournal } from "./credential-journal.mjs";
-import { createTransportCredentials } from "./transport-credentials.mjs";
+import {
+  assertTransportCredentialLeaseLocallyCurrent,
+  createTransportCredentials,
+} from "./transport-credentials.mjs";
 import {
   attachRuntimeOwnership,
+  claimRuntimeManagedOutboundSource,
   runtimeWsAttemptIdentity,
   assertRuntimeWsAttemptCurrent,
 } from "./runtime.mjs";
@@ -98,6 +117,13 @@ function workerHealth(state, startup) {
 }
 
 const atomicManagedRuntimes = new WeakMap();
+// This checkpoint can open only the existing offline test provider. The
+// worker verifies these executable bytes before process creation.
+const managedFixtureExecutable = fileURLToPath(
+  new URL("../test/fixtures/codex-interactive-app-server.mjs", import.meta.url),
+);
+const managedFixtureDigest =
+  "38e07286112eef27efbd4880200ab34ef139f10eecaf78ef11438e0c9abdf91f";
 const mainStoreSnapshot = Store.prototype.snapshot,
   mainStoreTransact = Store.prototype.transact,
   mainStoreLoad = Store.prototype.load,
@@ -107,6 +133,10 @@ const managedCompositionError = () =>
   Object.assign(new Error("Atomic managed composition unavailable"), {
     code: "atomic_managed_unavailable",
   });
+const managedOutboundSourceError = () =>
+  Object.assign(new Error("Main outbound source unavailable"), {
+    code: "managed_outbound_source_unavailable",
+  });
 // INTERNAL exact original Main association only. No raw Store/service, route,
 // configuration selector, auth/operator permission or mutable proof is exposed.
 export function claimAtomicManagedComposition(input) {
@@ -115,6 +145,14 @@ export function claimAtomicManagedComposition(input) {
   const record = atomicManagedRuntimes.get(input.runtime);
   if (!record) throw managedCompositionError();
   return record.claim(input.store, input.service);
+}
+// INTERNAL fixture composition. Keeps the four-method Main claim unchanged.
+export function startAtomicManagedFixturePilot(input) {
+  if (!pilotShape(input, ["runtime", "store", "service", "pilot"]))
+    throw managedCompositionError();
+  const record = atomicManagedRuntimes.get(input.runtime);
+  if (!record) throw managedCompositionError();
+  return record.startFixturePilot(input.store, input.service, input.pilot);
 }
 let active;
 export default async function activate(orca) {
@@ -1177,7 +1215,9 @@ export function createAtomicPlugin(host, config, options = {}) {
     appKeys = new Map(),
     boundaryJobs = new Set(),
     unknownRuntimeSources = new Set(),
-    managedServiceFacades = new WeakMap();
+    managedServiceFacades = new WeakMap(),
+    outboundGroups = new WeakMap(),
+    outboundRequests = new AsyncLocalStorage();
   const resource = context.exit(() =>
       mutation.exit(() => new AsyncResource("cingcing-owned-ws-parent")),
     ),
@@ -1401,12 +1441,234 @@ export function createAtomicPlugin(host, config, options = {}) {
         claimContextAuthorityService(service.raw).isCurrent() !== true)
       throw managedCompositionError();
   }
+  // The original route can associate a source with this group's transport.
+  // Durable admission, delivery ownership, and rollout policy belong to its consumer.
+  function claimManagedOutbound(service, claim, assertStore, input) {
+    if (!pilotShape(input, ["proof"])) throw managedOutboundSourceError();
+    try {
+      const runtime = actualRuntime,
+        binding = claim.binding,
+        original = claimRuntimeManagedOutboundSource({
+          runtime,
+          proof: input.proof,
+          binding,
+        }),
+        group = outboundGroups.get(original.callbackCheck),
+        issuedCredentials = credentials,
+        issuedLease = group?.lease,
+        issuedOwner = owner,
+        projectId = binding.scope.projectId;
+      if (
+        !group ||
+        !issuedLease ||
+        group.attempt !== original.attempt ||
+        group.identity.projectId !== projectId ||
+        group.identity.appId !== binding.endpoint.appId ||
+        binding.endpoint.brand !== "feishu" ||
+        original.event.actorId !== binding.actorId ||
+        original.event.chatId !== binding.sourceAudience.externalChatId ||
+        original.event.chatType !== binding.sourceAudience.chatType
+      )
+        throw managedOutboundSourceError();
+      const target = Object.freeze({
+        approvalId: binding.approvalId,
+        approvalRevision: binding.approvalRevision,
+        appId: binding.endpoint.appId,
+        brand: binding.endpoint.brand,
+        externalChatId: binding.sourceAudience.externalChatId,
+        chatType: binding.sourceAudience.chatType,
+        targetId: binding.targetId,
+        bindingRevision: binding.bindingRevision,
+      });
+      const rest = claimIsolatedFeishuRestSource({
+        connection: group.outboundRawConnection,
+        use: group.outboundUse,
+        request: group.outboundUse.request,
+        receiveId: target.externalChatId,
+      });
+      const leaseInput = Object.freeze({
+        credentials: issuedCredentials,
+        lease: issuedLease,
+        owner: issuedOwner,
+        projectId,
+      });
+      let checking = false,
+        reentered = false;
+      function passive(candidate) {
+        if (
+          candidate !== target ||
+          reentered ||
+          closed ||
+          sealed ||
+          requested ||
+          fault ||
+          resourceClosed ||
+          group.retired ||
+          group.lease !== issuedLease ||
+          credentials !== issuedCredentials ||
+          owner !== issuedOwner ||
+          actualRuntime !== runtime ||
+          service !== currentManagedService ||
+          service.closed
+        )
+          throw managedOutboundSourceError();
+        gate.assertAdmission();
+        assertStore();
+        original.assertLocallyCurrent(group.outboundConnection);
+        rest.assertLocallyCurrent();
+        assertAuthorityTrackerProofCurrent({
+          tracker: authorityTracker,
+          proof: group.proof,
+          projectId,
+        });
+        assertTransportCredentialLeaseLocallyCurrent(leaseInput);
+      }
+      function assertDispatchCurrent(candidate) {
+        try {
+          passive(candidate);
+        } catch {
+          throw managedOutboundSourceError();
+        }
+      }
+      function assertCurrent(candidate) {
+        if (checking) {
+          reentered = true;
+          throw managedOutboundSourceError();
+        }
+        checking = true;
+        try {
+          passive(candidate);
+          claim.assertCurrent();
+          original.assertCurrent(); // Includes callback-bearing Credentials guard.
+          assertManagedCurrent(service);
+          passive(candidate);
+          const active = outboundRequests.getStore();
+          if (active?.restSource === rest.source && active.prepared)
+            active.checked = true;
+        } catch {
+          throw managedOutboundSourceError();
+        } finally {
+          checking = false;
+        }
+      }
+      async function prepare(candidate) {
+        const active = outboundRequests.getStore();
+        if (
+          candidate !== target ||
+          active?.restSource !== rest.source ||
+          !active.requestSeen ||
+          active.preparing
+        )
+          throw managedOutboundSourceError();
+        active.preparing = true;
+        try {
+          await issuedCredentials.withValue(issuedLease, () => {
+            assertCurrent(target);
+          });
+          passive(target);
+          active.prepared = true;
+        } catch {
+          throw managedOutboundSourceError();
+        }
+      }
+      assertCurrent(target);
+      const source = Object.freeze({
+        target,
+        assertCurrent(candidate) {
+          if (this !== source) throw managedOutboundSourceError();
+          assertCurrent(candidate);
+        },
+        assertDispatchCurrent(candidate) {
+          if (this !== source) throw managedOutboundSourceError();
+          assertDispatchCurrent(candidate);
+        },
+        prepare(candidate) {
+          if (this !== source) throw managedOutboundSourceError();
+          return prepare(candidate);
+        },
+        bind(input) {
+          if (
+            this !== source ||
+            !pilotShape(input, ["ownRequest"]) ||
+            typeof input.ownRequest !== "function" ||
+            types.isProxy(input.ownRequest)
+          )
+            throw managedOutboundSourceError();
+          const ownRequest = input.ownRequest,
+            sendText = rest.sendText;
+          const bound = Object.freeze({
+            sendText(input) {
+              if (
+                this !== bound ||
+                !pilotShape(input, ["target", "text", "uuid"]) ||
+                typeof input.text !== "string" ||
+                typeof input.uuid !== "string"
+              )
+                throw managedOutboundSourceError();
+              const { target: candidate, text, uuid } = input;
+              assertCurrent(candidate);
+              const active = {
+                group,
+                restSource: rest.source,
+                requestSeen: false,
+                preparing: false,
+                prepared: false,
+                checked: false,
+                handoff(invoke) {
+                  let used = false,
+                    knownRefusal = false;
+                  const dispatch = () => {
+                    if (used) throw managedOutboundSourceError();
+                    used = true;
+                    try {
+                      if (!active.prepared || !active.checked)
+                        throw managedOutboundSourceError();
+                      assertDispatchCurrent(target);
+                    } catch (error) {
+                      knownRefusal = true;
+                      throw error;
+                    }
+                    // Only this captured SDK invocation follows the passive check.
+                    return apply(invoke, undefined, []);
+                  };
+                  const assertPredispatchRefusal = () => {
+                    if (!knownRefusal)
+                      assertFeishuRestPredispatchRefusal({ invoke });
+                  };
+                  return apply(ownRequest, undefined, [
+                    dispatch,
+                    assertPredispatchRefusal,
+                  ]);
+                },
+              };
+              return run(
+                () => outboundRequests.run(active, () => sendText(text, uuid)),
+                { effect: true },
+              );
+            },
+          });
+          return bound;
+        },
+      });
+      return source;
+    } catch {
+      throw managedOutboundSourceError();
+    }
+  }
+  function fenceManagedPilot(pilot) {
+    if (!pilot || pilot.fenced) return;
+    pilot.fenced = true;
+    pilot.active = false;
+    if (pilot.declarationAttempted) pilot.authFork.revoke(pilot.source);
+    else pilot.auth?.close();
+  }
   function stopManagedAssembly() {
     const a = managedAssembly;
     if (!a || a.stopping) return a?.stopping;
     const done = protectedPromise();
     a.stopping = done.promise; // Single-flight before any trusted callback.
     try {
+      fenceManagedPilot(a.pilot);
       // Fence already-issued A2 entries synchronously. Construction may still
       // be returning from a trusted callback; its retained barrier joins late
       // resources without resetting a failed shutdown or losing their refs.
@@ -1415,11 +1677,99 @@ export function createAtomicPlugin(host, config, options = {}) {
         await immediate;
         await a.construction.promise;
         await a.relay?.close();
+        // The original relay's close is the physical worker stop. An explicit
+        // route retirement would start a fresh Core write during write-gate drain.
+        await a.pilot?.settled.promise;
+        await a.pilot?.route?.drain();
         await a.approvals?.close();
       })();
       void apply(then, joining, [done.resolve, done.reject]);
     } catch (e) { done.reject(e); }
     return done.promise;
+  }
+  function startManagedFixturePilot(store, facade, input) {
+    const service = managedServiceFacades.get(facade);
+    if (store !== storeFacade || !service) throw managedCompositionError();
+    const exact = () => assertManagedCurrent(service);
+    if (!pilotShape(input, [
+      "relay",
+      "attachment",
+      "startupInputs",
+      "accountPredicate",
+      "onChallenge",
+    ]))
+      throw managedCompositionError();
+    const { relay, attachment, onChallenge } = input;
+    if (typeof onChallenge !== "function" || types.isProxy(onChallenge))
+      throw managedCompositionError();
+    const startupInputs = copyPilotData(
+      input.startupInputs, "atomic_managed_unavailable",
+    );
+    const accountPredicate = copyPilotData(
+      input.accountPredicate, "atomic_managed_unavailable",
+    );
+    const a = managedAssembly;
+    if (
+      !a || a.failed || a.service !== service || a.pilot || !a.attached ||
+      a.attached.relay !== relay || a.attached.attachment !== attachment
+    )
+      throw managedCompositionError();
+    exact();
+    const original = claimManagedAuthorityInteractiveProfile({
+      relay, attachment, service: service.raw, owner, domain: config.domain,
+    });
+    exact();
+    const executable = original.profile.executableIdentity;
+    if (
+      executable.realpath !== managedFixtureExecutable ||
+      executable.sha256 !== managedFixtureDigest ||
+      original.profile.modelId !== "fixture-model-fixed" ||
+      a.pilot
+    )
+      throw managedCompositionError();
+    const settled = protectedPromise();
+    const pilot = { binding: original.attachment.binding, settled };
+    a.pilot = pilot;
+    const start = run(async () => {
+      try {
+        exact();
+        pilot.source = createManagedInteractiveAuthSource({
+          relay, attachment, service: service.raw, owner, domain: config.domain,
+          startupInputs, accountPredicate, onChallenge,
+        });
+        pilot.auth = claimManagedInteractiveAuthSource({
+          source: pilot.source, service: service.raw,
+        });
+        exact();
+        pilot.authFork = claimContextInteractiveAuthService(service.raw);
+        pilot.route = createManagedRuntimeRoute({
+          runtime: actualRuntime, relay, attachment, service: facade,
+        });
+        await pilot.route.reserve();
+        exact();
+        pilot.auth.assertCurrent();
+        exact();
+        pilot.declarationAttempted = true;
+        await pilot.authFork.declare(pilot.source);
+        exact();
+        pilot.auth.assertCurrent();
+        exact();
+        const outcome = await pilot.route.activate();
+        exact();
+        pilot.auth.assertCurrent();
+        exact();
+        if (outcome.state === "enabled") pilot.active = true;
+        else fenceManagedPilot(pilot);
+        return outcome;
+      } catch (error) {
+        fenceManagedPilot(pilot);
+        // Source creation can return after a reentrant synchronous fence.
+        pilot.auth?.close();
+        throw error;
+      }
+    });
+    void apply(then, start, [() => settled.resolve(), () => settled.resolve()]);
+    return start;
   }
   function claimManaged(store, facade) {
     const service = managedServiceFacades.get(facade);
@@ -1553,7 +1903,13 @@ export function createAtomicPlugin(host, config, options = {}) {
             return packet;
           }]),
         ));
-        return Object.freeze({ claim, fork, assertStore });
+        return Object.freeze({
+          claim,
+          fork,
+          assertStore,
+          claimOutboundSource: (input) =>
+            claimManagedOutbound(service, claim, assertStore, input),
+        });
       },
     });
     return claimed;
@@ -1640,7 +1996,10 @@ export function createAtomicPlugin(host, config, options = {}) {
         assertIdentity: assertManagedIdentity,
         transact: (fn) => receipt(() => storeTransaction(fn, assertManagedIdentity)),
       });
-      atomicManagedRuntimes.set(runtime, Object.freeze({ claim: claimManaged }));
+      atomicManagedRuntimes.set(runtime, Object.freeze({
+        claim: claimManaged,
+        startFixturePilot: startManagedFixturePilot,
+      }));
       // Registered AFTER the Tracker and Runtime generation observer. These
       // passive identities cannot re-enter Owner/Store or manufacture authority.
       try {
@@ -2155,7 +2514,20 @@ export function createAtomicPlugin(host, config, options = {}) {
             return d.promise;
           });
         },
-        request(invoke) {
+        request(invoke, restSource) {
+          if (restSource !== undefined) {
+            const active = outboundRequests.getStore();
+            if (
+              active?.restSource !== restSource ||
+              active.group !== group ||
+              active.requestSeen ||
+              typeof invoke !== "function" ||
+              types.isProxy(invoke)
+            )
+              throw managedOutboundSourceError();
+            active.requestSeen = true;
+            return active.handoff(invoke);
+          }
           const sourceCheck = context.getStore()?.dispatchCheck;
           const dispatchCurrent = () => {
             guard();
@@ -2320,6 +2692,8 @@ export function createAtomicPlugin(host, config, options = {}) {
           });
         },
       });
+      group.outboundUse = use;
+      outboundGroups.set(guard, group);
       try {
         guard();
         factoryInvoked = true;
@@ -2328,11 +2702,24 @@ export function createAtomicPlugin(host, config, options = {}) {
           runId: randomUUID(),
           generation: identity.generation,
           callbacks: {
-            onMessage: (event) =>
-              apply(callbackFns.onMessage, undefined, [
+            onMessage: (event) => {
+              const pilot = managedAssembly?.pilot;
+              // This original ingress cannot enter legacy during declaration,
+              // before Runtime can install its own managed activation fence.
+              if (
+                pilot && !pilot.active &&
+                pilot.binding.scope.projectId === identity.projectId &&
+                pilot.binding.sourceAudience.externalChatId === event?.chatId &&
+                pilot.binding.sourceAudience.chatType === (event.chatType ?? "p2p")
+              ) {
+                guard();
+                return Promise.resolve({ status: "ignored" });
+              }
+              return apply(callbackFns.onMessage, undefined, [
                 event,
                 { check: guard },
-              ]),
+              ]);
+            },
             onHealth: (health) =>
               apply(callbackFns.onHealth, undefined, [
                 health,
@@ -2353,6 +2740,7 @@ export function createAtomicPlugin(host, config, options = {}) {
         wsHost = created.wsHost;
         registry.track(wsHost);
         rawConnection = created.connection;
+        group.outboundRawConnection = rawConnection;
         const capture = (name) => {
           const d = Object.getOwnPropertyDescriptor(rawConnection, name);
           if (!d || !Object.hasOwn(d, "value") || typeof d.value !== "function")
@@ -2452,6 +2840,7 @@ export function createAtomicPlugin(host, config, options = {}) {
         });
         literal.options = Object.freeze({ appId: identity.appId });
         const connection = Object.freeze(literal);
+        group.outboundConnection = connection;
         connections.add(connection);
         try {
           guard();

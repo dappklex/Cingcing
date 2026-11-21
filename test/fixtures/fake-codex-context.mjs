@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import Ajv from "ajv";
+import { capturePromptHistoryProbes } from "./prompt-history-mcp-probes.mjs";
 const schema = JSON.parse(
   await readFile(
     new URL("codex-0.167.0-mcp-contract.json", import.meta.url),
@@ -144,6 +145,7 @@ export async function fakeContext(mode) {
       return response;
     },
     async turn({ notify, id }) {
+      await capturePromptHistoryProbes(client, id);
       const history = [];
       const makeItem = (type, itemId) => {
         if (type === "plan")
