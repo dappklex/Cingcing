@@ -168,7 +168,7 @@ if (
             content: '{"text":"synthetic"}',
           },
         };
-        if (["control-parity", "control-overload"].includes(scenario)) {
+        if (["control-parity", "control-overload", "control-pre-ready", "control-pre-ready-overload"].includes(scenario)) {
           const originalPost = parentPort.postMessage.bind(parentPort);
           parentPort.postMessage = (encoded) => {
             const frame = JSON.parse(encoded);
@@ -176,12 +176,7 @@ if (
               eventSequences.add(frame.seq);
             originalPost(encoded);
           };
-          this.state = "connected";
-          this.o.onReady();
-          parentPort.on("message", function emit(encoded) {
-            const ackFrame = JSON.parse(encoded);
-            if (ackFrame.type !== "ack" || ackFrame.payload.seq < 2) return;
-            parentPort.off("message", emit);
+          const emit = () => {
             const card = {
               event_id: "card-event-1",
               operator: { open_id: "owner" },
@@ -207,7 +202,7 @@ if (
               Atomics.store(gate, 12, JSON.stringify(ack) === "{}" ? 1 : -1);
               eventDispatcher.h["drive.notice.comment_add_v1"]?.(comment);
               eventDispatcher.h["im.message.receive_v1"](raw);
-              if (scenario === "control-overload")
+              if (scenario.endsWith("overload"))
                 for (let i = 3; i < 129; i++) {
                   if (i % 2 === 0)
                     eventDispatcher.h["card.action.trigger"]({
@@ -220,7 +215,16 @@ if (
             } catch {
               // The actual worker emitted its reserved fatal overload frame.
             }
+          };
+          if (scenario.startsWith("control-pre-ready")) emit();
+          else parentPort.on("message", function afterReady(encoded) {
+            const ackFrame = JSON.parse(encoded);
+            if (ackFrame.type !== "ack" || ackFrame.payload.seq < 2) return;
+            parentPort.off("message", afterReady);
+            emit();
           });
+          this.state = "connected";
+          this.o.onReady();
           return;
         }
         if (

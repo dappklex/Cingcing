@@ -536,7 +536,8 @@ export class Runtime {
   }
   async connectNow(id, options = {}) {
     const { signal, check: suppliedCheck } = options;
-    const managedFactory = runtimeAttempts.get(this)?.connectionProducer;
+    const attemptState = runtimeAttempts.get(this);
+    const managedFactory = attemptState?.connectionProducer;
     this.assertOpen();
     signal?.throwIfAborted();
     suppliedCheck?.();
@@ -557,7 +558,7 @@ export class Runtime {
     const previous = this.connections.get(id);
     this.connections.delete(id);
     if (previous) this.connecting.add(previous);
-    let connection;
+    let connection, slots;
     const observation = { faultEpoch: Symbol(), intent };
     const generation =
       intent?.generation ?? (p.componentHealth?.transport?.generation ?? 0) + 1;
@@ -932,13 +933,14 @@ export class Runtime {
         this.assertOpen();
         signal?.throwIfAborted();
         check?.();
-        this.connections.set(id, connection);
+        slots = this.connections;
+        slots.set(id, connection);
         this.unreadyProjects.delete(id);
       } finally {
         this.connecting.delete(connection);
       }
 
-      await change((s) => {
+      const publishedConnected = await change((s) => {
         this.assertOpen();
         signal?.throwIfAborted();
         check?.(s);
@@ -962,6 +964,7 @@ export class Runtime {
           );
         item.componentHealth.transport.state = readyState;
         item.componentHealth.transport.lastTransitionAt = this.clock();
+        const connected = readyState === "connected";
         if (
           item.status !== "active" ||
           item.introductionEstablished ||
@@ -969,7 +972,7 @@ export class Runtime {
             (m) => m.projectId === id && m.kind === "introduction",
           )
         )
-          return;
+          return connected;
         if (
           s.messages.some(
             (m) =>
@@ -979,7 +982,7 @@ export class Runtime {
           )
         ) {
           item.introductionEstablished = true;
-          return;
+          return connected;
         }
         s.messages.push({
           id: randomUUID(),
@@ -992,7 +995,34 @@ export class Runtime {
           status: "queued",
           createdAt: this.clock(),
         });
+        return connected;
       });
+      if (attemptState?.publishConnection) {
+        this.assertOpen();
+        signal?.throwIfAborted();
+        check?.();
+        const assertSlot = () => {
+          assertRuntimeIntent(this, intent);
+          const liveSlots = Object.getOwnPropertyDescriptor(this, "connections");
+          const closed = Object.getOwnPropertyDescriptor(this, "closed");
+          if (
+            closed?.value !== false || liveSlots?.value !== slots ||
+            runtimeApply(runtimeConnectionGet, slots, [id]) !== connection ||
+            this.#ingressObservations.get(connection) !== observation
+          ) throw attemptUnavailable();
+        };
+        const assertPublished = () => {
+          signal?.throwIfAborted();
+          assertSlot();
+          if (publishedConnected !== true || !intent.observed.connected)
+            throw attemptUnavailable();
+        };
+        // The real Store transaction returned its original mutation result.
+        // Signal only; the observer may itself need this Runtime.serial turn.
+        runtimeApply(attemptState.publishConnection, undefined, [
+          connection, attempt, assertPublished, assertSlot,
+        ]);
+      }
     } catch (error) {
       const attempts = runtimeAttempts.get(this);
       const failedCurrent = !intent || runtimeIntentCurrent(this, intent);
@@ -5278,6 +5308,8 @@ function observeRuntimeGenerations(state, snapshot) {
         previous?.generation === generation && previous.appId === p.appId
           ? previous
           : { appId: p.appId, generation };
+        next.connected = p.status === "active" && p.connectionStatus === "connected" &&
+          p.componentHealth?.transport?.state === "connected";
       projects.set(p.id, next);
       if (next !== previous) {
         const intent = state.intents.get(p.id);
@@ -5444,6 +5476,15 @@ export function attachRuntimeOwnership(runtime, ports) {
   }
   // Capture once. A public constructor flag, later ports mutation or a copied
   // field cannot select a no-secret descriptor or a replacement factory.
+  const publisher = Object.getOwnPropertyDescriptor(ports, "publishConnection");
+  if (publisher) {
+    if (
+      !matchedProducer || !Object.hasOwn(publisher, "value") ||
+      typeof publisher.value !== "function" || types.isProxy(publisher.value)
+    )
+      throw attemptUnavailable();
+    state.publishConnection = publisher.value;
+  }
   state.connectionProducer = matchedProducer;
   ownedRuntimes.set(runtime, ports);
   state.retireConnection = ports.retireConnection;

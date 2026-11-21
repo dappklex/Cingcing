@@ -15,6 +15,15 @@ const apply = Reflect.apply,
   mapGet = Map.prototype.get,
   monotonic = performance.now.bind(performance);
 const registryHosts = new WeakMap();
+const ingressHosts = new WeakMap();
+// INTERNAL, captured by the original owned adapter before start. Publication
+// unblocks this host's event lane only; observers still authorize their work.
+export function holdFeishuWsIngressForReadySlot(host, assertCurrent) {
+  const bind = ingressHosts.get(host);
+  if (!bind || typeof assertCurrent !== "function" || types.isProxy(assertCurrent))
+    throw error("ready_slot_unavailable");
+  return bind(assertCurrent);
+}
 // INTERNAL trusted registry constructor only. Neither an evidence JSON shape nor
 // a facade with identical methods establishes factory/physical-handle provenance.
 export function claimFeishuWsHostForRegistry(host, registryIdentity) {
@@ -229,7 +238,8 @@ function createHost(options, asyncObservers) {
     stdoutBytes = 0;
   const pending = new Map(),
     lanes = { event: null, observation: null };
-  let terminalRecord, capturedTerminate;
+  let terminalRecord, capturedTerminate, assertIngressCurrent;
+  let ingressPublished = false, startAcknowledged = false;
   const listeners = [];
   const listen = (target, name, fn) => {
     target.on(name, fn);
@@ -342,13 +352,9 @@ function createHost(options, asyncObservers) {
     else worker.postMessage(frame);
   }
   function fenceCallbacks() {
-    for (const [seq, record] of pending) {
-      clearTimeout(record.timer);
-      if (!record.entered) {
-        pending.delete(seq);
-        inFlightFrames--;
-        inFlightBytes -= record.size;
-      }
+    for (const record of pending.values()) {
+      if (record.entered) clearTimeout(record.timer);
+      else finishRecord(record);
     }
     if (terminalRecord) clearTimeout(terminalRecord.timer);
   }
@@ -427,6 +433,7 @@ function createHost(options, asyncObservers) {
           });
         }
         if (state.state === "connected") {
+          startAcknowledged = true;
           clearTimeout(startTimer);
           openingResolve?.(snapshot());
         }
@@ -437,13 +444,21 @@ function createHost(options, asyncObservers) {
       fail("callback_failed");
     }
   }
-  function invokeAsync(record, fn, value) {
-    record.entered = true;
+  function armCallbackDeadline(record) {
+    if (record.deadline !== undefined) return;
     record.deadline = monotonic() + callbackTimeoutMs;
     record.timer = setTimeout(
       clean(() => fail("callback_timeout")),
       callbackTimeoutMs,
     );
+  }
+  function invokeAsync(record, fn, value) {
+    armCallbackDeadline(record);
+    if (monotonic() >= record.deadline) {
+      fail("callback_timeout");
+      return;
+    }
+    record.entered = true;
     if (!fn) {
       completeAsync(record, undefined);
       return;
@@ -475,15 +490,20 @@ function createHost(options, asyncObservers) {
   function pump() {
     if (fenced) return;
     for (const lane of ["event", "observation"]) {
-      if (lanes[lane]) continue;
-      let record;
-      for (const r of pending.values())
-        if (!r.entered && r.lane === lane) {
-          record = r;
-          break;
-        }
+      let record = lanes[lane];
+      if (record?.entered) continue;
+      if (!record)
+        for (const r of pending.values())
+          if (!r.entered && r.lane === lane) {
+            record = r;
+            break;
+          }
       if (!record) continue;
       lanes[lane] = record;
+      if (lane === "event" && assertIngressCurrent && !ingressPublished) {
+        armCallbackDeadline(record);
+        continue;
+      }
       const f = JSON.parse(record.encoded);
       if (f.type === "health") {
         const p = f.payload;
@@ -511,6 +531,17 @@ function createHost(options, asyncObservers) {
         invokeAsync(record, options.onFault, { code: f.payload.code });
       } else {
         const observer = eventObservers[f.type];
+        if (assertIngressCurrent) {
+          try {
+            guard(assertIngressCurrent);
+          } catch {
+            // This record never entered business work. Fence its original
+            // host and discard unentered credits without an event ACK.
+            consumeNative(dispose());
+            return;
+          }
+          if (!current(record)) return;
+        }
         invokeAsync(
           record,
           f.type === "card-event"
@@ -520,6 +551,31 @@ function createHost(options, asyncObservers) {
         );
       }
     }
+  }
+  function bindIngressReady(assertCurrent) {
+    if (used || fenced || assertIngressCurrent) throw error("ready_slot_unavailable");
+    assertIngressCurrent = assertCurrent;
+    return () => {
+      if (fenced || ingressPublished)
+        throw error("ready_slot_unavailable");
+      try {
+        if (!startAcknowledged) throw error("ready_slot_unavailable");
+        guard(assertIngressCurrent);
+      } catch {
+        consumeNative(dispose());
+        throw error("ready_slot_unavailable");
+      }
+      if (fenced || ingressPublished) throw error("ready_slot_unavailable");
+      const head = lanes.event;
+      if (head && monotonic() >= head.deadline) {
+        fail("callback_timeout");
+        throw error("ready_slot_unavailable");
+      }
+      ingressPublished = true;
+      queueMicrotask(() => {
+        if (!fenced) apply(enter, undefined, [pump]);
+      });
+    };
   }
   function receiveAsync(encoded) {
     if (fenced) return;
@@ -977,6 +1033,7 @@ function createHost(options, asyncObservers) {
       };
     }
   const host = Object.freeze(methods);
+  if (asyncObservers) ingressHosts.set(host, bindIngressReady);
   registryHosts.set(host, {
     identity: null,
     claimable: () => !used && !fenced && !ownershipUnknown,

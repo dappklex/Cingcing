@@ -9,18 +9,19 @@ import { join } from "node:path";
 import { createHook } from "node:async_hooks";
 import { Worker } from "node:worker_threads";
 import * as main from "../src/main.mjs";
-import { Runtime, attachRuntimeOwnership } from "../src/runtime.mjs";
+import { Runtime, attachRuntimeOwnership, claimRuntimeManagedRoute } from "../src/runtime.mjs";
 import { acquirePluginOwner } from "../src/plugin-owner.mjs";
 import { createProject } from "../src/core.mjs";
 import { fixture, deferred } from "./fixtures/plugin-atomic-fixture.mjs";
 import { wakeFixtureWorker } from "./fixtures/isolated-feishu-ingress.mjs";
+const connectedHealthAckIndex = 8;
 const workerSource = `
 import {parentPort,workerData} from 'node:worker_threads';
 import {runFeishuWsWorker} from '${new URL("../src/feishu-ws-worker.mjs", import.meta.url).href}';
 import {createFixtureIngressCursor,fixtureWakeIndex,wakeFixtureWorker} from '${new URL("./fixtures/isolated-feishu-ingress.mjs", import.meta.url).href}';
-const gate=new Int32Array(workerData.gate), eventSeq=new Set();
-const wire={on:(...a)=>parentPort.on(...a),close:()=>parentPort.close(),postMessage(encoded){const frame=JSON.parse(encoded);if(['canonical-event','card-event','comment-event'].includes(frame.type)){eventSeq.add(frame.seq);Atomics.add(gate,6,1);}parentPort.postMessage(encoded);}};
-parentPort.on('message',encoded=>{const f=JSON.parse(encoded);if(f.type==='start')Atomics.add(gate,5,1);if(f.type==='ack'&&eventSeq.delete(f.payload.seq))Atomics.add(gate,4,1);});
+const gate=new Int32Array(workerData.gate), eventSeq=new Set(), connectedHealthSeq=new Set();
+const wire={on:(...a)=>parentPort.on(...a),close:()=>parentPort.close(),postMessage(encoded){const frame=JSON.parse(encoded);if(['canonical-event','card-event','comment-event'].includes(frame.type)){eventSeq.add(frame.seq);Atomics.add(gate,6,1);}if(frame.type==='health'&&frame.payload.state==='connected')connectedHealthSeq.add(frame.seq);parentPort.postMessage(encoded);}};
+parentPort.on('message',encoded=>{const f=JSON.parse(encoded);if(f.type==='start')Atomics.add(gate,5,1);if(f.type==='ack'){if(eventSeq.delete(f.payload.seq))Atomics.add(gate,4,1);if(connectedHealthSeq.delete(f.payload.seq))Atomics.add(gate,${connectedHealthAckIndex},1);}});
 const sdk={EventDispatcher:class{register(h){this.h=h;return this;}},Client:class{constructor(){throw Error('no worker business REST');}},WSClient:class{
 constructor(o){this.o=o;this.state='connecting';}
 getConnectionStatus(){return {state:this.state};}
@@ -210,10 +211,14 @@ export async function integrated(t, settings = {}) {
     // RED baseline only: allow the existing reviewed Task6 fixture to finish
     // safely, then assert the missing real use/pair contract in each test body.
     if (!c.use) return originalFactory(c);
-    const trace = settings.successorTrace;
-    const note = trace && c.generation !== f.configurations[0].generation
-      ? (entry) => recordSuccessor(trace, { generation: c.generation, ...entry })
-      : null;
+    const trace = c === f.configurations[0] ? settings.startupTrace : settings.successorTrace;
+    const note = trace && ((entry) => recordSuccessor(trace, {
+      generation: c.generation,
+      ...entry,
+      ...(settings.startupTrace === trace && {
+        connectedHealthAcks: Atomics.load(f.gate, connectedHealthAckIndex),
+      }),
+    }));
     const pair = main.createIsolatedFeishuAdapter({
       ...c,
       ...(note && { callbacks: traceSuccessorObservers(c.callbacks, note) }),
@@ -272,7 +277,8 @@ export async function integrated(t, settings = {}) {
                 message: {
                   message_id: "actual-input",
                   chat_id: "FAKE-CHAT",
-                  chat_type: "p2p",
+                  chat_type: settings.group ? "group" : "p2p",
+                  ...(settings.group && { mentions: [{ id: { open_id: "FAKE-BOT" } }] }),
                   message_type: settings.media ? "image" : "text",
                   content: settings.media
                     ? '{"image_key":"SYNTHETIC_NOT_DOWNLOADED"}'
@@ -558,6 +564,43 @@ if (!process.argv.includes("task5-child")) {
       assert.equal(f.counts.workers, 1);
     },
   );
+
+  test("pre-ready group IM acquires the genuine original managed source after slot publication", { timeout: 15000 }, async (t) => {
+    const startupTrace = [];
+    const f = await integrated(t, { early: true, group: true, startupTrace });
+    const identity = deferred();
+    f.controls.push(identity);
+    f.identityGate = identity;
+    await f.seedStore.transact((s) => s.projects[0].allowedChatIds.push("FAKE-CHAT"));
+    const { runtime, store, recovery } = await f.start().ready;
+    const observed = [];
+    const route = claimRuntimeManagedRoute({
+      runtime,
+      async consume(proof, projectId, event) {
+        assert.equal(projectId, "p");
+        assert.equal(store.snapshot().projects[0].connectionStatus, "connected");
+        const original = route.fence({
+          scope: { projectId, channelId: "group:FAKE-CHAT" },
+          endpoint: { appId: "FAKE-APP" },
+          sourceAudience: { externalChatId: "FAKE-CHAT" },
+        }).readSource(proof);
+        original.assertCurrent();
+        assert.deepEqual(original.event, event);
+        observed.push(original.event.messageId);
+        return { status: "received" };
+      },
+    });
+    identity.resolve({ code: 0, bot: { open_id: "FAKE-BOT" } });
+    await recovery;
+    await until(() => f.acks() === 1);
+    const frame = startupTrace.find((entry) => entry.type === "canonical-event");
+    assert.equal(frame?.generation, 1);
+    assert.equal(frame?.connectedHealthAcks, 0);
+    assert.deepEqual(observed, ["actual-input"]);
+    assert.equal(f.acks(), 1);
+    assert.equal(f.counts.models, 0);
+    assert.deepEqual(f.rest.map(([kind]) => kind), ["identity"]);
+  });
 
   test(
     "negative inherited-credential ALS control fails even after short admission returns",
@@ -1677,6 +1720,88 @@ async function seedControlCard(f, fields = {}) {
 }
 
 if (!process.argv.includes("task5-child")) {
+  test(
+    "owned card arriving before the connected health ACK resolves on its original generation",
+    { timeout: 15000 },
+    async (t) => {
+      const startupTrace = [];
+      const f = await integrated(t, {
+        early: true,
+        controlEvents: [sdkCard()],
+        restSetup: controlRest,
+        startupTrace,
+      });
+      await seedControlCard(f);
+      const live = await f.launch();
+      const { wsHost } = f.pairs[0];
+      await until(() => f.acks() === 1 || wsHost.getHealthSnapshot().faultCode !== null);
+      if (wsHost.getHealthSnapshot().faultCode) {
+        await until(() => wsHost.getDisposalEvidence().grade === "isolated_worker_terminated");
+      }
+      const state = live.store.snapshot();
+      const decisionStatus = state.decisions[0].status;
+      const runtimeSlot = live.runtime.connections.get("p")?.getConnectionSnapshot();
+      const cardFrame = startupTrace.find((entry) => entry.type === "card-event");
+      const markers = state.events.filter((event) => event.id === "p:card:control-sdk-card").length;
+      t.diagnostic(JSON.stringify({
+        startupTrace,
+        sdkCardAck: Atomics.load(f.gate, 12),
+        eventAcks: f.acks(),
+        connectedHealthAcks: Atomics.load(f.gate, connectedHealthAckIndex),
+        fault: wsHost.getHealthSnapshot().faultCode,
+        disposal: wsHost.getDisposalEvidence(),
+        decisionStatus,
+        markers,
+        runtimeSlotGeneration: runtimeSlot?.generation ?? null,
+        projectConnectionStatus: state.projects[0].connectionStatus,
+        rest: f.rest.map(([kind]) => kind),
+        syntheticAgentCalls: f.counts.models,
+      }));
+      assert.equal(f.workers.length, 1);
+      assert.equal(cardFrame?.generation, 1);
+      assert.equal(cardFrame?.connectedHealthAcks, 0);
+      assert.equal(Atomics.load(f.gate, 12), 1, "SDK card ACK was immediate");
+      assert.equal(decisionStatus, "resolved", "eligible startup card must survive until Runtime publishes its original slot");
+      assert.equal(markers, 1);
+      assert.equal(f.acks(), 1);
+      assert.equal(Atomics.load(f.gate, connectedHealthAckIndex), 1);
+      assert.equal(runtimeSlot?.generation, 1);
+      assert.equal(wsHost.getHealthSnapshot().faultCode, null);
+    },
+  );
+
+  test("pre-ready card is fenced by retirement during the original ready commit", { timeout: 15000 }, async (t) => {
+    const f = await integrated(t, { early: true, controlEvents: [sdkCard()], restSetup: controlRest });
+    await seedControlCard(f);
+    const identity = deferred();
+    f.identityGate = identity;
+    f.controls.push(identity);
+    const { runtime, store, recovery } = await f.start().ready;
+    let paused;
+    const unsubscribe = store.subscribeCommitted(() => {
+      if (paused || store.snapshot().projects[0].connectionStatus !== "connected") return;
+      paused = runtime.setStatus("p", "paused");
+      void paused.catch(() => {});
+    });
+    try {
+      identity.resolve({ code: 0, bot: { open_id: "FAKE-BOT" } });
+      await recovery;
+      assert.ok(paused, "ready commit reached the retirement barrier");
+      await paused;
+      assert.equal(Atomics.load(f.gate, 12), 1);
+      assert.equal(f.acks(), 0);
+      assert.equal(store.snapshot().decisions[0].status, "pending");
+      assert.equal(store.snapshot().events.some((e) => e.id === "p:card:control-sdk-card"), false);
+      assert.equal(f.counts.models, 0);
+      assert.deepEqual(f.rest.map(([kind]) => kind), ["identity"]);
+      await f.handle.close();
+      assert.equal(f.workers[0].threadId, -1);
+      assert.equal(f.pairs[0].wsHost.getDisposalEvidence().grade, "isolated_worker_terminated");
+    } finally {
+      unsubscribe();
+    }
+  });
+
   test(
     "owned control ingress applies original card and replies to the original document alongside IM",
     { timeout: 30000 },

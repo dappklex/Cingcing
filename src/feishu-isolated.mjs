@@ -3,11 +3,15 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { types } from "node:util";
 import { FeishuRestClient, originalFeishuPickerSdkResult } from "./feishu-rest.mjs";
-import { createFeishuWsAsyncHost } from "./feishu-ws-host.mjs";
+import {
+  createFeishuWsAsyncHost,
+  holdFeishuWsIngressForReadySlot,
+} from "./feishu-ws-host.mjs";
 const P = Promise,
   then = P.prototype.then,
   apply = Reflect.apply;
 const outboundAdapters = new WeakMap(),
+  adapterHosts = new WeakSet(),
   outboundSendText = FeishuRestClient.prototype.sendText;
 const species = Object.freeze(
   Object.defineProperty(Object.create(null), Symbol.species, { value: P }),
@@ -209,6 +213,19 @@ export function claimIsolatedPickerSdkResult(input) {
   if (!saved || saved.use !== input.use)
     throw failure("CAPABILITY_UNAVAILABLE");
   return saved.pickerResult(input.observation, input.operation);
+}
+
+// INTERNAL original Main composition only. An actual adapter connection and
+// actual host must match, as must the original notification and request ports.
+export function holdIsolatedFeishuIngress(connection, host, use, assertCurrent) {
+  const saved = outboundAdapters.get(connection);
+  if (!saved && !adapterHosts.has(host)) return;
+  if (
+    !saved || saved.host !== host ||
+    saved.request !== use.request || saved.observe !== use.observe
+  )
+    throw failure("CAPABILITY_UNAVAILABLE");
+  return holdFeishuWsIngressForReadySlot(host, assertCurrent);
 }
 
 export function createIsolatedFeishuAdapter(input) {
@@ -864,8 +881,10 @@ export function createIsolatedFeishuAdapter(input) {
     replyComment: (args) => business("replyComment", args),
   });
   outboundAdapters.set(connection, {
+    host: wsHost,
     use: suppliedUse,
     request: mainRequest,
+    observe: Object.getOwnPropertyDescriptor(suppliedUse, "observe").value,
     pickerResult(observation, operation) {
       return originalFeishuPickerSdkResult(observation, restInstallation?.receiver, operation);
     },
@@ -896,5 +915,6 @@ export function createIsolatedFeishuAdapter(input) {
       });
     },
   });
+  adapterHosts.add(wsHost);
   return Object.freeze({ connection, wsHost });
 }
