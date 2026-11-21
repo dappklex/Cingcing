@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { promisify } from "node:util";
 import { readFile, writeFile } from "node:fs/promises";
 import fsPromises from "node:fs/promises";
-import { Store } from "../src/core.mjs";
+import { Store, createProject } from "../src/core.mjs";
 import { ConversationStore } from "../src/conversation-store.mjs";
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
@@ -1440,14 +1440,8 @@ async function exerciseUnconfirmedReservation(t, fault) {
       return true;
     };
     const result = await runtime.incoming("p", f.event("restart", "/clear"));
-    if (fault === "reserve-full") {
-      // When no selected row can be written, the global fence does not by
-      // itself guard plain Runtime's direct legacy handler after restart.
-      assert.equal(legacy, 1);
-    } else {
-      assert.deepEqual(result, { status: "ignored" });
-      assert.equal(legacy, 0);
-    }
+    assert.deepEqual(result, { status: "ignored" });
+    assert.equal(legacy, 0);
   } finally {
     release.resolve();
     mock.mock.restore();
@@ -1707,6 +1701,83 @@ test("persisted managed fence is read from genuine Core state even with no consu
     f.store.snapshot = snapshot;
   }
 });
+
+for (const allBlocked of [false, true]) {
+  for (const emptyActivations of [false, true]) {
+    const scope = allBlocked ? "all projects" : "the listed project";
+    const routes = emptyActivations ? "empty activations" : "no activation metadata";
+    test(`durable authority fence blocks ${scope} with ${routes} before and after restart`, async (t) => {
+      const dir = await fsPromises.mkdtemp(join(tmpdir(), "managed-legacy-fence-"));
+      t.after(() => fsPromises.rm(dir, { recursive: true, force: true }));
+      const file = join(dir, "core.json");
+      const store = new Store(file);
+      await store.load();
+      await store.transact((s) => {
+        for (const id of ["listed", "other"]) {
+          s.projects.push(createProject({
+            id,
+            name: id,
+            workspacePath: dir,
+            worktreeId: "worktree-" + id,
+            terminalHandle: "terminal-" + id,
+            appId: "app-" + id,
+            ownerId: "human",
+          }));
+        }
+        s.managedAuthorityFence = {
+          allBlocked,
+          blockedProjectIds: allBlocked ? [] : ["listed"],
+        };
+        if (emptyActivations)
+          s.managedRuntimeRoutes = { version: 1, activations: [] };
+      });
+
+      const observe = async (activeStore, phase) => {
+        const sentTo = [];
+        const runtime = new Runtime({
+          store: activeStore,
+          orca: {
+            async send(project) {
+              sentTo.push(project.id);
+              return { status: "input_accepted" };
+            },
+          },
+        });
+        try {
+          const statuses = [];
+          for (const id of ["listed", "other"]) {
+            const result = await runtime.incoming(id, {
+              messageId: `${phase}-${id}`,
+              actorId: "human",
+              chatId: "owner-chat",
+              chatType: "p2p",
+              text: "ordinary legacy input",
+            });
+            statuses.push(result.status);
+          }
+          const receipts = activeStore.snapshot().deliveries
+            .filter((row) => row.source?.messageId?.startsWith(phase + "-"))
+            .map((row) => [row.projectId, row.status]);
+          return { statuses, sentTo, receipts };
+        } finally {
+          await runtime.close();
+        }
+      };
+      const live = await observe(store, "live");
+      const reopened = new Store(file);
+      await reopened.load();
+      const restarted = await observe(reopened, "restarted");
+      const expected = allBlocked
+        ? { statuses: ["ignored", "ignored"], sentTo: [], receipts: [] }
+        : {
+            statuses: ["ignored", "received"],
+            sentTo: ["other"],
+            receipts: [["other", "input_accepted"]],
+          };
+      assert.deepEqual({ live, restarted }, { live: expected, restarted: expected });
+    });
+  }
+}
 test("registered source snapshot cannot be rerouted by a mutable incoming wrapper to another legacy chat", async (t) => {
   const f = await setup(t);
   await f.route.activate();
