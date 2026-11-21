@@ -45,6 +45,12 @@ export function createManagedPilotProfiles(options) {
 export function createManagedCodex170PilotProfiles(options) {
   return createProfiles(options, CODEX_170_RELEASE.providerVersion);
 }
+// A separately reviewed restricted artifact must be registered at this boundary
+// before profile issuance. Caller-supplied paths, digests and version text are
+// not a registration. The stock registry is deliberately unrelated.
+export function createManagedCodexRestricted170PilotProfiles() {
+  fail('PILOT_RESTRICTED_ARTIFACT_UNQUALIFIED');
+}
 function createProfiles(options, version) {
   const code='PILOT_INVALID_PROFILE';
   if(!pilotShape(options,['records']))fail(code);
