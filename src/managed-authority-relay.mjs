@@ -227,6 +227,7 @@ export function createManagedAuthorityRelay(options) {
     domain,
   });
   const routeRetirementCompletions = new Set();
+  let routeRetirementSealed = false;
   let hook, hookState, port;
   try {
     hook = getStoreBeforeCommitHook({ store });
@@ -246,7 +247,8 @@ export function createManagedAuthorityRelay(options) {
     const physical = apply(then, port.physical, [
       async () => {
         // Context exit does not confirm a pending or failed route Core write.
-        await Promise.all(routeRetirementCompletions);
+        routeRetirementSealed = true;
+        await Promise.all([...routeRetirementCompletions]);
       },
     ]);
     retainOwnerForCompletion(owner, physical);
@@ -281,6 +283,7 @@ export function createManagedAuthorityRelay(options) {
     }
   }
   function stop() {
+    routeRetirementSealed = true;
     if (hookState.phase === "bound") hookState.phase = "broken";
     if (!stopJob) {
       try {
@@ -393,6 +396,11 @@ export function createManagedAuthorityRelay(options) {
   }
   const sameBinding = (row, binding) =>
     bindingFields.every((k) => isDeepStrictEqual(row[k], binding[k]));
+  function assertRouteRetirementAdmission() {
+    // Unexpected child loss never confirms physical cleanup. The original
+    // port still fences new retirement before its physical promise can settle.
+    if (routeRetirementSealed || !port.isCurrent()) throw changed();
+  }
   function ownRouteRetirement(operation) {
     durableRetirements.add(operation);
     routeRetirementCompletions.add(operation);
@@ -418,6 +426,7 @@ export function createManagedAuthorityRelay(options) {
   }
   function retireUnconfirmedReservation(e, original) {
     if (e.reservationEmergency) return e.reservationEmergency;
+    assertRouteRetirementAdmission();
     const { record, publication } = original;
     if (!sameBinding(record, e.binding)) throw changed();
     const owned = Promise.withResolvers();
@@ -476,6 +485,7 @@ export function createManagedAuthorityRelay(options) {
     let operation;
     const scopedStop = () => {
       if (operation) return operation;
+      assertRouteRetirementAdmission();
       const owned = Promise.withResolvers();
       operation = owned.promise;
       ownRouteRetirement(operation);
@@ -718,8 +728,9 @@ export function createManagedAuthorityRelay(options) {
       )
         throw changed();
       const e = input.attachment && proofs.get(input.attachment);
-      if (!e || closed) throw changed();
+      if (!e) throw changed();
       if (e.durableRetirement) return e.durableRetirement;
+      assertRouteRetirementAdmission();
       // Own the COMPLETE explicit operation before retirement callbacks or ACK
       // waits. The ACK alone cannot cover a Core write enqueued afterward.
       let finish, reject;
@@ -775,6 +786,7 @@ export function createManagedAuthorityRelay(options) {
     },
     close() {
       if (closing) return closing;
+      routeRetirementSealed = true;
       closed = true;
       let finish, reject;
       closing = new Promise((yes, no) => {

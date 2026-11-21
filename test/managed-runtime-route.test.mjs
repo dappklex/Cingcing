@@ -2,6 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
+import { once } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -23,7 +24,10 @@ import {
   retireManagedAuthorityUnconfirmedReservation,
 } from "../src/managed-authority-relay.mjs";
 import { AUTHORITY_CHANNEL } from "../src/context-protocol.mjs";
-import { startContextProcess } from "../src/context-process.mjs";
+import {
+  claimContextAuthorityService,
+  startContextProcess,
+} from "../src/context-process.mjs";
 import {
   createPilotFixture,
   deferred,
@@ -44,6 +48,7 @@ async function setup(
     writeGate,
     drainFailure,
     retainedScopedFailure,
+    lostContext,
     onRetire,
     onForkRequest,
   } = {},
@@ -72,14 +77,15 @@ async function setup(
     }
     if (control) await control.drain();
     sql?.close();
-    if (retainedScopedFailure) {
+    if (lostContext) await assert.rejects(relay.close());
+    else if (retainedScopedFailure) {
       await assert.rejects(relay.close());
       await assert.rejects(f.owner.close(), { code: "owner_cleanup_unconfirmed" });
     } else if (relay) await relay.close();
     else await service?.close();
     await store.drain();
     tracker?.close();
-    if (!retainedScopedFailure) await cleanup();
+    if (!retainedScopedFailure && !lostContext) await cleanup();
   });
   const store = new Store(join(f.base, "route.json"), {
     beforeCommit: createManagedAuthorityRelayHook(),
@@ -271,6 +277,7 @@ async function setup(
     attachment,
     approvals,
     service,
+    child,
     runtime,
     sql,
     route,
@@ -1175,6 +1182,121 @@ test("qualified close joins original child ACK and scoped publication without re
     status: "ignored",
   });
 });
+async function checkLateRouteClose(t, boundary) {
+  let closingWrites = 0, observeWrites = false;
+  const f = await setup(t, {
+    lostContext: boundary === "unexpected exit",
+    drainFailure: "activation_unconfirmed",
+    writeGate: {
+      runWrite(fn) {
+        if (observeWrites) closingWrites++;
+        return fn();
+      },
+    },
+  });
+  if (boundary === "unacknowledged reservation") {
+    const rename = fsPromises.rename;
+    const fault = t.mock.method(fsPromises, "rename", async (src, dst) => {
+      await rename(src, dst);
+      if (dst === f.store.file) throw Error("lost reservation publication ACK");
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(f.route.reserve(), { outcome: "outcome_unknown" });
+    } finally {
+      fault.mock.restore();
+      syncBuiltinESMExports();
+    }
+  } else await f.route.reserve();
+  const port = claimContextAuthorityService(f.service);
+  let shuttingDown;
+  if (boundary === "unexpected exit") {
+    const exited = once(f.child, "exit", { signal: AbortSignal.timeout(8000) });
+    assert.equal(f.child.kill("SIGTERM"), true);
+    assert.deepEqual(await exited, [null, "SIGTERM"]);
+    assert.equal(port.isCurrent(), false);
+  } else if (boundary === "relay shutdown before child ACK") {
+    await f.command("holdAck");
+    shuttingDown = f.relay.close();
+  } else {
+    if (boundary === "physical completion") {
+      await f.relay.retireApproval({
+        approvalId: f.record.approvalId, reason: "closed",
+      });
+      await f.service.close();
+    } else await f.relay.close();
+    await port.physical;
+  }
+  try {
+    if (shuttingDown) {
+      await f.wait((state) => state.retired === 1);
+      assert.equal(port.isCurrent(), true);
+    }
+    const disk = await readFile(f.store.file, "utf8");
+    observeWrites = true;
+    const closing = f.route.close();
+    assert.equal(f.route.close(), closing);
+    await assert.rejects(closing, { code: "activation_unconfirmed" });
+    await f.store.drain();
+    assert.equal(closingWrites, 0);
+    assert.equal(await readFile(f.store.file, "utf8"), disk);
+  } finally {
+    if (shuttingDown) {
+      await f.command("releaseAck");
+      await shuttingDown;
+    }
+  }
+}
+
+for (const boundary of [
+  "relay close", "unacknowledged reservation", "physical completion",
+  "relay shutdown before child ACK",
+]) {
+  test(`route retirement refuses first close after ${boundary}`, { timeout: 24000 },
+    (t) => checkLateRouteClose(t, boundary));
+}
+
+test("route retirement already admitted holds Owner past physical completion", { timeout: 24000 }, async (t) => {
+  const entered = deferred(), release = deferred();
+  let hold = false;
+  const f = await setup(t, {
+    writeGate: {
+      runWrite(fn) {
+        if (!hold) return fn();
+        entered.resolve();
+        return release.promise.then(fn);
+      },
+    },
+  });
+  await f.route.reserve();
+  hold = true;
+  const closing = f.route.close();
+  let ownerClose;
+  try {
+    await entered.promise;
+    const relayClose = f.relay.close();
+    await f.service.close();
+    await claimContextAuthorityService(f.service).physical;
+    let released = false;
+    ownerClose = f.owner.close().then(() => { released = true; });
+    const state = await Promise.race([
+      ownerClose.then(() => "released"),
+      new Promise((resolve) => setTimeout(() => resolve("held"), 100)),
+    ]);
+    assert.equal(state, "held");
+    assert.equal(released, false);
+    assert.equal(f.route.close(), closing);
+    release.resolve();
+    await closing;
+    await relayClose;
+    await ownerClose;
+    assert.equal(f.rows().code, "closed");
+  } finally {
+    release.resolve();
+    await ownerClose;
+  }
+});
+
 test("qualified close keeps the held original dispatch receipt after terminal publication", async (t) => {
   const f = await setup(t);
   await f.route.activate();
@@ -1342,6 +1464,8 @@ const reservationFaults = [
 ];
 if (retainedScopedFault) {
   test(scopedFaultCase, { timeout: 24000 }, async (t) => {
+    if (retainedScopedFault === "unexpected exit")
+      return checkLateRouteClose(t, retainedScopedFault);
     if (reservationFaults.includes(retainedScopedFault))
       return exerciseUnconfirmedReservation(t, retainedScopedFault);
     assert(["child-ack", "before-rename", "after-rename"].includes(retainedScopedFault));
@@ -1395,14 +1519,22 @@ if (retainedScopedFault) {
   });
 } else {
   for (const fault of [
-    "child-ack", "before-rename", "after-rename", ...reservationFaults,
+    "child-ack", "before-rename", "after-rename", ...reservationFaults, "unexpected exit",
   ]) {
-    test(`scoped stop ${fault} uncertainty keeps original Owner through emergency containment`, { timeout: 32000 }, async (t) => {
+    const name = fault === "unexpected exit"
+      ? "route retirement refuses first close after unexpected exit"
+      : `scoped stop ${fault} uncertainty keeps original Owner through emergency containment`;
+    test(name, { timeout: 32000 }, async (t) => {
       const base = await fsPromises.mkdtemp(join(tmpdir(), "scoped-stop-fault-"));
       t.after(() => fsPromises.rm(base, { recursive: true, force: true }));
       const { stdout } = await promisify(childProcess.execFile)(
         process.execPath,
-        ["--test", "--test-force-exit", "--test-name-pattern=^" + scopedFaultCase + "$", fileURLToPath(import.meta.url)],
+        [
+          "--test", "--test-force-exit",
+          ...(fault === "unexpected exit" ? ["--test-isolation=none"] : []),
+          "--test-name-pattern=^" + scopedFaultCase + "$",
+          fileURLToPath(import.meta.url),
+        ],
         {
           timeout: 28000,
           env: {
