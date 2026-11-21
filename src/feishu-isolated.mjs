@@ -2,7 +2,7 @@
 // producer qualification, activation, retry, attach, or parent-drain proof.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { types } from "node:util";
-import { FeishuRestClient } from "./feishu-rest.mjs";
+import { FeishuRestClient, originalFeishuPickerSdkResult } from "./feishu-rest.mjs";
 import { createFeishuWsAsyncHost } from "./feishu-ws-host.mjs";
 const P = Promise,
   then = P.prototype.then,
@@ -200,6 +200,15 @@ export function claimIsolatedFeishuRestSource(input) {
   )
     throw failure("CAPABILITY_UNAVAILABLE");
   return saved.capture(input.receiveId);
+}
+
+// INTERNAL settlement evidence for exactly the installed adapter and Main use.
+export function claimIsolatedPickerSdkResult(input) {
+  record(input, ["connection", "use", "observation", "operation"]);
+  const saved = outboundAdapters.get(input.connection);
+  if (!saved || saved.use !== input.use)
+    throw failure("CAPABILITY_UNAVAILABLE");
+  return saved.pickerResult(input.observation, input.operation);
 }
 
 export function createIsolatedFeishuAdapter(input) {
@@ -486,7 +495,8 @@ export function createIsolatedFeishuAdapter(input) {
     },
     onEvent: (event) => callback("message", callbacks.onMessage, event),
     ...(callbacks.onCard && {
-      onCard: (event) => callback("card", callbacks.onCard, event),
+      onCard: (event, deadline) =>
+        callback("card", (value) => callbacks.onCard(value, deadline), event),
     }),
     ...(callbacks.onComment && {
       onComment: (event) => callback("comment", callbacks.onComment, event),
@@ -856,6 +866,9 @@ export function createIsolatedFeishuAdapter(input) {
   outboundAdapters.set(connection, {
     use: suppliedUse,
     request: mainRequest,
+    pickerResult(observation, operation) {
+      return originalFeishuPickerSdkResult(observation, restInstallation?.receiver, operation);
+    },
     capture(receiveId) {
       local();
       const installation = restInstallation;

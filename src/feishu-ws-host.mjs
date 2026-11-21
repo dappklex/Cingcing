@@ -509,7 +509,16 @@ function createHost(options, asyncObservers) {
       } else if (f.type === "fault") {
         state = { ...state, faultCode: f.payload.code };
         invokeAsync(record, options.onFault, { code: f.payload.code });
-      } else invokeAsync(record, eventObservers[f.type], f.payload);
+      } else {
+        const observer = eventObservers[f.type];
+        invokeAsync(
+          record,
+          f.type === "card-event"
+            ? (event) => observer(event, record.deadline)
+            : observer,
+          f.payload,
+        );
+      }
     }
   }
   function receiveAsync(encoded) {

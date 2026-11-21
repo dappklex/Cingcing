@@ -1876,44 +1876,199 @@ if (!process.argv.includes("task5-child")) {
     },
   );
 
+  async function changingPicker(t, settings = {}) {
+    const f = await integrated(t, {
+      controlEvents: [sdkCard()],
+      ...settings,
+      restSetup(client, options, fixture) {
+        controlRest(client, options, fixture);
+        settings.restSetup?.(client, fixture);
+      },
+    });
+    const project = f.seedStore.snapshot().projects[0];
+    const target = {
+      id: "a",
+      label: "different target",
+      terminalHandle: "FAKE-DIFFERENT-TARGET",
+      workspacePath: project.workspacePath,
+      worktreeId: project.worktreeId,
+      harness: project.harness,
+    };
+    await seedControlCard(f, { kind: "target-picker", targets: [target] });
+    const live = await f.launch({
+      orca: {
+        async workspaces() { return []; },
+        async targets() { return [target]; },
+      },
+    });
+    return { f, live, target };
+  }
+
   test(
-    "owned control ingress commits a changed picker binding and fences the old generation",
+    "changed picker confirms once on the fresh generation after old physical exit",
     { timeout: 15000 },
     async (t) => {
-      const f = await integrated(t, {
-        controlEvents: [sdkCard()],
-        restSetup: controlRest,
-      });
-      const project = f.seedStore.snapshot().projects[0];
-      const target = {
-        id: "a",
-        label: "different target",
-        terminalHandle: "FAKE-DIFFERENT-TARGET",
-        workspacePath: project.workspacePath,
-        worktreeId: project.worktreeId,
-        harness: project.harness,
-      };
-      await seedControlCard(f, { kind: "target-picker", targets: [target] });
-      const live = await f.launch({
-        orca: {
-          async workspaces() {
-            return [];
-          },
-          async targets() {
-            return [target];
-          },
+      t.diagnostic("picker phase: starting original Main and Worker");
+      const { f, live, target } = await changingPicker(t, {
+        restSetup(client, fixture) {
+          const patch = client.im.message.patch;
+          client.im.message.patch = (args) => {
+            assert.equal(fixture.workers[0].threadId, -1);
+            assert.equal(fixture.workers.length, 2);
+            return patch(args);
+          };
         },
+      });
+      const generation = live.runtime.getHealthSnapshot("p").transport.generation;
+      t.diagnostic(`picker phase: original ready at generation ${generation}`);
+      t.after(() => {
+        const marker = live.store.snapshot().decisions[0]?.pickerContinuation;
+        t.diagnostic(JSON.stringify({
+          phase: "picker fixture cleanup",
+          workers: f.workers.length,
+          oldExited: f.workers[0]?.threadId === -1,
+          rest: f.rest.map(([kind]) => kind),
+          card: marker?.card ?? null,
+          notice: marker?.notice ?? null,
+        }));
       });
       f.emit();
       await until(() => f.workers[0].threadId === -1);
-      const state = live.store.snapshot();
+      t.diagnostic("picker phase: original Worker physically exited");
+      let state = live.store.snapshot();
       assert.equal(state.projects[0].chatTargets["FAKE-CHAT"], target.id);
       assert.equal(state.decisions[0].status, "resolved");
-      assert.deepEqual(
-        f.rest.map(([kind]) => kind),
-        ["identity"],
-      );
-      assert.equal(f.acks(), 0);
+      assert.equal(state.decisions[0].pickerContinuation?.eventId, "control-sdk-card");
+      t.diagnostic("picker phase: exact original marker committed");
+      await until(() => live.store.snapshot().decisions[0].pickerContinuation.notice === "sent");
+      state = live.store.snapshot();
+      const marker = state.decisions[0].pickerContinuation;
+      assert.equal(marker.card, "sent");
+      assert.equal(marker.noticeMessageId, "FAKE-SEND");
+      assert.equal(marker.bindingRevision, state.projects[0].bindingRevision);
+      assert.equal(live.runtime.getHealthSnapshot("p").transport.generation, generation + 1);
+      assert.deepEqual(f.rest.map(([kind]) => kind), ["identity", "identity", "update", "send"]);
+      const sent = f.rest.at(-1)[1];
+      assert.equal(sent.params.receive_id_type, "chat_id");
+      assert.equal(sent.data.receive_id, "FAKE-CHAT");
+      assert.equal(sent.data.uuid, marker.id);
+      assert.equal(f.counts.models, 0);
+      await f.handle.close();
+      assert.equal(f.workers[1].threadId, -1);
+    },
+  );
+
+  test(
+    "changed picker keeps the original confirmation after its REST deadline and close",
+    { timeout: 15000 },
+    async (t) => {
+      const requested = deferred(), receive = deferred();
+      const { f, live } = await changingPicker(t, {
+        restSetup(client, fixture) {
+          const patch = client.im.message.patch;
+          const send = client.im.message.create;
+          client.im.message.patch = (args) => {
+            // The fresh Worker has already connected. Leave existing startup
+            // and host deadlines untouched and advance just the REST timer.
+            t.mock.timers.enable({ apis: ["setTimeout"] });
+            return patch(args);
+          };
+          client.im.message.create = (args) => {
+            fixture.sendGate = receive;
+            const original = send(args);
+            requested.resolve();
+            return original;
+          };
+        },
+      });
+      f.controls.push(receive);
+      f.emit();
+      await requested.promise;
+      t.mock.timers.tick(20000);
+      t.mock.timers.reset();
+      await until(() => live.store.snapshot().decisions[0].pickerContinuation.notice === "uncertain");
+      let drained = false;
+      const closing = f.handle.close();
+      void closing.then(() => { drained = true; }, () => {});
+      await until(() => f.workers[1].threadId === -1);
+      assert.equal(drained, false);
+      receive.resolve({ code: 0, data: { message_id: "late-exact-picker-confirmation" } });
+      await closing;
+      const marker = live.store.snapshot().decisions[0].pickerContinuation;
+      assert.equal(marker.notice, "sent");
+      assert.equal(marker.noticeMessageId, "late-exact-picker-confirmation");
+      assert.deepEqual(f.rest.map(([kind]) => kind), ["identity", "identity", "update", "send"]);
+    },
+  );
+
+  for (const mode of ["fail", "replacement", "close", "ABA"]) {
+    test(
+      `changed picker after fresh-connect ${mode} issues no picker REST`,
+      { timeout: 15000 },
+      async (t) => {
+        const entered = deferred(), identity = deferred();
+        const { f, live } = await changingPicker(t, {
+          restSetup(client, fixture) {
+            if (fixture.sdkClients !== 2) return;
+            const request = client.request;
+            client.request = (args) => {
+              fixture.identityGate = identity;
+              const original = request(args);
+              fixture.identityGate = null;
+              entered.resolve();
+              return original;
+            };
+          },
+        });
+        f.controls.push(identity);
+        f.emit();
+        await entered.promise;
+        assert.equal(f.workers[0].threadId, -1);
+        let finish;
+        if (mode === "close") finish = f.handle.close();
+        if (mode === "replacement") {
+          finish = live.runtime.setStatus("p", "paused");
+          void finish.catch(() => {});
+        }
+        if (mode === "ABA") {
+          await live.store.transact((s) => s.projects[0].allowedChatIds.push("UNRELATED"));
+          await live.store.transact((s) => s.projects[0].allowedChatIds.pop());
+        }
+        if (mode === "fail") identity.reject(Error("synthetic successor identity failure"));
+        else identity.resolve({ code: 0, bot: { open_id: "FAKE-BOT" } });
+        if (finish) await finish;
+        else await until(() => live.runtime.project("p").connectionStatus === "error" ||
+          live.runtime.project("p").connectionStatus === "reconnecting");
+        await f.handle.close();
+        const marker = live.store.snapshot().decisions[0].pickerContinuation;
+        assert.deepEqual([marker.card, marker.notice], ["pending", "pending"]);
+        assert.deepEqual(f.rest.map(([kind]) => kind), ["identity", "identity"]);
+      },
+    );
+  }
+
+  test(
+    "changed picker refuses dispatch when the final credential callback retires its generation",
+    { timeout: 15000 },
+    async (t) => {
+      let live, paused;
+      const retired = deferred();
+      const fixture = await changingPicker(t, {
+        guardHook() {
+          if (paused || live?.store.snapshot().decisions[0].pickerContinuation?.card !== "sending")
+            return;
+          paused = live.runtime.setStatus("p", "paused");
+          void paused.catch(() => {});
+          retired.resolve();
+        },
+      });
+      live = fixture.live;
+      fixture.f.emit();
+      await retired.promise;
+      await paused;
+      await until(() => live.store.snapshot().decisions[0].pickerContinuation.card === "not_sent");
+      assert.deepEqual(fixture.f.rest.map(([kind]) => kind), ["identity", "identity"]);
+      assert.equal(live.store.snapshot().decisions[0].pickerContinuation.notice, "pending");
     },
   );
 
