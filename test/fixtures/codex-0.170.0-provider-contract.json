@@ -1,0 +1,383 @@
+{
+  "formatVersion": 1,
+  "providerVersion": "0.170.0",
+  "platform": "darwin-arm64",
+  "model": "gpt-6.1-sol",
+  "release": {
+    "tag": "rust-v0.170.0",
+    "tagObject": "72f97c309fb0f78b6f35cce455adf416e6a51571",
+    "sourceCommit": "29eb79e9866b3262a777fdf8195c1b9e63684c91",
+    "nativeBytes": 284118160,
+    "nativeSha256": "9248cfeebec9b4cc3034d5114caab10fbf426cbfa79dba410c5fa1b72762abd6",
+    "embeddedSourceMatches": 1
+  },
+  "generator": {
+    "count": 329,
+    "bytes": 3937583,
+    "manifestSha256": "68782136831639e988cf09de5dc93ef8e7fe716f00caa8bef481a98aaa61d63b",
+    "files": [
+      {
+        "path": "v1/InitializeResponse.json",
+        "bytes": 1286,
+        "sha256": "62ad689c2cb6379913c1d72749cfd8de5089d35760214123518eb92eef11acc9"
+      },
+      {
+        "path": "v2/LoginAccountParams.json",
+        "bytes": 4353,
+        "sha256": "48fb9bea54d7e0890052653ac06737efb3200ba2261515b2c4014027f36bea3d"
+      },
+      {
+        "path": "v2/LoginAccountResponse.json",
+        "bytes": 2521,
+        "sha256": "72e6d77f49bc5809c3af50f183e2a0862dd8f7836816d4796ff69bb13eae0e89"
+      },
+      {
+        "path": "v2/GetAccountResponse.json",
+        "bytes": 3988,
+        "sha256": "588bac1dacbcf8d0676f2c31d9d5750e8baaee5c3062ef820ae4e6ee68687418"
+      },
+      {
+        "path": "v2/AccountLoginCompletedNotification.json",
+        "bytes": 720,
+        "sha256": "d81e8821fd5a4a9ad118dfc3506ea156d32dcb18da388b336501bbc6a5ccb4a6"
+      },
+      {
+        "path": "v2/AccountUpdatedNotification.json",
+        "bytes": 2798,
+        "sha256": "963599d45751f44b79b668d521fc8e2f1a4a7201fc1f7411a36b391bc941f941"
+      },
+      {
+        "path": "v2/CancelLoginAccountResponse.json",
+        "bytes": 404,
+        "sha256": "06bc17624df01600fdc399d3c0f222f875c010d2d952c1d1191cb84de9b59014"
+      },
+      {
+        "path": "v2/ConfigReadResponse.json",
+        "bytes": 28995,
+        "sha256": "3bda115e4295fed371c9acb98685d105a358e5cf92225c2d34dd2ef774436cc2"
+      },
+      {
+        "path": "v2/ConfigRequirementsReadResponse.json",
+        "bytes": 33406,
+        "sha256": "581d6eca7bb0110e234445279dd1ccc6b12721b43a87cff3db469ccec04f74e9"
+      },
+      {
+        "path": "v2/ListMcpServerStatusParams.json",
+        "bytes": 1223,
+        "sha256": "30b978c6502b37c9f0002aeba241f41c91d4c6adf0f92d89242b62ffde415a2d"
+      },
+      {
+        "path": "v2/ListMcpServerStatusResponse.json",
+        "bytes": 6444,
+        "sha256": "c5a6c05092a9b1fa90c7cb3a319685a769a67c16e19048e8bbab5007b358be74"
+      },
+      {
+        "path": "v2/ThreadStartParams.json",
+        "bytes": 10358,
+        "sha256": "e9c6d3cc18d049bfbc0249add3808fb8e5a27e1a0b5a423767aafbc3859a9428"
+      },
+      {
+        "path": "v2/ThreadStartResponse.json",
+        "bytes": 88594,
+        "sha256": "efe4f9f8f4c017144fbacaa72e37c27389bc9e37d2d4875cba39b76dc8d532be"
+      },
+      {
+        "path": "v2/TurnStartParams.json",
+        "bytes": 24738,
+        "sha256": "7306e8a95152f1071b0fb8bcc22da20a798ae34c1c57b6d26dfafc2c2b47ee9e"
+      },
+      {
+        "path": "v2/TurnCompletedNotification.json",
+        "bytes": 67467,
+        "sha256": "1b7424e28723a1324f325c99dbfdf949a50e005cc5f90b813a21f5bbdaadae5b"
+      },
+      {
+        "path": "v2/ItemCompletedNotification.json",
+        "bytes": 58007,
+        "sha256": "4fa5c896b9d54f951bb66bda38b9738dc622b502d1324f612d4bb69de81b8ce9"
+      },
+      {
+        "path": "codex_app_server_protocol.schemas.json",
+        "bytes": 779009,
+        "sha256": "ca6123bc03238217a62a32c745b45e267fdb26825a80ce6849e893fcbe6628b8"
+      },
+      {
+        "path": "codex_app_server_protocol.v2.schemas.json",
+        "bytes": 672841,
+        "sha256": "4ff1f902e0e4a7a6f343128b98cd38706094ca339e66010878584908c058a4a3"
+      }
+    ]
+  },
+  "schemas": {
+    "deviceStart": {
+      "properties": {
+        "type": {
+          "enum": ["chatgptDeviceCode"],
+          "title": "ChatgptDeviceCodev2::LoginAccountParamsType",
+          "type": "string"
+        }
+      },
+      "required": ["type"],
+      "title": "ChatgptDeviceCodev2::LoginAccountParams",
+      "type": "object"
+    },
+    "deviceResult": {
+      "properties": {
+        "loginId": {
+          "type": "string"
+        },
+        "type": {
+          "enum": ["chatgptDeviceCode"],
+          "title": "ChatgptDeviceCodev2::LoginAccountResponseType",
+          "type": "string"
+        },
+        "userCode": {
+          "type": "string"
+        },
+        "verificationUrl": {
+          "type": "string"
+        }
+      },
+      "required": ["loginId", "type", "userCode", "verificationUrl"],
+      "title": "ChatgptDeviceCodev2::LoginAccountResponse",
+      "type": "object"
+    },
+    "account": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "definitions": {
+        "Account": {
+          "oneOf": [
+            {
+              "properties": {
+                "type": {
+                  "enum": ["apiKey"],
+                  "title": "ApiKeyAccountType",
+                  "type": "string"
+                }
+              },
+              "required": ["type"],
+              "title": "ApiKeyAccount",
+              "type": "object"
+            },
+            {
+              "properties": {
+                "email": {
+                  "type": ["string", "null"]
+                },
+                "planType": {
+                  "$ref": "#/definitions/PlanType"
+                },
+                "type": {
+                  "enum": ["chatgpt"],
+                  "title": "ChatgptAccountType",
+                  "type": "string"
+                },
+                "workspaceName": {
+                  "type": ["string", "null"]
+                }
+              },
+              "required": ["email", "planType", "type"],
+              "title": "ChatgptAccount",
+              "type": "object"
+            },
+            {
+              "properties": {
+                "type": {
+                  "enum": ["amazonBedrock"],
+                  "title": "AmazonBedrockAccountType",
+                  "type": "string"
+                },
+                "usesCodexManagedCredentials": {
+                  "default": false,
+                  "type": "boolean"
+                }
+              },
+              "required": ["type"],
+              "title": "AmazonBedrockAccount",
+              "type": "object"
+            },
+            {
+              "properties": {
+                "type": {
+                  "enum": ["gcp"],
+                  "title": "GcpAccountType",
+                  "type": "string"
+                }
+              },
+              "required": ["type"],
+              "title": "GcpAccount",
+              "type": "object"
+            }
+          ]
+        },
+        "AccountRoutingOverride": {
+          "enum": ["NO_CONSTRAINT", "us", "us_cr"],
+          "type": "string"
+        },
+        "PlanType": {
+          "enum": [
+            "free",
+            "go",
+            "plus",
+            "pro",
+            "prolite",
+            "promax",
+            "team",
+            "self_serve_business_prolite",
+            "self_serve_business_usage_based",
+            "business",
+            "ent26",
+            "enterprise_cbp_automation",
+            "enterprise_cbp_usage_based",
+            "enterprise",
+            "edu",
+            "edu_plus",
+            "edu_pro",
+            "sci",
+            "sci_plus",
+            "unknown"
+          ],
+          "type": "string"
+        },
+        "WorkspaceRouting": {
+          "properties": {
+            "accountRoutingOverride": {
+              "$ref": "#/definitions/AccountRoutingOverride"
+            },
+            "backendOrigin": {
+              "type": "string"
+            },
+            "chatgptAccountId": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "accountRoutingOverride",
+            "backendOrigin",
+            "chatgptAccountId"
+          ],
+          "type": "object"
+        }
+      },
+      "properties": {
+        "account": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Account"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "requiresOpenaiAuth": {
+          "type": "boolean"
+        },
+        "userId": {
+          "default": null,
+          "type": ["string", "null"]
+        }
+      },
+      "required": ["requiresOpenaiAuth"],
+      "title": "GetAccountResponse",
+      "type": "object"
+    },
+    "loginCompleted": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "definitions": {
+        "DesktopOnboardingEntrypoint": {
+          "enum": ["life_sciences"],
+          "type": "string"
+        }
+      },
+      "properties": {
+        "error": {
+          "type": ["string", "null"]
+        },
+        "loginId": {
+          "type": ["string", "null"]
+        },
+        "onboardingEntrypoint": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/DesktopOnboardingEntrypoint"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "success": {
+          "type": "boolean"
+        }
+      },
+      "required": ["success"],
+      "title": "AccountLoginCompletedNotification",
+      "type": "object"
+    }
+  },
+  "fieldProjections": {
+    "ItemCompletedNotification": {
+      "properties": [
+        "completedAtMs",
+        "contentTokenCount",
+        "item",
+        "threadId",
+        "turnId"
+      ],
+      "required": ["completedAtMs", "item", "threadId", "turnId"]
+    },
+    "ListMcpServerStatusParams": {
+      "properties": ["cursor", "detail", "limit", "serverName", "threadId"],
+      "required": []
+    },
+    "TurnStartParams": {
+      "properties": [
+        "approvalPolicy",
+        "approvalsReviewer",
+        "clientUserMessageId",
+        "cwd",
+        "disabledPluginIds",
+        "effort",
+        "input",
+        "model",
+        "outputSchema",
+        "parentTurnId",
+        "personality",
+        "rootTurnId",
+        "sandboxPolicy",
+        "serviceTier",
+        "serviceTierForTurn",
+        "summary",
+        "threadId",
+        "toolOutput",
+        "turnTrigger"
+      ],
+      "required": ["input", "threadId"]
+    },
+    "ThreadStartResponse": {
+      "properties": [
+        "approvalPolicy",
+        "approvalsReviewer",
+        "cwd",
+        "disabledPluginIds",
+        "instructionSources",
+        "model",
+        "modelProvider",
+        "reasoningEffort",
+        "sandbox",
+        "serviceTier",
+        "thread"
+      ],
+      "required": [
+        "approvalPolicy",
+        "approvalsReviewer",
+        "cwd",
+        "model",
+        "modelProvider",
+        "sandbox",
+        "thread"
+      ]
+    }
+  }
+}
