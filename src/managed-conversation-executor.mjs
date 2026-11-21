@@ -3,7 +3,8 @@ import { randomUUID } from "node:crypto";
 import { types, isDeepStrictEqual } from "node:util";
 import { ConversationStore } from "./conversation-store.mjs";
 import { ManagedOutboundStore } from "./managed-outbound-store.mjs";
-import { pilotId, pilotShape } from "./managed-pilot-profile.mjs";
+import { pilotShape } from "./managed-pilot-profile.mjs";
+import { validManagedRouteSourceKey } from "./context-protocol.mjs";
 
 const pilotControllers = new WeakMap();
 const outboundControllers = new WeakMap();
@@ -16,7 +17,7 @@ const readCanonicalOutbound = ManagedOutboundStore.prototype.readStatus;
 export function claimManagedPilotOutboundSource(input) {
   if (
     !pilotShape(input, ["controller", "association", "sourceKey"]) ||
-    !pilotId(input.sourceKey)
+    !validManagedRouteSourceKey(input.sourceKey)
   )
     throw error("activation_unconfirmed");
   const port = outboundControllers.get(input.controller);
