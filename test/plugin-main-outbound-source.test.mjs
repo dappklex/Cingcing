@@ -1,17 +1,24 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
-import { realpath } from "node:fs/promises";
+import { writeFileSync } from "node:fs";
+import { readFile, realpath, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import {
+  claimContextInteractiveAuthService,
+  claimContextManagedOutboundBridge,
   claimContextManagedOutboundSource,
   claimContextManagedRouteService,
   startContextProcess,
 } from "../src/context-process.mjs";
-import { MANAGED_ROUTE_CHANNEL } from "../src/context-protocol.mjs";
+import {
+  MANAGED_OUTBOUND_READY_CHANNEL,
+  MANAGED_ROUTE_CHANNEL,
+} from "../src/context-protocol.mjs";
 import { parseFeishuInbound } from "../src/feishu-inbound.mjs";
 import { claimIsolatedFeishuRestSource } from "../src/feishu-isolated.mjs";
 import {
@@ -20,6 +27,10 @@ import {
 } from "../src/main.mjs";
 import * as main from "../src/main.mjs";
 import { createManagedPilotProfiles } from "../src/managed-pilot-profile.mjs";
+import {
+  createManagedInteractiveAuthSource,
+  claimManagedInteractiveAuthSource,
+} from "../src/managed-interactive-auth-source.mjs";
 import { claimRuntimeManagedRoute } from "../src/runtime.mjs";
 import { fixture } from "./fixtures/plugin-atomic-fixture.mjs";
 import { until } from "./fixtures/isolated-feishu-adapter.mjs";
@@ -40,13 +51,19 @@ const raw = (chat = chatId) => ({
   },
 });
 
-async function setup(t, { forkFixture = false } = {}) {
+async function setup(t, { forkFixture = false, readyFixture = false } = {}) {
   let onSdkRead = () => {};
   const sdkCalls = [],
     gates = [],
     callbacks = [],
     adapters = [];
   const f = await fixture(t);
+  let owner;
+  const issue = f.config.issueBootstrapProof;
+  f.config.issueBootstrapProof = (original) => {
+    owner = original;
+    return issue(original);
+  };
   f.config.connectionFactory = (config) => {
     callbacks.push(config.callbacks);
     const gate = new Int32Array(new SharedArrayBuffer(64));
@@ -94,21 +111,23 @@ async function setup(t, { forkFixture = false } = {}) {
   );
   let rawService, holdAction, held;
   const live = await f.start(
-    forkFixture
+    forkFixture || readyFixture
       ? {
           async contextFactory(args) {
             const fork = childProcess.fork;
             const mock = t.mock.method(
               childProcess,
               "fork",
-              (_path, argv, opts) => {
+              (path, argv, opts) => {
                 const child = fork(
-                  fileURLToPath(
-                    new URL(
-                      "./fixtures/managed-authority-child.mjs",
-                      import.meta.url,
-                    ),
-                  ),
+                  readyFixture
+                    ? path
+                    : fileURLToPath(
+                        new URL(
+                          "./fixtures/managed-authority-child.mjs",
+                          import.meta.url,
+                        ),
+                      ),
                   argv,
                   opts,
                 );
@@ -117,8 +136,10 @@ async function setup(t, { forkFixture = false } = {}) {
                   const [packet] = values;
                   if (
                     name === "message" &&
-                    packet?.channel === MANAGED_ROUTE_CHANNEL &&
-                    packet.action === holdAction
+                    ((packet?.channel === MANAGED_ROUTE_CHANNEL &&
+                      packet.action === holdAction) ||
+                      (packet?.channel === MANAGED_OUTBOUND_READY_CHANNEL &&
+                        holdAction === "ready"))
                   ) {
                     holdAction = undefined;
                     held = () => Reflect.apply(emit, this, [name, ...values]);
@@ -191,12 +212,60 @@ async function setup(t, { forkFixture = false } = {}) {
     store,
     service,
   });
+  const executable = fileURLToPath(
+    new URL("./fixtures/codex-interactive-app-server.mjs", import.meta.url),
+  );
+  const profile = readyFixture
+    ? profileRecord({
+        executableIdentity: {
+          realpath: executable,
+          sha256: createHash("sha256")
+            .update(await readFile(executable))
+            .digest("hex"),
+        },
+      })
+    : profileRecord();
   const attachment = await composition.attachAuthority({
-    profiles: createManagedPilotProfiles({ records: [profileRecord()] }),
+    profiles: createManagedPilotProfiles({ records: [profile] }),
     approvedRecords: [approval],
     approvalId: approval.approvalId,
     authorizationVersion: 1,
   });
+  if (readyFixture) {
+    const workspace = approval.workspaceRealpath;
+    await writeFile(
+      join(workspace, ".interactive-mode.json"),
+      JSON.stringify({ mode: "worker-normal" }),
+    );
+    const source = createManagedInteractiveAuthSource({
+      ...attachment,
+      service: rawService,
+      owner,
+      domain: f.domain,
+      startupInputs: {
+        sourceCommit: "086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a",
+        stableAdministratorInputs: true,
+        independentConfigServer: "absent",
+      },
+      accountPredicate: {
+        email: "fixture@example.invalid",
+        planType: "plus",
+        workspaceName: "fixture-workspace",
+      },
+      onChallenge() {
+        writeFileSync(
+          join(workspace, ".interactive-user-verified"),
+          "synthetic user completion",
+        );
+      },
+    });
+    const auth = claimManagedInteractiveAuthSource({
+      source,
+      service: rawService,
+    });
+    t.after(() => auth.close());
+    await claimContextInteractiveAuthService(rawService).declare(source);
+  }
   const routeInput = { ...attachment };
   const route = composition.claimRoute(routeInput);
   let proof, observation;
@@ -269,7 +338,7 @@ async function enroll(f, fork = f.route.fork, activationId = "main-source") {
 function dispatch(
   f,
   association,
-  { fork = f.route.fork, check = () => {} } = {},
+  { fork = f.route.fork, check = () => {}, proof = f.original } = {},
 ) {
   const event = f.observation();
   const packet = fork.dispatchPilot(
@@ -280,7 +349,7 @@ function dispatch(
       references: [],
     },
     check,
-    f.original,
+    proof,
   );
   const source = claimContextManagedOutboundSource({
     service: f.rawService,
@@ -289,6 +358,42 @@ function dispatch(
   });
   return { packet, source };
 }
+
+test("Main delivers one genuine ready source and rechecks transport retirement at wake", async (t) => {
+  const f = await setup(t, { readyFixture: true });
+  const { association } = await enroll(f);
+  f.hold("ready");
+  const first = dispatch(f, association);
+  await first.packet.decision;
+  const input = { proof: f.original, source: first.source };
+  const ready = f.route.waitOutboundReady(input);
+  assert.throws(() => f.route.waitOutboundReady(input), {
+    code: "activation_unconfirmed",
+  });
+  await f.waitHeld();
+  f.release();
+  const mainSource = await ready;
+  assert.strictEqual(mainSource, f.route.claimOutboundSource(input));
+  assert.throws(() => f.route.waitOutboundReady(input), {
+    code: "activation_unconfirmed",
+  });
+  const bridge = claimContextManagedOutboundBridge({
+    service: f.rawService,
+    source: first.source,
+  });
+  assert.equal((await bridge.prepare().decision).state, "prepared");
+
+  const proof = await f.observe();
+  f.hold("ready");
+  const second = dispatch(f, association, { proof });
+  await second.packet.decision;
+  const retired = f.route.waitOutboundReady({ proof, source: second.source });
+  await f.waitHeld();
+  await f.live.runtime.secrets.set("app:p", "FAKE-APP-SECRET");
+  f.release();
+  await assert.rejects(retired, unavailable);
+  assert.equal(f.sdkCalls.length, 0);
+});
 
 test("Main brands the exact original fork source and independently projects the enrolled target", async (t) => {
   const f = await setup(t, { forkFixture: true });

@@ -132,29 +132,181 @@ test("periodic checks explicitly require a report only when the report interval 
   assert.match(f.prompts.at(-1).text, /尚未到汇报时间/);
   assert.match(f.prompts.at(-1).text, /"reportDue":false/);
 });
-test("report timer is independent and follows actual message send time without one-hour drift", async (t) => {
-  const f = await fixture(t),
-    now = f.runtime.clock();
+const reportInterval = 30 * 60000;
+const scheduledFollowUps = (store) =>
+  store.snapshot().deliveries.filter((delivery) => delivery.kind === "followup");
+
+async function reopenReportRuntime(t, f) {
+  await f.runtime.close();
+  const store = new Store(f.store.file);
+  await store.load();
+  const runtime = new Runtime({ ...f.runtime, store });
+  t.after(() => runtime.close());
+  await runtime.recover();
+  return { store, runtime };
+}
+
+test("ordinary owner replies and status alerts do not move the fixed 30-minute reporting cadence", async (t) => {
+  const f = await nativeFaultFixture(t);
+  const now = f.runtime.clock();
   await f.runtime.agentAction("p1", {
     action: "policy",
     checkMinutes: 120,
-    reportMinutes: 60,
+    reportMinutes: 30,
+    remindMinutes: 180,
   });
-  assert.equal(f.runtime.project("p1").nextReportAt, now + 3600000);
   f.advance(5000);
+  await f.runtime.syncNative();
+  assert.equal(f.store.snapshot().messages.at(-1).kind, "native-alert");
+  assert.equal(f.store.snapshot().messages.at(-1).status, "sent");
+  assert.equal(f.runtime.project("p1").nextReportAt, now + reportInterval);
   const m = await f.runtime.agentAction("p1", {
     action: "send",
-    text: "fresh progress",
-    urgency: "normal",
+    replyTo: f.origin.id,
+    text: "ordinary reply",
   });
   assert.equal(m.status, "sent");
-  assert.equal(f.runtime.project("p1").nextReportAt, now + 5000 + 3600000);
-  f.advance(3600000);
+  assert.equal(f.runtime.project("p1").nextReportAt, now + reportInterval);
+  f.advance(reportInterval);
   await f.runtime.tick();
   assert.match(f.prompts.at(-1).text, /"reportDue":true/);
+  assert.match(f.prompts.at(-1).text, /"remindMs":10800000/);
   assert.equal(f.runtime.project("p1").nextCheckAt, now + 7200000);
-  assert.equal(f.runtime.project("p1").nextReportAt, now + 5000 + 7200000);
+  assert.equal(f.runtime.project("p1").nextReportAt, now + 2 * reportInterval);
+  assert.equal(f.sent.length, 2);
 });
+
+test("explicit report deadlines remain due behind unresolved business deliveries", async (t) => {
+  for (const status of ["queued", "sending", "uncertain", "blocked"]) {
+    await t.test(status, async (t) => {
+      const f = await fixture(t, { git: false });
+      const { nextReportAt } = await f.runtime.agentAction("p1", {
+        action: "policy", reportMinutes: 30, checkMinutes: 30,
+      });
+      f.advance(reportInterval);
+      // A not-ready project also prevents the queued control from being sent.
+      if (status === "queued") f.runtime.unreadyProjects.add("p1");
+      await f.store.transact((s) => s.deliveries.push({
+        id: "business", projectId: "p1", kind: "message", status, text: "original",
+      }));
+      const before = f.prompts.length;
+      await Promise.all([f.runtime.tick(), f.runtime.tick()]);
+      assert.equal(f.runtime.project("p1").nextReportAt, nextReportAt);
+      assert.equal(f.runtime.project("p1").nextCheckAt, nextReportAt + reportInterval);
+      assert.equal(scheduledFollowUps(f.store).length, 0);
+      assert.equal(f.prompts.length, before);
+      assert.equal(f.store.snapshot().deliveries.find((d) => d.id === "business").status, status);
+      await f.store.transact((s) => {
+        s.deliveries.find((d) => d.id === "business").status = "acknowledged";
+      });
+      f.runtime.unreadyProjects.delete("p1");
+      await f.runtime.tick();
+      assert.equal(f.prompts.length, before + 1);
+      assert.match(f.prompts.at(-1).text, /"reportDue":true/);
+      assert.equal(f.runtime.project("p1").nextReportAt, nextReportAt + reportInterval);
+    });
+  }
+});
+
+test("old uncertain or blocked check follow-ups do not suppress an explicit report wakeup", async (t) => {
+  const f = await fixture(t, { git: false });
+  const { nextReportAt } = await f.runtime.agentAction("p1", {
+    action: "policy", reportMinutes: 30, checkMinutes: 120,
+  });
+  const old = ["uncertain", "blocked"].map((status) => ({
+    id: status, projectId: "p1", kind: "followup", status, text: "old wakeup",
+  }));
+  await f.store.transact((s) => s.deliveries.push(...old));
+  const before = f.prompts.length;
+  f.advance(reportInterval);
+  await Promise.all([f.runtime.tick(), f.runtime.tick()]);
+  assert.deepEqual(scheduledFollowUps(f.store).slice(0, 2), old);
+  assert.equal(f.prompts.length, before + 1);
+  assert.match(f.prompts.at(-1).text, /"reportDue":true/);
+  assert.equal(f.runtime.project("p1").nextReportAt, nextReportAt + reportInterval);
+  assert.equal(f.sent.length, 0);
+});
+
+test("one queued report wakeup survives restart and snooze, coalescing missed slots", async (t) => {
+  const f = await fixture(t, { git: false });
+  const { nextReportAt } = await f.runtime.agentAction("p1", {
+    action: "policy", reportMinutes: 30, checkMinutes: 120, remindMinutes: 180,
+  });
+  f.runtime.unreadyProjects.add("p1");
+  const before = f.prompts.length;
+  f.advance(reportInterval);
+  await Promise.all([f.runtime.tick(), f.runtime.tick()]);
+  const [queued] = scheduledFollowUps(f.store);
+  assert.equal(queued.status, "queued");
+  assert.equal(f.runtime.project("p1").nextReportAt, nextReportAt);
+  assert.equal(f.prompts.length, before);
+  await f.runtime.agentAction("p1", { action: "policy", snoozeMinutes: 65 });
+  const { store, runtime } = await reopenReportRuntime(t, f);
+  f.advance(2 * reportInterval + 5000);
+  await runtime.tick();
+  await runtime.flush();
+  assert.equal(f.prompts.length, before);
+  assert.equal(runtime.project("p1").nextReportAt, nextReportAt);
+  assert.deepEqual(scheduledFollowUps(store), [queued]);
+  f.advance(5 * 60000);
+  await Promise.all([runtime.tick(), runtime.tick()]);
+  assert.equal(f.prompts.length, before + 1);
+  assert.equal(f.prompts.at(-1).p.terminalHandle, "term1");
+  assert.equal(scheduledFollowUps(store)[0].id, queued.id);
+  assert.equal(runtime.project("p1").nextReportAt, nextReportAt + 3 * reportInterval);
+  assert.equal(runtime.project("p1").policy.remindMs, 180 * 60000);
+  assert.equal(f.sent.length, 0);
+});
+
+test("an unresolved report wakeup does not replay or accumulate after restart", async (t) => {
+  const f = await fixture(t, { git: false });
+  const { nextReportAt } = await f.runtime.agentAction("p1", {
+    action: "policy", reportMinutes: 30,
+  });
+  let attempts = 0;
+  f.runtime.orca.send = async () => {
+    attempts++;
+    throw new Error("provider acceptance unknown");
+  };
+  f.advance(reportInterval);
+  await f.runtime.tick();
+  const [attempted] = scheduledFollowUps(f.store);
+  assert.equal(attempted.status, "uncertain");
+  assert.equal(f.runtime.project("p1").nextReportAt, nextReportAt);
+  const { store, runtime } = await reopenReportRuntime(t, f);
+  f.advance(4 * reportInterval);
+  await Promise.all([runtime.tick(), runtime.tick()]);
+  assert.deepEqual(scheduledFollowUps(store), [attempted]);
+  assert.equal(runtime.project("p1").nextReportAt, nextReportAt);
+  assert.equal(attempts, 1);
+  assert.equal(f.sent.length, 0);
+});
+test("a queued report wakeup from an old binding never submits to the replacement owner", async (t) => {
+  const f = await fixture(t, { git: false });
+  const { nextReportAt } = await f.runtime.agentAction("p1", {
+    action: "policy", reportMinutes: 30,
+  });
+  f.runtime.unreadyProjects.add("p1");
+  f.advance(reportInterval);
+  await f.runtime.tick();
+  const [old] = scheduledFollowUps(f.store);
+  const before = f.prompts.length;
+  await f.store.transact((s) => {
+    const p = s.projects[0];
+    p.terminalHandle = "replacement-owner";
+    p.bindingRevision = (p.bindingRevision ?? 0) + 1;
+  });
+  f.runtime.unreadyProjects.delete("p1");
+  await f.runtime.flush();
+  assert.equal(f.prompts.length, before);
+  assert.equal(scheduledFollowUps(f.store)[0].status, "cancelled");
+  assert.equal(f.runtime.project("p1").nextReportAt, nextReportAt);
+  await f.runtime.tick();
+  assert.equal(f.prompts.length, before + 1);
+  assert.equal(f.prompts.at(-1).p.terminalHandle, "replacement-owner");
+  assert.notEqual(scheduledFollowUps(f.store)[1].id, old.id);
+});
+
 test("changing an existing report policy reschedules its deadline while legacy projects stay implicit", async (t) => {
   const f = await fixture(t),
     now = f.runtime.clock();

@@ -17,6 +17,7 @@ import {
   claimContextInteractiveAuthService,
   claimContextManagedRouteService,
   readContextManagedOutboundEnrollment,
+  waitContextManagedOutboundReady,
 } from "./context-process.mjs";
 import {
   createManagedAuthorityRelayHook,
@@ -2073,6 +2074,34 @@ export function createAtomicPlugin(host, config, options = {}) {
           assertStore,
           claimOutboundSource: (input) =>
             claimManagedOutbound(service, claim, assertStore, input),
+          waitOutboundReady(input) {
+            if (!pilotShape(input, ["proof", "source"]))
+              throw managedOutboundSourceError();
+            const { proof, source } = input;
+            const mainSource = claimManagedOutbound(service, claim, assertStore, {
+              proof,
+              source,
+            });
+            const identity = { mainSource, service: service.raw, source };
+            const pending = waitContextManagedOutboundReady({
+              service: identity.service,
+              source,
+            });
+            const ready = protectedPromise();
+            void apply(then, pending, [
+              () => {
+                try {
+                  mainSource.assertCurrent(mainSource.target);
+                  assertMainManagedOutboundSource(identity);
+                  ready.resolve(mainSource);
+                } catch {
+                  ready.reject(managedOutboundSourceError());
+                }
+              },
+              () => ready.reject(managedOutboundSourceError()),
+            ]);
+            return ready.promise;
+          },
         });
       },
     });

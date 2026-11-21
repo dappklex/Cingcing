@@ -23,6 +23,8 @@ import {
   MANAGED_ROUTE_CHANNEL,
   validateManagedRouteFrame,
   validateManagedRouteReply,
+  MANAGED_OUTBOUND_READY_CHANNEL,
+  validateManagedOutboundReady,
   validManagedRouteSourceKey,
 } from "./context-protocol.mjs";
 
@@ -39,6 +41,8 @@ export function claimContextInteractiveAuthService(service) {
 }
 const managedRouteServices = new WeakMap();
 const managedOutboundSourceServices = new WeakMap();
+// No waiting beyond the existing 15-minute managed session lease budget.
+const outboundReadyMs = 900000;
 
 // Internal lineage only. These handles do not certify readiness or permission.
 export function claimContextManagedOutboundSource(input) {
@@ -57,6 +61,13 @@ export function readContextManagedOutboundSource(input) {
   const port = managedOutboundSourceServices.get(input.service);
   if (!port) throw controlError("activation_unconfirmed");
   return port.read(input.source);
+}
+export function waitContextManagedOutboundReady(input) {
+  if (!pilotShape(input, ["service", "source"]))
+    throw controlError("activation_unconfirmed");
+  const port = managedOutboundSourceServices.get(input.service);
+  if (!port) throw controlError("activation_unconfirmed");
+  return port.waitReady(input.source);
 }
 // INTERNAL passive join. Only the original accepted enroll and dispatch
 // decisions qualify. Completion and lookup receipts remain reconciliation facts.
@@ -158,7 +169,8 @@ export async function startContextProcess({
     managedAssociations = new WeakMap();
   let managedBytes = 0;
   const senderDrains = [];
-  let outboundClosing = false;
+  let outboundClosing = false,
+    readyClosing = false;
   const post = child.send.bind(child);
   const outbound = createManagedOutboundFork({
     post,
@@ -208,6 +220,7 @@ export async function startContextProcess({
   }
   const fail = () => {
     stopped = true;
+    fenceReady();
     outbound.lost();
     for (const r of authSources.values()) authFence(r);
     for (const p of managedPending.values())
@@ -245,6 +258,10 @@ export async function startContextProcess({
     }
     if (message?.channel === MANAGED_ROUTE_CHANNEL) {
       managedReply(message);
+      return;
+    }
+    if (message?.channel === MANAGED_OUTBOUND_READY_CHANNEL) {
+      managedReady(message);
       return;
     }
     if (message?.channel === AUTHORITY_CHANNEL) {
@@ -353,6 +370,8 @@ export async function startContextProcess({
   }
   let closing;
   function fenceOutboundClose() {
+    readyClosing = true;
+    fenceReady();
     for (const drain of senderDrains) drain();
     outboundClosing = true;
     outbound.fence();
@@ -629,6 +648,7 @@ export async function startContextProcess({
     clearTimeout(p.timer);
   }
   function managedClosed() {
+    fenceReady();
     for (const p of [...managedPending.values()]) {
       const e = controlError("context_control_failed", "outcome_unknown");
       p.rejectDecision(e);
@@ -636,6 +656,88 @@ export async function startContextProcess({
       managedRemove(p);
     }
     // Original records/failed facts remain retained; closed is never permission.
+  }
+  function refuseReady(p) {
+    p.readyClosed = true;
+    p.readyDispatch = undefined;
+    const waiter = p.readyWaiter;
+    p.readyWaiter = undefined;
+    if (waiter) {
+      clearTimeout(waiter.timer);
+      waiter.reject(controlError("activation_unconfirmed"));
+    }
+  }
+  function fenceReady(attachmentId) {
+    for (const route of managedRecords.values()) {
+      if (
+        attachmentId !== undefined &&
+        route.claim?.attachmentId !== attachmentId
+      )
+        continue;
+      for (const original of route.sources.values()) refuseReady(original);
+    }
+  }
+  function readyLive(p) {
+    const connected = Object.getOwnPropertyDescriptor(child, "connected");
+    return (
+      !readyClosing &&
+      !stopped &&
+      !closing &&
+      !childClosed &&
+      connected &&
+      Object.hasOwn(connected, "value") &&
+      connected.value === true &&
+      !p.readyClosed &&
+      p.r.enrolled &&
+      p.r.enrollment &&
+      p.attempted &&
+      performance.now() < p.readyDeadline
+    );
+  }
+  function deliverReady(p) {
+    const waiter = p.readyWaiter;
+    if (
+      !waiter ||
+      waiter.registering ||
+      !p.readyDispatch ||
+      p.readyDispatch !== p.outboundAdmission?.dispatchId
+    )
+      return;
+    p.readyWaiter = undefined; // The exact waiter was claimed before any callback.
+    p.readyDispatch = undefined;
+    clearTimeout(waiter.timer);
+    try {
+      if (!readyLive(p)) throw controlError("activation_unconfirmed");
+      managedCurrent(p.r, p.sourceCheck);
+      if (!readyLive(p)) throw controlError("activation_unconfirmed");
+      waiter.resolve();
+    } catch {
+      refuseReady(p);
+      waiter.reject(controlError("activation_unconfirmed"));
+    }
+  }
+  function managedReady(message) {
+    try {
+      validateManagedOutboundReady(message);
+    } catch {
+      return;
+    }
+    const { activationId, attachmentId, sourceKey, dispatchId } = message,
+      original = managedRecords.get(activationId)?.sources.get(sourceKey);
+    if (
+      message.bootId !== bootId ||
+      !original ||
+      original.frame?.attachmentId !== attachmentId ||
+      !readyLive(original) ||
+      (original.decided &&
+        (!original.accepted ||
+          original.outboundAdmission?.dispatchId !== dispatchId)) ||
+      original.readyDispatch ||
+      (original.readyClaimed && !original.readyWaiter)
+    )
+      return;
+    original.readyDispatch = dispatchId; // At most one early notice per original.
+    deliverReady(original);
   }
   function syncRouteGuard(check) {
     if (typeof check !== "function")
@@ -712,6 +814,7 @@ export async function startContextProcess({
     p.rejectDecision = (e) => {
       if (p.decided) return;
       p.decided = true;
+      if (p.action === "dispatch") refuseReady(p);
       clearTimeout(p.timer);
       decision.reject(e);
     };
@@ -719,6 +822,11 @@ export async function startContextProcess({
       if (p.decided) return false;
       p.decided = true;
       p.accepted = true;
+      if (
+        p.action === "dispatch" &&
+        p.readyDispatch !== p.outboundAdmission?.dispatchId
+      )
+        p.readyDispatch = undefined;
       if (p.action === "inspect") p.r.inspected = true;
       if (p.action === "enroll") p.r.enrolled = true;
       clearTimeout(p.timer);
@@ -761,6 +869,8 @@ export async function startContextProcess({
       if (performance.now() >= p.deadline)
         throw controlError("activation_unconfirmed");
       p.attempted = true;
+      if (p.action === "dispatch")
+        p.readyDeadline = performance.now() + outboundReadyMs;
       post(p.frame, (e) => {
         if (e)
           p.rejectDecision(
@@ -951,6 +1061,34 @@ export async function startContextProcess({
   managedOutboundSourceServices.set(
     service,
     Object.freeze({
+      waitReady(source) {
+        const original = outboundSources.get(source);
+        if (
+          !original?.accepted ||
+          !original.outboundAdmission ||
+          !readyLive(original) ||
+          original.readyClaimed
+        )
+          throw controlError("activation_unconfirmed");
+        original.readyClaimed = true;
+        const waiter = routeDeferred();
+        waiter.registering = true;
+        original.readyWaiter = waiter;
+        waiter.timer = setTimeout(
+          () => refuseReady(original),
+          Math.max(0, original.readyDeadline - performance.now()),
+        );
+        waiter.timer.unref?.();
+        try {
+          managedCurrent(original.r, original.sourceCheck);
+          if (!readyLive(original)) refuseReady(original);
+        } catch {
+          refuseReady(original);
+        }
+        waiter.registering = false;
+        deliverReady(original);
+        return waiter.promise;
+      },
       readEnrollment({ source, association, binding, sourceKey, packet, check }) {
         const route = managedAssociations.get(association),
           original = outboundSources.get(source),
@@ -1114,6 +1252,8 @@ export async function startContextProcess({
   );
   function request(frame, digest, guard, startedAt = performance.now()) {
     validateAuthorityFrame(frame);
+    if (frame.bootId === bootId && frame.action === "retire")
+      fenceReady(frame.attachmentId);
     if (
       frame.bootId !== bootId ||
       stopped ||
