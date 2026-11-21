@@ -6,6 +6,8 @@ import { randomUUID } from "node:crypto";
 import {
   createManagedConversationExecutor,
   claimManagedPilotController,
+  claimManagedPilotOutboundSource,
+  claimManagedPilotOutboundKernel,
 } from "./managed-conversation-executor.mjs";
 import { createManagedProcessRegistry } from "./managed-process-registry.mjs";
 import { createManagedProviderConfig } from "./managed-provider-config.mjs";
@@ -20,6 +22,10 @@ import {
   interactiveAuthFrame,
   INTERACTIVE_AUTH_CHANNEL,
 } from "./managed-interactive-auth-protocol.mjs";
+import {
+  OUTBOUND_LIMITS,
+  validateOutboundRequest,
+} from "./managed-outbound-protocol.mjs";
 const interactiveProviders = new WeakMap(),
   interactiveRuns = new WeakMap();
 export function claimContextInteractiveProvider(provider) {
@@ -451,6 +457,7 @@ export function createContextControl({
       if (failure) throw failure;
       return result;
     })());
+  const outboundClaims = new Map();
   const routeCheck = (record) => {
     if (
       closed ||
@@ -568,6 +575,54 @@ export function createContextControl({
       }
       throw controlError("policy_unavailable");
     },
+    // Called only by the original worker fork channel. Metadata for an
+    // already registered claim remains possible after entry retirement.
+    managedOutboundFrame(frame) {
+      validateOutboundRequest(frame);
+      if (!authorityBoot || frame.bootId !== authorityBoot || closed)
+        throw controlError("authorization_revoked");
+      const route = routeActivations.get(frame.activationId);
+      if (
+        !route ||
+        route.attachmentId !== frame.attachmentId ||
+        attachments.get(frame.attachmentId) !== route.entry
+      )
+        throw controlError("authorization_revoked");
+      const old = outboundClaims.get(frame.claimId);
+      if (old) {
+        if (old.route !== route) throw controlError("outbound_conflict");
+        if (["prepare", "begin"].includes(frame.action)) routeCheck(route);
+        return old.kernel.handle(frame);
+      }
+      if (frame.action !== "prepare") throw controlError("outbound_conflict");
+      routeCheck(route);
+      const original = route.sources.get(frame.input.sourceKey);
+      if (
+        !original?.admission ||
+        original.admission.dispatchId !== frame.input.dispatchId ||
+        original.outboundClaimId
+      )
+        throw controlError("outbound_conflict");
+      if (outboundClaims.size >= OUTBOUND_LIMITS.claims)
+        throw controlError("capacity_exhausted");
+      const token = claimManagedPilotOutboundSource({
+        controller,
+        association: route.association,
+        sourceKey: frame.input.sourceKey,
+      });
+      const kernel = claimManagedPilotOutboundKernel({
+        controller,
+        source: token,
+      });
+      routeCheck(route);
+      if (original.outboundClaimId || outboundClaims.has(frame.claimId))
+        throw controlError("outbound_conflict");
+      if (outboundClaims.size >= OUTBOUND_LIMITS.claims)
+        throw controlError("capacity_exhausted");
+      original.outboundClaimId = frame.claimId;
+      outboundClaims.set(frame.claimId, { route, kernel });
+      return kernel.handle(frame);
+    },
     // INTERNAL owned original fork only. No HTTP/MCP/generic action maps here.
     managedRouteFrame(input) {
       validateManagedRouteFrame(input);
@@ -667,8 +722,8 @@ export function createContextControl({
       if (record.sources.size >= 2) throw controlError("dispatch_budget");
       const source = { input: frame.input };
       record.sources.set(frame.input.sourceKey, source);
-      return routeOnce(record.jobs, "source:" + frame.input.sourceKey, () =>
-        pilot.dispatchPilot(record.association, {
+      return routeOnce(record.jobs, "source:" + frame.input.sourceKey, () => {
+        const result = pilot.dispatchPilot(record.association, {
           enrollmentId: record.enrollment.enrollmentId,
           authorizationVersion: b.authorizationVersion,
           sourceKey: frame.input.sourceKey,
@@ -689,8 +744,11 @@ export function createContextControl({
             targetId: b.targetId,
             bindingRevision: b.bindingRevision,
           },
-        }),
-      );
+        });
+        if (result.state === "admitted")
+          source.admission = Object.freeze({ ...result });
+        return result;
+      });
     },
     // Constructor-only fork handler, never a public control action. No model
     // or physical stop is awaited to establish the local deny/revoke ACK.

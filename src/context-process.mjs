@@ -23,6 +23,9 @@ import {
   validManagedRouteSourceKey,
 } from "./context-protocol.mjs";
 
+import { createManagedOutboundFork } from "./context-outbound-fork.mjs";
+import { MANAGED_OUTBOUND_CHANNEL } from "./managed-outbound-protocol.mjs";
+
 const authorityServices = new WeakMap();
 const interactiveServices = new WeakMap();
 export function claimContextInteractiveAuthService(service) {
@@ -50,6 +53,15 @@ export function readContextManagedOutboundSource(input) {
   const port = managedOutboundSourceServices.get(input.service);
   if (!port) throw controlError("activation_unconfirmed");
   return port.read(input.source);
+}
+
+// Internal access on the original factory service AND source handle only.
+export function claimContextManagedOutboundBridge(input) {
+  if (!pilotShape(input, ["service", "source"]))
+    throw controlError("activation_unconfirmed");
+  const port = managedOutboundSourceServices.get(input.service);
+  if (!port) throw controlError("activation_unconfirmed");
+  return port.bridge(input.source);
 }
 
 const capturedThen = Promise.prototype.then;
@@ -113,6 +125,10 @@ export async function startContextProcess({
     managedAssociations = new WeakMap();
   let managedBytes = 0;
   const post = child.send.bind(child);
+  const outbound = createManagedOutboundFork({
+    post,
+    alive: () => !stopped && !closing && child.connected,
+  });
   const authSources = new Map(),
     authBySource = new WeakMap();
   let bootId,
@@ -157,6 +173,7 @@ export async function startContextProcess({
   }
   const fail = () => {
     stopped = true;
+    outbound.lost();
     for (const r of authSources.values()) authFence(r);
     for (const p of managedPending.values())
       p.rejectDecision(
@@ -183,6 +200,10 @@ export async function startContextProcess({
   child.on("exit", fail);
   child.on("disconnect", fail);
   child.on("message", (message) => {
+    if (message?.channel === MANAGED_OUTBOUND_CHANNEL) {
+      outbound.receive(message);
+      return;
+    }
     if (message?.channel === INTERACTIVE_AUTH_CHANNEL) {
       authMessage(message);
       return;
@@ -236,7 +257,7 @@ export async function startContextProcess({
       else item.reject(controlError(e.code, e.outcome));
     } else item.resolve(message.result);
   });
-  function control(action, args = {}) {
+  function rawControl(action, args = {}) {
     try {
       if (action !== "init") validateControl(action, args);
     } catch (e) {
@@ -278,30 +299,77 @@ export async function startContextProcess({
       }
     });
   }
+  function control(action, args = {}) {
+    if (action !== "close") return rawControl(action, args);
+    try {
+      validateControl(action, args);
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    outbound.fence();
+    return outbound.claimed() ? closeWithOutbound() : rawControl(action, args);
+  }
   let endpoint;
   try {
-    ({ endpoint, bootId } = await control("init", { databasePath }));
+    ({ endpoint, bootId } = await rawControl("init", { databasePath }));
   } catch (error) {
     await terminate();
     throw error;
   }
   let closing;
+  const acknowledgeClose = (receipt) =>
+    receipt === true ||
+    (receipt &&
+      Object.getPrototypeOf(receipt) === Object.prototype &&
+      Object.keys(receipt).length === 1 &&
+      receipt.state === "stopped");
+  async function closeWithOutbound() {
+    if (closing) return closing;
+    // Fence and join before caching close or posting any irreversible stop.
+    await outbound.drain();
+    if (closing) return closing;
+    const operation = routeDeferred();
+    closing = operation.promise;
+    for (const r of authSources.values()) authFence(r);
+    let timer;
+    void (async () => {
+      try {
+        const receipt = await rawControl("close");
+        closeAcknowledged = acknowledgeClose(receipt);
+        physicalCheck();
+        if (!closeAcknowledged)
+          throw transportError("Context cleanup unconfirmed");
+        await Promise.race([
+          physical,
+          new Promise((_, reject) => {
+            timer = setTimeout(
+              () => reject(transportError("Context cleanup unconfirmed")),
+              10000,
+            );
+          }),
+        ]);
+        operation.resolve(receipt);
+      } catch (e) {
+        operation.reject(e);
+      } finally {
+        clearTimeout(timer);
+      }
+    })();
+    return closing;
+  }
   const service = {
     pid: child.pid,
     endpoint,
     control,
     close() {
+      outbound.fence();
+      if (outbound.claimed()) return closeWithOutbound().then(() => undefined);
       for (const r of authSources.values()) authFence(r);
       return (closing ??= (async () => {
         try {
           if (!stopped) {
-            const receipt = await control("close");
-            closeAcknowledged =
-              receipt === true ||
-              (receipt &&
-                Object.getPrototypeOf(receipt) === Object.prototype &&
-                Object.keys(receipt).length === 1 &&
-                receipt.state === "stopped");
+            const receipt = await rawControl("close");
+            closeAcknowledged = acknowledgeClose(receipt);
             physicalCheck();
           }
         } finally {
@@ -865,6 +933,19 @@ export async function startContextProcess({
         } finally {
           original.outboundClaiming = false;
         }
+      },
+      bridge(source) {
+        const original = outboundSources.get(source);
+        if (!original) throw controlError("activation_unconfirmed");
+        const { frame, r, sourceCheck } = original;
+        return (original.outboundBridge ??= outbound.bind({
+          bootId: frame.bootId,
+          activationId: frame.activationId,
+          attachmentId: frame.attachmentId,
+          sourceKey: frame.input.sourceKey,
+          lineage: () => original.outboundAdmission,
+          check: () => managedCurrent(r, sourceCheck),
+        }));
       },
       read(source) {
         const original = outboundSources.get(source);
