@@ -36,6 +36,7 @@ export async function workerInteractiveFixture(
       realWorker: true,
       profiles,
       observeWorker: options.observeWorker,
+      workerPreload: options.workerPreload,
     }),
     challenges = [];
   await writeFile(

@@ -22,7 +22,8 @@ import {
 } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { execFile } from "node:child_process";
-import { promisify, types } from "node:util";
+import { isDeepStrictEqual, promisify, types } from "node:util";
+import { pilotShape } from "./managed-pilot-profile.mjs";
 import {
   Store,
   createProject,
@@ -33,6 +34,9 @@ import {
   canNotify,
   notificationPolicyDecision,
   ownerPrompt,
+  validReportFault,
+  reportFaultMatchesProject,
+  reportFaultNoticeId,
 } from "./core.mjs";
 
 const execute = promisify(execFile);
@@ -118,6 +122,70 @@ const incomingAuthorized = (p, event) =>
   (event.chatType !== "group" ||
     (p.allowedChatIds.includes(event.chatId) && event.mentionedBot));
 const decisionChatType = (d) => d.chatType ?? (d.chatId ? "group" : "p2p");
+
+const scheduledReport = (delivery) =>
+  delivery.kind === "followup" && Number.isFinite(delivery.reportDueAt);
+
+const reportFaultAcknowledged = (delivery) =>
+  delivery.reportFault !== undefined &&
+  Object.hasOwn(delivery, "reportFaultAcknowledgedAt");
+
+function followUpBlocked(state, projectId, report, exceptId) {
+  return state.deliveries.some(
+    (delivery) =>
+      delivery.projectId === projectId &&
+      delivery.id !== exceptId &&
+      (["queued", "sending"].includes(delivery.status) ||
+        (["uncertain", "blocked"].includes(delivery.status) &&
+          !reportFaultAcknowledged(delivery) &&
+          (!report || delivery.kind !== "followup" || scheduledReport(delivery)))),
+  );
+}
+
+function reportWakeupDeferred(state, project, delivery, now) {
+  return (
+    delivery.reportDueAt > now ||
+    project.snoozedUntil > now ||
+    followUpBlocked(state, project.id, true, delivery.id)
+  );
+}
+
+function followUpPlan(state, project, now) {
+  if (project?.status !== "active" || project.snoozedUntil > now) return null;
+  const checkDue = project.nextCheckAt <= now;
+  const policy = { ...communicationPolicy(project.profile), ...project.policy };
+  const explicitSchedule = Number.isFinite(project.nextReportAt);
+  let reportSlot = project.nextReportAt;
+  if (
+    explicitSchedule &&
+    reportSlot <= now &&
+    state.deliveries.some(
+      (delivery) =>
+        delivery.projectId === project.id &&
+        delivery.reportDueAt === reportSlot &&
+        reportFaultAcknowledged(delivery) &&
+        reportFaultMatchesProject(project, delivery.reportFault),
+    )
+  ) {
+    // An acknowledged slot keeps its evidence. The next wake belongs to a
+    // later period on the same cadence, coalesced at the time it can queue.
+    const elapsed = Math.floor((now - reportSlot) / policy.reportMs);
+    reportSlot += Math.max(1, elapsed) * policy.reportMs;
+  }
+  const explicitReport = explicitSchedule && reportSlot <= now;
+  if (!checkDue && !explicitReport) return null;
+  return {
+    policy,
+    checkDue,
+    explicitReport,
+    reportSlot,
+    reportDue: explicitSchedule
+      ? explicitReport
+      : !Number.isFinite(project.lastContactAt) ||
+        now - project.lastContactAt >= policy.reportMs,
+    wake: !followUpBlocked(state, project.id, explicitReport),
+  };
+}
 
 const inboundFields = new Set([
   "eventId",
@@ -241,6 +309,7 @@ export class Runtime {
       identityBroken: false,
       writeRefused: false,
       fences: new Map(),
+      outboundFences: new WeakMap(),
       operations: new Set(),
       allUnknown: false,
       consume: null,
@@ -322,6 +391,7 @@ export class Runtime {
           (item.documentResume && item.status === "queued")
         )
           item.status = "uncertain";
+      for (const wake of s.deliveries) this.#recordReportFault(s, wake);
       for (const p of s.projects) {
         p.connectionStatus = "offline";
         const bootstrap = s.deliveries
@@ -485,7 +555,7 @@ export class Runtime {
     this.connections.delete(id);
     if (previous) this.connecting.add(previous);
     let connection;
-    const observation = { faultEpoch: Symbol() };
+    const observation = { faultEpoch: Symbol(), intent };
     const generation =
       intent?.generation ?? (p.componentHealth?.transport?.generation ?? 0) + 1;
     const current = (s = this.store.snapshot()) =>
@@ -573,11 +643,13 @@ export class Runtime {
           }),
         ]).then(() => undefined);
       };
+      const attempt = intent && issueRuntimeAttempt(this, intent);
       const descriptor = {
         appId: p.appId,
         ...(!managedFactory ? { appSecret } : {}),
-        ...(intent ? { attempt: issueRuntimeAttempt(this, intent) } : {}),
+        ...(intent ? { attempt } : {}),
         onMessage: (e, { check: callbackCheck } = {}) => {
+          const originalCheck = callbackCheck;
           if (runtimeManaged.get(this)?.consume) {
             const capturedCheck = callbackCheck;
             callbackCheck = () => assertRuntimeManagedCheck(capturedCheck);
@@ -597,6 +669,9 @@ export class Runtime {
                 connection,
                 callbackCheck,
                 current,
+                attempt,
+                originalCheck,
+                () => this.#ingressObservations.get(connection) === observation,
               )
             : undefined;
           const faultEpoch = observation.faultEpoch;
@@ -1489,10 +1564,13 @@ export class Runtime {
                 (d.target?.id ?? "owner") === (target?.id ?? "owner"),
             ))
               old.status = "cancelled";
+            // Report fault rows are immutable scheduler evidence. They do
+            // not participate in native reply correlation after a reset.
             for (const old of s.deliveries.filter(
               (d) =>
                 d.projectId === id &&
                 d.id !== delivery.id &&
+                !d.reportFault &&
                 (d.target?.id ?? "owner") === (target?.id ?? "owner"),
             ))
               old.contextReset = true;
@@ -2766,7 +2844,8 @@ export class Runtime {
             (d.source?.chatType === "group" &&
               !root.allowedChatIds.includes(d.source.chatId)) ||
             !sameSessionAnchor(d.sessionAnchor, anchor) ||
-            ["native-answer", "command"].includes(d.kind)
+            ["native-answer", "command"].includes(d.kind) ||
+            scheduledReport(d)
           )
             continue;
           const retry =
@@ -3471,6 +3550,143 @@ export class Runtime {
       );
     }
   }
+  #recordReportFault(state, wake) {
+    if (
+      !scheduledReport(wake) ||
+      wake.reportFault ||
+      !["uncertain", "blocked"].includes(wake.status)
+    )
+      return;
+    const fault = {
+      wakeId: wake.id,
+      dueAt: wake.reportDueAt,
+      ownerId: wake.reportOwnerId,
+      bindingRevision: wake.reportBindingRevision,
+      target: wake.target,
+      appId: wake.reportAppId ?? null,
+      brand: wake.reportBrand ?? null,
+    };
+    if (!validReportFault(fault)) return;
+    wake.reportFault = fault;
+    const project = state.projects.find((p) => p.id === wake.projectId);
+    // Older wakes did not capture app/brand. Preserve and display the fault,
+    // without inferring permission to notify from the replacement connection.
+    if (fault.appId === null || !reportFaultMatchesProject(project, fault))
+      return;
+    const id = reportFaultNoticeId(wake.projectId, wake.id);
+    if (state.messages.some((message) => message.id === id)) return;
+    state.messages.push({
+      id,
+      projectId: wake.projectId,
+      kind: "report-fault-notice",
+      direction: "outbound",
+      purpose: "progress",
+      urgency: "normal",
+      status: "queued",
+      reportFaultWakeId: wake.id,
+      ownerId: fault.ownerId,
+      target: fault.target,
+      text:
+        wake.status === "uncertain"
+          ? "定期汇报已暂停：上次唤醒结果不明。请在 Cingcing 项目面板核对原唤醒并确认处理；系统不会重发原唤醒。"
+          : "定期汇报已暂停：上次唤醒受阻。请在 Cingcing 项目面板核对原会话并确认处理；系统不会重发原唤醒。",
+      createdAt: this.clock(),
+    });
+  }
+
+  acknowledgeDelivery(input) {
+    const unavailable = () =>
+      new Error("没有与原项目和会话绑定匹配的待核对投递。");
+    const report = pilotShape(input, ["id", "projectId", "reportFault"]);
+    if (!report && !pilotShape(input, ["id"]))
+      return Promise.reject(unavailable());
+    if (
+      typeof input.id !== "string" ||
+      input.id.length > 512 ||
+      (report &&
+        (typeof input.projectId !== "string" ||
+          input.projectId.length > 512 ||
+          !validReportFault(input.reportFault)))
+    )
+      return Promise.reject(unavailable());
+    const { id, projectId, reportFault } = clean(input);
+    return this.serial(() =>
+      this.change((state) => {
+        const item = state.deliveries.find((delivery) => delivery.id === id);
+        if (!item || !["uncertain", "blocked"].includes(item.status))
+          throw unavailable();
+        if (!report && !scheduledReport(item)) {
+          item.status = "acknowledged";
+          return { ok: true };
+        }
+        const project = state.projects.find((p) => p.id === projectId);
+        if (
+          !report ||
+          item.projectId !== projectId ||
+          !scheduledReport(item) ||
+          reportFaultAcknowledged(item) ||
+          !isDeepStrictEqual(item.reportFault, reportFault) ||
+          !reportFaultMatchesProject(project, reportFault) ||
+          state.deliveries.find(
+            (delivery) =>
+              delivery.projectId === projectId &&
+              delivery.reportFault &&
+              !reportFaultAcknowledged(delivery),
+          ) !== item ||
+          managedLegacyBlocked(this, projectId, undefined)
+        )
+          throw unavailable();
+        item.reportFaultAcknowledgedAt = this.clock();
+        return { ok: true };
+      }),
+    );
+  }
+
+  #reportFaultNoticeAuthorized(state, message) {
+    const project = state.projects.find((p) => p.id === message.projectId);
+    const wake = state.deliveries.find(
+      (d) =>
+        d.projectId === message.projectId && d.id === message.reportFaultWakeId,
+    );
+    const fault = wake?.reportFault;
+    return Boolean(
+      fault?.appId &&
+        message.kind === "report-fault-notice" &&
+        message.direction === "outbound" &&
+        message.purpose === "progress" &&
+        message.urgency === "normal" &&
+        !reportFaultAcknowledged(wake) &&
+        message.id === reportFaultNoticeId(wake.projectId, wake.id) &&
+        message.ownerId === fault.ownerId &&
+        message.chatId === undefined &&
+        isDeepStrictEqual(message.target, fault.target) &&
+        reportFaultMatchesProject(project, fault) &&
+        !managedLegacyBlocked(this, project.id, undefined),
+    );
+  }
+
+  #reportFaultNoticeCurrent(state, message, connection) {
+    const observation = this.#ingressObservations.get(connection);
+    return (
+      this.#reportFaultNoticeAuthorized(state, message) &&
+      this.connections.get(message.projectId) === connection &&
+      runtimeIntentCurrent(this, observation?.intent)
+    );
+  }
+
+  #reportWakeupCurrent(project, delivery) {
+    return (
+      project?.status === "active" &&
+      project.nextReportAt === delivery.reportDueAt &&
+      (project.bindingRevision ?? 0) === delivery.reportBindingRevision &&
+      project.ownerId === delivery.reportOwnerId &&
+      (delivery.reportAppId === undefined ||
+        (project.appId === delivery.reportAppId &&
+          (project.brand ?? "feishu") === delivery.reportBrand)) &&
+      delivery.target?.id === "owner" &&
+      this.sameTarget(project, delivery.target)
+    );
+  }
   async flush({ check } = {}) {
     return this.serial(() => this.flushNow({ check }));
   }
@@ -3506,6 +3722,25 @@ export class Runtime {
         assertLegacyRuntime(this, p.id, delivery.source);
       };
       if (p.status !== "active" || this.unreadyProjects.has(p.id)) continue;
+      const report = scheduledReport(delivery);
+      if (report) {
+        if (!this.#reportWakeupCurrent(p, delivery)) {
+          await this.change((s) => {
+            const queued = s.deliveries.find((item) => item.id === delivery.id);
+            const project = s.projects.find((item) => item.id === p.id);
+            if (
+              queued?.status === "queued" &&
+              !this.#reportWakeupCurrent(project, queued)
+            )
+              queued.status = "cancelled";
+          });
+          continue;
+        }
+        if (
+          reportWakeupDeferred(this.store.snapshot(), p, delivery, this.clock())
+        )
+          continue;
+      }
       if (
         this.contextJournal?.supports(p, delivery) &&
         !delivery.contextRecord
@@ -3601,27 +3836,38 @@ export class Runtime {
         delivery.sessionAnchor &&
         !sameSessionAnchor(delivery.sessionAnchor, proof)
       ) {
-        await this.change((s) =>
-          Object.assign(
-            s.deliveries.find((d) => d.id === delivery.id),
-            {
-              status: "blocked",
-              errorCode: "provider_session_changed",
-              error: "无法确认仍是原 provider 会话，未提交原任务。",
-            },
-          ),
-        );
+        await this.change((s) => {
+          const wake = s.deliveries.find((d) => d.id === delivery.id);
+          Object.assign(wake, {
+            status: "blocked",
+            errorCode: "provider_session_changed",
+            error: "无法确认仍是原 provider 会话，未提交原任务。",
+          });
+          if (report) this.#recordReportFault(s, wake);
+        });
         await this.blockedNotice(p, delivery);
         continue;
       }
-      await this.change((s) => {
+      const claimed = await this.change((s) => {
         legacyCheck();
+        const queued = s.deliveries.find((d) => d.id === delivery.id);
+        if (report) {
+          const project = s.projects.find((item) => item.id === p.id);
+          if (
+            queued?.status !== "queued" ||
+            !this.#reportWakeupCurrent(project, queued) ||
+            reportWakeupDeferred(s, project, queued, this.clock())
+          )
+            return false;
+        }
         Object.assign(
-          s.deliveries.find((d) => d.id === delivery.id),
+          queued,
           { status: "sending", startedAt: this.clock() },
           ...(proof ? [{ sessionAnchor: clean(proof) }] : []),
         );
+        return true;
       });
+      if (!claimed) continue;
       if (signal?.aborted) {
         await this.change((s) => {
           s.deliveries.find((d) => d.id === delivery.id).status = "cancelled";
@@ -3634,6 +3880,20 @@ export class Runtime {
       try {
         result = await trackLegacyRuntimeIO(this, p.id, delivery.source, () => {
           legacyCheck();
+          if (report) {
+            const current = this.project(p.id);
+            if (!this.#reportWakeupCurrent(current, delivery))
+              return Promise.resolve({ status: "cancelled" });
+            if (
+              reportWakeupDeferred(
+                this.store.snapshot(),
+                current,
+                delivery,
+                this.clock(),
+              )
+            )
+              return Promise.resolve({ status: "queued" });
+          }
           return this.orca.send(
             this.targetProject(p, delivery.target),
             delivery.text,
@@ -3648,6 +3908,28 @@ export class Runtime {
           clean(result),
           { updatedAt: this.clock() },
         );
+        if (report)
+          this.#recordReportFault(
+            s,
+            s.deliveries.find((d) => d.id === delivery.id),
+          );
+        if (
+          report &&
+          ["input_accepted", "turn_started"].includes(result.status)
+        ) {
+          const project = s.projects.find((item) => item.id === p.id);
+          if (this.#reportWakeupCurrent(project, delivery)) {
+            const interval =
+              project.policy?.reportMs ??
+              communicationPolicy(project.profile).reportMs;
+            const elapsed = Math.max(0, this.clock() - delivery.reportDueAt);
+            // Advance only on the original owner wake receipt, skipping elapsed
+            // slots on the same cadence. Feishu delivery is tracked separately.
+            project.nextReportAt =
+              delivery.reportDueAt +
+              (Math.floor(elapsed / interval) + 1) * interval;
+          }
+        }
         if (delivery.kind === "bootstrap")
           s.projects.find((item) => item.id === p.id).bootstrapStatus = [
             "input_accepted",
@@ -3779,6 +4061,21 @@ export class Runtime {
         });
         continue;
       }
+      const reportNotice = message.kind === "report-fault-notice";
+      if (
+        reportNotice &&
+        !this.#reportFaultNoticeAuthorized(this.store.snapshot(), message)
+      ) {
+        await this.change((s) => {
+          const item = s.messages.find((m) => m.id === message.id);
+          if (
+            item?.status === "queued" &&
+            !this.#reportFaultNoticeAuthorized(s, item)
+          )
+            item.status = "cancelled";
+        });
+        continue;
+      }
       if (
         this.unreadyProjects.has(p.id) ||
         !c ||
@@ -3791,15 +4088,20 @@ export class Runtime {
         )
       )
         continue;
-      await this.change((s) => {
-        Object.assign(
-          s.messages.find((m) => m.id === message.id),
-          {
-            status: "sending",
-            attemptedAt: this.clock(),
-          },
-        );
+      const claimed = await this.change((s) => {
+        const item = s.messages.find((m) => m.id === message.id);
+        if (
+          reportNotice &&
+          (item?.status !== "queued" ||
+            !this.#reportFaultNoticeCurrent(s, item, c))
+        ) {
+          if (item?.status === "queued") item.status = "cancelled";
+          return false;
+        }
+        Object.assign(item, { status: "sending", attemptedAt: this.clock() });
+        return true;
       });
+      if (!claimed) continue;
       if (signal?.aborted) {
         await this.change((s) => {
           s.messages.find((m) => m.id === message.id).status = "cancelled";
@@ -3909,6 +4211,61 @@ export class Runtime {
           result = await c[message.kind === "image" ? "sendImage" : "sendFile"](
             { ...target, data: a.data, fileName: a.fileName, uuid: message.id },
           );
+        } else if (reportNotice) {
+          const sendText = c.sendText;
+          // Read the injected clock before the last authority checks.
+          const now = this.clock();
+          const state = this.store.snapshot();
+          const claimed = state.messages.find((m) => m.id === message.id);
+          if (
+            this.closed ||
+            signal?.aborted ||
+            claimed?.status !== "sending" ||
+            !this.#reportFaultNoticeCurrent(state, claimed, c)
+          ) {
+            await this.change((s) => {
+              const item = s.messages.find((m) => m.id === message.id);
+              if (item?.status === "sending") item.status = "cancelled";
+            });
+            continue;
+          }
+          const project = state.projects.find(
+            (p) => p.id === claimed.projectId,
+          );
+          if (
+            this.unreadyProjects.has(project.id) ||
+            !canNotify(
+              state,
+              project,
+              claimed.urgency,
+              now,
+              claimed.purpose,
+            )
+          ) {
+            await this.change((s) => {
+              const item = s.messages.find((m) => m.id === message.id);
+              if (item?.status === "sending") {
+                item.status = "queued";
+                delete item.attemptedAt;
+              }
+            });
+            continue;
+          }
+          // Retain the queue's original ID as the Feishu dedupe key.
+          result = await Reflect.apply(sendText, c, [
+            {
+              receiveId: claimed.ownerId,
+              text: claimed.text,
+              uuid: claimed.id,
+            },
+          ]);
+          if (typeof result?.messageId !== "string" || !result.messageId.trim())
+            throw Object.assign(
+              new Error("Missing report fault notice receipt"),
+              {
+                code: "MISSING_RECEIPT",
+              },
+            );
         } else if (message.kind === "comment")
           result = await c.replyComment({
             ...message.source,
@@ -3935,11 +4292,6 @@ export class Runtime {
           else {
             const project = s.projects.find((item) => item.id === p.id);
             project.lastContactAt = this.clock();
-            if (project.nextReportAt !== undefined)
-              project.nextReportAt =
-                project.lastContactAt +
-                { ...communicationPolicy(project.profile), ...project.policy }
-                  .reportMs;
           }
           if (decision)
             s.decisions.find((d) => d.id === decision.id).messageId =
@@ -4003,50 +4355,60 @@ export class Runtime {
   async tick() {
     return this.serial(async () => {
       const now = this.clock();
-      for (const p of nextFollowUps(this.store.snapshot(), now)) {
-        if (managedLegacyBlocked(this, p.id, undefined)) continue;
-        // An unresolved delivery already requires attention; never accumulate wakeups.
-        const pending = this.store
-          .snapshot()
-          .deliveries.some(
-            (d) =>
-              d.projectId === p.id &&
-              ["queued", "sending", "uncertain", "blocked"].includes(d.status),
-          );
-        const policy = { ...communicationPolicy(p.profile), ...p.policy };
-        const reportDue = Number.isFinite(p.nextReportAt)
-          ? p.nextReportAt <= now
-          : !Number.isFinite(p.lastContactAt) ||
-            now - p.lastContactAt >= policy.reportMs;
+      const snapshot = this.store.snapshot();
+      for (const candidate of nextFollowUps(snapshot, now)) {
+        if (managedLegacyBlocked(this, candidate.id, undefined)) continue;
+        const plan = followUpPlan(snapshot, candidate, now);
+        if (!plan || (!plan.checkDue && !plan.wake)) continue;
         await this.change((s) => {
-          const project = s.projects.find((item) => item.id === p.id);
-          if (p.nextCheckAt <= now) project.nextCheckAt = now + policy.checkMs;
-          if (reportDue && project.nextReportAt !== undefined)
-            project.nextReportAt = now + policy.reportMs;
-          if (!pending)
-            s.deliveries.push({
-              id: randomUUID(),
-              projectId: p.id,
-              kind: "followup",
-              status: "queued",
-              createdAt: now,
-              text:
-                this.context(p) +
-                "\n定期检查：跟进子 worktrees、未完成决策与项目风险。检查和汇报分别计时。" +
-                (reportDue
-                  ? "本轮已到配置的汇报时间；请通过绑定连接汇报实际进展、卡点和下一步，即使没有新增进展也简要说明。\n"
-                  : "尚未到汇报时间；有重要变化或阻塞及时联系，否则可以保持安静。\n") +
-                JSON.stringify({
-                  now,
-                  lastContactAt: p.lastContactAt,
-                  lastUserAt: p.lastUserAt,
-                  policy,
-                  reportDue,
-                  pendingDecisions: s.decisions.filter(
-                    (d) => d.projectId === p.id && d.status === "pending",
-                  ),
-                }),
-            });
+          assertLegacyRuntime(this, candidate.id, undefined);
+          const p = s.projects.find((item) => item.id === candidate.id);
+          const current = followUpPlan(s, p, now);
+          if (!current) return;
+          const {
+            policy,
+            checkDue,
+            explicitReport,
+            reportDue,
+            reportSlot,
+            wake,
+          } = current;
+          if (checkDue) p.nextCheckAt = now + policy.checkMs;
+          if (!wake) return;
+          if (explicitReport) p.nextReportAt = reportSlot;
+          s.deliveries.push({
+            id: randomUUID(),
+            projectId: p.id,
+            kind: "followup",
+            status: "queued",
+            createdAt: now,
+            ...(explicitReport
+              ? {
+                  reportDueAt: p.nextReportAt,
+                  reportBindingRevision: p.bindingRevision ?? 0,
+                  reportOwnerId: p.ownerId,
+                  reportAppId: p.appId,
+                  reportBrand: p.brand ?? "feishu",
+                  target: this.pinTarget(p),
+                }
+              : {}),
+            text:
+              this.context(p) +
+              "\n定期检查：跟进子 worktrees、未完成决策与项目风险。检查和汇报分别计时。" +
+              (reportDue
+                ? "本轮已到配置的汇报时间；请通过绑定连接汇报实际进展、卡点和下一步，即使没有新增进展也简要说明。按 SEND 回执区分已发送、排队和结果不明。\n"
+                : "尚未到汇报时间；有重要变化或阻塞及时联系，否则可以保持安静。\n") +
+              JSON.stringify({
+                now,
+                lastContactAt: p.lastContactAt,
+                lastUserAt: p.lastUserAt,
+                policy,
+                reportDue,
+                pendingDecisions: s.decisions.filter(
+                  (d) => d.projectId === p.id && d.status === "pending",
+                ),
+              }),
+          });
         });
       }
       await this.flushNow();
@@ -4111,7 +4473,8 @@ export class Runtime {
         if (
           d.projectId === id &&
           d.status === "blocked" &&
-          !["native-answer", "command"].includes(d.kind)
+          !["native-answer", "command"].includes(d.kind) &&
+          !scheduledReport(d)
         )
           d.status = "queued";
     });
@@ -4341,6 +4704,9 @@ function issueRuntimeManagedSource(
   connection,
   check,
   current,
+  attempt,
+  originalCheck,
+  ingressCurrent,
 ) {
   if (!runtimeManaged.get(runtime)?.consume || !ownedRuntimes.has(runtime))
     return;
@@ -4361,18 +4727,81 @@ function issueRuntimeManagedSource(
       )
         throw managedRouteError();
     };
-    assertCurrent();
     runtimeManagedSources.set(proof, {
       runtime,
       id,
       event: captured,
       intent,
+      connection,
+      connections: runtime.connections,
+      attempt,
+      originalCheck,
+      ingressCurrent,
       assertCurrent,
     });
+    try {
+      assertCurrent();
+    } catch (error) {
+      runtimeManagedSources.delete(proof);
+      throw error;
+    }
     return proof;
   } catch {
     return;
   }
+}
+const runtimeConnectionGet = Map.prototype.get;
+// INTERNAL association from the original Runtime callback and its local fence.
+// The returned passive assertion does not call the callback or read the Store.
+export function claimRuntimeManagedOutboundSource(input) {
+  if (!pilotShape(input, ["runtime", "proof", "binding"]))
+    throw managedRouteError();
+  const { runtime, proof, binding } = input,
+    saved = runtimeManagedSources.get(proof),
+    state = runtimeManaged.get(runtime),
+    fence = state?.outboundFences.get(binding);
+  if (
+    !saved ||
+    saved.runtime !== runtime ||
+    !state?.consume ||
+    !saved.attempt ||
+    typeof saved.originalCheck !== "function" ||
+    types.isProxy(binding) ||
+    !fence ||
+    fence.intent !== saved.intent ||
+    fence.connections !== saved.connections ||
+    fence.connection !== saved.connection
+  )
+    throw managedRouteError();
+  const assertLocallyCurrent = (expected) => {
+    const connections = Object.getOwnPropertyDescriptor(runtime, "connections"),
+      closed = Object.getOwnPropertyDescriptor(runtime, "closed");
+    if (
+      expected !== saved.connection ||
+      state.identityBroken ||
+      state.writeRefused ||
+      state.fences.get(fence.key) !== binding ||
+      !closed ||
+      !Object.hasOwn(closed, "value") ||
+      closed.value !== false ||
+      !connections ||
+      !Object.hasOwn(connections, "value") ||
+      connections.value !== saved.connections ||
+      runtimeApply(runtimeConnectionGet, saved.connections, [saved.id]) !==
+        saved.connection ||
+      !saved.ingressCurrent()
+    )
+      throw managedRouteError();
+    assertRuntimeWsAttemptCurrent({ runtime, attempt: saved.attempt });
+  };
+  assertLocallyCurrent(saved.connection);
+  return Object.freeze({
+    attempt: saved.attempt,
+    callbackCheck: saved.originalCheck,
+    event: saved.event,
+    assertCurrent: saved.assertCurrent,
+    assertLocallyCurrent,
+  });
 }
 // INTERNAL trusted constructor only. This does not assert provider/auth readiness.
 export function claimRuntimeManagedRoute({ runtime, consume }) {
@@ -4419,8 +4848,10 @@ export function claimRuntimeManagedRoute({ runtime, consume }) {
       const intent = runtimeAttempts
           .get(runtime)
           ?.intents.get(binding.scope.projectId),
-        connection = runtime.connections.get(binding.scope.projectId);
+        connections = runtime.connections,
+        connection = connections.get(binding.scope.projectId);
       state.fences.set(key, binding); // Deny synchronous admission BEFORE any await.
+      state.outboundFences.set(binding, { key, intent, connections, connection });
       return Object.freeze({
         assertCurrent() {
           assertRuntimeManagedStore(runtime);

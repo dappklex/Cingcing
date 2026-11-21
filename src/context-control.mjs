@@ -46,6 +46,7 @@ import {
   AUTHORITY_CHANNEL,
   validateAuthorityFrame,
   validateManagedRouteFrame,
+  MANAGED_OUTBOUND_READY_CHANNEL,
 } from "./context-protocol.mjs";
 export function createContextControl({
   store,
@@ -54,6 +55,7 @@ export function createContextControl({
   authorityBoot,
   scopeGrantBinding = bindContextServiceScope,
   interactivePost,
+  outboundReadyPost,
 }) {
   const attachments = new Map(),
     stops = new Set(),
@@ -723,6 +725,25 @@ export function createContextControl({
       const source = { input: frame.input };
       record.sources.set(frame.input.sourceKey, source);
       return routeOnce(record.jobs, "source:" + frame.input.sourceKey, () => {
+        const postCommit = typeof outboundReadyPost === "function"
+          ? (dispatchId) => {
+              if (source.noticePosted ||
+                  record.sources.get(frame.input.sourceKey) !== source ||
+                  source.admission?.dispatchId !== dispatchId)
+                return;
+              source.noticePosted = true;
+              routeCheck(record);
+              outboundReadyPost({
+                channel: MANAGED_OUTBOUND_READY_CHANNEL,
+                version: 1,
+                bootId: authorityBoot,
+                attachmentId: record.attachmentId,
+                activationId: frame.activationId,
+                sourceKey: frame.input.sourceKey,
+                dispatchId,
+              });
+            }
+          : undefined;
         const result = pilot.dispatchPilot(record.association, {
           enrollmentId: record.enrollment.enrollmentId,
           authorizationVersion: b.authorizationVersion,
@@ -744,7 +765,7 @@ export function createContextControl({
             targetId: b.targetId,
             bindingRevision: b.bindingRevision,
           },
-        });
+        }, postCommit);
         if (result.state === "admitted")
           source.admission = Object.freeze({ ...result });
         return result;

@@ -189,6 +189,60 @@ test("owned pending-to-published attempt has frozen exact identity and health do
   assert.equal(f.events.filter((e) => e[0] === "agent").length, 0);
 });
 
+test("report notice final clock reentry cannot send on a retired owned attempt", async (t) => {
+  const f = await setup(t);
+  await f.runtime.connect("p");
+  const attempt = f.callbacks.at(-1).attempt;
+  const now = Date.UTC(2026, 10, 21, 12);
+  f.runtime.clock = () => now;
+  f.runtime.orca.send = async () => {
+    throw new Error("unknown wake acceptance");
+  };
+  await f.store.transact((s) => {
+    s.projects[0].nextReportAt = now;
+    s.settings = { timezone: "UTC", dndUntil: now + 60_000 };
+  });
+  await f.runtime.tick();
+  const fault = f.snapshot().deliveries.find((d) => d.reportFault);
+  const notice = () =>
+    f.snapshot().messages.find((m) => m.kind === "report-fault-notice");
+  assert.equal(fault.status, "uncertain");
+  assert.equal(notice().status, "queued");
+  await f.store.transact((s) => {
+    delete s.settings.dndUntil;
+  });
+
+  const connection = f.runtime.connections.get("p");
+  const sendText = connection.sendText;
+  const count = () => f.events.filter(([kind]) => kind === "text").length;
+  const before = count();
+  let armed = false;
+  let paused;
+  Object.defineProperty(connection, "sendText", {
+    get() {
+      armed = true; // Trigger from the clock after the captured method lookup.
+      return sendText;
+    },
+  });
+  f.runtime.clock = () => {
+    if (armed && !paused) {
+      paused = f.runtime.setStatus("p", "paused");
+      assert.throws(() => current(f.runtime, attempt), unavailable);
+    }
+    return now;
+  };
+  await f.runtime.flush();
+  assert.ok(paused);
+  await paused;
+  assert.equal(count(), before);
+  assert.equal(notice().status, "cancelled");
+  assert.equal(notice().externalId, undefined);
+  assert.deepEqual(
+    f.snapshot().deliveries.find((d) => d.id === fault.id),
+    fault,
+  );
+});
+
 for (const status of ["paused", "archived"]) {
   test(`${status} retires a published attempt synchronously and active creates distinct identity`, async (t) => {
     const f = await setup(t);
