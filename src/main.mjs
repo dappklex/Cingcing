@@ -11,7 +11,12 @@ import { createBridge } from "./server.mjs";
 import { Lifecycle } from "./lifecycle.mjs";
 import { NativeSessionAdapter } from "./native.mjs";
 import { panelSnapshot } from "./panel-snapshot.mjs";
-import { startContextProcess } from "./context-process.mjs";
+import { startContextProcess, claimContextAuthorityService,
+  claimContextManagedRouteService } from "./context-process.mjs";
+import { createManagedAuthorityRelayHook, createManagedAuthorityRelay,
+  claimManagedAuthorityAttachment, assertManagedAuthorityAttachmentStore } from "./managed-authority-relay.mjs";
+import { createManagedPilotAuthority } from "./managed-pilot-authority.mjs";
+import { pilotShape, copyPilotData } from "./managed-pilot-profile.mjs";
 import { ContextJournal } from "./context-journal.mjs";
 import { createAuthorityTracker } from "./authority-tracker.mjs";
 import { createInboxRecovery } from "./inbox-recovery.mjs";
@@ -92,6 +97,25 @@ function workerHealth(state, startup) {
   return next;
 }
 
+const atomicManagedRuntimes = new WeakMap();
+const mainStoreSnapshot = Store.prototype.snapshot,
+  mainStoreTransact = Store.prototype.transact,
+  mainStoreLoad = Store.prototype.load,
+  mainStoreDrain = Store.prototype.drain,
+  mainStoreSubscribe = Store.prototype.subscribeCommitted;
+const managedCompositionError = () =>
+  Object.assign(new Error("Atomic managed composition unavailable"), {
+    code: "atomic_managed_unavailable",
+  });
+// INTERNAL exact original Main association only. No raw Store/service, route,
+// configuration selector, auth/operator permission or mutable proof is exposed.
+export function claimAtomicManagedComposition(input) {
+  if (!pilotShape(input, ["runtime", "store", "service"]))
+    throw managedCompositionError();
+  const record = atomicManagedRuntimes.get(input.runtime);
+  if (!record) throw managedCompositionError();
+  return record.claim(input.store, input.service);
+}
 let active;
 export default async function activate(orca) {
   active = await activatePlugin(orca);
@@ -142,7 +166,7 @@ async function composePlugin(host, options, atomic) {
   }
   const rawStore = new Store(
     join(directory, "state.json"),
-    atomic ? { writeGate: atomic.gate } : {},
+    atomic ? { writeGate: atomic.gate, beforeCommit: createManagedAuthorityRelayHook() } : {},
   );
   const store = atomic ? atomic.attachStore(rawStore) : rawStore;
   let bridge,
@@ -1152,7 +1176,8 @@ export function createAtomicPlugin(host, config, options = {}) {
     uses = new Set(),
     appKeys = new Map(),
     boundaryJobs = new Set(),
-    unknownRuntimeSources = new Set();
+    unknownRuntimeSources = new Set(),
+    managedServiceFacades = new WeakMap();
   const resource = context.exit(() =>
       mutation.exit(() => new AsyncResource("cingcing-owned-ws-parent")),
     ),
@@ -1241,6 +1266,11 @@ export function createAtomicPlugin(host, config, options = {}) {
     credentials,
     scope,
     rawStore,
+    storeFacade,
+    storeTransaction,
+    currentManagedService,
+    managedAssembly,
+    managedIdentityBroken = false,
     storeLoaded = false,
     authorityTracker,
     main,
@@ -1353,6 +1383,181 @@ export function createAtomicPlugin(host, config, options = {}) {
     }
     if (fault) throw failure();
   }
+  function assertManagedIdentity() {
+    const d = actualRuntime && Object.getOwnPropertyDescriptor(actualRuntime, "store");
+    if (!d || !Object.hasOwn(d, "value") || d.value !== storeFacade ||
+        !rawStore || !storeTransaction)
+      managedIdentityBroken = true;
+    if (managedIdentityBroken) throw managedCompositionError();
+  }
+  function assertManagedCurrent(service) {
+    assertManagedIdentity();
+    if (service !== currentManagedService || service.closed ||
+        claimContextAuthorityService(service.raw).isCurrent() !== true)
+      throw managedCompositionError();
+    assertAdmission(); // May invoke trusted verifiers; compare again afterwards.
+    assertManagedIdentity();
+    if (service !== currentManagedService || service.closed || closed || requested ||
+        claimContextAuthorityService(service.raw).isCurrent() !== true)
+      throw managedCompositionError();
+  }
+  function stopManagedAssembly() {
+    const a = managedAssembly;
+    if (!a || a.stopping) return a?.stopping;
+    const done = protectedPromise();
+    a.stopping = done.promise; // Single-flight before any trusted callback.
+    try {
+      // Fence already-issued A2 entries synchronously. Construction may still
+      // be returning from a trusted callback; its retained barrier joins late
+      // resources without resetting a failed shutdown or losing their refs.
+      const immediate = a.relay ? a.relay.close() : Promise.resolve();
+      const joining = (async () => {
+        await immediate;
+        await a.construction.promise;
+        await a.relay?.close();
+        await a.approvals?.close();
+      })();
+      void apply(then, joining, [done.resolve, done.reject]);
+    } catch (e) { done.reject(e); }
+    return done.promise;
+  }
+  function claimManaged(store, facade) {
+    const service = managedServiceFacades.get(facade);
+    if (store !== storeFacade || !service) throw managedCompositionError();
+    assertManagedCurrent(service);
+    // Facade shape is never used as an original-service proof.
+    claimContextAuthorityService(service.raw);
+    const routeFork = claimContextManagedRouteService(service.raw);
+    assertManagedCurrent(service);
+    const exact = () => assertManagedCurrent(service);
+    const claimed = Object.freeze({
+      snapshot() {
+        exact();
+        return apply(mainStoreSnapshot, rawStore, []);
+      },
+      transact(fn) {
+        if (typeof fn !== "function" || types.isProxy(fn))
+          throw managedCompositionError();
+        exact();
+        return storeTransaction(async (draft) => {
+          exact();
+          const value = await fn(draft);
+          exact();
+          return value;
+        }, assertManagedIdentity);
+      },
+      attachAuthority(input) {
+        if (!pilotShape(input, ["profiles", "approvedRecords", "approvalId", "authorizationVersion"]))
+          throw managedCompositionError();
+        const profiles = input.profiles,
+          records = copyPilotData(input.approvedRecords, "PILOT_INVALID_APPROVAL"),
+          approvalId = input.approvalId,
+          authorizationVersion = input.authorizationVersion;
+        const identity = JSON.stringify([records, approvalId, authorizationVersion]);
+        if (managedAssembly) {
+          if (managedAssembly.service !== service || managedAssembly.profiles !== profiles ||
+              managedAssembly.identity !== identity)
+            throw managedCompositionError();
+          assertManagedIdentity();
+          if (service.closed || service !== currentManagedService || closed || requested || managedAssembly.failed)
+            throw managedCompositionError();
+          if (!managedAssembly.pending) {
+            exact();
+            managedAssembly.relay.assertCurrent(managedAssembly.attached.attachment);
+            exact();
+          }
+          return managedAssembly.job;
+        }
+        const done = protectedPromise(),
+          a = { service, profiles, identity, job: done.promise, pending: true,
+            construction: protectedPromise() };
+        managedAssembly = a; // Install BEFORE Owner/current callback reentry.
+        const work = run(async () => {
+          a.entered = true;
+          try {
+            exact();
+            a.approvals = createManagedPilotAuthority({
+              store: rawStore, tracker: authorityTracker, owner, domain: config.domain,
+              profiles, approvedRecords: records,
+              retire(projection, reason) {
+                return a.relay?.retireApproval({ approvalId: projection.approvalId, reason });
+              },
+            });
+            exact();
+            a.relay = createManagedAuthorityRelay({
+              store: rawStore, tracker: authorityTracker, owner, domain: config.domain,
+              approvals: a.approvals, service: service.raw,
+            });
+            exact();
+            const proof = a.approvals.capture({ approvalId });
+            exact();
+            const attachment = await a.relay.attach({ approvalProof: proof, authorizationVersion });
+            exact();
+            a.attached = Object.freeze({ relay: a.relay, attachment });
+            a.construction.resolve();
+            return a.attached;
+          } catch (e) {
+            // Failed construction is sticky. Join resources even if stop raced
+            // a synchronous constructor and they appeared after stopAdmission.
+            a.failed = true;
+            a.construction.resolve();
+            await stopManagedAssembly();
+            throw e;
+          }
+        });
+        a.work = work;
+        void apply(then, work, [
+          (value) => { a.pending = false; done.resolve(value); },
+          (error) => {
+            a.pending = false;
+            a.failed = true;
+            if (!a.entered) a.construction.resolve();
+            done.reject(error);
+          },
+        ]);
+        return done.promise;
+      },
+      claimRoute(input) {
+        if (!pilotShape(input, ["relay", "attachment"])) throw managedCompositionError();
+        exact();
+        const a = managedAssembly;
+        if (!a || a.failed || a.service !== service || !a.attached ||
+            a.attached.relay !== input.relay || a.attached.attachment !== input.attachment)
+          throw managedCompositionError();
+        const claim = claimManagedAuthorityAttachment({ ...input, service: service.raw });
+        const assertStore = () => {
+          assertManagedIdentity();
+          assertManagedAuthorityAttachmentStore({ ...input, service: service.raw, store: rawStore });
+        };
+        assertStore();
+        claim.assertCurrent();
+        assertStore();
+        exact();
+        const fork = Object.freeze(Object.fromEntries(
+          ["inspect", "enrollFresh", "dispatchPilot", "lookupPilotDispatch"].map((name) => [name, (...args) => {
+            exact();
+            assertStore();
+            claim.assertCurrent();
+            assertStore();
+            exact();
+            const packet = routeFork[name](...args);
+            // Retain the ORIGINAL admission receipt and count its actual
+            // completion for the existing atomic late-receipt discipline.
+            const caller = context.getStore();
+            run(() => packet.completion);
+            // Registered before the consumer observes this exact receipt, so
+            // its admitted late fact already has its original completion slot.
+            void apply(then, packet.completion, [
+              () => { if (caller?.pending) caller.receipts++; }, () => {},
+            ]);
+            return packet;
+          }]),
+        ));
+        return Object.freeze({ claim, fork, assertStore });
+      },
+    });
+    return claimed;
+  }
   const atomic = {
     gate,
     run,
@@ -1370,39 +1575,40 @@ export function createAtomicPlugin(host, config, options = {}) {
     receipt,
     attachStore(store) {
       rawStore = store;
-      return new Proxy(store, {
-        set(target, key, value) {
-          if (key === "file") throw failure();
-          return Reflect.set(target, key, value, target);
-        },
-        defineProperty(target, key, descriptor) {
-          if (key === "file") throw failure();
-          return Reflect.defineProperty(target, key, descriptor);
-        },
-        deleteProperty(target, key) {
-          if (key === "file") throw failure();
-          return Reflect.deleteProperty(target, key);
-        },
-        get(target, key) {
-          if (key === "transact")
-            return (fn) => {
-              const r = mutation.getStore(),
-                finalizing = r === atomic;
-              const permitted = finalizing || r?.pending;
-              if (!permitted) assertAdmission();
-              return run(
-                () =>
-                  target.transact((s) => {
-                    if (closed && !permitted) return;
-                    return fn(s);
-                  }),
-                { cleanup: permitted },
-              );
-            };
-          const value = Reflect.get(target, key, target);
-          return typeof value === "function" ? value.bind(target) : value;
-        },
+      storeTransaction = (fn, check) => {
+        const r = mutation.getStore(), finalizing = r === atomic;
+        const permitted = finalizing || r?.pending;
+        if (!permitted) assertAdmission();
+        return run(() => apply(mainStoreTransact, store, [async (draft) => {
+          if (closed && !permitted) return;
+          check?.();
+          const value = await fn(draft);
+          check?.();
+          return value;
+        }]), { cleanup: permitted });
+      };
+      // Never bind arbitrary properties/getters/prototype helpers to raw this.
+      // load() internally calls this.snapshot(); pin that dispatch as well.
+      const file = store.file;
+      Object.defineProperty(store, "file", { value: file, writable: false, configurable: false });
+      Object.defineProperty(store, "snapshot", {
+        value: mainStoreSnapshot, writable: false, configurable: false,
       });
+      const methods = Object.freeze(Object.assign(Object.create(null), {
+        file,
+        load: () => apply(mainStoreLoad, store, []),
+        snapshot: () => apply(mainStoreSnapshot, store, []),
+        subscribeCommitted: (listener) => apply(mainStoreSubscribe, store, [listener]),
+        drain: () => apply(mainStoreDrain, store, []),
+        transact: (fn) => storeTransaction(fn),
+      }));
+      storeFacade = new Proxy(methods, {
+        set() { throw failure(); },
+        defineProperty() { throw failure(); },
+        deleteProperty() { throw failure(); },
+        setPrototypeOf() { throw failure(); },
+      });
+      return storeFacade;
     },
     storeLoaded() {
       storeLoaded = true;
@@ -1429,6 +1635,12 @@ export function createAtomicPlugin(host, config, options = {}) {
         },
         close: () => atomic.close(),
       });
+      runtimeControl.bindManagedStore({
+        store: rawStore,
+        assertIdentity: assertManagedIdentity,
+        transact: (fn) => receipt(() => storeTransaction(fn, assertManagedIdentity)),
+      });
+      atomicManagedRuntimes.set(runtime, Object.freeze({ claim: claimManaged }));
       // Registered AFTER the Tracker and Runtime generation observer. These
       // passive identities cannot re-enter Owner/Store or manufacture authority.
       try {
@@ -1561,13 +1773,18 @@ export function createAtomicPlugin(host, config, options = {}) {
                     // Validate inside the retained startup's FIRST native observer,
                     // before either Promise assimilation or optional cleanup. Keep
                     // exact methods, without forwarding a raw thenable service.
-                    yes(
-                      Object.freeze({
-                        endpoint: fields.endpoint,
-                        control: (...a) => apply(fields.control, raw, a),
-                        close: () => apply(fields.close, raw, []),
-                      }),
-                    );
+                    const source = { raw, closed: false };
+                    const facade = Object.freeze({
+                      endpoint: fields.endpoint,
+                      control: (...a) => apply(fields.control, raw, a),
+                      close() {
+                        source.closed = true;
+                        return apply(fields.close, raw, []);
+                      },
+                    });
+                    managedServiceFacades.set(facade, source);
+                    currentManagedService = source;
+                    yes(facade);
                   } catch {
                     no(failure());
                   }
@@ -1655,7 +1872,7 @@ export function createAtomicPlugin(host, config, options = {}) {
         // native invariants; capture the exact methods in a literal facade.
         const control = object.control,
           close = object.close;
-        return Object.freeze({
+        const facade = Object.freeze({
           endpoint: object.endpoint,
           control: (...args) =>
             run(
@@ -1668,6 +1885,9 @@ export function createAtomicPlugin(host, config, options = {}) {
           close: () =>
             atomic.cleanup({ close: () => apply(close, object, []) }),
         });
+        const source = managedServiceFacades.get(object);
+        if (source) managedServiceFacades.set(facade, source);
+        return facade;
       }
       const cache = new WeakMap();
       const wrap = (target, path = []) => {
@@ -2259,6 +2479,7 @@ export function createAtomicPlugin(host, config, options = {}) {
     stopAdmission() {
       closed = true;
       gate.beginDrain();
+      stopManagedAssembly();
       main?.stop();
       unsubscribeRetirement?.();
       for (const group of uses) retireUse(group);
@@ -2271,6 +2492,7 @@ export function createAtomicPlugin(host, config, options = {}) {
     },
     drainOwnedWork() {
       return inCleanContext(async () => {
+        await managedAssembly?.stopping;
         await drainJobs();
         await main?.cleanup();
         await lifecycleControl?.drain();
