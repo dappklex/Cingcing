@@ -51,6 +51,7 @@ import {
   assertIsolatedFeishuObservationPredispatchRefusal,
 } from "./feishu-isolated.mjs";
 import { assertFeishuRestPredispatchRefusal } from "./feishu-rest.mjs";
+import { isPickerEffectClaimCurrent } from "./picker-effect-claim.mjs";
 export { createIsolatedFeishuAdapter };
 import { isDeepStrictEqual, types } from "node:util";
 import {
@@ -1386,11 +1387,12 @@ export function createAtomicPlugin(host, config, options = {}) {
       group.retired || !group.lease
     )
       throw failure();
-    const state = apply(mainStoreSnapshot, rawStore, []);
-    assertPickerProjection(state, entry);
+    const { decision, project } = assertPickerProjection(
+      apply(mainStoreSnapshot, rawStore, []),
+      entry,
+    );
     if (
-      state.projects.find((p) => p.id === selection.projectId)
-        ?.componentHealth?.transport?.generation !== group.identity.generation ||
+      project.componentHealth?.transport?.generation !== group.identity.generation ||
       group.identity.generation !== entry.original.identity.generation + 1
     ) throw failure();
     assertAuthorityTrackerProofCurrent({
@@ -1400,6 +1402,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       credentials, lease: group.lease, owner, projectId: selection.projectId,
     });
     assertRuntimeWsAttemptCurrent({ runtime: actualRuntime, attempt: group.attempt });
+    return decision.pickerContinuation;
   }
   function registerPickerContinuation(original, job, event, deadline, reserved, selection, reconnect, check) {
     const key = JSON.stringify([selection.projectId, selection.decisionId]);
@@ -3273,7 +3276,11 @@ export function createAtomicPlugin(host, config, options = {}) {
             local();
             if (picker) {
               if (!picker.open) throw failure();
-              assertPickerConnection(picker.entry, group);
+              const marker = assertPickerConnection(picker.entry, group);
+              const currentClaim = isPickerEffectClaimCurrent(
+                marker, picker.kind, group.identity.generation,
+              );
+              if (!currentClaim) throw failure();
             }
             assertRuntimeWsAttemptCurrent({
               runtime: actualRuntime,
