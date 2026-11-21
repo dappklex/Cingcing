@@ -18,6 +18,8 @@ import { Runtime } from "../src/runtime.mjs";
 import { parseFeishuInbound } from "../src/feishu-inbound.mjs";
 import { panelSnapshot } from "../src/panel-snapshot.mjs";
 import { NativeSessionAdapter } from "../src/native.mjs";
+import * as feishuSdk from "@larksuiteoapi/node-sdk";
+import { FeishuConnection } from "../src/feishu.mjs";
 
 async function fixture(t, { git = true } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "cingcing-test-"));
@@ -84,6 +86,199 @@ async function fixture(t, { git = true } = {}) {
     },
   };
 }
+
+test("Feishu egress diagnostics distinguish token, message and receipt failures without disclosure", async (t) => {
+  const cases = [
+    [
+      "token_http",
+      ["token"],
+      [
+        ["token_cache", "miss"],
+        ["token_http", "rejected"],
+      ],
+    ],
+    [
+      "token_business",
+      ["token"],
+      [
+        ["token_cache", "miss"],
+        ["token_http", "returned"],
+      ],
+    ],
+    [
+      "message_http",
+      ["token", "message"],
+      [
+        ["token_cache", "miss"],
+        ["token_http", "returned"],
+        ["message_http", "rejected"],
+      ],
+    ],
+    [
+      "receipt_commit",
+      ["token", "message"],
+      [
+        ["token_cache", "miss"],
+        ["token_http", "returned"],
+        ["message_http", "returned"],
+        ["receipt_commit", "failed"],
+      ],
+    ],
+    [
+      "cache_hit",
+      ["message"],
+      [
+        ["token_cache", "hit"],
+        ["message_http", "returned"],
+        ["receipt_commit", "committed"],
+      ],
+    ],
+  ];
+  for (const [failure, expectedCalls, expectedStages] of cases) {
+    await t.test(failure, async (t) => {
+      const f = await fixture(t, { git: false });
+      const queueId = "85352e95-da85-4e52-8576-bbe8519bc52c";
+      const sentinel = "EGRESS_OMIT_FROM_DIAGNOSTICS";
+      const calls = [];
+      const rejected = (code) =>
+        Object.assign(new Error(sentinel), {
+          code,
+          config: {
+            url: `https://example.invalid/?secret=${sentinel}`,
+            headers: { Authorization: sentinel },
+          },
+          response: { status: 503, data: { code: 71001, msg: sentinel } },
+        });
+      const http = {
+        async post(url) {
+          assert.equal(
+            url,
+            "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+          );
+          calls.push("token");
+          if (failure === "token_http") throw rejected("ECONNRESET");
+          if (failure === "token_business")
+            return { code: 71002, msg: sentinel };
+          return { code: 0, tenant_access_token: sentinel, expire: 7200 };
+        },
+        async request(options) {
+          assert.equal(
+            options.url,
+            "https://open.feishu.cn/open-apis/im/v1/messages",
+          );
+          assert.equal(options.method, "POST");
+          assert.equal(options.headers.Authorization, `Bearer ${sentinel}`);
+          assert.equal(options.data.uuid, queueId);
+          assert.match(options.data.content, new RegExp(sentinel));
+          calls.push("message");
+          if (failure === "message_http") throw rejected(sentinel);
+          return { code: 0, data: { message_id: sentinel } };
+        },
+      };
+      const appId = `diagnostic_${failure}`;
+      if (failure === "cache_hit")
+        await feishuSdk.internalCache.set(
+          feishuSdk.CTenantAccessToken,
+          sentinel,
+          Date.now() + 30000,
+          { namespace: appId },
+        );
+      const connection = new FeishuConnection({
+        appId,
+        appSecret: sentinel,
+        sdk: {
+          ...feishuSdk,
+          defaultHttpInstance: http,
+          Client: class extends feishuSdk.Client {
+            constructor(options) {
+              assert.equal(
+                options.logger.error(new Error(sentinel)),
+                undefined,
+              );
+              super({ ...options, httpInstance: options.httpInstance ?? http });
+            }
+          },
+        },
+      });
+      f.runtime.connections.set("p1", connection);
+      await f.store.transact((s) =>
+        s.messages.push({
+          id: queueId,
+          projectId: "p1",
+          direction: "outbound",
+          kind: "message",
+          purpose: "progress",
+          text: sentinel,
+          status: "queued",
+          urgency: "normal",
+          createdAt: f.runtime.clock(),
+        }),
+      );
+      if (failure === "receipt_commit") {
+        const transact = f.store.transact.bind(f.store);
+        f.store.transact = (fn) =>
+          transact(async (state) => {
+            const result = await fn(state);
+            if (state.messages.find((m) => m.id === queueId).status === "sent")
+              throw Object.assign(new Error(sentinel), { code: "ENOSPC" });
+            return result;
+          });
+      }
+      await f.runtime.flushMessagesNow();
+      await f.runtime.flushMessagesNow();
+      assert.deepEqual(calls, expectedCalls);
+      const { messages } = JSON.parse(await readFile(f.store.file, "utf8"));
+      const row = messages.find((m) => m.id === queueId);
+      assert.equal(row.status, failure === "cache_hit" ? "sent" : "uncertain");
+      if (failure === "receipt_commit") assert.equal(row.errorCode, "UNKNOWN");
+      if (failure !== "cache_hit") assert.equal(row.externalId, undefined);
+      const diagnostic = row.egressDiagnostic;
+      assert.equal(diagnostic?.queueId, queueId);
+      assert.deepEqual(Object.keys(diagnostic).sort(), ["queueId", "stages"]);
+      assert.deepEqual(
+        diagnostic.stages.map(({ stage, outcome }) => [stage, outcome]),
+        expectedStages,
+      );
+      for (const item of diagnostic.stages) {
+        assert(item.elapsedMs >= 0 && Number.isSafeInteger(item.elapsedMs));
+        assert(
+          Object.keys(item).every((key) =>
+            [
+              "stage",
+              "outcome",
+              "elapsedMs",
+              "errno",
+              "httpStatus",
+              "apiCode",
+              "receiptPresent",
+            ].includes(key),
+          ),
+        );
+      }
+      const last = diagnostic.stages.at(-1);
+      if (failure === "token_http")
+        assert.deepEqual(
+          [last.errno, last.httpStatus, last.apiCode],
+          ["ECONNRESET", 503, 71001],
+        );
+      if (failure === "message_http")
+        assert.deepEqual(
+          [last.errno, last.httpStatus, last.apiCode],
+          [undefined, 503, 71001],
+        );
+      if (failure === "token_business") {
+        assert.equal(last.apiCode, 71002);
+        assert.equal(row.errorCode, "TRANSPORT_ERROR");
+      }
+      if (failure === "receipt_commit")
+        assert.deepEqual([last.errno, last.receiptPresent], ["ENOSPC", true]);
+      assert.doesNotMatch(
+        JSON.stringify(diagnostic),
+        /EGRESS_OMIT_FROM_DIAGNOSTICS|example\.invalid|Authorization/,
+      );
+    });
+  }
+});
 
 test("project reporting budget persists independently and invalid overrides roll back", async (t) => {
   const f = await fixture(t);

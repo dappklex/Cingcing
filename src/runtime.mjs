@@ -6,6 +6,7 @@ import {
 } from "./component-health.mjs";
 import { randomUUID, randomBytes, createHash } from "node:crypto";
 import { readAttachment } from "./attachments.mjs";
+import { createFeishuEgressDiagnostic } from "./feishu-egress-diagnostics.mjs";
 import {
   isCanonicalFeishuInbound,
   sanitizeIngressDiagnostics,
@@ -4122,8 +4123,8 @@ export class Runtime {
         });
         continue;
       }
+      let result, reusedLink, diagnostic, sentDiagnostic;
       try {
-        let result, reusedLink;
         if (
           message.inboundMediaId &&
           !mediaNoticeAuthorized(this.store.snapshot(), message)
@@ -4277,17 +4278,26 @@ export class Runtime {
             card: decisionCard(decision, p),
             uuid: message.id,
           });
-        else
-          result = await c.sendText({
-            ...target,
-            text: message.text,
-            uuid: message.id,
-          });
+        else {
+          diagnostic = createFeishuEgressDiagnostic(message.id);
+          const send = () =>
+            c.sendText({
+              ...target,
+              text: message.text,
+              uuid: message.id,
+            });
+          result = await (diagnostic ? diagnostic.run(send) : send());
+        }
+        sentDiagnostic = diagnostic?.snapshot({
+          outcome: "committed",
+          result,
+        });
         await this.change((s) => {
           const m = s.messages.find((m) => m.id === message.id);
           m.status = "sent";
           m.sentAt = reusedLink?.sentAt ?? this.clock();
           m.externalId = result?.messageId ?? null;
+          if (sentDiagnostic) m.egressDiagnostic = sentDiagnostic;
           if (reusedLink) m.linkMessageId = reusedLink.id;
           else {
             const project = s.projects.find((item) => item.id === p.id);
@@ -4308,8 +4318,18 @@ export class Runtime {
             ? error.code
             : "UNKNOWN";
         await this.change((s) => {
+          const m = s.messages.find((m) => m.id === message.id);
+          // A synchronous post-commit notification can throw after the
+          // receipt transaction committed. Its saved diagnostic is definitive.
+          const failedDiagnostic = diagnostic?.snapshot(
+            sentDiagnostic
+              ? { outcome: "failed", result, error }
+              : undefined,
+          );
+          if (failedDiagnostic && m.status !== "sent")
+            m.egressDiagnostic = failedDiagnostic;
           Object.assign(
-            s.messages.find((m) => m.id === message.id),
+            m,
             {
               status: "uncertain",
               errorCode,
