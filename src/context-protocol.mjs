@@ -232,6 +232,7 @@ export function validateAuthorityFrame(input) {
 // INTERNAL original owned-fork data only; never in CONTROL_ACTIONS or model/HTTP.
 // Node decodes private IPC before this check: this is not a pre-allocation cap.
 export const MANAGED_ROUTE_CHANNEL = "managed-route-v1";
+export const MANAGED_OUTBOUND_READY_CHANNEL = "managed-outbound-ready-v1";
 const routeHeaders = [
   "channel",
   "version",
@@ -264,6 +265,22 @@ function routeId(v) {
 }
 // Source lineage uses the same exact bytes accepted by the managed route.
 export { routeId as validManagedRouteSourceKey };
+export function validateManagedOutboundReady(v) {
+  if (
+    !routeOwn(v, [
+      "channel", "version", "bootId", "attachmentId", "activationId",
+      "sourceKey", "dispatchId",
+    ]) ||
+    v.channel !== MANAGED_OUTBOUND_READY_CHANNEL ||
+    v.version !== 1 ||
+    !validControlId(v.bootId) ||
+    !validControlId(v.attachmentId) ||
+    !routeId(v.activationId) ||
+    !routeId(v.sourceKey) ||
+    !routeId(v.dispatchId)
+  )
+    throw controlError();
+}
 const routeInteger = (v, min = 0) => Number.isSafeInteger(v) && v >= min;
 function routeBase(v, extra) {
   if (
