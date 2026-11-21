@@ -33,6 +33,9 @@ if (
     "credential-reply",
     "fake-disposed",
     "async-forged-queued",
+    "control-foreign-generation",
+    "control-invalid-form",
+    "control-not-selected",
   ].includes(scenario)
 ) {
   parentPort.once("message", (encoded) => {
@@ -62,6 +65,15 @@ if (
       frame.payload.requestId = "unknown-request";
       parentPort.postMessage(JSON.stringify(frame));
       return;
+    }
+    if (scenario.startsWith("control-")) {
+      frame.type = "card-event";
+      frame.payload = {
+        eventId: "card", actorId: "owner", chatId: "chat", messageId: "message",
+        value: { projectId: "p", decisionId: "decision", version: 1 },
+        formValue: scenario === "control-invalid-form" ? { answer_0: "a".repeat(4001) } : {},
+      };
+      if (scenario === "control-foreign-generation") frame.generation--;
     }
     if (scenario === "foreign") frame.instanceId = "foreign";
     if (scenario === "stale") frame.generation--;
@@ -156,6 +168,61 @@ if (
             content: '{"text":"synthetic"}',
           },
         };
+        if (["control-parity", "control-overload"].includes(scenario)) {
+          const originalPost = parentPort.postMessage.bind(parentPort);
+          parentPort.postMessage = (encoded) => {
+            const frame = JSON.parse(encoded);
+            if (["canonical-event", "card-event", "comment-event"].includes(frame.type))
+              eventSequences.add(frame.seq);
+            originalPost(encoded);
+          };
+          this.state = "connected";
+          this.o.onReady();
+          parentPort.on("message", function emit(encoded) {
+            const ackFrame = JSON.parse(encoded);
+            if (ackFrame.type !== "ack" || ackFrame.payload.seq < 2) return;
+            parentPort.off("message", emit);
+            const card = {
+              event_id: "card-event-1",
+              operator: { open_id: "owner" },
+              context: { open_chat_id: "card-chat", open_message_id: "card-message" },
+              action: {
+                value: { projectId: "project", decisionId: "decision", version: 3 },
+                form_value: { answer_0: "original multiline\nanswer", choice_1: "2" },
+              },
+            };
+            const comment = {
+              event_id: "comment-event-1",
+              comment_id: "comment-1",
+              reply_id: "reply-1",
+              notice_meta: {
+                from_user_id: { open_id: "owner" },
+                file_token: "doc-token",
+                file_type: "docx",
+                is_mentioned: true,
+              },
+            };
+            try {
+              const ack = eventDispatcher.h["card.action.trigger"]?.(card);
+              Atomics.store(gate, 12, JSON.stringify(ack) === "{}" ? 1 : -1);
+              eventDispatcher.h["drive.notice.comment_add_v1"]?.(comment);
+              eventDispatcher.h["im.message.receive_v1"](raw);
+              if (scenario === "control-overload")
+                for (let i = 3; i < 129; i++) {
+                  if (i % 2 === 0)
+                    eventDispatcher.h["card.action.trigger"]({
+                      ...card, event_id: `bounded-card-${i}`,
+                    });
+                  else eventDispatcher.h["drive.notice.comment_add_v1"]({
+                    ...comment, event_id: `bounded-doc-${i}`,
+                  });
+                }
+            } catch {
+              // The actual worker emitted its reserved fatal overload frame.
+            }
+          });
+          return;
+        }
         if (
           [
             "async-count",

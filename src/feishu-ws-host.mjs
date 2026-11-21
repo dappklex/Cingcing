@@ -7,6 +7,7 @@ import { Worker } from "node:worker_threads";
 import { types } from "node:util";
 import { performance } from "node:perf_hooks";
 import { randomUUID } from "node:crypto";
+import { isFeishuWsControl } from "./feishu-ws-control.mjs";
 import { isCanonicalFeishuInbound } from "./feishu-inbound.mjs";
 const apply = Reflect.apply,
   intrinsicThen = Promise.prototype.then,
@@ -107,6 +108,8 @@ function createHost(options, asyncObservers) {
     "disposalTimeoutMs",
     ...(asyncObservers
       ? [
+          "onCard",
+          "onComment",
           "enterParentCallback",
           "beforeStartPost",
           "beforeAcknowledge",
@@ -127,7 +130,9 @@ function createHost(options, asyncObservers) {
     options.generation < 1
   )
     throw error("invalid_options");
-  for (const k of ["onEvent", "onFault", "onHealth", "workerFactory"])
+  for (const k of [
+    "onEvent", "onCard", "onComment", "onFault", "onHealth", "workerFactory",
+  ])
     if (options[k] !== undefined && typeof options[k] !== "function")
       throw error("invalid_options");
   if (
@@ -152,6 +157,14 @@ function createHost(options, asyncObservers) {
     throw error("invalid_options");
   // Copy trusted ports once; later caller mutation is not authority.
   if (asyncObservers) options = { ...options };
+  const eventObservers = {
+    "canonical-event": options.onEvent,
+    "card-event": options.onCard,
+    "comment-event": options.onComment,
+  };
+  const controlEvents = ["card-event", "comment-event"].filter(
+    (type) => typeof eventObservers[type] === "function",
+  );
   const enter = asyncObservers ? options.enterParentCallback : (fn) => fn();
   const clean =
     (fn) =>
@@ -237,8 +250,8 @@ function createHost(options, asyncObservers) {
     sequence: null,
     capabilities: {
       messageEvents: true,
-      cardEvents: false,
-      commentEvents: false,
+      cardEvents: controlEvents.includes("card-event"),
+      commentEvents: controlEvents.includes("comment-event"),
       frameBytes: MAX,
       inFlightFrames: COUNT,
       inFlightBytes: TOTAL,
@@ -496,7 +509,7 @@ function createHost(options, asyncObservers) {
       } else if (f.type === "fault") {
         state = { ...state, faultCode: f.payload.code };
         invokeAsync(record, options.onFault, { code: f.payload.code });
-      } else invokeAsync(record, options.onEvent, f.payload);
+      } else invokeAsync(record, eventObservers[f.type], f.payload);
     }
   }
   function receiveAsync(encoded) {
@@ -536,6 +549,8 @@ function createHost(options, asyncObservers) {
         }
       } else if (f.type === "canonical-event") {
         if (!isCanonicalFeishuInbound(f.payload)) throw error("protocol_error");
+      } else if (controlEvents.includes(f.type)) {
+        if (!isFeishuWsControl(f.type, f.payload)) throw error("protocol_error");
       } else if (f.type === "health") {
         const p = f.payload;
         if (
@@ -583,7 +598,7 @@ function createHost(options, asyncObservers) {
         encoded,
         size,
         seq: f.seq,
-        lane: f.type === "canonical-event" ? "event" : "observation",
+        lane: Object.hasOwn(eventObservers, f.type) ? "event" : "observation",
         worker,
         entered: false,
       });
@@ -883,6 +898,7 @@ function createHost(options, asyncObservers) {
               appId: input.appId,
               appSecret: input.appSecret,
               botId: input.botId,
+              ...(controlEvents.length ? { controlEvents } : {}),
             },
           });
           if (fenced) throw error("host_unavailable");

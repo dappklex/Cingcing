@@ -610,7 +610,11 @@ export class Runtime {
           return Promise.resolve();
         callbackCheck?.();
         const diagnosticCurrent = (state) => {
-          callbackCheck?.();
+          try {
+            callbackCheck?.();
+          } catch {
+            return false;
+          }
           return current(state);
         };
         // Observe/persist failure before awaiting the diagnostic write so an old
@@ -642,6 +646,29 @@ export class Runtime {
             h.ingress.diagnostics = d;
           }),
         ]).then(() => undefined);
+      };
+      const controlCallback = (name, event, callbackCheck, message) => {
+        if (!managedFactory)
+          return this[name](id, event).catch(() => handlerFailed(name, message));
+        const check = () => {
+          callbackCheck();
+          assertRuntimeManagedStore(this);
+          if (!connection || !current()) throw attemptUnavailable();
+        };
+        return (async () => {
+          check();
+          try {
+            await runtimeApply(runtimeControlHandlers[name], this, [
+              id,
+              event,
+              { check },
+            ]);
+          } catch (error) {
+            check();
+            await handlerFailed(name, message, check);
+            throw error;
+          }
+        })();
       };
       const attempt = intent && issueRuntimeAttempt(this, intent);
       const descriptor = {
@@ -734,14 +761,10 @@ export class Runtime {
             return result;
           })();
         },
-        onCard: (e) =>
-          this.card(id, e).catch(() =>
-            handlerFailed("card", "卡片处理失败，请检查记录。"),
-          ),
-        onComment: (e) =>
-          this.comment(id, e).catch(() =>
-            handlerFailed("comment", "评论处理失败，请检查文档权限。"),
-          ),
+        onCard: (e, { check } = {}) =>
+          controlCallback("card", e, check, "卡片处理失败，请检查记录。"),
+        onComment: (e, { check } = {}) =>
+          controlCallback("comment", e, check, "评论处理失败，请检查文档权限。"),
         onHealth: (health, { check: callbackCheck } = {}) => {
           callbackCheck?.();
           if (!current()) return;
@@ -1646,8 +1669,24 @@ export class Runtime {
     const chatType = decisionChatType(d);
     return chatType !== "group" || p.allowedChatIds.includes(d.chatId);
   }
-  async pickTarget(id, event, recorded) {
+  async #changeWhileCurrent(check, mutate) {
+    let refusal;
+    const result = await this.change((state) => {
+      // A known refusal before mutating is not a failed/unknown Store write.
+      try {
+        check?.();
+      } catch (error) {
+        refusal = { error };
+        return;
+      }
+      return mutate(state);
+    });
+    if (refusal) throw refusal.error;
+    return result;
+  }
+  async pickTarget(id, event, recorded, { check } = {}) {
     return this.serial(async () => {
+      check?.();
       const p = this.project(id),
         d = this.store.snapshot().decisions.find((d) => d.id === recorded.id);
       if (!this.cardAuthorized(p, event, d)) return { status: "unauthorized" };
@@ -1660,12 +1699,16 @@ export class Runtime {
         event.value.version !== d.version
       )
         return { status: "superseded" };
-      const targets = await this.orca.targets(p),
-        target = targets.find((t) => t.id === event.value.choice);
+      const orca = this.orca,
+        discover = orca.targets;
+      check?.();
+      const targets = await runtimeApply(discover, orca, [p]);
+      check?.();
+      const target = targets.find((t) => t.id === event.value.choice);
       const offered = d.targets?.find((t) => t.id === event.value.choice);
       if (!target || !offered || !this.sameTarget(target, offered))
         return { status: "unavailable" };
-      const result = await this.change((s) => {
+      const result = await this.#changeWhileCurrent(check, (s) => {
         const item = s.projects.find((x) => x.id === id);
         const decision = s.decisions.find(
           (x) => x.id === d.id && x.projectId === id,
@@ -1693,11 +1736,15 @@ export class Runtime {
         return { status: "applied" };
       });
       if (result.status !== "applied") return result;
+      // Committing an actual binding change can retire this very connection.
+      // The applied decision remains valid. The old callback may not dispatch
+      // new effects with the now-retired proof.
+      check?.();
       await this.refreshDecision({
         ...d,
         status: "resolved",
         choice: target.id,
-      });
+      }, { check });
       await this.sessionNotice(
         p,
         {
@@ -1705,8 +1752,9 @@ export class Runtime {
           chatType: d.chatType ?? (d.chatId ? "group" : "p2p"),
         },
         `已切换到【${target.label}】。后续消息及 /clear 发送给此会话；/sessions 可再次切换。`,
+        { check },
       );
-      await this.flushMessagesNow();
+      await this.flushMessagesNow({ check });
       return { status: "applied" };
     });
   }
@@ -1870,8 +1918,7 @@ export class Runtime {
         const sessionAnchor = this.sessionProof(
           this.targetProject(current, target),
         );
-        return this.change((s) => {
-          check?.();
+        return this.#changeWhileCurrent(check, (s) => {
           if (s.events.some((e) => e.id === key)) return false;
           s.events.push({ id: key, projectId: id, createdAt: this.clock() });
           s.messages.push({
@@ -1931,8 +1978,24 @@ export class Runtime {
       runtimeManaged.get(this)?.operations.delete(operation);
     }
   }
-  async card(id, event) {
+  async card(id, event, { check } = {}) {
     if (this.closed) return { status: "ignored" };
+    check?.();
+    if (check && managedLegacyBlocked(this, id, event))
+      return { status: "ignored" };
+    const originalCheck = check;
+    if (originalCheck) check = () => {
+      originalCheck();
+      assertLegacyRuntime(this, id, event);
+    };
+    const operation = check && beginLegacyRuntime(this, id, event);
+    try {
+      return await this.#applyCard(id, event, check);
+    } finally {
+      if (operation) runtimeManaged.get(this)?.operations.delete(operation);
+    }
+  }
+  async #applyCard(id, event, check) {
     const p = this.project(id);
     const value = event.value;
     if (!value || value.projectId !== id || event.actorId !== p.ownerId)
@@ -1941,10 +2004,10 @@ export class Runtime {
       .snapshot()
       .decisions.find((d) => d.id === value.decisionId && d.projectId === id);
     if (recorded?.kind === "target-picker")
-      return this.pickTarget(id, event, recorded);
-    if (recorded?.native) return this.nativeCard(id, event, recorded);
+      return this.pickTarget(id, event, recorded, { check });
+    if (recorded?.native) return this.nativeCard(id, event, recorded, { check });
     const result = await this.serial(() =>
-      this.change((s) => {
+      this.#changeWhileCurrent(check, (s) => {
         const p = s.projects.find((p) => p.id === id);
         const recorded = s.decisions.find(
           (d) => d.id === value.decisionId && d.projectId === id,
@@ -2007,13 +2070,24 @@ export class Runtime {
       }),
     );
     if (result.status === "applied") {
-      await this.refreshDecision(result.decision);
-      await this.flush();
+      check?.();
+      await this.refreshDecision(result.decision, { check });
+      await this.flush({ check });
     }
     return result;
   }
-  async comment(id, event) {
+  async comment(id, event, { check } = {}) {
     if (this.closed) return { status: "ignored" };
+    check?.();
+    // The document event has its own source identity and no chat ID.
+    // A managed audience still conservatively fences an unattributed source.
+    if (check && managedLegacyBlocked(this, id, event))
+      return { status: "ignored" };
+    const originalCheck = check;
+    if (originalCheck) check = () => {
+      originalCheck();
+      assertLegacyRuntime(this, id, event);
+    };
     const p = this.project(id);
     if (p.status !== "active" || event.actorId !== p.ownerId)
       return { status: "ignored" };
@@ -2030,14 +2104,22 @@ export class Runtime {
     if (!event.isMentioned && !admitted) return { status: "ignored" };
     const c = this.connections.get(id);
     if (!c) throw new Error("飞书未连接。");
-    const content = await c.readComment(event);
-    return this.incoming(id, {
-      ...event,
-      messageId: `comment:${event.eventId}`,
-      chatType: "p2p",
-      text: JSON.stringify(content),
-      source: { kind: "comment", ...event },
-    });
+    const operation = check && beginLegacyRuntime(this, id, event);
+    try {
+      const read = c.readComment;
+      check?.();
+      const content = await runtimeApply(read, c, [event]);
+      check?.();
+      return await this.incoming(id, {
+        ...event,
+        messageId: `comment:${event.eventId}`,
+        chatType: "p2p",
+        text: JSON.stringify(content),
+        source: { kind: "comment", ...event },
+      }, { check });
+    } finally {
+      if (operation) runtimeManaged.get(this)?.operations.delete(operation);
+    }
   }
   onboardingInvitationCurrent(state, message) {
     const proof = message.onboardingInvitation;
@@ -2768,10 +2850,15 @@ export class Runtime {
     }
     return snapshot;
   }
-  async readNative(p) {
+  async readNative(p, { check } = {}) {
     return this.validateNative(
       await Promise.race([
-        Promise.resolve().then(() => this.native.read(p)),
+        Promise.resolve().then(() => {
+          const native = this.native,
+            read = native.read;
+          check?.();
+          return runtimeApply(read, native, [p]);
+        }),
         this.stopped.then(() => {
           throw new Error("通讯服务已关闭。");
         }),
@@ -3339,7 +3426,8 @@ export class Runtime {
         }),
     );
   }
-  async nativeCard(id, event, recorded) {
+  async nativeCard(id, event, recorded, { check } = {}) {
+    check?.();
     const base = this.project(id);
     if (!this.cardAuthorized(base, event, recorded))
       return { status: "unauthorized" };
@@ -3382,6 +3470,7 @@ export class Runtime {
     }
     if (this.closed) return { status: "ignored" };
     return this.serial(async () => {
+      check?.();
       const current = this.currentNative(p);
       if (
         !current ||
@@ -3394,20 +3483,19 @@ export class Runtime {
       // have held us long enough for the desktop to answer or replace the call.
       let snapshot;
       try {
-        snapshot = await this.readNative(current);
+        snapshot = await this.readNative(current, { check });
       } catch {
+        check?.();
         if (!this.closed)
-          await this.change((s) =>
-            Object.assign(
-              s.projects.find((x) => x.id === id),
-              {
-                nativeStatus: "unavailable",
-                nativeError: "无法读取原生会话；保留现有问题，稍后重试。",
-              },
-            ),
-          );
+          await this.#changeWhileCurrent(check, (s) => {
+            Object.assign(s.projects.find((x) => x.id === id), {
+              nativeStatus: "unavailable",
+              nativeError: "无法读取原生会话；保留现有问题，稍后重试。",
+            });
+          });
         return { status: "unavailable" };
       }
+      check?.();
       if (this.closed) return { status: "ignored" };
       if (!snapshot.complete) return { status: "unavailable" };
       const d = this.store
@@ -3432,10 +3520,10 @@ export class Runtime {
       );
       if (snapshot.identity !== d.native.identity || !call) {
         if (snapshot.complete) {
-          await this.change((s) => {
+          await this.#changeWhileCurrent(check, (s) => {
             s.decisions.find((x) => x.id === d.id).status = "superseded";
           });
-          await this.refreshDecision({ ...d, status: "superseded" });
+          await this.refreshDecision({ ...d, status: "superseded" }, { check });
         }
         return { status: snapshot.complete ? "superseded" : "unavailable" };
       }
@@ -3460,7 +3548,7 @@ export class Runtime {
         createdAt: this.clock(),
       };
       delivery.text = this.deliveryPrompt(delivery);
-      const accepted = await this.change((s) => {
+      const accepted = await this.#changeWhileCurrent(check, (s) => {
         const project = s.projects.find((p) => p.id === id);
         const decision = s.decisions.find(
           (x) => x.id === d.id && x.projectId === id,
@@ -3499,11 +3587,15 @@ export class Runtime {
         return { status: "applied" };
       });
       if (accepted.status !== "applied") return accepted;
+      check?.();
       let result;
       try {
         result = await trackLegacyRuntimeIO(this, id, delivery.source, () => {
           assertLegacyRuntime(this, id, delivery.source);
-          return this.orca.send(current, delivery.text);
+          const orca = this.orca,
+            send = orca.send;
+          check?.();
+          return runtimeApply(send, orca, [current, delivery.text]);
         });
       } catch {
         result = { status: "uncertain", error: "无法确认原生回答是否提交。" };
@@ -3515,7 +3607,7 @@ export class Runtime {
           { updatedAt: this.clock() },
         ),
       );
-      await this.refreshDecision({ ...d, status: "resolved", answers });
+      await this.refreshDecision({ ...d, status: "resolved", answers }, { check });
       return { status: "applied", deliveryStatus: result.status };
     });
   }
@@ -3536,17 +3628,34 @@ export class Runtime {
       throw new Error("replyTo 必须是本项目已交付的消息、决策或初始化 ID。");
     return origin;
   }
-  async refreshDecision(d) {
+  async refreshDecision(d, { check } = {}) {
     if (!d.messageId) return;
+    check?.();
     try {
-      await this.connections.get(d.projectId)?.updateCard({
+      const connection = this.connections.get(d.projectId);
+      if (!connection) return;
+      const update = connection.updateCard;
+      const data = {
         messageId: d.messageId,
         card: decisionCard(d, this.project(d.projectId)),
-      });
+      };
+      check?.();
+      await runtimeApply(update, connection, [data]);
     } catch {
+      check?.();
       await this.markError(
         d.projectId,
         "决策已保存，但卡片外观更新失败；旧按钮不会重复执行。",
+        {
+          guard: check && (() => {
+            try {
+              check();
+              return true;
+            } catch {
+              return false;
+            }
+          }),
+        },
       );
     }
   }
@@ -3828,7 +3937,7 @@ export class Runtime {
             },
           ),
         );
-        await this.blockedNotice(p, delivery);
+        await this.blockedNotice(p, delivery, { check });
         continue;
       }
       const proof = this.sessionProof(this.targetProject(p, delivery.target));
@@ -3845,11 +3954,10 @@ export class Runtime {
           });
           if (report) this.#recordReportFault(s, wake);
         });
-        await this.blockedNotice(p, delivery);
+        await this.blockedNotice(p, delivery, { check });
         continue;
       }
-      const claimed = await this.change((s) => {
-        legacyCheck();
+      const claimed = await this.#changeWhileCurrent(legacyCheck, (s) => {
         const queued = s.deliveries.find((d) => d.id === delivery.id);
         if (report) {
           const project = s.projects.find((item) => item.id === p.id);
@@ -3938,13 +4046,16 @@ export class Runtime {
             ? "delivered"
             : "failed";
       });
-      if (result.status === "blocked") await this.blockedNotice(p, delivery);
+      if (result.status === "blocked") {
+        check?.();
+        await this.blockedNotice(p, delivery, { check });
+      }
     }
     await this.flushMessagesNow({ signal, projectId, check });
   }
-  async blockedNotice(p, delivery) {
+  async blockedNotice(p, delivery, { check } = {}) {
     if (!delivery.source?.chatId) return;
-    await this.change((s) => {
+    await this.#changeWhileCurrent(check, (s) => {
       const current = s.deliveries.find((d) => d.id === delivery.id);
       if (current.failureNoticeSent) return;
       current.failureNoticeSent = true;
@@ -4088,7 +4199,7 @@ export class Runtime {
         )
       )
         continue;
-      const claimed = await this.change((s) => {
+      const claimed = await this.#changeWhileCurrent(check, (s) => {
         const item = s.messages.find((m) => m.id === message.id);
         if (
           reportNotice &&
@@ -4908,6 +5019,10 @@ const runtimeSpecies = Object.freeze(
     value: RuntimePromise,
   }),
 );
+const runtimeControlHandlers = Object.freeze({
+  card: Runtime.prototype.card,
+  comment: Runtime.prototype.comment,
+});
 const rawOwnedMethods = new WeakMap();
 function observeRuntimeIncoming(
   runtime,
