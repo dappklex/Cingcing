@@ -5,6 +5,10 @@ import { ConversationStore } from "./conversation-store.mjs";
 import { ManagedOutboundStore } from "./managed-outbound-store.mjs";
 import { pilotShape } from "./managed-pilot-profile.mjs";
 import { validManagedRouteSourceKey } from "./context-protocol.mjs";
+import {
+  OUTBOUND_LIMITS,
+  outboundOperationDigest,
+} from "./managed-outbound-protocol.mjs";
 
 const pilotControllers = new WeakMap();
 const outboundControllers = new WeakMap();
@@ -12,6 +16,10 @@ const canonicalAdmin = ConversationStore.prototype.managedExecutorState;
 const canonicalLedger = ConversationStore.prototype.ownedSessions;
 const canonicalOutbound = ConversationStore.prototype.managedOutboundState;
 const readCanonicalOutbound = ManagedOutboundStore.prototype.readStatus;
+const beginCanonicalOutbound = ManagedOutboundStore.prototype.beginAttempt;
+const completeCanonicalOutbound = ManagedOutboundStore.prototype.recordReceipt;
+const markCanonicalOutboundUncertain =
+  ManagedOutboundStore.prototype.markUncertain;
 
 // Internal proof of this controller's original canonical source only.
 export function claimManagedPilotOutboundSource(input) {
@@ -30,6 +38,16 @@ export function readManagedPilotOutboundSource(input) {
   const port = outboundControllers.get(input.controller);
   if (!port) throw error("capability_unavailable");
   return port.read(input.source);
+}
+
+// Trusted child-only kernel. The control layer must bind the actual entry and
+// fork before passing any frame. The returned port carries no transport or SDK.
+export function claimManagedPilotOutboundKernel(input) {
+  if (!pilotShape(input, ["controller", "source"]))
+    throw error("activation_unconfirmed");
+  const port = outboundControllers.get(input.controller);
+  if (!port) throw error("capability_unavailable");
+  return port.kernel(input.source);
 }
 
 const capturedThen = Promise.prototype.then;
@@ -1010,6 +1028,39 @@ export function createManagedConversationExecutor(options) {
   pilotControllers.set(controller, Object.freeze(pilotPort));
   if (outbound) {
     const outboundSources = new WeakMap();
+    function outboundRow(original, outboxId) {
+      const { admission, record, sourceKey } = original;
+      const row = db(() =>
+        Reflect.apply(readCanonicalOutbound, outbound, [{ outboxId }]),
+      );
+      const target = row.target;
+      const request = record.request;
+      if (
+        row.outboxId !== outboxId ||
+        row.dispatchId !== admission.dispatchId ||
+        row.sourceMessageId !== admission.messageId ||
+        row.taskId !== admission.taskId ||
+        row.enrollmentId !== record.enrollment.enrollmentId ||
+        !target ||
+        target.sourceKey !== sourceKey ||
+        target.conversationId !== record.enrollment.conversationId ||
+        target.actorId !== request.actorId ||
+        target.authorizationVersion !== request.authorizationVersion ||
+        [request.scope, request.target, request.sendTarget].some((part) =>
+          Object.entries(part).some(([key, value]) => target[key] !== value),
+        )
+      )
+        throw error("target_denied");
+      return row;
+    }
+    function readOriginalOutbound(original) {
+      const { state, outboxId } = status({
+        dispatchId: original.admission.dispatchId,
+      });
+      return state === "completed" && outboxId
+        ? outboundRow(original, outboxId)
+        : null;
+    }
     outboundControllers.set(
       controller,
       Object.freeze({
@@ -1035,48 +1086,307 @@ export function createManagedConversationExecutor(options) {
             original.claiming = false;
           }
         },
+        kernel(source) {
+          const original = outboundSources.get(source);
+          if (
+            !original ||
+            original.claiming ||
+            original.kernelClaiming ||
+            original.kernelRunning
+          )
+            throw error("activation_unconfirmed");
+          const check = () => current(original.record.check, original.record);
+          original.kernelClaiming = true;
+          try {
+            check();
+            original.kernel ??= createCanonicalOutboundKernel({
+              original,
+              check,
+              read: () => readOriginalOutbound(original),
+              readPinned: (id) => outboundRow(original, id),
+              begin: (args) =>
+                outboundWrite(beginCanonicalOutbound, outbound, args),
+              complete: (args) =>
+                outboundWrite(completeCanonicalOutbound, outbound, args),
+              uncertain: (args) =>
+                outboundWrite(markCanonicalOutboundUncertain, outbound, args),
+            });
+            return original.kernel;
+          } finally {
+            original.kernelClaiming = false;
+          }
+        },
         read(source) {
           const original = outboundSources.get(source);
           if (!original) throw error("activation_unconfirmed");
-          const { admission, record, sourceKey } = original;
-          const { state, outboxId } = status({
-            dispatchId: admission.dispatchId,
+          const { admission, sourceKey } = original;
+          const row = readOriginalOutbound(original);
+          return Object.freeze({
+            sourceKey,
+            admission,
+            outbox: row && capturePilotData(row),
           });
-          let outbox = null;
-          if (state === "completed" && outboxId) {
-            const row = db(() =>
-              Reflect.apply(readCanonicalOutbound, outbound, [{ outboxId }]),
-            );
-            const target = row.target;
-            const request = record.request;
-            if (
-              row.outboxId !== outboxId ||
-              row.dispatchId !== admission.dispatchId ||
-              row.sourceMessageId !== admission.messageId ||
-              row.taskId !== admission.taskId ||
-              row.enrollmentId !== record.enrollment.enrollmentId ||
-              !target ||
-              target.sourceKey !== sourceKey ||
-              target.conversationId !== record.enrollment.conversationId ||
-              target.actorId !== request.actorId ||
-              target.authorizationVersion !== request.authorizationVersion ||
-              Object.entries(request.scope).some(
-                ([key, value]) => target[key] !== value,
-              ) ||
-              Object.entries(request.target).some(
-                ([key, value]) => target[key] !== value,
-              ) ||
-              Object.entries(request.sendTarget).some(
-                ([key, value]) => target[key] !== value,
-              )
-            )
-              throw error("target_denied");
-            outbox = capturePilotData(row);
-          }
-          return Object.freeze({ sourceKey, admission, outbox });
         },
       }),
     );
   }
   return controller;
+}
+
+// Called only with the controller's actual captured class intrinsics.
+function outboundWrite(method, receiver, args) {
+  try {
+    return Reflect.apply(method, receiver, [args]);
+  } catch (e) {
+    const code =
+      e && typeof e === "object" && !types.isProxy(e)
+        ? Object.getOwnPropertyDescriptor(e, "code")?.value
+        : null;
+    if (
+      [
+        "delivery_blocked",
+        "capacity_exhausted",
+        "target_conflict",
+        "attempt_conflict",
+        "receipt_conflict",
+        "owner_conflict",
+        "attempt_unknown",
+      ].includes(code)
+    )
+      throw error(code, "outcome_unknown");
+    throw error("store_unavailable", "outcome_unknown");
+  }
+}
+
+const outboundBindingKeys = [
+  "bootId",
+  "attachmentId",
+  "activationId",
+  "claimId",
+];
+const outboundAttemptKeys = ["outboxId", "attemptId", "targetDigest"];
+const sameOutboundFields = (left, right, keys) =>
+  keys.every((key) => left[key] === right[key]);
+const outboundMutation = (action) =>
+  ["begin", "uncertain", "complete"].includes(action);
+
+function createCanonicalOutboundKernel({
+  original,
+  check,
+  read,
+  readPinned,
+  begin,
+  complete,
+  uncertain,
+}) {
+  let binding, prepared, attempt, receipt;
+  const operations = new Map();
+  const counts = Object.create(null);
+  const require = (condition, code = "outbound_conflict") => {
+    if (!condition) throw error(code);
+  };
+
+  function preparedView() {
+    check();
+    const row = read();
+    check();
+    if (!row) return { state: "not_ready" };
+    const { state, outboxId, target, targetDigest, result, blockedCode } = row;
+    if (state !== "pending" || blockedCode) {
+      const status = ["sent", "uncertain"].includes(state)
+        ? state
+        : blockedCode
+          ? "blocked"
+          : "already_attempted";
+      return { state: "terminal", status, outboxId };
+    }
+    if (prepared)
+      require(sameOutboundFields(prepared, row, ["outboxId", "targetDigest"]));
+    prepared = { outboxId, targetDigest };
+    return {
+      state: "prepared",
+      outboxId,
+      targetDigest,
+      target,
+      text: result.text,
+    };
+  }
+
+  function acquireAttempt(input, mutate) {
+    check();
+    const initial = read();
+    check();
+    const row = readPinned(prepared.outboxId);
+    require(
+      initial &&
+        sameOutboundFields(row, initial, ["outboxId", "targetDigest"]) &&
+        row.state === "pending" &&
+        !row.blockedCode &&
+        sameOutboundFields(row, prepared, ["outboxId", "targetDigest"]),
+    );
+
+    const fact = mutate(begin, {
+      outboxId: input.outboxId,
+      targetDigest: input.targetDigest,
+      attemptId: input.attemptId,
+      approvalId: row.target.approvalId,
+      approvalRevision: row.target.approvalRevision,
+    });
+    // The SQLite call returned. Retirement across it still defeats publication.
+    check();
+    require(fact.attemptId === input.attemptId);
+    return fact.shouldSend;
+  }
+
+  function metadata(frame, mutate) {
+    const input = frame.input;
+    const row = readPinned(prepared.outboxId);
+    require(
+      sameOutboundFields(row, prepared, ["outboxId", "targetDigest"]) &&
+        (row.attemptId === attempt.attemptId ||
+          (frame.action === "lookup" && row.state === "pending")),
+    );
+
+    if (frame.action === "lookup") {
+      if (row.state === "sent")
+        require(receipt &&
+          isDeepStrictEqual(row.receipt, receipt), "receipt_conflict");
+      const fact = operations.get(input.operationNonce);
+      const operation =
+        fact && outboundMutation(fact.action)
+          ? {
+              nonce: input.operationNonce,
+              payloadDigest: fact.payloadDigest,
+              state: fact.state,
+            }
+          : null;
+      return {
+        outboxId: row.outboxId,
+        attemptId: row.attemptId,
+        targetDigest: row.targetDigest,
+        state: row.state,
+        receipt: row.receipt,
+        operation,
+      };
+    }
+
+    if (frame.action === "complete") {
+      require(input.receiptId === attempt.receiptId, "receipt_conflict");
+      const candidate = {
+        attemptId: input.attemptId,
+        targetDigest: input.targetDigest,
+        receiptId: input.receiptId,
+        externalMessageId: input.externalMessageId,
+      };
+      require(!receipt ||
+        isDeepStrictEqual(receipt, candidate), "receipt_conflict");
+      if (row.state === "sent")
+        require(isDeepStrictEqual(row.receipt, candidate), "receipt_conflict");
+      receipt ??= Object.freeze(candidate);
+      mutate(complete, receipt);
+      return { state: "sent", outboxId: row.outboxId, ...receipt };
+    }
+
+    const updated = mutate(uncertain, {
+      attemptId: input.attemptId,
+      code: input.code,
+    });
+    if (updated.state === "sent") {
+      require(receipt &&
+        isDeepStrictEqual(updated.receipt, receipt), "receipt_conflict");
+      return { state: "sent", outboxId: row.outboxId, ...receipt };
+    }
+    require(updated.state === "uncertain");
+    return { state: "uncertain", ...attemptFields(input) };
+  }
+
+  function attemptFields(input) {
+    return {
+      outboxId: input.outboxId,
+      attemptId: input.attemptId,
+      targetDigest: input.targetDigest,
+    };
+  }
+
+  return Object.freeze({
+    handle(raw) {
+      require(!original.kernelRunning && !original.kernelClaiming);
+      // This digest also validates the fixed own-data request. Snapshot it
+      // before invoking the original guard, which can synchronously reenter.
+      const payloadDigest = outboundOperationDigest(raw);
+      const frame = { ...raw, input: { ...raw.input } };
+      const { action, nonce, input } = frame;
+      require(frame.activationId === original.record.request.activationId);
+      if (binding)
+        require(sameOutboundFields(binding, frame, outboundBindingKeys));
+      else require(action === "prepare");
+      if (action === "prepare")
+        require(
+          input.sourceKey === original.sourceKey &&
+            input.dispatchId === original.admission.dispatchId,
+        );
+      if (action === "begin")
+        require(
+          prepared &&
+            sameOutboundFields(prepared, input, ["outboxId", "targetDigest"]),
+        );
+      if (action !== "prepare" && action !== "begin")
+        require(
+          attempt && sameOutboundFields(attempt, input, outboundAttemptKeys),
+        );
+
+      const previous = operations.get(nonce);
+      if (previous) {
+        require(previous.payloadDigest === payloadDigest);
+        if (previous.state === "unknown")
+          throw error("store_unavailable", "outcome_unknown");
+        if (action === "begin" && previous.beginResponded)
+          return Object.freeze({
+            state: "already_begun",
+            ...attemptFields(input),
+          });
+        // Complete is idempotent only for its exact original metadata.
+        if (action === "complete" && previous.result) return previous.result;
+        throw error("outbound_conflict");
+      }
+      if (action === "begin") require(!attempt);
+      const allowance =
+        action === "lookup" && input.operationNonce !== null
+          ? "reconcile"
+          : action;
+      const count = counts[allowance] ?? 0;
+      require(count < OUTBOUND_LIMITS.repeatsPerAction, "capacity_exhausted");
+      binding ??= frame;
+      counts[allowance] = count + 1;
+      const fact = { action, payloadDigest, state: "unknown" };
+      operations.set(nonce, fact);
+      if (action === "begin") attempt = Object.freeze(input);
+
+      let writeUnconfirmed = false;
+      const mutate = (write, args) => {
+        writeUnconfirmed = true;
+        const result = write(args);
+        writeUnconfirmed = false;
+        return result;
+      };
+      original.kernelRunning = true;
+      try {
+        let result;
+        if (action === "prepare") result = preparedView();
+        else if (action === "begin") {
+          const granted = acquireAttempt(input, mutate);
+          result = granted
+            ? { state: "sending", ...attemptFields(input), grant: "send_once" }
+            : { state: "already_begun", ...attemptFields(input) };
+        } else result = metadata(frame, mutate);
+        const response = capturePilotData(result);
+        if (action === "begin") fact.beginResponded = true;
+        if (action === "complete") fact.result = response;
+        return response;
+      } finally {
+        if (!writeUnconfirmed) fact.state = "completed";
+        original.kernelRunning = false;
+      }
+    },
+  });
 }

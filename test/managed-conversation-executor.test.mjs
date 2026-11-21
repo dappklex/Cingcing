@@ -1,4 +1,9 @@
 import test from "node:test";
+import { randomUUID } from "node:crypto";
+import {
+  outboundOperationDigest,
+  validateOutboundReply,
+} from "../src/managed-outbound-protocol.mjs";
 import * as executorModule from "../src/managed-conversation-executor.mjs";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
@@ -2494,4 +2499,298 @@ test("original outbound lineage fails closed when a canonical admission response
     outcome: "outcome_unknown",
   });
   assert.equal(f.control.opens.length, 0);
+});
+
+async function outboundKernelFixture(t, text = "exact result") {
+  const f = await fixture(t);
+  let guard = () => {};
+  const p = privatePilot(f, f.ctl, () => guard());
+  const enrollment = p.port.enrollFresh(p.observed.association);
+  const waiting = f.nextSubmit();
+  const admission = p.port.dispatchPilot(
+    p.observed.association,
+    p.input(enrollment.enrollmentId),
+  );
+  const source = executorModule.claimManagedPilotOutboundSource({
+    controller: f.ctl,
+    association: p.observed.association,
+    sourceKey: "source",
+  });
+  assert.equal(
+    typeof executorModule.claimManagedPilotOutboundKernel,
+    "function",
+  );
+  const claim = { controller: f.ctl, source };
+  const kernel = executorModule.claimManagedPilotOutboundKernel(claim);
+  const header = {
+    channel: "managed-outbound-v1",
+    version: 1,
+    bootId: randomUUID(),
+    activationId: "activation",
+    attachmentId: "attachment",
+    claimId: randomUUID(),
+  };
+  const frame = (action, input) => ({
+    ...header,
+    nonce: randomUUID(),
+    action,
+    input,
+  });
+  const handle = (request) => {
+    const result = kernel.handle(request),
+      { input, ...correlation } = request;
+    validateOutboundReply({ ...correlation, result });
+    return result;
+  };
+  const prepare = () =>
+    frame("prepare", { sourceKey: "source", dispatchId: admission.dispatchId });
+  assert.deepEqual(handle(prepare()), { state: "not_ready" });
+  await waiting;
+  f.emit({ status: "accepted", turnId: "outbound-kernel-turn" });
+  f.emit({ status: "completed", turnId: "outbound-kernel-turn", text });
+  await tick();
+  const ready = handle(prepare());
+  assert.equal(ready.state, "prepared");
+  assert.equal(ready.text, text);
+  const attempt = {
+    outboxId: ready.outboxId,
+    targetDigest: ready.targetDigest,
+    attemptId: randomUUID(),
+  };
+  return {
+    f,
+    enrollmentId: enrollment.enrollmentId,
+    kernel,
+    claim,
+    frame,
+    handle,
+    prepare,
+    ready,
+    attempt,
+    begin: frame("begin", { ...attempt, receiptId: randomUUID() }),
+    lookup: (operationNonce = null) =>
+      frame("lookup", { ...attempt, operationNonce }),
+    setGuard(next) {
+      guard = next;
+    },
+  };
+}
+
+test("outbound write kernel grants only after C1 commit and accepts exact late metadata after retirement", async (t) => {
+  const x = await outboundKernelFixture(t, "\x01".repeat(200000));
+  assert.throws(() =>
+    executorModule.claimManagedPilotOutboundKernel({ ...x.claim, source: {} }),
+  );
+  assert.throws(() =>
+    executorModule.claimManagedPilotOutboundKernel({
+      ...x.claim,
+      controller: x.f.controller(),
+    }),
+  );
+  assert.throws(
+    () =>
+      x.handle({
+        ...x.begin,
+        input: { ...x.begin.input, outboxId: "foreign" },
+      }),
+    { code: "outbound_conflict" },
+  );
+  assert.throws(() => x.handle({ ...x.begin, attachmentId: "foreign" }), {
+    code: "outbound_conflict",
+  });
+  assert.equal(x.handle(x.begin).grant, "send_once");
+  assert.equal(
+    x.f.sql.prepare("SELECT state FROM managed_deliveries").get().state,
+    "sending",
+  );
+  assert.equal(
+    x.f.sql.prepare("SELECT count(*) n FROM managed_delivery_capacity").get().n,
+    1,
+  );
+  assert.equal(x.handle(x.begin).state, "already_begun");
+  assert.throws(() => x.handle({ ...x.begin, nonce: randomUUID() }), {
+    code: "outbound_conflict",
+  });
+  assert.deepEqual(x.handle(x.lookup(x.begin.nonce)).operation, {
+    nonce: x.begin.nonce,
+    payloadDigest: outboundOperationDigest(x.begin),
+    state: "completed",
+  });
+  x.setGuard(() => {
+    throw Object.assign(Error("retired"), { code: "authorization_revoked" });
+  });
+  assert.throws(() => executorModule.claimManagedPilotOutboundKernel(x.claim), {
+    code: "authorization_revoked",
+  });
+  assert.throws(() => x.handle(x.prepare()), { code: "authorization_revoked" });
+  await x.f.ctl.stop({ enrollmentId: x.enrollmentId, reason: "revoked" });
+  assert.equal(
+    x.handle(x.frame("uncertain", { ...x.attempt, code: "TIMEOUT" })).state,
+    "uncertain",
+  );
+  const complete = x.frame("complete", {
+    ...x.begin.input,
+    externalMessageId: "exact-receipt",
+  });
+  assert.throws(
+    () =>
+      x.handle({
+        ...complete,
+        nonce: randomUUID(),
+        input: { ...complete.input, receiptId: randomUUID() },
+      }),
+    { code: "receipt_conflict" },
+  );
+  assert.equal(x.handle(complete).state, "sent");
+  assert.equal(x.handle(complete).externalMessageId, "exact-receipt");
+  assert.throws(
+    () =>
+      x.handle({
+        ...complete,
+        input: { ...complete.input, externalMessageId: "contradictory" },
+      }),
+    { code: "outbound_conflict" },
+  );
+  const fact = x.handle(x.lookup(complete.nonce));
+  assert.equal(fact.receipt.externalMessageId, "exact-receipt");
+  assert.deepEqual(fact.operation, {
+    nonce: complete.nonce,
+    payloadDigest: outboundOperationDigest(complete),
+    state: "completed",
+  });
+  assert.equal(x.handle(x.lookup(randomUUID())).operation, null);
+  assert.equal(
+    x.f.sql.prepare("SELECT count(*) n FROM managed_delivery_capacity").get().n,
+    0,
+  );
+});
+
+test("outbound write kernel guards reentry and rejects a revoked begin without a durable attempt", async (t) => {
+  const x = await outboundKernelFixture(t);
+  x.setGuard(() => {
+    assert.throws(() => x.handle(x.begin), { code: "outbound_conflict" });
+    assert.throws(
+      () => executorModule.claimManagedPilotOutboundKernel(x.claim),
+      { code: "activation_unconfirmed" },
+    );
+    throw Object.assign(Error("revoked"), { code: "authorization_revoked" });
+  });
+  assert.throws(() => x.handle(x.begin), { code: "authorization_revoked" });
+  assert.equal(
+    x.f.sql.prepare("SELECT state FROM managed_deliveries").get().state,
+    "pending",
+  );
+  const found = x.handle(x.lookup(x.begin.nonce));
+  assert.equal(found.state, "pending");
+  assert.equal(found.attemptId, null);
+  assert.deepEqual(found.operation, {
+    nonce: x.begin.nonce,
+    payloadDigest: outboundOperationDigest(x.begin),
+    state: "completed",
+  });
+  assert.throws(() => x.handle({ ...x.begin, nonce: randomUUID() }), {
+    code: "outbound_conflict",
+  });
+});
+
+test("outbound write kernel a lost COMMIT return leaves the operation unknown even when readback shows sending", async (t) => {
+  const x = await outboundKernelFixture(t);
+  const exec = DatabaseSync.prototype.exec;
+  const mock = t.mock.method(DatabaseSync.prototype, "exec", function (sql) {
+    const result = Reflect.apply(exec, this, [sql]);
+    if (sql === "COMMIT") throw Error("private lost commit return");
+    return result;
+  });
+  try {
+    assert.throws(() => x.handle(x.begin), {
+      code: "store_unavailable",
+      outcome: "outcome_unknown",
+    });
+  } finally {
+    mock.mock.restore();
+  }
+  const row = x.handle(x.lookup(x.begin.nonce));
+  assert.equal(row.state, "sending");
+  assert.deepEqual(row.operation, {
+    nonce: x.begin.nonce,
+    payloadDigest: outboundOperationDigest(x.begin),
+    state: "unknown",
+  });
+  assert.throws(() => x.handle(x.begin), { outcome: "outcome_unknown" });
+  assert.throws(() => x.handle({ ...x.begin, nonce: randomUUID() }), {
+    code: "outbound_conflict",
+  });
+  for (let i = 0; i < 8; i++) x.handle(x.lookup());
+  assert.throws(() => x.handle(x.lookup()), { code: "capacity_exhausted" });
+  assert.equal(
+    x.handle(
+      x.frame("uncertain", { ...x.attempt, code: "OBSERVER_UNCONFIRMED" }),
+    ).state,
+    "uncertain",
+  );
+  assert.equal(x.handle(x.lookup(x.begin.nonce)).operation.state, "unknown");
+});
+
+test("outbound write kernel revocation after a known commit suppresses the first send candidate", async (t) => {
+  const x = await outboundKernelFixture(t);
+  let retired = false;
+  x.setGuard(() => {
+    if (retired)
+      throw Object.assign(Error("retired"), { code: "authorization_revoked" });
+  });
+  const exec = DatabaseSync.prototype.exec;
+  const mock = t.mock.method(DatabaseSync.prototype, "exec", function (sql) {
+    const result = Reflect.apply(exec, this, [sql]);
+    if (sql === "COMMIT") retired = true;
+    return result;
+  });
+  try {
+    assert.throws(() => x.handle(x.begin), { code: "authorization_revoked" });
+  } finally {
+    mock.mock.restore();
+  }
+  assert.equal(x.handle(x.lookup(x.begin.nonce)).state, "sending");
+  assert.equal(x.handle(x.lookup(x.begin.nonce)).operation.state, "completed");
+  assert.throws(() => x.handle(x.begin), { code: "outbound_conflict" });
+});
+
+test("outbound write kernel a lost receipt COMMIT preserves the original operation while exact metadata can be reapplied", async (t) => {
+  const x = await outboundKernelFixture(t);
+  x.handle(x.begin);
+  const receipt = x.frame("complete", {
+    ...x.begin.input,
+    externalMessageId: "observed-message",
+  });
+  const exec = DatabaseSync.prototype.exec;
+  const mock = t.mock.method(DatabaseSync.prototype, "exec", function (sql) {
+    const result = Reflect.apply(exec, this, [sql]);
+    if (sql === "COMMIT") throw Error("private lost receipt commit return");
+    return result;
+  });
+  try {
+    assert.throws(() => x.handle(receipt), {
+      code: "store_unavailable",
+      outcome: "outcome_unknown",
+    });
+  } finally {
+    mock.mock.restore();
+  }
+  const lookup = x.handle(x.lookup(receipt.nonce));
+  assert.equal(lookup.state, "sent");
+  assert.equal(lookup.receipt.externalMessageId, "observed-message");
+  assert.equal(lookup.operation.state, "unknown");
+  assert.throws(() => x.handle(receipt), { outcome: "outcome_unknown" });
+  assert.throws(
+    () =>
+      x.handle({
+        ...receipt,
+        nonce: randomUUID(),
+        input: { ...receipt.input, externalMessageId: "forged" },
+      }),
+    { code: "receipt_conflict" },
+  );
+  const reapply = { ...receipt, nonce: randomUUID() };
+  assert.equal(x.handle(reapply).state, "sent");
+  assert.equal(x.handle(x.lookup(reapply.nonce)).operation.state, "completed");
+  assert.equal(x.handle(x.lookup(receipt.nonce)).operation.state, "unknown");
 });
