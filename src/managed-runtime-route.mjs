@@ -135,6 +135,9 @@ export function createManagedRuntimeRoute(options) {
     barrier,
     record,
     association,
+    reservation,
+    reservationPublication,
+    reservationAcknowledged = false,
     activation,
     activationWork,
     capacityBlock,
@@ -215,6 +218,69 @@ export function createManagedRuntimeRoute(options) {
         r.enrollmentId = knownEnrollment.enrollmentId;
     });
   }
+  function reserve() {
+    if (reservation) return reservation;
+    const decision = Promise.withResolvers();
+    const publication = Promise.withResolvers();
+    reservation = decision.promise;
+    reservationPublication = publication.promise;
+    void reservation.catch(() => {});
+    // Both the bounded decision and the original publication have owners
+    // before the first synchronous fence or Store callback can reenter.
+    const deadline = performance.now() + 5000;
+    const unknown = Object.assign(failure("activation_unconfirmed"), {
+      outcome: "outcome_unknown",
+    });
+    const timer = setTimeout(() => decision.reject(unknown), 5000);
+    void (async () => {
+      try {
+        if (closed || broken) fail("activation_unconfirmed");
+        barrier = host.fence(binding);
+        record = {
+          activationId: randomUUID(),
+          ...Object.fromEntries(immutableFields.map((k) => [k, binding[k]])),
+          state: "activating",
+          code: "activation_pending",
+          enrollmentId: null,
+          sources: [],
+        };
+        const committed = await write((s) => {
+          claim.assertCurrent();
+          s.managedRuntimeRoutes ??= { version: 1, activations: [] };
+          if (
+            s.managedRuntimeRoutes.activations.length >= 64 ||
+            s.managedRuntimeRoutes.activations.some(
+              (r) =>
+                r.scope.projectId === binding.scope.projectId &&
+                r.scope.channelId === binding.scope.channelId,
+            )
+          )
+            return undefined; // A known refusal has no publication ACK.
+          s.managedRuntimeRoutes.activations.push(record);
+          // Store clones its transaction result after publishing. The private
+          // activation ID survives that copy and binds the ACK to this row.
+          return record.activationId;
+        });
+        // Only the actual return from this one Store transaction may advance
+        // the reservation. A late ACK or a persisted row is deny-only.
+        if (committed !== record.activationId || closed || broken)
+          fail("activation_unconfirmed");
+        if (performance.now() >= deadline) throw unknown;
+        reservationAcknowledged = true;
+        claim.assertCurrent();
+        barrier.assertCurrent();
+        if (closed || broken) fail("activation_unconfirmed");
+        if (performance.now() >= deadline) throw unknown;
+        decision.resolve();
+      } catch (error) {
+        decision.reject(broken ? unknown : error);
+      } finally {
+        clearTimeout(timer);
+        publication.resolve();
+      }
+    })();
+    return reservation;
+  }
   function activate() {
     if (activation) return activation;
     let resolveActivation, rejectActivation;
@@ -225,33 +291,11 @@ export function createManagedRuntimeRoute(options) {
     void activation.catch(() => {});
     try {
       if (closed || broken) fail("activation_unconfirmed");
-      // Install same-stack deny fence before constructing/awaiting the transaction.
-      barrier = host.fence(binding);
       expires = performance.now() + 5000;
-      record = {
-        activationId: randomUUID(),
-        ...Object.fromEntries(immutableFields.map((k) => [k, binding[k]])),
-        state: "activating",
-        code: "activation_pending",
-        enrollmentId: null,
-        sources: [],
-      };
+      const prepared = reserve();
       activationWork = (async () => {
         try {
-          await write((s) => {
-            claim.assertCurrent();
-            s.managedRuntimeRoutes ??= { version: 1, activations: [] };
-            if (
-              s.managedRuntimeRoutes.activations.length >= 64 ||
-              s.managedRuntimeRoutes.activations.some(
-                (r) =>
-                  r.scope.projectId === binding.scope.projectId &&
-                  r.scope.channelId === binding.scope.channelId,
-              )
-            )
-              fail("activation_unconfirmed");
-            s.managedRuntimeRoutes.activations.push(record);
-          });
+          await prepared;
           current({ fresh: true });
           const check = Object.freeze(() =>
             current({ fresh: row(host.snapshot())?.state === "activating" }),
@@ -289,7 +333,7 @@ export function createManagedRuntimeRoute(options) {
           });
         } catch (error) {
           const code = normalizeCode(error);
-          if (!broken)
+          if (!broken && reservationAcknowledged)
             await terminal(code, error?.outcome === "outcome_unknown");
           const saved = row(host.snapshot());
           return Object.freeze({
@@ -305,14 +349,16 @@ export function createManagedRuntimeRoute(options) {
       const timer = setTimeout(
         () => {
           expired = true;
-          const pending = terminal("activation_unconfirmed", true);
-          receipts.add(pending);
-          void pending.then(
-            () => receipts.delete(pending),
-            () => {
-              broken = true;
-            },
-          );
+          if (reservationAcknowledged) {
+            const pending = terminal("activation_unconfirmed", true);
+            receipts.add(pending);
+            void pending.then(
+              () => receipts.delete(pending),
+              () => {
+                broken = true;
+              },
+            );
+          }
           resolveActivation(
             Object.freeze({
               state: "activation_unknown",
@@ -359,7 +405,7 @@ export function createManagedRuntimeRoute(options) {
     if (!canonicalAudience(binding, id, event)) return null;
     // Ineligible DTO/recovery/retired callbacks never mint source permission.
     if (!barrier) return closed ? { status: "ignored" } : null;
-    if (!proof || closed || broken) return { status: "ignored" };
+    if (!activation || !proof || closed || broken) return { status: "ignored" };
     let original;
     try {
       original = barrier.readSource(proof);
@@ -523,6 +569,7 @@ export function createManagedRuntimeRoute(options) {
     throw failure("capability_unavailable");
   }
   return Object.freeze({
+    reserve,
     activate,
     close() {
       if (closing) return closing;
@@ -545,6 +592,7 @@ export function createManagedRuntimeRoute(options) {
       return closing;
     },
     async drain() {
+      await reservationPublication;
       if (activationWork) await activationWork;
       if (capacityBlock) await capacityBlock;
       await Promise.allSettled([...sources.values()].map((s) => s.result));

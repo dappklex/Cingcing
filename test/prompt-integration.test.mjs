@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
-import { readFile, realpath, writeFile } from "node:fs/promises";
+import fsPromises, { readFile, realpath, writeFile } from "node:fs/promises";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -222,7 +222,7 @@ async function setup(
     approvalId: approval.approvalId,
     authorizationVersion: 1,
   });
-  async function ingress(id, text) {
+  async function ingress(id, text, audience = { chatId, chatType: "group" }) {
     const observation = wsFrames.length;
     const eventId = "event-" + id;
     inputPort.postMessage({
@@ -230,8 +230,8 @@ async function setup(
       sender: { sender_type: "user", sender_id: { open_id: "FAKE-OWNER" } },
       message: {
         message_id: id,
-        chat_id: chatId,
-        chat_type: "group",
+        chat_id: audience.chatId,
+        chat_type: audience.chatType,
         message_type: "text",
         mentions: [{ id: { open_id: "FAKE-BOT" } }],
         content: JSON.stringify({ text }),
@@ -291,6 +291,16 @@ async function setup(
     ingress,
     rows,
     sql,
+    async restart() {
+      wsAcks.clear();
+      const restarted = await f.start().ready;
+      await restarted.recovery;
+      assert.equal(
+        restarted.store.snapshot().projects[0].connectionStatus,
+        "connected",
+      );
+      return restarted;
+    },
     start(pilot, overrides = {}) {
       return startAtomicManagedFixturePilot({
         runtime: live.runtime,
@@ -448,6 +458,129 @@ const declarations = (f) =>
 const routeRequests = (f) =>
   f.forkFrames.filter((item) => item.channel === "managed-route-v1");
 
+function holdDenyPublication(t, f, { afterRename = false } = {}) {
+  const entered = deferred();
+  const release = deferred();
+  const rename = fsPromises.rename;
+  let held = false;
+  const mock = t.mock.method(
+    fsPromises,
+    "rename",
+    async (source, destination) => {
+      if (!held && destination === f.live.store.file) {
+        const candidate = JSON.parse(await readFile(source, "utf8"));
+        const row = candidate.managedRuntimeRoutes?.activations[0];
+        if (row?.state === "activating") {
+          held = true;
+          if (afterRename) await rename(source, destination);
+          entered.resolve(row);
+          await release.promise;
+          if (afterRename) return;
+        }
+      }
+      return rename(source, destination);
+    },
+  );
+  syncBuiltinESMExports();
+  return {
+    entered,
+    release,
+    restore() {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    },
+  };
+}
+
+test("authentication waits for the original deny publication and activation consumes the same row", async (t) => {
+  const f = await setup(t);
+  const publication = holdDenyPublication(t, f);
+  const start = f.start(f.options);
+  try {
+    const intent = await publication.entered.promise;
+    assert.equal(intent.code, "activation_pending");
+    assert.equal(intent.enrollmentId, null);
+    assert.deepEqual(intent.sources, []);
+    assert.deepEqual(declarations(f), []);
+    assert.deepEqual(routeRequests(f), []);
+    assert.throws(() => f.start(f.options), {
+      code: "atomic_managed_unavailable",
+    });
+    await f.ingress(
+      "while-publication-held",
+      "original callback before Core ACK",
+    );
+    assert.equal(f.counts.models, 0);
+    publication.release.resolve();
+    assert.deepEqual(await start, {
+      state: "enabled",
+      activationId: intent.activationId,
+    });
+    const [active] = f.live.store.snapshot().managedRuntimeRoutes.activations;
+    assert.equal(active.activationId, intent.activationId);
+    assert.equal(active.state, "enabled");
+    assert.deepEqual(active.sources, []);
+    assert.equal(declarations(f).length, 1);
+  } finally {
+    publication.release.resolve();
+    await start.catch(() => {});
+    publication.restore();
+  }
+});
+
+test(
+  "reserve decision can expire while Main close still owns the original publication",
+  { timeout: 11000 },
+  async (t) => {
+    const f = await setup(t);
+    const publication = holdDenyPublication(t, f, { afterRename: true });
+    const start = f.start(f.options);
+    try {
+      const intent = await publication.entered.promise;
+      const onDisk = JSON.parse(await readFile(f.live.store.file, "utf8"));
+      assert.deepEqual(onDisk.managedRuntimeRoutes.activations, [intent]);
+      assert.equal(f.live.store.snapshot().managedRuntimeRoutes, undefined);
+      assert.deepEqual(declarations(f), []);
+      // The owner must still join the original write after the bounded decision.
+      await assert.rejects(start, {
+        code: "activation_unconfirmed",
+        outcome: "outcome_unknown",
+      });
+      let closed = false;
+      const closing = f.handle.close().then(() => {
+        closed = true;
+      });
+      assert.deepEqual(await f.physicalClose.promise, {
+        code: 0,
+        signal: null,
+      });
+      assert.equal(
+        closed,
+        false,
+        "physical worker exit cannot finish the held original Store publication",
+      );
+      publication.release.resolve();
+      await closing;
+      assert.deepEqual(declarations(f), []);
+      assert.deepEqual(routeRequests(f), []);
+      const reopened = await f.restart();
+      assert.deepEqual(
+        reopened.store.snapshot().managedRuntimeRoutes.activations,
+        [intent],
+      );
+      await f.ingress(
+        "after-late-publication",
+        "late original publication remains deny-only",
+      );
+      assert.equal(f.counts.models, 0);
+    } finally {
+      publication.release.resolve();
+      await start.catch(() => {});
+      publication.restore();
+    }
+  },
+);
+
 test("default assembly has no declaration and cannot use copied or unpinned fixture proof", async (t) => {
   const f = await setup(t, { executableDigest: "a".repeat(64) });
   assert.deepEqual(declarations(f), []);
@@ -465,11 +598,52 @@ test("default assembly has no declaration and cannot use copied or unpinned fixt
   assert.deepEqual(await f.trace(), []);
 });
 
-test("lost original auth declaration ACK leaves the fixture audience fenced without route or replay", async (t) => {
+for (const priorCount of [1, 64]) {
+  const reason =
+    priorCount === 1 ? "an existing selected audience" : "a full route ledger";
+  test(
+    reason + " refuses reserve without posting any authentication",
+    async (t) => {
+      const f = await setup(t);
+      const { authorizationVersion: _, ...binding } = f.claimed.claimRoute(
+        f.original,
+      ).claim.binding;
+      const prior = Array.from({ length: priorCount }, (_, n) => {
+        const externalChatId = priorCount === 1 ? chatId : "other-" + n;
+        return {
+          ...binding,
+          approvalId: "older-fixture-approval-" + n,
+          activationId: "older-fixture-activation-" + n,
+          sourceAudience: { externalChatId, chatType: "group" },
+          scope: { ...binding.scope, channelId: "group:" + externalChatId },
+          state: "activating",
+          code: "activation_pending",
+          enrollmentId: null,
+          sources: [],
+        };
+      });
+      await f.claimed.transact((state) => {
+        state.managedRuntimeRoutes = { version: 1, activations: prior };
+      });
+      await assert.rejects(f.start(f.options), {
+        code: "activation_unconfirmed",
+      });
+      assert.deepEqual(
+        f.live.store.snapshot().managedRuntimeRoutes.activations,
+        prior,
+      );
+      assert.deepEqual(declarations(f), []);
+      assert.deepEqual(routeRequests(f), []);
+    },
+  );
+}
+
+test("lost original auth ACK leaves the fixture audience fenced through a real Main restart", async (t) => {
   const ack = deferred();
   const f = await setup(t, { withholdAuthAck: ack.resolve });
   const start = f.start(f.options);
   const advance = await ack.promise;
+  const intent = f.live.store.snapshot().managedRuntimeRoutes?.activations[0];
   await f.ingress("before-ack", "original callback during declaration");
   await assert.rejects(start, {
     code: "policy_unavailable",
@@ -482,12 +656,36 @@ test("lost original auth declaration ACK leaves the fixture audience fenced with
   });
   assert.equal(declarations(f).length, 1);
   assert.deepEqual(routeRequests(f), []);
-  assert.equal(f.live.store.snapshot().managedRuntimeRoutes, undefined);
   assert.deepEqual(await f.trace(), []);
   assert.equal(f.counts.models, 0);
   assert.equal(f.counts.sends, 0);
   await f.handle.close();
   assert.deepEqual(await f.physicalClose.promise, { code: 0, signal: null });
+  const restarted = await f.restart();
+  assert.notEqual(restarted.runtime, f.live.runtime);
+  await f.ingress("after-restart", "original callback after a real restart");
+  assert.equal(
+    f.counts.models,
+    0,
+    "selected audience cannot enter legacy after restart",
+  );
+  assert.equal(f.counts.sends, 0);
+  assert.equal(intent.state, "activating");
+  assert.equal(intent.enrollmentId, null);
+  assert.deepEqual(intent.sources, []);
+  assert.deepEqual(
+    restarted.store.snapshot().managedRuntimeRoutes.activations,
+    [intent],
+  );
+  await f.ingress("unrelated-after-restart", "legacy audience still routes", {
+    chatId: "FAKE-ORIGINAL",
+    chatType: "p2p",
+  });
+  assert.equal(
+    f.counts.models,
+    1,
+    "the persisted fence matches the selected chat",
+  );
 });
 
 test("observed original Store facade ABA invalidates the pending ACK and prevents Runtime activation", async (t) => {
