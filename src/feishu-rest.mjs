@@ -326,6 +326,16 @@ function payloadJson(value) {
 // must itself have refused before entering its captured SDK call. No current
 // error code, elapsed deadline, wrapper outcome or caller assertion proves this.
 const dispatchEvidence = new WeakMap();
+const pickerSdkObservations = new WeakMap();
+
+// INTERNAL identity of the first observation installed on the actual SDK
+// result. A bounded public REST promise or another receiver cannot claim it.
+export function originalFeishuPickerSdkResult(observation, receiver, operation) {
+  const saved = pickerSdkObservations.get(observation);
+  if (!saved || saved.receiver !== receiver || saved.operation !== operation)
+    throw failure("picker", "CAPABILITY_UNAVAILABLE");
+  return saved.original;
+}
 export function assertFeishuRestPredispatchRefusal(input) {
   const refuse = () => {
     throw Object.assign(new Error("REST predispatch evidence unavailable"), {
@@ -422,6 +432,10 @@ export class FeishuRestClient {
           },
           (error) => observation.reject(sdkError(operation, error)),
         ]);
+        if (operation === "update" || operation === "send")
+          pickerSdkObservations.set(observation.promise, {
+            receiver: this, operation, original: result,
+          });
       } catch {
         const safe = failure(operation);
         observation.reject(safe);

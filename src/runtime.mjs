@@ -548,6 +548,9 @@ export class Runtime {
         }
       : suppliedCheck;
     if (intent) assertRuntimeIntent(this, intent);
+    const change = options[pickerContinuation]
+      ? (mutation) => this.#changeWhileCurrent(check, mutation)
+      : (mutation) => this.change(mutation);
     this.unreadyProjects.add(id);
     const p = this.project(id);
     // Retire the old observation before teardown can yield or emit callbacks.
@@ -567,7 +570,7 @@ export class Runtime {
         ?.generation === generation;
     try {
       try {
-        await this.change((s) => {
+        await change((s) => {
           this.assertOpen();
           signal?.throwIfAborted();
           check?.(s);
@@ -647,7 +650,7 @@ export class Runtime {
           }),
         ]).then(() => undefined);
       };
-      const controlCallback = (name, event, callbackCheck, message) => {
+      const controlCallback = (name, event, callbackCheck, message, stagePicker) => {
         if (!managedFactory)
           return this[name](id, event).catch(() => handlerFailed(name, message));
         const check = () => {
@@ -661,7 +664,12 @@ export class Runtime {
             await runtimeApply(runtimeControlHandlers[name], this, [
               id,
               event,
-              { check },
+              {
+                check,
+                [pickerContinuation]: stagePicker &&
+                  ((selection) => stagePicker(selection, (current) =>
+                    this.#connectPickerSuccessor(id, connection, intent, current))),
+              },
             ]);
           } catch (error) {
             check();
@@ -761,8 +769,8 @@ export class Runtime {
             return result;
           })();
         },
-        onCard: (e, { check } = {}) =>
-          controlCallback("card", e, check, "卡片处理失败，请检查记录。"),
+        onCard: (e, { check, stagePicker } = {}) =>
+          controlCallback("card", e, check, "卡片处理失败，请检查记录。", stagePicker),
         onComment: (e, { check } = {}) =>
           controlCallback("comment", e, check, "评论处理失败，请检查文档权限。"),
         onHealth: (health, { check: callbackCheck } = {}) => {
@@ -930,7 +938,7 @@ export class Runtime {
         this.connecting.delete(connection);
       }
 
-      await this.change((s) => {
+      await change((s) => {
         this.assertOpen();
         signal?.throwIfAborted();
         check?.(s);
@@ -1698,7 +1706,30 @@ export class Runtime {
     if (refusal) throw refusal.error;
     return result;
   }
-  async pickTarget(id, event, recorded, { check } = {}) {
+  async #connectPickerSuccessor(id, originalConnection, originalIntent, check) {
+    const current = () => {
+      check();
+      assertRuntimeIntent(this, originalIntent);
+      if (this.connections.get(id) !== originalConnection)
+        throw attemptUnavailable();
+    };
+    current();
+    await originalConnection.close();
+    return this.serial(async () => {
+      current();
+      const intent = captureRuntimeIntent(this, id);
+      await runtimeApply(connectPickerRuntime, this, [
+        id, { [connectionIntent]: intent, [pickerContinuation]: true, check },
+      ]);
+      check();
+      assertRuntimeIntent(this, intent);
+      const connection = this.connections.get(id);
+      if (!connection || connection === originalConnection)
+        throw attemptUnavailable();
+      return connection;
+    });
+  }
+  async pickTarget(id, event, recorded, { check, [pickerContinuation]: stage } = {}) {
     return this.serial(async () => {
       check?.();
       const p = this.project(id),
@@ -1722,6 +1753,7 @@ export class Runtime {
       const offered = d.targets?.find((t) => t.id === event.value.choice);
       if (!target || !offered || !this.sameTarget(target, offered))
         return { status: "unavailable" };
+      let ack;
       const result = await this.#changeWhileCurrent(check, (s) => {
         const item = s.projects.find((x) => x.id === id);
         const decision = s.decisions.find(
@@ -1729,30 +1761,65 @@ export class Runtime {
         );
         if (!this.cardAuthorized(item, event, decision))
           return { status: "unauthorized" };
+        const now = this.clock();
         if (
           item.status !== "active" ||
           decision.status !== "pending" ||
-          decision.expiresAt <= this.clock() ||
+          decision.expiresAt <= now ||
           event.value.version !== decision.version
         )
           return { status: "superseded" };
-        item.targets ??= [];
-        item.targets = item.targets.filter((t) => t.id !== target.id);
-        item.targets.push(target);
+        const targets = [...(item.targets ?? []).filter((t) => t.id !== target.id), target];
+        const targetId = this.canonicalTargetId(item, target);
+        const changed = !isDeepStrictEqual(targets, item.targets) ||
+          item.chatTargets?.[event.chatId] !== targetId;
+        let marker;
+        if (changed && stage) {
+          const priorRevision = item.bindingRevision ?? 0;
+          if (!Number.isSafeInteger(priorRevision) || priorRevision >= Number.MAX_SAFE_INTEGER)
+            return { status: "unavailable" };
+          const selection = Object.freeze({
+            id: randomUUID(),
+            projectId: id,
+            appId: item.appId,
+            actorId: event.actorId,
+            decisionId: decision.id,
+            version: decision.version,
+            eventId: event.eventId,
+            messageId: event.messageId,
+            chatId: event.chatId,
+            chatType: decisionChatType(decision),
+            choice: target.id,
+            targetId,
+            bindingRevision: priorRevision + 1,
+          });
+          try {
+            ack = stage(selection);
+          } catch {
+            return { status: "unavailable" };
+          }
+          marker = { ...selection, card: "pending", notice: "pending" };
+          item.bindingRevision = selection.bindingRevision;
+        }
+        item.targets = targets;
         item.chatTargets ??= {};
-        item.chatTargets[event.chatId] = this.canonicalTargetId(p, target);
+        item.chatTargets[event.chatId] = targetId;
         Object.assign(decision, {
           status: "resolved",
           choice: target.id,
-          resolvedAt: this.clock(),
+          resolvedAt: now,
           resolvedBy: event.actorId,
+          ...(marker && { pickerContinuation: marker }),
         });
-        return { status: "applied" };
+        return { status: "applied", ...(marker && { commitId: marker.id }) };
       });
       if (result.status !== "applied") return result;
-      // Committing an actual binding change can retire this very connection.
-      // The applied decision remains valid. The old callback may not dispatch
-      // new effects with the now-retired proof.
+      if (ack) {
+        // Only the first return from the original Store transaction can arm
+        // the independent Main job. Never await it from this original callback.
+        ack(result.commitId);
+        return { status: "applied" };
+      }
       check?.();
       await this.refreshDecision({
         ...d,
@@ -1992,7 +2059,7 @@ export class Runtime {
       runtimeManaged.get(this)?.operations.delete(operation);
     }
   }
-  async card(id, event, { check } = {}) {
+  async card(id, event, { check, [pickerContinuation]: stage } = {}) {
     if (this.closed) return { status: "ignored" };
     check?.();
     if (check && managedLegacyBlocked(this, id, event))
@@ -2004,12 +2071,12 @@ export class Runtime {
     };
     const operation = check && beginLegacyRuntime(this, id, event);
     try {
-      return await this.#applyCard(id, event, check);
+      return await this.#applyCard(id, event, check, stage);
     } finally {
       if (operation) runtimeManaged.get(this)?.operations.delete(operation);
     }
   }
-  async #applyCard(id, event, check) {
+  async #applyCard(id, event, check, stage) {
     const p = this.project(id);
     const value = event.value;
     if (!value || value.projectId !== id || event.actorId !== p.ownerId)
@@ -2018,7 +2085,7 @@ export class Runtime {
       .snapshot()
       .decisions.find((d) => d.id === value.decisionId && d.projectId === id);
     if (recorded?.kind === "target-picker")
-      return this.pickTarget(id, event, recorded, { check });
+      return this.pickTarget(id, event, recorded, { check, [pickerContinuation]: stage });
     if (recorded?.native) return this.nativeCard(id, event, recorded, { check });
     const result = await this.serial(() =>
       this.#changeWhileCurrent(check, (s) => {
@@ -5162,6 +5229,8 @@ const ownedRuntimes = new WeakMap();
 const runtimeAttempts = new WeakMap(),
   issuedAttempts = new WeakMap();
 const connectionIntent = Symbol("owned connection intent");
+const pickerContinuation = Symbol("original picker continuation");
+const connectPickerRuntime = Runtime.prototype.connectNow;
 const attemptUnavailable = () =>
   Object.assign(new Error("Transport attempt unavailable"), {
     code: "transport_attempt_unavailable",

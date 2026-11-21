@@ -926,3 +926,33 @@ test("dispatch evidence rejects copied, foreign and callback-bearing inputs with
   assert.equal(reads, 0);
   assert.equal(f.calls.length, 0);
 });
+
+test("picker settlement producer names only the exact first SDK observation", async () => {
+  let observation;
+  const f = await boundary({
+    ownRequest(invoke) {
+      observation = invoke();
+      return observation;
+    },
+  });
+  const other = await boundary(), receipt = deferred();
+  f.state.result = receipt.promise;
+  const logical = f.c.sendText({ receiveId: "chat", text: "selection saved" });
+  receipt.resolve({ code: 0, data: { message_id: "PICKER-CONFIRMATION" } });
+  assert.deepEqual(await logical, { messageId: "PICKER-CONFIRMATION" });
+  assert.equal(
+    rest.originalFeishuPickerSdkResult(observation, f.c, "send"),
+    receipt.promise,
+  );
+  for (const [result, receiver, operation] of [
+    [logical, f.c, "send"],
+    [observation, other.c, "send"],
+    [observation, f.c, "update"],
+    [receipt.promise, f.c, "send"],
+  ])
+    assert.throws(
+      () => rest.originalFeishuPickerSdkResult(result, receiver, operation),
+      { code: "CAPABILITY_UNAVAILABLE" },
+    );
+  assert.equal(f.calls.length, 1);
+});
