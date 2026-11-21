@@ -5,6 +5,7 @@ import { constants } from "node:fs";
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { types } from "node:util";
+import { join } from "node:path";
 import {
   getManagedPilotProfile,
   pilotShape,
@@ -15,7 +16,10 @@ import { retainOwnerForCompletion } from "./plugin-owner.mjs";
 import {
   createCodexDeviceAuth,
   buildCodexDeviceAuthConfig,
+  snapshotCodex170AccountWitness,
 } from "./codex-device-auth.mjs";
+import { CODEX_170_RELEASE } from "./codex-170-release.mjs";
+import { selectCodex170WireContract } from "./codex-wire-contract.mjs";
 import { openCodexSession } from "./codex-managed.mjs";
 import { claimContextInteractiveRun } from "./context-control.mjs";
 const NativePromise = Promise,
@@ -23,6 +27,7 @@ const NativePromise = Promise,
   apply = Reflect.apply;
 const species = Object.freeze({ [Symbol.species]: NativePromise });
 const entries = new WeakMap();
+const reserved170 = new WeakSet();
 const SOURCE = "086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a";
 // Executable artifact bound ONLY: pinned 0.167 Darwin arm64 is 270815376
 // bytes. Independent of image/arena/input/wire budgets; hashing remains 64KiB.
@@ -41,6 +46,18 @@ const ARGV = Object.freeze([
 ]);
 const CONFIG =
   'cli_auth_credentials_store = "ephemeral"\nforced_login_method = "chatgpt"\nmodel_provider = "openai"\n';
+const ARGV170 = Object.freeze([
+  ...ARGV.slice(0, 6),
+  "-c",
+  "features.plugins=false",
+  "-c",
+  "features.hooks=false",
+  "-c",
+  "features.apps=false",
+  "-c",
+  'web_search="disabled"',
+  ...ARGV.slice(6),
+]);
 const fail = (code = "AUTH_CONFIG_UNAVAILABLE", outcome = "not_submitted") =>
   Object.assign(new Error("Interactive Codex unavailable"), { code, outcome });
 const deferred = () => {
@@ -61,7 +78,12 @@ function observe(source, yes, no) {
   }
 }
 const record = (v) => v && typeof v === "object" && !Array.isArray(v);
-function checkPolicy(configResponse, requirementsResponse, context) {
+function checkPolicy(
+  configResponse,
+  requirementsResponse,
+  context,
+  privateHome,
+) {
   // Original JSON parse results, privately copied before invoking authority.
   // Do not log/persist/forward full configuration, origins or policy prose.
   const c = copyPilotData(configResponse, "AUTH_CONFIG_UNAVAILABLE");
@@ -75,6 +97,17 @@ function checkPolicy(configResponse, requirementsResponse, context) {
   )
     throw fail();
   if (context) context.checkConfig(c);
+  if (
+    privateHome &&
+    (!context ||
+      c.config.features?.plugins !== false ||
+      c.config.features?.hooks !== false ||
+      c.config.features?.apps !== false ||
+      c.config.web_search !== "disabled" ||
+      c.config.sqlite_home !== join(privateHome, "sqlite") ||
+      c.config.log_dir !== join(privateHome, "logs"))
+  )
+    throw fail();
   // This standalone path has no qualified ContextService descriptor/inventory.
   // Fence BEFORE login/thread start, including disabled or malformed entries;
   // future exact scoped MCP composition must be reviewed separately.
@@ -134,6 +167,13 @@ function checkPolicy(configResponse, requirementsResponse, context) {
 // server. It is NOT inferred from RPCs or an upstream atomic attestation. Actual
 // Main/worker/operator construction remains absent; default live path unchanged.
 export function createCodexInteractiveSession(options) {
+  return createParentInteractiveSession(options, false);
+}
+// Unmounted parent mechanism. The original local association remains required.
+export function createCodex170EphemeralSession(options) {
+  return createParentInteractiveSession(options, true);
+}
+function createParentInteractiveSession(options, ephemeral170) {
   if (
     !options ||
     types.isProxy(options) ||
@@ -151,7 +191,9 @@ export function createCodexInteractiveSession(options) {
     "processRegistry",
     "startupInputs",
     "onChallenge",
-    "checkAccount",
+    ...(ephemeral170
+      ? ["accountWitness", "grantDeadline", "contextMcp"]
+      : ["checkAccount"]),
   ];
   if (
     !options ||
@@ -176,6 +218,12 @@ export function createCodexInteractiveSession(options) {
     onChallenge,
     checkAccount,
   } = values;
+  const accountWitness = ephemeral170
+    ? snapshotCodex170AccountWitness(values.accountWitness)
+    : undefined;
+  const contextMcp = ephemeral170
+    ? copyPilotData(values.contextMcp, "AUTH_CONFIG_UNAVAILABLE")
+    : undefined;
   if (
     values.requestTimeoutMs !== undefined &&
     (!Number.isInteger(values.requestTimeoutMs) ||
@@ -191,12 +239,24 @@ export function createCodexInteractiveSession(options) {
       "stableAdministratorInputs",
       "independentConfigServer",
     ]) ||
-    inputs.sourceCommit !== SOURCE ||
+    inputs.sourceCommit !==
+      (ephemeral170 ? CODEX_170_RELEASE.sourceCommit : SOURCE) ||
     inputs.stableAdministratorInputs !== true ||
     inputs.independentConfigServer !== "absent" ||
-    profile.authMethodId !== "codex-device-code-ephemeral-v1" ||
+    profile.providerVersion !==
+      (ephemeral170 ? CODEX_170_RELEASE.providerVersion : "0.167.0") ||
+    profile.authMethodId !==
+      (ephemeral170
+        ? "codex-device-code-ephemeral-0.170-v1"
+        : "codex-device-code-ephemeral-v1") ||
     typeof onChallenge !== "function" ||
-    typeof checkAccount !== "function"
+    (!ephemeral170 && typeof checkAccount !== "function") ||
+    (ephemeral170 &&
+      (!Number.isFinite(values.grantDeadline) ||
+        !pilotShape(contextMcp, ["endpoint", "token"]) ||
+        !attachment ||
+        typeof attachment !== "object" ||
+        reserved170.has(attachment)))
   )
     throw fail();
   const association = Object.freeze({
@@ -224,11 +284,14 @@ export function createCodexInteractiveSession(options) {
       "function"
   )
     throw fail();
+  if (ephemeral170) reserved170.add(attachment);
   return createInteractiveEngine({
     values,
     profile,
     onChallenge,
-    checkAccount,
+    checkAccount: ephemeral170 ? () => {} : checkAccount,
+    accountWitness,
+    contextMcp,
     authorityGuard() {
       assertManagedAuthorityAttachmentAssociation(association);
       apply(assertCurrent, relay, [attachment]);
@@ -262,7 +325,9 @@ function createInteractiveEngine({
   cancel,
   beforeThread,
   contextMcp,
+  accountWitness,
 }) {
+  const ephemeral170 = accountWitness !== undefined;
   const processRegistry = values.processRegistry;
   const clockInput = values.clock ?? {
     now: performance.now.bind(performance),
@@ -295,7 +360,8 @@ function createInteractiveEngine({
     code,
     opening,
     session,
-    authTimer;
+    authTimer,
+    verifiedWire;
   const files = new Set();
   function readNow() {
     let n;
@@ -309,14 +375,18 @@ function createInteractiveEngine({
     last = n;
     return n;
   }
-  function guard() {
-    if (fenced) throw fail(code ?? "AUTH_REVOKED");
+  function checkDeadline() {
     const n = readNow();
     if (opened && (n >= grantDeadline || (!session && n >= authDeadline))) {
       stop(n >= grantDeadline ? "GRANT_EXPIRED" : "AUTH_EXPIRED");
       throw fail(code);
     }
+  }
+  function guard() {
+    if (fenced) throw fail(code ?? "AUTH_REVOKED");
+    checkDeadline();
     authorityGuard();
+    if (ephemeral170) checkDeadline();
     // Both genuine parent and worker guards recheck after their last callback.
     if (fenced) throw fail(code ?? "AUTH_REVOKED");
   }
@@ -406,8 +476,12 @@ function createInteractiveEngine({
   }
   const state = {
     config: CONFIG,
-    argv: ARGV,
+    argv: ephemeral170 ? ARGV170 : ARGV,
+    ephemeral170,
     guard,
+    assertExecutableVerified() {
+      if (ephemeral170 && !verifiedWire) throw fail("AUTH_EXECUTABLE_MISMATCH");
+    },
     matches(v) {
       if (
         claimed ||
@@ -446,6 +520,11 @@ function createInteractiveEngine({
         const hash = createHash("sha256"),
           buf = Buffer.alloc(65536);
         let size = 0;
+        const source = ephemeral170
+          ? Buffer.from(CODEX_170_RELEASE.sourceCommit)
+          : null;
+        let sourceMatches = 0,
+          tail = Buffer.alloc(0);
         for (;;) {
           const { bytesRead } = await fd.read(buf, 0, buf.length, null);
           guard();
@@ -453,6 +532,18 @@ function createInteractiveEngine({
           size += bytesRead;
           if (size > before.size) throw fail("AUTH_EXECUTABLE_MISMATCH");
           hash.update(buf.subarray(0, bytesRead));
+          if (source) {
+            const chunk = Buffer.concat([tail, buf.subarray(0, bytesRead)]);
+            for (
+              let i = chunk.indexOf(source);
+              i !== -1;
+              i = chunk.indexOf(source, i + 1)
+            )
+              sourceMatches++;
+            tail = Buffer.from(
+              chunk.subarray(Math.max(0, chunk.length - source.length + 1)),
+            );
+          }
         }
         const after = await fd.stat();
         guard();
@@ -462,7 +553,8 @@ function createInteractiveEngine({
           before.ino !== after.ino ||
           before.size !== after.size ||
           before.mtimeMs !== after.mtimeMs ||
-          hash.digest("hex") !== profile.executableIdentity.sha256
+          hash.digest("hex") !== profile.executableIdentity.sha256 ||
+          (source && sourceMatches !== 1)
         )
           throw fail("AUTH_EXECUTABLE_MISMATCH");
       } finally {
@@ -472,6 +564,9 @@ function createInteractiveEngine({
         } else files.delete(file);
       }
       guard();
+      if (ephemeral170)
+        verifiedWire = selectCodex170WireContract(CODEX_170_RELEASE);
+      return verifiedWire;
     },
     bindClose(fn) {
       closePort = fn;
@@ -484,7 +579,7 @@ function createInteractiveEngine({
     close() {
       stop("AUTH_FLOW_CLOSED");
     },
-    async authenticate(transport, cwd, context) {
+    async authenticate(transport, cwd, context, home) {
       guard();
       async function policy() {
         const c = await transport.request("config/read", {
@@ -494,7 +589,7 @@ function createInteractiveEngine({
         guard();
         const r = await transport.request("configRequirements/read");
         guard();
-        return checkPolicy(c, r, context);
+        return checkPolicy(c, r, context, ephemeral170 ? home : undefined);
       }
       const requirements = await policy();
       guard();
@@ -508,6 +603,9 @@ function createInteractiveEngine({
         checkAccount,
         clock: time,
         grantDeadline,
+        ...(ephemeral170
+          ? { wireSelection: verifiedWire, accountWitness }
+          : {}),
       });
       guard();
       await auth.start();
@@ -650,5 +748,6 @@ export function codexInteractiveStartup(cap) {
   const s = entries.get(cap);
   if (!s) throw fail();
   s.guard();
+  s.assertExecutableVerified();
   return { argv: s.argv, guard: s.guard };
 }

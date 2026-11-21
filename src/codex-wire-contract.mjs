@@ -1,15 +1,7 @@
 // Offline protocol selection. These descriptors do not authorize a launch,
 // prove an executable was measured, or establish an account or lease.
 import { pilotShape } from "./managed-pilot-profile.mjs";
-
-const release170 = Object.freeze({
-  providerVersion: "0.170.0",
-  platform: "darwin-arm64",
-  sourceCommit: "29eb79e9866b3262a777fdf8195c1b9e63684c91",
-  nativeSha256:
-    "9248cfeebec9b4cc3034d5114caab10fbf426cbfa79dba410c5fa1b72762abd6",
-  modelId: "gpt-6.1-sol",
-});
+import { CODEX_170_RELEASE as release170 } from "./codex-170-release.mjs";
 const releaseFields = Object.keys(release170);
 const legacy = Object.freeze({
   providerVersion: "0.167.0",
