@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
-import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -11,6 +10,7 @@ import { workerInteractiveFixture } from "./helpers/context-worker-interactive-f
 
 const channel = "managed-outbound-ready-v1";
 const unavailable = { code: "activation_unconfirmed" };
+const originalFork = childProcess.fork;
 
 async function setup(
   t,
@@ -25,20 +25,15 @@ async function setup(
   const notice = Promise.withResolvers();
   const fault = Promise.withResolvers();
   const observed = [];
-  if (rollback) {
-    const fork = childProcess.fork;
-    const preload = fileURLToPath(
-      new URL(
-        "./fixtures/context-outbound-ready-rollback.mjs",
-        import.meta.url,
-      ),
-    );
-    t.mock.method(childProcess, "fork", (path, args, options) =>
-      fork(path, args, { ...options, execArgv: ["--import", preload] }),
-    );
-    syncBuiltinESMExports();
-  }
   const fixture = await workerInteractiveFixture(t, "worker-normal", {
+    workerPreload: rollback
+      ? fileURLToPath(
+          new URL(
+            "./fixtures/context-outbound-ready-rollback.mjs",
+            import.meta.url,
+          ),
+        )
+      : undefined,
     observeWorker(worker) {
       child = worker;
       const emit = child.emit.bind(child);
@@ -64,6 +59,11 @@ async function setup(
       };
     },
   });
+  assert.strictEqual(
+    childProcess.fork,
+    originalFork,
+    "fixture leaked its fork override",
+  );
   await fixture.declare();
   const { service, relay, attachment } = fixture;
   const route = context.claimContextManagedRouteService(service);
@@ -244,10 +244,12 @@ test("a lost notice expires the only waiter and late delivery cannot rearm it", 
 
 test("close settles the held waiter and a new fork cannot consume the old source", async (t) => {
   const f = await setup(t, { holdNotice: true });
+  const notice = await f.wireNotice();
   await f.packet.decision;
   const waiter = f.wait();
   await f.relay.close();
   await assert.rejects(waiter, unavailable);
+  f.deliver(notice);
   assert.throws(f.wait, unavailable);
   const reopened = await context.startContextProcess({
     databasePath: join(f.base, "source.sqlite"),

@@ -38,7 +38,8 @@ export async function interactiveSourceFixture(t, options = {}) {
       relay?.retireApproval({ approvalId: p.approvalId, reason: "revoked" }),
   });
   const originalFork = childProcess.fork;
-  if (!options.realWorker || options.observeWorker)
+  // Install the observer and optional child preload in the same override.
+  if (!options.realWorker || options.observeWorker || options.workerPreload)
     t.mock.method(childProcess, "fork", (path, args, forkOptions) => {
       const child = originalFork(
         options.realWorker
@@ -50,7 +51,9 @@ export async function interactiveSourceFixture(t, options = {}) {
               ),
             ),
         args,
-        forkOptions,
+        options.workerPreload
+          ? { ...forkOptions, execArgv: ["--import", options.workerPreload] }
+          : forkOptions,
       );
       options.observeWorker?.(child);
       return child;
