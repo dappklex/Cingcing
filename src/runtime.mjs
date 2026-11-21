@@ -1564,10 +1564,13 @@ export class Runtime {
                 (d.target?.id ?? "owner") === (target?.id ?? "owner"),
             ))
               old.status = "cancelled";
+            // Report fault rows are immutable scheduler evidence. They do
+            // not participate in native reply correlation after a reset.
             for (const old of s.deliveries.filter(
               (d) =>
                 d.projectId === id &&
                 d.id !== delivery.id &&
+                !d.reportFault &&
                 (d.target?.id ?? "owner") === (target?.id ?? "owner"),
             ))
               old.contextReset = true;
@@ -2841,7 +2844,8 @@ export class Runtime {
             (d.source?.chatType === "group" &&
               !root.allowedChatIds.includes(d.source.chatId)) ||
             !sameSessionAnchor(d.sessionAnchor, anchor) ||
-            ["native-answer", "command"].includes(d.kind)
+            ["native-answer", "command"].includes(d.kind) ||
+            scheduledReport(d)
           )
             continue;
           const retry =
