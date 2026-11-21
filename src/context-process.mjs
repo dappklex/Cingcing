@@ -58,6 +58,19 @@ export function readContextManagedOutboundSource(input) {
   if (!port) throw controlError("activation_unconfirmed");
   return port.read(input.source);
 }
+// INTERNAL passive join. Only the original accepted enroll and dispatch
+// decisions qualify. Completion and lookup receipts remain reconciliation facts.
+export function readContextManagedOutboundEnrollment(input) {
+  if (
+    !pilotShape(input, [
+      "service", "source", "association", "binding", "sourceKey", "packet", "check",
+    ])
+  )
+    throw controlError("activation_unconfirmed");
+  const port = managedOutboundSourceServices.get(input.service);
+  if (!port) throw controlError("activation_unconfirmed");
+  return port.readEnrollment(input);
+}
 
 // Internal access on the original factory service AND source handle only.
 export function claimContextManagedOutboundBridge(input) {
@@ -705,6 +718,9 @@ export async function startContextProcess({
     p.accept = (result) => {
       if (p.decided) return false;
       p.decided = true;
+      p.accepted = true;
+      if (p.action === "inspect") p.r.inspected = true;
+      if (p.action === "enroll") p.r.enrolled = true;
       clearTimeout(p.timer);
       decision.resolve(result);
       return true;
@@ -803,6 +819,7 @@ export async function startContextProcess({
     // the decision expired or today's authority refuses the result.
     if (p.action === "dispatch" && result.state === "admitted")
       p.outboundAdmission = result;
+    if (p.action === "enroll") p.r.enrollment = result;
     p.completion.resolve(result);
     if (p.decided || performance.now() >= p.deadline) {
       p.rejectDecision(
@@ -814,8 +831,6 @@ export async function startContextProcess({
       managedCurrent(p.r, p.sourceCheck);
       if (performance.now() >= p.deadline)
         throw controlError("activation_unconfirmed");
-      if (p.action === "inspect") p.r.inspected = true;
-      if (p.action === "enroll") p.r.enrolled = true;
       p.accept(result);
     } catch (e) {
       p.rejectDecision(
@@ -936,6 +951,31 @@ export async function startContextProcess({
   managedOutboundSourceServices.set(
     service,
     Object.freeze({
+      readEnrollment({ source, association, binding, sourceKey, packet, check }) {
+        const route = managedAssociations.get(association),
+          original = outboundSources.get(source),
+          connected = Object.getOwnPropertyDescriptor(child, "connected");
+        if (
+          !route?.enrolled ||
+          !route.enrollment ||
+          route.claim.binding !== binding ||
+          !original?.accepted ||
+          !original.outboundAdmission ||
+          original.r !== route ||
+          route.sources.get(sourceKey) !== original ||
+          original.packet !== packet ||
+          original.sourceCheck !== check ||
+          outboundClosing ||
+          stopped ||
+          closing ||
+          childClosed ||
+          !connected ||
+          !Object.hasOwn(connected, "value") ||
+          connected.value !== true
+        )
+          throw controlError("activation_unconfirmed");
+        return route.enrollment;
+      },
       claim(association, sourceKey) {
         const route = managedAssociations.get(association);
         const original = route?.sources.get(sourceKey);

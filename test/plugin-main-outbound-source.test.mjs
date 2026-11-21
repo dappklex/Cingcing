@@ -1,14 +1,24 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import { realpath } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
+import {
+  claimContextManagedOutboundSource,
+  claimContextManagedRouteService,
+  startContextProcess,
+} from "../src/context-process.mjs";
+import { MANAGED_ROUTE_CHANNEL } from "../src/context-protocol.mjs";
 import { parseFeishuInbound } from "../src/feishu-inbound.mjs";
 import { claimIsolatedFeishuRestSource } from "../src/feishu-isolated.mjs";
 import {
   claimAtomicManagedComposition,
   createIsolatedFeishuAdapter,
 } from "../src/main.mjs";
+import * as main from "../src/main.mjs";
 import { createManagedPilotProfiles } from "../src/managed-pilot-profile.mjs";
 import { claimRuntimeManagedRoute } from "../src/runtime.mjs";
 import { fixture } from "./fixtures/plugin-atomic-fixture.mjs";
@@ -30,7 +40,7 @@ const raw = (chat = chatId) => ({
   },
 });
 
-async function setup(t) {
+async function setup(t, { forkFixture = false } = {}) {
   let onSdkRead = () => {};
   const sdkCalls = [],
     gates = [],
@@ -82,7 +92,58 @@ async function setup(t) {
   await seed.transact((state) =>
     state.projects[0].allowedChatIds.push(chatId, "OTHER-SYNTHETIC-GROUP"),
   );
-  const live = await f.start().ready;
+  let rawService, holdAction, held;
+  const live = await f.start(
+    forkFixture
+      ? {
+          async contextFactory(args) {
+            const fork = childProcess.fork;
+            const mock = t.mock.method(
+              childProcess,
+              "fork",
+              (_path, argv, opts) => {
+                const child = fork(
+                  fileURLToPath(
+                    new URL(
+                      "./fixtures/managed-authority-child.mjs",
+                      import.meta.url,
+                    ),
+                  ),
+                  argv,
+                  opts,
+                );
+                const emit = child.emit;
+                child.emit = function (name, ...values) {
+                  const [packet] = values;
+                  if (
+                    name === "message" &&
+                    packet?.channel === MANAGED_ROUTE_CHANNEL &&
+                    packet.action === holdAction
+                  ) {
+                    holdAction = undefined;
+                    held = () => Reflect.apply(emit, this, [name, ...values]);
+                    return true;
+                  }
+                  return Reflect.apply(emit, this, [name, ...values]);
+                };
+                return child;
+              },
+            );
+            syncBuiltinESMExports();
+            try {
+              rawService = await startContextProcess({
+                ...args,
+                databasePath: join(f.base, "proof.sqlite"),
+              });
+              return rawService;
+            } finally {
+              mock.mock.restore();
+              syncBuiltinESMExports();
+            }
+          },
+        }
+      : {},
+  ).ready;
   await live.recovery;
   await f.handlers.get("context-service")({
     nodeExecutable: process.execPath,
@@ -136,12 +197,14 @@ async function setup(t) {
     approvalId: approval.approvalId,
     authorizationVersion: 1,
   });
-  const route = composition.claimRoute(attachment);
-  let proof;
+  const routeInput = { ...attachment };
+  const route = composition.claimRoute(routeInput);
+  let proof, observation;
   const runtimeRoute = claimRuntimeManagedRoute({
     runtime,
-    consume(original) {
+    consume(original, _id, event) {
       proof = original;
+      observation = event;
       return { status: "received" };
     },
   });
@@ -169,17 +232,290 @@ async function setup(t) {
     f,
     live,
     route,
+    routeInput,
     attachment,
     original,
     observe,
     sdkCalls,
     composition,
     adapters,
+    rawService,
+    observation: () => observation,
+    hold(action) {
+      holdAction = action;
+    },
+    waitHeld: () => until(() => held, "original fork reply"),
+    release() {
+      const deliver = held;
+      held = undefined;
+      deliver();
+    },
     setSdkRead(fn) {
       onSdkRead = fn;
     },
   };
 }
+
+async function enroll(f, fork = f.route.fork, activationId = "main-source") {
+  const inspected = fork.inspect({ ...f.attachment, activationId }, () => {});
+  await inspected.decision;
+  const enrolled = fork.enrollFresh(inspected.association);
+  return {
+    association: inspected.association,
+    enrollment: await enrolled.decision,
+  };
+}
+
+function dispatch(
+  f,
+  association,
+  { fork = f.route.fork, check = () => {} } = {},
+) {
+  const event = f.observation();
+  const packet = fork.dispatchPilot(
+    association,
+    {
+      sourceKey: event.messageId,
+      body: event.text,
+      references: [],
+    },
+    check,
+    f.original,
+  );
+  const source = claimContextManagedOutboundSource({
+    service: f.rawService,
+    routeAssociation: association,
+    sourceKey: event.messageId,
+  });
+  return { packet, source };
+}
+
+test("Main brands the exact original fork source and independently projects the enrolled target", async (t) => {
+  const f = await setup(t, { forkFixture: true });
+  const { association, enrollment } = await enroll(f);
+  const { packet, source } = dispatch(f, association);
+  await packet.decision;
+  const assertSource = (
+    mainSource,
+    contextSource = source,
+    service = f.rawService,
+  ) =>
+    main.assertMainManagedOutboundSource({
+      mainSource,
+      service,
+      source: contextSource,
+    });
+  const mainSource = f.route.claimOutboundSource({ proof: f.original, source });
+  const transportTarget = mainSource.target;
+  const full = assertSource(mainSource);
+  assert(Object.isFrozen(full));
+  assert.deepEqual(full, {
+    version: 1,
+    projectId: "p",
+    channelId: "group:" + chatId,
+    agentId: "owner",
+    conversationId: enrollment.conversationId,
+    ownerId: "FAKE-OWNER",
+    endpointId: "fixture-endpoint",
+    actorId: "FAKE-OWNER",
+    sourceKey: f.observation().messageId,
+    authorizationVersion: 1,
+    approvalId: "fixture-approval",
+    approvalRevision: 1,
+    appId: "FAKE-APP",
+    brand: "feishu",
+    externalChatId: chatId,
+    chatType: "group",
+    targetId: "owner",
+    bindingRevision: 0,
+  });
+  assert.strictEqual(mainSource.target, transportTarget);
+  assert.strictEqual(
+    f.route.claimOutboundSource({ proof: f.original, source }),
+    mainSource,
+  );
+  assert.equal(Object.keys(transportTarget).length, 8);
+  assert.strictEqual(assertSource(mainSource), full);
+  assert.throws(() => assertSource({ ...mainSource }), unavailable);
+  assert.throws(() => assertSource(new Proxy(mainSource, {})), unavailable);
+  assert.throws(() => assertSource(mainSource, { ...source }), unavailable);
+  assert.throws(
+    () => assertSource(mainSource, new Proxy(source, {})),
+    unavailable,
+  );
+  assert.throws(
+    () => assertSource(mainSource, source, { ...f.rawService }),
+    unavailable,
+  );
+  assert.throws(
+    () =>
+      assertSource(mainSource, source, f.live.runtime.contextJournal.service),
+    unavailable,
+  );
+  assert.throws(
+    () => assertSource(f.route.claimOutboundSource({ proof: f.original })),
+    unavailable,
+  );
+  assert.throws(
+    () =>
+      f.route.claimOutboundSource({ proof: f.original, source: { ...source } }),
+    unavailable,
+  );
+  await assert.rejects(
+    async () => send(bind(mainSource), mainSource, full),
+    unavailable,
+  );
+  assert.equal(f.sdkCalls.length, 0);
+});
+
+test("a foreign route association and a replayed raw dispatch cannot brand an ingress", async (t) => {
+  const f = await setup(t, { forkFixture: true });
+  const rawFork = claimContextManagedRouteService(f.rawService);
+  const input = { ...f.attachment, activationId: "foreign-source" },
+    check = () => {};
+  const inspected = rawFork.inspect(input, check);
+  const { association } = inspected;
+  await inspected.decision;
+  await rawFork.enrollFresh(association).decision;
+  const { packet, source } = dispatch(f, association, { fork: rawFork });
+  await packet.decision;
+  assert.throws(() => f.route.fork.inspect(input, check), {
+    code: "activation_unconfirmed",
+  });
+  assert.throws(() => dispatch(f, association), unavailable);
+  assert.throws(
+    () => f.route.claimOutboundSource({ proof: f.original, source }),
+    unavailable,
+  );
+  assert.equal(f.sdkCalls.length, 0);
+});
+
+test("an equal raw dispatch on the original association cannot become the Main-registered dispatch", async (t) => {
+  const f = await setup(t, { forkFixture: true });
+  const { association } = await enroll(f);
+  const check = () => {};
+  const rawFork = claimContextManagedRouteService(f.rawService);
+  const { packet, source } = dispatch(f, association, { fork: rawFork, check });
+  await packet.decision;
+  assert.strictEqual(dispatch(f, association, { check }).packet, packet);
+  assert.throws(
+    () => f.route.claimOutboundSource({ proof: f.original, source }),
+    unavailable,
+  );
+  assert.equal(f.sdkCalls.length, 0);
+});
+
+test("the branded target read is passive and original issuance reentry refuses", async (t) => {
+  const f = await setup(t, { forkFixture: true });
+  const { association } = await enroll(f);
+  let calls = 0,
+    onCheck = () => {};
+  const first = dispatch(f, association, {
+    check() {
+      calls++;
+      onCheck();
+    },
+  });
+  await first.packet.decision;
+  const firstMain = f.route.claimOutboundSource({
+    proof: f.original,
+    source: first.source,
+  });
+  const before = calls;
+  Object.defineProperty(f.routeInput, "relay", {
+    get() {
+      assert.fail("Main consulted the original mutable route argument");
+    },
+  });
+  main.assertMainManagedOutboundSource({
+    mainSource: firstMain,
+    service: f.rawService,
+    source: first.source,
+  });
+  assert.equal(calls, before);
+
+  const nextProof = await f.observe();
+  const event = f.observation();
+  const second = f.route.fork.dispatchPilot(
+    association,
+    {
+      sourceKey: event.messageId,
+      body: event.text,
+      references: [],
+    },
+    () => onCheck(),
+    nextProof,
+  );
+  const secondSource = claimContextManagedOutboundSource({
+    service: f.rawService,
+    routeAssociation: association,
+    sourceKey: event.messageId,
+  });
+  await second.decision;
+  assert.throws(
+    () =>
+      main.assertMainManagedOutboundSource({
+        mainSource: firstMain,
+        service: f.rawService,
+        source: secondSource,
+      }),
+    unavailable,
+  );
+  assert.throws(
+    () =>
+      f.route.claimOutboundSource({
+        proof: f.original,
+        source: secondSource,
+      }),
+    unavailable,
+  );
+
+  const claim = () =>
+    f.route.claimOutboundSource({ proof: nextProof, source: secondSource });
+  onCheck = () => assert.throws(claim, unavailable);
+  assert.throws(claim, unavailable);
+  onCheck = () => {};
+  assert.throws(claim, unavailable);
+  assert.equal(f.sdkCalls.length, 0);
+});
+
+test("a late dispatch ACK never repairs the Main source brand", async (t) => {
+  const f = await setup(t, { forkFixture: true });
+  const { association } = await enroll(f);
+  f.hold("dispatch");
+  const { packet, source } = dispatch(f, association);
+  await f.waitHeld();
+  const claim = () =>
+    f.route.claimOutboundSource({ proof: f.original, source });
+  assert.throws(claim, unavailable);
+  await assert.rejects(packet.decision, { outcome: "outcome_unknown" });
+  f.release();
+  assert.equal((await packet.completion).state, "admitted");
+  assert.throws(claim, unavailable);
+  assert.equal(f.sdkCalls.length, 0);
+});
+
+test("a late original enrollment ACK does not authorize a first dispatch", async (t) => {
+  const f = await setup(t, { forkFixture: true });
+  const inspected = f.route.fork.inspect(
+    {
+      ...f.attachment,
+      activationId: "late-enroll",
+    },
+    () => {},
+  );
+  await inspected.decision;
+  f.hold("enroll");
+  const enrollment = f.route.fork.enrollFresh(inspected.association);
+  await f.waitHeld();
+  await assert.rejects(enrollment.decision, { outcome: "outcome_unknown" });
+  f.release();
+  assert.equal((await enrollment.completion).state, "enabled");
+  assert.throws(() => dispatch(f, inspected.association), {
+    code: "activation_unconfirmed",
+  });
+  assert.equal(f.sdkCalls.length, 0);
+});
 
 function bind(source, beforeInvoke = () => {}) {
   return source.bind({

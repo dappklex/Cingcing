@@ -16,6 +16,7 @@ import {
   claimContextAuthorityService,
   claimContextInteractiveAuthService,
   claimContextManagedRouteService,
+  readContextManagedOutboundEnrollment,
 } from "./context-process.mjs";
 import {
   createManagedAuthorityRelayHook,
@@ -137,6 +138,19 @@ const managedOutboundSourceError = () =>
   Object.assign(new Error("Main outbound source unavailable"), {
     code: "managed_outbound_source_unavailable",
   });
+const managedOutboundSources = new WeakMap();
+// INTERNAL passive exact-source assertion. The independent target projection
+// is metadata for comparing the child's outbox, never a delivery permit.
+export function assertMainManagedOutboundSource(input) {
+  if (!pilotShape(input, ["mainSource", "service", "source"]))
+    throw managedOutboundSourceError();
+  const { mainSource, service, source } = input,
+    original = managedOutboundSources.get(mainSource);
+  if (!original || original.service !== service || original.source !== source)
+    throw managedOutboundSourceError();
+  original.assertLocallyCurrent();
+  return original.target;
+}
 // INTERNAL exact original Main association only. No raw Store/service, route,
 // configuration selector, auth/operator permission or mutable proof is exposed.
 export function claimAtomicManagedComposition(input) {
@@ -1217,6 +1231,7 @@ export function createAtomicPlugin(host, config, options = {}) {
     unknownRuntimeSources = new Set(),
     managedServiceFacades = new WeakMap(),
     outboundGroups = new WeakMap(),
+    outboundDispatches = new WeakMap(),
     outboundRequests = new AsyncLocalStorage();
   const resource = context.exit(() =>
       mutation.exit(() => new AsyncResource("cingcing-owned-ws-parent")),
@@ -1441,16 +1456,35 @@ export function createAtomicPlugin(host, config, options = {}) {
         claimContextAuthorityService(service.raw).isCurrent() !== true)
       throw managedCompositionError();
   }
+  function captureManagedOutboundCheck(check) {
+    return Object.freeze(() => {
+      const result = apply(check, undefined, []);
+      if (result === undefined) return;
+      if (types.isPromise(result)) {
+        try {
+          void apply(then, result, [() => {}, () => {}]);
+        } catch {}
+      }
+      throw managedOutboundSourceError();
+    });
+  }
   // The original route can associate a source with this group's transport.
   // Durable admission, delivery ownership, and rollout policy belong to its consumer.
   function claimManagedOutbound(service, claim, assertStore, input) {
-    if (!pilotShape(input, ["proof"])) throw managedOutboundSourceError();
+    // The proof-only transport characterization has no fork sender brand.
+    const branded = pilotShape(input, ["proof", "source"]);
+    if (!branded && !pilotShape(input, ["proof"]))
+      throw managedOutboundSourceError();
+    const proof = input.proof,
+      contextSource = branded ? input.source : undefined;
+    let dispatch,
+      claiming = false;
     try {
       const runtime = actualRuntime,
         binding = claim.binding,
         original = claimRuntimeManagedOutboundSource({
           runtime,
-          proof: input.proof,
+          proof,
           binding,
         }),
         group = outboundGroups.get(original.callbackCheck),
@@ -1470,6 +1504,37 @@ export function createAtomicPlugin(host, config, options = {}) {
         original.event.chatType !== binding.sourceAudience.chatType
       )
         throw managedOutboundSourceError();
+      let lineage, enrollment;
+      if (branded) {
+        dispatch = outboundDispatches.get(proof);
+        if (
+          !dispatch ||
+          dispatch.service !== service ||
+          dispatch.binding !== binding ||
+          !dispatch.packet ||
+          dispatch.sourceKey !== original.event.messageId
+        )
+          throw managedOutboundSourceError();
+        if (dispatch.claiming) {
+          dispatch.reentered = true;
+          throw managedOutboundSourceError();
+        }
+        dispatch.claiming = claiming = true;
+        lineage = Object.freeze({
+          service: service.raw,
+          source: contextSource,
+          association: dispatch.association,
+          binding,
+          sourceKey: original.event.messageId,
+          packet: dispatch.packet,
+          check: dispatch.check,
+        });
+        enrollment = readContextManagedOutboundEnrollment(lineage);
+        if (dispatch.mainSource) {
+          dispatch.mainSource.assertCurrent(dispatch.mainSource.target);
+          return dispatch.mainSource;
+        }
+      }
       const target = Object.freeze({
         approvalId: binding.approvalId,
         approvalRevision: binding.approvalRevision,
@@ -1479,6 +1544,19 @@ export function createAtomicPlugin(host, config, options = {}) {
         chatType: binding.sourceAudience.chatType,
         targetId: binding.targetId,
         bindingRevision: binding.bindingRevision,
+      });
+      const fullTarget = lineage && Object.freeze({
+        version: 1,
+        projectId,
+        channelId: binding.scope.channelId,
+        agentId: binding.scope.agentId,
+        conversationId: enrollment.conversationId,
+        ownerId: binding.endpoint.ownerId,
+        endpointId: binding.endpoint.endpointId,
+        actorId: binding.actorId,
+        sourceKey: original.event.messageId,
+        authorizationVersion: binding.authorizationVersion,
+        ...target,
       });
       const rest = claimIsolatedFeishuRestSource({
         connection: group.outboundRawConnection,
@@ -1516,6 +1594,12 @@ export function createAtomicPlugin(host, config, options = {}) {
         assertStore();
         original.assertLocallyCurrent(group.outboundConnection);
         rest.assertLocallyCurrent();
+        if (
+          lineage &&
+          (dispatch.reentered ||
+            readContextManagedOutboundEnrollment(lineage) !== enrollment)
+        )
+          throw managedOutboundSourceError();
         assertAuthorityTrackerProofCurrent({
           tracker: authorityTracker,
           proof: group.proof,
@@ -1539,6 +1623,7 @@ export function createAtomicPlugin(host, config, options = {}) {
         try {
           passive(candidate);
           claim.assertCurrent();
+          if (lineage) lineage.check();
           original.assertCurrent(); // Includes callback-bearing Credentials guard.
           assertManagedCurrent(service);
           passive(candidate);
@@ -1650,9 +1735,20 @@ export function createAtomicPlugin(host, config, options = {}) {
           return bound;
         },
       });
+      if (lineage) {
+        managedOutboundSources.set(source, {
+          service: lineage.service,
+          source: contextSource,
+          assertLocallyCurrent: () => assertDispatchCurrent(target),
+          target: fullTarget,
+        });
+        dispatch.mainSource = source;
+      }
       return source;
     } catch {
       throw managedOutboundSourceError();
+    } finally {
+      if (claiming) dispatch.claiming = false;
     }
   }
   function fenceManagedPilot(pilot) {
@@ -1820,7 +1916,8 @@ export function createAtomicPlugin(host, config, options = {}) {
         }
         const done = protectedPromise(),
           a = { service, profiles, identity, job: done.promise, pending: true,
-            construction: protectedPromise() };
+            construction: protectedPromise(), outboundAssociations: new WeakMap(),
+            outboundInspectChecks: new WeakMap() };
         managedAssembly = a; // Install BEFORE Owner/current callback reentry.
         const work = run(async () => {
           a.entered = true;
@@ -1869,15 +1966,21 @@ export function createAtomicPlugin(host, config, options = {}) {
       },
       claimRoute(input) {
         if (!pilotShape(input, ["relay", "attachment"])) throw managedCompositionError();
+        const { relay, attachment } = input;
         exact();
         const a = managedAssembly;
         if (!a || a.failed || a.service !== service || !a.attached ||
-            a.attached.relay !== input.relay || a.attached.attachment !== input.attachment)
+            a.attached.relay !== relay || a.attached.attachment !== attachment)
           throw managedCompositionError();
-        const claim = claimManagedAuthorityAttachment({ ...input, service: service.raw });
+        const attachmentStore = Object.freeze({
+          relay, attachment, service: service.raw, store: rawStore,
+        });
+        const claim = claimManagedAuthorityAttachment({
+          relay, attachment, service: service.raw,
+        });
         const assertStore = () => {
           assertManagedIdentity();
-          assertManagedAuthorityAttachmentStore({ ...input, service: service.raw, store: rawStore });
+          assertManagedAuthorityAttachmentStore(attachmentStore);
         };
         assertStore();
         claim.assertCurrent();
@@ -1885,12 +1988,73 @@ export function createAtomicPlugin(host, config, options = {}) {
         exact();
         const fork = Object.freeze(Object.fromEntries(
           ["inspect", "enrollFresh", "dispatchPilot", "lookupPilotDispatch"].map((name) => [name, (...args) => {
+            let dispatch;
+            if (name === "inspect") {
+              const [input, check] = args;
+              if (
+                !pilotShape(input, ["relay", "attachment", "activationId"]) ||
+                input.relay !== relay ||
+                input.attachment !== attachment ||
+                typeof check !== "function" ||
+                types.isProxy(check)
+              )
+                throw managedCompositionError();
+              let originalCheck = a.outboundInspectChecks.get(check);
+              if (!originalCheck) {
+                originalCheck = captureManagedOutboundCheck(check);
+                a.outboundInspectChecks.set(check, originalCheck);
+              }
+              args = [{ relay, attachment, activationId: input.activationId }, originalCheck];
+            }
+            if (name === "dispatchPilot" && args.length === 4) {
+              const [association, input, check, proof] = args,
+                sources = a.outboundAssociations.get(association);
+              if (
+                !sources ||
+                sources.size >= 2 ||
+                outboundDispatches.has(proof) ||
+                !pilotShape(input, ["sourceKey", "body", "references"]) ||
+                typeof check !== "function" ||
+                types.isProxy(check)
+              )
+                throw managedOutboundSourceError();
+              const binding = claim.binding,
+                original = claimRuntimeManagedOutboundSource({
+                  runtime: actualRuntime, proof, binding,
+                }),
+                { sourceKey, body, references } = input;
+              if (
+                sourceKey !== original.event.messageId ||
+                body !== original.event.text ||
+                original.event.actorId !== binding.actorId ||
+                original.event.chatId !== binding.sourceAudience.externalChatId ||
+                original.event.chatType !== binding.sourceAudience.chatType ||
+                sources.has(sourceKey) ||
+                types.isProxy(references) ||
+                !Array.isArray(references) ||
+                references.length !== 0 ||
+                Reflect.ownKeys(references).length !== 1
+              )
+                throw managedOutboundSourceError();
+              // A raw first dispatch may return the very same packet on
+              // replay. Only this first registration can own this check.
+              const registeredCheck = captureManagedOutboundCheck(check);
+              dispatch = {
+                service, binding, association, sourceKey, check: registeredCheck,
+              };
+              sources.set(sourceKey, dispatch);
+              outboundDispatches.set(proof, dispatch);
+              args = [association, { sourceKey, body, references: [] }, registeredCheck];
+            }
             exact();
             assertStore();
             claim.assertCurrent();
             assertStore();
             exact();
             const packet = routeFork[name](...args);
+            if (name === "inspect" && !a.outboundAssociations.has(packet.association))
+              a.outboundAssociations.set(packet.association, new Map());
+            if (dispatch) dispatch.packet = packet;
             // Retain the ORIGINAL admission receipt and count its actual
             // completion for the existing atomic late-receipt discipline.
             const caller = context.getStore();
