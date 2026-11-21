@@ -1,7 +1,36 @@
 // Trusted service-only controller. No IPC, journal polling, sender or live auth.
 import { randomUUID } from "node:crypto";
 import { types, isDeepStrictEqual } from "node:util";
+import { ConversationStore } from "./conversation-store.mjs";
+import { ManagedOutboundStore } from "./managed-outbound-store.mjs";
+import { pilotId, pilotShape } from "./managed-pilot-profile.mjs";
+
 const pilotControllers = new WeakMap();
+const outboundControllers = new WeakMap();
+const canonicalAdmin = ConversationStore.prototype.managedExecutorState;
+const canonicalLedger = ConversationStore.prototype.ownedSessions;
+const canonicalOutbound = ConversationStore.prototype.managedOutboundState;
+const readCanonicalOutbound = ManagedOutboundStore.prototype.readStatus;
+
+// Internal proof of this controller's original canonical source only.
+export function claimManagedPilotOutboundSource(input) {
+  if (
+    !pilotShape(input, ["controller", "association", "sourceKey"]) ||
+    !pilotId(input.sourceKey)
+  )
+    throw error("activation_unconfirmed");
+  const port = outboundControllers.get(input.controller);
+  if (!port) throw error("capability_unavailable");
+  return port.claim(input.association, input.sourceKey);
+}
+export function readManagedPilotOutboundSource(input) {
+  if (!pilotShape(input, ["controller", "source"]))
+    throw error("activation_unconfirmed");
+  const port = outboundControllers.get(input.controller);
+  if (!port) throw error("capability_unavailable");
+  return port.read(input.source);
+}
+
 const capturedThen = Promise.prototype.then;
 // INTERNAL identity/access only. No auth, source or submission proof is minted.
 export function claimManagedPilotController(controller) {
@@ -162,8 +191,27 @@ export function createManagedConversationExecutor(options) {
     idFactory = randomUUID,
   } = options;
   id(runtimeOwner);
-  const admin = store.managedExecutorState({ runtimeOwner }),
-    ledger = store.ownedSessions({ runtimeOwner });
+  const hasCanonicalStore =
+    !types.isProxy(store) &&
+    Object.getPrototypeOf(store) === ConversationStore.prototype &&
+    [
+      ["managedExecutorState", canonicalAdmin],
+      ["ownedSessions", canonicalLedger],
+    ].every(
+      ([key, method]) =>
+        !Object.hasOwn(store, key) &&
+        Object.getOwnPropertyDescriptor(ConversationStore.prototype, key)
+          ?.value === method,
+    );
+  const admin = hasCanonicalStore
+    ? Reflect.apply(canonicalAdmin, store, [{ runtimeOwner }])
+    : store.managedExecutorState({ runtimeOwner });
+  const ledger = hasCanonicalStore
+    ? Reflect.apply(canonicalLedger, store, [{ runtimeOwner }])
+    : store.ownedSessions({ runtimeOwner });
+  const outbound = hasCanonicalStore
+    ? Reflect.apply(canonicalOutbound, store, [{ runtimeOwner }])
+    : null;
   const inspectFresh = admin.inspectManagedAudienceFreshness?.bind(admin),
     enrollFresh = admin.enrollFresh?.bind(admin),
     admitPilot = admin.admitPilot?.bind(admin),
@@ -884,6 +932,7 @@ export function createManagedConversationExecutor(options) {
         state: "observed",
         enrollment: null,
         sources: new Map(),
+        outboundSources: new Map(),
       };
       pilotRecords.add(record);
       pilotAssociations.set(observed.association, record);
@@ -926,12 +975,22 @@ export function createManagedConversationExecutor(options) {
         if (record.sources.size >= 2) throw error("dispatch_budget");
         record.sources.set(sourceKey, captured);
       }
-      const result = db(() =>
-        admitPilot(captured, association, () =>
-          authorizePilot(record, captured),
-        ),
-      );
-      return queueAdmission(record.enrollment.enrollmentId, result);
+      const original = !old && outbound ? { record, sourceKey } : null;
+      if (original) record.outboundSources.set(sourceKey, original);
+      try {
+        const result = db(() =>
+          admitPilot(captured, association, () =>
+            authorizePilot(record, captured),
+          ),
+        );
+        const receipt = queueAdmission(record.enrollment.enrollmentId, result);
+        if (original && !result.duplicate)
+          original.admission = Object.freeze({ ...receipt });
+        return receipt;
+      } finally {
+        // A lost admission response cannot be rebranded by a later duplicate.
+        if (original) original.finished = true;
+      }
     },
     lookupPilotDispatch(association, sourceKey) {
       const record = associated(association, "enrolled"),
@@ -948,5 +1007,75 @@ export function createManagedConversationExecutor(options) {
   };
   for (const method of Object.values(pilotPort)) Object.freeze(method);
   pilotControllers.set(controller, Object.freeze(pilotPort));
+  if (outbound) {
+    const outboundSources = new WeakMap();
+    outboundControllers.set(
+      controller,
+      Object.freeze({
+        claim(association, sourceKey) {
+          const record = associated(association, "enrolled");
+          const original = record.outboundSources.get(sourceKey);
+          if (!original || original.claiming)
+            throw error("activation_unconfirmed");
+          if (!original.admission)
+            throw error(
+              "activation_unconfirmed",
+              original.finished ? "outcome_unknown" : "not_submitted",
+            );
+          original.claiming = true;
+          try {
+            current(record.check, record);
+            if (!original.token) {
+              original.token = Object.freeze(Object.create(null));
+              outboundSources.set(original.token, original);
+            }
+            return original.token;
+          } finally {
+            original.claiming = false;
+          }
+        },
+        read(source) {
+          const original = outboundSources.get(source);
+          if (!original) throw error("activation_unconfirmed");
+          const { admission, record, sourceKey } = original;
+          const { state, outboxId } = status({
+            dispatchId: admission.dispatchId,
+          });
+          let outbox = null;
+          if (state === "completed" && outboxId) {
+            const row = db(() =>
+              Reflect.apply(readCanonicalOutbound, outbound, [{ outboxId }]),
+            );
+            const target = row.target;
+            const request = record.request;
+            if (
+              row.outboxId !== outboxId ||
+              row.dispatchId !== admission.dispatchId ||
+              row.sourceMessageId !== admission.messageId ||
+              row.taskId !== admission.taskId ||
+              row.enrollmentId !== record.enrollment.enrollmentId ||
+              !target ||
+              target.sourceKey !== sourceKey ||
+              target.conversationId !== record.enrollment.conversationId ||
+              target.actorId !== request.actorId ||
+              target.authorizationVersion !== request.authorizationVersion ||
+              Object.entries(request.scope).some(
+                ([key, value]) => target[key] !== value,
+              ) ||
+              Object.entries(request.target).some(
+                ([key, value]) => target[key] !== value,
+              ) ||
+              Object.entries(request.sendTarget).some(
+                ([key, value]) => target[key] !== value,
+              )
+            )
+              throw error("target_denied");
+            outbox = capturePilotData(row);
+          }
+          return Object.freeze({ sourceKey, admission, outbox });
+        },
+      }),
+    );
+  }
   return controller;
 }

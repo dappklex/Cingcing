@@ -2348,3 +2348,131 @@ test("private pilot readonly lookup rechecks original authority after policy cal
   assert.equal(f.control.submits.length, 1);
   assert.equal(f.sql.prepare("SELECT count(*) n FROM messages").get().n, 1);
 });
+
+test("original outbound lineage reads only its actual canonical outbox after provider completion and retirement", async (t) => {
+  const f = await fixture(t);
+  let retired = false;
+  const p = privatePilot(f, f.ctl, () => {
+    if (retired)
+      throw Object.assign(Error("fixture retirement"), {
+        code: "authorization_revoked",
+      });
+  });
+  const enrollment = p.port.enrollFresh(p.observed.association);
+  const args = {
+    controller: f.ctl,
+    association: p.observed.association,
+    sourceKey: "source",
+  };
+  assert.equal(
+    typeof executorModule.claimManagedPilotOutboundSource,
+    "function",
+  );
+  assert.throws(() => executorModule.claimManagedPilotOutboundSource(args));
+  const waiting = f.nextSubmit();
+  const admitted = p.port.dispatchPilot(
+    p.observed.association,
+    p.input(enrollment.enrollmentId),
+  );
+  const source = executorModule.claimManagedPilotOutboundSource(args);
+  assert.deepEqual(Object.keys(source), []);
+  const read = () =>
+    executorModule.readManagedPilotOutboundSource({
+      controller: f.ctl,
+      source,
+    });
+  assert.equal(read().admission.dispatchId, admitted.dispatchId);
+  assert.equal(read().outbox, null);
+  assert.throws(() =>
+    executorModule.claimManagedPilotOutboundSource({
+      ...args,
+      association: {},
+    }),
+  );
+  assert.throws(() =>
+    executorModule.claimManagedPilotOutboundSource({
+      ...args,
+      controller: f.controller(),
+    }),
+  );
+  assert.throws(() =>
+    executorModule.readManagedPilotOutboundSource({
+      controller: f.ctl,
+      source,
+      outboxId: "forged",
+    }),
+  );
+  assert.throws(() =>
+    executorModule.readManagedPilotOutboundSource({
+      controller: { ...f.ctl },
+      source,
+    }),
+  );
+  await waiting;
+  f.emit({ status: "accepted", turnId: "original-turn" });
+  f.emit({
+    status: "completed",
+    turnId: "original-turn",
+    text: "Canonical outbound result",
+  });
+  await tick();
+  const canonical = read().outbox;
+  const foreign = await import(
+    "../src/managed-conversation-executor.mjs?outbound-source-foreign"
+  );
+  assert.throws(() => foreign.claimManagedPilotOutboundSource(args));
+  assert.throws(() =>
+    foreign.readManagedPilotOutboundSource({ controller: f.ctl, source }),
+  );
+  assert.equal(canonical.state, "pending");
+  assert.equal(canonical.target.sourceKey, "source");
+  assert.equal(canonical.result.text, "Canonical outbound result");
+  retired = true;
+  assert.throws(() => executorModule.claimManagedPilotOutboundSource(args), {
+    code: "authorization_revoked",
+  });
+  assert.deepEqual(read().outbox, canonical);
+});
+
+test("original outbound lineage fails closed when a canonical admission response is lost after commit", async (t) => {
+  const f = await fixture(t),
+    p = privatePilot(f);
+  const e = p.port.enrollFresh(p.observed.association);
+  const args = {
+    controller: f.ctl,
+    association: p.observed.association,
+    sourceKey: "source",
+  };
+  assert.equal(
+    typeof executorModule.claimManagedPilotOutboundSource,
+    "function",
+  );
+  const exec = DatabaseSync.prototype.exec;
+  const mock = t.mock.method(DatabaseSync.prototype, "exec", function (sql) {
+    const result = Reflect.apply(exec, this, [sql]);
+    if (sql === "COMMIT") throw Error("PRIVATE synthetic lost commit response");
+    return result;
+  });
+  try {
+    assert.throws(() =>
+      p.port.dispatchPilot(p.observed.association, p.input(e.enrollmentId)),
+    );
+  } finally {
+    mock.mock.restore();
+  }
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_dispatches").get().n,
+    1,
+  );
+  assert.throws(() => executorModule.claimManagedPilotOutboundSource(args), {
+    outcome: "outcome_unknown",
+  });
+  assert.equal(
+    p.port.dispatchPilot(p.observed.association, p.input(e.enrollmentId)).state,
+    "duplicate",
+  );
+  assert.throws(() => executorModule.claimManagedPilotOutboundSource(args), {
+    outcome: "outcome_unknown",
+  });
+  assert.equal(f.control.opens.length, 0);
+});

@@ -2,6 +2,7 @@ import test from "node:test";
 import * as processModule from "../src/context-process.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
+import { createHook } from "node:async_hooks";
 import {
   AUTHORITY_CHANNEL,
   validateAuthorityFrame,
@@ -2008,4 +2009,160 @@ test("explicit retirement is registered before reentrant close and close keeps o
     allBlocked: false,
   });
   assert.equal(f.child.exitCode, 0);
+});
+
+test("original outbound lineage stores late admission fact before publishing completion", async (t) => {
+  const f = await fixture(t);
+  const { port, open } = forkActivation(f),
+    activation = await open();
+  await activation.decision;
+  await port.enrollFresh(activation.association).decision;
+  await f.command("holdRoute");
+  const sourceKey = "outbound-late",
+    args = {
+      service: f.service,
+      routeAssociation: activation.association,
+      sourceKey,
+    };
+  const promiseIds = new WeakMap();
+  let completionId, observedAtResolution, readAtResolution;
+  const hook = createHook({
+    init(id, type, _, resource) {
+      if (type === "PROMISE") promiseIds.set(resource, id);
+    },
+    promiseResolve(id) {
+      if (id === completionId && readAtResolution)
+        observedAtResolution = readAtResolution();
+    },
+  }).enable();
+  t.after(() => hook.disable());
+  const flight = port.dispatchPilot(
+    activation.association,
+    { sourceKey, body: "fixture", references: [] },
+    () => {},
+  );
+  completionId = promiseIds.get(flight.completion);
+  assert.equal(typeof completionId, "number");
+  await waitFor(f, (s) => s.routeQueued === 1);
+  assert.equal(
+    typeof processModule.claimContextManagedOutboundSource,
+    "function",
+  );
+  const source = processModule.claimContextManagedOutboundSource(args);
+  const read = () =>
+    processModule.readContextManagedOutboundSource({
+      service: f.service,
+      source,
+    });
+  readAtResolution = read;
+  assert.equal(read().state, "pending");
+  assert.equal(read().binding.scope.channelId, "private:chat");
+  assert.equal(read().activationId, "activation");
+  assert.deepEqual(Object.keys(source), []);
+  assert.throws(() =>
+    processModule.readContextManagedOutboundSource({
+      service: f.service,
+      source: {},
+    }),
+  );
+  assert.throws(() =>
+    processModule.claimContextManagedOutboundSource({
+      ...args,
+      service: { ...f.service },
+    }),
+  );
+  assert.throws(() =>
+    processModule.claimContextManagedOutboundSource({
+      ...args,
+      routeAssociation: {},
+    }),
+  );
+  let readGetter = false;
+  const bad = { ...args };
+  Object.defineProperty(bad, "sourceKey", {
+    get() {
+      readGetter = true;
+      return sourceKey;
+    },
+  });
+  assert.throws(() => processModule.claimContextManagedOutboundSource(bad));
+  assert.equal(readGetter, false);
+
+  const actualNow = performance.now.bind(performance);
+  const clock = t.mock.method(performance, "now", () => actualNow() + 5001);
+  try {
+    const checkedCompletion = flight.completion.then((mapping) => {
+      const fact = read();
+      assert.equal(fact.state, "admitted");
+      assert.equal(fact.admission.dispatchId, mapping.dispatchId);
+      assert.equal(fact.admission.messageId, mapping.messageId);
+      assert.equal(fact.admission.taskId, mapping.taskId);
+    });
+    await f.command("releaseRoute");
+    await assert.rejects(flight.decision, { outcome: "outcome_unknown" });
+    await checkedCompletion;
+    assert.equal(observedAtResolution?.state, "admitted");
+    assert.equal(observedAtResolution.admission, await flight.completion);
+  } finally {
+    clock.mock.restore();
+  }
+  await f.relay.retireApproval({
+    approvalId: "approval",
+    reason: "operator_stop",
+  });
+  assert.throws(() => processModule.claimContextManagedOutboundSource(args), {
+    code: "authorization_changed",
+  });
+  assert.equal(read().state, "admitted");
+});
+
+test("original outbound lineage preserves unknown when the admitted fork receipt is lost", async (t) => {
+  const f = await fixture(t);
+  const { port, open } = forkActivation(f),
+    activation = await open();
+  await activation.decision;
+  await port.enrollFresh(activation.association).decision;
+  await f.command("holdDispatchRoute");
+  const sourceKey = "outbound-response-lost";
+  const args = {
+    service: f.service,
+    routeAssociation: activation.association,
+    sourceKey,
+  };
+  const flight = port.dispatchPilot(
+    activation.association,
+    { sourceKey, body: "fixture", references: [] },
+    () => {},
+  );
+  await waitFor(f, (s) => s.routeQueued === 1 && s.submits === 1);
+  const source = processModule.claimContextManagedOutboundSource(args);
+  await f.command("loseDispatchReply");
+  await assert.rejects(flight.decision, { outcome: "outcome_unknown" });
+  await assert.rejects(flight.completion, { outcome: "outcome_unknown" });
+  const readArgs = { service: f.service, source };
+  assert.equal(
+    processModule.readContextManagedOutboundSource(readArgs).state,
+    "outcome_unknown",
+  );
+  assert.throws(() => processModule.claimContextManagedOutboundSource(args), {
+    outcome: "outcome_unknown",
+  });
+  const lookup = await port.lookupPilotDispatch(
+    activation.association,
+    sourceKey,
+  ).decision;
+  assert.ok(lookup.dispatchId);
+  assert.equal(
+    processModule.readContextManagedOutboundSource(readArgs).admission,
+    null,
+  );
+  assert.throws(() => processModule.claimContextManagedOutboundSource(args), {
+    outcome: "outcome_unknown",
+  });
+  const foreign = await import(
+    "../src/context-process.mjs?outbound-source-foreign"
+  );
+  assert.throws(() => foreign.readContextManagedOutboundSource(readArgs));
+  await f.command("complete");
+  assert.equal((await f.command("snapshot")).submits, 1);
 });
