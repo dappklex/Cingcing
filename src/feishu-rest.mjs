@@ -348,7 +348,13 @@ export function assertFeishuRestPredispatchRefusal(input) {
 
 export class FeishuRestClient {
   #ownRequest;
-  constructor({ appId, appSecret, sdk = defaultSdk, ownRequest }) {
+  constructor({
+    appId,
+    appSecret,
+    sdk = defaultSdk,
+    ownRequest,
+    observeTextEgress = false,
+  }) {
     if (ownRequest !== undefined && typeof ownRequest !== "function")
       throw failure("validation", "INVALID_INPUT");
     this.#ownRequest = ownRequest;
@@ -359,7 +365,9 @@ export class FeishuRestClient {
       appType: sdk.AppType?.SelfBuild,
       logger: quiet,
     };
-    const httpInstance = observeFeishuEgressHttp(sdk.defaultHttpInstance);
+    const httpInstance = observeTextEgress
+      ? observeFeishuEgressHttp(sdk.defaultHttpInstance)
+      : undefined;
     this.client = new sdk.Client(
       httpInstance ? { ...this.options, httpInstance } : this.options,
     );
