@@ -18,7 +18,10 @@ import {
   startAtomicManagedFixturePilot,
 } from "../src/main.mjs";
 import { startContextProcess } from "../src/context-process.mjs";
-import { MANAGED_OUTBOUND_READY_CHANNEL } from "../src/context-protocol.mjs";
+import {
+  AUTHORITY_CHANNEL,
+  MANAGED_OUTBOUND_READY_CHANNEL,
+} from "../src/context-protocol.mjs";
 import {
   MANAGED_OUTBOUND_CHANNEL,
   OUTBOUND_LIMITS,
@@ -1689,6 +1692,72 @@ test(
     assert.equal(f.rows()[0].external_message_id, "fixture-receipt-after-stop");
     assert.equal(f.closePosts.length, 1);
     assert.equal(f.counts.sends, 1);
+  },
+);
+
+test(
+  "scoped stop keeps a real entered C2 send and its original receipt without closing the fork",
+  { timeout: 32000 },
+  async (t) => {
+    const reply = deferred();
+    t.after(() => reply.resolve({
+      code: 0, data: { message_id: "scoped-fixture-cleanup" },
+    }));
+    const f = await setup(t, { sdkReply: () => reply.promise });
+    // Observe the actual internal constructor result without replacing the
+    // route, Main callers, Store, or any proof it captured.
+    let route;
+    const freeze = Object.freeze;
+    const observe = t.mock.method(Object, "freeze", (value) => {
+      if (
+        value &&
+        typeof value === "object" &&
+        Object.keys(value).join(",") === "reserve,activate,close,drain"
+      ) route = value;
+      return freeze(value);
+    });
+    try {
+      assert.equal((await f.start(f.options)).state, "enabled");
+    } finally {
+      observe.mock.restore();
+    }
+    assert.ok(route);
+    await f.ingress("stop-held-T1", "source before scoped stop");
+    await eventually(
+      () => f.sdkCalls.length, (n) => n === 1, "first original C2 REST entry",
+    );
+    const sending = f.rows()[0];
+    assert.equal(sending.state, "sending");
+    const before = f.live.store.snapshot().projects[0].componentHealth.transport;
+    const connection = f.live.runtime.connections.get("p");
+    const closing = route.close();
+    assert.equal(route.close(), closing);
+    await closing;
+    assert.equal(f.closePosts.length, 0);
+    assert.equal(f.child.connected, true);
+    const state = f.live.store.snapshot();
+    assert.equal(state.projects[0].connectionStatus, "connected");
+    assert.equal(state.projects[0].componentHealth.transport.generation, before.generation);
+    assert.equal(f.live.runtime.connections.get("p"), connection);
+    assert.equal(state.managedAuthorityFence, undefined);
+    assert.equal(state.managedRuntimeRoutes.activations[0].code, "closed");
+    assert.equal(f.forkFrames.filter(
+      (frame) => frame.channel === AUTHORITY_CHANNEL && frame.action === "retire",
+    ).length, 1);
+    await f.ingress("stop-held-T2", "no new dispatch after scoped stop");
+    assert.equal(f.rows().length, 1);
+    reply.resolve({ code: 0, data: { message_id: "scoped-original-receipt" } });
+    const rows = await eventually(
+      f.rows, ([row]) => row?.state === "sent", "original C2 receipt",
+    );
+    assert.equal(rows[0].outbox_id, sending.outbox_id);
+    assert.equal(rows[0].external_message_id, "scoped-original-receipt");
+    assert.equal(f.sdkCalls.length, 1);
+    assert.deepEqual(
+      f.forkFrames.filter((frame) => frame.channel === MANAGED_OUTBOUND_CHANNEL)
+        .map((frame) => frame.action),
+      ["prepare", "begin", "complete"],
+    );
   },
 );
 

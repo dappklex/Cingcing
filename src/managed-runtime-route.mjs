@@ -7,16 +7,45 @@ import { claimRuntimeManagedRoute } from "./runtime.mjs";
 import {
   claimManagedAuthorityAttachment,
   assertManagedAuthorityAttachmentStore,
+  bindManagedAuthorityScopedStop,
+  retireManagedAuthorityUnconfirmedReservation,
 } from "./managed-authority-relay.mjs";
 import { claimContextManagedRouteService } from "./context-process.mjs";
 import { pilotShape } from "./managed-pilot-profile.mjs";
 const then = Promise.prototype.then;
+const acknowledgedReservations = new WeakMap();
+const attemptedReservations = new WeakMap();
 export const MANAGED_CURRENT_BODY_MAX_BYTES = 128 * 1024;
 const failure = (code) =>
   Object.assign(new Error("Managed Runtime route unavailable"), { code });
 const fail = (code) => {
   throw failure(code);
 };
+// INTERNAL relay verifier. Only this module's timely Store ACK can mint proof.
+export function claimAcknowledgedRuntimeReservation(proof) {
+  const saved = acknowledgedReservations.get(proof);
+  if (!saved) fail("activation_unconfirmed");
+  saved.assertStore();
+  return saved;
+}
+// INTERNAL deny-only provenance. No ACK or activation permission is returned.
+export function claimAttemptedRuntimeReservation(proof) {
+  const saved = attemptedReservations.get(proof);
+  if (!saved) fail("activation_unconfirmed");
+  return saved;
+}
+export function canAppendManagedRuntimeReservation(rows, record) {
+  return (
+    rows.length < 64 &&
+    !rows.some((r) =>
+      r.activationId === record.activationId ||
+      (r.scope.projectId === record.scope.projectId &&
+        r.scope.channelId === record.scope.channelId) ||
+      (r.approvalId === record.approvalId &&
+        r.approvalRevision === record.approvalRevision),
+    )
+  );
+}
 const immutableFields = [
   "approvalId",
   "approvalRevision",
@@ -139,6 +168,8 @@ export function createManagedRuntimeRoute(options) {
     reservation,
     reservationPublication,
     reservationAcknowledged = false,
+    scopedStop,
+    attemptedReservation,
     activation,
     activationWork,
     capacityBlock,
@@ -150,6 +181,17 @@ export function createManagedRuntimeRoute(options) {
     expires = 0;
   const sources = new Map(),
     receipts = new Set();
+  const assertStore = () => {
+    // Runtime snapshot checks its original descriptor and owned raw Store.
+    host.snapshot();
+    if (main) main.assertStore();
+    else assertManagedAuthorityAttachmentStore({
+      relay,
+      attachment,
+      service,
+      store: host.store,
+    });
+  };
   const row = (s) =>
     s.managedRuntimeRoutes?.activations.find(
       (r) => r.activationId === record?.activationId,
@@ -237,27 +279,28 @@ export function createManagedRuntimeRoute(options) {
       try {
         if (closed || broken) fail("activation_unconfirmed");
         barrier = host.fence(binding);
-        record = {
+        record = Object.freeze({
           activationId: randomUUID(),
           ...Object.fromEntries(immutableFields.map((k) => [k, binding[k]])),
           state: "activating",
           code: "activation_pending",
           enrollmentId: null,
-          sources: [],
-        };
+          sources: Object.freeze([]),
+        });
         const committed = await write((s) => {
           claim.assertCurrent();
+          assertStore();
           s.managedRuntimeRoutes ??= { version: 1, activations: [] };
-          if (
-            s.managedRuntimeRoutes.activations.length >= 64 ||
-            s.managedRuntimeRoutes.activations.some(
-              (r) =>
-                r.scope.projectId === binding.scope.projectId &&
-                r.scope.channelId === binding.scope.channelId,
-            )
-          )
+          if (!canAppendManagedRuntimeReservation(
+            s.managedRuntimeRoutes.activations, record,
+          ))
             return undefined; // A known refusal has no publication ACK.
           s.managedRuntimeRoutes.activations.push(record);
+          const proof = Object.freeze({});
+          attemptedReservations.set(proof, Object.freeze({
+            relay, attachment, claim, record, publication: reservationPublication,
+          }));
+          attemptedReservation = proof;
           // Store clones its transaction result after publishing. The private
           // activation ID survives that copy and binds the ACK to this row.
           return record.activationId;
@@ -267,11 +310,19 @@ export function createManagedRuntimeRoute(options) {
         if (committed !== record.activationId || closed || broken)
           fail("activation_unconfirmed");
         if (performance.now() >= deadline) throw unknown;
+        // Keep the original durable-denial fact even if the connection has
+        // changed. Scoped stop still requires the checks below.
         reservationAcknowledged = true;
         claim.assertCurrent();
         barrier.assertCurrent();
+        assertStore();
         if (closed || broken) fail("activation_unconfirmed");
         if (performance.now() >= deadline) throw unknown;
+        const proof = Object.freeze({});
+        acknowledgedReservations.set(proof, Object.freeze({
+          relay, attachment, claim, activationId: committed, assertStore,
+        }));
+        scopedStop = bindManagedAuthorityScopedStop(proof);
         decision.resolve();
       } catch (error) {
         decision.reject(broken ? unknown : error);
@@ -582,13 +633,7 @@ export function createManagedRuntimeRoute(options) {
   }
   host = claimRuntimeManagedRoute({ runtime, consume });
   try {
-    if (main) main.assertStore();
-    else assertManagedAuthorityAttachmentStore({
-      relay,
-      attachment,
-      service,
-      store: host.store,
-    });
+    assertStore();
   } catch {
     closed = true;
     broken = true;
@@ -608,9 +653,14 @@ export function createManagedRuntimeRoute(options) {
       });
       void closing.catch(() => {});
       try {
-        const source = relay.retire({ attachment, reason: "closed" });
+        const stopScoped = scopedStop && !broken;
+        let source;
+        if (stopScoped) source = scopedStop();
+        else if (!scopedStop && attemptedReservation)
+          source = retireManagedAuthorityUnconfirmedReservation(attemptedReservation);
+        else source = relay.retire({ attachment, reason: "closed" });
         Reflect.apply(then, source, [
-          () => yes(),
+          () => stopScoped ? yes() : no(failure("activation_unconfirmed")),
           () => no(failure("activation_unconfirmed")),
         ]);
       } catch {
@@ -624,6 +674,7 @@ export function createManagedRuntimeRoute(options) {
       if (capacityBlock) await capacityBlock;
       await Promise.allSettled([...sources.values()].map((s) => s.result));
       await Promise.allSettled([...receipts]);
+      if (closing) await closing;
       if (broken || receipts.size) fail("activation_unconfirmed");
     },
   });
