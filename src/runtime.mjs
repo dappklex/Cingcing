@@ -25,6 +25,7 @@ import { join, dirname } from "node:path";
 import { execFile } from "node:child_process";
 import { isDeepStrictEqual, promisify, types } from "node:util";
 import { pilotShape } from "./managed-pilot-profile.mjs";
+import { managedProjectBlocked } from "./authority-tracker.mjs";
 import {
   Store,
   createProject,
@@ -4819,8 +4820,11 @@ function managedLegacyBlocked(runtime, id, source) {
       throw managedRouteError();
     snapshot = runtime.store.snapshot();
   }
-  return (snapshot.managedRuntimeRoutes?.activations ?? []).some((b) =>
-    managedAudienceMatches(b, id, source),
+  return (
+    managedProjectBlocked(snapshot, id) ||
+    (snapshot.managedRuntimeRoutes?.activations ?? []).some((b) =>
+      managedAudienceMatches(b, id, source),
+    )
   );
 }
 function assertLegacyRuntime(runtime, id, source) {
