@@ -20,6 +20,10 @@ import { panelSnapshot } from "../src/panel-snapshot.mjs";
 import { NativeSessionAdapter } from "../src/native.mjs";
 import * as feishuSdk from "@larksuiteoapi/node-sdk";
 import { FeishuConnection } from "../src/feishu.mjs";
+import {
+  createFeishuEgressDiagnostic,
+  observeFeishuEgressHttp,
+} from "../src/feishu-egress-diagnostics.mjs";
 
 async function fixture(t, { git = true } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "cingcing-test-"));
@@ -133,6 +137,16 @@ test("Feishu egress diagnostics distinguish token, message and receipt failures 
         ["receipt_commit", "committed"],
       ],
     ],
+    [
+      "post_commit_on_change",
+      ["token", "message"],
+      [
+        ["token_cache", "miss"],
+        ["token_http", "returned"],
+        ["message_http", "returned"],
+        ["receipt_commit", "committed"],
+      ],
+    ],
   ];
   for (const [failure, expectedCalls, expectedStages] of cases) {
     await t.test(failure, async (t) => {
@@ -224,6 +238,17 @@ test("Feishu egress diagnostics distinguish token, message and receipt failures 
             return result;
           });
       }
+      let sawCommittedReceipt = false;
+      if (failure === "post_commit_on_change") {
+        f.runtime.onChange = () => {
+          const row = f.store.snapshot().messages.find((m) => m.id === queueId);
+          if (row.status !== "sent" || sawCommittedReceipt) return;
+          sawCommittedReceipt = true;
+          assert.equal(row.externalId, sentinel);
+          assert.equal(row.egressDiagnostic?.stages.at(-1).outcome, "committed");
+          throw new Error(sentinel);
+        };
+      }
       await f.runtime.flushMessagesNow();
       await f.runtime.flushMessagesNow();
       assert.deepEqual(calls, expectedCalls);
@@ -231,7 +256,14 @@ test("Feishu egress diagnostics distinguish token, message and receipt failures 
       const row = messages.find((m) => m.id === queueId);
       assert.equal(row.status, failure === "cache_hit" ? "sent" : "uncertain");
       if (failure === "receipt_commit") assert.equal(row.errorCode, "UNKNOWN");
-      if (failure !== "cache_hit") assert.equal(row.externalId, undefined);
+      if (failure === "post_commit_on_change") {
+        assert.equal(sawCommittedReceipt, true);
+        assert.equal(row.externalId, sentinel);
+        assert.equal(row.errorCode, "UNKNOWN");
+        assert.equal(row.egressDiagnostic?.stages.at(-1).receiptPresent, true);
+      } else if (failure !== "cache_hit") {
+        assert.equal(row.externalId, undefined);
+      }
       const diagnostic = row.egressDiagnostic;
       assert.equal(diagnostic?.queueId, queueId);
       assert.deepEqual(Object.keys(diagnostic).sort(), ["queueId", "stages"]);
@@ -278,6 +310,52 @@ test("Feishu egress diagnostics distinguish token, message and receipt failures 
       );
     });
   }
+});
+
+test("Feishu egress diagnostics isolate concurrent queue UUIDs and retain earlier snapshots after late settlement", async () => {
+  const firstId = "85352e95-da85-4e52-8576-bbe8519bc52c";
+  const secondId = "85352e95-da85-4e52-8576-bbe8519bc52d";
+  const first = createFeishuEgressDiagnostic(firstId);
+  const second = createFeishuEgressDiagnostic(secondId);
+  const late = Promise.withResolvers();
+  const firstEntered = Promise.withResolvers();
+  const http = observeFeishuEgressHttp({
+    post() { throw new Error("Unexpected token POST"); },
+    request({ data }) {
+      if (data.uuid === firstId) {
+        firstEntered.resolve();
+        return late.promise;
+      }
+      assert.equal(data.uuid, secondId);
+      return Promise.resolve({ code: 902, data: {} });
+    },
+  });
+  const send = (uuid) => http.request({
+    method: "POST",
+    url: "https://open.feishu.cn/open-apis/im/v1/messages",
+    data: { uuid },
+  });
+  const pending = first.run(async () => {
+    await Promise.resolve();
+    return send(firstId);
+  });
+  await firstEntered.promise;
+  const secondResult = second.run(() => send(secondId));
+  await secondResult;
+  const prior = first.snapshot();
+  const serializedPrior = JSON.stringify(prior);
+  assert.equal(prior.queueId, firstId);
+  assert.equal(prior.stages.at(-1).outcome, "entered");
+  assert.equal(prior.stages.at(-1).apiCode, undefined);
+  const secondSnapshot = second.snapshot();
+  assert.equal(secondSnapshot.queueId, secondId);
+  assert.equal(secondSnapshot.stages.at(-1).apiCode, 902);
+  late.resolve({ code: 901, data: { message_id: "FAKE_LATE_RECEIPT" } });
+  await pending;
+  assert.equal(first.snapshot().stages.at(-1).apiCode, 901);
+  assert.equal(first.snapshot().stages.at(-1).receiptPresent, true);
+  assert.equal(JSON.stringify(prior), serializedPrior);
+  assert.deepEqual(second.snapshot(), secondSnapshot);
 });
 
 test("project reporting budget persists independently and invalid overrides roll back", async (t) => {
