@@ -518,3 +518,116 @@ test("selected managed wire keeps private paths, exact inventory and a two-admis
   });
   assert.equal(events.filter((x) => x === "thread/start").length, threads);
 });
+
+async function loadInteractiveToolPolicyFixture() {
+  const { readFile } = await import("node:fs/promises");
+  const url = new URL("../src/codex-interactive-auth.mjs", import.meta.url);
+  const source = (await readFile(url, "utf8"))
+    .replace('import { openCodexSession } from "./codex-managed.mjs";', "")
+    .replace(
+      /from "(\.\/[^"]+)"/g,
+      (_, path) => `from ${JSON.stringify(new URL(path, url).href)}`,
+    );
+  const unit =
+    source +
+    `
+    export {checkPolicy, createInteractiveEngine, disabled170Features};
+    export let launches = 0;
+    function openCodexSession() {
+      launches++;
+      return Promise.reject(Object.assign(new Error("synthetic launch"), {
+        code: "FIXTURE_LAUNCH_REACHED",
+      }));
+    }
+    //# sourceURL=codex-170-tool-policy-fixture.mjs
+  `;
+  return import(
+    "data:text/javascript;base64," + Buffer.from(unit).toString("base64")
+  );
+}
+
+test("0.170 exact MCP inventory cannot cover enabled built-in tool defaults", async () => {
+  const { checkPolicy, disabled170Features } =
+    await loadInteractiveToolPolicyFixture();
+  const home = "/fixture/owned";
+  const config = {
+    cli_auth_credentials_store: "ephemeral",
+    forced_login_method: "chatgpt",
+    model_provider: "openai",
+    features: Object.fromEntries(
+      disabled170Features.map((feature) => [feature, false]),
+    ),
+    agents: { enabled: false },
+    tools: {
+      experimental_request_user_input: { enabled: false },
+      update_plan: { enabled: false },
+    },
+    web_search: "disabled",
+    sqlite_home: home + "/sqlite",
+    log_dir: home + "/logs",
+  };
+  const policy = {
+    requirements: {
+      allowedLoginMethods: ["chatgpt"],
+      cliAuthCredentialsStore: "ephemeral",
+    },
+  };
+  const context = { checkConfig() {} };
+  const check = (c) =>
+    checkPolicy({ config: c, origins: {} }, policy, context, home);
+  assert.deepEqual(check(config), policy);
+  for (const feature of [
+    "shell_tool",
+    "view_image",
+    "sleep_tool",
+    "unified_exec",
+    "multi_agent",
+    "multi_agent_v2",
+  ]) {
+    assert.ok(Object.hasOwn(config.features, feature));
+    for (const value of [true, null]) {
+      const features = { ...config.features };
+      if (value === null) delete features[feature];
+      else features[feature] = value;
+      assert.throws(() => check({ ...config, features }), {
+        code: "AUTH_CONFIG_UNAVAILABLE",
+      });
+    }
+  }
+  assert.throws(() => check({ ...config, agents: { enabled: true } }), {
+    code: "AUTH_CONFIG_UNAVAILABLE",
+  });
+});
+
+test("stock 0.170 is fenced before home creation or launch for its final tool surface", async () => {
+  const fixture = await loadInteractiveToolPolicyFixture();
+  const controller = fixture.createInteractiveEngine({
+    values: {
+      workspaceRealpath: "/fixture/workspace",
+      grantDeadline: 2000,
+      processRegistry: {},
+      clock: { now: () => 1000, setTimeout: () => 1, clearTimeout() {} },
+    },
+    profile: {
+      executableIdentity: { realpath: CODEX_170_PATH },
+      modelId: CODEX_170_RELEASE.modelId,
+      contract: "fixture",
+    },
+    accountWitness: witness,
+    contextMcp: {
+      endpoint: "http://127.0.0.1:1234/mcp",
+      token: "a".repeat(64),
+    },
+    onChallenge() {
+      assert.fail("challenge attempted");
+    },
+    authorityGuard() {},
+    retain() {},
+  });
+  await assert.rejects(controller.open(), {
+    code: "AUTH_TOOLSET_UNQUALIFIED",
+    outcome: "not_submitted",
+  });
+  await controller.close();
+  assert.equal(fixture.launches, 0);
+});
