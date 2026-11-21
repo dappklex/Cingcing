@@ -784,13 +784,25 @@ if (!process.argv.includes("task5-child")) {
     },
   );
 
+  test("actual disabled Main refuses snapshot observer injection and keeps original tracker usable", async (t) => {
+    const f = await integrated(t), live = await f.launch();
+    const snapshot = live.store.snapshot;
+    assert.throws(() => { live.store.snapshot = () => { throw Error("SYNTHETIC_OBSERVER_FAILURE"); }; });
+    assert.equal(live.store.snapshot, snapshot);
+    await live.store.transact((s) => { s.projects[0].ownerId = "FAKE-OTHER"; });
+    await live.store.transact((s) => { s.projects[0].ownerId = "FAKE-OWNER"; });
+    await f.handle.close();
+    assert.equal(live.store.snapshot().projects[0].ownerId, "FAKE-OWNER");
+    assert.equal(f.pairs[0].wsHost.getDisposalEvidence().grade, "isolated_worker_terminated");
+    assert.equal(f.counts.models, 0);
+  });
+
   for (const mode of [
     "sdk-void",
     "sdk-thrown-poison",
     "sdk-returned-poison",
     "runtime-void",
     "runtime-poison",
-    "tracker-broken",
     "constructor-throw",
     "guard-work",
   ])
@@ -824,10 +836,6 @@ if(mode.startsWith('sdk-')){
  live.runtime.incoming=()=>{calls++;return mode==='runtime-void'?undefined:original;};f.emit();
  await until(()=>calls===1&&f.pairs[0].wsHost.getHealthSnapshot().state!=='connected');
 }else if(mode==='guard-work'){guardArmed=true;f.emit();await until(()=>f.pairs[0].wsHost.getHealthSnapshot().state!=='connected');
-}else if(mode==='tracker-broken'){
- const snapshot=live.store.snapshot;
- live.store.snapshot=()=>{throw Error('SYNTHETIC_OBSERVER_FAILURE');};
- await live.store.transact(s=>{s.projects[0].ownerId='FAKE-OTHER';});live.store.snapshot=snapshot;
 }
 await f.pairs[0].wsHost.dispose();
 if(mode!=='constructor-throw')assert.equal(f.workers[0].threadId,-1);

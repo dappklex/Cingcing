@@ -34,7 +34,7 @@ trusted-worker 运行于本机用户权限下，manifest 请求工作区读取/�
 
 ## 发布边界
 
-构建包只复制公开指南白名单和指定演示图片，并清理旧输出中的 docs。内部验收、设计和计划不进入插件包。但源码树与 Git 历史是另一条发布路径，仍需独立审计和清理。云文档 publisher/格式化代码正在开发，runtime 没有对应发布动作；额外请求权限的状态见[飞书配置](feishu-setup.md)。
+构建包只复制公开指南白名单和指定演示图片，并清理旧输出中的 docs。内部验收、设计和计划不进入插件包。但源码树与 Git 历史是另一条发布路径，仍需独立审计和清理。云文档 publisher、聊天格式化及 Runtime/CLI 的 `publish-document` 发布动作已接通；真实租户权限和 owner 访问仍需分别验证，本地图片尚不自动嵌入文档。权限配置见[飞书配置](feishu-setup.md)，交付与失败边界见[使用指南](usage.md#报告与重复交付)。
 
 独立飞书路径目前只具备未启用的源码与离线打包证据：`main.mjs` 保留具名 adapter factory，另有独立的 `feishu-ws-worker.mjs` ESM/node22 包；`context-worker.mjs` 仍为 node24。WS 包只带入站 parser 和飞书 SDK，构建依赖图拒绝父侧 REST、Runtime、Store、模型/provider 等项目模块；SDK 自身用于 WS discovery 的 HTTP 实现仍会包含在 SDK 中。父侧 REST/send 不进入此 worker。
 

@@ -4,9 +4,41 @@ import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { fixture, deferred } from "./plugin-atomic-fixture.mjs";
 import { FeishuConnection } from "../../src/feishu.mjs";
+import { claimAtomicManagedComposition } from "../../src/main.mjs";
+import { startContextProcess, claimContextAuthorityService } from "../../src/context-process.mjs";
 import { Worker } from "node:worker_threads";
 async function run({ base, kind }) {
   const f = await fixture(null, { base });
+  if (["managed-association-swap", "managed-association-close"].includes(kind)) {
+    await f.seed();
+    let actualService;
+    const instance = await f.start({ contextFactory: async (args) => {
+      actualService = await startContextProcess(args);
+      return actualService;
+    } }).ready;
+    await instance.recovery;
+    await f.handlers.get("context-service")({ nodeExecutable: process.execPath, projectIds: ["p"] });
+    const original = instance.store,
+      c = claimAtomicManagedComposition({ runtime: instance.runtime,
+        store: original, service: instance.runtime.contextJournal.service });
+    const before = c.snapshot().settings.dailyBudget;
+    let closing;
+    await assert.rejects(c.transact((draft) => {
+      draft.settings.dailyBudget = 733;
+      if (kind === "managed-association-swap") instance.runtime.store = new Proxy(original, {});
+      else closing = f.handle.close();
+    }));
+    instance.runtime.store = original;
+    assert.throws(() => c.snapshot());
+    await assert.rejects(closing ?? f.handle.close());
+    assert.equal(JSON.parse(await fs.readFile(join(f.domain.actualRoot, "state.json"), "utf8")).settings.dailyBudget, before);
+    // Close ONLY the captured context fixture resource and join its genuine
+    // acknowledged ChildProcess-close proof before the parent removes files.
+    // Failed Store/Owner state still retains its listeners until this peer dies.
+    await actualService.close();
+    await claimContextAuthorityService(actualService).physical;
+    return { ok: true, close: "retained", contextClosed: true, ports: f.domain.ports };
+  }
   if (kind.startsWith("registration-invalid-")) {
     const original = f.host.panels.handle,
       issue = f.config.issueBootstrapProof;
