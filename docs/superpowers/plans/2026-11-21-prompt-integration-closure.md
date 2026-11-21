@@ -61,3 +61,27 @@ node --test --test-concurrency=1 \
 - 原认证 ACK 丢失后的同一 Core 真重启验证为 0 次选定受众 legacy 调用。迟到的原 ACK 无法恢复权限，其他会话仍进入正常 legacy。另一个用例实际完成 Core rename 并扣留原事务结果，预留在 5 秒拒绝，物理 worker 退出先于 Main close，直到交回原结果才释放 Owner。再次重启读回同一拒绝意向，没有声明或 inspect/enroll。
 - 修正后 4 个重点回归 4/4（`/tmp/cingcing-prompt-reserve-specific-green.log`）。同一行的及时 ACK 后仍能完成两轮，已存在受众与满额均零声明。原无连接调用者仍记录 `blocked`，已准入的 legacy 在途回执仍由原路径收敛。
 - 复跑上文同一 7 文件串行命令，227/231 通过，10 个顶层用例全通过（`/tmp/cingcing-prompt-reserve-final.log`）。其余四个均在最初的 fixture Owner 获取阶段报 `owner_busy` 或 `atomic_owner_busy`，精确筛选复跑 4/4（`/tmp/cingcing-prompt-reserve-owner-isolated.log`）。保留两个运行结果。本次只使用离线夹具，未打包或部署。
+
+## P0-4 历史预算与隔离验收
+
+基线为 Root `a2e660c`。两个独立的真实 Main/隔离入站/ContextWorker 夹具先完成 fresh 激活，再在该 Worker 已打开的同一个 ConversationStore SQLite 连接中分别写入 100 和 1,000 条合成的本 Agent 历史，以及一条同群另一 Agent 的隔离见证。测试父进程没有打开另一个 SQLite 连接。普通同群 `append` 仍返回 `activation_claimed`。种入记录不提交 task、dispatch 或发送尝试。另用原管理接口写入真实外群和私聊见证；这些夹具只证明受控历史存在时的行为，不提供旧会话迁移证据。
+
+| 本 Agent 历史记录数 | T1 请求字节 / 序号 | T2 请求字节 / 序号 |
+| ---: | ---: | ---: |
+| 100 | 268 / 104 | 276 / 105 |
+| 1,000 | 269 / 1004 | 277 / 1005 |
+
+字节在原固定 app-server stdin 写入处实测，包含换行，并与 app-server 实际收到的请求记录交叉核对。每轮多出的 1 字节均对应原消息序号多一位。两组 T2 正文逐字相同，引用均为空。两轮走同一次 fixture 认证及同一 thread，初始化契约仅出现一次。两个 outbox 各自保持 `pending`，没有 attempt、receipt、REST 发送或 `sent` 记录。
+
+第二轮使用该线程已有的实际 loopback MCP 客户端。4096 字节页返回长历史条目的原 ID、游标、原长度及 `needsRead`；同一 ID 的 `message_get` 返回完整正文。用同群另一 Agent 见证前的游标分页，只返回当前 Agent 的两条消息。按该同群见证、外群和私聊的真实 ID 查询均拒绝且无结构化正文，`includePeers:true` 的分页和按 ID 查询也被拒绝。固定 app-server SHA-256 仍为 `38e07286112eef27efbd4880200ab34ef139f10eecaf78ef11438e0c9abdf91f`。
+
+**超长当前消息保留仍未验收。** 135,000 字节的合成消息通过 WS 规范化和原回调，随后被现有 128 KiB managed 限制以 `input_limit` 阻止入队。Core 保留原来源 ID 和输入摘要，provider 提交、可读账本正文、引用和用户可见发送均为零。期望保留可读原文或引用的因果 RED 仍在 `/tmp/cingcing-prompt-history-probe.log`。定向通过用例刻画当前硬拒绝；它与上文已经通过的历史长条目分页/引用回读是不同边界。仍需单独验收原材料保留和可操作的超限提示。
+
+只读隔离用例将 provider grant 绑定到该群的非主 Agent，验证它不能自行扩为读同群其他 Agent 的授权。定向实测 2/2（`/tmp/cingcing-prompt-history-wire.log`）；以下串行回归 155/155，零失败、取消或跳过（`/tmp/cingcing-prompt-history-final.log`）。
+
+```sh
+node --test --test-concurrency=1 \
+  test/prompt-integration.test.mjs test/context-worker-interactive-auth.test.mjs \
+  test/context-worker-outbound.test.mjs test/codex-context-joint.test.mjs \
+  test/codex-managed.test.mjs test/context-tools.test.mjs test/conversation-store.test.mjs
+```

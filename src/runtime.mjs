@@ -23,6 +23,7 @@ import {
 import { join, dirname } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify, types } from "node:util";
+import { pilotShape } from "./managed-pilot-profile.mjs";
 import {
   Store,
   createProject,
@@ -241,6 +242,7 @@ export class Runtime {
       identityBroken: false,
       writeRefused: false,
       fences: new Map(),
+      outboundFences: new WeakMap(),
       operations: new Set(),
       allUnknown: false,
       consume: null,
@@ -573,11 +575,13 @@ export class Runtime {
           }),
         ]).then(() => undefined);
       };
+      const attempt = intent && issueRuntimeAttempt(this, intent);
       const descriptor = {
         appId: p.appId,
         ...(!managedFactory ? { appSecret } : {}),
-        ...(intent ? { attempt: issueRuntimeAttempt(this, intent) } : {}),
+        ...(intent ? { attempt } : {}),
         onMessage: (e, { check: callbackCheck } = {}) => {
+          const originalCheck = callbackCheck;
           if (runtimeManaged.get(this)?.consume) {
             const capturedCheck = callbackCheck;
             callbackCheck = () => assertRuntimeManagedCheck(capturedCheck);
@@ -597,6 +601,9 @@ export class Runtime {
                 connection,
                 callbackCheck,
                 current,
+                attempt,
+                originalCheck,
+                () => this.#ingressObservations.get(connection) === observation,
               )
             : undefined;
           const faultEpoch = observation.faultEpoch;
@@ -4341,6 +4348,9 @@ function issueRuntimeManagedSource(
   connection,
   check,
   current,
+  attempt,
+  originalCheck,
+  ingressCurrent,
 ) {
   if (!runtimeManaged.get(runtime)?.consume || !ownedRuntimes.has(runtime))
     return;
@@ -4361,18 +4371,81 @@ function issueRuntimeManagedSource(
       )
         throw managedRouteError();
     };
-    assertCurrent();
     runtimeManagedSources.set(proof, {
       runtime,
       id,
       event: captured,
       intent,
+      connection,
+      connections: runtime.connections,
+      attempt,
+      originalCheck,
+      ingressCurrent,
       assertCurrent,
     });
+    try {
+      assertCurrent();
+    } catch (error) {
+      runtimeManagedSources.delete(proof);
+      throw error;
+    }
     return proof;
   } catch {
     return;
   }
+}
+const runtimeConnectionGet = Map.prototype.get;
+// INTERNAL association from the original Runtime callback and its local fence.
+// The returned passive assertion does not call the callback or read the Store.
+export function claimRuntimeManagedOutboundSource(input) {
+  if (!pilotShape(input, ["runtime", "proof", "binding"]))
+    throw managedRouteError();
+  const { runtime, proof, binding } = input,
+    saved = runtimeManagedSources.get(proof),
+    state = runtimeManaged.get(runtime),
+    fence = state?.outboundFences.get(binding);
+  if (
+    !saved ||
+    saved.runtime !== runtime ||
+    !state?.consume ||
+    !saved.attempt ||
+    typeof saved.originalCheck !== "function" ||
+    types.isProxy(binding) ||
+    !fence ||
+    fence.intent !== saved.intent ||
+    fence.connections !== saved.connections ||
+    fence.connection !== saved.connection
+  )
+    throw managedRouteError();
+  const assertLocallyCurrent = (expected) => {
+    const connections = Object.getOwnPropertyDescriptor(runtime, "connections"),
+      closed = Object.getOwnPropertyDescriptor(runtime, "closed");
+    if (
+      expected !== saved.connection ||
+      state.identityBroken ||
+      state.writeRefused ||
+      state.fences.get(fence.key) !== binding ||
+      !closed ||
+      !Object.hasOwn(closed, "value") ||
+      closed.value !== false ||
+      !connections ||
+      !Object.hasOwn(connections, "value") ||
+      connections.value !== saved.connections ||
+      runtimeApply(runtimeConnectionGet, saved.connections, [saved.id]) !==
+        saved.connection ||
+      !saved.ingressCurrent()
+    )
+      throw managedRouteError();
+    assertRuntimeWsAttemptCurrent({ runtime, attempt: saved.attempt });
+  };
+  assertLocallyCurrent(saved.connection);
+  return Object.freeze({
+    attempt: saved.attempt,
+    callbackCheck: saved.originalCheck,
+    event: saved.event,
+    assertCurrent: saved.assertCurrent,
+    assertLocallyCurrent,
+  });
 }
 // INTERNAL trusted constructor only. This does not assert provider/auth readiness.
 export function claimRuntimeManagedRoute({ runtime, consume }) {
@@ -4419,8 +4492,10 @@ export function claimRuntimeManagedRoute({ runtime, consume }) {
       const intent = runtimeAttempts
           .get(runtime)
           ?.intents.get(binding.scope.projectId),
-        connection = runtime.connections.get(binding.scope.projectId);
+        connections = runtime.connections,
+        connection = connections.get(binding.scope.projectId);
       state.fences.set(key, binding); // Deny synchronous admission BEFORE any await.
+      state.outboundFences.set(binding, { key, intent, connections, connection });
       return Object.freeze({
         assertCurrent() {
           assertRuntimeManagedStore(runtime);

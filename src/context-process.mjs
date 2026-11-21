@@ -3,7 +3,10 @@ import { fileURLToPath } from "node:url";
 import { isAbsolute } from "node:path";
 import { randomUUID, createHash } from "node:crypto";
 import { isDeepStrictEqual, types } from "node:util";
-import { claimManagedAuthorityAttachment } from "./managed-authority-relay.mjs";
+import {
+  claimManagedAuthorityAttachment,
+  claimManagedAuthorityInteractiveProfile,
+} from "./managed-authority-relay.mjs";
 import { pilotShape, pilotId } from "./managed-pilot-profile.mjs";
 import { claimManagedInteractiveAuthSource } from "./managed-interactive-auth-source.mjs";
 import {
@@ -25,6 +28,7 @@ import {
 
 import { createManagedOutboundFork } from "./context-outbound-fork.mjs";
 import { MANAGED_OUTBOUND_CHANNEL } from "./managed-outbound-protocol.mjs";
+import { claimForkManagedOutboundSenderDrain } from "./managed-outbound-fork-sender.mjs";
 
 const authorityServices = new WeakMap();
 const interactiveServices = new WeakMap();
@@ -54,6 +58,19 @@ export function readContextManagedOutboundSource(input) {
   if (!port) throw controlError("activation_unconfirmed");
   return port.read(input.source);
 }
+// INTERNAL passive join. Only the original accepted enroll and dispatch
+// decisions qualify. Completion and lookup receipts remain reconciliation facts.
+export function readContextManagedOutboundEnrollment(input) {
+  if (
+    !pilotShape(input, [
+      "service", "source", "association", "binding", "sourceKey", "packet", "check",
+    ])
+  )
+    throw controlError("activation_unconfirmed");
+  const port = managedOutboundSourceServices.get(input.service);
+  if (!port) throw controlError("activation_unconfirmed");
+  return port.readEnrollment(input);
+}
 
 // Internal access on the original factory service AND source handle only.
 export function claimContextManagedOutboundBridge(input) {
@@ -62,6 +79,22 @@ export function claimContextManagedOutboundBridge(input) {
   const port = managedOutboundSourceServices.get(input.service);
   if (!port) throw controlError("activation_unconfirmed");
   return port.bridge(input.source);
+}
+
+export function bindContextManagedOutboundSender(input) {
+  if (!pilotShape(input, ["service", "source", "bridge", "sender"]))
+    throw controlError("activation_unconfirmed");
+  const port = managedOutboundSourceServices.get(input.service);
+  if (!port) throw controlError("activation_unconfirmed");
+  return port.bindSender(input);
+}
+
+export function assertContextManagedOutboundSourceCurrent(input) {
+  if (!pilotShape(input, ["service", "source", "bridge", "owner", "domain"]))
+    throw controlError("activation_unconfirmed");
+  const port = managedOutboundSourceServices.get(input.service);
+  if (!port) throw controlError("activation_unconfirmed");
+  port.assertSourceCurrent(input);
 }
 
 const capturedThen = Promise.prototype.then;
@@ -124,6 +157,8 @@ export async function startContextProcess({
     managedRecords = new Map(),
     managedAssociations = new WeakMap();
   let managedBytes = 0;
+  const senderDrains = [];
+  let outboundClosing = false;
   const post = child.send.bind(child);
   const outbound = createManagedOutboundFork({
     post,
@@ -303,10 +338,10 @@ export async function startContextProcess({
     if (action !== "close") return rawControl(action, args);
     try {
       validateControl(action, args);
+      fenceOutboundClose();
     } catch (e) {
       return Promise.reject(e);
     }
-    outbound.fence();
     return outbound.claimed() ? closeWithOutbound() : rawControl(action, args);
   }
   let endpoint;
@@ -317,6 +352,11 @@ export async function startContextProcess({
     throw error;
   }
   let closing;
+  function fenceOutboundClose() {
+    for (const drain of senderDrains) drain();
+    outboundClosing = true;
+    outbound.fence();
+  }
   const acknowledgeClose = (receipt) =>
     receipt === true ||
     (receipt &&
@@ -327,6 +367,7 @@ export async function startContextProcess({
     if (closing) return closing;
     // Fence and join before caching close or posting any irreversible stop.
     await outbound.drain();
+    fenceOutboundClose();
     if (closing) return closing;
     const operation = routeDeferred();
     closing = operation.promise;
@@ -362,7 +403,11 @@ export async function startContextProcess({
     endpoint,
     control,
     close() {
-      outbound.fence();
+      try {
+        fenceOutboundClose();
+      } catch (error) {
+        return Promise.reject(error);
+      }
       if (outbound.claimed()) return closeWithOutbound().then(() => undefined);
       for (const r of authSources.values()) authFence(r);
       return (closing ??= (async () => {
@@ -673,6 +718,9 @@ export async function startContextProcess({
     p.accept = (result) => {
       if (p.decided) return false;
       p.decided = true;
+      p.accepted = true;
+      if (p.action === "inspect") p.r.inspected = true;
+      if (p.action === "enroll") p.r.enrolled = true;
       clearTimeout(p.timer);
       decision.resolve(result);
       return true;
@@ -771,6 +819,7 @@ export async function startContextProcess({
     // the decision expired or today's authority refuses the result.
     if (p.action === "dispatch" && result.state === "admitted")
       p.outboundAdmission = result;
+    if (p.action === "enroll") p.r.enrollment = result;
     p.completion.resolve(result);
     if (p.decided || performance.now() >= p.deadline) {
       p.rejectDecision(
@@ -782,8 +831,6 @@ export async function startContextProcess({
       managedCurrent(p.r, p.sourceCheck);
       if (performance.now() >= p.deadline)
         throw controlError("activation_unconfirmed");
-      if (p.action === "inspect") p.r.inspected = true;
-      if (p.action === "enroll") p.r.enrolled = true;
       p.accept(result);
     } catch (e) {
       p.rejectDecision(
@@ -904,6 +951,31 @@ export async function startContextProcess({
   managedOutboundSourceServices.set(
     service,
     Object.freeze({
+      readEnrollment({ source, association, binding, sourceKey, packet, check }) {
+        const route = managedAssociations.get(association),
+          original = outboundSources.get(source),
+          connected = Object.getOwnPropertyDescriptor(child, "connected");
+        if (
+          !route?.enrolled ||
+          !route.enrollment ||
+          route.claim.binding !== binding ||
+          !original?.accepted ||
+          !original.outboundAdmission ||
+          original.r !== route ||
+          route.sources.get(sourceKey) !== original ||
+          original.packet !== packet ||
+          original.sourceCheck !== check ||
+          outboundClosing ||
+          stopped ||
+          closing ||
+          childClosed ||
+          !connected ||
+          !Object.hasOwn(connected, "value") ||
+          connected.value !== true
+        )
+          throw controlError("activation_unconfirmed");
+        return route.enrollment;
+      },
       claim(association, sourceKey) {
         const route = managedAssociations.get(association);
         const original = route?.sources.get(sourceKey);
@@ -937,15 +1009,88 @@ export async function startContextProcess({
       bridge(source) {
         const original = outboundSources.get(source);
         if (!original) throw controlError("activation_unconfirmed");
+        if (original.outboundBridge) return original.outboundBridge;
+        if (outboundClosing) throw controlError("activation_unconfirmed");
         const { frame, r, sourceCheck } = original;
-        return (original.outboundBridge ??= outbound.bind({
+        const raw = outbound.bind({
           bootId: frame.bootId,
           activationId: frame.activationId,
           attachmentId: frame.attachmentId,
           sourceKey: frame.input.sourceKey,
           lineage: () => original.outboundAdmission,
           check: () => managedCurrent(r, sourceCheck),
-        }));
+        });
+        original.rawOutboundBridge = raw;
+        const unbound = Object.fromEntries(
+          ["prepare", "begin", "complete", "uncertain", "lookup"].map(
+            (name) => [
+              name,
+              (...args) => {
+                if (original.sender || original.bridgeInvoking)
+                  throw controlError("activation_unconfirmed");
+                original.bridgeInvoking = true;
+                try {
+                  const result = raw[name](...args);
+                  original.bridgePosted = true;
+                  return result;
+                } finally {
+                  original.bridgeInvoking = false;
+                }
+              },
+            ],
+          ),
+        );
+        return (original.outboundBridge = Object.freeze(unbound));
+      },
+      bindSender(input) {
+        const original = outboundSources.get(input.source);
+        if (
+          !original ||
+          original.outboundBridge !== input.bridge ||
+          original.bridgePosted ||
+          original.bridgeInvoking ||
+          original.sender ||
+          outboundClosing ||
+          stopped ||
+          senderDrains.length >= 2
+        )
+          throw controlError("activation_unconfirmed");
+        const drain = claimForkManagedOutboundSenderDrain(input);
+        original.sender = input.sender;
+        senderDrains.push(drain);
+        return original.rawOutboundBridge;
+      },
+      assertSourceCurrent({ service, source, bridge, owner, domain }) {
+        const original = outboundSources.get(source);
+        const passive = () => {
+          if (
+            !original ||
+            original.rawOutboundBridge !== bridge ||
+            !original.sender ||
+            !original.outboundAdmission ||
+            outboundClosing ||
+            stopped ||
+            closing ||
+            childClosed ||
+            !child.connected
+          )
+            throw controlError("activation_unconfirmed");
+        };
+        passive();
+        const { r, sourceCheck } = original;
+        // The relay already issues this exact Owner/Domain-to-attachment join.
+        // Only its attachment identity is needed here, independent of auth.
+        const associated = claimManagedAuthorityInteractiveProfile({
+          relay: r.relay,
+          attachment: r.attachment,
+          service,
+          owner,
+          domain,
+        });
+        if (associated.attachment !== r.claim)
+          throw controlError("activation_unconfirmed");
+        managedCurrent(r, sourceCheck);
+        passive();
       },
       read(source) {
         const original = outboundSources.get(source);
