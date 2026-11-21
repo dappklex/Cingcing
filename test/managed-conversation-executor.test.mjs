@@ -2362,7 +2362,7 @@ test("original outbound lineage reads only its actual canonical outbox after pro
   const args = {
     controller: f.ctl,
     association: p.observed.association,
-    sourceKey: "source",
+    sourceKey: " " + "界".repeat(170) + " ",
   };
   assert.equal(
     typeof executorModule.claimManagedPilotOutboundSource,
@@ -2372,7 +2372,7 @@ test("original outbound lineage reads only its actual canonical outbox after pro
   const waiting = f.nextSubmit();
   const admitted = p.port.dispatchPilot(
     p.observed.association,
-    p.input(enrollment.enrollmentId),
+    p.input(enrollment.enrollmentId, args.sourceKey),
   );
   const source = executorModule.claimManagedPilotOutboundSource(args);
   assert.deepEqual(Object.keys(source), []);
@@ -2383,6 +2383,25 @@ test("original outbound lineage reads only its actual canonical outbox after pro
     });
   assert.equal(read().admission.dispatchId, admitted.dispatchId);
   assert.equal(read().outbox, null);
+  assert.equal(read().sourceKey, args.sourceKey);
+  for (const invalid of [
+    args.sourceKey.trim(),
+    "",
+    " ",
+    "\tkey",
+    "key\u0085",
+    "\uD800",
+    "界".repeat(171),
+  ])
+    assert.throws(
+      () =>
+        executorModule.claimManagedPilotOutboundSource({
+          ...args,
+          sourceKey: invalid,
+        }),
+      { code: "activation_unconfirmed" },
+    );
+
   assert.throws(() =>
     executorModule.claimManagedPilotOutboundSource({
       ...args,
@@ -2425,7 +2444,7 @@ test("original outbound lineage reads only its actual canonical outbox after pro
     foreign.readManagedPilotOutboundSource({ controller: f.ctl, source }),
   );
   assert.equal(canonical.state, "pending");
-  assert.equal(canonical.target.sourceKey, "source");
+  assert.equal(canonical.target.sourceKey, args.sourceKey);
   assert.equal(canonical.result.text, "Canonical outbound result");
   retired = true;
   assert.throws(() => executorModule.claimManagedPilotOutboundSource(args), {

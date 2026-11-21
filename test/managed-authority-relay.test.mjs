@@ -2018,7 +2018,7 @@ test("original outbound lineage stores late admission fact before publishing com
   await activation.decision;
   await port.enrollFresh(activation.association).decision;
   await f.command("holdRoute");
-  const sourceKey = "outbound-late",
+  const sourceKey = " " + "界".repeat(170) + " ",
     args = {
       service: f.service,
       routeAssociation: activation.association,
@@ -2056,6 +2056,25 @@ test("original outbound lineage stores late admission fact before publishing com
     });
   readAtResolution = read;
   assert.equal(read().state, "pending");
+  assert.equal(read().sourceKey, sourceKey);
+  for (const invalid of [
+    sourceKey.trim(),
+    "",
+    " ",
+    "\tkey",
+    "key\u0085",
+    "\uD800",
+    "界".repeat(171),
+  ])
+    assert.throws(
+      () =>
+        processModule.claimContextManagedOutboundSource({
+          ...args,
+          sourceKey: invalid,
+        }),
+      { code: "activation_unconfirmed" },
+    );
+
   assert.equal(read().binding.scope.channelId, "private:chat");
   assert.equal(read().activationId, "activation");
   assert.deepEqual(Object.keys(source), []);

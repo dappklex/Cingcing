@@ -14,6 +14,7 @@ import {
   MANAGED_ROUTE_CHANNEL,
   validateManagedRouteFrame,
   validateManagedRouteReply,
+  validManagedRouteSourceKey,
 } from "./context-protocol.mjs";
 
 const authorityServices = new WeakMap();
@@ -24,7 +25,7 @@ const managedOutboundSourceServices = new WeakMap();
 export function claimContextManagedOutboundSource(input) {
   if (
     !pilotShape(input, ["service", "routeAssociation", "sourceKey"]) ||
-    !pilotId(input.sourceKey)
+    !validManagedRouteSourceKey(input.sourceKey)
   )
     throw controlError("activation_unconfirmed");
   const port = managedOutboundSourceServices.get(input.service);

@@ -262,6 +262,8 @@ function routeId(v) {
     Buffer.byteLength(v) <= 512
   );
 }
+// Source lineage uses the same exact bytes accepted by the managed route.
+export { routeId as validManagedRouteSourceKey };
 const routeInteger = (v, min = 0) => Number.isSafeInteger(v) && v >= min;
 function routeBase(v, extra) {
   if (
