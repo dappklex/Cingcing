@@ -9,7 +9,10 @@ import { assertTransportCredentialLeaseLocallyCurrent } from "../src/transport-c
 import { deferred, fixture } from "./fixtures/credential-boundary.mjs";
 
 for (const kind of ["card", "notice"]) {
-  for (const change of ["phase", "generation", "none"]) {
+  const changes = ["phase", "generation", "none"];
+  if (kind === "notice")
+    changes.push("predecessor-phase", "predecessor-generation");
+  for (const change of changes) {
     test(`picker final dispatch ${kind} after credential wait with ${change} change`, async (t) => {
       const f = await fixture(t);
       const projectId = "p";
@@ -122,10 +125,16 @@ for (const kind of ["card", "notice"]) {
         ]);
         assert.equal(sdkCalls, 0);
         if (change !== "none") {
+          const changedKind = change.startsWith("predecessor-") ? "card" : kind;
+          const phase = change.endsWith("phase");
+          const field = phase ? changedKind : `${changedKind}Generation`;
+          const value = phase ? "uncertain" : generation + 1;
           await f.store.transact((s) => {
-            const marker = s.decisions[0].pickerContinuation;
-            if (change === "phase") marker[kind] = "uncertain";
-            else marker[`${kind}Generation`] = generation + 1;
+            s.decisions[0].pickerContinuation[field] = value;
+          });
+          assert.deepEqual(f.store.snapshot().decisions[0].pickerContinuation, {
+            ...claim,
+            [field]: value,
           });
         }
         assertAuthorityTrackerProofCurrent(authorityInput);
