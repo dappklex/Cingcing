@@ -1088,15 +1088,7 @@ async function composePlugin(host, options, atomic) {
       });
       return safe;
     });
-    handle("acknowledge", async ({ id }) => {
-      await runtime.change((s) => {
-        const item = s.deliveries.find((d) => d.id === id);
-        if (!item || !["uncertain", "blocked"].includes(item.status))
-          throw new Error("没有待核对的投递。");
-        item.status = "acknowledged";
-      });
-      return { ok: true };
-    });
+    handle("acknowledge", (input) => runtime.acknowledgeDelivery(input));
     handle("check", async () => {
       await runtime.tick();
       return { ok: true };

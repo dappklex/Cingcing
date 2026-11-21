@@ -22,7 +22,7 @@ import {
 } from "node:fs/promises";
 import { join, dirname } from "node:path";
 import { execFile } from "node:child_process";
-import { promisify, types } from "node:util";
+import { isDeepStrictEqual, promisify, types } from "node:util";
 import { pilotShape } from "./managed-pilot-profile.mjs";
 import {
   Store,
@@ -34,6 +34,9 @@ import {
   canNotify,
   notificationPolicyDecision,
   ownerPrompt,
+  validReportFault,
+  reportFaultMatchesProject,
+  reportFaultNoticeId,
 } from "./core.mjs";
 
 const execute = promisify(execFile);
@@ -123,6 +126,10 @@ const decisionChatType = (d) => d.chatType ?? (d.chatId ? "group" : "p2p");
 const scheduledReport = (delivery) =>
   delivery.kind === "followup" && Number.isFinite(delivery.reportDueAt);
 
+const reportFaultAcknowledged = (delivery) =>
+  delivery.reportFault !== undefined &&
+  Object.hasOwn(delivery, "reportFaultAcknowledgedAt");
+
 function followUpBlocked(state, projectId, report, exceptId) {
   return state.deliveries.some(
     (delivery) =>
@@ -130,6 +137,7 @@ function followUpBlocked(state, projectId, report, exceptId) {
       delivery.id !== exceptId &&
       (["queued", "sending"].includes(delivery.status) ||
         (["uncertain", "blocked"].includes(delivery.status) &&
+          !reportFaultAcknowledged(delivery) &&
           (!report || delivery.kind !== "followup" || scheduledReport(delivery)))),
   );
 }
@@ -145,14 +153,32 @@ function reportWakeupDeferred(state, project, delivery, now) {
 function followUpPlan(state, project, now) {
   if (project?.status !== "active" || project.snoozedUntil > now) return null;
   const checkDue = project.nextCheckAt <= now;
-  const explicitSchedule = Number.isFinite(project.nextReportAt);
-  const explicitReport = explicitSchedule && project.nextReportAt <= now;
-  if (!checkDue && !explicitReport) return null;
   const policy = { ...communicationPolicy(project.profile), ...project.policy };
+  const explicitSchedule = Number.isFinite(project.nextReportAt);
+  let reportSlot = project.nextReportAt;
+  if (
+    explicitSchedule &&
+    reportSlot <= now &&
+    state.deliveries.some(
+      (delivery) =>
+        delivery.projectId === project.id &&
+        delivery.reportDueAt === reportSlot &&
+        reportFaultAcknowledged(delivery) &&
+        reportFaultMatchesProject(project, delivery.reportFault),
+    )
+  ) {
+    // An acknowledged slot keeps its evidence. The next wake belongs to a
+    // later period on the same cadence, coalesced at the time it can queue.
+    const elapsed = Math.floor((now - reportSlot) / policy.reportMs);
+    reportSlot += Math.max(1, elapsed) * policy.reportMs;
+  }
+  const explicitReport = explicitSchedule && reportSlot <= now;
+  if (!checkDue && !explicitReport) return null;
   return {
     policy,
     checkDue,
     explicitReport,
+    reportSlot,
     reportDue: explicitSchedule
       ? explicitReport
       : !Number.isFinite(project.lastContactAt) ||
@@ -365,6 +391,7 @@ export class Runtime {
           (item.documentResume && item.status === "queued")
         )
           item.status = "uncertain";
+      for (const wake of s.deliveries) this.#recordReportFault(s, wake);
       for (const p of s.projects) {
         p.connectionStatus = "offline";
         const bootstrap = s.deliveries
@@ -528,7 +555,7 @@ export class Runtime {
     this.connections.delete(id);
     if (previous) this.connecting.add(previous);
     let connection;
-    const observation = { faultEpoch: Symbol() };
+    const observation = { faultEpoch: Symbol(), intent };
     const generation =
       intent?.generation ?? (p.componentHealth?.transport?.generation ?? 0) + 1;
     const current = (s = this.store.snapshot()) =>
@@ -3519,12 +3546,139 @@ export class Runtime {
       );
     }
   }
+  #recordReportFault(state, wake) {
+    if (
+      !scheduledReport(wake) ||
+      wake.reportFault ||
+      !["uncertain", "blocked"].includes(wake.status)
+    )
+      return;
+    const fault = {
+      wakeId: wake.id,
+      dueAt: wake.reportDueAt,
+      ownerId: wake.reportOwnerId,
+      bindingRevision: wake.reportBindingRevision,
+      target: wake.target,
+      appId: wake.reportAppId ?? null,
+      brand: wake.reportBrand ?? null,
+    };
+    if (!validReportFault(fault)) return;
+    wake.reportFault = fault;
+    const project = state.projects.find((p) => p.id === wake.projectId);
+    // Older wakes did not capture app/brand. Preserve and display the fault,
+    // without inferring permission to notify from the replacement connection.
+    if (fault.appId === null || !reportFaultMatchesProject(project, fault))
+      return;
+    const id = reportFaultNoticeId(wake.projectId, wake.id);
+    if (state.messages.some((message) => message.id === id)) return;
+    state.messages.push({
+      id,
+      projectId: wake.projectId,
+      kind: "report-fault-notice",
+      direction: "outbound",
+      purpose: "progress",
+      urgency: "normal",
+      status: "queued",
+      reportFaultWakeId: wake.id,
+      ownerId: fault.ownerId,
+      target: fault.target,
+      text:
+        wake.status === "uncertain"
+          ? "定期汇报已暂停：上次唤醒结果不明。请在 Cingcing 项目面板核对原唤醒并确认处理；系统不会重发原唤醒。"
+          : "定期汇报已暂停：上次唤醒受阻。请在 Cingcing 项目面板核对原会话并确认处理；系统不会重发原唤醒。",
+      createdAt: this.clock(),
+    });
+  }
+
+  acknowledgeDelivery(input) {
+    const unavailable = () =>
+      new Error("没有与原项目和会话绑定匹配的待核对投递。");
+    const report = pilotShape(input, ["id", "projectId", "reportFault"]);
+    if (!report && !pilotShape(input, ["id"]))
+      return Promise.reject(unavailable());
+    if (
+      typeof input.id !== "string" ||
+      input.id.length > 512 ||
+      (report &&
+        (typeof input.projectId !== "string" ||
+          input.projectId.length > 512 ||
+          !validReportFault(input.reportFault)))
+    )
+      return Promise.reject(unavailable());
+    const { id, projectId, reportFault } = clean(input);
+    return this.serial(() =>
+      this.change((state) => {
+        const item = state.deliveries.find((delivery) => delivery.id === id);
+        if (!item || !["uncertain", "blocked"].includes(item.status))
+          throw unavailable();
+        if (!report && !scheduledReport(item)) {
+          item.status = "acknowledged";
+          return { ok: true };
+        }
+        const project = state.projects.find((p) => p.id === projectId);
+        if (
+          !report ||
+          item.projectId !== projectId ||
+          !scheduledReport(item) ||
+          reportFaultAcknowledged(item) ||
+          !isDeepStrictEqual(item.reportFault, reportFault) ||
+          !reportFaultMatchesProject(project, reportFault) ||
+          state.deliveries.find(
+            (delivery) =>
+              delivery.projectId === projectId &&
+              delivery.reportFault &&
+              !reportFaultAcknowledged(delivery),
+          ) !== item ||
+          managedLegacyBlocked(this, projectId, undefined)
+        )
+          throw unavailable();
+        item.reportFaultAcknowledgedAt = this.clock();
+        return { ok: true };
+      }),
+    );
+  }
+
+  #reportFaultNoticeAuthorized(state, message) {
+    const project = state.projects.find((p) => p.id === message.projectId);
+    const wake = state.deliveries.find(
+      (d) =>
+        d.projectId === message.projectId && d.id === message.reportFaultWakeId,
+    );
+    const fault = wake?.reportFault;
+    return Boolean(
+      fault?.appId &&
+        message.kind === "report-fault-notice" &&
+        message.direction === "outbound" &&
+        message.purpose === "progress" &&
+        message.urgency === "normal" &&
+        !reportFaultAcknowledged(wake) &&
+        message.id === reportFaultNoticeId(wake.projectId, wake.id) &&
+        message.ownerId === fault.ownerId &&
+        message.chatId === undefined &&
+        isDeepStrictEqual(message.target, fault.target) &&
+        reportFaultMatchesProject(project, fault) &&
+        !managedLegacyBlocked(this, project.id, undefined),
+    );
+  }
+
+  #reportFaultNoticeCurrent(state, message, connection) {
+    const observation = this.#ingressObservations.get(connection);
+    return (
+      this.#reportFaultNoticeAuthorized(state, message) &&
+      this.connections.get(message.projectId) === connection &&
+      runtimeIntentCurrent(this, observation?.intent)
+    );
+  }
+
   #reportWakeupCurrent(project, delivery) {
     return (
       project?.status === "active" &&
       project.nextReportAt === delivery.reportDueAt &&
       (project.bindingRevision ?? 0) === delivery.reportBindingRevision &&
       project.ownerId === delivery.reportOwnerId &&
+      (delivery.reportAppId === undefined ||
+        (project.appId === delivery.reportAppId &&
+          (project.brand ?? "feishu") === delivery.reportBrand)) &&
       delivery.target?.id === "owner" &&
       this.sameTarget(project, delivery.target)
     );
@@ -3678,16 +3832,15 @@ export class Runtime {
         delivery.sessionAnchor &&
         !sameSessionAnchor(delivery.sessionAnchor, proof)
       ) {
-        await this.change((s) =>
-          Object.assign(
-            s.deliveries.find((d) => d.id === delivery.id),
-            {
-              status: "blocked",
-              errorCode: "provider_session_changed",
-              error: "无法确认仍是原 provider 会话，未提交原任务。",
-            },
-          ),
-        );
+        await this.change((s) => {
+          const wake = s.deliveries.find((d) => d.id === delivery.id);
+          Object.assign(wake, {
+            status: "blocked",
+            errorCode: "provider_session_changed",
+            error: "无法确认仍是原 provider 会话，未提交原任务。",
+          });
+          if (report) this.#recordReportFault(s, wake);
+        });
         await this.blockedNotice(p, delivery);
         continue;
       }
@@ -3751,6 +3904,11 @@ export class Runtime {
           clean(result),
           { updatedAt: this.clock() },
         );
+        if (report)
+          this.#recordReportFault(
+            s,
+            s.deliveries.find((d) => d.id === delivery.id),
+          );
         if (
           report &&
           ["input_accepted", "turn_started"].includes(result.status)
@@ -3899,6 +4057,21 @@ export class Runtime {
         });
         continue;
       }
+      const reportNotice = message.kind === "report-fault-notice";
+      if (
+        reportNotice &&
+        !this.#reportFaultNoticeAuthorized(this.store.snapshot(), message)
+      ) {
+        await this.change((s) => {
+          const item = s.messages.find((m) => m.id === message.id);
+          if (
+            item?.status === "queued" &&
+            !this.#reportFaultNoticeAuthorized(s, item)
+          )
+            item.status = "cancelled";
+        });
+        continue;
+      }
       if (
         this.unreadyProjects.has(p.id) ||
         !c ||
@@ -3911,15 +4084,20 @@ export class Runtime {
         )
       )
         continue;
-      await this.change((s) => {
-        Object.assign(
-          s.messages.find((m) => m.id === message.id),
-          {
-            status: "sending",
-            attemptedAt: this.clock(),
-          },
-        );
+      const claimed = await this.change((s) => {
+        const item = s.messages.find((m) => m.id === message.id);
+        if (
+          reportNotice &&
+          (item?.status !== "queued" ||
+            !this.#reportFaultNoticeCurrent(s, item, c))
+        ) {
+          if (item?.status === "queued") item.status = "cancelled";
+          return false;
+        }
+        Object.assign(item, { status: "sending", attemptedAt: this.clock() });
+        return true;
       });
+      if (!claimed) continue;
       if (signal?.aborted) {
         await this.change((s) => {
           s.messages.find((m) => m.id === message.id).status = "cancelled";
@@ -4029,6 +4207,57 @@ export class Runtime {
           result = await c[message.kind === "image" ? "sendImage" : "sendFile"](
             { ...target, data: a.data, fileName: a.fileName, uuid: message.id },
           );
+        } else if (reportNotice) {
+          const sendText = c.sendText;
+          const state = this.store.snapshot();
+          const claimed = state.messages.find((m) => m.id === message.id);
+          if (
+            claimed?.status !== "sending" ||
+            !this.#reportFaultNoticeCurrent(state, claimed, c)
+          ) {
+            await this.change((s) => {
+              const item = s.messages.find((m) => m.id === message.id);
+              if (item?.status === "sending") item.status = "cancelled";
+            });
+            continue;
+          }
+          const project = state.projects.find(
+            (p) => p.id === claimed.projectId,
+          );
+          if (
+            this.unreadyProjects.has(project.id) ||
+            !canNotify(
+              state,
+              project,
+              claimed.urgency,
+              this.clock(),
+              claimed.purpose,
+            )
+          ) {
+            await this.change((s) => {
+              const item = s.messages.find((m) => m.id === message.id);
+              if (item?.status === "sending") {
+                item.status = "queued";
+                delete item.attemptedAt;
+              }
+            });
+            continue;
+          }
+          // Retain the queue's original ID as the Feishu dedupe key.
+          result = await Reflect.apply(sendText, c, [
+            {
+              receiveId: claimed.ownerId,
+              text: claimed.text,
+              uuid: claimed.id,
+            },
+          ]);
+          if (typeof result?.messageId !== "string" || !result.messageId.trim())
+            throw Object.assign(
+              new Error("Missing report fault notice receipt"),
+              {
+                code: "MISSING_RECEIPT",
+              },
+            );
         } else if (message.kind === "comment")
           result = await c.replyComment({
             ...message.source,
@@ -4128,9 +4357,17 @@ export class Runtime {
           const p = s.projects.find((item) => item.id === candidate.id);
           const current = followUpPlan(s, p, now);
           if (!current) return;
-          const { policy, checkDue, explicitReport, reportDue, wake } = current;
+          const {
+            policy,
+            checkDue,
+            explicitReport,
+            reportDue,
+            reportSlot,
+            wake,
+          } = current;
           if (checkDue) p.nextCheckAt = now + policy.checkMs;
           if (!wake) return;
+          if (explicitReport) p.nextReportAt = reportSlot;
           s.deliveries.push({
             id: randomUUID(),
             projectId: p.id,
@@ -4142,6 +4379,8 @@ export class Runtime {
                   reportDueAt: p.nextReportAt,
                   reportBindingRevision: p.bindingRevision ?? 0,
                   reportOwnerId: p.ownerId,
+                  reportAppId: p.appId,
+                  reportBrand: p.brand ?? "feishu",
                   target: this.pinTarget(p),
                 }
               : {}),

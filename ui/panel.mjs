@@ -117,8 +117,10 @@ function render() {
     ).length;
   $("#queued-count").textContent =
     state.panel?.counts.queuedItems ??
-    state.deliveries.filter((d) =>
-      ["queued", "blocked", "uncertain"].includes(d.status),
+    state.deliveries.filter(
+      (d) =>
+        d.reportFaultAcknowledgedAt === undefined &&
+        ["queued", "blocked", "uncertain"].includes(d.status),
     ).length +
       state.messages.filter(
         (m) => m.direction === "outbound" && m.status === "queued",
@@ -178,6 +180,34 @@ function renderProjects() {
       c.append(
         node("p", "footnote", "问题与回复同步暂不可用，请打开管理查看。"),
       );
+    if (p.reportFault) {
+      const fault = p.reportFault;
+      const notice =
+        statuses[fault.noticeStatus] ??
+        (fault.noticeStatus === "unavailable" ? "不可用" : "状态未知");
+      c.append(
+        node(
+          "p",
+          "error-text",
+          `定期汇报暂停 · ${time(fault.dueAt)} 的唤醒${fault.status === "uncertain" ? "结果不明" : "受阻"}。通知：${notice}。请核对原会话。`,
+        ),
+      );
+      if (fault.acknowledgement)
+        c.append(
+          button("已核对，等待下一期汇报", async () => {
+            await request("acknowledge", {
+              id: fault.wakeId,
+              projectId: p.id,
+              reportFault: fault.acknowledgement,
+            });
+            await refresh();
+          }),
+        );
+      else
+        c.append(
+          node("p", "footnote", "原绑定已失效，无法在当前绑定确认此唤醒。"),
+        );
+    }
     const bottom = node("div", "card-bottom");
     bottom.append(
       node("span", "", `下次检查 ${time(p.nextCheckAt)}`),
@@ -330,11 +360,25 @@ function renderHistory() {
       ),
       node("p", "error-text", d.error ?? "请在桌面核对这条输入是否已执行。"),
       node("p", "footnote", `类型：${d.kind} · ${time(d.createdAt)}`),
-      button("已核对，不重发", async () => {
-        await request("acknowledge", { id: d.id });
-        await refresh();
-      }),
     );
+    if (Number.isFinite(d.reportDueAt)) {
+      c.append(
+        node(
+          "p",
+          "footnote",
+          d.reportFaultAcknowledgedAt === undefined
+            ? "请在原项目卡片核对汇报唤醒。"
+            : "已核对。原唤醒结果仍按记录保存。",
+        ),
+      );
+    } else {
+      c.append(
+        button("已核对，不重发", async () => {
+          await request("acknowledge", { id: d.id });
+          await refresh();
+        }),
+      );
+    }
     deliveries.append(c);
   }
   const target = $("#history");
