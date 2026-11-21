@@ -4213,9 +4213,13 @@ export class Runtime {
           );
         } else if (reportNotice) {
           const sendText = c.sendText;
+          // Read the injected clock before the last authority checks.
+          const now = this.clock();
           const state = this.store.snapshot();
           const claimed = state.messages.find((m) => m.id === message.id);
           if (
+            this.closed ||
+            signal?.aborted ||
             claimed?.status !== "sending" ||
             !this.#reportFaultNoticeCurrent(state, claimed, c)
           ) {
@@ -4234,7 +4238,7 @@ export class Runtime {
               state,
               project,
               claimed.urgency,
-              this.clock(),
+              now,
               claimed.purpose,
             )
           ) {

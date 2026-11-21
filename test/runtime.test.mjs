@@ -513,6 +513,44 @@ test("queued report notices recheck revocation, binding ABA and replacement targ
   }
 });
 
+test("report notice final clock reentry cannot send after Runtime close", async (t) => {
+  const f = await fixture(t, { git: false });
+  await f.store.transact((s) => {
+    s.settings = {
+      timezone: "UTC",
+      dndUntil: f.runtime.clock() + 2 * reportInterval,
+    };
+  });
+  const wake = await failReportWake(f);
+  assert.equal(reportNotices(f.store)[0].status, "queued");
+  await f.store.transact((s) => {
+    delete s.settings.dndUntil;
+  });
+
+  const connection = f.runtime.connections.get("p1");
+  const sendText = connection.sendText;
+  const clock = f.runtime.clock;
+  let armed = false;
+  let close;
+  Object.defineProperty(connection, "sendText", {
+    get() {
+      armed = true; // The notice has durably claimed sending.
+      return sendText;
+    },
+  });
+  f.runtime.clock = () => {
+    if (armed && !close) close = f.runtime.close();
+    return clock();
+  };
+  await f.runtime.flush();
+  assert.ok(close);
+  await close;
+  assert.equal(f.sent.length, 0);
+  assert.equal(reportNotices(f.store)[0].status, "cancelled");
+  assert.equal(reportNotices(f.store)[0].externalId, undefined);
+  assert.deepEqual(scheduledFollowUps(f.store), [wake]);
+});
+
 test("a rejected wake-fault transaction rolls back both fault and notice, then restart projects it", async (t) => {
   const f = await fixture(t, { git: false });
   const change = f.runtime.change.bind(f.runtime);
