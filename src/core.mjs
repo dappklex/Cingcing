@@ -181,6 +181,13 @@ const sourceTransitions = {
   blocked: ["blocked"],
   unknown: ["unknown", "admitted"], // A known late receipt, never new permission.
 };
+const inputLimitNoticeTransitions = {
+  queued: ["queued", "sending", "not_sent"],
+  sending: ["sending", "sent", "uncertain", "not_sent"],
+  uncertain: ["uncertain", "sent"],
+  not_sent: ["not_sent"],
+  sent: ["sent"],
+};
 // Deny-only canonical publication barrier. Metadata never grants managed I/O.
 // Existing records may receive their ORIGINAL late receipt; new legacy rows for
 // a fenced audience (or unattributable project-wide work) cannot publish.
@@ -235,7 +242,7 @@ function validateManagedRuntimeRoutes(state, before) {
   const present = Object.hasOwn(state, "managedRuntimeRoutes");
   const old = before?.managedRuntimeRoutes;
   if (!present) {
-    if (old !== undefined) routeInvalid();
+    if (old !== undefined || Object.hasOwn(state, "managedInputLimitNotices")) routeInvalid();
     return;
   }
   const metadata = state.managedRuntimeRoutes;
@@ -395,6 +402,88 @@ function validateManagedRuntimeRoutes(state, before) {
     }
   }
   if (Buffer.byteLength(JSON.stringify(metadata)) > 1048576) routeInvalid();
+  validateManagedInputLimitNotices(state, before);
+}
+// Keep the established route source schema intact across reader rollback. This
+// bounded metadata is inert in readers that predate mobile input-limit notices.
+function validateManagedInputLimitNotices(state, before) {
+  const prior = before?.managedInputLimitNotices;
+  if (!Object.hasOwn(state, "managedInputLimitNotices")) {
+    if (prior !== undefined) routeInvalid();
+    return;
+  }
+  const notices = state.managedInputLimitNotices;
+  if (
+    !Array.isArray(notices) ||
+    notices.length > 128 ||
+    (prior && notices.length < prior.length)
+  )
+    routeInvalid();
+  const ids = new Set(),
+    sources = new Set();
+  for (const [i, notice] of notices.entries()) {
+    if (
+      !routeShape(notice, [
+        "id",
+        "activationId",
+        "sourceKey",
+        "inputDigest",
+        "state",
+        "externalMessageId",
+      ]) ||
+      typeof notice.id !== "string" ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(
+        notice.id,
+      ) ||
+      ids.has(notice.id) ||
+      typeof notice.state !== "string" ||
+      !Object.hasOwn(inputLimitNoticeTransitions, notice.state) ||
+      (notice.state === "sent"
+        ? !routeId(notice.externalMessageId, true)
+        : notice.externalMessageId !== null)
+    )
+      routeInvalid();
+    ids.add(notice.id);
+    const key = JSON.stringify([notice.activationId, notice.sourceKey]);
+    if (sources.has(key)) routeInvalid();
+    sources.add(key);
+    const activation = state.managedRuntimeRoutes.activations.find(
+      (a) => a.activationId === notice.activationId,
+    );
+    const source = activation?.sources.find(
+      (s) => s.sourceKey === notice.sourceKey,
+    );
+    if (
+      !source ||
+      source.route !== "managed" ||
+      source.state !== "blocked" ||
+      source.code !== "input_limit" ||
+      source.inputDigest !== notice.inputDigest
+    )
+      routeInvalid();
+    const oldNotice = prior?.[i];
+    if (oldNotice) {
+      if (
+        ["id", "activationId", "sourceKey", "inputDigest"].some(
+          (k) => oldNotice[k] !== notice[k],
+        ) ||
+        !inputLimitNoticeTransitions[oldNotice.state].includes(notice.state) ||
+        (oldNotice.state === "sent" &&
+          oldNotice.externalMessageId !== notice.externalMessageId)
+      )
+        routeInvalid();
+    } else if (before) {
+      const priorActivation = before.managedRuntimeRoutes?.activations.find(
+        (a) => a.activationId === notice.activationId,
+      );
+      if (
+        activation.state !== "enabled" ||
+        notice.state !== "queued" ||
+        priorActivation?.sources.some((s) => s.sourceKey === notice.sourceKey)
+      )
+        routeInvalid();
+    }
+  }
 }
 function blockProjects(candidate, ids) {
   if (!ids.length) return;

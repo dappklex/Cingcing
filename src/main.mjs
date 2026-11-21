@@ -33,7 +33,11 @@ import {
 } from "./managed-interactive-auth-source.mjs";
 import { createManagedPilotAuthority } from "./managed-pilot-authority.mjs";
 import { pilotShape, copyPilotData } from "./managed-pilot-profile.mjs";
-import { createManagedRuntimeRoute } from "./managed-runtime-route.mjs";
+import {
+  createManagedRuntimeRoute,
+  managedRuntimeSourceDigest,
+  MANAGED_CURRENT_BODY_MAX_BYTES,
+} from "./managed-runtime-route.mjs";
 import { createForkManagedOutboundSender } from "./managed-outbound-fork-sender.mjs";
 import { ContextJournal } from "./context-journal.mjs";
 import { createAuthorityTracker } from "./authority-tracker.mjs";
@@ -46,7 +50,7 @@ import {
 } from "./feishu-isolated.mjs";
 import { assertFeishuRestPredispatchRefusal } from "./feishu-rest.mjs";
 export { createIsolatedFeishuAdapter };
-import { types } from "node:util";
+import { isDeepStrictEqual, types } from "node:util";
 import {
   acquirePluginOwner,
   assertPluginOwnerDomainActive,
@@ -1770,6 +1774,205 @@ export function createAtomicPlugin(host, config, options = {}) {
     }
     return entry.done.promise;
   }
+  function registerInputLimitNotice(
+    a,
+    service,
+    claim,
+    assertStore,
+    { proof, activationId },
+  ) {
+    const binding = claim.binding;
+    let event;
+    try {
+      if (!a.pilot?.active || a.outboundClosing || a.inputLimitNotices.size >= 2)
+        return;
+      event = claimRuntimeManagedOutboundSource({
+        runtime: actualRuntime,
+        proof,
+        binding,
+      }).event;
+      if (
+        event.source !== "feishu" ||
+        event.senderType !== "user" ||
+        event.actorId !== binding.actorId ||
+        event.chatId !== binding.sourceAudience.externalChatId ||
+        event.chatType !== binding.sourceAudience.chatType ||
+        event.messageType !== "text" ||
+        typeof event.text !== "string" ||
+        Buffer.byteLength(event.text) <= MANAGED_CURRENT_BODY_MAX_BYTES ||
+        /^\s*\//u.test(event.text) ||
+        event.parentId ||
+        event.rootId ||
+        event.threadId
+      )
+        return;
+    } catch {
+      return;
+    }
+    const inputDigest = managedRuntimeSourceDigest(event);
+    function find(state, requireEnabled = false) {
+      const activation = state.managedRuntimeRoutes?.activations.find(
+        (r) => r.activationId === activationId,
+      );
+      if (
+        !activation ||
+        (requireEnabled && activation.state !== "enabled") ||
+        !Object.keys(binding).every(
+          (key) =>
+            key === "authorizationVersion" ||
+            isDeepStrictEqual(activation[key], binding[key]),
+        )
+      )
+        return;
+      const source = activation.sources.find(
+        (s) =>
+          s.sourceKey === event.messageId &&
+          s.eventId === (event.eventId ?? null) &&
+          s.inputDigest === inputDigest &&
+          s.route === "managed" &&
+          s.state === "blocked" &&
+          s.code === "input_limit" &&
+          s.dispatchId === null,
+      );
+      if (source)
+        return state.managedInputLimitNotices?.find(
+          (notice) =>
+            notice.activationId === activationId &&
+            notice.sourceKey === source.sourceKey &&
+            notice.inputDigest === inputDigest,
+        );
+    }
+    const intent = find(apply(mainStoreSnapshot, rawStore, []), true);
+    if (intent?.state !== "queued" || a.inputLimitNotices.has(intent.id)) return;
+    const entry = {};
+    a.inputLimitNotices.set(intent.id, entry);
+    // Independent of the WS observation. Main's job owns the actual native
+    // handoff and the final Core write, including after the REST decision times out.
+    entry.work = run(async () => {
+      const job = context.getStore();
+      function finish(state, externalMessageId = null) {
+        return mutation.run(job, () =>
+          storeTransaction((draft) => {
+            const notice = find(draft);
+            if (notice?.id !== intent.id) return false;
+            if (
+              notice.state === "sending" ||
+              (notice.state === "queued" && state === "not_sent") ||
+              (notice.state === "uncertain" && state === "sent")
+            )
+              Object.assign(notice, { state, externalMessageId });
+            return true;
+          }),
+        );
+      }
+      let source;
+      try {
+        source = claimManagedOutbound(service, claim, assertStore, { proof });
+      } catch {
+        await finish("not_sent");
+        return;
+      }
+      const target = source.target;
+      const committed = await storeTransaction((draft) => {
+        const notice = find(draft, true);
+        if (notice?.id !== intent.id || notice.state !== "queued") return false;
+        try {
+          source.assertCurrent(target);
+        } catch {
+          notice.state = "not_sent";
+          return false;
+        }
+        notice.state = "sending";
+        return true;
+      }, assertManagedIdentity);
+      if (committed !== true) return;
+      let request;
+      const bound = source.bind({
+        ownRequest(invoke, refused) {
+          if (request) throw managedOutboundSourceError();
+          const done = protectedPromise();
+          const handoff = protectedPromise();
+          request = { invoke, done, entered: false, settled: false };
+          entry.request = request;
+          const settle = (state, externalMessageId = null, raw) => {
+            request.settled = true;
+            done.resolve({ state, externalMessageId });
+            if (state === "sent") handoff.resolve(raw);
+            else handoff.reject(managedOutboundSourceError());
+          };
+          const uncertainHandoff = (original) => {
+            entry.unknown = original;
+            fault = true;
+            owner.beginDrain();
+            settle("uncertain");
+          };
+          const prepare = source.prepare(target);
+          request.prepare = prepare;
+          void apply(then, prepare, [
+            (raw) => {
+              try {
+                if (raw !== undefined) throw managedOutboundSourceError();
+                source.assertCurrent(target);
+                const armed = find(apply(mainStoreSnapshot, rawStore, []), true);
+                if (armed?.id !== intent.id || armed.state !== "sending")
+                  throw managedOutboundSourceError();
+                source.assertDispatchCurrent(target);
+              } catch {
+                settle("not_sent");
+                return;
+              }
+              try {
+                request.entered = true;
+                const original = apply(invoke, undefined, []);
+                request.original = original;
+                void apply(then, original, [
+                  (response) => {
+                    const id = response?.data?.message_id;
+                    if (
+                      (response?.code === undefined || response.code === 0) &&
+                      typeof id === "string" &&
+                      id.trim() &&
+                      id.isWellFormed() &&
+                      Buffer.byteLength(id) <= 512 &&
+                      !/[\x00-\x1f\x7f-\x9f]/u.test(id)
+                    )
+                      settle("sent", id, response);
+                    else settle("uncertain");
+                  },
+                  () => settle("uncertain"),
+                ]);
+              } catch (error) {
+                try {
+                  refused();
+                  settle("not_sent");
+                } catch {
+                  uncertainHandoff(request.original ?? error);
+                }
+              }
+            },
+            () => settle("not_sent"),
+          ]);
+          return handoff.promise;
+        },
+      });
+      let result;
+      try {
+        try {
+          await bound.sendText({
+            target,
+            uuid: intent.id,
+            text: "消息正文超过 128 KiB，未提交给 Agent。原文仍在飞书，Cingcing 未保存。请缩短后重新发送。",
+          });
+        } catch {
+          if (request?.entered && !request.settled) await finish("uncertain");
+        }
+      } finally {
+        // A failed uncertainty write still cannot release the original request.
+        result = request && (await request.done.promise);
+      }
+      await finish(result?.state ?? "not_sent", result?.externalMessageId);
+    });
+  }
   function registerManagedOutbound(a, service, claim, proof, wait) {
     const current = () =>
       a === managedAssembly &&
@@ -2015,7 +2218,8 @@ export function createAtomicPlugin(host, config, options = {}) {
         const done = protectedPromise(),
           a = { service, profiles, identity, job: done.promise, pending: true,
             construction: protectedPromise(), outboundAssociations: new WeakMap(),
-            outboundInspectChecks: new WeakMap(), outboundDeliveries: new Map() };
+            outboundInspectChecks: new WeakMap(), outboundDeliveries: new Map(),
+            inputLimitNotices: new Map() };
         managedAssembly = a; // Install BEFORE Owner/current callback reentry.
         const work = run(async () => {
           a.entered = true;
@@ -2200,6 +2404,11 @@ export function createAtomicPlugin(host, config, options = {}) {
           claimOutboundSource: (input) =>
             claimManagedOutbound(service, claim, assertStore, input),
           waitOutboundReady,
+          registerInputLimitNotice(input) {
+            if (!pilotShape(input, ["proof", "activationId"]))
+              throw managedOutboundSourceError();
+            registerInputLimitNotice(a, service, claim, assertStore, input);
+          },
           registerOutbound(input) {
             if (!pilotShape(input, ["proof"])) throw managedOutboundSourceError();
             registerManagedOutbound(
