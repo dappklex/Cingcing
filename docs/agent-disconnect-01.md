@@ -1,0 +1,35 @@
+# AGENT-DISCONNECT-01 原编排任务的只读检查
+
+协调者在项目 checkout 中运行下列命令。第一个参数是原 dispatch。可选的 `--request` 是已经发出的定向状态消息 ID。命令使用项目的 OrcaAdapter 和本机 Orca CLI，输出一份 JSON。
+
+```sh
+node scripts/inspect-agent-disconnect.mjs ctx_a4f259ae0e2f --request msg_5f49361805d1
+```
+
+当 `notices` 含有 `providerResponseFailed` 时，按 `dispatchId` 检查原聊天并在原聊天中处理“继续”提示。相同失败请求的多封告警共用一个 `noticeId`。调用方处理本次通知后可保存返回的 `cursor`，下次通过 `--after <cursor>` 传回，用以跨调用去重。游标只供当前主机的同一 dispatch、工作区、会话和 pane 使用。它是通知消费进度，不是权限或业务回执。没有持久化游标的调用是一次新的只读检查。至多记住 64 个失败请求，超出时输出 `noticeLimit: true`，需要操作员检查。公共输出省略原消息正文、提供方错误文本和 requestId。
+
+该命令检查最近 500 条原协调者收件箱记录；指定消息 ID 时额外检查最近 64 条 dispatch 收件记录。超出窗口的记录可能缺失。读取失败以非零状态退出。命令只在标准输出提供通知，不会改变 Orca 邮件的 handled 状态。项目没有将此诊断接入后台调度或飞书通知。
+
+## 核实的事件
+
+在 Orca 1.4.267 的原任务 `task_566c68504da6`、原会话和工作区上，只读复核得到以下结果：
+
+- 同一 dispatch 的五个不同失败请求留下宿主结构化告警。最新一条为 `msg_chaterr_9f8e004ff1231f122d062718`，序号 2050。载荷给出的原因是 `providerResponseFailed`，具体网络原因未知。
+- 定向状态消息 `msg_5f49361805d1` 的序号是 2054。现场发送回执报告 queued 并要求由人先继续聊天。此后查询收件箱，只能核实该信件已记录，因此返回 `request: mail_recorded`。
+- 原 worker 的 `worker_done` 为 `msg_df3018dfad1b`，序号 2063。其任务、dispatch、发送 handle 和原 pane 都匹配，宿主当前记录为 completed/settled/succeeded。因此命令返回 `original_task_completed`。宿主另行报告该 worker 的资源在结算后 released、liveness 为 exited。没有证据把完成或资源释放归因于那次排队。
+- `working`、`idle`、等待审查、通信读取失败和重试发出的状态消息都不能证明开始了新的模型回合。当前实现只在原任务有匹配的完成回执和结算状态时确认其完成。若要在执行中确认一次特定继续操作，仍缺少绑定该操作和原会话新回合的宿主回执。
+
+## 官方入口与现有守卫
+
+核对了安装版 `orca skills get orca-cli`、`orca orchestration --help`、`worker-show --help`、`inbox --help`、`agent launch --help` 及 `orca plugin types <临时目录>` 生成的 host API 声明。
+
+- `orchestration worker-show --dispatch … --full` 可定向读取原绑定和结算记录；`orchestration inbox --terminal run:…` 与 `--terminal dispatch:…` 提供有界邮件证据。检查器仅支持本机 structured worker 的已核对记录形态。未知身份拒绝；未匹配故障证据只报告观测结果。
+- 安装版 host API 1.8 的 `agent.resume({workspaceId,agent,sessionId})` 在新终端恢复历史会话，已在终端运行时可返回 started=false。它没有原 structured dispatch 或失败回合作为入参。公开 CLI 和生成的 plugin API 中没有找到能定向调用已打开聊天中“继续任务”按钮并返回该回合回执的方法。现场要求人工继续的状态仍需到原聊天处理。
+- `orchestration send` 可向原 dispatch 投递邮件；向已结束的 worker 发送还可能新建后续任务。`terminal send` 面向 PTY。`worker-start --retry-of` 创建另一尝试。这三个入口都不用于此检查。
+- 项目已有 NativeSessionReader 从 Codex/Pi 原生记录识别特定终止错误。Runtime 的 nativeAwaiting、queueNativeAlert 和 nativeAlertCurrent 把告警绑定到已接受的飞书投递、原目标、聊天和当前权限。结构化子 worker 的编排 ID 没有对应飞书收件人的可信映射，故本切片将告警交给原协调者。参见[既有告警边界](error-recovery-01.md)。
+
+## 离线验证和未覆盖项
+
+`node --test --test-concurrency=1 test/agent-disconnect.test.mjs test/orca.test.mjs` 共 22 项通过，包括 9 个新用例。新用例覆盖正常等待、重复与外来告警、原身份变化、queued、完成回执顺序和 pane、退出/不可核实、读取失败及游标容量。先记录缺模块失败，增加来源、结算和游标断言时两轮分别有 2 项失败，修正后通过。另对上面的已结束 dispatch 做了只读实测。没有故障注入、登录、业务消息发送或部署。
+
+后续仍需宿主提供针对原活动聊天和原失败回合的定向继续/确认接口，以及经过授权的自动守卫事件订阅与通知路由。本次没有提交业务重试、自动续跑或持续监控的实现。
