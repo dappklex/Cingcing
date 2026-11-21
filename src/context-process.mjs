@@ -18,6 +18,27 @@ import {
 
 const authorityServices = new WeakMap();
 const managedRouteServices = new WeakMap();
+const managedOutboundSourceServices = new WeakMap();
+
+// Internal lineage only. These handles do not certify readiness or permission.
+export function claimContextManagedOutboundSource(input) {
+  if (
+    !pilotShape(input, ["service", "routeAssociation", "sourceKey"]) ||
+    !pilotId(input.sourceKey)
+  )
+    throw controlError("activation_unconfirmed");
+  const port = managedOutboundSourceServices.get(input.service);
+  if (!port) throw controlError("activation_unconfirmed");
+  return port.claim(input.routeAssociation, input.sourceKey);
+}
+export function readContextManagedOutboundSource(input) {
+  if (!pilotShape(input, ["service", "source"]))
+    throw controlError("activation_unconfirmed");
+  const port = managedOutboundSourceServices.get(input.service);
+  if (!port) throw controlError("activation_unconfirmed");
+  return port.read(input.source);
+}
+
 const capturedThen = Promise.prototype.then;
 const NativePromise = Promise,
   routeSpecies = Object.freeze({ [Symbol.species]: NativePromise });
@@ -458,6 +479,10 @@ export async function startContextProcess({
       return;
     }
     const result = freezeRouteData(JSON.parse(JSON.stringify(message.result)));
+    // Install the exact original receipt before publishing completion, even if
+    // the decision expired or today's authority refuses the result.
+    if (p.action === "dispatch" && result.state === "admitted")
+      p.outboundAdmission = result;
     p.completion.resolve(result);
     if (p.decided || performance.now() >= p.deadline) {
       p.rejectDecision(
@@ -587,6 +612,60 @@ export async function startContextProcess({
   };
   for (const fn of Object.values(managedPort)) Object.freeze(fn);
   managedRouteServices.set(service, Object.freeze(managedPort));
+  const outboundSources = new WeakMap();
+  managedOutboundSourceServices.set(
+    service,
+    Object.freeze({
+      claim(association, sourceKey) {
+        const route = managedAssociations.get(association);
+        const original = route?.sources.get(sourceKey);
+        if (
+          !route?.enrolled ||
+          !original?.attempted ||
+          original.outboundClaiming
+        )
+          throw controlError("activation_unconfirmed");
+        const checkKnown = () => {
+          if (
+            !original.outboundAdmission &&
+            (original.decided || performance.now() >= original.deadline)
+          )
+            throw controlError("activation_unconfirmed", "outcome_unknown");
+        };
+        checkKnown();
+        original.outboundClaiming = true;
+        try {
+          managedCurrent(route, original.sourceCheck);
+          checkKnown();
+          if (!original.outboundSource) {
+            original.outboundSource = Object.freeze(Object.create(null));
+            outboundSources.set(original.outboundSource, original);
+          }
+          return original.outboundSource;
+        } finally {
+          original.outboundClaiming = false;
+        }
+      },
+      read(source) {
+        const original = outboundSources.get(source);
+        if (!original) throw controlError("activation_unconfirmed");
+        const { frame, outboundAdmission, decided } = original;
+        return Object.freeze({
+          bootId: frame.bootId,
+          attachmentId: frame.attachmentId,
+          activationId: frame.activationId,
+          binding: original.r.claim.binding,
+          sourceKey: frame.input.sourceKey,
+          state: outboundAdmission
+            ? "admitted"
+            : decided || performance.now() >= original.deadline
+              ? "outcome_unknown"
+              : "pending",
+          admission: outboundAdmission ?? null,
+        });
+      },
+    }),
+  );
   function request(frame, digest, guard, startedAt = performance.now()) {
     validateAuthorityFrame(frame);
     if (
