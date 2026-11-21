@@ -10,6 +10,7 @@ import {
 import { claimManagedAuthorityInteractiveProfile } from "./managed-authority-relay.mjs";
 import { retainOwnerForCompletion } from "./plugin-owner.mjs";
 import { validControlId } from "./context-protocol.mjs";
+import { assertCodexWireContract } from "./codex-wire-contract.mjs";
 const NativePromise = Promise,
   apply = Reflect.apply,
   then = Promise.prototype.then;
@@ -93,19 +94,48 @@ export function snapshotManagedInteractiveStartupInputs(input) {
   return startup;
 }
 // Pure exact-match data check only, not a worker entry or live authorization.
-export function assertManagedInteractiveAccountSelection(input) {
+export function assertManagedInteractiveAccountSelection(input, selection) {
   if (!pilotShape(input, ["predicate", "account"])) throw failure();
-  const p = predicate(input.predicate),
-    snapshot = copyPilotData(input.account, "AUTH_SOURCE_UNAVAILABLE"),
-    a = snapshot.account;
+  let wire;
+  try {
+    wire = assertCodexWireContract(selection);
+  } catch {
+    throw failure();
+  }
+  const source = copyPilotData(input.predicate, "AUTH_SOURCE_UNAVAILABLE");
+  const compareUserId =
+    wire.providerVersion === "0.170.0" &&
+    pilotShape(source, ["email", "planType", "workspaceName", "userIdSha256"]);
+  const { userIdSha256, ...base } = source ?? {};
   if (
-    !pilotShape(snapshot, ["requiresOpenaiAuth", "account"]) ||
+    compareUserId &&
+    (typeof userIdSha256 !== "string" || !/^[a-f0-9]{64}$/.test(userIdSha256))
+  )
+    throw failure();
+  const p = predicate(compareUserId ? base : source),
+    snapshot = copyPilotData(input.account, "AUTH_SOURCE_UNAVAILABLE");
+  const hasUserId = snapshot != null && Object.hasOwn(snapshot, "userId");
+  if (
+    hasUserId &&
+    (wire.providerVersion !== "0.170.0" ||
+      !(snapshot.userId === null || pilotId(snapshot.userId, 512)))
+  )
+    throw failure();
+  const accountFields = ["requiresOpenaiAuth", "account"];
+  if (hasUserId) accountFields.push("userId");
+  if (!pilotShape(snapshot, accountFields)) throw failure();
+  const a = snapshot.account;
+  if (
     snapshot.requiresOpenaiAuth !== true ||
     !pilotShape(a, ["type", "email", "planType", "workspaceName"]) ||
     a.type !== "chatgpt" ||
     ["email", "planType", "workspaceName"].some(
       (k) => !Object.hasOwn(a, k) || a[k] !== p[k],
-    )
+    ) ||
+    (compareUserId &&
+      (!pilotId(snapshot.userId, 512) ||
+        createHash("sha256").update(snapshot.userId).digest("hex") !==
+          userIdSha256))
   )
     throw failure();
 }

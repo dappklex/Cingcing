@@ -11,6 +11,8 @@ import {
 } from "./managed-outbound-protocol.mjs";
 
 import { claimContextInteractiveProvider } from "./context-control.mjs";
+import { assertCodexWireContract } from "./codex-wire-contract.mjs";
+const defaultCapabilityVersion = assertCodexWireContract().capabilityVersion;
 const pilotControllers = new WeakMap();
 const outboundControllers = new WeakMap();
 const canonicalAdmin = ConversationStore.prototype.managedExecutorState;
@@ -689,7 +691,7 @@ export function createManagedConversationExecutor(options) {
           ledger.createSession(d.scope, {
             provider: "codex",
             providerSessionId: s.threadId,
-            capabilityVersion: "codex-0.167.0-context-v1",
+            capabilityVersion: defaultCapabilityVersion,
             contractVersion: config.contractVersion,
             creationReceiptId: id(idFactory()),
             origin: "new-owned",
