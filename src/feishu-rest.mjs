@@ -2,6 +2,7 @@ import * as defaultSdk from "@larksuiteoapi/node-sdk";
 import { randomUUID } from "node:crypto";
 import { types } from "node:util";
 import { formatChatText } from "./message-format.mjs";
+import { observeFeishuEgressHttp } from "./feishu-egress-diagnostics.mjs";
 
 // Shared REST implementation. Only trusted construction may inject admission.
 const quiet = { trace() {}, debug() {}, info() {}, warn() {}, error() {} };
@@ -368,7 +369,10 @@ export class FeishuRestClient {
       appType: sdk.AppType?.SelfBuild,
       logger: quiet,
     };
-    this.client = new sdk.Client(this.options);
+    const httpInstance = observeFeishuEgressHttp(sdk.defaultHttpInstance);
+    this.client = new sdk.Client(
+      httpInstance ? { ...this.options, httpInstance } : this.options,
+    );
   }
   async #sdkCall(operation, path, methodName, payload) {
     let receiver, method, data;
