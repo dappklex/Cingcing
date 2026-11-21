@@ -75,8 +75,10 @@ async function setup(
     withholdAuthAck = false,
     executableDigest,
     mode = "worker-normal",
+    pilotChatType = "group",
     historyFixture = false,
     sdkReply,
+    onIngressResult,
     onOutboundReady,
     onOutboundReply,
     retainedFailureFixture = false,
@@ -102,6 +104,22 @@ async function setup(
   f.config.connectionFactory = (inputs) =>
     createIsolatedFeishuAdapter({
       ...inputs,
+      ...(onIngressResult
+        ? {
+            callbacks: {
+              ...inputs.callbacks,
+              onMessage(event) {
+                const original = inputs.callbacks.onMessage(event);
+                Promise.prototype.then.call(
+                  original,
+                  () => onIngressResult(event, "fulfilled"),
+                  () => onIngressResult(event, "rejected"),
+                );
+                return original;
+              },
+            },
+          }
+        : {}),
       sdk: {
         AppType: { SelfBuild: 0 },
         Client: class {
@@ -238,7 +256,7 @@ async function setup(
   const service = live.runtime.contextJournal.service;
   const scope = {
     projectId: "p",
-    channelId: "group:" + chatId,
+    channelId: (pilotChatType === "group" ? "group:" : "private:") + chatId,
     agentId: "owner",
   };
   await service.control("registerAgent", { projectId: "p", agentId: "owner" });
@@ -252,7 +270,7 @@ async function setup(
     projectId: "p",
     channelId: scope.channelId,
     mainAgentId: routerAgent,
-    kind: "group",
+    kind: pilotChatType === "group" ? "group" : "private",
   });
   const executable = await realpath(
     new URL("./fixtures/codex-interactive-app-server.mjs", import.meta.url),
@@ -282,7 +300,7 @@ async function setup(
     status: "approved",
     decisionRef: "synthetic-fixture-record",
     scope,
-    sourceAudience: { externalChatId: chatId, chatType: "group" },
+    sourceAudience: { externalChatId: chatId, chatType: pilotChatType },
     actorId: "FAKE-OWNER",
     endpoint: {
       endpointId: "fixture-endpoint",
@@ -305,7 +323,12 @@ async function setup(
     approvalId: approval.approvalId,
     authorizationVersion: 1,
   });
-  async function ingress(id, text, audience = { chatId, chatType: "group" }) {
+  async function ingress(
+    id,
+    text,
+    audience = { chatId, chatType: pilotChatType },
+    { waitForAck = true } = {},
+  ) {
     const observation = wsFrames.length;
     const eventId = "event-" + id;
     inputPort.postMessage({
@@ -326,7 +349,7 @@ async function setup(
         const seq = frames.find(
           (x) => x.type === "canonical-event" && x.payload.eventId === eventId,
         )?.seq;
-        return wsAcks.has(seq);
+        return seq !== undefined && (!waitForAck || wsAcks.has(seq));
       },
       "original isolated ingress acknowledgment",
     );
@@ -1237,10 +1260,34 @@ test(
   },
 );
 
-test("over-cap canonical ingress records input_limit with zero provider, canonical material or user-facing send", async (t) => {
-  const f = await setup(t, { historyFixture: true });
+const overLimitBody = "汉".repeat(45_000);
+function inputLimitSources(f, state = f.live.store.snapshot()) {
+  const activation = state.managedRuntimeRoutes.activations[0];
+  return activation.sources.map((source) => ({
+    ...source,
+    inputLimitNotice: state.managedInputLimitNotices?.find(
+      (notice) =>
+        notice.activationId === activation.activationId &&
+        notice.sourceKey === source.sourceKey,
+    ),
+  }));
+}
+
+test("over-cap canonical ingress sends one durable refusal to the original Feishu chat", async (t) => {
+  let beforeSend;
+  const f = await setup(t, {
+    historyFixture: true,
+    async sdkReply() {
+      beforeSend = inputLimitSources(
+        f,
+        JSON.parse(await readFile(f.live.store.file, "utf8")),
+      )[0];
+      return { code: 0, data: { message_id: "fixture-receipt-1" } };
+    },
+  });
   assert.equal((await f.start(f.options)).state, "enabled");
-  await f.ingress("overlong-current", "汉".repeat(45_000));
+  const body = overLimitBody;
+  await f.ingress("overlong-current", body);
   const [source] =
     f.live.store.snapshot().managedRuntimeRoutes.activations[0].sources;
   assert.equal(source.sourceKey, "overlong-current");
@@ -1253,9 +1300,353 @@ test("over-cap canonical ingress records input_limit with zero provider, canonic
   assert.deepEqual(ledger.dispatches, []);
   assert.deepEqual(ledger.deliveries, []);
   assert.deepEqual(ledger.turnWireBytes, []);
-  assert.equal(f.counts.sends, 0);
+  const [notice] = await eventually(
+    () => inputLimitSources(f),
+    (sources) => sources[0]?.inputLimitNotice?.state === "sent",
+    "durable mobile refusal",
+  );
+  assert.equal(notice.inputLimitNotice.externalMessageId, "fixture-receipt-1");
+  assert.equal(beforeSend.inputDigest, notice.inputDigest);
+  assert.equal(beforeSend.inputLimitNotice.id, notice.inputLimitNotice.id);
+  assert.equal(beforeSend.inputLimitNotice.state, "sending");
+  assert.equal(f.counts.sends, 1);
+  const [{ input }] = f.sdkCalls;
+  assert.deepEqual(input.params, { receive_id_type: "chat_id" });
+  assert.equal(input.data.receive_id, chatId);
+  assert.equal(input.data.uuid, notice.inputLimitNotice.id);
+  const { text } = JSON.parse(input.data.content);
+  assert.match(text, /未提交给 Agent/u);
+  assert.match(text, /原文仍在飞书/u);
+  assert.match(text, /缩短后重新发送/u);
+  assert(!JSON.stringify(f.live.store.snapshot()).includes(body));
+  await f.ingress("overlong-current", body);
+  assert.equal(f.counts.sends, 1);
+  assert.equal(f.counts.models, 0);
+  assert.deepEqual(
+    f.forkFrames.filter((frame) => frame.channel === MANAGED_OUTBOUND_CHANNEL),
+    [],
+  );
+  await f.handle.close();
+  const reopened = await f.restart();
+  await f.ingress("overlong-current", body);
+  assert.equal(f.counts.sends, 1);
+  assert.equal(f.counts.models, 0);
+  assert.deepEqual(inputLimitSources(f, reopened.store.snapshot()), [notice]);
+});
+
+test("input-limit feedback consumes the same two original source slots", async (t) => {
+  const f = await setup(t, { historyFixture: true });
+  assert.equal((await f.start(f.options)).state, "enabled");
+  for (const [index, key] of ["over-cap-one", "over-cap-two"].entries()) {
+    await f.ingress(key, overLimitBody);
+    await eventually(
+      () => inputLimitSources(f),
+      (rows) => rows[index]?.inputLimitNotice?.state === "sent",
+      "original feedback terminal",
+    );
+  }
+  await f.ingress("over-cap-three", overLimitBody);
+  const sources = inputLimitSources(f);
+  assert.deepEqual(
+    sources.map((row) => row.sourceKey),
+    ["over-cap-one", "over-cap-two"],
+  );
+  assert.equal(
+    f.live.store.snapshot().managedRuntimeRoutes.activations[0].code,
+    "capacity_exhausted",
+  );
+  assert.equal(f.counts.sends, 2);
   assert.equal(f.counts.models, 0);
 });
+
+test("input-limit refusal uses the original p2p chat rather than the owner's open ID", async (t) => {
+  const f = await setup(t, { pilotChatType: "p2p" });
+  assert.equal((await f.start(f.options)).state, "enabled");
+  await f.ingress("over-private", overLimitBody);
+  await eventually(
+    () => inputLimitSources(f),
+    (rows) => rows[0]?.inputLimitNotice?.state === "sent",
+    "original private refusal receipt",
+  );
+  assert.equal(f.counts.sends, 1);
+  assert.equal(f.sdkCalls[0].input.params.receive_id_type, "chat_id");
+  assert.equal(f.sdkCalls[0].input.data.receive_id, chatId);
+  assert.equal(f.counts.models, 0);
+});
+
+test("a late original refusal receipt settles the same notice after public timeout and close", async (t) => {
+  const reply = deferred();
+  t.after(() =>
+    reply.resolve({ code: 0, data: { message_id: "fixture-cleanup" } }),
+  );
+  const f = await setup(t, { sdkReply: () => reply.promise });
+  assert.equal((await f.start(f.options)).state, "enabled");
+  const set = globalThis.setTimeout;
+  const pause = t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) =>
+    set(fn, ms === 20000 ? 100 : ms, ...args),
+  );
+  try {
+    await f.ingress("over-timeout", overLimitBody);
+    await f.ingress("over-timeout", overLimitBody);
+    const [unknown] = await eventually(
+      () => inputLimitSources(f),
+      (rows) => rows[0]?.inputLimitNotice?.state === "uncertain",
+      "public send timed out while native work still owned",
+    );
+    assert.equal(f.counts.sends, 1);
+    assert.equal(unknown.inputLimitNotice.externalMessageId, null);
+    let finished = false;
+    const closing = f.handle.close().then(() => {
+      finished = true;
+    });
+    await f.physicalClose.promise;
+    assert.equal(finished, false);
+    reply.resolve({ code: 0, data: { message_id: "actual-late-refusal" } });
+    await closing;
+    const [final] = inputLimitSources(f);
+    assert.deepEqual(final.inputLimitNotice, {
+      ...unknown.inputLimitNotice,
+      state: "sent",
+      externalMessageId: "actual-late-refusal",
+    });
+    assert.equal(f.counts.sends, 1);
+  } finally {
+    pause.mock.restore();
+    reply.resolve({ code: 0, data: { message_id: "fixture-cleanup" } });
+  }
+});
+
+test("input-limit missing receipt stays uncertain across real restart without retry", async (t) => {
+  const f = await setup(t, { sdkReply: async () => ({ code: 0, data: {} }) });
+  assert.equal((await f.start(f.options)).state, "enabled");
+  await f.ingress("over-missing-receipt", overLimitBody);
+  const [unknown] = await eventually(
+    () => inputLimitSources(f),
+    (rows) => rows[0]?.inputLimitNotice?.state === "uncertain",
+    "transport without an original receipt",
+  );
+  assert.equal(unknown.inputLimitNotice.externalMessageId, null);
+  await f.handle.close();
+  const restarted = await f.restart();
+  await f.ingress("over-missing-receipt", overLimitBody);
+  assert.deepEqual(inputLimitSources(f, restarted.store.snapshot()), [unknown]);
+  assert.equal(f.counts.sends, 1);
+  assert.equal(f.counts.models, 0);
+});
+
+for (const action of [
+  "close reentry",
+  "A2 retirement",
+  "credential epoch rotation",
+]) {
+  test(
+    "original input-limit refusal is fenced by " +
+      action +
+      " during SDK lookup",
+    async (t) => {
+      const f = await setup(t);
+      assert.equal((await f.start(f.options)).state, "enabled");
+      const message = f.clients[0].im.message;
+      const create = message.create;
+      const touched = deferred();
+      let effect;
+      Object.defineProperty(message, "create", {
+        get() {
+          if (!effect) {
+            if (action === "close reentry") effect = f.handle.close();
+            if (action === "A2 retirement")
+              effect = f.original.relay.retire({
+                attachment: f.original.attachment,
+                reason: "closed",
+              });
+            if (action === "credential epoch rotation")
+              effect = f.live.runtime.secrets.set("app:p", "FAKE-APP-SECRET");
+            touched.resolve();
+          }
+          return create;
+        },
+      });
+      await f.ingress("over-guard", overLimitBody);
+      await touched.promise;
+      await effect;
+      await eventually(
+        () => inputLimitSources(f),
+        (rows) => rows[0]?.inputLimitNotice?.state === "not_sent",
+        "exact predispatch refusal",
+      );
+      assert.equal(f.counts.sends, 0);
+      assert.equal(f.counts.models, 0);
+    },
+  );
+}
+
+test("the same input-limit source with different original text cannot create a second refusal", async (t) => {
+  const different = overLimitBody + "異";
+  const rejected = deferred();
+  const f = await setup(t, {
+    onIngressResult(event, result) {
+      if (event.text === different) rejected.resolve(result);
+    },
+  });
+  assert.equal((await f.start(f.options)).state, "enabled");
+  await f.ingress("over-conflict", overLimitBody);
+  const [original] = await eventually(
+    () => inputLimitSources(f),
+    (rows) => rows[0]?.inputLimitNotice?.state === "sent",
+    "first refusal",
+  );
+  await f.ingress("over-conflict", different, undefined, {
+    waitForAck: false,
+  });
+  await eventually(
+    () => rejected.promise,
+    (result) => result === "rejected",
+    "exact conflicting original callback refusal",
+  );
+  assert.deepEqual(inputLimitSources(f), [original]);
+  assert.equal(f.counts.sends, 1);
+});
+
+test("original refusal is fenced by committed Runtime attempt ABA during credential admission", async (t) => {
+  const f = await setup(t);
+  assert.equal((await f.start(f.options)).state, "enabled");
+  const message = f.clients[0].im.message;
+  const create = message.create;
+  let hold = false;
+  Object.defineProperty(message, "create", {
+    get() {
+      hold = true;
+      return create;
+    },
+  });
+  const path = join(f.domain.namespaceRoot, "credential-intents.json");
+  const entered = deferred(),
+    release = deferred();
+  const lstat = fsPromises.lstat;
+  const mock = t.mock.method(
+    fsPromises,
+    "lstat",
+    async (candidate, ...options) => {
+      if (hold && candidate === path) {
+        hold = false;
+        entered.resolve();
+        await release.promise;
+      }
+      return lstat(candidate, ...options);
+    },
+  );
+  try {
+    await f.ingress("over-attempt-aba", overLimitBody);
+    await entered.promise;
+    const previous =
+      f.live.store.snapshot().projects[0].componentHealth.transport.generation;
+    for (const generation of [previous + 1, previous])
+      await f.claimed.transact((draft) => {
+        draft.projects[0].componentHealth.transport.generation = generation;
+      });
+    release.resolve();
+    await eventually(
+      () => inputLimitSources(f),
+      (rows) => rows[0]?.inputLimitNotice?.state === "not_sent",
+      "original attempt denied after ABA",
+    );
+    assert.equal(f.counts.sends, 0);
+  } finally {
+    release.resolve();
+    mock.mock.restore();
+  }
+});
+
+const noticeFault = process.env.CINGCING_TEST_INPUT_LIMIT_WRITE;
+const noticeFaultCase = "isolated original input-limit publication fault";
+if (noticeFault) {
+  test(noticeFaultCase, { timeout: 10000 }, async (t) => {
+    assert(["queued", "sending", "sent"].includes(noticeFault));
+    const f = await setup(t, { retainedFailureFixture: true });
+    assert.equal((await f.start(f.options)).state, "enabled");
+    const triggered = deferred();
+    const rename = fsPromises.rename;
+    let faulted = false;
+    const mock = t.mock.method(
+      fsPromises,
+      "rename",
+      async (source, destination) => {
+        if (!faulted && destination === f.live.store.file) {
+          const draft = JSON.parse(await readFile(source, "utf8"));
+          const notice = draft.managedInputLimitNotices?.[0];
+          if (notice?.state === noticeFault) {
+            faulted = true;
+            if (noticeFault === "sending") await rename(source, destination);
+            triggered.resolve();
+            throw Error("controlled notice publication failure");
+          }
+        }
+        return rename(source, destination);
+      },
+    );
+    syncBuiltinESMExports();
+    try {
+      await f.ingress("over-publication-fault", overLimitBody, undefined, {
+        waitForAck: false,
+      });
+      await triggered.promise;
+      await assert.rejects(f.handle.close());
+      const disk = JSON.parse(await readFile(f.live.store.file, "utf8"));
+      const durable = disk.managedInputLimitNotices?.[0];
+      if (noticeFault === "queued") assert.equal(durable, undefined);
+      else assert.equal(durable.state, "sending");
+      assert.equal(f.counts.sends, noticeFault === "sent" ? 1 : 0);
+      assert.equal(f.counts.models, 0);
+      assert.deepEqual(
+        f.forkFrames.filter(
+          (frame) => frame.channel === MANAGED_OUTBOUND_CHANNEL,
+        ),
+        [],
+      );
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+      if (f.child.connected) {
+        const exited = once(f.child, "exit");
+        f.child.disconnect();
+        await exited;
+      }
+    }
+  });
+} else {
+  for (const phase of ["queued", "sending", "sent"]) {
+    test(
+      "original input-limit refusal retains evidence when " +
+        phase +
+        " publication fails",
+      { timeout: 16000 },
+      async (t) => {
+        const base = await fsPromises.mkdtemp(
+          join(tmpdir(), "input-limit-write-fault-"),
+        );
+        t.after(() => fsPromises.rm(base, { recursive: true, force: true }));
+        await promisify(childProcess.execFile)(
+          process.execPath,
+          [
+            "--test",
+            "--test-force-exit",
+            "--test-name-pattern=^" + noticeFaultCase + "$",
+            fileURLToPath(import.meta.url),
+          ],
+          {
+            timeout: 14000,
+            maxBuffer: 16384,
+            env: {
+              PATH: dirname(process.execPath) + ":/usr/bin:/bin",
+              TMPDIR: base,
+              CINGCING_TEST_INPUT_LIMIT_WRITE: phase,
+            },
+          },
+        );
+      },
+    );
+  }
+}
 
 test(
   "both Context close gates refuse an automatic held request and Main joins its exact late receipt",

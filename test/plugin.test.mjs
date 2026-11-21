@@ -61,6 +61,56 @@ test("plugin initializes persistent settings, exposes panel handlers, and never 
   assert.ok(
     !JSON.stringify(await handlers.get("snapshot")()).includes("appSecret"),
   );
+  const { createProject } = await import("../src/core.mjs");
+  const now = Date.now();
+  const project = createProject(
+    {
+      id: "synthetic-report-project",
+      name: "Report status fixture",
+      workspacePath: dir,
+      worktreeId: "fixture-worktree",
+      terminalHandle: "fixture-owner",
+      appId: "fixture-app",
+      ownerId: "fixture-open-id",
+      nextReportAt: now,
+    },
+    now,
+  );
+  await instance.store.transact((state) => {
+    state.projects.push(project);
+    state.deliveries.push({
+      id: "operator-report-wake",
+      projectId: project.id,
+      kind: "followup",
+      status: "uncertain",
+      reportDueAt: now,
+      reportOwnerId: project.ownerId,
+      reportBindingRevision: 0,
+      target: instance.runtime.pinTarget(project),
+      text: "fixture body absent from report fault metadata",
+    });
+  });
+  await instance.runtime.recover();
+  const snapshot = await handlers.get("snapshot")();
+  const fault = snapshot.projects.find((p) => p.id === project.id).reportFault;
+  assert.equal(fault.noticeStatus, "unavailable");
+  assert.equal(fault.status, "uncertain");
+  const acknowledge = handlers.get("acknowledge");
+  await assert.rejects(acknowledge({ id: fault.wakeId }));
+  assert.deepEqual(
+    await acknowledge({
+      id: fault.wakeId,
+      projectId: project.id,
+      reportFault: fault.acknowledgement,
+    }),
+    { ok: true },
+  );
+  assert.equal(
+    (await handlers.get("snapshot")()).projects.find((p) => p.id === project.id)
+      .reportFault,
+    undefined,
+  );
+  assert.equal(instance.store.snapshot().deliveries.at(-1).status, "uncertain");
 });
 
 test(

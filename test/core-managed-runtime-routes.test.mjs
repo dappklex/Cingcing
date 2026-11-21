@@ -450,3 +450,61 @@ test("route metadata persisted impossible pending source and object state refuse
     await assert.rejects(new Store(f.file).load(), invalid);
   }
 });
+
+test("input-limit notice is a bounded original source fact with a one-way attempt and receipt", async (t) => {
+  const f = await fixture(t);
+  await f.install();
+  await f.store.transact((s) =>
+    Object.assign(row(s), {
+      state: "enabled",
+      code: "enabled",
+      enrollmentId: "enrolled",
+    }),
+  );
+  const inputLimitNotice = {
+    id: "01abc234-1111-4222-8333-222222222222",
+    activationId: "activation-0",
+    sourceKey: "original-message-0",
+    inputDigest: "a".repeat(64),
+    state: "queued",
+    externalMessageId: null,
+  };
+  const rejected = source(0, { state: "blocked", code: "input_limit" });
+  await unchanged(f.store, (s) => {
+    row(s).sources.push(source());
+    s.managedInputLimitNotices = [inputLimitNotice];
+  });
+  await unchanged(f.store, (s) => {
+    row(s).sources.push(rejected);
+    s.managedInputLimitNotices = [{ ...inputLimitNotice, state: "sending" }];
+  });
+  await f.store.transact((s) => {
+    row(s).sources.push(rejected);
+    s.managedInputLimitNotices = [inputLimitNotice];
+  });
+  await unchanged(f.store, (s) => {
+    delete s.managedInputLimitNotices;
+  });
+  const notice = (s) => s.managedInputLimitNotices[0];
+  await f.store.transact((s) => {
+    notice(s).state = "sending";
+  });
+  await f.store.transact((s) => {
+    notice(s).state = "uncertain";
+  });
+  await unchanged(f.store, (s) => {
+    notice(s).state = "sending";
+  });
+  await unchanged(f.store, (s) => {
+    notice(s).state = "sent";
+  });
+  await f.store.transact((s) =>
+    Object.assign(notice(s), {
+      state: "sent",
+      externalMessageId: "late-original-receipt",
+    }),
+  );
+  await unchanged(f.store, (s) => {
+    notice(s).externalMessageId = "different-receipt";
+  });
+});

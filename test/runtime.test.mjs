@@ -279,8 +279,304 @@ test("an unresolved report wakeup does not replay or accumulate after restart", 
   assert.deepEqual(scheduledFollowUps(store), [attempted]);
   assert.equal(runtime.project("p1").nextReportAt, nextReportAt);
   assert.equal(attempts, 1);
+  assert.equal(f.sent.length, 1);
+  assert.equal(reportNotices(store)[0].status, "sent");
+});
+const reportNotices = (store) =>
+  store
+    .snapshot()
+    .messages.filter((message) => message.kind === "report-fault-notice");
+
+async function failReportWake(f, status = "uncertain") {
+  await f.runtime.agentAction("p1", { action: "policy", reportMinutes: 30 });
+  f.runtime.orca.send = async () =>
+    status === "blocked"
+      ? { status, error: "synthetic private error" }
+      : Promise.reject(new Error("synthetic private error"));
+  f.advance(reportInterval);
+  await f.runtime.tick();
+  return scheduledFollowUps(f.store).at(-1);
+}
+
+test("report fault and operational notice commit together, with an offline metadata-only status", async (t) => {
+  const f = await fixture(t, { git: false });
+  const commits = [];
+  const unsubscribe = f.store.subscribeCommitted(() => {
+    const state = f.store.snapshot();
+    const wake = state.deliveries.find(
+      (d) => d.kind === "followup" && d.status === "blocked",
+    );
+    if (wake)
+      commits.push({
+        wake,
+        notices: state.messages.filter((m) => m.kind === "report-fault-notice"),
+      });
+  });
+  t.after(unsubscribe);
+  const wake = await failReportWake(f, "blocked");
+  assert.equal(commits[0].wake.reportFault.wakeId, wake.id);
+  assert.equal(commits[0].notices.length, 1);
+  assert.equal(commits[0].notices[0].status, "queued");
+  const [notice] = reportNotices(f.store);
+  assert.equal(notice.status, "sent");
+  assert.equal(notice.externalId, "om-1");
+  assert.equal(f.sent[0].receiveId, "ou_owner");
+  const { store } = await reopenReportRuntime(t, f);
+  const projected = panelSnapshot(store.snapshot()).projects[0].reportFault;
+  assert.equal(projected.wakeId, wake.id);
+  assert.equal(projected.noticeStatus, "sent");
+  assert.equal(projected.status, "blocked");
+  assert.doesNotMatch(
+    JSON.stringify(projected),
+    /synthetic private error|text|body/,
+  );
+});
+
+test("uncertain notice attempts stay uncertain and their original wake is not replayed", async (t) => {
+  const f = await fixture(t, { git: false });
+  let attempts = 0;
+  const connection = f.runtime.connections.get("p1");
+  connection.sendText = async () => {
+    attempts++;
+    throw new Error("synthetic timeout");
+  };
+  const wake = await failReportWake(f);
+  const [notice] = reportNotices(f.store);
+  assert.equal(notice.status, "uncertain");
+  const { store, runtime } = await reopenReportRuntime(t, f);
+  runtime.connections.set("p1", connection);
+  f.advance(reportInterval * 3);
+  await Promise.all([runtime.tick(), runtime.tick()]);
+  assert.deepEqual(reportNotices(store), [notice]);
+  assert.deepEqual(scheduledFollowUps(store), [wake]);
+  assert.equal(attempts, 1);
+  assert.equal(
+    panelSnapshot(store.snapshot()).projects[0].reportFault.noticeStatus,
+    "uncertain",
+  );
+});
+
+test("legacy marked wakes project on restart without inventing original app authority", async (t) => {
+  const f = await fixture(t, { git: false });
+  const now = f.runtime.clock();
+  await f.store.transact((state) => {
+    const project = state.projects[0];
+    project.nextReportAt = now;
+    state.deliveries.push({
+      id: "legacy-wake",
+      projectId: project.id,
+      kind: "followup",
+      status: "uncertain",
+      reportDueAt: now,
+      reportBindingRevision: project.bindingRevision ?? 0,
+      reportOwnerId: project.ownerId,
+      target: f.runtime.pinTarget(project),
+      text: "old private input",
+    });
+  });
+  const { store } = await reopenReportRuntime(t, f);
+  const { reportFault } = panelSnapshot(store.snapshot()).projects[0];
+  assert.equal(reportFault.wakeId, "legacy-wake");
+  assert.equal(reportFault.noticeStatus, "unavailable");
+  assert.equal(reportFault.acknowledgement.appId, null);
+  assert.equal(reportNotices(store).length, 0);
+});
+
+test("a report notice without a Feishu receipt stays uncertain", async (t) => {
+  const f = await fixture(t, { git: false });
+  f.runtime.connections.get("p1").sendText = async () => ({});
+  await failReportWake(f);
+  assert.equal(reportNotices(f.store)[0].status, "uncertain");
+  assert.equal(
+    panelSnapshot(f.store.snapshot()).projects[0].reportFault.noticeStatus,
+    "uncertain",
+  );
+});
+
+test("exact report fault acknowledgement preserves unknown evidence and allows only a newer cadence slot", async (t) => {
+  const f = await fixture(t, { git: false });
+  const wake = await failReportWake(f);
+  const fault = panelSnapshot(f.store.snapshot()).projects[0].reportFault;
+  const input = {
+    id: wake.id,
+    projectId: "p1",
+    reportFault: fault.acknowledgement,
+  };
+  await assert.rejects(f.runtime.acknowledgeDelivery({ id: wake.id }));
+  await assert.rejects(
+    f.runtime.acknowledgeDelivery({ ...input, projectId: "other" }),
+  );
+  await assert.rejects(
+    f.runtime.acknowledgeDelivery({
+      ...input,
+      reportFault: { ...input.reportFault, dueAt: wake.reportDueAt + 1 },
+    }),
+  );
+  await assert.rejects(
+    f.runtime.acknowledgeDelivery({
+      ...input,
+      reportFault: {
+        ...input.reportFault,
+        target: {
+          ...input.reportFault.target,
+          terminalHandle: "wrong-target",
+        },
+      },
+    }),
+  );
+  await f.runtime.acknowledgeDelivery(input);
+  const [acknowledged] = scheduledFollowUps(f.store);
+  assert.equal(acknowledged.status, "uncertain");
+  assert.equal(acknowledged.reportDueAt, wake.reportDueAt);
+  assert.equal(f.runtime.project("p1").nextReportAt, wake.reportDueAt);
+  await assert.rejects(
+    f.store.transact((state) => {
+      state.deliveries.find((d) => d.id === wake.id).error =
+        "rewritten evidence";
+    }),
+    /Original report fault evidence changed/,
+  );
+  await f.runtime.tick();
+  assert.equal(scheduledFollowUps(f.store).length, 1);
+  f.advance(reportInterval * 3 + 1000);
+  await Promise.all([f.runtime.tick(), f.runtime.tick()]);
+  const [original, next] = scheduledFollowUps(f.store);
+  assert.deepEqual(original, acknowledged);
+  assert.equal(next.reportDueAt, wake.reportDueAt + reportInterval * 3);
+  assert.equal(next.status, "uncertain");
+  assert.equal(scheduledFollowUps(f.store).length, 2);
+  await assert.rejects(f.runtime.acknowledgeDelivery(input));
+  assert.equal(
+    panelSnapshot(f.store.snapshot()).projects[0].reportFault.wakeId,
+    next.id,
+  );
+});
+
+test("acknowledging a fault leaves its notice untouched until the queue retires it offline", async (t) => {
+  const f = await fixture(t, { git: false });
+  f.runtime.connections.delete("p1");
+  const wake = await failReportWake(f);
+  const [queued] = reportNotices(f.store);
+  assert.equal(queued.status, "queued");
+  const { reportFault } = panelSnapshot(f.store.snapshot()).projects[0];
+  await f.runtime.acknowledgeDelivery({
+    id: wake.id, projectId: "p1", reportFault: reportFault.acknowledgement,
+  });
+  assert.deepEqual(reportNotices(f.store), [queued]);
+  await f.runtime.flush();
+  assert.equal(reportNotices(f.store)[0].status, "cancelled");
+  assert.equal(panelSnapshot(f.store.snapshot()).panel.counts.queuedItems, 0);
+  assert.equal(scheduledFollowUps(f.store)[0].status, "uncertain");
   assert.equal(f.sent.length, 0);
 });
+
+test("queued report notices recheck revocation, binding ABA and replacement target after the send claim", async (t) => {
+  for (const change of [
+    (project) => {
+      project.status = "paused";
+    },
+    (project) => {
+      project.bindingRevision = (project.bindingRevision ?? 0) + 2;
+    },
+    (project) => {
+      project.terminalHandle = "replacement";
+    },
+  ]) {
+    await t.test("original target no longer current", async (t) => {
+      const f = await fixture(t, { git: false });
+      f.runtime.connections.delete("p1");
+      await failReportWake(f);
+      const { reportFault } = panelSnapshot(f.store.snapshot()).projects[0];
+      assert.equal(reportNotices(f.store)[0]?.status, "queued");
+      const original = f.runtime.change.bind(f.runtime);
+      let revoked = false;
+      f.runtime.change = async (fn) => {
+        const result = await original(fn);
+        if (!revoked && reportNotices(f.store)[0].status === "sending") {
+          revoked = true;
+          await f.store.transact((draft) => change(draft.projects[0]));
+        }
+        return result;
+      };
+      f.runtime.connections.set("p1", f.runtime.connectionFactory());
+      await f.runtime.flush();
+      assert.equal(f.sent.length, 0);
+      assert.equal(reportNotices(f.store)[0].status, "cancelled");
+      await assert.rejects(
+        f.runtime.acknowledgeDelivery({
+          projectId: "p1",
+          id: reportFault.wakeId,
+          reportFault: reportFault.acknowledgement,
+        }),
+      );
+    });
+  }
+});
+
+test("report notice final clock reentry cannot send after Runtime close", async (t) => {
+  const f = await fixture(t, { git: false });
+  await f.store.transact((s) => {
+    s.settings = {
+      timezone: "UTC",
+      dndUntil: f.runtime.clock() + 2 * reportInterval,
+    };
+  });
+  const wake = await failReportWake(f);
+  assert.equal(reportNotices(f.store)[0].status, "queued");
+  await f.store.transact((s) => {
+    delete s.settings.dndUntil;
+  });
+
+  const connection = f.runtime.connections.get("p1");
+  const sendText = connection.sendText;
+  const clock = f.runtime.clock;
+  let armed = false;
+  let close;
+  Object.defineProperty(connection, "sendText", {
+    get() {
+      armed = true; // The notice has durably claimed sending.
+      return sendText;
+    },
+  });
+  f.runtime.clock = () => {
+    if (armed && !close) close = f.runtime.close();
+    return clock();
+  };
+  await f.runtime.flush();
+  assert.ok(close);
+  await close;
+  assert.equal(f.sent.length, 0);
+  assert.equal(reportNotices(f.store)[0].status, "cancelled");
+  assert.equal(reportNotices(f.store)[0].externalId, undefined);
+  assert.deepEqual(scheduledFollowUps(f.store), [wake]);
+});
+
+test("a rejected wake-fault transaction rolls back both fault and notice, then restart projects it", async (t) => {
+  const f = await fixture(t, { git: false });
+  const change = f.runtime.change.bind(f.runtime);
+  let rejected = false;
+  f.runtime.change = (fn) =>
+    change((s) => {
+      const result = fn(s);
+      if (s.deliveries.some((d) => d.reportFault)) {
+        rejected = true;
+        throw new Error("synthetic transaction refusal");
+      }
+      return result;
+    });
+  await assert.rejects(failReportWake(f), /synthetic transaction refusal/);
+  assert.equal(rejected, true);
+  assert.equal(scheduledFollowUps(f.store)[0].status, "sending");
+  assert.equal(reportNotices(f.store).length, 0);
+  const { store } = await reopenReportRuntime(t, f);
+  assert.equal(scheduledFollowUps(store)[0].status, "uncertain");
+  assert.equal(reportNotices(store).length, 1);
+  assert.equal(
+    panelSnapshot(store.snapshot()).projects[0].reportFault.status,
+    "uncertain",
+  );
+});
+
 test("a queued report wakeup from an old binding never submits to the replacement owner", async (t) => {
   const f = await fixture(t, { git: false });
   const { nextReportAt } = await f.runtime.agentAction("p1", {
@@ -2600,6 +2896,64 @@ test("clear fences later inbound messages and removes historical context from fo
   assert.ok(!f.prompts.at(-1).text.includes("OLD_CONTEXT_MARKER"));
 });
 
+test("accepted owner reset persists its receipt and native fence beside an unknown report fault", async (t) => {
+  const f = await fixture(t, { git: false });
+  const project = f.runtime.project("p1");
+  const anchor = {
+    version: 1,
+    worktreeId: project.worktreeId,
+    workspacePath: project.workspacePath,
+    harness: project.harness,
+    providerId: "provider-before-reset",
+    providerKey: "session_id",
+    transcriptPath: join(f.dir, "fixture-transcript.jsonl"),
+  };
+  await f.store.transact((s) => {
+    s.projects[0].nativeSessions = {
+      owner: { anchor, terminalHandle: project.terminalHandle },
+    };
+  });
+  await f.runtime.incoming("p1", chatEvent("before-reset", "original message"));
+  const wake = await failReportWake(f);
+  const notices = reportNotices(f.store);
+  assert.equal(wake.status, "uncertain");
+  assert.ok(wake.reportFault);
+
+  const commands = [];
+  f.runtime.orca.command = async (target, text) => {
+    commands.push([target.terminalHandle, text]);
+    return { status: "input_accepted" };
+  };
+  assert.deepEqual(
+    await f.runtime.incoming("p1", chatEvent("reset-with-fault", "/clear")),
+    { status: "received" },
+  );
+  assert.deepEqual(commands, [[project.terminalHandle, "/clear"]]);
+
+  const store = new Store(f.store.file);
+  await store.load();
+  const saved = store.snapshot();
+  const reset = saved.deliveries.find(
+    (d) => d.source?.messageId === "reset-with-fault",
+  );
+  assert.equal(reset.status, "input_accepted");
+  assert.deepEqual(saved.projects[0].resetTargets.owner, {
+    at: f.runtime.clock(),
+    deliveryId: reset.id,
+  });
+  assert.deepEqual(saved.projects[0].nativeResetFences.owner, {
+    previousAnchor: anchor,
+  });
+  assert.equal(saved.projects[0].nativeSessions.owner, undefined);
+  assert.equal(
+    saved.deliveries.find((d) => d.source?.messageId === "before-reset")
+      .contextReset,
+    true,
+  );
+  assert.deepEqual(saved.deliveries.find((d) => d.id === wake.id), wake);
+  assert.deepEqual(reportNotices(store), notices);
+});
+
 test("child clear closes only that target native cards and native answer records target", async (t) => {
   const f = await fixture(t);
   await setChild(f);
@@ -4094,6 +4448,73 @@ test("verified terminal restoration retries only definitely unsubmitted anchored
   assert.equal(received.length, 1);
   assert.equal(received[0].p.terminalHandle, "term-restored");
   assert.match(received[0].text, /recover this original message/);
+});
+
+test("same-provider terminal recovery restores the original message beside a pinned report fault", async (t) => {
+  const f = await anchorFixture(t);
+  const original = f.runtime.project("p1");
+  f.runtime.orca.send = async () => ({
+    status: "blocked",
+    errorCode: "terminal_binding_missing",
+    error: "missing",
+  });
+  await f.runtime.agentAction("p1", { action: "policy", reportMinutes: 30 });
+  f.advance(reportInterval);
+  await f.runtime.tick();
+  const [fault] = scheduledFollowUps(f.store);
+  assert.equal(fault.status, "blocked");
+  assert.deepEqual(fault.sessionAnchor, f.anchor);
+  assert.equal(fault.errorCode, "terminal_binding_missing");
+  const acknowledgement = panelSnapshot(f.store.snapshot()).projects[0]
+    .reportFault.acknowledgement;
+  await f.runtime.incoming(
+    "p1",
+    chatEvent("ordinary-before-restore", "original business input"),
+  );
+  f.runtime.native.locate = async () => ({
+    terminalHandle: "restored-same-provider",
+    sessionAnchor: f.anchor,
+  });
+  assert.equal(await f.runtime.recoverNativeBinding(original), true);
+
+  const store = new Store(f.store.file);
+  await store.load();
+  const saved = store.snapshot();
+  assert.equal(saved.projects[0].terminalHandle, "restored-same-provider");
+  assert.equal(
+    saved.projects[0].nativeSessions.owner.terminalHandle,
+    "restored-same-provider",
+  );
+  assert.deepEqual(saved.projects[0].nativeSessions.owner.anchor, f.anchor);
+  assert.deepEqual(saved.deliveries.find((d) => d.id === fault.id), fault);
+  const ordinary = saved.deliveries.find(
+    (d) => d.source?.messageId === "ordinary-before-restore",
+  );
+  assert.equal(ordinary.status, "queued");
+  assert.equal(ordinary.target.terminalHandle, "restored-same-provider");
+  assert.equal(ordinary.restoredFrom, original.terminalHandle);
+  assert.equal(panelSnapshot(saved).projects[0].reportFault.acknowledgement, null);
+  await assert.rejects(
+    f.runtime.acknowledgeDelivery({
+      id: fault.id,
+      projectId: "p1",
+      reportFault: acknowledgement,
+    }),
+  );
+
+  const resumed = [];
+  f.runtime.orca.send = async (p, text) => {
+    resumed.push([p.terminalHandle, text]);
+    return { status: "input_accepted" };
+  };
+  await f.runtime.flush();
+  assert.equal(resumed.length, 1);
+  assert.equal(resumed[0][0], "restored-same-provider");
+  assert.match(resumed[0][1], /original business input/);
+  assert.deepEqual(
+    f.store.snapshot().deliveries.find((d) => d.id === fault.id),
+    fault,
+  );
 });
 
 test("missing or mismatched recovery proof cannot move a project binding", async (t) => {

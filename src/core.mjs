@@ -1,6 +1,6 @@
 import { mkdir, readFile, open, rename, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, normalize } from "node:path";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { types, isDeepStrictEqual } from "node:util";
 import { managedAuthorityChanges } from "./authority-tracker.mjs";
 const intrinsicThen = Promise.prototype.then;
@@ -181,6 +181,13 @@ const sourceTransitions = {
   blocked: ["blocked"],
   unknown: ["unknown", "admitted"], // A known late receipt, never new permission.
 };
+const inputLimitNoticeTransitions = {
+  queued: ["queued", "sending", "not_sent"],
+  sending: ["sending", "sent", "uncertain", "not_sent"],
+  uncertain: ["uncertain", "sent"],
+  not_sent: ["not_sent"],
+  sent: ["sent"],
+};
 // Deny-only canonical publication barrier. Metadata never grants managed I/O.
 // Existing records may receive their ORIGINAL late receipt; new legacy rows for
 // a fenced audience (or unattributable project-wide work) cannot publish.
@@ -235,7 +242,7 @@ function validateManagedRuntimeRoutes(state, before) {
   const present = Object.hasOwn(state, "managedRuntimeRoutes");
   const old = before?.managedRuntimeRoutes;
   if (!present) {
-    if (old !== undefined) routeInvalid();
+    if (old !== undefined || Object.hasOwn(state, "managedInputLimitNotices")) routeInvalid();
     return;
   }
   const metadata = state.managedRuntimeRoutes;
@@ -395,6 +402,88 @@ function validateManagedRuntimeRoutes(state, before) {
     }
   }
   if (Buffer.byteLength(JSON.stringify(metadata)) > 1048576) routeInvalid();
+  validateManagedInputLimitNotices(state, before);
+}
+// Keep the established route source schema intact across reader rollback. This
+// bounded metadata is inert in readers that predate mobile input-limit notices.
+function validateManagedInputLimitNotices(state, before) {
+  const prior = before?.managedInputLimitNotices;
+  if (!Object.hasOwn(state, "managedInputLimitNotices")) {
+    if (prior !== undefined) routeInvalid();
+    return;
+  }
+  const notices = state.managedInputLimitNotices;
+  if (
+    !Array.isArray(notices) ||
+    notices.length > 128 ||
+    (prior && notices.length < prior.length)
+  )
+    routeInvalid();
+  const ids = new Set(),
+    sources = new Set();
+  for (const [i, notice] of notices.entries()) {
+    if (
+      !routeShape(notice, [
+        "id",
+        "activationId",
+        "sourceKey",
+        "inputDigest",
+        "state",
+        "externalMessageId",
+      ]) ||
+      typeof notice.id !== "string" ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u.test(
+        notice.id,
+      ) ||
+      ids.has(notice.id) ||
+      typeof notice.state !== "string" ||
+      !Object.hasOwn(inputLimitNoticeTransitions, notice.state) ||
+      (notice.state === "sent"
+        ? !routeId(notice.externalMessageId, true)
+        : notice.externalMessageId !== null)
+    )
+      routeInvalid();
+    ids.add(notice.id);
+    const key = JSON.stringify([notice.activationId, notice.sourceKey]);
+    if (sources.has(key)) routeInvalid();
+    sources.add(key);
+    const activation = state.managedRuntimeRoutes.activations.find(
+      (a) => a.activationId === notice.activationId,
+    );
+    const source = activation?.sources.find(
+      (s) => s.sourceKey === notice.sourceKey,
+    );
+    if (
+      !source ||
+      source.route !== "managed" ||
+      source.state !== "blocked" ||
+      source.code !== "input_limit" ||
+      source.inputDigest !== notice.inputDigest
+    )
+      routeInvalid();
+    const oldNotice = prior?.[i];
+    if (oldNotice) {
+      if (
+        ["id", "activationId", "sourceKey", "inputDigest"].some(
+          (k) => oldNotice[k] !== notice[k],
+        ) ||
+        !inputLimitNoticeTransitions[oldNotice.state].includes(notice.state) ||
+        (oldNotice.state === "sent" &&
+          oldNotice.externalMessageId !== notice.externalMessageId)
+      )
+        routeInvalid();
+    } else if (before) {
+      const priorActivation = before.managedRuntimeRoutes?.activations.find(
+        (a) => a.activationId === notice.activationId,
+      );
+      if (
+        activation.state !== "enabled" ||
+        notice.state !== "queued" ||
+        priorActivation?.sources.some((s) => s.sourceKey === notice.sourceKey)
+      )
+        routeInvalid();
+    }
+  }
 }
 function blockProjects(candidate, ids) {
   if (!ids.length) return;
@@ -532,7 +621,117 @@ function createProject(input, now = Date.now()) {
     if (p[field] !== null) time(p[field]);
   return p;
 }
-function validate(state) {
+const reportTargetKeys = [
+  "id",
+  "label",
+  "workspacePath",
+  "worktreeId",
+  "terminalHandle",
+  "harness",
+];
+const reportFaultKeys = [
+  "wakeId",
+  "dueAt",
+  "ownerId",
+  "bindingRevision",
+  "target",
+  "appId",
+  "brand",
+];
+
+export function validReportFault(fault) {
+  return Boolean(
+    routeShape(fault, reportFaultKeys) &&
+      routeId(fault.wakeId) &&
+      Number.isFinite(fault.dueAt) &&
+      fault.dueAt >= 0 &&
+      routeId(fault.ownerId) &&
+      routeInteger(fault.bindingRevision, 0) &&
+      ((fault.appId === null && fault.brand === null) ||
+        (routeId(fault.appId) && ["feishu", "lark"].includes(fault.brand))) &&
+      routeShape(fault.target, reportTargetKeys) &&
+      fault.target.id === "owner" &&
+      ["codex", "claude"].includes(fault.target.harness) &&
+      ["label", "worktreeId", "terminalHandle"].every((key) =>
+        routeId(fault.target[key], true),
+      ) &&
+      typeof fault.target.workspacePath === "string" &&
+      fault.target.workspacePath.isWellFormed() &&
+      isAbsolute(fault.target.workspacePath) &&
+      !fault.target.workspacePath.includes("\0") &&
+      Buffer.byteLength(fault.target.workspacePath) <= 4096,
+  );
+}
+
+export function reportFaultMatchesProject(project, fault) {
+  return Boolean(
+    project?.status === "active" &&
+      project.ownerId === fault.ownerId &&
+      (project.bindingRevision ?? 0) === fault.bindingRevision &&
+      (fault.appId === null ||
+        (project.appId === fault.appId &&
+          (project.brand ?? "feishu") === fault.brand)) &&
+      ["workspacePath", "worktreeId", "terminalHandle", "harness"].every(
+        (key) => project[key] === fault.target[key],
+      ),
+  );
+}
+
+export function reportFaultNoticeId(projectId, wakeId) {
+  return (
+    "report-fault-" +
+    createHash("sha256")
+      .update(JSON.stringify([projectId, wakeId]))
+      .digest("hex")
+      .slice(0, 32)
+  );
+}
+
+function validateReportFaults(state, before) {
+  const prior = new Map(
+    (before?.deliveries ?? [])
+      .filter((delivery) => delivery?.reportFault)
+      .map((delivery) => [delivery.id, delivery]),
+  );
+  for (const delivery of state.deliveries) {
+    if (
+      !Object.hasOwn(delivery ?? {}, "reportFault") &&
+      !Object.hasOwn(delivery ?? {}, "reportFaultAcknowledgedAt")
+    )
+      continue;
+    const fault = delivery.reportFault;
+    if (
+      !validReportFault(fault) ||
+      delivery.kind !== "followup" ||
+      !["blocked", "uncertain"].includes(delivery.status) ||
+      fault.wakeId !== delivery.id ||
+      fault.dueAt !== delivery.reportDueAt ||
+      fault.ownerId !== delivery.reportOwnerId ||
+      fault.bindingRevision !== delivery.reportBindingRevision ||
+      fault.appId !== (delivery.reportAppId ?? null) ||
+      fault.brand !== (delivery.reportBrand ?? null) ||
+      !isDeepStrictEqual(fault.target, delivery.target)
+    )
+      throw new TypeError("Invalid report fault");
+    if (Object.hasOwn(delivery, "reportFaultAcknowledgedAt"))
+      time(delivery.reportFaultAcknowledgedAt);
+    const original = prior.get(delivery.id);
+    if (original) {
+      const { reportFaultAcknowledgedAt: previousAck, ...previousEvidence } =
+        original;
+      const { reportFaultAcknowledgedAt: nextAck, ...evidence } = delivery;
+      if (
+        !isDeepStrictEqual(previousEvidence, evidence) ||
+        (previousAck !== undefined && previousAck !== nextAck)
+      )
+        throw new TypeError("Original report fault evidence changed");
+      prior.delete(delivery.id);
+    }
+  }
+  if (prior.size) throw new TypeError("Original report fault evidence missing");
+}
+
+function validate(state, before) {
   validateFence(state);
   validateManagedRuntimeRoutes(state);
   if (state.version !== 1) throw new TypeError("Unsupported store version");
@@ -565,6 +764,7 @@ function validate(state) {
     }
   };
   check(state);
+  validateReportFaults(state, before);
 }
 class Store {
   #state = initial();
@@ -652,7 +852,7 @@ class Store {
         const draft = clone(this.#state);
         const result = await fn(draft);
         let candidate = sealedData(draft);
-        validate(candidate);
+        validate(candidate, this.#state);
         validateFence(candidate, this.#state);
         validateManagedRuntimeRoutes(candidate, this.#state);
         if (this.#beforeCommit) {
@@ -702,7 +902,7 @@ class Store {
           if (outcome.kind === "blocked")
             blockProjects(candidate, outcome.projectIds);
           candidate = sealedData(candidate);
-          validate(candidate);
+          validate(candidate, this.#state);
           validateFence(candidate, this.#state);
           validateManagedRuntimeRoutes(candidate, this.#state);
         }
