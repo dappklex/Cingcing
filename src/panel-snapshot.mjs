@@ -1,4 +1,5 @@
 import { onboardingView } from "./lifecycle.mjs";
+import { reportFaultMatchesProject, reportFaultNoticeId } from "./core.mjs";
 // The panel is a bounded display view. Store snapshots and CLI history remain complete.
 const MAX_BYTES = 750000;
 const keys = {
@@ -18,6 +19,7 @@ const keys = {
     "snoozedUntil",
     "createdAt",
     "nextCheckAt",
+    "nextReportAt",
     "lastContactAt",
     "lastUserAt",
     "connectionStatus",
@@ -62,6 +64,8 @@ const keys = {
     "updatedAt",
     "startedAt",
     "error",
+    "reportDueAt",
+    "reportFaultAcknowledgedAt",
   ],
   decisions: [
     "id",
@@ -154,6 +158,29 @@ export function panelSnapshot(state, now = Date.now()) {
   const full = Object.fromEntries(
     collections.map((key) => [key, state[key] ?? []]),
   );
+  const noticeStatuses = new Map(
+    full.messages
+      .filter((m) => m.kind === "report-fault-notice")
+      .map((m) => [m.id, m.status]),
+  );
+  const reportFaults = new Map();
+  for (const delivery of full.deliveries) {
+    const fault = delivery.reportFault;
+    if (
+      !fault ||
+      Object.hasOwn(delivery, "reportFaultAcknowledgedAt") ||
+      reportFaults.has(delivery.projectId)
+    )
+      continue;
+    reportFaults.set(delivery.projectId, {
+      fault,
+      status: delivery.status,
+      noticeStatus:
+        noticeStatuses.get(
+          reportFaultNoticeId(delivery.projectId, delivery.id),
+        ) ?? "unavailable",
+    });
+  }
   full.onboardings = full.onboardings.map((row) => ({
     ...row,
     ...onboardingView(row, state),
@@ -168,8 +195,10 @@ export function panelSnapshot(state, now = Date.now()) {
     (d) => d.status === "pending" && d.expiresAt > now,
   ).length;
   counts.queuedItems =
-    full.deliveries.filter((d) =>
-      ["queued", "blocked", "uncertain"].includes(d.status),
+    full.deliveries.filter(
+      (d) =>
+        d.reportFaultAcknowledgedAt === undefined &&
+        ["queued", "blocked", "uncertain"].includes(d.status),
     ).length +
     full.messages.filter(
       (m) => m.direction === "outbound" && m.status === "queued",
@@ -244,6 +273,19 @@ export function panelSnapshot(state, now = Date.now()) {
               ? { title: 512, context: 2048, recommendation: 1024 }
               : { name: 512, error: 2048 },
         );
+    if (project) {
+      const active = reportFaults.get(row.id);
+      if (active)
+        row.reportFault = {
+          wakeId: active.fault.wakeId,
+          dueAt: active.fault.dueAt,
+          status: active.status,
+          noticeStatus: active.noticeStatus,
+          acknowledgement: reportFaultMatchesProject(entry.row, active.fault)
+            ? structuredClone(active.fault)
+            : null,
+        };
+    }
     const bytes = Buffer.byteLength(JSON.stringify(row)) + 1;
     if (used + bytes > MAX_BYTES - 4096) return;
     used += bytes;
@@ -263,6 +305,7 @@ export function panelSnapshot(state, now = Date.now()) {
   ))
     add("onboardings", entry);
   for (const entry of newest(full.deliveries).filter(({ row }) =>
+    row.reportFaultAcknowledgedAt === undefined &&
     ["uncertain", "blocked", "queued", "sending"].includes(row.status),
   ))
     add("deliveries", entry);
