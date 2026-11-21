@@ -1111,6 +1111,37 @@ test("restart marks in-flight submissions uncertain instead of repeating them", 
   assert.equal(f.prompts.length, before);
 });
 
+test("card candidate is discarded when the mutation-time clock invalidates its source", async (t) => {
+  const { runtime, store } = await fixture(t, { git: false });
+  const decision = await runtime.agentAction("p1", {
+    action: "decide",
+    title: "Original decision",
+    context: "Synthetic context",
+    options: [{ id: "a", label: "A" }],
+    urgency: "urgent",
+  });
+  const original = store.snapshot();
+  const refusal = new Error("Synthetic authority change");
+  let called = false;
+  const now = runtime.clock();
+  runtime.clock = () => {
+    called = true;
+    return now;
+  };
+  await assert.rejects(runtime.card("p1", {
+    actorId: "ou_owner",
+    eventId: "clock-initiated-retirement",
+    messageId: original.decisions.at(-1).messageId,
+    value: { projectId: "p1", decisionId: decision.id, version: 1, choice: "a" },
+  }, {
+    check() {
+      if (called) throw refusal;
+    },
+  }), refusal);
+  assert.equal(called, true);
+  assert.deepEqual(store.snapshot(), original);
+});
+
 test("decision is delivered only once and stale card is rejected", async (t) => {
   const f = await fixture(t);
   const created = await f.runtime.agentAction("p1", {
