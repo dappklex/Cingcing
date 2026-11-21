@@ -1,6 +1,7 @@
 // Unmounted trusted metadata registry. No executable/config/auth/secret reads.
 import {types} from 'node:util';
 import {isAbsolute, normalize} from 'node:path';
+import {CODEX_170_PATH, CODEX_170_RELEASE} from './codex-170-release.mjs';
 const registries = new WeakMap();
 export const pilotFailure = code => Object.assign(new Error('Managed pilot unavailable'), {code});
 const fail = code => {throw pilotFailure(code);};
@@ -38,17 +39,27 @@ export function copyPilotData(input, code) {
 }
 const fields=['profileId','revision','provider','providerVersion','executableIdentity','modelId','contractVersion','contract','accountRef','authMethodId','costApprovalId'];
 export function createManagedPilotProfiles(options) {
+  return createProfiles(options, '0.167.0');
+}
+// Separate exact metadata registry for the unmounted same-account mechanism.
+export function createManagedCodex170PilotProfiles(options) {
+  return createProfiles(options, CODEX_170_RELEASE.providerVersion);
+}
+function createProfiles(options, version) {
   const code='PILOT_INVALID_PROFILE';
   if(!pilotShape(options,['records']))fail(code);
   const list=copyPilotData(options.records,code);
   if(!Array.isArray(list) || list.length>32)fail(code);
   const records=new Map();
   for(const p of list){
-    if(!pilotShape(p,fields) || !pilotId(p.profileId) || records.has(p.profileId) || !pilotRevision(p.revision) || p.provider!=='codex' || p.providerVersion!=='0.167.0' ||
+    if(!pilotShape(p,fields) || !pilotId(p.profileId) || records.has(p.profileId) || !pilotRevision(p.revision) || p.provider!=='codex' || p.providerVersion!==version ||
       !pilotShape(p.executableIdentity,['realpath','sha256']) || !pilotPath(p.executableIdentity.realpath) || !/^[0-9a-f]{64}$/.test(p.executableIdentity.sha256) ||
       !pilotId(p.modelId,200) || /(^|[-_:./])latest($|[-_:./])/i.test(p.modelId) || ['auto','default'].includes(p.modelId) ||
       !['contractVersion','accountRef','authMethodId','costApprovalId'].every(k=>pilotId(p[k])) ||
       typeof p.contract!=='string' || !p.contract.trim() || Buffer.byteLength(p.contract)>8192)fail(code);
+    if(version===CODEX_170_RELEASE.providerVersion &&
+      (p.modelId!==CODEX_170_RELEASE.modelId || p.executableIdentity.realpath!==CODEX_170_PATH ||
+        p.executableIdentity.sha256!==CODEX_170_RELEASE.nativeSha256 || p.authMethodId!=='codex-device-code-ephemeral-0.170-v1'))fail(code);
     records.set(p.profileId,p);
   }
   const registry=Object.freeze({get(profileId){return getManagedPilotProfile(registry,profileId);}});
