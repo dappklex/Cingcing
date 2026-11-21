@@ -44,7 +44,7 @@ export class FeishuConnection extends FeishuRestClient {
     clock = Date.now,
     ownRequest,
   }) {
-    super({ appId, appSecret, sdk, ownRequest });
+    super({ appId, appSecret, sdk, ownRequest, observeTextEgress: true });
     this.clock = clock;
     this.generation = 0;
     this.lifecycleStatus = "unknown";
