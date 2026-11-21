@@ -2869,7 +2869,7 @@ export function createAtomicPlugin(host, config, options = {}) {
         owner.beginDrain();
       }
       const callbackFns = Object.fromEntries(
-        ["onMessage", "onHealth", "onError"].map((name) => {
+        ["onMessage", "onHealth", "onError", "onCard", "onComment"].map((name) => {
           const d = Object.getOwnPropertyDescriptor(configured, name);
           if (
             !d ||
@@ -3226,6 +3226,29 @@ export function createAtomicPlugin(host, config, options = {}) {
                 { check: guard },
               ]);
             },
+            onCard: (event) => {
+              const chatId = event.chatId;
+              const reserved = () => {
+                const binding = managedAssembly?.pilot?.binding;
+                return (
+                  binding?.scope.projectId === identity.projectId &&
+                  binding.sourceAudience.externalChatId === chatId
+                );
+              };
+              const job = context.getStore();
+              if (!job?.pending) return Promise.reject(failure());
+              if (reserved()) return Promise.resolve();
+              const check = () => {
+                guard();
+                if (reserved()) throw failure();
+              };
+              // The earlier observe registered this callback job. Scope checks
+              // follow it into any nested REST and control calls.
+              job.dispatchCheck = check;
+              return apply(callbackFns.onCard, undefined, [event, { check }]);
+            },
+            onComment: (event) =>
+              apply(callbackFns.onComment, undefined, [event, { check: guard }]),
             onHealth: (health) =>
               apply(callbackFns.onHealth, undefined, [
                 health,

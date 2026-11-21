@@ -17,15 +17,20 @@ const workerSource = `
 import {parentPort,workerData} from 'node:worker_threads';
 import {runFeishuWsWorker} from '${new URL("../src/feishu-ws-worker.mjs", import.meta.url).href}';
 const gate=new Int32Array(workerData.gate), eventSeq=new Set();
-const wire={on:(...a)=>parentPort.on(...a),close:()=>parentPort.close(),postMessage(encoded){const frame=JSON.parse(encoded);if(frame.type==='canonical-event'){eventSeq.add(frame.seq);Atomics.add(gate,6,1);}parentPort.postMessage(encoded);}};
+const wire={on:(...a)=>parentPort.on(...a),close:()=>parentPort.close(),postMessage(encoded){const frame=JSON.parse(encoded);if(['canonical-event','card-event','comment-event'].includes(frame.type)){eventSeq.add(frame.seq);Atomics.add(gate,6,1);}parentPort.postMessage(encoded);}};
 parentPort.on('message',encoded=>{const f=JSON.parse(encoded);if(f.type==='start')Atomics.add(gate,5,1);if(f.type==='ack'&&eventSeq.delete(f.payload.seq))Atomics.add(gate,4,1);});
 const sdk={EventDispatcher:class{register(h){this.h=h;return this;}},Client:class{constructor(){throw Error('no worker business REST');}},WSClient:class{
 constructor(o){this.o=o;this.state='connecting';}
 getConnectionStatus(){return {state:this.state};}
 start({eventDispatcher}){let stopped=false,last=0,health=0,fault=0;
-const emit=()=>eventDispatcher.h['im.message.receive_v1'](structuredClone(workerData.raw));
+const emit=(n=1)=>{
+const event=workerData.controlEvents?.[n-1];
+if(!event)return eventDispatcher.h['im.message.receive_v1'](structuredClone(workerData.raw));
+const ack=eventDispatcher.h[event.type]?.(structuredClone(event.raw));
+Atomics.store(gate,12,JSON.stringify(ack)==='{}'?1:-1);
+};
 if(workerData.early)emit();this.state='connected';this.o.onReady();
-const loop=async()=>{while(!stopped){const n=Atomics.load(gate,0),h=Atomics.load(gate,15),f=Atomics.load(gate,14);if(n!==last){last=n;emit();}if(h!==health){health=h;this.o.onReconnected();}if(f!==fault){fault=f;this.o.onError();}if(!stopped)await Atomics.waitAsync(gate,0,last).value;}};
+const loop=async()=>{while(!stopped){const n=Atomics.load(gate,0),h=Atomics.load(gate,15),f=Atomics.load(gate,14);if(n!==last){last=n;emit(n);}if(h!==health){health=h;this.o.onReconnected();}if(f!==fault){fault=f;this.o.onError();}if(!stopped)await Atomics.waitAsync(gate,0,last).value;}};
 this.stop=()=>{stopped=true;Atomics.add(gate,0,1);Atomics.notify(gate,0);};void loop().catch(()=>{});}
 close(){this.stop?.();this.state='idle';}
 }};
@@ -191,6 +196,7 @@ export async function integrated(t, settings = {}) {
                   ? new SharedArrayBuffer(64)
                   : f.gate.buffer,
               early: settings.early ?? false,
+              controlEvents: settings.controlEvents,
               raw: {
                 event_id: "actual-main",
                 sender: {
@@ -1022,6 +1028,8 @@ process.exit(0);
         models = f.counts.models;
       for (const invoke of [
         () => configured.callbacks.onMessage({}),
+        () => configured.callbacks.onCard({ chatId: "stale" }),
+        () => configured.callbacks.onComment({}),
         () => configured.callbacks.onHealth({ status: "connected" }),
         () => configured.callbacks.onError({ code: "EVENT_ERROR" }),
         () => configured.use.observe(() => Promise.resolve()),
@@ -1508,4 +1516,473 @@ process.exit(0);
       assert.equal(f.acks(), 0);
     },
   );
+}
+
+const sdkCard = (overrides = {}) => ({
+  type: "card.action.trigger",
+  raw: {
+    event_id: "control-sdk-card",
+    operator: { open_id: "FAKE-OWNER" },
+    context: { open_chat_id: "FAKE-CHAT", open_message_id: "issued-card" },
+    action: {
+      value: {
+        projectId: "p",
+        decisionId: "original-decision",
+        version: 1,
+        choice: "a",
+      },
+    },
+    ...overrides,
+  },
+});
+const sdkComment = {
+  type: "drive.notice.comment_add_v1",
+  raw: {
+    event_id: "control-sdk-comment",
+    comment_id: "original-comment",
+    reply_id: "original-reply",
+    notice_meta: {
+      from_user_id: { open_id: "FAKE-OWNER" },
+      file_token: "original-document",
+      file_type: "docx",
+      is_mentioned: true,
+    },
+  },
+};
+const documentResponse = {
+  code: 0,
+  data: {
+    items: [{ comment_id: "original-comment", reply_list: { replies: [] } }],
+  },
+};
+function controlRest(client, _options, f) {
+  client.im.message.patch = (payload) => {
+    f.rest.push(["update", payload]);
+    return Promise.resolve({ code: 0 });
+  };
+  client.drive = {
+    fileComment: {
+      batchQuery(payload) {
+        f.rest.push(["comment-read", payload]);
+        return f.commentRead?.promise ?? Promise.resolve(documentResponse);
+      },
+    },
+    fileCommentReply: {
+      create(payload) {
+        f.rest.push(["comment-reply", payload]);
+        return Promise.resolve({ code: 0, data: { reply_id: "sent-reply" } });
+      },
+    },
+  };
+}
+async function seedControlCard(f, fields = {}) {
+  await f.seedStore.transact((s) => {
+    s.decisions.push({
+      id: "original-decision",
+      projectId: "p",
+      version: 1,
+      status: "pending",
+      title: "Original card",
+      context: "Synthetic context",
+      options: [{ id: "a", label: "A" }],
+      messageId: "issued-card",
+      chatId: "FAKE-CHAT",
+      chatType: "p2p",
+      createdAt: 1,
+      expiresAt: Date.now() + 60000,
+      ...fields,
+    });
+  });
+}
+
+if (!process.argv.includes("task5-child")) {
+  test(
+    "owned control ingress applies original card and replies to the original document alongside IM",
+    { timeout: 30000 },
+    async (t) => {
+      const f = await integrated(t, {
+        controlEvents: [
+          sdkCard({ operator: { open_id: "FOREIGN-ACTOR" } }),
+          sdkCard({
+            context: { open_chat_id: "FAKE-CHAT", open_message_id: "foreign-card" },
+          }),
+          sdkCard(),
+          sdkCard(),
+          sdkComment,
+        ],
+        restSetup: controlRest,
+      });
+      await seedControlCard(f);
+      const live = await f.launch();
+      assert.equal(
+        f.pairs[0].wsHost.getHealthSnapshot().capabilities.cardEvents,
+        true,
+      );
+      assert.equal(
+        f.pairs[0].wsHost.getHealthSnapshot().capabilities.commentEvents,
+        true,
+      );
+      for (let seq = 1; seq <= 5; seq++) {
+        f.emit();
+        await until(() => f.acks() === seq);
+        if (seq === 2) {
+          assert.equal(live.store.snapshot().decisions[0].status, "pending");
+          assert.equal(f.counts.models, 0);
+          assert.deepEqual(f.rest.map(([kind]) => kind), ["identity"]);
+        }
+      }
+      const s = live.store.snapshot();
+      const card = s.decisions.find((d) => d.id === "original-decision");
+      assert.equal(card.status, "resolved");
+      assert.equal(card.resolvedBy, "FAKE-OWNER");
+      assert.equal(card.choice, "a");
+      assert.ok(s.events.some((e) => e.id === "p:card:control-sdk-card"));
+      const doc = s.deliveries.find(
+        (d) => d.source?.source?.kind === "comment",
+      );
+      assert.equal(doc.source.chatId, undefined);
+      assert.equal(doc.source.source.replyId, "original-reply");
+      assert.equal(doc.status, "turn_started");
+      await live.runtime.agentAction("p", {
+        action: "reply-comment",
+        text: "synthetic document reply",
+        commentEventId: "control-sdk-comment",
+      });
+      assert.deepEqual(
+        f.rest.find(([kind]) => kind === "comment-reply")?.[1].path,
+        { file_token: "original-document", comment_id: "original-comment" },
+      );
+      f.emit();
+      await until(() => f.acks() === 6);
+      assert.equal(f.counts.models, 3);
+      assert.equal(f.workers.length, 1);
+    },
+  );
+
+  test(
+    "owned control ingress refuses a queued card draft after original authority revocation",
+    { timeout: 15000 },
+    async (t) => {
+      const f = await integrated(t, {
+        controlEvents: [sdkCard()],
+        restSetup: controlRest,
+      });
+      await seedControlCard(f);
+      const live = await f.launch();
+      assert.equal(
+        f.pairs[0].wsHost.getHealthSnapshot().capabilities.cardEvents,
+        true,
+      );
+      const prior = deferred(),
+        entered = deferred(),
+        queued = deferred();
+      f.controls.push(prior);
+      const replacing = live.store.transact(async (s) => {
+        entered.resolve();
+        await prior.promise;
+        s.projects[0].allowedChatIds.push("UNRELATED-ALLOWLIST-CHANGE");
+      });
+      await entered.promise;
+      const change = live.runtime.change;
+      live.runtime.change = function (fn) {
+        const result = Reflect.apply(change, this, [fn]);
+        queued.resolve();
+        return result;
+      };
+      f.emit();
+      await queued.promise;
+      prior.resolve();
+      await replacing;
+      await f.handle.close();
+      const state = live.store.snapshot();
+      assert.equal(state.decisions[0].status, "pending");
+      assert.equal(state.events.length, 0);
+      assert.deepEqual(
+        f.rest.map(([kind]) => kind),
+        ["identity"],
+      );
+      assert.equal(f.counts.models, 0);
+      assert.equal(f.acks(), 0);
+    },
+  );
+
+  test(
+    "owned control ingress retains entered doc read on close and refuses late continuation",
+    { timeout: 15000 },
+    async (t) => {
+      const f = await integrated(t, {
+        controlEvents: [sdkComment],
+        restSetup: controlRest,
+      });
+      const read = deferred();
+      f.controls.push(read);
+      f.commentRead = read;
+      const live = await f.launch();
+      assert.equal(
+        f.pairs[0].wsHost.getHealthSnapshot().capabilities.commentEvents,
+        true,
+      );
+      f.emit();
+      await until(() => f.rest.some(([kind]) => kind === "comment-read"));
+      let closed = false;
+      const closing = f.handle.close();
+      void closing.then(
+        () => {
+          closed = true;
+        },
+        () => {},
+      );
+      await until(() => f.workers[0].threadId === -1);
+      assert.equal(closed, false);
+      read.resolve(documentResponse);
+      await closing;
+      assert.equal(live.store.snapshot().deliveries.length, 1);
+      assert.deepEqual(
+        f.rest.map(([kind]) => kind),
+        ["identity", "comment-read"],
+      );
+      assert.equal(f.counts.models, 0);
+      assert.equal(f.acks(), 0);
+    },
+  );
+
+  test(
+    "owned control ingress after authority change cannot use held doc content as new input",
+    { timeout: 15000 },
+    async (t) => {
+      const callbackSettled = deferred();
+      const f = await integrated(t, {
+        controlEvents: [sdkComment],
+        restSetup: controlRest,
+        inspectFactory(_f, configured) {
+          const callback = configured.callbacks.onComment;
+          configured.callbacks.onComment = (...args) => {
+            const original = callback(...args);
+            void Promise.prototype.then.call(
+              original,
+              callbackSettled.resolve,
+              callbackSettled.resolve,
+            );
+            return original;
+          };
+        },
+      });
+      const read = deferred();
+      f.controls.push(read);
+      f.commentRead = read;
+      const live = await f.launch();
+      f.emit();
+      await until(() => f.rest.some(([kind]) => kind === "comment-read"));
+      await live.store.transact((s) => {
+        s.projects[0].allowedChatIds.push("UNRELATED-ALLOWLIST-CHANGE");
+      });
+      read.resolve(documentResponse);
+      await callbackSettled.promise;
+      assert.equal(live.store.snapshot().deliveries.length, 1);
+      assert.deepEqual(
+        f.rest.map(([kind]) => kind),
+        ["identity", "comment-read"],
+      );
+      assert.equal(f.counts.models, 0);
+      assert.equal(f.acks(), 0);
+    },
+  );
+
+  test(
+    "owned control ingress applies a target picker and current-generation confirmation",
+    { timeout: 15000 },
+    async (t) => {
+      const f = await integrated(t, {
+        controlEvents: [sdkCard()],
+        restSetup: controlRest,
+      });
+      const project = f.seedStore.snapshot().projects[0];
+      const target = {
+        id: "a",
+        label: "original owner",
+        terminalHandle: project.terminalHandle,
+        workspacePath: project.workspacePath,
+        worktreeId: project.worktreeId,
+        harness: project.harness,
+      };
+      await f.seedStore.transact((s) => {
+        s.projects[0].targets = [target];
+        s.projects[0].chatTargets["FAKE-CHAT"] = "owner";
+      });
+      await seedControlCard(f, { kind: "target-picker", targets: [target] });
+      const live = await f.launch({
+        orca: {
+          async workspaces() {
+            return [];
+          },
+          async targets() {
+            return [target];
+          },
+        },
+      });
+      f.emit();
+      await until(() => f.acks() === 1);
+      const state = live.store.snapshot();
+      assert.equal(state.projects[0].chatTargets["FAKE-CHAT"], "owner");
+      assert.equal(state.decisions[0].status, "resolved");
+      assert.equal(state.decisions[0].choice, target.id);
+      assert.equal(f.rest.filter(([kind]) => kind === "update").length, 1);
+      assert.equal(f.rest.filter(([kind]) => kind === "send").length, 1);
+    },
+  );
+
+  test(
+    "owned control ingress commits a changed picker binding and fences the old generation",
+    { timeout: 15000 },
+    async (t) => {
+      const f = await integrated(t, {
+        controlEvents: [sdkCard()],
+        restSetup: controlRest,
+      });
+      const project = f.seedStore.snapshot().projects[0];
+      const target = {
+        id: "a",
+        label: "different target",
+        terminalHandle: "FAKE-DIFFERENT-TARGET",
+        workspacePath: project.workspacePath,
+        worktreeId: project.worktreeId,
+        harness: project.harness,
+      };
+      await seedControlCard(f, { kind: "target-picker", targets: [target] });
+      const live = await f.launch({
+        orca: {
+          async workspaces() {
+            return [];
+          },
+          async targets() {
+            return [target];
+          },
+        },
+      });
+      f.emit();
+      await until(() => f.workers[0].threadId === -1);
+      const state = live.store.snapshot();
+      assert.equal(state.projects[0].chatTargets["FAKE-CHAT"], target.id);
+      assert.equal(state.decisions[0].status, "resolved");
+      assert.deepEqual(
+        f.rest.map(([kind]) => kind),
+        ["identity"],
+      );
+      assert.equal(f.acks(), 0);
+    },
+  );
+
+  for (const closeDuringSend of [false, true])
+    test(
+      `owned control ingress submits native form values once ${closeDuringSend ? "and keeps entered receipt on close" : "and refreshes the original card"}`,
+      { timeout: 15000 },
+      async (t) => {
+        const events = [
+          sdkCard({
+            action: {
+              value: {
+                projectId: "p",
+                decisionId: "original-decision",
+                version: 1,
+              },
+              form_value: { choice_0: "0", answer_1: "original free answer" },
+            },
+          }),
+        ];
+        const f = await integrated(t, {
+          controlEvents: events,
+          restSetup: controlRest,
+        });
+        const source = {
+          id: "native-occurrence",
+          callId: "native-call",
+          sourceRowId: "native-row",
+          questions: [
+            { title: "Choose", options: ["First", "Second"] },
+            { title: "Explain", options: [] },
+          ],
+        };
+        const project = f.seedStore.snapshot().projects[0];
+        const identity = "synthetic-native-identity";
+        await seedControlCard(f, {
+          questions: source.questions,
+          native: {
+            id: source.id,
+            callId: source.callId,
+            sourceRowId: source.sourceRowId,
+            identity,
+            binding: JSON.stringify([
+              "p",
+              project.workspacePath,
+              project.worktreeId,
+              project.terminalHandle,
+              project.harness,
+              project.bindingRevision ?? 0,
+              null,
+              null,
+            ]),
+          },
+        });
+        const original = deferred();
+        f.controls.push(original);
+        const calls = [];
+        const live = await f.launch({
+          native: {
+            async read() {
+              return {
+                identity,
+                complete: true,
+                pending: [source],
+                completions: [],
+              };
+            },
+          },
+          orca: {
+            async workspaces() {
+              return [];
+            },
+            send(target, text) {
+              calls.push([target.terminalHandle, text]);
+              return original.promise;
+            },
+          },
+        });
+        f.emit();
+        await until(() => calls.length === 1);
+        const closing = closeDuringSend ? f.handle.close() : null;
+        if (closing) {
+          let closed = false;
+          void closing.then(
+            () => {
+              closed = true;
+            },
+            () => {},
+          );
+          await until(() => f.workers[0].threadId === -1);
+          assert.equal(closed, false);
+        }
+        original.resolve({ status: "turn_started" });
+        if (closing) await closing;
+        else await until(() => f.acks() === 1);
+        const state = live.store.snapshot();
+        const nativeDelivery = state.deliveries.find(
+          (d) => d.kind === "native-answer",
+        );
+        assert.equal(nativeDelivery.status, "turn_started");
+        assert.equal(nativeDelivery.source.messageId, "issued-card");
+        assert.deepEqual(state.decisions[0].answers, [
+          "First",
+          "original free answer",
+        ]);
+        assert.equal(calls.length, 1);
+        assert.match(
+          calls[0][1],
+          /> Choose\n\nFirst\n\n> Explain\n\noriginal free answer/,
+        );
+        assert.equal(
+          f.rest.filter(([kind]) => kind === "update").length,
+          closing ? 0 : 1,
+        );
+      },
+    );
 }

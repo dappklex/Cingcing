@@ -129,6 +129,8 @@ async function fixture(t, extra = {}) {
   const {
     scenario = "held-event",
     onEvent = () => Promise.resolve(),
+    onCard,
+    onComment,
     onHealth = () => Promise.resolve(),
     onFault = () => Promise.resolve(),
     termination,
@@ -166,6 +168,8 @@ async function fixture(t, extra = {}) {
       event.resolve(e);
       return observe(onEvent, e);
     },
+    ...(onCard && { onCard: (e) => observe(onCard, e) }),
+    ...(onComment && { onComment: (e) => observe(onComment, e) }),
     onHealth(h) {
       return observe(onHealth, h);
     },
@@ -959,3 +963,120 @@ test("producer contract: fixture-owned mutable nonvoid cannot resolve to void", 
   assert.equal(thenCalls, 0);
   assert.equal(f.eventAckCount(), 0);
 });
+
+test("actual Worker acknowledges the card to SDK while parent holds shared event credit", async (t) => {
+  const held = deferred(),
+    events = [];
+  const f = await fixture(t, {
+    scenario: "control-parity",
+    startTimeoutMs: 6000,
+    callbackTimeoutMs: 4000,
+    onCard(e) {
+      events.push(["card", e]);
+      return held.promise;
+    },
+    onComment(e) {
+      events.push(["comment", e]);
+      return Promise.resolve();
+    },
+    onEvent(e) {
+      events.push(["message", e]);
+      return Promise.resolve();
+    },
+  });
+  try {
+    await f.start();
+    await until(() => Atomics.load(f.gate, 12) !== 0);
+    assert.equal(Atomics.load(f.gate, 12), 1);
+    await until(() => events.length > 0);
+    assert.deepEqual(events, [
+      [
+        "card",
+        {
+          eventId: "card-event-1",
+          actorId: "owner",
+          chatId: "card-chat",
+          messageId: "card-message",
+          value: { projectId: "project", decisionId: "decision", version: 3 },
+          formValue: { answer_0: "original multiline\nanswer", choice_1: "2" },
+        },
+      ],
+    ]);
+    assert.equal(Atomics.load(f.gate, 4), 0);
+    assert.equal(f.host.getHealthSnapshot().capabilities.cardEvents, true);
+    assert.equal(f.host.getHealthSnapshot().capabilities.commentEvents, true);
+  } finally {
+    held.resolve();
+  }
+  await until(() => Atomics.load(f.gate, 4) === 3);
+  assert.deepEqual(
+    events.map(([kind]) => kind),
+    ["card", "comment", "message"],
+  );
+  assert.deepEqual(events[1][1], {
+    eventId: "comment-event-1",
+    actorId: "owner",
+    fileToken: "doc-token",
+    fileType: "docx",
+    commentId: "comment-1",
+    replyId: "reply-1",
+    isMentioned: true,
+  });
+  assert.equal(events[2][1].messageId, "m");
+});
+
+test("actual Worker mixed controls cannot exceed the shared credit cap", async (t) => {
+  const held = deferred(),
+    calls = [];
+  const f = await fixture(t, {
+    scenario: "control-overload",
+    startTimeoutMs: 6000,
+    callbackTimeoutMs: 4000,
+    onCard() {
+      calls.push("card");
+      return held.promise;
+    },
+    onComment() {
+      calls.push("comment");
+      return Promise.resolve();
+    },
+    onEvent() {
+      calls.push("message");
+      return Promise.resolve();
+    },
+  });
+  try {
+    await f.start();
+    assert.equal((await f.fault).code, "overload");
+    assert.deepEqual(calls, ["card"]);
+    assert.equal(Atomics.load(f.gate, 4), 0);
+  } finally {
+    held.resolve();
+  }
+});
+
+for (const scenario of [
+  "control-foreign-generation",
+  "control-invalid-form",
+  "control-not-selected",
+])
+  test(`async host refuses ${scenario} before either control consumer`, async (t) => {
+    const calls = [];
+    const f = await fixture(t, {
+      scenario,
+      startTimeoutMs: 6000,
+      ...(scenario !== "control-not-selected" && {
+        onCard() {
+          calls.push("card");
+          return Promise.resolve();
+        },
+      }),
+      onComment() {
+        calls.push("comment");
+        return Promise.resolve();
+      },
+    });
+    await assert.rejects(f.start(), { code: "protocol_error" });
+    assert.deepEqual(calls, []);
+    assert.equal(Atomics.load(f.gate, 4), 0);
+  });

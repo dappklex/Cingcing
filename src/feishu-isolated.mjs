@@ -86,10 +86,10 @@ const portKeys = [
   "beforeStartPost",
 ];
 const callbackKeys = ["onMessage", "onHealth", "onError"];
-function capture(value, keys) {
-  record(value, keys);
+function capture(value, keys, optional = []) {
+  record(value, [...keys, ...optional], keys);
   const out = {};
-  for (const key of keys) {
+  for (const key of [...keys, ...optional.filter((k) => Object.hasOwn(value, k))]) {
     const fn = value[key];
     if (typeof fn !== "function" || types.isProxy(fn))
       throw failure("CAPABILITY_UNAVAILABLE");
@@ -229,7 +229,7 @@ export function createIsolatedFeishuAdapter(input) {
   const suppliedUse = input.use,
     use = capture(suppliedUse, portKeys),
     mainRequest = Object.getOwnPropertyDescriptor(suppliedUse, "request").value,
-    callbacks = capture(input.callbacks, callbackKeys);
+    callbacks = capture(input.callbacks, callbackKeys, ["onCard", "onComment"]);
   const reads = new AsyncLocalStorage(),
     managedRequests = new AsyncLocalStorage(),
     unknown = new Set(),
@@ -370,7 +370,7 @@ export function createIsolatedFeishuAdapter(input) {
       return d.promise;
     }
     try {
-      if (kind !== "message" && original === undefined) {
+      if (["health", "error"].includes(kind) && original === undefined) {
         d.resolve();
         return d.promise;
       }
@@ -485,6 +485,12 @@ export function createIsolatedFeishuAdapter(input) {
       check();
     },
     onEvent: (event) => callback("message", callbacks.onMessage, event),
+    ...(callbacks.onCard && {
+      onCard: (event) => callback("card", callbacks.onCard, event),
+    }),
+    ...(callbacks.onComment && {
+      onComment: (event) => callback("comment", callbacks.onComment, event),
+    }),
     onHealth: (snapshot) => {
       const h = healthSnapshot(snapshot);
       return callback("health", callbacks.onHealth, {
