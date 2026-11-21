@@ -11,12 +11,26 @@ import { createBridge } from "./server.mjs";
 import { Lifecycle } from "./lifecycle.mjs";
 import { NativeSessionAdapter } from "./native.mjs";
 import { panelSnapshot } from "./panel-snapshot.mjs";
-import { startContextProcess, claimContextAuthorityService,
-  claimContextManagedRouteService } from "./context-process.mjs";
-import { createManagedAuthorityRelayHook, createManagedAuthorityRelay,
-  claimManagedAuthorityAttachment, assertManagedAuthorityAttachmentStore } from "./managed-authority-relay.mjs";
+import {
+  startContextProcess,
+  claimContextAuthorityService,
+  claimContextInteractiveAuthService,
+  claimContextManagedRouteService,
+} from "./context-process.mjs";
+import {
+  createManagedAuthorityRelayHook,
+  createManagedAuthorityRelay,
+  claimManagedAuthorityAttachment,
+  claimManagedAuthorityInteractiveProfile,
+  assertManagedAuthorityAttachmentStore,
+} from "./managed-authority-relay.mjs";
+import {
+  claimManagedInteractiveAuthSource,
+  createManagedInteractiveAuthSource,
+} from "./managed-interactive-auth-source.mjs";
 import { createManagedPilotAuthority } from "./managed-pilot-authority.mjs";
 import { pilotShape, copyPilotData } from "./managed-pilot-profile.mjs";
+import { createManagedRuntimeRoute } from "./managed-runtime-route.mjs";
 import { ContextJournal } from "./context-journal.mjs";
 import { createAuthorityTracker } from "./authority-tracker.mjs";
 import { createInboxRecovery } from "./inbox-recovery.mjs";
@@ -98,6 +112,13 @@ function workerHealth(state, startup) {
 }
 
 const atomicManagedRuntimes = new WeakMap();
+// This checkpoint can open only the existing offline test provider. The
+// worker verifies these executable bytes before process creation.
+const managedFixtureExecutable = fileURLToPath(
+  new URL("../test/fixtures/codex-interactive-app-server.mjs", import.meta.url),
+);
+const managedFixtureDigest =
+  "38e07286112eef27efbd4880200ab34ef139f10eecaf78ef11438e0c9abdf91f";
 const mainStoreSnapshot = Store.prototype.snapshot,
   mainStoreTransact = Store.prototype.transact,
   mainStoreLoad = Store.prototype.load,
@@ -115,6 +136,14 @@ export function claimAtomicManagedComposition(input) {
   const record = atomicManagedRuntimes.get(input.runtime);
   if (!record) throw managedCompositionError();
   return record.claim(input.store, input.service);
+}
+// INTERNAL fixture composition. Keeps the four-method Main claim unchanged.
+export function startAtomicManagedFixturePilot(input) {
+  if (!pilotShape(input, ["runtime", "store", "service", "pilot"]))
+    throw managedCompositionError();
+  const record = atomicManagedRuntimes.get(input.runtime);
+  if (!record) throw managedCompositionError();
+  return record.startFixturePilot(input.store, input.service, input.pilot);
 }
 let active;
 export default async function activate(orca) {
@@ -1401,12 +1430,20 @@ export function createAtomicPlugin(host, config, options = {}) {
         claimContextAuthorityService(service.raw).isCurrent() !== true)
       throw managedCompositionError();
   }
+  function fenceManagedPilot(pilot) {
+    if (!pilot || pilot.fenced) return;
+    pilot.fenced = true;
+    pilot.active = false;
+    if (pilot.declarationAttempted) pilot.authFork.revoke(pilot.source);
+    else pilot.auth?.close();
+  }
   function stopManagedAssembly() {
     const a = managedAssembly;
     if (!a || a.stopping) return a?.stopping;
     const done = protectedPromise();
     a.stopping = done.promise; // Single-flight before any trusted callback.
     try {
+      fenceManagedPilot(a.pilot);
       // Fence already-issued A2 entries synchronously. Construction may still
       // be returning from a trusted callback; its retained barrier joins late
       // resources without resetting a failed shutdown or losing their refs.
@@ -1415,11 +1452,95 @@ export function createAtomicPlugin(host, config, options = {}) {
         await immediate;
         await a.construction.promise;
         await a.relay?.close();
+        // The original relay's close is the physical worker stop. An explicit
+        // route retirement would start a fresh Core write during write-gate drain.
+        await a.pilot?.settled.promise;
+        await a.pilot?.route?.drain();
         await a.approvals?.close();
       })();
       void apply(then, joining, [done.resolve, done.reject]);
     } catch (e) { done.reject(e); }
     return done.promise;
+  }
+  function startManagedFixturePilot(store, facade, input) {
+    const service = managedServiceFacades.get(facade);
+    if (store !== storeFacade || !service) throw managedCompositionError();
+    const exact = () => assertManagedCurrent(service);
+    if (!pilotShape(input, [
+      "relay",
+      "attachment",
+      "startupInputs",
+      "accountPredicate",
+      "onChallenge",
+    ]))
+      throw managedCompositionError();
+    const { relay, attachment, onChallenge } = input;
+    if (typeof onChallenge !== "function" || types.isProxy(onChallenge))
+      throw managedCompositionError();
+    const startupInputs = copyPilotData(
+      input.startupInputs, "atomic_managed_unavailable",
+    );
+    const accountPredicate = copyPilotData(
+      input.accountPredicate, "atomic_managed_unavailable",
+    );
+    const a = managedAssembly;
+    if (
+      !a || a.failed || a.service !== service || a.pilot || !a.attached ||
+      a.attached.relay !== relay || a.attached.attachment !== attachment
+    )
+      throw managedCompositionError();
+    exact();
+    const original = claimManagedAuthorityInteractiveProfile({
+      relay, attachment, service: service.raw, owner, domain: config.domain,
+    });
+    exact();
+    const executable = original.profile.executableIdentity;
+    if (
+      executable.realpath !== managedFixtureExecutable ||
+      executable.sha256 !== managedFixtureDigest ||
+      original.profile.modelId !== "fixture-model-fixed" ||
+      a.pilot
+    )
+      throw managedCompositionError();
+    const settled = protectedPromise();
+    const pilot = { binding: original.attachment.binding, settled };
+    a.pilot = pilot;
+    const start = run(async () => {
+      try {
+        exact();
+        pilot.source = createManagedInteractiveAuthSource({
+          relay, attachment, service: service.raw, owner, domain: config.domain,
+          startupInputs, accountPredicate, onChallenge,
+        });
+        pilot.auth = claimManagedInteractiveAuthSource({
+          source: pilot.source, service: service.raw,
+        });
+        exact();
+        pilot.authFork = claimContextInteractiveAuthService(service.raw);
+        pilot.declarationAttempted = true;
+        await pilot.authFork.declare(pilot.source);
+        exact();
+        pilot.auth.assertCurrent();
+        exact();
+        pilot.route = createManagedRuntimeRoute({
+          runtime: actualRuntime, relay, attachment, service: facade,
+        });
+        const outcome = await pilot.route.activate();
+        exact();
+        pilot.auth.assertCurrent();
+        exact();
+        if (outcome.state === "enabled") pilot.active = true;
+        else fenceManagedPilot(pilot);
+        return outcome;
+      } catch (error) {
+        fenceManagedPilot(pilot);
+        // Source creation can return after a reentrant synchronous fence.
+        pilot.auth?.close();
+        throw error;
+      }
+    });
+    void apply(then, start, [() => settled.resolve(), () => settled.resolve()]);
+    return start;
   }
   function claimManaged(store, facade) {
     const service = managedServiceFacades.get(facade);
@@ -1640,7 +1761,10 @@ export function createAtomicPlugin(host, config, options = {}) {
         assertIdentity: assertManagedIdentity,
         transact: (fn) => receipt(() => storeTransaction(fn, assertManagedIdentity)),
       });
-      atomicManagedRuntimes.set(runtime, Object.freeze({ claim: claimManaged }));
+      atomicManagedRuntimes.set(runtime, Object.freeze({
+        claim: claimManaged,
+        startFixturePilot: startManagedFixturePilot,
+      }));
       // Registered AFTER the Tracker and Runtime generation observer. These
       // passive identities cannot re-enter Owner/Store or manufacture authority.
       try {
@@ -2328,11 +2452,24 @@ export function createAtomicPlugin(host, config, options = {}) {
           runId: randomUUID(),
           generation: identity.generation,
           callbacks: {
-            onMessage: (event) =>
-              apply(callbackFns.onMessage, undefined, [
+            onMessage: (event) => {
+              const pilot = managedAssembly?.pilot;
+              // This original ingress cannot enter legacy during declaration,
+              // before Runtime can install its own managed activation fence.
+              if (
+                pilot && !pilot.active &&
+                pilot.binding.scope.projectId === identity.projectId &&
+                pilot.binding.sourceAudience.externalChatId === event?.chatId &&
+                pilot.binding.sourceAudience.chatType === (event.chatType ?? "p2p")
+              ) {
+                guard();
+                return Promise.resolve({ status: "ignored" });
+              }
+              return apply(callbackFns.onMessage, undefined, [
                 event,
                 { check: guard },
-              ]),
+              ]);
+            },
             onHealth: (health) =>
               apply(callbackFns.onHealth, undefined, [
                 health,
