@@ -242,7 +242,8 @@ export function createManagedConversationExecutor(options) {
     admitPilot = admin.admitPilot?.bind(admin),
     lookupPilotDispatch = admin.lookupPilotDispatch?.bind(admin);
   const pilotAssociations = new WeakMap(),
-    pilotRecords = new Set();
+    pilotRecords = new Set(),
+    commitNotices = new Map();
   const sessions = new Map(),
     queues = new Map(),
     touched = new Set(),
@@ -490,12 +491,15 @@ export function createManagedConversationExecutor(options) {
           providerTurnId: state.turnId,
           receiptId: "terminal:" + ctx.submissionId,
         };
+        const notice = commitNotices.get(ctx.d.dispatchId);
+        commitNotices.delete(ctx.d.dispatchId);
+        let completed;
         if (
           state.status === "completed" &&
           typeof state.text === "string" &&
           state.text.trim()
         )
-          ledger.completeTurn(ctx.d.scope, s.proof, {
+          completed = ledger.completeTurn(ctx.d.scope, s.proof, {
             ...common,
             result: { text: state.text },
           });
@@ -511,6 +515,20 @@ export function createManagedConversationExecutor(options) {
             });
         }
         ctx.terminal = true;
+        // completeTurn returned after the canonical SQLite commit. A notice
+        // failure cannot change that terminal fact or trigger another post.
+        if (
+          notice &&
+          completed?.outbox &&
+          completed.duplicate === false &&
+          !s.blocked &&
+          !s.fenced
+        ) {
+          try {
+            current(notice.record.check, notice.record);
+            notice.post(ctx.d.dispatchId);
+          } catch {}
+        }
         return;
       }
       uncertain(s);
@@ -1032,7 +1050,7 @@ export function createManagedConversationExecutor(options) {
         throw safe(e);
       }
     },
-    dispatchPilot(association, input) {
+    dispatchPilot(association, input, postCommit) {
       const record = associated(association, "enrolled"),
         captured = capturePilotData(input);
       const sourceKey = id(captured.sourceKey),
@@ -1051,6 +1069,8 @@ export function createManagedConversationExecutor(options) {
             authorizePilot(record, captured),
           ),
         );
+        if (original && !result.duplicate && typeof postCommit === "function")
+          commitNotices.set(result.dispatchId, { record, post: postCommit });
         const receipt = queueAdmission(record.enrollment.enrollmentId, result);
         if (original && !result.duplicate)
           original.admission = Object.freeze({ ...receipt });

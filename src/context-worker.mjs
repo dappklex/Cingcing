@@ -24,6 +24,7 @@ import {
   MANAGED_ROUTE_CHANNEL,
   validateManagedRouteFrame,
   validateManagedRouteReply,
+  validateManagedOutboundReady,
 } from "./context-protocol.mjs";
 let service, store, ownership, control, initializing, closing;
 let inflight = 0;
@@ -159,6 +160,11 @@ async function init(args) {
     store,
     service,
     authorityBoot: bootId,
+    outboundReadyPost(frame) {
+      validateManagedOutboundReady(frame);
+      if (!closing && process.connected && privatePost)
+        privatePost(frame, () => {});
+    },
     interactivePost(frame, guard) {
       const packet = interactiveAuthWire(frame);
       if (guard() !== undefined) throw controlError("policy_unavailable");
