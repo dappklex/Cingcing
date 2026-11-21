@@ -677,7 +677,8 @@ async function openCodexWireSession(options, selection) {
         : {}),
     });
     interactive?.guard();
-    if (version.trim() !== `codex-cli ${wire.providerVersion}`)
+    if (interactive?.assertVersion) interactive.assertVersion(version);
+    else if (version.trim() !== `codex-cli ${wire.providerVersion}`)
       throw protocolError("unsupported_version", "not_submitted");
     if (context || interactive) {
       const storage = ephemeral170
