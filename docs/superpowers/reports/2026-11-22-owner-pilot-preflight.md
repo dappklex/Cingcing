@@ -47,3 +47,17 @@ node --import /tmp/cingcing-owner-offline-main-witness.mjs --test --test-concurr
 ```
 
 结果依次为 **19/19、6/6、1/1**。探针只加入本地 fixture 断言，其断言位置是 `setup` 里 `claimed.attachAuthority` 返回之后。未读取实际 Core 持久状态、调用登录或模型、运行受限制品或部署。 [Core/Runtime/Main 日志](/tmp/cingcing-owner-offline-entry-fixtures.log) · [A1 日志](/tmp/cingcing-owner-offline-authority-fixtures.log)
+
+## 只读实现与后续核对
+
+本节更新此前的缺决定进度。负责人已从原 Core 核实试运行决定 `e9b86a3d-495f-4114-9b3e-8cc4eb794881` 和隔离登录决定 `38c2f6b4-6d13-4289-836a-d664870e89be`，均为 version 1、resolved、有原 messageId，且项目和 terminalHandle 与当前负责人一致。本工作区仅以临时 Core 复跑，不把该说明或这两个 ID 作为输入授权。当前批准范围收敛为同项目私有测试会话，前文提及试运行群的假设不适用。
+
+[inspectOwnerPilotPreflight](../../../src/managed-owner-pilot-preflight.mjs) 未挂接到 Main 的默认入口，调用需传入实际原 `runtime/store/service` 和独立审核的期望数据 `request`。请求包含精确项目、应用、owner、绑定修订、owner 物理元组、私有 chat，以及 `trial` 和 `isolatedLogin` 各自的完整 ID、版本、期望选择和有序选项契约。调用方提供的是预期合同，尤其隔离登录选项的语义仍须从审核过的原决定取得。预检只读取一次原 Main Core 快照，用实际已发卡、解析回执及同事务的卡片事件做关联。历史卡片的到期时间用于确认当时的选择在有效期内。新的上线期限、独立执行会话新鲜度和历史绑定 ABA 仍需启动阶段的原始证明。
+
+即使匹配，结果仍为 `liveEligibility: "unqualified"`，并明确列出账户、工作区和真实回合预算待核实。项目及私有目标只表示当前检查到的记录关联。预检不写 Core、不占用预算、不创建 attachment 或声明。现有目标切回 owner 后也只能重新检查原记录，旧回执不会因此成为新权限。
+
+```sh
+node --test --test-concurrency=1 --test-name-pattern='^owner pilot preflight|^default assembly has no declaration|^retired original attachment cannot start|^decisions enforce actor, version|^decision is delivered only once|^allowed groups still cannot submit a decision|^child decisions retain the original target|^operator default-target (chatId|rechecks current authority|refuses absent)' test/core.test.mjs test/runtime.test.mjs test/prompt-integration.test.mjs
+```
+
+新增 fixture 从真实原 Main 读取临时 Core，使用已有 `applyDecision`，覆盖两条完整回执、缺决定、跨项目、版本与映射变化、误报私聊、缺失和重复回执及伪造 Store。正反例都检查预检期间文件与 fork 帧无变化，并确认零声明、零路由请求、零 provider trace。 [定向日志](/tmp/cingcing-owner-preflight-implementation-final.log)
