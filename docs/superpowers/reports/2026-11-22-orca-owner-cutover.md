@@ -63,7 +63,19 @@ mkdir -p "$LAB/lab-workspace"
 "$LAB/private-host" "$CLI" plugin dev unload "$LAB/candidate" --json
 ```
 
-核对 writer/IPC 和端口退出后，才使用另一个目录 `$LAB/rollback-host`。此目录由沙箱内薄入口限制秘密和外部操作，再调用原普通包的 default activate/deactivate，Context 制品与候选字节相同。**该目录需要自己的宿主授权。** 本次保留的 `logs/rollback-before.json` 返回 approval_required，指纹为 `ap1-8b461b76c4d559f83505b95151995b53`，尚未批准或执行加载。已完成的不同目录回退发生在实际 worker loader 加离线 supervisor 的实验中，不是这次独立桌面的回退授权。续验应先核对原 profile/路径与实际指纹，再检查普通 snapshot、pilot handler 的 unknown_method、Core 新消息及 deliveryId、原 SQLite 消息/任务 ID 和版本 6。
+核对 writer/IPC 和端口退出后，才使用另一个目录 `$LAB/rollback-host`。此目录由沙箱内薄入口限制秘密和外部操作，再调用原普通包的 default activate/deactivate，Context 制品与候选字节相同。负责人在原隔离桌面 profile（supervisor 48899）按回退目录自己的指纹 `ap1-8b461b76c4d559f83505b95151995b53` 完成加载。宿主返回普通 snapshot，inspect-owner-pilot 返回 unknown_method。卸载前再次核实 Main 55495 是该 supervisor 的原 worker，Context 55499 是其直接子进程，命令行加载 rollback-host/context-worker.mjs。Core PID 锁和 Context SQLite 排他锁均被占用，原物理库仍为 v6，quick_check 为 ok。
+
+实际桌面回退从普通项目的原 sourceKey 查到唯一 Core 消息和 deliveryId，再从 SQLite messages、tasks 联查到与切换后原收件相同的 messageId 和 taskId。负责人留存的桌面加载前 queued/uncertain 基线计数均为 0。卸载前，该入站对应的 Core 投递为 queued。覆盖预先存在的非零 queued/uncertain 记录的迁移测试是在独立副本中完成。证据详见 `logs/owner-rollback-*.json` 及 `logs/rollback-before-unload-verified.json`。
+
+2026-11-22 18:36（UTC+8）收到该路径的真实卸载成功回执。Main 55495 和 Context 55499 均已退出，独立宿主的插件清单已无 local.cingcing。原 worker.lock 消失，端口 49571 可独占监听；对原 .owner.sqlite 成功取得 EXCLUSIVE 事务并回滚。卸载后原数据库设备号和 inode 均与卸载前一致，版本仍为 6，quick_check=ok，foreign_key_check 零行。原投递仍为 queued，原三个 ID 再次联查一致。
+
+| 独立桌面回退收件 | 原 ID |
+| --- | --- |
+| Core delivery | b038d161-2ec5-4456-a12e-cbdcb9113a6e |
+| SQLite message | 96ef5128-0092-4593-8392-132b1bb5cd99 |
+| SQLite task | 6cfba5a8-4866-4763-af3f-fdf73f9f4e7c |
+
+卸载前、宿主卸载回执、卸载后验证分别保存在 `logs/rollback-before-unload-verified.json`、`logs/rollback-desktop-unload.json`、`logs/rollback-after-unload-verified.json`。两目录的实际桌面演练已结束。生产秘密命名空间仍需生产切换当次的交接证明。
 
 ## 已保留的失败记录
 
