@@ -566,6 +566,11 @@ function createInteractiveEngine({
     ...(restricted ? { assertVersion: assertCodexRestricted170Version } : {}),
     ephemeral170,
     reserveLogin,
+    // This exclusion is private to the worker. Never put it in provider RPC parameters.
+    assertNewThread(threadId) {
+      if (values.excludedThreadHash && createHash("sha256").update(threadId).digest("hex") === values.excludedThreadHash)
+        throw fail("AUTH_THREAD_CONFLICT");
+    },
     guard,
     assertExecutableVerified() {
       if (ephemeral170 && !verifiedWire) throw fail("AUTH_EXECUTABLE_MISMATCH");

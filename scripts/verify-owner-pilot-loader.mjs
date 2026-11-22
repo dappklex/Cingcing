@@ -200,7 +200,7 @@ try {
   const denied = await handle.call("start-owner-pilot", {
     projectId: "pilot-lab",
   });
-  assert.match(denied.error?.message ?? "", /原负责人终端未连接或不可写/);
+  assert.match(denied.error?.message ?? "", /试运行项目的飞书私聊连接不可用/);
   ordinary = await handle.call("rehearse-inbound");
   assert.ok(ordinary.result?.deliveryId, JSON.stringify(ordinary.error));
   assert.equal(

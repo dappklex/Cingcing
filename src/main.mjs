@@ -2360,6 +2360,34 @@ export function createAtomicPlugin(host, config, options = {}) {
     } catch (e) { done.reject(e); }
     return done.promise;
   }
+  // Capture the actual published project WS slot and its installed REST sender.
+  // This is a readiness check. Each selected message still needs its own
+  // original Runtime callback proof and each send needs its own outbox attempt.
+  function capturePilotFeishuPath({ projectId, appId, chatId }) {
+    const unavailable = () => Object.assign(new Error("试运行项目的飞书私聊连接不可用。"),
+      { code: "pilot_feishu_unavailable" });
+    const connection = actualRuntime.connections.get(projectId);
+    const group = connectionGroups.get(connection);
+    if (!group?.assertIngressSlot || group.identity.projectId !== projectId ||
+        group.identity.appId !== appId || !group.lease) throw unavailable();
+    const lease = group.lease;
+    const { assertLocallyCurrent } = claimIsolatedFeishuRestSource({
+      connection: group.outboundRawConnection, use: group.outboundUse,
+      request: group.outboundUse.request, receiveId: chatId,
+    });
+    const check = () => {
+      const health = connection.getHealthSnapshot();
+      if (group.retired || group.lease !== lease || health.state !== "connected" || health.sdkState !== "connected")
+        throw unavailable();
+      group.assertIngressSlot();
+      assertRuntimeWsAttemptCurrent({ runtime: actualRuntime, attempt: group.attempt });
+      assertAuthorityTrackerProofCurrent({ tracker: authorityTracker, proof: group.proof, projectId });
+      assertTransportCredentialLeaseLocallyCurrent({ credentials, lease, owner, projectId });
+      assertLocallyCurrent();
+    };
+    check();
+    return check;
+  }
   async function requireOwnerTerminal(projectId) {
     if (!await ownerTerminalAvailable(projectId))
       throw Object.assign(new Error("原负责人终端未连接或不可写，无法启动试运行。"), { code: "owner_terminal_unavailable" });
@@ -2410,7 +2438,9 @@ export function createAtomicPlugin(host, config, options = {}) {
     } else if (executable.realpath !== managedFixtureExecutable ||
         executable.sha256 !== managedFixtureDigest || original.profile.modelId !== "fixture-model-fixed")
       throw managedCompositionError();
-    if (selectedOwner) return requireOwnerTerminal(binding.scope.projectId).then(() => {
+    const observed = selectedOwner && observedOwnerSources.get(ownerSource);
+    if (observed) observed.assertCurrent();
+    if (selectedOwner && !observed) return requireOwnerTerminal(binding.scope.projectId).then(() => {
       exact();
       authFork.assertDeclared(ownerSource, original.attachment.attachmentId);
       return startRoute();
@@ -2428,7 +2458,7 @@ export function createAtomicPlugin(host, config, options = {}) {
         pilot.source = ownerSource;
         pilot.declarationAttempted = true;
         const selected = new WeakMap();
-        const observed = observedOwnerSources.get(ownerSource);
+        pilot.independentThread = !!observed;
         pilot.releaseNativeBinding = observed?.release;
         pilot.assertNativeEpoch = observed?.assertEpoch;
         const assertApproved = () => {
@@ -2518,6 +2548,7 @@ export function createAtomicPlugin(host, config, options = {}) {
     const approved = () => resolveOwnerPilotApproval({ ...context, selection: { projectId } });
     const candidate = approved();
     if (candidate.status !== "matched" || candidate.anchor || managedAssembly) throw managedCompositionError();
+    const checkPilotPath = capturePilotFeishuPath(candidate);
     const proof = authorityTracker.capture(projectId);
     const project = authorityTracker.assertCurrent(proof);
     const anchor = apply(mainSessionProof, actualRuntime, [project]);
@@ -2537,6 +2568,7 @@ export function createAtomicPlugin(host, config, options = {}) {
     const assertEpoch = () => { if (changed) throw managedCompositionError(); };
     const assertBindingCurrent = () => {
       assertEpoch();
+      checkPilotPath();
       assertManagedCurrent(service);
       assertAuthorityTrackerProofCurrent({ tracker: authorityTracker, proof, projectId });
       inspectSession();
@@ -2547,11 +2579,9 @@ export function createAtomicPlugin(host, config, options = {}) {
     let source, retained = false;
     const authFork = claimContextInteractiveAuthService(service.raw);
     try {
-      await requireOwnerTerminal(projectId);
       assertBindingCurrent();
       const witness = await observeOwnerCodexAccount({ assertBindingCurrent,
         threadId: anchor.providerId, workspacePath: anchor.workspacePath });
-      await requireOwnerTerminal(projectId);
       assertBindingCurrent();
       const approvalId = candidate.approvalId;
       const profile = {
@@ -2570,7 +2600,7 @@ export function createAtomicPlugin(host, config, options = {}) {
         profileId: profile.profileId, profileRevision: profile.revision, contractVersion: profile.contractVersion,
         costApprovalId: profile.costApprovalId, maximumExplicitSubmissions: 2,
       };
-      const attached = await claimManaged(storeFacade, facade).attachAuthority({
+      const attached = await claimManaged(storeFacade, facade, assertBindingCurrent).attachAuthority({
         profiles: createManagedCodexRestricted170PilotProfiles({ records: [profile] }),
         approvalId, approvedRecords: [record], authorizationVersion: 1,
       });
@@ -2586,7 +2616,7 @@ export function createAtomicPlugin(host, config, options = {}) {
           pilot.challengeTimer = setTimeout(() => clearOwnerChallenge(pilot), 300_000);
           pilot.challengeTimer.unref();
         },
-      });
+      }, anchor.providerId);
       observedOwnerSources.set(source, { assertCurrent: assertBindingCurrent, assertEpoch, release: unsubscribe });
       await authFork.declare(source);
       assertBindingCurrent();
@@ -2598,7 +2628,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       throw error;
     } finally { if (!retained) unsubscribe(); }
   }
-  function claimManaged(store, facade) {
+  function claimManaged(store, facade, assertObservedBinding) {
     const service = managedServiceFacades.get(facade);
     if (store !== storeFacade || !service) throw managedCompositionError();
     assertManagedCurrent(service);
@@ -2660,7 +2690,8 @@ export function createAtomicPlugin(host, config, options = {}) {
             (Array.isArray(records) && records.some((r) => r?.approvalId === ownerPilotApprovalId))) {
           throw managedCompositionError();
         }
-        if (ownerPilotAnchor && !managedAssembly) return requireOwnerTerminal(ownerPilotAnchor.projectId).then(() => {
+        if (ownerPilotAnchor && assertObservedBinding) assertObservedBinding();
+        if (ownerPilotAnchor && !managedAssembly && !assertObservedBinding) return requireOwnerTerminal(ownerPilotAnchor.projectId).then(() => {
           exact();
           return attach();
         });
@@ -2711,6 +2742,7 @@ export function createAtomicPlugin(host, config, options = {}) {
                       candidate.bindingRevision !== ownerPilotAnchor.bindingRevision ||
                       candidate.ownerId !== ownerPilotAnchor.ownerId || candidate.appId !== ownerPilotAnchor.appId)
                     throw managedCompositionError();
+                  assertObservedBinding?.();
                   state.ownerPilotLedger = ownerPilotAnchor;
                 });
                 exact();
@@ -3143,7 +3175,10 @@ export function createAtomicPlugin(host, config, options = {}) {
         return done.promise;
       }
       if (pilot.sent === 2) return { state: "delivered", sent: 2 };
-      if ((pilot.marker || pilot.challenge) && !await ownerTerminalAvailable(input.projectId))
+      // Reading a one-time marker or a device challenge for a dedicated
+      // provider must not depend on an RPC to the ordinary owner terminal.
+      const ordinaryOwner = pilot.independentThread ? { ordinaryReplyTarget: "original-owner" } : {};
+      if (!pilot.independentThread && (pilot.marker || pilot.challenge) && !await ownerTerminalAvailable(input.projectId))
         return { state: "owner_unavailable" };
       if (pilot.ending) return pilot.ending;
       if (!pilot.marker) {
@@ -3151,7 +3186,7 @@ export function createAtomicPlugin(host, config, options = {}) {
           try {
             pilot.assertApproved();
             pilot.auth.assertCurrent();
-            return { state: "login", ...pilot.challenge };
+            return { state: "login", ...pilot.challenge, ...ordinaryOwner };
           } catch { clearOwnerChallenge(pilot); }
         }
         return { state: "awaiting_receipt", round: pilot.round };
@@ -3159,7 +3194,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       pilot.assertApproved();
       a.relay.assertCurrent(a.attached.attachment);
       pilot.auth.assertCurrent();
-      return { state: "ready", round: pilot.round, prefix: "/cingcing-pilot " + pilot.marker };
+      return { state: "ready", round: pilot.round, prefix: "/cingcing-pilot " + pilot.marker, ...ordinaryOwner };
     },
     startContext(factory, args) {
       return run(
@@ -3981,6 +4016,7 @@ export function createAtomicPlugin(host, config, options = {}) {
           assertPublished();
           assertIngressSlot = assertSlot;
           releaseIngress();
+          group.assertIngressSlot = assertSlot;
         };
         connectionGroups.set(connection, group);
         connections.add(connection);

@@ -39,7 +39,7 @@ try {
           return {output:{state:'enabled'}};
         }
         if (name === 'owner-pilot-input') return {output: ++views === 1
-          ? {state:'ready', round:1, prefix:'/cingcing-pilot fixture-marker'}
+          ? {state:'ready', round:1, prefix:'/cingcing-pilot fixture-marker', ordinaryReplyTarget:'original-owner'}
           : {state:'login',verificationUrl:'https://auth.openai.com/codex/device',userCode:'FIXTURE-CODE'}};
         if (name === 'end-owner-pilot-input') return {output:{state:'ended', ownerConnected:false}};
         if (name === 'inspect-owner-pilot') return {output:{status:'matched', ledger:{
@@ -109,6 +109,7 @@ try {
   await page.getByRole("status").filter({ hasText: "om-source · 飞书回执 om-receipt" }).waitFor();
   await page.getByRole("button", { name: "查看本轮输入或登录码" }).click();
   assert.equal(await page.locator("#detail-dialog code").textContent(), "/cingcing-pilot fixture-marker");
+  await page.getByRole("status").filter({ hasText: "原终端不可写时，其回复会受阻" }).waitFor();
   await page.getByRole("button", { name: "查看本轮输入或登录码" }).click();
   await page.getByRole("status").filter({ hasText: "FIXTURE-CODE" }).waitFor();
   await page.getByRole("button", { name: "结束试运行" }).click();

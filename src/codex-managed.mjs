@@ -793,6 +793,7 @@ async function openCodexWireSession(options, selection) {
       response.sandbox.networkAccess !== false
     )
       throw protocolError("invalid_owned_thread");
+    interactive?.assertNewThread(thread.id);
     threadId = thread.id;
     if (contextThread && contextThread !== threadId)
       throw protocolError("foreign_thread");
