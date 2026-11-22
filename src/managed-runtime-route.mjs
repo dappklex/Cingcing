@@ -1,7 +1,7 @@
 // INTERNAL unmounted constructor. A genuine attachment is association/currentness
 // only; actual default worker policy/auth still refuses. No model/admin entry.
 import { createHash, randomUUID } from "node:crypto";
-import { ownerPilotApprovalId } from "./managed-owner-pilot-contract.mjs";
+import { ownerPilotApprovalId, ownerPilotCommand } from "./managed-owner-pilot-contract.mjs";
 import { types } from "node:util";
 import { claimAtomicManagedComposition } from "./main.mjs";
 import { claimRuntimeManagedRoute } from "./runtime.mjs";
@@ -41,7 +41,9 @@ export function canAppendManagedRuntimeReservation(rows, record) {
     !rows.some((r) =>
       r.activationId === record.activationId ||
       (r.scope.projectId === record.scope.projectId &&
-        r.scope.channelId === record.scope.channelId) ||
+        (r.scope.channelId === record.scope.channelId ||
+          (r.sourceAudience.chatType === record.sourceAudience.chatType &&
+           r.sourceAudience.externalChatId === record.sourceAudience.externalChatId))) ||
       (r.approvalId === record.approvalId &&
         r.approvalRevision === record.approvalRevision),
     )
@@ -116,6 +118,12 @@ export function isManagedRuntimeCoreFresh(state, projectId, chatId) {
   }
   return true;
 }
+function hasLegacyOwnerInput(state, projectId, event) {
+  const same = (r) => r.projectId === projectId &&
+    (r.source?.messageId === event.messageId || r.source?.eventId === event.eventId);
+  return state.events.some((r) => r.id === projectId + ":message:" + event.messageId) ||
+    state.messages.some((r) => r.direction === "inbound" && same(r)) || state.deliveries.some(same);
+}
 function normalizeCode(error) {
   if (
     [
@@ -162,7 +170,8 @@ export function createManagedRuntimeRoute(options) {
   const claim = main?.claim ?? claimManagedAuthorityAttachment({ relay, attachment, service }),
     binding = claim.binding;
   // Reserving a whole-chat route would take ordinary owner traffic with it.
-  if (binding.approvalId === ownerPilotApprovalId) fail("activation_unconfirmed");
+  const ownerInputs = main?.ownerInputs;
+  if (binding.approvalId === ownerPilotApprovalId && !ownerInputs) fail("activation_unconfirmed");
   const fork = main?.fork ?? claimContextManagedRouteService(service);
   let host,
     barrier,
@@ -209,8 +218,10 @@ export function createManagedRuntimeRoute(options) {
       fail("activation_unconfirmed");
     if (fresh) {
       if (performance.now() >= expires) fail("activation_unconfirmed");
+      // The selected owner channel is private to this enrollment. The worker's
+      // original SQLite inspection still requires a fresh channel on both checks.
       barrier.assertNoLegacyWork();
-      if (!isManagedRuntimeCoreFresh(host.snapshot(), binding.scope.projectId,
+      if (!ownerInputs && !isManagedRuntimeCoreFresh(host.snapshot(), binding.scope.projectId,
         binding.sourceAudience.externalChatId)) fail("activation_nonfresh");
     }
   }
@@ -459,6 +470,8 @@ export function createManagedRuntimeRoute(options) {
   }
   async function consume(proof, id, event) {
     if (!canonicalAudience(binding, id, event)) return null;
+    if (ownerInputs && !ownerPilotCommand(event?.text) && !sources.has(event?.messageId))
+      return null;
     // Ineligible DTO/recovery/retired callbacks never mint source permission.
     if (!barrier) return closed ? { status: "ignored" } : null;
     if (!activation || !proof || closed || broken) return { status: "ignored" };
@@ -475,7 +488,11 @@ export function createManagedRuntimeRoute(options) {
       inputDigest = managedRuntimeSourceDigest(e),
       old = sources.get(sourceKey);
     if (old) {
-      if (old.digest !== inputDigest) fail("source_conflict");
+      if (old.digest !== inputDigest && (!ownerInputs ||
+          old.digest !== managedRuntimeSourceDigest({ ...e, eventId: old.event.eventId }))) {
+        if (ownerInputs) return { status: "ignored" };
+        fail("source_conflict");
+      }
       try {
         old.check();
       } catch {
@@ -495,9 +512,10 @@ export function createManagedRuntimeRoute(options) {
     }
     const persisted = row(host.snapshot());
     if (!persisted) return { status: "ignored" };
-    if (persisted.sources.some((s) => s.sourceKey === sourceKey))
+    if (persisted.sources.some((s) => s.sourceKey === sourceKey || (ownerInputs && s.eventId === e.eventId)))
       return { status: "ignored" }; // restart facts grant no new permission
     if (sources.size >= 2 || persisted.sources.length >= 2) {
+      if (ownerInputs) return { status: "ignored" };
       if (!capacityBlock) {
         let yes, no;
         capacityBlock = new Promise((a, b) => {
@@ -510,18 +528,19 @@ export function createManagedRuntimeRoute(options) {
       await capacityBlock;
       return { status: "ignored" };
     }
+    const body = ownerInputs ? ownerInputs.nextBody(e.text) : e.text;
     const valid =
       e.source === "feishu" &&
       e.messageType === "text" &&
-      typeof e.text === "string" &&
-      e.text.trim() &&
-      !/^\s*\//u.test(e.text) &&
+      typeof body === "string" &&
+      body.trim() &&
+      (Boolean(ownerInputs) || !/^\s*\//u.test(body)) &&
       !e.parentId &&
       !e.rootId &&
       !e.threadId;
     const code = !valid
       ? "unsupported_input"
-      : Buffer.byteLength(e.text) > MANAGED_CURRENT_BODY_MAX_BYTES
+      : Buffer.byteLength(body) > MANAGED_CURRENT_BODY_MAX_BYTES
         ? "input_limit"
         : persisted.state === "activating"
           ? "activation_pending"
@@ -530,6 +549,11 @@ export function createManagedRuntimeRoute(options) {
               ? "activation_unconfirmed"
               : persisted.code
             : null;
+    if (ownerInputs) {
+      if (code || hasLegacyOwnerInput(host.snapshot(), id, e))
+        return { status: "ignored" };
+      ownerInputs.select(proof);
+    }
     let yes, no;
     const result = new Promise((a, b) => {
       yes = a;
@@ -564,6 +588,8 @@ export function createManagedRuntimeRoute(options) {
       const committed = await write((s) => {
         const r = row(s);
         if (!r || r.sources.length >= 2) fail("capacity_exhausted");
+        if (ownerInputs && hasLegacyOwnerInput(s, id, e))
+          fail("source_conflict");
         if (notice) {
           try {
             source.check();
@@ -596,7 +622,7 @@ export function createManagedRuntimeRoute(options) {
       try {
         packet = fork.dispatchPilot(
           association,
-          { sourceKey, body: e.text, references: [] },
+          { sourceKey, body, references: [] },
           Object.freeze(source.check),
           // The original Runtime proof is parent-only. Main strips it before IPC.
           ...(main ? [proof] : []),

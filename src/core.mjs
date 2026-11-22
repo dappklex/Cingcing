@@ -2,7 +2,7 @@ import { mkdir, readFile, open, rename, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, normalize } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { types, isDeepStrictEqual } from "node:util";
-import { ownerPilotApprovalId } from "./managed-owner-pilot-contract.mjs";
+import { ownerPilotApprovalId, matchesPilotChannel, ownerPilotClaimsSource } from "./managed-owner-pilot-contract.mjs";
 import { managedAuthorityChanges } from "./authority-tracker.mjs";
 const intrinsicThen = Promise.prototype.then;
 const storeHooks = new WeakMap(),
@@ -198,8 +198,9 @@ function validateManagedLegacyAdmission(state, before) {
     before.managedRuntimeRoutes?.activations ??
     [];
   if (!Array.isArray(activations) || !activations.length) return;
-  const same = (r, a) =>
-    !r.projectId ||
+  const same = (r, a) => a.approvalId === ownerPilotApprovalId
+    ? r.projectId === a.scope.projectId && ownerPilotClaimsSource(a, r.source)
+    : !r.projectId ||
     (r.projectId === a.scope.projectId &&
       (!r.source?.chatId ||
         r.source.chatId === a.sourceAudience.externalChatId));
@@ -294,8 +295,7 @@ function validateManagedRuntimeRoutes(state, before) {
       !routeShape(r.sourceAudience, ["externalChatId", "chatType"]) ||
       !routeId(r.sourceAudience.externalChatId) ||
       !["p2p", "group"].includes(r.sourceAudience.chatType) ||
-      r.scope.channelId !==
-        `${r.sourceAudience.chatType === "p2p" ? "private" : "group"}:${r.sourceAudience.externalChatId}` ||
+      !matchesPilotChannel(r.approvalId, r.scope, r.sourceAudience.chatType, r.sourceAudience.externalChatId) ||
       !routeShape(r.endpoint, ["endpointId", "appId", "brand", "ownerId"]) ||
       r.endpoint.brand !== "feishu" ||
       !["endpointId", "appId", "ownerId"].every((k) =>
@@ -318,7 +318,14 @@ function validateManagedRuntimeRoutes(state, before) {
       (r.state === "activation_unknown" && r.code !== "activation_unconfirmed")
     )
       routeInvalid();
-    const audience = JSON.stringify([r.scope.projectId, r.scope.channelId]);
+    if (r.approvalId === ownerPilotApprovalId) {
+      const a = state.ownerPilotLedger;
+      if (!a || a.approvalId !== r.approvalId || r.approvalRevision !== 1 ||
+          a.projectId !== r.scope.projectId || a.chatId !== r.sourceAudience.externalChatId ||
+          a.appId !== r.endpoint.appId || a.ownerId !== r.actorId ||
+          a.bindingRevision !== r.bindingRevision) routeInvalid();
+    }
+    const audience = JSON.stringify([r.scope.projectId, r.sourceAudience.chatType, r.sourceAudience.externalChatId]);
     const approval = JSON.stringify([r.approvalId, r.approvalRevision]);
     if (
       ids.has(r.activationId) ||

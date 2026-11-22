@@ -1,3 +1,4 @@
+import { matchesPilotChannel, ownerPilotApprovalId, ownerPilotChannelId } from "./managed-owner-pilot-contract.mjs";
 import {
   managedSendTargetMetadata,
   persistManagedSendTarget,
@@ -386,8 +387,7 @@ export class ManagedExecutorStore {
       t.approvalId !== r.approvalId ||
       t.approvalRevision !== r.approvalRevision ||
       t.targetId !== r.scope.agentId ||
-      r.scope.channelId !==
-        `${t.chatType === "group" ? "group" : "private"}:${t.externalChatId}`
+      !matchesPilotChannel(r.approvalId, r.scope, t.chatType, t.externalChatId)
     )
       fail("target_denied");
     const namespace = databaseClaim(this.#db, true),
@@ -471,6 +471,8 @@ export class ManagedExecutorStore {
       version = positive(a.authorizationVersion),
       path = workspace(a.workspacePath),
       profile = id(a.providerProfileId);
+    if (!privateClaim && (approval === ownerPilotApprovalId || scope.channelId === ownerPilotChannelId))
+      fail("target_denied");
     const write = () => {
       if (!privateClaim) assertManagedGenericAdmissionAllowed(this.#db, scope);
       const c = this.#conversation(scope);
@@ -696,6 +698,7 @@ export class ManagedExecutorStore {
     const captured = JSON.parse(snapshot);
     return this.#tx(() => {
       const e = this.#enrollment(enrollmentId);
+      if (!pilot && e.approval === ownerPilotApprovalId) fail("target_denied");
       this.#enabled(e);
       const c = this.#db
         .prepare(
