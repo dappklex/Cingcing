@@ -61,3 +61,5 @@ node --test --test-concurrency=1 --test-name-pattern='periodic checks explicitly
 | 原任务结算先于初次登记或晚于告警但先于送达；外项目/旧 pane 的 worker_done | 原任务已完成时取消未尝试通知；外来回执不能结清 |
 
 人工登记是显式操作，只涉及选中的项目和一个调度。实现这些验收不需要真实 Feishu 消息、模型、弹窗自动确认或对正在运行的用户会话做故障注入。
+
+2026-11-22 的[安装版登记回执核验](agent-disconnect-host-receipt-audit.md)补充了 dispatch-show 的历史创建者证据、公开 run 投影主动移除的字段，以及两个 consumer_generation 的不同语义。当前仍只开放原 dispatch 只读诊断。
