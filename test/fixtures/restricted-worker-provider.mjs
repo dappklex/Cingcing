@@ -5,9 +5,9 @@ import { syncBuiltinESMExports } from "node:module";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, existsSync, watch } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../../src/codex-restricted-app-server-profile.mjs";
 import { fakeRestrictedStdio } from "../helpers/restricted-auth-stdio.mjs";
 
@@ -24,6 +24,7 @@ if (process.argv[1] !== self) {
         self,
         probe ? "version" : "stdio",
         new URL(import.meta.url).searchParams.get("trace"),
+        new URL(import.meta.url).searchParams.get("dropReply") ?? "",
       ],
       options,
     );
@@ -43,13 +44,28 @@ if (process.argv[1] !== self) {
         process.argv[3],
         JSON.stringify({ method, home: process.env.HOME }) + "\n",
       );
+      if (process.argv[4] === method) process.exit(0);
     },
   };
+  function afterChallenge(complete) {
+    const marker = process.argv[3] + ".verified";
+    let waiting = true;
+    function check() {
+      if (waiting && existsSync(marker)) {
+        waiting = false;
+        watcher.close();
+        complete();
+      }
+    }
+    const watcher = watch(dirname(marker), check);
+    check();
+  }
   const fake = fakeRestrictedStdio(
     false,
     { cwd: process.cwd(), env: process.env },
     trace,
     endpoint,
+    afterChallenge,
   );
   fake.stdout.pipe(process.stdout);
   for await (const line of createInterface({ input: process.stdin }))

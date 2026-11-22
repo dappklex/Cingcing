@@ -545,7 +545,7 @@ test("parent completion permit rechecks auth cutoff after its own Owner callback
   }
 });
 
-async function restrictedFork(t, planType) {
+async function restrictedFork(t, planType, dropReply) {
   const { stat, mkdtemp, rm, readFile } = await import("node:fs/promises");
   const { createHash } = await import("node:crypto");
   const { tmpdir } = await import("node:os");
@@ -581,9 +581,11 @@ async function restrictedFork(t, planType) {
   );
   const trace = join(scratch, "rpc.jsonl");
   preload.searchParams.set("trace", trace);
+  if (dropReply) preload.searchParams.set("dropReply", dropReply);
   const f = await fixture(t, "worker-restricted", {
     profiles,
     workerPreload: preload.href,
+    onChallenge() { writeFileSync(trace + ".verified", "synthetic"); },
     accountSelection: {
       accountPredicate: {
         userIdSha256: createHash("sha256")
@@ -620,6 +622,10 @@ test("original v5 fork persists two completed receipts and joins both owned proc
     const s = await terminal(f, d.dispatchId);
     assert.equal(s.state, "completed", JSON.stringify(s));
   }
+  const duplicate = await f.dispatch(e.enrollmentId, "two", "synthetic two");
+  assert.equal((await terminal(f, duplicate.dispatchId)).state, "completed");
+  const third = await f.dispatch(e.enrollmentId, "three", "synthetic three");
+  assert.deepEqual(await terminal(f, third.dispatchId), {state:"blocked",code:"dispatch_budget"});
   const stopped = await f.service.control("managedStop", {
     enrollmentId: e.enrollmentId,
     reason: "disabled",
@@ -677,4 +683,79 @@ test("original fork refuses a changed subscription before thread or turn", async
     rpc.some((r) => ["thread/start", "turn/start"].includes(r.method)),
     false,
   );
+});
+
+for (const method of ["account/login/start", "turn/start"]) {
+  test(
+    "lost restricted " + method + " receipt retains its original charge",
+    async (t) => {
+      const { DatabaseSync } = await import("node:sqlite");
+      const f = await restrictedFork(t, "pro", method);
+      if (!f) return;
+      await f.declare();
+      const e = await f.enroll();
+      const d = await f.dispatch(e.enrollmentId, "one", "synthetic");
+      const result = await terminal(f, d.dispatchId);
+      assert.equal(
+        result.state,
+        method === "turn/start" ? "uncertain" : "blocked",
+      );
+      await assert.rejects(f.dispatch(e.enrollmentId, "one", "synthetic"), {
+        code: "policy_unavailable",
+        outcome: "not_submitted",
+      });
+      const rpc = await f.rpcTrace();
+      assert.equal(rpc.filter((r) => r.method === method).length, 1);
+      const db = new DatabaseSync(join(f.base, "source.sqlite"), {
+        readOnly: true,
+      });
+      try {
+        assert.equal(
+          db
+            .prepare(
+              "SELECT count(*) n FROM managed_restricted_logins WHERE enrollment=? AND launch IS NOT NULL",
+            )
+            .get(e.enrollmentId).n,
+          1,
+        );
+        assert.equal(
+          db
+            .prepare(
+              "SELECT count(*) n FROM managed_turns WHERE submission_id IS NOT NULL",
+            )
+            .get().n,
+          method === "turn/start" ? 1 : 0,
+        );
+      } finally {
+        db.close();
+      }
+    },
+  );
+}
+
+test("login intent rollback prevents the first login frame", async (t) => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const f = await restrictedFork(t, "pro");
+  if (!f) return;
+  await f.declare();
+  const e = await f.enroll();
+  const db = new DatabaseSync(join(f.base, "source.sqlite"));
+  try {
+    db.exec(
+      "CREATE TRIGGER fixture_no_login BEFORE INSERT ON managed_restricted_logins BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+    );
+    const d = await f.dispatch(e.enrollmentId, "one", "synthetic");
+    assert.equal((await terminal(f, d.dispatchId)).state, "blocked");
+    assert.equal(
+      (await f.rpcTrace()).some((r) => r.method === "account/login/start"),
+      false,
+    );
+    assert.equal(
+      db.prepare("SELECT count(*) n FROM managed_restricted_logins").get().n,
+      0,
+    );
+    assert.equal(f.challenges.length, 0);
+  } finally {
+    db.close();
+  }
 });

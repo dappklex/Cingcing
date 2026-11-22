@@ -358,6 +358,139 @@ test("Feishu egress diagnostics isolate concurrent queue UUIDs and retain earlie
   assert.deepEqual(second.snapshot(), secondSnapshot);
 });
 
+test("Feishu text egress fences late token completion and preserves already-entered receipts", async (t) => {
+  for (const scenario of [
+    "normal",
+    "deadline",
+    "entered",
+    "entered_close",
+    "rebind",
+    "close",
+    "concurrent",
+  ]) {
+    await t.test(scenario, async (t) => {
+      const f = await fixture(t, { git: false });
+      const queueId = "85352e95-da85-4e52-8576-bbe8519bc530";
+      const otherId = "85352e95-da85-4e52-8576-bbe8519bc531";
+      const token = Promise.withResolvers();
+      const tokenEntered = Promise.withResolvers();
+      const postEntered = Promise.withResolvers();
+      const receipt = Promise.withResolvers();
+      const posts = [];
+      let tokenSignal;
+      let tokens = 0;
+      const tokenResult = {
+        code: 0,
+        tenant_access_token: "synthetic",
+        expire: 7200,
+      };
+      const http = {
+        post(_url, _data, config) {
+          if (++tokens > 1) return Promise.resolve(tokenResult);
+          tokenSignal = config?.signal;
+          tokenEntered.resolve();
+          return token.promise;
+        },
+        request(config) {
+          posts.push(config.data.uuid);
+          postEntered.resolve();
+          return config.data.uuid === queueId &&
+            ["entered", "entered_close"].includes(scenario)
+            ? receipt.promise
+            : Promise.resolve({ code: 0, data: { message_id: "synthetic" } });
+        },
+      };
+      const connection = new FeishuConnection({
+        appId: `lifecycle_${scenario}`,
+        appSecret: "synthetic",
+        sdk: {
+          ...feishuSdk,
+          defaultHttpInstance: http,
+          Client: class extends feishuSdk.Client {
+            constructor(options) {
+              super({ ...options, httpInstance: options.httpInstance ?? http });
+            }
+          },
+        },
+      });
+      f.runtime.connections.set("p1", connection);
+      await f.store.transact((s) =>
+        s.messages.push({
+          id: queueId,
+          projectId: "p1",
+          direction: "outbound",
+          kind: "message",
+          purpose: "progress",
+          text: "synthetic",
+          status: "queued",
+          urgency: "normal",
+          createdAt: f.runtime.clock(),
+        }),
+      );
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const flush = f.runtime.flushMessagesNow();
+      await tokenEntered.promise;
+      if (["normal", "entered", "entered_close"].includes(scenario))
+        token.resolve(tokenResult);
+      if (["entered", "entered_close"].includes(scenario))
+        await postEntered.promise;
+      if (scenario === "concurrent")
+        assert.deepEqual(
+          await connection.sendText({
+            receiveId: "synthetic",
+            uuid: otherId,
+            text: "synthetic",
+          }),
+          { messageId: "synthetic" },
+        );
+      if (["deadline", "entered", "concurrent"].includes(scenario)) {
+        t.mock.timers.tick(20000);
+        await flush;
+      }
+      if (scenario === "rebind") {
+        await f.store.transact((s) => {
+          s.projects[0].bindingRevision =
+            (s.projects[0].bindingRevision ?? 0) + 1;
+        });
+        f.runtime.connections.set("p1", {
+          sendText() {
+            throw Error("wrong connection");
+          },
+        });
+      }
+      if (["close", "entered_close"].includes(scenario))
+        await connection.close();
+      token.resolve(tokenResult);
+      receipt.resolve({ code: 0, data: { message_id: "synthetic-late" } });
+      await flush;
+      await new Promise(setImmediate);
+      await f.runtime.flushMessagesNow();
+      assert.deepEqual(
+        posts,
+        ["normal", "entered", "entered_close"].includes(scenario)
+          ? [queueId]
+          : scenario === "concurrent"
+            ? [otherId]
+            : [],
+      );
+      const row = f.store.snapshot().messages.find((m) => m.id === queueId);
+      assert.equal(
+        row.status,
+        ["normal", "entered_close"].includes(scenario) ? "sent" : "uncertain",
+      );
+      assert.equal(
+        row.externalId,
+        scenario === "normal"
+          ? "synthetic"
+          : scenario === "entered_close"
+            ? "synthetic-late"
+            : undefined,
+      );
+      assert.equal(tokenSignal?.aborted, scenario !== "normal");
+    });
+  }
+});
+
 test("project reporting budget persists independently and invalid overrides roll back", async (t) => {
   const f = await fixture(t);
   const result = await f.runtime.agentAction("p1", {

@@ -333,6 +333,9 @@ export class CodexStdio {
     this.#interactive?.guard();
     if (this.#failure || this.#closing)
       throw this.#failure ?? protocolError("closed");
+    // The restricted fork commits its one intent before any login bytes leave.
+    if (value.method === "account/login/start")
+      this.#interactive?.reserveLogin?.();
     this.#child.stdin.write(data, (error) => {
       if (error) this.fail("write_failed");
     });

@@ -2,7 +2,12 @@ import * as defaultSdk from "@larksuiteoapi/node-sdk";
 import { randomUUID } from "node:crypto";
 import { types } from "node:util";
 import { formatChatText } from "./message-format.mjs";
-import { observeFeishuEgressHttp } from "./feishu-egress-diagnostics.mjs";
+import {
+  observeFeishuEgressHttp,
+  startFeishuTextAttempt,
+} from "./feishu-egress-diagnostics.mjs";
+
+const restTimeoutMs = 20_000;
 
 // Shared REST implementation. Only trusted construction may inject admission.
 const quiet = { trace() {}, debug() {}, info() {}, warn() {}, error() {} };
@@ -358,6 +363,7 @@ export function assertFeishuRestPredispatchRefusal(input) {
 
 export class FeishuRestClient {
   #ownRequest;
+  #textEgress;
   constructor({
     appId,
     appSecret,
@@ -378,11 +384,19 @@ export class FeishuRestClient {
     const httpInstance = observeTextEgress
       ? observeFeishuEgressHttp(sdk.defaultHttpInstance)
       : undefined;
+    if (httpInstance) this.#textEgress = new AbortController();
     this.client = new sdk.Client(
       httpInstance ? { ...this.options, httpInstance } : this.options,
     );
   }
-  async #sdkCall(operation, path, methodName, payload) {
+  openTextEgress() {
+    if (this.#textEgress?.signal.aborted)
+      this.#textEgress = new AbortController();
+  }
+  closeTextEgress() {
+    this.#textEgress?.abort();
+  }
+  async #sdkCall(operation, path, methodName, payload, attempt) {
     let receiver, method, data;
     try {
       receiver = this.client;
@@ -394,9 +408,9 @@ export class FeishuRestClient {
     } catch {
       throw failure(operation);
     }
-    return this.call(operation, () => apply(method, receiver, [data]));
+    return this.call(operation, () => apply(method, receiver, [data]), attempt);
   }
-  async call(operation, fn) {
+  async call(operation, fn, attempt) {
     if (
       typeof operation !== "string" ||
       !/^[a-z][a-z0-9-]{0,63}$/.test(operation) ||
@@ -417,7 +431,7 @@ export class FeishuRestClient {
       state.entered = true;
       let result;
       try {
-        result = fn();
+        result = attempt ? attempt.run(fn) : fn();
       } catch (error) {
         state.original = error;
         const safe = sdkError(operation, error);
@@ -488,9 +502,10 @@ export class FeishuRestClient {
           }
           return work.promise;
         },
-        20000,
+        restTimeoutMs,
         () => {
           state.open = false;
+          attempt?.cancel();
         },
       );
       if (!response || (response.code !== undefined && response.code !== 0))
@@ -503,6 +518,7 @@ export class FeishuRestClient {
       return response;
     } finally {
       state.open = false;
+      attempt?.finish();
     }
   }
   async getBotIdentity() {
@@ -529,10 +545,17 @@ export class FeishuRestClient {
       content: payloadJson(content),
       ...(uuid ? { uuid: required(uuid) } : {}),
     };
-    const response = await this.#sdkCall("send", ["im", "message"], "create", {
-      params: { receive_id_type: receiveIdType },
-      data,
-    });
+    const attempt =
+      msgType === "text" && this.#textEgress
+        ? startFeishuTextAttempt(uuid, this.#textEgress.signal, restTimeoutMs)
+        : undefined;
+    const response = await this.#sdkCall(
+      "send",
+      ["im", "message"],
+      "create",
+      { params: { receive_id_type: receiveIdType }, data },
+      attempt,
+    );
     if (!response.data?.message_id) throw failure("send", "MISSING_RECEIPT");
     return { messageId: response.data.message_id };
   }

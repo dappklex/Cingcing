@@ -291,7 +291,7 @@ test("the restricted control requires the original profile issuer and service, a
 
 // This binary is only opened for runtime hash verification. Every spawn in
 // this test is replaced below, including the version probe and auth RPCs.
-test("measured restricted launcher uses standalone argv and the owned controller with fake stdio", async (t) => {
+test("direct restricted launcher verifies standalone startup but requires the original fork ledger before login", async (t) => {
   const path = launch.executableIdentity.realpath;
   if (
     !(await stat(path).then(
@@ -332,26 +332,12 @@ test("measured restricted launcher uses standalone argv and the owned controller
     },
   });
   try {
-    const session = await control.open();
+    await assert.rejects(control.open(), {code: "AUTH_LOGIN_LEDGER_REQUIRED"});
     assert.deepEqual(tracked, ["probe", "app-server"]);
-    assert.deepEqual(challenges, ["SYNTHETIC-ONLY"]);
+    assert.deepEqual(challenges, []);
     assert.equal(launches[1].env.HOME, launches[1].env.CODEX_HOME);
     assert.equal(launches[1].cwd, join(launches[1].env.HOME, "cwd"));
-    assert.equal(session.capabilities.providerVersion, "0.170.0");
-    for (let i = 1; i <= 2; i++) {
-      const result = await session.submit([
-        { type: "text", text: "offline fixture" },
-      ]);
-      assert.equal(result.turnId, `turn-${i}`);
-    }
-    await assert.rejects(session.submit([{ type: "text", text: "third" }]), {
-      code: "session_capacity",
-    });
-    assert.equal(requests.filter((m) => m === "turn/start").length, 2);
-    assert.deepEqual(
-      requests.filter((m) => m.startsWith("account/")),
-      ["account/login/start", "account/read"],
-    );
+    assert.deepEqual(requests.filter(m => /^(account|thread|turn)\//.test(m)), []);
   } finally {
     await control.close();
   }

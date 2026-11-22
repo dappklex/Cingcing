@@ -3,6 +3,7 @@ import { performance } from "node:perf_hooks";
 import { types } from "node:util";
 
 const activeSend = new AsyncLocalStorage();
+const activeAttempt = new AsyncLocalStorage();
 const now = performance.now.bind(performance);
 const then = Promise.prototype.then;
 const errnoCodes = new Set([
@@ -51,12 +52,19 @@ function errorMetadata(target, error) {
   numericApiCode(target, ownData(response, "data"));
 }
 
-export function createFeishuEgressDiagnostic(queueId) {
+export function createFeishuEgressDiagnostic(queueId, isCurrent) {
   if (
     typeof queueId !== "string" ||
     !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(queueId)
-  )
-    return;
+  ) {
+    // Legacy queue IDs can still bind authority without entering diagnostics.
+    return isCurrent
+      ? {
+          run: (invoke) => activeSend.run({ queueId, isCurrent }, invoke),
+          snapshot() {},
+        }
+      : undefined;
+  }
   const started = now();
   const stages = new Map();
   const stage = (name, outcome) => ({
@@ -90,7 +98,7 @@ export function createFeishuEgressDiagnostic(queueId) {
   };
   return {
     run(invoke) {
-      return activeSend.run({ queueId, enter }, invoke);
+      return activeSend.run({ queueId, enter, isCurrent }, invoke);
     },
     snapshot(receipt) {
       if (stages.size === 0) return;
@@ -106,6 +114,48 @@ export function createFeishuEgressDiagnostic(queueId) {
       // Samples are replaced on completion, so a late HTTP result cannot
       // mutate a snapshot that was already published with the queue state.
       return { queueId, stages: observed };
+    },
+  };
+}
+
+export function startFeishuTextAttempt(queueId, connectionSignal, timeoutMs) {
+  const controller = new AbortController();
+  const signal = AbortSignal.any([connectionSignal, controller.signal]);
+  const deadline = now() + timeoutMs;
+  const trace = activeSend.getStore();
+  const isCurrent = trace?.queueId === queueId ? trace?.isCurrent : undefined;
+  let closed = false;
+  const cancel = () => {
+    closed = true;
+    controller.abort();
+  };
+  const assertOpen = () => {
+    if (closed || signal.aborted || now() >= deadline) {
+      cancel();
+      throw Object.assign(new Error("Feishu text attempt expired"), {
+        code: "ERR_CANCELED",
+      });
+    }
+  };
+  const attempt = {
+    queueId,
+    signal,
+    assertCurrent() {
+      assertOpen();
+      try {
+        if (isCurrent && !isCurrent()) cancel();
+      } catch (error) {
+        cancel();
+        throw error;
+      }
+      assertOpen();
+    },
+  };
+  return {
+    run: (invoke) => activeAttempt.run(attempt, invoke),
+    cancel,
+    finish() {
+      closed = true;
     },
   };
 }
@@ -137,23 +187,33 @@ export function observeFeishuEgressHttp(http) {
   return Object.assign(Object.create(http), {
     post(...args) {
       const trace = activeSend.getStore();
+      const isToken = args[0] === tokenEndpoint;
+      const attempt = isToken ? activeAttempt.getStore() : undefined;
+      const method = http.post;
+      if (attempt) args[2] = { ...args[2], signal: attempt.signal };
+      attempt?.assertCurrent();
       const observe =
-        trace && args[0] === tokenEndpoint
-          ? trace.enter("token_http")
-          : undefined;
-      return invoke(http.post, args, observe);
+        trace && isToken ? trace.enter?.("token_http") : undefined;
+      return invoke(method, args, observe);
     },
     request(...args) {
       const trace = activeSend.getStore();
       const config = args[0];
-      const observe =
-        trace &&
+      const isMessage =
         ownData(config, "url") === messageEndpoint &&
-        ownData(config, "method") === "POST" &&
-        ownData(ownData(config, "data"), "uuid") === trace.queueId
-          ? trace.enter("message_http")
+        ownData(config, "method") === "POST";
+      const attempt = isMessage ? activeAttempt.getStore() : undefined;
+      const uuid = ownData(ownData(config, "data"), "uuid");
+      if (attempt && uuid !== attempt.queueId)
+        throw new Error("Feishu text attempt UUID changed");
+      // A refused attempt must not appear as a message HTTP entry.
+      const method = http.request;
+      attempt?.assertCurrent();
+      const observe =
+        trace && isMessage && uuid === trace.queueId
+          ? trace.enter?.("message_http")
           : undefined;
-      return invoke(http.request, args, observe);
+      return invoke(method, args, observe);
     },
   });
 }
