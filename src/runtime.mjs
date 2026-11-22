@@ -4279,7 +4279,32 @@ export class Runtime {
             uuid: message.id,
           });
         else {
-          diagnostic = createFeishuEgressDiagnostic(message.id);
+          const intent = this.#ingressObservations.get(c)?.intent;
+          diagnostic = createFeishuEgressDiagnostic(message.id, () => {
+            check?.();
+            const current = this.store.snapshot();
+            const project = current.projects.find((item) => item.id === p.id);
+            const row = current.messages.find((item) => item.id === message.id);
+            return (
+              !this.closed &&
+              !signal?.aborted &&
+              !this.unreadyProjects.has(p.id) &&
+              this.connections.get(p.id) === c &&
+              runtimeIntentCurrent(this, intent) &&
+              !managedLegacyBlocked(this, p.id, undefined) &&
+              project?.status === "active" &&
+              project.appId === p.appId &&
+              project.brand === p.brand &&
+              project.ownerId === p.ownerId &&
+              project.bindingRevision === p.bindingRevision &&
+              row?.projectId === p.id &&
+              row.status === "sending" &&
+              row.ownerId === message.ownerId &&
+              row.chatId === message.chatId &&
+              (!p.allowedChatIds.includes(message.chatId) ||
+                project.allowedChatIds.includes(message.chatId))
+            );
+          });
           const send = () =>
             c.sendText({
               ...target,
