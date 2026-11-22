@@ -7,7 +7,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough, Writable } from "node:stream";
 import { contextToolDefinitions } from "../../src/context-tools.mjs";
 
-export function fakeRestrictedStdio(probe, { cwd, env }, requests, endpoint) {
+export function fakeRestrictedStdio(probe, { cwd, env }, requests, endpoint, afterChallenge = setImmediate) {
   const child = new EventEmitter();
   child.stdout = new PassThrough();
   child.stderr = new PassThrough();
@@ -163,7 +163,7 @@ export function fakeRestrictedStdio(probe, { cwd, env }, requests, endpoint) {
           assert.deepEqual(params, { refreshToken: false });
         send({ id, result: receipts[method] });
         if (method === "account/login/start")
-          setImmediate(() => send(completed()));
+          afterChallenge(() => send(completed()));
       });
       done();
     },

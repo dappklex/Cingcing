@@ -256,7 +256,7 @@ for (const mode of ["hold-update", "hold-ddl", "pending-commit"])
       );
       if (mode === "pending-commit")
         seed.exec(
-          "DROP TABLE managed_delivery_capacity; DROP TABLE managed_deliveries; DROP TABLE managed_send_targets; DROP TABLE managed_enrollment_lifecycle; PRAGMA user_version=3",
+          "DROP TABLE IF EXISTS managed_restricted_logins; DROP TABLE managed_delivery_capacity; DROP TABLE managed_deliveries; DROP TABLE managed_send_targets; DROP TABLE managed_enrollment_lifecycle; PRAGMA user_version=3",
         );
       seed.close();
       let reader, holder;

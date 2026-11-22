@@ -323,3 +323,31 @@ test("version 5 alone cannot stand in for the canonical tables and constraints",
   const inspect = await load();
   assert.throws(() => inspect(f.input), { code: "sqlite_schema_invalid" });
 });
+
+test("canonical v6 migration retains possible historical login without issuing a new slot", async (t) => {
+  const { ConversationStore } = await import("../src/conversation-store.mjs");
+  const f = setup(t, { managed: true });
+  new ConversationStore(f.sqlitePath).close();
+  const inspect = await load();
+  const report = inspect(f.input);
+  assert.equal(report.sqlite.version, 6);
+  assert.equal(report.sqlite.counts.managed_restricted_logins, 1);
+  const db = new DatabaseSync(f.sqlitePath, { readOnly: true });
+  try {
+    assert.deepEqual(
+      {
+        ...db
+          .prepare("SELECT enrollment,launch FROM managed_restricted_logins")
+          .get(),
+      },
+      { enrollment: "enroll", launch: null },
+    );
+  } finally {
+    db.close();
+  }
+  f.sql("DROP TABLE managed_restricted_logins");
+  assert.throws(() => new ConversationStore(f.sqlitePath), {
+    code: "schema_conflict",
+  });
+  assert.throws(() => inspect(f.input), { code: "sqlite_schema_invalid" });
+});
