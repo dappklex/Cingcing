@@ -2234,7 +2234,7 @@ export class Runtime {
       if (operation) runtimeManaged.get(this)?.operations.delete(operation);
     }
   }
-  onboardingInvitationCurrent(state, message) {
+  onboardingInvitationCurrent(state, message, now) {
     const proof = message.onboardingInvitation;
     const row = state.onboardings?.find((o) => o.id === proof?.intentId);
     const source = state.projects.find((p) => p.id === message.projectId);
@@ -2265,7 +2265,7 @@ export class Runtime {
       proof.url === row.url &&
       Number.isFinite(proof.expiresAt) &&
       proof.expiresAt === row.authorizationExpiresAt &&
-      proof.expiresAt > this.clock()
+      proof.expiresAt > (now ?? this.clock())
     );
   }
   // Internal Lifecycle entry point, deliberately absent from agentAction's action
@@ -4505,6 +4505,12 @@ export class Runtime {
           const intent = this.#ingressObservations.get(c)?.intent;
           diagnostic = createFeishuEgressDiagnostic(message.id, () => {
             check?.();
+            // The clock may reenter Runtime. Sample it before the fresh
+            // authorization snapshot and the final connection checks.
+            const invitationNow =
+              message.kind === "onboarding-invitation"
+                ? this.clock()
+                : undefined;
             const current = this.store.snapshot();
             const project = current.projects.find((item) => item.id === p.id);
             const row = current.messages.find((item) => item.id === message.id);
@@ -4522,8 +4528,20 @@ export class Runtime {
               project.bindingRevision === p.bindingRevision &&
               row?.projectId === p.id &&
               row.status === "sending" &&
+              row.kind === message.kind &&
               row.ownerId === message.ownerId &&
               row.chatId === message.chatId &&
+              (message.kind !== "onboarding-invitation" ||
+                (Number.isFinite(invitationNow) &&
+                  isDeepStrictEqual(
+                    row.onboardingInvitation,
+                    message.onboardingInvitation,
+                  ) &&
+                  this.onboardingInvitationCurrent(
+                    current,
+                    row,
+                    invitationNow,
+                  ))) &&
               (!p.allowedChatIds.includes(message.chatId) ||
                 project.allowedChatIds.includes(message.chatId))
             );
