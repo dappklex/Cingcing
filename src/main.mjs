@@ -31,6 +31,7 @@ import {
   claimManagedInteractiveAuthSource,
   createManagedInteractiveAuthSource,
 } from "./managed-interactive-auth-source.mjs";
+import { inspectOwnerPilotProject } from "./managed-owner-pilot-preflight.mjs";
 import { createManagedPilotAuthority } from "./managed-pilot-authority.mjs";
 import { pilotShape, copyPilotData } from "./managed-pilot-profile.mjs";
 import {
@@ -622,8 +623,14 @@ async function composePlugin(host, options, atomic) {
     };
     handle("snapshot", () => {
       const state = runtime.healthSnapshot(store.snapshot());
-      return panelSnapshot({ ...state, worker: workerHealth(state, startup) });
+      const snapshot = panelSnapshot({ ...state, worker: workerHealth(state, startup) });
+      return atomic ? { ...snapshot, ownerPilotInspection: true } : snapshot;
     });
+    if (atomic) handle("inspect-owner-pilot", (selection) =>
+      inspectOwnerPilotProject({
+        runtime, store, service: runtime.contextJournal?.service, selection,
+      }),
+    );
     // Operator-only observations: no runtime mutation, send, receipt or retry.
     const outboundPages = new Map();
     handle("inspect-outbound", async (input) => {

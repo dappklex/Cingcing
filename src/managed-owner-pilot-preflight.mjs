@@ -1,5 +1,6 @@
-// Unmounted, read-only inspection of the original atomic Main's committed Core.
+// Read-only inspection of the original atomic Main's committed Core.
 // A match is evidence about records. It carries no live capability or quota.
+import { isManagedRuntimeCoreFresh } from "./managed-runtime-route.mjs";
 import { managedProjectBlocked } from "./authority-tracker.mjs";
 import { claimAtomicManagedComposition } from "./main.mjs";
 import { copyPilotData, pilotId, pilotPath, pilotRevision, pilotShape } from "./managed-pilot-profile.mjs";
@@ -127,6 +128,49 @@ export function inspectOwnerPilotPreflight(input) {
   } catch {
     return refused("main_unavailable");
   }
+  return inspectCandidate(state, request);
+}
+
+// The operator selects only the project. Resolve the candidate from the same
+// original snapshot used to check both complete receipts. A chat locator is
+// not proof that the project or either decision belongs to that chat.
+export function inspectOwnerPilotProject({ runtime, store, service, selection }) {
+  if (!pilotShape(selection, ["projectId"]) || !pilotId(selection.projectId))
+    return refused("invalid_request");
+  const { projectId } = selection;
+  let state;
+  try {
+    state = claimAtomicManagedComposition({ runtime, store, service }).snapshot();
+  } catch {
+    return refused("main_unavailable");
+  }
+  const projects = state.projects.filter((row) => row.id === projectId);
+  if (projects.length !== 1) return refused("project_unavailable");
+  const [project] = projects;
+  if (!state.decisions.some((row) => row.id === reviewedTrial.id && row.projectId === projectId))
+    return refused("decision_missing");
+  const receipts = state.messages.filter((row) => row.projectId === projectId &&
+    row.direction === "inbound" && row.kind === "decision" &&
+    row.source?.value?.decisionId === reviewedTrial.id &&
+    row.source.value.version === reviewedTrial.version);
+  if (receipts.length !== 1 || !pilotId(receipts[0].source.chatId))
+    return refused("card_receipt_mismatch");
+  const request = {
+    projectId, appId: project.appId, ownerId: project.ownerId,
+    bindingRevision: project.bindingRevision ?? 0,
+    owner: Object.fromEntries(ownerFields.map((key) => [key, project[key]])),
+    audience: { chatType: "p2p", chatId: receipts[0].source.chatId },
+  };
+  if (!validRequest(request)) return refused("owner_binding_mismatch");
+  const result = inspectCandidate(state, request);
+  if (result.status !== "matched") return result;
+  return Object.freeze({
+    status: result.status, liveEligibility: result.liveEligibility, unverified,
+    coreFresh: isManagedRuntimeCoreFresh(state, projectId, request.audience.chatId),
+  });
+}
+
+function inspectCandidate(state, request) {
   const projects = state.projects.filter((project) => project.id === request.projectId);
   if (projects.length !== 1 || projects[0].status !== "active" ||
       managedProjectBlocked(state, request.projectId))
