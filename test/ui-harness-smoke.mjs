@@ -34,7 +34,10 @@ try {
       const original = window.orca.host.call;
       window.orca.host.call = async (method, args) => {
         const { name, input } = args;
-        if (name === 'start-owner-pilot') return {output:{state:'enabled'}};
+        if (name === 'start-owner-pilot') {
+          if (!(args.timeoutMs > 0 && args.timeoutMs <= 120000)) throw Error('Invalid Orca panel request deadline');
+          return {output:{state:'enabled'}};
+        }
         if (name === 'owner-pilot-input') return {output: ++views === 1
           ? {state:'ready', round:1, prefix:'/cingcing-pilot fixture-marker'}
           : {state:'login',verificationUrl:'https://auth.openai.com/codex/device',userCode:'FIXTURE-CODE'}};
