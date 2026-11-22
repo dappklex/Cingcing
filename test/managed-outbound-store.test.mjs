@@ -203,7 +203,7 @@ test("real v4 migration preserves every canonical row and blocks all unqualified
   legacyRows(f.sql);
   const before = snapshot(f.sql),
     s = f.open();
-  assert.equal(f.sql.prepare("PRAGMA user_version").get().user_version, 5);
+  assert.equal(f.sql.prepare("PRAGMA user_version").get().user_version, 6);
   for (const [table, rows] of Object.entries(before))
     assert.deepEqual(
       f.sql.prepare(`SELECT * FROM "${table}" ORDER BY rowid`).all(),
@@ -256,7 +256,7 @@ test("canonical migration DDL and version roll back on an incompatible v4 object
     );
   f.sql.exec("DROP VIEW managed_deliveries");
   f.open();
-  assert.equal(f.sql.prepare("PRAGMA user_version").get().user_version, 5);
+  assert.equal(f.sql.prepare("PRAGMA user_version").get().user_version, 6);
 });
 
 test("unknown future version rejects before DDL and preserves database bytes", (t) => {
@@ -985,7 +985,7 @@ test("v5 reopen refuses missing delivery evidence and never regenerates pending 
     f.sql.prepare("SELECT count(*) n FROM managed_deliveries").get().n,
     0,
   );
-  assert.equal(f.sql.prepare("PRAGMA user_version").get().user_version, 5);
+  assert.equal(f.sql.prepare("PRAGMA user_version").get().user_version, 6);
 });
 
 test("fault after v5 DDL and backfill rolls every new object and row back to v4", (t) => {
@@ -1017,7 +1017,7 @@ test("fault after v5 DDL and backfill rolls every new object and row back to v4"
   );
   assert.deepEqual(snapshot(f.sql), rows);
   f.open();
-  assert.equal(f.sql.prepare("PRAGMA user_version").get().user_version, 5);
+  assert.equal(f.sql.prepare("PRAGMA user_version").get().user_version, 6);
 });
 
 test("startup recovery cannot be bypassed with a markUncertain restart code or asserted DTO", (t) => {

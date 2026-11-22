@@ -129,6 +129,8 @@ async function fixture(t, extra = {}) {
   const {
     scenario = "held-event",
     onEvent = () => Promise.resolve(),
+    onCard,
+    onComment,
     onHealth = () => Promise.resolve(),
     onFault = () => Promise.resolve(),
     termination,
@@ -136,9 +138,9 @@ async function fixture(t, extra = {}) {
     trackCallbacks = true,
     ...settings
   } = extra;
-  const observe = (fn, value) => {
+  const observe = (fn, ...args) => {
     contexts.push(als.getStore());
-    const p = fn(value); // Return the original, without async wrapping/assimilation.
+    const p = fn(...args); // Return the original, without async wrapping/assimilation.
     if (trackCallbacks && p instanceof Promise) {
       pending.add(p);
       Promise.prototype.then.call(
@@ -166,6 +168,8 @@ async function fixture(t, extra = {}) {
       event.resolve(e);
       return observe(onEvent, e);
     },
+    ...(onCard && { onCard: (e, deadline) => observe(onCard, e, deadline) }),
+    ...(onComment && { onComment: (e) => observe(onComment, e) }),
     onHealth(h) {
       return observe(onHealth, h);
     },
@@ -231,6 +235,141 @@ async function fixture(t, extra = {}) {
     },
   };
 }
+test("ready slot holds the original FIFO and deadline while health advances", async (t) => {
+  const entered = [], hold = deferred();
+  let cardDeadline;
+  const f = await fixture(t, {
+    scenario: "control-pre-ready",
+    onCard(card, deadline) {
+      entered.push(card.eventId);
+      cardDeadline = deadline;
+      return hold.promise;
+    },
+    onComment(comment) {
+      entered.push(comment.eventId);
+      return Promise.resolve();
+    },
+    onEvent(message) {
+      entered.push(message.eventId);
+      return Promise.resolve();
+    },
+  });
+  const publish = hosts.holdFeishuWsIngressForReadySlot(f.host, () => {});
+  assert.throws(() => hosts.holdFeishuWsIngressForReadySlot(f.host, () => {}), {
+    code: "ready_slot_unavailable",
+  });
+  try {
+    await f.start();
+    assert.equal(Atomics.load(f.gate, 12), 1);
+    assert.deepEqual(entered, []);
+    assert.equal(f.eventAckCount(), 0);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    const publishedAt = performance.now();
+    publish();
+    assert.throws(publish, { code: "ready_slot_unavailable" });
+    await until(() => entered.length === 1);
+    assert.deepEqual(entered, ["card-event-1"]);
+    assert.ok(cardDeadline < publishedAt + 970, "held time counts toward the original observer budget");
+    assert.equal(f.eventAckCount(), 0);
+    hold.resolve();
+    await until(() => f.eventAckCount() === 3);
+    assert.deepEqual(entered, ["card-event-1", "comment-event-1", "e"]);
+  } finally {
+    hold.resolve();
+  }
+});
+
+test("ready slot refusal before the connected health ACK permanently fences its host", async (t) => {
+  const f = await fixture(t);
+  const publish = hosts.holdFeishuWsIngressForReadySlot(f.host, () => {});
+  assert.throws(publish, { code: "ready_slot_unavailable" });
+  await assert.rejects(f.start(), { code: "already_started" });
+  assert.equal((await f.host.dispose()).state, "not_started");
+  assert.equal(f.worker, undefined);
+});
+
+for (const stop of ["close", "expires", "retire before entry"])
+  test(`ready slot ${stop} never enters or credits an unentered frame`, async (t) => {
+    let entered = 0, current = true;
+    const f = await fixture(t, {
+      scenario: "control-pre-ready",
+      ...(stop === "expires" && { callbackTimeoutMs: 100 }),
+      onCard() {
+        entered++;
+        return Promise.resolve();
+      },
+    });
+    const publish = hosts.holdFeishuWsIngressForReadySlot(f.host, () => {
+      if (!current) throw Error("fixture retirement");
+    });
+    await f.start();
+    if (stop === "expires") assert.equal((await f.fault).code, "callback_timeout");
+    if (stop === "retire before entry") {
+      publish();
+      current = false;
+      await until(() => f.host.getDisposalEvidence().state === "disposed");
+    }
+    assert.equal((await f.host.dispose()).grade, "isolated_worker_terminated");
+    assert.throws(publish, { code: "ready_slot_unavailable" });
+    assert.equal(entered, 0);
+    assert.equal(f.eventAckCount(), 0);
+  });
+
+test("ready slot keeps the shared budget when startup events fill it", async (t) => {
+  let entered = 0;
+  const f = await fixture(t, {
+    scenario: "control-pre-ready-overload",
+    onCard() {
+      entered++;
+      return Promise.resolve();
+    },
+    onComment() {
+      entered++;
+      return Promise.resolve();
+    },
+  });
+  const publish = hosts.holdFeishuWsIngressForReadySlot(f.host, () => {});
+  await assert.rejects(f.start(), { code: "overload" });
+  assert.equal((await f.fault).code, "overload");
+  assert.equal((await f.host.dispose()).grade, "isolated_worker_terminated");
+  assert.throws(publish, { code: "ready_slot_unavailable" });
+  assert.equal(entered, 0);
+  assert.equal(f.eventAckCount(), 0);
+});
+
+test("ready slot close discards queued frames while an entered original remains pending", async (t) => {
+  const hold = deferred(), entered = [];
+  const f = await fixture(t, {
+    scenario: "control-pre-ready",
+    onCard(card) {
+      entered.push(card.eventId);
+      return hold.promise;
+    },
+    onComment(comment) {
+      entered.push(comment.eventId);
+      return Promise.resolve();
+    },
+    onEvent(event) {
+      entered.push(event.eventId);
+      return Promise.resolve();
+    },
+  });
+  try {
+    const publish = hosts.holdFeishuWsIngressForReadySlot(f.host, () => {});
+    await f.start();
+    publish();
+    await until(() => f.pending.size === 1);
+    assert.equal((await f.host.dispose()).grade, "isolated_worker_terminated");
+    assert.equal(f.pending.size, 1);
+    hold.resolve();
+    await until(() => f.pending.size === 0);
+    assert.deepEqual(entered, ["card-event-1"]);
+    assert.equal(f.eventAckCount(), 0);
+  } finally {
+    hold.resolve();
+  }
+});
+
 test("native async observer withholds exact event ACK until original void completion", async (t) => {
   const hold = deferred(),
     f = await fixture(t, { onEvent: () => hold.promise });
@@ -959,3 +1098,120 @@ test("producer contract: fixture-owned mutable nonvoid cannot resolve to void", 
   assert.equal(thenCalls, 0);
   assert.equal(f.eventAckCount(), 0);
 });
+
+test("actual Worker acknowledges the card to SDK while parent holds shared event credit", async (t) => {
+  const held = deferred(),
+    events = [];
+  const f = await fixture(t, {
+    scenario: "control-parity",
+    startTimeoutMs: 6000,
+    callbackTimeoutMs: 4000,
+    onCard(e) {
+      events.push(["card", e]);
+      return held.promise;
+    },
+    onComment(e) {
+      events.push(["comment", e]);
+      return Promise.resolve();
+    },
+    onEvent(e) {
+      events.push(["message", e]);
+      return Promise.resolve();
+    },
+  });
+  try {
+    await f.start();
+    await until(() => Atomics.load(f.gate, 12) !== 0);
+    assert.equal(Atomics.load(f.gate, 12), 1);
+    await until(() => events.length > 0);
+    assert.deepEqual(events, [
+      [
+        "card",
+        {
+          eventId: "card-event-1",
+          actorId: "owner",
+          chatId: "card-chat",
+          messageId: "card-message",
+          value: { projectId: "project", decisionId: "decision", version: 3 },
+          formValue: { answer_0: "original multiline\nanswer", choice_1: "2" },
+        },
+      ],
+    ]);
+    assert.equal(Atomics.load(f.gate, 4), 0);
+    assert.equal(f.host.getHealthSnapshot().capabilities.cardEvents, true);
+    assert.equal(f.host.getHealthSnapshot().capabilities.commentEvents, true);
+  } finally {
+    held.resolve();
+  }
+  await until(() => Atomics.load(f.gate, 4) === 3);
+  assert.deepEqual(
+    events.map(([kind]) => kind),
+    ["card", "comment", "message"],
+  );
+  assert.deepEqual(events[1][1], {
+    eventId: "comment-event-1",
+    actorId: "owner",
+    fileToken: "doc-token",
+    fileType: "docx",
+    commentId: "comment-1",
+    replyId: "reply-1",
+    isMentioned: true,
+  });
+  assert.equal(events[2][1].messageId, "m");
+});
+
+test("actual Worker mixed controls cannot exceed the shared credit cap", async (t) => {
+  const held = deferred(),
+    calls = [];
+  const f = await fixture(t, {
+    scenario: "control-overload",
+    startTimeoutMs: 6000,
+    callbackTimeoutMs: 4000,
+    onCard() {
+      calls.push("card");
+      return held.promise;
+    },
+    onComment() {
+      calls.push("comment");
+      return Promise.resolve();
+    },
+    onEvent() {
+      calls.push("message");
+      return Promise.resolve();
+    },
+  });
+  try {
+    await f.start();
+    assert.equal((await f.fault).code, "overload");
+    assert.deepEqual(calls, ["card"]);
+    assert.equal(Atomics.load(f.gate, 4), 0);
+  } finally {
+    held.resolve();
+  }
+});
+
+for (const scenario of [
+  "control-foreign-generation",
+  "control-invalid-form",
+  "control-not-selected",
+])
+  test(`async host refuses ${scenario} before either control consumer`, async (t) => {
+    const calls = [];
+    const f = await fixture(t, {
+      scenario,
+      startTimeoutMs: 6000,
+      ...(scenario !== "control-not-selected" && {
+        onCard() {
+          calls.push("card");
+          return Promise.resolve();
+        },
+      }),
+      onComment() {
+        calls.push("comment");
+        return Promise.resolve();
+      },
+    });
+    await assert.rejects(f.start(), { code: "protocol_error" });
+    assert.deepEqual(calls, []);
+    assert.equal(Atomics.load(f.gate, 4), 0);
+  });

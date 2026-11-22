@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mkdir, open, readFile, unlink } from "node:fs/promises";
-import { Store, createProject, communicationPolicy } from "./core.mjs";
+import { Store, createProject, communicationPolicy, decisionCard } from "./core.mjs";
 import { Runtime } from "./runtime.mjs";
 import { OrcaAdapter } from "./orca.mjs";
 import { FeishuConnection, registerProjectBot } from "./feishu.mjs";
@@ -31,8 +31,10 @@ import {
   claimManagedInteractiveAuthSource,
   createManagedInteractiveAuthSource,
 } from "./managed-interactive-auth-source.mjs";
+import { ownerPilotApprovalId } from "./managed-owner-pilot-contract.mjs";
+import { inspectOwnerPilotProject, resolveOwnerPilotApproval } from "./managed-owner-pilot-preflight.mjs";
 import { createManagedPilotAuthority } from "./managed-pilot-authority.mjs";
-import { pilotShape, copyPilotData } from "./managed-pilot-profile.mjs";
+import { pilotShape, copyPilotData, isManagedCodexRestricted170Registry } from "./managed-pilot-profile.mjs";
 import {
   createManagedRuntimeRoute,
   managedRuntimeSourceDigest,
@@ -43,12 +45,16 @@ import { ContextJournal } from "./context-journal.mjs";
 import { createAuthorityTracker } from "./authority-tracker.mjs";
 import { createInboxRecovery } from "./inbox-recovery.mjs";
 import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
+import { performance } from "node:perf_hooks";
 import {
   claimIsolatedFeishuRestSource,
+  claimIsolatedPickerSdkResult,
   createIsolatedFeishuAdapter,
+  holdIsolatedFeishuIngress,
   assertIsolatedFeishuObservationPredispatchRefusal,
 } from "./feishu-isolated.mjs";
 import { assertFeishuRestPredispatchRefusal } from "./feishu-rest.mjs";
+import { isPickerEffectClaimCurrent } from "./picker-effect-claim.mjs";
 export { createIsolatedFeishuAdapter };
 import { isDeepStrictEqual, types } from "node:util";
 import {
@@ -618,8 +624,14 @@ async function composePlugin(host, options, atomic) {
     };
     handle("snapshot", () => {
       const state = runtime.healthSnapshot(store.snapshot());
-      return panelSnapshot({ ...state, worker: workerHealth(state, startup) });
+      const snapshot = panelSnapshot({ ...state, worker: workerHealth(state, startup) });
+      return atomic ? { ...snapshot, ownerPilotInspection: true } : snapshot;
     });
+    if (atomic) handle("inspect-owner-pilot", (selection) =>
+      inspectOwnerPilotProject({
+        runtime, store, service: runtime.contextJournal?.service, selection,
+      }),
+    );
     // Operator-only observations: no runtime mutation, send, receipt or retry.
     const outboundPages = new Map();
     handle("inspect-outbound", async (input) => {
@@ -1231,7 +1243,11 @@ export function createAtomicPlugin(host, config, options = {}) {
     managedServiceFacades = new WeakMap(),
     outboundGroups = new WeakMap(),
     outboundDispatches = new WeakMap(),
-    outboundRequests = new AsyncLocalStorage();
+    outboundRequests = new AsyncLocalStorage(),
+    pickerRequests = new AsyncLocalStorage(),
+    connectionGroups = new WeakMap(),
+    pickerJobs = new Map();
+  const monotonic = performance.now.bind(performance);
   const resource = context.exit(() =>
       mutation.exit(() => new AsyncResource("cingcing-owned-ws-parent")),
     ),
@@ -1314,6 +1330,223 @@ export function createAtomicPlugin(host, config, options = {}) {
   function retireProject(id) {
     for (const group of uses)
       if (group.identity.projectId === id) retireUse(group);
+  }
+  function pickerDecision(state, selection) {
+    const decision = state.decisions.find(
+      (d) => d.id === selection.decisionId && d.projectId === selection.projectId &&
+        d.kind === "target-picker" && d.version === selection.version &&
+        d.messageId === selection.messageId && d.chatId === selection.chatId &&
+        d.resolvedBy === selection.actorId && d.choice === selection.choice &&
+        (d.chatType ?? "group") === selection.chatType && d.status === "resolved",
+    );
+    const marker = decision?.pickerContinuation;
+    if (marker && Object.keys(selection).every((key) => marker[key] === selection[key]))
+      return decision;
+  }
+  function assertPickerProjection(state, entry) {
+    const { selection, reserved } = entry;
+    const project = state.projects.find((p) => p.id === selection.projectId);
+    const decision = pickerDecision(state, selection);
+    if (
+      !project || !decision || reserved() ||
+      state.managedRuntimeRoutes?.activations.some(
+        (activation) =>
+          activation.scope.projectId === selection.projectId &&
+          activation.sourceAudience.externalChatId === selection.chatId,
+      ) ||
+      project.status !== "active" || project.appId !== selection.appId ||
+      project.ownerId !== selection.actorId ||
+      project.bindingRevision !== selection.bindingRevision ||
+      project.chatTargets?.[selection.chatId] !== selection.targetId ||
+      (selection.chatType === "group" && !project.allowedChatIds.includes(selection.chatId))
+    )
+      throw failure();
+    return { decision, project };
+  }
+  function capturePickerPublications() {
+    if (!pickerJobs.size) return;
+    const state = apply(mainStoreSnapshot, rawStore, []);
+    for (const entry of pickerJobs.values()) {
+      const decision = pickerDecision(state, entry.selection);
+      if (entry.observed || decision?.pickerContinuation.card !== "pending" ||
+          decision.pickerContinuation.notice !== "pending") continue;
+      entry.observed = true;
+      try {
+        assertPickerProjection(state, entry);
+        entry.proof = authorityTracker.capture(entry.selection.projectId);
+      } catch {
+        // This first actual publication cannot be reconstructed from a later row.
+      }
+    }
+  }
+  function assertPickerCurrent(entry) {
+    assertAdmission();
+    if (entry.cancelled) throw failure();
+    assertManagedIdentity();
+    const projection = assertPickerProjection(apply(mainStoreSnapshot, rawStore, []), entry);
+    assertAuthorityTrackerProofCurrent({
+      tracker: authorityTracker, proof: entry.proof, projectId: entry.selection.projectId,
+    });
+    return projection;
+  }
+  function assertPickerConnection(entry, group) {
+    const { selection } = entry;
+    if (
+      closed || requested || fault || entry.cancelled || !entry.original.closedProof ||
+      group.retired || !group.lease
+    )
+      throw failure();
+    const { decision, project } = assertPickerProjection(
+      apply(mainStoreSnapshot, rawStore, []),
+      entry,
+    );
+    if (
+      project.componentHealth?.transport?.generation !== group.identity.generation ||
+      group.identity.generation !== entry.original.identity.generation + 1
+    ) throw failure();
+    assertAuthorityTrackerProofCurrent({
+      tracker: authorityTracker, proof: entry.proof, projectId: selection.projectId,
+    });
+    assertTransportCredentialLeaseLocallyCurrent({
+      credentials, lease: group.lease, owner, projectId: selection.projectId,
+    });
+    assertRuntimeWsAttemptCurrent({ runtime: actualRuntime, attempt: group.attempt });
+    return decision.pickerContinuation;
+  }
+  function registerPickerContinuation(original, job, event, deadline, reserved, selection, reconnect, check) {
+    const key = JSON.stringify([selection.projectId, selection.decisionId]);
+    if (
+      closed || requested || !job.pending || !Number.isFinite(deadline) ||
+      monotonic() >= deadline || pickerJobs.has(key) || pickerJobs.size >= 16 ||
+      selection.projectId !== original.identity.projectId ||
+      selection.appId !== original.identity.appId ||
+      selection.actorId !== event.actorId || selection.eventId !== event.eventId ||
+      selection.messageId !== event.messageId || selection.chatId !== event.chatId ||
+      selection.decisionId !== event.value.decisionId ||
+      selection.version !== event.value.version || selection.choice !== event.value.choice
+    ) throw failure();
+    const { projects, decisions } = apply(mainStoreSnapshot, rawStore, []);
+    const project = projects.find((p) => p.id === selection.projectId);
+    const decision = decisions.find((d) => d.id === selection.decisionId);
+    if (
+      !project || project.status !== "active" || project.ownerId !== selection.actorId ||
+      project.appId !== selection.appId || (project.bindingRevision ?? 0) + 1 !== selection.bindingRevision ||
+      !decision || decision.projectId !== selection.projectId || decision.kind !== "target-picker" ||
+      decision.status !== "pending" || decision.pickerContinuation || decision.version !== selection.version ||
+      decision.messageId !== selection.messageId || decision.chatId !== selection.chatId ||
+      !decision.targets?.some((t) => t.id === selection.choice)
+    ) throw failure();
+    const entry = { selection, original, reserved, observed: false, acknowledged: false };
+    pickerJobs.set(key, entry);
+    try {
+      check();
+      entry.work = inCleanContext(() => run(async () => {
+        await job.promise;
+        await job.finished;
+        if (!entry.acknowledged || !entry.proof) return;
+        assertPickerCurrent(entry);
+        const connection = await reconnect(() => { assertPickerCurrent(entry); });
+        const group = connectionGroups.get(connection);
+        if (
+          !group || group === original ||
+          group.identity.appId !== selection.appId ||
+          group.identity.projectId !== selection.projectId
+        ) throw failure();
+        assertPickerConnection(entry, group);
+        const { decision, project } = assertPickerCurrent(entry);
+        const card = decisionCard(decision, project);
+        const target = project.targets.find((t) => t.id === selection.choice);
+        if (!target) throw failure();
+        const time = await performPickerEffect(entry, group, "card", {
+          messageId: selection.messageId, card,
+        });
+        if (time)
+          await performPickerEffect(entry, group, "notice", {
+            receiveId: selection.chatId, receiveIdType: "chat_id", uuid: selection.id,
+            text: `已切换到【${target.label}】。后续消息及 /clear 发送给此会话；/sessions 可再次切换。`,
+          });
+      }));
+      void apply(then, entry.work, [
+        () => pickerJobs.delete(key),
+        () => pickerJobs.delete(key),
+      ]);
+    } catch (error) {
+      pickerJobs.delete(key);
+      throw error;
+    }
+    let returned = false;
+    return (commitId) => {
+      if (returned) return;
+      returned = true;
+      if (
+        commitId === selection.id && entry.proof &&
+        !closed && !requested && monotonic() < deadline
+      ) entry.acknowledged = true;
+    };
+  }
+  async function performPickerEffect(entry, group, kind, payload) {
+    const connection = group.outboundConnection;
+    const method = kind === "card" ? connection.updateCard : connection.sendText;
+    const operation = kind === "card" ? "update" : "send";
+    const { selection } = entry;
+    const committed = await storeTransaction((draft) => {
+      try {
+        assertPickerCurrent(entry);
+        assertPickerConnection(entry, group);
+        const marker = assertPickerProjection(draft, entry).decision.pickerContinuation;
+        if (marker[kind] !== "pending" || (kind === "notice" && marker.card !== "sent"))
+          return false;
+        marker[kind] = "sending";
+        marker[`${kind}Generation`] = group.identity.generation;
+        return true;
+      } catch {
+        // Known predispatch refusal leaves the actual draft unchanged.
+        return false;
+      }
+    });
+    if (committed !== true) return false;
+
+    const job = context.getStore();
+    const step = { group, entry, kind, operation, done: protectedPromise(), open: true, source: null };
+    const persist = (status, messageId) =>
+      mutation.run(job, () => storeTransaction((draft) => {
+        const marker = pickerDecision(draft, selection)?.pickerContinuation;
+        if (
+          !marker || marker[`${kind}Generation`] !== group.identity.generation ||
+          (marker[kind] !== "sending" && !(marker[kind] === "uncertain" && status === "sent"))
+        ) return;
+        marker[kind] = status;
+        if (kind === "notice" && status === "sent") marker.noticeMessageId = messageId;
+      }));
+    let timely = false, outcome;
+    try {
+      assertPickerCurrent(entry);
+      assertPickerConnection(entry, group);
+      await pickerRequests.run(step, () => apply(method, connection, [payload]));
+      timely = true;
+    } catch {
+      if (step.source?.entered && !step.source.settled) await persist("uncertain");
+    } finally {
+      step.open = false;
+      // Continue joining the original source even after the public REST deadline.
+      if (step.source) outcome = await step.done.promise;
+    }
+    await persist(outcome?.status ?? "not_sent", outcome?.messageId);
+    return timely && outcome?.status === "sent";
+  }
+  function settlePickerEffect(step, source, ok, raw) {
+    if (!source.entered) {
+      step.done.resolve({ status: "not_sent" });
+      return;
+    }
+    const messageId = raw?.data?.message_id;
+    const success = ok && raw && (raw.code === undefined || raw.code === 0);
+    const valid = typeof messageId === "string" && messageId.trim() &&
+      messageId.isWellFormed() && Buffer.byteLength(messageId) <= 512 &&
+      !/[\x00-\x1f\x7f-\x9f]/u.test(messageId);
+    if (success && (step.kind === "card" || valid))
+      step.done.resolve({ status: "sent", messageId: step.kind === "notice" ? messageId : null });
+    else step.done.resolve({ status: "uncertain" });
   }
   let owner,
     journal,
@@ -2200,6 +2433,36 @@ export function createAtomicPlugin(host, config, options = {}) {
           records = copyPilotData(input.approvedRecords, "PILOT_INVALID_APPROVAL"),
           approvalId = input.approvalId,
           authorizationVersion = input.authorizationVersion;
+        // Only the stable reviewed pair may name a restricted enrollment in Main.
+        // Fixture profiles keep their independently pinned offline entry.
+        let ownerPilotAnchor;
+        if (isManagedCodexRestricted170Registry(profiles)) {
+          if (!Array.isArray(records) || records.length !== 1 || records[0]?.status !== "approved")
+            throw managedCompositionError();
+          const [record] = records;
+          const projectId = record.scope?.projectId;
+          const candidate = resolveOwnerPilotApproval({ runtime: actualRuntime,
+            store, service: facade, selection: { projectId } });
+          const { databasePath, ledgerFileId } = claimContextAuthorityService(service.raw);
+          if (databasePath !== join(config.domain.actualRoot, "conversations.sqlite") ||
+              typeof ledgerFileId !== "string" || !/^[a-f0-9]{64}$/.test(ledgerFileId) ||
+              candidate.status !== "matched" || (candidate.anchor && !managedAssembly) ||
+              candidate.approvalId !== approvalId || record.approvalId !== approvalId ||
+              record.decisionRef !== candidate.approvalId ||
+              record.approvalRevision !== candidate.approvalRevision ||
+              record.scope.channelId !== candidate.channelId || record.scope.agentId !== "owner" ||
+              record.targetId !== "owner" || record.actorId !== candidate.ownerId ||
+              record.endpoint?.appId !== candidate.appId ||
+              record.bindingRevision !== candidate.bindingRevision)
+            throw managedCompositionError();
+          ownerPilotAnchor = {
+            approvalId, projectId, ledgerFileId, appId: candidate.appId,
+            ownerId: candidate.ownerId, chatId: candidate.chatId, bindingRevision: candidate.bindingRevision,
+          };
+        } else if (approvalId === ownerPilotApprovalId ||
+            (Array.isArray(records) && records.some((r) => r?.approvalId === ownerPilotApprovalId))) {
+          throw managedCompositionError();
+        }
         const identity = JSON.stringify([records, approvalId, authorizationVersion]);
         if (managedAssembly) {
           if (managedAssembly.service !== service || managedAssembly.profiles !== profiles ||
@@ -2233,6 +2496,21 @@ export function createAtomicPlugin(host, config, options = {}) {
               },
             });
             exact();
+            if (ownerPilotAnchor) {
+              // First publication wins, including a lost ACK. A restart may
+              // reconcile this approval on the original ledger, never reissue it.
+              await claimed.transact((state) => {
+                const candidate = resolveOwnerPilotApproval({ runtime: actualRuntime,
+                  store, service: facade, selection: { projectId: ownerPilotAnchor.projectId } });
+                if (state.ownerPilotLedger || candidate.status !== "matched" ||
+                    candidate.chatId !== ownerPilotAnchor.chatId ||
+                    candidate.bindingRevision !== ownerPilotAnchor.bindingRevision ||
+                    candidate.ownerId !== ownerPilotAnchor.ownerId || candidate.appId !== ownerPilotAnchor.appId)
+                  throw managedCompositionError();
+                state.ownerPilotLedger = ownerPilotAnchor;
+              });
+              exact();
+            }
             a.relay = createManagedAuthorityRelay({
               store: rawStore, tracker: authorityTracker, owner, domain: config.domain,
               approvals: a.approvals, service: service.raw,
@@ -2482,6 +2760,12 @@ export function createAtomicPlugin(host, config, options = {}) {
       actualRuntime = runtime;
       runtimeControl = attachRuntimeOwnership(runtime, {
         connectionFactory: atomic.connectionFactory,
+        publishConnection(connection, attempt, assertPublished, assertSlot) {
+          const group = connectionGroups.get(connection);
+          if (!group || group.attempt !== attempt || group.outboundConnection !== connection)
+            throw failure();
+          group.publishIngress?.(assertPublished, assertSlot);
+        },
         retireConnection: retireProject,
         retainConnectionSource(original) {
           unknownRuntimeSources.add(original);
@@ -2512,6 +2796,7 @@ export function createAtomicPlugin(host, config, options = {}) {
         unsubscribeRetirement = rawStore.subscribeCommitted(() => {
           try {
             assertAuthorityTrackerHealthy({ tracker: authorityTracker });
+            capturePickerPublications();
             for (const group of uses) {
               if (group.retired) continue;
               try {
@@ -2724,7 +3009,12 @@ export function createAtomicPlugin(host, config, options = {}) {
             value.isWellFormed() &&
             Buffer.byteLength(value) <= 1048576
           ) {
-            for (const group of appKeys.get(key) ?? []) retireUse(group);
+            const groups = appKeys.get(key);
+            if (groups) {
+              for (const entry of pickerJobs.values())
+                if (groups.has(entry.original)) entry.cancelled = true;
+              for (const group of groups) retireUse(group);
+            }
           }
           return run(() => credentials.set(key, value));
         },
@@ -2869,7 +3159,7 @@ export function createAtomicPlugin(host, config, options = {}) {
         owner.beginDrain();
       }
       const callbackFns = Object.fromEntries(
-        ["onMessage", "onHealth", "onError"].map((name) => {
+        ["onMessage", "onHealth", "onError", "onCard", "onComment"].map((name) => {
           const d = Object.getOwnPropertyDescriptor(configured, name);
           if (
             !d ||
@@ -3034,6 +3324,9 @@ export function createAtomicPlugin(host, config, options = {}) {
             active.requestSeen = true;
             return active.handoff(invoke);
           }
+          const picker = pickerRequests.getStore();
+          if (picker && (picker.group !== group || picker.source || !picker.open))
+            return Promise.reject(failure());
           const sourceCheck = context.getStore()?.dispatchCheck;
           const dispatchCurrent = () => {
             guard();
@@ -3041,6 +3334,14 @@ export function createAtomicPlugin(host, config, options = {}) {
             // The source guard can run trusted callbacks which retire this
             // destination. Couple both checks without another callback/await.
             local();
+            if (picker) {
+              if (!picker.open) throw failure();
+              const marker = assertPickerConnection(picker.entry, group);
+              const currentClaim = isPickerEffectClaimCurrent(
+                marker, picker.kind, group.identity.generation,
+              );
+              if (!currentClaim) throw failure();
+            }
             assertRuntimeWsAttemptCurrent({
               runtime: actualRuntime,
               attempt: group.attempt,
@@ -3056,6 +3357,7 @@ export function createAtomicPlugin(host, config, options = {}) {
                 admissionDone: false,
               };
             group.sources.add(source);
+            if (picker) picker.source = source;
             let ok = false,
               result,
               error;
@@ -3063,6 +3365,7 @@ export function createAtomicPlugin(host, config, options = {}) {
               if (!source.admissionDone || !source.settled || source.unknown)
                 return;
               group.sources.delete(source);
+              if (picker) settlePickerEffect(picker, source, ok, result);
               if (ok) d.resolve(result);
               else d.reject(error ?? failure());
             };
@@ -3075,6 +3378,10 @@ export function createAtomicPlugin(host, config, options = {}) {
                   const original = invoke();
                   source.original = original;
                   if (!types.isPromise(original)) throw failure();
+                  if (picker) source.sdk = claimIsolatedPickerSdkResult({
+                    connection: rawConnection, use, observation: original,
+                    operation: picker.operation,
+                  });
                   Reflect.apply(then, original, [
                     (raw) => {
                       // Actual REST invoke returns its protected plain-data
@@ -3226,6 +3533,38 @@ export function createAtomicPlugin(host, config, options = {}) {
                 { check: guard },
               ]);
             },
+            onCard: (event, deadline) => {
+              const chatId = event.chatId;
+              const reserved = () => {
+                const binding = managedAssembly?.pilot?.binding;
+                return (
+                  binding?.scope.projectId === identity.projectId &&
+                  binding.sourceAudience.externalChatId === chatId
+                );
+              };
+              const job = context.getStore();
+              if (!job?.pending || job.cardEntry) return Promise.reject(failure());
+              job.cardEntry = true;
+              if (reserved()) return Promise.resolve();
+              const check = () => {
+                guard();
+                if (reserved()) throw failure();
+              };
+              // The earlier observe registered this callback job. Scope checks
+              // follow it into any nested REST and control calls.
+              job.dispatchCheck = check;
+              let staged = false;
+              const stagePicker = (selection, reconnect) => {
+                if (staged) throw failure();
+                staged = true;
+                return registerPickerContinuation(
+                  group, job, event, deadline, reserved, selection, reconnect, check,
+                );
+              };
+              return apply(callbackFns.onCard, undefined, [event, { check, stagePicker }]);
+            },
+            onComment: (event) =>
+              apply(callbackFns.onComment, undefined, [event, { check: guard }]),
             onHealth: (health) =>
               apply(callbackFns.onHealth, undefined, [
                 health,
@@ -3347,6 +3686,27 @@ export function createAtomicPlugin(host, config, options = {}) {
         literal.options = Object.freeze({ appId: identity.appId });
         const connection = Object.freeze(literal);
         group.outboundConnection = connection;
+        let assertIngressSlot;
+        const releaseIngress = holdIsolatedFeishuIngress(rawConnection, wsHost, use, () => {
+          if (closed || sealed || requested || fault || !group.lease || !assertIngressSlot)
+            throw failure();
+          local();
+          assertAuthorityTrackerProofCurrent({
+            tracker: authorityTracker, proof, projectId: identity.projectId,
+          });
+          assertTransportCredentialLeaseLocallyCurrent({
+            credentials, lease: group.lease, owner, projectId: identity.projectId,
+          });
+          assertIngressSlot();
+        });
+        if (releaseIngress) group.publishIngress = (assertPublished, assertSlot) => {
+          guard();
+          if (assertIngressSlot) throw failure();
+          assertPublished();
+          assertIngressSlot = assertSlot;
+          releaseIngress();
+        };
+        connectionGroups.set(connection, group);
         connections.add(connection);
         try {
           guard();

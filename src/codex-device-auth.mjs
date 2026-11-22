@@ -1,8 +1,11 @@
 // UNMOUNTED, offline-qualified state machine only. No spawn/IO/auth provider,
 // authority minting, token broker, runtime registration or live-ready capability.
-// Wire subset: frozen Codex 0.167.0 A0 contract, qualified public device route.
+// Exact legacy wire and privately selected 0.170 device route.
 import {types} from 'node:util';
 import {performance} from 'node:perf_hooks';
+import {createHash} from 'node:crypto';
+import {pilotShape, pilotId, copyPilotData} from './managed-pilot-profile.mjs';
+import {assertCodexWireContract} from './codex-wire-contract.mjs';
 const NativePromise = Promise, apply = Reflect.apply, then = Promise.prototype.then;
 const species = Object.freeze({[Symbol.species]: NativePromise});
 const CONFIG = 'cli_auth_credentials_store = "ephemeral"\nforced_login_method = "chatgpt"\n';
@@ -76,6 +79,39 @@ function accountResult(v) {
     a.type === 'chatgpt' && Object.hasOwn(a, 'email') && (a.email === null || text(a.email, 512)) && plans.has(a.planType) &&
     (a.workspaceName === undefined || a.workspaceName === null || text(a.workspaceName, 512));
 }
+export function snapshotCodex170AccountWitness(input) {
+  const code = 'AUTH_CONFIG_UNAVAILABLE';
+  const w = copyPilotData(input, code);
+  const fields = ['userIdSha256', 'workspaceId', 'backendOrigin'];
+  if (!(pilotShape(w, fields) || (pilotShape(w, [...fields, 'planType']) &&
+    plans.has(w.planType) && w.planType !== 'unknown')) ||
+    typeof w.userIdSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(w.userIdSha256) ||
+    !pilotId(w.workspaceId, 512) || !pilotId(w.backendOrigin, 512)) throw error(code);
+  try {
+    const url = new URL(w.backendOrigin);
+    if (url.protocol !== 'https:' || url.origin !== w.backendOrigin) throw 0;
+  } catch { throw error(code); }
+  return w;
+}
+function accountResult170(v, expected) {
+  if (!pilotShape(v, ['account', 'requiresOpenaiAuth', 'userId', 'workspaceRouting']) ||
+    !pilotShape(v.account, ['type', 'email', 'planType', 'workspaceName']) ||
+    !accountResult({account: v.account, requiresOpenaiAuth: v.requiresOpenaiAuth}) ||
+    v.account.planType === 'unknown' || (expected.planType !== undefined && v.account.planType !== expected.planType) ||
+    !pilotId(v.userId, 512)) return false;
+  const route = v.workspaceRouting;
+  return pilotShape(route, ['chatgptAccountId', 'backendOrigin', 'accountRoutingOverride']) &&
+    route.chatgptAccountId === expected.workspaceId &&
+    route.backendOrigin === expected.backendOrigin &&
+    ['NO_CONSTRAINT', 'us', 'us_cr'].includes(route.accountRoutingOverride) &&
+    createHash('sha256').update(v.userId).digest('hex') === expected.userIdSha256;
+}
+
+// Compare detached observations with the original selection, without granting a lease.
+export function assertCodex170AccountObservation(input, witness) {
+  if (!accountResult170(copyPilotData(input, 'AUTH_ACCOUNT_UNQUALIFIED'), snapshotCodex170AccountWitness(witness)))
+    throw error('AUTH_ACCOUNT_UNQUALIFIED');
+}
 
 // Trusted construction only. Transport is a captured per-child port with a
 // synchronous incarnation guard. request/close sources MUST already be owned
@@ -85,11 +121,15 @@ function accountResult(v) {
 // supplied here. assertEligible/checkAccount must be synchronous primitive-void
 // assertions, not DTOs. Their provenance remains a future assembly gate.
 export function createCodexDeviceAuth(options) {
-  let transport, incarnation, subscribe, request, physicalClose, current, eligible, onChallenge, checkAccount, clock, nowPort, set, clear, grantDeadline;
+  let transport, incarnation, subscribe, request, physicalClose, current, eligible, onChallenge, checkAccount, clock, nowPort, set, clear, grantDeadline, expected;
   try {
     if (!options || types.isProxy(options) || Object.getPrototypeOf(options) !== Object.prototype || Reflect.ownKeys(options).some(k =>
-      typeof k !== 'string' || !['transport', 'requirements', 'assertEligible', 'onChallenge', 'checkAccount', 'clock', 'grantDeadline'].includes(k) ||
+      typeof k !== 'string' || !['transport', 'requirements', 'assertEligible', 'onChallenge', 'checkAccount', 'clock', 'grantDeadline', 'wireSelection', 'accountWitness'].includes(k) ||
       !Object.hasOwn(Object.getOwnPropertyDescriptor(options, k), 'value'))) throw 0;
+    if (Object.hasOwn(options, 'wireSelection')) {
+      if (assertCodexWireContract(own(options, 'wireSelection')).providerVersion !== '0.170.0') throw 0;
+      expected = snapshotCodex170AccountWitness(own(options, 'accountWitness'));
+    } else if (Object.hasOwn(options, 'accountWitness')) throw 0;
     buildCodexDeviceAuthConfig(own(options, 'requirements'));
     transport = own(options, 'transport');
     if (!transport || types.isProxy(transport)) throw 0;
@@ -111,7 +151,10 @@ export function createCodexDeviceAuth(options) {
   const authDeadline = last + AUTH_MS, result = deferred(), jobs = new Set();
   let phase = 'idle', code, fenced = false, started = false, sent = false, startSent = false, loginId, early,
     completed = false, published = false, checking = false, terminal, physicalStarted = false, physicalStopped = false,
-    subscribed = false, unsubscribe, authTimer, grantTimer, events = 0;
+    subscribed = false, unsubscribe, authTimer, grantTimer, accountTimer, accountDeadline, events = 0;
+  // The 0.170 attempt can write one login request, one correlated read and
+  // only a pre-read cancellation. No auth RPC survives sealing the attempt.
+  let rpcStage = 'unstarted';
 
   function local() {
     if (fenced) return false;
@@ -121,6 +164,7 @@ export function createCodexDeviceAuth(options) {
     last = t;
     if (t >= grantDeadline) { fail('GRANT_EXPIRED'); return false; }
     if (!published && t >= authDeadline) { fail('AUTH_EXPIRED'); return false; }
+    if (accountDeadline !== undefined && t >= accountDeadline) { fail('AUTH_ACCOUNT_UNQUALIFIED'); return false; }
     return !fenced;
   }
   function observe(original, kind, done, rejected, existing) {
@@ -232,7 +276,7 @@ export function createCodexDeviceAuth(options) {
     // Reject before any cleanup port. Each independent attempt must survive
     // another port throwing; the absorbing fence must not hide unfinished work.
     result.reject(error(nextCode, sent));
-    for (const step of [() => clearTimer(authTimer), () => clearTimer(grantTimer), releaseSubscription, sendCancel, stopPhysical]) {
+    for (const step of [() => clearTimer(authTimer), () => clearTimer(grantTimer), () => clearTimer(accountTimer), releaseSubscription, sendCancel, stopPhysical]) {
       try { step(); } catch (e) { thrown(e); }
     }
   }
@@ -242,6 +286,12 @@ export function createCodexDeviceAuth(options) {
   }
   function dispatch(method, params, success, cleanup = false) {
     if (!cleanup && !guard()) return;
+    if (expected) {
+      if (method === 'account/login/start' && rpcStage === 'unstarted') rpcStage = 'login';
+      else if (method === 'account/read' && rpcStage === 'login' && terminal) rpcStage = 'checking';
+      else if (method === 'account/login/cancel' && cleanup && rpcStage === 'login') rpcStage = 'sealed';
+      else { if (!cleanup) fail('AUTH_CORRELATION_FAILED'); return; }
+    }
     const job = {kind: 'request', method}; jobs.add(job);
     if (method === 'account/login/start') { sent = true; startSent = true; }
     let original;
@@ -256,8 +306,14 @@ export function createCodexDeviceAuth(options) {
     }, () => { if (!cleanup) fail('AUTH_REQUEST_FAILED'); }, job) && !cleanup) fail('AUTH_SOURCE_UNSUPPORTED');
   }
   function finishAccount(v) {
-    if (!accountResult(v)) { fail('AUTH_ACCOUNT_UNQUALIFIED'); return; }
-    if (!primitive(checkAccount, undefined, [v], 'AUTH_ACCOUNT_UNQUALIFIED') || !guard()) return;
+    if (expected) {
+      rpcStage = 'sealed';
+      if (!accountResult170(v, expected)) { fail('AUTH_ACCOUNT_UNQUALIFIED'); return; }
+      if (!clearTimer(accountTimer)) { fail('CLOCK_UNAVAILABLE'); return; }
+      if (!guard()) return;
+      accountDeadline = undefined;
+    } else if (!accountResult(v)) { fail('AUTH_ACCOUNT_UNQUALIFIED'); return; }
+    if ((!expected && !primitive(checkAccount, undefined, [v], 'AUTH_ACCOUNT_UNQUALIFIED')) || !guard()) return;
     completed = true; // Preserve the proven checks even if timer cleanup fails.
     if (!clearTimer(authTimer)) { fail('CLOCK_UNAVAILABLE'); return; }
     if (!guard()) return;
@@ -272,6 +328,11 @@ export function createCodexDeviceAuth(options) {
     terminal = key;
     if (checking) return;
     checking = true; phase = 'checking';
+    if (expected) {
+      accountDeadline = last + 15000;
+      accountTimer = installTimer(accountDeadline, () => fail('AUTH_ACCOUNT_UNQUALIFIED'));
+      if (!guard()) return;
+    }
     dispatch('account/read', {refreshToken: false}, finishAccount);
   }
   function receive(frame, source) {

@@ -44,7 +44,7 @@ export class FeishuConnection extends FeishuRestClient {
     clock = Date.now,
     ownRequest,
   }) {
-    super({ appId, appSecret, sdk, ownRequest });
+    super({ appId, appSecret, sdk, ownRequest, observeTextEgress: true });
     this.clock = clock;
     this.generation = 0;
     this.lifecycleStatus = "unknown";
@@ -143,6 +143,7 @@ export class FeishuConnection extends FeishuRestClient {
       });
   }
   async connect() {
+    this.openTextEgress();
     if (this.ws) return;
     this.healthClosed = false;
     const generation = ++this.generation;
@@ -298,6 +299,7 @@ export class FeishuConnection extends FeishuRestClient {
     this.lifecycleStatus = "closed";
     const ws = this.ws;
     this.ws = null;
+    this.closeTextEgress();
     if (ws) await bounded("close", () => ws.close({ force: true }));
   }
 }

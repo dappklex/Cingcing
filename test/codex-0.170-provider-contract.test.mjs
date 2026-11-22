@@ -1,5 +1,6 @@
 // Offline fixture checks. There are no provider processes or requests here.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import Ajv from "ajv";
@@ -8,6 +9,12 @@ import {
   snapshotManagedInteractiveStartupInputs,
 } from "../src/managed-interactive-auth-source.mjs";
 import { createManagedPilotProfiles } from "../src/managed-pilot-profile.mjs";
+import {
+  assertCodexWireContract,
+  selectCodex170WireContract,
+} from "../src/codex-wire-contract.mjs";
+import { buildCodexInput } from "../src/codex-managed.mjs";
+import { createManagedProviderConfig } from "../src/managed-provider-config.mjs";
 import { profileRecord } from "./helpers/managed-pilot-fixture.mjs";
 
 const contract = JSON.parse(
@@ -17,6 +24,13 @@ const contract = JSON.parse(
   ),
 );
 const ajv = new Ajv({ strict: false, allowUnionTypes: true });
+const releaseSelection = {
+  platform: contract.platform,
+  providerVersion: contract.providerVersion,
+  nativeSha256: contract.release.nativeSha256,
+  sourceCommit: contract.release.sourceCommit,
+  modelId: contract.model,
+};
 const check = Object.fromEntries(
   Object.entries(contract.schemas).map(([key, schema]) => [
     key,
@@ -183,4 +197,105 @@ test("the 0.170 item metadata and core turn envelope changes are explicitly inve
   assert.ok(
     contract.fieldProjections.ThreadStartResponse.required.includes("sandbox"),
   );
+});
+
+test("only the selected release can stamp 0.170 capabilities", () => {
+  const provider = createManagedProviderConfig({
+    authorizedWorkspaces: [process.cwd()],
+    profiles: [],
+    buildCodexInput,
+  });
+  const ownership = { origin: "new-owned", accessMode: "read-only" };
+  const caps = {
+    providerVersion: "0.170.0",
+    tools: true,
+    ownedThread: true,
+    images: false,
+    resume: false,
+  };
+  const selected = selectCodex170WireContract(releaseSelection);
+  assert.equal(
+    provider.assertCapabilities(caps, ownership, selected),
+    undefined,
+  );
+  assert.equal(
+    provider.assertCapabilities(
+      { ...caps, providerVersion: "0.167.0" },
+      ownership,
+    ),
+    undefined,
+  );
+  assert.equal(
+    assertCodexWireContract(selected).capabilityVersion,
+    "codex-0.170.0-context-v1",
+  );
+  assert.equal(
+    assertCodexWireContract().capabilityVersion,
+    "codex-0.167.0-context-v1",
+  );
+  assert.throws(() => provider.assertCapabilities(caps, ownership), {
+    code: "capability_unavailable",
+  });
+  assert.throws(
+    () => provider.assertCapabilities(caps, ownership, { ...selected }),
+    { code: "capability_unavailable" },
+  );
+  for (const [key, value] of Object.entries({
+    platform: "darwin-x64",
+    providerVersion: "0.170.0-dev",
+    nativeSha256: "a".repeat(64),
+    sourceCommit: "b".repeat(40),
+    modelId: "gpt-6.1-sol-latest",
+  }))
+    assert.throws(
+      () => selectCodex170WireContract({ ...releaseSelection, [key]: value }),
+      { code: "capability_unavailable" },
+    );
+  assert.throws(
+    () =>
+      selectCodex170WireContract({ ...releaseSelection, provider: "openai" }),
+    { code: "capability_unavailable" },
+  );
+});
+
+test("0.170 recognizes nullable userId only in the selected account parser", () => {
+  const selected = selectCodex170WireContract(releaseSelection);
+  const p = {
+    email: "fixture@example.invalid",
+    planType: "pro",
+    workspaceName: null,
+  };
+  const userId = "fixture-id";
+  const expected = {
+    ...p,
+    userIdSha256: createHash("sha256").update(userId).digest("hex"),
+  };
+  const base = { requiresOpenaiAuth: true, account: { type: "chatgpt", ...p } };
+  const assertAccount = (account, predicate = p, wire = selected) =>
+    assertManagedInteractiveAccountSelection({ account, predicate }, wire);
+  assert.doesNotThrow(() => assertAccount(base));
+  assert.doesNotThrow(() => assertAccount({ ...base, userId: null }));
+  assert.doesNotThrow(() => assertAccount({ ...base, userId }, expected));
+  const { workspaceName, ...missingWorkspace } = base.account;
+  assert.equal(workspaceName, null);
+  for (const [account, predicate, wire] of [
+    [{ ...base, userId: "different-id" }, expected],
+    [{ ...base, userId: null }, expected],
+    [base, expected],
+    [{ ...base, userId: 123 }],
+    [{ ...base, userId: "a".repeat(513) }],
+    [{ ...base, userId, account: missingWorkspace }],
+    [{ ...base, userId, account: { ...base.account, type: "apiKey" } }],
+    [
+      {
+        ...base,
+        userId,
+        account: { ...base.account, email: "other@example.invalid" },
+      },
+    ],
+    [{ ...base, userId }, p, { ...selected }],
+  ])
+    assert.throws(() => assertAccount(account, predicate, wire), {
+      code: "AUTH_SOURCE_UNAVAILABLE",
+    });
 });

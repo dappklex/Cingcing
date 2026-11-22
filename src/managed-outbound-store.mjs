@@ -214,9 +214,9 @@ export function migrateManagedOutbound(db, priorVersion) {
   if (
     !Number.isInteger(priorVersion) ||
     priorVersion < 0 ||
-    priorVersion > 5 ||
+    priorVersion > 6 ||
     (priorVersion < 5 && objects.length) ||
-    (priorVersion === 5 &&
+    (priorVersion >= 5 &&
       required.some(
         ([name, type, table]) =>
           !objects.some(

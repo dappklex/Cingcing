@@ -11,10 +11,11 @@ const MiB = 1024 * 1024;
 const MAX_FILE_BYTES = 16 * MiB;
 const MAX_ROWS = 4096;
 const MAX_OUTPUT_BYTES = MiB;
-const SCHEMA_OBJECTS = 70;
-// Exact v5 constraints/indexes/triggers matter to receipt interpretation. Hash
-// the whitespace-folded SQLite catalog from the four existing v5 DDL blocks.
-const V5_SCHEMA = "6583175fbb74be8220e652120b98b74729630cd69d362cabe9e91044939b34a4";
+// Whitespace-folded canonical SQLite catalog, including constraints and triggers.
+const schemaCatalogs = new Map([
+  [5, { objects: 70, digest: "6583175fbb74be8220e652120b98b74729630cd69d362cabe9e91044939b34a4" }],
+  [6, { objects: 73, digest: "39a6e5a06205ae1232a5eaf5ef59ca5ce08022b0bbb4f976d425efb7840932b6" }],
+]);
 const id = (value) =>
   typeof value === "string" && value.isWellFormed() && !!value.trim() &&
   !/[\x00-\x1f\x7f-\x9f]/u.test(value) && Buffer.byteLength(value) <= 512
@@ -111,7 +112,7 @@ function checkHeader(file, header) {
     fail("sqlite_snapshot_invalid");
 }
 
-// Fixed v5 projections. Only target/receipt metadata JSON leaves SQLite, and
+// Fixed ledger projections. Only target/receipt metadata JSON leaves SQLite, and
 // only for private validation below. Body/result/input JSON are never selected.
 const tables = {
   agents: "project id",
@@ -136,6 +137,7 @@ const tables = {
   managed_delivery_capacity: "slot outbox_id",
 };
 
+const tablesV6 = { ...tables, managed_restricted_logins: "enrollment launch" };
 const allowedPragmas = new Map([
   ["user_version", null], ["integrity_check", "1"], ["foreign_key_check", null],
 ]);
@@ -152,7 +154,7 @@ function readOnlySQL(action, name, argument, database, origin) {
       // SQLite reports SELECT 1 FROM a real table as a whole-table read with
       // an empty column and no database name.
       return (database === "main" || (database === null && argument === "" &&
-        Object.hasOwn(tables, name))) ? sqlite.SQLITE_OK : sqlite.SQLITE_DENY;
+        Object.hasOwn(tablesV6, name))) ? sqlite.SQLITE_OK : sqlite.SQLITE_DENY;
     case sqlite.SQLITE_FUNCTION:
       return ["count", "typeof", "length"].includes(argument) ? sqlite.SQLITE_OK : sqlite.SQLITE_DENY;
     case sqlite.SQLITE_PRAGMA:
@@ -162,17 +164,17 @@ function readOnlySQL(action, name, argument, database, origin) {
   }
 }
 
-function verifySchema(db) {
+function verifySchema(db, expected) {
   const rows = db.prepare(`
     SELECT name, type, tbl_name,
       CASE WHEN length(CAST(sql AS BLOB)) <= 4096 THEN sql ELSE NULL END AS sql
     FROM sqlite_schema LIMIT ?
-  `).all(SCHEMA_OBJECTS + 1);
-  if (rows.length !== SCHEMA_OBJECTS) fail("sqlite_schema_invalid");
+  `).all(expected.objects + 1);
+  if (rows.length !== expected.objects) fail("sqlite_schema_invalid");
   rows.sort((a, b) => a.name < b.name ? -1 : Number(a.name > b.name));
   const catalog = rows.map(({ name, type, tbl_name, sql }) =>
     [name, type, tbl_name, sql?.replace(/\s+/g, " ").trim() ?? null]);
-  if (hash(JSON.stringify(catalog)) !== V5_SCHEMA) fail("sqlite_schema_invalid");
+  if (hash(JSON.stringify(catalog)) !== expected.digest) fail("sqlite_schema_invalid");
 }
 
 function readLedger(file, maxRows) {
@@ -184,11 +186,13 @@ function readLedger(file, maxRows) {
     db.setAuthorizer(readOnlySQL);
     db.exec("BEGIN"); // A read transaction on the read-only handle, released at close.
     const version = db.prepare("PRAGMA user_version").get().user_version;
-    if (version !== 5) fail("sqlite_version_unsupported");
-    verifySchema(db);
+    const catalog = schemaCatalogs.get(version);
+    if (!catalog) fail("sqlite_version_unsupported");
+    verifySchema(db, catalog);
+    const projections = version === 6 ? tablesV6 : tables;
     const counts = {};
     let remaining = maxRows;
-    for (const table of Object.keys(tables)) {
+    for (const table of Object.keys(projections)) {
       const count = db.prepare(`SELECT count(*) AS n FROM (SELECT 1 FROM "${table}" LIMIT ?)`)
         .get(remaining + 1).n;
       if (count > remaining) fail("row_budget_exceeded");
@@ -201,7 +205,7 @@ function readLedger(file, maxRows) {
       return { version, counts, integrity, foreignKeys: "unavailable", rows: null };
     const foreignKeys = db.prepare("PRAGMA foreign_key_check").get() ? "violations" : "ok";
     const rows = {};
-    for (const [table, columns] of Object.entries(tables)) {
+    for (const [table, columns] of Object.entries(projections)) {
       const projection = columns.split(" ").map((name) => {
         const column = `v."${name}"`;
         const predicate = scalarColumns.has(name)

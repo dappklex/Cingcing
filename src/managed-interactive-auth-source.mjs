@@ -3,13 +3,23 @@
 import { types } from "node:util";
 import { randomUUID, createHash } from "node:crypto";
 import {
+  assertManagedCodexRestricted170Profile,
   pilotShape,
   copyPilotData,
   pilotId,
 } from "./managed-pilot-profile.mjs";
-import { claimManagedAuthorityInteractiveProfile } from "./managed-authority-relay.mjs";
+import { CODEX_RESTRICTED_170_LAUNCH as restrictedLaunch } from "./codex-restricted-app-server-profile.mjs";
+import {
+  snapshotCodex170AccountWitness,
+  assertCodex170AccountObservation,
+} from "./codex-device-auth.mjs";
+import {
+  claimManagedAuthorityInteractiveProfile,
+  reserveRestrictedLoginAttachment,
+} from "./managed-authority-relay.mjs";
 import { retainOwnerForCompletion } from "./plugin-owner.mjs";
 import { validControlId } from "./context-protocol.mjs";
+import { assertCodexWireContract } from "./codex-wire-contract.mjs";
 const NativePromise = Promise,
   apply = Reflect.apply,
   then = Promise.prototype.then;
@@ -74,10 +84,15 @@ function predicate(input) {
   return p;
 }
 // INTERNAL bounded data validation only. Neither mints a source/entry/permit.
-export function snapshotManagedInteractiveAccountPredicate(input) {
+export function snapshotManagedInteractiveAccountPredicate(input, launch) {
+  if (launch === restrictedLaunch) {
+    const witness = snapshotCodex170AccountWitness(input);
+    if (!Object.hasOwn(witness, "planType")) throw failure();
+    return witness;
+  }
   return predicate(input);
 }
-export function snapshotManagedInteractiveStartupInputs(input) {
+export function snapshotManagedInteractiveStartupInputs(input, launch) {
   const startup = copyPilotData(input, "AUTH_SOURCE_UNAVAILABLE");
   if (
     !pilotShape(startup, [
@@ -85,7 +100,10 @@ export function snapshotManagedInteractiveStartupInputs(input) {
       "stableAdministratorInputs",
       "independentConfigServer",
     ]) ||
-    startup.sourceCommit !== sourcePin ||
+    startup.sourceCommit !==
+      (launch === restrictedLaunch
+        ? restrictedLaunch.buildSourceCommit
+        : sourcePin) ||
     startup.stableAdministratorInputs !== true ||
     startup.independentConfigServer !== "absent"
   )
@@ -93,19 +111,48 @@ export function snapshotManagedInteractiveStartupInputs(input) {
   return startup;
 }
 // Pure exact-match data check only, not a worker entry or live authorization.
-export function assertManagedInteractiveAccountSelection(input) {
+export function assertManagedInteractiveAccountSelection(input, selection) {
   if (!pilotShape(input, ["predicate", "account"])) throw failure();
-  const p = predicate(input.predicate),
-    snapshot = copyPilotData(input.account, "AUTH_SOURCE_UNAVAILABLE"),
-    a = snapshot.account;
+  let wire;
+  try {
+    wire = assertCodexWireContract(selection);
+  } catch {
+    throw failure();
+  }
+  const source = copyPilotData(input.predicate, "AUTH_SOURCE_UNAVAILABLE");
+  const compareUserId =
+    wire.providerVersion === "0.170.0" &&
+    pilotShape(source, ["email", "planType", "workspaceName", "userIdSha256"]);
+  const { userIdSha256, ...base } = source ?? {};
   if (
-    !pilotShape(snapshot, ["requiresOpenaiAuth", "account"]) ||
+    compareUserId &&
+    (typeof userIdSha256 !== "string" || !/^[a-f0-9]{64}$/.test(userIdSha256))
+  )
+    throw failure();
+  const p = predicate(compareUserId ? base : source),
+    snapshot = copyPilotData(input.account, "AUTH_SOURCE_UNAVAILABLE");
+  const hasUserId = snapshot != null && Object.hasOwn(snapshot, "userId");
+  if (
+    hasUserId &&
+    (wire.providerVersion !== "0.170.0" ||
+      !(snapshot.userId === null || pilotId(snapshot.userId, 512)))
+  )
+    throw failure();
+  const accountFields = ["requiresOpenaiAuth", "account"];
+  if (hasUserId) accountFields.push("userId");
+  if (!pilotShape(snapshot, accountFields)) throw failure();
+  const a = snapshot.account;
+  if (
     snapshot.requiresOpenaiAuth !== true ||
     !pilotShape(a, ["type", "email", "planType", "workspaceName"]) ||
     a.type !== "chatgpt" ||
     ["email", "planType", "workspaceName"].some(
       (k) => !Object.hasOwn(a, k) || a[k] !== p[k],
-    )
+    ) ||
+    (compareUserId &&
+      (!pilotId(snapshot.userId, 512) ||
+        createHash("sha256").update(snapshot.userId).digest("hex") !==
+          userIdSha256))
   )
     throw failure();
 }
@@ -126,21 +173,18 @@ export function createManagedInteractiveAuthSource(options) {
     throw failure();
   const { relay, attachment, service, owner, domain, onChallenge } = options;
   const startup = copyPilotData(
-      options.startupInputs,
-      "AUTH_SOURCE_UNAVAILABLE",
-    ),
-    accountPredicate = predicate(options.accountPredicate);
-  if (
-    !pilotShape(startup, [
-      "sourceCommit",
-      "stableAdministratorInputs",
-      "independentConfigServer",
-    ]) ||
-    startup.sourceCommit !== sourcePin ||
-    startup.stableAdministratorInputs !== true ||
-    startup.independentConfigServer !== "absent"
-  )
-    throw failure();
+    options.startupInputs,
+    "AUTH_SOURCE_UNAVAILABLE",
+  );
+  const launch =
+    startup?.sourceCommit === restrictedLaunch.buildSourceCommit
+      ? restrictedLaunch
+      : undefined;
+  snapshotManagedInteractiveStartupInputs(startup, launch);
+  const accountPredicate = snapshotManagedInteractiveAccountPredicate(
+    options.accountPredicate,
+    launch,
+  );
   if (!attachment || typeof attachment !== "object" || reserved.has(attachment))
     throw failure();
   // Before any current-authority/Owner callback can reenter this constructor.
@@ -154,7 +198,13 @@ export function createManagedInteractiveAuthSource(options) {
   });
   const original = captured.attachment,
     profile = captured.profile;
-  if (profile.authMethodId !== "codex-device-code-ephemeral-v1")
+  if (launch) {
+    assertManagedCodexRestricted170Profile(profile);
+    reserveRestrictedLoginAttachment(relay, attachment, profile);
+  } else if (
+    profile.providerVersion !== "0.167.0" ||
+    profile.authMethodId !== "codex-device-code-ephemeral-v1"
+  )
     throw failure();
   const declaration = Object.freeze({
     version: 1,
@@ -239,10 +289,12 @@ export function createManagedInteractiveAuthSource(options) {
       check();
     },
     assertAccount(account) {
-      assertManagedInteractiveAccountSelection({
-        predicate: accountPredicate,
-        account,
-      });
+      if (launch) assertCodex170AccountObservation(account, accountPredicate);
+      else
+        assertManagedInteractiveAccountSelection({
+          predicate: accountPredicate,
+          account,
+        });
       check();
     },
     challenge(input) {

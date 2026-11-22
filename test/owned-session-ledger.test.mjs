@@ -135,7 +135,7 @@ test("v1 migration retains inbox/tasks and never adopts a legacy thread", async 
     store = new ConversationStore(f.file);
   t.after(() => store.close());
   // Opening the v1 fixture upgrades through the owned ledger to current v5.
-  assert.equal(f.raw.prepare("PRAGMA user_version").get().user_version, 5);
+  assert.equal(f.raw.prepare("PRAGMA user_version").get().user_version, 6);
   assert.equal(
     store.message(scope("private"), "legacy-message").body,
     "Retain private legacy content",

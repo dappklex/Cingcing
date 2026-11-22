@@ -17,9 +17,9 @@ import {
   createIsolatedFeishuAdapter,
   startAtomicManagedFixturePilot,
 } from "../src/main.mjs";
-import { startContextProcess } from "../src/context-process.mjs";
+import { claimContextInteractiveAuthService, startContextProcess } from "../src/context-process.mjs";
 import { applyDecision } from "../src/core.mjs";
-import { inspectOwnerPilotPreflight } from "../src/managed-owner-pilot-preflight.mjs";
+import { inspectOwnerPilotPreflight, resolveOwnerPilotApproval } from "../src/managed-owner-pilot-preflight.mjs";
 import {
   AUTHORITY_CHANNEL,
   MANAGED_OUTBOUND_READY_CHANNEL,
@@ -28,7 +28,10 @@ import {
   MANAGED_OUTBOUND_CHANNEL,
   OUTBOUND_LIMITS,
 } from "../src/managed-outbound-protocol.mjs";
-import { createManagedPilotProfiles } from "../src/managed-pilot-profile.mjs";
+import { CODEX_RESTRICTED_170_LAUNCH as restricted } from "../src/codex-restricted-app-server-profile.mjs";
+import { createManagedInteractiveAuthSource } from "../src/managed-interactive-auth-source.mjs";
+import { createManagedRuntimeRoute } from "../src/managed-runtime-route.mjs";
+import { createManagedCodexRestricted170PilotProfiles, createManagedPilotProfiles } from "../src/managed-pilot-profile.mjs";
 import { acquirePluginOwner } from "../src/plugin-owner.mjs";
 import { deferred, fixture } from "./fixtures/plugin-atomic-fixture.mjs";
 import { profileRecord } from "./helpers/managed-pilot-fixture.mjs";
@@ -88,6 +91,7 @@ async function setup(
     onOutboundReply,
     retainedFailureFixture = false,
     preflightOnly = false,
+    restrictedFixture = false,
   } = {},
 ) {
   const f = await fixture(retainedFailureFixture ? undefined : t);
@@ -165,6 +169,15 @@ async function setup(
         return ws;
       },
     });
+  let fixtureOwner;
+  const restrictedTrace = join(workspace, ".restricted-rpc.jsonl");
+  if (restrictedFixture) {
+    const issue = f.config.issueBootstrapProof;
+    f.config.issueBootstrapProof = (owner) => {
+      fixtureOwner = owner;
+      return issue(owner);
+    };
+  }
   const originalFork = childProcess.fork;
   const physicalClose = deferred();
   const live = await f.start({
@@ -173,6 +186,12 @@ async function setup(
         childProcess,
         "fork",
         (entry, argv, options) => {
+          if (restrictedFixture) {
+            const preload = new URL("./fixtures/restricted-worker-provider.mjs", import.meta.url);
+            preload.searchParams.set("trace", restrictedTrace);
+            if (restrictedFixture === "lost") preload.searchParams.set("dropReply", "turn/start");
+            options = { ...options, execArgv: [...options.execArgv, "--import", preload.href] };
+          }
           child = originalFork(
             entry,
             argv,
@@ -414,6 +433,8 @@ async function setup(
     original,
     service,
     rawService,
+    fixtureOwner,
+    restrictedTrace,
     child,
     physicalClose,
     authFrames,
@@ -429,6 +450,7 @@ async function setup(
     sql,
     routerAgent,
     historyEvidence,
+    closeCurrent() { return f.handle.close(); },
     async restart() {
       wsAcks.clear();
       const restarted = await f.start().ready;
@@ -788,8 +810,7 @@ test(
   },
 );
 
-test("owner pilot preflight evaluates only original private Core decision receipts", async (t) => {
-  const f = await setup(t, { preflightOnly: true });
+function ownerDecisionFixture(f) {
   const project = f.claimed.snapshot().projects[0];
   const owner = Object.fromEntries(
     ["workspacePath", "worktreeId", "terminalHandle", "harness"].map(
@@ -814,41 +835,59 @@ test("owner pilot preflight evaluates only original private Core decision receip
     bindingRevision: project.bindingRevision ?? 0, owner,
     audience: { chatId: privateChatId, chatType: "p2p" },
   };
+  return { project, owner, decisions, privateChatId, request, async publish() {
+    const now = Date.now();
+    await f.claimed.transact((state) => {
+      for (const expected of Object.values(decisions)) {
+        const messageId = randomUUID(), eventId = randomUUID();
+        const target = { id: "owner", ...owner };
+        const decision = {
+          id: expected.id, projectId: project.id, version: expected.version,
+          title: "Synthetic " + expected.choice,
+          options: expected.options, target, messageId, status: "pending",
+          createdAt: now - 2000, expiresAt: now + 60000,
+        };
+        const value = {
+          projectId: project.id, decisionId: expected.id,
+          version: expected.version, choice: expected.choice,
+        };
+        state.decisions.push(decision);
+        state.messages.push({
+          id: randomUUID(), projectId: project.id, direction: "outbound",
+          kind: "decision", decisionId: expected.id, target,
+          status: "sent", externalId: messageId, sentAt: now - 1000,
+        });
+        assert.equal(applyDecision(state, {
+          ...value, actorId: project.ownerId, eventId: `${project.id}:card:${eventId}`,
+        }, now).status, "applied");
+        state.messages.push({
+          id: randomUUID(), projectId: project.id, direction: "inbound",
+          kind: "decision", target, status: "received", createdAt: now,
+          source: { eventId, messageId, chatId: privateChatId, actorId: project.ownerId, value },
+        });
+      }
+    });
+  } };
+}
+
+test("owner pilot preflight evaluates only original private Core decision receipts", async (t) => {
+  const f = await setup(t, { preflightOnly: true });
+  const { project, owner, decisions, privateChatId, request, publish } = ownerDecisionFixture(f);
   const inspect = (patch = {}) => inspectOwnerPilotPreflight({
     runtime: f.live.runtime, store: f.live.store, service: f.service,
     request, ...patch,
   });
+  const panel = (input = { projectId: project.id }) =>
+    f.handlers.get("inspect-owner-pilot")(input);
+  assert.deepEqual(await panel(), { status: "refused", reason: "decision_missing" });
+  assert.deepEqual(await panel({ projectId: project.id, approvedRecords: [] }), {
+    status: "refused", reason: "invalid_request",
+  });
   assert.deepEqual(inspect(), { status: "refused", reason: "decision_missing" });
-  const now = Date.now();
-  await f.claimed.transact((state) => {
-    for (const expected of Object.values(decisions)) {
-      const messageId = randomUUID(), eventId = randomUUID();
-      const target = { id: "owner", ...owner };
-      const decision = {
-        id: expected.id, projectId: project.id, version: expected.version,
-        title: "Synthetic " + expected.choice,
-        options: expected.options, target, messageId, status: "pending",
-        createdAt: now - 2000, expiresAt: now + 60000,
-      };
-      const value = {
-        projectId: project.id, decisionId: expected.id,
-        version: expected.version, choice: expected.choice,
-      };
-      state.decisions.push(decision);
-      state.messages.push({
-        id: randomUUID(), projectId: project.id, direction: "outbound",
-        kind: "decision", decisionId: expected.id, target,
-        status: "sent", externalId: messageId, sentAt: now - 1000,
-      });
-      assert.equal(applyDecision(state, {
-        ...value, actorId: project.ownerId, eventId: `${project.id}:card:${eventId}`,
-      }, now).status, "applied");
-      state.messages.push({
-        id: randomUUID(), projectId: project.id, direction: "inbound",
-        kind: "decision", target, status: "received", createdAt: now,
-        source: { eventId, messageId, chatId: privateChatId, actorId: project.ownerId, value },
-      });
-    }
+  await publish();
+  assert.deepEqual(await panel(), {
+    status: "matched", liveEligibility: "unqualified", coreFresh: false, ledger: { status: "unbound" },
+    unverified: ["account_identity", "workspace_identity", "real_round_budget"],
   });
   const original = f.claimed.snapshot();
   const assertReadOnly = async (run) => {
@@ -971,6 +1010,100 @@ test("owner pilot preflight evaluates only original private Core decision receip
   assert.deepEqual(routeRequests(f), []);
   assert.deepEqual(await f.trace(), []);
 });
+
+async function checkOriginalOwnerLedger(t, mode) {
+  const lost = mode === "lost";
+  const f = await setup(t, { preflightOnly: true, restrictedFixture: mode });
+  const { publish, project, privateChatId } = ownerDecisionFixture(f);
+  await publish();
+  const from = (live) => ({ runtime: live.runtime, store: live.store, service: live.runtime.contextJournal.service });
+  const selection = { projectId: project.id };
+  const candidate = resolveOwnerPilotApproval({ ...from(f.live), selection });
+  assert.equal(candidate.status, "matched");
+  const { approvalId } = candidate;
+  const profiles = createManagedCodexRestricted170PilotProfiles({ records: [profileRecord({
+    providerVersion: restricted.providerVersion, modelId: restricted.modelId,
+    authMethodId: restricted.authMethodId, executableIdentity: restricted.executableIdentity,
+  })] });
+  const scope = { projectId: project.id, channelId: candidate.channelId, agentId: "owner" };
+  const record = { ...f.approval, approvalId, decisionRef: approvalId, scope, sourceAudience: { externalChatId: privateChatId, chatType: "p2p" } };
+  const request = { profiles, approvedRecords: [record], approvalId, authorizationVersion: 1 };
+  for (const patch of [{ approvalId: randomUUID() }, { approvalRevision: 2 }, { decisionRef: "summary" }]) {
+    const other = { ...record, ...patch };
+    assert.throws(() => f.claimed.attachAuthority({ ...request, approvalId: other.approvalId,
+      approvedRecords: [other] }), { code: "atomic_managed_unavailable" });
+  }
+  const original = await f.claimed.attachAuthority(request);
+  assert.equal(await f.claimed.attachAuthority(request), original);
+  const anchor = f.live.store.snapshot().ownerPilotLedger;
+  assert.equal(anchor.approvalId, approvalId);
+  assert.match(anchor.ledgerFileId, /^[a-f0-9]{64}$/);
+  assert.throws(() => createManagedRuntimeRoute({ runtime: f.live.runtime, service: f.service, ...original }),
+    { code: "activation_unconfirmed" });
+  assert.equal(f.live.store.snapshot().managedRuntimeRoutes, undefined);
+  const panel = () => f.handlers.get("inspect-owner-pilot")(selection);
+  assert.deepEqual((await panel()).ledger, { status: "unknown" });
+  let expected = { status: "unknown" };
+  await t.test("restricted fork charges its actual mocked writes and stops", async (sub) => {
+    try { await fsPromises.access(restricted.executableIdentity.realpath); } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      sub.skip("reviewed read-only image detached");
+      return;
+    }
+    const source = createManagedInteractiveAuthSource({ ...original, service: f.rawService,
+      owner: f.fixtureOwner, domain: f.domain,
+      accountPredicate: { userIdSha256: createHash("sha256").update("synthetic-user").digest("hex"),
+        workspaceId: "synthetic-workspace", backendOrigin: "https://fixture.invalid", planType: "pro" },
+      startupInputs: { sourceCommit: restricted.buildSourceCommit, stableAdministratorInputs: true,
+        independentConfigServer: "absent" },
+      onChallenge() { writeFileSync(f.restrictedTrace + ".verified", "synthetic"); },
+    });
+    await claimContextInteractiveAuthService(f.rawService).declare(source);
+    await f.service.control("registerChannel", { projectId: project.id, channelId: scope.channelId,
+      kind: "private", mainAgentId: "owner" });
+    const { enrollmentId } = await f.service.control("managedEnroll", { scope, approvalId,
+      authorizationVersion: 1, workspacePath: f.workspace, providerProfileId: record.profileId,
+      origin: "new-owned", accessMode: "read-only", audience: "new" });
+    for (const sourceKey of (lost ? ["owner-input-one"] : ["owner-input-one", "owner-input-two"])) {
+      const dispatch = await f.service.control("managedDispatch", { enrollmentId, authorizationVersion: 1,
+        sourceKey, actorId: record.actorId, body: sourceKey, references: [],
+        target: { ownerId: record.actorId, endpointId: record.endpoint.endpointId } });
+      const result = await eventually(() => f.service.control("managedStatus", { dispatchId: dispatch.dispatchId }),
+        (row) => ["completed", "blocked", "uncertain", "failed"].includes(row.state), "restricted receipt");
+      assert.equal(result.state, lost ? "uncertain" : "completed", JSON.stringify(result));
+    }
+    expected = { status: "observed", loginIntents: 1, submissions: lost ? 1 : 2,
+      acceptedReceipts: lost ? 0 : 2, terminalReceipts: lost ? 0 : 2 };
+    assert.deepEqual((await panel()).ledger, expected);
+    assert.equal((await f.service.control("managedStop", { enrollmentId, reason: "disabled" })).state, "stopped");
+    assert.deepEqual((await panel()).ledger, expected);
+  });
+  await f.ingress("ordinary-after-stop", "ordinary", { chatId: privateChatId, chatType: "p2p" });
+  assert.equal(f.counts.models, 1);
+  await f.handle.close();
+  const reopened = await f.restart();
+  const keyAfter = resolveOwnerPilotApproval({ ...from(reopened), selection });
+  assert.equal(keyAfter.approvalId, approvalId);
+  assert.deepEqual(keyAfter.anchor, anchor);
+  assert.deepEqual((await panel()).ledger, expected);
+  assert.throws(() => claimAtomicManagedComposition(from(reopened)).attachAuthority(request),
+    { code: "atomic_managed_unavailable" });
+  const dbPath = join(f.domain.actualRoot, "conversations.sqlite");
+  await f.closeCurrent();
+  await fsPromises.rename(dbPath, dbPath + ".original");
+  for (const mode of ["copied original", "new database"]) {
+    if (mode === "copied original") await fsPromises.copyFile(dbPath + ".original", dbPath);
+    const replacement = await f.restart();
+    assert.deepEqual((await panel()).ledger, { status: "unknown" }, mode);
+    assert.throws(() => claimAtomicManagedComposition(from(replacement)).attachAuthority(request),
+      { code: "atomic_managed_unavailable" });
+    await f.closeCurrent();
+    await fsPromises.unlink(dbPath);
+  }
+}
+for (const mode of ["completed", "lost"])
+  test("owner approval binds once across restart with " + mode + " receipts",
+    (t) => checkOriginalOwnerLedger(t, mode));
 
 test("default assembly has no declaration and cannot use copied or unpinned fixture proof", async (t) => {
   const f = await setup(t, { executableDigest: "a".repeat(64) });

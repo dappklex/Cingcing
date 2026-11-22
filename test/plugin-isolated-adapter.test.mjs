@@ -2,31 +2,47 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { promisify, types } from "node:util";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHook } from "node:async_hooks";
 import { Worker } from "node:worker_threads";
 import * as main from "../src/main.mjs";
-import { Runtime, attachRuntimeOwnership } from "../src/runtime.mjs";
+import { Runtime, attachRuntimeOwnership, claimRuntimeManagedRoute } from "../src/runtime.mjs";
 import { acquirePluginOwner } from "../src/plugin-owner.mjs";
 import { createProject } from "../src/core.mjs";
 import { fixture, deferred } from "./fixtures/plugin-atomic-fixture.mjs";
+import { wakeFixtureWorker } from "./fixtures/isolated-feishu-ingress.mjs";
+const connectedHealthAckIndex = 8;
 const workerSource = `
 import {parentPort,workerData} from 'node:worker_threads';
 import {runFeishuWsWorker} from '${new URL("../src/feishu-ws-worker.mjs", import.meta.url).href}';
-const gate=new Int32Array(workerData.gate), eventSeq=new Set();
-const wire={on:(...a)=>parentPort.on(...a),close:()=>parentPort.close(),postMessage(encoded){const frame=JSON.parse(encoded);if(frame.type==='canonical-event'){eventSeq.add(frame.seq);Atomics.add(gate,6,1);}parentPort.postMessage(encoded);}};
-parentPort.on('message',encoded=>{const f=JSON.parse(encoded);if(f.type==='start')Atomics.add(gate,5,1);if(f.type==='ack'&&eventSeq.delete(f.payload.seq))Atomics.add(gate,4,1);});
+import {createFixtureIngressCursor,fixtureWakeIndex,wakeFixtureWorker} from '${new URL("./fixtures/isolated-feishu-ingress.mjs", import.meta.url).href}';
+const gate=new Int32Array(workerData.gate), eventSeq=new Set(), connectedHealthSeq=new Set();
+const wire={on:(...a)=>parentPort.on(...a),close:()=>parentPort.close(),postMessage(encoded){const frame=JSON.parse(encoded);if(['canonical-event','card-event','comment-event'].includes(frame.type)){eventSeq.add(frame.seq);Atomics.add(gate,6,1);}if(frame.type==='health'&&frame.payload.state==='connected')connectedHealthSeq.add(frame.seq);parentPort.postMessage(encoded);}};
+parentPort.on('message',encoded=>{const f=JSON.parse(encoded);if(f.type==='start')Atomics.add(gate,5,1);if(f.type==='ack'){if(eventSeq.delete(f.payload.seq))Atomics.add(gate,4,1);if(connectedHealthSeq.delete(f.payload.seq))Atomics.add(gate,${connectedHealthAckIndex},1);}});
 const sdk={EventDispatcher:class{register(h){this.h=h;return this;}},Client:class{constructor(){throw Error('no worker business REST');}},WSClient:class{
 constructor(o){this.o=o;this.state='connecting';}
 getConnectionStatus(){return {state:this.state};}
-start({eventDispatcher}){let stopped=false,last=0,health=0,fault=0;
-const emit=()=>eventDispatcher.h['im.message.receive_v1'](structuredClone(workerData.raw));
+start({eventDispatcher}){let stopped=false,health=0,fault=0;
+const takeInput=createFixtureIngressCursor(gate,workerData.allocatedAt);
+const emit=(n=1)=>{
+const event=workerData.controlEvents?.[n-1];
+if(!event)return eventDispatcher.h['im.message.receive_v1'](structuredClone(workerData.raw));
+const ack=eventDispatcher.h[event.type]?.(structuredClone(event.raw));
+Atomics.store(gate,12,JSON.stringify(ack)==='{}'?1:-1);
+};
 if(workerData.early)emit();this.state='connected';this.o.onReady();
-const loop=async()=>{while(!stopped){const n=Atomics.load(gate,0),h=Atomics.load(gate,15),f=Atomics.load(gate,14);if(n!==last){last=n;emit();}if(h!==health){health=h;this.o.onReconnected();}if(f!==fault){fault=f;this.o.onError();}if(!stopped)await Atomics.waitAsync(gate,0,last).value;}};
-this.stop=()=>{stopped=true;Atomics.add(gate,0,1);Atomics.notify(gate,0);};void loop().catch(()=>{});}
+const loop=async()=>{while(!stopped){
+const wake=Atomics.load(gate,fixtureWakeIndex);
+const n=takeInput(),h=Atomics.load(gate,15),f=Atomics.load(gate,14);
+if(n!==null)emit(n);
+if(h!==health){health=h;this.o.onReconnected();}
+if(f!==fault){fault=f;this.o.onError();}
+if(!stopped)await Atomics.waitAsync(gate,fixtureWakeIndex,wake).value;
+}};
+this.stop=()=>{stopped=true;wakeFixtureWorker(gate);};void loop().catch(()=>{});}
 close(){this.stop?.();this.state='idle';}
 }};
 runFeishuWsWorker({port:wire,sdk});
@@ -38,6 +54,50 @@ async function until(fn) {
     assert(Date.now() < deadline, "actual integration barrier");
     await new Promise((r) => setTimeout(r, 2));
   }
+}
+const recordSuccessor = (trace, entry) => {
+  if (trace.length < 32) trace.push(entry);
+};
+const diagnosticLabel = (v) =>
+  typeof v === "string" && /^[A-Za-z0-9_-]{1,64}$/u.test(v) ? v : null;
+function traceSuccessorObservers(callbacks, note) {
+  const observed = { ...callbacks };
+  const code = (error) =>
+    error && !types.isProxy(error)
+      ? diagnosticLabel(Object.getOwnPropertyDescriptor(error, "code")?.value)
+      : null;
+  for (const name of ["onHealth", "onCard", "onMessage", "onComment", "onError"]) {
+    const original = callbacks[name];
+    observed[name] = (...args) => {
+      note({
+        stage: "observer-entered",
+        observer: name,
+        status: diagnosticLabel(args[0]?.status),
+        code: name === "onError" ? code(args[0]) : null,
+      });
+      let result;
+      try {
+        result = Reflect.apply(original, callbacks, args);
+      } catch (error) {
+        note({ stage: "observer-threw", observer: name, code: code(error) });
+        throw error;
+      }
+      if (types.isPromise(result)) {
+        try {
+          void Reflect.apply(Promise.prototype.then, result, [
+            () => note({ stage: "observer-fulfilled", observer: name }),
+            (error) => note({ stage: "observer-rejected", observer: name, code: code(error) }),
+          ]);
+        } catch (error) {
+          note({ stage: "observer-unobservable", observer: name, code: code(error) });
+        }
+      } else {
+        note({ stage: "observer-returned", observer: name, void: result === undefined });
+      }
+      return result;
+    };
+  }
+  return observed;
 }
 export async function integrated(t, settings = {}) {
   const controls = [];
@@ -151,8 +211,17 @@ export async function integrated(t, settings = {}) {
     // RED baseline only: allow the existing reviewed Task6 fixture to finish
     // safely, then assert the missing real use/pair contract in each test body.
     if (!c.use) return originalFactory(c);
+    const trace = c === f.configurations[0] ? settings.startupTrace : settings.successorTrace;
+    const note = trace && ((entry) => recordSuccessor(trace, {
+      generation: c.generation,
+      ...entry,
+      ...(settings.startupTrace === trace && {
+        connectedHealthAcks: Atomics.load(f.gate, connectedHealthAckIndex),
+      }),
+    }));
     const pair = main.createIsolatedFeishuAdapter({
       ...c,
+      ...(note && { callbacks: traceSuccessorObservers(c.callbacks, note) }),
       ...(settings.badEntry
         ? { use: { ...c.use, enterParentCallback: (fn) => fn() } }
         : {}),
@@ -181,16 +250,20 @@ export async function integrated(t, settings = {}) {
       sdk,
       workerFactory(entry, opts) {
         f.counts.workers++;
+        const gate = settings.splitWorkerGates && c.appId !== "FAKE-APP"
+          ? new Int32Array(new SharedArrayBuffer(64))
+          : f.gate;
+        const allocatedAt = Atomics.load(gate, 0);
+        note?.({ stage: "worker-allocated", inputCursor: allocatedAt });
         const w = new Worker(
           new URL("data:text/javascript," + encodeURIComponent(workerSource)),
           {
             ...opts,
             workerData: {
-              gate:
-                settings.splitWorkerGates && c.appId !== "FAKE-APP"
-                  ? new SharedArrayBuffer(64)
-                  : f.gate.buffer,
+              gate: gate.buffer,
+              allocatedAt,
               early: settings.early ?? false,
+              controlEvents: settings.controlEvents,
               raw: {
                 event_id: "actual-main",
                 sender: {
@@ -204,7 +277,8 @@ export async function integrated(t, settings = {}) {
                 message: {
                   message_id: "actual-input",
                   chat_id: "FAKE-CHAT",
-                  chat_type: "p2p",
+                  chat_type: settings.group ? "group" : "p2p",
+                  ...(settings.group && { mentions: [{ id: { open_id: "FAKE-BOT" } }] }),
                   message_type: settings.media ? "image" : "text",
                   content: settings.media
                     ? '{"image_key":"SYNTHETIC_NOT_DOWNLOADED"}'
@@ -217,6 +291,25 @@ export async function integrated(t, settings = {}) {
           },
         );
         f.workers.push(w);
+        if (note) {
+          w.on("message", (encoded) => {
+            if (trace.length >= 32 || typeof encoded !== "string" || encoded.length > 1048576)
+              return;
+            try {
+              const frame = JSON.parse(encoded);
+              note({
+                stage: "worker-frame",
+                type: diagnosticLabel(frame.type),
+                seq: Number.isSafeInteger(frame.seq) ? frame.seq : null,
+                status: diagnosticLabel(frame.payload?.state),
+                code: diagnosticLabel(frame.payload?.code),
+              });
+            } catch {
+              note({ stage: "worker-frame-invalid" });
+            }
+          });
+          w.once("exit", (exitCode) => note({ stage: "worker-exit", exitCode }));
+        }
         settings.onWorker?.(f, w);
         return w;
       },
@@ -226,15 +319,15 @@ export async function integrated(t, settings = {}) {
   };
   f.emit = () => {
     Atomics.add(f.gate, 0, 1);
-    Atomics.notify(f.gate, 0);
+    wakeFixtureWorker(f.gate);
   };
   f.notifyHealth = () => {
     Atomics.add(f.gate, 15, 1);
-    Atomics.notify(f.gate, 0);
+    wakeFixtureWorker(f.gate);
   };
   f.notifyFault = () => {
     Atomics.add(f.gate, 14, 1);
-    Atomics.notify(f.gate, 0);
+    wakeFixtureWorker(f.gate);
   };
   f.acks = () => Atomics.load(f.gate, 4);
   f.launch = async (overrides = {}) => {
@@ -471,6 +564,43 @@ if (!process.argv.includes("task5-child")) {
       assert.equal(f.counts.workers, 1);
     },
   );
+
+  test("pre-ready group IM acquires the genuine original managed source after slot publication", { timeout: 15000 }, async (t) => {
+    const startupTrace = [];
+    const f = await integrated(t, { early: true, group: true, startupTrace });
+    const identity = deferred();
+    f.controls.push(identity);
+    f.identityGate = identity;
+    await f.seedStore.transact((s) => s.projects[0].allowedChatIds.push("FAKE-CHAT"));
+    const { runtime, store, recovery } = await f.start().ready;
+    const observed = [];
+    const route = claimRuntimeManagedRoute({
+      runtime,
+      async consume(proof, projectId, event) {
+        assert.equal(projectId, "p");
+        assert.equal(store.snapshot().projects[0].connectionStatus, "connected");
+        const original = route.fence({
+          scope: { projectId, channelId: "group:FAKE-CHAT" },
+          endpoint: { appId: "FAKE-APP" },
+          sourceAudience: { externalChatId: "FAKE-CHAT" },
+        }).readSource(proof);
+        original.assertCurrent();
+        assert.deepEqual(original.event, event);
+        observed.push(original.event.messageId);
+        return { status: "received" };
+      },
+    });
+    identity.resolve({ code: 0, bot: { open_id: "FAKE-BOT" } });
+    await recovery;
+    await until(() => f.acks() === 1);
+    const frame = startupTrace.find((entry) => entry.type === "canonical-event");
+    assert.equal(frame?.generation, 1);
+    assert.equal(frame?.connectedHealthAcks, 0);
+    assert.deepEqual(observed, ["actual-input"]);
+    assert.equal(f.acks(), 1);
+    assert.equal(f.counts.models, 0);
+    assert.deepEqual(f.rest.map(([kind]) => kind), ["identity"]);
+  });
 
   test(
     "negative inherited-credential ALS control fails even after short admission returns",
@@ -1022,6 +1152,8 @@ process.exit(0);
         models = f.counts.models;
       for (const invoke of [
         () => configured.callbacks.onMessage({}),
+        () => configured.callbacks.onCard({ chatId: "stale" }),
+        () => configured.callbacks.onComment({}),
         () => configured.callbacks.onHealth({ status: "connected" }),
         () => configured.callbacks.onError({ code: "EVENT_ERROR" }),
         () => configured.use.observe(() => Promise.resolve()),
@@ -1508,4 +1640,787 @@ process.exit(0);
       assert.equal(f.acks(), 0);
     },
   );
+}
+
+const sdkCard = (overrides = {}) => ({
+  type: "card.action.trigger",
+  raw: {
+    event_id: "control-sdk-card",
+    operator: { open_id: "FAKE-OWNER" },
+    context: { open_chat_id: "FAKE-CHAT", open_message_id: "issued-card" },
+    action: {
+      value: {
+        projectId: "p",
+        decisionId: "original-decision",
+        version: 1,
+        choice: "a",
+      },
+    },
+    ...overrides,
+  },
+});
+const sdkComment = {
+  type: "drive.notice.comment_add_v1",
+  raw: {
+    event_id: "control-sdk-comment",
+    comment_id: "original-comment",
+    reply_id: "original-reply",
+    notice_meta: {
+      from_user_id: { open_id: "FAKE-OWNER" },
+      file_token: "original-document",
+      file_type: "docx",
+      is_mentioned: true,
+    },
+  },
+};
+const documentResponse = {
+  code: 0,
+  data: {
+    items: [{ comment_id: "original-comment", reply_list: { replies: [] } }],
+  },
+};
+function controlRest(client, _options, f) {
+  client.im.message.patch = (payload) => {
+    f.rest.push(["update", payload]);
+    return Promise.resolve({ code: 0 });
+  };
+  client.drive = {
+    fileComment: {
+      batchQuery(payload) {
+        f.rest.push(["comment-read", payload]);
+        return f.commentRead?.promise ?? Promise.resolve(documentResponse);
+      },
+    },
+    fileCommentReply: {
+      create(payload) {
+        f.rest.push(["comment-reply", payload]);
+        return Promise.resolve({ code: 0, data: { reply_id: "sent-reply" } });
+      },
+    },
+  };
+}
+async function seedControlCard(f, fields = {}) {
+  await f.seedStore.transact((s) => {
+    s.decisions.push({
+      id: "original-decision",
+      projectId: "p",
+      version: 1,
+      status: "pending",
+      title: "Original card",
+      context: "Synthetic context",
+      options: [{ id: "a", label: "A" }],
+      messageId: "issued-card",
+      chatId: "FAKE-CHAT",
+      chatType: "p2p",
+      createdAt: 1,
+      expiresAt: Date.now() + 60000,
+      ...fields,
+    });
+  });
+}
+
+if (!process.argv.includes("task5-child")) {
+  test(
+    "owned card arriving before the connected health ACK resolves on its original generation",
+    { timeout: 15000 },
+    async (t) => {
+      const startupTrace = [];
+      const f = await integrated(t, {
+        early: true,
+        controlEvents: [sdkCard()],
+        restSetup: controlRest,
+        startupTrace,
+      });
+      await seedControlCard(f);
+      const live = await f.launch();
+      const { wsHost } = f.pairs[0];
+      await until(() => f.acks() === 1 || wsHost.getHealthSnapshot().faultCode !== null);
+      if (wsHost.getHealthSnapshot().faultCode) {
+        await until(() => wsHost.getDisposalEvidence().grade === "isolated_worker_terminated");
+      }
+      const state = live.store.snapshot();
+      const decisionStatus = state.decisions[0].status;
+      const runtimeSlot = live.runtime.connections.get("p")?.getConnectionSnapshot();
+      const cardFrame = startupTrace.find((entry) => entry.type === "card-event");
+      const markers = state.events.filter((event) => event.id === "p:card:control-sdk-card").length;
+      t.diagnostic(JSON.stringify({
+        startupTrace,
+        sdkCardAck: Atomics.load(f.gate, 12),
+        eventAcks: f.acks(),
+        connectedHealthAcks: Atomics.load(f.gate, connectedHealthAckIndex),
+        fault: wsHost.getHealthSnapshot().faultCode,
+        disposal: wsHost.getDisposalEvidence(),
+        decisionStatus,
+        markers,
+        runtimeSlotGeneration: runtimeSlot?.generation ?? null,
+        projectConnectionStatus: state.projects[0].connectionStatus,
+        rest: f.rest.map(([kind]) => kind),
+        syntheticAgentCalls: f.counts.models,
+      }));
+      assert.equal(f.workers.length, 1);
+      assert.equal(cardFrame?.generation, 1);
+      assert.equal(cardFrame?.connectedHealthAcks, 0);
+      assert.equal(Atomics.load(f.gate, 12), 1, "SDK card ACK was immediate");
+      assert.equal(decisionStatus, "resolved", "eligible startup card must survive until Runtime publishes its original slot");
+      assert.equal(markers, 1);
+      assert.equal(f.acks(), 1);
+      assert.equal(Atomics.load(f.gate, connectedHealthAckIndex), 1);
+      assert.equal(runtimeSlot?.generation, 1);
+      assert.equal(wsHost.getHealthSnapshot().faultCode, null);
+    },
+  );
+
+  test("pre-ready card is fenced by retirement during the original ready commit", { timeout: 15000 }, async (t) => {
+    const f = await integrated(t, { early: true, controlEvents: [sdkCard()], restSetup: controlRest });
+    await seedControlCard(f);
+    const identity = deferred();
+    f.identityGate = identity;
+    f.controls.push(identity);
+    const { runtime, store, recovery } = await f.start().ready;
+    let paused;
+    const unsubscribe = store.subscribeCommitted(() => {
+      if (paused || store.snapshot().projects[0].connectionStatus !== "connected") return;
+      paused = runtime.setStatus("p", "paused");
+      void paused.catch(() => {});
+    });
+    try {
+      identity.resolve({ code: 0, bot: { open_id: "FAKE-BOT" } });
+      await recovery;
+      assert.ok(paused, "ready commit reached the retirement barrier");
+      await paused;
+      assert.equal(Atomics.load(f.gate, 12), 1);
+      assert.equal(f.acks(), 0);
+      assert.equal(store.snapshot().decisions[0].status, "pending");
+      assert.equal(store.snapshot().events.some((e) => e.id === "p:card:control-sdk-card"), false);
+      assert.equal(f.counts.models, 0);
+      assert.deepEqual(f.rest.map(([kind]) => kind), ["identity"]);
+      await f.handle.close();
+      assert.equal(f.workers[0].threadId, -1);
+      assert.equal(f.pairs[0].wsHost.getDisposalEvidence().grade, "isolated_worker_terminated");
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  test(
+    "owned control ingress applies original card and replies to the original document alongside IM",
+    { timeout: 30000 },
+    async (t) => {
+      const f = await integrated(t, {
+        controlEvents: [
+          sdkCard({ operator: { open_id: "FOREIGN-ACTOR" } }),
+          sdkCard({
+            context: { open_chat_id: "FAKE-CHAT", open_message_id: "foreign-card" },
+          }),
+          sdkCard(),
+          sdkCard(),
+          sdkComment,
+        ],
+        restSetup: controlRest,
+      });
+      await seedControlCard(f);
+      const live = await f.launch();
+      assert.equal(
+        f.pairs[0].wsHost.getHealthSnapshot().capabilities.cardEvents,
+        true,
+      );
+      assert.equal(
+        f.pairs[0].wsHost.getHealthSnapshot().capabilities.commentEvents,
+        true,
+      );
+      for (let seq = 1; seq <= 5; seq++) {
+        f.emit();
+        await until(() => f.acks() === seq);
+        if (seq === 2) {
+          assert.equal(live.store.snapshot().decisions[0].status, "pending");
+          assert.equal(f.counts.models, 0);
+          assert.deepEqual(f.rest.map(([kind]) => kind), ["identity"]);
+        }
+      }
+      const s = live.store.snapshot();
+      const card = s.decisions.find((d) => d.id === "original-decision");
+      assert.equal(card.status, "resolved");
+      assert.equal(card.resolvedBy, "FAKE-OWNER");
+      assert.equal(card.choice, "a");
+      assert.ok(s.events.some((e) => e.id === "p:card:control-sdk-card"));
+      const doc = s.deliveries.find(
+        (d) => d.source?.source?.kind === "comment",
+      );
+      assert.equal(doc.source.chatId, undefined);
+      assert.equal(doc.source.source.replyId, "original-reply");
+      assert.equal(doc.status, "turn_started");
+      await live.runtime.agentAction("p", {
+        action: "reply-comment",
+        text: "synthetic document reply",
+        commentEventId: "control-sdk-comment",
+      });
+      assert.deepEqual(
+        f.rest.find(([kind]) => kind === "comment-reply")?.[1].path,
+        { file_token: "original-document", comment_id: "original-comment" },
+      );
+      f.emit();
+      await until(() => f.acks() === 6);
+      assert.equal(f.counts.models, 3);
+      assert.equal(f.workers.length, 1);
+    },
+  );
+
+  test(
+    "owned control ingress refuses a queued card draft after original authority revocation",
+    { timeout: 15000 },
+    async (t) => {
+      const f = await integrated(t, {
+        controlEvents: [sdkCard()],
+        restSetup: controlRest,
+      });
+      await seedControlCard(f);
+      const live = await f.launch();
+      assert.equal(
+        f.pairs[0].wsHost.getHealthSnapshot().capabilities.cardEvents,
+        true,
+      );
+      const prior = deferred(),
+        entered = deferred(),
+        queued = deferred();
+      f.controls.push(prior);
+      const replacing = live.store.transact(async (s) => {
+        entered.resolve();
+        await prior.promise;
+        s.projects[0].allowedChatIds.push("UNRELATED-ALLOWLIST-CHANGE");
+      });
+      await entered.promise;
+      const change = live.runtime.change;
+      live.runtime.change = function (fn) {
+        const result = Reflect.apply(change, this, [fn]);
+        queued.resolve();
+        return result;
+      };
+      f.emit();
+      await queued.promise;
+      prior.resolve();
+      await replacing;
+      await f.handle.close();
+      const state = live.store.snapshot();
+      assert.equal(state.decisions[0].status, "pending");
+      assert.equal(state.events.length, 0);
+      assert.deepEqual(
+        f.rest.map(([kind]) => kind),
+        ["identity"],
+      );
+      assert.equal(f.counts.models, 0);
+      assert.equal(f.acks(), 0);
+    },
+  );
+
+  test(
+    "owned control draft cannot publish when its clock retires the source during mutation",
+    { timeout: 15000 },
+    async (t) => {
+      const f = await integrated(t, {
+        controlEvents: [sdkCard()],
+        restSetup: controlRest,
+      });
+      await seedControlCard(f);
+      const live = await f.launch();
+      const retired = deferred();
+      let inDraft = false, paused;
+      const change = live.runtime.change;
+      live.runtime.change = function (fn) {
+        return Reflect.apply(change, this, [(draft) => {
+          inDraft = true;
+          try {
+            return fn(draft);
+          } finally {
+            inDraft = false;
+          }
+        }]);
+      };
+      live.runtime.clock = () => {
+        if (inDraft && !paused) {
+          paused = live.runtime.setStatus("p", "paused");
+          retired.resolve();
+        }
+        return Date.now();
+      };
+      f.emit();
+      await retired.promise;
+      await paused;
+      await f.handle.close();
+      const state = live.store.snapshot();
+      assert.equal(state.projects[0].status, "paused");
+      assert.equal(state.decisions[0].status, "pending");
+      assert.deepEqual(state.events, []);
+      assert.equal(state.deliveries.length, 1);
+      assert.deepEqual(f.rest.map(([kind]) => kind), ["identity"]);
+      assert.equal(f.counts.models, 0);
+      assert.equal(f.acks(), 0);
+    },
+  );
+
+  test(
+    "owned control ingress retains entered doc read on close and refuses late continuation",
+    { timeout: 15000 },
+    async (t) => {
+      const f = await integrated(t, {
+        controlEvents: [sdkComment],
+        restSetup: controlRest,
+      });
+      const read = deferred();
+      f.controls.push(read);
+      f.commentRead = read;
+      const live = await f.launch();
+      assert.equal(
+        f.pairs[0].wsHost.getHealthSnapshot().capabilities.commentEvents,
+        true,
+      );
+      f.emit();
+      await until(() => f.rest.some(([kind]) => kind === "comment-read"));
+      let closed = false;
+      const closing = f.handle.close();
+      void closing.then(
+        () => {
+          closed = true;
+        },
+        () => {},
+      );
+      await until(() => f.workers[0].threadId === -1);
+      assert.equal(closed, false);
+      read.resolve(documentResponse);
+      await closing;
+      assert.equal(live.store.snapshot().deliveries.length, 1);
+      assert.deepEqual(
+        f.rest.map(([kind]) => kind),
+        ["identity", "comment-read"],
+      );
+      assert.equal(f.counts.models, 0);
+      assert.equal(f.acks(), 0);
+    },
+  );
+
+  test(
+    "owned control ingress after authority change cannot use held doc content as new input",
+    { timeout: 15000 },
+    async (t) => {
+      const callbackSettled = deferred();
+      const f = await integrated(t, {
+        controlEvents: [sdkComment],
+        restSetup: controlRest,
+        inspectFactory(_f, configured) {
+          const callback = configured.callbacks.onComment;
+          configured.callbacks.onComment = (...args) => {
+            const original = callback(...args);
+            void Promise.prototype.then.call(
+              original,
+              callbackSettled.resolve,
+              callbackSettled.resolve,
+            );
+            return original;
+          };
+        },
+      });
+      const read = deferred();
+      f.controls.push(read);
+      f.commentRead = read;
+      const live = await f.launch();
+      f.emit();
+      await until(() => f.rest.some(([kind]) => kind === "comment-read"));
+      await live.store.transact((s) => {
+        s.projects[0].allowedChatIds.push("UNRELATED-ALLOWLIST-CHANGE");
+      });
+      read.resolve(documentResponse);
+      await callbackSettled.promise;
+      assert.equal(live.store.snapshot().deliveries.length, 1);
+      assert.deepEqual(
+        f.rest.map(([kind]) => kind),
+        ["identity", "comment-read"],
+      );
+      assert.equal(f.counts.models, 0);
+      assert.equal(f.acks(), 0);
+    },
+  );
+
+  test(
+    "owned control ingress applies a target picker and current-generation confirmation",
+    { timeout: 15000 },
+    async (t) => {
+      const f = await integrated(t, {
+        controlEvents: [sdkCard()],
+        restSetup: controlRest,
+      });
+      const project = f.seedStore.snapshot().projects[0];
+      const target = {
+        id: "a",
+        label: "original owner",
+        terminalHandle: project.terminalHandle,
+        workspacePath: project.workspacePath,
+        worktreeId: project.worktreeId,
+        harness: project.harness,
+      };
+      await f.seedStore.transact((s) => {
+        s.projects[0].targets = [target];
+        s.projects[0].chatTargets["FAKE-CHAT"] = "owner";
+      });
+      await seedControlCard(f, { kind: "target-picker", targets: [target] });
+      const live = await f.launch({
+        orca: {
+          async workspaces() {
+            return [];
+          },
+          async targets() {
+            return [target];
+          },
+        },
+      });
+      f.emit();
+      await until(() => f.acks() === 1);
+      const state = live.store.snapshot();
+      assert.equal(state.projects[0].chatTargets["FAKE-CHAT"], "owner");
+      assert.equal(state.decisions[0].status, "resolved");
+      assert.equal(state.decisions[0].choice, target.id);
+      assert.equal(f.rest.filter(([kind]) => kind === "update").length, 1);
+      assert.equal(f.rest.filter(([kind]) => kind === "send").length, 1);
+    },
+  );
+
+  async function changingPicker(t, settings = {}) {
+    const f = await integrated(t, {
+      controlEvents: [sdkCard()],
+      ...settings,
+      restSetup(client, options, fixture) {
+        controlRest(client, options, fixture);
+        settings.restSetup?.(client, fixture);
+      },
+    });
+    const project = f.seedStore.snapshot().projects[0];
+    const target = {
+      id: "a",
+      label: "different target",
+      terminalHandle: "FAKE-DIFFERENT-TARGET",
+      workspacePath: project.workspacePath,
+      worktreeId: project.worktreeId,
+      harness: project.harness,
+    };
+    await seedControlCard(f, { kind: "target-picker", targets: [target] });
+    const live = await f.launch({
+      orca: {
+        async workspaces() { return []; },
+        async targets() { return [target]; },
+      },
+    });
+    return { f, live, target };
+  }
+
+  test(
+    "changed picker confirms once on the fresh generation after old physical exit",
+    { timeout: 15000 },
+    async (t) => {
+      t.diagnostic("picker phase: starting original Main and Worker");
+      const successorTrace = [];
+      const { f, live, target } = await changingPicker(t, {
+        successorTrace,
+        restSetup(client, fixture) {
+          const patch = client.im.message.patch;
+          client.im.message.patch = (args) => {
+            assert.equal(fixture.workers[0].threadId, -1);
+            assert.equal(fixture.workers.length, 2);
+            return patch(args);
+          };
+        },
+      });
+      const generation = live.runtime.getHealthSnapshot("p").transport.generation;
+      t.diagnostic(`picker phase: original ready at generation ${generation}`);
+      function publication() {
+        const state = live.store.snapshot();
+        const project = state.projects.find((item) => item.id === "p");
+        const marker = state.decisions[0]?.pickerContinuation;
+        const slot = live.runtime.connections.get("p")?.getConnectionSnapshot();
+        return {
+          projectGeneration: project.componentHealth?.transport?.generation ?? null,
+          persistedTransport: project.componentHealth?.transport?.state ?? null,
+          connectionStatus: project.connectionStatus,
+          slotGeneration: slot?.generation ?? null,
+          slotState: slot?.state ?? null,
+          bindingRevision: project.bindingRevision ?? null,
+          card: marker?.card ?? null,
+          cardGeneration: marker?.cardGeneration ?? null,
+          notice: marker?.notice ?? null,
+          noticeGeneration: marker?.noticeGeneration ?? null,
+        };
+      }
+      let lastPublication = JSON.stringify(publication());
+      const unsubscribe = live.store.subscribeCommitted(() => {
+        const state = publication();
+        const fingerprint = JSON.stringify(state);
+        if (fingerprint === lastPublication) return;
+        lastPublication = fingerprint;
+        recordSuccessor(successorTrace, { stage: "committed-runtime", ...state });
+      });
+      try {
+        f.emit();
+        await until(() => f.workers[0].threadId === -1);
+        t.diagnostic("picker phase: original Worker physically exited");
+        let state = live.store.snapshot();
+        assert.equal(state.projects[0].chatTargets["FAKE-CHAT"], target.id);
+        assert.equal(state.decisions[0].status, "resolved");
+        assert.equal(state.decisions[0].pickerContinuation?.eventId, "control-sdk-card");
+        t.diagnostic("picker phase: exact original marker committed");
+        await until(() => live.store.snapshot().decisions[0].pickerContinuation.notice === "sent");
+        state = live.store.snapshot();
+        const marker = state.decisions[0].pickerContinuation;
+        assert.equal(marker.card, "sent");
+        assert.equal(marker.noticeMessageId, "FAKE-SEND");
+        assert.equal(marker.bindingRevision, state.projects[0].bindingRevision);
+        assert.equal(live.runtime.getHealthSnapshot("p").transport.generation, generation + 1);
+        assert.deepEqual(f.rest.map(([kind]) => kind), ["identity", "identity", "update", "send"]);
+        const sent = f.rest.at(-1)[1];
+        assert.equal(sent.params.receive_id_type, "chat_id");
+        assert.equal(sent.data.receive_id, "FAKE-CHAT");
+        assert.equal(sent.data.uuid, marker.id);
+        assert.equal(f.counts.models, 0);
+      } finally {
+        unsubscribe();
+        t.diagnostic(JSON.stringify({
+          phase: "picker before fixture teardown",
+          workers: f.workers.length,
+          oldExited: f.workers[0]?.threadId === -1,
+          startPosts: Atomics.load(f.gate, 5),
+          inputCounter: Atomics.load(f.gate, 0),
+          rest: f.rest.slice(0, 16).map(([kind]) => kind),
+          restCount: f.rest.length,
+          runtime: publication(),
+          successorTrace,
+        }));
+      }
+      await f.handle.close();
+      assert.equal(f.workers[1].threadId, -1);
+    },
+  );
+
+  test(
+    "changed picker keeps the original confirmation after its REST deadline and close",
+    { timeout: 15000 },
+    async (t) => {
+      const requested = deferred(), receive = deferred();
+      const { f, live } = await changingPicker(t, {
+        restSetup(client, fixture) {
+          const patch = client.im.message.patch;
+          const send = client.im.message.create;
+          client.im.message.patch = (args) => {
+            // The fresh Worker has already connected. Leave existing startup
+            // and host deadlines untouched and advance just the REST timer.
+            t.mock.timers.enable({ apis: ["setTimeout"] });
+            return patch(args);
+          };
+          client.im.message.create = (args) => {
+            fixture.sendGate = receive;
+            const original = send(args);
+            requested.resolve();
+            return original;
+          };
+        },
+      });
+      f.controls.push(receive);
+      f.emit();
+      await requested.promise;
+      t.mock.timers.tick(20000);
+      t.mock.timers.reset();
+      await until(() => live.store.snapshot().decisions[0].pickerContinuation.notice === "uncertain");
+      let drained = false;
+      const closing = f.handle.close();
+      void closing.then(() => { drained = true; }, () => {});
+      await until(() => f.workers[1].threadId === -1);
+      assert.equal(drained, false);
+      receive.resolve({ code: 0, data: { message_id: "late-exact-picker-confirmation" } });
+      await closing;
+      const marker = live.store.snapshot().decisions[0].pickerContinuation;
+      assert.equal(marker.notice, "sent");
+      assert.equal(marker.noticeMessageId, "late-exact-picker-confirmation");
+      assert.deepEqual(f.rest.map(([kind]) => kind), ["identity", "identity", "update", "send"]);
+    },
+  );
+
+  for (const mode of ["fail", "replacement", "close", "ABA"]) {
+    test(
+      `changed picker after fresh-connect ${mode} issues no picker REST`,
+      { timeout: 15000 },
+      async (t) => {
+        const entered = deferred(), identity = deferred();
+        const { f, live } = await changingPicker(t, {
+          restSetup(client, fixture) {
+            if (fixture.sdkClients !== 2) return;
+            const request = client.request;
+            client.request = (args) => {
+              fixture.identityGate = identity;
+              const original = request(args);
+              fixture.identityGate = null;
+              entered.resolve();
+              return original;
+            };
+          },
+        });
+        f.controls.push(identity);
+        f.emit();
+        await entered.promise;
+        assert.equal(f.workers[0].threadId, -1);
+        let finish;
+        if (mode === "close") finish = f.handle.close();
+        if (mode === "replacement") {
+          finish = live.runtime.setStatus("p", "paused");
+          void finish.catch(() => {});
+        }
+        if (mode === "ABA") {
+          await live.store.transact((s) => s.projects[0].allowedChatIds.push("UNRELATED"));
+          await live.store.transact((s) => s.projects[0].allowedChatIds.pop());
+        }
+        if (mode === "fail") identity.reject(Error("synthetic successor identity failure"));
+        else identity.resolve({ code: 0, bot: { open_id: "FAKE-BOT" } });
+        if (finish) await finish;
+        else await until(() => live.runtime.project("p").connectionStatus === "error" ||
+          live.runtime.project("p").connectionStatus === "reconnecting");
+        await f.handle.close();
+        const marker = live.store.snapshot().decisions[0].pickerContinuation;
+        assert.deepEqual([marker.card, marker.notice], ["pending", "pending"]);
+        assert.deepEqual(f.rest.map(([kind]) => kind), ["identity", "identity"]);
+      },
+    );
+  }
+
+  test(
+    "changed picker refuses dispatch when the final credential callback retires its generation",
+    { timeout: 15000 },
+    async (t) => {
+      let live, paused;
+      const retired = deferred();
+      const fixture = await changingPicker(t, {
+        guardHook() {
+          if (paused || live?.store.snapshot().decisions[0].pickerContinuation?.card !== "sending")
+            return;
+          paused = live.runtime.setStatus("p", "paused");
+          void paused.catch(() => {});
+          retired.resolve();
+        },
+      });
+      live = fixture.live;
+      fixture.f.emit();
+      await retired.promise;
+      await paused;
+      await until(() => live.store.snapshot().decisions[0].pickerContinuation.card === "not_sent");
+      assert.deepEqual(fixture.f.rest.map(([kind]) => kind), ["identity", "identity"]);
+      assert.equal(live.store.snapshot().decisions[0].pickerContinuation.notice, "pending");
+    },
+  );
+
+  for (const closeDuringSend of [false, true])
+    test(
+      `owned control ingress submits native form values once ${closeDuringSend ? "and keeps entered receipt on close" : "and refreshes the original card"}`,
+      { timeout: 15000 },
+      async (t) => {
+        const events = [
+          sdkCard({
+            action: {
+              value: {
+                projectId: "p",
+                decisionId: "original-decision",
+                version: 1,
+              },
+              form_value: { choice_0: "0", answer_1: "original free answer" },
+            },
+          }),
+        ];
+        const f = await integrated(t, {
+          controlEvents: events,
+          restSetup: controlRest,
+        });
+        const source = {
+          id: "native-occurrence",
+          callId: "native-call",
+          sourceRowId: "native-row",
+          questions: [
+            { title: "Choose", options: ["First", "Second"] },
+            { title: "Explain", options: [] },
+          ],
+        };
+        const project = f.seedStore.snapshot().projects[0];
+        const identity = "synthetic-native-identity";
+        await seedControlCard(f, {
+          questions: source.questions,
+          native: {
+            id: source.id,
+            callId: source.callId,
+            sourceRowId: source.sourceRowId,
+            identity,
+            binding: JSON.stringify([
+              "p",
+              project.workspacePath,
+              project.worktreeId,
+              project.terminalHandle,
+              project.harness,
+              project.bindingRevision ?? 0,
+              null,
+              null,
+            ]),
+          },
+        });
+        const original = deferred();
+        f.controls.push(original);
+        const calls = [];
+        const live = await f.launch({
+          native: {
+            async read() {
+              return {
+                identity,
+                complete: true,
+                pending: [source],
+                completions: [],
+              };
+            },
+          },
+          orca: {
+            async workspaces() {
+              return [];
+            },
+            send(target, text) {
+              calls.push([target.terminalHandle, text]);
+              return original.promise;
+            },
+          },
+        });
+        f.emit();
+        await until(() => calls.length === 1);
+        const closing = closeDuringSend ? f.handle.close() : null;
+        if (closing) {
+          let closed = false;
+          void closing.then(
+            () => {
+              closed = true;
+            },
+            () => {},
+          );
+          await until(() => f.workers[0].threadId === -1);
+          assert.equal(closed, false);
+        }
+        original.resolve({ status: "turn_started" });
+        if (closing) await closing;
+        else await until(() => f.acks() === 1);
+        const state = live.store.snapshot();
+        const nativeDelivery = state.deliveries.find(
+          (d) => d.kind === "native-answer",
+        );
+        assert.equal(nativeDelivery.status, "turn_started");
+        assert.equal(nativeDelivery.source.messageId, "issued-card");
+        assert.deepEqual(state.decisions[0].answers, [
+          "First",
+          "original free answer",
+        ]);
+        assert.equal(calls.length, 1);
+        assert.match(
+          calls[0][1],
+          /> Choose\n\nFirst\n\n> Explain\n\noriginal free answer/,
+        );
+        assert.equal(
+          f.rest.filter(([kind]) => kind === "update").length,
+          closing ? 0 : 1,
+        );
+      },
+    );
 }

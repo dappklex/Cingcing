@@ -126,6 +126,14 @@ export function claimManagedAuthorityInteractiveProfile(input) {
   if (e.profile !== profile) throw changed();
   return Object.freeze({ profile, attachment });
 }
+// The parent controller and its delegated fork share one login reservation.
+export function reserveRestrictedLoginAttachment(relay, proof, profile) {
+  const state = attachmentAssociations.get(relay);
+  const entry = state?.proofs.get(proof);
+  if (!entry || !state.active() || entry.retired || entry.profile !== profile || entry.restrictedLoginReserved)
+    throw changed();
+  entry.restrictedLoginReserved = true;
+}
 // INTERNAL exact original association only, never auth/source/freshness or an
 // I/O permit. Consumers must call the captured check at each actual boundary.
 export function claimManagedAuthorityAttachment(input) {

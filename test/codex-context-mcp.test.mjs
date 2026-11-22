@@ -12,10 +12,33 @@ import {
 } from "../src/context-tools.mjs";
 import { ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { openCodexSession } from "../src/codex-managed.mjs";
+import { selectCodex170WireContract } from "../src/codex-wire-contract.mjs";
 const executable = fileURLToPath(
   new URL("fixtures/fake-codex-app-server.mjs", import.meta.url),
 );
 const token = "ab".repeat(32);
+// Reveal the private protocol opener only in this copy of the module. No
+// exported runtime surface accepts 0.170 or a fake executable.
+async function offlineWireOpener() {
+  const url = new URL("../src/codex-managed.mjs", import.meta.url);
+  const source = await readFile(url, "utf8");
+  const anchored = source.replace(
+    /from "(\.\/[^"]+)"/g,
+    (_, path) => `from ${JSON.stringify(new URL(path, url).href)}`,
+  );
+  const testModule = anchored + "\nexport { openCodexWireSession };";
+  const encoded = Buffer.from(testModule).toString("base64");
+  return (await import("data:text/javascript;base64," + encoded))
+    .openCodexWireSession;
+}
+const release170 = {
+  providerVersion: "0.170.0",
+  platform: "darwin-arm64",
+  sourceCommit: "29eb79e9866b3262a777fdf8195c1b9e63684c91",
+  nativeSha256:
+    "9248cfeebec9b4cc3034d5114caab10fbf426cbfa79dba410c5fa1b72762abd6",
+  modelId: "gpt-6.1-sol",
+};
 async function fixture(t, mode = "context-normal") {
   const cwd = await mkdtemp(join(tmpdir(), "cingcing-context-owned-test-"));
   const state = {
@@ -149,8 +172,8 @@ async function fixture(t, mode = "context-normal") {
     cwd,
     state,
     options,
-    open: async (override = {}) =>
-      (session = await openCodexSession({ ...options, ...override })),
+    open: async (override = {}, opener = openCodexSession) =>
+      (session = await opener({ ...options, ...override })),
     trace: async () =>
       (await readFile(join(cwd, ".fake-trace.jsonl"), "utf8"))
         .trim()
@@ -158,6 +181,108 @@ async function fixture(t, mode = "context-normal") {
         .map(JSON.parse),
   };
 }
+test("quarantined 0.170 parser validates two owned offline turns and scoped inventory", async (t) => {
+  const f = await fixture(t, "context-codex170");
+  const openWire = await offlineWireOpener();
+  const selected = selectCodex170WireContract(release170);
+  const s = await f.open({ model: release170.modelId }, (options) =>
+    openWire(options, selected),
+  );
+  assert.deepEqual(s.capabilities, {
+    providerVersion: "0.170.0",
+    ownedThread: true,
+    tools: true,
+    images: false,
+    resume: false,
+  });
+  const accepted = [];
+  s.subscribe((value) => {
+    if (value.status === "accepted") accepted.push(value.turnId);
+  });
+  for (const turn of [1, 2]) {
+    const receipt = await s.submit([
+      { type: "text", text: "Fixture-only context" },
+    ]);
+    assert.equal(receipt.status, "completed");
+    assert.equal(receipt.turnId, "turn-" + turn);
+    assert.equal(receipt.text, "result " + turn);
+    assert.equal(receipt.toolCalls[0].tool, "conversation_read");
+    assert.equal("contentTokenCount" in receipt, false);
+  }
+  assert.deepEqual(accepted, ["turn-1", "turn-2"]);
+  assert.equal(f.state.reads, 2);
+  const trace = await f.trace();
+  assert.deepEqual(
+    trace
+      .filter((r) => r.method === "thread/start")
+      .map(({ params }) => [
+        params.model,
+        params.sandbox,
+        params.approvalPolicy,
+        params.ephemeral,
+      ]),
+    [[release170.modelId, "read-only", "never", true]],
+  );
+  assert.ok(
+    trace.some(
+      (r) =>
+        r.method === "mcpServerStatus/list" &&
+        r.params.threadId === "owned-thread",
+    ),
+  );
+  await s.close();
+  const { pid } = JSON.parse(
+    await readFile(join(f.cwd, ".fake-process.json"), "utf8"),
+  );
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+});
+
+test("0.170 wire refuses wrong version, model, provider or sandbox and legacy stays pinned", async (t) => {
+  const openWire = await offlineWireOpener();
+  const selected = selectCodex170WireContract(release170);
+  const openSelected = (options) => openWire(options, selected);
+  const options = { model: release170.modelId };
+  for (const kind of [
+    "wrong-version",
+    "wrong-model",
+    "wrong-provider",
+    "wrong-sandbox",
+  ]) {
+    const f = await fixture(t, "context-codex170-" + kind);
+    await assert.rejects(f.open(options, openSelected), {
+      code: kind === "wrong-version" ? "unsupported_version" : "open_failed",
+    });
+    assert.equal(f.state.reads, 0);
+  }
+  const selectedFixture = await fixture(t, "context-codex170");
+  await assert.rejects(selectedFixture.open(options), {
+    code: "unsupported_version",
+  });
+  await assert.rejects(
+    selectedFixture.open({ ...options, providerContract: selected }),
+    { code: "capability_unavailable" },
+  );
+  const legacy = await fixture(t, "context-legacy-new-count");
+  const legacySession = await legacy.open();
+  assert.equal(
+    (await legacySession.submit([{ type: "text", text: "Fixture" }])).status,
+    "outcome_unknown",
+  );
+  for (const mode of ["invalid-count", "count-alias"]) {
+    const invalid = await fixture(t, "context-codex170-" + mode);
+    const invalidSession = await invalid.open(options, openSelected);
+    assert.equal(
+      (await invalidSession.submit([{ type: "text", text: "Fixture" }])).status,
+      "outcome_unknown",
+    );
+  }
+  const excessInventory = await fixture(t, "context-codex170");
+  excessInventory.state.catalog = "extra";
+  await assert.rejects(excessInventory.open(options, openSelected), {
+    code: "open_failed",
+  });
+  assert.equal(excessInventory.state.reads, 0);
+});
 test("owned context MCP is enabled only after real child HTTP discovery and a connected thread inventory", async (t) => {
   const f = await fixture(t),
     s = await f.open();

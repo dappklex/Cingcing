@@ -18,6 +18,12 @@ import { Runtime } from "../src/runtime.mjs";
 import { parseFeishuInbound } from "../src/feishu-inbound.mjs";
 import { panelSnapshot } from "../src/panel-snapshot.mjs";
 import { NativeSessionAdapter } from "../src/native.mjs";
+import * as feishuSdk from "@larksuiteoapi/node-sdk";
+import { FeishuConnection } from "../src/feishu.mjs";
+import {
+  createFeishuEgressDiagnostic,
+  observeFeishuEgressHttp,
+} from "../src/feishu-egress-diagnostics.mjs";
 
 async function fixture(t, { git = true } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "cingcing-test-"));
@@ -84,6 +90,497 @@ async function fixture(t, { git = true } = {}) {
     },
   };
 }
+
+test("Feishu egress diagnostics distinguish token, message and receipt failures without disclosure", async (t) => {
+  const cases = [
+    [
+      "token_http",
+      ["token"],
+      [
+        ["token_cache", "miss"],
+        ["token_http", "rejected"],
+      ],
+    ],
+    [
+      "token_business",
+      ["token"],
+      [
+        ["token_cache", "miss"],
+        ["token_http", "returned"],
+      ],
+    ],
+    [
+      "message_http",
+      ["token", "message"],
+      [
+        ["token_cache", "miss"],
+        ["token_http", "returned"],
+        ["message_http", "rejected"],
+      ],
+    ],
+    [
+      "receipt_commit",
+      ["token", "message"],
+      [
+        ["token_cache", "miss"],
+        ["token_http", "returned"],
+        ["message_http", "returned"],
+        ["receipt_commit", "failed"],
+      ],
+    ],
+    [
+      "cache_hit",
+      ["message"],
+      [
+        ["token_cache", "hit"],
+        ["message_http", "returned"],
+        ["receipt_commit", "committed"],
+      ],
+    ],
+    [
+      "post_commit_on_change",
+      ["token", "message"],
+      [
+        ["token_cache", "miss"],
+        ["token_http", "returned"],
+        ["message_http", "returned"],
+        ["receipt_commit", "committed"],
+      ],
+    ],
+  ];
+  for (const [failure, expectedCalls, expectedStages] of cases) {
+    await t.test(failure, async (t) => {
+      const f = await fixture(t, { git: false });
+      const queueId = "85352e95-da85-4e52-8576-bbe8519bc52c";
+      const sentinel = "EGRESS_OMIT_FROM_DIAGNOSTICS";
+      const calls = [];
+      const rejected = (code) =>
+        Object.assign(new Error(sentinel), {
+          code,
+          config: {
+            url: `https://example.invalid/?secret=${sentinel}`,
+            headers: { Authorization: sentinel },
+          },
+          response: { status: 503, data: { code: 71001, msg: sentinel } },
+        });
+      const http = {
+        async post(url) {
+          assert.equal(
+            url,
+            "https://open.feishu.cn/open-apis/auth/v3/tenant_access_token/internal",
+          );
+          calls.push("token");
+          if (failure === "token_http") throw rejected("ECONNRESET");
+          if (failure === "token_business")
+            return { code: 71002, msg: sentinel };
+          return { code: 0, tenant_access_token: sentinel, expire: 7200 };
+        },
+        async request(options) {
+          assert.equal(
+            options.url,
+            "https://open.feishu.cn/open-apis/im/v1/messages",
+          );
+          assert.equal(options.method, "POST");
+          assert.equal(options.headers.Authorization, `Bearer ${sentinel}`);
+          assert.equal(options.data.uuid, queueId);
+          assert.match(options.data.content, new RegExp(sentinel));
+          calls.push("message");
+          if (failure === "message_http") throw rejected(sentinel);
+          return { code: 0, data: { message_id: sentinel } };
+        },
+      };
+      const appId = `diagnostic_${failure}`;
+      if (failure === "cache_hit")
+        await feishuSdk.internalCache.set(
+          feishuSdk.CTenantAccessToken,
+          sentinel,
+          Date.now() + 30000,
+          { namespace: appId },
+        );
+      const connection = new FeishuConnection({
+        appId,
+        appSecret: sentinel,
+        sdk: {
+          ...feishuSdk,
+          defaultHttpInstance: http,
+          Client: class extends feishuSdk.Client {
+            constructor(options) {
+              assert.equal(
+                options.logger.error(new Error(sentinel)),
+                undefined,
+              );
+              super({ ...options, httpInstance: options.httpInstance ?? http });
+            }
+          },
+        },
+      });
+      f.runtime.connections.set("p1", connection);
+      await f.store.transact((s) =>
+        s.messages.push({
+          id: queueId,
+          projectId: "p1",
+          direction: "outbound",
+          kind: "message",
+          purpose: "progress",
+          text: sentinel,
+          status: "queued",
+          urgency: "normal",
+          createdAt: f.runtime.clock(),
+        }),
+      );
+      if (failure === "receipt_commit") {
+        const transact = f.store.transact.bind(f.store);
+        f.store.transact = (fn) =>
+          transact(async (state) => {
+            const result = await fn(state);
+            if (state.messages.find((m) => m.id === queueId).status === "sent")
+              throw Object.assign(new Error(sentinel), { code: "ENOSPC" });
+            return result;
+          });
+      }
+      let sawCommittedReceipt = false;
+      if (failure === "post_commit_on_change") {
+        f.runtime.onChange = () => {
+          const row = f.store.snapshot().messages.find((m) => m.id === queueId);
+          if (row.status !== "sent" || sawCommittedReceipt) return;
+          sawCommittedReceipt = true;
+          assert.equal(row.externalId, sentinel);
+          assert.equal(row.egressDiagnostic?.stages.at(-1).outcome, "committed");
+          throw new Error(sentinel);
+        };
+      }
+      await f.runtime.flushMessagesNow();
+      await f.runtime.flushMessagesNow();
+      assert.deepEqual(calls, expectedCalls);
+      const { messages } = JSON.parse(await readFile(f.store.file, "utf8"));
+      const row = messages.find((m) => m.id === queueId);
+      assert.equal(row.status, failure === "cache_hit" ? "sent" : "uncertain");
+      if (failure === "receipt_commit") assert.equal(row.errorCode, "UNKNOWN");
+      if (failure === "post_commit_on_change") {
+        assert.equal(sawCommittedReceipt, true);
+        assert.equal(row.externalId, sentinel);
+        assert.equal(row.errorCode, "UNKNOWN");
+        assert.equal(row.egressDiagnostic?.stages.at(-1).receiptPresent, true);
+      } else if (failure !== "cache_hit") {
+        assert.equal(row.externalId, undefined);
+      }
+      const diagnostic = row.egressDiagnostic;
+      assert.equal(diagnostic?.queueId, queueId);
+      assert.deepEqual(Object.keys(diagnostic).sort(), ["queueId", "stages"]);
+      assert.deepEqual(
+        diagnostic.stages.map(({ stage, outcome }) => [stage, outcome]),
+        expectedStages,
+      );
+      for (const item of diagnostic.stages) {
+        assert(item.elapsedMs >= 0 && Number.isSafeInteger(item.elapsedMs));
+        assert(
+          Object.keys(item).every((key) =>
+            [
+              "stage",
+              "outcome",
+              "elapsedMs",
+              "errno",
+              "httpStatus",
+              "apiCode",
+              "receiptPresent",
+            ].includes(key),
+          ),
+        );
+      }
+      const last = diagnostic.stages.at(-1);
+      if (failure === "token_http")
+        assert.deepEqual(
+          [last.errno, last.httpStatus, last.apiCode],
+          ["ECONNRESET", 503, 71001],
+        );
+      if (failure === "message_http")
+        assert.deepEqual(
+          [last.errno, last.httpStatus, last.apiCode],
+          [undefined, 503, 71001],
+        );
+      if (failure === "token_business") {
+        assert.equal(last.apiCode, 71002);
+        assert.equal(row.errorCode, "TRANSPORT_ERROR");
+      }
+      if (failure === "receipt_commit")
+        assert.deepEqual([last.errno, last.receiptPresent], ["ENOSPC", true]);
+      assert.doesNotMatch(
+        JSON.stringify(diagnostic),
+        /EGRESS_OMIT_FROM_DIAGNOSTICS|example\.invalid|Authorization/,
+      );
+    });
+  }
+});
+
+test("Feishu egress diagnostics isolate concurrent queue UUIDs and retain earlier snapshots after late settlement", async () => {
+  const firstId = "85352e95-da85-4e52-8576-bbe8519bc52c";
+  const secondId = "85352e95-da85-4e52-8576-bbe8519bc52d";
+  const first = createFeishuEgressDiagnostic(firstId);
+  const second = createFeishuEgressDiagnostic(secondId);
+  const late = Promise.withResolvers();
+  const firstEntered = Promise.withResolvers();
+  const http = observeFeishuEgressHttp({
+    post() { throw new Error("Unexpected token POST"); },
+    request({ data }) {
+      if (data.uuid === firstId) {
+        firstEntered.resolve();
+        return late.promise;
+      }
+      assert.equal(data.uuid, secondId);
+      return Promise.resolve({ code: 902, data: {} });
+    },
+  });
+  const send = (uuid) => http.request({
+    method: "POST",
+    url: "https://open.feishu.cn/open-apis/im/v1/messages",
+    data: { uuid },
+  });
+  const pending = first.run(async () => {
+    await Promise.resolve();
+    return send(firstId);
+  });
+  await firstEntered.promise;
+  const secondResult = second.run(() => send(secondId));
+  await secondResult;
+  const prior = first.snapshot();
+  const serializedPrior = JSON.stringify(prior);
+  assert.equal(prior.queueId, firstId);
+  assert.equal(prior.stages.at(-1).outcome, "entered");
+  assert.equal(prior.stages.at(-1).apiCode, undefined);
+  const secondSnapshot = second.snapshot();
+  assert.equal(secondSnapshot.queueId, secondId);
+  assert.equal(secondSnapshot.stages.at(-1).apiCode, 902);
+  late.resolve({ code: 901, data: { message_id: "FAKE_LATE_RECEIPT" } });
+  await pending;
+  assert.equal(first.snapshot().stages.at(-1).apiCode, 901);
+  assert.equal(first.snapshot().stages.at(-1).receiptPresent, true);
+  assert.equal(JSON.stringify(prior), serializedPrior);
+  assert.deepEqual(second.snapshot(), secondSnapshot);
+});
+
+test("Feishu text egress fences late token completion and preserves already-entered receipts", async (t) => {
+  for (const scenario of [
+    "normal",
+    "deadline",
+    "entered",
+    "entered_close",
+    "rebind",
+    "close",
+    "concurrent",
+  ]) {
+    await t.test(scenario, async (t) => {
+      const f = await fixture(t, { git: false });
+      const queueId = "85352e95-da85-4e52-8576-bbe8519bc530";
+      const otherId = "85352e95-da85-4e52-8576-bbe8519bc531";
+      const token = Promise.withResolvers();
+      const tokenEntered = Promise.withResolvers();
+      const postEntered = Promise.withResolvers();
+      const receipt = Promise.withResolvers();
+      const posts = [];
+      let tokenSignal;
+      let tokens = 0;
+      const tokenResult = {
+        code: 0,
+        tenant_access_token: "synthetic",
+        expire: 7200,
+      };
+      const http = {
+        post(_url, _data, config) {
+          if (++tokens > 1) return Promise.resolve(tokenResult);
+          tokenSignal = config?.signal;
+          tokenEntered.resolve();
+          return token.promise;
+        },
+        request(config) {
+          posts.push(config.data.uuid);
+          postEntered.resolve();
+          return config.data.uuid === queueId &&
+            ["entered", "entered_close"].includes(scenario)
+            ? receipt.promise
+            : Promise.resolve({ code: 0, data: { message_id: "synthetic" } });
+        },
+      };
+      const connection = new FeishuConnection({
+        appId: `lifecycle_${scenario}`,
+        appSecret: "synthetic",
+        sdk: {
+          ...feishuSdk,
+          defaultHttpInstance: http,
+          Client: class extends feishuSdk.Client {
+            constructor(options) {
+              super({ ...options, httpInstance: options.httpInstance ?? http });
+            }
+          },
+        },
+      });
+      f.runtime.connections.set("p1", connection);
+      await f.store.transact((s) =>
+        s.messages.push({
+          id: queueId,
+          projectId: "p1",
+          direction: "outbound",
+          kind: "message",
+          purpose: "progress",
+          text: "synthetic",
+          status: "queued",
+          urgency: "normal",
+          createdAt: f.runtime.clock(),
+        }),
+      );
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const flush = f.runtime.flushMessagesNow();
+      await tokenEntered.promise;
+      if (["normal", "entered", "entered_close"].includes(scenario))
+        token.resolve(tokenResult);
+      if (["entered", "entered_close"].includes(scenario))
+        await postEntered.promise;
+      if (scenario === "concurrent")
+        assert.deepEqual(
+          await connection.sendText({
+            receiveId: "synthetic",
+            uuid: otherId,
+            text: "synthetic",
+          }),
+          { messageId: "synthetic" },
+        );
+      if (["deadline", "entered", "concurrent"].includes(scenario)) {
+        // Drive the outer timer first. A receipt that wins the original
+        // race after HTTP entry still belongs to that attempt.
+        t.mock.timers.tick(20000);
+        await flush;
+      }
+      if (scenario === "rebind") {
+        // Simulate a committed change during the send, not a rebind waiting
+        // behind it in Runtime.serial.
+        await f.store.transact((s) => {
+          s.projects[0].bindingRevision =
+            (s.projects[0].bindingRevision ?? 0) + 1;
+        });
+        f.runtime.connections.set("p1", {
+          sendText() {
+            throw Error("wrong connection");
+          },
+        });
+      }
+      if (["close", "entered_close"].includes(scenario))
+        await connection.close();
+      token.resolve(tokenResult);
+      receipt.resolve({ code: 0, data: { message_id: "synthetic-late" } });
+      await flush;
+      await new Promise(setImmediate);
+      await f.runtime.flushMessagesNow();
+      assert.deepEqual(
+        posts,
+        ["normal", "entered", "entered_close"].includes(scenario)
+          ? [queueId]
+          : scenario === "concurrent"
+            ? [otherId]
+            : [],
+      );
+      const row = f.store.snapshot().messages.find((m) => m.id === queueId);
+      assert.equal(
+        row.status,
+        ["normal", "entered_close"].includes(scenario) ? "sent" : "uncertain",
+      );
+      assert.equal(
+        row.externalId,
+        scenario === "normal"
+          ? "synthetic"
+          : scenario === "entered_close"
+            ? "synthetic-late"
+            : undefined,
+      );
+      assert.equal(tokenSignal?.aborted, scenario !== "normal");
+    });
+  }
+});
+
+test("onboarding invitation rechecks the original proof after waiting for its token", async (t) => {
+  for (const change of [
+    "none",
+    "expiry",
+    "cancel",
+    "revision",
+    "url",
+    "clock_close",
+  ]) {
+    await t.test(change, async (t) => {
+      const f = await fixture(t, { git: false });
+      const entered = Promise.withResolvers();
+      const token = Promise.withResolvers();
+      let posts = 0;
+      const http = {
+        post() {
+          entered.resolve();
+          return token.promise;
+        },
+        request() {
+          posts++;
+          return Promise.resolve({
+            code: 0,
+            data: { message_id: "synthetic" },
+          });
+        },
+      };
+      const connection = new FeishuConnection({
+        appId: `invitation_recheck_${change}`,
+        appSecret: "synthetic",
+        sdk: { ...feishuSdk, defaultHttpInstance: http },
+      });
+      f.runtime.connections.set("p1", connection);
+      await f.store.transact((s) => {
+        const p = s.projects[0];
+        (s.onboardings ??= []).push({
+          id: "test-invite",
+          name: "synthetic",
+          sourceProjectId: p.id,
+          sourceAppId: p.appId,
+          sourceOwnerId: p.ownerId,
+          status: "authorizing",
+          registrationStatus: "not_started",
+          authorizationRevision: 1,
+          url: "https://open.feishu.cn/synthetic",
+          authorizationExpiresAt: f.runtime.clock() + 1000,
+        });
+      });
+      const sending = f.runtime.sendOnboardingInvitation("test-invite", 1);
+      await entered.promise;
+      if (change === "expiry") f.advance(1100);
+      if (change === "cancel")
+        await f.store.transact((s) => {
+          s.onboardings[0].cancelRequested = true;
+        });
+      if (change === "revision")
+        await f.store.transact((s) => {
+          s.onboardings[0].authorizationRevision = 2;
+        });
+      if (change === "url")
+        await f.store.transact((s) => {
+          s.onboardings[0].url += "-replacement";
+        });
+      if (change === "clock_close") {
+        const clock = f.runtime.clock;
+        f.runtime.clock = () => {
+          f.runtime.clock = clock;
+          void connection.close();
+          return clock();
+        };
+      }
+      token.resolve({
+        code: 0,
+        tenant_access_token: "synthetic",
+        expire: 7200,
+      });
+      const result = await sending;
+      assert.equal(posts, change === "none" ? 1 : 0);
+      assert.equal(result.status, change === "none" ? "sent" : "uncertain");
+      assert.equal(
+        result.externalId,
+        change === "none" ? "synthetic" : undefined,
+      );
+    });
+  }
+});
 
 test("project reporting budget persists independently and invalid overrides roll back", async (t) => {
   const f = await fixture(t);
@@ -1109,6 +1606,37 @@ test("restart marks in-flight submissions uncertain instead of repeating them", 
     "uncertain",
   );
   assert.equal(f.prompts.length, before);
+});
+
+test("card candidate is discarded when the mutation-time clock invalidates its source", async (t) => {
+  const { runtime, store } = await fixture(t, { git: false });
+  const decision = await runtime.agentAction("p1", {
+    action: "decide",
+    title: "Original decision",
+    context: "Synthetic context",
+    options: [{ id: "a", label: "A" }],
+    urgency: "urgent",
+  });
+  const original = store.snapshot();
+  const refusal = new Error("Synthetic authority change");
+  let called = false;
+  const now = runtime.clock();
+  runtime.clock = () => {
+    called = true;
+    return now;
+  };
+  await assert.rejects(runtime.card("p1", {
+    actorId: "ou_owner",
+    eventId: "clock-initiated-retirement",
+    messageId: original.decisions.at(-1).messageId,
+    value: { projectId: "p1", decisionId: decision.id, version: 1, choice: "a" },
+  }, {
+    check() {
+      if (called) throw refusal;
+    },
+  }), refusal);
+  assert.equal(called, true);
+  assert.deepEqual(store.snapshot(), original);
 });
 
 test("decision is delivered only once and stale card is rejected", async (t) => {

@@ -1,5 +1,12 @@
 // Not registered with any live executor. Only newly created, privately owned threads.
-import { mkdtemp, chmod, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  chmod,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import {
@@ -9,6 +16,7 @@ import {
 } from "./codex-stdio.mjs";
 import { contextMcpGuard } from "./codex-context-mcp.mjs";
 import { claimCodexInteractiveAuth } from "./codex-interactive-auth.mjs";
+import { assertCodexWireContract } from "./codex-wire-contract.mjs";
 import {
   MAX_MCP_ITEM_BYTES,
   MAX_MCP_TURN_BYTES,
@@ -28,6 +36,13 @@ const string = (v, max = 4096) =>
   Buffer.byteLength(v) <= max;
 const only = (o, keys) =>
   object(o) && Object.keys(o).every((k) => keys.includes(k));
+const completed170Fields = [
+  "threadId",
+  "turnId",
+  "item",
+  "completedAtMs",
+  "contentTokenCount",
+];
 function bound(n, fallback) {
   if (n === undefined) return fallback;
   if (!Number.isInteger(n) || n < 10 || n > 300000)
@@ -70,6 +85,11 @@ function validTurn(turn) {
   );
 }
 export async function openCodexSession(options) {
+  return openCodexWireSession(options);
+}
+// 0.170 uses only a private auth claim or the unmounted protocol test seam.
+async function openCodexWireSession(options, selection) {
+  let wire = assertCodexWireContract(selection);
   if (
     !only(options, [
       "executable",
@@ -91,6 +111,11 @@ export async function openCodexSession(options) {
   )
     throw protocolError("invalid_options", "not_submitted");
   const { executable, model, contract } = options;
+  if (
+    selection !== undefined &&
+    (model !== wire.modelId || options.interactiveAuth !== undefined)
+  )
+    throw protocolError("capability_unavailable", "not_submitted");
   const interactive =
     options.interactiveAuth === undefined
       ? null
@@ -101,6 +126,7 @@ export async function openCodexSession(options) {
           contract,
           processRegistry: options.processRegistry,
         });
+  const ephemeral170 = interactive?.ephemeral170 === true;
   if (
     !string(executable) ||
     !isAbsolute(executable) ||
@@ -118,13 +144,20 @@ export async function openCodexSession(options) {
     contextMcpGuard(options.contextMcp, options.cwd);
     contextDescriptor = { ...options.contextMcp };
   }
+  if (ephemeral170 && !contextDescriptor)
+    throw protocolError("context_mcp_unavailable", "not_submitted");
   let cwd, home;
   try {
-    cwd = await realpath(options.cwd);
+    if (!ephemeral170) cwd = await realpath(options.cwd);
     home = await realpath(
       await mkdtemp(join(tmpdir(), "cingcing-codex-owned-")),
     );
     await chmod(home, 0o700);
+    if (ephemeral170) {
+      cwd = join(home, "cwd");
+      for (const name of ["cwd", "sqlite", "logs", "tmp"])
+        await mkdir(join(home, name), { mode: 0o700 });
+    }
   } catch {
     if (home) {
       const cleanup = rm(home, { recursive: true, force: true });
@@ -141,6 +174,12 @@ export async function openCodexSession(options) {
     LANG: "C.UTF-8",
     CODEX_HOME: home,
     ...(interactive ? { HOME: home } : {}),
+    ...(ephemeral170
+      ? {
+          TMPDIR: join(home, "tmp"),
+          CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED: "1",
+        }
+      : {}),
   };
   if (!interactive && process.env.SystemRoot)
     env.SystemRoot = process.env.SystemRoot;
@@ -152,6 +191,9 @@ export async function openCodexSession(options) {
     contextThread,
     startupEvents = 0;
   let transport, closing, threadId, active, threadNotice, stopOwnedProbe;
+  let admissions = 0;
+  const turnLimit = ephemeral170 ? 2 : 1024;
+  const usedTurns = () => (ephemeral170 ? admissions : turnIds.size);
   let state = { status: "opening" },
     failure;
   const listeners = new Set(),
@@ -548,6 +590,22 @@ export async function openCodexSession(options) {
         throw protocolError("invalid_tool_progress");
       observeDelta(params.itemId, "mcpToolCall", params.message);
     } else {
+      const completed170 =
+        wire.providerVersion === "0.170.0" && method === "item/completed";
+      if (
+        completed170 &&
+        (!only(params, completed170Fields) ||
+          !Number.isSafeInteger(params.completedAtMs))
+      )
+        throw protocolError("invalid_item");
+      if (
+        Object.hasOwn(params, "contentTokenCount") &&
+        (!completed170 ||
+          (params.contentTokenCount !== null &&
+            (!Number.isSafeInteger(params.contentTokenCount) ||
+              params.contentTokenCount < 0)))
+      )
+        throw protocolError("invalid_item");
       checkItem(params.item);
       const item = params.item;
       observeItem(item, method === "item/started" ? "started" : "completed");
@@ -595,7 +653,12 @@ export async function openCodexSession(options) {
   try {
     if (interactive) {
       interactive.guard();
-      await interactive.verifyExecutable();
+      const verified = await interactive.verifyExecutable();
+      if (ephemeral170) {
+        wire = assertCodexWireContract(verified);
+        if (wire.providerVersion !== "0.170.0")
+          throw protocolError("unsupported_version", "not_submitted");
+      }
       interactive.guard();
     }
     const version = await probeCodexVersion({
@@ -614,12 +677,16 @@ export async function openCodexSession(options) {
         : {}),
     });
     interactive?.guard();
-    if (version.trim() !== "codex-cli 0.167.0")
+    if (interactive?.assertVersion) interactive.assertVersion(version);
+    else if (version.trim() !== `codex-cli ${wire.providerVersion}`)
       throw protocolError("unsupported_version", "not_submitted");
     if (context || interactive) {
+      const storage = ephemeral170
+        ? `sqlite_home = ${JSON.stringify(join(home, "sqlite"))}\nlog_dir = ${JSON.stringify(join(home, "logs"))}\n`
+        : "";
       await writeFile(
         join(home, "config.toml"),
-        (interactive?.config ?? "") + (context?.config ?? ""),
+        (interactive?.config ?? "") + storage + (context?.config ?? ""),
         {
           flag: "wx",
           mode: 0o600,
@@ -627,6 +694,13 @@ export async function openCodexSession(options) {
       );
       interactive?.guard();
       if (context) Object.assign(env, context.env);
+    }
+    if (ephemeral170) {
+      if (
+        assertCodexWireContract(await interactive.verifyExecutable()) !== wire
+      )
+        throw protocolError("unsupported_version", "not_submitted");
+      interactive.guard();
     }
     transport = new CodexStdio({
       executable,
@@ -652,7 +726,10 @@ export async function openCodexSession(options) {
         title: "Cingcing managed session",
         version: "0.1.0",
       },
-      capabilities: { experimentalApi: false, requestAttestation: false },
+      capabilities: {
+        experimentalApi: ephemeral170,
+        requestAttestation: false,
+      },
     });
     interactive?.guard();
     if (
@@ -665,7 +742,7 @@ export async function openCodexSession(options) {
       throw protocolError("invalid_initialize");
     transport.notify("initialized");
     if (interactive) {
-      await interactive.authenticate(transport, cwd, context);
+      await interactive.authenticate(transport, cwd, context, home);
       interactive.guard();
       if (context) {
         context.checkInventory(
@@ -681,6 +758,7 @@ export async function openCodexSession(options) {
       context.checkConfig(
         await transport.request("config/read", { cwd, includeLayers: false }),
       );
+    interactive?.guard();
     const response = await transport.request("thread/start", {
       cwd,
       model,
@@ -698,9 +776,12 @@ export async function openCodexSession(options) {
       thread.cwd !== cwd ||
       response.cwd !== cwd ||
       response.model !== model ||
-      (interactive && response.modelProvider !== "openai") ||
+      ((interactive || selection !== undefined) &&
+        response.modelProvider !== "openai") ||
+      (wire.providerVersion === "0.170.0" &&
+        thread.modelProvider !== "openai") ||
       thread.model !== model ||
-      thread.cliVersion !== "0.167.0" ||
+      thread.cliVersion !== wire.providerVersion ||
       thread.forkedFromId !== null ||
       thread.parentThreadId !== null ||
       thread.ephemeral !== true ||
@@ -755,7 +836,7 @@ export async function openCodexSession(options) {
   }
   return {
     capabilities: Object.freeze({
-      providerVersion: "0.167.0",
+      providerVersion: wire.providerVersion,
       ownedThread: true,
       tools: contextReady,
       images: false,
@@ -768,13 +849,13 @@ export async function openCodexSession(options) {
       return {
         ...capacity,
         turnReservationBytes: MAX_TURN_WIRE_BYTES,
-        usedTurns: turnIds.size,
-        turnLimit: 1024,
+        usedTurns: usedTurns(),
+        turnLimit,
         canSubmit:
           !active &&
           !failure &&
           !closing &&
-          turnIds.size < 1024 &&
+          usedTurns() < turnLimit &&
           capacity.remainingBytes >= MAX_TURN_WIRE_BYTES,
         rotationRequired:
           capacity.remainingBytes < MAX_TURN_WIRE_BYTES || turnIds.size >= 1024,
@@ -806,7 +887,7 @@ export async function openCodexSession(options) {
         return Promise.reject(
           protocolError("session_capacity", "not_submitted"),
         );
-      if (turnIds.size >= 1024)
+      if (usedTurns() >= turnLimit)
         return Promise.reject(
           protocolError("session_capacity", "not_submitted"),
         );
@@ -818,6 +899,7 @@ export async function openCodexSession(options) {
       } catch (error) {
         return Promise.reject(error);
       }
+      if (ephemeral170) admissions++;
       const result = new Promise((resolve) => {
         active = {
           resolve,
@@ -836,6 +918,15 @@ export async function openCodexSession(options) {
         };
       });
       if (!publish({ status: "submitting", threadId })) return result;
+      if (ephemeral170) {
+        try {
+          interactive.guard();
+        } catch (error) {
+          settle("outcome_unknown", error.code);
+          void close().catch(() => {});
+          return result;
+        }
+      }
       void transport.request("turn/start", { threadId, input }).then(
         (response) => {
           if (!active || failure) return;

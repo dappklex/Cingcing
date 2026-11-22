@@ -2,6 +2,7 @@
 import { isMainThread, parentPort } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
 import * as sdkDefault from "@larksuiteoapi/node-sdk";
+import { parseFeishuWsControl } from "./feishu-ws-control.mjs";
 import { parseFeishuInbound } from "./feishu-inbound.mjs";
 const MAX = 1024 * 1024,
   COUNT = 128,
@@ -248,7 +249,17 @@ export function runFeishuWsWorker({
       f.type !== "start" ||
       started ||
       closed ||
-      !exact(f.payload, ["appId", "appSecret", "botId"]) ||
+      (!exact(f.payload, ["appId", "appSecret", "botId"]) &&
+        !(
+          exact(f.payload, ["appId", "appSecret", "botId", "controlEvents"]) &&
+          Array.isArray(f.payload.controlEvents) &&
+          f.payload.controlEvents.length >= 1 &&
+          f.payload.controlEvents.length <= 2 &&
+          new Set(f.payload.controlEvents).size === f.payload.controlEvents.length &&
+          f.payload.controlEvents.every((type) =>
+            ["card-event", "comment-event"].includes(type),
+          )
+        )) ||
       !id(f.payload.appId) ||
       !id(f.payload.botId) ||
       typeof f.payload.appSecret !== "string" ||
@@ -261,7 +272,7 @@ export function runFeishuWsWorker({
     started = true;
     const { appId, appSecret, botId } = f.payload;
     const logger = { ...quiet, error: () => fault("sdk_event_error", false) };
-    const dispatcher = new sdk.EventDispatcher({ logger }).register({
+    const handlers = {
       "im.message.receive_v1": (raw) => {
         if (closed) throw new Error("WS event not accepted");
         let event;
@@ -278,7 +289,27 @@ export function runFeishuWsWorker({
         }
         return {};
       },
-    });
+    };
+    const control = (type) => (raw) => {
+      if (closed) throw new Error("WS event not accepted");
+      let event;
+      try {
+        event = parseFeishuWsControl(type, raw);
+      } catch {
+        fault("event_invalid", false);
+        return {};
+      }
+      lastCanonicalEventAt = Date.now();
+      if (!send(type, event)) throw new Error("WS event not accepted");
+      // Feishu's immediate callback ACK does not return the parent IPC credit.
+      return {};
+    };
+    const controlEvents = f.payload.controlEvents ?? [];
+    if (controlEvents.includes("card-event"))
+      handlers["card.action.trigger"] = control("card-event");
+    if (controlEvents.includes("comment-event"))
+      handlers["drive.notice.comment_add_v1"] = control("comment-event");
+    const dispatcher = new sdk.EventDispatcher({ logger }).register(handlers);
     ws = new sdk.WSClient({
       appId,
       appSecret,

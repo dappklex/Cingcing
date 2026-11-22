@@ -13,10 +13,8 @@ import { createManagedProcessRegistry } from "./managed-process-registry.mjs";
 import { createManagedProviderConfig } from "./managed-provider-config.mjs";
 import { buildCodexInput, openCodexSession } from "./codex-managed.mjs";
 import { createWorkerCodexInteractiveSession } from "./codex-interactive-auth.mjs";
-import {
-  pilotShape,
-  createManagedPilotProfiles,
-} from "./managed-pilot-profile.mjs";
+import { pilotShape } from "./managed-pilot-profile.mjs";
+import { CODEX_RESTRICTED_170_LAUNCH } from "./codex-restricted-app-server-profile.mjs";
 import { assertManagedInteractiveAccountSelection } from "./managed-interactive-auth-source.mjs";
 import {
   interactiveAuthFrame,
@@ -138,6 +136,7 @@ export function createContextControl({
             waits: new Map(),
             runId: options.runId,
             profile: a.auth.profile,
+            reserveLogin: options.reserveLogin,
             workspaceRealpath: config.cwd,
             processRegistry: options.processRegistry,
             contextMcp: Object.freeze({ ...options.contextMcp }),
@@ -149,6 +148,11 @@ export function createContextControl({
               clearTimeout,
             }),
             startupInputs: a.auth.declaration.startupInputs,
+            accountWitness:
+              a.auth.profile.authMethodId ===
+              CODEX_RESTRICTED_170_LAUNCH.authMethodId
+                ? a.auth.declaration.accountPredicate
+                : undefined,
           };
           a.auth.run = r;
           const cap = Object.freeze({});
@@ -212,6 +216,13 @@ export function createContextControl({
             });
             r.assertCurrent();
           };
+          r.bindSession = (handle, wire) => {
+            r.assertCurrent();
+            if (r.handle || (r.accountWitness !== undefined && !wire))
+              throw controlError("policy_unavailable");
+            r.handle = handle;
+            r.wire = wire;
+          };
           r.beforeThread = async () => {
             r.assertCurrent();
             if (r.waits.size !== 1) throw controlError("policy_unavailable");
@@ -232,11 +243,14 @@ export function createContextControl({
                 "authDeadline",
                 "clock",
                 "startupInputs",
+                "accountWitness",
+                "reserveLogin",
                 "assertCurrent",
                 "cancel",
                 "onChallenge",
                 "checkAccount",
                 "beforeThread",
+                "bindSession",
                 "retain",
               ].map((k) => [k, r[k]]),
             ),
@@ -249,6 +263,13 @@ export function createContextControl({
           const r = interactiveRuns.get(cap);
           if (!r) throw controlError("policy_unavailable");
           return r.control.open();
+        },
+        sessionWire(cap, handle) {
+          const r = interactiveRuns.get(cap);
+          if (!r || !handle || r.handle !== handle)
+            throw controlError("policy_unavailable");
+          r.assertCurrent();
+          return r.wire;
         },
         stop(cap) {
           const r = interactiveRuns.get(cap);
@@ -529,9 +550,7 @@ export function createContextControl({
         } else
           a.auth = {
             declaration: d,
-            profile: createManagedPilotProfiles({ records: [d.profile] }).get(
-              d.profile.profileId,
-            ),
+            profile: d.profile,
             fenced: false,
             run: null,
           };
@@ -910,6 +929,8 @@ export function createContextControl({
           pendingEnrollments.delete(admission);
         }
       }
+      if (action === "inspectOwnerPilotLedger")
+        return store.inspectOwnerPilotLedger(args);
       if (action === "managedDispatch") return controller.dispatch(args);
       if (action === "managedStatus") return controller.status(args);
       if (action === "managedReconcile") return controller.reconcile(args);

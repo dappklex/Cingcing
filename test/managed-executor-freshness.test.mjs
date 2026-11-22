@@ -99,7 +99,7 @@ test("private freshness is a read-only snapshot plus opaque same-instance associ
   );
   const e = f.admin.enrollFresh(observed.association, () => {});
   assert.ok(e.enrollmentId);
-  assert.equal(f.sql.prepare("PRAGMA user_version").get().user_version, 5);
+  assert.equal(f.sql.prepare("PRAGMA user_version").get().user_version, 6);
 });
 test("private freshness claim blocks generic enrollment append and raw admit across connections", (t) => {
   const f = fixture(t),

@@ -1,7 +1,11 @@
 // Unmounted trusted metadata registry. No executable/config/auth/secret reads.
 import {types} from 'node:util';
 import {isAbsolute, normalize} from 'node:path';
+import {CODEX_170_PATH, CODEX_170_RELEASE} from './codex-170-release.mjs';
+import {CODEX_RESTRICTED_170_LAUNCH} from './codex-restricted-app-server-profile.mjs';
 const registries = new WeakMap();
+const restrictedProfiles = new WeakSet();
+const restrictedRegistries = new WeakSet();
 export const pilotFailure = code => Object.assign(new Error('Managed pilot unavailable'), {code});
 const fail = code => {throw pilotFailure(code);};
 export const pilotId = (v, max=512) => typeof v==='string' && v.length>0 && v.trim()===v && v.isWellFormed() && !/[\x00-\x1f\x7f]/.test(v) && Buffer.byteLength(v)<=max;
@@ -38,20 +42,46 @@ export function copyPilotData(input, code) {
 }
 const fields=['profileId','revision','provider','providerVersion','executableIdentity','modelId','contractVersion','contract','accountRef','authMethodId','costApprovalId'];
 export function createManagedPilotProfiles(options) {
-  const code='PILOT_INVALID_PROFILE';
+  return createProfiles(options, '0.167.0');
+}
+// Separate exact metadata registry for the unmounted same-account mechanism.
+export function createManagedCodex170PilotProfiles(options) {
+  return createProfiles(options, CODEX_170_RELEASE.providerVersion);
+}
+export function createManagedCodexRestricted170PilotProfiles(options) {
+  return createProfiles(options, CODEX_RESTRICTED_170_LAUNCH.providerVersion, CODEX_RESTRICTED_170_LAUNCH);
+}
+// Internal profile brand. The attachment and current authority remain required.
+export function isManagedCodexRestricted170Registry(registry) {
+  return restrictedRegistries.has(registry);
+}
+export function assertManagedCodexRestricted170Profile(profile) {
+  if(!restrictedProfiles.has(profile))fail('PILOT_RESTRICTED_ARTIFACT_UNQUALIFIED');
+}
+function createProfiles(options, version, restricted) {
+  const code=restricted?'PILOT_RESTRICTED_ARTIFACT_UNQUALIFIED':'PILOT_INVALID_PROFILE';
   if(!pilotShape(options,['records']))fail(code);
   const list=copyPilotData(options.records,code);
   if(!Array.isArray(list) || list.length>32)fail(code);
   const records=new Map();
   for(const p of list){
-    if(!pilotShape(p,fields) || !pilotId(p.profileId) || records.has(p.profileId) || !pilotRevision(p.revision) || p.provider!=='codex' || p.providerVersion!=='0.167.0' ||
+    if(!pilotShape(p,fields) || !pilotId(p.profileId) || records.has(p.profileId) || !pilotRevision(p.revision) || p.provider!=='codex' || p.providerVersion!==version ||
       !pilotShape(p.executableIdentity,['realpath','sha256']) || !pilotPath(p.executableIdentity.realpath) || !/^[0-9a-f]{64}$/.test(p.executableIdentity.sha256) ||
       !pilotId(p.modelId,200) || /(^|[-_:./])latest($|[-_:./])/i.test(p.modelId) || ['auto','default'].includes(p.modelId) ||
       !['contractVersion','accountRef','authMethodId','costApprovalId'].every(k=>pilotId(p[k])) ||
       typeof p.contract!=='string' || !p.contract.trim() || Buffer.byteLength(p.contract)>8192)fail(code);
+    if(restricted){
+      if(p.modelId!==restricted.modelId || p.authMethodId!==restricted.authMethodId ||
+        p.executableIdentity.realpath!==restricted.executableIdentity.realpath ||
+        p.executableIdentity.sha256!==restricted.executableIdentity.sha256)fail(code);
+      restrictedProfiles.add(p);
+    }else if(version===CODEX_170_RELEASE.providerVersion &&
+      (p.modelId!==CODEX_170_RELEASE.modelId || p.executableIdentity.realpath!==CODEX_170_PATH ||
+        p.executableIdentity.sha256!==CODEX_170_RELEASE.nativeSha256 || p.authMethodId!=='codex-device-code-ephemeral-0.170-v1'))fail(code);
     records.set(p.profileId,p);
   }
   const registry=Object.freeze({get(profileId){return getManagedPilotProfile(registry,profileId);}});
+  if(restricted)restrictedRegistries.add(registry);
   registries.set(registry,records);return registry;
 }
 // INTERNAL registry identity only, including a genuinely empty registry.

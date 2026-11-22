@@ -7,8 +7,10 @@ import {
 import {
   ManagedExecutorStore,
   migrateManagedExecutor,
+  migrateRestrictedLogins,
   assertManagedGenericAdmissionAllowed,
 } from "./managed-executor-store.mjs";
+import { ownerPilotApprovalId } from "./managed-owner-pilot-contract.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID, createHash } from "node:crypto";
 import { chmodSync, lstatSync } from "node:fs";
@@ -24,12 +26,21 @@ function id(value) {
     throw new TypeError("Invalid identifier");
   return value;
 }
+function fileIdentity(stat) {
+  if (!stat?.isFile() || stat.ino <= 0n || stat.birthtimeNs <= 0n) return undefined;
+  return createHash("sha256").update([stat.dev, stat.ino, stat.birthtimeNs].join("/")).digest("hex");
+}
 export class ConversationStore {
   #db;
+  #file;
+  #ledgerFileId;
+  get ledgerFileId() { return this.#ledgerFileId; }
   constructor(file) {
+    let prior;
     if (file !== ":memory:") {
       try {
-        if (lstatSync(file).isSymbolicLink())
+        prior = lstatSync(file, { bigint: true });
+        if (prior.isSymbolicLink())
           throw new Error("Symlink database refused");
       } catch (e) {
         if (e.code !== "ENOENT") throw e;
@@ -39,15 +50,25 @@ export class ConversationStore {
     let transactionStarted = false;
     try {
       this.#db.exec("PRAGMA busy_timeout=5000;");
-      if (file !== ":memory:") chmodSync(file, 0o600);
-      const version = this.#db
-        .prepare("PRAGMA user_version")
-        .get().user_version;
-      if (![0, 1, 2, 3, 4, 5].includes(version))
-        throw new Error("Unsupported conversation schema version");
+      if (file !== ":memory:") {
+        chmodSync(file, 0o600);
+        this.#file = file;
+        const current = fileIdentity(lstatSync(file, { bigint: true }));
+        if (!prior || fileIdentity(prior) === current) this.#ledgerFileId = current;
+      }
+      const versionQuery = this.#db.prepare("PRAGMA user_version");
+      const readVersion = () => {
+        const { user_version } = versionQuery.get();
+        if (![0, 1, 2, 3, 4, 5, 6].includes(user_version))
+          throw new Error("Unsupported conversation schema version");
+        return user_version;
+      };
+      readVersion();
       this.#db.exec("PRAGMA foreign_keys=ON;");
       this.#db.exec("BEGIN IMMEDIATE");
       transactionStarted = true;
+      // Another opener can finish a migration before this writer acquires the lock.
+      const version = readVersion();
       this.#db.exec(`
       CREATE TABLE IF NOT EXISTS agents (
         project TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(project,id));
@@ -74,6 +95,7 @@ export class ConversationStore {
       migrateOwnedLedger(this.#db);
       migrateManagedExecutor(this.#db);
       migrateManagedOutbound(this.#db, version);
+      migrateRestrictedLogins(this.#db, version);
       this.#db.exec("COMMIT");
     } catch (error) {
       try {
@@ -94,6 +116,42 @@ export class ConversationStore {
       append: (scope, input) => this.#append(scope, input, true),
       conversation: (scope) => this.conversation(scope),
     });
+  }
+  // Original worker connection, one read snapshot. No opening or migrating a
+  // supplied file, creating a conversation, or deriving a remaining allowance.
+  inspectOwnerPilotLedger(args) {
+    shape(args, ["ledgerFileId", "scope"]);
+    shape(args.scope, ["projectId", "channelId", "agentId"]);
+    if (!this.#ledgerFileId || args.ledgerFileId !== this.#ledgerFileId ||
+        fileIdentity(lstatSync(this.#file, { bigint: true })) !== this.#ledgerFileId)
+      return { status: "unknown" };
+    const { projectId, channelId, agentId } = args.scope;
+    const row = this.#db.prepare(`
+      SELECT l.enrollment IS NOT NULL AS chargedLogin, l.launch,
+             count(t.submission_id) AS submissions,
+             count(d.id) AS associated,
+             count(a.receipt) AS accepted, count(r.receipt) AS terminal
+      FROM managed_enrollments e
+      JOIN conversations c ON c.id=e.conversation
+      LEFT JOIN managed_restricted_logins l ON l.enrollment=e.id
+      LEFT JOIN owned_sessions s ON s.conversation=c.id
+      LEFT JOIN managed_turns t ON t.session=s.id AND t.submission_id IS NOT NULL
+      LEFT JOIN managed_dispatches d ON d.task=t.task AND d.message=t.message
+        AND d.session=s.id AND d.enrollment=e.id AND d.launch=l.launch
+      LEFT JOIN managed_receipts a ON a.session=s.id AND a.turn_id=t.id
+        AND a.receipt=t.accept_receipt AND a.kind='accepted'
+      LEFT JOIN managed_receipts r ON r.session=s.id AND r.turn_id=t.id
+        AND r.receipt=t.terminal_receipt AND r.kind=t.status
+      WHERE e.approval=? AND c.project=? AND c.channel=? AND c.agent=?
+      GROUP BY e.id
+    `).get(ownerPilotApprovalId, identifier(projectId),
+      identifier(channelId), identifier(agentId));
+    if (fileIdentity(lstatSync(this.#file, { bigint: true })) !== this.#ledgerFileId ||
+        !row || row.submissions > 2 || row.associated !== row.submissions ||
+        (row.chargedLogin && row.launch === null))
+      return { status: "unknown" };
+    return { status: "observed", loginIntents: row.chargedLogin, submissions: row.submissions,
+      acceptedReceipts: row.accepted, terminalReceipts: row.terminal };
   }
   managedOutboundState(identity) {
     return new ManagedOutboundStore(this.#db, identity);
@@ -632,6 +690,25 @@ class OwnedSessionLedger {
       return { duplicate };
     });
   }
+  #checkRestrictedBudget(session, task, message) {
+    if (session.capability_version !== "codex-0.170.0-context-v1") return;
+    const source = this.#db.prepare(`
+      SELECT e.conversation FROM managed_dispatches d
+      JOIN managed_enrollments e ON e.id=d.enrollment
+      JOIN managed_restricted_logins b ON b.enrollment=e.id AND b.launch=d.launch
+      WHERE d.task=? AND d.message=? AND d.session=? AND e.conversation=?
+    `).get(task, message, session.id, session.conversation);
+    // Count all historical writers of the enrolled conversation, including
+    // unresolved submits. BEGIN IMMEDIATE serializes this with markSubmitting.
+    if (!source) throw new Error("Restricted login and dispatch association unavailable");
+    const { count } = this.#db.prepare(`
+      SELECT count(*) AS count FROM (SELECT 1 FROM owned_sessions s
+      JOIN managed_turns t ON t.session=s.id
+      WHERE s.conversation=? AND t.submission_id IS NOT NULL LIMIT 2)
+    `).get(source.conversation);
+    if (count >= 2)
+      throw Object.assign(new Error("Restricted turn budget exhausted"), { code: "dispatch_budget" });
+  }
   prepareTurn(scope, proof, input) {
     shape(input, ["taskId", "messageId", "references"]);
     identifier(input.taskId);
@@ -699,6 +776,7 @@ class OwnedSessionLedger {
       }
       if (current.task_status !== "queued")
         throw new Error("Legacy/nonqueued task cannot be adopted");
+      this.#checkRestrictedBudget(session, input.taskId, input.messageId);
       const turnId = randomUUID();
       this.#db
         .prepare(
@@ -740,6 +818,7 @@ class OwnedSessionLedger {
         return { turn: this.#turnView(turn), shouldSubmit: false };
       if (turn.status !== "prepared")
         throw new Error("Invalid submission state transition");
+      this.#checkRestrictedBudget(session, turn.task, turn.message);
       this.#db
         .prepare(
           "UPDATE managed_turns SET status='submitting',submission_id=? WHERE id=?",

@@ -449,6 +449,20 @@ async function detail(id) {
         $("#detail-dialog").close();
       }),
     );
+  if (state.ownerPilotInspection && p.status === "active") {
+    const result = node("p", "footnote");
+    result.setAttribute("role", "status");
+    body.append(button("核对试运行批准", async () => {
+      const check = await request("inspect-owner-pilot", { projectId: id });
+      result.textContent = check.status === "matched"
+        ? "两份负责人决定已核对。启动仍需验证账户、工作区和剩余额度。" +
+          (check.coreFresh ? "" : "原私聊已有历史，需要独立试运行会话。") +
+          (check.ledger?.status === "observed"
+            ? `账本记录：登录意图 ${check.ledger.loginIntents}，提交 ${check.ledger.submissions}，已接纳回执 ${check.ledger.acceptedReceipts}，终态回执 ${check.ledger.terminalReceipts}。`
+            : "当前无法从原账本确认已用额度。")
+        : `试运行预检未通过（${check.reason}）。`;
+    }), result);
+  }
   const form = node("form");
   const profileLabel = node("label", "", "沟通节奏");
   const profile = node("select");

@@ -2,12 +2,16 @@
 // producer qualification, activation, retry, attach, or parent-drain proof.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { types } from "node:util";
-import { FeishuRestClient } from "./feishu-rest.mjs";
-import { createFeishuWsAsyncHost } from "./feishu-ws-host.mjs";
+import { FeishuRestClient, originalFeishuPickerSdkResult } from "./feishu-rest.mjs";
+import {
+  createFeishuWsAsyncHost,
+  holdFeishuWsIngressForReadySlot,
+} from "./feishu-ws-host.mjs";
 const P = Promise,
   then = P.prototype.then,
   apply = Reflect.apply;
 const outboundAdapters = new WeakMap(),
+  adapterHosts = new WeakSet(),
   outboundSendText = FeishuRestClient.prototype.sendText;
 const species = Object.freeze(
   Object.defineProperty(Object.create(null), Symbol.species, { value: P }),
@@ -86,10 +90,10 @@ const portKeys = [
   "beforeStartPost",
 ];
 const callbackKeys = ["onMessage", "onHealth", "onError"];
-function capture(value, keys) {
-  record(value, keys);
+function capture(value, keys, optional = []) {
+  record(value, [...keys, ...optional], keys);
   const out = {};
-  for (const key of keys) {
+  for (const key of [...keys, ...optional.filter((k) => Object.hasOwn(value, k))]) {
     const fn = value[key];
     if (typeof fn !== "function" || types.isProxy(fn))
       throw failure("CAPABILITY_UNAVAILABLE");
@@ -202,6 +206,28 @@ export function claimIsolatedFeishuRestSource(input) {
   return saved.capture(input.receiveId);
 }
 
+// INTERNAL settlement evidence for exactly the installed adapter and Main use.
+export function claimIsolatedPickerSdkResult(input) {
+  record(input, ["connection", "use", "observation", "operation"]);
+  const saved = outboundAdapters.get(input.connection);
+  if (!saved || saved.use !== input.use)
+    throw failure("CAPABILITY_UNAVAILABLE");
+  return saved.pickerResult(input.observation, input.operation);
+}
+
+// INTERNAL original Main composition only. An actual adapter connection and
+// actual host must match, as must the original notification and request ports.
+export function holdIsolatedFeishuIngress(connection, host, use, assertCurrent) {
+  const saved = outboundAdapters.get(connection);
+  if (!saved && !adapterHosts.has(host)) return;
+  if (
+    !saved || saved.host !== host ||
+    saved.request !== use.request || saved.observe !== use.observe
+  )
+    throw failure("CAPABILITY_UNAVAILABLE");
+  return holdFeishuWsIngressForReadySlot(host, assertCurrent);
+}
+
 export function createIsolatedFeishuAdapter(input) {
   record(
     input,
@@ -229,7 +255,7 @@ export function createIsolatedFeishuAdapter(input) {
   const suppliedUse = input.use,
     use = capture(suppliedUse, portKeys),
     mainRequest = Object.getOwnPropertyDescriptor(suppliedUse, "request").value,
-    callbacks = capture(input.callbacks, callbackKeys);
+    callbacks = capture(input.callbacks, callbackKeys, ["onCard", "onComment"]);
   const reads = new AsyncLocalStorage(),
     managedRequests = new AsyncLocalStorage(),
     unknown = new Set(),
@@ -370,7 +396,7 @@ export function createIsolatedFeishuAdapter(input) {
       return d.promise;
     }
     try {
-      if (kind !== "message" && original === undefined) {
+      if (["health", "error"].includes(kind) && original === undefined) {
         d.resolve();
         return d.promise;
       }
@@ -485,6 +511,13 @@ export function createIsolatedFeishuAdapter(input) {
       check();
     },
     onEvent: (event) => callback("message", callbacks.onMessage, event),
+    ...(callbacks.onCard && {
+      onCard: (event, deadline) =>
+        callback("card", (value) => callbacks.onCard(value, deadline), event),
+    }),
+    ...(callbacks.onComment && {
+      onComment: (event) => callback("comment", callbacks.onComment, event),
+    }),
     onHealth: (snapshot) => {
       const h = healthSnapshot(snapshot);
       return callback("health", callbacks.onHealth, {
@@ -848,8 +881,13 @@ export function createIsolatedFeishuAdapter(input) {
     replyComment: (args) => business("replyComment", args),
   });
   outboundAdapters.set(connection, {
+    host: wsHost,
     use: suppliedUse,
     request: mainRequest,
+    observe: Object.getOwnPropertyDescriptor(suppliedUse, "observe").value,
+    pickerResult(observation, operation) {
+      return originalFeishuPickerSdkResult(observation, restInstallation?.receiver, operation);
+    },
     capture(receiveId) {
       local();
       const installation = restInstallation;
@@ -877,5 +915,6 @@ export function createIsolatedFeishuAdapter(input) {
       });
     },
   });
+  adapterHosts.add(wsHost);
   return Object.freeze({ connection, wsHost });
 }
