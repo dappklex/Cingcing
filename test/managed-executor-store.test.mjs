@@ -434,7 +434,7 @@ test("failed v2 to v3 migration rolls back DDL and user version", (t) => {
   const db = new DatabaseSync(file);
   t.after(() => db.close());
   db.exec(
-    "PRAGMA foreign_keys=OFF; DROP TABLE managed_delivery_capacity; DROP TABLE managed_deliveries; DROP TABLE managed_send_targets; DROP TABLE managed_dispatch_targets; DROP TABLE managed_dispatches; DROP TABLE managed_processes; DROP TABLE managed_workspace_reservations; DROP TABLE managed_launches; DROP TABLE managed_enrollments; DROP TABLE managed_enrollment_lifecycle; PRAGMA user_version=2; CREATE VIEW managed_dispatches AS SELECT 1;",
+    "PRAGMA foreign_keys=OFF; DROP TABLE IF EXISTS managed_restricted_logins; DROP TABLE managed_delivery_capacity; DROP TABLE managed_deliveries; DROP TABLE managed_send_targets; DROP TABLE managed_dispatch_targets; DROP TABLE managed_dispatches; DROP TABLE managed_processes; DROP TABLE managed_workspace_reservations; DROP TABLE managed_launches; DROP TABLE managed_enrollments; DROP TABLE managed_enrollment_lifecycle; PRAGMA user_version=2; CREATE VIEW managed_dispatches AS SELECT 1;",
   );
   assert.throws(() => new ConversationStore(file));
   assert.equal(db.prepare("PRAGMA user_version").get().user_version, 2);
@@ -454,7 +454,7 @@ test("failed v2 to v3 migration rolls back DDL and user version", (t) => {
   db.exec("DROP VIEW managed_dispatches");
   const reopened = new ConversationStore(file);
   reopened.close();
-  assert.equal(db.prepare("PRAGMA user_version").get().user_version, 5);
+  assert.equal(db.prepare("PRAGMA user_version").get().user_version, 6);
 });
 
 test("an unbound active owned session also prevents releasing its launch", (t) => {
@@ -650,7 +650,7 @@ test("v3 migration preserves immutable rows, rolls back failure and reopens curr
   const rows = f.sql.prepare("SELECT * FROM managed_enrollments").all(),
     dispatches = f.sql.prepare("SELECT * FROM managed_dispatches").all();
   f.sql.exec(
-    "DROP TABLE managed_delivery_capacity; DROP TABLE managed_deliveries; DROP TABLE managed_send_targets; DROP TABLE IF EXISTS managed_enrollment_lifecycle; PRAGMA user_version=3; CREATE VIEW managed_enrollment_lifecycle AS SELECT 1",
+    "DROP TABLE IF EXISTS managed_restricted_logins; DROP TABLE managed_delivery_capacity; DROP TABLE managed_deliveries; DROP TABLE managed_send_targets; DROP TABLE IF EXISTS managed_enrollment_lifecycle; PRAGMA user_version=3; CREATE VIEW managed_enrollment_lifecycle AS SELECT 1",
   );
   assert.throws(() => new ConversationStore(f.file));
   assert.equal(f.sql.prepare("PRAGMA user_version").get().user_version, 3);
@@ -661,7 +661,7 @@ test("v3 migration preserves immutable rows, rolls back failure and reopens curr
   f.sql.exec("DROP VIEW managed_enrollment_lifecycle");
   const migrated = new ConversationStore(f.file);
   migrated.close();
-  assert.equal(f.sql.prepare("PRAGMA user_version").get().user_version, 5);
+  assert.equal(f.sql.prepare("PRAGMA user_version").get().user_version, 6);
   assert.deepEqual(
     f.sql.prepare("SELECT * FROM managed_dispatches").all(),
     dispatches,
@@ -721,5 +721,102 @@ test("enrollment audit exposes retained launch without granting stop evidence", 
   assert.deepEqual(
     f.ctl.getEnrollment({ enrollmentId: e.enrollmentId }).launch,
     { launchId: "lost", state: "orphaned" },
+  );
+});
+
+test("restricted login slot survives duplicate, stop and reopen for this enrollment", (t) => {
+  const f = fixture(t),
+    { enrollmentId } = f.ctl.enroll(f.enrollment);
+  const launchId = "restricted-original";
+  f.ctl.reserveLaunch({ enrollmentId, launchId });
+  f.ctl.recordProcess({
+    launchId,
+    role: "app-server",
+    processKey: "child",
+    pid: 123,
+  });
+  f.ctl.reserveRestrictedLogin({ launchId, enrollmentId });
+  assert.throws(
+    () => f.ctl.reserveRestrictedLogin({ launchId, enrollmentId }),
+    typed("login_budget"),
+  );
+  f.ctl.recordExit({ launchId, processKey: "child", receiptId: "exited" });
+  f.ctl.releaseLaunch({ launchId, receiptId: "stopped" });
+  f.store.close();
+  const reopened = new ConversationStore(f.file);
+  t.after(() => reopened.close());
+  const ctl = reopened.managedExecutorState({ runtimeOwner: "runtime-a" });
+  const next = { enrollmentId, launchId: "replacement" };
+  ctl.reserveLaunch(next);
+  ctl.recordProcess({
+    launchId: next.launchId,
+    role: "app-server",
+    processKey: "child-2",
+    pid: 124,
+  });
+  assert.throws(() => ctl.reserveRestrictedLogin(next), typed("login_budget"));
+});
+
+test("lost login COMMIT acknowledgment does not renew its slot", (t) => {
+  const f = fixture(t),
+    { enrollmentId } = f.ctl.enroll(f.enrollment);
+  const args = { enrollmentId, launchId: "consumed" };
+  f.ctl.reserveLaunch(args);
+  f.ctl.recordProcess({
+    launchId: args.launchId,
+    role: "app-server",
+    processKey: "child",
+    pid: 123,
+  });
+  const original = DatabaseSync.prototype.exec;
+  let committed = false;
+  try {
+    DatabaseSync.prototype.exec = function (sql) {
+      const result = Reflect.apply(original, this, [sql]);
+      if (sql === "COMMIT") {
+        committed = true;
+        throw Error("synthetic lost COMMIT acknowledgment");
+      }
+      return result;
+    };
+    assert.throws(() => f.ctl.reserveRestrictedLogin(args));
+  } finally {
+    DatabaseSync.prototype.exec = original;
+  }
+  assert.equal(committed, true);
+  const peer = new ConversationStore(f.file);
+  try {
+    assert.throws(
+      () =>
+        peer
+          .managedExecutorState({ runtimeOwner: "runtime-a" })
+          .reserveRestrictedLogin(args),
+      typed("login_budget"),
+    );
+  } finally {
+    peer.close();
+  }
+});
+
+test("two openers crossing the v5 migration retain one historical budget", (t) => {
+  const f = fixture(t);
+  const { enrollmentId } = f.ctl.enroll(f.enrollment);
+  f.ctl.reserveLaunch({ enrollmentId, launchId: "prior" });
+  f.store.close();
+  f.sql.exec("DROP TABLE managed_restricted_logins; PRAGMA user_version=5");
+  const original = DatabaseSync.prototype.exec;
+  let crossed = false;
+  t.mock.method(DatabaseSync.prototype, "exec", function (sql) {
+    if (!crossed && sql === "BEGIN IMMEDIATE") {
+      crossed = true;
+      new ConversationStore(f.file).close();
+    }
+    return Reflect.apply(original, this, [sql]);
+  });
+  new ConversationStore(f.file).close();
+  assert.equal(crossed, true);
+  assert.deepEqual(
+    { ...f.sql.prepare("SELECT * FROM managed_restricted_logins").get() },
+    { enrollment: enrollmentId, launch: null },
   );
 });

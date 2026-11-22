@@ -156,6 +156,25 @@ export function migrateManagedExecutor(db) {
     "SELECT enrollment,state,reason FROM managed_enrollment_lifecycle LIMIT 0",
   ).all();
 }
+// One irreversible pre-write intent per original approval (enrollment.approval
+// is UNIQUE). A NULL launch records an older enrollment with unknown login use.
+const loginSchema = `CREATE TABLE managed_restricted_logins (
+ enrollment TEXT NOT NULL PRIMARY KEY REFERENCES managed_enrollments(id),
+ launch TEXT UNIQUE REFERENCES managed_launches(id))`;
+export function migrateRestrictedLogins(db, priorVersion) {
+  const object = db
+    .prepare("SELECT sql FROM sqlite_schema WHERE name='managed_restricted_logins'")
+    .get();
+  if (priorVersion === 6) {
+    if (object?.sql !== loginSchema) fail("schema_conflict");
+  } else {
+    if (object) fail("schema_conflict");
+    db.exec(loginSchema);
+    db.exec(`INSERT INTO managed_restricted_logins(enrollment)
+      SELECT DISTINCT enrollment FROM managed_launches`);
+  }
+  db.exec("PRAGMA user_version=6");
+}
 export class ManagedExecutorStore {
   #db;
   #owner;
@@ -872,6 +891,25 @@ export class ManagedExecutorStore {
         .prepare("INSERT INTO managed_workspace_reservations VALUES(?,?)")
         .run(e.workspace, a.launchId);
       return { launchId: a.launchId, workspacePath: e.workspace };
+    });
+  }
+  reserveRestrictedLogin(a) {
+    shape(a, ["enrollmentId", "launchId"]);
+    return this.#tx(() => {
+      const enrollment = this.#enrollment(a.enrollmentId);
+      const launch = this.#launch(a.launchId);
+      this.#enabled(enrollment);
+      if (launch.enrollment !== enrollment.id || launch.state !== "active")
+        fail("launch_conflict");
+      const activeChild = this.#db.prepare(`
+        SELECT 1 FROM managed_processes WHERE launch=? AND role='app-server' AND exit_receipt IS NULL
+      `).get(launch.id);
+      if (!activeChild) fail("launch_conflict");
+      const reserved = this.#db.prepare(`
+        INSERT INTO managed_restricted_logins(enrollment,launch) VALUES(?,?)
+        ON CONFLICT(enrollment) DO NOTHING
+      `).run(enrollment.id, launch.id);
+      if (reserved.changes !== 1) fail("login_budget");
     });
   }
   recordProcess(a) {

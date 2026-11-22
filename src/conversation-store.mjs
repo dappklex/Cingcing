@@ -7,6 +7,7 @@ import {
 import {
   ManagedExecutorStore,
   migrateManagedExecutor,
+  migrateRestrictedLogins,
   assertManagedGenericAdmissionAllowed,
 } from "./managed-executor-store.mjs";
 import { DatabaseSync } from "node:sqlite";
@@ -40,14 +41,19 @@ export class ConversationStore {
     try {
       this.#db.exec("PRAGMA busy_timeout=5000;");
       if (file !== ":memory:") chmodSync(file, 0o600);
-      const version = this.#db
-        .prepare("PRAGMA user_version")
-        .get().user_version;
-      if (![0, 1, 2, 3, 4, 5].includes(version))
-        throw new Error("Unsupported conversation schema version");
+      const versionQuery = this.#db.prepare("PRAGMA user_version");
+      const readVersion = () => {
+        const { user_version } = versionQuery.get();
+        if (![0, 1, 2, 3, 4, 5, 6].includes(user_version))
+          throw new Error("Unsupported conversation schema version");
+        return user_version;
+      };
+      readVersion();
       this.#db.exec("PRAGMA foreign_keys=ON;");
       this.#db.exec("BEGIN IMMEDIATE");
       transactionStarted = true;
+      // Another opener can finish a migration before this writer acquires the lock.
+      const version = readVersion();
       this.#db.exec(`
       CREATE TABLE IF NOT EXISTS agents (
         project TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY(project,id));
@@ -74,6 +80,7 @@ export class ConversationStore {
       migrateOwnedLedger(this.#db);
       migrateManagedExecutor(this.#db);
       migrateManagedOutbound(this.#db, version);
+      migrateRestrictedLogins(this.#db, version);
       this.#db.exec("COMMIT");
     } catch (error) {
       try {
@@ -632,6 +639,25 @@ class OwnedSessionLedger {
       return { duplicate };
     });
   }
+  #checkRestrictedBudget(session, task, message) {
+    if (session.capability_version !== "codex-0.170.0-context-v1") return;
+    const source = this.#db.prepare(`
+      SELECT e.conversation FROM managed_dispatches d
+      JOIN managed_enrollments e ON e.id=d.enrollment
+      JOIN managed_restricted_logins b ON b.enrollment=e.id AND b.launch=d.launch
+      WHERE d.task=? AND d.message=? AND d.session=? AND e.conversation=?
+    `).get(task, message, session.id, session.conversation);
+    // Count all historical writers of the enrolled conversation, including
+    // unresolved submits. BEGIN IMMEDIATE serializes this with markSubmitting.
+    if (!source) throw new Error("Restricted login and dispatch association unavailable");
+    const { count } = this.#db.prepare(`
+      SELECT count(*) AS count FROM (SELECT 1 FROM owned_sessions s
+      JOIN managed_turns t ON t.session=s.id
+      WHERE s.conversation=? AND t.submission_id IS NOT NULL LIMIT 2)
+    `).get(source.conversation);
+    if (count >= 2)
+      throw Object.assign(new Error("Restricted turn budget exhausted"), { code: "dispatch_budget" });
+  }
   prepareTurn(scope, proof, input) {
     shape(input, ["taskId", "messageId", "references"]);
     identifier(input.taskId);
@@ -699,6 +725,7 @@ class OwnedSessionLedger {
       }
       if (current.task_status !== "queued")
         throw new Error("Legacy/nonqueued task cannot be adopted");
+      this.#checkRestrictedBudget(session, input.taskId, input.messageId);
       const turnId = randomUUID();
       this.#db
         .prepare(
@@ -740,6 +767,7 @@ class OwnedSessionLedger {
         return { turn: this.#turnView(turn), shouldSubmit: false };
       if (turn.status !== "prepared")
         throw new Error("Invalid submission state transition");
+      this.#checkRestrictedBudget(session, turn.task, turn.message);
       this.#db
         .prepare(
           "UPDATE managed_turns SET status='submitting',submission_id=? WHERE id=?",

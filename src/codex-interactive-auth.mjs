@@ -357,6 +357,7 @@ function createParentInteractiveSession(options, ephemeral170, restricted) {
   return createInteractiveEngine({
     values,
     profile,
+    reserveLogin: undefined,
     onChallenge,
     checkAccount: ephemeral170 ? () => {} : checkAccount,
     accountWitness,
@@ -391,6 +392,7 @@ export function createWorkerCodexInteractiveSession(input) {
     authorityGuard: r.assertCurrent,
     retain: r.retain,
     bindSession: r.bindSession,
+    reserveLogin: restricted ? r.reserveLogin : undefined,
     cancel: r.cancel,
     beforeThread: r.beforeThread,
     contextMcp: r.contextMcp,
@@ -406,6 +408,7 @@ function createInteractiveEngine({
   cancel,
   beforeThread,
   bindSession,
+  reserveLogin,
   contextMcp,
   accountWitness,
   restricted,
@@ -562,6 +565,7 @@ function createInteractiveEngine({
     argv: restricted?.argv ?? (ephemeral170 ? ARGV170 : ARGV),
     ...(restricted ? { assertVersion: assertCodexRestricted170Version } : {}),
     ephemeral170,
+    reserveLogin,
     guard,
     assertExecutableVerified() {
       if (ephemeral170 && !verifiedWire) throw fail("AUTH_EXECUTABLE_MISMATCH");
@@ -698,6 +702,8 @@ function createInteractiveEngine({
         );
       }
       const requirements = await policy();
+      if (restricted && typeof state.reserveLogin !== "function")
+        throw fail("AUTH_LOGIN_LEDGER_REQUIRED");
       guard();
       auth = createCodexDeviceAuth({
         transport: transport.deviceAuthPort(),
@@ -860,5 +866,5 @@ export function codexInteractiveStartup(cap) {
   if (!s) throw fail();
   s.guard();
   s.assertExecutableVerified();
-  return { argv: s.argv, guard: s.guard };
+  return { argv: s.argv, guard: s.guard, reserveLogin: s.reserveLogin };
 }
