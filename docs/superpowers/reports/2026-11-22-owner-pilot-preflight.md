@@ -52,7 +52,9 @@ node --import /tmp/cingcing-owner-offline-main-witness.mjs --test --test-concurr
 
 本节更新此前的缺决定进度。负责人已从原 Core 核实试运行决定 `e9b86a3d-495f-4114-9b3e-8cc4eb794881` 和隔离登录决定 `38c2f6b4-6d13-4289-836a-d664870e89be`，均为 version 1、resolved、有原 messageId，且项目和 terminalHandle 与当前负责人一致。本工作区仅以临时 Core 复跑，不把该说明或这两个 ID 作为输入授权。当前批准范围收敛为同项目私有测试会话，前文提及试运行群的假设不适用。
 
-[inspectOwnerPilotPreflight](../../../src/managed-owner-pilot-preflight.mjs) 未挂接到 Main 的默认入口，调用需传入实际原 `runtime/store/service` 和独立审核的期望数据 `request`。请求包含精确项目、应用、owner、绑定修订、owner 物理元组、私有 chat，以及 `trial` 和 `isolatedLogin` 各自的完整 ID、版本、期望选择和有序选项契约。调用方提供的是预期合同，尤其隔离登录选项的语义仍须从审核过的原决定取得。预检只读取一次原 Main Core 快照，用实际已发卡、解析回执及同事务的卡片事件做关联。历史卡片的到期时间用于确认当时的选择在有效期内。新的上线期限、独立执行会话新鲜度和历史绑定 ABA 仍需启动阶段的原始证明。
+预检未挂接到 Main 的默认入口。调用方传入原 `runtime/store/service`，请求只描述精确项目、应用、owner、绑定修订、owner 物理元组和私有 chat。两份决定的完整 ID、v1、允许选择和完整选项 ID 集合由模块私有固定，调用方传入决定、选择或选项合同会被拒绝。试运行只接受 `current_subscription_readonly`，隔离登录只接受 `allow_same_account_ephemeral_login`。完整同名合同和回执换用另一个 ID 仍找不到原决定。显示标签取自原记录，合成 fixture 使用合成显示标签，这次固定的是经过负责人核实的选项 ID 及选择语义。 [预检实现](../../../src/managed-owner-pilot-preflight.mjs)
+
+现有 Main 私有关联验证实际 Runtime、Store、ContextService，再从该原 Core 读取一次快照。预检只以固定 ID 定位，从实际已发卡、解析回执及同事务卡片事件复核当前项目和绑定。历史卡片的到期时间用于确认当时的选择在有效期内。新的上线期限、独立执行会话新鲜度和历史绑定 ABA 仍需启动阶段的原始证明。
 
 即使匹配，结果仍为 `liveEligibility: "unqualified"`，并明确列出账户、工作区和真实回合预算待核实。项目及私有目标只表示当前检查到的记录关联。预检不写 Core、不占用预算、不创建 attachment 或声明。现有目标切回 owner 后也只能重新检查原记录，旧回执不会因此成为新权限。
 
@@ -61,3 +63,5 @@ node --test --test-concurrency=1 --test-name-pattern='^owner pilot preflight|^de
 ```
 
 新增 fixture 从真实原 Main 读取临时 Core，使用已有 `applyDecision`，覆盖两条完整回执、缺决定、跨项目、版本与映射变化、误报私聊、缺失和重复回执及伪造 Store。正反例都检查预检期间文件与 fork 帧无变化，并确认零声明、零路由请求、零 provider trace。 [定向日志](/tmp/cingcing-owner-preflight-implementation-final.log)
+
+复审在 `4124431` 上复现了两处误报。持有完整 `keep_existing_login_only` 回执时，可以用同选项的请求获得 `matched`，调用者也可以送入与修改后的 Core 相同的选项集合。补修后测试覆盖三个拒绝选项的完整回执、同名同合同异 ID、补造选项和拒绝旧请求形状。 [补修前日志](/tmp/cingcing-owner-preflight-reviewed-contract-red.log) · [补修后日志](/tmp/cingcing-owner-preflight-reviewed-contract-green.log)

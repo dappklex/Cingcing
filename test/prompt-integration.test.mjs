@@ -797,19 +797,22 @@ test("owner pilot preflight evaluates only original private Core decision receip
     ),
   );
   const privateChatId = "fixture-original-owner-dm";
-  const contract = (choice) => ({
-    id: randomUUID(), version: 1, choice,
-    options: [
-      { id: choice, label: "Approve fixture\nRetain the current owner" },
-      { id: "decline", label: "Decline" },
-    ],
+  const contract = (id, choice, alternatives) => ({
+    id, version: 1, choice,
+    options: [choice, ...alternatives].map((id) => ({
+      id, label: "Synthetic display label\n" + id,
+    })),
   });
+  const decisions = {
+    trial: contract("e9b86a3d-495f-4114-9b3e-8cc4eb794881",
+      "current_subscription_readonly", ["specify_account_model", "defer_real_trial"]),
+    isolatedLogin: contract("38c2f6b4-6d13-4289-836a-d664870e89be",
+      "allow_same_account_ephemeral_login", ["keep_existing_login_only"]),
+  };
   const request = {
     projectId: project.id, appId: project.appId, ownerId: project.ownerId,
     bindingRevision: project.bindingRevision ?? 0, owner,
     audience: { chatId: privateChatId, chatType: "p2p" },
-    trial: contract("current_subscription_readonly"),
-    isolatedLogin: contract("isolated_login_once"),
   };
   const inspect = (patch = {}) => inspectOwnerPilotPreflight({
     runtime: f.live.runtime, store: f.live.store, service: f.service,
@@ -818,11 +821,12 @@ test("owner pilot preflight evaluates only original private Core decision receip
   assert.deepEqual(inspect(), { status: "refused", reason: "decision_missing" });
   const now = Date.now();
   await f.claimed.transact((state) => {
-    for (const expected of [request.trial, request.isolatedLogin]) {
+    for (const expected of Object.values(decisions)) {
       const messageId = randomUUID(), eventId = randomUUID();
       const target = { id: "owner", ...owner };
       const decision = {
         id: expected.id, projectId: project.id, version: expected.version,
+        title: "Synthetic " + expected.choice,
         options: expected.options, target, messageId, status: "pending",
         createdAt: now - 2000, expiresAt: now + 60000,
       };
@@ -862,14 +866,58 @@ test("owner pilot preflight evaluates only original private Core decision receip
       unverified: ["account_identity", "workspace_identity", "real_round_budget"],
     })),
   );
+  for (const [id, choice] of [
+    [decisions.trial.id, "specify_account_model"],
+    [decisions.trial.id, "defer_real_trial"],
+    [decisions.isolatedLogin.id, "keep_existing_login_only"],
+  ]) {
+    await t.test(`a complete ${choice} receipt cannot become a match`, async () => {
+      await f.claimed.transact((state) => {
+        state.decisions.find((d) => d.id === id).choice = choice;
+        state.messages.find((m) => m.source?.value?.decisionId === id)
+          .source.value.choice = choice;
+      });
+      try {
+        await assertReadOnly(() => assert.deepEqual(inspect(), {
+          status: "refused", reason: "decision_contract_mismatch",
+        }));
+      } finally {
+        await f.claimed.transact((state) => {
+          state.decisions = structuredClone(original.decisions);
+          state.messages = structuredClone(original.messages);
+        });
+      }
+    });
+  }
+  await t.test("caller options cannot replace a reviewed option contract", async () => {
+    const options = decisions.isolatedLogin.options.slice(0, 1);
+    await f.claimed.transact((state) => { state.decisions[1].options = options; });
+    try {
+      await assertReadOnly(() => {
+        assert.deepEqual(inspect(), { status: "refused", reason: "decision_contract_mismatch" });
+        assert.deepEqual(inspect({
+          request: { ...request, ...decisions, isolatedLogin: { ...decisions.isolatedLogin, options } },
+        }), { status: "refused", reason: "invalid_request" });
+      });
+    } finally {
+      await f.claimed.transact((state) => { state.decisions = structuredClone(original.decisions); });
+    }
+  });
   const negatives = [
     ["missing one decision", "decision_missing", (s) => s.decisions.pop()],
     ["decision copied across projects", "decision_project_mismatch",
       (s) => { s.decisions[0].projectId = "foreign"; }],
     ["superseding version", "decision_version_mismatch",
       (s) => s.decisions.push({ ...s.decisions[0], version: 2 })],
-    ["modified option contract", "decision_contract_mismatch",
-      (s) => { s.decisions[0].options[0].label = "Different"; }],
+    ["same title and option contract with a different decision ID", "decision_missing", (s) => {
+      const otherId = randomUUID();
+      s.decisions[1].id = otherId;
+      s.messages.find((m) => m.decisionId === decisions.isolatedLogin.id).decisionId = otherId;
+      s.messages.find((m) => m.source?.value?.decisionId === decisions.isolatedLogin.id)
+        .source.value.decisionId = otherId;
+    }],
+    ["renamed option ID", "decision_contract_mismatch",
+      (s) => { s.decisions[0].options[1].id = "a_different_option"; }],
     ["stale owner target with same terminal", "owner_binding_mismatch",
       (s) => { s.decisions[0].target.worktreeId = "old"; }],
     ["new binding revision", "owner_binding_mismatch",
@@ -885,7 +933,7 @@ test("owner pilot preflight evaluates only original private Core decision receip
     ["wrong original private chat", "card_receipt_mismatch",
       (s) => { s.messages.find((m) => m.direction === "inbound").source.chatId = "wrong"; }],
     ["missing sent receipt", "card_receipt_mismatch",
-      (s) => { s.messages = s.messages.filter((m) => m.decisionId !== request.trial.id); }],
+      (s) => { s.messages = s.messages.filter((m) => m.decisionId !== decisions.trial.id); }],
     ["missing original event", "card_receipt_mismatch",
       (s) => { s.events = s.events.filter((e) => !e.id.includes(":card:")); }],
     ["card event copied across projects", "card_receipt_mismatch",
@@ -913,7 +961,7 @@ test("owner pilot preflight evaluates only original private Core decision receip
       ...request, audience: { chatType: "p2p", chatId },
     } }), { status: "refused", reason: "private_audience_required" });
     assert.deepEqual(inspect({ request: {
-      ...request, trial: request.trial.id, isolatedLogin: request.isolatedLogin.id,
+      ...request, trial: decisions.trial.id, isolatedLogin: decisions.isolatedLogin.id,
     } }), { status: "refused", reason: "invalid_request" });
     assert.deepEqual(inspect({ store: { ...f.live.store } }), {
       status: "refused", reason: "main_unavailable",
