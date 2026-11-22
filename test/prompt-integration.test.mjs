@@ -18,6 +18,8 @@ import {
   startAtomicManagedFixturePilot,
 } from "../src/main.mjs";
 import { startContextProcess } from "../src/context-process.mjs";
+import { applyDecision } from "../src/core.mjs";
+import { inspectOwnerPilotPreflight } from "../src/managed-owner-pilot-preflight.mjs";
 import {
   AUTHORITY_CHANNEL,
   MANAGED_OUTBOUND_READY_CHANNEL,
@@ -85,6 +87,7 @@ async function setup(
     onOutboundReady,
     onOutboundReply,
     retainedFailureFixture = false,
+    preflightOnly = false,
   } = {},
 ) {
   const f = await fixture(retainedFailureFixture ? undefined : t);
@@ -320,7 +323,7 @@ async function setup(
     costApprovalId: "cost-local-ref",
     maximumExplicitSubmissions: 2,
   };
-  const original = await claimed.attachAuthority({
+  const original = preflightOnly ? undefined : await claimed.attachAuthority({
     profiles,
     approvedRecords: [approval],
     approvalId: approval.approvalId,
@@ -784,6 +787,142 @@ test(
     }
   },
 );
+
+test("owner pilot preflight evaluates only original private Core decision receipts", async (t) => {
+  const f = await setup(t, { preflightOnly: true });
+  const project = f.claimed.snapshot().projects[0];
+  const owner = Object.fromEntries(
+    ["workspacePath", "worktreeId", "terminalHandle", "harness"].map(
+      (key) => [key, project[key]],
+    ),
+  );
+  const privateChatId = "fixture-original-owner-dm";
+  const contract = (choice) => ({
+    id: randomUUID(), version: 1, choice,
+    options: [
+      { id: choice, label: "Approve fixture\nRetain the current owner" },
+      { id: "decline", label: "Decline" },
+    ],
+  });
+  const request = {
+    projectId: project.id, appId: project.appId, ownerId: project.ownerId,
+    bindingRevision: project.bindingRevision ?? 0, owner,
+    audience: { chatId: privateChatId, chatType: "p2p" },
+    trial: contract("current_subscription_readonly"),
+    isolatedLogin: contract("isolated_login_once"),
+  };
+  const inspect = (patch = {}) => inspectOwnerPilotPreflight({
+    runtime: f.live.runtime, store: f.live.store, service: f.service,
+    request, ...patch,
+  });
+  assert.deepEqual(inspect(), { status: "refused", reason: "decision_missing" });
+  const now = Date.now();
+  await f.claimed.transact((state) => {
+    for (const expected of [request.trial, request.isolatedLogin]) {
+      const messageId = randomUUID(), eventId = randomUUID();
+      const target = { id: "owner", ...owner };
+      const decision = {
+        id: expected.id, projectId: project.id, version: expected.version,
+        options: expected.options, target, messageId, status: "pending",
+        createdAt: now - 2000, expiresAt: now + 60000,
+      };
+      const value = {
+        projectId: project.id, decisionId: expected.id,
+        version: expected.version, choice: expected.choice,
+      };
+      state.decisions.push(decision);
+      state.messages.push({
+        id: randomUUID(), projectId: project.id, direction: "outbound",
+        kind: "decision", decisionId: expected.id, target,
+        status: "sent", externalId: messageId, sentAt: now - 1000,
+      });
+      assert.equal(applyDecision(state, {
+        ...value, actorId: project.ownerId, eventId: `${project.id}:card:${eventId}`,
+      }, now).status, "applied");
+      state.messages.push({
+        id: randomUUID(), projectId: project.id, direction: "inbound",
+        kind: "decision", target, status: "received", createdAt: now,
+        source: { eventId, messageId, chatId: privateChatId, actorId: project.ownerId, value },
+      });
+    }
+  });
+  const original = f.claimed.snapshot();
+  const assertReadOnly = async (run) => {
+    const persisted = await readFile(f.live.store.file, "utf8");
+    const frames = f.forkFrames.slice();
+    run();
+    assert.equal(await readFile(f.live.store.file, "utf8"), persisted);
+    assert.deepEqual(f.forkFrames, frames);
+  };
+  await t.test("matches and leaves account, workspace and budget unverified", () =>
+    assertReadOnly(() => assert.deepEqual(inspect(), {
+      status: "matched", liveEligibility: "unqualified",
+      projectId: project.id, bindingRevision: request.bindingRevision,
+      channelId: "private:" + privateChatId, targetId: "owner",
+      unverified: ["account_identity", "workspace_identity", "real_round_budget"],
+    })),
+  );
+  const negatives = [
+    ["missing one decision", "decision_missing", (s) => s.decisions.pop()],
+    ["decision copied across projects", "decision_project_mismatch",
+      (s) => { s.decisions[0].projectId = "foreign"; }],
+    ["superseding version", "decision_version_mismatch",
+      (s) => s.decisions.push({ ...s.decisions[0], version: 2 })],
+    ["modified option contract", "decision_contract_mismatch",
+      (s) => { s.decisions[0].options[0].label = "Different"; }],
+    ["stale owner target with same terminal", "owner_binding_mismatch",
+      (s) => { s.decisions[0].target.worktreeId = "old"; }],
+    ["new binding revision", "owner_binding_mismatch",
+      (s) => { s.projects[0].bindingRevision = request.bindingRevision + 1; }],
+    ["current private route points elsewhere", "owner_binding_mismatch", (s) => {
+      s.projects[0].defaultTarget = "foreign";
+      s.projects[0].targets = [{ ...owner, id: "foreign", label: "Other", terminalHandle: "another-terminal" }];
+    }],
+    ["wrong original actor", "card_receipt_mismatch",
+      (s) => { s.messages.find((m) => m.direction === "inbound").source.actorId = "foreign"; }],
+    ["wrong original card message", "card_receipt_mismatch",
+      (s) => { s.messages.find((m) => m.direction === "inbound").source.messageId = "wrong"; }],
+    ["wrong original private chat", "card_receipt_mismatch",
+      (s) => { s.messages.find((m) => m.direction === "inbound").source.chatId = "wrong"; }],
+    ["missing sent receipt", "card_receipt_mismatch",
+      (s) => { s.messages = s.messages.filter((m) => m.decisionId !== request.trial.id); }],
+    ["missing original event", "card_receipt_mismatch",
+      (s) => { s.events = s.events.filter((e) => !e.id.includes(":card:")); }],
+    ["card event copied across projects", "card_receipt_mismatch",
+      (s) => { s.events.find((e) => e.id.includes(":card:")).projectId = "foreign"; }],
+    ["duplicate original inbound receipt", "card_receipt_mismatch", (s) => {
+      s.messages.push({ ...s.messages.find((m) => m.direction === "inbound"), id: randomUUID() });
+    }],
+  ];
+  for (const [label, reason, mutate] of negatives) {
+    await t.test(label, async () => {
+      await f.claimed.transact((state) => {
+        for (const key of ["decisions", "events", "messages", "projects"])
+          state[key] = structuredClone(original[key]);
+        mutate(state);
+      });
+      await assertReadOnly(() =>
+        assert.deepEqual(inspect(), { status: "refused", reason }));
+    });
+  }
+  await t.test("group, bare IDs, and cloned Store cannot qualify", () => assertReadOnly(() => {
+    assert.deepEqual(inspect({ request: {
+      ...request, audience: { chatType: "group", chatId },
+    } }), { status: "refused", reason: "private_audience_required" });
+    assert.deepEqual(inspect({ request: {
+      ...request, audience: { chatType: "p2p", chatId },
+    } }), { status: "refused", reason: "private_audience_required" });
+    assert.deepEqual(inspect({ request: {
+      ...request, trial: request.trial.id, isolatedLogin: request.isolatedLogin.id,
+    } }), { status: "refused", reason: "invalid_request" });
+    assert.deepEqual(inspect({ store: { ...f.live.store } }), {
+      status: "refused", reason: "main_unavailable",
+    });
+  }));
+  assert.deepEqual(declarations(f), []);
+  assert.deepEqual(routeRequests(f), []);
+  assert.deepEqual(await f.trace(), []);
+});
 
 test("default assembly has no declaration and cannot use copied or unpinned fixture proof", async (t) => {
   const f = await setup(t, { executableDigest: "a".repeat(64) });
