@@ -26,3 +26,5 @@ node --test --test-concurrency=1 test/owner-terminal-handoff.test.mjs test/orca.
 ```
 
 483/483 通过，其中 15 项为本次交接场景。测试使用临时真实磁盘 Store、原 Tracker、现有 Native/OrcaAdapter 及受控 Node 子进程；普通新输入由模拟 PTY 接收并返回同一原请求的 turn_started 回执，未启动真实 Codex 或访问飞书。覆盖历史三种状态、两阶段重启、丢失提交响应、重复输入、缺回执、不同 provider/worktree、多个终端、仍有 chat、拒绝不可写和错误 incarnation、读屏期间原 writer 复活以及入站/提交交错。首次进程夹具主动断 IPC 时未观察到 child close，测试运行被终止；修正为让原子进程自行退出并等 exit/close 双回执，未放宽生产条件。[实现](../src/owner-terminal-handoff.mjs) · [持久状态](../src/owner-terminal-handoff-state.mjs) · [离线用例](../test/owner-terminal-handoff.test.mjs)
+
+通过真实隔离 Orca 桌面和受控 provider 的复验表明：关闭原聊天并观察原进程退出之后，另一条宿主输入路径仍可在同一 thread 启动新 writer，与继任 PTY 重叠。[实验次序、可行试运行和宿主依赖](superpowers/reports/2026-11-22-structured-writer-release.md)
