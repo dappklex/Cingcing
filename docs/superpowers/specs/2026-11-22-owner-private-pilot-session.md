@@ -28,4 +28,4 @@ node --test test/owner-pilot-selection-design.test.mjs
 
 可执行例子在同一 Store 中竞争认领第一条，验证第二条原文、拒绝跨 chat 和第三条，模拟第二轮未知后关闭并重新加载 Store。它随后把原输入、修改正文的重复输入和新普通输入交给分流器，校验普通输入只被既有 Runtime 投递到原 terminal 一次。该例子中的 fixtureOwnerPilot 是测试状态；生产还需不可删除和不可回退的 schema 校验、原提交者证明、关闭/在途提交竞态、旧存量恢复及原出站两条真实回执的联合验收。
 
-账户 worker 提交 4d921d0 记录了只读调查，尚未取得精确 workspaceRouting 回执。额度 worker 的持久登录及提交接口需在其提交后以真实导出和调用点对接。正式入口应在缺任一来源时止于只读预检，保留零挂接、零登录与零模型提交。当前可运行命令均为本地验证，不会启动负责人真实试运行。
+账户 worker 提交 4d921d0 记录了只读调查，尚未取得精确 workspaceRouting 回执。额度 worker 的 d0a2e34 已在受限 fork 内部接通 SQLite v6。Main 集成应沿原 enrollment/launch 装配：在原账本中用由这两份批准固定导出的 approval ID 取得唯一 enrollment，保持它与同一个隔离 conversation 的一对一关联。重开面板、进程重启或重新申请 slot 均不得重新生成 approval ID、创建另一份数据库或另挂 enrollment。codex-stdio 在 account/login/start 写入前走原 executor 的 reserveRestrictedLogin({enrollmentId, launchId})；ConversationStore.markSubmitting 在同一写事务核对原登录/dispatch 关联和该 conversation 历史全部非空 submission_id 后签出是否提交。面板不另行预扣，也不新建可从 IPC 调用的 reserve 接口。旧库迁移与不确定占用沿用该 worker 的实现；本分支未复制其改动，合入时由协调者配对该提交。正式入口应在缺任一来源时止于只读预检，保留零挂接、零登录与零模型提交。当前可运行命令均为本地验证，不会启动负责人真实试运行。
