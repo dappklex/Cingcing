@@ -1,6 +1,32 @@
 # 同项目负责人私聊的两轮隔离试运行
 
-## 已可运行的入口
+## 受控 Main 的负责人操作
+
+受控实例的宿主使用 `createAtomicPlugin(host, config, options)` 装配原 Main。宿主核实受限程序的部署条件后，可以在原 `config` 中提供 `ownerPilotStartupInputs`，使用经审查的 `CODEX_RESTRICTED_170_LAUNCH.buildSourceCommit`、`stableAdministratorInputs: true` 和 `independentConfigServer: "absent"`。这三个值由可信部署方确认。默认 legacy 启动和原离线 fixture 入口继续沿用原行为。
+
+1. 在「项目 → 管理」点击「启动隔离试运行」。面板只提交项目 ID。原 Main 重查批准卡、当前可写的原终端及 Core 的 `nativeSessions.owner.anchor`。线程须与当前目标的工作区、harness、terminalHandle 及 `providerKey=session_id` 匹配。Main 捕获原 tracker/owner 证明并观察线程变化，从启动时的 `observeOwnerCodexAccount` 单次消费四字段见证，直接交给原 auth source。取得原 Context 的声明 ACK 后，`startAtomicOwnerPilotInputs` 启用本项目独立的 Context channel。
+2. 点击「查看本轮输入或登录码」，复制显示的前缀到已核对的项目私聊。前缀独占第一行，下一行写本轮正文。首次选入输入触发受限 worker 的认证流程。再次查看即可取得官方验证地址和设备码，由负责人完成认证。Main 经本地面板显示挑战，挑战码不会写入 Core、SQLite 或飞书正文。普通输入和决定卡继续走原路径。
+3. 第一轮 SDK 发送取得原 Context 的持久 sent 回执后，面板才提供第二个独立前缀。核对面板列出已提交的原飞书输入 ID 及各自对应的外发消息 ID。缺回执时显示尚未确认。重复消息、过期前缀、其他用户和其他私聊都不能占用新回合。原 Core 已接纳的普通消息也不能改写正文后重投为试运行输入。
+4. 点击「结束试运行」。Main 先封住新选入，等待已开始的原发送请求及回执结算。终端连接结果来自原目标的实时查询。普通输入无需切换默认负责人。结束及重启后，已消费的原消息 ID 继续去重。管理面板及离线 `readManagedMigrationPreflight` 均可用独立 channel 和原提交记录核对回执。
+
+本次只读实地检查确认两份原决定与当前项目、原句柄和工作区吻合，但 Orca 对该句柄返回 `connected=false`、`orphaned=true`。当前实际负责人终端不能确认收件。账户或线程匹配不能补足这一条件。受控入口在写入原批准绑定、签发输入或执行登录前检查终端。本次未修改产品绑定或线上数据库。
+
+### 本地复跑
+
+在安装项目依赖的 Node 24+ 开发环境中运行以下命令。完整受限 fork 用例需要已审查的 v5 制品在其固定只读路径可见，测试使用预加载的模拟外部程序、临时 Core/SQLite 和模拟飞书 SDK。制品未挂载时 runner 会标明依赖它的用例或阶段。
+
+```sh
+node --test --test-concurrency=1 --test-name-pattern='^owner panel observes|^owner approval binds|^owner pilot preflight' test/prompt-integration.test.mjs
+node --test test/owner-codex-account-observer.test.mjs
+PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 test/owner-codex-account-probe.test.py
+node test/ui-harness-smoke.mjs
+```
+
+正常路径从原 WS callback、Runtime source proof、Main、Context fork、原 SDK 发送器一直核对到两个不同的飞书回执。丢失模型回包时保留提交占用。结束过程中延迟的飞书回执仍归原 dispatch，期间普通输入可交给原负责人。真实账户读取和官方登录在联合测试中均使用替身。
+
+本轮面板、绑定及受限 fork 定向检查 30/30 通过，路由与账本回归 237/237 通过，Main 生命周期与 Context 补充回归 84/84 通过。Python 探测替身 3/3 通过。完整离线包、manifest、语法和面板 UI 烟测通过。试运行入口的旧 PTY 拒绝用例同时确认零登录声明和零可复用的新批准绑定。
+
+## 先前的只读入口验收
 
 在使用原 atomic Main 的测试实例，打开「项目 → 管理 → 核对试运行批准」。面板仅提交 projectId。Main 从原 Core 的一次快照定位批准卡的私聊回执、原项目、应用及负责人，在同一快照执行两决定预检。结果显示匹配状态和原私聊是否已有历史。缺 Context 关联、缺决定或目标不符时返回拒绝。此操作只读，默认 legacy 实例继续使用既有面板。
 

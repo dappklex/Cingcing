@@ -69,14 +69,15 @@ const button = (text, fn, cls = "") => {
   return b;
 };
 const request = async (name, input = {}) => {
+  const timeoutMs = name === "start-owner-pilot" ? 210000 : 120000;
   if (!window.orca) throw new Error("请在 Orca 插件面板中打开。");
   if (window.orca.plugin?.request)
-    return window.orca.plugin.request(name, input, { timeoutMs: 120000 });
+    return window.orca.plugin.request(name, input, { timeoutMs });
   return (
     await window.orca.host.call("plugin.request", {
       name,
       input,
-      timeoutMs: 120000,
+      timeoutMs,
     })
   ).output;
 };
@@ -455,13 +456,55 @@ async function detail(id) {
     body.append(button("核对试运行批准", async () => {
       const check = await request("inspect-owner-pilot", { projectId: id });
       result.textContent = check.status === "matched"
-        ? "两份负责人决定已核对。启动仍需验证账户、工作区和剩余额度。" +
-          (check.coreFresh ? "" : "原私聊已有历史，需要独立试运行会话。") +
+        ? "两份负责人决定已核对。" +
           (check.ledger?.status === "observed"
-            ? `账本记录：登录意图 ${check.ledger.loginIntents}，提交 ${check.ledger.submissions}，已接纳回执 ${check.ledger.acceptedReceipts}，终态回执 ${check.ledger.terminalReceipts}。`
+            ? `账本记录：登录意图 ${check.ledger.loginIntents}，提交 ${check.ledger.submissions}，已接纳回执 ${check.ledger.acceptedReceipts}，终态回执 ${check.ledger.terminalReceipts}。` +
+              (check.ledger.inputs ?? []).map((row) =>
+                ` 输入 ${row.sourceKey} · 飞书回执 ${row.externalMessageId ?? "尚未确认"}`).join("；")
             : "当前无法从原账本确认已用额度。")
         : `试运行预检未通过（${check.reason}）。`;
     }), result);
+    if (state.ownerPilotStartAvailable) body.append(button("启动隔离试运行", async () => {
+      result.textContent = "正在核对负责人终端、当前账户和工作区。";
+      try {
+        const outcome = await request("start-owner-pilot", { projectId: id });
+        result.textContent = outcome.state === "enabled" ? "试运行已启动，请查看本轮输入前缀。"
+          : `试运行状态：${outcome.state}。`;
+      } catch (error) {
+        result.textContent = error?.code === "owner_terminal_unavailable"
+          ? "原负责人终端未连接或不可写，无法启动试运行。"
+          : `试运行启动未确认（${error?.code ?? "请核对项目状态"}）。`;
+      }
+    }));
+    const prefix = node("code");
+    const copy = button("复制输入前缀", async () => {
+      await navigator.clipboard.writeText(prefix.textContent + "\n");
+      result.textContent = "已复制前缀和换行，请在项目私聊粘贴后写入正文。";
+    });
+    copy.hidden = true;
+    const stop = button("结束试运行", async () => {
+      const ended = await request("end-owner-pilot-input", { projectId: id });
+      prefix.textContent = "";
+      copy.hidden = true;
+      stop.hidden = true;
+      result.textContent = ended.ownerConnected
+        ? "试运行已结束，原负责人终端已连接。"
+        : "试运行已结束，原负责人终端连接未确认。";
+    });
+    stop.hidden = true;
+    body.append(button("查看本轮输入或登录码", async () => {
+      const input = await request("owner-pilot-input", { projectId: id });
+      prefix.textContent = input.prefix ?? "";
+      copy.hidden = !input.prefix || !navigator.clipboard?.writeText;
+      stop.hidden = !["ready", "login", "owner_unavailable", "awaiting_receipt", "delivered"].includes(input.state);
+      result.textContent = input.state === "ready"
+        ? `请将下方前缀粘贴到项目私聊，换行写入第 ${input.round} 轮正文。`
+        : input.state === "owner_unavailable" ? "原负责人终端未连接或不可写，可结束试运行。"
+        : input.state === "login" ? `请在 ${input.verificationUrl} 输入设备码 ${input.userCode} 完成官方认证。`
+        : input.state === "awaiting_receipt" ? "正在等待本轮飞书回执，可核对试运行账本。"
+        : input.state === "delivered" ? "两轮飞书回执均已确认。"
+        : "当前没有可选入输入的试运行会话。";
+    }), prefix, copy, stop);
   }
   const form = node("form");
   const profileLabel = node("label", "", "沟通节奏");
@@ -687,6 +730,7 @@ $("#settings-form").onsubmit = (e) => {
     notice("偏好已保存。");
   });
 };
+$("#detail-dialog").addEventListener("close", () => $("#detail-body").replaceChildren());
 for (const b of document.querySelectorAll("[data-close]"))
   b.onclick = () => document.getElementById(b.dataset.close).close();
 for (const b of document.querySelectorAll(".tab"))

@@ -1,3 +1,4 @@
+import { matchesPilotChannel } from "./managed-owner-pilot-contract.mjs";
 // UNMOUNTED local association/current-original-authority only. No operator,
 // Runtime source, endpoint observation, auth or live eligibility is issued.
 import {types,isDeepStrictEqual} from 'node:util';
@@ -23,7 +24,7 @@ function schema(r){
     Number.isSafeInteger(r.bindingRevision) && r.bindingRevision>=0 && r.maximumExplicitSubmissions===2 && pilotPath(r.workspaceRealpath) &&
     pilotShape(r.scope,['projectId','channelId','agentId']) && Object.values(r.scope).every(v=>pilotId(v)) &&
     pilotShape(r.sourceAudience,['externalChatId','chatType']) && pilotId(r.sourceAudience.externalChatId) && ['p2p','group'].includes(r.sourceAudience.chatType) &&
-    r.scope.channelId===`${r.sourceAudience.chatType==='p2p'?'private':'group'}:${r.sourceAudience.externalChatId}` &&
+    matchesPilotChannel(r.approvalId,r.scope,r.sourceAudience.chatType,r.sourceAudience.externalChatId) &&
     pilotShape(r.endpoint,['endpointId','appId','brand','ownerId']) && ['endpointId','appId','ownerId'].every(k=>pilotId(r.endpoint[k])) && r.endpoint.brand==='feishu';
 }
 function currentAssociation(p,r){

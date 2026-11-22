@@ -582,6 +582,13 @@ export async function startContextProcess({
   interactiveServices.set(
     service,
     Object.freeze({
+      assertDeclared(source, attachmentId) {
+        const r = authBySource.get(source);
+        if (!r?.declared || r.closed || stopped || closing || r.data.attachmentId !== attachmentId)
+          throw controlError("policy_unavailable");
+        r.port.assertCurrent();
+        if (r.closed || stopped || closing) throw controlError("policy_unavailable");
+      },
       declare(source) {
         if (!source || typeof source !== "object") {
           const denied = routeDeferred();

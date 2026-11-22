@@ -1,3 +1,4 @@
+import { ownerPilotApprovalId, ownerPilotCommand, ownerPilotClaimsSource } from "./managed-owner-pilot-contract.mjs";
 import {
   componentHealth,
   connectionLabel,
@@ -4842,6 +4843,8 @@ function managedRuntimeTransact(runtime, fn) {
     : runtimeApply(managedCoreTransact, state.store, [guarded]);
 }
 function managedAudienceMatches(binding, id, source) {
+  if (binding.approvalId === ownerPilotApprovalId)
+    return binding.scope.projectId === id && ownerPilotClaimsSource(binding, source);
   return (
     binding.scope.projectId === id &&
     (!source?.chatId || source.chatId === binding.sourceAudience.externalChatId)
@@ -4865,6 +4868,7 @@ function managedLegacyBlocked(runtime, id, source) {
   }
   return (
     managedProjectBlocked(snapshot, id) ||
+    (snapshot.ownerPilotLedger?.projectId === id && ownerPilotCommand(source?.text)) ||
     (snapshot.managedRuntimeRoutes?.activations ?? []).some((b) =>
       managedAudienceMatches(b, id, source),
     )
@@ -5161,8 +5165,8 @@ export function claimRuntimeManagedRoute({ runtime, consume }) {
               [...state.operations].some(
                 (t) =>
                   t.id === binding.scope.projectId &&
-                  (!t.chatId ||
-                    t.chatId === binding.sourceAudience.externalChatId),
+                  (!t.chatId || (binding.approvalId !== ownerPilotApprovalId &&
+                    t.chatId === binding.sourceAudience.externalChatId)),
               ))
           )
             throw managedRouteError();

@@ -130,7 +130,10 @@ export class ConversationStore {
       SELECT l.enrollment IS NOT NULL AS chargedLogin, l.launch,
              count(t.submission_id) AS submissions,
              count(d.id) AS associated,
-             count(a.receipt) AS accepted, count(r.receipt) AS terminal
+             count(a.receipt) AS accepted, count(r.receipt) AS terminal,
+             json_group_array(json_object('sourceKey', d.source_key, 'dispatchId', d.id,
+               'receiptId', y.receipt_id, 'externalMessageId', y.external_message_id)
+               ORDER BY t.input_seq) FILTER (WHERE d.id IS NOT NULL) AS inputs
       FROM managed_enrollments e
       JOIN conversations c ON c.id=e.conversation
       LEFT JOIN managed_restricted_logins l ON l.enrollment=e.id
@@ -142,6 +145,8 @@ export class ConversationStore {
         AND a.receipt=t.accept_receipt AND a.kind='accepted'
       LEFT JOIN managed_receipts r ON r.session=s.id AND r.turn_id=t.id
         AND r.receipt=t.terminal_receipt AND r.kind=t.status
+      LEFT JOIN managed_outbox o ON o.turn_id=t.id AND o.conversation=c.id
+      LEFT JOIN managed_deliveries y ON y.outbox_id=o.id AND y.dispatch=d.id AND y.state='sent'
       WHERE e.approval=? AND c.project=? AND c.channel=? AND c.agent=?
       GROUP BY e.id
     `).get(ownerPilotApprovalId, identifier(projectId),
@@ -151,7 +156,7 @@ export class ConversationStore {
         (row.chargedLogin && row.launch === null))
       return { status: "unknown" };
     return { status: "observed", loginIntents: row.chargedLogin, submissions: row.submissions,
-      acceptedReceipts: row.accepted, terminalReceipts: row.terminal };
+      acceptedReceipts: row.accepted, terminalReceipts: row.terminal, inputs: JSON.parse(row.inputs) };
   }
   managedOutboundState(identity) {
     return new ManagedOutboundStore(this.#db, identity);
