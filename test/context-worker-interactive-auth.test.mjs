@@ -544,3 +544,137 @@ test("parent completion permit rechecks auth cutoff after its own Owner callback
     t.mock.restoreAll();
   }
 });
+
+async function restrictedFork(t, planType) {
+  const { stat, mkdtemp, rm, readFile } = await import("node:fs/promises");
+  const { createHash } = await import("node:crypto");
+  const { tmpdir } = await import("node:os");
+  const { CODEX_RESTRICTED_170_LAUNCH: launch } = await import(
+    "../src/codex-restricted-app-server-profile.mjs"
+  );
+  const { createManagedCodexRestricted170PilotProfiles } = await import(
+    "../src/managed-pilot-profile.mjs"
+  );
+  const { profileRecord } = await import("./helpers/managed-pilot-fixture.mjs");
+  try {
+    await stat(launch.executableIdentity.realpath);
+  } catch (e) {
+    if (e.code !== "ENOENT") throw e;
+    t.skip("verified read-only v5 image is detached");
+    return;
+  }
+  const profiles = createManagedCodexRestricted170PilotProfiles({
+    records: [
+      profileRecord({
+        providerVersion: launch.providerVersion,
+        modelId: launch.modelId,
+        authMethodId: launch.authMethodId,
+        executableIdentity: launch.executableIdentity,
+      }),
+    ],
+  });
+  const scratch = await mkdtemp(join(tmpdir(), "cingcing-restricted-fixture-"));
+  t.after(() => rm(scratch, { recursive: true, force: true }));
+  const preload = new URL(
+    "./fixtures/restricted-worker-provider.mjs",
+    import.meta.url,
+  );
+  const trace = join(scratch, "rpc.jsonl");
+  preload.searchParams.set("trace", trace);
+  const f = await fixture(t, "worker-restricted", {
+    profiles,
+    workerPreload: preload.href,
+    accountSelection: {
+      accountPredicate: {
+        userIdSha256: createHash("sha256")
+          .update("synthetic-user")
+          .digest("hex"),
+        workspaceId: "synthetic-workspace",
+        backendOrigin: "https://fixture.invalid",
+        planType,
+      },
+      startupInputs: {
+        sourceCommit: launch.buildSourceCommit,
+        stableAdministratorInputs: true,
+        independentConfigServer: "absent",
+      },
+    },
+  });
+  return {
+    ...f,
+    async rpcTrace() {
+      return (await readFile(trace, "utf8")).trim().split("\n").map(JSON.parse);
+    },
+  };
+}
+
+test("original v5 fork persists two completed receipts and joins both owned processes", async (t) => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { stat } = await import("node:fs/promises");
+  const f = await restrictedFork(t, "pro");
+  if (!f) return;
+  await f.declare();
+  const e = await f.enroll();
+  for (const source of ["one", "two"]) {
+    const d = await f.dispatch(e.enrollmentId, source, "synthetic " + source);
+    const s = await terminal(f, d.dispatchId);
+    assert.equal(s.state, "completed", JSON.stringify(s));
+  }
+  const stopped = await f.service.control("managedStop", {
+    enrollmentId: e.enrollmentId,
+    reason: "disabled",
+  });
+  assert.equal(stopped.state, "stopped");
+  assert.equal(f.challenges.length, 1);
+  const rpc = await f.rpcTrace();
+  assert.equal(rpc.filter((r) => r.method === "thread/start").length, 1);
+  assert.equal(rpc.filter((r) => r.method === "turn/start").length, 2);
+  await assert.rejects(stat(rpc[0].home), { code: "ENOENT" });
+  const db = new DatabaseSync(join(f.base, "source.sqlite"), {
+    readOnly: true,
+  });
+  try {
+    assert.deepEqual(
+      db
+        .prepare("SELECT capability_version FROM owned_sessions")
+        .all()
+        .map((r) => r.capability_version),
+      ["codex-0.170.0-context-v1"],
+    );
+    const receipts = db.prepare(`
+      SELECT d.source_key, t.provider_turn FROM managed_dispatches d
+      JOIN managed_turns t ON t.task = d.task AND t.session = d.session
+      JOIN managed_receipts r ON r.session = t.session AND r.turn_id = t.id AND r.receipt = t.terminal_receipt
+      JOIN managed_outbox o ON o.turn_id = t.id AND o.conversation = t.conversation
+      WHERE t.status = 'completed' AND o.status = 'pending' ORDER BY o.seq
+    `).all();
+    assert.deepEqual(receipts.map(r => [r.source_key, r.provider_turn]), [["one", "turn-1"], ["two", "turn-2"]]);
+    assert.deepEqual(
+      db
+        .prepare(
+          "SELECT role FROM managed_processes WHERE exit_receipt IS NOT NULL ORDER BY role",
+        )
+        .all()
+        .map((r) => r.role),
+      ["app-server", "probe"],
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test("original fork refuses a changed subscription before thread or turn", async (t) => {
+  const f = await restrictedFork(t, "plus");
+  if (!f) return;
+  await f.declare();
+  const e = await f.enroll();
+  const d = await f.dispatch(e.enrollmentId, "one", "synthetic");
+  assert.equal((await terminal(f, d.dispatchId)).state, "blocked");
+  const rpc = await f.rpcTrace();
+  assert.equal(f.challenges.length, 1);
+  assert.equal(rpc.filter((r) => r.method === "account/read").length, 1);
+  assert.equal(
+    rpc.some((r) => ["thread/start", "turn/start"].includes(r.method)),
+    false,
+  );
+});

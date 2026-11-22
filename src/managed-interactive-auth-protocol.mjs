@@ -3,6 +3,7 @@ import {
   pilotShape,
   copyPilotData,
   createManagedPilotProfiles,
+  createManagedCodexRestricted170PilotProfiles,
 } from "./managed-pilot-profile.mjs";
 import {
   validControlId,
@@ -13,6 +14,7 @@ import {
   snapshotManagedInteractiveAccountPredicate,
   snapshotManagedInteractiveStartupInputs,
 } from "./managed-interactive-auth-source.mjs";
+import { CODEX_RESTRICTED_170_LAUNCH as restrictedLaunch } from "./codex-restricted-app-server-profile.mjs";
 export const INTERACTIVE_AUTH_CHANNEL = "managed-interactive-auth-v1";
 const head = [
   "channel",
@@ -86,20 +88,27 @@ function decodeAuthFrame(input) {
       binding: d.binding,
       reason: "attach",
     });
-    const p = createManagedPilotProfiles({ records: [d.profile] }).get(
-        d.profile.profileId,
-      ),
+    const restricted = d.profile.authMethodId === restrictedLaunch.authMethodId;
+    const profiles = restricted
+      ? createManagedCodexRestricted170PilotProfiles
+      : createManagedPilotProfiles;
+    const p = profiles({ records: [d.profile] }).get(d.profile.profileId),
       b = d.binding;
     if (
       p.profileId !== b.profileId ||
       p.revision !== b.profileRevision ||
       p.contractVersion !== b.contractVersion ||
       p.costApprovalId !== b.costApprovalId ||
-      p.authMethodId !== "codex-device-code-ephemeral-v1"
+      (!restricted && p.authMethodId !== "codex-device-code-ephemeral-v1")
     )
       throw controlError("policy_unavailable");
-    snapshotManagedInteractiveStartupInputs(d.startupInputs);
-    snapshotManagedInteractiveAccountPredicate(d.accountPredicate);
+    const launch = restricted ? restrictedLaunch : undefined;
+    snapshotManagedInteractiveStartupInputs(d.startupInputs, launch);
+    snapshotManagedInteractiveAccountPredicate(d.accountPredicate, launch);
+    return Object.freeze({
+      ...v,
+      declaration: Object.freeze({ ...d, profile: p }),
+    });
   }
   if (v.action === "declared" && typeof v.ok !== "boolean")
     throw controlError("policy_unavailable");

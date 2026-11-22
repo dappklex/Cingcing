@@ -2,15 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import childProcess from "node:child_process";
 import { createHash } from "node:crypto";
-import { EventEmitter } from "node:events";
 import { stat } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
-import { PassThrough, Writable } from "node:stream";
-import { contextToolDefinitions } from "../src/context-tools.mjs";
 import { interactiveSourceFixture } from "./helpers/managed-interactive-auth-fixture.mjs";
 import { profileRecord } from "./helpers/managed-pilot-fixture.mjs";
-import { clock, completed, login } from "./fixtures/codex-device-auth.mjs";
+import { fakeRestrictedStdio } from "./helpers/restricted-auth-stdio.mjs";
+import { clock } from "./fixtures/codex-device-auth.mjs";
 import {
   CODEX_RESTRICTED_170_LAUNCH,
   assertCodexRestricted170Version,
@@ -314,7 +312,7 @@ test("measured restricted launcher uses standalone argv and the owned controller
     const probe = argv.length === 1;
     assert.deepEqual(argv, probe ? launch.probeArgv : launch.argv);
     launches.push({ probe, ...options });
-    return fakeRestrictedStdio(probe, options, requests);
+    return fakeRestrictedStdio(probe, options, requests, endpoint);
   });
   syncBuiltinESMExports();
   t.after(() => {
@@ -360,166 +358,70 @@ test("measured restricted launcher uses standalone argv and the owned controller
   await assert.rejects(stat(launches[1].env.HOME), { code: "ENOENT" });
 });
 
-function fakeRestrictedStdio(probe, { cwd, env }, requests) {
-  const child = new EventEmitter();
-  child.stdout = new PassThrough();
-  child.stderr = new PassThrough();
-  let closed = false,
-    turns = 0;
-  const close = () => {
-    if (closed) return;
-    closed = true;
-    child.stdout.end();
-    child.stderr.end();
-    child.emit("close", 0, null);
-  };
-  child.kill = () => {
-    setImmediate(close);
-    return true;
-  };
-  if (probe) {
-    setImmediate(() => {
-      child.stdout.write(launch.versionLine + "\n");
-      close();
-    });
-    return child;
-  }
-  const send = (frame) => child.stdout.write(JSON.stringify(frame) + "\n");
-  const common = { cwd, model: launch.modelId, modelProvider: "openai" };
-  const home = env.CODEX_HOME;
-  const receipts = {
-    initialize: {
-      userAgent: "fake",
-      codexHome: home,
-      platformFamily: "unix",
-      platformOs: "macos",
-    },
-    "config/read": {
-      origins: {},
-      config: {
-        cli_auth_credentials_store: "ephemeral",
-        forced_login_method: "chatgpt",
-        model_provider: "openai",
-        agents: { enabled: false },
-        web_search: "disabled",
-        features: Object.fromEntries(
-          launch.disabledFeatures.map((key) => [key, false]),
-        ),
-        sqlite_home: join(home, "sqlite"),
-        log_dir: join(home, "logs"),
-        mcp_servers: {
-          cingcing_context: {
-            url: endpoint,
-            bearer_token_env_var: "CINGCING_CONTEXT_CAP_TOKEN",
-            enabled_tools: ["conversation_read", "message_get"],
-          },
-        },
-        shell_environment_policy: { inherit: "none" },
-        projects: { [cwd]: { trust_level: "untrusted" } },
-      },
-    },
-    "configRequirements/read": {
-      requirements: {
-        cliAuthCredentialsStore: null,
-        allowedLoginMethods: ["chatgpt"],
-      },
-    },
-    "account/login/start": login(),
-    "account/read": {
-      requiresOpenaiAuth: true,
-      userId: "synthetic-user",
-      account: {
-        type: "chatgpt",
-        email: "fixture@example.invalid",
-        workspaceName: null,
-        planType: "pro",
-      },
-      workspaceRouting: {
-        chatgptAccountId: witness.workspaceId,
-        backendOrigin: witness.backendOrigin,
-        accountRoutingOverride: "NO_CONSTRAINT",
-      },
-    },
-    "mcpServerStatus/list": {
-      nextCursor: null,
-      data: [
-        {
-          name: "cingcing_context",
-          runtimeStatus: "connected",
-          authStatus: "bearerToken",
-          httpOrigin: new URL(endpoint).origin,
-          pluginId: null,
-          toolsError: null,
-          serverInfo: { name: "cingcing-context" },
-          serverCapabilities: { tools: {} },
-          resources: [],
-          resourceTemplates: [],
-          tools: Object.fromEntries(
-            contextToolDefinitions.map((tool) => [tool.name, tool]),
-          ),
-        },
-      ],
-    },
-    "thread/start": {
-      ...common,
-      approvalPolicy: "never",
-      sandbox: { type: "readOnly", networkAccess: false },
-      thread: {
-        ...common,
-        id: "thread",
-        cliVersion: launch.providerVersion,
-        ephemeral: true,
-        turns: [],
-        forkedFromId: null,
-        parentThreadId: null,
-      },
-    },
-  };
-  child.stdin = new Writable({
-    write(chunk, _encoding, done) {
-      const { id, method, params } = JSON.parse(chunk);
-      requests.push(method);
-      setImmediate(() => {
-        if (id === undefined || closed) return;
-        if (method === "turn/start") {
-          const turn = {
-            id: `turn-${++turns}`,
-            status: "inProgress",
-            items: [],
-            itemsView: "full",
-            error: null,
-          };
-          send({ id, result: { turn } });
-          send({
-            method: "turn/started",
-            params: { threadId: "thread", turn },
-          });
-          const item = {
-            type: "agentMessage",
-            id: `answer-${turn.id}`,
-            phase: "final_answer",
-            text: "fixture",
-          };
-          send({
-            method: "turn/completed",
-            params: {
-              threadId: "thread",
-              turn: { ...turn, status: "completed", items: [item] },
-            },
-          });
-          return;
-        }
-        assert.ok(Object.hasOwn(receipts, method), method);
-        if (method === "account/login/start")
-          assert.deepEqual(params, { type: "chatgptDeviceCode" });
-        if (method === "account/read")
-          assert.deepEqual(params, { refreshToken: false });
-        send({ id, result: receipts[method] });
-        if (method === "account/login/start")
-          setImmediate(() => send(completed()));
-      });
-      done();
+test("original fork declares the measured v5 profile and matches the original account, route and tier", async (t) => {
+  const {
+    createManagedInteractiveAuthSource,
+    claimManagedInteractiveAuthSource,
+  } = await import("../src/managed-interactive-auth-source.mjs");
+  const { claimContextInteractiveAuthService } = await import(
+    "../src/context-process.mjs"
+  );
+  const profiles = restrictedProfiles();
+  const f = await interactiveSourceFixture(t, { profiles, realWorker: true });
+  const expected = { ...witness, planType: "pro" };
+  let challenges = 0;
+  const source = createManagedInteractiveAuthSource({
+    ...f.options,
+    startupInputs: restrictedOptions(f, profiles).startupInputs,
+    accountPredicate: expected,
+    onChallenge() {
+      challenges++;
     },
   });
-  return child;
-}
+  expected.workspaceId = "changed-after-capture";
+  const port = claimManagedInteractiveAuthSource({
+    source,
+    service: f.service,
+  });
+  f.sources.add(port);
+  const observed = {
+    requiresOpenaiAuth: true,
+    userId: "synthetic-user",
+    account: {
+      type: "chatgpt",
+      email: null,
+      workspaceName: null,
+      planType: "pro",
+    },
+    workspaceRouting: {
+      chatgptAccountId: witness.workspaceId,
+      backendOrigin: witness.backendOrigin,
+      accountRoutingOverride: "NO_CONSTRAINT",
+    },
+  };
+  port.assertAccount(observed);
+  for (const change of [
+    { userId: "another-user" },
+    { account: { ...observed.account, planType: "free" } },
+    {
+      workspaceRouting: {
+        ...observed.workspaceRouting,
+        chatgptAccountId: "other",
+      },
+    },
+    {
+      workspaceRouting: {
+        ...observed.workspaceRouting,
+        backendOrigin: "https://other.invalid",
+      },
+    },
+  ])
+    assert.throws(() => port.assertAccount({ ...observed, ...change }));
+  const fork = claimContextInteractiveAuthService(f.service);
+  await assert.rejects(fork.declare({ ...source }));
+  await fork.declare(source);
+  assert.throws(() =>
+    createCodexRestricted170Session(restrictedOptions(f, profiles)),
+  );
+  assert.equal(challenges, 0);
+});
