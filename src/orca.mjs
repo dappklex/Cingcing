@@ -150,7 +150,7 @@ export class OrcaAdapter {
           : text;
     return this.send(project, native);
   }
-  async send(project, text) {
+  async send(project, text, handoff) {
     try {
       const terminals = await this.terminals(project);
       const terminal = terminals.find(
@@ -159,6 +159,18 @@ export class OrcaAdapter {
           t.worktreeId === project.worktreeId &&
           t.agentIdentity === project.harness,
       );
+      if (
+        handoff &&
+        (!terminal ||
+          terminal.connected !== true ||
+          terminal.writable !== true ||
+          terminal.orphaned === true ||
+          terminal.executionHostId !== "local" ||
+          terminal.worktreePath !== project.workspacePath ||
+          terminal.incarnationId !== handoff.incarnationId ||
+          terminal.ptyId !== handoff.ptyId)
+      )
+        return { status: "blocked", errorCode: "owner_handoff_revoked" };
       if (!terminal)
         return {
           status: "blocked",
@@ -187,6 +199,11 @@ export class OrcaAdapter {
       return { status: "blocked", error: "无法确认负责人会话，未发送。" };
     }
     try {
+      try {
+        handoff?.check();
+      } catch {
+        return { status: "blocked", errorCode: "owner_handoff_revoked" };
+      }
       const result = await this.call(
         [
           "terminal",
@@ -210,6 +227,26 @@ export class OrcaAdapter {
           "turn_started",
       );
       const accepted = receipt.accepted ?? prompt.accepted;
+      if (handoff) {
+        const acknowledged = stages.some(
+          (s) =>
+            (typeof s === "string" ? s : (s.stage ?? s.kind)) ===
+            "input_accepted",
+        );
+        if (
+          typeof prompt.requestId !== "string" ||
+          !prompt.requestId.trim() ||
+          accepted !== true ||
+          (!started && !acknowledged)
+        ) {
+          return {
+            status: "uncertain",
+            ...(typeof prompt.requestId === "string"
+              ? { requestId: prompt.requestId }
+              : {}),
+          };
+        }
+      }
       return {
         status: started
           ? "turn_started"
