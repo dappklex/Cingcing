@@ -729,7 +729,7 @@ export class NativeSessionAdapter {
     );
   }
 
-  async locate(project, anchor) {
+  async locate(project, anchor, { exclusive = false } = {}) {
     if (
       !sameSessionAnchor(anchor, anchor) ||
       ["worktreeId", "workspacePath", "harness"].some(
@@ -756,6 +756,13 @@ export class NativeSessionAdapter {
         response.result.tabs.some((t) => t.terminal === project.terminalHandle)
       )
         return null;
+      if (
+        exclusive &&
+        response.result.tabs.some(
+          (t) => t.type === "agent-session" && t.agent === project.harness,
+        )
+      )
+        return null;
       const matches = [];
       for (const tab of response.result.tabs) {
         if (tab.type !== "terminal" || !string(tab.terminal)) continue;
@@ -763,7 +770,7 @@ export class NativeSessionAdapter {
           const candidate = { ...project, terminalHandle: tab.terminal };
           const source = binding(response, candidate);
           if (sameSessionAnchor(sessionAnchor(candidate, source), anchor))
-            matches.push({ terminalHandle: tab.terminal, source });
+            matches.push({ terminalHandle: tab.terminal, source, tab });
         } catch {
           /* Unverified candidates are never routing evidence. */
         }
@@ -773,9 +780,23 @@ export class NativeSessionAdapter {
     const before = inspect(await call("session.tabs.list", target));
     if (!before) return null;
     const after = inspect(await call("session.tabs.list", target));
-    if (!after || before.source.identity !== after.source.identity) return null;
+    if (
+      !after ||
+      before.source.identity !== after.source.identity ||
+      (exclusive &&
+        before.source.status.paneKey !== after.source.status.paneKey)
+    )
+      return null;
     return {
       terminalHandle: after.terminalHandle,
+      ...(exclusive
+        ? {
+            incarnationId: after.tab.incarnationId,
+            ptyId: after.tab.ptyId,
+            paneKey: after.source.status.paneKey,
+            runtimeId: after.source.runtimeId,
+          }
+        : {}),
       sessionAnchor: { ...anchor },
     };
   }

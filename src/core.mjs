@@ -1,3 +1,4 @@
+import { validateOwnerHandoffs } from "./owner-terminal-handoff-state.mjs";
 import { mkdir, readFile, open, rename, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, normalize } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -759,6 +760,7 @@ function validate(state, before) {
     "events",
   ])
     if (!Array.isArray(state[key])) throw new TypeError(`Invalid ${key}`);
+  validateOwnerHandoffs(state, before);
   const ids = new Set();
   for (const p of state.projects) {
     createProject(p);

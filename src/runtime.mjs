@@ -1,4 +1,14 @@
-import { ownerPilotApprovalId, ownerPilotCommand, ownerPilotClaimsSource } from "./managed-owner-pilot-contract.mjs";
+import { protectedOwnerDelivery } from "./owner-terminal-handoff-state.mjs";
+import {
+  stampOwnerDelivery,
+  ownerArrivalEpoch,
+  ownerHandoffPermit,
+} from "./owner-terminal-handoff.mjs";
+import {
+  ownerPilotApprovalId,
+  ownerPilotCommand,
+  ownerPilotClaimsSource,
+} from "./managed-owner-pilot-contract.mjs";
 import {
   componentHealth,
   connectionLabel,
@@ -394,7 +404,8 @@ export class Runtime {
           (item.documentResume && item.status === "queued")
         )
           item.status = "uncertain";
-      for (const wake of s.deliveries) this.#recordReportFault(s, wake);
+      for (const wake of s.deliveries)
+        if (!protectedOwnerDelivery(s, wake)) this.#recordReportFault(s, wake);
       for (const p of s.projects) {
         p.connectionStatus = "offline";
         const bootstrap = s.deliveries
@@ -1401,7 +1412,7 @@ export class Runtime {
     signal?.throwIfAborted();
     check?.();
     const p = this.project(id);
-    if (p.status !== "active") return;
+    if (p.status !== "active" || p.ownerTerminalHandoff) return;
     const prior = this.store
       .snapshot()
       .deliveries.filter((d) => d.projectId === id && d.kind === "bootstrap");
@@ -1483,6 +1494,12 @@ export class Runtime {
     return this.serial(async () => {
       check?.();
       let p = this.project(id);
+      if (
+        p.ownerTerminalHandoff &&
+        !this.selectedTarget(p, event.chatId) &&
+        ["/clear", "/new"].includes(text)
+      )
+        return false;
       const key = `${id}:message:${event.messageId || event.eventId}`;
       if (
         !incomingAuthorized(p, event) ||
@@ -1975,6 +1992,10 @@ export class Runtime {
     )
       return { status: "ignored" };
     const p = this.project(id);
+    const arrival = {
+      phase: p.ownerTerminalHandoff?.phase,
+      epoch: ownerArrivalEpoch(this, p),
+    };
     if (!incomingAuthorized(p, event)) return { status: "ignored" };
     if (
       Object.keys(event).some(
@@ -2082,6 +2103,7 @@ export class Runtime {
                   delivery.text,
                 )
               : this.deliveryPrompt(delivery);
+          stampOwnerDelivery(this, project, delivery, arrival);
           s.deliveries.push(delivery);
           return true;
         });
@@ -2990,6 +3012,7 @@ export class Runtime {
       : null;
   }
   async recoverNativeBinding(p) {
+    if (!p.targetId && p.ownerTerminalHandoff) return false;
     const anchor = this.sessionProof(p);
     if (!anchor || typeof this.native?.locate !== "function") return false;
     let found;
@@ -3012,6 +3035,7 @@ export class Runtime {
         this.closed ||
         !current ||
         current.status !== "active" ||
+        (!p.targetId && current.ownerTerminalHandoff) ||
         this.nativeBinding(current) !== this.nativeBinding(p) ||
         !sameSessionAnchor(this.sessionProof(current), anchor)
       )
@@ -3104,6 +3128,7 @@ export class Runtime {
     )
       return [];
     return state.deliveries.filter((d) => {
+      if (protectedOwnerDelivery(state, d)) return false;
       const chatType = this.nativeAlertChatType(state, d);
       return (
         d.projectId === p.id &&
@@ -3246,6 +3271,8 @@ export class Runtime {
             .map((t) => this.targetProject(p, t)),
         ])
         .map(async (p) => {
+          if (!p.targetId && p.ownerTerminalHandoff?.phase === "prepared")
+            return;
           const sequence =
             (this.nativeReads.get(p.id + ":" + (p.targetId ?? "owner")) ?? 0) +
             1;
@@ -3261,6 +3288,11 @@ export class Runtime {
           if (this.closed) return;
           await this.serial(async () => {
             const current = this.currentNative(p);
+            if (
+              !p.targetId &&
+              current?.ownerTerminalHandoff?.phase === "prepared"
+            )
+              return;
             if (
               !current ||
               current.status !== "active" ||
@@ -3541,6 +3573,8 @@ export class Runtime {
     );
   }
   async nativeCard(id, event, recorded, { check } = {}) {
+    if (!recorded.native?.targetId && this.project(id).ownerTerminalHandoff)
+      return { status: "unavailable" };
     check?.();
     const base = this.project(id);
     if (!this.cardAuthorized(base, event, recorded))
@@ -3590,6 +3624,7 @@ export class Runtime {
         !current ||
         current.status !== "active" ||
         this.nativeBinding(current) !== this.nativeBinding(p) ||
+        (!p.targetId && current.ownerTerminalHandoff) ||
         recorded.native.binding !== this.nativeBinding(current)
       )
         return { status: "superseded" };
@@ -3924,6 +3959,18 @@ export class Runtime {
       )) {
       if (this.closed || signal?.aborted) return;
       check?.();
+      const p = this.project(delivery.projectId);
+      const lease = p.ownerTerminalHandoff
+        ? ownerHandoffPermit(this, delivery)
+        : undefined;
+      if (lease === null) continue;
+      if (lease) {
+        try {
+          await lease.verify();
+        } catch {
+          continue;
+        }
+      }
       // Native answers are one-shot submissions validated against the original
       // source, never generic retry work (including records from old versions).
       if (["native-answer", "command"].includes(delivery.kind)) {
@@ -3938,9 +3985,9 @@ export class Runtime {
         );
         continue;
       }
-      const p = this.project(delivery.projectId);
       if (managedLegacyBlocked(this, p.id, delivery.source)) continue;
       const legacyCheck = () => {
+        lease?.check();
         check?.();
         assertLegacyRuntime(this, p.id, delivery.source);
       };
@@ -4119,6 +4166,36 @@ export class Runtime {
           return this.orca.send(
             this.targetProject(p, delivery.target),
             delivery.text,
+            ...(lease
+              ? [
+                  {
+                    check: () => {
+                      legacyCheck();
+                      const row = this.store
+                        .snapshot()
+                        .deliveries.find(
+                          (d) => d.projectId === p.id && d.id === delivery.id,
+                        );
+                      if (
+                        !row ||
+                        row.status !== "sending" ||
+                        row.ownerTerminalWriterEpoch !== lease.epoch ||
+                        !this.sameTarget(row.target, p) ||
+                        !sameSessionAnchor(
+                          row.sessionAnchor,
+                          delivery.sessionAnchor,
+                        ) ||
+                        row.text !== delivery.text ||
+                        !isDeepStrictEqual(row.source, delivery.source)
+                      )
+                        throw new Error("负责人投递已变化。");
+                      lease.check();
+                    },
+                    ptyId: lease.ptyId,
+                    incarnationId: lease.incarnationId,
+                  },
+                ]
+              : []),
           );
         });
       } catch {
@@ -4644,6 +4721,7 @@ export class Runtime {
       const now = this.clock();
       const snapshot = this.store.snapshot();
       for (const candidate of nextFollowUps(snapshot, now)) {
+        if (candidate.ownerTerminalHandoff) continue;
         if (managedLegacyBlocked(this, candidate.id, undefined)) continue;
         const plan = followUpPlan(snapshot, candidate, now);
         if (!plan || (!plan.checkDue && !plan.wake)) continue;
@@ -4739,19 +4817,25 @@ export class Runtime {
     }
   }
   async rebind(id, terminalHandle) {
+    if (this.project(id).ownerTerminalHandoff)
+      throw new Error("负责人交接已登记。");
     if (!ownedRuntimes.has(this))
       return this.serial(() => this.rebindNow(id, terminalHandle));
     retireForRebind(this, id, terminalHandle);
     return this.serial(() => this.#rebindNow(id, terminalHandle));
   }
   async rebindNow(id, terminalHandle) {
+    if (this.project(id).ownerTerminalHandoff)
+      throw new Error("负责人交接已登记。");
     retireForRebind(this, id, terminalHandle);
     return this.#rebindNow(id, terminalHandle);
   }
   async #rebindNow(id, terminalHandle) {
     nonempty(terminalHandle, "会话");
+
     await this.change((s) => {
       const p = s.projects.find((p) => p.id === id);
+      if (p.ownerTerminalHandoff) throw new Error("负责人交接已登记。");
       p.terminalHandle = terminalHandle;
       p.bindingRevision = (p.bindingRevision ?? 0) + 1;
       if (p.nativeSessions) delete p.nativeSessions.owner;
