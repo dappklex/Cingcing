@@ -444,10 +444,14 @@ test("Feishu text egress fences late token completion and preserves already-ente
           { messageId: "synthetic" },
         );
       if (["deadline", "entered", "concurrent"].includes(scenario)) {
+        // Drive the outer timer first. A receipt that wins the original
+        // race after HTTP entry still belongs to that attempt.
         t.mock.timers.tick(20000);
         await flush;
       }
       if (scenario === "rebind") {
+        // Simulate a committed change during the send, not a rebind waiting
+        // behind it in Runtime.serial.
         await f.store.transact((s) => {
           s.projects[0].bindingRevision =
             (s.projects[0].bindingRevision ?? 0) + 1;
@@ -487,6 +491,93 @@ test("Feishu text egress fences late token completion and preserves already-ente
             : undefined,
       );
       assert.equal(tokenSignal?.aborted, scenario !== "normal");
+    });
+  }
+});
+
+test("onboarding invitation rechecks the original proof after waiting for its token", async (t) => {
+  for (const change of [
+    "none",
+    "expiry",
+    "cancel",
+    "revision",
+    "url",
+    "clock_close",
+  ]) {
+    await t.test(change, async (t) => {
+      const f = await fixture(t, { git: false });
+      const entered = Promise.withResolvers();
+      const token = Promise.withResolvers();
+      let posts = 0;
+      const http = {
+        post() {
+          entered.resolve();
+          return token.promise;
+        },
+        request() {
+          posts++;
+          return Promise.resolve({
+            code: 0,
+            data: { message_id: "synthetic" },
+          });
+        },
+      };
+      const connection = new FeishuConnection({
+        appId: `invitation_recheck_${change}`,
+        appSecret: "synthetic",
+        sdk: { ...feishuSdk, defaultHttpInstance: http },
+      });
+      f.runtime.connections.set("p1", connection);
+      await f.store.transact((s) => {
+        const p = s.projects[0];
+        (s.onboardings ??= []).push({
+          id: "test-invite",
+          name: "synthetic",
+          sourceProjectId: p.id,
+          sourceAppId: p.appId,
+          sourceOwnerId: p.ownerId,
+          status: "authorizing",
+          registrationStatus: "not_started",
+          authorizationRevision: 1,
+          url: "https://open.feishu.cn/synthetic",
+          authorizationExpiresAt: f.runtime.clock() + 1000,
+        });
+      });
+      const sending = f.runtime.sendOnboardingInvitation("test-invite", 1);
+      await entered.promise;
+      if (change === "expiry") f.advance(1100);
+      if (change === "cancel")
+        await f.store.transact((s) => {
+          s.onboardings[0].cancelRequested = true;
+        });
+      if (change === "revision")
+        await f.store.transact((s) => {
+          s.onboardings[0].authorizationRevision = 2;
+        });
+      if (change === "url")
+        await f.store.transact((s) => {
+          s.onboardings[0].url += "-replacement";
+        });
+      if (change === "clock_close") {
+        const clock = f.runtime.clock;
+        f.runtime.clock = () => {
+          f.runtime.clock = clock;
+          void connection.close();
+          return clock();
+        };
+      }
+      token.resolve({
+        code: 0,
+        tenant_access_token: "synthetic",
+        expire: 7200,
+      });
+      const result = await sending;
+      assert.equal(posts, change === "none" ? 1 : 0);
+      assert.equal(result.status, change === "none" ? "sent" : "uncertain");
+      assert.equal(
+        result.externalId,
+        change === "none" ? "synthetic" : undefined,
+      );
     });
   }
 });

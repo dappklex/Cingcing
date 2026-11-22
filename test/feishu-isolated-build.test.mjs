@@ -160,6 +160,7 @@ test(
     const text = workerBytes.toString("utf8");
     for (const module of [
       "src/feishu-ws-worker.mjs",
+      "src/feishu-ws-control.mjs",
       "src/feishu-inbound.mjs",
       "node_modules/@larksuiteoapi/node-sdk/",
     ])
