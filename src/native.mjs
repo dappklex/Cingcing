@@ -83,6 +83,25 @@ async function installedCall({ runtimeClientPath, orcaCommand }) {
   return client.call.bind(client);
 }
 
+// Internal metadata reader for an explicitly selected structured owner. This
+// reuses the pinned native transport loader and exposes only read operations.
+export function createOwnerChatReadPort() {
+  let loading;
+  return async (method, params) => {
+    if (
+      ![
+        "terminal.show",
+        "session.tabs.list",
+        "agent.show",
+        "agentSession.history",
+      ].includes(method)
+    )
+      throw unavailable("unsupported owner chat inspection");
+    const call = await (loading ??= installedCall({}));
+    return call(method, params);
+  };
+}
+
 function binding(response, project) {
   const result = response.result;
   if (
