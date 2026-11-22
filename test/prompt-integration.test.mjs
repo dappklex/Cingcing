@@ -818,6 +818,12 @@ test("owner pilot preflight evaluates only original private Core decision receip
     runtime: f.live.runtime, store: f.live.store, service: f.service,
     request, ...patch,
   });
+  const panel = (input = { projectId: project.id }) =>
+    f.handlers.get("inspect-owner-pilot")(input);
+  assert.deepEqual(await panel(), { status: "refused", reason: "decision_missing" });
+  assert.deepEqual(await panel({ projectId: project.id, approvedRecords: [] }), {
+    status: "refused", reason: "invalid_request",
+  });
   assert.deepEqual(inspect(), { status: "refused", reason: "decision_missing" });
   const now = Date.now();
   await f.claimed.transact((state) => {
@@ -849,6 +855,10 @@ test("owner pilot preflight evaluates only original private Core decision receip
         source: { eventId, messageId, chatId: privateChatId, actorId: project.ownerId, value },
       });
     }
+  });
+  assert.deepEqual(await panel(), {
+    status: "matched", liveEligibility: "unqualified", coreFresh: false,
+    unverified: ["account_identity", "workspace_identity", "real_round_budget"],
   });
   const original = f.claimed.snapshot();
   const assertReadOnly = async (run) => {

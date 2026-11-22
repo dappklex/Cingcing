@@ -83,16 +83,16 @@ function canonicalAudience(binding, id, event) {
     (event.chatType ?? "p2p") === binding.sourceAudience.chatType
   );
 }
-function coreFresh(state, binding) {
-  const project = state.projects.find((p) => p.id === binding.scope.projectId);
+export function isManagedRuntimeCoreFresh(state, projectId, chatId) {
+  const project = state.projects.find((p) => p.id === projectId);
   if (!project || (project.history?.length ?? 0) > 0) return false;
   // Missing/ambiguous source attribution in this project is never emptiness.
   const relevant = (row) =>
     !row?.projectId ||
-    (row.projectId === binding.scope.projectId &&
+    (row.projectId === projectId &&
       (!row.source?.chatId ||
         !["p2p", "group"].includes(row.source.chatType) ||
-        row.source.chatId === binding.sourceAudience.externalChatId));
+        row.source.chatId === chatId));
   if (project.history !== undefined && !Array.isArray(project.history))
     return false;
   if (
@@ -103,7 +103,7 @@ function coreFresh(state, binding) {
     return false;
   for (const event of state.events ?? []) {
     if (!event?.projectId) return false;
-    if (event.projectId !== binding.scope.projectId) continue;
+    if (event.projectId !== projectId) continue;
     const linked = (state.messages ?? []).find(
       (m) =>
         m.projectId === event.projectId &&
@@ -207,7 +207,8 @@ export function createManagedRuntimeRoute(options) {
     if (fresh) {
       if (performance.now() >= expires) fail("activation_unconfirmed");
       barrier.assertNoLegacyWork();
-      if (!coreFresh(host.snapshot(), binding)) fail("activation_nonfresh");
+      if (!isManagedRuntimeCoreFresh(host.snapshot(), binding.scope.projectId,
+        binding.sourceAudience.externalChatId)) fail("activation_nonfresh");
     }
   }
   async function write(fn) {
