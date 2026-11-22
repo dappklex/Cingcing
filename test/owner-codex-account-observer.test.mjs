@@ -1,0 +1,93 @@
+import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import test from "node:test";
+
+const loader = () => import("../src/owner-codex-account-observer.mjs").catch((error) => {
+  if (error.code === "ERR_MODULE_NOT_FOUND" &&
+      error.url?.endsWith("/owner-codex-account-observer.mjs")) return {};
+  throw error;
+});
+const threadId = "00000000-0000-4000-8000-000000000003";
+const witness = {
+  userIdSha256: "1".repeat(64),
+  planType: "plus",
+  workspaceId: "fixture-workspace",
+  backendOrigin: "https://chatgpt.com",
+};
+
+async function fixture(t) {
+  const { observeOwnerCodexAccount } = await loader();
+  assert.equal(typeof observeOwnerCodexAccount, "function");
+  let current = true, identity = "2".repeat(64), checks = 0, onRead = () => {};
+  const calls = [];
+  const input = {
+    threadId, workspacePath: "/fixture/project",
+    assertBindingCurrent() {
+      checks++;
+      if (!current) throw Error("private binding detail");
+    },
+  };
+  t.mock.method(childProcess, "execFileSync", (_exe, args) => {
+    calls.push(args[1]);
+    assert.deepEqual(args.slice(2, 4), [threadId, input.workspacePath]);
+    return JSON.stringify({ identity });
+  });
+  t.mock.method(childProcess, "execFile", (_exe, args, options, callback) => {
+    calls.push(args[1]);
+    assert.equal(options.shell, false);
+    const result = { identity, witness };
+    queueMicrotask(() => {
+      onRead(result);
+      callback(null, JSON.stringify(result));
+    });
+  });
+  return {
+    async observe() { return observeOwnerCodexAccount(input); },
+    invalidate() { current = false; },
+    replace() { identity = "3".repeat(64); },
+    mutate(fn) { onRead = fn; },
+    checks: () => checks,
+    calls,
+  };
+}
+
+test("owner witness is consumed once with the original binding and process", async (t) => {
+  const f = await fixture(t);
+  const result = await f.observe();
+  assert.deepEqual(f.calls, ["inspect", "observe", "inspect"]);
+  assert.deepEqual(Object.keys(result), ["consume"]);
+  assert.deepEqual(result.consume(), witness);
+  assert.equal(f.checks(), 3);
+  assert.throws(() => result.consume(), { code: "OWNER_ACCOUNT_WITNESS_SPENT" });
+});
+
+test("owner witness refuses a binding retired while observing", async (t) => {
+  const f = await fixture(t);
+  f.mutate(() => f.invalidate());
+  await assert.rejects(f.observe(), { code: "OWNER_ACCOUNT_BINDING_CHANGED" });
+});
+
+test("owner witness refuses a replaced process at consumption", async (t) => {
+  const f = await fixture(t);
+  const result = await f.observe();
+  f.replace();
+  assert.throws(() => result.consume(), { code: "OWNER_ACCOUNT_PROCESS_CHANGED" });
+  assert.throws(() => result.consume(), { code: "OWNER_ACCOUNT_WITNESS_SPENT" });
+});
+
+test("owner witness refuses a missing plan and a foreign process in the response", async (t) => {
+  const f = await fixture(t);
+  f.mutate((result) => { const { planType: _, ...withoutPlan } = witness; result.witness = withoutPlan; });
+  await assert.rejects(f.observe(), { code: "OWNER_ACCOUNT_OBSERVATION_INVALID" });
+  f.mutate((result) => { result.identity = "4".repeat(64); });
+  await assert.rejects(f.observe(), { code: "OWNER_ACCOUNT_PROCESS_CHANGED" });
+});
+
+test("owner witness is discarded at expiry", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = await fixture(t);
+  const result = await f.observe();
+  t.mock.timers.tick(30_000);
+  assert.throws(() => result.consume(), { code: "OWNER_ACCOUNT_WITNESS_SPENT" });
+  assert.deepEqual(f.calls, ["inspect", "observe", "inspect"]);
+});

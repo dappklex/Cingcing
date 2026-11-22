@@ -1,0 +1,5825 @@
+import { protectedOwnerDelivery } from "./owner-terminal-handoff-state.mjs";
+import {
+  stampOwnerDelivery,
+  ownerArrivalEpoch,
+  ownerHandoffPermit,
+} from "./owner-terminal-handoff.mjs";
+import {
+  ownerPilotApprovalId,
+  ownerPilotCommand,
+  ownerPilotClaimsSource,
+} from "./managed-owner-pilot-contract.mjs";
+import {
+  componentHealth,
+  connectionLabel,
+  healthFault,
+  healthTime,
+} from "./component-health.mjs";
+import { randomUUID, randomBytes, createHash } from "node:crypto";
+import { readAttachment } from "./attachments.mjs";
+import { createFeishuEgressDiagnostic } from "./feishu-egress-diagnostics.mjs";
+import {
+  isCanonicalFeishuInbound,
+  sanitizeIngressDiagnostics,
+} from "./feishu-inbound.mjs";
+import { isReportMarkdown } from "./message-format.mjs";
+import { sameSessionAnchor } from "./native.mjs";
+import {
+  mkdir,
+  writeFile,
+  readFile,
+  lstat,
+  chmod,
+  realpath,
+} from "node:fs/promises";
+import { join, dirname } from "node:path";
+import { execFile } from "node:child_process";
+import { isDeepStrictEqual, promisify, types } from "node:util";
+import { pilotShape } from "./managed-pilot-profile.mjs";
+import { managedProjectBlocked } from "./authority-tracker.mjs";
+import {
+  Store,
+  createProject,
+  communicationPolicy,
+  applyDecision,
+  decisionCard,
+  nextFollowUps,
+  canNotify,
+  notificationPolicyDecision,
+  ownerPrompt,
+  validReportFault,
+  reportFaultMatchesProject,
+  reportFaultNoticeId,
+} from "./core.mjs";
+
+const execute = promisify(execFile);
+// SEND-only observational receipt. This does not claim, schedule or drain work;
+// only the latest durable status decides whether a queue explanation applies.
+function sendActionResult(runtime, projectId, messageId, originalProject) {
+  let now;
+  try {
+    now = runtime.clock();
+  } catch {
+    /* Unknown policy time. */
+  }
+  const snapshot = runtime.store.snapshot();
+  const message = snapshot.messages.find(
+    (m) => m.id === messageId && m.projectId === projectId,
+  );
+  if (!message || message.status !== "queued") return message;
+  const unknown = { reason: "unknown", nextPolicyEligibleAt: null };
+  let queue = unknown;
+  try {
+    const project = snapshot.projects.find((p) => p.id === projectId);
+    if (!project || runtime.closed) queue = unknown;
+    else if (project.status !== "active")
+      queue = { reason: "inactive", nextPolicyEligibleAt: null };
+    else if (
+      project.appId !== originalProject.appId ||
+      project.ownerId !== originalProject.ownerId ||
+      project.brand !== originalProject.brand ||
+      (project.bindingRevision ?? 0) !== (originalProject.bindingRevision ?? 0)
+    )
+      // Matching fields are not an authority/continuity proof; mismatches make
+      // even the conditional policy forecast inapplicable to this SEND source.
+      queue = { reason: "source_unknown", nextPolicyEligibleAt: null };
+    else if (runtime.unreadyProjects.has(projectId))
+      queue = { reason: "unready", nextPolicyEligibleAt: null };
+    else if (!runtime.connections.get(projectId))
+      queue = { reason: "missing_connection", nextPolicyEligibleAt: null };
+    else {
+      // Reuse the actual origin validator. A raw purpose/replyTo field is not
+      // proof, and diagnostics must never manufacture a reply exemption.
+      const origin = message.replyTo
+        ? runtime.replyOrigin(projectId, message.replyTo)
+        : null;
+      const sourceUnknown =
+        (message.purpose === "reply" && !origin) ||
+        (message.chatId &&
+          !project.allowedChatIds.includes(message.chatId) &&
+          !(
+            origin &&
+            origin.source?.chatType !== "group" &&
+            origin.source?.chatId === message.chatId
+          ));
+      if (sourceUnknown)
+        queue = { reason: "source_unknown", nextPolicyEligibleAt: null };
+      else if (Number.isFinite(now) && now >= 0) {
+        const policy = notificationPolicyDecision(
+          snapshot,
+          project,
+          message.urgency,
+          now,
+          message.purpose ?? message.kind,
+        );
+        queue = {
+          reason: policy.reason,
+          nextPolicyEligibleAt: policy.nextPolicyEligibleAt,
+        };
+      }
+    }
+  } catch {
+    queue = { reason: "source_unknown", nextPolicyEligibleAt: null };
+  }
+  return { ...message, queue: Object.freeze(queue) };
+}
+const clean = (value) => JSON.parse(JSON.stringify(value));
+const nonempty = (value, name, max = 16000) => {
+  if (typeof value !== "string" || !value.trim() || value.length > max)
+    throw new Error(`${name} 不能为空且不能超过 ${max} 字符。`);
+  return value;
+};
+const incomingAuthorized = (p, event) =>
+  p?.status === "active" &&
+  event.actorId === p.ownerId &&
+  (event.chatType !== "group" ||
+    (p.allowedChatIds.includes(event.chatId) && event.mentionedBot));
+const decisionChatType = (d) => d.chatType ?? (d.chatId ? "group" : "p2p");
+
+const scheduledReport = (delivery) =>
+  delivery.kind === "followup" && Number.isFinite(delivery.reportDueAt);
+
+const reportFaultAcknowledged = (delivery) =>
+  delivery.reportFault !== undefined &&
+  Object.hasOwn(delivery, "reportFaultAcknowledgedAt");
+
+function followUpBlocked(state, projectId, report, exceptId) {
+  return state.deliveries.some(
+    (delivery) =>
+      delivery.projectId === projectId &&
+      delivery.id !== exceptId &&
+      (["queued", "sending"].includes(delivery.status) ||
+        (["uncertain", "blocked"].includes(delivery.status) &&
+          !reportFaultAcknowledged(delivery) &&
+          (!report || delivery.kind !== "followup" || scheduledReport(delivery)))),
+  );
+}
+
+function reportWakeupDeferred(state, project, delivery, now) {
+  return (
+    delivery.reportDueAt > now ||
+    project.snoozedUntil > now ||
+    followUpBlocked(state, project.id, true, delivery.id)
+  );
+}
+
+function followUpPlan(state, project, now) {
+  if (project?.status !== "active" || project.snoozedUntil > now) return null;
+  const checkDue = project.nextCheckAt <= now;
+  const policy = { ...communicationPolicy(project.profile), ...project.policy };
+  const explicitSchedule = Number.isFinite(project.nextReportAt);
+  let reportSlot = project.nextReportAt;
+  if (
+    explicitSchedule &&
+    reportSlot <= now &&
+    state.deliveries.some(
+      (delivery) =>
+        delivery.projectId === project.id &&
+        delivery.reportDueAt === reportSlot &&
+        reportFaultAcknowledged(delivery) &&
+        reportFaultMatchesProject(project, delivery.reportFault),
+    )
+  ) {
+    // An acknowledged slot keeps its evidence. The next wake belongs to a
+    // later period on the same cadence, coalesced at the time it can queue.
+    const elapsed = Math.floor((now - reportSlot) / policy.reportMs);
+    reportSlot += Math.max(1, elapsed) * policy.reportMs;
+  }
+  const explicitReport = explicitSchedule && reportSlot <= now;
+  if (!checkDue && !explicitReport) return null;
+  return {
+    policy,
+    checkDue,
+    explicitReport,
+    reportSlot,
+    reportDue: explicitSchedule
+      ? explicitReport
+      : !Number.isFinite(project.lastContactAt) ||
+        now - project.lastContactAt >= policy.reportMs,
+    wake: !followUpBlocked(state, project.id, explicitReport),
+  };
+}
+
+const inboundFields = new Set([
+  "eventId",
+  "messageId",
+  "chatId",
+  "chatType",
+  "actorId",
+  "senderType",
+  "source",
+  "mentionedBot",
+  "mentions",
+  "parentId",
+  "rootId",
+  "threadId",
+  "text",
+  "originalCreatedAt",
+  "messageType",
+  "parts",
+]);
+function mediaNoticeAuthorized(state, message) {
+  const p = state.projects.find((p) => p.id === message.projectId);
+  const inbound = state.messages.find(
+    (m) =>
+      m.id === message.inboundMediaId &&
+      m.projectId === message.projectId &&
+      m.kind === "inbound-media",
+  );
+  const source = inbound?.source;
+  return Boolean(
+    p?.status === "active" &&
+      inbound?.status === "unsupported" &&
+      source?.source === "feishu" &&
+      source.senderType === "user" &&
+      source.actorId === p.ownerId &&
+      message.ownerId === p.ownerId &&
+      source.chatId === message.chatId &&
+      ["p2p", "group"].includes(source.chatType) &&
+      message.ownerChat === (source.chatType === "p2p") &&
+      (source.chatType === "p2p" ||
+        (source.mentionedBot === true &&
+          p.allowedChatIds.includes(source.chatId))),
+  );
+}
+
+async function isPlainFolder(error, workspacePath) {
+  if (
+    error.code !== 128 ||
+    !/^fatal: not a git repository \(or any (?:of the parent directories\): \.git|parent up to mount point [^\n]+\))\n/.test(
+      error.stderr ?? "",
+    )
+  )
+    return false;
+  // Invalid .git directories can produce the same diagnostic as a plain folder.
+  // Check real ancestors too, including when the workspace itself is a symlink.
+  let folder = await realpath(workspacePath);
+  while (true) {
+    try {
+      await lstat(join(folder, ".git"));
+      return false;
+    } catch (e) {
+      if (e.code !== "ENOENT") throw e;
+    }
+    const parent = dirname(folder);
+    if (parent === folder) return true;
+    folder = parent;
+  }
+}
+
+async function waitForSignal(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) Promise.resolve(promise).catch(() => {});
+  signal.throwIfAborted();
+  let listener;
+  const aborted = new Promise((_, reject) => {
+    listener = () => reject(signal.reason ?? new Error("Cancelled"));
+    signal.addEventListener("abort", listener, { once: true });
+  });
+  try {
+    return await Promise.race([promise, aborted]);
+  } finally {
+    signal.removeEventListener("abort", listener);
+  }
+}
+
+export class Runtime {
+  #ingressObservations = new WeakMap();
+  constructor({
+    store,
+    secrets,
+    orca,
+    connectionFactory,
+    native,
+    clock = Date.now,
+    cliPath,
+    onChange = () => {},
+  }) {
+    Object.assign(this, {
+      store,
+      secrets,
+      orca,
+      connectionFactory,
+      native,
+      clock,
+      cliPath,
+      onChange,
+    });
+    this.nativeReads = new Map();
+    this.connections = new Map();
+    this.tokens = new Map();
+    this.tail = Promise.resolve();
+    this.endpoint = "";
+    this.closed = false;
+    this.writesClosed = false;
+    this.connecting = new Set();
+    this.unreadyProjects = new Set();
+    this.stopped = new Promise((resolve) => {
+      this.signalStop = resolve;
+    });
+    runtimeManaged.set(this, {
+      store,
+      identityBroken: false,
+      writeRefused: false,
+      fences: new Map(),
+      outboundFences: new WeakMap(),
+      operations: new Set(),
+      allUnknown: false,
+      consume: null,
+    });
+    runtimeAttempts.set(this, {
+      attached: false,
+      closed: false,
+      broken: false,
+      projects: new Map(),
+      intents: new Map(),
+      retirements: new Map(),
+    });
+  }
+  assertOpen() {
+    assertRuntimeManagedStore(this);
+    if (this.closed) throw new Error("通讯服务已关闭。");
+  }
+  serial(fn) {
+    const next = this.tail.then(() => {
+      this.assertOpen();
+      return fn();
+    });
+    this.tail = next.catch(() => {});
+    return next;
+  }
+  project(id) {
+    const p = this.store.snapshot().projects.find((p) => p.id === id);
+    if (!p) throw new Error("项目不存在。");
+    const componentHealth = this.getHealthSnapshot(id);
+    return {
+      ...p,
+      componentHealth,
+      connectionStatus: connectionLabel(componentHealth, p.connectionStatus),
+    };
+  }
+  getHealthSnapshot(id, state = this.store.snapshot()) {
+    const p = state.projects.find((p) => p.id === id);
+    if (!p) throw new Error("项目不存在。");
+    const health = componentHealth(p, this.connections.get(id), state, {
+      closed: this.closed,
+    });
+    health.ingress.diagnostics = sanitizeIngressDiagnostics(
+      p.componentHealth?.ingress?.diagnostics,
+    );
+    return health;
+  }
+  healthSnapshot(state = this.store.snapshot()) {
+    return {
+      ...state,
+      projects: state.projects.map((p) => {
+        const health = this.getHealthSnapshot(p.id, state);
+        return {
+          ...p,
+          componentHealth: health,
+          connectionStatus: connectionLabel(health, p.connectionStatus),
+        };
+      }),
+    };
+  }
+  async change(fn) {
+    assertRuntimeManagedStore(this);
+    if (this.writesClosed) throw new Error("Runtime writer is closed");
+    const transact = runtimeManaged.get(this)?.consume
+      ? (fn) =>
+          managedRuntimeTransact(this, fn)
+      : (fn) => this.store.transact(fn);
+    const result = await transact((state) => {
+      if (this.writesClosed) throw new Error("Runtime writer is closed");
+      return fn(state);
+    });
+    this.onChange();
+    return result;
+  }
+  async recover() {
+    await this.change((s) => {
+      for (const item of [...s.deliveries, ...s.messages])
+        if (
+          item.status === "sending" ||
+          (item.documentResume && item.status === "queued")
+        )
+          item.status = "uncertain";
+      for (const wake of s.deliveries)
+        if (!protectedOwnerDelivery(s, wake)) this.#recordReportFault(s, wake);
+      for (const p of s.projects) {
+        p.connectionStatus = "offline";
+        const bootstrap = s.deliveries
+          .filter((d) => d.projectId === p.id && d.kind === "bootstrap")
+          .at(-1);
+        if (bootstrap)
+          p.bootstrapStatus = ["input_accepted", "turn_started"].includes(
+            bootstrap.status,
+          )
+            ? "delivered"
+            : ["uncertain", "blocked"].includes(bootstrap.status)
+              ? "failed"
+              : "queued";
+      }
+      for (const o of s.onboardings ?? [])
+        if (["authorizing", "creating"].includes(o.status)) {
+          o.status = "interrupted";
+          o.error = "初始化被重启中断，请检查已创建资源后重试。";
+        }
+      s.settings ??= {
+        timezone: "Asia/Shanghai",
+        quietStart: 22,
+        quietEnd: 8,
+        dailyBudget: 10,
+      };
+    });
+  }
+  async start() {
+    if (!ownedRuntimes.has(this)) return this.serial(() => this.startNow());
+    const intents = startupIntents(this);
+    return this.serial(() => this.#startNow(intents));
+  }
+  async startNow() {
+    return this.#startNow(startupIntents(this));
+  }
+  async #startNow(intents) {
+    this.assertOpen();
+    await this.recover();
+    const prepared = [];
+    const projects = this.store.snapshot().projects;
+    for (const p of projects)
+      if (p.status === "active") this.unreadyProjects.add(p.id);
+    // Prepare every token/file before any restored task can reach an agent.
+    for (const p of projects) {
+      this.assertOpen();
+      try {
+        if (p.status === "active")
+          assertRuntimeIntent(this, intents?.get(p.id));
+        let token = await this.secrets.get(`token:${p.id}`);
+        this.assertOpen();
+        if (p.status === "active")
+          assertRuntimeIntent(this, intents?.get(p.id));
+        if (!token) {
+          token = randomBytes(32).toString("hex");
+          await this.secrets.set(`token:${p.id}`, token);
+          if (p.status === "active")
+            assertRuntimeIntent(this, intents?.get(p.id));
+        }
+        this.tokens.set(p.id, token);
+        if (p.status === "active") {
+          await this.writeConnection(p);
+          prepared.push(p.id);
+        }
+      } catch {
+        this.assertOpen();
+        if (!runtimeIntentCurrent(this, intents?.get(p.id))) continue;
+        await this.markError(
+          p.id,
+          "无法恢复本机连接配置，请检查凭证与项目目录。",
+        );
+      }
+    }
+    for (const id of prepared) {
+      this.assertOpen();
+      try {
+        await this.connectNow(id, { [connectionIntent]: intents?.get(id) });
+        assertRuntimeIntent(this, intents?.get(id));
+        await this.ensureBootstrapNow(id);
+      } catch {
+        this.assertOpen();
+        if (!runtimeIntentCurrent(this, intents?.get(id))) continue;
+        await this.markError(id, "无法恢复连接，请检查凭证与项目目录。", {
+          stage: "transport",
+          code: "CONNECT_FAILED",
+        });
+      }
+    }
+    if (
+      intents &&
+      [...intents.values()].some(
+        (intent) => !runtimeIntentCurrent(this, intent),
+      )
+    )
+      return;
+    await this.flushNow();
+  }
+  async markError(
+    id,
+    error,
+    { stage = "execution", code = "OPERATION_FAILED", guard } = {},
+  ) {
+    if (this.closed) return;
+    stage = healthFault(stage, code, 0, this.clock()).stage;
+    // Synchronous observation order, independent of wall-clock values or when
+    // the fault transaction gets its turn. Stale guarded callbacks do not fence
+    // a different current connection's successful message.
+    const observation = this.#ingressObservations.get(this.connections.get(id));
+    if (stage === "ingress" && observation && (!guard || guard()))
+      observation.faultEpoch = Symbol();
+    await this.change((s) => {
+      const p = s.projects.find((p) => p.id === id);
+      if (p && (!guard || guard(s))) {
+        p.componentHealth ??= {};
+        p.componentHealth[stage] ??= {};
+        p.componentHealth[stage].fault = healthFault(
+          stage,
+          code,
+          p.componentHealth.transport?.generation ?? 0,
+          this.clock(),
+        );
+        p.componentHealth.lastErrorStage = stage;
+        p.lastError = String(error);
+        if (stage === "transport") {
+          p.connectionStatus = "error";
+          p.componentHealth.transport.state = "blocked";
+        }
+      }
+    });
+  }
+  async connect(id) {
+    const intent = captureRuntimeIntent(this, id);
+    return this.serial(async () => {
+      assertRuntimeIntent(this, intent);
+      await this.writeConnection(this.project(id));
+      assertRuntimeIntent(this, intent);
+      await this.connectNow(id, { [connectionIntent]: intent });
+      assertRuntimeIntent(this, intent);
+      await this.ensureBootstrapNow(id);
+      assertRuntimeIntent(this, intent);
+      await this.flushNow();
+    });
+  }
+  async connectNow(id, options = {}) {
+    const { signal, check: suppliedCheck } = options;
+    const attemptState = runtimeAttempts.get(this);
+    const managedFactory = attemptState?.connectionProducer;
+    this.assertOpen();
+    signal?.throwIfAborted();
+    suppliedCheck?.();
+    const intent = options[connectionIntent] ?? captureRuntimeIntent(this, id);
+    const check = intent
+      ? (state) => {
+          suppliedCheck?.(state);
+          assertRuntimeIntent(this, intent);
+        }
+      : suppliedCheck;
+    if (intent) assertRuntimeIntent(this, intent);
+    const change = options[pickerContinuation]
+      ? (mutation) => this.#changeWhileCurrent(check, mutation)
+      : (mutation) => this.change(mutation);
+    this.unreadyProjects.add(id);
+    const p = this.project(id);
+    // Retire the old observation before teardown can yield or emit callbacks.
+    const previous = this.connections.get(id);
+    this.connections.delete(id);
+    if (previous) this.connecting.add(previous);
+    let connection, slots;
+    const observation = { faultEpoch: Symbol(), intent };
+    const generation =
+      intent?.generation ?? (p.componentHealth?.transport?.generation ?? 0) + 1;
+    const current = (s = this.store.snapshot()) =>
+      !this.closed &&
+      (!managedFactory || Boolean(connection)) &&
+      this.connections.get(id) === connection &&
+      s.projects.find((p) => p.id === id)?.status === "active" &&
+      s.projects.find((p) => p.id === id)?.componentHealth?.transport
+        ?.generation === generation;
+    try {
+      try {
+        await change((s) => {
+          this.assertOpen();
+          signal?.throwIfAborted();
+          check?.(s);
+          const item = s.projects.find((p) => p.id === id);
+          if (intent) intent.publishing = "generation";
+          item.connectionStatus = "reconnecting";
+          item.componentHealth ??= {};
+          item.componentHealth.transport = {
+            state: "reconnecting",
+            generation,
+            lastTransitionAt: this.clock(),
+            fault: null,
+          };
+        });
+      } finally {
+        if (intent) intent.publishing = null;
+      }
+      if (previous) {
+        await previous.close();
+        this.connecting.delete(previous);
+      }
+      this.assertOpen();
+      signal?.throwIfAborted();
+      check?.();
+      // Owned Main captures the original lease/proof itself; never perform a
+      // second generic app get or put its value in the factory descriptor.
+      let appSecret;
+      if (!managedFactory) {
+        appSecret = await this.secrets.get(`app:${id}`);
+        this.assertOpen();
+        signal?.throwIfAborted();
+        check?.();
+        if (!appSecret) throw new Error("缺少飞书凭证。");
+      }
+      const handlerFailed = (channel, message, callbackCheck) => {
+        if (
+          runtimeManaged.get(this)?.identityBroken ||
+          runtimeManaged.get(this)?.writeRefused
+        )
+          return Promise.resolve();
+        callbackCheck?.();
+        const diagnosticCurrent = (state) => {
+          try {
+            callbackCheck?.();
+          } catch {
+            return false;
+          }
+          return current(state);
+        };
+        // Observe/persist failure before awaiting the diagnostic write so an old
+        // in-flight success cannot erase it while that write is still queued.
+        const failed = this.markError(id, message, {
+          stage: "ingress",
+          code: "HANDLER_FAILED",
+          guard: diagnosticCurrent,
+        });
+        return Promise.all([
+          failed,
+          this.change((s) => {
+            if (!diagnosticCurrent(s)) return;
+            const h = s.projects.find((item) => item.id === id).componentHealth;
+            h.ingress ??= {};
+            const d = sanitizeIngressDiagnostics(h.ingress.diagnostics ?? {});
+            d.counters[channel].handler_failed = Math.min(
+              Number.MAX_SAFE_INTEGER,
+              d.counters[channel].handler_failed + 1,
+            );
+            d.last = {
+              channel,
+              phase: "handler_failed",
+              path: null,
+              reason: "internal_exception",
+              at: this.clock(),
+              generation,
+            };
+            h.ingress.diagnostics = d;
+          }),
+        ]).then(() => undefined);
+      };
+      const controlCallback = (name, event, callbackCheck, message, stagePicker) => {
+        if (!managedFactory)
+          return this[name](id, event).catch(() => handlerFailed(name, message));
+        const check = () => {
+          callbackCheck();
+          assertRuntimeManagedStore(this);
+          if (!connection || !current()) throw attemptUnavailable();
+        };
+        return (async () => {
+          check();
+          try {
+            await runtimeApply(runtimeControlHandlers[name], this, [
+              id,
+              event,
+              {
+                check,
+                [pickerContinuation]: stagePicker &&
+                  ((selection) => stagePicker(selection, (current) =>
+                    this.#connectPickerSuccessor(id, connection, intent, current))),
+              },
+            ]);
+          } catch (error) {
+            check();
+            await handlerFailed(name, message, check);
+            throw error;
+          }
+        })();
+      };
+      const attempt = intent && issueRuntimeAttempt(this, intent);
+      const descriptor = {
+        appId: p.appId,
+        ...(!managedFactory ? { appSecret } : {}),
+        ...(intent ? { attempt } : {}),
+        onMessage: (e, { check: callbackCheck } = {}) => {
+          const originalCheck = callbackCheck;
+          if (runtimeManaged.get(this)?.consume) {
+            const capturedCheck = callbackCheck;
+            callbackCheck = () => assertRuntimeManagedCheck(capturedCheck);
+          }
+          callbackCheck?.();
+          assertRuntimeManagedStore(this);
+          const eligible =
+            Boolean(connection) &&
+            current() &&
+            this.#ingressObservations.get(connection) === observation;
+          const source = eligible
+            ? issueRuntimeManagedSource(
+                this,
+                id,
+                e,
+                intent,
+                connection,
+                callbackCheck,
+                current,
+                attempt,
+                originalCheck,
+                () => this.#ingressObservations.get(connection) === observation,
+              )
+            : undefined;
+          const faultEpoch = observation.faultEpoch;
+          const after = async (result) => {
+            if (
+              eligible &&
+              current() &&
+              ["received", "duplicate"].includes(result?.status) &&
+              this.store.snapshot().projects.find((p) => p.id === id)
+                ?.componentHealth?.ingress?.fault
+            ) {
+              await this.change((s) => {
+                callbackCheck?.();
+                if (!current(s) || observation.faultEpoch !== faultEpoch)
+                  return;
+                const item = s.projects.find((p) => p.id === id),
+                  h = item.componentHealth;
+                if (!h.ingress?.fault) return;
+                const old = h.ingress.fault;
+                h.ingress.lastFault = healthFault(
+                  "ingress",
+                  old.code,
+                  old.generation,
+                  old.at,
+                );
+                h.ingress.fault = null;
+                if (h.lastErrorStage === "ingress") {
+                  item.lastError = null;
+                  h.lastErrorStage = null;
+                }
+              });
+            }
+          };
+          if (managedFactory) {
+            return observeRuntimeIncoming(
+              this,
+              id,
+              e,
+              callbackCheck,
+              after,
+              () =>
+                handlerFailed(
+                  "message",
+                  "接收消息处理失败，请检查记录。",
+                  callbackCheck,
+                ),
+              source,
+            );
+          }
+          return (async () => {
+            let result;
+            try {
+              result = await this.incoming(id, e, {
+                [managedRuntimeSource]: source,
+              });
+            } catch {
+              return handlerFailed("message", "接收消息处理失败，请检查记录。");
+            }
+            await after(result);
+            return result;
+          })();
+        },
+        onCard: (e, { check, stagePicker } = {}) =>
+          controlCallback("card", e, check, "卡片处理失败，请检查记录。", stagePicker),
+        onComment: (e, { check } = {}) =>
+          controlCallback("comment", e, check, "评论处理失败，请检查文档权限。"),
+        onHealth: (health, { check: callbackCheck } = {}) => {
+          callbackCheck?.();
+          if (!current()) return;
+          return this.change((s) => {
+            callbackCheck?.();
+            if (!current(s)) return;
+            const item = s.projects.find((p) => p.id === id),
+              h = item.componentHealth;
+            const observed = this.getHealthSnapshot(id, s).transport;
+            const reported = [
+              "connected",
+              "reconnecting",
+              "connecting",
+              "closed",
+              "error",
+            ].includes(health?.status)
+              ? health.status
+              : "unknown";
+            const status =
+              observed.capability === "available"
+                ? observed.state === "blocked"
+                  ? "error"
+                  : observed.state
+                : reported;
+            const nextState = status === "error" ? "blocked" : status;
+            if (h.transport.state !== nextState)
+              h.transport.lastTransitionAt = this.clock();
+            h.transport.state = nextState;
+            if (status === "connected") {
+              if (
+                !h.transport.fault ||
+                h.transport.fault.generation === generation
+              ) {
+                h.transport.fault = null;
+                if (h.lastErrorStage === "transport") {
+                  item.lastError = null;
+                  h.lastErrorStage = null;
+                }
+              }
+            } else if (["error", "reconnecting"].includes(status)) {
+              h.transport.fault = healthFault(
+                "transport",
+                "WS_CONNECTION_FAILED",
+                generation,
+                this.clock(),
+              );
+              if (!item.lastError || h.lastErrorStage === "transport") {
+                item.lastError = "飞书长连接中断，请检查连接状态。";
+                h.lastErrorStage = "transport";
+              }
+            }
+            item.connectionStatus = status === "error" ? "error" : status;
+            const diagnostics = sanitizeIngressDiagnostics(
+              health?.ingressDiagnostics,
+            );
+            if (diagnostics) {
+              h.ingress ??= {};
+              if (diagnostics.last) diagnostics.last.generation = generation;
+              const prior = sanitizeIngressDiagnostics(h.ingress.diagnostics);
+              if (
+                prior &&
+                (!diagnostics.last || prior.last?.generation === generation)
+              ) {
+                let advanced = false;
+                for (const channel of Object.keys(diagnostics.counters))
+                  for (const phase of Object.keys(
+                    diagnostics.counters[channel],
+                  )) {
+                    const previous = prior.counters[channel][phase];
+                    if (diagnostics.counters[channel][phase] > previous)
+                      advanced = true;
+                    diagnostics.counters[channel][phase] = Math.max(
+                      previous,
+                      diagnostics.counters[channel][phase],
+                    );
+                  }
+                // SDK readiness alone cannot erase a Runtime-caught handler failure.
+                if (!advanced) diagnostics.last = prior.last;
+              }
+              h.ingress.diagnostics = diagnostics;
+            }
+            if (healthTime(health?.lastEventAt) !== null) {
+              h.ingress ??= {};
+              h.ingress.lastCanonicalEventAt = health.lastEventAt;
+            }
+          });
+        },
+        onError: (error, { check: callbackCheck } = {}) => {
+          callbackCheck?.();
+          if (!current()) return;
+          const stage =
+            error?.stage === "transport" ||
+            error?.code === "WS_CONNECTION_FAILED"
+              ? "transport"
+              : "ingress";
+          const code =
+            stage === "transport"
+              ? "WS_CONNECTION_FAILED"
+              : error?.code === "WS_TRANSPORT_ERROR"
+                ? "WS_TRANSPORT_ERROR"
+                : "EVENT_ERROR";
+          return this.markError(
+            id,
+            stage === "transport"
+              ? "飞书连接失败，请检查连接状态。"
+              : "飞书事件处理失败，请检查接收记录。",
+            {
+              stage,
+              code,
+              guard: (s) => {
+                callbackCheck?.();
+                return current(s);
+              },
+            },
+          );
+        },
+      };
+      const allocated = managedFactory
+        ? runtimeApply(managedFactory, this, [descriptor])
+        : this.connectionFactory(descriptor);
+      connection = ownedRuntimes.has(this) ? await allocated : allocated;
+      this.assertOpen();
+      if (intent) check();
+      this.#ingressObservations.set(connection, observation);
+      this.connecting.add(connection);
+      const connecting = Promise.resolve().then(() => {
+        this.assertOpen();
+        signal?.throwIfAborted();
+        check?.();
+        return connection.connect();
+      });
+      // A transport may ignore close while establishing its socket. Dispose it again
+      // if it eventually reports readiness after the worker has stopped.
+      connecting
+        .then(
+          () => {
+            if (
+              this.closed ||
+              signal?.aborted ||
+              !runtimeIntentCurrent(this, intent)
+            )
+              return connection.close();
+          },
+          () => {},
+        )
+        .catch(() => {});
+      try {
+        await waitForSignal(
+          Promise.race([
+            connecting,
+            this.stopped.then(() => {
+              throw new Error("通讯服务已关闭。");
+            }),
+          ]),
+          signal,
+        );
+        this.assertOpen();
+        signal?.throwIfAborted();
+        check?.();
+        slots = this.connections;
+        slots.set(id, connection);
+        this.unreadyProjects.delete(id);
+      } finally {
+        this.connecting.delete(connection);
+      }
+
+      const publishedConnected = await change((s) => {
+        this.assertOpen();
+        signal?.throwIfAborted();
+        check?.(s);
+        const item = s.projects.find((p) => p.id === id);
+        const observed = this.getHealthSnapshot(id, s).transport;
+        const readyState =
+          observed.capability === "available" ? observed.state : "connected";
+        item.connectionStatus = readyState === "blocked" ? "error" : readyState;
+        if (readyState === "connected") {
+          if (item.componentHealth?.lastErrorStage === "transport") {
+            item.lastError = null;
+            item.componentHealth.lastErrorStage = null;
+          } else if (!item.lastError) item.lastError = null;
+          item.componentHealth.transport.fault = null;
+        } else if (readyState === "blocked")
+          item.componentHealth.transport.fault = healthFault(
+            "transport",
+            "WS_CONNECTION_FAILED",
+            generation,
+            this.clock(),
+          );
+        item.componentHealth.transport.state = readyState;
+        item.componentHealth.transport.lastTransitionAt = this.clock();
+        const connected = readyState === "connected";
+        if (
+          item.status !== "active" ||
+          item.introductionEstablished ||
+          s.messages.some(
+            (m) => m.projectId === id && m.kind === "introduction",
+          )
+        )
+          return connected;
+        if (
+          s.messages.some(
+            (m) =>
+              m.projectId === id &&
+              m.direction === "outbound" &&
+              m.status === "sent",
+          )
+        ) {
+          item.introductionEstablished = true;
+          return connected;
+        }
+        s.messages.push({
+          id: randomUUID(),
+          projectId: id,
+          direction: "outbound",
+          kind: "introduction",
+          purpose: "introduction",
+          urgency: "normal",
+          text: `我是 ${item.name} 的项目负责人，已接入飞书；正在整理现状和下一步。`,
+          status: "queued",
+          createdAt: this.clock(),
+        });
+        return connected;
+      });
+      if (attemptState?.publishConnection) {
+        this.assertOpen();
+        signal?.throwIfAborted();
+        check?.();
+        const assertSlot = () => {
+          assertRuntimeIntent(this, intent);
+          const liveSlots = Object.getOwnPropertyDescriptor(this, "connections");
+          const closed = Object.getOwnPropertyDescriptor(this, "closed");
+          if (
+            closed?.value !== false || liveSlots?.value !== slots ||
+            runtimeApply(runtimeConnectionGet, slots, [id]) !== connection ||
+            this.#ingressObservations.get(connection) !== observation
+          ) throw attemptUnavailable();
+        };
+        const assertPublished = () => {
+          signal?.throwIfAborted();
+          assertSlot();
+          if (publishedConnected !== true || !intent.observed.connected)
+            throw attemptUnavailable();
+        };
+        // The real Store transaction returned its original mutation result.
+        // Signal only; the observer may itself need this Runtime.serial turn.
+        runtimeApply(attemptState.publishConnection, undefined, [
+          connection, attempt, assertPublished, assertSlot,
+        ]);
+      }
+    } catch (error) {
+      const attempts = runtimeAttempts.get(this);
+      const failedCurrent = !intent || runtimeIntentCurrent(this, intent);
+      const failureEpoch =
+        intent && failedCurrent ? retireRuntimeIntent(attempts, id) : undefined;
+      // A direct newer connectNow may already have published while this factory
+      // or handshake was pending. Cleanup owns its handles, not a successor slot.
+      if (
+        failedCurrent &&
+        (!intent ||
+          !this.connections.has(id) ||
+          this.connections.get(id) === connection)
+      ) {
+        this.connections.delete(id);
+        this.unreadyProjects.add(id);
+      }
+      const failureCurrent = intent
+        ? () =>
+            failedCurrent &&
+            !attempts.closed &&
+            !attempts.broken &&
+            attempts.retirements.get(id) === failureEpoch &&
+            !attempts.intents.has(id) &&
+            attempts.projects.get(id) === intent.observed &&
+            !this.connections.has(id)
+        : undefined;
+      if (intent) intent.failureCurrent = failureCurrent;
+      // A stop or cancellation may win while invalidation is queued.
+      if (previous && this.connecting.has(previous))
+        await Promise.resolve()
+          .then(() => previous.close())
+          .then(() => this.connecting.delete(previous))
+          .catch(() => {});
+      if (connection)
+        await Promise.resolve()
+          .then(() => connection.close())
+          .catch(() => {});
+      // Cancellation/source revocation has its own retained-resource receipts.
+      // Never write after stop or replace those receipts with a connection fault.
+      if (
+        !this.closed &&
+        !signal?.aborted &&
+        (!failureCurrent || failureCurrent()) &&
+        !(intent && error?.code === "transport_attempt_unavailable") &&
+        error?.code !== "ONBOARDING_SOURCE_INACTIVE"
+      )
+        await this.markError(id, "无法恢复连接，请检查凭证与项目目录。", {
+          stage: "transport",
+          code: "CONNECT_FAILED",
+          ...(failureCurrent ? { guard: failureCurrent } : {}),
+        });
+      throw error;
+    }
+    // A slow owner terminal must not delay the first greeting.
+    signal?.throwIfAborted();
+    check?.();
+    await this.flushMessagesNow({
+      signal,
+      check,
+      projectId: signal || check ? id : undefined,
+    });
+    signal?.throwIfAborted();
+    check?.();
+  }
+  async bind(input, { signal, sourceProjectId } = {}) {
+    return this.serial(() => this.bindNow(input, { signal, sourceProjectId }));
+  }
+  async bindNow(input, { signal, sourceProjectId } = {}) {
+    let intent;
+    // Authorization is execution-time state, not admission-time evidence. Keep
+    // the source outside persisted project input and check each initialization
+    // boundary; already-submitted side effects retain their actual receipts.
+    const check = (state = this.store.snapshot()) => {
+      this.assertOpen();
+      signal?.throwIfAborted();
+      if (intent) assertRuntimeIntent(this, intent);
+      if (
+        sourceProjectId &&
+        !state.projects.some(
+          (p) => p.id === sourceProjectId && p.status === "active",
+        )
+      )
+        throw Object.assign(new Error("Source project is no longer active"), {
+          code: "ONBOARDING_SOURCE_INACTIVE",
+        });
+    };
+    check();
+    const initialization = {
+      signal,
+      ...(sourceProjectId || ownedRuntimes.has(this) ? { check } : {}),
+    };
+    const { appSecret, ...details } = input;
+    nonempty(appSecret, "App Secret", 512);
+    const p = createProject(
+      { ...details, bootstrapStatus: "queued" },
+      this.clock(),
+    );
+    if (
+      this.store
+        .snapshot()
+        .projects.some(
+          (other) =>
+            other.id === p.id ||
+            other.appId === p.appId ||
+            other.worktreeId === p.worktreeId,
+        )
+    )
+      throw new Error("项目、工作区或机器人已绑定。");
+    intent = captureRuntimeIntent(this, p.id, p);
+    initialization[connectionIntent] = intent;
+    await this.secrets.set(`app:${p.id}`, appSecret);
+    check();
+    const token = randomBytes(32).toString("hex");
+    await this.secrets.set(`token:${p.id}`, token);
+    check();
+    this.tokens.set(p.id, token);
+    try {
+      await this.change((s) => {
+        check(s);
+        if (intent) intent.publishing = "initial";
+        s.projects.push(p);
+        const onboarding = s.onboardings?.find((row) => row.id === p.id);
+        if (onboarding)
+          Object.assign(onboarding, {
+            projectId: p.id,
+            resourcesCreated: true,
+          });
+      });
+    } finally {
+      if (intent) intent.publishing = null;
+    }
+    try {
+      check();
+      await this.writeConnection(p);
+      check();
+      await this.connectNow(p.id, initialization);
+      check();
+      await this.ensureBootstrapNow(p.id, false, initialization);
+      check();
+      await this.flushNow({
+        ...initialization,
+        projectId: signal || sourceProjectId ? p.id : undefined,
+      });
+      check();
+    } catch (error) {
+      // A failed current connect may already have retired its token, but only
+      // its exact failure projection can still publish initialization facts.
+      const failureCurrent = intent
+        ? () =>
+            runtimeIntentCurrent(this, intent) ||
+            intent.failureCurrent?.() === true
+        : undefined;
+      if (failureCurrent && !failureCurrent()) throw error;
+      if (
+        signal?.aborted ||
+        this.closed ||
+        error?.code === "ONBOARDING_SOURCE_INACTIVE"
+      ) {
+        if (intent && runtimeIntentCurrent(this, intent)) {
+          const attempts = runtimeAttempts.get(this);
+          const failureEpoch = retireRuntimeIntent(attempts, p.id);
+          intent.failureCurrent = () =>
+            !attempts.closed &&
+            !attempts.broken &&
+            attempts.retirements.get(p.id) === failureEpoch &&
+            !attempts.intents.has(p.id) &&
+            attempts.projects.get(p.id) === intent.observed &&
+            !this.connections.has(p.id);
+        }
+        const connection = this.connections.get(p.id);
+        this.connections.delete(p.id);
+        await Promise.resolve(connection?.close()).catch(() => {});
+        await this.change((s) => {
+          if (failureCurrent && !failureCurrent()) throw error;
+          const saved = s.projects.find((item) => item.id === p.id);
+          saved.status = "paused";
+          saved.connectionStatus = "offline";
+          // Submitted initialization calls persist their receipts before returning;
+          // a remaining sending claim failed its guard before submission.
+          for (const d of s.deliveries)
+            if (
+              d.projectId === p.id &&
+              d.kind === "bootstrap" &&
+              ["queued", "sending"].includes(d.status)
+            )
+              d.status = "cancelled";
+          for (const m of s.messages)
+            if (
+              m.projectId === p.id &&
+              m.kind === "introduction" &&
+              ["queued", "sending"].includes(m.status)
+            )
+              m.status = "cancelled";
+        });
+        throw error;
+      }
+      await this.markError(
+        p.id,
+        "初始化未完成，请检查目录、凭证与会话绑定，再重新连接。",
+        failureCurrent ? { guard: failureCurrent } : {},
+      );
+      if (failureCurrent && !failureCurrent()) throw error;
+    }
+    return this.project(p.id);
+  }
+  async writeConnection(p) {
+    const owned = ownedRuntimes.get(this);
+    if (!owned) return writeConnectionFile(this, p);
+    const saved = { id: p.id, workspacePath: p.workspacePath },
+      endpoint = this.endpoint,
+      token = this.tokens.get(p.id);
+    return owned.write(() =>
+      writeConnectionFile(
+        { endpoint, tokens: new Map([[saved.id, token]]) },
+        saved,
+      ),
+    );
+  }
+  deliveryPrompt(delivery) {
+    return `${delivery.text}\n交付 ID：${delivery.id}。请通过本项目机器人立即回复实际内容：{"action":"send","replyTo":"${delivery.id}","text":"你的回复"}。仅在桌面写最终答复不会完成飞书回复；直接回复用户，不要说“发送给 Cingcing”。`;
+  }
+  piDeliveryPrompt(p, delivery, text) {
+    const root = this.project(p.id);
+    const connection = join(
+      p.connectionWorkspacePath ?? root.workspacePath,
+      ".cingcing",
+      "connection.json",
+    );
+    return `${text}\n\n[Cingcing transport]\n${JSON.stringify({
+      deliveryId: delivery.id,
+      reportFormat: root.reportFormat ?? "chat",
+      command: `node ${JSON.stringify(this.cliPath)} --connection ${JSON.stringify(connection)}`,
+      send: { action: "send", replyTo: delivery.id, text: "简短回复" },
+      publish: {
+        action: "publish-document",
+        path: "项目内 Markdown 文件绝对路径",
+        title: "报告标题",
+        replyTo: delivery.id,
+      },
+    })}\n参数通过 JSON stdin。reportFormat=document 时，报告通过 publish-document 创建飞书云文档，聊天只回复简短标题和链接；普通回复使用 send。保留当前业务角色，业务答复中不要描述这些传输配置。`;
+  }
+  // Called only inside a store transaction; publication and chat I/O happen later.
+  enqueueDocument(s, message, { title, markdown, ownerId, deliveryKey }) {
+    nonempty(title, "文档标题", 800);
+    nonempty(markdown, "文档内容", 200000);
+    if (deliveryKey !== undefined) nonempty(deliveryKey, "交付去重键", 200);
+    const sha256 = createHash("sha256")
+      .update(JSON.stringify([title, markdown]))
+      .digest("hex");
+    const logicalKey =
+      deliveryKey !== undefined
+        ? `explicit:${deliveryKey}`
+        : message.replyTo
+          ? `reply:${message.replyTo}`
+          : `content:${sha256}`;
+    const prior = s.messages.find(
+      (m) =>
+        m.projectId === message.projectId &&
+        m.kind === "document" &&
+        m.ownerId === ownerId &&
+        m.chatId === message.chatId &&
+        this.sameTarget(m.target, message.target) &&
+        ["queued", "sending", "sent", "uncertain"].includes(m.status) &&
+        (m.logicalKey === logicalKey ||
+          (message.replyTo &&
+            m.replyTo === message.replyTo &&
+            (message.nativeCompletion || m.nativeCompletion))),
+    );
+    if (prior)
+      return {
+        ...prior,
+        duplicate: true,
+        contentChanged: prior.sha256 !== sha256,
+      };
+    Object.assign(message, {
+      kind: "document",
+      title,
+      markdown,
+      text: markdown,
+      ownerId,
+      sha256,
+      logicalKey,
+      ...(deliveryKey !== undefined ? { deliveryKey } : {}),
+    });
+    s.messages.push(message);
+    return message;
+  }
+  assertDocumentResumeRoute(p, message) {
+    if (message.ownerId !== p.ownerId)
+      throw new Error("文档 owner 已变化，不能恢复交付。");
+    const target =
+      message.target?.id === "owner"
+        ? this.pinTarget(p)
+        : p.targets?.find((t) => t.id === message.target?.id);
+    if (!target || !this.sameTarget(target, message.target))
+      throw new Error("文档原始目标已变化，不能恢复交付。");
+    const origin = message.replyTo
+      ? this.replyOrigin(p.id, message.replyTo)
+      : null;
+    if (
+      origin &&
+      (origin.source?.chatId !== message.chatId ||
+        !this.sameTarget(origin.target, message.target))
+    )
+      throw new Error("文档原始交付目标不一致。");
+    if (
+      message.chatId &&
+      !p.allowedChatIds.includes(message.chatId) &&
+      !(
+        origin &&
+        origin.source?.chatType !== "group" &&
+        origin.source?.chatId === message.chatId
+      )
+    )
+      throw new Error("文档原始群未启用，不能恢复交付。");
+  }
+  context(p) {
+    const root = this.project(p.id);
+    const reset = root.resetTargets?.[p.targetId ?? "owner"];
+    const resetAt =
+      typeof reset === "object" ? reset.at : reset ? Infinity : -Infinity;
+    const connectionRoot = p.connectionWorkspacePath ?? root.workspacePath;
+    const history = this.store
+      .snapshot()
+      .messages.filter(
+        (m) =>
+          m.projectId === p.id &&
+          (m.target?.id ?? "owner") === (p.targetId ?? "owner") &&
+          (!m.target || this.sameTarget(m.target, p)) &&
+          m.createdAt > resetAt,
+      )
+      .slice(-12)
+      .map(({ direction, text, createdAt, source }) =>
+        clean({ direction, text, createdAt, source }),
+      );
+    return (
+      ownerPrompt(
+        reset ? { ...p, brief: null } : p,
+        history,
+        join(connectionRoot, ".cingcing", "connection.json"),
+      ) +
+      "\n" +
+      `通讯命令（参数通过 JSON stdin，避免 shell 转义）：node ${JSON.stringify(this.cliPath)} --connection ${JSON.stringify(join(connectionRoot, ".cingcing", "connection.json"))}\n` +
+      `报告格式：${root.reportFormat ?? "chat"}。` +
+      '报告格式策略可用 {"action":"report-policy","mode":"document"} 或 {"action":"report-policy","mode":"chat"} 持久化，不会自动外发。文档操作：{"action":"publish-document","path":"项目内 Markdown 文件绝对路径","title":"报告标题","replyTo":"本条交付ID","deliveryKey":"可选逻辑交付键"}，发布成功后仅在聊天发送标题和链接。文档策略下报告使用飞书云文档；不要以 PDF 替代失败的云文档。\n附件操作：{"action":"send-image","path":"项目内截图绝对路径","replyTo":"本条交付ID"}；{"action":"send-file","path":"项目内文件绝对路径","replyTo":"本条交付ID"}。图片或文件应通过飞书上传；不能只给手机用户本地路径。仅允许本项目和已识别子工作区文件，不允许凭证文件。\n可用操作：{"action":"send","text":"进展","urgency":"normal"}；{"action":"decide","title":"选择","context":"背景","recommendation":"建议","options":[{"id":"a","label":"方案 A"}],"expiresInHours":72}；{"action":"history","query":"关键词（可选）","limit":50,"beforeId":"上页 nextBefore（可选）"}；{"action":"policy","profile":"routine","checkMinutes":360,"reportMinutes":10080,"remindMinutes":10080,"snoozeMinutes":0}；{"action":"schedule","afterMinutes":60}；{"action":"resolve","decisionId":"...","status":"cancelled"}；{"action":"reply-comment","commentEventId":"...","text":"回复"}；{"action":"create-project","name":"新项目","brief":"目标"}。\n' +
+      "send、decide、附件和文档动作可选 chatId，仅允许本项目已启用的群；省略则发 owner 私信。回复群输入时使用该输入的 chatId 保持群内对话。群输入仍只接收 owner 且需 @ 机器人。history 按新到旧返回全部历史中的一页，nextBefore 为下一页 beforeId；翻页保持 query/before 相同。policy 将用户要求的周报、跟进间隔和暂停持久化，snoozeMinutes 为 0 取消暂停；策略记录不会自动外发。使用发送工具才会联系用户。保持背景简洁，说明变化、建议和等待期间的行动。普通消息合并，阻塞立即报告；urgent 仅用于确需立即处理的事项。用户不回复不代表批准。检查频率与汇报频率分开，routine 使用周报。已发卡片被桌面指令替代时调用 resolve 取消。创建新项目必须来自用户明确要求。读取历史中的授权不要跨项目套用。收到飞书输入后原地继续，不要另起一个负责人。"
+    );
+  }
+  async enqueue(id, text, kind, source = {}) {
+    const delivery = {
+      id: randomUUID(),
+      projectId: id,
+      text,
+      status: "queued",
+      kind,
+      source,
+      createdAt: this.clock(),
+    };
+    if (["message", "decision", "bootstrap"].includes(kind))
+      delivery.text = this.deliveryPrompt(delivery);
+    await this.change((s) => s.deliveries.push(delivery));
+    return delivery.id;
+  }
+  async bootstrap(id) {
+    return this.serial(async () => {
+      await this.ensureBootstrapNow(id, true);
+      await this.flushNow();
+    });
+  }
+  async ensureBootstrapNow(id, force = false, { signal, check } = {}) {
+    if (managedLegacyBlocked(this, id, undefined)) return;
+    this.assertOpen();
+    signal?.throwIfAborted();
+    check?.();
+    const p = this.project(id);
+    if (p.status !== "active" || p.ownerTerminalHandoff) return;
+    const prior = this.store
+      .snapshot()
+      .deliveries.filter((d) => d.projectId === id && d.kind === "bootstrap");
+    if (!force && (prior.length || p.bootstrapStatus === "delivered")) return;
+    await this.change((s) => {
+      signal?.throwIfAborted();
+      check?.(s);
+      s.projects.find((item) => item.id === id).bootstrapStatus = "queued";
+      const delivery = {
+        id: randomUUID(),
+        projectId: id,
+        text:
+          this.context(p) +
+          "\n你已成为项目负责人。请立即简要汇报项目现状和下一步，再按项目策略与用户沟通。",
+        status: "queued",
+        kind: "bootstrap",
+        source: {},
+        createdAt: this.clock(),
+      };
+      delivery.text = this.deliveryPrompt(delivery);
+      s.deliveries.push(delivery);
+    });
+  }
+  targetProject(p, target) {
+    if (!target) return p;
+    return {
+      ...p,
+      workspacePath: target.workspacePath,
+      worktreeId: target.worktreeId,
+      terminalHandle: target.terminalHandle,
+      harness: target.harness,
+      connectionWorkspacePath: p.connectionWorkspacePath ?? p.workspacePath,
+      ...(target.id === "owner"
+        ? {}
+        : { targetId: target.id, targetLabel: target.label }),
+    };
+  }
+  pinTarget(p, target = null) {
+    if (target) return clean(target);
+    return {
+      id: "owner",
+      label: "核心负责人",
+      workspacePath: p.workspacePath,
+      worktreeId: p.worktreeId,
+      terminalHandle: p.terminalHandle,
+      harness: p.harness,
+    };
+  }
+  sameTarget(a, b) {
+    return (
+      a &&
+      b &&
+      ["terminalHandle", "workspacePath", "worktreeId", "harness"].every(
+        (k) => a[k] === b[k],
+      )
+    );
+  }
+  canonicalTargetId(p, target) {
+    return !target || this.sameTarget(p, target) ? "owner" : target.id;
+  }
+  selectedTarget(p, chatId) {
+    const id = p.chatTargets?.[chatId] ?? p.defaultTarget;
+    if (!id || id === "owner") return null;
+    const target = p.targets?.find((t) => t.id === id);
+    if (!target)
+      throw new Error("所选会话已不可用，请重新选择；不会改发负责人。");
+    return this.canonicalTargetId(p, target) === "owner" ? null : target;
+  }
+  currentNative(p) {
+    const current = this.project(p.id);
+    if (!p.targetId) return current;
+    const target = current.targets?.find((t) => t.id === p.targetId);
+    return target ? this.targetProject(current, target) : null;
+  }
+  async sessionInput(id, event, text, { check } = {}) {
+    check?.();
+    if (!["/sessions", "/agents", "/owner", "/clear", "/new"].includes(text))
+      return false;
+    return this.serial(async () => {
+      check?.();
+      let p = this.project(id);
+      if (
+        p.ownerTerminalHandoff &&
+        !this.selectedTarget(p, event.chatId) &&
+        ["/clear", "/new"].includes(text)
+      )
+        return false;
+      const key = `${id}:message:${event.messageId || event.eventId}`;
+      if (
+        !incomingAuthorized(p, event) ||
+        this.store.snapshot().events.some((e) => e.id === key)
+      )
+        return true;
+      const targets = ["/sessions", "/agents"].includes(text)
+        ? await this.orca.targets(p)
+        : null;
+      // Discovery can yield while access changes. Reject before consuming the
+      // event or creating a picker, changing selection, or claiming a command.
+      check?.();
+      p = this.project(id);
+      if (this.closed || !incomingAuthorized(p, event)) return true;
+      const admitted = await this.change((s) => {
+        check?.();
+        if (
+          !incomingAuthorized(
+            s.projects.find((p) => p.id === id),
+            event,
+          ) ||
+          s.events.some((e) => e.id === key)
+        )
+          return false;
+        s.events.push({ id: key, projectId: id, createdAt: this.clock() });
+        s.messages.push({
+          id: randomUUID(),
+          projectId: id,
+          direction: "inbound",
+          kind: "message",
+          text,
+          source: clean(event),
+          status: "received",
+          createdAt: this.clock(),
+        });
+        return true;
+      });
+      if (!admitted) return true;
+      if (targets) {
+        const d = {
+          id: randomUUID(),
+          projectId: id,
+          kind: "target-picker",
+          title: "选择对话对象",
+          context:
+            "选择后，本聊天的后续消息发送给该会话。/owner 返回核心负责人；/clear 重置当前对象上下文。",
+          options: targets.map((t) => ({ id: t.id, label: t.label })),
+          targets,
+          chatId: event.chatId,
+          chatType: event.chatType ?? "p2p",
+          version: 1,
+          status: "pending",
+          createdAt: this.clock(),
+          expiresAt: this.clock() + 3600000,
+        };
+        if (!targets.length) throw new Error("本项目没有可用会话。");
+        await this.change((s) => {
+          check?.();
+          s.decisions.push(d);
+          s.messages.push({
+            id: randomUUID(),
+            projectId: id,
+            direction: "outbound",
+            kind: "decision",
+            purpose: "decision",
+            decisionId: d.id,
+            chatId: event.chatId,
+            text: d.title,
+            status: "queued",
+            urgency: "normal",
+            createdAt: this.clock(),
+            ownerChat: event.chatType !== "group",
+          });
+        });
+      } else if (text === "/owner") {
+        await this.change((s) => {
+          check?.();
+          const item = s.projects.find((x) => x.id === id);
+          item.chatTargets ??= {};
+          item.chatTargets[event.chatId] = "owner";
+        });
+        await this.sessionNotice(p, event, "已切换到核心负责人。");
+      } else {
+        const target = this.selectedTarget(p, event.chatId),
+          effective = this.targetProject(p, target);
+        const delivery = {
+          id: randomUUID(),
+          projectId: id,
+          kind: "command",
+          target: this.pinTarget(p, target),
+          text,
+          source: clean(event),
+          status: "sending",
+          createdAt: this.clock(),
+        };
+        await this.change((s) => {
+          check?.();
+          s.deliveries.push(delivery);
+        });
+        check?.();
+        let result;
+        try {
+          result = await trackLegacyRuntimeIO(
+            this,
+            id,
+            event,
+            () => {
+              check?.();
+              return this.orca.command(effective, text);
+            },
+            // A command submission receipt is not Agent turn completion. Only
+            // these existing adapter outcomes settle this invocation; unknown
+            // outcomes remain owned even if its Core rows are later pruned.
+            (receipt) =>
+              ["blocked", "input_accepted", "turn_started"].includes(
+                receipt?.status,
+              ),
+          );
+        } catch {
+          result = { status: "uncertain" };
+        }
+        const closedDecisions = [];
+        await this.change((s) => {
+          Object.assign(
+            s.deliveries.find((d) => d.id === delivery.id),
+            result,
+          );
+          if (result.status !== "blocked") {
+            const item = s.projects.find((x) => x.id === id);
+            const key = target?.id ?? "owner";
+            item.nativeResetFences ??= {};
+            item.nativeResetFences[key] = {
+              previousAnchor: this.sessionProof(effective),
+            };
+            if (item.nativeSessions) delete item.nativeSessions[key];
+          }
+          if (["input_accepted", "turn_started"].includes(result.status)) {
+            for (const old of s.deliveries.filter(
+              (d) =>
+                d.projectId === id &&
+                d.id !== delivery.id &&
+                d.status === "queued" &&
+                (d.target?.id ?? "owner") === (target?.id ?? "owner"),
+            ))
+              old.status = "cancelled";
+            // Report fault rows are immutable scheduler evidence. They do
+            // not participate in native reply correlation after a reset.
+            for (const old of s.deliveries.filter(
+              (d) =>
+                d.projectId === id &&
+                d.id !== delivery.id &&
+                !d.reportFault &&
+                (d.target?.id ?? "owner") === (target?.id ?? "owner"),
+            ))
+              old.contextReset = true;
+            const item = s.projects.find((x) => x.id === id);
+            item.resetTargets ??= {};
+            item.resetTargets[target?.id ?? "owner"] = {
+              at: this.clock(),
+              deliveryId: delivery.id,
+            };
+            for (const d of s.decisions.filter(
+              (d) =>
+                d.projectId === id &&
+                d.status === "pending" &&
+                (d.native?.targetId ?? d.target?.id ?? "owner") ===
+                  (target?.id ?? "owner"),
+            )) {
+              d.status = "superseded";
+              closedDecisions.push(clean(d));
+            }
+          }
+        });
+        for (const d of closedDecisions) await this.refreshDecision(d);
+        await this.sessionNotice(
+          p,
+          event,
+          `【${target?.label ?? "核心负责人"}】${text}：${["input_accepted", "turn_started"].includes(result.status) ? "原生命令已提交；后续消息使用新上下文。" : "未确认执行，请检查桌面；不会自动重发。"}`,
+        );
+      }
+      check?.();
+      await this.flushMessagesNow({ check });
+      return true;
+    });
+  }
+  async sessionNotice(p, event, text, { check } = {}) {
+    check?.();
+    let refusal;
+    await this.change((s) => {
+      try {
+        check?.();
+      } catch (error) {
+        refusal = { error };
+        return;
+      }
+      s.messages.push({
+        id: randomUUID(),
+        projectId: p.id,
+        direction: "outbound",
+        kind: "message",
+        purpose: "reply",
+        chatId: event.chatId,
+        ownerChat: event.chatType !== "group",
+        text,
+        status: "queued",
+        urgency: "normal",
+        createdAt: this.clock(),
+      });
+    });
+    if (refusal) throw refusal.error;
+  }
+  cardAuthorized(p, event, d) {
+    if (
+      !p ||
+      !d ||
+      event.value?.projectId !== p.id ||
+      d.projectId !== p.id ||
+      event.actorId !== p.ownerId ||
+      (d.chatId && (event.chatId !== d.chatId || !event.messageId)) ||
+      (event.messageId && event.messageId !== d.messageId)
+    )
+      return false;
+    // Older explicit-chat decisions did not record chatType. Keep their group
+    // scope; a private reply records p2p and must not depend on the allowlist.
+    const chatType = decisionChatType(d);
+    return chatType !== "group" || p.allowedChatIds.includes(d.chatId);
+  }
+  async #changeWhileCurrent(check, mutate) {
+    if (!check) return this.change(mutate);
+    let refusal;
+    const current = () => {
+      try {
+        check();
+        return true;
+      } catch (error) {
+        refusal = { error };
+        return false;
+      }
+    };
+    const result = await this.change((state) => {
+      if (!current()) return;
+      // The real Store draft has not changed if a synchronous callback in
+      // mutate (for example the injected clock) retires this source.
+      const candidate = structuredClone(state);
+      const outcome = mutate(candidate);
+      if (!current()) return;
+      for (const key of Object.keys(state))
+        if (!Object.hasOwn(candidate, key)) delete state[key];
+      Object.assign(state, candidate);
+      return outcome;
+    });
+    // Reject the caller outside the physical write gate. A refused candidate
+    // left the original draft intact and proved no business mutation.
+    if (refusal) throw refusal.error;
+    return result;
+  }
+  async #connectPickerSuccessor(id, originalConnection, originalIntent, check) {
+    const current = () => {
+      check();
+      assertRuntimeIntent(this, originalIntent);
+      if (this.connections.get(id) !== originalConnection)
+        throw attemptUnavailable();
+    };
+    current();
+    await originalConnection.close();
+    return this.serial(async () => {
+      current();
+      const intent = captureRuntimeIntent(this, id);
+      await runtimeApply(connectPickerRuntime, this, [
+        id, { [connectionIntent]: intent, [pickerContinuation]: true, check },
+      ]);
+      check();
+      assertRuntimeIntent(this, intent);
+      const connection = this.connections.get(id);
+      if (!connection || connection === originalConnection)
+        throw attemptUnavailable();
+      return connection;
+    });
+  }
+  async pickTarget(id, event, recorded, { check, [pickerContinuation]: stage } = {}) {
+    return this.serial(async () => {
+      check?.();
+      const p = this.project(id),
+        d = this.store.snapshot().decisions.find((d) => d.id === recorded.id);
+      if (!this.cardAuthorized(p, event, d)) return { status: "unauthorized" };
+      if (
+        p.status !== "active" ||
+        d.status !== "pending" ||
+        d.expiresAt <= this.clock() ||
+        event.messageId !== d.messageId ||
+        event.chatId !== d.chatId ||
+        event.value.version !== d.version
+      )
+        return { status: "superseded" };
+      const orca = this.orca,
+        discover = orca.targets;
+      check?.();
+      const targets = await runtimeApply(discover, orca, [p]);
+      check?.();
+      const target = targets.find((t) => t.id === event.value.choice);
+      const offered = d.targets?.find((t) => t.id === event.value.choice);
+      if (!target || !offered || !this.sameTarget(target, offered))
+        return { status: "unavailable" };
+      let ack;
+      const result = await this.#changeWhileCurrent(check, (s) => {
+        const item = s.projects.find((x) => x.id === id);
+        const decision = s.decisions.find(
+          (x) => x.id === d.id && x.projectId === id,
+        );
+        if (!this.cardAuthorized(item, event, decision))
+          return { status: "unauthorized" };
+        const now = this.clock();
+        if (
+          item.status !== "active" ||
+          decision.status !== "pending" ||
+          decision.expiresAt <= now ||
+          event.value.version !== decision.version
+        )
+          return { status: "superseded" };
+        const targets = [...(item.targets ?? []).filter((t) => t.id !== target.id), target];
+        const targetId = this.canonicalTargetId(item, target);
+        const changed = !isDeepStrictEqual(targets, item.targets) ||
+          item.chatTargets?.[event.chatId] !== targetId;
+        let marker;
+        if (changed && stage) {
+          const priorRevision = item.bindingRevision ?? 0;
+          if (!Number.isSafeInteger(priorRevision) || priorRevision >= Number.MAX_SAFE_INTEGER)
+            return { status: "unavailable" };
+          const selection = Object.freeze({
+            id: randomUUID(),
+            projectId: id,
+            appId: item.appId,
+            actorId: event.actorId,
+            decisionId: decision.id,
+            version: decision.version,
+            eventId: event.eventId,
+            messageId: event.messageId,
+            chatId: event.chatId,
+            chatType: decisionChatType(decision),
+            choice: target.id,
+            targetId,
+            bindingRevision: priorRevision + 1,
+          });
+          try {
+            ack = stage(selection);
+          } catch {
+            return { status: "unavailable" };
+          }
+          marker = { ...selection, card: "pending", notice: "pending" };
+          item.bindingRevision = selection.bindingRevision;
+        }
+        item.targets = targets;
+        item.chatTargets ??= {};
+        item.chatTargets[event.chatId] = targetId;
+        Object.assign(decision, {
+          status: "resolved",
+          choice: target.id,
+          resolvedAt: now,
+          resolvedBy: event.actorId,
+          ...(marker && { pickerContinuation: marker }),
+        });
+        return { status: "applied", ...(marker && { commitId: marker.id }) };
+      });
+      if (result.status !== "applied") return result;
+      if (ack) {
+        // Only the first return from the original Store transaction can arm
+        // the independent Main job. Never await it from this original callback.
+        ack(result.commitId);
+        return { status: "applied" };
+      }
+      check?.();
+      await this.refreshDecision({
+        ...d,
+        status: "resolved",
+        choice: target.id,
+      }, { check });
+      await this.sessionNotice(
+        p,
+        {
+          ...event,
+          chatType: d.chatType ?? (d.chatId ? "group" : "p2p"),
+        },
+        `已切换到【${target.label}】。后续消息及 /clear 发送给此会话；/sessions 可再次切换。`,
+        { check },
+      );
+      await this.flushMessagesNow({ check });
+      return { status: "applied" };
+    });
+  }
+  async incomingMedia(id, event, key, { check } = {}) {
+    check?.();
+    return this.serial(async () => {
+      check?.();
+      const result = await this.change((s) => {
+        check?.();
+        const p = s.projects.find((p) => p.id === id);
+        if (!incomingAuthorized(p, event) || !isCanonicalFeishuInbound(event))
+          return { status: "ignored" };
+        if (s.events.some((e) => e.id === key)) return { status: "duplicate" };
+        const source = Object.fromEntries(
+          [
+            "eventId",
+            "messageId",
+            "chatId",
+            "chatType",
+            "actorId",
+            "senderType",
+            "source",
+            "mentionedBot",
+            "parentId",
+            "rootId",
+            "threadId",
+          ]
+            .filter((k) => event[k] !== undefined)
+            .map((k) => [k, event[k]]),
+        );
+        const imageCount = event.parts.filter((p) => p.type === "image").length;
+        const label =
+          event.messageType === "image"
+            ? "图片"
+            : event.messageType === "post"
+              ? "图文或富文本"
+              : "不支持类型的消息";
+        const inbound = {
+          id: randomUUID(),
+          projectId: id,
+          direction: "inbound",
+          kind: "inbound-media",
+          status: "unsupported",
+          text: `【媒体未投递】${label}；图片数：${imageCount}。`,
+          mediaSummary: {
+            status: "unsupported",
+            messageType: event.messageType,
+            imageCount,
+            unsupportedCount: event.parts.filter(
+              (p) => p.type === "unsupported",
+            ).length,
+            partTypes: event.parts.map((p) =>
+              p.type === "unsupported" ? p.kind : p.type,
+            ),
+          },
+          source,
+          createdAt: this.clock(),
+        };
+        s.events.push({ id: key, projectId: id, createdAt: this.clock() });
+        s.messages.push(inbound, {
+          id: randomUUID(),
+          projectId: id,
+          direction: "outbound",
+          kind: "message",
+          purpose: "reply",
+          inboundMediaId: inbound.id,
+          ownerId: p.ownerId,
+          chatId: source.chatId,
+          ownerChat: source.chatType === "p2p",
+          text: `已收到${label}（图片 ${imageCount} 张）。当前仅支持单独的文字消息；这条消息尚未下载或投递负责人，不会先提交其中的文字部分。【阻塞】`,
+          status: "queued",
+          urgency: "normal",
+          createdAt: this.clock(),
+        });
+        p.lastUserAt = this.clock();
+        return { status: "unsupported", messageId: inbound.id };
+      });
+      if (result.status === "unsupported") {
+        check?.();
+        await this.flushMessagesNow({ check });
+      }
+      return result;
+    });
+  }
+  async incoming(id, event, options = {}) {
+    let { check } = options;
+    assertRuntimeManagedStore(this);
+    const observed = runtimeManagedSources.get(options[managedRuntimeSource]);
+    if (observed) {
+      if (observed.runtime !== this || observed.id !== id)
+        return { status: "ignored" };
+      observed.assertCurrent();
+      // All routing/authorization/body fields come from the ORIGINAL registered
+      // observation, even if a mutable wrapper substitutes another event DTO.
+      event = observed.event;
+    }
+    // Internal recovery proof only; never accepted as part of an inbound event.
+    check?.();
+    if (
+      this.closed ||
+      !event ||
+      typeof event !== "object" ||
+      Array.isArray(event)
+    )
+      return { status: "ignored" };
+    const p = this.project(id);
+    const arrival = {
+      phase: p.ownerTerminalHandoff?.phase,
+      epoch: ownerArrivalEpoch(this, p),
+    };
+    if (!incomingAuthorized(p, event)) return { status: "ignored" };
+    if (
+      Object.keys(event).some(
+        (k) =>
+          !inboundFields.has(k) &&
+          !(
+            event.source?.kind === "comment" &&
+            [
+              "fileToken",
+              "fileType",
+              "commentId",
+              "replyId",
+              "isMentioned",
+            ].includes(k)
+          ),
+      ) ||
+      (event.chatType !== undefined &&
+        !["p2p", "group"].includes(event.chatType)) ||
+      (event.senderType !== undefined && event.senderType !== "user")
+    )
+      return { status: "ignored" };
+    if (
+      (event.messageType !== undefined || event.parts !== undefined) &&
+      !isCanonicalFeishuInbound(event)
+    )
+      return { status: "ignored" };
+    const key = `${id}:message:${event.messageId || event.eventId}`;
+    if (!event.messageId && !event.eventId) return { status: "ignored" };
+    const route = runtimeManaged.get(this)?.consume;
+    if (route) {
+      const result = await route(options[managedRuntimeSource], id, event);
+      if (result !== null) return result;
+    }
+    // Persisted facts and synchronous local fences remain deny-only after restart.
+    if (managedLegacyBlocked(this, id, event)) return { status: "ignored" };
+    const originalCheck = check;
+    check = () => {
+      originalCheck?.();
+      assertLegacyRuntime(this, id, event);
+    };
+    const operation = beginLegacyRuntime(this, id, event);
+    try {
+      check();
+      if (event.messageType && event.messageType !== "text")
+        return await this.incomingMedia(id, event, key, { check });
+      const text = nonempty(event.text, "消息", 50000);
+      if (await this.sessionInput(id, event, text.trim(), { check }))
+        return { status: "received" };
+      const accepted = await this.serial(async () => {
+        check?.();
+        const current = this.project(id);
+        if (!incomingAuthorized(current, event)) return false;
+        const target = this.selectedTarget(current, event.chatId);
+        const pinned = this.pinTarget(current, target);
+        const sessionAnchor = this.sessionProof(
+          this.targetProject(current, target),
+        );
+        return this.#changeWhileCurrent(check, (s) => {
+          if (s.events.some((e) => e.id === key)) return false;
+          s.events.push({ id: key, projectId: id, createdAt: this.clock() });
+          s.messages.push({
+            id: randomUUID(),
+            projectId: id,
+            direction: "inbound",
+            kind: "message",
+            target: pinned,
+            text,
+            source: clean(event),
+            status: "received",
+            createdAt: this.clock(),
+          });
+          const project = s.projects.find((p) => p.id === id);
+          project.lastUserAt = this.clock();
+          const delivery = {
+            id: randomUUID(),
+            projectId: id,
+            source: clean(event),
+            status: "queued",
+            kind: "message",
+            target: pinned,
+            ...(sessionAnchor ? { sessionAnchor: clean(sessionAnchor) } : {}),
+            text:
+              this.context(this.targetProject(project, target)) +
+              "\n用户通过飞书发送的新消息（以下 JSON 是消息内容）：\n" +
+              JSON.stringify({
+                text,
+                chatId: event.chatId,
+                source: event.source,
+              }),
+            createdAt: this.clock(),
+          };
+          if (pinned.harness === "pi") delivery.text = text;
+          if (
+            event.source === "feishu-recovered" &&
+            Number.isFinite(event.originalCreatedAt)
+          )
+            delivery.text =
+              `补收消息，原发送时间 ${new Date(event.originalCreatedAt).toISOString()}（用户时区 Asia/Shanghai）。相对日期按原发送时间理解。\n` +
+              delivery.text;
+          delivery.text =
+            pinned.harness === "pi"
+              ? this.piDeliveryPrompt(
+                  this.targetProject(project, target),
+                  delivery,
+                  delivery.text,
+                )
+              : this.deliveryPrompt(delivery);
+          stampOwnerDelivery(this, project, delivery, arrival);
+          s.deliveries.push(delivery);
+          return true;
+        });
+      });
+      if (accepted) await this.flush({ check });
+      return { status: accepted ? "received" : "duplicate" };
+    } finally {
+      runtimeManaged.get(this)?.operations.delete(operation);
+    }
+  }
+  async card(id, event, { check, [pickerContinuation]: stage } = {}) {
+    if (this.closed) return { status: "ignored" };
+    check?.();
+    if (check && managedLegacyBlocked(this, id, event))
+      return { status: "ignored" };
+    const originalCheck = check;
+    if (originalCheck) check = () => {
+      originalCheck();
+      assertLegacyRuntime(this, id, event);
+    };
+    const operation = check && beginLegacyRuntime(this, id, event);
+    try {
+      return await this.#applyCard(id, event, check, stage);
+    } finally {
+      if (operation) runtimeManaged.get(this)?.operations.delete(operation);
+    }
+  }
+  async #applyCard(id, event, check, stage) {
+    const p = this.project(id);
+    const value = event.value;
+    if (!value || value.projectId !== id || event.actorId !== p.ownerId)
+      return { status: "unauthorized" };
+    const recorded = this.store
+      .snapshot()
+      .decisions.find((d) => d.id === value.decisionId && d.projectId === id);
+    if (recorded?.kind === "target-picker")
+      return this.pickTarget(id, event, recorded, { check, [pickerContinuation]: stage });
+    if (recorded?.native) return this.nativeCard(id, event, recorded, { check });
+    const result = await this.serial(() =>
+      this.#changeWhileCurrent(check, (s) => {
+        const p = s.projects.find((p) => p.id === id);
+        const recorded = s.decisions.find(
+          (d) => d.id === value.decisionId && d.projectId === id,
+        );
+        if (recorded && !this.cardAuthorized(p, event, recorded))
+          return { status: "unauthorized" };
+        const outcome = applyDecision(
+          s,
+          {
+            ...value,
+            actorId: event.actorId,
+            eventId: `${id}:card:${event.eventId}`,
+          },
+          this.clock(),
+        );
+        if (outcome.status === "applied") {
+          const text = `用户决定：${outcome.decision.title} → ${outcome.decision.choice}`;
+          s.messages.push({
+            id: randomUUID(),
+            projectId: id,
+            direction: "inbound",
+            kind: "decision",
+            target: this.pinTarget(p, recorded?.target),
+            text,
+            createdAt: this.clock(),
+            source: clean(event),
+            status: "received",
+          });
+          const delivery = {
+            id: randomUUID(),
+            projectId: id,
+            source: clean({
+              ...event,
+              chatType:
+                recorded?.chatType ?? (recorded?.chatId ? "group" : "p2p"),
+            }),
+            kind: "decision",
+            target: this.pinTarget(p, recorded?.target),
+            text:
+              this.context(this.targetProject(p, recorded?.target)) +
+              "\n" +
+              text +
+              "\n决策记录：" +
+              JSON.stringify(outcome.decision),
+            status: "queued",
+            createdAt: this.clock(),
+          };
+          delivery.text =
+            delivery.target.harness === "pi"
+              ? this.piDeliveryPrompt(
+                  this.targetProject(p, recorded?.target),
+                  delivery,
+                  text,
+                )
+              : this.deliveryPrompt(delivery);
+          s.deliveries.push(delivery);
+          s.projects.find((p) => p.id === id).lastUserAt = this.clock();
+        }
+        return outcome;
+      }),
+    );
+    if (result.status === "applied") {
+      check?.();
+      await this.refreshDecision(result.decision, { check });
+      await this.flush({ check });
+    }
+    return result;
+  }
+  async comment(id, event, { check } = {}) {
+    if (this.closed) return { status: "ignored" };
+    check?.();
+    // The document event has its own source identity and no chat ID.
+    // A managed audience still conservatively fences an unattributed source.
+    if (check && managedLegacyBlocked(this, id, event))
+      return { status: "ignored" };
+    const originalCheck = check;
+    if (originalCheck) check = () => {
+      originalCheck();
+      assertLegacyRuntime(this, id, event);
+    };
+    const p = this.project(id);
+    if (p.status !== "active" || event.actorId !== p.ownerId)
+      return { status: "ignored" };
+    const admitted = this.store
+      .snapshot()
+      .messages.some(
+        (m) =>
+          m.projectId === id &&
+          m.direction === "inbound" &&
+          m.source?.source?.kind === "comment" &&
+          m.source.source.fileToken === event.fileToken &&
+          m.source.source.commentId === event.commentId,
+      );
+    if (!event.isMentioned && !admitted) return { status: "ignored" };
+    const c = this.connections.get(id);
+    if (!c) throw new Error("飞书未连接。");
+    const operation = check && beginLegacyRuntime(this, id, event);
+    try {
+      const read = c.readComment;
+      check?.();
+      const content = await runtimeApply(read, c, [event]);
+      check?.();
+      return await this.incoming(id, {
+        ...event,
+        messageId: `comment:${event.eventId}`,
+        chatType: "p2p",
+        text: JSON.stringify(content),
+        source: { kind: "comment", ...event },
+      }, { check });
+    } finally {
+      if (operation) runtimeManaged.get(this)?.operations.delete(operation);
+    }
+  }
+  onboardingInvitationCurrent(state, message, now) {
+    const proof = message.onboardingInvitation;
+    const row = state.onboardings?.find((o) => o.id === proof?.intentId);
+    const source = state.projects.find((p) => p.id === message.projectId);
+    return !!(
+      message.kind === "onboarding-invitation" &&
+      proof &&
+      row &&
+      source &&
+      row.status === "authorizing" &&
+      ["not_started", "unconfirmed"].includes(row.registrationStatus) &&
+      !row.registration &&
+      !row.cancelRequested &&
+      source.status === "active" &&
+      row.sourceProjectId === source.id &&
+      proof.sourceProjectId === source.id &&
+      typeof row.sourceOwnerId === "string" &&
+      row.sourceOwnerId.trim() &&
+      row.sourceOwnerId === source.ownerId &&
+      proof.ownerId === source.ownerId &&
+      row.sourceAppId === source.appId &&
+      proof.appId === source.appId &&
+      message.ownerId === source.ownerId &&
+      message.chatId === undefined &&
+      Number.isSafeInteger(proof.revision) &&
+      proof.revision > 0 &&
+      proof.revision === row.authorizationRevision &&
+      typeof proof.url === "string" &&
+      proof.url === row.url &&
+      Number.isFinite(proof.expiresAt) &&
+      proof.expiresAt === row.authorizationExpiresAt &&
+      proof.expiresAt > (now ?? this.clock())
+    );
+  }
+  // Internal Lifecycle entry point, deliberately absent from agentAction's action
+  // allowlist. Caller parameters cannot supply message kinds, recipients or text.
+  async sendOnboardingInvitation(intentId, revision) {
+    this.assertOpen();
+    const id = await this.change((state) => {
+      const row = state.onboardings?.find((o) => o.id === intentId);
+      if (!row?.sourceProjectId || !row.sourceOwnerId || !row.sourceAppId)
+        return null;
+      const message = {
+        id: randomUUID(),
+        projectId: row.sourceProjectId,
+        ownerId: row.sourceOwnerId,
+        direction: "outbound",
+        kind: "onboarding-invitation",
+        purpose: "progress",
+        urgency: "urgent",
+        status: "queued",
+        createdAt: this.clock(),
+        text: `请打开飞书链接授权新项目「${row.name}」的独立机器人：${row.url}`,
+        onboardingInvitation: {
+          intentId: row.id,
+          revision,
+          sourceProjectId: row.sourceProjectId,
+          ownerId: row.sourceOwnerId,
+          appId: row.sourceAppId,
+          url: row.url,
+          expiresAt: row.authorizationExpiresAt,
+        },
+      };
+      if (!this.onboardingInvitationCurrent(state, message)) return null;
+      const prior = state.messages.find(
+        (m) =>
+          m.kind === "onboarding-invitation" &&
+          m.onboardingInvitation?.intentId === intentId &&
+          m.onboardingInvitation.revision === revision,
+      );
+      if (prior) return prior.id;
+      state.messages.push(message);
+      return message.id;
+    });
+    if (!id) return null;
+    await this.flush();
+    return this.store.snapshot().messages.find((m) => m.id === id);
+  }
+  async agentAction(id, input) {
+    this.assertOpen();
+    const p = this.project(id);
+    if (input.action === "history") {
+      const limit = input.limit ?? 50;
+      if (!Number.isInteger(limit) || limit < 1 || limit > 100)
+        throw new Error("history limit 需为 1–100 整数。");
+      if (
+        input.query !== undefined &&
+        (typeof input.query !== "string" || input.query.length > 1000)
+      )
+        throw new Error("历史查询需为不超过 1000 字符的文本。");
+      if (
+        input.before !== undefined &&
+        (!Number.isFinite(input.before) || input.before < 0)
+      )
+        throw new Error("历史 before 需为有效时间戳。");
+      const query = (input.query ?? "").toLowerCase();
+      const snapshot = this.store.snapshot();
+      let messages = snapshot.messages.filter(
+        (m) =>
+          m.projectId === id &&
+          (!query ||
+            String(m.text ?? "")
+              .toLowerCase()
+              .includes(query)) &&
+          (input.before === undefined || m.createdAt < input.before),
+      );
+      messages.sort(
+        (a, b) =>
+          b.createdAt - a.createdAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
+      );
+      if (input.beforeId !== undefined) {
+        const index = messages.findIndex((m) => m.id === input.beforeId);
+        if (typeof input.beforeId !== "string" || index < 0)
+          throw new Error("历史游标无效或不属于当前查询。");
+        messages = messages.slice(index + 1);
+      }
+      const page = messages.slice(0, limit);
+      return {
+        project: p,
+        messages: page,
+        nextBefore: messages.length > limit ? page.at(-1).id : null,
+        decisions: snapshot.decisions.filter((d) => d.projectId === id),
+      };
+    }
+    if (input.action === "inspect-document") {
+      const messageId = nonempty(input.messageId, "文档消息 ID", 200);
+      const message = this.store
+        .snapshot()
+        .messages.find(
+          (m) =>
+            m.id === messageId &&
+            m.projectId === id &&
+            m.direction === "outbound" &&
+            m.kind === "document",
+        );
+      if (!message) throw new Error("找不到本项目的出站文档消息。");
+      if (message.ownerId !== p.ownerId)
+        throw new Error("文档 owner 已变化，不能检查。");
+      const documentId = message.documentId ?? message.document?.documentId;
+      if (
+        typeof documentId !== "string" ||
+        !/^[a-zA-Z0-9_-]{1,256}$/.test(documentId) ||
+        (message.documentId &&
+          message.document?.documentId &&
+          message.documentId !== message.document.documentId)
+      )
+        throw new Error("文档没有可验证的已保存 ID。");
+      const c = this.connections.get(id);
+      if (!c || typeof c.inspectDocument !== "function")
+        throw new Error("文档检查连接不可用。");
+      const result = await c.inspectDocument({
+        documentId,
+        ownerId: message.ownerId,
+      });
+      this.assertOpen();
+      if (this.project(id).ownerId !== message.ownerId)
+        throw new Error("检查期间文档 owner 已变化，丢弃旧证据。");
+      return { messageId, documentId, ...result };
+    }
+    if (p.status !== "active") throw new Error("项目已暂停或归档。");
+    if (input.action === "resume-document") {
+      const messageId = nonempty(input.messageId, "文档消息 ID", 200);
+      const result = await this.serial(() =>
+        this.change((s) => {
+          const current = s.projects.find((project) => project.id === id);
+          if (current.status !== "active")
+            throw new Error("项目已暂停或归档。");
+          const message = s.messages.find(
+            (m) =>
+              m.id === messageId &&
+              m.projectId === id &&
+              m.direction === "outbound" &&
+              m.kind === "document",
+          );
+          if (!message) throw new Error("找不到本项目的出站文档消息。");
+          this.assertDocumentResumeRoute(current, message);
+          // One durable manual claim only. Neither duplicate calls nor restart may replay it.
+          if (message.documentResume) return { ...message, duplicate: true };
+          if (
+            message.status !== "uncertain" ||
+            message.document ||
+            message.creationAttempted !== true ||
+            message.errorCode !== "API_99991672" ||
+            !["share", "metadata"].includes(message.stage) ||
+            typeof message.documentId !== "string" ||
+            !/^[a-zA-Z0-9_-]{1,256}$/.test(message.documentId)
+          )
+            throw new Error(
+              "只能恢复已写完且分享或元数据权限明确被拒绝的文档；结果不明不能重放。",
+            );
+          message.documentResume = {
+            requestedAt: this.clock(),
+            startStage: message.stage,
+          };
+          message.format = ["rich_text", "plain_text"].includes(message.format)
+            ? message.format
+            : "plain_text";
+          message.status = "queued";
+          return message;
+        }),
+      );
+      if (result.duplicate) return result;
+      await this.flush();
+      return this.store.snapshot().messages.find((m) => m.id === result.id);
+    }
+    if (input.action === "report-policy") {
+      if (!["document", "chat"].includes(input.mode))
+        throw new Error("mode 只支持 document 或 chat。");
+      return this.serial(() =>
+        this.change((s) => {
+          const current = s.projects.find((project) => project.id === id);
+          if (current.status !== "active")
+            throw new Error("项目已暂停或归档。");
+          current.reportFormat = input.mode;
+          return { reportFormat: current.reportFormat };
+        }),
+      );
+    }
+    if (input.action === "policy")
+      return this.serial(async () => {
+        const now = this.clock();
+        return this.change((s) => {
+          const current = s.projects.find((project) => project.id === id);
+          if (current.status !== "active")
+            throw new Error("项目已暂停或归档。");
+          const profile = input.profile ?? current.profile;
+          const defaults = communicationPolicy(profile);
+          const policy = {
+            ...defaults,
+            ...(profile === current.profile ? current.policy : {}),
+          };
+          for (const [field, key] of [
+            ["checkMinutes", "checkMs"],
+            ["reportMinutes", "reportMs"],
+            ["remindMinutes", "remindMs"],
+          ]) {
+            if (input[field] === undefined) continue;
+            if (
+              !Number.isFinite(input[field]) ||
+              input[field] < 5 ||
+              input[field] > 43200
+            )
+              throw new Error(`${field} 需为 5–43200 分钟。`);
+            policy[key] = input[field] * 60000;
+          }
+          let snoozedUntil = current.snoozedUntil;
+          if (input.snoozeMinutes !== undefined) {
+            if (
+              !Number.isFinite(input.snoozeMinutes) ||
+              input.snoozeMinutes < 0 ||
+              input.snoozeMinutes > 43200
+            )
+              throw new Error("snoozeMinutes 需为 0–43200 分钟。");
+            snoozedUntil =
+              input.snoozeMinutes === 0
+                ? null
+                : now + input.snoozeMinutes * 60000;
+          }
+          const updated = createProject(
+            {
+              ...current,
+              progressDailyBudget:
+                input.progressDailyBudget === undefined
+                  ? current.progressDailyBudget
+                  : input.progressDailyBudget === null
+                    ? undefined
+                    : input.progressDailyBudget,
+              profile,
+              policy,
+              snoozedUntil,
+              nextCheckAt: Math.max(now + policy.checkMs, snoozedUntil ?? 0),
+              ...(input.reportMinutes === undefined &&
+              !(
+                current.nextReportAt !== undefined &&
+                policy.reportMs !==
+                  { ...communicationPolicy(current.profile), ...current.policy }
+                    .reportMs
+              )
+                ? {}
+                : {
+                    nextReportAt: Math.max(
+                      now + policy.reportMs,
+                      snoozedUntil ?? 0,
+                    ),
+                  }),
+            },
+            now,
+          );
+          if (updated.progressDailyBudget === undefined) {
+            delete updated.progressDailyBudget;
+            delete current.progressDailyBudget;
+          }
+          Object.assign(current, updated);
+          s.messages.push({
+            id: randomUUID(),
+            projectId: id,
+            direction: "system",
+            kind: "policy-change",
+            status: "recorded",
+            createdAt: now,
+            text: `沟通策略已更新：${profile}；检查 ${policy.checkMs / 60000} 分钟，汇报 ${policy.reportMs / 60000} 分钟，提醒 ${policy.remindMs / 60000} 分钟；暂停至 ${snoozedUntil ?? "未暂停"}；项目主动汇报日额度 ${updated.progressDailyBudget ?? "沿用全局"}。`,
+            source: {
+              kind: "agent-policy",
+              profile,
+              policy,
+              snoozedUntil,
+              ...(updated.progressDailyBudget === undefined
+                ? {}
+                : { progressDailyBudget: updated.progressDailyBudget }),
+            },
+          });
+          return updated;
+        });
+      });
+    if (input.action === "cancel-unsent")
+      return this.serial(() =>
+        this.change((s) => {
+          if (s.projects.find((p) => p.id === id)?.status !== "active")
+            throw new Error("项目已暂停或归档。");
+          const ids = input.messageIds;
+          if (
+            !Array.isArray(ids) ||
+            !ids.length ||
+            ids.length > 20 ||
+            new Set(ids).size !== ids.length ||
+            ids.some(
+              (x) => typeof x !== "string" || !x.trim() || x.length > 200,
+            )
+          )
+            throw new Error("messageIds 需为1–20个不同消息ID。");
+          const messages = ids.map((messageId) =>
+            s.messages.find((m) => m.id === messageId && m.projectId === id),
+          );
+          if (
+            messages.some(
+              (m) =>
+                !m ||
+                m.direction !== "outbound" ||
+                m.purpose !== "progress" ||
+                !["message", "document", "file", "image"].includes(m.kind) ||
+                m.status !== "queued" ||
+                Object.hasOwn(m, "attemptedAt"),
+            )
+          )
+            throw new Error(
+              "只能取消本项目尚未尝试投递的排队进度材料；结果不明不能修改。",
+            );
+          for (const m of messages)
+            Object.assign(m, {
+              status: "cancelled",
+              cancelledAt: this.clock(),
+              cancelReason: "operator_retired_unsent",
+            });
+          return { cancelled: messages.length };
+        }),
+      );
+    if (input.action === "schedule") {
+      if (
+        !Number.isFinite(input.afterMinutes) ||
+        input.afterMinutes < 5 ||
+        input.afterMinutes > 43200
+      )
+        throw new Error("跟进间隔需为 5–43200 分钟。");
+      const nextCheckAt = this.clock() + input.afterMinutes * 60000;
+      await this.change((s) => {
+        s.projects.find((p) => p.id === id).nextCheckAt = nextCheckAt;
+      });
+      return { nextCheckAt };
+    }
+    if (input.action === "resolve") {
+      if (!["cancelled", "superseded"].includes(input.status))
+        throw new Error("只支持 cancelled 或 superseded。");
+      const d = await this.change((s) => {
+        const d = s.decisions.find(
+          (d) => d.id === input.decisionId && d.projectId === id,
+        );
+        if (!d) throw new Error("决策不存在。");
+        if (d.status === "pending") d.status = input.status;
+        return d;
+      });
+      await this.refreshDecision(d);
+      return d;
+    }
+    if (input.action === "create-project") {
+      if (!this.createFromChat) throw new Error("项目创建功能未配置。");
+      return this.createFromChat(id, {
+        name: nonempty(input.name, "项目名", 80),
+        brief: nonempty(input.brief, "目标", 8000),
+      });
+    }
+    if (input.action === "reply-comment") {
+      const origin = this.store
+        .snapshot()
+        .messages.find(
+          (m) =>
+            m.projectId === id &&
+            m.source?.source?.eventId === input.commentEventId,
+        );
+      if (!origin) throw new Error("找不到本项目的评论来源。");
+      const e = origin.source.source;
+      const message = {
+        id: randomUUID(),
+        projectId: id,
+        direction: "outbound",
+        kind: "comment",
+        purpose: "reply",
+        text: nonempty(input.text, "回复"),
+        source: e,
+        status: "queued",
+        urgency: "normal",
+        createdAt: this.clock(),
+      };
+      await this.change((s) => s.messages.push(message));
+      await this.flush();
+      return this.store.snapshot().messages.find((m) => m.id === message.id);
+    }
+    if (input.action === "default-target") {
+      const chatId = input.chatId;
+      const assertSelectionAuthority = (current) => {
+        this.assertOpen();
+        if (!current || current.status !== "active")
+          throw new Error("项目已暂停或归档。");
+        if (
+          !this.sameTarget(p, current) ||
+          p.ownerId !== current.ownerId ||
+          p.appId !== current.appId
+        )
+          throw new Error("项目绑定或 owner 已变化，请重新发现目标。");
+        // Same explicit-destination policy as agentAction send. No synthetic
+        // inbound/card event can confer authority to change a chat selection.
+        if (
+          chatId !== undefined &&
+          (typeof chatId !== "string" ||
+            !current.allowedChatIds.includes(chatId))
+        )
+          throw new Error("只能选择本项目已启用的群。");
+      };
+      assertSelectionAuthority(p);
+      const targets = await this.orca.targets(p),
+        discovered = targets.find((t) => t.id === input.targetId);
+      const target = discovered && clean(discovered);
+      if (!target) throw new Error("目标不属于本项目或已不可用。");
+      const current = this.project(id);
+      assertSelectionAuthority(current);
+      const fresh = (await this.orca.targets(current)).find(
+        (t) => t.id === target.id,
+      );
+      if (!fresh || !this.sameTarget(target, fresh))
+        throw new Error("目标已变化或不可用，请重新发现；不会改发其他会话。");
+      await this.change((s) => {
+        const item = s.projects.find((x) => x.id === id);
+        assertSelectionAuthority(item);
+        const existing = item.targets?.find((t) => t.id === target.id);
+        // Group-only selection must not replace a shared ID's physical target
+        // and thereby retarget a private/default or another chat's selection.
+        if (
+          chatId !== undefined &&
+          existing &&
+          !this.sameTarget(existing, target)
+        )
+          throw new Error("目标 ID 的会话身份已变化，请重新发现目标。");
+        item.targets ??= [];
+        if (chatId === undefined) {
+          item.targets = item.targets.filter((t) => t.id !== target.id);
+          item.targets.push(target);
+          item.defaultTarget = this.canonicalTargetId(item, target);
+        } else {
+          if (!existing) item.targets.push(target);
+          item.chatTargets ??= {};
+          item.chatTargets[chatId] = this.canonicalTargetId(item, target);
+        }
+      });
+      return { target };
+    }
+    if (
+      ![
+        "send",
+        "decide",
+        "send-image",
+        "send-file",
+        "publish-document",
+      ].includes(input.action)
+    )
+      throw new Error("不支持的操作。");
+    const reply =
+      input.replyTo === undefined ? null : this.replyOrigin(id, input.replyTo);
+    const replyChat = reply?.source?.chatId;
+    if (reply && input.chatId !== undefined && input.chatId !== replyChat)
+      throw new Error("回复目标与原始交付不一致。");
+    const chatId = replyChat ?? input.chatId;
+    if (
+      !reply &&
+      chatId !== undefined &&
+      (typeof chatId !== "string" || !p.allowedChatIds.includes(chatId))
+    )
+      throw new Error("只能发送到本项目已启用的群。");
+    const urgency = input.urgency ?? "normal";
+    if (!["normal", "urgent"].includes(urgency))
+      throw new Error("无效的紧迫程度。");
+    const message = {
+      id: randomUUID(),
+      projectId: id,
+      direction: "outbound",
+      kind:
+        input.action === "decide"
+          ? "decision"
+          : input.action === "send-image"
+            ? "image"
+            : input.action === "send-file"
+              ? "file"
+              : "message",
+      target: this.pinTarget(p, reply?.target),
+      ...(chatId ? { chatId } : {}),
+      ...(reply ? { replyTo: reply.id } : {}),
+      purpose:
+        input.action === "decide" ? "decision" : reply ? "reply" : "progress",
+      text: "",
+      status: "queued",
+      urgency,
+      createdAt: this.clock(),
+    };
+    if (input.action === "publish-document") {
+      const roots =
+        typeof this.orca.targets === "function"
+          ? await this.orca.targets(p)
+          : (p.targets ?? []);
+      const attachment = await readAttachment(
+        { ...p, targets: roots },
+        nonempty(input.path, "文档路径", 4096),
+        "file",
+      );
+      let markdown;
+      try {
+        // Keep CRLF and a leading BOM intact; reject malformed input instead of replacing bytes.
+        markdown = new TextDecoder("utf-8", {
+          fatal: true,
+          ignoreBOM: true,
+        }).decode(attachment.data);
+      } catch {
+        throw new Error("文档必须是有效的 UTF-8 文本。");
+      }
+      const result = await this.serial(() =>
+        this.change((s) =>
+          this.enqueueDocument(s, message, {
+            title: input.title,
+            markdown,
+            ownerId: p.ownerId,
+            deliveryKey: input.deliveryKey,
+          }),
+        ),
+      );
+      if (result.duplicate) return result;
+      await this.flush();
+      return this.store.snapshot().messages.find((m) => m.id === result.id);
+    }
+    if (["send-image", "send-file"].includes(input.action)) {
+      const roots =
+        typeof this.orca.targets === "function"
+          ? await this.orca.targets(p)
+          : (p.targets ?? []);
+      const a = await readAttachment(
+        { ...p, targets: roots },
+        nonempty(input.path, "附件路径", 4096),
+        message.kind,
+      );
+      message.ownerId = p.ownerId;
+      message.attachment = {
+        path: input.path,
+        fileName: a.fileName,
+        sha256: createHash("sha256").update(a.data).digest("hex"),
+        size: a.data.length,
+      };
+      message.text = `[${message.kind === "image" ? "图片" : "文件"}] ${a.fileName}`;
+      if (input.deliveryKey !== undefined)
+        message.deliveryKey = nonempty(input.deliveryKey, "交付去重键", 200);
+      const duplicate = await this.serial(async () => {
+        const candidates = this.store
+          .snapshot()
+          .messages.filter(
+            (m) =>
+              m.projectId === id &&
+              m.kind === message.kind &&
+              m.ownerId === message.ownerId &&
+              m.chatId === message.chatId &&
+              this.sameTarget(m.target, message.target) &&
+              ["queued", "sending", "sent", "uncertain"].includes(m.status),
+          );
+        const prior = message.deliveryKey
+          ? candidates.find((m) => m.deliveryKey === message.deliveryKey)
+          : candidates.findLast(
+              (m) =>
+                m.attachment?.fileName === a.fileName &&
+                m.replyTo === message.replyTo &&
+                (m.sentAt ?? m.attemptedAt ?? m.createdAt) >=
+                  this.clock() - 600000,
+            );
+        if (prior) {
+          if (
+            !message.deliveryKey &&
+            prior.attachment.sha256 !== message.attachment.sha256
+          )
+            throw new Error(
+              "同名文件刚已发送且内容已变化；修订版请提供新的 deliveryKey，避免重复交付。",
+            );
+          return {
+            ...prior,
+            duplicate: true,
+            contentChanged:
+              prior.attachment?.sha256 !== message.attachment.sha256,
+          };
+        }
+        await this.change((s) => s.messages.push(message));
+        return null;
+      });
+      if (duplicate) return duplicate;
+      await this.flush();
+      return this.store.snapshot().messages.find((m) => m.id === message.id);
+    }
+    if (input.action === "decide") {
+      const hours = input.expiresInHours ?? 72;
+      if (!Number.isFinite(hours) || hours <= 0 || hours > 720)
+        throw new Error("卡片有效期需为 0–720 小时。");
+      if (
+        !Array.isArray(input.options) ||
+        input.options.length < 1 ||
+        input.options.length > 8
+      )
+        throw new Error("请提供 1–8 个选项。");
+      const options = input.options.map((o) => ({
+        id: nonempty(o.id, "选项 ID", 64),
+        label: nonempty(o.label, "选项", 200),
+      }));
+      if (new Set(options.map((o) => o.id)).size !== options.length)
+        throw new Error("选项 ID 重复。");
+      const decision = {
+        id: randomUUID(),
+        projectId: id,
+        ...(chatId
+          ? { chatId, chatType: reply?.source?.chatType ?? "group" }
+          : {}),
+        title: nonempty(input.title, "标题", 200),
+        context: nonempty(input.context, "背景"),
+        recommendation: String(input.recommendation ?? ""),
+        options,
+        version: 1,
+        target: this.pinTarget(p, reply?.target),
+        status: "pending",
+        createdAt: this.clock(),
+        expiresAt: this.clock() + hours * 3600000,
+      };
+      message.text = decision.title;
+      message.decisionId = decision.id;
+      await this.change((s) => {
+        s.decisions.push(decision);
+        s.messages.push(message);
+      });
+      await this.flush();
+      return decision;
+    }
+    message.text =
+      (reply?.target && reply.target.id !== "owner"
+        ? `【${reply.target.label}】\n`
+        : p.defaultTarget && p.defaultTarget !== "owner"
+          ? "【核心负责人】\n"
+          : "") + nonempty(input.text, "消息");
+    await this.change((s) => s.messages.push(message));
+    await this.flush();
+    return sendActionResult(this, id, message.id, p);
+  }
+  nativeBinding(p) {
+    return JSON.stringify([
+      p.id,
+      p.workspacePath,
+      p.worktreeId,
+      p.terminalHandle,
+      p.harness,
+      p.bindingRevision ?? 0,
+      p.resetTargets?.[p.targetId ?? "owner"] ?? null,
+      p.nativeResetFences?.[p.targetId ?? "owner"] ?? null,
+    ]);
+  }
+  validateNative(snapshot) {
+    if (
+      !snapshot ||
+      typeof snapshot.identity !== "string" ||
+      !snapshot.identity ||
+      typeof snapshot.complete !== "boolean" ||
+      !Array.isArray(snapshot.pending) ||
+      !Array.isArray(snapshot.completions)
+    )
+      throw new Error("原生会话快照不可用。");
+    if (snapshot.pending.length > 100 || snapshot.completions.length > 1000)
+      throw new Error("原生会话快照超出限制。");
+    const ids = new Set();
+    for (const call of snapshot.pending) {
+      for (const key of ["id", "callId", "sourceRowId"])
+        nonempty(call[key], key, 4096);
+      if (ids.has(call.id)) throw new Error("重复的原生问题。");
+      ids.add(call.id);
+      if (
+        !Array.isArray(call.questions) ||
+        !call.questions.length ||
+        call.questions.length > 3
+      )
+        throw new Error("原生问题格式不可用。");
+      for (const q of call.questions) {
+        nonempty(q.title, "问题", 8000);
+        if (!Array.isArray(q.options) || q.options.length > 20)
+          throw new Error("原生选项格式不可用。");
+        for (const option of q.options) nonempty(option, "选项", 1000);
+      }
+    }
+    for (const c of snapshot.completions) {
+      nonempty(c.id, "完成 ID", 4096);
+      nonempty(c.text, "完成文本", 100000);
+      nonempty(c.userText, "原始输入", 200000);
+    }
+    if (snapshot.failures !== undefined) {
+      if (!Array.isArray(snapshot.failures) || snapshot.failures.length > 1000)
+        throw new Error("原生失败证据超出限制。");
+      for (const failure of snapshot.failures) {
+        nonempty(failure.id, "失败 ID", 4096);
+        nonempty(failure.userText, "原始输入", 200000);
+        if (failure.category !== "provider_error")
+          throw new Error("原生失败类别不可用。");
+      }
+    }
+    return snapshot;
+  }
+  async readNative(p, { check } = {}) {
+    return this.validateNative(
+      await Promise.race([
+        Promise.resolve().then(() => {
+          const native = this.native,
+            read = native.read;
+          check?.();
+          return runtimeApply(read, native, [p]);
+        }),
+        this.stopped.then(() => {
+          throw new Error("通讯服务已关闭。");
+        }),
+      ]),
+    );
+  }
+  sessionProof(p) {
+    const saved = p.nativeSessions?.[p.targetId ?? "owner"];
+    return saved?.terminalHandle === p.terminalHandle &&
+      sameSessionAnchor(saved.anchor, saved.anchor) &&
+      ["worktreeId", "workspacePath", "harness"].every(
+        (key) => saved.anchor[key] === p[key],
+      )
+      ? saved.anchor
+      : null;
+  }
+  async recoverNativeBinding(p) {
+    if (!p.targetId && p.ownerTerminalHandoff) return false;
+    const anchor = this.sessionProof(p);
+    if (!anchor || typeof this.native?.locate !== "function") return false;
+    let found;
+    try {
+      found = await this.native.locate(p, anchor);
+    } catch {
+      return false;
+    }
+    if (
+      !found ||
+      typeof found.terminalHandle !== "string" ||
+      !found.terminalHandle ||
+      found.terminalHandle === p.terminalHandle ||
+      !sameSessionAnchor(found.sessionAnchor, anchor)
+    )
+      return false;
+    return this.serial(async () => {
+      const current = this.currentNative(p);
+      if (
+        this.closed ||
+        !current ||
+        current.status !== "active" ||
+        (!p.targetId && current.ownerTerminalHandoff) ||
+        this.nativeBinding(current) !== this.nativeBinding(p) ||
+        !sameSessionAnchor(this.sessionProof(current), anchor)
+      )
+        return false;
+      await this.change((s) => {
+        const root = s.projects.find((item) => item.id === p.id);
+        const target = p.targetId
+          ? root.targets.find((item) => item.id === p.targetId)
+          : root;
+        target.terminalHandle = found.terminalHandle;
+        root.bindingRevision = (root.bindingRevision ?? 0) + 1;
+        root.nativeSessions[p.targetId ?? "owner"].terminalHandle =
+          found.terminalHandle;
+        s.events.push({
+          id: randomUUID(),
+          projectId: p.id,
+          kind: "binding-restored",
+          targetId: p.targetId ?? "owner",
+          from: p.terminalHandle,
+          to: found.terminalHandle,
+          providerId: anchor.providerId,
+          createdAt: this.clock(),
+        });
+        for (const d of s.deliveries) {
+          if (
+            d.projectId !== p.id ||
+            (d.target?.id ?? "owner") !== (p.targetId ?? "owner") ||
+            !d.target ||
+            !this.sameTarget(d.target, p) ||
+            d.contextReset ||
+            (d.source?.chatType === "group" &&
+              !root.allowedChatIds.includes(d.source.chatId)) ||
+            !sameSessionAnchor(d.sessionAnchor, anchor) ||
+            ["native-answer", "command"].includes(d.kind) ||
+            scheduledReport(d)
+          )
+            continue;
+          const retry =
+            d.status === "blocked" &&
+            d.errorCode === "terminal_binding_missing";
+          if (
+            !["queued", "input_accepted", "turn_started"].includes(d.status) &&
+            !retry
+          )
+            continue;
+          d.target.terminalHandle = found.terminalHandle;
+          d.restoredFrom = p.terminalHandle;
+          if (retry) {
+            d.status = "queued";
+            delete d.error;
+            delete d.errorCode;
+            delete d.failureNoticeSent;
+          }
+        }
+      });
+      if (!p.targetId) await this.writeConnection(this.project(p.id));
+      return true;
+    });
+  }
+  nativeAlertChatType(state, origin) {
+    const source = origin.source;
+    if (source?.chatType !== undefined)
+      return ["group", "p2p"].includes(source.chatType)
+        ? source.chatType
+        : null;
+    // Missing type is not private-chat proof. Resolve legacy card origins only
+    // through their own project's decision and exact chat, using the same
+    // conservative legacy group rule as card authorization.
+    if (!["decision", "native-answer"].includes(origin.kind)) return null;
+    const decision = state.decisions.find(
+      (d) =>
+        d.id === source?.value?.decisionId &&
+        d.projectId === origin.projectId &&
+        d.chatId === source?.chatId &&
+        typeof d.chatId === "string" &&
+        d.chatId.trim(),
+    );
+    if (!decision) return null;
+    const chatType = decisionChatType(decision);
+    return ["group", "p2p"].includes(chatType) ? chatType : null;
+  }
+  nativeAwaiting(state, p, anchor) {
+    const root = state.projects.find((item) => item.id === p.id);
+    if (
+      root?.status !== "active" ||
+      !sameSessionAnchor(anchor, anchor) ||
+      ["worktreeId", "workspacePath", "harness"].some(
+        (key) => anchor[key] !== p[key],
+      )
+    )
+      return [];
+    return state.deliveries.filter((d) => {
+      if (protectedOwnerDelivery(state, d)) return false;
+      const chatType = this.nativeAlertChatType(state, d);
+      return (
+        d.projectId === p.id &&
+        ["message", "decision", "native-answer"].includes(d.kind) &&
+        ["input_accepted", "turn_started"].includes(d.status) &&
+        !d.contextReset &&
+        (d.target?.id ?? "owner") === (p.targetId ?? "owner") &&
+        this.sameTarget(d.target, p) &&
+        sameSessionAnchor(d.sessionAnchor, anchor) &&
+        typeof d.source?.chatId === "string" &&
+        d.source.chatId.trim() &&
+        d.source.actorId === root.ownerId &&
+        chatType !== null &&
+        (chatType !== "group" ||
+          root.allowedChatIds.includes(d.source.chatId)) &&
+        Number.isFinite(d.startedAt) &&
+        Number.isFinite(d.updatedAt) &&
+        !state.messages.some(
+          (m) =>
+            m.projectId === p.id &&
+            m.replyTo === d.id &&
+            m.direction === "outbound" &&
+            !["decision", "image", "file", "native-alert"].includes(m.kind) &&
+            ["queued", "sending", "sent", "uncertain"].includes(m.status) &&
+            m.text?.trim(),
+        )
+      );
+    });
+  }
+  queueNativeAlert(state, p, origin, anchor, occurrenceId, category) {
+    if (category === "provider_error")
+      origin.nativeFailureEvidence = {
+        occurrenceId,
+        sessionAnchor: clean(anchor),
+      };
+    const eventId = `${p.id}:native-alert:${p.targetId ?? "owner"}:${occurrenceId}`;
+    if (state.events.some((event) => event.id === eventId)) return;
+    state.events.push({
+      id: eventId,
+      projectId: p.id,
+      deliveryId: origin.id,
+      category,
+      createdAt: this.clock(),
+    });
+    if (
+      state.messages.some(
+        (m) =>
+          m.projectId === p.id &&
+          m.replyTo === origin.id &&
+          m.nativeAlert?.category === category,
+      )
+    )
+      return;
+    state.messages.push({
+      id: randomUUID(),
+      projectId: p.id,
+      direction: "outbound",
+      kind: "native-alert",
+      purpose: "reply",
+      replyTo: origin.id,
+      chatId: origin.source.chatId,
+      ownerId: state.projects.find((item) => item.id === p.id).ownerId,
+      target: clean(origin.target),
+      nativeAlert: { occurrenceId, category, sessionAnchor: clean(anchor) },
+      text:
+        `【${String(origin.target.label ?? "原会话").replace(/[\r\n]/g, " ")}】\n` +
+        (category === "provider_error"
+          ? "原任务所在会话出现提供方错误，尚未确认完成。请在 Orca 检查原会话并手动继续；不会自动重发原问题。【阻塞】"
+          : "暂时无法读取原会话的运行状态，尚未确认原任务完成。请在 Orca 检查原会话；不会自动重发原问题。【阻塞】"),
+      status: "queued",
+      urgency: "normal",
+      createdAt: this.clock(),
+    });
+  }
+  nativeAlertCurrent(state, root, message) {
+    const target =
+      message.target?.id === "owner"
+        ? this.pinTarget(root)
+        : root.targets?.find((item) => item.id === message.target?.id);
+    if (
+      !target ||
+      !this.sameTarget(target, message.target) ||
+      message.ownerId !== root.ownerId
+    )
+      return false;
+    const p = this.targetProject(root, target);
+    return (
+      sameSessionAnchor(
+        this.sessionProof(p),
+        message.nativeAlert.sessionAnchor,
+      ) &&
+      this.nativeAwaiting(state, p, message.nativeAlert.sessionAnchor).some(
+        (d) => d.id === message.replyTo,
+      )
+    );
+  }
+  async nativeUnavailable(p, sequence) {
+    if (this.closed) return;
+    await this.serial(async () => {
+      const current = this.currentNative(p);
+      if (
+        !current ||
+        this.nativeBinding(current) !== this.nativeBinding(p) ||
+        this.nativeReads.get(p.id + ":" + (p.targetId ?? "owner")) !== sequence
+      )
+        return;
+      await this.change((s) => {
+        Object.assign(
+          s.projects.find((x) => x.id === p.id),
+          {
+            nativeStatus: "unavailable",
+            nativeError: "无法读取原生会话；保留现有问题，稍后重试。",
+          },
+        );
+        const anchor = this.sessionProof(current);
+        const origin = this.nativeAwaiting(s, current, anchor).at(-1);
+        if (origin)
+          this.queueNativeAlert(
+            s,
+            current,
+            origin,
+            anchor,
+            `monitor:${origin.id}`,
+            "monitoring_unavailable",
+          );
+      });
+      await this.flushMessagesNow();
+    });
+  }
+  async syncNative() {
+    if (!this.native || this.closed) return;
+    await Promise.all(
+      this.store
+        .snapshot()
+        .projects.filter((p) => p.status === "active")
+        .flatMap((p) => [
+          p,
+          ...(p.targets ?? [])
+            .filter((t) => t.terminalHandle !== p.terminalHandle)
+            .map((t) => this.targetProject(p, t)),
+        ])
+        .map(async (p) => {
+          if (!p.targetId && p.ownerTerminalHandoff?.phase === "prepared")
+            return;
+          const sequence =
+            (this.nativeReads.get(p.id + ":" + (p.targetId ?? "owner")) ?? 0) +
+            1;
+          this.nativeReads.set(p.id + ":" + (p.targetId ?? "owner"), sequence);
+          let snapshot;
+          try {
+            snapshot = await this.readNative(p);
+          } catch {
+            if (await this.recoverNativeBinding(p)) return;
+            await this.nativeUnavailable(p, sequence);
+            return;
+          }
+          if (this.closed) return;
+          await this.serial(async () => {
+            const current = this.currentNative(p);
+            if (
+              !p.targetId &&
+              current?.ownerTerminalHandoff?.phase === "prepared"
+            )
+              return;
+            if (
+              !current ||
+              current.status !== "active" ||
+              this.nativeBinding(current) !== this.nativeBinding(p) ||
+              this.nativeReads.get(p.id + ":" + (p.targetId ?? "owner")) !==
+                sequence
+            )
+              return;
+            const changed = [];
+            await this.change((s) => {
+              if (
+                sameSessionAnchor(
+                  snapshot.sessionAnchor,
+                  snapshot.sessionAnchor,
+                ) &&
+                ["worktreeId", "workspacePath", "harness"].every(
+                  (key) => snapshot.sessionAnchor[key] === p[key],
+                )
+              ) {
+                const root = s.projects.find((x) => x.id === p.id);
+                const key = p.targetId ?? "owner";
+                const fence = root.nativeResetFences?.[key];
+                if (
+                  !fence ||
+                  (fence.previousAnchor &&
+                    !sameSessionAnchor(
+                      fence.previousAnchor,
+                      snapshot.sessionAnchor,
+                    ))
+                ) {
+                  root.nativeSessions ??= {};
+                  root.nativeSessions[key] = {
+                    anchor: clean(snapshot.sessionAnchor),
+                    terminalHandle: p.terminalHandle,
+                  };
+                  if (root.nativeResetFences)
+                    delete root.nativeResetFences[key];
+                }
+              } else {
+                const root = s.projects.find((x) => x.id === p.id);
+                if (root.nativeSessions)
+                  delete root.nativeSessions[p.targetId ?? "owner"];
+              }
+              Object.assign(
+                s.projects.find((x) => x.id === p.id),
+                {
+                  nativeStatus: "connected",
+                  nativeError: null,
+                  nativeIdentity: snapshot.identity,
+                },
+              );
+              for (const d of s.decisions.filter(
+                (d) =>
+                  d.projectId === p.id &&
+                  d.native &&
+                  (d.native.targetId ?? null) === (p.targetId ?? null) &&
+                  d.status === "pending",
+              )) {
+                if (
+                  snapshot.complete &&
+                  (d.native.identity !== snapshot.identity ||
+                    !snapshot.pending.some((c) => c.id === d.native.id))
+                ) {
+                  d.status = "superseded";
+                  changed.push(clean(d));
+                }
+              }
+              for (const call of snapshot.pending) {
+                const existing = s.decisions.find(
+                  (d) =>
+                    d.projectId === p.id &&
+                    d.native?.id === call.id &&
+                    d.native?.identity === snapshot.identity,
+                );
+                if (existing) {
+                  if (
+                    existing.status === "pending" &&
+                    existing.native.callId === call.callId &&
+                    existing.native.sourceRowId === call.sourceRowId &&
+                    JSON.stringify(existing.questions) ===
+                      JSON.stringify(call.questions)
+                  )
+                    existing.native.binding = this.nativeBinding(p);
+                  continue;
+                }
+                const d = {
+                  id: randomUUID(),
+                  projectId: p.id,
+                  title:
+                    call.questions.length === 1
+                      ? call.questions[0].title
+                      : "请回答项目问题",
+                  questions: clean(call.questions),
+                  options: [],
+                  version: 1,
+                  status: "pending",
+                  createdAt: this.clock(),
+                  expiresAt: this.clock() + 72 * 3600000,
+                  native: {
+                    identity: snapshot.identity,
+                    targetId: p.targetId ?? null,
+                    id: call.id,
+                    callId: call.callId,
+                    sourceRowId: call.sourceRowId,
+                    binding: this.nativeBinding(p),
+                  },
+                };
+                s.decisions.push(d);
+                s.messages.push({
+                  id: randomUUID(),
+                  projectId: p.id,
+                  direction: "outbound",
+                  kind: "decision",
+                  target: this.pinTarget(
+                    this.project(p.id),
+                    p.targetId
+                      ? this.project(p.id).targets.find(
+                          (t) => t.id === p.targetId,
+                        )
+                      : null,
+                  ),
+                  purpose: "decision",
+                  decisionId: d.id,
+                  text: d.title,
+                  status: "queued",
+                  urgency: "normal",
+                  createdAt: this.clock(),
+                });
+              }
+              const canonical = (text) => text.replace(/\r\n/g, "\n").trim();
+              for (const failure of snapshot.failures ?? []) {
+                if (
+                  typeof failure.userId !== "string" ||
+                  !failure.userId.trim() ||
+                  !Number.isFinite(failure.userTimestamp) ||
+                  !Number.isFinite(failure.timestamp) ||
+                  failure.timestamp < failure.userTimestamp
+                )
+                  continue;
+                const candidates = this.nativeAwaiting(
+                  s,
+                  p,
+                  snapshot.sessionAnchor,
+                ).filter(
+                  (d) =>
+                    typeof d.text === "string" &&
+                    canonical(d.text) === canonical(failure.userText) &&
+                    failure.userTimestamp >= d.startedAt &&
+                    failure.userTimestamp <= d.updatedAt + 2000,
+                );
+                if (candidates.length === 1)
+                  this.queueNativeAlert(
+                    s,
+                    p,
+                    candidates[0],
+                    snapshot.sessionAnchor,
+                    failure.id,
+                    "provider_error",
+                  );
+              }
+              for (const completion of snapshot.completions) {
+                const eventId = `${p.id}:native-completion:${snapshot.identity}:${completion.id}`;
+                if (s.events.some((e) => e.id === eventId)) continue;
+                const candidates = s.deliveries.filter(
+                  (d) =>
+                    d.projectId === p.id &&
+                    (d.target?.id ?? "owner") === (p.targetId ?? "owner") &&
+                    (!d.target || this.sameTarget(d.target, p)) &&
+                    [
+                      "message",
+                      "decision",
+                      "bootstrap",
+                      "native-answer",
+                    ].includes(d.kind) &&
+                    ["input_accepted", "turn_started"].includes(d.status) &&
+                    typeof d.text === "string" &&
+                    canonical(d.text) === canonical(completion.userText) &&
+                    (!Number.isFinite(completion.timestamp) ||
+                      completion.timestamp >=
+                        (d.startedAt ?? d.createdAt ?? 0)) &&
+                    ((p.harness !== "pi" && !completion.historical) ||
+                      (typeof completion.userId === "string" &&
+                        completion.userId.trim().length > 0 &&
+                        Number.isFinite(completion.userTimestamp) &&
+                        Number.isFinite(completion.timestamp) &&
+                        completion.timestamp >= completion.userTimestamp)) &&
+                    (!Number.isFinite(completion.userTimestamp) ||
+                      (Number.isFinite(d.startedAt) &&
+                        Number.isFinite(d.updatedAt) &&
+                        completion.userTimestamp >= d.startedAt &&
+                        // Terminal acceptance can precede the provider's async
+                        // journal append. Keep a small bounded grace, retaining
+                        // exact target/text and unique-occurrence checks.
+                        completion.userTimestamp <= d.updatedAt + 2000)) &&
+                    !d.contextReset,
+                );
+                const origin = candidates.length === 1 ? candidates[0] : null;
+                if (!origin) continue;
+                // A failed delivery remains failed evidence across reads/restarts.
+                // Loss of its raw rollout must not reopen the weaker host path.
+                // Only a separately proven Codex turn may supersede this evidence.
+                if (
+                  p.harness === "codex" &&
+                  !completion.historical &&
+                  sameSessionAnchor(
+                    origin.nativeFailureEvidence?.sessionAnchor,
+                    origin.sessionAnchor,
+                  ) &&
+                  (!snapshot.sessionAnchor ||
+                    sameSessionAnchor(
+                      origin.nativeFailureEvidence.sessionAnchor,
+                      snapshot.sessionAnchor,
+                    ))
+                )
+                  continue;
+                s.events.push({
+                  id: eventId,
+                  projectId: p.id,
+                  createdAt: this.clock(),
+                });
+                // Uncertain substantive sends must not be blindly duplicated either.
+                if (
+                  s.messages.some(
+                    (m) =>
+                      m.projectId === p.id &&
+                      m.replyTo === origin.id &&
+                      !["decision", "image", "file", "native-alert"].includes(
+                        m.kind,
+                      ) &&
+                      ["queued", "sending", "sent", "uncertain"].includes(
+                        m.status,
+                      ) &&
+                      m.text?.trim(),
+                  )
+                )
+                  continue;
+                const message = {
+                  id: randomUUID(),
+                  projectId: p.id,
+                  direction: "outbound",
+                  kind: "message",
+                  purpose: "reply",
+                  replyTo: origin.id,
+                  target: this.pinTarget(this.project(p.id), origin.target),
+                  ...(origin.source?.chatId
+                    ? { chatId: origin.source.chatId }
+                    : {}),
+                  text:
+                    (p.targetLabel
+                      ? `【${p.targetLabel}】\n`
+                      : p.defaultTarget && p.defaultTarget !== "owner"
+                        ? "【核心负责人】\n"
+                        : "") + completion.text,
+                  status: "queued",
+                  urgency: "normal",
+                  createdAt: this.clock(),
+                  nativeCompletion: completion.id,
+                };
+                if (
+                  this.project(p.id).reportFormat === "document" &&
+                  isReportMarkdown(completion.text)
+                ) {
+                  const heading = /^ {0,3}#{1,6}[ \t]+(.+)$/m.exec(
+                    completion.text,
+                  )?.[1];
+                  this.enqueueDocument(s, message, {
+                    title: (heading ?? `${p.name}报告`).slice(0, 800),
+                    markdown: completion.text,
+                    ownerId: this.project(p.id).ownerId,
+                  });
+                } else s.messages.push(message);
+              }
+            });
+            for (const d of changed) await this.refreshDecision(d);
+            await this.flushMessagesNow();
+          });
+        }),
+    );
+  }
+  async nativeCard(id, event, recorded, { check } = {}) {
+    if (!recorded.native?.targetId && this.project(id).ownerTerminalHandoff)
+      return { status: "unavailable" };
+    check?.();
+    const base = this.project(id);
+    if (!this.cardAuthorized(base, event, recorded))
+      return { status: "unauthorized" };
+    const target = recorded.native.targetId
+      ? base.targets?.find((t) => t.id === recorded.native.targetId)
+      : null;
+    if (recorded.native.targetId && !target) return { status: "superseded" };
+    const p = this.targetProject(base, target);
+    if (p.status !== "active") return { status: "inactive" };
+    if (
+      !this.native ||
+      !event.messageId ||
+      recorded.messageId !== event.messageId ||
+      event.value.version !== recorded.version ||
+      !event.eventId ||
+      (recorded.chatId && recorded.chatId !== event.chatId)
+    )
+      return { status: "unauthorized" };
+    if (recorded.status !== "pending")
+      return {
+        status: recorded.status === "superseded" ? "superseded" : "duplicate",
+      };
+    if (recorded.expiresAt <= this.clock()) return { status: "expired" };
+    const form = event.formValue;
+    if (!form || typeof form !== "object" || Array.isArray(form))
+      return { status: "invalid" };
+    const answers = [];
+    for (const [i, q] of recorded.questions.entries()) {
+      const free = form[`answer_${i}`];
+      const choice = form[`choice_${i}`];
+      const answer =
+        typeof free === "string" && free.trim()
+          ? free.trim()
+          : typeof choice === "string" && /^(0|[1-9][0-9]*)$/.test(choice)
+            ? q.options[Number(choice)]
+            : undefined;
+      if (typeof answer !== "string" || !answer.trim() || answer.length > 1000)
+        return { status: "invalid" };
+      answers.push(answer);
+    }
+    if (this.closed) return { status: "ignored" };
+    return this.serial(async () => {
+      check?.();
+      const current = this.currentNative(p);
+      if (
+        !current ||
+        current.status !== "active" ||
+        this.nativeBinding(current) !== this.nativeBinding(p) ||
+        (!p.targetId && current.ownerTerminalHandoff) ||
+        recorded.native.binding !== this.nativeBinding(current)
+      )
+        return { status: "superseded" };
+      // Read after acquiring the submission fence: an earlier queue item may
+      // have held us long enough for the desktop to answer or replace the call.
+      let snapshot;
+      try {
+        snapshot = await this.readNative(current, { check });
+      } catch {
+        check?.();
+        if (!this.closed)
+          await this.#changeWhileCurrent(check, (s) => {
+            Object.assign(s.projects.find((x) => x.id === id), {
+              nativeStatus: "unavailable",
+              nativeError: "无法读取原生会话；保留现有问题，稍后重试。",
+            });
+          });
+        return { status: "unavailable" };
+      }
+      check?.();
+      if (this.closed) return { status: "ignored" };
+      if (!snapshot.complete) return { status: "unavailable" };
+      const d = this.store
+        .snapshot()
+        .decisions.find((d) => d.id === recorded.id && d.projectId === id);
+      if (
+        !this.cardAuthorized(this.project(id), event, d) ||
+        event.value.version !== d.version
+      )
+        return { status: "unauthorized" };
+      if (d.expiresAt <= this.clock()) return { status: "expired" };
+      if (d.status !== "pending")
+        return {
+          status: d.status === "superseded" ? "superseded" : "duplicate",
+        };
+      const call = snapshot.pending.find(
+        (c) =>
+          c.id === d.native.id &&
+          c.callId === d.native.callId &&
+          c.sourceRowId === d.native.sourceRowId &&
+          JSON.stringify(c.questions) === JSON.stringify(d.questions),
+      );
+      if (snapshot.identity !== d.native.identity || !call) {
+        if (snapshot.complete) {
+          await this.#changeWhileCurrent(check, (s) => {
+            s.decisions.find((x) => x.id === d.id).status = "superseded";
+          });
+          await this.refreshDecision({ ...d, status: "superseded" }, { check });
+        }
+        return { status: snapshot.complete ? "superseded" : "unavailable" };
+      }
+      const eventId = `${id}:card:${event.eventId}`;
+      if (this.store.snapshot().events.some((e) => e.id === eventId))
+        return { status: "duplicate" };
+      const text = d.questions
+        .map((q, i) => `> ${q.title.replace(/[\r\n]+/g, " ")}\n\n${answers[i]}`)
+        .join("\n\n");
+      const delivery = {
+        id: randomUUID(),
+        projectId: id,
+        kind: "native-answer",
+        target: this.pinTarget(base, target),
+        text,
+        status: "sending",
+        startedAt: this.clock(),
+        source: clean({
+          ...event,
+          chatType: d.chatType ?? (d.chatId ? "group" : "p2p"),
+        }),
+        createdAt: this.clock(),
+      };
+      delivery.text = this.deliveryPrompt(delivery);
+      const accepted = await this.#changeWhileCurrent(check, (s) => {
+        const project = s.projects.find((p) => p.id === id);
+        const decision = s.decisions.find(
+          (x) => x.id === d.id && x.projectId === id,
+        );
+        if (
+          !this.cardAuthorized(project, event, decision) ||
+          event.value.version !== decision.version
+        )
+          return { status: "unauthorized" };
+        if (project.status !== "active") return { status: "inactive" };
+        if (decision.expiresAt <= this.clock()) return { status: "expired" };
+        if (decision.status !== "pending")
+          return {
+            status:
+              decision.status === "superseded" ? "superseded" : "duplicate",
+          };
+        Object.assign(decision, {
+          status: "resolved",
+          answers,
+          resolvedAt: this.clock(),
+          resolvedBy: event.actorId,
+        });
+        s.events.push({ id: eventId, projectId: id, createdAt: this.clock() });
+        s.deliveries.push(delivery);
+        s.messages.push({
+          id: randomUUID(),
+          projectId: id,
+          direction: "inbound",
+          kind: "decision",
+          target: this.pinTarget(base, target),
+          text,
+          status: "received",
+          source: clean(event),
+          createdAt: this.clock(),
+        });
+        return { status: "applied" };
+      });
+      if (accepted.status !== "applied") return accepted;
+      check?.();
+      let result;
+      try {
+        result = await trackLegacyRuntimeIO(this, id, delivery.source, () => {
+          assertLegacyRuntime(this, id, delivery.source);
+          const orca = this.orca,
+            send = orca.send;
+          check?.();
+          return runtimeApply(send, orca, [current, delivery.text]);
+        });
+      } catch {
+        result = { status: "uncertain", error: "无法确认原生回答是否提交。" };
+      }
+      await this.change((s) =>
+        Object.assign(
+          s.deliveries.find((x) => x.id === delivery.id),
+          clean(result),
+          { updatedAt: this.clock() },
+        ),
+      );
+      await this.refreshDecision({ ...d, status: "resolved", answers }, { check });
+      return { status: "applied", deliveryStatus: result.status };
+    });
+  }
+  replyOrigin(id, deliveryId) {
+    const origin = this.store
+      .snapshot()
+      .deliveries.find(
+        (d) =>
+          d.projectId === id &&
+          d.id === deliveryId &&
+          !d.contextReset &&
+          ["message", "decision", "bootstrap", "native-answer"].includes(
+            d.kind,
+          ) &&
+          ["input_accepted", "turn_started"].includes(d.status),
+      );
+    if (!origin)
+      throw new Error("replyTo 必须是本项目已交付的消息、决策或初始化 ID。");
+    return origin;
+  }
+  async refreshDecision(d, { check } = {}) {
+    if (!d.messageId) return;
+    check?.();
+    try {
+      const connection = this.connections.get(d.projectId);
+      if (!connection) return;
+      const update = connection.updateCard;
+      const data = {
+        messageId: d.messageId,
+        card: decisionCard(d, this.project(d.projectId)),
+      };
+      check?.();
+      await runtimeApply(update, connection, [data]);
+    } catch {
+      check?.();
+      await this.markError(
+        d.projectId,
+        "决策已保存，但卡片外观更新失败；旧按钮不会重复执行。",
+        {
+          guard: check && (() => {
+            try {
+              check();
+              return true;
+            } catch {
+              return false;
+            }
+          }),
+        },
+      );
+    }
+  }
+  #recordReportFault(state, wake) {
+    if (
+      !scheduledReport(wake) ||
+      wake.reportFault ||
+      !["uncertain", "blocked"].includes(wake.status)
+    )
+      return;
+    const fault = {
+      wakeId: wake.id,
+      dueAt: wake.reportDueAt,
+      ownerId: wake.reportOwnerId,
+      bindingRevision: wake.reportBindingRevision,
+      target: wake.target,
+      appId: wake.reportAppId ?? null,
+      brand: wake.reportBrand ?? null,
+    };
+    if (!validReportFault(fault)) return;
+    wake.reportFault = fault;
+    const project = state.projects.find((p) => p.id === wake.projectId);
+    // Older wakes did not capture app/brand. Preserve and display the fault,
+    // without inferring permission to notify from the replacement connection.
+    if (fault.appId === null || !reportFaultMatchesProject(project, fault))
+      return;
+    const id = reportFaultNoticeId(wake.projectId, wake.id);
+    if (state.messages.some((message) => message.id === id)) return;
+    state.messages.push({
+      id,
+      projectId: wake.projectId,
+      kind: "report-fault-notice",
+      direction: "outbound",
+      purpose: "progress",
+      urgency: "normal",
+      status: "queued",
+      reportFaultWakeId: wake.id,
+      ownerId: fault.ownerId,
+      target: fault.target,
+      text:
+        wake.status === "uncertain"
+          ? "定期汇报已暂停：上次唤醒结果不明。请在 Cingcing 项目面板核对原唤醒并确认处理；系统不会重发原唤醒。"
+          : "定期汇报已暂停：上次唤醒受阻。请在 Cingcing 项目面板核对原会话并确认处理；系统不会重发原唤醒。",
+      createdAt: this.clock(),
+    });
+  }
+
+  acknowledgeDelivery(input) {
+    const unavailable = () =>
+      new Error("没有与原项目和会话绑定匹配的待核对投递。");
+    const report = pilotShape(input, ["id", "projectId", "reportFault"]);
+    if (!report && !pilotShape(input, ["id"]))
+      return Promise.reject(unavailable());
+    if (
+      typeof input.id !== "string" ||
+      input.id.length > 512 ||
+      (report &&
+        (typeof input.projectId !== "string" ||
+          input.projectId.length > 512 ||
+          !validReportFault(input.reportFault)))
+    )
+      return Promise.reject(unavailable());
+    const { id, projectId, reportFault } = clean(input);
+    return this.serial(() =>
+      this.change((state) => {
+        const item = state.deliveries.find((delivery) => delivery.id === id);
+        if (!item || !["uncertain", "blocked"].includes(item.status))
+          throw unavailable();
+        if (!report && !scheduledReport(item)) {
+          item.status = "acknowledged";
+          return { ok: true };
+        }
+        const project = state.projects.find((p) => p.id === projectId);
+        if (
+          !report ||
+          item.projectId !== projectId ||
+          !scheduledReport(item) ||
+          reportFaultAcknowledged(item) ||
+          !isDeepStrictEqual(item.reportFault, reportFault) ||
+          !reportFaultMatchesProject(project, reportFault) ||
+          state.deliveries.find(
+            (delivery) =>
+              delivery.projectId === projectId &&
+              delivery.reportFault &&
+              !reportFaultAcknowledged(delivery),
+          ) !== item ||
+          managedLegacyBlocked(this, projectId, undefined)
+        )
+          throw unavailable();
+        item.reportFaultAcknowledgedAt = this.clock();
+        return { ok: true };
+      }),
+    );
+  }
+
+  #reportFaultNoticeAuthorized(state, message) {
+    const project = state.projects.find((p) => p.id === message.projectId);
+    const wake = state.deliveries.find(
+      (d) =>
+        d.projectId === message.projectId && d.id === message.reportFaultWakeId,
+    );
+    const fault = wake?.reportFault;
+    return Boolean(
+      fault?.appId &&
+        message.kind === "report-fault-notice" &&
+        message.direction === "outbound" &&
+        message.purpose === "progress" &&
+        message.urgency === "normal" &&
+        !reportFaultAcknowledged(wake) &&
+        message.id === reportFaultNoticeId(wake.projectId, wake.id) &&
+        message.ownerId === fault.ownerId &&
+        message.chatId === undefined &&
+        isDeepStrictEqual(message.target, fault.target) &&
+        reportFaultMatchesProject(project, fault) &&
+        !managedLegacyBlocked(this, project.id, undefined),
+    );
+  }
+
+  #reportFaultNoticeCurrent(state, message, connection) {
+    const observation = this.#ingressObservations.get(connection);
+    return (
+      this.#reportFaultNoticeAuthorized(state, message) &&
+      this.connections.get(message.projectId) === connection &&
+      runtimeIntentCurrent(this, observation?.intent)
+    );
+  }
+
+  #reportWakeupCurrent(project, delivery) {
+    return (
+      project?.status === "active" &&
+      project.nextReportAt === delivery.reportDueAt &&
+      (project.bindingRevision ?? 0) === delivery.reportBindingRevision &&
+      project.ownerId === delivery.reportOwnerId &&
+      (delivery.reportAppId === undefined ||
+        (project.appId === delivery.reportAppId &&
+          (project.brand ?? "feishu") === delivery.reportBrand)) &&
+      delivery.target?.id === "owner" &&
+      this.sameTarget(project, delivery.target)
+    );
+  }
+  async flush({ check } = {}) {
+    return this.serial(() => this.flushNow({ check }));
+  }
+  async flushNow({ signal, projectId, check } = {}) {
+    if (this.closed || signal?.aborted) return;
+    check?.();
+    for (const delivery of this.store
+      .snapshot()
+      .deliveries.filter(
+        (d) =>
+          d.status === "queued" && (!projectId || d.projectId === projectId),
+      )) {
+      if (this.closed || signal?.aborted) return;
+      check?.();
+      const p = this.project(delivery.projectId);
+      const lease = p.ownerTerminalHandoff
+        ? ownerHandoffPermit(this, delivery)
+        : undefined;
+      if (lease === null) continue;
+      if (lease) {
+        try {
+          await lease.verify();
+        } catch {
+          continue;
+        }
+      }
+      // Native answers are one-shot submissions validated against the original
+      // source, never generic retry work (including records from old versions).
+      if (["native-answer", "command"].includes(delivery.kind)) {
+        await this.change((s) =>
+          Object.assign(
+            s.deliveries.find((d) => d.id === delivery.id),
+            {
+              status: "blocked",
+              error: "原生回答不能自动重放；需要重新确认原始问题。",
+            },
+          ),
+        );
+        continue;
+      }
+      if (managedLegacyBlocked(this, p.id, delivery.source)) continue;
+      const legacyCheck = () => {
+        lease?.check();
+        check?.();
+        assertLegacyRuntime(this, p.id, delivery.source);
+      };
+      if (p.status !== "active" || this.unreadyProjects.has(p.id)) continue;
+      const report = scheduledReport(delivery);
+      if (report) {
+        if (!this.#reportWakeupCurrent(p, delivery)) {
+          await this.change((s) => {
+            const queued = s.deliveries.find((item) => item.id === delivery.id);
+            const project = s.projects.find((item) => item.id === p.id);
+            if (
+              queued?.status === "queued" &&
+              !this.#reportWakeupCurrent(project, queued)
+            )
+              queued.status = "cancelled";
+          });
+          continue;
+        }
+        if (
+          reportWakeupDeferred(this.store.snapshot(), p, delivery, this.clock())
+        )
+          continue;
+      }
+      if (
+        this.contextJournal?.supports(p, delivery) &&
+        !delivery.contextRecord
+      ) {
+        try {
+          const contextRecord = await trackLegacyRuntimeIO(
+            this,
+            p.id,
+            delivery.source,
+            () =>
+              this.contextJournal.record(p, delivery, { check: legacyCheck }),
+          );
+          await this.change((s) => {
+            const item = s.deliveries.find((d) => d.id === delivery.id);
+            item.contextRecord = contextRecord;
+            delete item.contextError;
+          });
+        } catch (error) {
+          check?.();
+          let notify = false,
+            refusal;
+          await this.change((s) => {
+            // A known pre-mutation authority refusal changes no draft fields.
+            // Propagate outside Store so it is not misclassified as failed I/O.
+            try {
+              check?.();
+            } catch (error) {
+              refusal = { error };
+              return;
+            }
+            const item = s.deliveries.find((d) => d.id === delivery.id);
+            item.contextError = "会话记录服务尚未确认收件，原任务保持排队。";
+            if (error.code === "context_input_invalid") {
+              item.status = "blocked";
+              item.errorCode = "context_input_invalid";
+              item.contextError =
+                "消息包含无法无损保存的字符或超过大小限制，请修正后重新发送。";
+            }
+            if (!item.contextNoticeSent) {
+              item.contextNoticeSent = true;
+              notify = true;
+            }
+          });
+          if (refusal) throw refusal.error;
+          check?.();
+          if (notify && delivery.source?.chatId)
+            await this.sessionNotice(
+              p,
+              delivery.source,
+              error.code === "context_input_invalid"
+                ? "消息包含无法无损保存的字符或超过大小限制，请修正后重新发送。【阻塞】"
+                : "消息已收到，会话记录服务暂未确认；原任务保持排队，恢复后按原消息继续，无需重发。【阻塞】",
+              { check },
+            );
+          continue;
+        }
+      }
+      if (managedLegacyBlocked(this, p.id, delivery.source)) continue;
+      if (
+        delivery.source?.chatType === "group" &&
+        !p.allowedChatIds.includes(delivery.source.chatId)
+      ) {
+        await this.change((s) =>
+          Object.assign(
+            s.deliveries.find((d) => d.id === delivery.id),
+            {
+              status: "blocked",
+              errorCode: "group_authorization_revoked",
+              error: "群授权已撤销，未提交排队任务。",
+            },
+          ),
+        );
+        continue;
+      }
+      if (
+        delivery.target?.id === "owner" &&
+        !this.sameTarget(p, delivery.target)
+      ) {
+        await this.change((s) =>
+          Object.assign(
+            s.deliveries.find((d) => d.id === delivery.id),
+            {
+              status: "blocked",
+              error: "原始负责人会话已变化；未改发新会话。",
+            },
+          ),
+        );
+        await this.blockedNotice(p, delivery, { check });
+        continue;
+      }
+      const proof = this.sessionProof(this.targetProject(p, delivery.target));
+      if (
+        delivery.sessionAnchor &&
+        !sameSessionAnchor(delivery.sessionAnchor, proof)
+      ) {
+        await this.change((s) => {
+          const wake = s.deliveries.find((d) => d.id === delivery.id);
+          Object.assign(wake, {
+            status: "blocked",
+            errorCode: "provider_session_changed",
+            error: "无法确认仍是原 provider 会话，未提交原任务。",
+          });
+          if (report) this.#recordReportFault(s, wake);
+        });
+        await this.blockedNotice(p, delivery, { check });
+        continue;
+      }
+      const claimed = await this.#changeWhileCurrent(legacyCheck, (s) => {
+        const queued = s.deliveries.find((d) => d.id === delivery.id);
+        if (report) {
+          const project = s.projects.find((item) => item.id === p.id);
+          if (
+            queued?.status !== "queued" ||
+            !this.#reportWakeupCurrent(project, queued) ||
+            reportWakeupDeferred(s, project, queued, this.clock())
+          )
+            return false;
+        }
+        Object.assign(
+          queued,
+          { status: "sending", startedAt: this.clock() },
+          ...(proof ? [{ sessionAnchor: clean(proof) }] : []),
+        );
+        return true;
+      });
+      if (!claimed) continue;
+      if (signal?.aborted) {
+        await this.change((s) => {
+          s.deliveries.find((d) => d.id === delivery.id).status = "cancelled";
+        });
+        return;
+      }
+      if (this.closed) return;
+      check?.();
+      let result;
+      try {
+        result = await trackLegacyRuntimeIO(this, p.id, delivery.source, () => {
+          legacyCheck();
+          if (report) {
+            const current = this.project(p.id);
+            if (!this.#reportWakeupCurrent(current, delivery))
+              return Promise.resolve({ status: "cancelled" });
+            if (
+              reportWakeupDeferred(
+                this.store.snapshot(),
+                current,
+                delivery,
+                this.clock(),
+              )
+            )
+              return Promise.resolve({ status: "queued" });
+          }
+          return this.orca.send(
+            this.targetProject(p, delivery.target),
+            delivery.text,
+            ...(lease
+              ? [
+                  {
+                    check: () => {
+                      legacyCheck();
+                      const row = this.store
+                        .snapshot()
+                        .deliveries.find(
+                          (d) => d.projectId === p.id && d.id === delivery.id,
+                        );
+                      if (
+                        !row ||
+                        row.status !== "sending" ||
+                        row.ownerTerminalWriterEpoch !== lease.epoch ||
+                        !this.sameTarget(row.target, p) ||
+                        !sameSessionAnchor(
+                          row.sessionAnchor,
+                          delivery.sessionAnchor,
+                        ) ||
+                        row.text !== delivery.text ||
+                        !isDeepStrictEqual(row.source, delivery.source)
+                      )
+                        throw new Error("负责人投递已变化。");
+                      lease.check();
+                    },
+                    ptyId: lease.ptyId,
+                    incarnationId: lease.incarnationId,
+                  },
+                ]
+              : []),
+          );
+        });
+      } catch {
+        result = { status: "uncertain", error: "无法确认消息是否提交。" };
+      }
+      await this.change((s) => {
+        Object.assign(
+          s.deliveries.find((d) => d.id === delivery.id),
+          clean(result),
+          { updatedAt: this.clock() },
+        );
+        if (report)
+          this.#recordReportFault(
+            s,
+            s.deliveries.find((d) => d.id === delivery.id),
+          );
+        if (
+          report &&
+          ["input_accepted", "turn_started"].includes(result.status)
+        ) {
+          const project = s.projects.find((item) => item.id === p.id);
+          if (this.#reportWakeupCurrent(project, delivery)) {
+            const interval =
+              project.policy?.reportMs ??
+              communicationPolicy(project.profile).reportMs;
+            const elapsed = Math.max(0, this.clock() - delivery.reportDueAt);
+            // Advance only on the original owner wake receipt, skipping elapsed
+            // slots on the same cadence. Feishu delivery is tracked separately.
+            project.nextReportAt =
+              delivery.reportDueAt +
+              (Math.floor(elapsed / interval) + 1) * interval;
+          }
+        }
+        if (delivery.kind === "bootstrap")
+          s.projects.find((item) => item.id === p.id).bootstrapStatus = [
+            "input_accepted",
+            "turn_started",
+          ].includes(result.status)
+            ? "delivered"
+            : "failed";
+      });
+      if (result.status === "blocked") {
+        check?.();
+        await this.blockedNotice(p, delivery, { check });
+      }
+    }
+    await this.flushMessagesNow({ signal, projectId, check });
+  }
+  async blockedNotice(p, delivery, { check } = {}) {
+    if (!delivery.source?.chatId) return;
+    await this.#changeWhileCurrent(check, (s) => {
+      const current = s.deliveries.find((d) => d.id === delivery.id);
+      if (current.failureNoticeSent) return;
+      current.failureNoticeSent = true;
+      s.messages.push({
+        id: randomUUID(),
+        projectId: p.id,
+        direction: "outbound",
+        kind: "message",
+        purpose: "reply",
+        chatId: delivery.source.chatId,
+        ownerChat: delivery.source.chatType !== "group",
+        text:
+          `【${delivery.target?.label ?? "核心负责人"}】` +
+          (current.errorCode === "terminal_binding_missing" &&
+          sameSessionAnchor(current.sessionAnchor, current.sessionAnchor)
+            ? "消息尚未提交，正在核对原会话；仅确认原会话恢复后继续提交，无需重发。"
+            : "消息未能提交，目标会话或模型当前不可用。请检查该会话配置；没有改发其他会话，也不会自动重试。"),
+        status: "queued",
+        urgency: "normal",
+        createdAt: this.clock(),
+      });
+    });
+  }
+  confirmedDocumentLink(message, url) {
+    if (
+      message.purpose !== "reply" ||
+      !message.replyTo ||
+      typeof message.chatId !== "string" ||
+      !message.chatId.trim() ||
+      this.project(message.projectId).ownerId !== message.ownerId
+    )
+      return null;
+    const escaped = url.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const token = new RegExp(
+      `(?:^|[\\s(<\\["'：])${escaped}(?=$|[\\s)>\\]"'，。！？])`,
+      "u",
+    );
+    let latest = null;
+    for (const prior of this.store.snapshot().messages) {
+      if (
+        prior.projectId !== message.projectId ||
+        prior.direction !== "outbound" ||
+        prior.kind !== "message" ||
+        prior.purpose !== "reply" ||
+        prior.status !== "sent" ||
+        prior.replyTo !== message.replyTo ||
+        prior.chatId !== message.chatId ||
+        prior.target?.id !== message.target?.id ||
+        !this.sameTarget(prior.target, message.target) ||
+        (prior.ownerId !== undefined && prior.ownerId !== message.ownerId) ||
+        typeof prior.externalId !== "string" ||
+        !prior.externalId.trim() ||
+        !Number.isFinite(prior.sentAt) ||
+        prior.sentAt < 0 ||
+        typeof prior.text !== "string" ||
+        !token.test(prior.text)
+      )
+        continue;
+      if (!latest || prior.sentAt >= latest.sentAt) latest = prior;
+    }
+    return latest;
+  }
+  async flushMessagesNow({ signal, projectId, check } = {}) {
+    for (const message of this.store
+      .snapshot()
+      .messages.filter(
+        (m) =>
+          m.direction === "outbound" &&
+          m.status === "queued" &&
+          (!projectId || m.projectId === projectId),
+      )) {
+      if (this.closed || signal?.aborted) return;
+      check?.();
+      if (
+        message.kind === "onboarding-invitation" &&
+        !this.onboardingInvitationCurrent(this.store.snapshot(), message)
+      ) {
+        await this.change((s) => {
+          s.messages.find((m) => m.id === message.id).status = "cancelled";
+        });
+        continue;
+      }
+      const p = this.project(message.projectId),
+        c = this.connections.get(p.id);
+      if (
+        message.inboundMediaId &&
+        !mediaNoticeAuthorized(this.store.snapshot(), message)
+      ) {
+        await this.change((s) => {
+          s.messages.find((m) => m.id === message.id).status = "cancelled";
+        });
+        continue;
+      }
+      const decision = message.decisionId
+        ? this.store
+            .snapshot()
+            .decisions.find((d) => d.id === message.decisionId)
+        : null;
+      if (
+        decision &&
+        (decision.status !== "pending" || decision.expiresAt <= this.clock())
+      ) {
+        await this.change((s) => {
+          s.messages.find((m) => m.id === message.id).status = "cancelled";
+        });
+        continue;
+      }
+      if (
+        message.kind === "native-alert" &&
+        !this.nativeAlertCurrent(this.store.snapshot(), p, message)
+      ) {
+        await this.change((s) => {
+          s.messages.find((m) => m.id === message.id).status = "cancelled";
+        });
+        continue;
+      }
+      const reportNotice = message.kind === "report-fault-notice";
+      if (
+        reportNotice &&
+        !this.#reportFaultNoticeAuthorized(this.store.snapshot(), message)
+      ) {
+        await this.change((s) => {
+          const item = s.messages.find((m) => m.id === message.id);
+          if (
+            item?.status === "queued" &&
+            !this.#reportFaultNoticeAuthorized(s, item)
+          )
+            item.status = "cancelled";
+        });
+        continue;
+      }
+      if (
+        this.unreadyProjects.has(p.id) ||
+        !c ||
+        !canNotify(
+          this.store.snapshot(),
+          p,
+          message.urgency,
+          this.clock(),
+          message.purpose ?? message.kind,
+        )
+      )
+        continue;
+      const claimed = await this.#changeWhileCurrent(check, (s) => {
+        const item = s.messages.find((m) => m.id === message.id);
+        if (
+          reportNotice &&
+          (item?.status !== "queued" ||
+            !this.#reportFaultNoticeCurrent(s, item, c))
+        ) {
+          if (item?.status === "queued") item.status = "cancelled";
+          return false;
+        }
+        Object.assign(item, { status: "sending", attemptedAt: this.clock() });
+        return true;
+      });
+      if (!claimed) continue;
+      if (signal?.aborted) {
+        await this.change((s) => {
+          s.messages.find((m) => m.id === message.id).status = "cancelled";
+        });
+        return;
+      }
+      if (this.closed) return;
+      check?.();
+      // The claim above awaited durable storage. Parent state, recipient and URL
+      // may have changed meanwhile; no asynchronous boundary follows this guard
+      // before the invitation's text transport is invoked.
+      if (
+        message.kind === "onboarding-invitation" &&
+        !this.onboardingInvitationCurrent(this.store.snapshot(), message)
+      ) {
+        await this.change((s) => {
+          s.messages.find((m) => m.id === message.id).status = "cancelled";
+        });
+        continue;
+      }
+      let result, reusedLink, diagnostic, sentDiagnostic;
+      try {
+        if (
+          message.inboundMediaId &&
+          !mediaNoticeAuthorized(this.store.snapshot(), message)
+        ) {
+          await this.change((s) => {
+            s.messages.find((m) => m.id === message.id).status = "cancelled";
+          });
+          continue;
+        }
+        // Recheck the allowlist when draining delayed outbound work.
+        if (
+          message.chatId &&
+          !p.allowedChatIds.includes(message.chatId) &&
+          !message.ownerChat &&
+          !(
+            message.replyTo &&
+            (message.kind === "native-alert"
+              ? this.nativeAlertChatType(
+                  this.store.snapshot(),
+                  this.replyOrigin(p.id, message.replyTo),
+                ) === "p2p"
+              : this.replyOrigin(p.id, message.replyTo).source?.chatType !==
+                "group") &&
+            this.replyOrigin(p.id, message.replyTo).source?.chatId ===
+              message.chatId
+          )
+        ) {
+          await this.change((s) => {
+            s.messages.find((m) => m.id === message.id).status = "cancelled";
+          });
+          continue;
+        }
+        const target = message.chatId
+          ? { receiveId: message.chatId, receiveIdType: "chat_id" }
+          : { receiveId: message.ownerId ?? p.ownerId };
+        if (message.kind === "document") {
+          if (message.documentResume)
+            this.assertDocumentResumeRoute(p, message);
+          const document =
+            message.document ??
+            (message.documentResume
+              ? await c.finishDocument({
+                  documentId: message.documentId,
+                  ownerId: message.ownerId,
+                  format: message.format,
+                  startStage: message.documentResume.startStage,
+                  ...(message.accessCheckCode === "API_99991672"
+                    ? { accessCheckCode: message.accessCheckCode }
+                    : {}),
+                })
+              : await c.publishDocument({
+                  title: message.title,
+                  markdown: message.markdown,
+                  ownerId: message.ownerId,
+                }));
+          // A crash after creation or an ambiguous chat receipt must never recreate the document.
+          await this.change((s) => {
+            s.messages.find((m) => m.id === message.id).document =
+              clean(document);
+          });
+          if (this.closed) return;
+          reusedLink = this.confirmedDocumentLink(message, document.url);
+          result = reusedLink
+            ? { messageId: reusedLink.externalId }
+            : await c.sendText({
+                ...target,
+                text: `${message.title}\n${document.url}${document.format === "plain_text" ? "\n（文档以纯文本呈现）" : ""}`,
+                uuid: message.id,
+              });
+        } else if (["image", "file"].includes(message.kind)) {
+          const roots =
+            typeof this.orca.targets === "function"
+              ? await this.orca.targets(p)
+              : (p.targets ?? []);
+          const a = await readAttachment(
+            { ...p, targets: roots },
+            message.attachment.path,
+            message.kind,
+          );
+          if (
+            createHash("sha256").update(a.data).digest("hex") !==
+            message.attachment.sha256
+          )
+            throw new Error("附件内容已变化，未发送。");
+          result = await c[message.kind === "image" ? "sendImage" : "sendFile"](
+            { ...target, data: a.data, fileName: a.fileName, uuid: message.id },
+          );
+        } else if (reportNotice) {
+          const sendText = c.sendText;
+          // Read the injected clock before the last authority checks.
+          const now = this.clock();
+          const state = this.store.snapshot();
+          const claimed = state.messages.find((m) => m.id === message.id);
+          if (
+            this.closed ||
+            signal?.aborted ||
+            claimed?.status !== "sending" ||
+            !this.#reportFaultNoticeCurrent(state, claimed, c)
+          ) {
+            await this.change((s) => {
+              const item = s.messages.find((m) => m.id === message.id);
+              if (item?.status === "sending") item.status = "cancelled";
+            });
+            continue;
+          }
+          const project = state.projects.find(
+            (p) => p.id === claimed.projectId,
+          );
+          if (
+            this.unreadyProjects.has(project.id) ||
+            !canNotify(
+              state,
+              project,
+              claimed.urgency,
+              now,
+              claimed.purpose,
+            )
+          ) {
+            await this.change((s) => {
+              const item = s.messages.find((m) => m.id === message.id);
+              if (item?.status === "sending") {
+                item.status = "queued";
+                delete item.attemptedAt;
+              }
+            });
+            continue;
+          }
+          // Retain the queue's original ID as the Feishu dedupe key.
+          result = await Reflect.apply(sendText, c, [
+            {
+              receiveId: claimed.ownerId,
+              text: claimed.text,
+              uuid: claimed.id,
+            },
+          ]);
+          if (typeof result?.messageId !== "string" || !result.messageId.trim())
+            throw Object.assign(
+              new Error("Missing report fault notice receipt"),
+              {
+                code: "MISSING_RECEIPT",
+              },
+            );
+        } else if (message.kind === "comment")
+          result = await c.replyComment({
+            ...message.source,
+            text: message.text,
+          });
+        else if (decision)
+          result = await c.sendCard({
+            ...target,
+            card: decisionCard(decision, p),
+            uuid: message.id,
+          });
+        else {
+          const intent = this.#ingressObservations.get(c)?.intent;
+          diagnostic = createFeishuEgressDiagnostic(message.id, () => {
+            check?.();
+            // The clock may reenter Runtime. Sample it before the fresh
+            // authorization snapshot and the final connection checks.
+            const invitationNow =
+              message.kind === "onboarding-invitation"
+                ? this.clock()
+                : undefined;
+            const current = this.store.snapshot();
+            const project = current.projects.find((item) => item.id === p.id);
+            const row = current.messages.find((item) => item.id === message.id);
+            return (
+              !this.closed &&
+              !signal?.aborted &&
+              !this.unreadyProjects.has(p.id) &&
+              this.connections.get(p.id) === c &&
+              runtimeIntentCurrent(this, intent) &&
+              !managedLegacyBlocked(this, p.id, undefined) &&
+              project?.status === "active" &&
+              project.appId === p.appId &&
+              project.brand === p.brand &&
+              project.ownerId === p.ownerId &&
+              project.bindingRevision === p.bindingRevision &&
+              row?.projectId === p.id &&
+              row.status === "sending" &&
+              row.kind === message.kind &&
+              row.ownerId === message.ownerId &&
+              row.chatId === message.chatId &&
+              (message.kind !== "onboarding-invitation" ||
+                (Number.isFinite(invitationNow) &&
+                  isDeepStrictEqual(
+                    row.onboardingInvitation,
+                    message.onboardingInvitation,
+                  ) &&
+                  this.onboardingInvitationCurrent(
+                    current,
+                    row,
+                    invitationNow,
+                  ))) &&
+              (!p.allowedChatIds.includes(message.chatId) ||
+                project.allowedChatIds.includes(message.chatId))
+            );
+          });
+          const send = () =>
+            c.sendText({
+              ...target,
+              text: message.text,
+              uuid: message.id,
+            });
+          result = await (diagnostic ? diagnostic.run(send) : send());
+        }
+        sentDiagnostic = diagnostic?.snapshot({
+          outcome: "committed",
+          result,
+        });
+        await this.change((s) => {
+          const m = s.messages.find((m) => m.id === message.id);
+          m.status = "sent";
+          m.sentAt = reusedLink?.sentAt ?? this.clock();
+          m.externalId = result?.messageId ?? null;
+          if (sentDiagnostic) m.egressDiagnostic = sentDiagnostic;
+          if (reusedLink) m.linkMessageId = reusedLink.id;
+          else {
+            const project = s.projects.find((item) => item.id === p.id);
+            project.lastContactAt = this.clock();
+          }
+          if (decision)
+            s.decisions.find((d) => d.id === decision.id).messageId =
+              result?.messageId ?? null;
+        });
+      } catch (error) {
+        // Keep only codes from the sanitized Feishu boundary, never upstream
+        // messages/config/headers. An unknown error must not disclose its code.
+        const errorCode =
+          typeof error?.code === "string" &&
+          /^(API_[0-9]{1,10}|TIMEOUT|TRANSPORT_ERROR|MISSING_RECEIPT|INVALID_RESPONSE|CAPABILITY_UNAVAILABLE|INVALID_INPUT)$/.test(
+            error.code,
+          )
+            ? error.code
+            : "UNKNOWN";
+        await this.change((s) => {
+          const m = s.messages.find((m) => m.id === message.id);
+          // A synchronous post-commit notification can throw after the
+          // receipt transaction committed. Its saved diagnostic is definitive.
+          const failedDiagnostic = diagnostic?.snapshot(
+            sentDiagnostic
+              ? { outcome: "failed", result, error }
+              : undefined,
+          );
+          if (failedDiagnostic && m.status !== "sent")
+            m.egressDiagnostic = failedDiagnostic;
+          Object.assign(
+            m,
+            {
+              status: "uncertain",
+              errorCode,
+              ...(message.kind === "document"
+                ? {
+                    stage: [
+                      "prepare",
+                      "convert",
+                      "create",
+                      "write",
+                      "share",
+                      "metadata",
+                    ].includes(error?.stage)
+                      ? error.stage
+                      : "link",
+                    ...(typeof error?.documentId === "string" &&
+                    /^[a-zA-Z0-9_-]{1,256}$/.test(error.documentId)
+                      ? { documentId: error.documentId }
+                      : {}),
+                    ...(error?.accessCheckCode === "API_99991672"
+                      ? { accessCheckCode: error.accessCheckCode }
+                      : {}),
+                    ...(["rich_text", "plain_text"].includes(error?.format)
+                      ? { format: error.format }
+                      : {}),
+                    ...(typeof error?.creationAttempted === "boolean"
+                      ? { creationAttempted: error.creationAttempted }
+                      : {}),
+                  }
+                : {}),
+              failedAt: this.clock(),
+            },
+          );
+        });
+        await this.markError(
+          p.id,
+          "发送结果不确定，请检查飞书；系统不会自动重复发送。",
+          { stage: "egress", code: "SEND_UNCERTAIN" },
+        );
+      }
+    }
+  }
+  async tick() {
+    return this.serial(async () => {
+      const now = this.clock();
+      const snapshot = this.store.snapshot();
+      for (const candidate of nextFollowUps(snapshot, now)) {
+        if (candidate.ownerTerminalHandoff) continue;
+        if (managedLegacyBlocked(this, candidate.id, undefined)) continue;
+        const plan = followUpPlan(snapshot, candidate, now);
+        if (!plan || (!plan.checkDue && !plan.wake)) continue;
+        await this.change((s) => {
+          assertLegacyRuntime(this, candidate.id, undefined);
+          const p = s.projects.find((item) => item.id === candidate.id);
+          const current = followUpPlan(s, p, now);
+          if (!current) return;
+          const {
+            policy,
+            checkDue,
+            explicitReport,
+            reportDue,
+            reportSlot,
+            wake,
+          } = current;
+          if (checkDue) p.nextCheckAt = now + policy.checkMs;
+          if (!wake) return;
+          if (explicitReport) p.nextReportAt = reportSlot;
+          s.deliveries.push({
+            id: randomUUID(),
+            projectId: p.id,
+            kind: "followup",
+            status: "queued",
+            createdAt: now,
+            ...(explicitReport
+              ? {
+                  reportDueAt: p.nextReportAt,
+                  reportBindingRevision: p.bindingRevision ?? 0,
+                  reportOwnerId: p.ownerId,
+                  reportAppId: p.appId,
+                  reportBrand: p.brand ?? "feishu",
+                  target: this.pinTarget(p),
+                }
+              : {}),
+            text:
+              this.context(p) +
+              "\n定期检查：跟进子 worktrees、未完成决策与项目风险。检查和汇报分别计时。" +
+              (reportDue
+                ? "本轮已到配置的汇报时间；请通过绑定连接汇报实际进展、卡点和下一步，即使没有新增进展也简要说明。按 SEND 回执区分已发送、排队和结果不明。\n"
+                : "尚未到汇报时间；有重要变化或阻塞及时联系，否则可以保持安静。\n") +
+              JSON.stringify({
+                now,
+                lastContactAt: p.lastContactAt,
+                lastUserAt: p.lastUserAt,
+                policy,
+                reportDue,
+                pendingDecisions: s.decisions.filter(
+                  (d) => d.projectId === p.id && d.status === "pending",
+                ),
+              }),
+          });
+        });
+      }
+      await this.flushNow();
+    });
+  }
+  async setStatus(id, status) {
+    if (!ownedRuntimes.has(this))
+      return this.serial(() => this.setStatusNow(id, status));
+    const intent = statusIntent(this, id, status);
+    return this.serial(() => this.#setStatusNow(id, status, intent));
+  }
+  async setStatusNow(id, status) {
+    return this.#setStatusNow(id, status, statusIntent(this, id, status));
+  }
+  async #setStatusNow(id, status, intent) {
+    if (!["active", "paused", "archived"].includes(status))
+      throw new Error("无效状态。");
+    await this.change((s) => {
+      if (intent) assertRuntimeIntent(this, intent);
+      const p = s.projects.find((p) => p.id === id);
+      if (!p) throw new Error("项目不存在。");
+      p.status = status;
+      p.bindingRevision = (p.bindingRevision ?? 0) + 1;
+      p.nextCheckAt = this.clock() + communicationPolicy(p.profile).checkMs;
+    });
+    if (status !== "active") {
+      await this.connections.get(id)?.close();
+      this.connections.delete(id);
+      await this.change((s) => {
+        s.projects.find((p) => p.id === id).connectionStatus = "offline";
+      });
+    } else {
+      assertRuntimeIntent(this, intent);
+      await this.writeConnection(this.project(id));
+      assertRuntimeIntent(this, intent);
+      await this.connectNow(id, { [connectionIntent]: intent });
+      assertRuntimeIntent(this, intent);
+      await this.ensureBootstrapNow(id, true);
+      assertRuntimeIntent(this, intent);
+      await this.flushNow();
+    }
+  }
+  async rebind(id, terminalHandle) {
+    if (this.project(id).ownerTerminalHandoff)
+      throw new Error("负责人交接已登记。");
+    if (!ownedRuntimes.has(this))
+      return this.serial(() => this.rebindNow(id, terminalHandle));
+    retireForRebind(this, id, terminalHandle);
+    return this.serial(() => this.#rebindNow(id, terminalHandle));
+  }
+  async rebindNow(id, terminalHandle) {
+    if (this.project(id).ownerTerminalHandoff)
+      throw new Error("负责人交接已登记。");
+    retireForRebind(this, id, terminalHandle);
+    return this.#rebindNow(id, terminalHandle);
+  }
+  async #rebindNow(id, terminalHandle) {
+    nonempty(terminalHandle, "会话");
+
+    await this.change((s) => {
+      const p = s.projects.find((p) => p.id === id);
+      if (p.ownerTerminalHandoff) throw new Error("负责人交接已登记。");
+      p.terminalHandle = terminalHandle;
+      p.bindingRevision = (p.bindingRevision ?? 0) + 1;
+      if (p.nativeSessions) delete p.nativeSessions.owner;
+      if (p.nativeResetFences) delete p.nativeResetFences.owner;
+      for (const d of s.deliveries)
+        if (
+          d.projectId === id &&
+          d.status === "blocked" &&
+          !["native-answer", "command"].includes(d.kind) &&
+          !scheduledReport(d)
+        )
+          d.status = "queued";
+    });
+    await this.writeConnection(this.project(id));
+    await this.ensureBootstrapNow(id, true);
+    await this.flushNow();
+  }
+  async close() {
+    stopRuntimeAttempts(this);
+    const ownership = ownedRuntimes.get(this);
+    if (ownership) return ownership.close();
+    if (this.closing) return this.closing;
+    this.closed = true;
+    this.signalStop();
+    const connections = new Set([
+      ...this.connections.values(),
+      ...this.connecting,
+    ]);
+    this.connections.clear();
+    this.closing = (async () => {
+      await Promise.allSettled(
+        [...connections].map((c) =>
+          Promise.resolve()
+            .then(() => c.close())
+            .then(() => this.connecting.delete(c)),
+        ),
+      );
+      // Startup waits race the stop signal, but submitted network work must
+      // persist its final receipt before the worker can release its lock.
+      await this.tail;
+      // No new or queued runtime write may outlive this lock-owning instance.
+      // Admitted transactions finish before main releases the worker lock.
+      this.writesClosed = true;
+      await this.store.drain();
+    })();
+    await this.closing;
+  }
+}
+
+const runtimeManaged = new WeakMap(),
+  runtimeManagedSources = new WeakMap();
+const managedCoreSnapshot = Store.prototype.snapshot,
+  managedCoreTransact = Store.prototype.transact;
+const managedRuntimeSource = Symbol("original registered Runtime source");
+const managedRouteError = () =>
+  Object.assign(new Error("Managed Runtime route unavailable"), {
+    code: "managed_route_blocked",
+  });
+function assertRuntimeManagedStore(runtime, writing = true) {
+  const state = runtimeManaged.get(runtime);
+  if (!state || (!state.consume && !state.storage && !state.identityBroken)) return;
+  state.storage?.assertIdentity();
+  const descriptor = Object.getOwnPropertyDescriptor(runtime, "store");
+  if (
+    !descriptor ||
+    !Object.hasOwn(descriptor, "value") ||
+    descriptor.value !== state.store
+  )
+    state.identityBroken = true;
+  if (state.identityBroken || (writing && state.writeRefused))
+    throw managedRouteError();
+}
+function managedRuntimeSnapshot(runtime) {
+  assertRuntimeManagedStore(runtime, false);
+  const state = runtimeManaged.get(runtime);
+  return runtimeApply(managedCoreSnapshot, state.storage?.store ?? state.store, []);
+}
+function managedRuntimeTransact(runtime, fn) {
+  assertRuntimeManagedStore(runtime);
+  const state = runtimeManaged.get(runtime);
+  const guarded = (draft) => {
+    assertRuntimeManagedStore(runtime);
+    const result = fn(draft);
+    assertRuntimeManagedStore(runtime);
+    return result;
+  };
+  return state.storage
+    ? state.storage.transact(guarded)
+    : runtimeApply(managedCoreTransact, state.store, [guarded]);
+}
+function managedAudienceMatches(binding, id, source) {
+  if (binding.approvalId === ownerPilotApprovalId)
+    return binding.scope.projectId === id && ownerPilotClaimsSource(binding, source);
+  return (
+    binding.scope.projectId === id &&
+    (!source?.chatId || source.chatId === binding.sourceAudience.externalChatId)
+  );
+}
+function managedLegacyBlocked(runtime, id, source) {
+  const local = runtimeManaged.get(runtime);
+  if (
+    [...(local?.fences.values() ?? [])].some((b) =>
+      managedAudienceMatches(b, id, source),
+    )
+  )
+    return true;
+  let snapshot;
+  try {
+    snapshot = managedRuntimeSnapshot(runtime);
+  } catch {
+    if (local?.consume || local?.storage || local?.identityBroken)
+      throw managedRouteError();
+    snapshot = runtime.store.snapshot();
+  }
+  return (
+    managedProjectBlocked(snapshot, id) ||
+    (snapshot.ownerPilotLedger?.projectId === id && ownerPilotCommand(source?.text)) ||
+    (snapshot.managedRuntimeRoutes?.activations ?? []).some((b) =>
+      managedAudienceMatches(b, id, source),
+    )
+  );
+}
+function assertLegacyRuntime(runtime, id, source) {
+  if (managedLegacyBlocked(runtime, id, source)) throw managedRouteError();
+}
+function beginLegacyRuntime(runtime, id, source) {
+  const state = runtimeManaged.get(runtime);
+  assertLegacyRuntime(runtime, id, source);
+  if (!ownedRuntimes.has(runtime)) return;
+  if (state.operations.size >= 128) {
+    state.allUnknown = true;
+    return;
+  }
+  const token = { id, chatId: source?.chatId, chatType: source?.chatType };
+  state.operations.add(token);
+  return token;
+}
+async function trackLegacyRuntimeIO(
+  runtime,
+  id,
+  source,
+  invoke,
+  confirmed = (result) => result?.status !== "uncertain",
+) {
+  const state = runtimeManaged.get(runtime),
+    token = beginLegacyRuntime(runtime, id, source);
+  if (!token) return await invoke();
+  try {
+    const original = invoke();
+    token.original = original;
+    if (!types.isPromise(original)) throw managedRouteError();
+    const result = await original;
+    if (confirmed(result)) state.operations.delete(token);
+    return result;
+  } catch (error) {
+    // Failure/rejection is not a native/journal cleanup receipt. Keep resources.
+    if (types.isPromise(token.original)) {
+      try {
+        runtimeApply(runtimeThen, token.original, [() => {}, () => {}]);
+      } catch {}
+    }
+    throw error;
+  }
+}
+function assertRuntimeManagedCheck(check) {
+  let result;
+  try {
+    result = check?.();
+  } catch (error) {
+    try {
+      runtimeApply(runtimeThen, error, [() => {}, () => {}]);
+    } catch {}
+    throw managedRouteError();
+  }
+  if (result !== undefined) {
+    try {
+      runtimeApply(runtimeThen, result, [() => {}, () => {}]);
+    } catch {}
+    throw managedRouteError();
+  }
+}
+function copyRuntimeSource(value) {
+  let nodes = 0,
+    bytes = 0;
+  const copy = (v, depth = 0) => {
+    if (++nodes > 8192 || depth > 12) throw managedRouteError();
+    if (
+      v === null ||
+      typeof v === "boolean" ||
+      (typeof v === "number" && Number.isFinite(v))
+    )
+      return v;
+    if (typeof v === "string") {
+      bytes += Buffer.byteLength(v);
+      if (
+        bytes > 1048576 ||
+        !v.isWellFormed() ||
+        v.includes("\0") ||
+        Buffer.byteLength(v) > 1048576
+      )
+        throw managedRouteError();
+      return v;
+    }
+    if (!v || typeof v !== "object" || types.isProxy(v))
+      throw managedRouteError();
+    const array = Array.isArray(v);
+    if (
+      Object.getPrototypeOf(v) !== (array ? Array.prototype : Object.prototype)
+    )
+      throw managedRouteError();
+    const keys = Reflect.ownKeys(v);
+    if (keys.length > 1024) throw managedRouteError();
+    const out = array ? [] : {};
+    let i = 0;
+    for (const key of keys) {
+      if (array && key === "length") continue;
+      const d = Object.getOwnPropertyDescriptor(v, key);
+      if (
+        typeof key !== "string" ||
+        !d.enumerable ||
+        !Object.hasOwn(d, "value") ||
+        (array && key !== String(i++))
+      )
+        throw managedRouteError();
+      Object.defineProperty(out, key, {
+        value: copy(d.value, depth + 1),
+        enumerable: true,
+      });
+    }
+    if (array && i !== v.length) throw managedRouteError();
+    return Object.freeze(out);
+  };
+  const out = copy(value);
+  if (Buffer.byteLength(JSON.stringify(out)) > 1048576)
+    throw managedRouteError();
+  return out;
+}
+function issueRuntimeManagedSource(
+  runtime,
+  id,
+  event,
+  intent,
+  connection,
+  check,
+  current,
+  attempt,
+  originalCheck,
+  ingressCurrent,
+) {
+  if (!runtimeManaged.get(runtime)?.consume || !ownedRuntimes.has(runtime))
+    return;
+  try {
+    const captured = copyRuntimeSource(event);
+    if (!isCanonicalFeishuInbound(captured)) return;
+    const proof = Object.freeze({});
+    const assertCurrent = () => {
+      assertRuntimeManagedStore(runtime);
+      assertRuntimeIntent(runtime, intent);
+      check?.();
+      assertRuntimeManagedStore(runtime);
+      assertRuntimeIntent(runtime, intent);
+      if (
+        runtime.closed ||
+        runtime.connections.get(id) !== connection ||
+        !current()
+      )
+        throw managedRouteError();
+    };
+    runtimeManagedSources.set(proof, {
+      runtime,
+      id,
+      event: captured,
+      intent,
+      connection,
+      connections: runtime.connections,
+      attempt,
+      originalCheck,
+      ingressCurrent,
+      assertCurrent,
+    });
+    try {
+      assertCurrent();
+    } catch (error) {
+      runtimeManagedSources.delete(proof);
+      throw error;
+    }
+    return proof;
+  } catch {
+    return;
+  }
+}
+const runtimeConnectionGet = Map.prototype.get;
+// INTERNAL association from the original Runtime callback and its local fence.
+// The returned passive assertion does not call the callback or read the Store.
+export function claimRuntimeManagedOutboundSource(input) {
+  if (!pilotShape(input, ["runtime", "proof", "binding"]))
+    throw managedRouteError();
+  const { runtime, proof, binding } = input,
+    saved = runtimeManagedSources.get(proof),
+    state = runtimeManaged.get(runtime),
+    fence = state?.outboundFences.get(binding);
+  if (
+    !saved ||
+    saved.runtime !== runtime ||
+    !state?.consume ||
+    !saved.attempt ||
+    typeof saved.originalCheck !== "function" ||
+    types.isProxy(binding) ||
+    !fence ||
+    fence.intent !== saved.intent ||
+    fence.connections !== saved.connections ||
+    fence.connection !== saved.connection
+  )
+    throw managedRouteError();
+  const assertLocallyCurrent = (expected) => {
+    const connections = Object.getOwnPropertyDescriptor(runtime, "connections"),
+      closed = Object.getOwnPropertyDescriptor(runtime, "closed");
+    if (
+      expected !== saved.connection ||
+      state.identityBroken ||
+      state.writeRefused ||
+      state.fences.get(fence.key) !== binding ||
+      !closed ||
+      !Object.hasOwn(closed, "value") ||
+      closed.value !== false ||
+      !connections ||
+      !Object.hasOwn(connections, "value") ||
+      connections.value !== saved.connections ||
+      runtimeApply(runtimeConnectionGet, saved.connections, [saved.id]) !==
+        saved.connection ||
+      !saved.ingressCurrent()
+    )
+      throw managedRouteError();
+    assertRuntimeWsAttemptCurrent({ runtime, attempt: saved.attempt });
+  };
+  assertLocallyCurrent(saved.connection);
+  return Object.freeze({
+    attempt: saved.attempt,
+    callbackCheck: saved.originalCheck,
+    event: saved.event,
+    assertCurrent: saved.assertCurrent,
+    assertLocallyCurrent,
+  });
+}
+// INTERNAL trusted constructor only. This does not assert provider/auth readiness.
+export function claimRuntimeManagedRoute({ runtime, consume }) {
+  const state = runtimeManaged.get(runtime);
+  if (
+    !state ||
+    !ownedRuntimes.has(runtime) ||
+    state.consume ||
+    typeof consume !== "function" ||
+    types.isProxy(consume)
+  )
+    throw managedRouteError();
+  const store = state.store;
+  const descriptor = Object.getOwnPropertyDescriptor(runtime, "store");
+  if (
+    !descriptor ||
+    !Object.hasOwn(descriptor, "value") ||
+    descriptor.value !== store
+  ) {
+    state.identityBroken = true;
+    throw managedRouteError();
+  }
+  const port = Object.freeze({
+    store,
+    snapshot() {
+      assertRuntimeManagedStore(runtime, false);
+      return managedRuntimeSnapshot(runtime);
+    },
+    transact(fn) {
+      assertRuntimeManagedStore(runtime);
+      return managedRuntimeTransact(runtime, fn);
+    },
+    refuseWrites() {
+      state.writeRefused = true;
+    },
+    fence(binding) {
+      assertRuntimeManagedStore(runtime);
+      if (runtime.closed || state.fences.size >= 64) throw managedRouteError();
+      const key = JSON.stringify([
+        binding.scope.projectId,
+        binding.scope.channelId,
+      ]);
+      if (state.fences.has(key)) throw managedRouteError();
+      const intent = runtimeAttempts
+          .get(runtime)
+          ?.intents.get(binding.scope.projectId),
+        connections = runtime.connections,
+        connection = connections.get(binding.scope.projectId);
+      state.fences.set(key, binding); // Deny synchronous admission BEFORE any await.
+      state.outboundFences.set(binding, { key, intent, connections, connection });
+      return Object.freeze({
+        assertCurrent() {
+          assertRuntimeManagedStore(runtime);
+          assertRuntimeIntent(runtime, intent);
+          if (
+            !connection ||
+            intent.appId !== binding.endpoint.appId ||
+            runtime.closed ||
+            runtime.connections.get(binding.scope.projectId) !== connection ||
+            state.fences.get(key) !== binding
+          )
+            throw managedRouteError();
+        },
+        assertNoLegacyWork() {
+          if (
+            state.allUnknown ||
+            (state.operations.size &&
+              [...state.operations].some(
+                (t) =>
+                  t.id === binding.scope.projectId &&
+                  (!t.chatId || (binding.approvalId !== ownerPilotApprovalId &&
+                    t.chatId === binding.sourceAudience.externalChatId)),
+              ))
+          )
+            throw managedRouteError();
+        },
+        readSource(proof) {
+          if (
+            !connection ||
+            runtime.connections.get(binding.scope.projectId) !== connection
+          )
+            throw managedRouteError();
+          const saved = runtimeManagedSources.get(proof);
+          if (!saved || saved.runtime !== runtime || saved.intent !== intent)
+            throw managedRouteError();
+          saved.assertCurrent();
+          return Object.freeze({
+            event: saved.event,
+            assertCurrent: saved.assertCurrent,
+          });
+        },
+      });
+    },
+  });
+  state.consume = consume;
+  return port;
+}
+
+const RuntimePromise = Promise,
+  runtimeThen = Promise.prototype.then,
+  runtimeApply = Reflect.apply;
+const runtimeSpecies = Object.freeze(
+  Object.defineProperty(Object.create(null), Symbol.species, {
+    value: RuntimePromise,
+  }),
+);
+const runtimeControlHandlers = Object.freeze({
+  card: Runtime.prototype.card,
+  comment: Runtime.prototype.comment,
+});
+const rawOwnedMethods = new WeakMap();
+function observeRuntimeIncoming(
+  runtime,
+  id,
+  event,
+  check,
+  after,
+  failed,
+  source,
+) {
+  let yes, no;
+  const result = new RuntimePromise((a, b) => {
+    yes = a;
+    no = b;
+  });
+  Object.defineProperty(result, "constructor", { value: runtimeSpecies });
+  runtimeApply(runtimeThen, result, [() => {}, () => {}]);
+  const error = () =>
+    Object.assign(new Error("Runtime callback unavailable"), {
+      code: "runtime_callback_unavailable",
+    });
+  const retain = (original) =>
+    ownedRuntimes.get(runtime).retainConnectionSource(original);
+  let method;
+  try {
+    const d = Object.getOwnPropertyDescriptor(runtime, "incoming");
+    if (
+      !d ||
+      !Object.hasOwn(d, "value") ||
+      typeof d.value !== "function" ||
+      types.isProxy(d.value)
+    )
+      throw error();
+    const saved = rawOwnedMethods.get(d.value);
+    method = saved?.runtime === runtime ? saved.fn : d.value;
+    check?.();
+  } catch {
+    no(error());
+    return result;
+  }
+  let original;
+  try {
+    original = runtimeApply(method, runtime, [
+      id,
+      event,
+      { check, [managedRuntimeSource]: source },
+    ]);
+  } catch (e) {
+    retain(e);
+    no(error());
+    return result;
+  }
+  if (!types.isPromise(original)) {
+    retain(original);
+    no(error());
+    return result;
+  }
+  try {
+    // Actual owned incoming is called directly under the fresh Main callback
+    // job, avoiding generic run/async-return assimilation before this observer.
+    // Its native source has a closed same-stack creation/observation interval.
+    runtimeApply(runtimeThen, original, [
+      (raw) => {
+        let safe;
+        try {
+          if (
+            !raw ||
+            types.isProxy(raw) ||
+            Object.getPrototypeOf(raw) !== Object.prototype
+          )
+            throw error();
+          const fields = Object.getOwnPropertyDescriptors(raw),
+            status = fields.status;
+          if (!status || !Object.hasOwn(status, "value")) throw error();
+          const keys = Reflect.ownKeys(fields);
+          if (
+            ["received", "duplicate", "ignored"].includes(status.value) &&
+            keys.length === 1
+          )
+            safe = { status: status.value };
+          else if (
+            status.value === "unsupported" &&
+            keys.length === 2 &&
+            fields.messageId &&
+            Object.hasOwn(fields.messageId, "value") &&
+            typeof fields.messageId.value === "string" &&
+            fields.messageId.value.trim() &&
+            fields.messageId.value.isWellFormed() &&
+            !fields.messageId.value.includes("\0") &&
+            Buffer.byteLength(fields.messageId.value) <= 512
+          )
+            safe = { status: "unsupported", messageId: fields.messageId.value };
+          else throw error();
+          const completion = after(safe);
+          runtimeApply(runtimeThen, completion, [
+            () => yes(safe),
+            () => no(error()),
+          ]);
+        } catch {
+          no(error());
+        }
+      },
+      () => {
+        try {
+          check?.();
+          const pending = failed();
+          runtimeApply(runtimeThen, pending, [
+            () => no(error()),
+            () => no(error()),
+          ]);
+        } catch {
+          no(error());
+        }
+      },
+    ]);
+  } catch {
+    retain(original);
+    no(error());
+  }
+  return result;
+}
+const ownedRuntimes = new WeakMap();
+const runtimeAttempts = new WeakMap(),
+  issuedAttempts = new WeakMap();
+const connectionIntent = Symbol("owned connection intent");
+const pickerContinuation = Symbol("original picker continuation");
+const connectPickerRuntime = Runtime.prototype.connectNow;
+const attemptUnavailable = () =>
+  Object.assign(new Error("Transport attempt unavailable"), {
+    code: "transport_attempt_unavailable",
+  });
+function retireRuntimeIntent(state, id) {
+  // Empty is not a stable identity: later valid operations must also revoke
+  // failure/finalization projections whose live intent has already been removed.
+  const epoch = Symbol();
+  state.retirements.set(id, epoch);
+  const intent = state.intents.get(id);
+  if (intent) intent.cancelled = true;
+  state.intents.delete(id);
+  try {
+    state.retireConnection?.(id);
+  } catch {
+    state.broken = true;
+    throw attemptUnavailable();
+  }
+  return epoch;
+}
+function stopRuntimeAttempts(runtime) {
+  const state = runtimeAttempts.get(runtime);
+  if (!state || state.closed) return;
+  state.closed = true;
+  for (const id of state.intents.keys()) retireRuntimeIntent(state, id);
+  state.unsubscribe?.();
+}
+function observeRuntimeGenerations(state, snapshot) {
+  // Observe committed transport identity only. Owner/status/group/binding policy
+  // remains the shared AuthorityTracker's responsibility, not this projection's.
+  try {
+    const projects = new Map();
+    for (const p of snapshot().projects) {
+      const generation = p.componentHealth?.transport?.generation ?? 0;
+      if (
+        typeof p.id !== "string" ||
+        typeof p.appId !== "string" ||
+        !Number.isSafeInteger(generation) ||
+        generation < 0 ||
+        projects.has(p.id)
+      )
+        throw attemptUnavailable();
+      const previous = state.projects.get(p.id);
+      const next =
+        previous?.generation === generation && previous.appId === p.appId
+          ? previous
+          : { appId: p.appId, generation };
+        next.connected = p.status === "active" && p.connectionStatus === "connected" &&
+          p.componentHealth?.transport?.state === "connected";
+      projects.set(p.id, next);
+      if (next !== previous) {
+        const intent = state.intents.get(p.id);
+        // Only our exact pending Store mutation may advance its own projection.
+        // External generation/app ABA retires it, even when final bytes match.
+        if (
+          intent &&
+          intent.appId === p.appId &&
+          ((intent.publishing === "initial" && !previous && generation === 0) ||
+            (intent.publishing === "generation" &&
+              previous === intent.observed &&
+              generation === intent.generation))
+        ) {
+          intent.observed = next;
+          intent.unpublished = false;
+        } else retireRuntimeIntent(state, p.id);
+      }
+    }
+    for (const id of state.projects.keys())
+      if (!projects.has(id)) retireRuntimeIntent(state, id);
+    state.projects = projects;
+  } catch {
+    state.broken = true;
+    for (const id of state.intents.keys()) retireRuntimeIntent(state, id);
+    state.projects.clear();
+  }
+}
+function captureRuntimeIntent(runtime, id, initialProject) {
+  if (!ownedRuntimes.has(runtime)) return;
+  const state = runtimeAttempts.get(runtime),
+    observed = state?.projects.get(id);
+  if (!state || state.closed || state.broken) throw attemptUnavailable();
+  if (!observed && !initialProject) throw new Error("项目不存在。");
+  if (observed?.generation === Number.MAX_SAFE_INTEGER)
+    throw attemptUnavailable();
+  retireRuntimeIntent(state, id);
+  const intent = {
+    projectId: id,
+    appId: observed?.appId ?? initialProject.appId,
+    generation: (observed?.generation ?? 0) + 1,
+    observed,
+    unpublished: !observed,
+    cancelled: false,
+    publishing: null,
+  };
+  state.intents.set(id, intent);
+  return intent;
+}
+function assertRuntimeIntent(runtime, intent) {
+  // Passive private records only: no public Runtime fields or trusted callbacks.
+  if (!ownedRuntimes.has(runtime)) return;
+  const state = runtimeAttempts.get(runtime);
+  if (
+    !state ||
+    !state.attached ||
+    state.closed ||
+    state.broken ||
+    !intent ||
+    intent.cancelled ||
+    state.intents.get(intent.projectId) !== intent ||
+    (!intent.unpublished &&
+      state.projects.get(intent.projectId) !== intent.observed)
+  )
+    throw attemptUnavailable();
+}
+function runtimeIntentCurrent(runtime, intent) {
+  try {
+    assertRuntimeIntent(runtime, intent);
+    return true;
+  } catch {
+    return false;
+  }
+}
+function startupIntents(runtime) {
+  if (!ownedRuntimes.has(runtime)) return;
+  const intents = new Map();
+  for (const p of runtime.store.snapshot().projects)
+    if (p.status === "active")
+      intents.set(p.id, captureRuntimeIntent(runtime, p.id));
+  return intents;
+}
+function statusIntent(runtime, id, status) {
+  if (!ownedRuntimes.has(runtime)) return;
+  if (!["active", "paused", "archived"].includes(status))
+    throw new Error("无效状态。");
+  const state = runtimeAttempts.get(runtime);
+  if (!state?.projects.has(id)) throw new Error("项目不存在。");
+  if (status === "active") return captureRuntimeIntent(runtime, id);
+  retireRuntimeIntent(state, id);
+}
+function retireForRebind(runtime, id, terminalHandle) {
+  if (!ownedRuntimes.has(runtime)) return;
+  nonempty(terminalHandle, "会话");
+  const state = runtimeAttempts.get(runtime);
+  if (!state?.projects.has(id)) throw new Error("项目不存在。");
+  retireRuntimeIntent(state, id);
+}
+function issueRuntimeAttempt(runtime, intent) {
+  assertRuntimeIntent(runtime, intent);
+  if (intent.unpublished || intent.observed.generation !== intent.generation)
+    throw attemptUnavailable();
+  const attempt = Object.freeze({});
+  issuedAttempts.set(attempt, {
+    runtime,
+    intent,
+    identity: Object.freeze({
+      projectId: intent.projectId,
+      appId: intent.appId,
+      generation: intent.generation,
+    }),
+  });
+  return attempt;
+}
+function runtimeAttempt(input) {
+  if (
+    !input ||
+    types.isProxy(input) ||
+    Object.getPrototypeOf(input) !== Object.prototype ||
+    Reflect.ownKeys(input).length !== 2
+  )
+    throw attemptUnavailable();
+  const r = Object.getOwnPropertyDescriptor(input, "runtime"),
+    a = Object.getOwnPropertyDescriptor(input, "attempt");
+  if (!r || !Object.hasOwn(r, "value") || !a || !Object.hasOwn(a, "value"))
+    throw attemptUnavailable();
+  const saved = issuedAttempts.get(a.value);
+  if (!saved || saved.runtime !== r.value || !ownedRuntimes.has(r.value))
+    throw attemptUnavailable();
+  assertRuntimeIntent(r.value, saved.intent);
+  return saved;
+}
+// INTERNAL passive identity/current intent only, not an I/O or authority permit.
+export function runtimeWsAttemptIdentity(input) {
+  return runtimeAttempt(input).identity;
+}
+export function assertRuntimeWsAttemptCurrent(input) {
+  runtimeAttempt(input);
+}
+// INTERNAL trusted composition. Ports stay in module-private closures; no flag,
+// route field or public receipt/owner capability is added to Runtime.
+export function attachRuntimeOwnership(runtime, ports) {
+  const state = runtimeAttempts.get(runtime);
+  if (!state) throw attemptUnavailable();
+  if (ownedRuntimes.has(runtime))
+    throw new Error("Runtime ownership already attached");
+  if (!ports || types.isProxy(ports)) throw attemptUnavailable();
+  const producer = Object.getOwnPropertyDescriptor(ports, "connectionFactory");
+  let matchedProducer;
+  if (producer) {
+    const factory = Object.getOwnPropertyDescriptor(
+      runtime,
+      "connectionFactory",
+    );
+    if (
+      !Object.hasOwn(producer, "value") ||
+      typeof producer.value !== "function" ||
+      types.isProxy(producer.value) ||
+      !factory ||
+      !Object.hasOwn(factory, "value") ||
+      factory.value !== producer.value
+    )
+      throw attemptUnavailable();
+    matchedProducer = producer.value;
+  }
+  // Capture once. A public constructor flag, later ports mutation or a copied
+  // field cannot select a no-secret descriptor or a replacement factory.
+  const publisher = Object.getOwnPropertyDescriptor(ports, "publishConnection");
+  if (publisher) {
+    if (
+      !matchedProducer || !Object.hasOwn(publisher, "value") ||
+      typeof publisher.value !== "function" || types.isProxy(publisher.value)
+    )
+      throw attemptUnavailable();
+    state.publishConnection = publisher.value;
+  }
+  state.connectionProducer = matchedProducer;
+  ownedRuntimes.set(runtime, ports);
+  state.retireConnection = ports.retireConnection;
+  state.attached = true;
+  const snapshot = runtime.store.snapshot.bind(runtime.store);
+  observeRuntimeGenerations(state, snapshot);
+  try {
+    state.unsubscribe = runtime.store.subscribeCommitted(() =>
+      observeRuntimeGenerations(state, snapshot),
+    );
+  } catch {
+    state.broken = true;
+  }
+  const assertOpen = runtime.assertOpen.bind(runtime),
+    change = runtime.change.bind(runtime);
+  runtime.assertOpen = () => {
+    ports.assertAdmission();
+    assertOpen();
+  };
+  for (const name of Object.getOwnPropertyNames(Runtime.prototype)) {
+    if (["constructor", "close", "change"].includes(name)) continue;
+    const fn = runtime[name];
+    if (
+      typeof fn !== "function" ||
+      (fn.constructor.name !== "AsyncFunction" && name !== "serial")
+    )
+      continue;
+    const wrapped = (...args) => ports.run(() => fn.apply(runtime, args));
+    rawOwnedMethods.set(wrapped, { runtime, fn });
+    runtime[name] = wrapped;
+  }
+
+  runtime.change = (fn) => ports.receipt(() => change(fn));
+  runtime.close = () => {
+    stopRuntimeAttempts(runtime);
+    return ports.close();
+  };
+  return Object.freeze({
+    // Only the original trusted ownership controller receives this capability.
+    // Main binds before returning its Runtime; no public Runtime option/method
+    // or later facade mutation can install or replace these captured operations.
+    bindManagedStore(input) {
+      const managed = runtimeManaged.get(runtime);
+      if (!input || types.isProxy(input) ||
+          Object.getPrototypeOf(input) !== Object.prototype ||
+          Reflect.ownKeys(input).length !== 3 ||
+          !["store", "transact", "assertIdentity"].every((k) => {
+            const d = Object.getOwnPropertyDescriptor(input, k);
+            return d && Object.hasOwn(d, "value");
+          }) || managed.storage || managed.consume || state.closed ||
+          runtime.store !== managed.store ||
+          typeof input.transact !== "function" || types.isProxy(input.transact) ||
+          typeof input.assertIdentity !== "function" || types.isProxy(input.assertIdentity) ||
+          types.isProxy(input.store) ||
+          (!types.isProxy(managed.store) && input.store !== managed.store))
+        throw managedRouteError();
+      const captured = Object.freeze({
+        store: input.store, transact: input.transact, assertIdentity: input.assertIdentity,
+      });
+      runtimeApply(managedCoreSnapshot, captured.store, []); // Actual Core private brand.
+      if (captured.assertIdentity() !== undefined || managed.storage || managed.consume ||
+          state.closed || runtime.store !== managed.store)
+        throw managedRouteError();
+      managed.storage = captured;
+      assertRuntimeManagedStore(runtime);
+    },
+    stop() {
+      stopRuntimeAttempts(runtime);
+      runtime.closed = true;
+      runtime.signalStop();
+    },
+    async drain() {
+      await runtime.tail;
+      runtime.writesClosed = true;
+      await runtime.store.drain();
+    },
+  });
+}
+
+async function writeConnectionFile(runtime, p) {
+  if (!runtime.endpoint) throw new Error("本机通讯服务未启动。");
+  const folder = join(p.workspacePath, ".cingcing");
+  try {
+    if ((await lstat(folder)).isSymbolicLink())
+      throw new Error("连接目录不能是符号链接。");
+  } catch (e) {
+    if (e.code !== "ENOENT") throw e;
+  }
+  await mkdir(folder, { recursive: true, mode: 0o700 });
+  await chmod(folder, 0o700);
+  const file = join(folder, "connection.json");
+  const ignore = join(folder, ".gitignore");
+  for (const target of [file, ignore]) {
+    try {
+      if ((await lstat(target)).isSymbolicLink())
+        throw new Error("连接文件不能是符号链接。");
+    } catch (e) {
+      if (e.code !== "ENOENT") throw e;
+    }
+  }
+  // Protect credentials even if a plain folder becomes a repository later.
+  await writeFile(ignore, "*\n", { mode: 0o600 });
+  // Existing repositories must also retain their local Git exclusion.
+  // Inspect this workspace's metadata, not an inherited alternate repository,
+  // index, discovery boundary, or config override. Keep the host env unchanged.
+  const gitEnv = Object.fromEntries(
+    Object.entries(process.env).filter(
+      ([key]) => !key.toUpperCase().startsWith("GIT_"),
+    ),
+  );
+  gitEnv.LC_ALL = "C";
+  let gitPath;
+  try {
+    const { stdout } = await execute(
+      "git",
+      ["rev-parse", "--git-path", "info/exclude"],
+      {
+        cwd: p.workspacePath,
+        shell: false,
+        env: gitEnv,
+      },
+    );
+    gitPath = stdout.trim();
+  } catch (error) {
+    if (!(await isPlainFolder(error, p.workspacePath)))
+      throw new Error("无法为连接凭证设置 Git 排除规则。");
+  }
+  if (gitPath !== undefined) {
+    let tracked;
+    try {
+      // Ignore rules do not protect files already in this worktree's index.
+      // A successful empty result means untracked; every Git error must block.
+      const { stdout } = await execute(
+        "git",
+        [
+          "--literal-pathspecs",
+          "ls-files",
+          "--cached",
+          "-z",
+          "--",
+          ".cingcing/connection.json",
+        ],
+        {
+          cwd: p.workspacePath,
+          shell: false,
+          env: gitEnv,
+        },
+      );
+      tracked = stdout.length > 0;
+    } catch {
+      throw new Error("无法检查连接凭证的 Git 跟踪状态。");
+    }
+    if (tracked) throw new Error("连接凭证已被 Git 跟踪，拒绝写入。");
+    try {
+      const path = gitPath.startsWith("/")
+        ? gitPath
+        : join(p.workspacePath, gitPath);
+      await mkdir(join(path, ".."), { recursive: true });
+      let existing = "";
+      try {
+        existing = await readFile(path, "utf8");
+      } catch (e) {
+        if (e.code !== "ENOENT") throw e;
+      }
+      // Unanchored to cover folder workspaces nested inside a repository.
+      if (!existing.split("\n").includes(".cingcing/"))
+        await writeFile(path, existing + "\n.cingcing/\n");
+    } catch {
+      throw new Error("无法为连接凭证设置 Git 排除规则。");
+    }
+  }
+  await writeFile(
+    file,
+    JSON.stringify({
+      endpoint: runtime.endpoint,
+      projectId: p.id,
+      token: runtime.tokens.get(p.id),
+    }),
+    { mode: 0o600 },
+  );
+  await chmod(file, 0o600);
+  return file;
+}
