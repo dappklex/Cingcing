@@ -92,6 +92,7 @@ const mainBuild = await build({
 if (!Object.hasOwn(mainBuild.metafile.inputs, "src/feishu-isolated.mjs"))
   throw new Error("Incomplete disabled isolated adapter bundle");
 await copyFile("src/cli.mjs", `${out}/cli.mjs`);
+await copyFile("src/owner-codex-account-probe.py", `${out}/owner-codex-account-probe.py`);
 // The independent worker cannot resolve dependencies from the plugin install's
 // parent checkout. Bundle its SDK transports and ledger; node:sqlite remains a
 // built-in dependency of the explicitly selected Node >=24 service runtime.
