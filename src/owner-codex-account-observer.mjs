@@ -13,6 +13,12 @@ const python = "/usr/bin/python3";
 const ttlMs = 30_000;
 const hash = /^[0-9a-f]{64}$/;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+// Stock publisher pins for the read-only observer. The restricted executor
+// has a separate artifact and contract.
+const observerReleases = JSON.stringify([
+  { version: CODEX_170_RELEASE.providerVersion, sha256: CODEX_170_RELEASE.nativeSha256 },
+  { version: "0.171.0", sha256: "fc8d77cf7585aded2b9bc487dad29c4ee2f066123e4e76dd3b17653a8322ce42" },
+]);
 const probeErrors = new Set([
   "OWNER_ACCOUNT_PLATFORM_UNAVAILABLE", "OWNER_ACCOUNT_PROCESS_UNAVAILABLE",
   "OWNER_ACCOUNT_PROCESS_CHANGED", "OWNER_ACCOUNT_STORAGE_UNQUALIFIED",
@@ -50,7 +56,7 @@ export async function observeOwnerCodexAccount(input) {
     throw failure("OWNER_ACCOUNT_BINDING_UNAVAILABLE");
   const { assertBindingCurrent, threadId, workspacePath } = input;
   const argumentsFor = (action) => [
-    helper, action, threadId, workspacePath, CODEX_170_PATH, CODEX_170_RELEASE.nativeSha256,
+    helper, action, threadId, workspacePath, CODEX_170_PATH, observerReleases,
   ];
   const options = {
     cwd: workspacePath,

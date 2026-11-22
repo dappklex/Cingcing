@@ -30,6 +30,10 @@ async function fixture(t) {
   t.mock.method(childProcess, "execFileSync", (_exe, args) => {
     calls.push(args[1]);
     assert.deepEqual(args.slice(2, 4), [threadId, input.workspacePath]);
+    assert.deepEqual(JSON.parse(args[5]), [
+      { version: "0.170.0", sha256: "9248cfeebec9b4cc3034d5114caab10fbf426cbfa79dba410c5fa1b72762abd6" },
+      { version: "0.171.0", sha256: "fc8d77cf7585aded2b9bc487dad29c4ee2f066123e4e76dd3b17653a8322ce42" },
+    ]);
     return JSON.stringify({ identity });
   });
   t.mock.method(childProcess, "execFile", (_exe, args, options, callback) => {
