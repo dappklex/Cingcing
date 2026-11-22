@@ -1,6 +1,5 @@
 // Unmounted, read-only inspection of the original atomic Main's committed Core.
 // A match is evidence about records. It carries no live capability or quota.
-import { isDeepStrictEqual } from "node:util";
 import { managedProjectBlocked } from "./authority-tracker.mjs";
 import { claimAtomicManagedComposition } from "./main.mjs";
 import { copyPilotData, pilotId, pilotPath, pilotRevision, pilotShape } from "./managed-pilot-profile.mjs";
@@ -9,38 +8,41 @@ const ownerFields = ["workspacePath", "worktreeId", "terminalHandle", "harness"]
 const unverified = Object.freeze([
   "account_identity", "workspace_identity", "real_round_budget",
 ]);
+// These reviewed locators select the original committed cards. Callers cannot
+// supply another decision or define which card option counts as approval.
+const reviewedTrial = {
+  id: "e9b86a3d-495f-4114-9b3e-8cc4eb794881",
+  version: 1,
+  choice: "current_subscription_readonly",
+  optionIds: ["current_subscription_readonly", "specify_account_model", "defer_real_trial"],
+};
+const reviewedLogin = {
+  id: "38c2f6b4-6d13-4289-836a-d664870e89be",
+  version: 1,
+  choice: "allow_same_account_ephemeral_login",
+  optionIds: ["allow_same_account_ephemeral_login", "keep_existing_login_only"],
+};
 const refused = (reason) => Object.freeze({ status: "refused", reason });
-const uuid = (id) => typeof id === "string" &&
-  /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(id);
 const sameOwner = (target, owner) =>
   !!target && ownerFields.every((key) => target[key] === owner[key]);
 const validLabel = (label) => typeof label === "string" &&
   label.length > 0 && label.length <= 200 && label.trim() === label;
 
-function validContract(value) {
-  return pilotShape(value, ["id", "version", "choice", "options"]) &&
-    uuid(value.id) && pilotRevision(value.version) && pilotId(value.choice, 64) &&
-    Array.isArray(value.options) && value.options.length > 0 && value.options.length <= 8 &&
-    value.options.every((option) =>
-      pilotShape(option, ["id", "label"]) && pilotId(option.id, 64) &&
-      validLabel(option.label)) &&
-    new Set(value.options.map((option) => option.id)).size === value.options.length &&
-    value.options.some((option) => option.id === value.choice);
+function matchesOptions(options, expectedIds) {
+  return Array.isArray(options) && options.length === expectedIds.length &&
+    options.every((option) => pilotShape(option, ["id", "label"]) && validLabel(option.label)) &&
+    expectedIds.every((id) => options.some((option) => option.id === id));
 }
 function validRequest(request) {
   return pilotShape(request, [
     "projectId", "appId", "ownerId", "bindingRevision", "owner",
-    "audience", "trial", "isolatedLogin",
+    "audience",
   ]) && ["projectId", "appId", "ownerId"].every((key) => pilotId(request[key])) &&
     Number.isSafeInteger(request.bindingRevision) && request.bindingRevision >= 0 &&
     pilotShape(request.owner, ownerFields) && pilotPath(request.owner.workspacePath) &&
     ["worktreeId", "terminalHandle", "harness"].every((key) => pilotId(request.owner[key])) &&
     pilotShape(request.audience, ["chatId", "chatType"]) &&
-    pilotId(request.audience.chatId) &&
-    validContract(request.trial) && validContract(request.isolatedLogin) &&
-    request.trial.id !== request.isolatedLogin.id &&
-    request.trial.choice === "current_subscription_readonly" &&
-    request.isolatedLogin.choice !== request.trial.choice;
+    pilotId(request.audience.chatId);
 }
 
 function inspectDecision(state, project, expected, chatId, now) {
@@ -57,7 +59,7 @@ function inspectDecision(state, project, expected, chatId, now) {
   if (decision.status !== "resolved" || decision.kind === "target-picker" ||
       decision.native || decision.resolvedBy !== project.ownerId ||
       decision.choice !== expected.choice ||
-      !isDeepStrictEqual(decision.options, expected.options) ||
+      !matchesOptions(decision.options, expected.optionIds) ||
       ![decision.createdAt, decision.resolvedAt, decision.expiresAt].every(Number.isFinite) ||
       decision.createdAt > decision.resolvedAt || decision.resolvedAt > now ||
       decision.resolvedAt >= decision.expiresAt)
@@ -146,9 +148,9 @@ export function inspectOwnerPilotPreflight(input) {
   )) return refused("owner_binding_mismatch");
 
   const now = Date.now();
-  const trial = inspectDecision(state, project, request.trial, chatId, now);
+  const trial = inspectDecision(state, project, reviewedTrial, chatId, now);
   if (trial.status === "refused") return trial;
-  const login = inspectDecision(state, project, request.isolatedLogin, chatId, now);
+  const login = inspectDecision(state, project, reviewedLogin, chatId, now);
   if (login.status === "refused") return login;
   if (trial.messageId === login.messageId || trial.eventId === login.eventId)
     return refused("card_receipt_mismatch");
