@@ -20,18 +20,20 @@ export async function workerInteractiveFixture(
   mode = "worker-normal",
   options = {},
 ) {
-  const profiles = createManagedPilotProfiles({
-    records: [
-      profileRecord({
-        executableIdentity: {
-          realpath: executable,
-          sha256: createHash("sha256")
-            .update(await readFile(executable))
-            .digest("hex"),
-        },
-      }),
-    ],
-  });
+  const profiles =
+    options.profiles ??
+    createManagedPilotProfiles({
+      records: [
+        profileRecord({
+          executableIdentity: {
+            realpath: executable,
+            sha256: createHash("sha256")
+              .update(await readFile(executable))
+              .digest("hex"),
+          },
+        }),
+      ],
+    });
   const f = await interactiveSourceFixture(t, {
       realWorker: true,
       profiles,
@@ -45,6 +47,7 @@ export async function workerInteractiveFixture(
   );
   const source = createManagedInteractiveAuthSource({
     ...f.options,
+    ...(options.accountSelection ?? {}),
     onChallenge(v) {
       challenges.push(v);
       if (options.onChallenge) return options.onChallenge(v, f);

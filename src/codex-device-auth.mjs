@@ -82,7 +82,9 @@ function accountResult(v) {
 export function snapshotCodex170AccountWitness(input) {
   const code = 'AUTH_CONFIG_UNAVAILABLE';
   const w = copyPilotData(input, code);
-  if (!pilotShape(w, ['userIdSha256', 'workspaceId', 'backendOrigin']) ||
+  const fields = ['userIdSha256', 'workspaceId', 'backendOrigin'];
+  if (!(pilotShape(w, fields) || (pilotShape(w, [...fields, 'planType']) &&
+    plans.has(w.planType) && w.planType !== 'unknown')) ||
     typeof w.userIdSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(w.userIdSha256) ||
     !pilotId(w.workspaceId, 512) || !pilotId(w.backendOrigin, 512)) throw error(code);
   try {
@@ -95,13 +97,20 @@ function accountResult170(v, expected) {
   if (!pilotShape(v, ['account', 'requiresOpenaiAuth', 'userId', 'workspaceRouting']) ||
     !pilotShape(v.account, ['type', 'email', 'planType', 'workspaceName']) ||
     !accountResult({account: v.account, requiresOpenaiAuth: v.requiresOpenaiAuth}) ||
-    v.account.planType === 'unknown' || !pilotId(v.userId, 512)) return false;
+    v.account.planType === 'unknown' || (expected.planType !== undefined && v.account.planType !== expected.planType) ||
+    !pilotId(v.userId, 512)) return false;
   const route = v.workspaceRouting;
   return pilotShape(route, ['chatgptAccountId', 'backendOrigin', 'accountRoutingOverride']) &&
     route.chatgptAccountId === expected.workspaceId &&
     route.backendOrigin === expected.backendOrigin &&
     ['NO_CONSTRAINT', 'us', 'us_cr'].includes(route.accountRoutingOverride) &&
     createHash('sha256').update(v.userId).digest('hex') === expected.userIdSha256;
+}
+
+// Compare detached observations with the original selection, without granting a lease.
+export function assertCodex170AccountObservation(input, witness) {
+  if (!accountResult170(copyPilotData(input, 'AUTH_ACCOUNT_UNQUALIFIED'), snapshotCodex170AccountWitness(witness)))
+    throw error('AUTH_ACCOUNT_UNQUALIFIED');
 }
 
 // Trusted construction only. Transport is a captured per-child port with a

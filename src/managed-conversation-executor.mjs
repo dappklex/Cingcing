@@ -12,7 +12,6 @@ import {
 
 import { claimContextInteractiveProvider } from "./context-control.mjs";
 import { assertCodexWireContract } from "./codex-wire-contract.mjs";
-const defaultCapabilityVersion = assertCodexWireContract().capabilityVersion;
 const pilotControllers = new WeakMap();
 const outboundControllers = new WeakMap();
 const canonicalAdmin = ConversationStore.prototype.managedExecutorState;
@@ -680,10 +679,15 @@ export function createManagedConversationExecutor(options) {
         ]);
         authorize(e, d);
         checkLease(s);
-        providerConfig.assertCapabilities(s.handle.capabilities, {
-          origin: "new-owned",
-          accessMode: "read-only",
-        });
+        s.wire = interactive?.sessionWire(s.interactiveRun, s.handle);
+        providerConfig.assertCapabilities(
+          s.handle.capabilities,
+          {
+            origin: "new-owned",
+            accessMode: "read-only",
+          },
+          s.wire,
+        );
         const ready = s.handle.readTurn();
         if (ready.status !== "ready") throw error("capability_unavailable");
         s.threadId = id(ready.threadId);
@@ -691,7 +695,8 @@ export function createManagedConversationExecutor(options) {
           ledger.createSession(d.scope, {
             provider: "codex",
             providerSessionId: s.threadId,
-            capabilityVersion: defaultCapabilityVersion,
+            capabilityVersion: assertCodexWireContract(s.wire)
+              .capabilityVersion,
             contractVersion: config.contractVersion,
             creationReceiptId: id(idFactory()),
             origin: "new-owned",
@@ -711,10 +716,14 @@ export function createManagedConversationExecutor(options) {
         );
       }
       authorize(e, d);
-      providerConfig.assertCapabilities(s.handle.capabilities, {
-        origin: "new-owned",
-        accessMode: "read-only",
-      });
+      providerConfig.assertCapabilities(
+        s.handle.capabilities,
+        {
+          origin: "new-owned",
+          accessMode: "read-only",
+        },
+        s.wire,
+      );
       const observed = s.handle.readTurn();
       if (
         observed.threadId !== s.threadId ||

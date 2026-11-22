@@ -15,6 +15,7 @@ import {
 import {
   assertManagedAuthorityAttachmentAssociation,
   claimManagedAuthorityInteractiveProfile,
+  reserveRestrictedLoginAttachment,
 } from "./managed-authority-relay.mjs";
 import { retainOwnerForCompletion } from "./plugin-owner.mjs";
 import {
@@ -347,6 +348,7 @@ function createParentInteractiveSession(options, ephemeral170, restricted) {
         domain,
       });
       if (original.profile !== profile) throw fail("AUTHORITY_CHANGED");
+      reserveRestrictedLoginAttachment(relay, attachment, profile);
     } catch (error) {
       reserved170.delete(attachment);
       throw error;
@@ -372,13 +374,23 @@ function createParentInteractiveSession(options, ephemeral170, restricted) {
 // INTERNAL: only the original ContextControl can mint this realm-local run.
 export function createWorkerCodexInteractiveSession(input) {
   const r = claimContextInteractiveRun(input);
+  const restricted =
+    r.profile.authMethodId === CODEX_RESTRICTED_170_LAUNCH.authMethodId;
+  if (restricted) assertManagedCodexRestricted170Profile(r.profile);
   return createInteractiveEngine({
+    ...(restricted
+      ? {
+          restricted: CODEX_RESTRICTED_170_LAUNCH,
+          accountWitness: snapshotCodex170AccountWitness(r.accountWitness),
+        }
+      : {}),
     values: r,
     profile: r.profile,
     onChallenge: r.onChallenge,
     checkAccount: r.checkAccount,
     authorityGuard: r.assertCurrent,
     retain: r.retain,
+    bindSession: r.bindSession,
     cancel: r.cancel,
     beforeThread: r.beforeThread,
     contextMcp: r.contextMcp,
@@ -393,6 +405,7 @@ function createInteractiveEngine({
   retain,
   cancel,
   beforeThread,
+  bindSession,
   contextMcp,
   accountWitness,
   restricted,
@@ -771,6 +784,7 @@ function createInteractiveEngine({
               guard();
               session = s;
               state.authenticated();
+              bindSession?.(s, verifiedWire);
               result.resolve(s);
             } catch (e) {
               stop(e.code ?? "AUTH_REVOKED");
