@@ -35,18 +35,35 @@ def command(*args):
                           stderr=subprocess.DEVNULL, text=True, timeout=5, check=True).stdout
 
 
-def verify_binary(binary, fingerprint):
+def select_release(digest, releases):
+    matches = [release for release in releases if release["sha256"] == digest]
+    need(len(matches) == 1, "PUBLISHER_UNQUALIFIED")
+    return matches[0]
+
+
+def matches_user_agent(user_agent, version):
+    return isinstance(user_agent, str) and user_agent.partition(" ")[0].endswith("/" + version)
+
+
+def image_identity(metadata):
+    return metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns
+
+
+def verify_binary(binary, releases):
     need(sys.platform == "darwin" and platform.machine() == "arm64", "PLATFORM_UNAVAILABLE")
     need(binary.resolve(strict=True) == binary and binary.is_file(), "PUBLISHER_UNQUALIFIED")
     digest = hashlib.sha256()
     with binary.open("rb") as executable:
+        image = image_identity(os.fstat(executable.fileno()))
         for block in iter(lambda: executable.read(1024 * 1024), b""):
             digest.update(block)
-    need(digest.hexdigest() == fingerprint, "PUBLISHER_UNQUALIFIED")
+    need(image_identity(binary.stat()) == image, "PUBLISHER_UNQUALIFIED")
+    return select_release(digest.hexdigest(), releases), image
 
 
-def process_witness(binary, workspace, thread_id, home):
+def process_witness(binary, workspace, thread_id, home, image):
     need(workspace.resolve(strict=True) == workspace, "PROCESS_UNAVAILABLE")
+    need(image_identity(binary.stat()) == image, "PROCESS_CHANGED")
     pids = []
     for line in command("/bin/ps", "-axo", "pid=,comm=").splitlines():
         parts = line.split(None, 1)
@@ -76,6 +93,10 @@ def process_witness(binary, workspace, thread_id, home):
             matches.append((pid, rollouts[0]))
     need(len(matches) == 1, "PROCESS_UNAVAILABLE")
     pid, rollout = matches[0]
+    # A package replacement can leave a running process at the same path with
+    # the previous executable mapped. The path alone cannot establish the pin.
+    need(any(handle == "txt" and path == str(binary) and inode == str(image[1])
+             for handle, inode, path in processes[pid]), "PROCESS_CHANGED")
     birth = command("/bin/ps", "-p", pid, "-o", "lstart=").strip()
     need(birth and command("/bin/ps", "-p", pid, "-o", "uid=").strip() == str(os.getuid()),
          "PROCESS_UNAVAILABLE")
@@ -90,7 +111,7 @@ def process_witness(binary, workspace, thread_id, home):
     state_files = [Path(path) for _, _, path in processes[pid]
                    if re.fullmatch(r"(state|logs)_\d+\.sqlite(?:-shm|-wal)?", Path(path).name)]
     need(state_files and all(path.parent == home for path in state_files), "STORAGE_UNQUALIFIED")
-    fields = [pid, birth, rollout, str(workspace), str(home), thread_id]
+    fields = [pid, birth, rollout, str(workspace), str(home), thread_id, image]
     return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 
@@ -246,7 +267,7 @@ def compare_account(before, account_read, after):
             "planType": plan, "workspaceId": workspace, "backendOrigin": route["backendOrigin"]}
 
 
-def observe(binary, thread_id, workspace, home, identity):
+def observe(binary, thread_id, workspace, home, identity, release, image):
     require_stock_storage(home, workspace)
     installation = home / "installation_id"
     saved = installation_snapshot(installation)
@@ -283,7 +304,8 @@ def observe(binary, thread_id, workspace, home, identity):
                     "clientInfo": {"name": "cingcing-owner-observer", "title": "Cingcing owner observer", "version": "1"},
                     "capabilities": {"experimentalApi": True},
                 }, 1, 50)
-                need("0.170.0" in result.get("userAgent", ""), "PUBLISHER_UNQUALIFIED")
+                need(matches_user_agent(result.get("userAgent"), release["version"]),
+                     "PUBLISHER_UNQUALIFIED")
                 rpc.call("initialized")
                 cached = {"refreshWorkspaceMetadata": False}
                 before = selection(rpc.call("accountSession/list", cached, 2))
@@ -292,19 +314,19 @@ def observe(binary, thread_id, workspace, home, identity):
                 result = compare_account(before, account, after)
     finally:
         need(installation_snapshot(installation) == saved, "INSTALLATION_CHANGED")
-    need(process_witness(binary, workspace, thread_id, home) == identity, "PROCESS_CHANGED")
+    need(process_witness(binary, workspace, thread_id, home, image) == identity, "PROCESS_CHANGED")
     return result
 
 
 def main():
-    action, thread, cwd, executable, sha = sys.argv[1:]
+    action, thread, cwd, executable, releases = sys.argv[1:]
     binary, workspace = Path(executable), Path(cwd)
     home = (Path.home() / ".codex").resolve(strict=True)
-    verify_binary(binary, sha)
-    identity = process_witness(binary, workspace, thread, home)
+    release, image = verify_binary(binary, json.loads(releases))
+    identity = process_witness(binary, workspace, thread, home, image)
     result = {"identity": identity}
     if action == "observe":
-        result["witness"] = observe(binary, thread, workspace, home, identity)
+        result["witness"] = observe(binary, thread, workspace, home, identity, release, image)
     elif action != "inspect":
         raise Refusal("OWNER_ACCOUNT_PROCESS_UNAVAILABLE")
     return result
