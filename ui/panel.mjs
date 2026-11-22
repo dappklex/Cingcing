@@ -69,7 +69,7 @@ const button = (text, fn, cls = "") => {
   return b;
 };
 const request = async (name, input = {}) => {
-  const timeoutMs = name === "start-owner-pilot" ? 210000 : 120000;
+  const timeoutMs = 120000;
   if (!window.orca) throw new Error("请在 Orca 插件面板中打开。");
   if (window.orca.plugin?.request)
     return window.orca.plugin.request(name, input, { timeoutMs });
@@ -471,6 +471,10 @@ async function detail(id) {
         result.textContent = outcome.state === "enabled" ? "试运行已启动，请查看本轮输入前缀。"
           : `试运行状态：${outcome.state}。`;
       } catch (error) {
+        if (error?.code === "timeout") {
+          result.textContent = "启动结果尚未确认，请查看本轮输入或核对账本。";
+          return;
+        }
         result.textContent = error?.code === "owner_terminal_unavailable"
           ? "原负责人终端未连接或不可写，无法启动试运行。"
           : `试运行启动未确认（${error?.code ?? "请核对项目状态"}）。`;
@@ -499,6 +503,7 @@ async function detail(id) {
       stop.hidden = !["ready", "login", "owner_unavailable", "awaiting_receipt", "delivered"].includes(input.state);
       result.textContent = input.state === "ready"
         ? `请将下方前缀粘贴到项目私聊，换行写入第 ${input.round} 轮正文。`
+        : input.state === "starting" ? "负责人启动核验仍在进行，请稍后查看本轮输入。"
         : input.state === "owner_unavailable" ? "原负责人终端未连接或不可写，可结束试运行。"
         : input.state === "login" ? `请在 ${input.verificationUrl} 输入设备码 ${input.userCode} 完成官方认证。`
         : input.state === "awaiting_receipt" ? "正在等待本轮飞书回执，可核对试运行账本。"

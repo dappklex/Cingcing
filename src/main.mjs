@@ -3122,7 +3122,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       if (!pilotShape(input, ["projectId"])) throw managedCompositionError();
       const a = managedAssembly, pilot = a?.pilot;
       if (!pilot?.ownerInputs || pilot.binding.scope.projectId !== input.projectId)
-        return { state: "inactive" };
+        return { state: !end && observingOwner?.projectId === input.projectId ? "starting" : "inactive" };
       if (pilot.ending) return pilot.ending;
       if (!pilot.active) return { state: "inactive" };
       if (end) {
