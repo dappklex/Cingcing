@@ -10,6 +10,7 @@ import {
   migrateRestrictedLogins,
   assertManagedGenericAdmissionAllowed,
 } from "./managed-executor-store.mjs";
+import { ownerPilotApprovalId } from "./managed-owner-pilot-contract.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID, createHash } from "node:crypto";
 import { chmodSync, lstatSync } from "node:fs";
@@ -25,12 +26,21 @@ function id(value) {
     throw new TypeError("Invalid identifier");
   return value;
 }
+function fileIdentity(stat) {
+  if (!stat?.isFile() || stat.ino <= 0n || stat.birthtimeNs <= 0n) return undefined;
+  return createHash("sha256").update([stat.dev, stat.ino, stat.birthtimeNs].join("/")).digest("hex");
+}
 export class ConversationStore {
   #db;
+  #file;
+  #ledgerFileId;
+  get ledgerFileId() { return this.#ledgerFileId; }
   constructor(file) {
+    let prior;
     if (file !== ":memory:") {
       try {
-        if (lstatSync(file).isSymbolicLink())
+        prior = lstatSync(file, { bigint: true });
+        if (prior.isSymbolicLink())
           throw new Error("Symlink database refused");
       } catch (e) {
         if (e.code !== "ENOENT") throw e;
@@ -40,7 +50,12 @@ export class ConversationStore {
     let transactionStarted = false;
     try {
       this.#db.exec("PRAGMA busy_timeout=5000;");
-      if (file !== ":memory:") chmodSync(file, 0o600);
+      if (file !== ":memory:") {
+        chmodSync(file, 0o600);
+        this.#file = file;
+        const current = fileIdentity(lstatSync(file, { bigint: true }));
+        if (!prior || fileIdentity(prior) === current) this.#ledgerFileId = current;
+      }
       const versionQuery = this.#db.prepare("PRAGMA user_version");
       const readVersion = () => {
         const { user_version } = versionQuery.get();
@@ -101,6 +116,42 @@ export class ConversationStore {
       append: (scope, input) => this.#append(scope, input, true),
       conversation: (scope) => this.conversation(scope),
     });
+  }
+  // Original worker connection, one read snapshot. No opening or migrating a
+  // supplied file, creating a conversation, or deriving a remaining allowance.
+  inspectOwnerPilotLedger(args) {
+    shape(args, ["ledgerFileId", "scope"]);
+    shape(args.scope, ["projectId", "channelId", "agentId"]);
+    if (!this.#ledgerFileId || args.ledgerFileId !== this.#ledgerFileId ||
+        fileIdentity(lstatSync(this.#file, { bigint: true })) !== this.#ledgerFileId)
+      return { status: "unknown" };
+    const { projectId, channelId, agentId } = args.scope;
+    const row = this.#db.prepare(`
+      SELECT l.enrollment IS NOT NULL AS chargedLogin, l.launch,
+             count(t.submission_id) AS submissions,
+             count(d.id) AS associated,
+             count(a.receipt) AS accepted, count(r.receipt) AS terminal
+      FROM managed_enrollments e
+      JOIN conversations c ON c.id=e.conversation
+      LEFT JOIN managed_restricted_logins l ON l.enrollment=e.id
+      LEFT JOIN owned_sessions s ON s.conversation=c.id
+      LEFT JOIN managed_turns t ON t.session=s.id AND t.submission_id IS NOT NULL
+      LEFT JOIN managed_dispatches d ON d.task=t.task AND d.message=t.message
+        AND d.session=s.id AND d.enrollment=e.id AND d.launch=l.launch
+      LEFT JOIN managed_receipts a ON a.session=s.id AND a.turn_id=t.id
+        AND a.receipt=t.accept_receipt AND a.kind='accepted'
+      LEFT JOIN managed_receipts r ON r.session=s.id AND r.turn_id=t.id
+        AND r.receipt=t.terminal_receipt AND r.kind=t.status
+      WHERE e.approval=? AND c.project=? AND c.channel=? AND c.agent=?
+      GROUP BY e.id
+    `).get(ownerPilotApprovalId, identifier(projectId),
+      identifier(channelId), identifier(agentId));
+    if (fileIdentity(lstatSync(this.#file, { bigint: true })) !== this.#ledgerFileId ||
+        !row || row.submissions > 2 || row.associated !== row.submissions ||
+        (row.chargedLogin && row.launch === null))
+      return { status: "unknown" };
+    return { status: "observed", loginIntents: row.chargedLogin, submissions: row.submissions,
+      acceptedReceipts: row.accepted, terminalReceipts: row.terminal };
   }
   managedOutboundState(identity) {
     return new ManagedOutboundStore(this.#db, identity);

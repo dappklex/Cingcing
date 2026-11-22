@@ -929,6 +929,8 @@ export function createContextControl({
           pendingEnrollments.delete(admission);
         }
       }
+      if (action === "inspectOwnerPilotLedger")
+        return store.inspectOwnerPilotLedger(args);
       if (action === "managedDispatch") return controller.dispatch(args);
       if (action === "managedStatus") return controller.status(args);
       if (action === "managedReconcile") return controller.reconcile(args);

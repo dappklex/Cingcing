@@ -31,9 +31,10 @@ import {
   claimManagedInteractiveAuthSource,
   createManagedInteractiveAuthSource,
 } from "./managed-interactive-auth-source.mjs";
-import { inspectOwnerPilotProject } from "./managed-owner-pilot-preflight.mjs";
+import { ownerPilotApprovalId } from "./managed-owner-pilot-contract.mjs";
+import { inspectOwnerPilotProject, resolveOwnerPilotApproval } from "./managed-owner-pilot-preflight.mjs";
 import { createManagedPilotAuthority } from "./managed-pilot-authority.mjs";
-import { pilotShape, copyPilotData } from "./managed-pilot-profile.mjs";
+import { pilotShape, copyPilotData, isManagedCodexRestricted170Registry } from "./managed-pilot-profile.mjs";
 import {
   createManagedRuntimeRoute,
   managedRuntimeSourceDigest,
@@ -2432,6 +2433,36 @@ export function createAtomicPlugin(host, config, options = {}) {
           records = copyPilotData(input.approvedRecords, "PILOT_INVALID_APPROVAL"),
           approvalId = input.approvalId,
           authorizationVersion = input.authorizationVersion;
+        // Only the stable reviewed pair may name a restricted enrollment in Main.
+        // Fixture profiles keep their independently pinned offline entry.
+        let ownerPilotAnchor;
+        if (isManagedCodexRestricted170Registry(profiles)) {
+          if (!Array.isArray(records) || records.length !== 1 || records[0]?.status !== "approved")
+            throw managedCompositionError();
+          const [record] = records;
+          const projectId = record.scope?.projectId;
+          const candidate = resolveOwnerPilotApproval({ runtime: actualRuntime,
+            store, service: facade, selection: { projectId } });
+          const { databasePath, ledgerFileId } = claimContextAuthorityService(service.raw);
+          if (databasePath !== join(config.domain.actualRoot, "conversations.sqlite") ||
+              typeof ledgerFileId !== "string" || !/^[a-f0-9]{64}$/.test(ledgerFileId) ||
+              candidate.status !== "matched" || (candidate.anchor && !managedAssembly) ||
+              candidate.approvalId !== approvalId || record.approvalId !== approvalId ||
+              record.decisionRef !== candidate.approvalId ||
+              record.approvalRevision !== candidate.approvalRevision ||
+              record.scope.channelId !== candidate.channelId || record.scope.agentId !== "owner" ||
+              record.targetId !== "owner" || record.actorId !== candidate.ownerId ||
+              record.endpoint?.appId !== candidate.appId ||
+              record.bindingRevision !== candidate.bindingRevision)
+            throw managedCompositionError();
+          ownerPilotAnchor = {
+            approvalId, projectId, ledgerFileId, appId: candidate.appId,
+            ownerId: candidate.ownerId, chatId: candidate.chatId, bindingRevision: candidate.bindingRevision,
+          };
+        } else if (approvalId === ownerPilotApprovalId ||
+            (Array.isArray(records) && records.some((r) => r?.approvalId === ownerPilotApprovalId))) {
+          throw managedCompositionError();
+        }
         const identity = JSON.stringify([records, approvalId, authorizationVersion]);
         if (managedAssembly) {
           if (managedAssembly.service !== service || managedAssembly.profiles !== profiles ||
@@ -2465,6 +2496,21 @@ export function createAtomicPlugin(host, config, options = {}) {
               },
             });
             exact();
+            if (ownerPilotAnchor) {
+              // First publication wins, including a lost ACK. A restart may
+              // reconcile this approval on the original ledger, never reissue it.
+              await claimed.transact((state) => {
+                const candidate = resolveOwnerPilotApproval({ runtime: actualRuntime,
+                  store, service: facade, selection: { projectId: ownerPilotAnchor.projectId } });
+                if (state.ownerPilotLedger || candidate.status !== "matched" ||
+                    candidate.chatId !== ownerPilotAnchor.chatId ||
+                    candidate.bindingRevision !== ownerPilotAnchor.bindingRevision ||
+                    candidate.ownerId !== ownerPilotAnchor.ownerId || candidate.appId !== ownerPilotAnchor.appId)
+                  throw managedCompositionError();
+                state.ownerPilotLedger = ownerPilotAnchor;
+              });
+              exact();
+            }
             a.relay = createManagedAuthorityRelay({
               store: rawStore, tracker: authorityTracker, owner, domain: config.domain,
               approvals: a.approvals, service: service.raw,

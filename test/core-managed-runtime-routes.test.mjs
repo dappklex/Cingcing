@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ownerPilotApprovalId } from "../src/managed-owner-pilot-contract.mjs";
 import { Store, createProject } from "../src/core.mjs";
 const invalid = { code: "MANAGED_ROUTE_INVALID" };
 function activation(n = 0) {
@@ -507,4 +508,18 @@ test("input-limit notice is a bounded original source fact with a one-way attemp
   await unchanged(f.store, (s) => {
     notice(s).externalMessageId = "different-receipt";
   });
+});
+
+test("the reviewed owner approval keeps its first physical ledger binding after restart", async (t) => {
+  const f = await fixture(t);
+  const anchor = { projectId: "p", chatId: "dm", approvalId: ownerPilotApprovalId,
+    bindingRevision: 1, appId: "app", ownerId: "human", ledgerFileId: "a".repeat(64) };
+  await f.store.transact((s) => { s.ownerPilotLedger = anchor; });
+  const reopened = new Store(f.file);
+  await reopened.load();
+  for (const patch of [{ approvalId: "new" }, { chatId: "another" }, { ledgerFileId: "b".repeat(64) }])
+    await assert.rejects(reopened.transact((s) => Object.assign(s.ownerPilotLedger, patch)));
+  await assert.rejects(reopened.transact((s) => { delete s.ownerPilotLedger; }));
+  assert.deepEqual(reopened.snapshot().ownerPilotLedger, anchor);
+  assert.equal(reopened.snapshot().managedRuntimeRoutes, undefined);
 });
