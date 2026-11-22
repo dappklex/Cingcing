@@ -28,6 +28,7 @@ const fields = {
     "references",
     "target",
   ],
+  inspectOwnerPilotLedger: ["ledgerFileId", "scope"],
   managedStatus: ["dispatchId"],
   managedReconcile: ["dispatchId"],
   managedStop: ["enrollmentId", "reason"],

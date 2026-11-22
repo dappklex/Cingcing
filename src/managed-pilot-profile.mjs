@@ -5,6 +5,7 @@ import {CODEX_170_PATH, CODEX_170_RELEASE} from './codex-170-release.mjs';
 import {CODEX_RESTRICTED_170_LAUNCH} from './codex-restricted-app-server-profile.mjs';
 const registries = new WeakMap();
 const restrictedProfiles = new WeakSet();
+const restrictedRegistries = new WeakSet();
 export const pilotFailure = code => Object.assign(new Error('Managed pilot unavailable'), {code});
 const fail = code => {throw pilotFailure(code);};
 export const pilotId = (v, max=512) => typeof v==='string' && v.length>0 && v.trim()===v && v.isWellFormed() && !/[\x00-\x1f\x7f]/.test(v) && Buffer.byteLength(v)<=max;
@@ -51,6 +52,9 @@ export function createManagedCodexRestricted170PilotProfiles(options) {
   return createProfiles(options, CODEX_RESTRICTED_170_LAUNCH.providerVersion, CODEX_RESTRICTED_170_LAUNCH);
 }
 // Internal profile brand. The attachment and current authority remain required.
+export function isManagedCodexRestricted170Registry(registry) {
+  return restrictedRegistries.has(registry);
+}
 export function assertManagedCodexRestricted170Profile(profile) {
   if(!restrictedProfiles.has(profile))fail('PILOT_RESTRICTED_ARTIFACT_UNQUALIFIED');
 }
@@ -77,6 +81,7 @@ function createProfiles(options, version, restricted) {
     records.set(p.profileId,p);
   }
   const registry=Object.freeze({get(profileId){return getManagedPilotProfile(registry,profileId);}});
+  if(restricted)restrictedRegistries.add(registry);
   registries.set(registry,records);return registry;
 }
 // INTERNAL registry identity only, including a genuinely empty registry.

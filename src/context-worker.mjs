@@ -173,7 +173,7 @@ async function init(args) {
       privatePost(packet, () => {});
     },
   });
-  return { endpoint: service.endpoint, bootId };
+  return { endpoint: service.endpoint, bootId, ledgerFileId: store.ledgerFileId };
 }
 process.on("disconnect", () => {
   void close()

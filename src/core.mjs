@@ -2,6 +2,7 @@ import { mkdir, readFile, open, rename, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, normalize } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { types, isDeepStrictEqual } from "node:util";
+import { ownerPilotApprovalId } from "./managed-owner-pilot-contract.mjs";
 import { managedAuthorityChanges } from "./authority-tracker.mjs";
 const intrinsicThen = Promise.prototype.then;
 const storeHooks = new WeakMap(),
@@ -732,6 +733,14 @@ function validateReportFaults(state, before) {
 }
 
 function validate(state, before) {
+  const anchor = state.ownerPilotLedger;
+  if ((before?.ownerPilotLedger && !isDeepStrictEqual(before.ownerPilotLedger, anchor)) ||
+      (anchor !== undefined && (!routeShape(anchor, ["approvalId", "projectId", "chatId",
+        "appId", "ownerId", "bindingRevision", "ledgerFileId"]) ||
+        anchor.approvalId !== ownerPilotApprovalId || !routeInteger(anchor.bindingRevision, 0) ||
+        !["projectId", "appId", "ownerId", "chatId"].every((key) => routeId(anchor[key])) ||
+        typeof anchor.ledgerFileId !== "string" || !/^[a-f0-9]{64}$/.test(anchor.ledgerFileId))))
+    throw new TypeError("Invalid owner pilot ledger association");
   validateFence(state);
   validateManagedRuntimeRoutes(state);
   if (state.version !== 1) throw new TypeError("Unsupported store version");

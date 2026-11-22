@@ -29,3 +29,19 @@ node --test test/owner-pilot-selection-design.test.mjs
 可执行例子在同一 Store 中竞争认领第一条，验证第二条原文、拒绝跨 chat 和第三条，模拟第二轮未知后关闭并重新加载 Store。它随后把原输入、修改正文的重复输入和新普通输入交给分流器，校验普通输入只被既有 Runtime 投递到原 terminal 一次。该例子中的 fixtureOwnerPilot 是测试状态；生产还需不可删除和不可回退的 schema 校验、原提交者证明、关闭/在途提交竞态、旧存量恢复及原出站两条真实回执的联合验收。
 
 账户 worker 提交 4d921d0 记录了只读调查，尚未取得精确 workspaceRouting 回执。额度 worker 的 d0a2e34 已在受限 fork 内部接通 SQLite v6。Main 集成应沿原 enrollment/launch 装配：在原账本中用由这两份批准固定导出的 approval ID 取得唯一 enrollment，保持它与同一个隔离 conversation 的一对一关联。重开面板、进程重启或重新申请 slot 均不得重新生成 approval ID、创建另一份数据库或另挂 enrollment。codex-stdio 在 account/login/start 写入前走原 executor 的 reserveRestrictedLogin({enrollmentId, launchId})；ConversationStore.markSubmitting 在同一写事务核对原登录/dispatch 关联和该 conversation 历史全部非空 submission_id 后签出是否提交。面板不另行预扣，也不新建可从 IPC 调用的 reserve 接口。旧库迁移与不确定占用沿用该 worker 的实现；本分支未复制其改动，合入时由协调者配对该提交。正式入口应在缺任一来源时止于只读预检，保留零挂接、零登录与零模型提交。当前可运行命令均为本地验证，不会启动负责人真实试运行。
+
+## 原项目批准与 SQLite v6 的同库核对
+
+原 atomic Main 的私有装配现在把两份已核实决定映射为唯一的 `owner-pilot-<trial UUID>-<login UUID>`。批准修订固定为 1。首次挂接受限 profile 时，原 Core 串行事务再次核对两份私聊回执，在发布 A2 attachment 前保存不可改写的 ownerPilotLedger。记录包含项目、应用、原负责人、绑定修订、私聊和原 Context SQLite 的物理文件标识。请求必须使用原 Main 的 conversations.sqlite 路径。文件标识来自实际打开文件的设备号、inode 和创建时间。无法建立文件标识时该挂接拒绝。普通 fixture 无法使用该批准名。此 Core 记录仅防止重复签发；登录意图和模型提交仍由原 SQLite 写入。
+
+进程退出、首次发布响应丢失、换库或复制库，都不允许用两份旧决定再签发一个 attachment。原项目面板从当前真实 Context 的已打开连接查询该批准的唯一 enrollment，关联 conversation、dispatch、turn、accepted 和 terminal receipt。面板仅显示观察到的计数。未形成 enrollment、物理文件不符、历史登录状态未知或来源不完整时显示未知；没有 Core 绑定时显示未绑定。该查询不会创建会话、扣额或发出写入许可。操作依赖原 Core 的不可回退记录和受信任的状态目录；本地存储的外部整体回滚不能作为可重新启动的证据。
+
+在有 Node 24+、项目依赖及已审查只读 v5 制品的开发环境中执行：
+
+```sh
+node --test --test-concurrency=1 --test-name-pattern='^owner approval binds|^owner pilot preflight|^the reviewed owner approval' test/prompt-integration.test.mjs test/core-managed-runtime-routes.test.mjs
+```
+
+临时 Core 和 SQLite 用合成决定、模拟认证及模型响应走原 restricted fork。正常用例观察 1 次登录意图、2 次提交、2 份接纳回执和 2 份终态回执；丢失 turn/start 回包时，重启后仍有 1 次登录意图、1 次提交、0 份接纳及终态回执。停用后，普通私聊输入仅进入原负责人一次。两种用例均验证同内容的新 inode 与空库无法恢复原预算。制品未挂载时，runner 明示跳过依赖原制品校验的子用例。该 fixture 使用私有控制接口投递合成输入，尚未把显式选入的飞书输入接到生产会话；上述计数中的回执来自 provider 提交和终态接口。
+
+本轮只读挂载制品后，上述定向命令通过 27/27，另一次 Context、协议、SQLite 和 Core 回归通过 62/62，manifest 与语法检查通过。较宽回归 207 项中 205 通过，两项 deadline fixture 超时取消；原样单独重跑通过 2/2。完整打包在 Feishu WS 模块边界检查停止，独立检出 85b0637 可复现：worker 导入 feishu-ws-control.mjs，构建白名单仅列 worker 和 feishu-inbound.mjs。本次未修改该边界，未安装或部署。

@@ -1,6 +1,7 @@
 // INTERNAL unmounted constructor. A genuine attachment is association/currentness
 // only; actual default worker policy/auth still refuses. No model/admin entry.
 import { createHash, randomUUID } from "node:crypto";
+import { ownerPilotApprovalId } from "./managed-owner-pilot-contract.mjs";
 import { types } from "node:util";
 import { claimAtomicManagedComposition } from "./main.mjs";
 import { claimRuntimeManagedRoute } from "./runtime.mjs";
@@ -160,6 +161,8 @@ export function createManagedRuntimeRoute(options) {
       : null;
   const claim = main?.claim ?? claimManagedAuthorityAttachment({ relay, attachment, service }),
     binding = claim.binding;
+  // Reserving a whole-chat route would take ordinary owner traffic with it.
+  if (binding.approvalId === ownerPilotApprovalId) fail("activation_unconfirmed");
   const fork = main?.fork ?? claimContextManagedRouteService(service);
   let host,
     barrier,

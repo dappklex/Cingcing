@@ -361,9 +361,9 @@ export async function startContextProcess({
     }
     return outbound.claimed() ? closeWithOutbound() : rawControl(action, args);
   }
-  let endpoint;
+  let endpoint, ledgerFileId;
   try {
-    ({ endpoint, bootId } = await rawControl("init", { databasePath }));
+    ({ endpoint, bootId, ledgerFileId } = await rawControl("init", { databasePath }));
   } catch (error) {
     await terminate();
     throw error;
@@ -1311,6 +1311,8 @@ export async function startContextProcess({
     service,
     Object.freeze({
       bootId,
+      databasePath,
+      ledgerFileId,
       physical,
       request,
       isCurrent: () =>
