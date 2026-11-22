@@ -465,7 +465,7 @@ async function detail(id) {
         : `试运行预检未通过（${check.reason}）。`;
     }), result);
     if (state.ownerPilotStartAvailable) body.append(button("启动隔离试运行", async () => {
-      result.textContent = "正在核对负责人终端、当前账户和工作区。";
+      result.textContent = "正在核对原负责人身份、账户、工作区和项目私聊连接。";
       try {
         const outcome = await request("start-owner-pilot", { projectId: id });
         result.textContent = outcome.state === "enabled" ? "试运行已启动，请查看本轮输入前缀。"
@@ -493,7 +493,7 @@ async function detail(id) {
       stop.hidden = true;
       result.textContent = ended.ownerConnected
         ? "试运行已结束，原负责人终端已连接。"
-        : "试运行已结束，原负责人终端连接未确认。";
+        : "试运行已结束，原负责人终端连接未确认。普通飞书回复可能受阻。";
     });
     stop.hidden = true;
     body.append(button("查看本轮输入或登录码", async () => {
@@ -509,6 +509,8 @@ async function detail(id) {
         : input.state === "awaiting_receipt" ? "正在等待本轮飞书回执，可核对试运行账本。"
         : input.state === "delivered" ? "两轮飞书回执均已确认。"
         : "当前没有可选入输入的试运行会话。";
+      if (input.ordinaryReplyTarget === "original-owner")
+        result.textContent += " 普通飞书消息仍交给原负责人。原终端不可写时，其回复会受阻。";
     }), prefix, copy, stop);
   }
   const form = node("form");

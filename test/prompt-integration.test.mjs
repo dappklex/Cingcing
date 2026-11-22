@@ -1,3 +1,4 @@
+import { restrictedFixtureThreadId } from "./helpers/restricted-auth-stdio.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
@@ -95,6 +96,7 @@ async function setup(
     preflightOnly = false,
     restrictedFixture = false,
     ownerTerminalState = { connected: true },
+    onOwnerStopReceipt,
   } = {},
 ) {
   const f = await fixture(retainedFailureFixture ? undefined : t);
@@ -189,9 +191,17 @@ async function setup(
   const live = await f.start({
     ...(restrictedFixture ? { orca: {
       async workspaces() { return []; },
-      async terminals(p) { return [{ handle: p.terminalHandle, worktreeId: p.worktreeId,
-        agentIdentity: p.harness, connected: ownerTerminalState.connected, writable: ownerTerminalState.connected, orphaned: !ownerTerminalState.connected }]; },
-      async send() { f.counts.models++; return { status: "turn_started" }; },
+      async terminals(p) {
+        ownerTerminalState.reads = (ownerTerminalState.reads ?? 0) + 1;
+        return [{ handle: p.terminalHandle, worktreeId: p.worktreeId, agentIdentity: p.harness,
+          connected: ownerTerminalState.connected, writable: ownerTerminalState.connected, orphaned: !ownerTerminalState.connected }];
+      },
+      async send() {
+        f.counts.models++;
+        if (restrictedFixture === "observed" && !ownerTerminalState.connected)
+          return { status: "blocked", errorCode: "terminal_binding_missing" };
+        return { status: "turn_started" };
+      },
     } } : {}),
     async contextFactory(args) {
       const mock = t.mock.method(
@@ -228,8 +238,13 @@ async function setup(
           child.once("close", (code, signal) =>
             physicalClose.resolve({ code, signal }),
           );
+          let stopRequestId;
           const emit = child.emit;
           child.emit = function (type, ...values) {
+            if (type === "message" && stopRequestId && values[0]?.id === stopRequestId && onOwnerStopReceipt) {
+              onOwnerStopReceipt(() => Reflect.apply(emit, this, [type, ...values]));
+              return true;
+            }
             if (
               type === "message" &&
               values[0]?.channel === MANAGED_OUTBOUND_CHANNEL &&
@@ -266,6 +281,7 @@ async function setup(
           };
           const send = child.send.bind(child);
           child.send = (frame, ...args) => {
+            if (frame?.action === "ownerPilotStopReceipt") stopRequestId = frame.id;
             if (frame?.channel)
               forkFrames.push({ channel: frame.channel, action: frame.action });
             if (frame?.action === "close") closePosts.push(frame.id);
@@ -1203,15 +1219,17 @@ for (const mode of ["completed", "lost", "held"])
   test("owner approval binds once across restart with " + mode + " receipts",
     (t) => checkOriginalOwnerLedger(t, mode));
 
-test("owner panel observes the original native thread before starting the restricted Feishu route", async (t) => {
+async function checkIndependentOwnerThread(t, scenario) {
   const ownerTerminalState = { connected: false };
-  const f = await setup(t, { preflightOnly: true, restrictedFixture: "observed", ownerTerminalState });
+  const stopReceipt = deferred();
+  const f = await setup(t, { preflightOnly: true, restrictedFixture: "observed", ownerTerminalState,
+    onOwnerStopReceipt: scenario === "fresh" ? stopReceipt.resolve : undefined });
   const { publish, project, privateChatId } = ownerDecisionFixture(f);
   await publish();
   const selection = { projectId: project.id };
   const start = (input = selection) => f.handlers.get("start-owner-pilot")(input);
   const status = () => f.handlers.get("owner-pilot-input")(selection);
-  const threadId = randomUUID();
+  const threadId = scenario === "collision" ? restrictedFixtureThreadId : randomUUID();
   const anchor = { version: 1, worktreeId: project.worktreeId, workspacePath: project.workspacePath,
     harness: "codex", providerId: threadId, providerKey: "session_id",
     transcriptPath: join(f.workspace, threadId + ".jsonl") };
@@ -1241,9 +1259,12 @@ test("owner panel observes the original native thread before starting the restri
   await f.claimed.transact((s) => {
     s.projects[0].nativeSessions = { owner: { terminalHandle: project.terminalHandle, anchor } };
   });
-  await assert.rejects(start(), { code: "owner_terminal_unavailable" });
+  const conn = f.live.runtime.connections.get(project.id);
+  f.live.runtime.connections.set(project.id, { ...conn });
+  try {
+    await assert.rejects(start(), { code: "pilot_feishu_unavailable" });
+  } finally { f.live.runtime.connections.set(project.id, conn); }
   assert.deepEqual(calls, []);
-  ownerTerminalState.connected = true;
   onObserve = async () => {
     for (const id of [randomUUID(), threadId]) await f.claimed.transact((s) => {
       s.projects[0].nativeSessions.owner.anchor.providerId = id;
@@ -1257,34 +1278,115 @@ test("owner panel observes the original native thread before starting the restri
   calls.length = 0;
   try { await fsPromises.access(restricted.executableIdentity.realpath); } catch (error) {
     if (error.code !== "ENOENT") throw error;
-    t.diagnostic("declared-source startup needs the reviewed v5 image; negative checks ran");
+    t.skip("reviewed v5 image detached; negative checks ran");
     return;
   }
+  await f.ingress("observed-ordinary", "ordinary private input", { chatId: privateChatId, chatType: "p2p" });
+  const ordinary = f.live.store.snapshot().deliveries.find((d) => d.source?.messageId === "observed-ordinary");
+  assert.equal(ordinary.target.terminalHandle, project.terminalHandle);
+  assert.equal(ordinary.status, "blocked");
+  assert.equal(ordinary.errorCode, "terminal_binding_missing");
+  const ordinaryCalls = f.counts.models;
+  const priorSends = f.sdkCalls.length;
+  await f.claimed.transact((s) => {
+    for (const status of ["queued", "uncertain"])
+      s.deliveries.push({ id: "existing-" + status, projectId: project.id, kind: "message", status,
+        source: { messageId: "historical-" + status }, text: "existing ordinary input" });
+    s.messages.push({ id: "prior-owner-receipt", projectId: project.id, direction: "outbound",
+      status: "sent", kind: "message", externalId: "original-external-id" });
+  });
+  const before = f.live.store.snapshot();
+  const oldBinding = before.projects.find((p) => p.id === project.id);
+  const priorTerminalReads = ownerTerminalState.reads ?? 0;
   const [first, concurrent] = await Promise.all([start(), start()]);
   assert.equal(first.state, "enabled");
   assert.deepEqual(first, concurrent);
   assert.deepEqual(calls, ["inspect", "observe", "inspect", "inspect"]);
   const slot = await status();
+  assert.equal(slot.ordinaryReplyTarget, "original-owner");
+  await f.ingress("foreign", slot.prefix + "\nwrong actor", { chatId: privateChatId, chatType: "p2p" }, { actorId: "foreign" });
+  assert.deepEqual((await status()).prefix, slot.prefix);
+  assert.deepEqual(await f.live.runtime.incoming(project.id, {
+    actorId: project.ownerId, senderType: "user", source: "feishu", chatId: privateChatId, chatType: "p2p",
+    eventId: "unproved", messageId: "unproved", text: slot.prefix + "\nno original callback",
+  }), { status: "ignored" });
+  assert.equal((await status()).prefix, slot.prefix);
   const body = "only the selected prompt";
   await f.ingress("observed-T1", slot.prefix + "\n" + body, { chatId: privateChatId, chatType: "p2p" });
   const challenge = await eventually(status, (v) => v.state === "login", "original panel login challenge");
   assert.equal(challenge.verificationUrl, "https://auth.openai.com/codex/device");
   assert.ok(challenge.userCode);
   writeFileSync(f.restrictedTrace + ".verified", "synthetic owner verified");
+  if (scenario === "collision") {
+    const dispatch = f.live.store.snapshot().managedRuntimeRoutes.activations[0].sources[0].dispatchId;
+    const result = await eventually(() => f.service.control("managedStatus", {dispatchId: dispatch}),
+      (r) => ["failed", "uncertain", "blocked"].includes(r.state), "provider returned original thread");
+    assert.equal(result.code, "session_conflict");
+    const { ledger } = await f.handlers.get("inspect-owner-pilot")(selection);
+    assert.deepEqual(ledger, { status: "observed", loginIntents: 1, submissions: 0,
+      acceptedReceipts: 0, terminalReceipts: 0, inputs: [] });
+    assert.equal(f.sql.prepare("SELECT count(*) n FROM owned_sessions").get().n, 0, result.state);
+    assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_turns WHERE submission_id IS NOT NULL").get().n, 0);
+    assert.equal(f.sdkCalls.length, priorSends);
+    const trace = (await readFile(f.restrictedTrace, "utf8")).trim().split("\n").map(JSON.parse);
+    assert.equal(trace.filter((r) => r.method === "thread/start").length, 1);
+    assert.equal(trace.some((r) => r.method === "turn/start"), false);
+    assert.equal(f.counts.models, ordinaryCalls);
+    assert.deepEqual(await f.handlers.get("end-owner-pilot-input")(selection), {state: "ended", ownerConnected: false});
+    return;
+  }
   await eventually(status, (v) => v.state === "ready" && v.round === 2, "first real sender receipt");
-  const [row] = f.rows();
+  if (scenario === "native-aba") {
+    for (const id of [randomUUID(), threadId]) await f.claimed.transact((s) => {
+      s.projects[0].nativeSessions.owner.anchor.providerId = id;
+    });
+    await assert.rejects(status(), { code: "atomic_managed_unavailable" });
+    assert.deepEqual(await f.handlers.get("end-owner-pilot-input")(selection), { state: "ended", ownerConnected: false });
+    return;
+  }
+  const slot2 = await status();
+  assert.equal(slot2.ordinaryReplyTarget, "original-owner");
+  assert.notEqual(slot2.prefix, slot.prefix);
+  await f.ingress("observed-T1", slot.prefix + "\n" + body, { chatId: privateChatId, chatType: "p2p" });
+  await f.ingress("observed-T2", slot2.prefix + "\nsecond selected prompt", { chatId: privateChatId, chatType: "p2p" });
+  await eventually(status, (v) => v.state === "delivered", "second original Feishu receipt");
+  const [row, second] = f.rows();
+  assert.equal(second.external_message_id, `fixture-receipt-${priorSends + 2}`);
+  assert.equal(row.session, second.session);
+  assert.deepEqual(f.sdkCalls.slice(priorSends).map((r) => r.input.data.receive_id), [privateChatId, privateChatId]);
+  assert.equal(f.counts.models, ordinaryCalls); // Neither selected input called OrcaAdapter.send.
+  const sessions = f.sql.prepare("SELECT provider_session FROM owned_sessions").all();
+  assert.equal(sessions.length, 1);
+  assert.notEqual(sessions[0].provider_session, threadId);
+  const rpc = (await readFile(f.restrictedTrace, "utf8")).trim().split("\n").map(JSON.parse);
+  assert.equal(rpc.filter((r) => r.method === "thread/start").length, 1);
+  assert.equal(rpc.filter((r) => r.method === "thread/resume" || r.method === "thread/fork").length, 0);
+  assert.equal(rpc.filter((r) => r.method === "turn/start").length, 2);
   assert.equal(row.source_key, "observed-T1");
-  assert.equal(row.external_message_id, "fixture-receipt-1");
+  assert.equal(row.external_message_id, `fixture-receipt-${priorSends + 1}`);
   const persisted = await readFile(f.live.store.file, "utf8");
   for (const privateField of [witness.userIdSha256, witness.workspaceId, witness.backendOrigin, challenge.userCode])
     assert.equal(persisted.includes(privateField), false);
-  // A native thread ABA on the same physical terminal invalidates the producer's proof.
-  for (const id of [randomUUID(), threadId]) await f.claimed.transact((s) => {
-    s.projects[0].nativeSessions.owner.anchor.providerId = id;
-  });
-  await assert.rejects(status(), { code: "atomic_managed_unavailable" });
-  assert.deepEqual(await f.handlers.get("end-owner-pilot-input")(selection), { state: "ended", ownerConnected: false });
-});
+  assert.equal(ownerTerminalState.reads ?? 0, priorTerminalReads);
+  const ending = f.handlers.get("end-owner-pilot-input")(selection);
+  const deliverReceipt = await Promise.race([stopReceipt.promise, ending.then(() => assert.fail("ended before original stop receipt"))]);
+  deliverReceipt();
+  assert.deepEqual(await ending, { state: "ended", ownerConnected: false });
+  const after = f.live.store.snapshot();
+  const binding = after.projects.find((p) => p.id === project.id);
+  for (const key of ["id", "ownerId", "appId", "worktreeId", "workspacePath", "terminalHandle",
+      "bindingRevision", "targets", "defaultTarget", "chatTargets", "nativeSessions"])
+    assert.deepEqual(binding[key], oldBinding[key], key);
+  for (const key of ["messages", "deliveries", "decisions"]) assert.deepEqual(after[key], before[key], key);
+  assert.deepEqual(f.sql.prepare("SELECT state FROM managed_launches").all().map((r) => r.state), ["stopped"]);
+  assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_processes WHERE exit_receipt IS NULL").get().n, 0);
+  assert.equal(f.sql.prepare("SELECT count(*) n FROM owned_sessions WHERE state='released' AND stop_receipt IS NOT NULL").get().n, 1);
+  assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_workspace_reservations").get().n, 0);
+  await assert.rejects(fsPromises.stat(rpc[0].home), { code: "ENOENT" });
+}
+for (const scenario of ["fresh", "collision", "native-aba"])
+  test("owner panel observes the original native thread with disconnected PTY: " + scenario,
+    (t) => checkIndependentOwnerThread(t, scenario));
 
 test("default assembly has no declaration and cannot use copied or unpinned fixture proof", async (t) => {
   const f = await setup(t, { executableDigest: "a".repeat(64) });

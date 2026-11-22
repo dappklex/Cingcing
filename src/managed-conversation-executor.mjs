@@ -783,7 +783,8 @@ export function createManagedConversationExecutor(options) {
     } catch (e) {
       const code = safe(
         e,
-        s?.handle ? "provider_unavailable" : "store_unavailable",
+        e?.code === "AUTH_THREAD_CONFLICT" ? "session_conflict" :
+          s?.handle ? "provider_unavailable" : "store_unavailable",
         ctx?.permitted ? "outcome_unknown" : "not_submitted",
       ).code;
       try {

@@ -7,6 +7,7 @@ import { EventEmitter } from "node:events";
 import { PassThrough, Writable } from "node:stream";
 import { contextToolDefinitions } from "../../src/context-tools.mjs";
 
+export const restrictedFixtureThreadId = "00000000-0000-4000-8000-000000000123";
 export function fakeRestrictedStdio(probe, { cwd, env }, requests, endpoint, afterChallenge = setImmediate) {
   const child = new EventEmitter();
   child.stdout = new PassThrough();
@@ -113,7 +114,7 @@ export function fakeRestrictedStdio(probe, { cwd, env }, requests, endpoint, aft
       sandbox: { type: "readOnly", networkAccess: false },
       thread: {
         ...common,
-        id: "thread",
+        id: restrictedFixtureThreadId,
         cliVersion: launch.providerVersion,
         ephemeral: true,
         turns: [],
@@ -128,7 +129,12 @@ export function fakeRestrictedStdio(probe, { cwd, env }, requests, endpoint, aft
       requests.push(method);
       setImmediate(() => {
         if (id === undefined || closed) return;
+        if (method === "thread/start") {
+          assert.deepEqual(Object.keys(params).sort(), ["approvalPolicy", "cwd", "developerInstructions", "ephemeral", "model", "sandbox"]);
+          assert.equal(params.ephemeral, true);
+        }
         if (method === "turn/start") {
+          assert.equal(params.threadId, restrictedFixtureThreadId);
           const turn = {
             id: `turn-${++turns}`,
             status: "inProgress",
@@ -139,7 +145,7 @@ export function fakeRestrictedStdio(probe, { cwd, env }, requests, endpoint, aft
           send({ id, result: { turn } });
           send({
             method: "turn/started",
-            params: { threadId: "thread", turn },
+            params: { threadId: restrictedFixtureThreadId, turn },
           });
           const item = {
             type: "agentMessage",
@@ -150,7 +156,7 @@ export function fakeRestrictedStdio(probe, { cwd, env }, requests, endpoint, aft
           send({
             method: "turn/completed",
             params: {
-              threadId: "thread",
+              threadId: restrictedFixtureThreadId,
               turn: { ...turn, status: "completed", items: [item] },
             },
           });

@@ -689,6 +689,15 @@ export function createManagedRuntimeRoute(options) {
         else if (!scopedStop && attemptedReservation)
           source = retireManagedAuthorityUnconfirmedReservation(attemptedReservation);
         else source = relay.retire({ attachment, reason: "closed" });
+        // The relay ACK only fences admission. An owner pilot additionally
+        // joins the exact executor cleanup started by that retirement.
+        if (ownerInputs && stopScoped) source = Reflect.apply(then, source, [async () => {
+          if (!knownEnrollment) throw failure("activation_unconfirmed");
+          const receipt = await service.control("ownerPilotStopReceipt", {
+            enrollmentId: knownEnrollment.enrollmentId,
+          });
+          if (receipt?.state !== "stopped") throw failure("activation_unconfirmed");
+        }]);
         Reflect.apply(then, source, [
           () => stopScoped ? yes() : no(failure("activation_unconfirmed")),
           () => no(failure("activation_unconfirmed")),
