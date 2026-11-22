@@ -142,6 +142,7 @@ const wsInputs = Object.keys(wsBuild.metafile.inputs).map((p) =>
 );
 const wsSourceInputs = new Set([
   "src/feishu-ws-worker.mjs",
+  "src/feishu-ws-control.mjs",
   "src/feishu-inbound.mjs",
 ]);
 if (
