@@ -51,7 +51,7 @@ const changed = () =>
 export function createAuthorityTracker(store) {
   const current = new Map(),
     proofs = new WeakMap();
-  const state = { current, proofs, closed: false, broken: false };
+  const state = { store, current, proofs, closed: false, broken: false };
   const observe = () => {
     try {
       const snapshot = store.snapshot(),
@@ -155,6 +155,13 @@ export function assertAuthorityTrackerProofCurrent(input) {
     current.active !== true ||
     current.epoch !== saved.epoch
   )
+    throw changed();
+}
+
+// Internal passive association check; a different Store may have identical rows.
+export function assertAuthorityTrackerStore(tracker, store) {
+  const state = trackers.get(tracker);
+  if (!state || state.closed || state.broken || state.store !== store)
     throw changed();
 }
 
