@@ -228,7 +228,7 @@ export function holdIsolatedFeishuIngress(connection, host, use, assertCurrent) 
   return holdFeishuWsIngressForReadySlot(host, assertCurrent);
 }
 
-export function createIsolatedFeishuAdapter(input) {
+export function createIsolatedFeishuAdapter(input, { observeTextEgress = false } = {}) {
   record(
     input,
     [
@@ -567,6 +567,7 @@ export function createIsolatedFeishuAdapter(input) {
   function close() {
     if (closing) return closing;
     closed = true;
+    rest?.closeTextEgress();
     const d = owned();
     closing = d.promise;
     try {
@@ -624,6 +625,7 @@ export function createIsolatedFeishuAdapter(input) {
       appSecret: secret,
       sdk,
       ownRequest,
+      observeTextEgress,
     });
     const client = candidate.client;
     readMethods = {

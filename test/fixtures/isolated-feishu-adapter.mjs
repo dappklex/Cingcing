@@ -417,7 +417,7 @@ export async function fixture(t, options = {}) {
     generation: 7,
     callbacks,
     use,
-    sdk,
+    sdk: options.sdk ?? sdk,
     workerFactory(entry, opts) {
       counts.workers++;
       state.workerOptions = opts;
@@ -441,7 +441,7 @@ export async function fixture(t, options = {}) {
       return worker;
     },
   };
-  pair = create(config);
+  pair = create(config, options.adapterOptions);
   if (options.track !== false) registry.track(pair.wsHost);
   const f = {
     ...pair,

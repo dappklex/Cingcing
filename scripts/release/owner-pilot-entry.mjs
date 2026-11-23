@@ -1,0 +1,186 @@
+// Production-only build target. Its paths and predecessor observations are
+// compiled into the reviewed package. The ordinary default build is unchanged.
+import { lstatSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { dirname, join } from "node:path";
+import { homedir } from "node:os";
+import { fileURLToPath } from "node:url";
+import { createAtomicPlugin } from "../../src/main.mjs";
+import { createOwnerDomainResolver } from "../../src/plugin-owner-domain.mjs";
+import { createCredentialBootstrapIssuer } from "../../src/credential-bootstrap.mjs";
+import { createIsolatedFeishuAdapter } from "../../src/feishu-isolated.mjs";
+import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../../src/codex-restricted-app-server-profile.mjs";
+import {
+  auditBalances,
+  writerExclusion,
+  assertHost,
+  assertPredecessorsExited,
+  assertRetired,
+  identity,
+  loader,
+  need,
+  sha,
+} from "./owner-pilot-site.mjs";
+
+const site = __CINGCING_OWNER_SITE__;
+let interlock, plugin;
+function current() {
+  need(
+    process.ppid === site.hostPid &&
+      process.argv[1] === loader &&
+      process.versions.electron &&
+      realpathSync(homedir()) === site.home &&
+      dirname(fileURLToPath(import.meta.url)) === site.candidate,
+    "Unexpected owner pilot host or activation root",
+  );
+  assertRetired(site);
+  interlock.check();
+}
+export default async function activate(host) {
+  need(
+    process.ppid === site.hostPid &&
+      process.argv[1] === loader &&
+      dirname(fileURLToPath(import.meta.url)) === site.candidate,
+    "Unexpected production owner pilot loader",
+  );
+  assertHost(site);
+  assertPredecessorsExited(site);
+  assertRetired(site);
+  const seal = JSON.parse(
+    readFileSync(join(site.backup, "handoff.json"), "utf8"),
+  );
+  need(
+    seal.stage === site.stage &&
+      seal.runtimeId === site.runtimeId &&
+      seal.oldWorker === site.oldWorker &&
+      seal.oldContext === site.oldContext &&
+      seal.stableAdministratorInputs === true &&
+      seal.independentConfigServer === "absent",
+    "Completed release handoff and administrator inputs required",
+  );
+  auditBalances(site.hostProfile);
+  need(
+    sha(readFileSync(join(site.candidate, "orca-plugin.json"))) ===
+      site.manifestHash,
+    "Plugin identity changed",
+  );
+  const dataPath = join(site.stateDir, "conversations.sqlite");
+  need(
+    identity(dataPath) === site.sqliteId &&
+      realpathSync(launch.executableIdentity.realpath) ===
+        launch.executableIdentity.realpath &&
+      lstatSync(launch.executableIdentity.realpath).size ===
+        launch.executableBytes,
+    "Original ledger or restricted executable unavailable",
+  );
+  interlock = writerExclusion(site.stateDir);
+  // Everything before createAtomicPlugin is pre-mutation. Compare the stopped
+  // originals with the actual backup files under the legacy exclusion.
+  try {
+    current();
+    for (const name of ["state.json", "conversations.sqlite"]) {
+      const backed = sha(readFileSync(join(site.backup, name)));
+      need(
+        seal.files[name] === backed &&
+          backed === sha(readFileSync(join(site.stateDir, name))),
+        "Stopped-state originals do not match the release backup",
+      );
+    }
+    const resolver = createOwnerDomainResolver({
+      verifyPlatformEvidence: (e) => {
+        current();
+        return e === host;
+      },
+      verifyMigrationEvidence: (e) => {
+        current();
+        return e === site;
+      },
+    });
+    const domain = await resolver.resolveOwnerDomain({
+      namespaceOwnerRoot: site.stateDir,
+      stateDirectory: site.stateDir,
+    });
+    const qualification = resolver.qualifyOwnerDomain({
+      domain,
+      platformEvidence: host,
+      migrationEvidence: site,
+    });
+    const issuer = createCredentialBootstrapIssuer({
+      verifyPreJournalSettlementEvidence(e, ctx) {
+        current();
+        return e === site && ctx.namespaceRoot === site.stateDir;
+      },
+    });
+    // Do not turn a lost loader ACK or reload into another live startup.
+    writeFileSync(
+      join(site.stage, "candidate-attempt.json"),
+      JSON.stringify({
+        pid: process.pid,
+        birth: process.uptime(),
+        hostPid: process.ppid,
+      }),
+      { flag: "wx", mode: 0o600 },
+    );
+    // The operator's read-only record-candidate step binds the actual
+    // writer pair before the panel may initiate any account or model action.
+    const publishedHost = Object.freeze({
+      ...host,
+      panels: Object.freeze({
+        ...host.panels,
+        handle(name, fn) {
+          if (name !== "start-owner-pilot") return host.panels.handle(name, fn);
+          return host.panels.handle(name, (...args) => {
+            const w = JSON.parse(
+              readFileSync(join(site.stage, "candidate-writer.json")),
+            );
+            need(
+              w.stage === site.stage &&
+                w.pid === process.pid &&
+                w.sqliteId === site.sqliteId,
+              "Record the current candidate writer first",
+            );
+            const ctx = execFileSync(
+              "/bin/ps",
+              ["-ww", "-p", String(w.contextPid), "-o", "ppid=,command="],
+              { encoding: "utf8" },
+            ).trim();
+            need(
+              Number(ctx.split(/\s+/)[0]) === process.pid &&
+                ctx.endsWith(" " + join(site.candidate, "context-worker.mjs")),
+              "Recorded Context worker changed",
+            );
+            return fn(...args);
+          });
+        },
+      }),
+    });
+    plugin = createAtomicPlugin(publishedHost, {
+      domain,
+      qualification,
+      bootstrapIssuer: issuer,
+      issueBootstrapProof: (owner) =>
+        issuer.issue({ owner, domain, evidence: site }),
+      connectionFactory: (input) =>
+        createIsolatedFeishuAdapter(input, { observeTextEgress: true }),
+      ownerPilotStartupInputs: {
+        sourceCommit: launch.buildSourceCommit,
+        stableAdministratorInputs: seal.stableAdministratorInputs,
+        independentConfigServer: seal.independentConfigServer,
+      },
+    });
+  } catch (error) {
+    if (!plugin) interlock.release();
+    throw error;
+  }
+  try {
+    await plugin.ready;
+  } catch (error) {
+    if (error.code === "atomic_owner_busy") interlock.release();
+    throw error;
+  }
+}
+export async function deactivate() {
+  if (!plugin) return;
+  await plugin.close();
+  interlock.release();
+}
