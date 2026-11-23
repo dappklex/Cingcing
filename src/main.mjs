@@ -1,3 +1,4 @@
+import { createFeishuEgressDiagnostic } from "./feishu-egress-diagnostics.mjs";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -1982,8 +1983,15 @@ export function createAtomicPlugin(host, config, options = {}) {
                   ]);
                 },
               };
+              // The generated SDK can await a token between its method entry
+              // and the message HTTP POST. Reuse the ordinary text guard there.
+              const attempt = createFeishuEgressDiagnostic(uuid, () => {
+                if (managedAssembly?.pilot?.ending) return false;
+                assertDispatchCurrent(target);
+                return true;
+              });
               return run(
-                () => outboundRequests.run(active, () => sendText(text, uuid)),
+                () => outboundRequests.run(active, () => attempt.run(() => sendText(text, uuid))),
                 { effect: true },
               );
             },
