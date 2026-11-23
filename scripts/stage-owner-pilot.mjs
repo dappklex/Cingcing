@@ -184,7 +184,6 @@ function pilotProject(state) {
 }
 if (action === "prepare") {
   need(!flags.length && absent(stage), "Choose a new release directory");
-  need(absent(join(root, ".git/index.lock")), "Git is changing");
   execFileSync("git", ["diff", "--quiet", "HEAD"], { cwd: root });
   const oldRoot = realpathSync(
     execFileSync("git", ["worktree", "list", "--porcelain"], {
