@@ -11,7 +11,7 @@ import {
   migrateRestrictedLogins,
   assertManagedGenericAdmissionAllowed,
 } from "./managed-executor-store.mjs";
-import { ownerPilotApprovalId, ownerSuccessorApprovalId, ownerApproval } from "./managed-owner-pilot-contract.mjs";
+import { ownerPilotApprovalId, ownerSuccessorApprovalId, ownerPilotChannelId, ownerSuccessorChannelId, ownerApproval } from "./managed-owner-pilot-contract.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID, createHash } from "node:crypto";
 import { chmodSync, lstatSync } from "node:fs";
@@ -116,6 +116,10 @@ export class ConversationStore {
     return new ManagedExecutorStore(this.#db, identity, {
       append: (scope, input) => this.#append(scope, input, true),
       conversation: (scope) => this.conversation(scope),
+      assertPhysicalLedger: () => {
+        if (!this.#ledgerFileId || fileIdentity(lstatSync(this.#file,{bigint:true})) !== this.#ledgerFileId)
+          throw new Error("Original Context ledger changed");
+      },
     });
   }
   // Original worker connection, one read snapshot. No opening or migrating a
@@ -125,8 +129,38 @@ export class ConversationStore {
         fileIdentity(lstatSync(this.#file,{bigint:true})) !== ledgerFileId) throw new Error("Original ledger unavailable");
     this.#db.exec("BEGIN");
     try {
+      if (this.#db.prepare("SELECT 1 FROM managed_enrollments WHERE approval=?").get(ownerSuccessorApprovalId))
+        throw new Error("Successor enrollment already exists");
       return inspectZeroSubmission(this.#db, projectId);
     } finally { this.#db.exec("ROLLBACK"); }
+  }
+  inspectOwnerSuccessorLedger({ledgerFileId, projectId, operationId}) {
+    if (!ledgerFileId || this.#ledgerFileId!==ledgerFileId ||
+        fileIdentity(lstatSync(this.#file,{bigint:true}))!==ledgerFileId) return {status:"unknown"};
+    this.#db.exec("BEGIN");
+    try {
+      if (!this.#db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='managed_owner_successor_operations'").get())
+        return {status:"unknown"};
+      const link=this.#db.prepare(`SELECT o.operation,o.predecessor,o.successor,o.owner_source,e.conversation,e.id AS enrollment
+        FROM managed_owner_successor_operations o JOIN managed_dispatches d ON d.id=o.successor
+        JOIN managed_enrollments e ON e.id=d.enrollment JOIN conversations c ON c.id=e.conversation
+        WHERE o.operation=? AND o.original_approval=? AND e.approval=? AND c.project=?`)
+        .get(operationId,ownerPilotApprovalId,ownerSuccessorApprovalId,projectId);
+      if (!link) return {status:"unknown"};
+      const old = this.#observedEnrollment(ownerPilotApprovalId,{projectId,channelId:ownerPilotChannelId,agentId:"owner"});
+      const next = this.#observedEnrollment(ownerSuccessorApprovalId,{projectId,channelId:ownerSuccessorChannelId,agentId:"owner"});
+      const first = this.#db.prepare(`SELECT d.source_key,old.source_key AS previous,e.approval,source.conversation
+        FROM managed_dispatches d JOIN managed_dispatches old ON old.id=?
+        JOIN managed_enrollments e ON e.id=old.enrollment
+        JOIN messages source ON source.id=d.message WHERE d.id=? AND d.enrollment=? AND source.source_key=d.source_key`)
+        .get(link.predecessor,link.successor,link.enrollment);
+      if (old.status!=="observed" || next.status!=="observed" || first?.source_key!==link.owner_source ||
+          first.previous===first.source_key || first.approval!==ownerPilotApprovalId ||
+          first.conversation!==link.conversation || old.loginIntents!==0 || old.submissions!==0)
+        return {status:"unknown"};
+      return {...next,operationId,predecessorDispatchId:link.predecessor,predecessorSourceKey:first.previous,
+        firstDispatchId:link.successor,firstSourceKey:link.owner_source};
+    } finally {this.#db.exec("ROLLBACK");}
   }
   inspectOwnerPilotLedger(args) {
     shape(args, ["ledgerFileId", "scope"]);
@@ -134,7 +168,9 @@ export class ConversationStore {
     if (!this.#ledgerFileId || args.ledgerFileId !== this.#ledgerFileId ||
         fileIdentity(lstatSync(this.#file, { bigint: true })) !== this.#ledgerFileId)
       return { status: "unknown" };
-    const { projectId, channelId, agentId } = args.scope;
+    return this.#observedEnrollment(ownerPilotApprovalId,args.scope);
+  }
+  #observedEnrollment(approvalId,{ projectId, channelId, agentId }) {
     const row = this.#db.prepare(`
       SELECT l.enrollment IS NOT NULL AS chargedLogin, l.launch,
              count(t.submission_id) AS submissions,
@@ -158,7 +194,7 @@ export class ConversationStore {
       LEFT JOIN managed_deliveries y ON y.outbox_id=o.id AND y.dispatch=d.id AND y.state='sent'
       WHERE e.approval=? AND c.project=? AND c.channel=? AND c.agent=?
       GROUP BY e.id
-    `).get(ownerPilotApprovalId, identifier(projectId),
+    `).get(approvalId, identifier(projectId),
       identifier(channelId), identifier(agentId));
     if (fileIdentity(lstatSync(this.#file, { bigint: true })) !== this.#ledgerFileId ||
         !row || row.submissions > 2 || row.associated !== row.submissions ||

@@ -158,7 +158,28 @@ export async function inspectOwnerPilotProject(input) {
     if (current.anchor?.ledgerFileId !== candidate.anchor.ledgerFileId ||
         current.bindingRevision !== candidate.bindingRevision) return refused("owner_binding_mismatch");
   }
-  return Object.freeze({ status: candidate.status, liveEligibility: "unqualified",
+  let successor;
+  if (candidate.successor) {
+    successor = {status:"unknown"};
+    try {
+      const view = await original.service.control("inspectOwnerSuccessorLedger",{
+        projectId:candidate.projectId,ledgerFileId:candidate.anchor.ledgerFileId,operationId:candidate.successor.operationId,
+      });
+      const now=resolveOwnerPilotApproval(original);
+      if (now.status==="matched" && now.successor?.operationId===candidate.successor.operationId &&
+          view.status==="observed" && view.operationId===now.successor.operationId &&
+          view.predecessorDispatchId===now.successor.predecessorDispatchId &&
+          view.firstSourceKey===now.successor.sourceKey && view.predecessorSourceKey===now.activation?.sources[0]?.sourceKey &&
+          now.successorRoute?.sources.some(s=>s.dispatchId===view.firstDispatchId && s.sourceKey===view.firstSourceKey) &&
+          view.inputs.every(i=>now.successorRoute?.sources.some(s=>s.sourceKey===i.sourceKey && s.dispatchId===i.dispatchId)))
+        successor=view;
+    } catch {}
+    ledger = successor.status === "observed"
+      ? { status:"observed", loginIntents:successor.loginIntents, submissions:successor.submissions,
+          acceptedReceipts:successor.acceptedReceipts, terminalReceipts:successor.terminalReceipts, inputs:successor.inputs }
+      : {status:"unknown"};
+  }
+  return Object.freeze({ status: candidate.status, ...(successor && {successor}), liveEligibility: "unqualified",
     unverified, coreFresh: candidate.coreFresh, ledger });
 }
 
@@ -203,6 +224,8 @@ export function resolveOwnerPilotApproval(input) {
   return Object.freeze({
     status: result.status, projectId, approvalId: ownerPilotApprovalId, anchor,
     activation: state.managedRuntimeRoutes?.activations.find((r) => r.approvalId === ownerPilotApprovalId),
+    ...(state.ownerPilotSuccessor && {successor:state.ownerPilotSuccessor,
+      successorRoute:state.managedRuntimeRoutes?.activations.find(r=>r.activationId===state.ownerPilotSuccessor.operationId)}),
     approvalRevision: 1, channelId: ownerPilotChannelId, chatId: request.audience.chatId,
     ownerId: project.ownerId, appId: project.appId, bindingRevision: result.bindingRevision,
     coreFresh: isManagedRuntimeCoreFresh(state, projectId, request.audience.chatId),

@@ -118,7 +118,7 @@ export function isManagedRuntimeCoreFresh(state, projectId, chatId) {
   }
   return true;
 }
-function hasLegacyOwnerInput(state, projectId, event) {
+export function hasLegacyOwnerInput(state, projectId, event) {
   const same = (r) => r.projectId === projectId &&
     (r.source?.messageId === event.messageId || r.source?.eventId === event.eventId);
   return state.events.some((r) => r.id === projectId + ":message:" + event.messageId) ||

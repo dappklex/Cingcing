@@ -938,6 +938,7 @@ export function createContextControl({
         if (!original) throw controlError("close_unconfirmed", "outcome_unknown");
         return original;
       }
+      if (action === "inspectOwnerSuccessorLedger") return store.inspectOwnerSuccessorLedger(args);
       if (action === "inspectOwnerSuccessorPredecessor") return store.inspectOwnerSuccessorPredecessor(args);
       if (action === "inspectOwnerPilotLedger")
         return store.inspectOwnerPilotLedger(args);

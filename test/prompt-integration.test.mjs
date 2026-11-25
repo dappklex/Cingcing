@@ -1,3 +1,4 @@
+import { inspectZeroSubmission } from "../src/owner-pilot-successor-ledger.mjs";
 import { restrictedFixtureThreadId } from "./helpers/restricted-auth-stdio.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -1449,6 +1450,33 @@ async function checkIndependentOwnerThread(t, scenario) {
     await f.closeCurrent();
     assert.equal(lifecycle().enrollment,d.enrollment);
     assert.equal(lifecycle().state,"revoked");
+    if (scenario === "prelogin-successor") {
+      const copy=path+".accounting-test";
+      await fsPromises.copyFile(path,copy);
+      const db=new DatabaseSync(copy);
+      try {
+        const clean=inspectZeroSubmission(db,project.id);
+        assert.equal(clean.dispatchId,d.id);
+        assert.throws(()=>db.exec("UPDATE managed_send_targets SET target_digest='mismatch'"),/immutable send target/);
+        for (const sql of [
+          "UPDATE managed_dispatches SET code='submission_unknown'",
+          "UPDATE managed_launches SET stop_receipt=NULL",
+          "UPDATE managed_processes SET exit_receipt=NULL WHERE role='probe'",
+          "DELETE FROM managed_processes WHERE role='app-server'",
+          "INSERT INTO managed_workspace_reservations SELECT workspace,id FROM managed_launches",
+          "INSERT INTO managed_restricted_logins SELECT enrollment,id FROM managed_launches",
+          "DELETE FROM managed_enrollment_lifecycle",
+          "DELETE FROM managed_dispatch_targets",
+          "UPDATE messages SET body=body||'changed' WHERE id IN (SELECT message FROM managed_dispatches)",
+        ]) {
+          db.exec("SAVEPOINT bad");
+          try {
+            db.exec(sql);
+            assert.throws(()=>inspectZeroSubmission(db,project.id),{code:"activation_unconfirmed"},sql);
+          } finally {db.exec("ROLLBACK TO bad; RELEASE bad");}
+        }
+      } finally {db.close();await fsPromises.unlink(copy);}
+    }
     const successor = await f.restart({successor:scenario==="prelogin-successor"});
     const reopened = await fsPromises.stat(path, {bigint:true});
     assert.equal(reopened.dev,physical.dev);
@@ -1466,6 +1494,12 @@ async function checkIndependentOwnerThread(t, scenario) {
       assert.equal(fresh.maximumNewInputs,2);
       retained();
       const text=fresh.command+"\nnew first";
+      await assert.rejects(f.handlers.get("prepare-owner-pilot-successor")({...selection,actorId:project.ownerId}));
+      const dto={actorId:project.ownerId,senderType:"user",source:"feishu",chatId:privateChatId,chatType:"p2p",
+        eventId:"dto-event", messageId:"dto-message",text};
+      assert.deepEqual(await successor.runtime.incoming(project.id,dto),{status:"ignored"});
+      await f.ingress("wrong-chat-successor",text,{chatId:"unrelated-chat",chatType:"p2p"});
+      await f.ingress("group-successor",text,{chatId:privateChatId,chatType:"group"});
       await f.ingress("foreign-successor",text,{chatId:privateChatId,chatType:"p2p"},{actorId:"foreign"});
       retained();
       await f.ingress("observed-T1",text,{chatId:privateChatId,chatType:"p2p"});
@@ -1475,6 +1509,9 @@ async function checkIndependentOwnerThread(t, scenario) {
       assert.ok(login.userCode);
       writeFileSync(f.restrictedTrace+".verified","synthetic");
       const next=await eventually(status,v=>v.state==="ready"&&v.round===2,"successor first real sender receipt");
+      await f.ingress("successor-one",text,{chatId:privateChatId,chatType:"p2p"});
+      await f.ingress("successor-old-marker",text,{chatId:privateChatId,chatType:"p2p"});
+      assert.equal(dispatch().length,2);
       await f.ingress("successor-two",next.prefix+"\nnew second",{chatId:privateChatId,chatType:"p2p"});
       await eventually(status,v=>v.state==="delivered"&&v.sent===2,"second sender receipt");
       await f.ingress("successor-third",next.prefix+"\nthird",{chatId:privateChatId,chatType:"p2p"});
@@ -1484,6 +1521,25 @@ async function checkIndependentOwnerThread(t, scenario) {
       assert.equal(counts().managed_restricted_logins,1);
       assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_deliveries WHERE state='sent' AND external_message_id IS NOT NULL").get().n,2);
       assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_owner_successor_operations").get().n,1);
+      const inspection=await f.handlers.get("inspect-owner-pilot")(selection);
+      assert.equal(inspection.ledger.loginIntents,1);
+      assert.equal(inspection.ledger.submissions,2);
+      assert.equal(inspection.ledger.acceptedReceipts,2);
+      assert.equal(inspection.ledger.terminalReceipts,2);
+      assert.deepEqual(inspection.ledger.inputs.map(i=>i.sourceKey),["successor-one","successor-two"]);
+      assert.equal(inspection.successor.status,"observed");
+      assert.equal(inspection.successor.loginIntents,1);
+      assert.equal(inspection.successor.submissions,2);
+      assert.equal(inspection.successor.predecessorDispatchId,d.id);
+      assert.deepEqual(inspection.successor.inputs.map(i=>i.sourceKey),["successor-one","successor-two"]);
+      assert.equal((await f.handlers.get("end-owner-pilot-input")(selection)).state,"ended");
+      await f.closeCurrent();
+      await f.restart();
+      await assert.rejects(f.handlers.get("prepare-owner-pilot-successor")(selection));
+      const reopenedInspection = await f.handlers.get("inspect-owner-pilot")(selection);
+      assert.deepEqual(reopenedInspection.ledger,inspection.ledger);
+      assert.deepEqual(reopenedInspection.successor,inspection.successor);
+      assert.equal(dispatch().length,3);
     }
     return;
   }
