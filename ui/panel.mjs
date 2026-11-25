@@ -493,7 +493,7 @@ async function detail(id) {
       result.textContent = "已复制前缀和换行，请在项目私聊粘贴后写入正文。";
     });
     copy.hidden = true;
-    if (state.ownerPilotStartAvailable) body.append(button("准备后继试验指令", async () => {
+    if (state.ownerPilotSuccessorProjectId===id) body.append(button("准备后继试验指令", async () => {
       prefix.textContent = "";
       copy.hidden = true;
       try {

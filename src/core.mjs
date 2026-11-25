@@ -756,20 +756,54 @@ function validate(state, before) {
         typeof anchor.ledgerFileId !== "string" || !/^[a-f0-9]{64}$/.test(anchor.ledgerFileId))))
     throw new TypeError("Invalid owner pilot ledger association");
   const successor = state.ownerPilotSuccessor;
-  if (before?.ownerPilotSuccessor && !isDeepStrictEqual(before.ownerPilotSuccessor,successor)) routeInvalid();
+  if (
+    before?.ownerPilotSuccessor &&
+    !isDeepStrictEqual(before.ownerPilotSuccessor, successor)
+  )
+    routeInvalid();
   if (successor) {
-    const parent = state.managedRuntimeRoutes?.activations.find(r=>r.approvalId===ownerPilotApprovalId);
-    if (!routeShape(successor, ["operationId","sourceKey","eventId","inputDigest","predecessor",
-      "predecessorDispatchId","predecessorEnrollmentId","originalApproval","approvalId","projectId","chatId","ownerId","appId","bindingRevision"]) ||
-        !anchor || successor.originalApproval!==anchor.approvalId || successor.approvalId!==ownerSuccessorApprovalId ||
-        ["projectId","chatId","appId","ownerId","bindingRevision"].some(k=>successor[k]!==anchor[k]) ||
-        !/^successor\.[0-9]{13}\.[a-f0-9]{64}$/.test(successor.operationId) ||
-        ![successor.inputDigest,successor.predecessor].every(v=>typeof v==="string" && /^[a-f0-9]{64}$/.test(v)) ||
-        !routeId(successor.sourceKey) || !routeId(successor.eventId) ||
-        parent?.state!=="blocked" || parent.code!=="closed" || parent.enrollmentId!==successor.predecessorEnrollmentId ||
-        parent.sources.length!==1 || parent.sources[0].state!=="admitted" ||
-        parent.sources[0].dispatchId!==successor.predecessorDispatchId || parent.sources[0].sourceKey===successor.sourceKey ||
-        parent.sources[0].eventId===successor.eventId) routeInvalid();
+    const parent = state.managedRuntimeRoutes?.activations.find(
+      (r) => r.approvalId === ownerPilotApprovalId,
+    );
+    if (
+      !routeShape(successor, [
+        "operationId",
+        "sourceKey",
+        "eventId",
+        "inputDigest",
+        "predecessor",
+        "predecessorDispatchId",
+        "predecessorEnrollmentId",
+        "originalApproval",
+        "approvalId",
+        "projectId",
+        "chatId",
+        "ownerId",
+        "appId",
+        "bindingRevision",
+      ]) ||
+      !anchor ||
+      successor.originalApproval !== anchor.approvalId ||
+      successor.approvalId !== ownerSuccessorApprovalId ||
+      ["projectId", "chatId", "appId", "ownerId", "bindingRevision"].some(
+        (k) => successor[k] !== anchor[k],
+      ) ||
+      !/^successor\.[0-9]{13}\.[a-f0-9]{64}$/.test(successor.operationId) ||
+      ![successor.inputDigest, successor.predecessor].every(
+        (v) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v),
+      ) ||
+      !routeId(successor.sourceKey) ||
+      !routeId(successor.eventId) ||
+      parent?.state !== "blocked" ||
+      parent.code !== "closed" ||
+      parent.enrollmentId !== successor.predecessorEnrollmentId ||
+      parent.sources.length !== 1 ||
+      parent.sources[0].state !== "admitted" ||
+      parent.sources[0].dispatchId !== successor.predecessorDispatchId ||
+      parent.sources[0].sourceKey === successor.sourceKey ||
+      parent.sources[0].eventId === successor.eventId
+    )
+      routeInvalid();
   }
   validateFence(state);
   validateManagedRuntimeRoutes(state);

@@ -36,8 +36,7 @@ import {
   snapshotManagedInteractiveStartupInputs,
   createManagedInteractiveAuthSource,
 } from "./managed-interactive-auth-source.mjs";
-import { successorOperationId } from "./owner-pilot-successor-ledger.mjs";
-import { ownerPilotApprovalId, ownerPilotInput, ownerSuccessorApprovalId, ownerSuccessorChannelId, ownerSuccessorCommand, ownerApproval } from "./managed-owner-pilot-contract.mjs";
+import { successorOperationId, ownerPilotApprovalId, ownerPilotInput, ownerSuccessorApprovalId, ownerSuccessorChannelId, ownerSuccessorCommand, ownerApproval } from "./managed-owner-pilot-contract.mjs";
 import { inspectOwnerPilotProject, resolveOwnerPilotApproval } from "./managed-owner-pilot-preflight.mjs";
 import { createManagedPilotAuthority } from "./managed-pilot-authority.mjs";
 import { pilotShape, copyPilotData, isManagedCodexRestricted170Registry, createManagedCodexRestricted170PilotProfiles } from "./managed-pilot-profile.mjs";
@@ -641,6 +640,9 @@ async function composePlugin(host, options, atomic) {
       const state = runtime.healthSnapshot(store.snapshot());
       const snapshot = panelSnapshot({ ...state, worker: workerHealth(state, startup) });
       return atomic ? { ...snapshot, ownerPilotInspection: true,
+        ...(atomic.ownerPilotConfigured && state.ownerPilotLedger && !state.ownerPilotSuccessor &&
+          state.managedRuntimeRoutes?.activations.some(r=>r.approvalId===ownerPilotApprovalId && r.code==="closed" && r.state==="blocked")
+          ? {ownerPilotSuccessorProjectId: state.ownerPilotLedger.projectId} : {}),
         ...(atomic.ownerPilotConfigured ? { ownerPilotStartAvailable: true } : {}) } : snapshot;
     });
     if (atomic) handle("inspect-owner-pilot", (selection) =>
@@ -2560,89 +2562,239 @@ export function createAtomicPlugin(host, config, options = {}) {
   const assertSiteCurrent = config.assertOwnerPilotSiteCurrent;
   let observingOwner, successorChallenge;
   async function prepareSuccessor(input, facade) {
-    if (!ownerStartup || !pilotShape(input, ["projectId"]) || managedAssembly || observingOwner)
+    if (
+      !ownerStartup ||
+      !pilotShape(input, ["projectId"]) ||
+      managedAssembly ||
+      observingOwner
+    )
       throw managedCompositionError();
     assertSiteCurrent?.();
-    const {projectId} = input, service = managedServiceFacades.get(facade);
+    const { projectId } = input,
+      service = managedServiceFacades.get(facade);
     if (!service) throw managedCompositionError();
-    const current = () => resolveOwnerPilotApproval({ runtime:actualRuntime, store:storeFacade, service:facade, selection:{projectId} });
-    const prior = current(), r = prior.activation, source = r?.sources[0];
-    if (prior.status !== "matched" || !prior.anchor || r?.state !== "blocked" || r.code !== "closed" ||
-        r.sources.length !== 1 || source.state !== "admitted" || !source.eventId || !source.dispatchId ||
-        rawStore.snapshot().ownerPilotSuccessor) throw managedCompositionError();
+    const current = () =>
+      resolveOwnerPilotApproval({
+        runtime: actualRuntime,
+        store: storeFacade,
+        service: facade,
+        selection: { projectId },
+      });
+    const prior = current(),
+      r = prior.activation,
+      source = r?.sources[0];
+    if (
+      prior.status !== "matched" ||
+      !prior.anchor ||
+      r?.state !== "blocked" ||
+      r.code !== "closed" ||
+      r.sources.length !== 1 ||
+      source.state !== "admitted" ||
+      source.route !== "managed" ||
+      source.code !== "managed_admitted" ||
+      !source.eventId ||
+      !source.dispatchId ||
+      rawStore.snapshot().ownerPilotSuccessor
+    )
+      throw managedCompositionError();
     const ledgerFileId = claimContextAuthorityService(service.raw).ledgerFileId;
-    if (ledgerFileId !== prior.anchor.ledgerFileId) throw managedCompositionError();
-    const assertPath = capturePilotFeishuPath(prior), proof = authorityTracker.capture(projectId);
+    if (ledgerFileId !== prior.anchor.ledgerFileId)
+      throw managedCompositionError();
+    const assertPath = capturePilotFeishuPath(prior),
+      proof = authorityTracker.capture(projectId);
     const group = connectionGroups.get(actualRuntime.connections.get(projectId));
     const check = () => {
       assertManagedCurrent(service);
-      assertAuthorityTrackerProofCurrent({tracker:authorityTracker,proof,projectId});
+      assertAuthorityTrackerProofCurrent({
+        tracker: authorityTracker,
+        proof,
+        projectId,
+      });
       assertPath();
       const now = current();
-      if (now.status !== "matched" || now.anchor?.ledgerFileId !== ledgerFileId ||
-          now.activation?.activationId !== r.activationId || now.activation.state !== "blocked" ||
-          now.activation.code !== "closed" || now.activation.sources.length !== 1 ||
-          now.activation.sources[0].dispatchId !== source.dispatchId) throw managedCompositionError();
+      if (
+        now.status !== "matched" ||
+        now.anchor?.ledgerFileId !== ledgerFileId ||
+        now.activation?.activationId !== r.activationId ||
+        now.activation.state !== "blocked" ||
+        now.activation.code !== "closed" ||
+        now.activation.sources.length !== 1 ||
+        now.activation.sources[0].dispatchId !== source.dispatchId
+      )
+        throw managedCompositionError();
     };
     check();
-    const old = await facade.control("inspectOwnerSuccessorPredecessor",{ledgerFileId,projectId});
+    const old = await facade.control("inspectOwnerSuccessorPredecessor", {
+      ledgerFileId,
+      projectId,
+    });
     check();
-    if (old.enrollmentId !== r.enrollmentId || old.dispatchId !== source.dispatchId || old.sourceKey !== source.sourceKey ||
-        old.workspace !== r.workspaceRealpath || old.profile !== r.profileId || old.ownerId !== prior.ownerId ||
-        old.appId !== prior.appId || old.chatId !== prior.chatId || old.bindingRevision !== prior.bindingRevision)
+    if (
+      old.enrollmentId !== r.enrollmentId ||
+      old.dispatchId !== source.dispatchId ||
+      old.sourceKey !== source.sourceKey ||
+      old.workspace !== r.workspaceRealpath ||
+      old.profile !== r.profileId ||
+      old.ownerId !== prior.ownerId ||
+      old.appId !== prior.appId ||
+      old.chatId !== prior.chatId ||
+      old.bindingRevision !== prior.bindingRevision
+    )
       throw managedCompositionError();
     if (successorChallenge?.pending) throw managedCompositionError();
-    if (!successorChallenge || performance.now() >= successorChallenge.deadline || successorChallenge.group !== group ||
-        successorChallenge.old.predecessor !== old.predecessor) {
-      const marker = ownerSuccessorCommand.slice("/cingcing-pilot ".length) + " 开立后继 " + old.dispatchId + " " + randomUUID();
-      successorChallenge = {group,marker,prior,old,check,facade,ledgerFileId,deadline:performance.now()+120000,expiresAt:Date.now()+120000};
+    if (
+      !successorChallenge ||
+      performance.now() >= successorChallenge.deadline ||
+      successorChallenge.group !== group ||
+      successorChallenge.old.predecessor !== old.predecessor
+    ) {
+      const marker =
+        ownerSuccessorCommand.slice("/cingcing-pilot ".length) +
+        " 开立后继 " +
+        old.dispatchId +
+        " " +
+        randomUUID();
+      successorChallenge = {
+        group,
+        marker,
+        prior,
+        old,
+        check,
+        facade,
+        ledgerFileId,
+        deadline: performance.now() + 120000,
+        expiresAt: Date.now() + 120000,
+      };
     }
     successorChallenge.check();
-    return {state:"ready",command:"/cingcing-pilot "+successorChallenge.marker,
-      predecessorDispatchId:old.dispatchId, remainingLogins:1, remainingModelSubmissions:2,
-      maximumNewInputs:2, expiresInMs:Math.max(0,Math.floor(successorChallenge.deadline-performance.now()))};
+    return {
+      state: "ready",
+      command: "/cingcing-pilot " + successorChallenge.marker,
+      predecessorDispatchId: old.dispatchId,
+      remainingLogins: 1,
+      remainingModelSubmissions: 2,
+      maximumNewInputs: 2,
+      expiresInMs: Math.max(
+        0,
+        Math.floor(successorChallenge.deadline - performance.now()),
+      ),
+    };
   }
   async function receiveSuccessor(event, group, forward) {
-    const challenge=successorChallenge;
-    if (!isCanonicalFeishuInbound(event) || !challenge || challenge.pending || challenge.group !== group || performance.now()>=challenge.deadline ||
-        managedAssembly || observingOwner) return {status:"ignored"};
-    const {prior,old,check,facade,marker}=challenge;
-    const body=ownerPilotInput(event.text,marker);
-    if (!body || Buffer.byteLength(body)>MANAGED_CURRENT_BODY_MAX_BYTES ||
-        event.source!=="feishu" || event.senderType!=="user" || event.chatType!=="p2p" || event.messageType!=="text" ||
-        event.actorId!==prior.ownerId || event.chatId!==prior.chatId || event.rootId || event.parentId || event.threadId ||
-        !event.messageId || !event.eventId || event.messageId===old.sourceKey ||
-        event.eventId===prior.activation.sources[0].eventId) return {status:"ignored"};
-    const state=rawStore.snapshot();
-    if (hasLegacyOwnerInput(state,prior.projectId,event) ||
-        state.managedRuntimeRoutes?.activations.some(route=>route.scope.projectId===prior.projectId &&
-          route.sources.some(src=>src.sourceKey===event.messageId || src.eventId===event.eventId))) return {status:"ignored"};
-    assertSiteCurrent?.();
-    check();
-    challenge.pending=true;
-    const sameEvent=managedRuntimeSourceDigest(event);
-    const successor={operationId:successorOperationId(old.predecessor,event.messageId,body,challenge.expiresAt),marker,
-      sourceKey:event.messageId,eventId:event.eventId,inputDigest:sameEvent,predecessor:old.predecessor,
-      predecessorDispatchId:old.dispatchId,predecessorEnrollmentId:old.enrollmentId,
-      originalApproval:ownerPilotApprovalId,approvalId:ownerSuccessorApprovalId,projectId:prior.projectId,
-      chatId:prior.chatId,ownerId:prior.ownerId,appId:prior.appId,bindingRevision:prior.bindingRevision};
+    const challenge = successorChallenge;
+    if (
+      !isCanonicalFeishuInbound(event) ||
+      !challenge ||
+      challenge.pending ||
+      challenge.group !== group ||
+      performance.now() >= challenge.deadline ||
+      managedAssembly ||
+      observingOwner
+    )
+      return { status: "ignored" };
+    const { prior, old, check, facade, marker } = challenge;
+    const body = ownerPilotInput(event.text, marker);
+    if (
+      !body ||
+      Buffer.byteLength(body) > MANAGED_CURRENT_BODY_MAX_BYTES ||
+      event.source !== "feishu" ||
+      event.senderType !== "user" ||
+      event.chatType !== "p2p" ||
+      event.messageType !== "text" ||
+      event.actorId !== prior.ownerId ||
+      event.chatId !== prior.chatId ||
+      event.rootId ||
+      event.parentId ||
+      event.threadId ||
+      !event.messageId ||
+      !event.eventId ||
+      event.messageId === old.sourceKey ||
+      event.eventId === prior.activation.sources[0].eventId
+    )
+      return { status: "ignored" };
+    const state = rawStore.snapshot();
+    if (
+      hasLegacyOwnerInput(state, prior.projectId, event) ||
+      state.managedRuntimeRoutes?.activations.some(
+        (route) =>
+          route.scope.projectId === prior.projectId &&
+          route.sources.some(
+            (src) =>
+              src.sourceKey === event.messageId || src.eventId === event.eventId,
+          ),
+      )
+    )
+      return { status: "ignored" };
     try {
-      const again=await facade.control("inspectOwnerSuccessorPredecessor", {ledgerFileId:challenge.ledgerFileId,projectId:prior.projectId});
+      assertSiteCurrent?.();
       check();
-      if (again.predecessor!==old.predecessor || performance.now()>=challenge.deadline ||
-          successorChallenge!==challenge) return {status:"ignored"};
+    } catch {
+      return { status: "ignored" };
+    }
+    challenge.pending = true;
+    const sameEvent = managedRuntimeSourceDigest(event);
+    const successor = {
+      operationId: successorOperationId(
+        old.predecessor,
+        event.messageId,
+        body,
+        challenge.expiresAt,
+      ),
+      marker,
+      sourceKey: event.messageId,
+      eventId: event.eventId,
+      inputDigest: sameEvent,
+      predecessor: old.predecessor,
+      predecessorDispatchId: old.dispatchId,
+      predecessorEnrollmentId: old.enrollmentId,
+      originalApproval: ownerPilotApprovalId,
+      approvalId: ownerSuccessorApprovalId,
+      projectId: prior.projectId,
+      chatId: prior.chatId,
+      ownerId: prior.ownerId,
+      appId: prior.appId,
+      bindingRevision: prior.bindingRevision,
+    };
+    let forwarded = false;
+    try {
+      const again = await facade.control("inspectOwnerSuccessorPredecessor", {
+        ledgerFileId: challenge.ledgerFileId,
+        projectId: prior.projectId,
+      });
+      check();
+      if (
+        again.predecessor !== old.predecessor ||
+        performance.now() >= challenge.deadline ||
+        successorChallenge !== challenge
+      )
+        return { status: "ignored" };
       const freshCheck = () => {
         check();
-        if (!rawStore.snapshot().ownerPilotSuccessor && performance.now() >= challenge.deadline)
+        if (
+          !rawStore.snapshot().ownerPilotSuccessor &&
+          performance.now() >= challenge.deadline
+        )
           throw managedCompositionError();
       };
-      const receipt=await startObservedOwnerPilot({projectId:prior.projectId},facade,successor,freshCheck);
-      if (receipt?.state!=="enabled") return {status:"ignored"};
+      const receipt = await startObservedOwnerPilot(
+        { projectId: prior.projectId },
+        facade,
+        successor,
+        freshCheck,
+      );
+      if (receipt?.state !== "enabled") return { status: "ignored" };
       check();
+      forwarded = true;
       return await forward();
-    } finally { if (successorChallenge===challenge) successorChallenge=undefined; }
+    } catch (error) {
+      if (forwarded) throw error;
+      // The setup is one-use even on a lost handoff. Neither this command nor
+      // its body may fall through to ordinary routing or enqueue a retry.
+      return { status: "ignored" };
+    } finally {
+      if (successorChallenge === challenge) successorChallenge = undefined;
+    }
   }
-
   async function startObservedOwnerPilot(input, facade, successor, ingressCheck) {
     if (!ownerStartup || !pilotShape(input, ["projectId"])) throw managedCompositionError();
     const { projectId } = input;

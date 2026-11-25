@@ -2,54 +2,211 @@
 // evidence only. Authority for a different enrollment comes from new ingress.
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { ownerPilotApprovalId, ownerPilotChannelId, ownerSuccessorApprovalId } from "./managed-owner-pilot-contract.mjs";
+import { managedSendTargetMetadata } from "./managed-outbound-store.mjs";
+import {
+  ownerPilotApprovalId,
+  ownerPilotChannelId,
+} from "./managed-owner-pilot-contract.mjs";
 
-const digest = value => createHash("sha256").update(value).digest("hex");
-const refusal = () => Object.assign(Error("Successor predecessor or scope is unconfirmed"), {code:"activation_unconfirmed"});
+const digest = (value) => createHash("sha256").update(value).digest("hex");
+const refusal = () =>
+  Object.assign(Error("Successor predecessor or scope is unconfirmed"), {
+    code: "activation_unconfirmed",
+  });
 function one(rows) {
   if (rows.length !== 1) throw refusal();
   return rows[0];
 }
-export const successorOperationId = (predecessor, sourceKey, body, expiresAt) =>
-  "successor." + expiresAt + "." + digest(JSON.stringify([ownerSuccessorApprovalId,predecessor,sourceKey,digest(body),expiresAt]));
 export function inspectZeroSubmission(db, projectId) {
-  const e = one(db.prepare(`SELECT e.*, c.project, c.agent, c.channel, l.state AS lifecycle FROM managed_enrollments e
-    JOIN conversations c ON c.id=e.conversation LEFT JOIN managed_enrollment_lifecycle l ON l.enrollment=e.id
-    WHERE e.approval=?`).all(ownerPilotApprovalId));
-  if (e.project!==projectId || e.agent!=="owner" || e.channel!==ownerPilotChannelId || e.lifecycle!=="revoked" ||
-      e.authorization_version!==1) throw refusal();
-  const d=one(db.prepare("SELECT * FROM managed_dispatches WHERE enrollment=?").all(e.id));
-  const l=one(db.prepare("SELECT * FROM managed_launches WHERE enrollment=?").all(e.id));
-  const ps=db.prepare("SELECT process_key,role,pid,exit_receipt FROM managed_processes WHERE launch=? ORDER BY role").all(l.id);
-  if (d.code!=="store_unavailable" || [d.launch,d.session,d.generation,d.epoch].some(x=>x!==null) ||
-      l.state!=="stopped" || !l.stop_receipt || l.owner!==e.owner || l.workspace!==e.workspace ||
-      ps.length!==2 || ps[0].role!=="app-server" || ps[1].role!=="probe" ||
-      ps.some(p=>!p.exit_receipt || !p.process_key || !Number.isSafeInteger(p.pid) || p.pid<=0) ||
-      ps[0].exit_receipt===ps[1].exit_receipt) throw refusal();
-  const used = db.prepare(`SELECT 1 FROM managed_restricted_logins WHERE enrollment=$e
-    UNION ALL SELECT 1 FROM managed_workspace_reservations WHERE workspace=$w OR launch=$l
+  if (db.prepare("PRAGMA foreign_key_check").get()) throw refusal();
+  const enrollment = one(
+    db
+      .prepare(
+        `SELECT enrollment.*, c.project, c.agent, c.channel, launch.state AS lifecycle, launch.reason AS lifecycle_reason FROM managed_enrollments enrollment
+    JOIN conversations c ON c.id=enrollment.conversation LEFT JOIN managed_enrollment_lifecycle launch ON launch.enrollment=enrollment.id
+    WHERE enrollment.approval=?`,
+      )
+      .all(ownerPilotApprovalId),
+  );
+  if (
+    enrollment.project !== projectId ||
+    enrollment.agent !== "owner" ||
+    enrollment.channel !== ownerPilotChannelId ||
+    enrollment.lifecycle !== "revoked" ||
+    enrollment.lifecycle_reason !== "revoked" ||
+    enrollment.authorization_version !== 1
+  )
+    throw refusal();
+  const dispatch = one(
+    db
+      .prepare("SELECT * FROM managed_dispatches WHERE enrollment=?")
+      .all(enrollment.id),
+  );
+  const launch = one(
+    db
+      .prepare("SELECT * FROM managed_launches WHERE enrollment=?")
+      .all(enrollment.id),
+  );
+  const processes = db
+    .prepare(
+      "SELECT process_key,role,pid,exit_receipt FROM managed_processes WHERE launch=? ORDER BY role",
+    )
+    .all(launch.id);
+  if (
+    dispatch.code !== "store_unavailable" ||
+    [
+      dispatch.launch,
+      dispatch.session,
+      dispatch.generation,
+      dispatch.epoch,
+    ].some((x) => x !== null) ||
+    launch.state !== "stopped" ||
+    launch.code !== null ||
+    typeof launch.stop_receipt !== "string" ||
+    !launch.stop_receipt.trim() ||
+    launch.owner !== enrollment.owner ||
+    launch.workspace !== enrollment.workspace ||
+    processes.length !== 2 ||
+    processes[0].role !== "app-server" ||
+    processes[1].role !== "probe" ||
+    processes.some(
+      (p) =>
+        typeof p.exit_receipt !== "string" ||
+        !p.exit_receipt.trim() ||
+        p.exit_receipt === launch.stop_receipt ||
+        !p.process_key ||
+        !Number.isSafeInteger(p.pid) ||
+        p.pid <= 0,
+    ) ||
+    processes[0].exit_receipt === processes[1].exit_receipt
+  )
+    throw refusal();
+  const used = db
+    .prepare(
+      `SELECT 1 FROM managed_restricted_logins WHERE enrollment=$enrollment
+    UNION ALL SELECT 1 FROM managed_workspace_reservations WHERE workspace=$w OR launch=$launch
     UNION ALL SELECT 1 FROM owned_sessions WHERE conversation=$c
-    UNION ALL SELECT 1 FROM managed_turns WHERE conversation=$c OR task=$t OR message=$m
+    UNION ALL SELECT 1 FROM managed_turns WHERE conversation=$c OR task=$target OR message=$m
     UNION ALL SELECT 1 FROM managed_outbox WHERE conversation=$c
-    UNION ALL SELECT 1 FROM managed_deliveries WHERE dispatch=$d LIMIT 1`)
-    .get({e:e.id,w:e.workspace,l:l.id,c:e.conversation,t:d.task,m:d.message,d:d.id});
+    UNION ALL SELECT 1 FROM managed_deliveries WHERE dispatch=$dispatch LIMIT 1`,
+    )
+    .get({
+      enrollment: enrollment.id,
+      w: enrollment.workspace,
+      launch: launch.id,
+      c: enrollment.conversation,
+      target: dispatch.task,
+      m: dispatch.message,
+      dispatch: dispatch.id,
+    });
   if (used) throw refusal();
-  const canonical=one(db.prepare(`SELECT m.*,t.id AS task,t.status FROM messages m JOIN tasks t ON t.message=m.id WHERE m.conversation=?`).all(e.conversation));
-  const dest=one(db.prepare("SELECT target_json,target_digest FROM managed_send_targets WHERE dispatch=?").all(d.id));
-  const router=one(db.prepare("SELECT target_json FROM managed_dispatch_targets WHERE dispatch=?").all(d.id));
-  const t=JSON.parse(dest.target_json), i=JSON.parse(d.input_json);
-  if (canonical.task!==d.task || canonical.id!==d.message || canonical.source_key!==d.source_key ||
-      canonical.project!==e.project || canonical.channel!==e.channel || canonical.agent!==e.agent || canonical.status!=="queued" ||
-      !canonical.body || canonical.body!==i.body || canonical.actor!==i.actorId || i.sourceKey!==d.source_key ||
-      i.authorizationVersion!==1 || i.references?.length!==0 || !isDeepStrictEqual(i.target,JSON.parse(router.target_json)) ||
-      digest(dest.target_json)!==dest.target_digest || t.approvalId!==ownerPilotApprovalId || t.approvalRevision!==1 ||
-      t.actorId!==canonical.actor || t.actorId!==t.ownerId || t.projectId!==projectId || t.channelId!==e.channel ||
-      t.agentId!=="owner" || t.targetId!=="owner" || t.sourceKey!==d.source_key || t.conversationId!==e.conversation ||
-      t.appId!==t.endpointId || i.target.ownerId!==t.ownerId || i.target.endpointId!==t.endpointId ||
-      t.brand!=="feishu" || t.chatType!=="p2p" || !t.externalChatId ||
-      !Object.keys(i.sendTarget ?? {}).length || Object.entries(i.sendTarget).some(([key,v])=>t[key]!==v)) throw refusal();
-  return { enrollmentId:e.id,dispatchId:d.id,sourceKey:d.source_key,workspace:e.workspace,profile:e.profile,
-    ownerId:t.ownerId,appId:t.appId,chatId:t.externalChatId,bindingRevision:t.bindingRevision,
-    predecessor:digest(JSON.stringify([ownerPilotApprovalId,e.id,e.conversation,d.id,d.task,d.message,d.source_key,
-      digest(d.input_json),dest.target_digest,l.id,l.stop_receipt,ps.map(p=>[p.process_key,p.role,p.exit_receipt])])) };
+  const canonical = one(
+    db
+      .prepare(
+        `SELECT m.*,target.id AS task,target.status FROM messages m JOIN tasks target ON target.message=m.id WHERE m.conversation=?`,
+      )
+      .all(enrollment.conversation),
+  );
+  const delivery = one(
+    db
+      .prepare(
+        "SELECT target_json,target_digest FROM managed_send_targets WHERE dispatch=?",
+      )
+      .all(dispatch.id),
+  );
+  const router = one(
+    db
+      .prepare(
+        "SELECT target_json FROM managed_dispatch_targets WHERE dispatch=?",
+      )
+      .all(dispatch.id),
+  );
+  const target = JSON.parse(delivery.target_json),
+    input = JSON.parse(dispatch.input_json);
+  const expectedTarget = {
+    version: 1,
+    projectId,
+    channelId: enrollment.channel,
+    agentId: enrollment.agent,
+    conversationId: enrollment.conversation,
+    ownerId: canonical.actor,
+    endpointId: input.target?.endpointId,
+    actorId: canonical.actor,
+    sourceKey: dispatch.source_key,
+    authorizationVersion: enrollment.authorization_version,
+    ...managedSendTargetMetadata(input.sendTarget),
+  };
+  if (
+    canonical.task !== dispatch.task ||
+    canonical.id !== dispatch.message ||
+    canonical.source_key !== dispatch.source_key ||
+    canonical.project !== enrollment.project ||
+    canonical.channel !== enrollment.channel ||
+    canonical.agent !== enrollment.agent ||
+    canonical.status !== "queued" ||
+    !canonical.body ||
+    canonical.body !== input.body ||
+    canonical.actor !== input.actorId ||
+    input.sourceKey !== dispatch.source_key ||
+    input.authorizationVersion !== 1 ||
+    input.references?.length !== 0 ||
+    !isDeepStrictEqual(input.target, JSON.parse(router.target_json)) ||
+    digest(delivery.target_json) !== delivery.target_digest ||
+    target.approvalId !== ownerPilotApprovalId ||
+    target.approvalRevision !== 1 ||
+    target.actorId !== canonical.actor ||
+    target.actorId !== target.ownerId ||
+    target.projectId !== projectId ||
+    target.channelId !== enrollment.channel ||
+    target.agentId !== "owner" ||
+    target.targetId !== "owner" ||
+    target.sourceKey !== dispatch.source_key ||
+    target.conversationId !== enrollment.conversation ||
+    target.appId !== target.endpointId ||
+    input.target.ownerId !== target.ownerId ||
+    input.target.endpointId !== target.endpointId ||
+    target.brand !== "feishu" ||
+    target.chatType !== "p2p" ||
+    !target.externalChatId ||
+    !isDeepStrictEqual(target, expectedTarget)
+  )
+    throw refusal();
+  return {
+    enrollmentId: enrollment.id,
+    dispatchId: dispatch.id,
+    sourceKey: dispatch.source_key,
+    workspace: enrollment.workspace,
+    profile: enrollment.profile,
+    ownerId: target.ownerId,
+    appId: target.appId,
+    chatId: target.externalChatId,
+    bindingRevision: target.bindingRevision,
+    predecessor: digest(
+      JSON.stringify([
+        ownerPilotApprovalId,
+        enrollment.id,
+        enrollment.conversation,
+        dispatch.id,
+        dispatch.task,
+        dispatch.message,
+        dispatch.source_key,
+        digest(dispatch.input_json),
+        delivery.target_digest,
+        launch.id,
+        launch.stop_receipt,
+        processes.map((p) => [p.process_key, p.role, p.exit_receipt]),
+      ]),
+    ),
+  };
+}
+
+export function installSuccessorLinkSchema(db) {
+  db.exec(`CREATE TABLE IF NOT EXISTS managed_owner_successor_operations(
+    operation TEXT PRIMARY KEY, predecessor TEXT UNIQUE NOT NULL REFERENCES managed_dispatches(id),
+    successor TEXT UNIQUE NOT NULL REFERENCES managed_dispatches(id), evidence TEXT NOT NULL,
+    original_approval TEXT NOT NULL, owner_source TEXT UNIQUE NOT NULL);
+    CREATE TRIGGER IF NOT EXISTS managed_successor_no_update BEFORE UPDATE ON managed_owner_successor_operations
+    BEGIN SELECT RAISE(ABORT,'immutable successor operation'); END;
+    CREATE TRIGGER IF NOT EXISTS managed_successor_no_delete BEFORE DELETE ON managed_owner_successor_operations
+    BEGIN SELECT RAISE(ABORT,'immutable successor operation'); END;`);
 }
