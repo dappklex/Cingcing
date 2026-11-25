@@ -276,6 +276,18 @@ export class CodexStdio {
           throw Error();
         if (value.jsonrpc !== undefined && value.jsonrpc !== "2.0")
           throw Error();
+        // The measured standalone server timestamps notifications before fanout.
+        // Downstream notification validators consume the original method/params.
+        if (this.#interactive?.restricted && Object.hasOwn(value, "emittedAtMs")) {
+          if (
+            !Object.hasOwn(value, "method") ||
+            Object.hasOwn(value, "id") ||
+            !Number.isSafeInteger(value.emittedAtMs) ||
+            value.emittedAtMs < 0
+          )
+            throw Error();
+          delete value.emittedAtMs;
+        }
         // Unknown root fields have no classified budget: reject before discarding
         // them, including on ACK replies whose result is delivered separately.
         const rootKeys = Object.hasOwn(value, "method")

@@ -326,6 +326,7 @@ test("selected managed wire keeps private paths, exact inventory and a two-admis
     ephemeral170: true,
     config: 'cli_auth_credentials_store = "ephemeral"\n',
     guard() {},
+    assertNewThread(threadId) { assert.equal(threadId, "thread"); },
     async verifyExecutable() {
       events.push("verify");
       return selection;

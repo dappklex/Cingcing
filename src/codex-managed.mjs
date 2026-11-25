@@ -186,7 +186,7 @@ async function openCodexWireSession(options, selection) {
   const context =
     contextDescriptor === undefined
       ? null
-      : contextMcpGuard(contextDescriptor, cwd);
+      : contextMcpGuard(contextDescriptor, cwd, interactive?.restricted);
   let contextReady = false,
     contextThread,
     startupEvents = 0;
@@ -489,6 +489,24 @@ async function openCodexWireSession(options, selection) {
   const notification = ({ method, params }) => {
     interactive?.guard();
     if (active) checkEnvelope(method, params);
+    if (interactive?.restricted && method === "remoteControl/status/changed") {
+      if (
+        ++startupEvents > 32 ||
+        !only(params, [
+          "status",
+          "serverName",
+          "installationId",
+          "environmentId",
+        ]) ||
+        Object.keys(params).length !== 4 ||
+        params.status !== "disabled" ||
+        !string(params.serverName, 512) ||
+        !string(params.installationId, 512) ||
+        params.environmentId !== null
+      )
+        throw protocolError("unsupported_event");
+      return;
+    }
     if (method === "mcpServer/startupStatus/updated") {
       if (!context || ++startupEvents > 32)
         throw protocolError("unsupported_event");
