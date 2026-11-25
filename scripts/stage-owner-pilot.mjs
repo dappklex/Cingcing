@@ -857,7 +857,12 @@ if (action === "reconcile") {
       ["managed_turns", "id,submission_id,provider_turn"],
       ["managed_receipts", "session,receipt,turn_id"],
       ...(backup.prepare("PRAGMA user_version").get().user_version === 6
-        ? [["managed_restricted_logins", "enrollment,launch"]]
+        ? [
+            ["managed_restricted_logins", "enrollment,launch"],
+            ["managed_enrollments", "id,conversation,approval,owner,authorization_version"],
+            ["managed_enrollment_lifecycle", "enrollment,state,reason"],
+            ["managed_launches", "id,enrollment,state,stop_receipt"],
+          ]
         : []),
       [
         "managed_deliveries",
