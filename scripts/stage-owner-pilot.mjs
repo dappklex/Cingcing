@@ -816,6 +816,8 @@ if (action === "reconcile") {
     post.ownerPilotLedger,
     "Owner approval anchor changed",
   );
+  if (post.ownerPilotSuccessor) assert.deepEqual(current.ownerPilotSuccessor,post.ownerPilotSuccessor,
+    "Successor authority/source association changed");
   for (const name of ["messages", "deliveries", "decisions", "events"]) {
     const map = new Map(current[name].map((x) => [x.id, x]));
     for (const row of post[name]) {
@@ -851,6 +853,8 @@ if (action === "reconcile") {
   );
   try {
     for (const [table, columns] of [
+      ...(backup.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='managed_owner_successor_operations'").get()
+        ? [["managed_owner_successor_operations", "operation,predecessor,successor,evidence,original_approval,owner_source"]] : []),
       ["messages", "id,project,channel,source_key"],
       ["tasks", "id,message"],
       ["managed_dispatches", "id,enrollment,source_key,message"],

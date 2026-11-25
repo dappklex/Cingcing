@@ -17,6 +17,7 @@ const schemaCatalogs = new Map([
   [5, { objects: 70, digest: "6583175fbb74be8220e652120b98b74729630cd69d362cabe9e91044939b34a4" }],
   [6, { objects: 73, digest: "39a6e5a06205ae1232a5eaf5ef59ca5ce08022b0bbb4f976d425efb7840932b6" }],
 ]);
+const successorCatalog = {objects:80,digest:"46e4b2a5935c52f41d4b504edb410bf3f15d59348a3e2784f3e2df81824bbd5a"};
 const id = (value) =>
   typeof value === "string" && value.isWellFormed() && !!value.trim() &&
   !/[\x00-\x1f\x7f-\x9f]/u.test(value) && Buffer.byteLength(value) <= 512
@@ -166,16 +167,18 @@ function readOnlySQL(action, name, argument, database, origin) {
 }
 
 function verifySchema(db, expected) {
+  const candidates = expected===schemaCatalogs.get(6) ? [expected,successorCatalog] : [expected];
   const rows = db.prepare(`
     SELECT name, type, tbl_name,
       CASE WHEN length(CAST(sql AS BLOB)) <= 4096 THEN sql ELSE NULL END AS sql
     FROM sqlite_schema LIMIT ?
-  `).all(expected.objects + 1);
-  if (rows.length !== expected.objects) fail("sqlite_schema_invalid");
+  `).all(Math.max(...candidates.map(c=>c.objects)) + 1);
+  const match=candidates.find(c=>c.objects===rows.length);
+  if (!match) fail("sqlite_schema_invalid");
   rows.sort((a, b) => a.name < b.name ? -1 : Number(a.name > b.name));
   const catalog = rows.map(({ name, type, tbl_name, sql }) =>
     [name, type, tbl_name, sql?.replace(/\s+/g, " ").trim() ?? null]);
-  if (hash(JSON.stringify(catalog)) !== expected.digest) fail("sqlite_schema_invalid");
+  if (hash(JSON.stringify(catalog)) !== match.digest) fail("sqlite_schema_invalid");
 }
 
 function readLedger(file, maxRows) {

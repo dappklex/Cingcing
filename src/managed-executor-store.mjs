@@ -1,5 +1,5 @@
-import { inspectZeroSubmission, successorOperationId } from "./owner-pilot-successor-ledger.mjs";
-import { matchesPilotChannel, ownerApproval, ownerSuccessorApprovalId, ownerSuccessorChannelId, ownerPilotApprovalId, ownerPilotChannelId } from "./managed-owner-pilot-contract.mjs";
+import { inspectZeroSubmission, installSuccessorLinkSchema } from "./owner-pilot-successor-ledger.mjs";
+import { successorOperationId, matchesPilotChannel, ownerApproval, ownerSuccessorApprovalId, ownerSuccessorChannelId, ownerPilotApprovalId, ownerPilotChannelId } from "./managed-owner-pilot-contract.mjs";
 import {
   managedSendTargetMetadata,
   persistManagedSendTarget,
@@ -815,20 +815,44 @@ export class ManagedExecutorStore {
       )
         fail("existing_journal_task");
       let predecessor;
-      const successorFirst = e.approval === ownerSuccessorApprovalId &&
-        !this.#db.prepare("SELECT 1 FROM managed_dispatches WHERE enrollment=? LIMIT 1").get(e.id);
+      const successorFirst =
+        e.approval === ownerSuccessorApprovalId &&
+        !this.#db
+          .prepare("SELECT 1 FROM managed_dispatches WHERE enrollment=? LIMIT 1")
+          .get(e.id);
       if (e.approval === ownerSuccessorApprovalId) this.#assertPhysicalLedger();
       if (successorFirst) {
-        predecessor = inspectZeroSubmission(this.#db,c.project);
+        predecessor = inspectZeroSubmission(this.#db, c.project);
         const expiresAt = Number(pilot.request.activationId.split(".")[1]);
-        if (!Number.isSafeInteger(expiresAt) || expiresAt<=Date.now() || expiresAt>Date.now()+120000 ||
-            this.#db.prepare("SELECT count(*) AS n FROM messages WHERE project=? AND source_key=?").get(c.project,captured.sourceKey).n!==1 ||
-            captured.sourceKey === predecessor.sourceKey || captured.actorId !== predecessor.ownerId ||
-            captured.target.ownerId !== predecessor.ownerId || captured.target.endpointId !== predecessor.appId ||
-            sendTarget.externalChatId !== predecessor.chatId || sendTarget.appId !== predecessor.appId ||
-            sendTarget.bindingRevision !== predecessor.bindingRevision ||
-            pilot.request.activationId !== successorOperationId(predecessor.predecessor,captured.sourceKey,captured.body,expiresAt) ||
-            this.#db.prepare("SELECT count(*) AS n FROM managed_dispatches WHERE enrollment IN (?,?)").get(e.id,predecessor.enrollmentId).n !== 1)
+        if (
+          !Number.isSafeInteger(expiresAt) ||
+          expiresAt <= Date.now() ||
+          expiresAt > Date.now() + 120000 ||
+          this.#db
+            .prepare(
+              "SELECT count(*) AS n FROM messages WHERE project=? AND source_key=?",
+            )
+            .get(c.project, captured.sourceKey).n !== 1 ||
+          captured.sourceKey === predecessor.sourceKey ||
+          captured.actorId !== predecessor.ownerId ||
+          captured.target.ownerId !== predecessor.ownerId ||
+          captured.target.endpointId !== predecessor.appId ||
+          sendTarget.externalChatId !== predecessor.chatId ||
+          sendTarget.appId !== predecessor.appId ||
+          sendTarget.bindingRevision !== predecessor.bindingRevision ||
+          pilot.request.activationId !==
+            successorOperationId(
+              predecessor.predecessor,
+              captured.sourceKey,
+              captured.body,
+              expiresAt,
+            ) ||
+          this.#db
+            .prepare(
+              "SELECT count(*) AS n FROM managed_dispatches WHERE enrollment IN (?,?)",
+            )
+            .get(e.id, predecessor.enrollmentId).n !== 1
+        )
           fail("admission_conflict");
       }
       const dispatchId = randomUUID();
@@ -859,10 +883,7 @@ export class ManagedExecutorStore {
           approvalId: e.approval,
         });
       if (predecessor) {
-        this.#db.exec(`CREATE TABLE IF NOT EXISTS managed_owner_successor_operations(
-          operation TEXT PRIMARY KEY, predecessor TEXT UNIQUE NOT NULL REFERENCES managed_dispatches(id),
-          successor TEXT UNIQUE NOT NULL REFERENCES managed_dispatches(id), evidence TEXT NOT NULL,
-          original_approval TEXT NOT NULL, owner_source TEXT UNIQUE NOT NULL)`);
+        installSuccessorLinkSchema(this.#db);
         this.#db.prepare("INSERT INTO managed_owner_successor_operations VALUES(?,?,?,?,?,?)")
           .run(pilot.request.activationId,predecessor.dispatchId,dispatchId,predecessor.predecessor,ownerPilotApprovalId,captured.sourceKey);
       }

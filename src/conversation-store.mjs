@@ -124,43 +124,97 @@ export class ConversationStore {
   }
   // Original worker connection, one read snapshot. No opening or migrating a
   // supplied file, creating a conversation, or deriving a remaining allowance.
-  inspectOwnerSuccessorPredecessor({ledgerFileId, projectId}) {
-    if (!ledgerFileId || this.#ledgerFileId !== ledgerFileId ||
-        fileIdentity(lstatSync(this.#file,{bigint:true})) !== ledgerFileId) throw new Error("Original ledger unavailable");
+  inspectOwnerSuccessorPredecessor({ ledgerFileId, projectId }) {
+    if (
+      !ledgerFileId ||
+      this.#ledgerFileId !== ledgerFileId ||
+      fileIdentity(lstatSync(this.#file, { bigint: true })) !== ledgerFileId
+    )
+      throw new Error("Original ledger unavailable");
     this.#db.exec("BEGIN");
     try {
-      if (this.#db.prepare("SELECT 1 FROM managed_enrollments WHERE approval=?").get(ownerSuccessorApprovalId))
+      if (
+        this.#db
+          .prepare("SELECT 1 FROM managed_enrollments WHERE approval=?")
+          .get(ownerSuccessorApprovalId)
+      )
         throw new Error("Successor enrollment already exists");
       return inspectZeroSubmission(this.#db, projectId);
-    } finally { this.#db.exec("ROLLBACK"); }
+    } finally {
+      this.#db.exec("ROLLBACK");
+    }
   }
-  inspectOwnerSuccessorLedger({ledgerFileId, projectId, operationId}) {
-    if (!ledgerFileId || this.#ledgerFileId!==ledgerFileId ||
-        fileIdentity(lstatSync(this.#file,{bigint:true}))!==ledgerFileId) return {status:"unknown"};
+  inspectOwnerSuccessorLedger({ ledgerFileId, projectId, operationId }) {
+    if (
+      !ledgerFileId ||
+      this.#ledgerFileId !== ledgerFileId ||
+      fileIdentity(lstatSync(this.#file, { bigint: true })) !== ledgerFileId
+    )
+      return { status: "unknown" };
     this.#db.exec("BEGIN");
     try {
-      if (!this.#db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='managed_owner_successor_operations'").get())
-        return {status:"unknown"};
-      const link=this.#db.prepare(`SELECT o.operation,o.predecessor,o.successor,o.owner_source,e.conversation,e.id AS enrollment
-        FROM managed_owner_successor_operations o JOIN managed_dispatches d ON d.id=o.successor
-        JOIN managed_enrollments e ON e.id=d.enrollment JOIN conversations c ON c.id=e.conversation
-        WHERE o.operation=? AND o.original_approval=? AND e.approval=? AND c.project=?`)
-        .get(operationId,ownerPilotApprovalId,ownerSuccessorApprovalId,projectId);
-      if (!link) return {status:"unknown"};
-      const old = this.#observedEnrollment(ownerPilotApprovalId,{projectId,channelId:ownerPilotChannelId,agentId:"owner"});
-      const next = this.#observedEnrollment(ownerSuccessorApprovalId,{projectId,channelId:ownerSuccessorChannelId,agentId:"owner"});
-      const first = this.#db.prepare(`SELECT d.source_key,old.source_key AS previous,e.approval,source.conversation
-        FROM managed_dispatches d JOIN managed_dispatches old ON old.id=?
-        JOIN managed_enrollments e ON e.id=old.enrollment
-        JOIN messages source ON source.id=d.message WHERE d.id=? AND d.enrollment=? AND source.source_key=d.source_key`)
-        .get(link.predecessor,link.successor,link.enrollment);
-      if (old.status!=="observed" || next.status!=="observed" || first?.source_key!==link.owner_source ||
-          first.previous===first.source_key || first.approval!==ownerPilotApprovalId ||
-          first.conversation!==link.conversation || old.loginIntents!==0 || old.submissions!==0)
-        return {status:"unknown"};
-      return {...next,operationId,predecessorDispatchId:link.predecessor,predecessorSourceKey:first.previous,
-        firstDispatchId:link.successor,firstSourceKey:link.owner_source};
-    } finally {this.#db.exec("ROLLBACK");}
+      if (
+        !this.#db
+          .prepare(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='managed_owner_successor_operations'",
+          )
+          .get()
+      )
+        return { status: "unknown" };
+      const link = this.#db
+        .prepare(
+          `SELECT o.operation,o.predecessor,o.successor,o.owner_source,e.conversation,e.id AS enrollment
+      FROM managed_owner_successor_operations o JOIN managed_dispatches d ON d.id=o.successor
+      JOIN managed_enrollments e ON e.id=d.enrollment JOIN conversations c ON c.id=e.conversation
+      WHERE o.operation=? AND o.original_approval=? AND e.approval=? AND c.project=?`,
+        )
+        .get(
+          operationId,
+          ownerPilotApprovalId,
+          ownerSuccessorApprovalId,
+          projectId,
+        );
+      if (!link) return { status: "unknown" };
+      const old = this.#observedEnrollment(ownerPilotApprovalId, {
+        projectId,
+        channelId: ownerPilotChannelId,
+        agentId: "owner",
+      });
+      const next = this.#observedEnrollment(ownerSuccessorApprovalId, {
+        projectId,
+        channelId: ownerSuccessorChannelId,
+        agentId: "owner",
+      });
+      const first = this.#db
+        .prepare(
+          `SELECT d.source_key,old.source_key AS previous,e.approval,source.conversation
+      FROM managed_dispatches d JOIN managed_dispatches old ON old.id=?
+      JOIN managed_enrollments e ON e.id=old.enrollment
+      JOIN messages source ON source.id=d.message WHERE d.id=? AND d.enrollment=? AND source.source_key=d.source_key`,
+        )
+        .get(link.predecessor, link.successor, link.enrollment);
+      if (
+        old.status !== "observed" ||
+        next.status !== "observed" ||
+        first?.source_key !== link.owner_source ||
+        first.previous === first.source_key ||
+        first.approval !== ownerPilotApprovalId ||
+        first.conversation !== link.conversation ||
+        old.loginIntents !== 0 ||
+        old.submissions !== 0
+      )
+        return { status: "unknown" };
+      return {
+        ...next,
+        operationId,
+        predecessorDispatchId: link.predecessor,
+        predecessorSourceKey: first.previous,
+        firstDispatchId: link.successor,
+        firstSourceKey: link.owner_source,
+      };
+    } finally {
+      this.#db.exec("ROLLBACK");
+    }
   }
   inspectOwnerPilotLedger(args) {
     shape(args, ["ledgerFileId", "scope"]);

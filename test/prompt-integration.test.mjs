@@ -1451,13 +1451,17 @@ async function checkIndependentOwnerThread(t, scenario) {
     assert.equal(lifecycle().enrollment,d.enrollment);
     assert.equal(lifecycle().state,"revoked");
     if (scenario === "prelogin-successor") {
-      const copy=path+".accounting-test";
-      await fsPromises.copyFile(path,copy);
-      const db=new DatabaseSync(copy);
+      const copy = path + ".accounting-test";
+      await fsPromises.copyFile(path, copy);
+      const db = new DatabaseSync(copy);
       try {
-        const clean=inspectZeroSubmission(db,project.id);
-        assert.equal(clean.dispatchId,d.id);
-        assert.throws(()=>db.exec("UPDATE managed_send_targets SET target_digest='mismatch'"),/immutable send target/);
+        const clean = inspectZeroSubmission(db, project.id);
+        assert.equal(clean.dispatchId, d.id);
+        assert.throws(
+          () =>
+            db.exec("UPDATE managed_send_targets SET target_digest='mismatch'"),
+          /immutable send target/,
+        );
         for (const sql of [
           "UPDATE managed_dispatches SET code='submission_unknown'",
           "UPDATE managed_launches SET stop_receipt=NULL",
@@ -1472,10 +1476,19 @@ async function checkIndependentOwnerThread(t, scenario) {
           db.exec("SAVEPOINT bad");
           try {
             db.exec(sql);
-            assert.throws(()=>inspectZeroSubmission(db,project.id),{code:"activation_unconfirmed"},sql);
-          } finally {db.exec("ROLLBACK TO bad; RELEASE bad");}
+            assert.throws(
+              () => inspectZeroSubmission(db, project.id),
+              { code: "activation_unconfirmed" },
+              sql,
+            );
+          } finally {
+            db.exec("ROLLBACK TO bad; RELEASE bad");
+          }
         }
-      } finally {db.close();await fsPromises.unlink(copy);}
+      } finally {
+        db.close();
+        await fsPromises.unlink(copy);
+      }
     }
     const successor = await f.restart({successor:scenario==="prelogin-successor"});
     const reopened = await fsPromises.stat(path, {bigint:true});
@@ -1488,7 +1501,17 @@ async function checkIndependentOwnerThread(t, scenario) {
     assert.deepEqual(await trace(), ["initialize"]);
     retained();
     if (scenario === "prelogin-successor") {
-      const fresh=await f.handlers.get("prepare-owner-pilot-successor")(selection);
+      const prepare = () => f.handlers.get("prepare-owner-pilot-successor")(selection);
+      const stale = await prepare();
+      const now = performance.now.bind(performance);
+      const advance = t.mock.method(performance,"now",()=>now()+125000);
+      let fresh;
+      try {
+        await f.ingress("expired-successor",stale.command+"\nexpired",{chatId:privateChatId,chatType:"p2p"});
+        retained();
+        fresh=await prepare();
+      } finally { advance.mock.restore(); }
+      assert.notEqual(fresh.command,stale.command);
       assert.equal(fresh.state,"ready");
       assert.equal(fresh.predecessorDispatchId,d.id);
       assert.equal(fresh.maximumNewInputs,2);
@@ -1534,6 +1557,12 @@ async function checkIndependentOwnerThread(t, scenario) {
       assert.deepEqual(inspection.successor.inputs.map(i=>i.sourceKey),["successor-one","successor-two"]);
       assert.equal((await f.handlers.get("end-owner-pilot-input")(selection)).state,"ended");
       await f.closeCurrent();
+      const offline = readManagedMigrationPreflight({
+        corePath:await realpath(successor.store.file), sqlitePath:await realpath(path),
+        scope:successor.store.snapshot().managedRuntimeRoutes.activations[1].scope, maxRows:4096,
+      });
+      assert.deepEqual(offline.receipts.map(row=>row.externalMessageId),
+        inspection.ledger.inputs.map(row=>row.externalMessageId));
       await f.restart();
       await assert.rejects(f.handlers.get("prepare-owner-pilot-successor")(selection));
       const reopenedInspection = await f.handlers.get("inspect-owner-pilot")(selection);
