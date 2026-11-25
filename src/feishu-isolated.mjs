@@ -28,6 +28,10 @@ const safe = (e) => {
     typeof code === "string" &&
       (/^API_[0-9]+$/.test(code) ||
         [
+          "credential_unavailable",
+          "credential_lease_unavailable",
+          "AUTHORITY_CHANGED",
+          "transport_attempt_unavailable",
           "INVALID_INPUT",
           "INVALID_RESPONSE",
           "TIMEOUT",
@@ -497,6 +501,9 @@ export function createIsolatedFeishuAdapter(input, { observeTextEgress = false }
     runId,
     generation,
     workerFactory,
+    // Ordinary FeishuConnection allows 20 s, and the SDK configuration request
+    // alone may take 15 s before the socket handshake.
+    startTimeoutMs: 20000,
     enterParentCallback: use.enterParentCallback,
     beforeStartPost() {
       check();
@@ -660,6 +667,29 @@ export function createIsolatedFeishuAdapter(input, { observeTextEgress = false }
     if (opening) return opening;
     const d = owned();
     opening = d.promise;
+    let phase = "CONNECTION_PREPARATION_FAILED";
+    function reject(error) {
+      failed = true;
+      const fault = safe(error);
+      const code = codeOf(error);
+      let description = phase;
+      if (code === "credential_lease_unavailable" || code === "credential_unavailable") {
+        description = "CONNECTION_CREDENTIAL_UNAVAILABLE";
+      } else if (code === "AUTHORITY_CHANGED" || code === "transport_attempt_unavailable" || code === "CONTEXT_CHANGED") {
+        description = "CONNECTION_SOURCE_CHANGED";
+      } else if (phase === "BOT_IDENTITY_FAILED") {
+        if (code === "IDENTITY_NETWORK") description = "BOT_IDENTITY_NETWORK";
+        else if (typeof code === "string" && /^API_[0-9]+$/.test(code)) description = "BOT_IDENTITY_API_REFUSED";
+        else if (code === "TIMEOUT") description = "BOT_IDENTITY_TIMEOUT";
+      } else if (phase === "WS_START_FAILED") {
+        const cause = hostSnapshot().faultCode;
+        if (cause === "start_timeout") description = "WS_START_TIMEOUT";
+        else if (cause === "sdk_failed" || cause === "sdk_start_failed") description = "WS_SDK_START_FAILED";
+        else if (cause) description = "WS_HOST_START_FAILED";
+      }
+      fault.connectionFault = description;
+      d.reject(fault);
+    }
     try {
       check();
       observe(
@@ -674,13 +704,15 @@ export function createIsolatedFeishuAdapter(input, { observeTextEgress = false }
         () => {
           try {
             check();
+            phase = "BOT_IDENTITY_FAILED";
             observe(
-              rest.getBotIdentity(),
+              rest.getBotIdentity({ retryNetworkFailure: true }),
               (identity) => {
                 try {
                   check();
                   if (!identity || !id(identity.botId))
                     throw failure("INVALID_RESPONSE");
+                  phase = "WS_START_FAILED";
                   observe(
                     voidPort(
                       () => use.startWs(identity.botId),
@@ -697,37 +729,25 @@ export function createIsolatedFeishuAdapter(input, { observeTextEgress = false }
                       "start",
                     ),
                     () => d.resolve(),
-                    (e) => {
-                      failed = true;
-                      d.reject(safe(e));
-                    },
+                    reject,
                     "start-result",
                   );
                 } catch (e) {
-                  failed = true;
-                  d.reject(safe(e));
+                  reject(e);
                 }
               },
-              (e) => {
-                failed = true;
-                d.reject(safe(e));
-              },
+              reject,
               "identity",
             );
           } catch (e) {
-            failed = true;
-            d.reject(safe(e));
+            reject(e);
           }
         },
-        (e) => {
-          failed = true;
-          d.reject(safe(e));
-        },
+        reject,
         "prepare-result",
       );
     } catch (e) {
-      failed = true;
-      d.reject(safe(e));
+      reject(e);
     }
     return opening;
   }

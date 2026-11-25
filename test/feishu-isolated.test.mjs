@@ -1198,3 +1198,64 @@ for (const kind of ["promise", "thenable"])
     assert.equal(thenCalls, 0);
     await f.registry.stopAndConfirm();
   });
+
+test("isolated startup admits a slow first socket within the ordinary SDK connection budget", async (t) => {
+  const f = await fixture(t, { scenario: "slow-ready" });
+  await f.connection.connect();
+  assert.equal(f.connection.getHealthSnapshot().state, "connected");
+  assert.equal(f.counts.starts, 1);
+});
+
+test("isolated startup recovers a settled network failure of the read-only identity lookup", async (t) => {
+  let calls = 0;
+  const f = await fixture(t, {
+    identity() {
+      if (++calls === 1) return Promise.reject(Object.assign(Error("private"), { code: "ECONNRESET" }));
+      return owned({ bot: { open_id: "fake-bot" } });
+    },
+  });
+  await f.connection.connect();
+  assert.equal(calls, 2);
+  assert.equal(f.counts.starts, 1);
+});
+
+test("identity API refusal keeps its stage and creates no socket", async (t) => {
+  const f = await fixture(t, { identity: () => owned({ code: 99991663 }) });
+  await assert.rejects(f.connection.connect(), { connectionFault: "BOT_IDENTITY_API_REFUSED" });
+  assert.equal(f.counts.requests, 1);
+  assert.equal(f.counts.starts, 0);
+});
+
+test("installed SDK first handshake recovery publishes its open socket through the real worker", async (t) => {
+  const f = await fixture(t, { scenario: "sdk-handshake-recovery", appId: "cli_0000000000000001" });
+  const opening = f.connection.connect();
+  try {
+    await until(() => Atomics.load(f.gate, 15) === 1, "SDK retry must actually invoke onReady while reconnecting");
+    await until(() => f.health.some(h => h.status === "connected"), "post-callback open socket must reach Main");
+    await opening;
+    assert.equal(f.counts.starts, 1);
+  } finally {
+    await f.connection.close();
+    await opening.catch(() => {});
+  }
+});
+
+test("nine separate startup slots recover four immediate, two reset identity reads and three retried SDK handshakes", async (t) => {
+  for (let i = 0; i < 9; i++) {
+    let reads = 0;
+    const f = await fixture(t, {
+      appId: "cli_" + String(i).padStart(16, "0"),
+      scenario: i >= 6 ? "sdk-handshake-recovery" : "normal",
+      identity() {
+        if (++reads === 1 && (i === 4 || i === 5))
+          return Promise.reject(Object.assign(Error(), { code: "ECONNRESET" }));
+        return owned({ bot: { open_id: "fake-bot-" + i } });
+      },
+    });
+    await f.connection.connect();
+    assert.equal(f.connection.getHealthSnapshot().state, "connected");
+    assert.equal(f.counts.starts, 1);
+    assert.equal(reads, i === 4 || i === 5 ? 2 : 1);
+    assert.equal(f.messages.length, 0);
+  }
+});

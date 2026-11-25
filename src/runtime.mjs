@@ -12,6 +12,7 @@ import {
 import {
   componentHealth,
   connectionLabel,
+  connectionFaultCode,
   healthFault,
   healthTime,
 } from "./component-health.mjs";
@@ -484,12 +485,12 @@ export class Runtime {
         await this.connectNow(id, { [connectionIntent]: intents?.get(id) });
         assertRuntimeIntent(this, intents?.get(id));
         await this.ensureBootstrapNow(id);
-      } catch {
+      } catch (error) {
         this.assertOpen();
         if (!runtimeIntentCurrent(this, intents?.get(id))) continue;
         await this.markError(id, "无法恢复连接，请检查凭证与项目目录。", {
           stage: "transport",
-          code: "CONNECT_FAILED",
+          code: connectionFaultCode(error),
         });
       }
     }
@@ -1085,7 +1086,7 @@ export class Runtime {
       )
         await this.markError(id, "无法恢复连接，请检查凭证与项目目录。", {
           stage: "transport",
-          code: "CONNECT_FAILED",
+          code: connectionFaultCode(error),
           ...(failureCurrent ? { guard: failureCurrent } : {}),
         });
       throw error;

@@ -315,8 +315,10 @@ export function runFeishuWsWorker({
       appSecret,
       logger,
       wsConfig: { pingTimeout: 30 },
-      onReady: () => health(),
-      onReconnected: () => health(),
+      // The installed SDK clears isConnecting after invoking these callbacks
+      // on a successful retry. Read the actual socket state after that stack.
+      onReady: () => queueMicrotask(() => health()),
+      onReconnected: () => queueMicrotask(() => health()),
       onReconnecting: () => health(),
       onError: () => fault("sdk_failed"),
     });
