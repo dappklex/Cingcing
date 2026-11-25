@@ -154,11 +154,45 @@ export function assertRetired(spec) {
     "Original Core/Context directory changed",
   );
 }
+export function assertAtomicPortOwner(ports, requiredPid) {
+  need(Array.isArray(ports) && ports.length > 0, "Missing R5 owner ports");
+  for (const port of ports) {
+    need(Number.isInteger(port) && port >= 49152 && port <= 65535, "Invalid R5 owner port");
+    let result;
+    try {
+      result = execFileSync("/usr/sbin/lsof", ["-nP", "-iTCP:" + port, "-sTCP:LISTEN", "-Fpn"], {
+        encoding: "utf8", timeout: 10000, stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+    } catch (error) {
+      if (error.status !== 1 || String(error.stdout ?? "").trim() || String(error.stderr ?? "").trim())
+        throw Error("Cannot verify R5 owner listener");
+      result = "";
+    }
+    const rows = result.split("\n");
+    if (requiredPid)
+      need(rows.filter(r => r.startsWith("p")).join() === "p" + requiredPid &&
+        rows.includes("n127.0.0.1:" + port), "R5 atomic owner listener changed");
+    else need(!result, "Atomic owner listener still occupied");
+  }
+}
+export function assertAtomicHandoff(spec) {
+  const prior = spec.atomicPredecessor;
+  const writer = JSON.parse(readFileSync(join(prior.stage, "candidate-writer.json")));
+  const attempt = JSON.parse(readFileSync(join(prior.stage, "candidate-attempt.json")));
+  need(writer.stage === prior.stage && writer.pid === spec.oldWorker &&
+    writer.contextPid === spec.oldContext && writer.sqliteId === spec.sqliteId &&
+    attempt.pid === writer.pid && attempt.hostPid === spec.hostPid, "R5 writer handoff changed");
+  const receipt = assertBackup(spec.stateDir, join(prior.stage, "postpilot-backup"), 6);
+  need(receipt.stage === prior.stage && receipt.runtimeId === spec.runtimeId &&
+    receipt.attempted === true && receipt.schema === 6 &&
+    absent(join(prior.stage, "fallback-established.json")), "R5 handoff no longer current");
+}
 export function assertPredecessorsExited(spec) {
   need(
     exited(spec.oldWorker) && exited(spec.oldContext),
     "Original Main/Context exit unconfirmed",
   );
+  if (spec.atomicPredecessor) assertAtomicPortOwner(spec.atomicPredecessor.ports);
 }
 export function assertHost(spec) {
   // Electron virtualizes app.asar as a directory. Hash its physical bytes.

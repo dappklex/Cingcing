@@ -14,6 +14,7 @@ import {
   auditBalances,
   writerExclusion,
   assertHost,
+  assertAtomicHandoff,
   assertPilotConnections,
   assertPredecessorsExited,
   assertRetired,
@@ -79,6 +80,7 @@ export default async function activate(host) {
   // originals with the actual backup files under the legacy exclusion.
   try {
     current();
+    if (site.atomicPredecessor) assertAtomicHandoff(site);
     for (const name of ["state.json", "conversations.sqlite", ...(site.initialSchema === 6 ? ["credential-intents.json"] : [])]) {
       const backed = sha(readFileSync(join(site.backup, name)));
       need(
