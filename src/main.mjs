@@ -10,7 +10,7 @@ import { OrcaAdapter } from "./orca.mjs";
 import { FeishuConnection, registerProjectBot } from "./feishu.mjs";
 import { createBridge } from "./server.mjs";
 import { Lifecycle } from "./lifecycle.mjs";
-import { observeOwnerCodexAccount } from "./owner-codex-account-observer.mjs";
+import { observeOwnerCodexAccount, ownerAccountBindingFailure } from "./owner-codex-account-observer.mjs";
 import { CODEX_RESTRICTED_170_LAUNCH as restrictedLaunch } from "./codex-restricted-app-server-profile.mjs";
 import { NativeSessionAdapter, sameSessionAnchor } from "./native.mjs";
 import { panelSnapshot } from "./panel-snapshot.mjs";
@@ -2555,7 +2555,9 @@ export function createAtomicPlugin(host, config, options = {}) {
     const context = { runtime: actualRuntime, store: storeFacade, service: facade };
     const approved = () => resolveOwnerPilotApproval({ ...context, selection: { projectId } });
     const candidate = approved();
-    if (candidate.status !== "matched" || candidate.anchor || managedAssembly) throw managedCompositionError();
+    if (candidate.status !== "matched")
+      throw ownerAccountBindingFailure("OWNER_ACCOUNT_APPROVAL_CHANGED");
+    if (candidate.anchor || managedAssembly) throw managedCompositionError();
     const checkPilotPath = capturePilotFeishuPath(candidate);
     const proof = authorityTracker.capture(projectId);
     const project = authorityTracker.assertCurrent(proof);
@@ -2564,25 +2566,35 @@ export function createAtomicPlugin(host, config, options = {}) {
       throw Object.assign(new Error("原负责人缺少可核对的 Codex 线程。"), { code: "owner_session_unavailable" });
     // The project tracker fences target/owner ABA. A native session may also
     // change on the same terminal without a binding revision.
-    let changed = false;
-    const inspectSession = () => {
-      const p = authorityTracker.assertCurrent(proof);
+    let changed;
+    const inspectSession = (stage) => {
+      let p;
+      try { p = authorityTracker.assertCurrent(proof); }
+      catch { throw ownerAccountBindingFailure("OWNER_ACCOUNT_PROJECT_CHANGED", stage); }
       if (p.nativeResetFences?.owner || !sameSessionAnchor(apply(mainSessionProof, actualRuntime, [p]), anchor))
-        throw managedCompositionError();
+        throw ownerAccountBindingFailure("OWNER_ACCOUNT_SESSION_CHANGED", stage);
     };
     const unsubscribe = apply(mainStoreSubscribe, rawStore, [() => {
-      try { inspectSession(); } catch { changed = true; }
+      try { inspectSession(); }
+      catch (error) { changed ??= error?.code ?? "OWNER_ACCOUNT_BINDING_CHANGED"; }
     }]);
-    const assertEpoch = () => { if (changed) throw managedCompositionError(); };
-    const assertBindingCurrent = () => {
-      assertEpoch();
-      checkPilotPath();
-      assertManagedCurrent(service);
-      assertAuthorityTrackerProofCurrent({ tracker: authorityTracker, proof, projectId });
-      inspectSession();
+    const assertEpoch = (stage) => { if (changed) throw ownerAccountBindingFailure(changed, stage); };
+    const assertBindingCurrent = (stage = "before") => {
+      assertEpoch(stage);
+      try {
+        assertAuthorityTrackerProofCurrent({ tracker: authorityTracker, proof, projectId });
+      } catch { throw ownerAccountBindingFailure("OWNER_ACCOUNT_PROJECT_CHANGED", stage); }
+      try { checkPilotPath(); }
+      catch { throw ownerAccountBindingFailure("OWNER_ACCOUNT_FEISHU_CHANGED", stage); }
+      try { assertManagedCurrent(service); }
+      catch { throw ownerAccountBindingFailure("OWNER_ACCOUNT_SERVICE_CHANGED", stage); }
+      inspectSession(stage);
       const current = approved();
       if (current.status !== "matched" || current.chatId !== candidate.chatId ||
-          current.bindingRevision !== candidate.bindingRevision) throw managedCompositionError();
+          current.bindingRevision !== candidate.bindingRevision ||
+          current.approvalId !== candidate.approvalId ||
+          current.approvalRevision !== candidate.approvalRevision)
+        throw ownerAccountBindingFailure("OWNER_ACCOUNT_APPROVAL_CHANGED", stage);
     };
     let source, retained = false;
     const authFork = claimContextInteractiveAuthService(service.raw);
@@ -2590,7 +2602,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       assertBindingCurrent();
       const witness = await observeOwnerCodexAccount({ assertBindingCurrent,
         threadId: anchor.providerId, workspacePath: anchor.workspacePath });
-      assertBindingCurrent();
+      assertBindingCurrent("after");
       const approvalId = candidate.approvalId;
       const profile = {
         profileId: "owner-current-subscription", revision: 1, provider: "codex",
@@ -2625,7 +2637,16 @@ export function createAtomicPlugin(host, config, options = {}) {
           pilot.challengeTimer.unref();
         },
       }, anchor.providerId);
-      observedOwnerSources.set(source, { assertCurrent: assertBindingCurrent, assertEpoch, release: unsubscribe });
+      // Route consumers keep their existing error contract after account observation.
+      observedOwnerSources.set(source, {
+        assertCurrent() {
+          try { assertBindingCurrent(); } catch { throw managedCompositionError(); }
+        },
+        assertEpoch() {
+          if (changed) throw managedCompositionError();
+        },
+        release: unsubscribe,
+      });
       await authFork.declare(source);
       assertBindingCurrent();
       const result = await startAtomicOwnerPilotInputs({ ...context, pilot: { ...attached, source } });

@@ -31,6 +31,14 @@ const failure = (code, stage) => Object.assign(
   new Error(`Owner Codex account observation unavailable (${stage}/${code})`),
   { code, stage },
 );
+const bindingFailures = new Set([
+  "OWNER_ACCOUNT_FEISHU_CHANGED", "OWNER_ACCOUNT_SESSION_CHANGED",
+  "OWNER_ACCOUNT_APPROVAL_CHANGED", "OWNER_ACCOUNT_PROJECT_CHANGED",
+  "OWNER_ACCOUNT_SERVICE_CHANGED",
+]);
+export function ownerAccountBindingFailure(code, stage = "before") {
+  return failure(bindingFailures.has(code) ? code : "OWNER_ACCOUNT_BINDING_CHANGED", stage);
+}
 
 function helperFailure(error, stage) {
   let code;
@@ -48,8 +56,10 @@ function checkBinding(assertCurrent, stage) {
     const value = assertCurrent();
     if (value === undefined) return;
     if (types.isPromise(value)) void Promise.prototype.then.call(value, () => {}, () => {});
-  } catch {}
-  throw failure("OWNER_ACCOUNT_BINDING_CHANGED", stage);
+  } catch (error) {
+    throw ownerAccountBindingFailure(error?.code, stage);
+  }
+  throw ownerAccountBindingFailure(undefined, stage);
 }
 
 function parseProbe(output, stage) {
