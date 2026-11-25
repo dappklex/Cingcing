@@ -23,3 +23,7 @@
 原 Main、Runtime、隔离 WS、Context 子进程和物理临时 SQLite 联合回归覆盖前序失败、关停、重启、挑战过期、错误来源、旧输入拒绝、并发与重复选入、第一份回执后解锁第二轮、第三条拒绝及重启对账。另核对缺少停止或进程回执、目标缺失、正文冲突、生命周期不明、已有登录意图和残留 workspace reservation 均拒绝。生产截止交接前无需发送测试正文。
 
 可复跑 `node --test --test-name-pattern='prelogin-successor|withdrawn-after-close|successful business revocation' test/prompt-integration.test.mjs test/managed-runtime-route.test.mjs`。真实受限程序的独立验收 worker 另行报告；该验收仍使用合成认证及外部回执。
+
+在最终产品树上，上述相关套件串行复跑 396/396 通过，另通过离线构建、主进程与 Context 实包语法核对和面板 UI 冒烟测试。一次早期并行回归的既有 scoped-stop 用例报 owner_busy，定向重跑及最终串行整套均通过。
+
+**回退版本要求。** 发布时应从同一新源码构建配对的普通 v6 回退包。后继开立后，Core 将保留两个不同授权在原私聊的路由，SQLite 也有不可改写的前后操作关联。旧 R5/R6 程序的多路由校验不能读取这种新状态；不要在后继已经入账后用旧程序或覆盖旧库来恢复服务。配对回退的 reconcile 会核对原、新 Core 关联及 SQLite 操作、消息、提交和发送回执。
