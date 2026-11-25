@@ -1,6 +1,7 @@
 // Private Main composition. The witness describes current account metadata;
 // it does not grant an enrollment, spend a round, or repair a product target.
 import childProcess from "node:child_process";
+import { accessSync, constants } from "node:fs";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { types } from "node:util";
@@ -24,27 +25,42 @@ const probeErrors = new Set([
   "OWNER_ACCOUNT_PROCESS_CHANGED", "OWNER_ACCOUNT_STORAGE_UNQUALIFIED",
   "OWNER_ACCOUNT_INSTALLATION_CHANGED", "OWNER_ACCOUNT_PUBLISHER_UNQUALIFIED",
   "OWNER_ACCOUNT_CACHE_UNAVAILABLE", "OWNER_ACCOUNT_ROUTE_UNAVAILABLE",
+  "OWNER_ACCOUNT_INITIALIZE_UNAVAILABLE",
 ]);
-const failure = (code) => Object.assign(new Error("Owner Codex account observation unavailable"), { code });
+const failure = (code, stage) => Object.assign(
+  new Error(`Owner Codex account observation unavailable (${stage}/${code})`),
+  { code, stage },
+);
 
-function checkBinding(assertCurrent) {
+function helperFailure(error, stage) {
+  let code;
+  if (error?.code === "ENOENT") code = "OWNER_ACCOUNT_HELPER_LAUNCH_MISSING";
+  else if (error?.code === "EACCES" || error?.code === "EPERM") code = "OWNER_ACCOUNT_HELPER_PERMISSION_DENIED";
+  else if (error?.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" || error?.code === "ENOBUFS") code = "OWNER_ACCOUNT_HELPER_OUTPUT_LIMIT";
+  else if (error?.code === "ETIMEDOUT" || error?.killed === true) code = "OWNER_ACCOUNT_HELPER_TIMEOUT";
+  else if (error?.signal) code = "OWNER_ACCOUNT_HELPER_INTERRUPTED";
+  else code = "OWNER_ACCOUNT_HELPER_EXIT_FAILED";
+  return failure(code, stage);
+}
+
+function checkBinding(assertCurrent, stage) {
   try {
     const value = assertCurrent();
     if (value === undefined) return;
     if (types.isPromise(value)) void Promise.prototype.then.call(value, () => {}, () => {});
   } catch {}
-  throw failure("OWNER_ACCOUNT_BINDING_CHANGED");
+  throw failure("OWNER_ACCOUNT_BINDING_CHANGED", stage);
 }
 
-function parseProbe(output) {
+function parseProbe(output, stage) {
   let result;
   try {
     result = JSON.parse(output);
   } catch {
-    throw failure("OWNER_ACCOUNT_OBSERVATION_INVALID");
+    throw failure("OWNER_ACCOUNT_OBSERVATION_INVALID", stage);
   }
   if (pilotShape(result, ["error"]) && probeErrors.has(result.error))
-    throw failure(result.error);
+    throw failure(result.error, stage);
   return result;
 }
 
@@ -53,7 +69,7 @@ export async function observeOwnerCodexAccount(input) {
       typeof input.assertBindingCurrent !== "function" || types.isProxy(input.assertBindingCurrent) ||
       typeof input.threadId !== "string" || !uuid.test(input.threadId) ||
       !pilotPath(input.workspacePath))
-    throw failure("OWNER_ACCOUNT_BINDING_UNAVAILABLE");
+    throw failure("OWNER_ACCOUNT_BINDING_UNAVAILABLE", "input");
   const { assertBindingCurrent, threadId, workspacePath } = input;
   const argumentsFor = (action) => [
     helper, action, threadId, workspacePath, CODEX_170_PATH, observerReleases,
@@ -63,52 +79,58 @@ export async function observeOwnerCodexAccount(input) {
     env: { PATH: "/usr/bin:/bin:/usr/sbin", LANG: "en_US.UTF-8" },
     shell: false, encoding: "utf8", maxBuffer: 8192,
   };
-  const inspect = () => {
+  const inspect = (stage) => {
     let output;
     try {
       output = childProcess.execFileSync(python, argumentsFor("inspect"), {
         ...options, timeout: 10_000, stdio: ["ignore", "pipe", "ignore"],
       });
-    } catch {
-      throw failure("OWNER_ACCOUNT_PROCESS_UNAVAILABLE");
+    } catch (error) {
+      throw helperFailure(error, stage);
     }
-    const observed = parseProbe(output);
+    const observed = parseProbe(output, stage);
     if (!pilotShape(observed, ["identity"]) ||
         typeof observed.identity !== "string" || !hash.test(observed.identity))
-      throw failure("OWNER_ACCOUNT_PROCESS_UNAVAILABLE");
+      throw failure("OWNER_ACCOUNT_PROCESS_UNAVAILABLE", stage);
     return observed.identity;
   };
-  const assertProcess = (identity) => {
-    if (inspect() !== identity) throw failure("OWNER_ACCOUNT_PROCESS_CHANGED");
+  const assertProcess = (identity, stage) => {
+    if (inspect(stage) !== identity) throw failure("OWNER_ACCOUNT_PROCESS_CHANGED", stage);
   };
 
-  checkBinding(assertBindingCurrent);
-  const identity = inspect();
+  checkBinding(assertBindingCurrent, "before");
+  try {
+    accessSync(helper, constants.R_OK);
+  } catch (error) {
+    if (error?.code === "ENOENT") throw failure("OWNER_ACCOUNT_HELPER_ASSET_MISSING", "before");
+    throw helperFailure(error, "before");
+  }
+  const identity = inspect("before");
   const response = await new Promise((resolve, reject) => {
     try {
       childProcess.execFile(python, argumentsFor("observe"), {
         ...options, timeout: 135_000, killSignal: "SIGTERM",
       }, (error, stdout) => {
-        if (error) reject(failure("OWNER_ACCOUNT_OBSERVATION_UNAVAILABLE"));
+        if (error) reject(helperFailure(error, "observe"));
         else resolve(stdout);
       });
-    } catch {
-      reject(failure("OWNER_ACCOUNT_OBSERVATION_UNAVAILABLE"));
+    } catch (error) {
+      reject(helperFailure(error, "observe"));
     }
   });
-  const observed = parseProbe(response);
+  const observed = parseProbe(response, "observe");
   if (!pilotShape(observed, ["identity", "witness"]))
-    throw failure("OWNER_ACCOUNT_OBSERVATION_INVALID");
-  if (observed.identity !== identity) throw failure("OWNER_ACCOUNT_PROCESS_CHANGED");
-  assertProcess(identity);
-  checkBinding(assertBindingCurrent);
+    throw failure("OWNER_ACCOUNT_OBSERVATION_INVALID", "observe");
+  if (observed.identity !== identity) throw failure("OWNER_ACCOUNT_PROCESS_CHANGED", "observe");
+  assertProcess(identity, "after");
+  checkBinding(assertBindingCurrent, "after");
 
   let witness;
   try {
     witness = snapshotCodex170AccountWitness(observed.witness);
     if (!Object.hasOwn(witness, "planType")) throw Error();
   } catch {
-    throw failure("OWNER_ACCOUNT_OBSERVATION_INVALID");
+    throw failure("OWNER_ACCOUNT_OBSERVATION_INVALID", "observe");
   }
   const expires = performance.now() + ttlMs;
   const discard = setTimeout(() => { witness = undefined; }, ttlMs);
@@ -119,10 +141,10 @@ export async function observeOwnerCodexAccount(input) {
       witness = undefined; // Fence reentry before invoking the original binding.
       clearTimeout(discard);
       if (!value || performance.now() >= expires)
-        throw failure("OWNER_ACCOUNT_WITNESS_SPENT");
-      assertProcess(identity);
-      checkBinding(assertBindingCurrent);
-      if (performance.now() >= expires) throw failure("OWNER_ACCOUNT_WITNESS_SPENT");
+        throw failure("OWNER_ACCOUNT_WITNESS_SPENT", "consume");
+      assertProcess(identity, "consume");
+      checkBinding(assertBindingCurrent, "consume");
+      if (performance.now() >= expires) throw failure("OWNER_ACCOUNT_WITNESS_SPENT", "consume");
       return value;
     },
   });
