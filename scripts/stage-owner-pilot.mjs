@@ -2,6 +2,8 @@
 // seal is an explicit operator operation AFTER the old plugin has been unloaded.
 import assert from "node:assert/strict";
 import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../src/codex-restricted-app-server-profile.mjs";
+import { ownerPilotApprovalId } from "../src/managed-owner-pilot-contract.mjs";
+import { assertAtomicPilotStopped } from "./release/owner-pilot-predecessor.mjs";
 import { verifyRestrictedArtifact } from "./release/verify-restricted-artifact.mjs";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -23,6 +25,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { build } from "esbuild";
+import { createOwnerDomainResolver } from "../src/plugin-owner-domain.mjs";
 import {
   absent,
   writableHolders,
@@ -33,6 +36,8 @@ import {
   exited,
   assertHost,
   assertPilotConnections,
+  assertAtomicPortOwner,
+  assertAtomicHandoff,
   assertRetired,
   checkQuiescentHost,
   cli,
@@ -60,6 +65,7 @@ need(
     [
       "prepare",
       "prepare-after-r4",
+      "prepare-after-r5",
       "seal",
       "verify",
       "verify-packages",
@@ -117,7 +123,7 @@ function sqliteFacts(file) {
     db.close();
   }
 }
-function pilotProject(state) {
+function pilotProject(state, retainedLedgerId) {
   const wanted = [
     ["e9b86a3d-495f-4114-9b3e-8cc4eb794881", "current_subscription_readonly"],
     [
@@ -168,10 +174,15 @@ function pilotProject(state) {
     chats[0] === chats[1] && !p.allowedChatIds.includes(chats[0]),
     "Different/private chat mismatch",
   );
-  need(
-    !state.ownerPilotLedger && !state.managedRuntimeRoutes?.activations?.length,
-    "Existing reservation requires reconciliation",
-  );
+  const anchor = state.ownerPilotLedger;
+  if (anchor && retainedLedgerId) {
+    need(anchor.approvalId === ownerPilotApprovalId && anchor.projectId === p.id &&
+      anchor.appId === p.appId && anchor.ownerId === p.ownerId && anchor.chatId === chats[0] &&
+      anchor.bindingRevision === p.bindingRevision && anchor.ledgerFileId === sha(retainedLedgerId),
+      "Retained owner approval or physical ledger changed");
+  } else {
+    need(!anchor && !state.managedRuntimeRoutes?.activations?.length, "Existing reservation requires reconciliation");
+  }
   return {
     projectId: p.id,
     scopeDigest: sha(
@@ -186,7 +197,17 @@ function pilotProject(state) {
   };
 }
 const r4ArtifactsHash = "4b4272fb58790454d8b46f4cf92958b5b04ff0051b216c1df8c2e412579478a3";
-function verifyLivePackage(releaseParent, oldRoot, schema) {
+const r5ArtifactsHash = "d561b0d743a4ae931864659842acf704164777170533d09e80f3a2749c900573";
+function verifyLivePackage(releaseParent, oldRoot, schema, atomic) {
+  if (atomic) {
+    const predecessor = join(releaseParent, "owner-pilot-v5-r5");
+    need(oldRoot === join(predecessor, "candidate"), "Expected the R5 atomic candidate");
+    const inventory = readFileSync(join(predecessor, "artifacts.json"));
+    need(sha(inventory) === r5ArtifactsHash, "Unreviewed R5 inventory");
+    assert.deepEqual(manifest(oldRoot), JSON.parse(inventory).candidate);
+    assert.deepEqual(manifest(join(predecessor, "rollback")), JSON.parse(inventory).rollback);
+    return;
+  }
   if (schema === 6) {
     const predecessor = join(releaseParent, "owner-pilot-v5-r4");
     need(oldRoot === join(predecessor, "rollback"), "Expected the R4 ordinary v6 writer");
@@ -216,22 +237,43 @@ function verifyStartingJournal(dir, schema) {
     need(absent(file), "Unexpected pre-journal state");
   }
 }
-if (action === "prepare" || action === "prepare-after-r4") {
+function assertLiveAtomic(site) {
+  const prior = site.atomicPredecessor;
+  const original = JSON.parse(readFileSync(join(prior.stage, "site.json")));
+  const attempt = JSON.parse(readFileSync(join(prior.stage, "candidate-attempt.json")));
+  const writer = JSON.parse(readFileSync(join(prior.stage, "candidate-writer.json")));
+  need(original.stage === prior.stage && original.candidate === site.oldRoot &&
+    original.candidateId === site.oldRootId && original.stateDirId === site.stateDirId &&
+    original.sqliteId === site.sqliteId && original.runtimeId === site.runtimeId &&
+    original.hostPid === site.hostPid && original.projectId === site.projectId &&
+    original.scopeDigest === site.scopeDigest &&
+    attempt.pid === site.oldWorker && attempt.hostPid === site.hostPid &&
+    writer.stage === prior.stage && writer.pid === site.oldWorker &&
+    writer.contextPid === site.oldContext && writer.sqliteId === site.sqliteId &&
+    absent(join(prior.stage, "postpilot-backup")) && absent(join(prior.stage, "fallback-established.json")),
+    "R5 recorded atomic writer or scope changed");
+  assertAtomicPortOwner(prior.ports, site.oldWorker);
+  const snap = hostQuery(site, ["plugin", "dev", "request", site.oldRoot, "snapshot"]).result;
+  need(snap.ownerPilotStartAvailable === true && snap.worker?.startup === "complete",
+    "R5 atomic panel is not current");
+
+}
+if (["prepare", "prepare-after-r4", "prepare-after-r5"].includes(action)) {
   need(!flags.length && absent(stage), "Choose a new release directory");
   execFileSync("git", ["diff", "--quiet", "HEAD"], { cwd: root });
   const repo = execFileSync("git", ["worktree", "list", "--porcelain"], {
     cwd: root, encoding: "utf8",
   }).split("\n")[0].slice("worktree ".length);
   const releaseParent = realpathSync(join(repo, ".superpowers/releases"));
-  const initialSchema = action === "prepare-after-r4" ? 6 : 5;
-  const oldRoot = realpathSync(initialSchema === 6
-    ? join(releaseParent, "owner-pilot-v5-r4/rollback")
-    : join(repo, "dist/cingcing"));
+  const atomic = action === "prepare-after-r5";
+  const initialSchema = action === "prepare" ? 5 : 6;
+  const oldRoot = realpathSync(atomic ? join(releaseParent, "owner-pilot-v5-r5/candidate")
+    : initialSchema === 6 ? join(releaseParent, "owner-pilot-v5-r4/rollback") : join(repo, "dist/cingcing"));
   need(
     dirname(stage) === releaseParent,
     "Stage under the existing unwatched release archive",
   );
-  verifyLivePackage(releaseParent, oldRoot, initialSchema);
+  verifyLivePackage(releaseParent, oldRoot, initialSchema, atomic);
   const stateDir = realpathSync(join(homedir(), ".local/share/cingcing"));
   const hostProfile = realpathSync(
     join(homedir(), "Library/Application Support/orca"),
@@ -266,11 +308,11 @@ if (action === "prepare" || action === "prepare-after-r4") {
       "Unexpected production SQLite writer",
     );
   const state = JSON.parse(readFileSync(join(stateDir, "state.json")));
-  const original = pilotProject(state);
+  const original = pilotProject(state, atomic && identity(join(stateDir, "conversations.sqlite")));
   const dbFile = join(stateDir, "conversations.sqlite");
   verifyStartingJournal(stateDir, initialSchema);
   need(sqliteFacts(dbFile) === initialSchema, "Wrong predecessor schema");
-  if (initialSchema === 6) {
+  if (initialSchema === 6 && !atomic) {
     const prior = JSON.parse(readFileSync(join(dirname(oldRoot), "fallback-established.json")));
     need(prior.stage === dirname(oldRoot) && prior.sqliteId === identity(dbFile),
       "R4 established ledger mismatch");
@@ -299,7 +341,7 @@ if (action === "prepare" || action === "prepare-after-r4") {
     manifestHash: sha(readFileSync(join(oldRoot, "orca-plugin.json"))),
     cliHash: sha(readFileSync(join(oldRoot, "cli.mjs"))),
     retiredCandidate: join(stage, "retired-pilot-root"),
-    retiredRoot: join(stage, "retired-prepilot-root"),
+    retiredRoot: atomic ? join(dirname(oldRoot), "retired-pilot-root") : join(stage, "retired-prepilot-root"),
     candidate: join(stage, "candidate"),
     backup: join(stage, "stopped-backup"),
     fallback: join(stage, "rollback"),
@@ -312,6 +354,13 @@ if (action === "prepare" || action === "prepare-after-r4") {
     "Unexpected running publish host",
   );
   site.runtimeId = host.runtime.runtimeId;
+  if (atomic) {
+    const { ports } = await createOwnerDomainResolver({}).resolveOwnerDomain({
+      namespaceOwnerRoot: stateDir, stateDirectory: stateDir,
+    });
+    site.atomicPredecessor = { stage: dirname(oldRoot), ports };
+    assertLiveAtomic(site);
+  }
   const current = hostQuery(site, ["plugin", "list"]).plugins.filter(
     (p) => p.pluginKey === "local.cingcing",
   );
@@ -388,7 +437,7 @@ if (action === "prepare" || action === "prepare-after-r4") {
     oldWorker,
     oldContext: site.oldContext,
     oldRoot,
-    oldManifestSha256: initialSchema === 6 ? r4ArtifactsHash : liveListDigest,
+    oldManifestSha256: atomic ? r5ArtifactsHash : initialSchema === 6 ? r4ArtifactsHash : liveListDigest,
     audit: auditBalances(hostProfile),
     projects: state.projects.length,
     active: state.projects.filter((p) => p.status === "active").length,
@@ -434,7 +483,8 @@ if (action === "prepare" || action === "prepare-after-r4") {
         identity(spec.stateDir, true) === spec.stateDirId,
       "STOP BLOCKED: original directories changed",
     );
-    verifyLivePackage(dirname(stage), spec.oldRoot, spec.initialSchema);
+    verifyLivePackage(dirname(stage), spec.oldRoot, spec.initialSchema, spec.atomicPredecessor);
+    if (spec.atomicPredecessor) assertLiveAtomic(spec);
     verifyStartingJournal(spec.stateDir, spec.initialSchema);
     const worker = originalProcess(spec.oldWorker),
       child = originalProcess(spec.oldContext);
@@ -462,7 +512,7 @@ if (action === "prepare" || action === "prepare-after-r4") {
     );
     const state = JSON.parse(readFileSync(join(spec.stateDir, "state.json")));
     need(
-      pilotProject(state).scopeDigest === spec.scopeDigest &&
+      pilotProject(state, spec.atomicPredecessor && spec.sqliteId).scopeDigest === spec.scopeDigest &&
         state.contextService?.projectIds?.includes(spec.projectId),
       "STOP BLOCKED: project or namespace changed",
     );
@@ -483,6 +533,7 @@ if (action === "prepare" || action === "prepare-after-r4") {
     );
     assert.deepEqual(spec.restrictedExecutable, launch.executableIdentity, "Release executable pin differs");
     verifyRestrictedArtifact();
+    if (spec.atomicPredecessor) assertAtomicPilotStopped(spec, state);
     if (spec.activeProjects) assertPilotConnections(state, spec.activeProjects);
     console.log(
       "Read-only pre-stop checks passed; a current operator decision is still required",
@@ -500,6 +551,10 @@ if (action === "prepare" || action === "prepare-after-r4") {
   checkQuiescentHost(spec);
   const cutoverLock = writerExclusion(spec.stateDir);
   try {
+    if (spec.atomicPredecessor) {
+      assertAtomicHandoff(spec);
+      assertAtomicPilotStopped(spec, JSON.parse(readFileSync(join(spec.stateDir, "state.json"))));
+    }
     const currentAudit = auditBalances(spec.hostProfile);
     assert.deepEqual(spec.restrictedExecutable, launch.executableIdentity, "Release executable pin differs");
     verifyRestrictedArtifact();
@@ -515,7 +570,7 @@ if (action === "prepare" || action === "prepare-after-r4") {
       need(sqliteFacts(dbFile) === (spec.initialSchema ?? 5), "Unexpected predecessor schema");
       const state = JSON.parse(readFileSync(join(spec.stateDir, "state.json")));
       need(
-        pilotProject(state).scopeDigest === spec.scopeDigest,
+        pilotProject(state, spec.atomicPredecessor && spec.sqliteId).scopeDigest === spec.scopeDigest,
         "Approved scope changed",
       );
       mkdirSync(spec.backup, { mode: 0o700 });
@@ -670,7 +725,10 @@ if (action === "seal-rollback") {
           ["-wal", "-shm", "-journal"].every((s) => absent(sql + s)),
         "Unexpected rollback ledger",
       );
-      if (!attempted)
+      if (!attempted && spec.atomicPredecessor) {
+        assertAtomicHandoff(spec);
+        assertAtomicPilotStopped(spec, JSON.parse(readFileSync(join(spec.stateDir, "state.json"))));
+      } else if (!attempted)
         need(
           !JSON.parse(readFileSync(join(spec.stateDir, "state.json")))
             .ownerPilotLedger,
