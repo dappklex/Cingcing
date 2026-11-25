@@ -32,6 +32,7 @@ import {
   retiredPluginRoot,
   exited,
   assertHost,
+  assertPilotConnections,
   assertRetired,
   checkQuiescentHost,
   cli,
@@ -58,6 +59,7 @@ need(
   rawDir &&
     [
       "prepare",
+      "prepare-after-r4",
       "seal",
       "verify",
       "verify-packages",
@@ -183,7 +185,16 @@ function pilotProject(state) {
     ),
   };
 }
-function verifyLivePackage(releaseParent, oldRoot) {
+const r4ArtifactsHash = "4b4272fb58790454d8b46f4cf92958b5b04ff0051b216c1df8c2e412579478a3";
+function verifyLivePackage(releaseParent, oldRoot, schema) {
+  if (schema === 6) {
+    const predecessor = join(releaseParent, "owner-pilot-v5-r4");
+    need(oldRoot === join(predecessor, "rollback"), "Expected the R4 ordinary v6 writer");
+    const inventory = readFileSync(join(predecessor, "artifacts.json"));
+    need(sha(inventory) === r4ArtifactsHash, "Unreviewed R4 inventory");
+    assert.deepEqual(manifest(oldRoot), JSON.parse(inventory).rollback);
+    return;
+  }
   const list = readFileSync(
     join(releaseParent, "egress-admission-hf926r1j/candidate.sha256"),
   );
@@ -196,24 +207,31 @@ function verifyLivePackage(releaseParent, oldRoot) {
     );
   }
 }
-if (action === "prepare") {
+function verifyStartingJournal(dir, schema) {
+  const file = join(dir, "credential-intents.json");
+  if (schema === 6) {
+    need(!absent(file), "Established credential journal missing");
+    assertSettledJournal(dir);
+  } else {
+    need(absent(file), "Unexpected pre-journal state");
+  }
+}
+if (action === "prepare" || action === "prepare-after-r4") {
   need(!flags.length && absent(stage), "Choose a new release directory");
   execFileSync("git", ["diff", "--quiet", "HEAD"], { cwd: root });
-  const oldRoot = realpathSync(
-    execFileSync("git", ["worktree", "list", "--porcelain"], {
-      cwd: root,
-      encoding: "utf8",
-    })
-      .split("\n")[0]
-      .slice("worktree ".length) + "/dist/cingcing",
-  );
-  const repo = dirname(dirname(oldRoot));
+  const repo = execFileSync("git", ["worktree", "list", "--porcelain"], {
+    cwd: root, encoding: "utf8",
+  }).split("\n")[0].slice("worktree ".length);
   const releaseParent = realpathSync(join(repo, ".superpowers/releases"));
+  const initialSchema = action === "prepare-after-r4" ? 6 : 5;
+  const oldRoot = realpathSync(initialSchema === 6
+    ? join(releaseParent, "owner-pilot-v5-r4/rollback")
+    : join(repo, "dist/cingcing"));
   need(
     dirname(stage) === releaseParent,
     "Stage under the existing unwatched release archive",
   );
-  verifyLivePackage(releaseParent, oldRoot);
+  verifyLivePackage(releaseParent, oldRoot, initialSchema);
   const stateDir = realpathSync(join(homedir(), ".local/share/cingcing"));
   const hostProfile = realpathSync(
     join(homedir(), "Library/Application Support/orca"),
@@ -250,16 +268,20 @@ if (action === "prepare") {
   const state = JSON.parse(readFileSync(join(stateDir, "state.json")));
   const original = pilotProject(state);
   const dbFile = join(stateDir, "conversations.sqlite");
-  need(
-    sqliteFacts(dbFile) === 5 &&
-      absent(join(stateDir, "credential-intents.json")),
-    "Expected the reviewed v5 pre-journal state",
-  );
+  verifyStartingJournal(stateDir, initialSchema);
+  need(sqliteFacts(dbFile) === initialSchema, "Wrong predecessor schema");
+  if (initialSchema === 6) {
+    const prior = JSON.parse(readFileSync(join(dirname(oldRoot), "fallback-established.json")));
+    need(prior.stage === dirname(oldRoot) && prior.sqliteId === identity(dbFile),
+      "R4 established ledger mismatch");
+  }
   need(
     state.contextService?.projectIds?.includes(original.projectId),
     "Pilot project is not enrolled in the original Context",
   );
   const site = {
+    initialSchema,
+    activeProjects: state.projects.filter(p => p.status === "active").map(p => p.id),
     restrictedExecutable: launch.executableIdentity,
     stage,
     home: realpathSync(homedir()),
@@ -336,19 +358,21 @@ if (action === "prepare") {
       },
     });
   // A never-activated trial must not force a schema migration to restore service.
-  const oldPair = join(site.fallback, "v5");
-  mkdirSync(oldPair, { mode: 0o700 });
-  for (const name of [
-    "main.mjs",
-    "context-worker.mjs",
-    "feishu-ws-worker.mjs",
-    "cli.mjs",
-  ])
-    copyFileSync(
-      join(oldRoot, name),
-      join(oldPair, name),
-      constants.COPYFILE_EXCL,
-    );
+  if (initialSchema === 5) {
+    const oldPair = join(site.fallback, "v5");
+    mkdirSync(oldPair, { mode: 0o700 });
+    for (const name of [
+      "main.mjs",
+      "context-worker.mjs",
+      "feishu-ws-worker.mjs",
+      "cli.mjs",
+    ])
+      copyFileSync(
+        join(oldRoot, name),
+        join(oldPair, name),
+        constants.COPYFILE_EXCL,
+      );
+  }
   jsonFile(specFile, site);
   jsonFile(join(stage, "artifacts.json"), {
     candidate: manifest(site.candidate),
@@ -364,13 +388,13 @@ if (action === "prepare") {
     oldWorker,
     oldContext: site.oldContext,
     oldRoot,
-    oldManifestSha256: liveListDigest,
+    oldManifestSha256: initialSchema === 6 ? r4ArtifactsHash : liveListDigest,
     audit: auditBalances(hostProfile),
     projects: state.projects.length,
     active: state.projects.filter((p) => p.status === "active").length,
     connected: state.projects.filter((p) => p.connectionStatus === "connected")
       .length,
-    sqlite: 5,
+    sqlite: initialSchema,
   });
   console.log(
     JSON.stringify({
@@ -410,7 +434,8 @@ if (action === "prepare") {
         identity(spec.stateDir, true) === spec.stateDirId,
       "STOP BLOCKED: original directories changed",
     );
-    verifyLivePackage(dirname(stage), spec.oldRoot);
+    verifyLivePackage(dirname(stage), spec.oldRoot, spec.initialSchema);
+    verifyStartingJournal(spec.stateDir, spec.initialSchema);
     const worker = originalProcess(spec.oldWorker),
       child = originalProcess(spec.oldContext);
     need(
@@ -432,14 +457,13 @@ if (action === "prepare") {
     need(
       identity(sql) === spec.sqliteId &&
         ["-wal", "-shm", "-journal"].every((ext) => absent(sql + ext)) &&
-        sqliteFacts(sql) === 5,
-      "STOP BLOCKED: original v5 ledger unavailable",
+        sqliteFacts(sql) === (spec.initialSchema ?? 5),
+      "STOP BLOCKED: original ledger unavailable",
     );
     const state = JSON.parse(readFileSync(join(spec.stateDir, "state.json")));
     need(
       pilotProject(state).scopeDigest === spec.scopeDigest &&
-        state.contextService?.projectIds?.includes(spec.projectId) &&
-        absent(join(spec.stateDir, "credential-intents.json")),
+        state.contextService?.projectIds?.includes(spec.projectId),
       "STOP BLOCKED: project or namespace changed",
     );
     auditBalances(spec.hostProfile);
@@ -454,11 +478,12 @@ if (action === "prepare") {
           .length,
         targetTransport: active.find((p) => p.id === spec.projectId)
           ?.connectionStatus,
-        schema: 5,
+        schema: spec.initialSchema ?? 5,
       }),
     );
     assert.deepEqual(spec.restrictedExecutable, launch.executableIdentity, "Release executable pin differs");
     verifyRestrictedArtifact();
+    if (spec.activeProjects) assertPilotConnections(state, spec.activeProjects);
     console.log(
       "Read-only pre-stop checks passed; a current operator decision is still required",
     );
@@ -478,10 +503,7 @@ if (action === "prepare") {
     const currentAudit = auditBalances(spec.hostProfile);
     assert.deepEqual(spec.restrictedExecutable, launch.executableIdentity, "Release executable pin differs");
     verifyRestrictedArtifact();
-    need(
-      absent(join(spec.stateDir, "credential-intents.json")),
-      "Unexpected pre-journal state; reconcile before proceeding",
-    );
+    verifyStartingJournal(spec.stateDir, spec.initialSchema);
     const dbFile = join(spec.stateDir, "conversations.sqlite");
     for (const suffix of ["-wal", "-shm", "-journal"])
       need(absent(dbFile + suffix), "SQLite snapshot is not standalone");
@@ -490,7 +512,7 @@ if (action === "prepare") {
     const ownerDb = new DatabaseSync(lock, { timeout: 0 });
     ownerDb.exec("BEGIN EXCLUSIVE");
     try {
-      need(sqliteFacts(dbFile) === 5, "Unexpected schema before first trial");
+      need(sqliteFacts(dbFile) === (spec.initialSchema ?? 5), "Unexpected predecessor schema");
       const state = JSON.parse(readFileSync(join(spec.stateDir, "state.json")));
       need(
         pilotProject(state).scopeDigest === spec.scopeDigest,
@@ -498,7 +520,7 @@ if (action === "prepare") {
       );
       mkdirSync(spec.backup, { mode: 0o700 });
       const files = {};
-      for (const name of ["state.json", "conversations.sqlite"]) {
+      for (const name of ["state.json", "conversations.sqlite", ...(spec.initialSchema === 6 ? ["credential-intents.json"] : [])]) {
         const file = join(spec.stateDir, name),
           copy = join(spec.backup, name);
         copyFileSync(file, copy, constants.COPYFILE_EXCL);
@@ -625,10 +647,10 @@ if (action === "seal-rollback") {
     );
   } else {
     need(
-      absent(join(stage, "candidate-writer.json")) &&
-        absent(join(spec.stateDir, "credential-intents.json")),
+      absent(join(stage, "candidate-writer.json")),
       "Unexpected candidate state before first activation",
     );
+    verifyStartingJournal(spec.stateDir, spec.initialSchema);
   }
   assertSettledJournal(spec.stateDir);
   const cutover = writerExclusion(spec.stateDir);
@@ -644,7 +666,7 @@ if (action === "seal-rollback") {
       const sql = join(spec.stateDir, "conversations.sqlite");
       const schema = sqliteFacts(sql);
       need(
-        schema === (attempted ? 6 : 5) &&
+        schema === (attempted ? 6 : (spec.initialSchema ?? 5)) &&
           ["-wal", "-shm", "-journal"].every((s) => absent(sql + s)),
         "Unexpected rollback ledger",
       );
@@ -654,7 +676,7 @@ if (action === "seal-rollback") {
             .ownerPilotLedger,
           "Unexpected owner enrollment",
         );
-      else {
+      if (schema === 6) {
         const ledger = new DatabaseSync(sql, { readOnly: true });
         try {
           // Stop receipts must come from the actual registry. An unresolved
@@ -680,7 +702,7 @@ if (action === "seal-rollback") {
         }
       }
       const files = {};
-      for (const name of ["state.json", "conversations.sqlite"]) {
+      for (const name of ["state.json", "conversations.sqlite", ...(spec.initialSchema === 6 ? ["credential-intents.json"] : [])]) {
         const path = join(spec.stateDir, name),
           backup = join(dir, name);
         copyFileSync(path, backup, constants.COPYFILE_EXCL);

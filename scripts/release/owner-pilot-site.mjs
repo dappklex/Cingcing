@@ -247,9 +247,9 @@ export function checkQuiescentHost(spec, interlock) {
       "Legacy writer lock still present",
     );
 }
-export function assertBackup(stateDir, backup) {
+export function assertBackup(stateDir, backup, initialSchema) {
   const record = JSON.parse(readFileSync(join(backup, "handoff.json"), "utf8"));
-  for (const name of ["state.json", "conversations.sqlite"]) {
+  for (const name of ["state.json", "conversations.sqlite", ...(initialSchema === 6 ? ["credential-intents.json"] : [])]) {
     const actual = sha(readFileSync(join(backup, name)));
     need(
       record.files?.[name] === actual &&
@@ -269,5 +269,17 @@ export function assertSettledJournal(dir) {
       !Array.isArray(journal.keys) &&
       Object.values(journal.keys).every((key) => key.phase === "acknowledged"),
     "Unresolved credential journal; ordinary rollback refused",
+  );
+}
+
+export function assertPilotConnections(state, projectIds) {
+  const active = state.projects.filter((p) => p.status === "active");
+  const enabled = new Set(projectIds);
+  need(
+    enabled.size > 0 && enabled.size === projectIds.length &&
+      active.length === enabled.size &&
+      active.every((p) => enabled.delete(p.id) && p.connectionStatus === "connected") &&
+      state.worker?.lifecycle === "running" && state.worker?.startup === "complete",
+    "Pilot start blocked: the original projects have not all recovered",
   );
 }

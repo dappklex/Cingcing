@@ -35,7 +35,7 @@ export default async function activate(host) {
   const backup = join(site.stage, "postpilot-backup");
   const established = join(site.stage, "fallback-established.json");
   const receipt = absent(established)
-    ? assertBackup(site.stateDir, backup)
+    ? assertBackup(site.stateDir, backup, site.initialSchema)
     : JSON.parse(readFileSync(join(backup, "handoff.json")));
   if (!absent(established)) {
     const prior = JSON.parse(readFileSync(established));
@@ -71,7 +71,7 @@ export default async function activate(host) {
   } else {
     need(
       receipt.attempted === false &&
-        receipt.schema === 5 &&
+        receipt.schema === (site.initialSchema ?? 5) &&
         absent(join(site.stage, "candidate-attempt.json")) &&
         absent(join(site.stage, "candidate-writer.json")),
       "Candidate was not demonstrably unstarted",
@@ -83,7 +83,7 @@ export default async function activate(host) {
   );
   assertSettledJournal(site.stateDir);
   auditBalances(site.hostProfile);
-  if (receipt.attempted) {
+  if (receipt.schema === 6) {
     stop = stopV6;
     await legacy(host);
   } else {
