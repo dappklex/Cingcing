@@ -20,3 +20,14 @@ Orca 的 `command.invoke` 将异常统一包装成 `action_failed`。R5 观察�
 3. 如果进入现场已批准的启动窗口，负责人保留第一次返回的阶段与代码。发现 `before/OWNER_ACCOUNT_HELPER_ASSET_MISSING` 时核对发布清单和相邻脚本，发现绑定变化时先复核原 Feishu 代际、项目 epoch、当前 owner anchor 和原批准，发现 `observe` 的初始化、缓存或路由拒绝时仅做相应的读取诊断。每次现场开始前确认输入仍未激活且没有新账本或消费事实。只有已分类故障修正后才重新开始。
 
 这次完成的是错误传播修复和无启动的恢复入口。两次生产请求的具体失败原因仍未知，生产启动及认证调用均由本次任务范围之外的现场负责人掌握。
+
+## 实际 Main 绑定复核
+
+本地使用真实 Main、Runtime、原 Store、Context 服务及模拟 Feishu Worker/REST。只把官方账户子进程 RPC 换成固定响应，以便精确安排观察边界。同项目在观察前完成重连时，采用重新发布的连接。观察期间替换 WS 和 REST 连接则拒绝旧绑定。已提交的原生会话和批准变化分别分类。另一个项目被添加及暂停时，原项目通过观察后的绑定复核，随后命中夹具故意构造的无效见证。各负例只断言固定错误和阶段，不返回目标 ID、账户字段或底层异常。 [定向测试](/tmp/cingcing-r5-binding-final.log) · [临时候选构建](/tmp/cingcing-r5-binding-build.log)
+
+生产观察先调用现有只读预检，记录项目批准、原负责人会话及连接是否可用，并读 `owner-pilot-input` 是否为 inactive。候选由发布负责人复核。在已批准的单次窗口内，保留开始请求返回的第一行固定错误；`after/OWNER_ACCOUNT_FEISHU_CHANGED` 对应本项目 WS 代际、REST 来源或租约的变化，`OWNER_ACCOUNT_SESSION_CHANGED` 对应原生会话或 reset fence，`OWNER_ACCOUNT_APPROVAL_CHANGED` 对应原批准及受众，`OWNER_ACCOUNT_PROJECT_CHANGED` 与 `OWNER_ACCOUNT_SERVICE_CHANGED` 分别对应目标项目的权限 epoch 与原服务。Orca 外层仍可返回 `action_failed`。复核时只对照本项目的当前状态和这次请求的固定类别，无关项目活动没有触发本地误拒。生产状态和两次历史失败仍需各自取证。
+
+```sh
+node --test --test-concurrency=1 --test-name-pattern='^owner observation binding|^owner pilot preflight evaluates' test/prompt-integration.test.mjs
+node --test test/owner-codex-account-observer.test.mjs
+```

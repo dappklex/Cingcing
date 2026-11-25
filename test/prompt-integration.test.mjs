@@ -1224,7 +1224,7 @@ async function checkIndependentOwnerThread(t, scenario) {
   const stopReceipt = deferred();
   const f = await setup(t, { preflightOnly: true, restrictedFixture: "observed", ownerTerminalState,
     onOwnerStopReceipt: scenario === "fresh" ? stopReceipt.resolve : undefined });
-  const { publish, project, privateChatId } = ownerDecisionFixture(f);
+  const { publish, project, privateChatId, decisions } = ownerDecisionFixture(f);
   await publish();
   const selection = { projectId: project.id };
   const start = (input = selection) => f.handlers.get("start-owner-pilot")(input);
@@ -1245,20 +1245,89 @@ async function checkIndependentOwnerThread(t, scenario) {
     assert.deepEqual(args.slice(1, 4), [action, threadId, project.workspacePath]);
     calls.push(action);
   };
-  let onObserve = async () => {};
+  let onObserve = async () => witness;
   t.mock.method(childProcess, "execFileSync", (exe, args) => {
     check(exe, args, "inspect");
     return JSON.stringify({ identity });
   });
   t.mock.method(childProcess, "execFile", (exe, args, opts, callback) => {
     check(exe, args, "observe");
-    queueMicrotask(() => onObserve().then(() => callback(null, JSON.stringify({ identity, witness })), callback));
+    queueMicrotask(() => onObserve().then((value) =>
+      callback(null, JSON.stringify({ identity, witness: value ?? witness })), callback));
   });
   await assert.rejects(start({ ...selection, threadId }), { code: "atomic_managed_unavailable" });
   await assert.rejects(start(), { code: "owner_session_unavailable" });
   await f.claimed.transact((s) => {
     s.projects[0].nativeSessions = { owner: { terminalHandle: project.terminalHandle, anchor } };
   });
+  if (scenario.startsWith("bind-")) {
+    const paired = (stage, code) => ({
+      code, message: `Owner Codex account observation unavailable (${stage}/${code})`,
+    });
+    const mutateApproval = async () => f.claimed.transact((s) => {
+      s.decisions.find((d) => d.id === decisions.trial.id).status = "superseded";
+    });
+    if (scenario === "bind-approval-before") {
+      await mutateApproval();
+      await assert.rejects(start(), paired("before", "OWNER_ACCOUNT_APPROVAL_CHANGED"));
+      assert.deepEqual(calls, []);
+      return;
+    }
+    if (scenario === "bind-session-before") {
+      await f.claimed.transact((s) => { delete s.projects[0].nativeSessions; });
+      await assert.rejects(start(), { code: "owner_session_unavailable" });
+      assert.deepEqual(calls, []);
+      return;
+    }
+    if (scenario === "bind-feishu-before") {
+      const connections = f.live.runtime.connections;
+      const connection = connections.get(project.id);
+      connections.delete(project.id);
+      try {
+        await assert.rejects(start(), {
+          code: "pilot_feishu_unavailable", message: "试运行项目的飞书私聊连接不可用。",
+        });
+      } finally { connections.set(project.id, connection); }
+      assert.deepEqual(calls, []);
+      return;
+    }
+    if (scenario === "bind-feishu-after") {
+      const previous = f.live.runtime.connections.get(project.id);
+      onObserve = async () => {
+        await f.live.runtime.connectNow(project.id);
+        assert.notEqual(f.live.runtime.connections.get(project.id), previous);
+      };
+      await assert.rejects(start(), paired("after", "OWNER_ACCOUNT_FEISHU_CHANGED"));
+    } else if (scenario === "bind-approval-after") {
+      onObserve = mutateApproval;
+      await assert.rejects(start(), paired("after", "OWNER_ACCOUNT_APPROVAL_CHANGED"));
+    } else if (scenario === "bind-session-after") {
+      onObserve = async () => f.claimed.transact((s) => {
+        s.projects[0].nativeSessions.owner.anchor.providerId = randomUUID();
+      });
+      await assert.rejects(start(), paired("after", "OWNER_ACCOUNT_SESSION_CHANGED"));
+    } else {
+      const reconnectBefore = f.live.runtime.connections.get(project.id);
+      await f.live.runtime.connectNow(project.id);
+      assert.notEqual(f.live.runtime.connections.get(project.id), reconnectBefore);
+      await f.claimed.transact((s) => {
+        s.projects.push({ ...structuredClone(s.projects[0]), id: "unrelated-project",
+          appId: "UNRELATED-APP", terminalHandle: "unrelated-terminal" });
+      });
+      onObserve = async () => {
+        await f.claimed.transact((s) => {
+          s.projects.find(p => p.id === "unrelated-project").status = "paused";
+        });
+        return {}; // The observer validates this only after the real binding check.
+      };
+      await assert.rejects(start(), paired("observe", "OWNER_ACCOUNT_OBSERVATION_INVALID"));
+    }
+    assert.deepEqual(calls, ["inspect", "observe", "inspect"]);
+    assert.deepEqual(await status(), { state: "inactive" });
+    assert.deepEqual(declarations(f), []);
+    assert.equal(f.live.store.snapshot().ownerPilotLedger, undefined);
+    return;
+  }
   const conn = f.live.runtime.connections.get(project.id);
   f.live.runtime.connections.set(project.id, { ...conn });
   try {
@@ -1270,7 +1339,7 @@ async function checkIndependentOwnerThread(t, scenario) {
       s.projects[0].nativeSessions.owner.anchor.providerId = id;
     });
   };
-  await assert.rejects(start(), { code: "OWNER_ACCOUNT_BINDING_CHANGED" });
+  await assert.rejects(start(), { code: "OWNER_ACCOUNT_SESSION_CHANGED" });
   assert.equal(f.live.store.snapshot().ownerPilotLedger, undefined);
   assert.deepEqual(declarations(f), []);
   assert.deepEqual(await f.trace(), []);
@@ -1387,6 +1456,8 @@ async function checkIndependentOwnerThread(t, scenario) {
 for (const scenario of ["fresh", "collision", "native-aba"])
   test("owner panel observes the original native thread with disconnected PTY: " + scenario,
     (t) => checkIndependentOwnerThread(t, scenario));
+for (const scenario of ["approval-before", "session-before", "feishu-before", "feishu-after", "approval-after", "session-after", "unrelated"])
+  test("owner observation binding " + scenario, (t) => checkIndependentOwnerThread(t, "bind-" + scenario));
 
 test("default assembly has no declaration and cannot use copied or unpinned fixture proof", async (t) => {
   const f = await setup(t, { executableDigest: "a".repeat(64) });
