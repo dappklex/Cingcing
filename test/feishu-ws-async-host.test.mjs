@@ -1215,3 +1215,18 @@ for (const scenario of [
     assert.deepEqual(calls, []);
     assert.equal(Atomics.load(f.gate, 4), 0);
   });
+
+test("repeated scheduled retry reports on a stalled startup cannot renew the hard limit or publish a slot", { timeout: 5000 }, async t => {
+  let reports = 0;
+  const f = await fixture(t, {
+    scenario: "scheduled-stall", startTimeoutMs: 700, startupRetryLimitMs: 1000,
+    onHealth(h) {
+      if (h.nextConnectTime !== null && h.nextConnectTime !== undefined) reports++;
+      return Promise.resolve();
+    },
+  });
+  await assert.rejects(f.start(), { code: "start_timeout" });
+  assert.ok(reports >= 2);
+  assert.equal(f.host.getHealthSnapshot().faultCode, "start_timeout");
+  assert.equal(f.eventAckCount(), 0);
+});

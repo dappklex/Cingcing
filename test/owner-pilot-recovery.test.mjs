@@ -17,7 +17,7 @@ test("the R4 degraded shape blocks login and a substituted ninth project cannot 
 });
 
 test("only bounded connection diagnostics reach persistent component health", () => {
-  for (const code of ["WS_START_TIMEOUT", "BOT_IDENTITY_API_REFUSED", "CONNECTION_PREPARATION_FAILED"]) {
+  for (const code of ["WS_START_TIMEOUT", "WS_RETRY_START_TIMEOUT", "WS_READY_ACK_TIMEOUT", "BOT_IDENTITY_API_REFUSED", "CONNECTION_PREPARATION_FAILED"]) {
     const error = Object.assign(Error("private"), { connectionFault: code });
     assert.equal(healthFault("transport", connectionFaultCode(error), 6, 100).code, code);
   }

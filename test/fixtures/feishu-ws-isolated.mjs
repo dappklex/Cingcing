@@ -113,6 +113,9 @@ if (
         this.state = "connecting";
       }
       getConnectionStatus() {
+        if (scenario === "scheduled-stall" && this.retryStarted) {
+          return { state: "connecting", lastConnectTime: this.retryStarted, nextConnectTime: Date.now() + 375.25 };
+        }
         if (scenario === "changing-health" && Atomics.load(gate, 1))
           this.state = "failed";
         return {
@@ -126,6 +129,12 @@ if (
         if (scenario === "async-nonfatal") this.o.logger.error("PRIVATE");
         if (scenario === "async-stdout") {
           process.stdout.write("x".repeat(65537));
+          return new Promise(() => {});
+        }
+        if (scenario === "scheduled-stall") {
+          this.retryStarted = Date.now();
+          this.o.onReconnecting();
+          setInterval(() => this.o.onReconnecting(), 35).unref();
           return new Promise(() => {});
         }
         if (scenario === "never") return new Promise(() => {});
