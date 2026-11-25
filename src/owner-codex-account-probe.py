@@ -208,13 +208,18 @@ class MetadataStdio:
         self.child.stdout.close()
 
     def call(self, method, params=None, request_id=None, timeout=10):
+        failure = ("INITIALIZE_UNAVAILABLE" if request_id == 1 else
+                   "ROUTE_UNAVAILABLE" if request_id == 3 else "CACHE_UNAVAILABLE")
         frame = {"jsonrpc": "2.0", "method": method}
         if params is not None:
             frame["params"] = params
         if request_id is not None:
             frame["id"] = request_id
-        self.child.stdin.write((json.dumps(frame) + "\n").encode())
-        self.child.stdin.flush()
+        try:
+            self.child.stdin.write((json.dumps(frame) + "\n").encode())
+            self.child.stdin.flush()
+        except OSError:
+            need(False, failure)
         if request_id is None:
             return None
         deadline = time.monotonic() + timeout
@@ -225,17 +230,13 @@ class MetadataStdio:
                 del self.buffer[:index + 1]
                 frame = json.loads(raw)
                 if frame.get("id") == request_id:
-                    need(isinstance(frame.get("result"), dict),
-                         "PUBLISHER_UNQUALIFIED" if request_id == 1 else
-                         "ROUTE_UNAVAILABLE" if request_id == 3 else "CACHE_UNAVAILABLE")
+                    need(isinstance(frame.get("result"), dict), failure)
                     return frame["result"]
             remaining_time = deadline - time.monotonic()
-            need(remaining_time > 0 and self.reader.select(remaining_time),
-                 "PUBLISHER_UNQUALIFIED" if request_id == 1 else
-                 "ROUTE_UNAVAILABLE" if request_id == 3 else "CACHE_UNAVAILABLE")
+            need(remaining_time > 0 and self.reader.select(remaining_time), failure)
             chunk = os.read(self.child.stdout.fileno(), 65536)
             remaining_bytes -= len(chunk)
-            need(chunk and remaining_bytes > 0, "PUBLISHER_UNQUALIFIED")
+            need(chunk and remaining_bytes > 0, failure)
             self.buffer.extend(chunk)
 
 
