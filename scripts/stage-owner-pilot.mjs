@@ -12,11 +12,13 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   realpathSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
@@ -303,11 +305,17 @@ if (action === "prepare") {
       cwd: root,
     });
   mkdirSync(stage, { mode: 0o700 });
-  execFileSync(process.execPath, ["scripts/build.mjs"], {
-    cwd: root,
-    env: { ...cleanEnv, CINGCING_BUILD_DIR: site.fallback },
-    stdio: "inherit",
-  });
+  const buildDir = mkdtempSync(join(tmpdir(), "cingcing-pilot-build-"));
+  try {
+    execFileSync(process.execPath, ["scripts/build.mjs"], {
+      cwd: root,
+      env: { ...cleanEnv, CINGCING_BUILD_DIR: buildDir },
+      stdio: "inherit",
+    });
+    cpSync(buildDir, site.fallback, { recursive: true });
+  } finally {
+    rmSync(buildDir, { recursive: true, force: true });
+  }
   cpSync(site.fallback, site.candidate, { recursive: true });
   site.candidateId = identity(site.candidate, true);
   for (const [entry, folder] of [
