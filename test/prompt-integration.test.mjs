@@ -1,3 +1,4 @@
+import { assertSharedSuccessorBudget } from "./helpers/assert-owner-successor-budget.mjs";
 import { inspectZeroSubmission } from "../src/owner-pilot-successor-ledger.mjs";
 import { restrictedFixtureThreadId } from "./helpers/restricted-auth-stdio.mjs";
 import test from "node:test";
@@ -1555,6 +1556,7 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
       assert.equal(inspection.successor.status,"observed");
       assert.equal(inspection.successor.loginIntents,1);
       assert.equal(inspection.successor.submissions,2);
+      await assertSharedSuccessorBudget(f.sql, path+".combined-budget");
       assert.equal(inspection.successor.predecessorDispatchId,d.id);
       assert.deepEqual(inspection.successor.inputs.map(i=>i.sourceKey),["successor-one","successor-two"]);
       assert.equal((await f.handlers.get("end-owner-pilot-input")(selection)).state,"ended");
