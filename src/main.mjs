@@ -1,3 +1,4 @@
+import { isCanonicalFeishuInbound } from "./feishu-inbound.mjs";
 import { createFeishuEgressDiagnostic } from "./feishu-egress-diagnostics.mjs";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
@@ -43,6 +44,7 @@ import { pilotShape, copyPilotData, isManagedCodexRestricted170Registry, createM
 import {
   createManagedRuntimeRoute,
   managedRuntimeSourceDigest,
+  hasLegacyOwnerInput,
   MANAGED_CURRENT_BODY_MAX_BYTES,
 } from "./managed-runtime-route.mjs";
 import { createForkManagedOutboundSender } from "./managed-outbound-fork-sender.mjs";
@@ -1229,9 +1231,10 @@ export function createAtomicPlugin(host, config, options = {}) {
     ) ||
     Reflect.ownKeys(config).some(
       (k) =>
-        ![...required, "projectBaseDirectory", "ownerPilotStartupInputs"].includes(k) ||
+        ![...required, "projectBaseDirectory", "ownerPilotStartupInputs", "assertOwnerPilotSiteCurrent"].includes(k) ||
         !Object.hasOwn(Object.getOwnPropertyDescriptor(config, k), "value"),
     ) ||
+    (config.assertOwnerPilotSiteCurrent !== undefined && (types.isProxy(config.assertOwnerPilotSiteCurrent) || typeof config.assertOwnerPilotSiteCurrent !== "function")) ||
     (config.projectBaseDirectory !== undefined &&
       (typeof config.projectBaseDirectory !== "string" ||
         !isAbsolute(config.projectBaseDirectory)))
@@ -2554,10 +2557,12 @@ export function createAtomicPlugin(host, config, options = {}) {
       return start;
     }
   }
+  const assertSiteCurrent = config.assertOwnerPilotSiteCurrent;
   let observingOwner, successorChallenge;
   async function prepareSuccessor(input, facade) {
     if (!ownerStartup || !pilotShape(input, ["projectId"]) || managedAssembly || observingOwner)
       throw managedCompositionError();
+    assertSiteCurrent?.();
     const {projectId} = input, service = managedServiceFacades.get(facade);
     if (!service) throw managedCompositionError();
     const current = () => resolveOwnerPilotApproval({ runtime:actualRuntime, store:storeFacade, service:facade, selection:{projectId} });
@@ -2589,16 +2594,17 @@ export function createAtomicPlugin(host, config, options = {}) {
     if (successorChallenge?.pending) throw managedCompositionError();
     if (!successorChallenge || performance.now() >= successorChallenge.deadline || successorChallenge.group !== group ||
         successorChallenge.old.predecessor !== old.predecessor) {
-      const marker = "恢复这次零提交试验 " + randomUUID();
+      const marker = ownerSuccessorCommand.slice("/cingcing-pilot ".length) + " 开立后继 " + old.dispatchId + " " + randomUUID();
       successorChallenge = {group,marker,prior,old,check,facade,ledgerFileId,deadline:performance.now()+120000,expiresAt:Date.now()+120000};
     }
+    successorChallenge.check();
     return {state:"ready",command:"/cingcing-pilot "+successorChallenge.marker,
       predecessorDispatchId:old.dispatchId, remainingLogins:1, remainingModelSubmissions:2,
       maximumNewInputs:2, expiresInMs:Math.max(0,Math.floor(successorChallenge.deadline-performance.now()))};
   }
   async function receiveSuccessor(event, group, forward) {
     const challenge=successorChallenge;
-    if (!challenge || challenge.pending || challenge.group !== group || performance.now()>=challenge.deadline ||
+    if (!isCanonicalFeishuInbound(event) || !challenge || challenge.pending || challenge.group !== group || performance.now()>=challenge.deadline ||
         managedAssembly || observingOwner) return {status:"ignored"};
     const {prior,old,check,facade,marker}=challenge;
     const body=ownerPilotInput(event.text,marker);
@@ -2608,12 +2614,10 @@ export function createAtomicPlugin(host, config, options = {}) {
         !event.messageId || !event.eventId || event.messageId===old.sourceKey ||
         event.eventId===prior.activation.sources[0].eventId) return {status:"ignored"};
     const state=rawStore.snapshot();
-    if (state.events.some(row=>row.projectId===prior.projectId &&
-        (row.id===prior.projectId+":message:"+event.messageId || row.id===prior.projectId+":message:"+event.eventId)) ||
-        state.messages.some(row=>row.projectId===prior.projectId &&
-          (row.source?.messageId===event.messageId || row.source?.eventId===event.eventId)) ||
+    if (hasLegacyOwnerInput(state,prior.projectId,event) ||
         state.managedRuntimeRoutes?.activations.some(route=>route.scope.projectId===prior.projectId &&
           route.sources.some(src=>src.sourceKey===event.messageId || src.eventId===event.eventId))) return {status:"ignored"};
+    assertSiteCurrent?.();
     check();
     challenge.pending=true;
     const sameEvent=managedRuntimeSourceDigest(event);
@@ -2866,6 +2870,7 @@ export function createAtomicPlugin(host, config, options = {}) {
                         state.ownerPilotLedger.ledgerFileId!==ownerPilotAnchor.ledgerFileId ||
                         candidate.status!=="matched" || candidate.activation?.sources[0]?.dispatchId!==successor.predecessorDispatchId)
                       throw managedCompositionError();
+                    assertSiteCurrent?.();
                     assertObservedBinding();
                     const {marker, ...durable}=successor;
                     state.ownerPilotSuccessor=durable;
@@ -3962,7 +3967,9 @@ export function createAtomicPlugin(host, config, options = {}) {
           callbacks: {
             onMessage: (event) => {
               if (typeof event?.text === "string" && event.text.startsWith(ownerSuccessorCommand) && !managedAssembly?.pilot?.successor)
-                return receiveSuccessor(event, group, () => apply(callbackFns.onMessage,undefined,[event,{check:guard}]));
+                return context.getStore()?.pending && context.getStore().dispatchCheck===guard
+                  ? receiveSuccessor(event, group, () => apply(callbackFns.onMessage,undefined,[event,{check:guard}]))
+                  : Promise.resolve({status:"ignored"});
               const pilot = managedAssembly?.pilot;
               // This original ingress cannot enter legacy during declaration,
               // before Runtime can install its own managed activation fence.

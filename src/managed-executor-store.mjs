@@ -182,13 +182,15 @@ export class ManagedExecutorStore {
   #owner;
   #append;
   #conversation;
+  #assertPhysicalLedger;
   #inspections = new WeakMap();
-  constructor(db, identity, { append, conversation }) {
+  constructor(db, identity, { append, conversation, assertPhysicalLedger }) {
     shape(identity, ["runtimeOwner"]);
     this.#owner = id(identity.runtimeOwner);
     this.#db = db;
     this.#append = append;
     this.#conversation = conversation;
+    this.#assertPhysicalLedger = assertPhysicalLedger;
   }
   #tx(fn) {
     this.#db.exec("BEGIN IMMEDIATE");
@@ -487,6 +489,7 @@ export class ManagedExecutorStore {
       if (!privateClaim) assertManagedGenericAdmissionAllowed(this.#db, scope);
       const c = this.#conversation(scope);
       if (approval === ownerSuccessorApprovalId) {
+        this.#assertPhysicalLedger();
         const old = inspectZeroSubmission(this.#db,scope.projectId);
         if (!privateClaim || old.workspace !== path || old.profile !== profile ||
             scope.channelId !== ownerSuccessorChannelId || scope.agentId !== "owner") fail("target_denied");
@@ -814,6 +817,7 @@ export class ManagedExecutorStore {
       let predecessor;
       const successorFirst = e.approval === ownerSuccessorApprovalId &&
         !this.#db.prepare("SELECT 1 FROM managed_dispatches WHERE enrollment=? LIMIT 1").get(e.id);
+      if (e.approval === ownerSuccessorApprovalId) this.#assertPhysicalLedger();
       if (successorFirst) {
         predecessor = inspectZeroSubmission(this.#db,c.project);
         const expiresAt = Number(pilot.request.activationId.split(".")[1]);
@@ -947,6 +951,13 @@ export class ManagedExecutorStore {
         SELECT 1 FROM managed_processes WHERE launch=? AND role='app-server' AND exit_receipt IS NULL
       `).get(launch.id);
       if (!activeChild) fail("launch_conflict");
+      if (enrollment.approval === ownerSuccessorApprovalId) {
+        this.#assertPhysicalLedger();
+        const link = this.#db.prepare(`SELECT 1 FROM managed_owner_successor_operations o
+          JOIN managed_dispatches d ON d.id=o.successor WHERE d.enrollment=? AND o.original_approval=?`)
+          .get(enrollment.id,ownerPilotApprovalId);
+        if (!link) fail("activation_unconfirmed");
+      }
       if (ownerApproval(enrollment.approval)) {
         const existing = this.#db.prepare(`SELECT 1 FROM managed_restricted_logins l JOIN managed_enrollments e
           ON e.id=l.enrollment WHERE e.approval IN (?,?) LIMIT 1`).get(ownerPilotApprovalId,ownerSuccessorApprovalId);

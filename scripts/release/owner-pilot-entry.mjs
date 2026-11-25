@@ -126,6 +126,30 @@ export default async function activate(host) {
     );
     // The operator's read-only record-candidate step binds the actual
     // writer pair before the panel may initiate any account or model action.
+    function assertOwnerPilotSiteCurrent() {
+      const w = JSON.parse(
+        readFileSync(join(site.stage, "candidate-writer.json")),
+      );
+      need(
+        w.stage === site.stage &&
+          w.pid === process.pid &&
+          w.sqliteId === site.sqliteId,
+        "Record the current candidate writer first",
+      );
+      const ctx = execFileSync(
+        "/bin/ps",
+        ["-ww", "-p", String(w.contextPid), "-o", "ppid=,command="],
+        { encoding: "utf8" },
+      ).trim();
+      need(
+        Number(ctx.split(/\s+/)[0]) === process.pid &&
+          ctx.endsWith(" " + join(site.candidate, "context-worker.mjs")),
+        "Recorded Context worker changed",
+      );
+      if (site.activeProjects) {
+        assertPilotConnections(JSON.parse(readFileSync(join(site.stateDir, "state.json"))), site.activeProjects);
+      }
+    }
     const publishedHost = Object.freeze({
       ...host,
       panels: Object.freeze({
@@ -133,34 +157,14 @@ export default async function activate(host) {
         handle(name, fn) {
           if (!["start-owner-pilot","prepare-owner-pilot-successor"].includes(name)) return host.panels.handle(name, fn);
           return host.panels.handle(name, (...args) => {
-            const w = JSON.parse(
-              readFileSync(join(site.stage, "candidate-writer.json")),
-            );
-            need(
-              w.stage === site.stage &&
-                w.pid === process.pid &&
-                w.sqliteId === site.sqliteId,
-              "Record the current candidate writer first",
-            );
-            const ctx = execFileSync(
-              "/bin/ps",
-              ["-ww", "-p", String(w.contextPid), "-o", "ppid=,command="],
-              { encoding: "utf8" },
-            ).trim();
-            need(
-              Number(ctx.split(/\s+/)[0]) === process.pid &&
-                ctx.endsWith(" " + join(site.candidate, "context-worker.mjs")),
-              "Recorded Context worker changed",
-            );
-            if (site.activeProjects) {
-              assertPilotConnections(JSON.parse(readFileSync(join(site.stateDir, "state.json"))), site.activeProjects);
-            }
+            assertOwnerPilotSiteCurrent();
             return fn(...args);
           });
         },
       }),
     });
     plugin = createAtomicPlugin(publishedHost, {
+      assertOwnerPilotSiteCurrent,
       domain,
       qualification,
       bootstrapIssuer: issuer,

@@ -463,6 +463,13 @@ async function detail(id) {
                 ` 输入 ${row.sourceKey} · 飞书回执 ${row.externalMessageId ?? "尚未确认"}`).join("；")
             : "当前无法从原账本确认已用额度。")
         : `试运行预检未通过（${check.reason}）。`;
+      if (check.successor) {
+        const s=check.successor;
+        result.textContent += s.status==="observed"
+          ? ` 后继试验 ${s.operationId}，前序投递 ${s.predecessorDispatchId}。两次试验合计登录意图 ${s.loginIntents}/1、模型提交 ${s.submissions}/2。` +
+            s.inputs.map(i=>` 输入 ${i.sourceKey} · 飞书回执 ${i.externalMessageId ?? "尚未确认"}`).join("；")
+          : " 后继账本回执尚未核实。";
+      }
     }), result);
     if (state.ownerPilotStartAvailable) body.append(button("启动隔离试运行", async () => {
       result.textContent = "正在核对原负责人身份、账户、工作区和项目私聊连接。";
