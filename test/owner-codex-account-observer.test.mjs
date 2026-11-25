@@ -42,7 +42,7 @@ async function fixture(t) {
     const result = { identity, witness };
     queueMicrotask(() => {
       onRead(result);
-      callback(null, JSON.stringify(result));
+      callback(result.launchError ?? null, JSON.stringify(result.envelope ?? result));
     });
   });
   return {
@@ -94,4 +94,22 @@ test("owner witness is discarded at expiry", async (t) => {
   t.mock.timers.tick(30_000);
   assert.throws(() => result.consume(), { code: "OWNER_ACCOUNT_WITNESS_SPENT" });
   assert.deepEqual(f.calls, ["inspect", "observe", "inspect"]);
+});
+
+test("owner witness exposes only safe stage and failure codes across the Orca error message", async (t) => {
+  const f = await fixture(t);
+  f.mutate((result) => {
+    result.launchError = Object.assign(Error("secret native diagnostic"), { code: "EACCES" });
+  });
+  await assert.rejects(f.observe(), {
+    code: "OWNER_ACCOUNT_HELPER_PERMISSION_DENIED",
+    message: "Owner Codex account observation unavailable (observe/OWNER_ACCOUNT_HELPER_PERMISSION_DENIED)",
+  });
+  f.mutate((result) => {
+    result.envelope = { error: "OWNER_ACCOUNT_ROUTE_UNAVAILABLE" };
+  });
+  await assert.rejects(f.observe(), {
+    code: "OWNER_ACCOUNT_ROUTE_UNAVAILABLE",
+    message: "Owner Codex account observation unavailable (observe/OWNER_ACCOUNT_ROUTE_UNAVAILABLE)",
+  });
 });
