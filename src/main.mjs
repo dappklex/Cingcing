@@ -2637,7 +2637,16 @@ export function createAtomicPlugin(host, config, options = {}) {
           pilot.challengeTimer.unref();
         },
       }, anchor.providerId);
-      observedOwnerSources.set(source, { assertCurrent: assertBindingCurrent, assertEpoch, release: unsubscribe });
+      // Route consumers keep their existing error contract after account observation.
+      observedOwnerSources.set(source, {
+        assertCurrent() {
+          try { assertBindingCurrent(); } catch { throw managedCompositionError(); }
+        },
+        assertEpoch() {
+          if (changed) throw managedCompositionError();
+        },
+        release: unsubscribe,
+      });
       await authFork.declare(source);
       assertBindingCurrent();
       const result = await startAtomicOwnerPilotInputs({ ...context, pilot: { ...attached, source } });
