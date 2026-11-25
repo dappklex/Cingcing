@@ -1259,3 +1259,14 @@ test("nine separate startup slots recover four immediate, two reset identity rea
     assert.equal(f.messages.length, 0);
   }
 });
+
+test("a witnessed SDK startup retry can finish after the first 20 s on the same socket worker", async (t) => {
+  const f = await fixture(t, { scenario: "sdk-slow-retry", appId: "cli_0000000000000001" });
+  await f.connection.connect();
+  const health = f.connection.getHealthSnapshot();
+  assert.equal(health.state, "connected");
+  assert.ok(Number.isSafeInteger(health.nextConnectTime), "retain the SDK's fractional retry schedule");
+  assert.equal(f.counts.starts, 1);
+  assert.equal(f.counts.requests, 1);
+  assert.equal(f.messages.length, 0);
+});

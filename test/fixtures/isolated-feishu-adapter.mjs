@@ -172,7 +172,7 @@ if (!isMainThread) {
       }
     },
   };
-  if (scenario === "sdk-handshake-recovery") {
+  if (["sdk-handshake-recovery", "sdk-slow-retry"].includes(scenario)) {
     // Keep the installed SDK's start, retry timer, callbacks and status flags.
     // Only config retrieval and socket I/O are replaced.
     sdk.WSClient = class extends WSClient {
@@ -181,11 +181,13 @@ if (!isMainThread) {
           if (this.getConnectionStatus().state === "reconnecting") Atomics.store(gate, 15, 1);
           options.onReady();
         } });
-        this.wsConfig.updateWs({ reconnectNonce: 0, reconnectInterval: 1 });
+        if (scenario === "sdk-slow-retry") Math.random = () => 0.625;
+        this.wsConfig.updateWs({ reconnectNonce: scenario === "sdk-slow-retry" ? 321 : 0, reconnectInterval: 1 });
         this.attempts = 0;
       }
       async pullConnectConfig() { return { ok: true }; }
       async connect() {
+        if (scenario === "sdk-slow-retry") await new Promise(r => setTimeout(r, 10700));
         if (++this.attempts === 1) return false;
         this.wsConfig.setWSInstance(Object.assign(new EventEmitter(), { readyState: 1, terminate() {} }));
         return true;

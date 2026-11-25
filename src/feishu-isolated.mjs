@@ -504,6 +504,7 @@ export function createIsolatedFeishuAdapter(input, { observeTextEgress = false }
     // Ordinary FeishuConnection allows 20 s, and the SDK configuration request
     // alone may take 15 s before the socket handshake.
     startTimeoutMs: 20000,
+    startupRetryLimitMs: 60000,
     enterParentCallback: use.enterParentCallback,
     beforeStartPost() {
       check();
@@ -682,9 +683,13 @@ export function createIsolatedFeishuAdapter(input, { observeTextEgress = false }
         else if (typeof code === "string" && /^API_[0-9]+$/.test(code)) description = "BOT_IDENTITY_API_REFUSED";
         else if (code === "TIMEOUT") description = "BOT_IDENTITY_TIMEOUT";
       } else if (phase === "WS_START_FAILED") {
-        const cause = hostSnapshot().faultCode;
-        if (cause === "start_timeout") description = "WS_START_TIMEOUT";
-        else if (cause === "sdk_failed" || cause === "sdk_start_failed") description = "WS_SDK_START_FAILED";
+        const snapshot = hostSnapshot();
+        const cause = snapshot.faultCode;
+        if (cause === "start_timeout") {
+          if (snapshot.sdkState === "connected") description = "WS_READY_ACK_TIMEOUT";
+          else if (Number.isSafeInteger(snapshot.nextConnectTime)) description = "WS_RETRY_START_TIMEOUT";
+          else description = "WS_START_TIMEOUT";
+        } else if (cause === "sdk_failed" || cause === "sdk_start_failed") description = "WS_SDK_START_FAILED";
         else if (cause) description = "WS_HOST_START_FAILED";
       }
       fault.connectionFault = description;
