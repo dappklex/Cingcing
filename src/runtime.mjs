@@ -5,7 +5,7 @@ import {
   ownerHandoffPermit,
 } from "./owner-terminal-handoff.mjs";
 import {
-  ownerPilotApprovalId,
+  ownerApproval,
   ownerPilotCommand,
   ownerPilotClaimsSource,
 } from "./managed-owner-pilot-contract.mjs";
@@ -4928,7 +4928,7 @@ function managedRuntimeTransact(runtime, fn) {
     : runtimeApply(managedCoreTransact, state.store, [guarded]);
 }
 function managedAudienceMatches(binding, id, source) {
-  if (binding.approvalId === ownerPilotApprovalId)
+  if (ownerApproval(binding.approvalId))
     return binding.scope.projectId === id && ownerPilotClaimsSource(binding, source);
   return (
     binding.scope.projectId === id &&
@@ -5250,7 +5250,7 @@ export function claimRuntimeManagedRoute({ runtime, consume }) {
               [...state.operations].some(
                 (t) =>
                   t.id === binding.scope.projectId &&
-                  (!t.chatId || (binding.approvalId !== ownerPilotApprovalId &&
+                  (!t.chatId || (!ownerApproval(binding.approvalId) &&
                     t.chatId === binding.sourceAudience.externalChatId)),
               ))
           )

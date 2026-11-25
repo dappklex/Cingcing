@@ -30,6 +30,7 @@ const fields = {
     "target",
   ],
   ownerPilotStopReceipt: ["enrollmentId"],
+  inspectOwnerSuccessorPredecessor: ["ledgerFileId", "projectId"],
   inspectOwnerPilotLedger: ["ledgerFileId", "scope"],
   managedStatus: ["dispatchId"],
   managedReconcile: ["dispatchId"],

@@ -1943,3 +1943,19 @@ test("known blocked native command receipt does not retain unknown I/O after Cor
   assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_enrollments").get().n, 1);
   assert.equal((await f.command("snapshot")).submits, 0);
 });
+
+test("a successful business revocation after scoped closure does not leave a second durable reason on R5", async (t) => {
+  const f = await setup(t);
+  await f.route.activate();
+  await f.route.close();
+  const before = f.store.snapshot();
+  const view = () => f.sql.prepare("SELECT * FROM managed_enrollment_lifecycle").all();
+  const prior = view();
+  assert.equal(prior.length, 1);
+  assert.equal(prior[0].state, "revoked");
+  assert.equal(before.managedRuntimeRoutes.activations[0].code, "closed");
+  const outcome = f.approvals.transition({ approvalId: f.record.approvalId, status: "revoked" });
+  assert.equal(outcome.status, "revoked");
+  assert.deepEqual(view(), prior);
+  assert.deepEqual(f.store.snapshot(), before);
+});

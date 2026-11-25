@@ -1,3 +1,4 @@
+import { inspectZeroSubmission } from "./owner-pilot-successor-ledger.mjs";
 import {
   ManagedOutboundStore,
   migrateManagedOutbound,
@@ -10,7 +11,7 @@ import {
   migrateRestrictedLogins,
   assertManagedGenericAdmissionAllowed,
 } from "./managed-executor-store.mjs";
-import { ownerPilotApprovalId } from "./managed-owner-pilot-contract.mjs";
+import { ownerPilotApprovalId, ownerSuccessorApprovalId, ownerApproval } from "./managed-owner-pilot-contract.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID, createHash } from "node:crypto";
 import { chmodSync, lstatSync } from "node:fs";
@@ -119,6 +120,14 @@ export class ConversationStore {
   }
   // Original worker connection, one read snapshot. No opening or migrating a
   // supplied file, creating a conversation, or deriving a remaining allowance.
+  inspectOwnerSuccessorPredecessor({ledgerFileId, projectId}) {
+    if (!ledgerFileId || this.#ledgerFileId !== ledgerFileId ||
+        fileIdentity(lstatSync(this.#file,{bigint:true})) !== ledgerFileId) throw new Error("Original ledger unavailable");
+    this.#db.exec("BEGIN");
+    try {
+      return inspectZeroSubmission(this.#db, projectId);
+    } finally { this.#db.exec("ROLLBACK"); }
+  }
   inspectOwnerPilotLedger(args) {
     shape(args, ["ledgerFileId", "scope"]);
     shape(args.scope, ["projectId", "channelId", "agentId"]);
@@ -698,7 +707,7 @@ class OwnedSessionLedger {
   #checkRestrictedBudget(session, task, message) {
     if (session.capability_version !== "codex-0.170.0-context-v1") return;
     const source = this.#db.prepare(`
-      SELECT e.conversation FROM managed_dispatches d
+      SELECT e.conversation,e.approval FROM managed_dispatches d
       JOIN managed_enrollments e ON e.id=d.enrollment
       JOIN managed_restricted_logins b ON b.enrollment=e.id AND b.launch=d.launch
       WHERE d.task=? AND d.message=? AND d.session=? AND e.conversation=?
@@ -706,6 +715,13 @@ class OwnedSessionLedger {
     // Count all historical writers of the enrolled conversation, including
     // unresolved submits. BEGIN IMMEDIATE serializes this with markSubmitting.
     if (!source) throw new Error("Restricted login and dispatch association unavailable");
+    if (ownerApproval(source.approval)) {
+      const spent = this.#db.prepare(`SELECT count(*) AS n FROM managed_turns t JOIN managed_enrollments e
+        ON e.conversation=t.conversation WHERE e.approval IN (?,?) AND
+          (t.submission_id IS NOT NULL OR t.status IN ('submitting','accepted','uncertain','completed','failed'))`)
+        .get(ownerPilotApprovalId,ownerSuccessorApprovalId).n;
+      if (spent>=2) throw Object.assign(Error("Restricted shared budget exhausted"),{code:"dispatch_budget"});
+    }
     const { count } = this.#db.prepare(`
       SELECT count(*) AS count FROM (SELECT 1 FROM owned_sessions s
       JOIN managed_turns t ON t.session=s.id

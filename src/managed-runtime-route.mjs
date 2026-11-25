@@ -1,7 +1,7 @@
 // INTERNAL unmounted constructor. A genuine attachment is association/currentness
 // only; actual default worker policy/auth still refuses. No model/admin entry.
 import { createHash, randomUUID } from "node:crypto";
-import { ownerPilotApprovalId, ownerPilotCommand } from "./managed-owner-pilot-contract.mjs";
+import { closedOwnerPredecessor, ownerApproval, ownerPilotCommand } from "./managed-owner-pilot-contract.mjs";
 import { types } from "node:util";
 import { claimAtomicManagedComposition } from "./main.mjs";
 import { claimRuntimeManagedRoute } from "./runtime.mjs";
@@ -40,7 +40,7 @@ export function canAppendManagedRuntimeReservation(rows, record) {
     rows.length < 64 &&
     !rows.some((r) =>
       r.activationId === record.activationId ||
-      (r.scope.projectId === record.scope.projectId &&
+      (!closedOwnerPredecessor(r, record) && r.scope.projectId === record.scope.projectId &&
         (r.scope.channelId === record.scope.channelId ||
           (r.sourceAudience.chatType === record.sourceAudience.chatType &&
            r.sourceAudience.externalChatId === record.sourceAudience.externalChatId))) ||
@@ -171,7 +171,7 @@ export function createManagedRuntimeRoute(options) {
     binding = claim.binding;
   // Reserving a whole-chat route would take ordinary owner traffic with it.
   const ownerInputs = main?.ownerInputs;
-  if (binding.approvalId === ownerPilotApprovalId && !ownerInputs) fail("activation_unconfirmed");
+  if (ownerApproval(binding.approvalId) && !ownerInputs) fail("activation_unconfirmed");
   const fork = main?.fork ?? claimContextManagedRouteService(service);
   let host,
     barrier,
@@ -295,7 +295,7 @@ export function createManagedRuntimeRoute(options) {
         if (closed || broken) fail("activation_unconfirmed");
         barrier = host.fence(binding);
         record = Object.freeze({
-          activationId: randomUUID(),
+          activationId: ownerInputs?.successorActivationId ?? randomUUID(),
           ...Object.fromEntries(immutableFields.map((k) => [k, binding[k]])),
           state: "activating",
           code: "activation_pending",
@@ -528,7 +528,7 @@ export function createManagedRuntimeRoute(options) {
       await capacityBlock;
       return { status: "ignored" };
     }
-    const body = ownerInputs ? ownerInputs.nextBody(e.text) : e.text;
+    const body = ownerInputs ? ownerInputs.nextBody(e.text,e) : e.text;
     const valid =
       e.source === "feishu" &&
       e.messageType === "text" &&
