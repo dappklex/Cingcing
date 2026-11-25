@@ -545,7 +545,7 @@ test("parent completion permit rechecks auth cutoff after its own Owner callback
   }
 });
 
-async function restrictedFork(t, planType, dropReply) {
+async function restrictedFork(t, planType, dropReply, preloginProbe = false) {
   const { stat, mkdtemp, rm, readFile } = await import("node:fs/promises");
   const { createHash } = await import("node:crypto");
   const { tmpdir } = await import("node:os");
@@ -576,7 +576,7 @@ async function restrictedFork(t, planType, dropReply) {
   const scratch = await mkdtemp(join(tmpdir(), "cingcing-restricted-fixture-"));
   t.after(() => rm(scratch, { recursive: true, force: true }));
   const preload = new URL(
-    "./fixtures/restricted-worker-provider.mjs",
+    preloginProbe ? "./fixtures/restricted-prelogin-probe.mjs" : "./fixtures/restricted-worker-provider.mjs",
     import.meta.url,
   );
   const trace = join(scratch, "rpc.jsonl");
@@ -759,3 +759,95 @@ test("login intent rollback prevents the first login frame", async (t) => {
     db.close();
   }
 });
+
+test("original restricted fork with the real binary admits the login intent only after native prelogin receipts", async (t) => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const f = await restrictedFork(t, "pro", undefined, true);
+  if (!f) return;
+  await f.declare();
+  const enrollment = await f.enroll();
+  const dispatch = await f.dispatch(
+    enrollment.enrollmentId,
+    "offline-probe",
+    "synthetic",
+  );
+  assert.equal((await terminal(f, dispatch.dispatchId)).state, "blocked");
+  const trace = await f.rpcTrace();
+  assert.deepEqual(
+    trace.map((row) => row.method),
+    [
+      "initialize",
+      "initialized",
+      "config/read",
+      "configRequirements/read",
+      "withheld-login",
+    ],
+  );
+  assert.equal(f.challenges.length, 0);
+  const db = new DatabaseSync(join(f.base, "source.sqlite"), {
+    readOnly: true,
+  });
+  try {
+    assert.equal(
+      db
+        .prepare(
+          "SELECT count(*) n FROM managed_restricted_logins WHERE enrollment=? AND launch IS NOT NULL",
+        )
+        .get(enrollment.enrollmentId).n,
+      1,
+    );
+    assert.equal(db.prepare("SELECT count(*) n FROM managed_turns").get().n, 0);
+  } finally {
+    db.close();
+  }
+});
+
+for (const fault of [
+  "invalid-timestamp",
+  "extra-envelope",
+  "active-remote",
+  "timestamped-response",
+  "foreign-environment",
+  "foreign-base",
+  "attributed-base",
+]) {
+  test(
+    "restricted prelogin refuses " + fault + " before any login intent",
+    async (t) => {
+      const { DatabaseSync } = await import("node:sqlite");
+      const f = await restrictedFork(t, "pro", fault, true);
+      if (!f) return;
+      await f.declare();
+      const e = await f.enroll();
+      const d = await f.dispatch(
+        e.enrollmentId,
+        "offline-negative",
+        "synthetic",
+      );
+      assert.equal((await terminal(f, d.dispatchId)).state, "blocked");
+      const rpc = await f.rpcTrace();
+      assert.ok(rpc.some((r) => r.method === "initialize"));
+      assert.equal(rpc.filter((r) => r.method === "fault-injected").length, 1);
+      assert.equal(
+        rpc.some((r) => r.method === "withheld-login"),
+        false,
+      );
+      const db = new DatabaseSync(join(f.base, "source.sqlite"), {
+        readOnly: true,
+      });
+      try {
+        assert.equal(
+          db.prepare("SELECT count(*) n FROM managed_restricted_logins").get()
+            .n,
+          0,
+        );
+        assert.equal(
+          db.prepare("SELECT count(*) n FROM managed_turns").get().n,
+          0,
+        );
+      } finally {
+        db.close();
+      }
+    },
+  );
+}

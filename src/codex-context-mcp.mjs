@@ -1,4 +1,5 @@
 // Internal trusted-controller boundary. No model-facing descriptor or token API.
+import { CODEX_RESTRICTED_170_LAUNCH } from "./codex-restricted-app-server-profile.mjs";
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import { contextToolDefinitions } from "./context-tools.mjs";
@@ -43,7 +44,7 @@ function validArgs(name, args) {
     );
   });
 }
-export function contextMcpGuard(descriptor, cwd) {
+export function contextMcpGuard(descriptor, cwd, restricted) {
   if (
     !object(descriptor) ||
     Object.keys(descriptor).sort().join(",") !== "endpoint,token" ||
@@ -90,6 +91,8 @@ export function contextMcpGuard(descriptor, cwd) {
         "tool_timeout_sec",
         "disabled_tools",
       ];
+      if (restricted === CODEX_RESTRICTED_170_LAUNCH && server.environment_id === "local")
+        allowed.push("environment_id");
       if (
         Object.keys(server).some((k) => !allowed.includes(k)) ||
         server.enabled === false ||

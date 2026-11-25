@@ -163,8 +163,18 @@ function checkPolicy(
     "chatgpt_base_url",
     "openai_base_url",
     "model_catalog_json",
-  ])
-    if (c.config[k] != null) throw fail();
+  ]) {
+    if (c.config[k] == null) continue;
+    // The fixed server materializes its built-in URL without a config layer.
+    if (
+      k === "chatgpt_base_url" &&
+      restricted === CODEX_RESTRICTED_170_LAUNCH &&
+      c.config[k] === "https://chatgpt.com/backend-api/" &&
+      !Object.hasOwn(c.origins, k)
+    )
+      continue;
+    throw fail();
+  }
   if (
     c.config.model_providers != null &&
     (!record(c.config.model_providers) ||
@@ -565,6 +575,7 @@ function createInteractiveEngine({
     argv: restricted?.argv ?? (ephemeral170 ? ARGV170 : ARGV),
     ...(restricted ? { assertVersion: assertCodexRestricted170Version } : {}),
     ephemeral170,
+    restricted,
     reserveLogin,
     // This exclusion is private to the worker. Never put it in provider RPC parameters.
     assertNewThread(threadId) {
@@ -871,5 +882,10 @@ export function codexInteractiveStartup(cap) {
   if (!s) throw fail();
   s.guard();
   s.assertExecutableVerified();
-  return { argv: s.argv, guard: s.guard, reserveLogin: s.reserveLogin };
+  return {
+    argv: s.argv,
+    guard: s.guard,
+    reserveLogin: s.reserveLogin,
+    ...(s.restricted ? { restricted: s.restricted } : {}),
+  };
 }
