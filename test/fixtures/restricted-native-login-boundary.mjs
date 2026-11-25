@@ -1,0 +1,187 @@
+// Test preload used only by the isolated Context fork. The measured process
+// handles startup and policy reads. Login, account and model RPCs stay local.
+import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { appendFileSync, existsSync, readFileSync, watch } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { PassThrough, Transform } from "node:stream";
+import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../../src/codex-restricted-app-server-profile.mjs";
+import { fakeRestrictedStdio } from "../helpers/restricted-auth-stdio.mjs";
+
+const params = new URL(import.meta.url).searchParams;
+const trace = params.get("trace");
+// A test can suppress only this read of the original operation link. All
+// charge, submit, terminal and delivery transactions still use real SQLite.
+const originalPrepare = DatabaseSync.prototype.prepare;
+DatabaseSync.prototype.prepare = function (sql, ...args) {
+  const missing = trace + ".missing-operation-read";
+  if (
+    /^\s*SELECT\b/i.test(sql) &&
+    /\bFROM\s+managed_owner_successor_operations\b/i.test(sql) &&
+    existsSync(missing)
+  ) {
+    appendFileSync(missing + ".observed", "read failed\n");
+    throw Error("Synthetic operation-link read failure");
+  }
+  return Reflect.apply(originalPrepare, this, [sql, ...args]);
+};
+const spawn = childProcess.spawn;
+const policy =
+  '(version 1)(allow default)(deny network*)(deny file-read* (subpath "/Users/shuli/.codex"))';
+childProcess.spawn = (path, argv, options) => {
+  assert.equal(path, launch.executableIdentity.realpath);
+  const probe = argv.length === 1;
+  assert.deepEqual(argv, probe ? launch.probeArgv : launch.argv);
+  const child = spawn(
+    "/usr/bin/sandbox-exec",
+    ["-p", policy, path, ...argv],
+    options,
+  );
+  if (probe) return child;
+
+  const home = options.env.CODEX_HOME;
+  assert.equal(options.env.HOME, home);
+  assert.equal(options.cwd, join(home, "cwd"));
+  const config = readFileSync(join(home, "config.toml"), "utf8");
+  const endpoint = JSON.parse(/^url = (.+)$/m.exec(config)[1]);
+  assert.match(endpoint, /^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
+  let fake;
+  function afterMarker(suffix, next) {
+    const marker = trace + suffix;
+    let finished = false;
+    const watcher = watch(dirname(marker), verify);
+    child.once("close", () => watcher.close());
+    function verify() {
+      if (finished || !existsSync(marker)) return;
+      finished = true;
+      watcher.close();
+      next();
+    }
+    verify();
+  }
+  const startStandIn = () =>
+    fakeRestrictedStdio(false, options, [], endpoint, (complete) => {
+      if (params.get("lose") !== "account/login/start")
+        afterMarker(".verified", complete);
+    });
+  const native = child.stdout;
+  const combined = new PassThrough();
+  // One injected malformed initialization reply gives the predecessor the
+  // retained pre-login failure shape without writing a device request. Its
+  // existing trace prevents reinjecting the fault into the successor process.
+  if (params.get("dropReply") === "initialize" && !existsSync(trace)) {
+    let pending = "";
+    native
+      .pipe(
+        new Transform({
+          transform(chunk, _encoding, done) {
+            pending += chunk;
+            let newline;
+            while ((newline = pending.indexOf("\n")) >= 0) {
+              const frame = JSON.parse(pending.slice(0, newline));
+              pending = pending.slice(newline + 1);
+              if (Object.hasOwn(frame, "result"))
+                frame.fixturePreloginFault = true;
+              this.push(JSON.stringify(frame) + "\n");
+            }
+            done();
+          },
+        }),
+      )
+      .pipe(combined);
+  } else {
+    native.pipe(combined);
+  }
+  child.stdout = combined;
+  const write = child.stdin.write.bind(child.stdin);
+  // Query the same fixture database immediately before returning a synthetic
+  // provider response. These reads cannot create either external permission.
+  const sql = new DatabaseSync(params.get("ledger"), { readOnly: true });
+  let loginSeen = false;
+  let turnWrites = 0;
+  child.stdin.write = (data, ...args) => {
+    const { method } = JSON.parse(data);
+    const nativeMethod = [
+      "initialize",
+      "initialized",
+      "config/read",
+      "configRequirements/read",
+    ].includes(method);
+    const entry = {
+      method,
+      home,
+      pid: child.pid,
+      port: nativeMethod ? "native" : "stand-in",
+    };
+    if (nativeMethod) {
+      appendFileSync(trace, JSON.stringify(entry) + "\n");
+      return write(data, ...args);
+    }
+    if (!loginSeen) {
+      assert.equal(method, "account/login/start");
+      const charged = sql
+        .prepare(
+          `
+        SELECT b.enrollment, b.launch FROM managed_restricted_logins b
+        JOIN managed_processes p ON p.launch=b.launch
+        WHERE p.pid=? AND p.role='app-server' AND p.exit_receipt IS NULL`,
+        )
+        .all(child.pid);
+      assert.equal(charged.length, 1);
+      entry.loginEnrollment = charged[0].enrollment;
+      loginSeen = true;
+      fake = startStandIn();
+      fake.stdout.pipe(combined, { end: false });
+    }
+    assert.ok(
+      [
+        "account/login/start",
+        "account/read",
+        "mcpServerStatus/list",
+        "thread/start",
+        "turn/start",
+      ].includes(method),
+    );
+    if (method === "turn/start") {
+      turnWrites++;
+      const charged = sql
+        .prepare(
+          `
+        SELECT d.id AS dispatch, d.source_key AS source, t.submission_id AS submission
+        FROM managed_processes p JOIN managed_dispatches d ON d.launch=p.launch
+        JOIN managed_turns t ON t.task=d.task AND t.message=d.message AND t.session=d.session
+        WHERE p.pid=? AND p.role='app-server' AND p.exit_receipt IS NULL
+          AND t.status='submitting' AND t.submission_id IS NOT NULL`,
+        )
+        .all(child.pid);
+      assert.equal(charged.length, 1);
+      Object.assign(entry, charged[0]);
+    }
+    appendFileSync(trace, JSON.stringify(entry) + "\n");
+    if (
+      method === "turn/start" &&
+      turnWrites === 2 &&
+      params.has("holdSecondSubmit")
+    ) {
+      afterMarker(".return-second", () => fake.stdin.write(data, ...args));
+      return true;
+    }
+    if (params.get("lose") === method) {
+      // The stand-in receives the already charged request but its answer is lost.
+      fake.stdout.unpipe(combined);
+      const written = fake.stdin.write(data, ...args);
+      child.kill("SIGTERM");
+      return written;
+    }
+    return fake.stdin.write(data, ...args);
+  };
+  child.once("close", () => {
+    sql.close();
+    fake?.stdin.end();
+    fake?.stdout.unpipe(combined);
+  });
+  return child;
+};
+syncBuiltinESMExports();
