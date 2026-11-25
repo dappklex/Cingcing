@@ -1,6 +1,7 @@
 // prepare is read-only toward the installed plugin, original Core, and Orca.
 // seal is an explicit operator operation AFTER the old plugin has been unloaded.
 import assert from "node:assert/strict";
+import { verifyRestrictedArtifact } from "./release/verify-restricted-artifact.mjs";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
@@ -44,10 +45,6 @@ const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const base = "f1b361dfbd96d2d0d40990621e3be6cc9c98fd5a";
 const liveListDigest =
   "aeaf7248b087f6225f5115458e37fcdae547b00fdf76babe9a6a112a819759ab";
-const binDigest =
-  "a24817bd593f64eafcbb6ceadd13df8b7837a9b0b497850d44f94ba052e62527";
-const bin =
-  "/private/tmp/cingcing-f5f5a102-native-check.PUp745nT/volume/v5-artifacts/debug/codex-app-server";
 const cleanEnv = {
   PATH: "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
   LANG: "en_US.UTF-8",
@@ -60,6 +57,7 @@ need(
       "prepare",
       "seal",
       "verify",
+      "verify-packages",
       "record-candidate",
       "seal-rollback",
       "reconcile",
@@ -182,6 +180,19 @@ function pilotProject(state) {
     ),
   };
 }
+function verifyLivePackage(releaseParent, oldRoot) {
+  const list = readFileSync(
+    join(releaseParent, "egress-admission-hf926r1j/candidate.sha256"),
+  );
+  need(sha(list) === liveListDigest, "Unreviewed production artifact list");
+  for (const row of list.toString().trim().split("\n")) {
+    const [hash, name] = row.trim().split(/\s+/);
+    need(
+      sha(readFileSync(join(oldRoot, name))) === hash,
+      "Production package drift: " + name,
+    );
+  }
+}
 if (action === "prepare") {
   need(!flags.length && absent(stage), "Choose a new release directory");
   execFileSync("git", ["diff", "--quiet", "HEAD"], { cwd: root });
@@ -199,17 +210,7 @@ if (action === "prepare") {
     dirname(stage) === releaseParent,
     "Stage under the existing unwatched release archive",
   );
-  const list = readFileSync(
-    join(releaseParent, "egress-admission-hf926r1j/candidate.sha256"),
-  );
-  need(sha(list) === liveListDigest, "Unreviewed production artifact list");
-  for (const row of list.toString().trim().split("\n")) {
-    const [hash, name] = row.trim().split(/\s+/);
-    need(
-      sha(readFileSync(join(oldRoot, name))) === hash,
-      "Production package drift: " + name,
-    );
-  }
+  verifyLivePackage(releaseParent, oldRoot);
   const stateDir = realpathSync(join(homedir(), ".local/share/cingcing"));
   const hostProfile = realpathSync(
     join(homedir(), "Library/Application Support/orca"),
@@ -370,10 +371,87 @@ if (action === "prepare") {
       oldContext: site.oldContext,
     }),
   );
-} else if (action === "verify") {
+} else if (action === "verify" || action === "verify-packages") {
   need(!flags.length, "Unexpected flags");
-  verifyManifests(JSON.parse(readFileSync(specFile)));
+  const spec = JSON.parse(readFileSync(specFile));
+  need(spec.stage === stage, "Wrong release root");
+  verifyManifests(spec);
   console.log("Both staged packages match the release manifest");
+  if (action === "verify") {
+    assertHost(spec);
+    const host = hostQuery(spec, ["status"]);
+    need(
+      host.app.pid === spec.hostPid &&
+        host.runtime.runtimeId === spec.runtimeId,
+      "STOP BLOCKED: host binding changed",
+    );
+    const plugin = hostQuery(spec, ["plugin", "list"]).plugins.filter(
+      (p) => p.pluginKey === "local.cingcing",
+    );
+    need(
+      plugin.length === 1 &&
+        plugin[0].isDev &&
+        plugin[0].status === "running" &&
+        !plugin[0].needsReconsent,
+      "STOP BLOCKED: original plugin not running",
+    );
+    need(
+      identity(spec.oldRoot, true) === spec.oldRootId &&
+        identity(spec.stateDir, true) === spec.stateDirId,
+      "STOP BLOCKED: original directories changed",
+    );
+    verifyLivePackage(dirname(stage), spec.oldRoot);
+    const worker = originalProcess(spec.oldWorker),
+      child = originalProcess(spec.oldContext);
+    need(
+      Number(readFileSync(join(spec.stateDir, "worker.lock"), "utf8")) ===
+        spec.oldWorker &&
+        Number(worker.split(/\s+/)[0]) === spec.hostPid &&
+        worker.endsWith(" " + loader) &&
+        Number(child.split(/\s+/)[0]) === spec.oldWorker &&
+        child.endsWith(" " + join(spec.oldRoot, "context-worker.mjs")),
+      "STOP BLOCKED: original writer changed",
+    );
+    const sql = join(spec.stateDir, "conversations.sqlite");
+    for (const path of [sql, sql + ".owner.sqlite"])
+      assert.deepEqual(
+        writableHolders(path),
+        [spec.oldContext],
+        "STOP BLOCKED: unexpected SQLite writer",
+      );
+    need(
+      identity(sql) === spec.sqliteId &&
+        ["-wal", "-shm", "-journal"].every((ext) => absent(sql + ext)) &&
+        sqliteFacts(sql) === 5,
+      "STOP BLOCKED: original v5 ledger unavailable",
+    );
+    const state = JSON.parse(readFileSync(join(spec.stateDir, "state.json")));
+    need(
+      pilotProject(state).scopeDigest === spec.scopeDigest &&
+        state.contextService?.projectIds?.includes(spec.projectId) &&
+        absent(join(spec.stateDir, "credential-intents.json")),
+      "STOP BLOCKED: project or namespace changed",
+    );
+    auditBalances(spec.hostProfile);
+    const active = state.projects.filter((p) => p.status === "active");
+    console.log(
+      JSON.stringify({
+        hostPid: spec.hostPid,
+        mainPid: spec.oldWorker,
+        contextPid: spec.oldContext,
+        active: active.length,
+        connected: active.filter((p) => p.connectionStatus === "connected")
+          .length,
+        targetTransport: active.find((p) => p.id === spec.projectId)
+          ?.connectionStatus,
+        schema: 5,
+      }),
+    );
+    verifyRestrictedArtifact();
+    console.log(
+      "Read-only pre-stop checks passed; a current operator decision is still required",
+    );
+  }
 } else if (action === "seal") {
   need(
     flags.join(" ") ===
@@ -387,15 +465,7 @@ if (action === "prepare") {
   const cutoverLock = writerExclusion(spec.stateDir);
   try {
     const currentAudit = auditBalances(spec.hostProfile);
-    need(
-      realpathSync(bin) === bin && sha(readFileSync(bin)) === binDigest,
-      "Reviewed restricted v5 executable unavailable",
-    );
-    execFileSync("/usr/bin/python3", [
-      "-c",
-      "import os,sys;sys.exit(0 if os.statvfs(sys.argv[1]).f_flag & os.ST_RDONLY else 1)",
-      bin,
-    ]);
+    verifyRestrictedArtifact();
     need(
       absent(join(spec.stateDir, "credential-intents.json")),
       "Unexpected pre-journal state; reconcile before proceeding",
