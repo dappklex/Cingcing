@@ -95,6 +95,7 @@ async function setup(
     retainedFailureFixture = false,
     preflightOnly = false,
     restrictedFixture = false,
+    nativeLoginBoundary = false,
     exitBeforeLogin = false,
     ownerTerminalState = { connected: true },
     onOwnerStopReceipt,
@@ -189,7 +190,7 @@ async function setup(
   }
   const originalFork = childProcess.fork;
   const physicalClose = deferred();
-  const live = await f.start({
+  const hostOverrides = {
     ...(restrictedFixture ? { orca: {
       async workspaces() { return []; },
       async terminals(p) {
@@ -210,8 +211,9 @@ async function setup(
         "fork",
         (entry, argv, options) => {
           if (restrictedFixture) {
-            const preload = new URL("./fixtures/restricted-worker-provider.mjs", import.meta.url);
+            const preload = new URL(nativeLoginBoundary ? "./fixtures/restricted-native-login-boundary.mjs" : "./fixtures/restricted-worker-provider.mjs", import.meta.url);
             preload.searchParams.set("trace", restrictedTrace);
+            if (nativeLoginBoundary) preload.searchParams.set("ledger", args.databasePath);
             if (exitBeforeLogin) preload.searchParams.set("dropReply", "initialize");
             if (restrictedFixture === "lost") preload.searchParams.set("dropReply", "turn/start");
             options = { ...options, execArgv: [...options.execArgv, "--import", preload.href] };
@@ -301,7 +303,8 @@ async function setup(
         syncBuiltinESMExports();
       }
     },
-  }).ready;
+  };
+  const live = await f.start(hostOverrides).ready;
   await live.recovery;
   assert.equal(live.store.snapshot().projects[0].connectionStatus, "connected");
   await f.handlers.get("context-service")({
@@ -482,7 +485,7 @@ async function setup(
     closeCurrent() { return f.handle.close(); },
     async restart() {
       wsAcks.clear();
-      const restarted = await f.start().ready;
+      const restarted = await f.start(nativeLoginBoundary ? hostOverrides : undefined).ready;
       await restarted.recovery;
       assert.equal(
         restarted.store.snapshot().projects[0].connectionStatus,
@@ -1221,10 +1224,10 @@ for (const mode of ["completed", "lost", "held"])
   test("owner approval binds once across restart with " + mode + " receipts",
     (t) => checkOriginalOwnerLedger(t, mode));
 
-async function checkIndependentOwnerThread(t, scenario) {
+async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = false } = {}) {
   const ownerTerminalState = { connected: false };
   const stopReceipt = deferred();
-  const f = await setup(t, { preflightOnly: true, restrictedFixture: "observed", ownerTerminalState,
+  const f = await setup(t, { preflightOnly: true, restrictedFixture: "observed", ownerTerminalState, nativeLoginBoundary,
     exitBeforeLogin: scenario.startsWith("prelogin-"),
     onOwnerStopReceipt: scenario === "fresh" ? stopReceipt.resolve : undefined });
   const { publish, project, privateChatId, decisions } = ownerDecisionFixture(f);
@@ -1502,7 +1505,36 @@ async function checkIndependentOwnerThread(t, scenario) {
   assert.equal(f.sql.prepare("SELECT count(*) n FROM owned_sessions WHERE state='released' AND stop_receipt IS NOT NULL").get().n, 1);
   assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_workspace_reservations").get().n, 0);
   await assert.rejects(fsPromises.stat(rpc[0].home), { code: "ENOENT" });
+  if (nativeLoginBoundary) assertNativeBoundaryTrace(rpc, f.sql, ["observed-T1", "observed-T2"]);
 }
+function assertNativeBoundaryTrace(rpc, sql, sources) {
+  assert.deepEqual(rpc.filter(r => r.port === "native").map(r => r.method),
+    ["initialize", "initialized", "config/read", "configRequirements/read", "config/read", "configRequirements/read", "config/read"]);
+  const fixture = rpc.filter(r => r.port === "stand-in");
+  assert.deepEqual(fixture.filter(r => r.method.startsWith("account/")).map(r => r.method),
+    ["account/login/start", "account/read"]);
+  assert.equal(fixture.filter(r => r.method === "thread/start").length, 1);
+  const writes = fixture.filter(r => r.method === "turn/start");
+  assert.deepEqual(writes.map(r => r.source), sources);
+  const committed = sql.prepare(`
+    SELECT d.id AS dispatch, t.submission_id AS submission, t.provider_turn AS providerTurn,
+           ar.receipt AS accepted, tr.receipt AS terminal, o.id AS outbox, y.external_message_id AS external
+    FROM managed_dispatches d JOIN managed_turns t ON t.session=d.session AND t.task=d.task AND t.message=d.message
+    JOIN managed_receipts ar ON ar.turn_id=t.id AND ar.receipt=t.accept_receipt AND ar.session=t.session
+    JOIN managed_receipts tr ON tr.turn_id=t.id AND tr.receipt=t.terminal_receipt AND tr.session=t.session
+    JOIN managed_outbox o ON o.turn_id=t.id JOIN managed_deliveries y ON y.dispatch=d.id AND y.outbox_id=o.id
+    WHERE t.status='completed' AND y.state='sent' ORDER BY o.seq`).all();
+  assert.deepEqual(writes.map(r => [r.dispatch, r.submission]), committed.map(r => [r.dispatch, r.submission]));
+  for (const key of ["accepted", "terminal", "providerTurn", "outbox", "external"])
+    assert.equal(new Set(committed.map(r => r[key])).size, 2);
+  assert.equal(sql.prepare("SELECT count(*) n FROM managed_restricted_logins").get().n, 1);
+  assert.equal(sql.prepare("SELECT count(*) n FROM managed_turns WHERE submission_id IS NOT NULL").get().n, 2);
+  assert.equal(new Set(rpc.map(r => r.pid)).size, 1);
+}
+test("native v5 prelogin and the device-login stand-in complete two original owner receipts", t =>
+  checkIndependentOwnerThread(t, "fresh", { nativeLoginBoundary: true }));
+test("a settled native prelogin failure keeps its original ledger and cannot reopen the consumed marker", t =>
+  checkIndependentOwnerThread(t, "prelogin-unload", { nativeLoginBoundary: true }));
 for (const scenario of ["fresh", "collision", "native-aba", "prelogin-stop", "prelogin-unload"])
   test("owner panel observes the original native thread with disconnected PTY: " + scenario,
     (t) => checkIndependentOwnerThread(t, scenario));
