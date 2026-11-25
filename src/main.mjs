@@ -1,15 +1,18 @@
+import { createFeishuEgressDiagnostic } from "./feishu-egress-diagnostics.mjs";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { mkdir, open, readFile, unlink } from "node:fs/promises";
+import { mkdir, open, readFile, realpath, unlink } from "node:fs/promises";
 import { Store, createProject, communicationPolicy, decisionCard } from "./core.mjs";
 import { Runtime } from "./runtime.mjs";
 import { OrcaAdapter } from "./orca.mjs";
 import { FeishuConnection, registerProjectBot } from "./feishu.mjs";
 import { createBridge } from "./server.mjs";
 import { Lifecycle } from "./lifecycle.mjs";
-import { NativeSessionAdapter } from "./native.mjs";
+import { observeOwnerCodexAccount } from "./owner-codex-account-observer.mjs";
+import { CODEX_RESTRICTED_170_LAUNCH as restrictedLaunch } from "./codex-restricted-app-server-profile.mjs";
+import { NativeSessionAdapter, sameSessionAnchor } from "./native.mjs";
 import { panelSnapshot } from "./panel-snapshot.mjs";
 import {
   startContextProcess,
@@ -29,12 +32,13 @@ import {
 } from "./managed-authority-relay.mjs";
 import {
   claimManagedInteractiveAuthSource,
+  snapshotManagedInteractiveStartupInputs,
   createManagedInteractiveAuthSource,
 } from "./managed-interactive-auth-source.mjs";
-import { ownerPilotApprovalId } from "./managed-owner-pilot-contract.mjs";
+import { ownerPilotApprovalId, ownerPilotInput } from "./managed-owner-pilot-contract.mjs";
 import { inspectOwnerPilotProject, resolveOwnerPilotApproval } from "./managed-owner-pilot-preflight.mjs";
 import { createManagedPilotAuthority } from "./managed-pilot-authority.mjs";
-import { pilotShape, copyPilotData, isManagedCodexRestricted170Registry } from "./managed-pilot-profile.mjs";
+import { pilotShape, copyPilotData, isManagedCodexRestricted170Registry, createManagedCodexRestricted170PilotProfiles } from "./managed-pilot-profile.mjs";
 import {
   createManagedRuntimeRoute,
   managedRuntimeSourceDigest,
@@ -138,6 +142,7 @@ const managedFixtureExecutable = fileURLToPath(
 );
 const managedFixtureDigest =
   "38e07286112eef27efbd4880200ab34ef139f10eecaf78ef11438e0c9abdf91f";
+const mainSessionProof = Runtime.prototype.sessionProof;
 const mainStoreSnapshot = Store.prototype.snapshot,
   mainStoreTransact = Store.prototype.transact,
   mainStoreLoad = Store.prototype.load,
@@ -180,6 +185,13 @@ export function startAtomicManagedFixturePilot(input) {
   const record = atomicManagedRuntimes.get(input.runtime);
   if (!record) throw managedCompositionError();
   return record.startFixturePilot(input.store, input.service, input.pilot);
+}
+// Private continuation for the already declared original restricted source.
+export function startAtomicOwnerPilotInputs(input) {
+  if (!pilotShape(input, ["runtime", "store", "service", "pilot"])) throw managedCompositionError();
+  const original = atomicManagedRuntimes.get(input.runtime);
+  if (!original) throw managedCompositionError();
+  return original.startOwnerInputs(input.store, input.service, input.pilot);
 }
 let active;
 export default async function activate(orca) {
@@ -625,13 +637,20 @@ async function composePlugin(host, options, atomic) {
     handle("snapshot", () => {
       const state = runtime.healthSnapshot(store.snapshot());
       const snapshot = panelSnapshot({ ...state, worker: workerHealth(state, startup) });
-      return atomic ? { ...snapshot, ownerPilotInspection: true } : snapshot;
+      return atomic ? { ...snapshot, ownerPilotInspection: true,
+        ...(atomic.ownerPilotConfigured ? { ownerPilotStartAvailable: true } : {}) } : snapshot;
     });
     if (atomic) handle("inspect-owner-pilot", (selection) =>
       inspectOwnerPilotProject({
         runtime, store, service: runtime.contextJournal?.service, selection,
       }),
     );
+    if (atomic) {
+      if (atomic.ownerPilotConfigured) handle("start-owner-pilot", (input) =>
+        atomic.startObservedOwnerPilot(input, runtime.contextJournal?.service));
+      handle("owner-pilot-input", (input) => atomic.ownerInputControl(input, false));
+      handle("end-owner-pilot-input", (input) => atomic.ownerInputControl(input, true));
+    }
     // Operator-only observations: no runtime mutation, send, receipt or retry.
     const outboundPages = new Map();
     handle("inspect-outbound", async (input) => {
@@ -1207,7 +1226,7 @@ export function createAtomicPlugin(host, config, options = {}) {
     ) ||
     Reflect.ownKeys(config).some(
       (k) =>
-        ![...required, "projectBaseDirectory"].includes(k) ||
+        ![...required, "projectBaseDirectory", "ownerPilotStartupInputs"].includes(k) ||
         !Object.hasOwn(Object.getOwnPropertyDescriptor(config, k), "value"),
     ) ||
     (config.projectBaseDirectory !== undefined &&
@@ -1230,6 +1249,9 @@ export function createAtomicPlugin(host, config, options = {}) {
       ]),
     ),
   );
+  // Only the trusted local composition supplies these deployment inputs.
+  const ownerStartup = config.ownerPilotStartupInputs === undefined ? undefined :
+    snapshotManagedInteractiveStartupInputs(config.ownerPilotStartupInputs, restrictedLaunch);
   const gate = createPluginWriteGate(),
     registry = createPluginWsRegistry(),
     jobs = new Set(),
@@ -1241,6 +1263,7 @@ export function createAtomicPlugin(host, config, options = {}) {
     boundaryJobs = new Set(),
     unknownRuntimeSources = new Set(),
     managedServiceFacades = new WeakMap(),
+    observedOwnerSources = new WeakMap(),
     outboundGroups = new WeakMap(),
     outboundDispatches = new WeakMap(),
     outboundRequests = new AsyncLocalStorage(),
@@ -1351,6 +1374,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       !project || !decision || reserved() ||
       state.managedRuntimeRoutes?.activations.some(
         (activation) =>
+          activation.approvalId !== ownerPilotApprovalId &&
           activation.scope.projectId === selection.projectId &&
           activation.sourceAudience.externalChatId === selection.chatId,
       ) ||
@@ -1823,6 +1847,7 @@ export function createAtomicPlugin(host, config, options = {}) {
         )
           throw managedOutboundSourceError();
         gate.assertAdmission();
+        managedAssembly?.pilot?.assertNativeEpoch?.();
         assertStore();
         original.assertLocallyCurrent(group.outboundConnection);
         rest.assertLocallyCurrent();
@@ -1958,8 +1983,15 @@ export function createAtomicPlugin(host, config, options = {}) {
                   ]);
                 },
               };
+              // The generated SDK can await a token between its method entry
+              // and the message HTTP POST. Reuse the ordinary text guard there.
+              const attempt = createFeishuEgressDiagnostic(uuid, () => {
+                if (managedAssembly?.pilot?.ending) return false;
+                assertDispatchCurrent(target);
+                return true;
+              });
               return run(
-                () => outboundRequests.run(active, () => sendText(text, uuid)),
+                () => outboundRequests.run(active, () => attempt.run(() => sendText(text, uuid))),
                 { effect: true },
               );
             },
@@ -1983,9 +2015,16 @@ export function createAtomicPlugin(host, config, options = {}) {
       if (claiming) dispatch.claiming = false;
     }
   }
+  function clearOwnerChallenge(pilot) {
+    clearTimeout(pilot.challengeTimer);
+    pilot.challenge = undefined;
+    pilot.challengeTimer = undefined;
+  }
   function fenceManagedPilot(pilot) {
     if (!pilot || pilot.fenced) return;
     pilot.fenced = true;
+    pilot.releaseNativeBinding?.();
+    clearOwnerChallenge(pilot);
     pilot.active = false;
     if (pilot.declarationAttempted) pilot.authFork.revoke(pilot.source);
     else pilot.auth?.close();
@@ -2211,7 +2250,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       a === managedAssembly &&
       a.service === service &&
       service === currentManagedService &&
-      a.pilot?.active &&
+      a.pilot?.active && !a.pilot.ending &&
       !a.outboundClosing &&
       !service.closed &&
       !closed &&
@@ -2262,6 +2301,15 @@ export function createAtomicPlugin(host, config, options = {}) {
               // The sender owns its native result. Keep its original handle
               // until shutdown can join all work, including a late RPC ACK.
               entry.original = entry.sender.send();
+              if (a.pilot.ownerInputs) void apply(then, entry.original, [(result) => {
+                if (!current() || a.pilot.ending || result.status !== "sent") return;
+                clearOwnerChallenge(a.pilot);
+                a.pilot.sent = (a.pilot.sent ?? 0) + 1;
+                if (a.pilot.sent === 1) {
+                  a.pilot.round = 2;
+                  a.pilot.marker = randomUUID();
+                }
+              }, () => {}]);
             } catch {
               entry.done.reject(failure());
             } finally {
@@ -2277,6 +2325,18 @@ export function createAtomicPlugin(host, config, options = {}) {
       else entry.done.resolve();
     }
   }
+  function drainInstalledSenders(entries) {
+    return entries.flatMap((entry) => {
+      if (entry.sender) return [closeManagedSender(entry)];
+      if (entry.installing)
+        return [
+          entry.installing.then(() =>
+            entry.sender ? closeManagedSender(entry) : entry.done.promise,
+          ),
+        ];
+      return [];
+    });
+  }
   function stopManagedAssembly() {
     const a = managedAssembly;
     if (!a || a.stopping) return a?.stopping;
@@ -2286,16 +2346,7 @@ export function createAtomicPlugin(host, config, options = {}) {
     try {
       fenceManagedPilot(a.pilot);
       const deliveries = [...a.outboundDeliveries.values()];
-      const nativeStops = deliveries.flatMap((entry) => {
-        if (entry.sender) return [closeManagedSender(entry)];
-        if (entry.installing)
-          return [
-            entry.installing.then(() =>
-              entry.sender ? closeManagedSender(entry) : entry.done.promise,
-            ),
-          ];
-        return [];
-      });
+      const nativeStops = drainInstalledSenders(deliveries);
       // Join actual senders before closing the database they need for their
       // original receipts. Relay retirement then ends any readiness-only jobs.
       const stopRelay = () => a.relay?.close();
@@ -2317,27 +2368,63 @@ export function createAtomicPlugin(host, config, options = {}) {
     } catch (e) { done.reject(e); }
     return done.promise;
   }
-  function startManagedFixturePilot(store, facade, input) {
+  // Capture the actual published project WS slot and its installed REST sender.
+  // This is a readiness check. Each selected message still needs its own
+  // original Runtime callback proof and each send needs its own outbox attempt.
+  function capturePilotFeishuPath({ projectId, appId, chatId }) {
+    const unavailable = () => Object.assign(new Error("试运行项目的飞书私聊连接不可用。"),
+      { code: "pilot_feishu_unavailable" });
+    const connection = actualRuntime.connections.get(projectId);
+    const group = connectionGroups.get(connection);
+    if (!group?.assertIngressSlot || group.identity.projectId !== projectId ||
+        group.identity.appId !== appId || !group.lease) throw unavailable();
+    const lease = group.lease;
+    const { assertLocallyCurrent } = claimIsolatedFeishuRestSource({
+      connection: group.outboundRawConnection, use: group.outboundUse,
+      request: group.outboundUse.request, receiveId: chatId,
+    });
+    const check = () => {
+      const health = connection.getHealthSnapshot();
+      if (group.retired || group.lease !== lease || health.state !== "connected" || health.sdkState !== "connected")
+        throw unavailable();
+      group.assertIngressSlot();
+      assertRuntimeWsAttemptCurrent({ runtime: actualRuntime, attempt: group.attempt });
+      assertAuthorityTrackerProofCurrent({ tracker: authorityTracker, proof: group.proof, projectId });
+      assertTransportCredentialLeaseLocallyCurrent({ credentials, lease, owner, projectId });
+      assertLocallyCurrent();
+    };
+    check();
+    return check;
+  }
+  async function requireOwnerTerminal(projectId) {
+    if (!await ownerTerminalAvailable(projectId))
+      throw Object.assign(new Error("原负责人终端未连接或不可写，无法启动试运行。"), { code: "owner_terminal_unavailable" });
+  }
+  async function ownerTerminalAvailable(projectId) {
+    const project = () => apply(mainStoreSnapshot, rawStore, []).projects.find((p) => p.id === projectId);
+    try {
+      const before = project();
+      if (before?.status !== "active") return false;
+      const rows = await actualRuntime.orca.terminals(before);
+      const current = project();
+      const fields = ["terminalHandle", "worktreeId", "workspacePath", "harness", "ownerId", "appId", "bindingRevision"];
+      if (current?.status !== "active" || fields.some((k) => before[k] !== current[k])) return false;
+      return rows.some((t) => t.handle === before.terminalHandle && t.worktreeId === before.worktreeId &&
+        t.agentIdentity === before.harness && t.connected === true && t.writable === true && !t.orphaned);
+    } catch { return false; }
+  }
+  function startManagedPilot(store, facade, input, selectedOwner = false) {
     const service = managedServiceFacades.get(facade);
     if (store !== storeFacade || !service) throw managedCompositionError();
     const exact = () => assertManagedCurrent(service);
-    if (!pilotShape(input, [
-      "relay",
-      "attachment",
-      "startupInputs",
-      "accountPredicate",
-      "onChallenge",
-    ]))
+    const fields = selectedOwner ? ["relay", "attachment", "source"] :
+      ["relay", "attachment", "startupInputs", "accountPredicate", "onChallenge"];
+    if (!pilotShape(input, fields)) throw managedCompositionError();
+    const { relay, attachment, onChallenge, source: ownerSource } = input;
+    if (!selectedOwner && (typeof onChallenge !== "function" || types.isProxy(onChallenge)))
       throw managedCompositionError();
-    const { relay, attachment, onChallenge } = input;
-    if (typeof onChallenge !== "function" || types.isProxy(onChallenge))
-      throw managedCompositionError();
-    const startupInputs = copyPilotData(
-      input.startupInputs, "atomic_managed_unavailable",
-    );
-    const accountPredicate = copyPilotData(
-      input.accountPredicate, "atomic_managed_unavailable",
-    );
+    const startupInputs = !selectedOwner && copyPilotData(input.startupInputs, "atomic_managed_unavailable");
+    const accountPredicate = !selectedOwner && copyPilotData(input.accountPredicate, "atomic_managed_unavailable");
     const a = managedAssembly;
     if (
       !a || a.failed || a.service !== service || a.pilot || !a.attached ||
@@ -2350,58 +2437,206 @@ export function createAtomicPlugin(host, config, options = {}) {
     });
     exact();
     const executable = original.profile.executableIdentity;
-    if (
-      executable.realpath !== managedFixtureExecutable ||
-      executable.sha256 !== managedFixtureDigest ||
-      original.profile.modelId !== "fixture-model-fixed" ||
-      a.pilot
-    )
+    const binding = original.attachment.binding;
+    const authFork = claimContextInteractiveAuthService(service.raw);
+    if (selectedOwner) {
+      if (binding.approvalId !== ownerPilotApprovalId || (ownerStartup && !observedOwnerSources.has(ownerSource)))
+        throw managedCompositionError();
+      authFork.assertDeclared(ownerSource, original.attachment.attachmentId);
+    } else if (executable.realpath !== managedFixtureExecutable ||
+        executable.sha256 !== managedFixtureDigest || original.profile.modelId !== "fixture-model-fixed")
       throw managedCompositionError();
-    const settled = protectedPromise();
-    const pilot = { binding: original.attachment.binding, settled };
-    a.pilot = pilot;
-    const start = run(async () => {
-      try {
-        exact();
-        pilot.source = createManagedInteractiveAuthSource({
-          relay, attachment, service: service.raw, owner, domain: config.domain,
-          startupInputs, accountPredicate, onChallenge,
-        });
-        pilot.auth = claimManagedInteractiveAuthSource({
-          source: pilot.source, service: service.raw,
-        });
-        exact();
-        pilot.authFork = claimContextInteractiveAuthService(service.raw);
-        pilot.route = createManagedRuntimeRoute({
-          runtime: actualRuntime, relay, attachment, service: facade,
-        });
-        await pilot.route.reserve();
-        exact();
-        pilot.auth.assertCurrent();
-        exact();
-        pilot.declarationAttempted = true;
-        await pilot.authFork.declare(pilot.source);
-        exact();
-        pilot.auth.assertCurrent();
-        exact();
-        const outcome = await pilot.route.activate();
-        exact();
-        pilot.auth.assertCurrent();
-        exact();
-        if (outcome.state === "enabled") pilot.active = true;
-        else fenceManagedPilot(pilot);
-        return outcome;
-      } catch (error) {
-        fenceManagedPilot(pilot);
-        // Source creation can return after a reentrant synchronous fence.
-        pilot.auth?.close();
-        throw error;
-      }
+    const observed = selectedOwner && observedOwnerSources.get(ownerSource);
+    if (observed) observed.assertCurrent();
+    if (selectedOwner && !observed) return requireOwnerTerminal(binding.scope.projectId).then(() => {
+      exact();
+      authFork.assertDeclared(ownerSource, original.attachment.attachmentId);
+      return startRoute();
     });
-    void apply(then, start, [() => settled.resolve(), () => settled.resolve()]);
-    return start;
+    return startRoute();
+
+    function startRoute() {
+      if (a.pilot) throw managedCompositionError();
+      const settled = protectedPromise();
+      const pilot = { binding, settled };
+      if (selectedOwner) {
+        // Tokens exist only in this original Main. Persisted sources can deny
+        // replay after restart, but cannot reconstruct a token or dispatch.
+        pilot.authFork = authFork;
+        pilot.source = ownerSource;
+        pilot.declarationAttempted = true;
+        const selected = new WeakMap();
+        pilot.independentThread = !!observed;
+        pilot.releaseNativeBinding = observed?.release;
+        pilot.assertNativeEpoch = observed?.assertEpoch;
+        const assertApproved = () => {
+          observed?.assertCurrent();
+          const candidate = resolveOwnerPilotApproval({ runtime: actualRuntime, store, service: facade,
+            selection: { projectId: binding.scope.projectId } });
+          if (candidate.status !== "matched" || candidate.anchor?.ledgerFileId !==
+              claimContextAuthorityService(service.raw).ledgerFileId ||
+              candidate.bindingRevision !== binding.bindingRevision || candidate.chatId !== binding.sourceAudience.externalChatId)
+            throw managedCompositionError();
+        };
+        pilot.assertApproved = assertApproved;
+        pilot.round = 1;
+        pilot.ownerInputs = Object.freeze({
+          nextBody: (text) => pilot.active && !pilot.ending ? ownerPilotInput(text, pilot.marker) : null,
+          select(proof) {
+            assertApproved();
+            const original = claimRuntimeManagedOutboundSource({ runtime: actualRuntime, proof, binding });
+            if (!pilot.active || pilot.ending || !ownerPilotInput(original.event.text, pilot.marker))
+              throw managedCompositionError();
+            selected.set(proof, pilot.marker);
+            pilot.marker = undefined;
+          },
+          bodyFor: (proof, text) => ownerPilotInput(text, selected.get(proof)),
+        });
+      }
+      a.pilot = pilot;
+      const start = run(async () => {
+        try {
+          exact();
+          if (selectedOwner) {
+            const { projectId, channelId, agentId } = binding.scope;
+            pilot.assertApproved();
+            await facade.control("registerAgent", { projectId, agentId });
+            await facade.control("registerChannel", { projectId, channelId, mainAgentId: agentId, kind: "private" });
+            authFork.assertDeclared(ownerSource, original.attachment.attachmentId);
+          }
+          pilot.source = selectedOwner ? ownerSource : createManagedInteractiveAuthSource({
+            relay, attachment, service: service.raw, owner, domain: config.domain,
+            startupInputs, accountPredicate, onChallenge,
+          });
+          pilot.auth = claimManagedInteractiveAuthSource({
+            source: pilot.source, service: service.raw,
+          });
+          exact();
+          pilot.authFork = claimContextInteractiveAuthService(service.raw);
+          pilot.route = createManagedRuntimeRoute({
+            runtime: actualRuntime, relay, attachment, service: facade,
+          });
+          await pilot.route.reserve();
+          exact();
+          pilot.auth.assertCurrent();
+          exact();
+          pilot.declarationAttempted = true;
+          if (selectedOwner) authFork.assertDeclared(pilot.source, original.attachment.attachmentId);
+          else await pilot.authFork.declare(pilot.source);
+          exact();
+          pilot.auth.assertCurrent();
+          exact();
+          const outcome = await pilot.route.activate();
+          exact();
+          pilot.auth.assertCurrent();
+          exact();
+          if (outcome.state === "enabled") {
+            pilot.active = true;
+            if (selectedOwner) pilot.marker = randomUUID();
+          } else fenceManagedPilot(pilot);
+          return outcome;
+        } catch (error) {
+          fenceManagedPilot(pilot);
+          // Source creation can return after a reentrant synchronous fence.
+          pilot.auth?.close();
+          throw error;
+        }
+      });
+      void apply(then, start, [() => settled.resolve(), () => settled.resolve()]);
+      return start;
+    }
   }
-  function claimManaged(store, facade) {
+  let observingOwner;
+  async function startObservedOwnerPilot(input, facade) {
+    if (!ownerStartup || !pilotShape(input, ["projectId"])) throw managedCompositionError();
+    const { projectId } = input;
+    const service = managedServiceFacades.get(facade);
+    if (!service) throw managedCompositionError();
+    const context = { runtime: actualRuntime, store: storeFacade, service: facade };
+    const approved = () => resolveOwnerPilotApproval({ ...context, selection: { projectId } });
+    const candidate = approved();
+    if (candidate.status !== "matched" || candidate.anchor || managedAssembly) throw managedCompositionError();
+    const checkPilotPath = capturePilotFeishuPath(candidate);
+    const proof = authorityTracker.capture(projectId);
+    const project = authorityTracker.assertCurrent(proof);
+    const anchor = apply(mainSessionProof, actualRuntime, [project]);
+    if ((project.targetId && project.targetId !== "owner") || project.harness !== "codex" || project.nativeResetFences?.owner || anchor?.providerKey !== "session_id")
+      throw Object.assign(new Error("原负责人缺少可核对的 Codex 线程。"), { code: "owner_session_unavailable" });
+    // The project tracker fences target/owner ABA. A native session may also
+    // change on the same terminal without a binding revision.
+    let changed = false;
+    const inspectSession = () => {
+      const p = authorityTracker.assertCurrent(proof);
+      if (p.nativeResetFences?.owner || !sameSessionAnchor(apply(mainSessionProof, actualRuntime, [p]), anchor))
+        throw managedCompositionError();
+    };
+    const unsubscribe = apply(mainStoreSubscribe, rawStore, [() => {
+      try { inspectSession(); } catch { changed = true; }
+    }]);
+    const assertEpoch = () => { if (changed) throw managedCompositionError(); };
+    const assertBindingCurrent = () => {
+      assertEpoch();
+      checkPilotPath();
+      assertManagedCurrent(service);
+      assertAuthorityTrackerProofCurrent({ tracker: authorityTracker, proof, projectId });
+      inspectSession();
+      const current = approved();
+      if (current.status !== "matched" || current.chatId !== candidate.chatId ||
+          current.bindingRevision !== candidate.bindingRevision) throw managedCompositionError();
+    };
+    let source, retained = false;
+    const authFork = claimContextInteractiveAuthService(service.raw);
+    try {
+      assertBindingCurrent();
+      const witness = await observeOwnerCodexAccount({ assertBindingCurrent,
+        threadId: anchor.providerId, workspacePath: anchor.workspacePath });
+      assertBindingCurrent();
+      const approvalId = candidate.approvalId;
+      const profile = {
+        profileId: "owner-current-subscription", revision: 1, provider: "codex",
+        providerVersion: restrictedLaunch.providerVersion, executableIdentity: restrictedLaunch.executableIdentity,
+        modelId: restrictedLaunch.modelId, contractVersion: "owner-readonly-v1",
+        contract: "Read only the current authorized conversation.", accountRef: "owner-current-subscription",
+        authMethodId: restrictedLaunch.authMethodId, costApprovalId: approvalId,
+      };
+      const record = {
+        approvalId, approvalRevision: candidate.approvalRevision, decisionRef: approvalId, status: "approved",
+        scope: { projectId, channelId: candidate.channelId, agentId: "owner" },
+        sourceAudience: { externalChatId: candidate.chatId, chatType: "p2p" }, actorId: candidate.ownerId,
+        endpoint: { endpointId: candidate.appId, appId: candidate.appId, brand: "feishu", ownerId: candidate.ownerId },
+        targetId: "owner", bindingRevision: candidate.bindingRevision, workspaceRealpath: await realpath(anchor.workspacePath),
+        profileId: profile.profileId, profileRevision: profile.revision, contractVersion: profile.contractVersion,
+        costApprovalId: profile.costApprovalId, maximumExplicitSubmissions: 2,
+      };
+      const attached = await claimManaged(storeFacade, facade, assertBindingCurrent).attachAuthority({
+        profiles: createManagedCodexRestricted170PilotProfiles({ records: [profile] }),
+        approvalId, approvedRecords: [record], authorizationVersion: 1,
+      });
+      assertBindingCurrent();
+      source = createManagedInteractiveAuthSource({
+        ...attached, service: service.raw, owner, domain: config.domain, startupInputs: ownerStartup,
+        accountPredicate: witness.consume(),
+        onChallenge({ verificationUrl, userCode }) {
+          const pilot = managedAssembly?.pilot;
+          if (!pilot?.active || pilot.ending || pilot.source !== source) throw managedCompositionError();
+          pilot.assertApproved();
+          pilot.challenge = Object.freeze({ verificationUrl, userCode });
+          pilot.challengeTimer = setTimeout(() => clearOwnerChallenge(pilot), 300_000);
+          pilot.challengeTimer.unref();
+        },
+      }, anchor.providerId);
+      observedOwnerSources.set(source, { assertCurrent: assertBindingCurrent, assertEpoch, release: unsubscribe });
+      await authFork.declare(source);
+      assertBindingCurrent();
+      const result = await startAtomicOwnerPilotInputs({ ...context, pilot: { ...attached, source } });
+      retained = result.state === "enabled";
+      return result;
+    } catch (error) {
+      if (source) authFork.revoke(source);
+      throw error;
+    } finally { if (!retained) unsubscribe(); }
+  }
+  function claimManaged(store, facade, assertObservedBinding) {
     const service = managedServiceFacades.get(facade);
     if (store !== storeFacade || !service) throw managedCompositionError();
     assertManagedCurrent(service);
@@ -2463,86 +2698,96 @@ export function createAtomicPlugin(host, config, options = {}) {
             (Array.isArray(records) && records.some((r) => r?.approvalId === ownerPilotApprovalId))) {
           throw managedCompositionError();
         }
-        const identity = JSON.stringify([records, approvalId, authorizationVersion]);
-        if (managedAssembly) {
-          if (managedAssembly.service !== service || managedAssembly.profiles !== profiles ||
-              managedAssembly.identity !== identity)
-            throw managedCompositionError();
-          assertManagedIdentity();
-          if (service.closed || service !== currentManagedService || closed || requested || managedAssembly.failed)
-            throw managedCompositionError();
-          if (!managedAssembly.pending) {
-            exact();
-            managedAssembly.relay.assertCurrent(managedAssembly.attached.attachment);
-            exact();
-          }
-          return managedAssembly.job;
-        }
-        const done = protectedPromise(),
-          a = { service, profiles, identity, job: done.promise, pending: true,
-            construction: protectedPromise(), outboundAssociations: new WeakMap(),
-            outboundInspectChecks: new WeakMap(), outboundDeliveries: new Map(),
-            inputLimitNotices: new Map() };
-        managedAssembly = a; // Install BEFORE Owner/current callback reentry.
-        const work = run(async () => {
-          a.entered = true;
-          try {
-            exact();
-            a.approvals = createManagedPilotAuthority({
-              store: rawStore, tracker: authorityTracker, owner, domain: config.domain,
-              profiles, approvedRecords: records,
-              retire(projection, reason) {
-                return a.relay?.retireApproval({ approvalId: projection.approvalId, reason });
-              },
-            });
-            exact();
-            if (ownerPilotAnchor) {
-              // First publication wins, including a lost ACK. A restart may
-              // reconcile this approval on the original ledger, never reissue it.
-              await claimed.transact((state) => {
-                const candidate = resolveOwnerPilotApproval({ runtime: actualRuntime,
-                  store, service: facade, selection: { projectId: ownerPilotAnchor.projectId } });
-                if (state.ownerPilotLedger || candidate.status !== "matched" ||
-                    candidate.chatId !== ownerPilotAnchor.chatId ||
-                    candidate.bindingRevision !== ownerPilotAnchor.bindingRevision ||
-                    candidate.ownerId !== ownerPilotAnchor.ownerId || candidate.appId !== ownerPilotAnchor.appId)
-                  throw managedCompositionError();
-                state.ownerPilotLedger = ownerPilotAnchor;
-              });
+        if (ownerPilotAnchor && assertObservedBinding) assertObservedBinding();
+        if (ownerPilotAnchor && !managedAssembly && !assertObservedBinding) return requireOwnerTerminal(ownerPilotAnchor.projectId).then(() => {
+          exact();
+          return attach();
+        });
+        return attach();
+
+        function attach() {
+          const identity = JSON.stringify([records, approvalId, authorizationVersion]);
+          if (managedAssembly) {
+            if (managedAssembly.service !== service || managedAssembly.profiles !== profiles ||
+                managedAssembly.identity !== identity)
+              throw managedCompositionError();
+            assertManagedIdentity();
+            if (service.closed || service !== currentManagedService || closed || requested || managedAssembly.failed)
+              throw managedCompositionError();
+            if (!managedAssembly.pending) {
+              exact();
+              managedAssembly.relay.assertCurrent(managedAssembly.attached.attachment);
               exact();
             }
-            a.relay = createManagedAuthorityRelay({
-              store: rawStore, tracker: authorityTracker, owner, domain: config.domain,
-              approvals: a.approvals, service: service.raw,
-            });
-            exact();
-            const proof = a.approvals.capture({ approvalId });
-            exact();
-            const attachment = await a.relay.attach({ approvalProof: proof, authorizationVersion });
-            exact();
-            a.attached = Object.freeze({ relay: a.relay, attachment });
-            a.construction.resolve();
-            return a.attached;
-          } catch (e) {
-            // Failed construction is sticky. Join resources even if stop raced
-            // a synchronous constructor and they appeared after stopAdmission.
-            a.failed = true;
-            a.construction.resolve();
-            await stopManagedAssembly();
-            throw e;
+            return managedAssembly.job;
           }
-        });
-        a.work = work;
-        void apply(then, work, [
-          (value) => { a.pending = false; done.resolve(value); },
-          (error) => {
-            a.pending = false;
-            a.failed = true;
-            if (!a.entered) a.construction.resolve();
-            done.reject(error);
-          },
-        ]);
-        return done.promise;
+          const done = protectedPromise(),
+            a = { service, profiles, identity, job: done.promise, pending: true,
+              construction: protectedPromise(), outboundAssociations: new WeakMap(),
+              outboundInspectChecks: new WeakMap(), outboundDeliveries: new Map(),
+              inputLimitNotices: new Map() };
+          managedAssembly = a; // Install BEFORE Owner/current callback reentry.
+          const work = run(async () => {
+            a.entered = true;
+            try {
+              exact();
+              a.approvals = createManagedPilotAuthority({
+                store: rawStore, tracker: authorityTracker, owner, domain: config.domain,
+                profiles, approvedRecords: records,
+                retire(projection, reason) {
+                  return a.relay?.retireApproval({ approvalId: projection.approvalId, reason });
+                },
+              });
+              exact();
+              if (ownerPilotAnchor) {
+                // First publication wins, including a lost ACK. A restart may
+                // reconcile this approval on the original ledger, never reissue it.
+                await claimed.transact((state) => {
+                  const candidate = resolveOwnerPilotApproval({ runtime: actualRuntime,
+                    store, service: facade, selection: { projectId: ownerPilotAnchor.projectId } });
+                  if (state.ownerPilotLedger || candidate.status !== "matched" ||
+                      candidate.chatId !== ownerPilotAnchor.chatId ||
+                      candidate.bindingRevision !== ownerPilotAnchor.bindingRevision ||
+                      candidate.ownerId !== ownerPilotAnchor.ownerId || candidate.appId !== ownerPilotAnchor.appId)
+                    throw managedCompositionError();
+                  assertObservedBinding?.();
+                  state.ownerPilotLedger = ownerPilotAnchor;
+                });
+                exact();
+              }
+              a.relay = createManagedAuthorityRelay({
+                store: rawStore, tracker: authorityTracker, owner, domain: config.domain,
+                approvals: a.approvals, service: service.raw,
+              });
+              exact();
+              const proof = a.approvals.capture({ approvalId });
+              exact();
+              const attachment = await a.relay.attach({ approvalProof: proof, authorizationVersion });
+              exact();
+              a.attached = Object.freeze({ relay: a.relay, attachment });
+              a.construction.resolve();
+              return a.attached;
+            } catch (e) {
+              // Failed construction is sticky. Join resources even if stop raced
+              // a synchronous constructor and they appeared after stopAdmission.
+              a.failed = true;
+              a.construction.resolve();
+              await stopManagedAssembly();
+              throw e;
+            }
+          });
+          a.work = work;
+          void apply(then, work, [
+            (value) => { a.pending = false; done.resolve(value); },
+            (error) => {
+              a.pending = false;
+              a.failed = true;
+              if (!a.entered) a.construction.resolve();
+              done.reject(error);
+            },
+          ]);
+          return done.promise;
+        }
       },
       claimRoute(input) {
         if (!pilotShape(input, ["relay", "attachment"])) throw managedCompositionError();
@@ -2586,6 +2831,8 @@ export function createAtomicPlugin(host, config, options = {}) {
               }
               args = [{ relay, attachment, activationId: input.activationId }, originalCheck];
             }
+            if (claim.binding.approvalId === ownerPilotApprovalId && name === "dispatchPilot" &&
+                args.length !== 4) throw managedOutboundSourceError();
             if (name === "dispatchPilot" && args.length === 4) {
               const [association, input, check, proof] = args,
                 sources = a.outboundAssociations.get(association);
@@ -2598,6 +2845,7 @@ export function createAtomicPlugin(host, config, options = {}) {
                 types.isProxy(check)
               )
                 throw managedOutboundSourceError();
+              if (a.pilot?.ownerInputs) a.pilot.assertApproved();
               const binding = claim.binding,
                 original = claimRuntimeManagedOutboundSource({
                   runtime: actualRuntime, proof, binding,
@@ -2605,7 +2853,8 @@ export function createAtomicPlugin(host, config, options = {}) {
                 { sourceKey, body, references } = input;
               if (
                 sourceKey !== original.event.messageId ||
-                body !== original.event.text ||
+                body !== (a.pilot?.ownerInputs
+                  ? a.pilot.ownerInputs.bodyFor(proof, original.event.text) : original.event.text) ||
                 original.event.actorId !== binding.actorId ||
                 original.event.chatId !== binding.sourceAudience.externalChatId ||
                 original.event.chatType !== binding.sourceAudience.chatType ||
@@ -2678,6 +2927,7 @@ export function createAtomicPlugin(host, config, options = {}) {
         return Object.freeze({
           claim,
           fork,
+          ownerInputs: a.pilot?.ownerInputs,
           assertStore,
           claimOutboundSource: (input) =>
             claimManagedOutbound(service, claim, assertStore, input),
@@ -2788,7 +3038,8 @@ export function createAtomicPlugin(host, config, options = {}) {
       });
       atomicManagedRuntimes.set(runtime, Object.freeze({
         claim: claimManaged,
-        startFixturePilot: startManagedFixturePilot,
+        startFixturePilot: startManagedPilot,
+        startOwnerInputs: (store, service, pilot) => startManagedPilot(store, service, pilot, true),
       }));
       // Registered AFTER the Tracker and Runtime generation observer. These
       // passive identities cannot re-enter Owner/Store or manufacture authority.
@@ -2885,6 +3136,73 @@ export function createAtomicPlugin(host, config, options = {}) {
         owner.beginDrain();
         throw failure();
       }
+    },
+    ownerPilotConfigured: !!ownerStartup,
+    startObservedOwnerPilot(input, facade) {
+      if (!pilotShape(input, ["projectId"]) || !ownerStartup) throw managedCompositionError();
+      const running = managedAssembly?.pilot;
+      if (running?.ownerInputs && running.active && !running.ending &&
+          running.binding.scope.projectId === input.projectId) {
+        running.assertApproved();
+        return Promise.resolve({ state: "enabled" });
+      }
+      if (observingOwner) {
+        if (observingOwner.projectId !== input.projectId || observingOwner.facade !== facade) throw managedCompositionError();
+        return observingOwner.promise;
+      }
+      const done = protectedPromise();
+      observingOwner = { projectId: input.projectId, facade, promise: done.promise };
+      void startObservedOwnerPilot(input, facade).then(
+        (result) => { observingOwner = undefined; done.resolve(result); },
+        (error) => { observingOwner = undefined; done.reject(error); },
+      );
+      return done.promise;
+    },
+    async ownerInputControl(input, end) {
+      if (!pilotShape(input, ["projectId"])) throw managedCompositionError();
+      const a = managedAssembly, pilot = a?.pilot;
+      if (!pilot?.ownerInputs || pilot.binding.scope.projectId !== input.projectId)
+        return { state: !end && observingOwner?.projectId === input.projectId ? "starting" : "inactive" };
+      if (pilot.ending) return pilot.ending;
+      if (!pilot.active) return { state: "inactive" };
+      if (end) {
+        pilot.marker = undefined;
+        const done = protectedPromise();
+        pilot.ending = done.promise;
+        void (async () => {
+          try {
+            // Once ending is visible, a readiness-only callback cannot start a
+            // sender. Already installed senders still own their original receipt.
+            await Promise.all([pilot.route.close(), ...drainInstalledSenders([...a.outboundDeliveries.values()])]);
+            await pilot.route.drain();
+          } finally { fenceManagedPilot(pilot); }
+          const ownerConnected = await ownerTerminalAvailable(input.projectId);
+          try { pilot.assertApproved(); } catch { return { state: "ended", ownerConnected: false }; }
+          return { state: "ended", ownerConnected };
+        })().then(done.resolve, done.reject);
+        return done.promise;
+      }
+      if (pilot.sent === 2) return { state: "delivered", sent: 2 };
+      // Reading a one-time marker or a device challenge for a dedicated
+      // provider must not depend on an RPC to the ordinary owner terminal.
+      const ordinaryOwner = pilot.independentThread ? { ordinaryReplyTarget: "original-owner" } : {};
+      if (!pilot.independentThread && (pilot.marker || pilot.challenge) && !await ownerTerminalAvailable(input.projectId))
+        return { state: "owner_unavailable" };
+      if (pilot.ending) return pilot.ending;
+      if (!pilot.marker) {
+        if (pilot.challenge) {
+          try {
+            pilot.assertApproved();
+            pilot.auth.assertCurrent();
+            return { state: "login", ...pilot.challenge, ...ordinaryOwner };
+          } catch { clearOwnerChallenge(pilot); }
+        }
+        return { state: "awaiting_receipt", round: pilot.round };
+      }
+      pilot.assertApproved();
+      a.relay.assertCurrent(a.attached.attachment);
+      pilot.auth.assertCurrent();
+      return { state: "ready", round: pilot.round, prefix: "/cingcing-pilot " + pilot.marker, ...ordinaryOwner };
     },
     startContext(factory, args) {
       return run(
@@ -3520,7 +3838,7 @@ export function createAtomicPlugin(host, config, options = {}) {
               // This original ingress cannot enter legacy during declaration,
               // before Runtime can install its own managed activation fence.
               if (
-                pilot && !pilot.active &&
+                pilot && !pilot.ownerInputs && !pilot.active &&
                 pilot.binding.scope.projectId === identity.projectId &&
                 pilot.binding.sourceAudience.externalChatId === event?.chatId &&
                 pilot.binding.sourceAudience.chatType === (event.chatType ?? "p2p")
@@ -3538,6 +3856,7 @@ export function createAtomicPlugin(host, config, options = {}) {
               const reserved = () => {
                 const binding = managedAssembly?.pilot?.binding;
                 return (
+                  binding?.approvalId !== ownerPilotApprovalId &&
                   binding?.scope.projectId === identity.projectId &&
                   binding.sourceAudience.externalChatId === chatId
                 );
@@ -3705,6 +4024,7 @@ export function createAtomicPlugin(host, config, options = {}) {
           assertPublished();
           assertIngressSlot = assertSlot;
           releaseIngress();
+          group.assertIngressSlot = assertSlot;
         };
         connectionGroups.set(connection, group);
         connections.add(connection);

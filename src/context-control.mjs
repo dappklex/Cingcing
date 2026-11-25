@@ -13,6 +13,7 @@ import { createManagedProcessRegistry } from "./managed-process-registry.mjs";
 import { createManagedProviderConfig } from "./managed-provider-config.mjs";
 import { buildCodexInput, openCodexSession } from "./codex-managed.mjs";
 import { createWorkerCodexInteractiveSession } from "./codex-interactive-auth.mjs";
+import { ownerPilotChannelId } from "./managed-owner-pilot-contract.mjs";
 import { pilotShape } from "./managed-pilot-profile.mjs";
 import { CODEX_RESTRICTED_170_LAUNCH } from "./codex-restricted-app-server-profile.mjs";
 import { assertManagedInteractiveAccountSelection } from "./managed-interactive-auth-source.mjs";
@@ -148,6 +149,7 @@ export function createContextControl({
               clearTimeout,
             }),
             startupInputs: a.auth.declaration.startupInputs,
+            excludedThreadHash: a.auth.declaration.excludedThreadHash,
             accountWitness:
               a.auth.profile.authMethodId ===
               CODEX_RESTRICTED_170_LAUNCH.authMethodId
@@ -244,6 +246,7 @@ export function createContextControl({
                 "clock",
                 "startupInputs",
                 "accountWitness",
+                "excludedThreadHash",
                 "reserveLogin",
                 "assertCurrent",
                 "cancel",
@@ -861,7 +864,8 @@ export function createContextControl({
         for (const [enrollmentId, e] of enrollments)
           if (sameScope(e.scope, entry.binding.scope)) {
             try {
-              const job = controller.stop({ enrollmentId, reason: "revoked" });
+              const job = e.ownerPilotStop ?? controller.stop({ enrollmentId, reason: "revoked" });
+              if (e.scope.channelId === ownerPilotChannelId) e.ownerPilotStop = job;
               stops.add(job);
               job.then(
                 () => stops.delete(job),
@@ -928,6 +932,11 @@ export function createContextControl({
         } finally {
           pendingEnrollments.delete(admission);
         }
+      }
+      if (action === "ownerPilotStopReceipt") {
+        const original = enrollments.get(args.enrollmentId)?.ownerPilotStop;
+        if (!original) throw controlError("close_unconfirmed", "outcome_unknown");
+        return original;
       }
       if (action === "inspectOwnerPilotLedger")
         return store.inspectOwnerPilotLedger(args);

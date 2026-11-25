@@ -163,7 +163,10 @@ export function runFeishuWsWorker({
       state,
       reconnectAttempts: time(raw?.reconnectAttempts),
       lastConnectTime: time(raw?.lastConnectTime),
-      nextConnectTime: time(raw?.nextConnectTime),
+      // SDK retry jitter adds a fractional millisecond to Date.now().
+      nextConnectTime: Number.isFinite(raw?.nextConnectTime) && raw.nextConnectTime >= 0
+        ? time(Math.ceil(raw.nextConnectTime))
+        : null,
       lastCanonicalEventAt,
       observedAt: Date.now(),
       requestId,
@@ -271,7 +274,18 @@ export function runFeishuWsWorker({
       throw Error();
     started = true;
     const { appId, appSecret, botId } = f.payload;
-    const logger = { ...quiet, error: () => fault("sdk_event_error", false) };
+    let opened = false, pendingRetryObservation = false;
+    const logger = { ...quiet, error() {
+      fault("sdk_event_error", false);
+      if (opened || closed || pendingRetryObservation) return;
+      pendingRetryObservation = true;
+      // The first SDK retry has no onReconnecting callback. Read its own
+      // schedule after this turn, without copying SDK log arguments.
+      setImmediate(() => {
+        pendingRetryObservation = false;
+        if (!opened && !closed) health();
+      });
+    } };
     const handlers = {
       "im.message.receive_v1": (raw) => {
         if (closed) throw new Error("WS event not accepted");
@@ -315,8 +329,13 @@ export function runFeishuWsWorker({
       appSecret,
       logger,
       wsConfig: { pingTimeout: 30 },
-      onReady: () => health(),
-      onReconnected: () => health(),
+      // The installed SDK clears isConnecting after invoking these callbacks
+      // on a successful retry. Read the actual socket state after that stack.
+      onReady: () => {
+        opened = true;
+        queueMicrotask(() => health());
+      },
+      onReconnected: () => queueMicrotask(() => health()),
       onReconnecting: () => health(),
       onError: () => fault("sdk_failed"),
     });

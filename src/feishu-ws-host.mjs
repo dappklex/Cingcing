@@ -123,6 +123,7 @@ function createHost(options, asyncObservers) {
           "beforeStartPost",
           "beforeAcknowledge",
           "callbackTimeoutMs",
+          "startupRetryLimitMs",
         ]
       : []),
   ];
@@ -206,7 +207,10 @@ function createHost(options, asyncObservers) {
     }
   };
   const startTimeoutMs = options.startTimeoutMs ?? 10000,
-    disposalTimeoutMs = options.disposalTimeoutMs ?? 5000;
+    disposalTimeoutMs = options.disposalTimeoutMs ?? 5000,
+    startupRetryLimitMs = options.startupRetryLimitMs ?? startTimeoutMs;
+  if (!Number.isInteger(startupRetryLimitMs) || startupRetryLimitMs < startTimeoutMs || startupRetryLimitMs > 60000)
+    throw error("invalid_options");
   if (
     ![startTimeoutMs, disposalTimeoutMs].every(
       (v) => Number.isInteger(v) && v >= 5 && v <= 60000,
@@ -226,6 +230,9 @@ function createHost(options, asyncObservers) {
     openingReject,
     openingResolve,
     startTimer,
+    startBeganAt,
+    startWallTime,
+    grantedStartupRetry = false,
     closing,
     exitObserved = false,
     terminationConfirmed = false,
@@ -379,6 +386,24 @@ function createHost(options, asyncObservers) {
     }
     if (lanes[record.lane] === record) lanes[record.lane] = null;
   }
+  function observeStartupRetry(health) {
+    if (startAcknowledged || grantedStartupRetry || startupRetryLimitMs === startTimeoutMs ||
+        health.state !== "connecting" || health.lastConnectTime === null ||
+        health.lastConnectTime < startWallTime || health.nextConnectTime === null ||
+        health.nextConnectTime < health.lastConnectTime) return;
+
+    const elapsed = monotonic() - startBeganAt;
+    const budget = startupRetryLimitMs - elapsed;
+    const untilRetry = health.nextConnectTime - Date.now();
+    const remaining = Math.min(budget, untilRetry + startTimeoutMs);
+    if (elapsed >= startTimeoutMs || untilRetry >= budget || remaining <= startTimeoutMs - elapsed) return;
+
+    // The original Worker has an SDK retry scheduled within its absolute limit.
+    // A timer never publishes a connection, re-enters start or returns an ACK.
+    grantedStartupRetry = true;
+    clearTimeout(startTimer);
+    startTimer = setTimeout(clean(() => fail("start_timeout")), remaining);
+  }
   function completeAsync(record, raw, rejected = false) {
     if (rejected || raw !== undefined) {
       finishRecord(record);
@@ -432,6 +457,7 @@ function createHost(options, asyncObservers) {
             requestId: health.requestId,
           });
         }
+        observeStartupRetry(health);
         if (state.state === "connected") {
           startAcknowledged = true;
           clearTimeout(startTimer);
@@ -951,6 +977,8 @@ function createHost(options, asyncObservers) {
                 if (stdoutBytes > 65536) fail("overload");
               }),
             );
+        startBeganAt = monotonic();
+        startWallTime = Date.now();
         startTimer = setTimeout(
           clean(() => fail("start_timeout")),
           startTimeoutMs,

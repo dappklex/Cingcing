@@ -1,3 +1,4 @@
+import { matchesPilotChannel } from "./managed-owner-pilot-contract.mjs";
 import { types } from "node:util";
 import { isAbsolute, normalize } from "node:path";
 // Private IPC data validation only; no provider or store imports.
@@ -28,6 +29,7 @@ const fields = {
     "references",
     "target",
   ],
+  ownerPilotStopReceipt: ["enrollmentId"],
   inspectOwnerPilotLedger: ["ledgerFileId", "scope"],
   managedStatus: ["dispatchId"],
   managedReconcile: ["dispatchId"],
@@ -208,8 +210,7 @@ export function validateAuthorityFrame(input) {
     b.actorId !== b.endpoint.ownerId ||
     !id(b.sourceAudience.externalChatId) ||
     !["p2p", "group"].includes(b.sourceAudience.chatType) ||
-    b.scope.channelId !==
-      `${b.sourceAudience.chatType === "p2p" ? "private" : "group"}:${b.sourceAudience.externalChatId}` ||
+    !matchesPilotChannel(b.approvalId, b.scope, b.sourceAudience.chatType, b.sourceAudience.externalChatId) ||
     !Number.isSafeInteger(b.approvalRevision) ||
     b.approvalRevision < 1 ||
     !Number.isSafeInteger(b.authorizationVersion) ||

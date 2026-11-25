@@ -1,0 +1,850 @@
+// prepare is read-only toward the installed plugin, original Core, and Orca.
+// seal is an explicit operator operation AFTER the old plugin has been unloaded.
+import assert from "node:assert/strict";
+import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../src/codex-restricted-app-server-profile.mjs";
+import { verifyRestrictedArtifact } from "./release/verify-restricted-artifact.mjs";
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import {
+  constants,
+  copyFileSync,
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { DatabaseSync } from "node:sqlite";
+import { build } from "esbuild";
+import {
+  absent,
+  writableHolders,
+  assertSettledJournal,
+  auditBalances,
+  writerExclusion,
+  retiredPluginRoot,
+  exited,
+  assertHost,
+  assertPilotConnections,
+  assertRetired,
+  checkQuiescentHost,
+  cli,
+  hostArchive,
+  hostQuery,
+  identity,
+  loader,
+  need,
+  originalProcess,
+  reviewedHostHash,
+  sha,
+} from "./release/owner-pilot-site.mjs";
+const root = dirname(dirname(fileURLToPath(import.meta.url)));
+const base = "f1b361dfbd96d2d0d40990621e3be6cc9c98fd5a";
+const liveListDigest =
+  "aeaf7248b087f6225f5115458e37fcdae547b00fdf76babe9a6a112a819759ab";
+const cleanEnv = {
+  PATH: "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+  LANG: "en_US.UTF-8",
+  HOME: homedir(),
+};
+const [action, rawDir, ...flags] = process.argv.slice(2);
+need(
+  rawDir &&
+    [
+      "prepare",
+      "prepare-after-r4",
+      "seal",
+      "verify",
+      "verify-packages",
+      "record-candidate",
+      "seal-rollback",
+      "reconcile",
+    ].includes(action),
+  "Usage: stage-owner-pilot.mjs prepare|seal|verify ABSOLUTE_RELEASE_DIR",
+);
+const stage = resolve(rawDir),
+  specFile = join(stage, "site.json");
+need(rawDir === stage, "Release directory must be absolute");
+const jsonFile = (path, value) =>
+  writeFileSync(path, JSON.stringify(value, null, 2) + "\n", {
+    flag: "wx",
+    mode: 0o600,
+  });
+function manifest(folder) {
+  const names = execFileSync(
+    "/usr/bin/find",
+    [folder, "-type", "f", "!", "-path", "*/.orca/*"],
+    { encoding: "utf8" },
+  )
+    .trim()
+    .split("\n");
+  return Object.fromEntries(
+    names
+      .sort()
+      .map((path) => [path.slice(folder.length + 1), sha(readFileSync(path))]),
+  );
+}
+function verifyManifests(site) {
+  const expected = JSON.parse(readFileSync(join(stage, "artifacts.json")));
+  for (const name of ["candidate", "rollback"]) {
+    const pkg =
+      name === "candidate" && !absent(site.retiredCandidate)
+        ? site.retiredCandidate
+        : join(stage, name);
+    assert.deepEqual(manifest(pkg), expected[name]);
+  }
+}
+function sqliteFacts(file) {
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    need(
+      db.prepare("PRAGMA quick_check").get().quick_check === "ok",
+      "Ledger integrity unavailable",
+    );
+    need(
+      !db.prepare("PRAGMA foreign_key_check").get(),
+      "Ledger has foreign key violations",
+    );
+    return db.prepare("PRAGMA user_version").get().user_version;
+  } finally {
+    db.close();
+  }
+}
+function pilotProject(state) {
+  const wanted = [
+    ["e9b86a3d-495f-4114-9b3e-8cc4eb794881", "current_subscription_readonly"],
+    [
+      "38c2f6b4-6d13-4289-836a-d664870e89be",
+      "allow_same_account_ephemeral_login",
+    ],
+  ];
+  const decisions = wanted.map(([id, choice]) => {
+    const found = state.decisions.filter((d) => d.id === id);
+    need(
+      found.length === 1 &&
+        found[0].status === "resolved" &&
+        found[0].version === 1 &&
+        found[0].choice === choice,
+      "Original decision mismatch",
+    );
+    return found[0];
+  });
+  const p = state.projects.find((x) => x.id === decisions[0].projectId);
+  need(
+    p?.status === "active" &&
+      decisions.every(
+        (d) =>
+          d.projectId === p.id &&
+          d.resolvedBy === p.ownerId &&
+          d.target?.terminalHandle === p.terminalHandle &&
+          d.target?.workspacePath === p.workspacePath,
+      ),
+    "Original owner project mismatch",
+  );
+  const chats = decisions.map((d) => {
+    const rows = state.messages.filter(
+      (m) =>
+        m.projectId === p.id &&
+        m.kind === "decision" &&
+        m.direction === "inbound" &&
+        m.source?.messageId === d.messageId &&
+        m.source?.actorId === p.ownerId &&
+        m.source?.value?.decisionId === d.id,
+    );
+    need(
+      rows.length === 1 && rows[0].source.chatId,
+      "Original owner callback missing",
+    );
+    return rows[0].source.chatId;
+  });
+  need(
+    chats[0] === chats[1] && !p.allowedChatIds.includes(chats[0]),
+    "Different/private chat mismatch",
+  );
+  need(
+    !state.ownerPilotLedger && !state.managedRuntimeRoutes?.activations?.length,
+    "Existing reservation requires reconciliation",
+  );
+  return {
+    projectId: p.id,
+    scopeDigest: sha(
+      JSON.stringify([
+        p.id,
+        p.appId,
+        p.ownerId,
+        chats[0],
+        p.bindingRevision ?? 0,
+      ]),
+    ),
+  };
+}
+const r4ArtifactsHash = "4b4272fb58790454d8b46f4cf92958b5b04ff0051b216c1df8c2e412579478a3";
+function verifyLivePackage(releaseParent, oldRoot, schema) {
+  if (schema === 6) {
+    const predecessor = join(releaseParent, "owner-pilot-v5-r4");
+    need(oldRoot === join(predecessor, "rollback"), "Expected the R4 ordinary v6 writer");
+    const inventory = readFileSync(join(predecessor, "artifacts.json"));
+    need(sha(inventory) === r4ArtifactsHash, "Unreviewed R4 inventory");
+    assert.deepEqual(manifest(oldRoot), JSON.parse(inventory).rollback);
+    return;
+  }
+  const list = readFileSync(
+    join(releaseParent, "egress-admission-hf926r1j/candidate.sha256"),
+  );
+  need(sha(list) === liveListDigest, "Unreviewed production artifact list");
+  for (const row of list.toString().trim().split("\n")) {
+    const [hash, name] = row.trim().split(/\s+/);
+    need(
+      sha(readFileSync(join(oldRoot, name))) === hash,
+      "Production package drift: " + name,
+    );
+  }
+}
+function verifyStartingJournal(dir, schema) {
+  const file = join(dir, "credential-intents.json");
+  if (schema === 6) {
+    need(!absent(file), "Established credential journal missing");
+    assertSettledJournal(dir);
+  } else {
+    need(absent(file), "Unexpected pre-journal state");
+  }
+}
+if (action === "prepare" || action === "prepare-after-r4") {
+  need(!flags.length && absent(stage), "Choose a new release directory");
+  execFileSync("git", ["diff", "--quiet", "HEAD"], { cwd: root });
+  const repo = execFileSync("git", ["worktree", "list", "--porcelain"], {
+    cwd: root, encoding: "utf8",
+  }).split("\n")[0].slice("worktree ".length);
+  const releaseParent = realpathSync(join(repo, ".superpowers/releases"));
+  const initialSchema = action === "prepare-after-r4" ? 6 : 5;
+  const oldRoot = realpathSync(initialSchema === 6
+    ? join(releaseParent, "owner-pilot-v5-r4/rollback")
+    : join(repo, "dist/cingcing"));
+  need(
+    dirname(stage) === releaseParent,
+    "Stage under the existing unwatched release archive",
+  );
+  verifyLivePackage(releaseParent, oldRoot, initialSchema);
+  const stateDir = realpathSync(join(homedir(), ".local/share/cingcing"));
+  const hostProfile = realpathSync(
+    join(homedir(), "Library/Application Support/orca"),
+  );
+  const oldWorker = Number(readFileSync(join(stateDir, "worker.lock"), "utf8"));
+  const oldProcess = originalProcess(oldWorker),
+    hostPid = Number(oldProcess.split(/\s+/)[0]);
+  need(
+    oldProcess.endsWith(" " + loader),
+    "Legacy writer is not the installed Orca plugin child",
+  );
+  const ps = execFileSync("/bin/ps", ["-ww", "-axo", "pid=,ppid=,command="], {
+    encoding: "utf8",
+  });
+  const contexts = ps
+    .split("\n")
+    .map((s) => s.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/))
+    .filter(
+      (m) =>
+        m &&
+        Number(m[2]) === oldWorker &&
+        m[3].endsWith(" " + join(oldRoot, "context-worker.mjs")),
+    );
+  need(contexts.length === 1, "Cannot identify a unique live Context child");
+  for (const name of [
+    "conversations.sqlite",
+    "conversations.sqlite.owner.sqlite",
+  ])
+    assert.deepEqual(
+      writableHolders(join(stateDir, name)),
+      [Number(contexts[0][1])],
+      "Unexpected production SQLite writer",
+    );
+  const state = JSON.parse(readFileSync(join(stateDir, "state.json")));
+  const original = pilotProject(state);
+  const dbFile = join(stateDir, "conversations.sqlite");
+  verifyStartingJournal(stateDir, initialSchema);
+  need(sqliteFacts(dbFile) === initialSchema, "Wrong predecessor schema");
+  if (initialSchema === 6) {
+    const prior = JSON.parse(readFileSync(join(dirname(oldRoot), "fallback-established.json")));
+    need(prior.stage === dirname(oldRoot) && prior.sqliteId === identity(dbFile),
+      "R4 established ledger mismatch");
+  }
+  need(
+    state.contextService?.projectIds?.includes(original.projectId),
+    "Pilot project is not enrolled in the original Context",
+  );
+  const site = {
+    initialSchema,
+    activeProjects: state.projects.filter(p => p.status === "active").map(p => p.id),
+    restrictedExecutable: launch.executableIdentity,
+    stage,
+    home: realpathSync(homedir()),
+    hostProfile,
+    oldRoot,
+    oldWorker,
+    oldContext: Number(contexts[0][1]),
+    hostPid,
+    hostProcess: originalProcess(hostPid),
+    loaderHash: sha(readFileSync(loader)),
+    stateDir,
+    stateDirId: identity(stateDir, true),
+    sqliteId: identity(dbFile),
+    oldRootId: identity(oldRoot, true),
+    manifestHash: sha(readFileSync(join(oldRoot, "orca-plugin.json"))),
+    cliHash: sha(readFileSync(join(oldRoot, "cli.mjs"))),
+    retiredCandidate: join(stage, "retired-pilot-root"),
+    retiredRoot: join(stage, "retired-prepilot-root"),
+    candidate: join(stage, "candidate"),
+    backup: join(stage, "stopped-backup"),
+    fallback: join(stage, "rollback"),
+    ...original,
+  };
+  assertHost(site);
+  const host = hostQuery(site, ["status"]);
+  need(
+    host.app.pid === hostPid && host.runtime.appVersion === "1.4.267",
+    "Unexpected running publish host",
+  );
+  site.runtimeId = host.runtime.runtimeId;
+  const current = hostQuery(site, ["plugin", "list"]).plugins.filter(
+    (p) => p.pluginKey === "local.cingcing",
+  );
+  need(
+    current.length === 1 &&
+      current[0].isDev &&
+      current[0].status === "running" &&
+      !current[0].needsReconsent,
+    "Original plugin is not current",
+  );
+  for (const revision of [base, "71cc46a", "1339f80"])
+    execFileSync("git", ["merge-base", "--is-ancestor", revision, "HEAD"], {
+      cwd: root,
+    });
+  mkdirSync(stage, { mode: 0o700 });
+  const buildDir = mkdtempSync(join(tmpdir(), "cingcing-pilot-build-"));
+  try {
+    execFileSync(process.execPath, ["scripts/build.mjs"], {
+      cwd: root,
+      env: { ...cleanEnv, CINGCING_BUILD_DIR: buildDir },
+      stdio: "inherit",
+    });
+    cpSync(buildDir, site.fallback, { recursive: true });
+  } finally {
+    rmSync(buildDir, { recursive: true, force: true });
+  }
+  cpSync(site.fallback, site.candidate, { recursive: true });
+  site.candidateId = identity(site.candidate, true);
+  for (const [entry, folder] of [
+    ["owner-pilot-entry", site.candidate],
+    ["owner-pilot-fallback", site.fallback],
+  ])
+    await build({
+      absWorkingDir: root,
+      entryPoints: [`scripts/release/${entry}.mjs`],
+      bundle: true,
+      platform: "node",
+      target: "node22",
+      format: "esm",
+      outfile: join(folder, "main.mjs"),
+      define: { __CINGCING_OWNER_SITE__: JSON.stringify(site) },
+      banner: {
+        js: "import { createRequire as _require } from 'node:module';import {fileURLToPath as _path} from 'node:url';import {dirname as _dir} from 'node:path';const require=_require(import.meta.url),__filename=_path(import.meta.url),__dirname=_dir(__filename);",
+      },
+    });
+  // A never-activated trial must not force a schema migration to restore service.
+  if (initialSchema === 5) {
+    const oldPair = join(site.fallback, "v5");
+    mkdirSync(oldPair, { mode: 0o700 });
+    for (const name of [
+      "main.mjs",
+      "context-worker.mjs",
+      "feishu-ws-worker.mjs",
+      "cli.mjs",
+    ])
+      copyFileSync(
+        join(oldRoot, name),
+        join(oldPair, name),
+        constants.COPYFILE_EXCL,
+      );
+  }
+  jsonFile(specFile, site);
+  jsonFile(join(stage, "artifacts.json"), {
+    candidate: manifest(site.candidate),
+    rollback: manifest(site.fallback),
+  });
+  jsonFile(join(stage, "prepared.json"), {
+    base,
+    source: execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: root,
+      encoding: "utf8",
+    }).trim(),
+    runtimeId: site.runtimeId,
+    oldWorker,
+    oldContext: site.oldContext,
+    oldRoot,
+    oldManifestSha256: initialSchema === 6 ? r4ArtifactsHash : liveListDigest,
+    audit: auditBalances(hostProfile),
+    projects: state.projects.length,
+    active: state.projects.filter((p) => p.status === "active").length,
+    connected: state.projects.filter((p) => p.connectionStatus === "connected")
+      .length,
+    sqlite: initialSchema,
+  });
+  console.log(
+    JSON.stringify({
+      stage,
+      candidate: site.candidate,
+      rollback: site.fallback,
+      oldWorker,
+      oldContext: site.oldContext,
+    }),
+  );
+} else if (action === "verify" || action === "verify-packages") {
+  need(!flags.length, "Unexpected flags");
+  const spec = JSON.parse(readFileSync(specFile));
+  need(spec.stage === stage, "Wrong release root");
+  verifyManifests(spec);
+  console.log("Both staged packages match the release manifest");
+  if (action === "verify") {
+    assertHost(spec);
+    const host = hostQuery(spec, ["status"]);
+    need(
+      host.app.pid === spec.hostPid &&
+        host.runtime.runtimeId === spec.runtimeId,
+      "STOP BLOCKED: host binding changed",
+    );
+    const plugin = hostQuery(spec, ["plugin", "list"]).plugins.filter(
+      (p) => p.pluginKey === "local.cingcing",
+    );
+    need(
+      plugin.length === 1 &&
+        plugin[0].isDev &&
+        plugin[0].status === "running" &&
+        !plugin[0].needsReconsent,
+      "STOP BLOCKED: original plugin not running",
+    );
+    need(
+      identity(spec.oldRoot, true) === spec.oldRootId &&
+        identity(spec.stateDir, true) === spec.stateDirId,
+      "STOP BLOCKED: original directories changed",
+    );
+    verifyLivePackage(dirname(stage), spec.oldRoot, spec.initialSchema);
+    verifyStartingJournal(spec.stateDir, spec.initialSchema);
+    const worker = originalProcess(spec.oldWorker),
+      child = originalProcess(spec.oldContext);
+    need(
+      Number(readFileSync(join(spec.stateDir, "worker.lock"), "utf8")) ===
+        spec.oldWorker &&
+        Number(worker.split(/\s+/)[0]) === spec.hostPid &&
+        worker.endsWith(" " + loader) &&
+        Number(child.split(/\s+/)[0]) === spec.oldWorker &&
+        child.endsWith(" " + join(spec.oldRoot, "context-worker.mjs")),
+      "STOP BLOCKED: original writer changed",
+    );
+    const sql = join(spec.stateDir, "conversations.sqlite");
+    for (const path of [sql, sql + ".owner.sqlite"])
+      assert.deepEqual(
+        writableHolders(path),
+        [spec.oldContext],
+        "STOP BLOCKED: unexpected SQLite writer",
+      );
+    need(
+      identity(sql) === spec.sqliteId &&
+        ["-wal", "-shm", "-journal"].every((ext) => absent(sql + ext)) &&
+        sqliteFacts(sql) === (spec.initialSchema ?? 5),
+      "STOP BLOCKED: original ledger unavailable",
+    );
+    const state = JSON.parse(readFileSync(join(spec.stateDir, "state.json")));
+    need(
+      pilotProject(state).scopeDigest === spec.scopeDigest &&
+        state.contextService?.projectIds?.includes(spec.projectId),
+      "STOP BLOCKED: project or namespace changed",
+    );
+    auditBalances(spec.hostProfile);
+    const active = state.projects.filter((p) => p.status === "active");
+    console.log(
+      JSON.stringify({
+        hostPid: spec.hostPid,
+        mainPid: spec.oldWorker,
+        contextPid: spec.oldContext,
+        active: active.length,
+        connected: active.filter((p) => p.connectionStatus === "connected")
+          .length,
+        targetTransport: active.find((p) => p.id === spec.projectId)
+          ?.connectionStatus,
+        schema: spec.initialSchema ?? 5,
+      }),
+    );
+    assert.deepEqual(spec.restrictedExecutable, launch.executableIdentity, "Release executable pin differs");
+    verifyRestrictedArtifact();
+    if (spec.activeProjects) assertPilotConnections(state, spec.activeProjects);
+    console.log(
+      "Read-only pre-stop checks passed; a current operator decision is still required",
+    );
+  }
+} else if (action === "seal") {
+  need(
+    flags.join(" ") ===
+      "--stable-administrator-inputs --no-independent-config-server",
+    "The trusted host administrator must confirm the two restricted startup assumptions",
+  );
+  const spec = JSON.parse(readFileSync(specFile));
+  need(spec.stage === stage, "Wrong release root");
+  verifyManifests(spec);
+  checkQuiescentHost(spec);
+  const cutoverLock = writerExclusion(spec.stateDir);
+  try {
+    const currentAudit = auditBalances(spec.hostProfile);
+    assert.deepEqual(spec.restrictedExecutable, launch.executableIdentity, "Release executable pin differs");
+    verifyRestrictedArtifact();
+    verifyStartingJournal(spec.stateDir, spec.initialSchema);
+    const dbFile = join(spec.stateDir, "conversations.sqlite");
+    for (const suffix of ["-wal", "-shm", "-journal"])
+      need(absent(dbFile + suffix), "SQLite snapshot is not standalone");
+    const lock = join(spec.stateDir, "conversations.sqlite.owner.sqlite");
+    need(!absent(lock), "Expected existing Context ownership database");
+    const ownerDb = new DatabaseSync(lock, { timeout: 0 });
+    ownerDb.exec("BEGIN EXCLUSIVE");
+    try {
+      need(sqliteFacts(dbFile) === (spec.initialSchema ?? 5), "Unexpected predecessor schema");
+      const state = JSON.parse(readFileSync(join(spec.stateDir, "state.json")));
+      need(
+        pilotProject(state).scopeDigest === spec.scopeDigest,
+        "Approved scope changed",
+      );
+      mkdirSync(spec.backup, { mode: 0o700 });
+      const files = {};
+      for (const name of ["state.json", "conversations.sqlite", ...(spec.initialSchema === 6 ? ["credential-intents.json"] : [])]) {
+        const file = join(spec.stateDir, name),
+          copy = join(spec.backup, name);
+        copyFileSync(file, copy, constants.COPYFILE_EXCL);
+        files[name] = sha(readFileSync(copy));
+      }
+      checkQuiescentHost(spec, cutoverLock);
+      for (const [name, hash] of Object.entries(files))
+        need(
+          sha(readFileSync(join(spec.stateDir, name))) === hash,
+          "State changed during backup",
+        );
+      for (const suffix of ["-wal", "-shm", "-journal"])
+        need(absent(dbFile + suffix), "Snapshot changed during backup");
+      jsonFile(join(spec.backup, "handoff.json"), {
+        stage,
+        runtimeId: spec.runtimeId,
+        oldWorker: spec.oldWorker,
+        oldContext: spec.oldContext,
+        stableAdministratorInputs: true,
+        independentConfigServer: "absent",
+        files,
+        audit: currentAudit,
+        time: new Date().toISOString(),
+      });
+    } finally {
+      ownerDb.exec("ROLLBACK");
+      ownerDb.close();
+    }
+  } finally {
+    cutoverLock.release();
+  }
+  console.log("Stopped-state handoff verified; original data remains in place");
+}
+
+if (action === "record-candidate") {
+  need(!flags.length, "Unexpected flags");
+  const spec = JSON.parse(readFileSync(specFile));
+  verifyManifests(spec);
+  assertHost(spec);
+  assertRetired(spec);
+  const host = hostQuery(spec, ["status"]);
+  need(
+    host.app.pid === spec.hostPid && host.runtime.runtimeId === spec.runtimeId,
+    "Wrong host",
+  );
+  const snapshot = hostQuery(spec, [
+    "plugin",
+    "dev",
+    "request",
+    spec.candidate,
+    "snapshot",
+  ]).result;
+  need(
+    snapshot.ownerPilotStartAvailable === true,
+    "Controlled Main is not current",
+  );
+  const p = Number(readFileSync(join(spec.stateDir, "worker.lock"), "utf8"));
+  need(
+    Number(originalProcess(p).split(/\s+/)[0]) === spec.hostPid &&
+      originalProcess(p).endsWith(" " + loader),
+    "Wrong Main writer",
+  );
+  const ps = execFileSync("/bin/ps", ["-ww", "-axo", "pid=,ppid=,command="], {
+    encoding: "utf8",
+  });
+  const children = ps
+    .split("\n")
+    .map((s) => s.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/))
+    .filter(
+      (m) =>
+        m &&
+        Number(m[2]) === p &&
+        m[3].endsWith(" " + join(spec.candidate, "context-worker.mjs")),
+    );
+  need(
+    children.length === 1 &&
+      sqliteFacts(join(spec.stateDir, "conversations.sqlite")) === 6,
+    "Original candidate Context unavailable",
+  );
+  const receipt = {
+    stage,
+    pid: p,
+    contextPid: Number(children[0][1]),
+    startup: snapshot.worker.startup,
+    connections: snapshot.worker.connections,
+    sqliteId: identity(join(spec.stateDir, "conversations.sqlite")),
+  };
+  need(receipt.sqliteId === spec.sqliteId, "Replaced ledger");
+  const name = join(stage, "candidate-writer.json");
+  if (absent(name)) jsonFile(name, receipt);
+  else {
+    const saved = JSON.parse(readFileSync(name));
+    need(
+      saved.pid === p && saved.contextPid === receipt.contextPid,
+      "Writer generation changed",
+    );
+  }
+  console.log(JSON.stringify(receipt));
+  need(
+    receipt.startup === "complete",
+    "Writer recorded. Wait for complete recovery before starting a trial",
+  );
+}
+if (action === "seal-rollback") {
+  need(!flags.length, "Unexpected flags");
+  const spec = JSON.parse(readFileSync(specFile));
+  verifyManifests(spec);
+  checkQuiescentHost(spec);
+  retiredPluginRoot(
+    spec.candidate,
+    spec.retiredCandidate,
+    spec.candidateId,
+    spec.cliHash,
+  );
+  const attempted = !absent(join(stage, "candidate-attempt.json"));
+  if (attempted) {
+    const w = JSON.parse(readFileSync(join(stage, "candidate-writer.json")));
+    need(
+      w.stage === stage &&
+        w.sqliteId === spec.sqliteId &&
+        exited(w.pid) &&
+        exited(w.contextPid),
+      "Candidate exit unconfirmed",
+    );
+  } else {
+    need(
+      absent(join(stage, "candidate-writer.json")),
+      "Unexpected candidate state before first activation",
+    );
+    verifyStartingJournal(spec.stateDir, spec.initialSchema);
+  }
+  assertSettledJournal(spec.stateDir);
+  const cutover = writerExclusion(spec.stateDir);
+  try {
+    const db = new DatabaseSync(
+      join(spec.stateDir, "conversations.sqlite.owner.sqlite"),
+      { timeout: 0 },
+    );
+    try {
+      db.exec("BEGIN EXCLUSIVE");
+      const dir = join(stage, "postpilot-backup");
+      mkdirSync(dir, { mode: 0o700 });
+      const sql = join(spec.stateDir, "conversations.sqlite");
+      const schema = sqliteFacts(sql);
+      need(
+        schema === (attempted ? 6 : (spec.initialSchema ?? 5)) &&
+          ["-wal", "-shm", "-journal"].every((s) => absent(sql + s)),
+        "Unexpected rollback ledger",
+      );
+      if (!attempted)
+        need(
+          !JSON.parse(readFileSync(join(spec.stateDir, "state.json")))
+            .ownerPilotLedger,
+          "Unexpected owner enrollment",
+        );
+      if (schema === 6) {
+        const ledger = new DatabaseSync(sql, { readOnly: true });
+        try {
+          // Stop receipts must come from the actual registry. An unresolved
+          // model submission can remain charged, but no launch may still own it.
+          need(
+            !ledger
+              .prepare(
+                "SELECT 1 FROM managed_launches WHERE state!='stopped' OR stop_receipt IS NULL LIMIT 1",
+              )
+              .get() &&
+              !ledger
+                .prepare(
+                  "SELECT 1 FROM managed_processes WHERE exit_receipt IS NULL LIMIT 1",
+                )
+                .get() &&
+              !ledger
+                .prepare("SELECT 1 FROM managed_workspace_reservations LIMIT 1")
+                .get(),
+            "Managed process cleanup unconfirmed",
+          );
+        } finally {
+          ledger.close();
+        }
+      }
+      const files = {};
+      for (const name of ["state.json", "conversations.sqlite", ...(spec.initialSchema === 6 ? ["credential-intents.json"] : [])]) {
+        const path = join(spec.stateDir, name),
+          backup = join(dir, name);
+        copyFileSync(path, backup, constants.COPYFILE_EXCL);
+        files[name] = sha(readFileSync(backup));
+        need(sha(readFileSync(path)) === files[name], "Backup mismatch");
+      }
+      checkQuiescentHost(spec, cutover);
+      assertSettledJournal(spec.stateDir);
+      jsonFile(join(dir, "handoff.json"), {
+        stage,
+        runtimeId: spec.runtimeId,
+        files,
+        attempted,
+        schema,
+        audit: auditBalances(spec.hostProfile),
+        time: new Date().toISOString(),
+      });
+    } finally {
+      db.close();
+    }
+  } finally {
+    cutover.release();
+  }
+  console.log(
+    "Fallback may open the retained original ledger at the distinct release root",
+  );
+}
+if (action === "reconcile") {
+  need(!flags.length, "Unexpected flags");
+  const spec = JSON.parse(readFileSync(specFile));
+  assertHost(spec);
+  assertRetired(spec);
+  const snap = hostQuery(spec, [
+    "plugin",
+    "dev",
+    "request",
+    spec.fallback,
+    "snapshot",
+  ]).result;
+  need(
+    !snap.ownerPilotInspection && snap.worker?.startup === "complete",
+    "Ordinary fallback unavailable",
+  );
+  const current = JSON.parse(readFileSync(join(spec.stateDir, "state.json")));
+  const post = JSON.parse(
+    readFileSync(join(stage, "postpilot-backup", "state.json")),
+  );
+  const before = absent(join(spec.backup, "state.json"))
+    ? post
+    : JSON.parse(readFileSync(join(spec.backup, "state.json")));
+  assert.deepEqual(
+    current.ownerPilotLedger,
+    post.ownerPilotLedger,
+    "Owner approval anchor changed",
+  );
+  for (const name of ["messages", "deliveries", "decisions", "events"]) {
+    const map = new Map(current[name].map((x) => [x.id, x]));
+    for (const row of post[name]) {
+      const seen = map.get(row.id);
+      need(seen, "Missing retained Core ID");
+      for (const field of [
+        "projectId",
+        "source",
+        "target",
+        "externalId",
+        "replyTo",
+      ])
+        if (row[field] !== undefined) assert.deepEqual(seen[field], row[field]);
+      if (row.status === "uncertain" || row.status === "sent")
+        need(
+          seen.status === row.status,
+          "Original disposition changed; reconcile before retry",
+        );
+    }
+  }
+  const file = join(spec.stateDir, "conversations.sqlite");
+  const releaseSchema = JSON.parse(
+    readFileSync(join(stage, "postpilot-backup/handoff.json")),
+  ).schema;
+  need(
+    sqliteFacts(file) === releaseSchema && identity(file) === spec.sqliteId,
+    "Fallback ledger mismatch",
+  );
+  const db = new DatabaseSync(file, { readOnly: true });
+  const backup = new DatabaseSync(
+    join(stage, "postpilot-backup", "conversations.sqlite"),
+    { readOnly: true },
+  );
+  try {
+    for (const [table, columns] of [
+      ["messages", "id,project,channel,source_key"],
+      ["tasks", "id,message"],
+      ["managed_dispatches", "id,enrollment,source_key,message"],
+      ["managed_turns", "id,submission_id,provider_turn"],
+      ["managed_receipts", "session,receipt,turn_id"],
+      ...(backup.prepare("PRAGMA user_version").get().user_version === 6
+        ? [["managed_restricted_logins", "enrollment,launch"]]
+        : []),
+      [
+        "managed_deliveries",
+        "outbox_id,attempt_id,receipt_id,external_message_id",
+      ],
+    ]) {
+      const rows = backup.prepare("SELECT " + columns + " FROM " + table).all();
+      const primary = columns.split(",")[0];
+      // Receipts are unique within their owning session.
+      const query = db.prepare(
+        "SELECT " +
+          columns +
+          " FROM " +
+          table +
+          " WHERE " +
+          primary +
+          "=?" +
+          (table === "managed_receipts" ? " AND receipt=?" : ""),
+      );
+      for (const row of rows) {
+        const match =
+          table === "managed_receipts"
+            ? query.get(row[primary], row.receipt)
+            : query.get(row[primary]);
+        need(match, "Missing retained SQLite fact");
+        for (const key of Object.keys(row))
+          if (row[key] !== null) assert.deepEqual(match[key], row[key]);
+      }
+    }
+  } finally {
+    db.close();
+    backup.close();
+  }
+  console.log(
+    JSON.stringify({
+      schema: releaseSchema,
+      sameFile: true,
+      sourceIdsPreserved: true,
+      postCutoverCoreMessages: post.messages.filter(
+        (m) => !before.messages.some((x) => x.id === m.id),
+      ).length,
+      handoffQueued: post.deliveries.filter((d) => d.status === "queued")
+        .length,
+      handoffUncertain: post.deliveries.filter((d) => d.status === "uncertain")
+        .length,
+    }),
+  );
+}

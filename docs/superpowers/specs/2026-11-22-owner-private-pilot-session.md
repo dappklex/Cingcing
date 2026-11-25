@@ -1,6 +1,40 @@
 # 同项目负责人私聊的两轮隔离试运行
 
-## 已可运行的入口
+## 受控 Main 的负责人操作
+
+受控实例的宿主使用 `createAtomicPlugin(host, config, options)` 装配原 Main。宿主核实受限程序的部署条件后，可以在原 `config` 中提供 `ownerPilotStartupInputs`，使用经审查的 `CODEX_RESTRICTED_170_LAUNCH.buildSourceCommit`、`stableAdministratorInputs: true` 和 `independentConfigServer: "absent"`。这三个值由可信部署方确认。默认 legacy 启动和原离线 fixture 入口继续沿用原行为。
+
+1. 在「项目 → 管理」点击「启动隔离试运行」。面板只提交项目 ID。原 Main 重查批准卡、Core 的 `nativeSessions.owner.anchor` 和已发布的项目飞书连接。它须能在同一连接代际上核验原 WS 槽、凭证租约及目标私聊的 REST 发送器。线程须与当前目标的工作区、harness、terminalHandle 及 `providerKey=session_id` 匹配。Main 捕获原 tracker/owner 证明并观察线程变化，从启动时的 `observeOwnerCodexAccount` 单次消费四字段见证，直接交给原 auth source。取得原 Context 的声明 ACK 后，`startAtomicOwnerPilotInputs` 启用本项目独立的 Context channel。
+2. 点击「查看本轮输入或登录码」，复制显示的前缀到已核对的项目私聊。前缀独占第一行，下一行写本轮正文。首次选入输入触发受限 worker 的认证流程。再次查看即可取得官方验证地址和设备码，由负责人完成认证。Main 经本地面板显示挑战，挑战码不会写入 Core、SQLite 或飞书正文。普通输入和决定卡继续走原路径。
+3. 第一轮 SDK 发送取得原 Context 的持久 sent 回执后，面板才提供第二个独立前缀。核对面板列出已提交的原飞书输入 ID 及各自对应的外发消息 ID。缺回执时显示尚未确认。重复消息、过期前缀、其他用户和其他私聊都不能占用新回合。原 Core 已接纳的普通消息也不能改写正文后重投为试运行输入。
+4. 点击「结束试运行」。Main 先封住新选入，等待已开始的原发送请求及回执结算。终端连接结果来自原目标的实时查询。普通输入无需切换默认负责人。结束及重启后，已消费的原消息 ID 继续去重。管理面板及离线 `readManagedMigrationPreflight` 均可用独立 channel 和原提交记录核对回执。
+
+本次只读实地检查确认两份原决定与当前项目、原句柄和工作区吻合，但 Orca 对该句柄返回 `connected=false`、`orphaned=true`。普通消息仍走原负责人路径，该终端无法接收时，普通飞书回复会受阻。具备本次原始账户见证的面板路径可以独立进行试运行。原账户观察器仍须能唯一关联原项目、原生线程和官方进程。输入标记和设备码的取得不依赖旧 PTY 的可写状态。结束时另行报告原终端状态，保留原绑定和历史投递。
+
+专用 Context 执行器在临时 HOME 和 cwd 内申请 `thread/start(ephemeral: true)`，验证返回线程无父线程、无既有回合。原 native thread ID 只用于读取账户见证，另取其 SHA-256，经原私有声明交给 worker 作冲突检查。该摘要不会进入 provider RPC、MCP 参数或模型输入。若 provider 返回原 thread ID，首个 turn 和提交意图都不会发出。正常两轮共用同一新 thread、一个独占 launch 和同一 enrolled conversation，仍使用原登录及提交账本。结束接口等待原退役动作启动的专用执行器清理结果为 stopped，以及已开始的飞书发送结算，才报告结束。此时拥有的会话已 released、有停止回执，工作区 reservation 已释放，子进程均有退出回执，临时 HOME 已清除。
+
+这次模拟联合验收保持原终端全程不可写。普通输入按原绑定得到 `terminal_binding_missing`，随后两条显式输入分别收到原发送器的两份模拟飞书回执，重复消息未重发。历史 queued、uncertain、原已发回执和负责人绑定前后相同。负例覆盖伪造连接/回调、错误 actor、native 锚点更改后又改回，以及 provider 把原线程返回为“新线程”。
+
+现场只读 `inspect` 仍有单独的账户制品阻断：安装的官方 CLI 包为 0.171.0，规范二进制路径上的内容与观察器所固定的 0.170.0 摘要不符，返回 `OWNER_ACCOUNT_PUBLISHER_UNQUALIFIED`。本次未改变该校验、执行现场 `observe`、登录、模型提交、业务发送或生产部署。
+
+### 本地复跑
+
+在安装项目依赖的 Node 24+ 开发环境中运行以下命令。完整受限 fork 用例需要已审查的 v5 制品在其固定只读路径可见，测试使用预加载的模拟外部程序、临时 Core/SQLite 和模拟飞书 SDK。制品未挂载时 runner 会标明依赖它的用例或阶段。
+
+```sh
+node --test --test-concurrency=1 --test-name-pattern='^owner panel observes|^owner approval binds|^owner pilot preflight' test/prompt-integration.test.mjs
+node --test test/owner-codex-account-observer.test.mjs
+PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 test/owner-codex-account-probe.test.py
+node test/ui-harness-smoke.mjs
+```
+
+正常路径从原 WS callback、Runtime source proof、Main、Context fork、原 SDK 发送器一直核对到两个不同的飞书回执。丢失模型回包时保留提交占用。结束过程中延迟的飞书回执仍归原 dispatch，期间普通输入可交给原负责人。真实账户读取和官方登录在联合测试中均使用替身。
+
+独立线程版本以已挂载的受限制品和模拟外部服务运行三个面板场景，均通过。碰撞反例在账本中保留 1 次登录意图、0 次模型提交。停止验收曾观测到退役 ACK 已到而 launch 仍为 active，现已把结束响应绑定到该 enrollment 的原清理结果，并用延迟该回执的测试验证等待。相关回归 319/319 通过，完整离线打包和 UI 烟测通过。附加的协议/来源组首次有一个 fixture 在初次取得 Owner 时返回 owner_busy，原样单例 1/1 和整组 31/31 复跑通过。
+
+此前面板、绑定及受限 fork 定向检查 30/30 通过，路由与账本回归 237/237 通过，Main 生命周期与 Context 补充回归 84/84 通过。Python 探测替身 3/3 通过。完整离线包、manifest、语法和面板 UI 烟测通过。上述数据记录较早的 PTY 门槛版本；当前面板验收见前述独立线程场景。
+
+## 先前的只读入口验收
 
 在使用原 atomic Main 的测试实例，打开「项目 → 管理 → 核对试运行批准」。面板仅提交 projectId。Main 从原 Core 的一次快照定位批准卡的私聊回执、原项目、应用及负责人，在同一快照执行两决定预检。结果显示匹配状态和原私聊是否已有历史。缺 Context 关联、缺决定或目标不符时返回拒绝。此操作只读，默认 legacy 实例继续使用既有面板。
 

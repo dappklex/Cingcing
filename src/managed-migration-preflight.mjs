@@ -1,3 +1,4 @@
+import { ownerPilotApprovalId, ownerPilotChannelId, matchesPilotChannel } from "./managed-owner-pilot-contract.mjs";
 import { createHash } from "node:crypto";
 import {
   closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync,
@@ -386,7 +387,9 @@ function matchesTarget(raw, digest, routerRaw, dispatch, message, enrollment, sc
         sourceKey !== dispatch.source_key || actorId !== message.actor ||
         authorizationVersion !== enrollment.authorization_version ||
         metadata.approvalId !== enrollment.approval ||
-        typedRoom(metadata.chatType, metadata.externalChatId) !== channelId ||
+        !(typedRoom(metadata.chatType, metadata.externalChatId) === channelId ||
+          (activation?.approvalId === ownerPilotApprovalId && metadata.approvalId === ownerPilotApprovalId &&
+            matchesPilotChannel(ownerPilotApprovalId, scope, metadata.chatType, metadata.externalChatId))) ||
         !id(ownerId) || !id(endpointId) || !shape(router, ["ownerId", "endpointId"]) ||
         router.ownerId !== ownerId || router.endpointId !== endpointId) return null;
     if (activation && (ownerId !== activation.endpoint?.ownerId ||
@@ -695,7 +698,8 @@ export function readManagedMigrationPreflight(input) {
     normalize(path) === path && path.isWellFormed() && !path.includes("\0") && Buffer.byteLength(path) <= 4096;
   if (!pathOK(corePath) || !pathOK(sqlitePath) || corePath === sqlitePath ||
       !shape(scope, ["projectId", "channelId", "agentId"]) || !Object.values(scope).every(id) ||
-      !/^(private|group):.+$/su.test(scope.channelId) || !positive(maxRows) || maxRows > MAX_ROWS)
+      (!/^(private|group):.+$/su.test(scope.channelId) &&
+        !(scope.channelId === ownerPilotChannelId && scope.agentId === "owner")) || !positive(maxRows) || maxRows > MAX_ROWS)
     fail("invalid_preflight_input");
 
   if (typeof DatabaseSync.prototype.setAuthorizer !== "function") fail("sqlite_readonly_unavailable");

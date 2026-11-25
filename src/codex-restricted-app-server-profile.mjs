@@ -3,6 +3,7 @@
 const versionLine = "codex-app-server 0.170.0 cingcing-context-only-v1";
 const upstreamCommit = "29eb79e9866b3262a777fdf8195c1b9e63684c91";
 const buildSourceCommit = "8651352a59f56d32be687ab05333c980f3ede9dc";
+const artifactSha256 = "2a46804752d7722bb3f1b321e77ea36b6f2abfc71e490e457e995854cccce62f";
 const disabledFeatures = Object.freeze([
   "hooks",
   "plugins",
@@ -17,10 +18,10 @@ export const CODEX_RESTRICTED_170_LAUNCH = Object.freeze({
   buildSourceCommit,
   executableIdentity: Object.freeze({
     realpath:
-      "/private/tmp/cingcing-f5f5a102-native-check.PUp745nT/volume/v5-artifacts/debug/codex-app-server",
-    sha256: "a24817bd593f64eafcbb6ceadd13df8b7837a9b0b497850d44f94ba052e62527",
+      `/Users/shuli/orca/projects/Cingcing/.cingcing/releases/restricted-v5/artifacts/${artifactSha256}/mount/codex-app-server`,
+    sha256: artifactSha256,
   }),
-  executableBytes: 481073504,
+  executableBytes: 481106512,
   embeddedProvenance:
     JSON.stringify({
       candidate_lock_sha256:

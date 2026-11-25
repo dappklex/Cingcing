@@ -1,3 +1,4 @@
+import { types } from "node:util";
 // Display facts only. None of these fields grants source/routing authority.
 const states = new Set([
   "connecting",
@@ -7,7 +8,21 @@ const states = new Set([
   "blocked",
   "unknown",
 ]);
+const startupFaults = new Set([
+  "CONNECTION_PREPARATION_FAILED", "CONNECTION_CREDENTIAL_UNAVAILABLE",
+  "CONNECTION_SOURCE_CHANGED", "BOT_IDENTITY_FAILED", "BOT_IDENTITY_NETWORK",
+  "BOT_IDENTITY_API_REFUSED", "BOT_IDENTITY_TIMEOUT", "WS_START_FAILED",
+  "WS_START_TIMEOUT", "WS_RETRY_START_TIMEOUT", "WS_READY_ACK_TIMEOUT",
+  "WS_SDK_START_FAILED", "WS_HOST_START_FAILED",
+]);
+export function connectionFaultCode(error) {
+  const code = error && typeof error === "object" && !types.isProxy(error)
+    ? Object.getOwnPropertyDescriptor(error, "connectionFault")?.value
+    : undefined;
+  return startupFaults.has(code) ? code : "CONNECT_FAILED";
+}
 const codes = new Set([
+  ...startupFaults,
   "WS_TRANSPORT_ERROR",
   "WS_CONNECTION_FAILED",
   "EVENT_ERROR",

@@ -12,6 +12,8 @@ const restTimeoutMs = 20_000;
 // Shared REST implementation. Only trusted construction may inject admission.
 const quiet = { trace() {}, debug() {}, info() {}, warn() {}, error() {} };
 const safeErrors = new WeakSet();
+const identityNetworkErrors = new WeakSet();
+const settledNetworkCodes = new Set(["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EAI_AGAIN", "ENOTFOUND", "ENETUNREACH", "EHOSTUNREACH"]);
 function failure(operation, code = "TRANSPORT_ERROR") {
   const error = new Error(`Feishu ${operation} failed (${code})`);
   error.code = code;
@@ -456,7 +458,17 @@ export class FeishuRestClient {
               observation.reject(failure(operation));
             }
           },
-          (error) => observation.reject(sdkError(operation, error)),
+          (error) => {
+            let safe = sdkError(operation, error);
+            // Only a rejection of this original SDK identity GET is eligible.
+            // Admission failures, lost handoffs and local deadlines have no such receipt.
+            if (operation === "identity" && safe.code === "TRANSPORT_ERROR" &&
+                settledNetworkCodes.has(ownData(error, "code"))) {
+              safe = failure(operation, "IDENTITY_NETWORK");
+              identityNetworkErrors.add(safe);
+            }
+            observation.reject(safe);
+          },
         ]);
         if (operation === "update" || operation === "send")
           pickerSdkObservations.set(observation.promise, {
@@ -521,11 +533,18 @@ export class FeishuRestClient {
       attempt?.finish();
     }
   }
-  async getBotIdentity() {
-    const response = await this.#sdkCall("identity", [], "request", {
+  async getBotIdentity({ retryNetworkFailure = false } = {}) {
+    const read = () => this.#sdkCall("identity", [], "request", {
       url: "/open-apis/bot/v3/info",
       method: "GET",
     });
+    let response;
+    try {
+      response = await read();
+    } catch (error) {
+      if (!retryNetworkFailure || !identityNetworkErrors.has(error)) throw error;
+      response = await read();
+    }
     const botId = response.bot?.open_id;
     if (
       typeof botId !== "string" ||

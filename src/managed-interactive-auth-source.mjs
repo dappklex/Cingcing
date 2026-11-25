@@ -18,6 +18,7 @@ import {
   reserveRestrictedLoginAttachment,
 } from "./managed-authority-relay.mjs";
 import { retainOwnerForCompletion } from "./plugin-owner.mjs";
+import { ownerPilotApprovalId } from "./managed-owner-pilot-contract.mjs";
 import { validControlId } from "./context-protocol.mjs";
 import { assertCodexWireContract } from "./codex-wire-contract.mjs";
 const NativePromise = Promise,
@@ -156,7 +157,7 @@ export function assertManagedInteractiveAccountSelection(input, selection) {
   )
     throw failure();
 }
-export function createManagedInteractiveAuthSource(options) {
+export function createManagedInteractiveAuthSource(options, originalThreadId) {
   if (
     !pilotShape(options, [
       "relay",
@@ -180,6 +181,7 @@ export function createManagedInteractiveAuthSource(options) {
     startup?.sourceCommit === restrictedLaunch.buildSourceCommit
       ? restrictedLaunch
       : undefined;
+  if (originalThreadId !== undefined && (!launch || !pilotId(originalThreadId))) throw failure();
   snapshotManagedInteractiveStartupInputs(startup, launch);
   const accountPredicate = snapshotManagedInteractiveAccountPredicate(
     options.accountPredicate,
@@ -198,6 +200,7 @@ export function createManagedInteractiveAuthSource(options) {
   });
   const original = captured.attachment,
     profile = captured.profile;
+  if (originalThreadId !== undefined && original.binding.approvalId !== ownerPilotApprovalId) throw failure();
   if (launch) {
     assertManagedCodexRestricted170Profile(profile);
     reserveRestrictedLoginAttachment(relay, attachment, profile);
@@ -214,6 +217,9 @@ export function createManagedInteractiveAuthSource(options) {
     binding: original.binding,
     profile,
     startupInputs: startup,
+    ...(originalThreadId === undefined ? {} : {
+      excludedThreadHash: createHash("sha256").update(originalThreadId).digest("hex"),
+    }),
     accountPredicate,
   });
   if (Buffer.byteLength(JSON.stringify(declaration)) > 32768) throw failure();

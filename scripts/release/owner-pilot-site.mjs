@@ -1,0 +1,285 @@
+// Local deployment checks shared by the publisher and the two generated entries.
+// No ORCA_* environment selector, operator DTO or secrets value is accepted.
+import { createHash } from "node:crypto";
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
+export const loader =
+  "/Applications/Orca.app/Contents/Resources/app.asar.unpacked/out/main/plugin-host-entry.js";
+export const cli = "/Applications/Orca.app/Contents/Resources/bin/orca";
+export const hostArchive = "/Applications/Orca.app/Contents/Resources/app.asar";
+export const reviewedHostHash =
+  "0a779c1cb7dbd17fd231f84b575521dd4b56edd3fb24f9494967534ab7a35a9d";
+export const sha = (value) => createHash("sha256").update(value).digest("hex");
+export function need(value, message) {
+  if (!value) throw Error(message);
+}
+export function identity(path, directory = false) {
+  const s = lstatSync(path, { bigint: true });
+  need(
+    (directory ? s.isDirectory() : s.isFile()) &&
+      s.uid === BigInt(process.getuid()) &&
+      realpathSync.native(path) === path,
+    "Release path identity unavailable",
+  );
+  return [s.dev, s.ino, s.birthtimeNs].join("/");
+}
+export function originalProcess(pid) {
+  need(
+    Number.isSafeInteger(pid) && pid > 1,
+    "Invalid publisher process identity",
+  );
+  return execFileSync(
+    "/bin/ps",
+    ["-ww", "-p", String(pid), "-o", "ppid=,lstart=,command="],
+    { encoding: "utf8", env: { PATH: "/usr/bin:/bin", LC_ALL: "C" } },
+  ).trim();
+}
+export function exited(pid) {
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if (error.code === "ESRCH") return true;
+    throw error;
+  }
+  return false;
+}
+export const absent = (path) => !lstatSync(path, { throwIfNoEntry: false });
+// The original folder may be absent, or reduced to an inert CLI bridge
+// in a new directory. An existing owner can still invoke the same cli.mjs.
+export function retiredPluginRoot(path, archive, directoryId, cliHash) {
+  need(
+    identity(archive, true) === directoryId,
+    "Wrong archived plugin directory",
+  );
+  if (absent(path)) return;
+  need(
+    identity(path, true) !== directoryId &&
+      absent(join(path, "orca-plugin.json")) &&
+      absent(join(path, "main.mjs")) &&
+      sha(readFileSync(join(path, "cli.mjs"))) === cliHash,
+    "Original approved path can still be a plugin",
+  );
+}
+export function writerExclusion(stateDir) {
+  const path = join(stateDir, "worker.lock");
+  const fd = openSync(
+    path,
+    constants.O_WRONLY |
+      constants.O_CREAT |
+      constants.O_EXCL |
+      constants.O_NOFOLLOW,
+    0o600,
+  );
+  writeFileSync(fd, String(process.pid));
+  const check = () => {
+    const a = fstatSync(fd),
+      b = lstatSync(path);
+    need(
+      a.isFile() &&
+        b.isFile() &&
+        a.dev === b.dev &&
+        a.ino === b.ino &&
+        b.nlink === 1 &&
+        readFileSync(path, "utf8") === String(process.pid),
+      "Legacy writer interlock lost",
+    );
+  };
+  return {
+    check,
+    release() {
+      check();
+      unlinkSync(path);
+      closeSync(fd);
+    },
+  };
+}
+export function auditBalances(profile) {
+  const balance = new Map();
+  let attempts = 0,
+    ok = 0,
+    errors = 0;
+  for (const name of ["audit.log.1", "audit.log"]) {
+    const path = join(profile, "plugins-data", name);
+    if (absent(path)) continue;
+    for (const line of readFileSync(path, "utf8").split("\n").filter(Boolean)) {
+      const r = JSON.parse(line);
+      if (
+        r.actor !== "plugin:local.cingcing" ||
+        !["secrets.set", "secrets.delete"].includes(r.method)
+      )
+        continue;
+      const key = r.method + " " + r.summary;
+      if (r.outcome === "attempt") {
+        attempts++;
+        balance.set(key, (balance.get(key) ?? 0) + 1);
+      } else if (["ok", "error"].includes(r.outcome)) {
+        need(
+          (balance.get(key) ?? 0) > 0,
+          "Uncorrelated credential audit outcome",
+        );
+        if (r.outcome === "ok") ok++;
+        else errors++;
+        balance.set(key, balance.get(key) - 1);
+      } else throw Error("Unknown credential audit disposition");
+    }
+  }
+  need(
+    attempts > 0 && [...balance.values()].every((v) => v === 0),
+    "Credential writes require reconciliation",
+  );
+  return { attempts, ok, errors };
+}
+export function assertRetired(spec) {
+  retiredPluginRoot(
+    spec.oldRoot,
+    spec.retiredRoot,
+    spec.oldRootId,
+    spec.cliHash,
+  );
+  need(
+    identity(spec.stateDir, true) === spec.stateDirId &&
+      identity(join(spec.stateDir, "conversations.sqlite")) === spec.sqliteId,
+    "Original Core/Context directory changed",
+  );
+}
+export function assertPredecessorsExited(spec) {
+  need(
+    exited(spec.oldWorker) && exited(spec.oldContext),
+    "Original Main/Context exit unconfirmed",
+  );
+}
+export function assertHost(spec) {
+  // Electron virtualizes app.asar as a directory. Hash its physical bytes.
+  const fs = process.versions.electron
+    ? createRequire(import.meta.url)("original-fs")
+    : { readFileSync };
+  need(
+    originalProcess(spec.hostPid) === spec.hostProcess &&
+      sha(fs.readFileSync(hostArchive)) === reviewedHostHash &&
+      sha(readFileSync(loader)) === spec.loaderHash,
+    "Orca host/build changed since staging",
+  );
+}
+export function hostQuery(spec, args) {
+  const data = JSON.parse(
+    execFileSync(cli, [...args, "--environment", "local", "--json"], {
+      cwd: dirname(spec.stateDir),
+      timeout: 15000,
+      maxBuffer: 4194304,
+      env: {
+        HOME: spec.home,
+        ORCA_USER_DATA_PATH: spec.hostProfile,
+        PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+        LANG: "en_US.UTF-8",
+      },
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }),
+  );
+  need(data.ok === true, "Original host receipt unavailable");
+  return data.result;
+}
+export function writableHolders(file) {
+  let output;
+  try {
+    output = execFileSync("/usr/sbin/lsof", ["-nP", "-Fpa", file], {
+      encoding: "utf8",
+      timeout: 10000,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch (error) {
+    if (
+      error.status === 1 &&
+      !String(error.stdout ?? "").trim() &&
+      !String(error.stderr ?? "").trim()
+    )
+      return [];
+    throw Error("Cannot account for SQLite open files");
+  }
+  const result = new Set();
+  let pid;
+  for (const line of output.split("\n")) {
+    if (line.startsWith("p")) pid = Number(line.slice(1));
+    else if (line === "au" || line === "aw") result.add(pid);
+  }
+  return [...result];
+}
+export function checkQuiescentHost(spec, interlock) {
+  assertHost(spec);
+  const status = hostQuery(spec, ["status"]);
+  need(
+    status.app.pid === spec.hostPid &&
+      status.runtime.runtimeId === spec.runtimeId,
+    "Wrong runtime/profile",
+  );
+  const { plugins } = hostQuery(spec, ["plugin", "list"]);
+  need(
+    !plugins.some((p) => p.pluginKey === "local.cingcing"),
+    "Old plugin root is still registered",
+  );
+  assertPredecessorsExited(spec);
+  assertRetired(spec);
+  if (!interlock)
+    for (const name of [
+      "conversations.sqlite",
+      "conversations.sqlite.owner.sqlite",
+    ])
+      need(
+        !writableHolders(join(spec.stateDir, name)).length,
+        "A previous SQLite writer is still open",
+      );
+  if (interlock) interlock.check();
+  else
+    need(
+      absent(join(spec.stateDir, "worker.lock")),
+      "Legacy writer lock still present",
+    );
+}
+export function assertBackup(stateDir, backup, initialSchema) {
+  const record = JSON.parse(readFileSync(join(backup, "handoff.json"), "utf8"));
+  for (const name of ["state.json", "conversations.sqlite", ...(initialSchema === 6 ? ["credential-intents.json"] : [])]) {
+    const actual = sha(readFileSync(join(backup, name)));
+    need(
+      record.files?.[name] === actual &&
+        sha(readFileSync(join(stateDir, name))) === actual,
+      "Handoff backup no longer matches the stopped-state originals",
+    );
+  }
+  return record;
+}
+export function assertSettledJournal(dir) {
+  const path = join(dir, "credential-intents.json");
+  if (absent(path)) return;
+  const journal = JSON.parse(readFileSync(path));
+  need(
+    journal.version === 1 &&
+      journal.keys &&
+      !Array.isArray(journal.keys) &&
+      Object.values(journal.keys).every((key) => key.phase === "acknowledged"),
+    "Unresolved credential journal; ordinary rollback refused",
+  );
+}
+
+export function assertPilotConnections(state, projectIds) {
+  const active = state.projects.filter((p) => p.status === "active");
+  const enabled = new Set(projectIds);
+  need(
+    enabled.size > 0 && enabled.size === projectIds.length &&
+      active.length === enabled.size &&
+      active.every((p) => enabled.delete(p.id) && p.connectionStatus === "connected") &&
+      state.worker?.lifecycle === "running" && state.worker?.startup === "complete",
+    "Pilot start blocked: the original projects have not all recovered",
+  );
+}

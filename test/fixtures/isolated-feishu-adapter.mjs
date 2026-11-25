@@ -1,6 +1,8 @@
 // Synthetic composition fixture only: actual Worker/AsyncResource/registry, no
 // actual Credentials/Owner/Runtime or pinned-SDK source qualification.
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { WSClient } from "@larksuiteoapi/node-sdk";
 import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
 import {
   Worker,
@@ -123,7 +125,8 @@ if (!isMainThread) {
           appSecret: "PRIVATE-IGNORED",
         };
       }
-      start({ eventDispatcher }) {
+      async start({ eventDispatcher }) {
+        if (scenario === "slow-ready") await new Promise(r => setTimeout(r, 11000));
         this.state = "connected";
         this.o.onReady();
         if (scenario === "nonfatal") this.o.logger.error("PRIVATE-IGNORED");
@@ -169,6 +172,29 @@ if (!isMainThread) {
       }
     },
   };
+  if (["sdk-handshake-recovery", "sdk-slow-retry"].includes(scenario)) {
+    // Keep the installed SDK's start, retry timer, callbacks and status flags.
+    // Only config retrieval and socket I/O are replaced.
+    sdk.WSClient = class extends WSClient {
+      constructor(options) {
+        super({ ...options, onReady: () => {
+          if (this.getConnectionStatus().state === "reconnecting") Atomics.store(gate, 15, 1);
+          options.onReady();
+        } });
+        if (scenario === "sdk-slow-retry") Math.random = () => 0.625;
+        this.wsConfig.updateWs({ reconnectNonce: scenario === "sdk-slow-retry" ? 321 : 0, reconnectInterval: 1 });
+        this.attempts = 0;
+      }
+      async pullConnectConfig() { return { ok: true }; }
+      async connect() {
+        if (scenario === "sdk-slow-retry") await new Promise(r => setTimeout(r, 10700));
+        if (++this.attempts === 1) return false;
+        this.wsConfig.setWSInstance(Object.assign(new EventEmitter(), { readyState: 1, terminate() {} }));
+        return true;
+      }
+      communicate() {}
+    };
+  }
   runFeishuWsWorker({ port: wire, sdk });
 }
 
@@ -233,6 +259,7 @@ export async function fixture(t, options = {}) {
           return owned(typeof value === "function" ? value(payload) : value);
         };
         this.request = (payload) => {
+          if (options.identity) return options.identity();
           calls.push(["identity", payload]);
           return (
             state.identityGate?.promise ??
@@ -417,7 +444,7 @@ export async function fixture(t, options = {}) {
     generation: 7,
     callbacks,
     use,
-    sdk,
+    sdk: options.sdk ?? sdk,
     workerFactory(entry, opts) {
       counts.workers++;
       state.workerOptions = opts;
@@ -441,7 +468,7 @@ export async function fixture(t, options = {}) {
       return worker;
     },
   };
-  pair = create(config);
+  pair = create(config, options.adapterOptions);
   if (options.track !== false) registry.track(pair.wsHost);
   const f = {
     ...pair,

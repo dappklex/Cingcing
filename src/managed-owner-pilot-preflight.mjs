@@ -1,4 +1,4 @@
-import { reviewedTrial, reviewedLogin, ownerPilotApprovalId } from "./managed-owner-pilot-contract.mjs";
+import { reviewedTrial, reviewedLogin, ownerPilotApprovalId, ownerPilotChannelId } from "./managed-owner-pilot-contract.mjs";
 // Read-only inspection of the original atomic Main's committed Core.
 // A match is evidence about records. It carries no live capability or quota.
 import { isManagedRuntimeCoreFresh } from "./managed-runtime-route.mjs";
@@ -131,8 +131,19 @@ export async function inspectOwnerPilotProject(input) {
     try {
       const { ledgerFileId } = candidate.anchor;
       const scope = { projectId: candidate.projectId, channelId: candidate.channelId, agentId: "owner" };
-      const observation = await original.service.control("inspectOwnerPilotLedger", { ledgerFileId, scope });
-      if (pilotShape(observation, ["status", "loginIntents", "submissions", "acceptedReceipts", "terminalReceipts"]) &&
+      let observation = await original.service.control("inspectOwnerPilotLedger", { ledgerFileId, scope });
+      // Older verified runs used the original private channel. Its unique approval
+      // on the same pinned ledger is still inspectable, never a fresh enrollment.
+      if (observation?.status === "unknown" && !candidate.activation)
+        observation = await original.service.control("inspectOwnerPilotLedger", {
+          ledgerFileId, scope: { ...scope, channelId: "private:" + candidate.chatId },
+        });
+      if (pilotShape(observation, ["status", "loginIntents", "submissions", "acceptedReceipts", "terminalReceipts", "inputs"]) &&
+          Array.isArray(observation.inputs) && observation.inputs.length === observation.submissions &&
+          observation.inputs.every((row) => pilotShape(row, ["sourceKey", "dispatchId", "receiptId", "externalMessageId"]) &&
+            pilotId(row.sourceKey) && pilotId(row.dispatchId) &&
+            ((row.receiptId === null && row.externalMessageId === null) ||
+             (pilotId(row.receiptId) && pilotId(row.externalMessageId)))) &&
           observation.status === "observed" && [0, 1].includes(observation.loginIntents) &&
           [0, 1, 2].includes(observation.submissions) &&
           [observation.terminalReceipts, observation.acceptedReceipts].every((n) =>
@@ -140,6 +151,10 @@ export async function inspectOwnerPilotProject(input) {
     } catch { ledger = { status: "unknown" }; }
     const current = resolveOwnerPilotApproval(original);
     if (current.status !== "matched") return current;
+    if (ledger.status === "observed" && current.activation &&
+        ledger.inputs.some((row) => !current.activation.sources.some((source) =>
+          source.sourceKey === row.sourceKey && source.dispatchId === row.dispatchId)))
+      ledger = { status: "unknown" };
     if (current.anchor?.ledgerFileId !== candidate.anchor.ledgerFileId ||
         current.bindingRevision !== candidate.bindingRevision) return refused("owner_binding_mismatch");
   }
@@ -187,7 +202,8 @@ export function resolveOwnerPilotApproval(input) {
     return refused("owner_binding_mismatch");
   return Object.freeze({
     status: result.status, projectId, approvalId: ownerPilotApprovalId, anchor,
-    approvalRevision: 1, channelId: result.channelId, chatId: request.audience.chatId,
+    activation: state.managedRuntimeRoutes?.activations.find((r) => r.approvalId === ownerPilotApprovalId),
+    approvalRevision: 1, channelId: ownerPilotChannelId, chatId: request.audience.chatId,
     ownerId: project.ownerId, appId: project.appId, bindingRevision: result.bindingRevision,
     coreFresh: isManagedRuntimeCoreFresh(state, projectId, request.audience.chatId),
   });

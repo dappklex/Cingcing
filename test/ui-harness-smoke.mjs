@@ -22,15 +22,29 @@ try {
       body:
         adapter +
         `
+      state.ownerPilotInspection = true;
+      state.ownerPilotStartAvailable = true;
       state.projects[0].harness = 'claude';
       state.projects[0].terminalHandle = 'claude-owner';
       state.onboardings = [{id:'onboarded', name:'Resource check', status:'complete', resourcesCreated:true,
         readiness:{connection:'connected',initialization:'turn_started',trial:'unverified',summary:'资源创建完成，初始化已开始；收发试运行仍待验证。',unverified:['平台发布与审批','owner 收件','模型可用性','宿主与 Agent 信任']}}];
       state.panel = {counts:{activeProjects:12,pendingDecisions:34,queuedItems:56,messages:789},shown:{messages:state.messages.length},limited:true};
       window.requests = [];
+      let views = 0;
       const original = window.orca.host.call;
       window.orca.host.call = async (method, args) => {
         const { name, input } = args;
+        if (name === 'start-owner-pilot') {
+          if (!(args.timeoutMs > 0 && args.timeoutMs <= 120000)) throw Error('Invalid Orca panel request deadline');
+          return {output:{state:'enabled'}};
+        }
+        if (name === 'owner-pilot-input') return {output: ++views === 1
+          ? {state:'ready', round:1, prefix:'/cingcing-pilot fixture-marker', ordinaryReplyTarget:'original-owner'}
+          : {state:'login',verificationUrl:'https://auth.openai.com/codex/device',userCode:'FIXTURE-CODE'}};
+        if (name === 'end-owner-pilot-input') return {output:{state:'ended', ownerConnected:false}};
+        if (name === 'inspect-owner-pilot') return {output:{status:'matched', ledger:{
+          status:'observed', loginIntents:1, submissions:1, acceptedReceipts:1, terminalReceipts:1,
+          inputs:[{sourceKey:'om-source',externalMessageId:'om-receipt'}]}}};
         if (name === 'terminals') return { output: [
           {handle:'claude-owner',title:'Existing Claude',agentIdentity:'claude',worktreeId:input.worktreeId},
           {handle:'codex-owner',title:'Existing Codex',agentIdentity:'codex',worktreeId:input.worktreeId},
@@ -89,6 +103,18 @@ try {
       .evaluateAll((xs) => xs.map((x) => x.value)),
     ["claude-owner"],
   );
+  await page.getByRole("button", { name: "启动隔离试运行" }).click();
+  await page.getByRole("status").filter({ hasText: "试运行已启动" }).waitFor();
+  await page.getByRole("button", { name: "核对试运行批准" }).click();
+  await page.getByRole("status").filter({ hasText: "om-source · 飞书回执 om-receipt" }).waitFor();
+  await page.getByRole("button", { name: "查看本轮输入或登录码" }).click();
+  assert.equal(await page.locator("#detail-dialog code").textContent(), "/cingcing-pilot fixture-marker");
+  await page.getByRole("status").filter({ hasText: "原终端不可写时，其回复会受阻" }).waitFor();
+  await page.getByRole("button", { name: "查看本轮输入或登录码" }).click();
+  await page.getByRole("status").filter({ hasText: "FIXTURE-CODE" }).waitFor();
+  await page.getByRole("button", { name: "结束试运行" }).click();
+  await page.getByRole("status").filter({ hasText: "原负责人终端连接未确认" }).waitFor();
+  assert.equal(await page.locator("#detail-dialog code").textContent(), "");
   await page.locator('[data-close="detail-dialog"]').click();
   for (const manual of [false, true]) {
     await page.getByRole("button", { name: "＋ 接入项目" }).click();
