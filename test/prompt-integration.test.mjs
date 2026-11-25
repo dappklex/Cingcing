@@ -98,6 +98,8 @@ async function setup(
     preflightOnly = false,
     restrictedFixture = false,
     nativeLoginBoundary = false,
+    loseNativeBoundaryReply,
+    holdSecondSubmit = false,
     exitBeforeLogin = false,
     ownerTerminalState = { connected: true },
     onOwnerStopReceipt,
@@ -192,7 +194,7 @@ async function setup(
   }
   const originalFork = childProcess.fork;
   const physicalClose = deferred();
-  const hostOverrides = {
+  const startOverrides = {
     ...(restrictedFixture ? { orca: {
       async workspaces() { return []; },
       async terminals(p) {
@@ -216,6 +218,8 @@ async function setup(
             const preload = new URL(nativeLoginBoundary ? "./fixtures/restricted-native-login-boundary.mjs" : "./fixtures/restricted-worker-provider.mjs", import.meta.url);
             preload.searchParams.set("trace", restrictedTrace);
             if (nativeLoginBoundary) preload.searchParams.set("ledger", args.databasePath);
+            if (loseNativeBoundaryReply) preload.searchParams.set("lose", loseNativeBoundaryReply);
+            if (holdSecondSubmit) preload.searchParams.set("holdSecondSubmit", "1");
             if (exitBeforeLogin) preload.searchParams.set("dropReply", "initialize");
             if (restrictedFixture === "lost") preload.searchParams.set("dropReply", "turn/start");
             options = { ...options, execArgv: [...options.execArgv, "--import", preload.href] };
@@ -306,7 +310,7 @@ async function setup(
       }
     },
   };
-  const live = await f.start(hostOverrides).ready;
+  const live = await f.start(startOverrides).ready;
   await live.recovery;
   assert.equal(live.store.snapshot().projects[0].connectionStatus, "connected");
   await f.handlers.get("context-service")({
@@ -488,7 +492,7 @@ async function setup(
     async restart({ successor = false } = {}) {
       wsAcks.clear();
       if (successor) exitBeforeLogin = false;
-      const restarted = await f.start(successor || nativeLoginBoundary ? hostOverrides : {}).ready;
+      const restarted = await f.start(successor || nativeLoginBoundary ? startOverrides : {}).ready;
       await restarted.recovery;
       assert.equal(
         restarted.store.snapshot().projects[0].connectionStatus,
@@ -1257,8 +1261,15 @@ for (const mode of ["completed", "lost", "held", "withdrawn-after-close"])
 async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = false } = {}) {
   const ownerTerminalState = { connected: false };
   const stopReceipt = deferred();
+  const firstSend = deferred();
+  let heldSendIndex;
+  const fixtureReceipt = i => ({code: 0, data: {message_id: "fixture-receipt-" + (i + 1)}});
+  t.after(() => firstSend.resolve(fixtureReceipt(heldSendIndex ?? 0)));
   const f = await setup(t, { preflightOnly: true, restrictedFixture: "observed", ownerTerminalState, nativeLoginBoundary,
+    sdkReply: scenario === "prelogin-successor-native" ? i => i === heldSendIndex ? firstSend.promise : Promise.resolve(fixtureReceipt(i)) : undefined,
     exitBeforeLogin: scenario.startsWith("prelogin-"),
+    holdSecondSubmit: scenario === "prelogin-successor-native",
+    loseNativeBoundaryReply: scenario === "charged-login" ? "account/login/start" : scenario === "charged-turn" ? "turn/start" : undefined,
     onOwnerStopReceipt: scenario === "fresh" ? stopReceipt.resolve : undefined });
   const { publish, project, privateChatId, decisions } = ownerDecisionFixture(f);
   await publish();
@@ -1418,6 +1429,47 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
   assert.equal((await status()).prefix, slot.prefix);
   const body = "only the selected prompt";
   await f.ingress("observed-T1", slot.prefix + "\n" + body, { chatId: privateChatId, chatType: "p2p" });
+  if (scenario === "charged-login" || scenario === "charged-turn") {
+    const submit = scenario === "charged-turn";
+    if (submit) {
+      await eventually(status, v => v.state === "login", "synthetic device challenge");
+      writeFileSync(f.restrictedTrace + ".verified", "synthetic owner completion");
+    }
+    const spent = () => ({
+      logins: f.sql.prepare("SELECT count(*) n FROM managed_restricted_logins WHERE launch IS NOT NULL").get().n,
+      writes: f.sql.prepare("SELECT count(*) n FROM managed_turns WHERE submission_id IS NOT NULL").get().n,
+      terminal: f.sql.prepare("SELECT count(*) n FROM managed_turns WHERE terminal_receipt IS NOT NULL").get().n,
+      outbox: f.sql.prepare("SELECT count(*) n FROM managed_outbox").get().n,
+      dispatches: f.sql.prepare("SELECT source_key FROM managed_dispatches").all().map(r => r.source_key),
+    });
+    const dispatch = () => f.sql.prepare("SELECT id FROM managed_dispatches").get()?.id;
+    await eventually(async () => dispatch() && f.service.control("managedStatus", {dispatchId:dispatch()}),
+      v => v?.state === (submit ? "uncertain" : "blocked"), "unknown provider reply");
+    const before = spent();
+    assert.deepEqual(before, {logins:1, writes:submit ? 1 : 0, terminal:0, outbox:0, dispatches:["observed-T1"]});
+    const operator = async () => (await f.handlers.get("inspect-owner-pilot")(selection)).ledger;
+    const charged = await operator();
+    assert.equal(charged.status,"observed");
+    assert.equal(charged.loginIntents,1);
+    assert.equal(charged.submissions,submit ? 1 : 0);
+    assert.equal(charged.acceptedReceipts,0);
+    assert.equal(charged.terminalReceipts,0);
+    assert.deepEqual(charged.inputs.map(row=>[row.sourceKey,row.receiptId,row.externalMessageId]),submit ? [["observed-T1",null,null]] : []);
+    assert.equal((await f.handlers.get("end-owner-pilot-input")(selection)).state, "ended");
+    await f.closeCurrent();
+    const reopened = await f.restart({successor:true});
+    if (!reopened.runtime.contextJournal?.service)
+      await f.handlers.get("context-service")({nodeExecutable:process.execPath, projectIds:[selection.projectId]});
+    await assert.rejects(f.handlers.get("prepare-owner-pilot-successor")(selection));
+    await f.ingress("observed-T1",slot.prefix+"\n"+body,{chatId:privateChatId,chatType:"p2p"});
+    assert.deepEqual(spent(),before);
+    assert.deepEqual(await operator(),charged);
+    assert.equal(f.sdkCalls.length,priorSends);
+    const rpc=(await readFile(f.restrictedTrace,"utf8")).trim().split("\n").map(JSON.parse);
+    assert.equal(rpc.filter(r=>r.method==="account/login/start").length,1);
+    assert.equal(rpc.filter(r=>r.method==="turn/start").length,submit ? 1 : 0);
+    return;
+  }
   if (scenario.startsWith("prelogin-")) {
     const dispatch = () => f.sql.prepare("SELECT id,enrollment,source_key,task,message,code,launch,session,generation,epoch FROM managed_dispatches").all();
     const counts = () => Object.fromEntries(["managed_enrollments", "managed_launches", "managed_processes",
@@ -1437,6 +1489,11 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
     assert.ok([d.launch, d.session, d.generation, d.epoch].every(x=>x===null));
     assert.equal(f.sql.prepare("SELECT count(*) AS n FROM managed_processes WHERE exit_receipt IS NOT NULL").get().n, 2);
     assert.deepEqual(counts(),expected);
+    if (scenario === "prelogin-successor-native") {
+      const {ledger} = await f.handlers.get("inspect-owner-pilot")(selection);
+      assert.deepEqual(ledger,{status:"observed",loginIntents:0,submissions:0,acceptedReceipts:0,terminalReceipts:0,inputs:[]});
+      await assert.rejects(f.handlers.get("prepare-owner-pilot-successor")(selection),{code:"atomic_managed_unavailable"});
+    }
     const retained = () => { assert.deepEqual(dispatch(),[d]); assert.deepEqual(counts(),expected); };
     assert.deepEqual(await status(), {state:"awaiting_receipt",round:1});
     assert.deepEqual(await start(), {state:"enabled"});
@@ -1493,7 +1550,7 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
         await fsPromises.unlink(copy);
       }
     }
-    const successor = await f.restart({successor:scenario==="prelogin-successor"});
+    const successor = await f.restart({successor:scenario.startsWith("prelogin-successor")});
     const reopened = await fsPromises.stat(path, {bigint:true});
     assert.equal(reopened.dev,physical.dev);
     assert.equal(reopened.ino,physical.ino);
@@ -1573,6 +1630,10 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
       assert.deepEqual(reopenedInspection.ledger,inspection.ledger);
       assert.deepEqual(reopenedInspection.successor,inspection.successor);
       assert.equal(dispatch().length,3);
+    } else if (scenario === "prelogin-successor-native") {
+      const hold = () => { heldSendIndex = f.sdkCalls.length; };
+      const release = () => firstSend.resolve(fixtureReceipt(heldSendIndex));
+      await checkNativeSuccessor(t, f, successor, selection, status, privateChatId, d, hold, release);
     }
     return;
   }
@@ -1648,6 +1709,152 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
   await assert.rejects(fsPromises.stat(rpc[0].home), { code: "ENOENT" });
   if (nativeLoginBoundary) assertNativeBoundaryTrace(rpc, f.sql, ["observed-T1", "observed-T2"]);
 }
+async function checkNativeSuccessor(t, f, live, selection, status, privateChatId, old, hold, release) {
+  const { sql } = f;
+  const source1 = "new-owner-message-one", source2 = "new-owner-message-two";
+  const audience = {chatId: privateChatId, chatType: "p2p"};
+  const predecessor = () => ({
+    dispatch: sql.prepare("SELECT * FROM managed_dispatches WHERE id=?").get(old.id),
+    task: sql.prepare("SELECT * FROM tasks WHERE id=?").get(old.task),
+    message: sql.prepare("SELECT * FROM messages WHERE id=?").get(old.message),
+    launch: sql.prepare("SELECT * FROM managed_launches WHERE enrollment=?").all(old.enrollment),
+    processes: sql.prepare("SELECT p.* FROM managed_processes p JOIN managed_launches l ON l.id=p.launch WHERE l.enrollment=? ORDER BY role").all(old.enrollment),
+    target: sql.prepare("SELECT * FROM managed_send_targets WHERE dispatch=?").get(old.id),
+    lifecycle: sql.prepare("SELECT * FROM managed_enrollment_lifecycle WHERE enrollment=?").get(old.enrollment),
+  });
+  const baseline = predecessor();
+  const coreEvidence = current => {
+    const snapshot=current.store.snapshot();
+    return {
+      approval:snapshot.ownerPilotLedger,
+      priorRoute:snapshot.managedRuntimeRoutes.activations.find(r=>r.enrollmentId===old.enrollment),
+      projectSelection: snapshot.projects.map(({id,ownerId,appId,bindingRevision,defaultTarget,chatTargets,nativeSessions}) =>
+        ({id,ownerId,appId,bindingRevision,defaultTarget,chatTargets,nativeSessions})),
+      decisions: snapshot.decisions
+    };
+  };
+  const originalCore=coreEvidence(live);
+  const readPanel = () => f.handlers.get("inspect-owner-pilot")(selection);
+  async function checkPanel(accepted, terminal, sent, sources) {
+    const view = await readPanel();
+    const inputs = sql.prepare(`
+      SELECT d.source_key AS sourceKey, d.id AS dispatchId,
+             y.receipt_id AS receiptId, y.external_message_id AS externalMessageId
+      FROM managed_dispatches d JOIN managed_turns t ON t.session=d.session AND t.task=d.task
+      LEFT JOIN managed_outbox o ON o.turn_id=t.id
+      LEFT JOIN managed_deliveries y ON y.dispatch=d.id AND y.outbox_id=o.id AND y.state='sent'
+      WHERE t.submission_id IS NOT NULL ORDER BY t.input_seq`).all().map(row=>({...row}));
+    assert.deepEqual(inputs.map(r => r.sourceKey), sources);
+    assert.equal(inputs.filter(r=>r.receiptId!==null && r.externalMessageId!==null).length,sent);
+    assert.deepEqual(view.ledger,{status:"observed",loginIntents:1,submissions:sources.length,
+      acceptedReceipts:accepted,terminalReceipts:terminal,inputs});
+    assert.equal(view.successor.predecessorDispatchId,old.id);
+    assert.equal(view.successor.predecessorSourceKey,old.source_key);
+    assert.equal(view.successor.firstDispatchId,inputs[0].dispatchId);
+    assert.equal(view.successor.firstSourceKey,source1);
+    assert.equal(view.successor.operationId,sql.prepare("SELECT operation FROM managed_owner_successor_operations WHERE predecessor=? AND successor=?").get(old.id,inputs[0].dispatchId).operation);
+    t.diagnostic(`Panel on the original ledger: 1 login, ${sources.length} submitted, ${accepted} accepted, ${terminal} terminal, ${sent} sent; predecessor reported separately.`);
+  }
+  const dispatches = () => sql.prepare("SELECT source_key FROM managed_dispatches ORDER BY rowid").all().map(r => r.source_key);
+  const prepare = () => f.handlers.get("prepare-owner-pilot-successor")(selection);
+  if (!live.runtime.contextJournal?.service)
+    await f.handlers.get("context-service")({nodeExecutable:process.execPath, projectIds:[selection.projectId]});
+  const offer = await prepare();
+  assert.equal(offer.state, "ready");
+  assert.equal(offer.remainingLogins, 1);
+  assert.equal(offer.remainingModelSubmissions, 2);
+  assert.equal(offer.maximumNewInputs, 2);
+  assert.equal(offer.predecessorDispatchId, old.id);
+  assert.equal((await prepare()).command, offer.command);
+  const first = offer.command + "\nfirst new prompt";
+  const outputBefore = f.sdkCalls.length, ordinaryBefore = f.counts.models;
+  await f.ingress("not-the-owner", first, audience, {actorId:"OTHER-USER"});
+  await f.ingress(old.source_key, first, audience, {eventId:"new-event-old-message"});
+  await f.ingress("fresh-message-old-event", first, audience, {eventId:"event-" + old.source_key});
+  assert.deepEqual(dispatches(), [old.source_key]);
+  assert.equal(f.sdkCalls.length, outputBefore);
+  assert.equal(f.counts.models, ordinaryBefore);
+  hold();
+  try {
+    await Promise.all([
+      f.ingress(source1, first, audience, {eventId:"new-owner-event-A"}),
+      f.ingress(source1, first, audience, {eventId:"new-owner-event-B"}),
+    ]);
+    const challenge = await eventually(status, v => v.state === "login", "successor's original challenge");
+    assert.ok(challenge.userCode);
+    writeFileSync(f.restrictedTrace + ".verified", "synthetic owner completion");
+    await eventually(() => f.sdkCalls.length, n => n === outputBefore + 1, "first send awaiting ACK");
+    assert.equal(f.rows()[0].state, "sending");
+    await checkPanel(1,1,0,[source1]);
+    assert.equal((await status()).prefix, undefined);
+    await f.ingress(source1, first, audience);
+    await f.ingress("different-id-spent-opening-command", first, audience);
+    assert.deepEqual(dispatches(), [old.source_key, source1]);
+  } finally { release(); }
+  const second = await eventually(status, v => v.state === "ready" && v.round === 2, "second marker after first sent receipt");
+  assert.notEqual(second.prefix, offer.command);
+  await f.ingress(source2, second.prefix + "\nsecond new prompt", audience);
+  try {
+    await eventually(() => sql.prepare("SELECT count(*) n FROM managed_turns WHERE submission_id IS NOT NULL").get().n,
+      n => n === 2, "second durable turn intent");
+    assert.equal(sql.prepare("SELECT status FROM managed_turns WHERE message=(SELECT message FROM managed_dispatches WHERE source_key=?)").get(source2).status, "submitting");
+    await checkPanel(1,1,1,[source1,source2]);
+    assert.equal((await status()).prefix, undefined);
+  } finally { writeFileSync(f.restrictedTrace + ".return-second","synthetic second response"); }
+  await eventually(status, v => v.state === "delivered", "second sent receipt");
+  await f.ingress(source2, second.prefix + "\nsecond new prompt", audience);
+  await f.ingress("third-input", second.prefix + "\nnot admitted", audience);
+  assert.deepEqual(dispatches(), [old.source_key, source1, source2]);
+  const [one,two] = f.rows();
+  const operations = sql.prepare("SELECT predecessor,successor,owner_source FROM managed_owner_successor_operations").all();
+  assert.deepEqual(operations.map(r => [r.predecessor,r.successor,r.owner_source]), [[old.id,one.dispatch,source1]]);
+  assert.equal(f.counts.models, ordinaryBefore);
+  assert.equal(one.session, two.session);
+  assert.equal(one.source_key, source1);
+  assert.equal(two.source_key, source2);
+  assert.equal(JSON.parse(one.input_json).current.body, "first new prompt");
+  assert.equal(JSON.parse(two.input_json).current.body, "second new prompt");
+  for (const [i,row] of [one,two].entries()) {
+    assert.equal(row.external_message_id, "fixture-receipt-" + (outputBefore+i+1));
+    assert.equal(f.sdkCalls[outputBefore+i].input.data.receive_id, privateChatId);
+  }
+  assert.equal(f.sdkCalls.length, outputBefore+2);
+  const rpc = (await readFile(f.restrictedTrace,"utf8")).trim().split("\n").map(JSON.parse);
+  const pid = rpc.find(r => r.method === "account/login/start").pid;
+  assert.deepEqual(rpc.filter(r => r.pid !== pid).map(r => r.method), ["initialize"]);
+  assertNativeBoundaryTrace(rpc.filter(r => r.pid === pid), sql, [source1,source2]);
+  await checkPanel(2,2,2,[source1,source2]);
+  await assertSharedSuccessorBudget(sql, join(f.base,"native-combined-budget.sqlite"));
+  const missing = f.restrictedTrace + ".missing-operation-read";
+  writeFileSync(missing, "fail only the linked-operation inspection");
+  try {
+    const unknown = await readPanel();
+    assert.deepEqual(unknown.ledger, {status:"unknown"});
+    assert.deepEqual(unknown.successor, {status:"unknown"});
+    await fsPromises.access(missing + ".observed");
+    t.diagnostic("Unreadable successor linkage returned unknown; the two durable submissions remained charged.");
+    await assert.rejects(prepare());
+    assert.equal(sql.prepare("SELECT count(*) n FROM managed_turns WHERE submission_id IS NOT NULL").get().n, 2);
+  } finally { await fsPromises.unlink(missing); }
+  await checkPanel(2,2,2,[source1,source2]);
+  assert.deepEqual(predecessor(), baseline);
+  assert.equal((await f.handlers.get("end-owner-pilot-input")(selection)).state, "ended");
+  assert.equal(sql.prepare("SELECT count(*) n FROM managed_workspace_reservations").get().n, 0);
+  assert.equal(sql.prepare("SELECT count(*) n FROM managed_launches WHERE state='stopped' AND stop_receipt IS NOT NULL").get().n, 2);
+  assert.equal(sql.prepare("SELECT count(*) n FROM managed_processes WHERE exit_receipt IS NOT NULL").get().n, 4);
+  for (const home of new Set(rpc.map(r => r.home))) await assert.rejects(fsPromises.stat(home), {code:"ENOENT"});
+  assert.deepEqual(predecessor(), baseline);
+  await f.closeCurrent();
+  const reopened = await f.restart({successor:true});
+  if (!reopened.runtime.contextJournal?.service)
+    await f.handlers.get("context-service")({nodeExecutable:process.execPath,projectIds:[selection.projectId]});
+  await assert.rejects(prepare());
+  await checkPanel(2,2,2,[source1,source2]);
+  assert.deepEqual(coreEvidence(reopened),originalCore);
+  assert.deepEqual(predecessor(),baseline);
+  assert.deepEqual(dispatches(),[old.source_key,source1,source2]);
+}
+
 function assertNativeBoundaryTrace(rpc, sql, sources) {
   assert.deepEqual(rpc.filter(r => r.port === "native").map(r => r.method),
     ["initialize", "initialized", "config/read", "configRequirements/read", "config/read", "configRequirements/read", "config/read"]);
@@ -1674,6 +1881,11 @@ function assertNativeBoundaryTrace(rpc, sql, sources) {
 }
 test("native v5 prelogin and the device-login stand-in complete two original owner receipts", t =>
   checkIndependentOwnerThread(t, "fresh", { nativeLoginBoundary: true }));
+for (const scenario of ["charged-login","charged-turn"])
+  test("native provider reply loss blocks a successor: " + scenario,t =>
+    checkIndependentOwnerThread(t, scenario, {nativeLoginBoundary:true}));
+test("two fresh successor DMs share the original budget and retain the old stopped failure", t =>
+  checkIndependentOwnerThread(t, "prelogin-successor-native", { nativeLoginBoundary: true }));
 test("a settled native prelogin failure keeps its original ledger and cannot reopen the consumed marker", t =>
   checkIndependentOwnerThread(t, "prelogin-unload", { nativeLoginBoundary: true }));
 for (const scenario of ["fresh", "collision", "native-aba", "prelogin-stop", "prelogin-unload", "prelogin-successor"])

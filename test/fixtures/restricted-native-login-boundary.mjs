@@ -12,6 +12,21 @@ import { fakeRestrictedStdio } from "../helpers/restricted-auth-stdio.mjs";
 
 const params = new URL(import.meta.url).searchParams;
 const trace = params.get("trace");
+// A test can suppress only this read of the original operation link. All
+// charge, submit, terminal and delivery transactions still use real SQLite.
+const originalPrepare = DatabaseSync.prototype.prepare;
+DatabaseSync.prototype.prepare = function (sql, ...args) {
+  const missing = trace + ".missing-operation-read";
+  if (
+    /^\s*SELECT\b/i.test(sql) &&
+    /\bFROM\s+managed_owner_successor_operations\b/i.test(sql) &&
+    existsSync(missing)
+  ) {
+    appendFileSync(missing + ".observed", "read failed\n");
+    throw Error("Synthetic operation-link read failure");
+  }
+  return Reflect.apply(originalPrepare, this, [sql, ...args]);
+};
 const spawn = childProcess.spawn;
 const policy =
   '(version 1)(allow default)(deny network*)(deny file-read* (subpath "/Users/shuli/.codex"))';
@@ -32,8 +47,9 @@ childProcess.spawn = (path, argv, options) => {
   const config = readFileSync(join(home, "config.toml"), "utf8");
   const endpoint = JSON.parse(/^url = (.+)$/m.exec(config)[1]);
   assert.match(endpoint, /^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
-  const fake = fakeRestrictedStdio(false, options, [], endpoint, (complete) => {
-    const marker = trace + ".verified";
+  let fake;
+  function afterMarker(suffix, next) {
+    const marker = trace + suffix;
     let finished = false;
     const watcher = watch(dirname(marker), verify);
     child.once("close", () => watcher.close());
@@ -41,11 +57,15 @@ childProcess.spawn = (path, argv, options) => {
       if (finished || !existsSync(marker)) return;
       finished = true;
       watcher.close();
-      complete();
+      next();
     }
     verify();
-  });
-
+  }
+  const startStandIn = () =>
+    fakeRestrictedStdio(false, options, [], endpoint, (complete) => {
+      if (params.get("lose") !== "account/login/start")
+        afterMarker(".verified", complete);
+    });
   const native = child.stdout;
   const combined = new PassThrough();
   // One injected malformed initialization reply gives the predecessor the
@@ -74,13 +94,13 @@ childProcess.spawn = (path, argv, options) => {
   } else {
     native.pipe(combined);
   }
-  fake.stdout.pipe(combined, { end: false });
   child.stdout = combined;
   const write = child.stdin.write.bind(child.stdin);
   // Query the same fixture database immediately before returning a synthetic
   // provider response. These reads cannot create either external permission.
   const sql = new DatabaseSync(params.get("ledger"), { readOnly: true });
   let loginSeen = false;
+  let turnWrites = 0;
   child.stdin.write = (data, ...args) => {
     const { method } = JSON.parse(data);
     const nativeMethod = [
@@ -112,6 +132,8 @@ childProcess.spawn = (path, argv, options) => {
       assert.equal(charged.length, 1);
       entry.loginEnrollment = charged[0].enrollment;
       loginSeen = true;
+      fake = startStandIn();
+      fake.stdout.pipe(combined, { end: false });
     }
     assert.ok(
       [
@@ -123,6 +145,7 @@ childProcess.spawn = (path, argv, options) => {
       ].includes(method),
     );
     if (method === "turn/start") {
+      turnWrites++;
       const charged = sql
         .prepare(
           `
@@ -137,12 +160,27 @@ childProcess.spawn = (path, argv, options) => {
       Object.assign(entry, charged[0]);
     }
     appendFileSync(trace, JSON.stringify(entry) + "\n");
+    if (
+      method === "turn/start" &&
+      turnWrites === 2 &&
+      params.has("holdSecondSubmit")
+    ) {
+      afterMarker(".return-second", () => fake.stdin.write(data, ...args));
+      return true;
+    }
+    if (params.get("lose") === method) {
+      // The stand-in receives the already charged request but its answer is lost.
+      fake.stdout.unpipe(combined);
+      const written = fake.stdin.write(data, ...args);
+      child.kill("SIGTERM");
+      return written;
+    }
     return fake.stdin.write(data, ...args);
   };
   child.once("close", () => {
     sql.close();
-    fake.stdin.end();
-    fake.stdout.unpipe(combined);
+    fake?.stdin.end();
+    fake?.stdout.unpipe(combined);
   });
   return child;
 };
