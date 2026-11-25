@@ -1,6 +1,7 @@
 // prepare is read-only toward the installed plugin, original Core, and Orca.
 // seal is an explicit operator operation AFTER the old plugin has been unloaded.
 import assert from "node:assert/strict";
+import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../src/codex-restricted-app-server-profile.mjs";
 import { verifyRestrictedArtifact } from "./release/verify-restricted-artifact.mjs";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -11,11 +12,13 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   realpathSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
@@ -257,6 +260,7 @@ if (action === "prepare") {
     "Pilot project is not enrolled in the original Context",
   );
   const site = {
+    restrictedExecutable: launch.executableIdentity,
     stage,
     home: realpathSync(homedir()),
     hostProfile,
@@ -301,11 +305,17 @@ if (action === "prepare") {
       cwd: root,
     });
   mkdirSync(stage, { mode: 0o700 });
-  execFileSync(process.execPath, ["scripts/build.mjs"], {
-    cwd: root,
-    env: { ...cleanEnv, CINGCING_BUILD_DIR: site.fallback },
-    stdio: "inherit",
-  });
+  const buildDir = mkdtempSync(join(tmpdir(), "cingcing-pilot-build-"));
+  try {
+    execFileSync(process.execPath, ["scripts/build.mjs"], {
+      cwd: root,
+      env: { ...cleanEnv, CINGCING_BUILD_DIR: buildDir },
+      stdio: "inherit",
+    });
+    cpSync(buildDir, site.fallback, { recursive: true });
+  } finally {
+    rmSync(buildDir, { recursive: true, force: true });
+  }
   cpSync(site.fallback, site.candidate, { recursive: true });
   site.candidateId = identity(site.candidate, true);
   for (const [entry, folder] of [
@@ -447,6 +457,7 @@ if (action === "prepare") {
         schema: 5,
       }),
     );
+    assert.deepEqual(spec.restrictedExecutable, launch.executableIdentity, "Release executable pin differs");
     verifyRestrictedArtifact();
     console.log(
       "Read-only pre-stop checks passed; a current operator decision is still required",
@@ -465,6 +476,7 @@ if (action === "prepare") {
   const cutoverLock = writerExclusion(spec.stateDir);
   try {
     const currentAudit = auditBalances(spec.hostProfile);
+    assert.deepEqual(spec.restrictedExecutable, launch.executableIdentity, "Release executable pin differs");
     verifyRestrictedArtifact();
     need(
       absent(join(spec.stateDir, "credential-intents.json")),
