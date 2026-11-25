@@ -1227,7 +1227,12 @@ for (const mode of ["completed", "lost", "held"])
 async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = false } = {}) {
   const ownerTerminalState = { connected: false };
   const stopReceipt = deferred();
+  const firstSend = deferred();
+  let heldSendIndex;
+  const fixtureReceipt = i => ({code: 0, data: {message_id: "fixture-receipt-" + (i + 1)}});
+  t.after(() => firstSend.resolve(fixtureReceipt(heldSendIndex ?? 0)));
   const f = await setup(t, { preflightOnly: true, restrictedFixture: "observed", ownerTerminalState, nativeLoginBoundary,
+    sdkReply: scenario === "prelogin-successor-native" ? i => i === heldSendIndex ? firstSend.promise : Promise.resolve(fixtureReceipt(i)) : undefined,
     exitBeforeLogin: scenario.startsWith("prelogin-"),
     onOwnerStopReceipt: scenario === "fresh" ? stopReceipt.resolve : undefined });
   const { publish, project, privateChatId, decisions } = ownerDecisionFixture(f);
@@ -1417,7 +1422,7 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
     assert.deepEqual(await status(), {state:"awaiting_receipt",round:1});
     assert.equal(f.sdkCalls.length,priorSends);
     assert.equal(f.sql.prepare("SELECT count(*) AS n FROM managed_enrollment_lifecycle").get().n,0);
-    if (scenario === "prelogin-stop")
+    if (scenario === "prelogin-stop" || scenario === "prelogin-successor-native")
       assert.equal((await f.handlers.get("end-owner-pilot-input")(selection)).state,"ended");
     const lifecycle = () => f.sql.prepare("SELECT enrollment,state FROM managed_enrollment_lifecycle").get();
     await f.closeCurrent();
@@ -1433,6 +1438,11 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
     assert.equal(lifecycle().state,"revoked");
     assert.deepEqual(await trace(), ["initialize"]);
     retained();
+    if (scenario === "prelogin-successor-native") {
+      const hold = () => { heldSendIndex = f.sdkCalls.length; };
+      const release = () => firstSend.resolve(fixtureReceipt(heldSendIndex));
+      await checkNativeSuccessor(f, successor, selection, status, privateChatId, d, hold, release);
+    }
     return;
   }
   const challenge = await eventually(status, (v) => v.state === "login", "original panel login challenge");
@@ -1507,6 +1517,80 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
   await assert.rejects(fsPromises.stat(rpc[0].home), { code: "ENOENT" });
   if (nativeLoginBoundary) assertNativeBoundaryTrace(rpc, f.sql, ["observed-T1", "observed-T2"]);
 }
+async function checkNativeSuccessor(f, live, selection, status, privateChatId, old, hold, release) {
+  const { sql } = f;
+  const source1 = "new-owner-message-one", source2 = "new-owner-message-two";
+  const audience = {chatId: privateChatId, chatType: "p2p"};
+  const predecessor = () => ({
+    dispatch: sql.prepare("SELECT * FROM managed_dispatches WHERE id=?").get(old.id),
+    task: sql.prepare("SELECT * FROM tasks WHERE id=?").get(old.task),
+    message: sql.prepare("SELECT * FROM messages WHERE id=?").get(old.message),
+    launch: sql.prepare("SELECT * FROM managed_launches WHERE enrollment=?").all(old.enrollment),
+    processes: sql.prepare("SELECT p.* FROM managed_processes p JOIN managed_launches l ON l.id=p.launch WHERE l.enrollment=? ORDER BY role").all(old.enrollment),
+    target: sql.prepare("SELECT * FROM managed_send_targets WHERE dispatch=?").get(old.id),
+    lifecycle: sql.prepare("SELECT * FROM managed_enrollment_lifecycle WHERE enrollment=?").get(old.enrollment),
+  });
+  const baseline = predecessor();
+  const dispatches = () => sql.prepare("SELECT source_key FROM managed_dispatches ORDER BY rowid").all().map(r => r.source_key);
+  const prepare = () => f.handlers.get("prepare-owner-pilot-successor")(selection);
+  if (!live.runtime.contextJournal?.service)
+    await f.handlers.get("context-service")({nodeExecutable:process.execPath, projectIds:[selection.projectId]});
+  const offer = await prepare();
+  assert.equal(offer.state, "ready");
+  assert.equal(offer.remainingLogins, 1);
+  assert.equal(offer.remainingModelSubmissions, 2);
+  assert.equal(offer.predecessorDispatchId, old.id);
+  assert.equal((await prepare()).command, offer.command);
+  const first = offer.command + "\nfirst new prompt";
+  await f.ingress("not-the-owner", first, audience, {actorId:"OTHER-USER"});
+  await f.ingress(old.source_key, first, audience, {eventId:"new-event-old-message"});
+  await f.ingress("fresh-message-old-event", first, audience, {eventId:"event-" + old.source_key});
+  assert.deepEqual(dispatches(), [old.source_key]);
+  const outputBefore = f.sdkCalls.length;
+  hold();
+  try {
+    await f.ingress(source1, first, audience);
+    const challenge = await eventually(status, v => v.state === "login", "successor's original challenge");
+    assert.ok(challenge.userCode);
+    writeFileSync(f.restrictedTrace + ".verified", "synthetic owner completion");
+    await eventually(() => f.sdkCalls.length, n => n === outputBefore + 1, "first send awaiting ACK");
+    assert.equal(f.rows()[0].state, "sending");
+    assert.equal((await status()).prefix, undefined);
+    await f.ingress(source1, first, audience);
+    await f.ingress("different-id-spent-opening-command", first, audience);
+    assert.deepEqual(dispatches(), [old.source_key, source1]);
+  } finally { release(); }
+  const second = await eventually(status, v => v.state === "ready" && v.round === 2, "second marker after first sent receipt");
+  assert.notEqual(second.prefix, offer.command);
+  await f.ingress(source2, second.prefix + "\nsecond new prompt", audience);
+  await eventually(status, v => v.state === "delivered", "second sent receipt");
+  await f.ingress(source2, second.prefix + "\nsecond new prompt", audience);
+  await f.ingress("third-input", second.prefix + "\nnot admitted", audience);
+  assert.deepEqual(dispatches(), [old.source_key, source1, source2]);
+  const [one,two] = f.rows();
+  assert.equal(one.session, two.session);
+  assert.equal(one.source_key, source1);
+  assert.equal(two.source_key, source2);
+  assert.equal(JSON.parse(one.input_json).current.body, "first new prompt");
+  assert.equal(JSON.parse(two.input_json).current.body, "second new prompt");
+  for (const [i,row] of [one,two].entries()) {
+    assert.equal(row.external_message_id, "fixture-receipt-" + (outputBefore+i+1));
+    assert.equal(f.sdkCalls[outputBefore+i].input.data.receive_id, privateChatId);
+  }
+  assert.equal(f.sdkCalls.length, outputBefore+2);
+  const rpc = (await readFile(f.restrictedTrace,"utf8")).trim().split("\n").map(JSON.parse);
+  const pid = rpc.find(r => r.method === "account/login/start").pid;
+  assert.deepEqual(rpc.filter(r => r.pid !== pid).map(r => r.method), ["initialize"]);
+  assertNativeBoundaryTrace(rpc.filter(r => r.pid === pid), sql, [source1,source2]);
+  assert.deepEqual(predecessor(), baseline);
+  assert.equal((await f.handlers.get("end-owner-pilot-input")(selection)).state, "ended");
+  assert.equal(sql.prepare("SELECT count(*) n FROM managed_workspace_reservations").get().n, 0);
+  assert.equal(sql.prepare("SELECT count(*) n FROM managed_launches WHERE state='stopped' AND stop_receipt IS NOT NULL").get().n, 2);
+  assert.equal(sql.prepare("SELECT count(*) n FROM managed_processes WHERE exit_receipt IS NOT NULL").get().n, 4);
+  for (const home of new Set(rpc.map(r => r.home))) await assert.rejects(fsPromises.stat(home), {code:"ENOENT"});
+  assert.deepEqual(predecessor(), baseline);
+}
+
 function assertNativeBoundaryTrace(rpc, sql, sources) {
   assert.deepEqual(rpc.filter(r => r.port === "native").map(r => r.method),
     ["initialize", "initialized", "config/read", "configRequirements/read", "config/read", "configRequirements/read", "config/read"]);
@@ -1533,6 +1617,8 @@ function assertNativeBoundaryTrace(rpc, sql, sources) {
 }
 test("native v5 prelogin and the device-login stand-in complete two original owner receipts", t =>
   checkIndependentOwnerThread(t, "fresh", { nativeLoginBoundary: true }));
+test("two fresh successor DMs share the original budget and retain the old stopped failure", t =>
+  checkIndependentOwnerThread(t, "prelogin-successor-native", { nativeLoginBoundary: true }));
 test("a settled native prelogin failure keeps its original ledger and cannot reopen the consumed marker", t =>
   checkIndependentOwnerThread(t, "prelogin-unload", { nativeLoginBoundary: true }));
 for (const scenario of ["fresh", "collision", "native-aba", "prelogin-stop", "prelogin-unload"])
