@@ -95,6 +95,7 @@ async function setup(
     retainedFailureFixture = false,
     preflightOnly = false,
     restrictedFixture = false,
+    exitBeforeLogin = false,
     ownerTerminalState = { connected: true },
     onOwnerStopReceipt,
   } = {},
@@ -211,6 +212,7 @@ async function setup(
           if (restrictedFixture) {
             const preload = new URL("./fixtures/restricted-worker-provider.mjs", import.meta.url);
             preload.searchParams.set("trace", restrictedTrace);
+            if (exitBeforeLogin) preload.searchParams.set("dropReply", "initialize");
             if (restrictedFixture === "lost") preload.searchParams.set("dropReply", "turn/start");
             options = { ...options, execArgv: [...options.execArgv, "--import", preload.href] };
           }
@@ -1223,6 +1225,7 @@ async function checkIndependentOwnerThread(t, scenario) {
   const ownerTerminalState = { connected: false };
   const stopReceipt = deferred();
   const f = await setup(t, { preflightOnly: true, restrictedFixture: "observed", ownerTerminalState,
+    exitBeforeLogin: scenario.startsWith("prelogin-"),
     onOwnerStopReceipt: scenario === "fresh" ? stopReceipt.resolve : undefined });
   const { publish, project, privateChatId, decisions } = ownerDecisionFixture(f);
   await publish();
@@ -1382,6 +1385,53 @@ async function checkIndependentOwnerThread(t, scenario) {
   assert.equal((await status()).prefix, slot.prefix);
   const body = "only the selected prompt";
   await f.ingress("observed-T1", slot.prefix + "\n" + body, { chatId: privateChatId, chatType: "p2p" });
+  if (scenario.startsWith("prelogin-")) {
+    const dispatch = () => f.sql.prepare("SELECT id,enrollment,source_key,task,message,code,launch,session,generation,epoch FROM managed_dispatches").all();
+    const counts = () => Object.fromEntries(["managed_enrollments", "managed_launches", "managed_processes",
+      "managed_restricted_logins", "managed_turns", "managed_receipts", "managed_outbox"].map(table =>
+      [table, f.sql.prepare("SELECT count(*) AS n FROM "+table).get().n]));
+    const expected = { managed_enrollments:1, managed_launches:1, managed_processes:2, managed_restricted_logins:0,
+      managed_turns:0, managed_receipts:0, managed_outbox:0 };
+    await eventually(() => f.sql.prepare("SELECT state FROM managed_launches").get()?.state,
+      state => state === "stopped", "physical cleanup");
+    const path = join(f.domain.actualRoot, "conversations.sqlite");
+    const physical = await fsPromises.stat(path, {bigint:true});
+    const originalAnchor = f.live.store.snapshot().ownerPilotLedger;
+    const trace = async () => (await fsPromises.readFile(f.restrictedTrace, "utf8")).trim().split("\n").map(line => JSON.parse(line).method);
+    assert.deepEqual(await trace(), ["initialize"]);
+    const [d] = dispatch();
+    assert.equal(d.code,"store_unavailable");
+    assert.ok([d.launch, d.session, d.generation, d.epoch].every(x=>x===null));
+    assert.equal(f.sql.prepare("SELECT count(*) AS n FROM managed_processes WHERE exit_receipt IS NOT NULL").get().n, 2);
+    assert.deepEqual(counts(),expected);
+    const retained = () => { assert.deepEqual(dispatch(),[d]); assert.deepEqual(counts(),expected); };
+    assert.deepEqual(await status(), {state:"awaiting_receipt",round:1});
+    assert.deepEqual(await start(), {state:"enabled"});
+    assert.equal((await f.service.control("managedReconcile",{dispatchId:d.id})).state,"blocked");
+    await f.ingress("observed-T1", slot.prefix+"\n"+body, {chatId:privateChatId,chatType:"p2p"});
+    await f.ingress("different-source", slot.prefix+"\n"+body, {chatId:privateChatId,chatType:"p2p"});
+    retained();
+    assert.deepEqual(await status(), {state:"awaiting_receipt",round:1});
+    assert.equal(f.sdkCalls.length,priorSends);
+    assert.equal(f.sql.prepare("SELECT count(*) AS n FROM managed_enrollment_lifecycle").get().n,0);
+    if (scenario === "prelogin-stop")
+      assert.equal((await f.handlers.get("end-owner-pilot-input")(selection)).state,"ended");
+    const lifecycle = () => f.sql.prepare("SELECT enrollment,state FROM managed_enrollment_lifecycle").get();
+    await f.closeCurrent();
+    assert.equal(lifecycle().enrollment,d.enrollment);
+    assert.equal(lifecycle().state,"revoked");
+    const successor = await f.restart();
+    const reopened = await fsPromises.stat(path, {bigint:true});
+    assert.equal(reopened.dev,physical.dev);
+    assert.equal(reopened.ino,physical.ino);
+    assert.deepEqual(successor.store.snapshot().ownerPilotLedger,originalAnchor);
+    await assert.rejects(start(), {code:"atomic_managed_unavailable"});
+    assert.deepEqual(await status(),{state:"inactive"});
+    assert.equal(lifecycle().state,"revoked");
+    assert.deepEqual(await trace(), ["initialize"]);
+    retained();
+    return;
+  }
   const challenge = await eventually(status, (v) => v.state === "login", "original panel login challenge");
   assert.equal(challenge.verificationUrl, "https://auth.openai.com/codex/device");
   assert.ok(challenge.userCode);
@@ -1453,7 +1503,7 @@ async function checkIndependentOwnerThread(t, scenario) {
   assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_workspace_reservations").get().n, 0);
   await assert.rejects(fsPromises.stat(rpc[0].home), { code: "ENOENT" });
 }
-for (const scenario of ["fresh", "collision", "native-aba"])
+for (const scenario of ["fresh", "collision", "native-aba", "prelogin-stop", "prelogin-unload"])
   test("owner panel observes the original native thread with disconnected PTY: " + scenario,
     (t) => checkIndependentOwnerThread(t, scenario));
 for (const scenario of ["approval-before", "session-before", "feishu-before", "feishu-after", "approval-after", "session-after", "unrelated"])
