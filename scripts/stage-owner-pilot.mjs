@@ -1,6 +1,7 @@
 // prepare is read-only toward the installed plugin, original Core, and Orca.
 // seal is an explicit operator operation AFTER the old plugin has been unloaded.
 import assert from "node:assert/strict";
+import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../src/codex-restricted-app-server-profile.mjs";
 import { verifyRestrictedArtifact } from "./release/verify-restricted-artifact.mjs";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -257,6 +258,7 @@ if (action === "prepare") {
     "Pilot project is not enrolled in the original Context",
   );
   const site = {
+    restrictedExecutable: launch.executableIdentity,
     stage,
     home: realpathSync(homedir()),
     hostProfile,
@@ -447,6 +449,7 @@ if (action === "prepare") {
         schema: 5,
       }),
     );
+    assert.deepEqual(spec.restrictedExecutable, launch.executableIdentity, "Release executable pin differs");
     verifyRestrictedArtifact();
     console.log(
       "Read-only pre-stop checks passed; a current operator decision is still required",
@@ -465,6 +468,7 @@ if (action === "prepare") {
   const cutoverLock = writerExclusion(spec.stateDir);
   try {
     const currentAudit = auditBalances(spec.hostProfile);
+    assert.deepEqual(spec.restrictedExecutable, launch.executableIdentity, "Release executable pin differs");
     verifyRestrictedArtifact();
     need(
       absent(join(spec.stateDir, "credential-intents.json")),
