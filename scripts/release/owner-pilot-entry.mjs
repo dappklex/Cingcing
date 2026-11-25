@@ -131,7 +131,7 @@ export default async function activate(host) {
       panels: Object.freeze({
         ...host.panels,
         handle(name, fn) {
-          if (name !== "start-owner-pilot") return host.panels.handle(name, fn);
+          if (!["start-owner-pilot","prepare-owner-pilot-successor"].includes(name)) return host.panels.handle(name, fn);
           return host.panels.handle(name, (...args) => {
             const w = JSON.parse(
               readFileSync(join(site.stage, "candidate-writer.json")),

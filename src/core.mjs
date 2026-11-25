@@ -3,7 +3,7 @@ import { mkdir, readFile, open, rename, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, normalize } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { types, isDeepStrictEqual } from "node:util";
-import { ownerPilotApprovalId, matchesPilotChannel, ownerPilotClaimsSource } from "./managed-owner-pilot-contract.mjs";
+import { ownerPilotApprovalId, ownerApproval, ownerSuccessorApprovalId, closedOwnerPredecessor, matchesPilotChannel, ownerPilotClaimsSource } from "./managed-owner-pilot-contract.mjs";
 import { managedAuthorityChanges } from "./authority-tracker.mjs";
 const intrinsicThen = Promise.prototype.then;
 const storeHooks = new WeakMap(),
@@ -199,7 +199,7 @@ function validateManagedLegacyAdmission(state, before) {
     before.managedRuntimeRoutes?.activations ??
     [];
   if (!Array.isArray(activations) || !activations.length) return;
-  const same = (r, a) => a.approvalId === ownerPilotApprovalId
+  const same = (r, a) => ownerApproval(a.approvalId)
     ? r.projectId === a.scope.projectId && ownerPilotClaimsSource(a, r.source)
     : !r.projectId ||
     (r.projectId === a.scope.projectId &&
@@ -326,11 +326,17 @@ function validateManagedRuntimeRoutes(state, before) {
           a.appId !== r.endpoint.appId || a.ownerId !== r.actorId ||
           a.bindingRevision !== r.bindingRevision) routeInvalid();
     }
+    if (r.approvalId === ownerSuccessorApprovalId && (!state.ownerPilotLedger ||
+        r.activationId!==state.ownerPilotSuccessor?.operationId ||
+        (r.sources.length>0 && (r.sources[0].sourceKey!==state.ownerPilotSuccessor.sourceKey ||
+          r.sources[0].eventId!==state.ownerPilotSuccessor.eventId || r.sources[0].inputDigest!==state.ownerPilotSuccessor.inputDigest)) ||
+        !metadata.activations.slice(0,i).some(previous => closedOwnerPredecessor(previous, r)))) routeInvalid();
     const audience = JSON.stringify([r.scope.projectId, r.sourceAudience.chatType, r.sourceAudience.externalChatId]);
     const approval = JSON.stringify([r.approvalId, r.approvalRevision]);
     if (
       ids.has(r.activationId) ||
-      audiences.has(audience) ||
+      (audiences.has(audience) && !(r.approvalId === ownerSuccessorApprovalId &&
+        metadata.activations.slice(0,i).some(previous => closedOwnerPredecessor(previous, r)))) ||
       approvals.has(approval)
     )
       routeInvalid();
@@ -749,6 +755,22 @@ function validate(state, before) {
         !["projectId", "appId", "ownerId", "chatId"].every((key) => routeId(anchor[key])) ||
         typeof anchor.ledgerFileId !== "string" || !/^[a-f0-9]{64}$/.test(anchor.ledgerFileId))))
     throw new TypeError("Invalid owner pilot ledger association");
+  const successor = state.ownerPilotSuccessor;
+  if (before?.ownerPilotSuccessor && !isDeepStrictEqual(before.ownerPilotSuccessor,successor)) routeInvalid();
+  if (successor) {
+    const parent = state.managedRuntimeRoutes?.activations.find(r=>r.approvalId===ownerPilotApprovalId);
+    if (!routeShape(successor, ["operationId","sourceKey","eventId","inputDigest","predecessor",
+      "predecessorDispatchId","predecessorEnrollmentId","originalApproval","approvalId","projectId","chatId","ownerId","appId","bindingRevision"]) ||
+        !anchor || successor.originalApproval!==anchor.approvalId || successor.approvalId!==ownerSuccessorApprovalId ||
+        ["projectId","chatId","appId","ownerId","bindingRevision"].some(k=>successor[k]!==anchor[k]) ||
+        !/^successor\.[0-9]{13}\.[a-f0-9]{64}$/.test(successor.operationId) ||
+        ![successor.inputDigest,successor.predecessor].every(v=>typeof v==="string" && /^[a-f0-9]{64}$/.test(v)) ||
+        !routeId(successor.sourceKey) || !routeId(successor.eventId) ||
+        parent?.state!=="blocked" || parent.code!=="closed" || parent.enrollmentId!==successor.predecessorEnrollmentId ||
+        parent.sources.length!==1 || parent.sources[0].state!=="admitted" ||
+        parent.sources[0].dispatchId!==successor.predecessorDispatchId || parent.sources[0].sourceKey===successor.sourceKey ||
+        parent.sources[0].eventId===successor.eventId) routeInvalid();
+  }
   validateFence(state);
   validateManagedRuntimeRoutes(state);
   if (state.version !== 1) throw new TypeError("Unsupported store version");

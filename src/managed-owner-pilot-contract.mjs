@@ -17,9 +17,28 @@ export const ownerPilotApprovalId = `owner-pilot-${reviewedTrial.id}-${reviewedL
 // The physical Feishu DM remains on the owner. Only the reviewed approval
 // has an independent Context channel, with the same project and owner agent.
 export const ownerPilotChannelId = "owner-pilot:" + ownerPilotApprovalId;
+export const ownerSuccessorApprovalId = ownerPilotApprovalId + "-successor-1";
+export const ownerSuccessorChannelId = "owner-pilot:" + ownerSuccessorApprovalId;
+export const ownerSuccessorCommand = "/cingcing-pilot 恢复这次零提交试验";
+export const ownerApproval = id => id === ownerPilotApprovalId || id === ownerSuccessorApprovalId;
+export function closedOwnerPredecessor(row, successor) {
+  return successor.approvalId === ownerSuccessorApprovalId && row.approvalId === ownerPilotApprovalId &&
+    row.state === "blocked" && row.code === "closed" && row.sources?.length === 1 &&
+    row.sources[0].state === "admitted" && row.sources[0].dispatchId &&
+    row.scope.projectId === successor.scope.projectId && row.scope.agentId === "owner" &&
+    row.scope.channelId === ownerPilotChannelId && successor.scope.channelId === ownerSuccessorChannelId &&
+    row.actorId === successor.actorId && row.sourceAudience.chatType === "p2p" &&
+    row.sourceAudience.externalChatId === successor.sourceAudience.externalChatId &&
+    row.endpoint.appId === successor.endpoint.appId && row.endpoint.ownerId === successor.endpoint.ownerId &&
+    row.targetId === successor.targetId && row.bindingRevision === successor.bindingRevision &&
+    row.workspaceRealpath === successor.workspaceRealpath && row.profileId === successor.profileId &&
+    row.profileRevision === successor.profileRevision && row.contractVersion === successor.contractVersion &&
+    successor.costApprovalId === row.costApprovalId;
+}
 export function matchesPilotChannel(approvalId, scope, chatType, chatId) {
-  if (approvalId === ownerPilotApprovalId)
-    return chatType === "p2p" && scope.agentId === "owner" && scope.channelId === ownerPilotChannelId;
+  if (ownerApproval(approvalId))
+    return chatType === "p2p" && scope.agentId === "owner" &&
+      scope.channelId === (approvalId === ownerPilotApprovalId ? ownerPilotChannelId : ownerSuccessorChannelId);
   return scope.channelId === (chatType === "p2p" ? "private:" : "group:") + chatId;
 }
 export function ownerPilotCommand(text) {

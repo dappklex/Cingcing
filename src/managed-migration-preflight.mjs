@@ -1,4 +1,4 @@
-import { ownerPilotApprovalId, ownerPilotChannelId, matchesPilotChannel } from "./managed-owner-pilot-contract.mjs";
+import { ownerApproval, ownerSuccessorChannelId, ownerPilotChannelId, matchesPilotChannel } from "./managed-owner-pilot-contract.mjs";
 import { createHash } from "node:crypto";
 import {
   closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync,
@@ -388,8 +388,8 @@ function matchesTarget(raw, digest, routerRaw, dispatch, message, enrollment, sc
         authorizationVersion !== enrollment.authorization_version ||
         metadata.approvalId !== enrollment.approval ||
         !(typedRoom(metadata.chatType, metadata.externalChatId) === channelId ||
-          (activation?.approvalId === ownerPilotApprovalId && metadata.approvalId === ownerPilotApprovalId &&
-            matchesPilotChannel(ownerPilotApprovalId, scope, metadata.chatType, metadata.externalChatId))) ||
+          (ownerApproval(activation?.approvalId) && metadata.approvalId === activation.approvalId &&
+            matchesPilotChannel(activation.approvalId, scope, metadata.chatType, metadata.externalChatId))) ||
         !id(ownerId) || !id(endpointId) || !shape(router, ["ownerId", "endpointId"]) ||
         router.ownerId !== ownerId || router.endpointId !== endpointId) return null;
     if (activation && (ownerId !== activation.endpoint?.ownerId ||
@@ -699,7 +699,7 @@ export function readManagedMigrationPreflight(input) {
   if (!pathOK(corePath) || !pathOK(sqlitePath) || corePath === sqlitePath ||
       !shape(scope, ["projectId", "channelId", "agentId"]) || !Object.values(scope).every(id) ||
       (!/^(private|group):.+$/su.test(scope.channelId) &&
-        !(scope.channelId === ownerPilotChannelId && scope.agentId === "owner")) || !positive(maxRows) || maxRows > MAX_ROWS)
+        !([ownerPilotChannelId,ownerSuccessorChannelId].includes(scope.channelId) && scope.agentId === "owner")) || !positive(maxRows) || maxRows > MAX_ROWS)
     fail("invalid_preflight_input");
 
   if (typeof DatabaseSync.prototype.setAuthorizer !== "function") fail("sqlite_readonly_unavailable");

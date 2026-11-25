@@ -13,7 +13,7 @@ import { createManagedProcessRegistry } from "./managed-process-registry.mjs";
 import { createManagedProviderConfig } from "./managed-provider-config.mjs";
 import { buildCodexInput, openCodexSession } from "./codex-managed.mjs";
 import { createWorkerCodexInteractiveSession } from "./codex-interactive-auth.mjs";
-import { ownerPilotChannelId } from "./managed-owner-pilot-contract.mjs";
+import { ownerPilotChannelId, ownerSuccessorChannelId } from "./managed-owner-pilot-contract.mjs";
 import { pilotShape } from "./managed-pilot-profile.mjs";
 import { CODEX_RESTRICTED_170_LAUNCH } from "./codex-restricted-app-server-profile.mjs";
 import { assertManagedInteractiveAccountSelection } from "./managed-interactive-auth-source.mjs";
@@ -865,7 +865,7 @@ export function createContextControl({
           if (sameScope(e.scope, entry.binding.scope)) {
             try {
               const job = e.ownerPilotStop ?? controller.stop({ enrollmentId, reason: "revoked" });
-              if (e.scope.channelId === ownerPilotChannelId) e.ownerPilotStop = job;
+              if ([ownerPilotChannelId,ownerSuccessorChannelId].includes(e.scope.channelId)) e.ownerPilotStop = job;
               stops.add(job);
               job.then(
                 () => stops.delete(job),
@@ -938,6 +938,7 @@ export function createContextControl({
         if (!original) throw controlError("close_unconfirmed", "outcome_unknown");
         return original;
       }
+      if (action === "inspectOwnerSuccessorPredecessor") return store.inspectOwnerSuccessorPredecessor(args);
       if (action === "inspectOwnerPilotLedger")
         return store.inspectOwnerPilotLedger(args);
       if (action === "managedDispatch") return controller.dispatch(args);

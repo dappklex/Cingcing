@@ -1,4 +1,5 @@
-import { matchesPilotChannel, ownerPilotApprovalId, ownerPilotChannelId } from "./managed-owner-pilot-contract.mjs";
+import { inspectZeroSubmission, successorOperationId } from "./owner-pilot-successor-ledger.mjs";
+import { matchesPilotChannel, ownerApproval, ownerSuccessorApprovalId, ownerSuccessorChannelId, ownerPilotApprovalId, ownerPilotChannelId } from "./managed-owner-pilot-contract.mjs";
 import {
   managedSendTargetMetadata,
   persistManagedSendTarget,
@@ -429,11 +430,20 @@ export class ManagedExecutorStore {
       const snapshot = this.#freshness(r);
       if (!isDeepStrictEqual(snapshot, record.snapshot))
         fail("activation_unconfirmed");
+      const expectedHistory = {};
+      if (r.approvalId === ownerSuccessorApprovalId) {
+        // Only the single attested stopped launch with its two exited processes
+        // may already have used this workspace. Other audiences remain fresh.
+        const predecessor = inspectZeroSubmission(this.#db, r.scope.projectId);
+        if (predecessor.workspace !== r.workspacePath) fail("workspace_denied");
+        expectedHistory.launches = 1;
+        expectedHistory.processes = 2;
+      }
       if (
         !snapshot.channel ||
         snapshot.channel.kind !==
           (r.sendTarget.chatType === "group" ? "group" : "private") ||
-        Object.values(snapshot.counts).some((n) => n !== 0)
+        Object.entries(snapshot.counts).some(([key,n]) => n !== (expectedHistory[key] ?? 0))
       )
         fail("activation_nonfresh");
       return this.#enroll(
@@ -471,11 +481,16 @@ export class ManagedExecutorStore {
       version = positive(a.authorizationVersion),
       path = workspace(a.workspacePath),
       profile = id(a.providerProfileId);
-    if (!privateClaim && (approval === ownerPilotApprovalId || scope.channelId === ownerPilotChannelId))
+    if (!privateClaim && (ownerApproval(approval) || [ownerPilotChannelId, ownerSuccessorChannelId].includes(scope.channelId)))
       fail("target_denied");
     const write = () => {
       if (!privateClaim) assertManagedGenericAdmissionAllowed(this.#db, scope);
       const c = this.#conversation(scope);
+      if (approval === ownerSuccessorApprovalId) {
+        const old = inspectZeroSubmission(this.#db,scope.projectId);
+        if (!privateClaim || old.workspace !== path || old.profile !== profile ||
+            scope.channelId !== ownerSuccessorChannelId || scope.agentId !== "owner") fail("target_denied");
+      }
       const prior = this.#db
         .prepare(
           "SELECT * FROM managed_enrollments WHERE conversation=? OR approval=?",
@@ -698,7 +713,7 @@ export class ManagedExecutorStore {
     const captured = JSON.parse(snapshot);
     return this.#tx(() => {
       const e = this.#enrollment(enrollmentId);
-      if (!pilot && e.approval === ownerPilotApprovalId) fail("target_denied");
+      if (!pilot && ownerApproval(e.approval)) fail("target_denied");
       this.#enabled(e);
       const c = this.#db
         .prepare(
@@ -796,6 +811,22 @@ export class ManagedExecutorStore {
           .get(record.messageId).seq <= e.enabled_after
       )
         fail("existing_journal_task");
+      let predecessor;
+      const successorFirst = e.approval === ownerSuccessorApprovalId &&
+        !this.#db.prepare("SELECT 1 FROM managed_dispatches WHERE enrollment=? LIMIT 1").get(e.id);
+      if (successorFirst) {
+        predecessor = inspectZeroSubmission(this.#db,c.project);
+        const expiresAt = Number(pilot.request.activationId.split(".")[1]);
+        if (!Number.isSafeInteger(expiresAt) || expiresAt<=Date.now() || expiresAt>Date.now()+120000 ||
+            this.#db.prepare("SELECT count(*) AS n FROM messages WHERE project=? AND source_key=?").get(c.project,captured.sourceKey).n!==1 ||
+            captured.sourceKey === predecessor.sourceKey || captured.actorId !== predecessor.ownerId ||
+            captured.target.ownerId !== predecessor.ownerId || captured.target.endpointId !== predecessor.appId ||
+            sendTarget.externalChatId !== predecessor.chatId || sendTarget.appId !== predecessor.appId ||
+            sendTarget.bindingRevision !== predecessor.bindingRevision ||
+            pilot.request.activationId !== successorOperationId(predecessor.predecessor,captured.sourceKey,captured.body,expiresAt) ||
+            this.#db.prepare("SELECT count(*) AS n FROM managed_dispatches WHERE enrollment IN (?,?)").get(e.id,predecessor.enrollmentId).n !== 1)
+          fail("admission_conflict");
+      }
       const dispatchId = randomUUID();
       this.#db
         .prepare(
@@ -823,6 +854,14 @@ export class ManagedExecutorStore {
           sendTarget,
           approvalId: e.approval,
         });
+      if (predecessor) {
+        this.#db.exec(`CREATE TABLE IF NOT EXISTS managed_owner_successor_operations(
+          operation TEXT PRIMARY KEY, predecessor TEXT UNIQUE NOT NULL REFERENCES managed_dispatches(id),
+          successor TEXT UNIQUE NOT NULL REFERENCES managed_dispatches(id), evidence TEXT NOT NULL,
+          original_approval TEXT NOT NULL, owner_source TEXT UNIQUE NOT NULL)`);
+        this.#db.prepare("INSERT INTO managed_owner_successor_operations VALUES(?,?,?,?,?,?)")
+          .run(pilot.request.activationId,predecessor.dispatchId,dispatchId,predecessor.predecessor,ownerPilotApprovalId,captured.sourceKey);
+      }
       return { dispatchId, ...record };
     });
   }
@@ -908,6 +947,11 @@ export class ManagedExecutorStore {
         SELECT 1 FROM managed_processes WHERE launch=? AND role='app-server' AND exit_receipt IS NULL
       `).get(launch.id);
       if (!activeChild) fail("launch_conflict");
+      if (ownerApproval(enrollment.approval)) {
+        const existing = this.#db.prepare(`SELECT 1 FROM managed_restricted_logins l JOIN managed_enrollments e
+          ON e.id=l.enrollment WHERE e.approval IN (?,?) LIMIT 1`).get(ownerPilotApprovalId,ownerSuccessorApprovalId);
+        if (existing) fail("login_budget");
+      }
       const reserved = this.#db.prepare(`
         INSERT INTO managed_restricted_logins(enrollment,launch) VALUES(?,?)
         ON CONFLICT(enrollment) DO NOTHING

@@ -18,7 +18,7 @@ import {
   reserveRestrictedLoginAttachment,
 } from "./managed-authority-relay.mjs";
 import { retainOwnerForCompletion } from "./plugin-owner.mjs";
-import { ownerPilotApprovalId } from "./managed-owner-pilot-contract.mjs";
+import { ownerApproval } from "./managed-owner-pilot-contract.mjs";
 import { validControlId } from "./context-protocol.mjs";
 import { assertCodexWireContract } from "./codex-wire-contract.mjs";
 const NativePromise = Promise,
@@ -200,7 +200,7 @@ export function createManagedInteractiveAuthSource(options, originalThreadId) {
   });
   const original = captured.attachment,
     profile = captured.profile;
-  if (originalThreadId !== undefined && original.binding.approvalId !== ownerPilotApprovalId) throw failure();
+  if (originalThreadId !== undefined && !ownerApproval(original.binding.approvalId)) throw failure();
   if (launch) {
     assertManagedCodexRestricted170Profile(profile);
     reserveRestrictedLoginAttachment(relay, attachment, profile);

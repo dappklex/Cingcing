@@ -14,7 +14,7 @@ import {
   snapshotManagedInteractiveAccountPredicate,
   snapshotManagedInteractiveStartupInputs,
 } from "./managed-interactive-auth-source.mjs";
-import { ownerPilotApprovalId } from "./managed-owner-pilot-contract.mjs";
+import { ownerApproval } from "./managed-owner-pilot-contract.mjs";
 import { CODEX_RESTRICTED_170_LAUNCH as restrictedLaunch } from "./codex-restricted-app-server-profile.mjs";
 export const INTERACTIVE_AUTH_CHANNEL = "managed-interactive-auth-v1";
 const head = [
@@ -91,7 +91,7 @@ function decodeAuthFrame(input) {
       reason: "attach",
     });
     const restricted = d.profile.authMethodId === restrictedLaunch.authMethodId;
-    if (Object.hasOwn(d, "excludedThreadHash") && (!restricted || d.binding.approvalId !== ownerPilotApprovalId ||
+    if (Object.hasOwn(d, "excludedThreadHash") && (!restricted || !ownerApproval(d.binding.approvalId) ||
         typeof d.excludedThreadHash !== "string" || !/^[a-f0-9]{64}$/.test(d.excludedThreadHash)))
       throw controlError("policy_unavailable");
     const profiles = restricted

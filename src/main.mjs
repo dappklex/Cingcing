@@ -35,7 +35,8 @@ import {
   snapshotManagedInteractiveStartupInputs,
   createManagedInteractiveAuthSource,
 } from "./managed-interactive-auth-source.mjs";
-import { ownerPilotApprovalId, ownerPilotInput } from "./managed-owner-pilot-contract.mjs";
+import { successorOperationId } from "./owner-pilot-successor-ledger.mjs";
+import { ownerPilotApprovalId, ownerPilotInput, ownerSuccessorApprovalId, ownerSuccessorChannelId, ownerSuccessorCommand, ownerApproval } from "./managed-owner-pilot-contract.mjs";
 import { inspectOwnerPilotProject, resolveOwnerPilotApproval } from "./managed-owner-pilot-preflight.mjs";
 import { createManagedPilotAuthority } from "./managed-pilot-authority.mjs";
 import { pilotShape, copyPilotData, isManagedCodexRestricted170Registry, createManagedCodexRestricted170PilotProfiles } from "./managed-pilot-profile.mjs";
@@ -646,6 +647,8 @@ async function composePlugin(host, options, atomic) {
       }),
     );
     if (atomic) {
+      if (atomic.ownerPilotConfigured) handle("prepare-owner-pilot-successor", input =>
+        atomic.prepareSuccessor(input, runtime.contextJournal?.service));
       if (atomic.ownerPilotConfigured) handle("start-owner-pilot", (input) =>
         atomic.startObservedOwnerPilot(input, runtime.contextJournal?.service));
       handle("owner-pilot-input", (input) => atomic.ownerInputControl(input, false));
@@ -1374,7 +1377,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       !project || !decision || reserved() ||
       state.managedRuntimeRoutes?.activations.some(
         (activation) =>
-          activation.approvalId !== ownerPilotApprovalId &&
+          !ownerApproval(activation.approvalId) &&
           activation.scope.projectId === selection.projectId &&
           activation.sourceAudience.externalChatId === selection.chatId,
       ) ||
@@ -2440,7 +2443,7 @@ export function createAtomicPlugin(host, config, options = {}) {
     const binding = original.attachment.binding;
     const authFork = claimContextInteractiveAuthService(service.raw);
     if (selectedOwner) {
-      if (binding.approvalId !== ownerPilotApprovalId || (ownerStartup && !observedOwnerSources.has(ownerSource)))
+      if (!ownerApproval(binding.approvalId) || (ownerStartup && !observedOwnerSources.has(ownerSource)))
         throw managedCompositionError();
       authFork.assertDeclared(ownerSource, original.attachment.attachmentId);
     } else if (executable.realpath !== managedFixtureExecutable ||
@@ -2480,8 +2483,13 @@ export function createAtomicPlugin(host, config, options = {}) {
         };
         pilot.assertApproved = assertApproved;
         pilot.round = 1;
+        const successor = observed?.successor;
+        pilot.successor = successor;
         pilot.ownerInputs = Object.freeze({
-          nextBody: (text) => pilot.active && !pilot.ending ? ownerPilotInput(text, pilot.marker) : null,
+          successorActivationId: successor?.operationId,
+          nextBody: (text, event) => pilot.active && !pilot.ending &&
+            (!successor || pilot.round===2 || (event?.messageId===successor.sourceKey && event.eventId===successor.eventId &&
+            managedRuntimeSourceDigest(event)===successor.inputDigest)) ? ownerPilotInput(text, pilot.marker) : null,
           select(proof) {
             assertApproved();
             const original = claimRuntimeManagedOutboundSource({ runtime: actualRuntime, proof, binding });
@@ -2532,7 +2540,7 @@ export function createAtomicPlugin(host, config, options = {}) {
           exact();
           if (outcome.state === "enabled") {
             pilot.active = true;
-            if (selectedOwner) pilot.marker = randomUUID();
+            if (selectedOwner) pilot.marker = pilot.successor?.marker ?? randomUUID();
           } else fenceManagedPilot(pilot);
           return outcome;
         } catch (error) {
@@ -2546,8 +2554,92 @@ export function createAtomicPlugin(host, config, options = {}) {
       return start;
     }
   }
-  let observingOwner;
-  async function startObservedOwnerPilot(input, facade) {
+  let observingOwner, successorChallenge;
+  async function prepareSuccessor(input, facade) {
+    if (!ownerStartup || !pilotShape(input, ["projectId"]) || managedAssembly || observingOwner)
+      throw managedCompositionError();
+    const {projectId} = input, service = managedServiceFacades.get(facade);
+    if (!service) throw managedCompositionError();
+    const current = () => resolveOwnerPilotApproval({ runtime:actualRuntime, store:storeFacade, service:facade, selection:{projectId} });
+    const prior = current(), r = prior.activation, source = r?.sources[0];
+    if (prior.status !== "matched" || !prior.anchor || r?.state !== "blocked" || r.code !== "closed" ||
+        r.sources.length !== 1 || source.state !== "admitted" || !source.eventId || !source.dispatchId ||
+        rawStore.snapshot().ownerPilotSuccessor) throw managedCompositionError();
+    const ledgerFileId = claimContextAuthorityService(service.raw).ledgerFileId;
+    if (ledgerFileId !== prior.anchor.ledgerFileId) throw managedCompositionError();
+    const assertPath = capturePilotFeishuPath(prior), proof = authorityTracker.capture(projectId);
+    const group = connectionGroups.get(actualRuntime.connections.get(projectId));
+    const check = () => {
+      assertManagedCurrent(service);
+      assertAuthorityTrackerProofCurrent({tracker:authorityTracker,proof,projectId});
+      assertPath();
+      const now = current();
+      if (now.status !== "matched" || now.anchor?.ledgerFileId !== ledgerFileId ||
+          now.activation?.activationId !== r.activationId || now.activation.state !== "blocked" ||
+          now.activation.code !== "closed" || now.activation.sources.length !== 1 ||
+          now.activation.sources[0].dispatchId !== source.dispatchId) throw managedCompositionError();
+    };
+    check();
+    const old = await facade.control("inspectOwnerSuccessorPredecessor",{ledgerFileId,projectId});
+    check();
+    if (old.enrollmentId !== r.enrollmentId || old.dispatchId !== source.dispatchId || old.sourceKey !== source.sourceKey ||
+        old.workspace !== r.workspaceRealpath || old.profile !== r.profileId || old.ownerId !== prior.ownerId ||
+        old.appId !== prior.appId || old.chatId !== prior.chatId || old.bindingRevision !== prior.bindingRevision)
+      throw managedCompositionError();
+    if (successorChallenge?.pending) throw managedCompositionError();
+    if (!successorChallenge || performance.now() >= successorChallenge.deadline || successorChallenge.group !== group ||
+        successorChallenge.old.predecessor !== old.predecessor) {
+      const marker = "恢复这次零提交试验 " + randomUUID();
+      successorChallenge = {group,marker,prior,old,check,facade,ledgerFileId,deadline:performance.now()+120000,expiresAt:Date.now()+120000};
+    }
+    return {state:"ready",command:"/cingcing-pilot "+successorChallenge.marker,
+      predecessorDispatchId:old.dispatchId, remainingLogins:1, remainingModelSubmissions:2,
+      maximumNewInputs:2, expiresInMs:Math.max(0,Math.floor(successorChallenge.deadline-performance.now()))};
+  }
+  async function receiveSuccessor(event, group, forward) {
+    const challenge=successorChallenge;
+    if (!challenge || challenge.pending || challenge.group !== group || performance.now()>=challenge.deadline ||
+        managedAssembly || observingOwner) return {status:"ignored"};
+    const {prior,old,check,facade,marker}=challenge;
+    const body=ownerPilotInput(event.text,marker);
+    if (!body || Buffer.byteLength(body)>MANAGED_CURRENT_BODY_MAX_BYTES ||
+        event.source!=="feishu" || event.senderType!=="user" || event.chatType!=="p2p" || event.messageType!=="text" ||
+        event.actorId!==prior.ownerId || event.chatId!==prior.chatId || event.rootId || event.parentId || event.threadId ||
+        !event.messageId || !event.eventId || event.messageId===old.sourceKey ||
+        event.eventId===prior.activation.sources[0].eventId) return {status:"ignored"};
+    const state=rawStore.snapshot();
+    if (state.events.some(row=>row.projectId===prior.projectId &&
+        (row.id===prior.projectId+":message:"+event.messageId || row.id===prior.projectId+":message:"+event.eventId)) ||
+        state.messages.some(row=>row.projectId===prior.projectId &&
+          (row.source?.messageId===event.messageId || row.source?.eventId===event.eventId)) ||
+        state.managedRuntimeRoutes?.activations.some(route=>route.scope.projectId===prior.projectId &&
+          route.sources.some(src=>src.sourceKey===event.messageId || src.eventId===event.eventId))) return {status:"ignored"};
+    check();
+    challenge.pending=true;
+    const sameEvent=managedRuntimeSourceDigest(event);
+    const successor={operationId:successorOperationId(old.predecessor,event.messageId,body,challenge.expiresAt),marker,
+      sourceKey:event.messageId,eventId:event.eventId,inputDigest:sameEvent,predecessor:old.predecessor,
+      predecessorDispatchId:old.dispatchId,predecessorEnrollmentId:old.enrollmentId,
+      originalApproval:ownerPilotApprovalId,approvalId:ownerSuccessorApprovalId,projectId:prior.projectId,
+      chatId:prior.chatId,ownerId:prior.ownerId,appId:prior.appId,bindingRevision:prior.bindingRevision};
+    try {
+      const again=await facade.control("inspectOwnerSuccessorPredecessor", {ledgerFileId:challenge.ledgerFileId,projectId:prior.projectId});
+      check();
+      if (again.predecessor!==old.predecessor || performance.now()>=challenge.deadline ||
+          successorChallenge!==challenge) return {status:"ignored"};
+      const freshCheck = () => {
+        check();
+        if (!rawStore.snapshot().ownerPilotSuccessor && performance.now() >= challenge.deadline)
+          throw managedCompositionError();
+      };
+      const receipt=await startObservedOwnerPilot({projectId:prior.projectId},facade,successor,freshCheck);
+      if (receipt?.state!=="enabled") return {status:"ignored"};
+      check();
+      return await forward();
+    } finally { if (successorChallenge===challenge) successorChallenge=undefined; }
+  }
+
+  async function startObservedOwnerPilot(input, facade, successor, ingressCheck) {
     if (!ownerStartup || !pilotShape(input, ["projectId"])) throw managedCompositionError();
     const { projectId } = input;
     const service = managedServiceFacades.get(facade);
@@ -2557,7 +2649,8 @@ export function createAtomicPlugin(host, config, options = {}) {
     const candidate = approved();
     if (candidate.status !== "matched")
       throw ownerAccountBindingFailure("OWNER_ACCOUNT_APPROVAL_CHANGED");
-    if (candidate.anchor || managedAssembly) throw managedCompositionError();
+    if (Boolean(candidate.anchor) !== Boolean(successor) || managedAssembly) throw managedCompositionError();
+    ingressCheck?.();
     const checkPilotPath = capturePilotFeishuPath(candidate);
     const proof = authorityTracker.capture(projectId);
     const project = authorityTracker.assertCurrent(proof);
@@ -2581,6 +2674,7 @@ export function createAtomicPlugin(host, config, options = {}) {
     const assertEpoch = (stage) => { if (changed) throw ownerAccountBindingFailure(changed, stage); };
     const assertBindingCurrent = (stage = "before") => {
       assertEpoch(stage);
+      ingressCheck?.();
       try {
         assertAuthorityTrackerProofCurrent({ tracker: authorityTracker, proof, projectId });
       } catch { throw ownerAccountBindingFailure("OWNER_ACCOUNT_PROJECT_CHANGED", stage); }
@@ -2603,24 +2697,24 @@ export function createAtomicPlugin(host, config, options = {}) {
       const witness = await observeOwnerCodexAccount({ assertBindingCurrent,
         threadId: anchor.providerId, workspacePath: anchor.workspacePath });
       assertBindingCurrent("after");
-      const approvalId = candidate.approvalId;
+      const approvalId = successor ? ownerSuccessorApprovalId : candidate.approvalId;
       const profile = {
         profileId: "owner-current-subscription", revision: 1, provider: "codex",
         providerVersion: restrictedLaunch.providerVersion, executableIdentity: restrictedLaunch.executableIdentity,
         modelId: restrictedLaunch.modelId, contractVersion: "owner-readonly-v1",
         contract: "Read only the current authorized conversation.", accountRef: "owner-current-subscription",
-        authMethodId: restrictedLaunch.authMethodId, costApprovalId: approvalId,
+        authMethodId: restrictedLaunch.authMethodId, costApprovalId: candidate.approvalId,
       };
       const record = {
-        approvalId, approvalRevision: candidate.approvalRevision, decisionRef: approvalId, status: "approved",
-        scope: { projectId, channelId: candidate.channelId, agentId: "owner" },
+        approvalId, approvalRevision: candidate.approvalRevision, decisionRef: successor?.operationId ?? approvalId, status: "approved",
+        scope: { projectId, channelId: successor ? ownerSuccessorChannelId : candidate.channelId, agentId: "owner" },
         sourceAudience: { externalChatId: candidate.chatId, chatType: "p2p" }, actorId: candidate.ownerId,
         endpoint: { endpointId: candidate.appId, appId: candidate.appId, brand: "feishu", ownerId: candidate.ownerId },
         targetId: "owner", bindingRevision: candidate.bindingRevision, workspaceRealpath: await realpath(anchor.workspacePath),
         profileId: profile.profileId, profileRevision: profile.revision, contractVersion: profile.contractVersion,
         costApprovalId: profile.costApprovalId, maximumExplicitSubmissions: 2,
       };
-      const attached = await claimManaged(storeFacade, facade, assertBindingCurrent).attachAuthority({
+      const attached = await claimManaged(storeFacade, facade, assertBindingCurrent, successor).attachAuthority({
         profiles: createManagedCodexRestricted170PilotProfiles({ records: [profile] }),
         approvalId, approvedRecords: [record], authorizationVersion: 1,
       });
@@ -2639,6 +2733,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       }, anchor.providerId);
       // Route consumers keep their existing error contract after account observation.
       observedOwnerSources.set(source, {
+        successor,
         assertCurrent() {
           try { assertBindingCurrent(); } catch { throw managedCompositionError(); }
         },
@@ -2657,7 +2752,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       throw error;
     } finally { if (!retained) unsubscribe(); }
   }
-  function claimManaged(store, facade, assertObservedBinding) {
+  function claimManaged(store, facade, assertObservedBinding, successor) {
     const service = managedServiceFacades.get(facade);
     if (store !== storeFacade || !service) throw managedCompositionError();
     assertManagedCurrent(service);
@@ -2702,11 +2797,11 @@ export function createAtomicPlugin(host, config, options = {}) {
           const { databasePath, ledgerFileId } = claimContextAuthorityService(service.raw);
           if (databasePath !== join(config.domain.actualRoot, "conversations.sqlite") ||
               typeof ledgerFileId !== "string" || !/^[a-f0-9]{64}$/.test(ledgerFileId) ||
-              candidate.status !== "matched" || (candidate.anchor && !managedAssembly) ||
-              candidate.approvalId !== approvalId || record.approvalId !== approvalId ||
-              record.decisionRef !== candidate.approvalId ||
+              candidate.status !== "matched" || (Boolean(candidate.anchor && !managedAssembly) !== Boolean(successor)) ||
+              (successor ? ownerSuccessorApprovalId : candidate.approvalId) !== approvalId || record.approvalId !== approvalId ||
+              record.decisionRef !== (successor?.operationId ?? candidate.approvalId) ||
               record.approvalRevision !== candidate.approvalRevision ||
-              record.scope.channelId !== candidate.channelId || record.scope.agentId !== "owner" ||
+              record.scope.channelId !== (successor ? ownerSuccessorChannelId : candidate.channelId) || record.scope.agentId !== "owner" ||
               record.targetId !== "owner" || record.actorId !== candidate.ownerId ||
               record.endpoint?.appId !== candidate.appId ||
               record.bindingRevision !== candidate.bindingRevision)
@@ -2715,8 +2810,8 @@ export function createAtomicPlugin(host, config, options = {}) {
             approvalId, projectId, ledgerFileId, appId: candidate.appId,
             ownerId: candidate.ownerId, chatId: candidate.chatId, bindingRevision: candidate.bindingRevision,
           };
-        } else if (approvalId === ownerPilotApprovalId ||
-            (Array.isArray(records) && records.some((r) => r?.approvalId === ownerPilotApprovalId))) {
+        } else if (ownerApproval(approvalId) ||
+            (Array.isArray(records) && records.some((r) => ownerApproval(r?.approvalId)))) {
           throw managedCompositionError();
         }
         if (ownerPilotAnchor && assertObservedBinding) assertObservedBinding();
@@ -2766,6 +2861,16 @@ export function createAtomicPlugin(host, config, options = {}) {
                 await claimed.transact((state) => {
                   const candidate = resolveOwnerPilotApproval({ runtime: actualRuntime,
                     store, service: facade, selection: { projectId: ownerPilotAnchor.projectId } });
+                  if (successor) {
+                    if (state.ownerPilotSuccessor || !state.ownerPilotLedger ||
+                        state.ownerPilotLedger.ledgerFileId!==ownerPilotAnchor.ledgerFileId ||
+                        candidate.status!=="matched" || candidate.activation?.sources[0]?.dispatchId!==successor.predecessorDispatchId)
+                      throw managedCompositionError();
+                    assertObservedBinding();
+                    const {marker, ...durable}=successor;
+                    state.ownerPilotSuccessor=durable;
+                    return;
+                  }
                   if (state.ownerPilotLedger || candidate.status !== "matched" ||
                       candidate.chatId !== ownerPilotAnchor.chatId ||
                       candidate.bindingRevision !== ownerPilotAnchor.bindingRevision ||
@@ -2852,7 +2957,7 @@ export function createAtomicPlugin(host, config, options = {}) {
               }
               args = [{ relay, attachment, activationId: input.activationId }, originalCheck];
             }
-            if (claim.binding.approvalId === ownerPilotApprovalId && name === "dispatchPilot" &&
+            if (ownerApproval(claim.binding.approvalId) && name === "dispatchPilot" &&
                 args.length !== 4) throw managedOutboundSourceError();
             if (name === "dispatchPilot" && args.length === 4) {
               const [association, input, check, proof] = args,
@@ -3159,6 +3264,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       }
     },
     ownerPilotConfigured: !!ownerStartup,
+    prepareSuccessor,
     startObservedOwnerPilot(input, facade) {
       if (!pilotShape(input, ["projectId"]) || !ownerStartup) throw managedCompositionError();
       const running = managedAssembly?.pilot;
@@ -3203,7 +3309,7 @@ export function createAtomicPlugin(host, config, options = {}) {
         })().then(done.resolve, done.reject);
         return done.promise;
       }
-      if (pilot.sent === 2) return { state: "delivered", sent: 2 };
+      if (pilot.sent === 2) return { state: "delivered", sent: pilot.sent };
       // Reading a one-time marker or a device challenge for a dedicated
       // provider must not depend on an RPC to the ordinary owner terminal.
       const ordinaryOwner = pilot.independentThread ? { ordinaryReplyTarget: "original-owner" } : {};
@@ -3855,6 +3961,8 @@ export function createAtomicPlugin(host, config, options = {}) {
           generation: identity.generation,
           callbacks: {
             onMessage: (event) => {
+              if (typeof event?.text === "string" && event.text.startsWith(ownerSuccessorCommand) && !managedAssembly?.pilot?.successor)
+                return receiveSuccessor(event, group, () => apply(callbackFns.onMessage,undefined,[event,{check:guard}]));
               const pilot = managedAssembly?.pilot;
               // This original ingress cannot enter legacy during declaration,
               // before Runtime can install its own managed activation fence.
@@ -3877,7 +3985,7 @@ export function createAtomicPlugin(host, config, options = {}) {
               const reserved = () => {
                 const binding = managedAssembly?.pilot?.binding;
                 return (
-                  binding?.approvalId !== ownerPilotApprovalId &&
+                  !ownerApproval(binding?.approvalId) &&
                   binding?.scope.projectId === identity.projectId &&
                   binding.sourceAudience.externalChatId === chatId
                 );

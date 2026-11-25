@@ -483,9 +483,10 @@ async function setup(
     routerAgent,
     historyEvidence,
     closeCurrent() { return f.handle.close(); },
-    async restart() {
+    async restart({ successor = false } = {}) {
       wsAcks.clear();
-      const restarted = await f.start(nativeLoginBoundary ? hostOverrides : undefined).ready;
+      if (successor) exitBeforeLogin = false;
+      const restarted = await f.start(successor || nativeLoginBoundary ? hostOverrides : {}).ready;
       await restarted.recovery;
       assert.equal(
         restarted.store.snapshot().projects[0].connectionStatus,
@@ -1050,6 +1051,7 @@ async function checkOriginalOwnerLedger(t, mode) {
   if (held) t.after(() => held.resolve(fixtureReply(1)));
   const ownerTerminalState = { connected: false };
   const f = await setup(t, { preflightOnly: true, restrictedFixture: mode, ownerTerminalState,
+    exitBeforeLogin: mode === "withdrawn-after-close",
     sdkReply: held ? (i) => i === 1 ? held.promise : Promise.resolve(fixtureReply(i)) : undefined });
 
   const { publish, project, privateChatId } = ownerDecisionFixture(f);
@@ -1123,6 +1125,31 @@ async function checkOriginalOwnerLedger(t, mode) {
     await f.ingress("ordinary-during", "ordinary message", audience);
     await f.ingress("wrong-marker", "/cingcing-pilot bogus\nnot a trial", audience);
     assert.deepEqual(rows(), []);
+    if (mode === "withdrawn-after-close") {
+      const slot = await inputs();
+      await f.ingress("first-only", slot.prefix + "\noriginal input", audience);
+      await eventually(() => f.sql.prepare("SELECT state FROM managed_launches").get()?.state,
+        state => state === "stopped", "pre-login process cleanup");
+      assert.equal(f.sql.prepare("SELECT code FROM managed_dispatches").get().code, "store_unavailable");
+      const closeReceipt = await end();
+      assert.equal(closeReceipt.state, "ended");
+      const core = f.live.store.snapshot();
+      const ledger = () => Object.fromEntries([
+        "managed_enrollments", "managed_enrollment_lifecycle", "managed_launches", "managed_processes",
+        "managed_dispatches", "managed_send_targets", "managed_dispatch_targets", "managed_restricted_logins",
+        "managed_workspace_reservations", "managed_turns", "managed_receipts", "managed_deliveries",
+      ].map(table => [table, f.sql.prepare("SELECT * FROM " + table).all()]));
+      const before = ledger();
+      assert.equal(before.managed_restricted_logins.length, 0);
+      assert.equal(before.managed_turns.length, 0);
+      assert.equal(before.managed_enrollment_lifecycle[0].state, "revoked");
+      assert.equal(core.managedRuntimeRoutes.activations[0].code, "closed");
+      await original.relay.retireApproval({ approvalId, reason: "revoked" });
+      assert.deepEqual(f.live.store.snapshot(), core);
+      assert.deepEqual(ledger(), before);
+      assert.deepEqual(await end(), closeReceipt);
+      return;
+    }
     for (const [i, sourceKey] of (lost ? ["owner-input-one"] : ["owner-input-one", "owner-input-two"]).entries()) {
       const slot = await eventually(inputs, (value) => value.state === "ready", "next owner input");
       assert.equal(slot.round, i + 1);
@@ -1180,6 +1207,7 @@ async function checkOriginalOwnerLedger(t, mode) {
     await f.ingress("owner-input-one", "replayed with changed text", audience);
     assert.deepEqual((await panel()).ledger, expected);
   });
+  if (mode === "withdrawn-after-close") return;
   await f.ingress("ordinary-after-stop", "ordinary", { chatId: privateChatId, chatType: "p2p" });
   assert.equal(f.counts.models, expected.status === "observed" ? (held ? 4 : 3) : 1);
   await f.handle.close();
@@ -1220,7 +1248,7 @@ async function checkOriginalOwnerLedger(t, mode) {
     await fsPromises.unlink(dbPath);
   }
 }
-for (const mode of ["completed", "lost", "held"])
+for (const mode of ["completed", "lost", "held", "withdrawn-after-close"])
   test("owner approval binds once across restart with " + mode + " receipts",
     (t) => checkOriginalOwnerLedger(t, mode));
 
@@ -1417,13 +1445,13 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
     assert.deepEqual(await status(), {state:"awaiting_receipt",round:1});
     assert.equal(f.sdkCalls.length,priorSends);
     assert.equal(f.sql.prepare("SELECT count(*) AS n FROM managed_enrollment_lifecycle").get().n,0);
-    if (scenario === "prelogin-stop")
+    if (scenario !== "prelogin-unload")
       assert.equal((await f.handlers.get("end-owner-pilot-input")(selection)).state,"ended");
     const lifecycle = () => f.sql.prepare("SELECT enrollment,state FROM managed_enrollment_lifecycle").get();
     await f.closeCurrent();
     assert.equal(lifecycle().enrollment,d.enrollment);
     assert.equal(lifecycle().state,"revoked");
-    const successor = await f.restart();
+    const successor = await f.restart({successor:scenario==="prelogin-successor"});
     const reopened = await fsPromises.stat(path, {bigint:true});
     assert.equal(reopened.dev,physical.dev);
     assert.equal(reopened.ino,physical.ino);
@@ -1433,6 +1461,32 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
     assert.equal(lifecycle().state,"revoked");
     assert.deepEqual(await trace(), ["initialize"]);
     retained();
+    if (scenario === "prelogin-successor") {
+      const fresh=await f.handlers.get("prepare-owner-pilot-successor")(selection);
+      assert.equal(fresh.state,"ready");
+      assert.equal(fresh.predecessorDispatchId,d.id);
+      assert.equal(fresh.maximumNewInputs,2);
+      retained();
+      const text=fresh.command+"\nnew first";
+      await f.ingress("foreign-successor",text,{chatId:privateChatId,chatType:"p2p"},{actorId:"foreign"});
+      retained();
+      await f.ingress("observed-T1",text,{chatId:privateChatId,chatType:"p2p"});
+      retained();
+      await f.ingress("successor-one",text,{chatId:privateChatId,chatType:"p2p"});
+      const login=await eventually(status,v=>v.state==="login","successor login");
+      assert.ok(login.userCode);
+      writeFileSync(f.restrictedTrace+".verified","synthetic");
+      const next=await eventually(status,v=>v.state==="ready"&&v.round===2,"successor first real sender receipt");
+      await f.ingress("successor-two",next.prefix+"\nnew second",{chatId:privateChatId,chatType:"p2p"});
+      await eventually(status,v=>v.state==="delivered"&&v.sent===2,"second sender receipt");
+      await f.ingress("successor-third",next.prefix+"\nthird",{chatId:privateChatId,chatType:"p2p"});
+      assert.deepEqual(dispatch()[0],d);
+      assert.equal(dispatch().length,3);
+      assert.equal(counts().managed_turns,2);
+      assert.equal(counts().managed_restricted_logins,1);
+      assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_deliveries WHERE state='sent' AND external_message_id IS NOT NULL").get().n,2);
+      assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_owner_successor_operations").get().n,1);
+    }
     return;
   }
   const challenge = await eventually(status, (v) => v.state === "login", "original panel login challenge");
@@ -1535,7 +1589,7 @@ test("native v5 prelogin and the device-login stand-in complete two original own
   checkIndependentOwnerThread(t, "fresh", { nativeLoginBoundary: true }));
 test("a settled native prelogin failure keeps its original ledger and cannot reopen the consumed marker", t =>
   checkIndependentOwnerThread(t, "prelogin-unload", { nativeLoginBoundary: true }));
-for (const scenario of ["fresh", "collision", "native-aba", "prelogin-stop", "prelogin-unload"])
+for (const scenario of ["fresh", "collision", "native-aba", "prelogin-stop", "prelogin-unload", "prelogin-successor"])
   test("owner panel observes the original native thread with disconnected PTY: " + scenario,
     (t) => checkIndependentOwnerThread(t, scenario));
 for (const scenario of ["approval-before", "session-before", "feishu-before", "feishu-after", "approval-after", "session-after", "unrelated"])

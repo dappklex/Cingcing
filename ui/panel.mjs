@@ -486,6 +486,18 @@ async function detail(id) {
       result.textContent = "已复制前缀和换行，请在项目私聊粘贴后写入正文。";
     });
     copy.hidden = true;
+    if (state.ownerPilotStartAvailable) body.append(button("准备后继试验指令", async () => {
+      prefix.textContent = "";
+      copy.hidden = true;
+      try {
+        const next = await request("prepare-owner-pilot-successor", {projectId:id});
+        prefix.textContent = next.command;
+        copy.hidden = !navigator.clipboard?.writeText;
+        result.textContent = `前序投递 ${next.predecessorDispatchId} 已结清。请在 ${Math.ceil(next.expiresInMs/1000)} 秒内从原负责人私聊发送下方指令，换行写入新的第一轮正文。此指令授权开立新试验；两次试验合计限一次登录、两次模型提交。`;
+      } catch {
+        result.textContent = "无法准备后继试验。请核对前序结算、项目绑定和剩余额度。";
+      }
+    }));
     const stop = button("结束试运行", async () => {
       const ended = await request("end-owner-pilot-input", { projectId: id });
       prefix.textContent = "";
