@@ -28,3 +28,25 @@ node --test --test-concurrency=1 test/owner-terminal-handoff.test.mjs test/orca.
 483/483 通过，其中 15 项为本次交接场景。测试使用临时真实磁盘 Store、原 Tracker、现有 Native/OrcaAdapter 及受控 Node 子进程；普通新输入由模拟 PTY 接收并返回同一原请求的 turn_started 回执，未启动真实 Codex 或访问飞书。覆盖历史三种状态、两阶段重启、丢失提交响应、重复输入、缺回执、不同 provider/worktree、多个终端、仍有 chat、拒绝不可写和错误 incarnation、读屏期间原 writer 复活以及入站/提交交错。首次进程夹具主动断 IPC 时未观察到 child close，测试运行被终止；修正为让原子进程自行退出并等 exit/close 双回执，未放宽生产条件。[实现](../src/owner-terminal-handoff.mjs) · [持久状态](../src/owner-terminal-handoff-state.mjs) · [离线用例](../test/owner-terminal-handoff.test.mjs)
 
 通过真实隔离 Orca 桌面和受控 provider 的复验表明：关闭原聊天并观察原进程退出之后，另一条宿主输入路径仍可在同一 thread 启动新 writer，与继任 PTY 重叠。[实验次序、可行试运行和宿主依赖](superpowers/reports/2026-11-22-structured-writer-release.md)
+
+## 原会话迁移与回退的只读预检（2026-11-26）
+
+在本机运行 `orca --version` 得到 1.4.267，`orca agent-context --json` 列出 413 项命令。在临时目录运行 `orca plugin types "$dir"`，可在生成的 `.orca/types/orca-host/index.d.ts` 核对公开的 `agent.resume` 契约。它接收 workspaceId、agent、sessionId，返回 terminalId 和 started。检查已有运行终端发生在启动时；接口没有提供覆盖原 structured chat 后续唤醒、发送和恢复的可撤销 writer 代次。现有受信交接模块仍缺少这个现场证据。历史隔离宿主的重叠实验见上节；本次未取得该次临时日志，也未在生产重演。
+
+**独立验收。** 以下命令以仓库为当前目录，需要提供支持 SQLite authorizer 的 Node。本次使用 25.2.1。第一条完全使用临时夹具。第二条接受同一停写检查点的 Core v1 和 SQLite v5/v6 独立副本的规范绝对路径，沿用既有文件、行数和 schema 限制；须从备份记录核对这两个文件的来源。使用原项目 ID 和准确 channel，原会话为 `private:<chatId>` 或 `group:<chatId>`；独立试跑使用该批准原有的 `owner-pilot:…`。
+
+```sh
+node --test test/managed-migration-preflight.test.mjs test/owner-terminal-handoff.test.mjs
+node scripts/preflight-owner-session.mjs "$CORE_COPY" "$SQLITE_COPY" "$PROJECT_ID" "$CHANNEL_ID"
+```
+
+退出码 2 表示已完成读取、原会话接管仍被阻止。1 表示未能生成判断。报告中的 ownerBindingDigest 是当前副本里项目、终端、绑定版本及完整原生锚点的摘要；缺失或不一致时为 null。相同摘要只支持在两个检查点间核对这组字段。phase 取自持久记录，不证明任何活 writer。ledger 可单独显示通过或阻塞；查看原始映射需用内部 readManagedMigrationPreflight。检查器不发送消息，也不恢复数据库。
+
+| 副本状态 | 回退时应保留或核对的项目 |
+| --- | --- |
+| unprepared | 保留原绑定、原历史和待核回执。没有切换动作需要撤销。 |
+| prepared | 留存交接记录和原绑定，按原 id 对账。 |
+| active | 保留当前绑定与两代收件。先证实精确继任 writer 及物理工作已停止、无法再次启动，再核实原工作区、账户与 providerId 的唯一写者。 |
+| unknown | 核实检查点及交接记录。 |
+
+本次只读复核了 R5 已封存的 postpilot-backup。原业务 channel 和独立试跑 channel 的默认 owner 绑定摘要相同，均为 unprepared。原业务范围报告未决任务、回执与来源映射；独立试跑范围报告未决 activation、任务及缺少 turn 映射。两份结果均为 blocked。这个历史检查点无法证明当前 R7 的进程状态。新独立会话的认证、收发或结清均只能验收其自身；同线程接管还需要现场独占交接。普通插件版本回退请使用对应发布包的 seal-rollback 和 reconcile 流程，保留当前账本与历史回执。

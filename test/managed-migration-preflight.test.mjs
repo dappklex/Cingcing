@@ -351,3 +351,47 @@ test("canonical v6 migration retains possible historical login without issuing a
   });
   assert.throws(() => inspect(f.input), { code: "sqlite_schema_invalid" });
 });
+
+test("owner command distinguishes a matching offline binding from permission to migrate or roll back", async (t) => {
+  const f = setup(t, { managed: true });
+  const { spawnSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const command = fileURLToPath(new URL("../scripts/preflight-owner-session.mjs", import.meta.url));
+  function check(channel = scope.channelId) {
+    const result = spawnSync(process.execPath, [command, f.corePath, f.sqlitePath, "p1", channel], { encoding: "utf8" });
+    assert.equal(result.status, 2, result.stderr);
+    assert.doesNotMatch(result.stdout, /SYNTHETIC_BODY|secret-thread|private-path/);
+    return JSON.parse(result.stdout);
+  }
+  const p = f.core.projects[0];
+  const anchor = { version: 1, providerKey: "session_id", providerId: "secret-thread", harness: "codex",
+    worktreeId: "wt", workspacePath: "/private-path", transcriptPath: "/private-path/thread.jsonl" };
+  Object.assign(p, { harness: "codex", terminalHandle: "old", worktreeId: "wt", workspacePath: "/private-path",
+    nativeSessions: { owner: { terminalHandle: "old", anchor } } });
+  f.save();
+  const before = [f.corePath, f.sqlitePath].map(path => digest(readFileSync(path)));
+  const r = check();
+  assert.equal(r.scopeKind, "original_owner");
+  assert.match(r.ownerBindingDigest, /^[0-9a-f]{64}$/);
+  assert.equal(r.ledger, "no_observed_blockers");
+  assert.equal(r.takeover, "blocked");
+  assert.equal(r.rollback, "preserve_existing_binding");
+  assert.deepEqual(before, [f.corePath, f.sqlitePath].map(path => digest(readFileSync(path))));
+  p.bindingRevision = 2;
+  f.save();
+  assert.notEqual(check().ownerBindingDigest, r.ownerBindingDigest);
+  for (const [phase, disposition] of [
+    ["prepared", "retain_prepared_and_reconcile"],
+    ["active", "require_successor_drain_before_original_resume"],
+    ["unexpected", "reconcile_checkpoint"],
+  ]) {
+    p.ownerTerminalHandoff = { phase };
+    f.save();
+    assert.equal(check().rollback, disposition);
+  }
+  p.nativeSessions.owner.terminalHandle = "other";
+  f.save();
+  assert.equal(check().ownerBindingDigest, null);
+  const { ownerPilotChannelId } = await import("../src/managed-owner-pilot-contract.mjs");
+  assert.equal(check(ownerPilotChannelId).scopeKind, "independent_pilot");
+});
