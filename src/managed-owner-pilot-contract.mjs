@@ -28,13 +28,20 @@ export const ownerPilotChannelId = "owner-pilot:" + ownerPilotApprovalId;
 export const ownerSuccessorApprovalId = ownerPilotApprovalId + "-successor-1";
 export const ownerSuccessorChannelId =
   "owner-pilot:" + ownerSuccessorApprovalId;
+export const ownerRenewalApprovalId = ownerPilotApprovalId + "-login-renewal-1";
+export const ownerRenewalChannelId = "owner-pilot:" + ownerRenewalApprovalId;
+export const ownerFollowup = (id) =>
+  id === ownerSuccessorApprovalId || id === ownerRenewalApprovalId;
+export const ownerChannel = (approval) => "owner-pilot:" + approval;
 export const ownerSuccessorCommand = "/cingcing-pilot 恢复这次零提交试验";
 export const ownerApproval = (id) =>
-  id === ownerPilotApprovalId || id === ownerSuccessorApprovalId;
+  id === ownerPilotApprovalId || ownerFollowup(id);
 export function closedOwnerPredecessor(row, successor) {
   return (
-    successor.approvalId === ownerSuccessorApprovalId &&
-    row.approvalId === ownerPilotApprovalId &&
+    ownerFollowup(successor.approvalId) &&
+    (row.approvalId === ownerPilotApprovalId ||
+      (successor.approvalId === ownerRenewalApprovalId &&
+        row.approvalId === ownerSuccessorApprovalId)) &&
     row.state === "blocked" &&
     row.code === "closed" &&
     row.sources?.length === 1 &&
@@ -42,8 +49,8 @@ export function closedOwnerPredecessor(row, successor) {
     row.sources[0].dispatchId &&
     row.scope.projectId === successor.scope.projectId &&
     row.scope.agentId === "owner" &&
-    row.scope.channelId === ownerPilotChannelId &&
-    successor.scope.channelId === ownerSuccessorChannelId &&
+    row.scope.channelId === ownerChannel(row.approvalId) &&
+    successor.scope.channelId === ownerChannel(successor.approvalId) &&
     row.actorId === successor.actorId &&
     row.sourceAudience.chatType === "p2p" &&
     row.sourceAudience.externalChatId ===
@@ -64,10 +71,7 @@ export function matchesPilotChannel(approvalId, scope, chatType, chatId) {
     return (
       chatType === "p2p" &&
       scope.agentId === "owner" &&
-      scope.channelId ===
-        (approvalId === ownerPilotApprovalId
-          ? ownerPilotChannelId
-          : ownerSuccessorChannelId)
+      scope.channelId === ownerChannel(approvalId)
     );
   return (
     scope.channelId === (chatType === "p2p" ? "private:" : "group:") + chatId
@@ -94,13 +98,19 @@ export function ownerPilotClaimsSource(route, source) {
   );
 }
 
-export const successorOperationId = (predecessor, sourceKey, body, expiresAt) =>
+export const successorOperationId = (
+  predecessor,
+  sourceKey,
+  body,
+  expiresAt,
+  approval = ownerSuccessorApprovalId,
+) =>
   "successor." +
   expiresAt +
   "." +
   successorDigest(
     JSON.stringify([
-      ownerSuccessorApprovalId,
+      approval,
       predecessor,
       sourceKey,
       successorDigest(body),

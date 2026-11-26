@@ -66,6 +66,7 @@ need(
       "prepare",
       "prepare-after-r4",
       "prepare-after-r5",
+      "prepare-after-r7",
       "seal",
       "verify",
       "verify-packages",
@@ -198,12 +199,18 @@ function pilotProject(state, retainedLedgerId) {
 }
 const r4ArtifactsHash = "4b4272fb58790454d8b46f4cf92958b5b04ff0051b216c1df8c2e412579478a3";
 const r5ArtifactsHash = "d561b0d743a4ae931864659842acf704164777170533d09e80f3a2749c900573";
+const atomicInventories = new Map([
+  ["r5", r5ArtifactsHash],
+  ["r7", "a79409580944bbf269d83aabbea73c98bf31c1f275247866d7c859642f75581b"],
+]);
 function verifyLivePackage(releaseParent, oldRoot, schema, atomic) {
   if (atomic) {
-    const predecessor = join(releaseParent, "owner-pilot-v5-r5");
-    need(oldRoot === join(predecessor, "candidate"), "Expected the R5 atomic candidate");
+    const release = atomic.release ?? "r5";
+    need(atomicInventories.has(release), "Unknown atomic predecessor");
+    const predecessor = join(releaseParent, "owner-pilot-v5-" + release);
+    need(oldRoot === join(predecessor, "candidate"), "Expected the recorded atomic candidate");
     const inventory = readFileSync(join(predecessor, "artifacts.json"));
-    need(sha(inventory) === r5ArtifactsHash, "Unreviewed R5 inventory");
+    need(sha(inventory) === atomicInventories.get(release), "Atomic predecessor inventory mismatch");
     assert.deepEqual(manifest(oldRoot), JSON.parse(inventory).candidate);
     assert.deepEqual(manifest(join(predecessor, "rollback")), JSON.parse(inventory).rollback);
     return;
@@ -251,23 +258,24 @@ function assertLiveAtomic(site) {
     writer.stage === prior.stage && writer.pid === site.oldWorker &&
     writer.contextPid === site.oldContext && writer.sqliteId === site.sqliteId &&
     absent(join(prior.stage, "postpilot-backup")) && absent(join(prior.stage, "fallback-established.json")),
-    "R5 recorded atomic writer or scope changed");
+    "Recorded atomic writer or scope changed");
   assertAtomicPortOwner(prior.ports, site.oldWorker);
   const snap = hostQuery(site, ["plugin", "dev", "request", site.oldRoot, "snapshot"]).result;
   need(snap.ownerPilotStartAvailable === true && snap.worker?.startup === "complete",
-    "R5 atomic panel is not current");
+    "Atomic predecessor panel is not current");
 
 }
-if (["prepare", "prepare-after-r4", "prepare-after-r5"].includes(action)) {
+if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7"].includes(action)) {
   need(!flags.length && absent(stage), "Choose a new release directory");
   execFileSync("git", ["diff", "--quiet", "HEAD"], { cwd: root });
   const repo = execFileSync("git", ["worktree", "list", "--porcelain"], {
     cwd: root, encoding: "utf8",
   }).split("\n")[0].slice("worktree ".length);
   const releaseParent = realpathSync(join(repo, ".superpowers/releases"));
-  const atomic = action === "prepare-after-r5";
+  const atomicRelease = action.slice("prepare-after-".length);
+  const atomic = atomicInventories.has(atomicRelease) && {release:atomicRelease};
   const initialSchema = action === "prepare" ? 5 : 6;
-  const oldRoot = realpathSync(atomic ? join(releaseParent, "owner-pilot-v5-r5/candidate")
+  const oldRoot = realpathSync(atomic ? join(releaseParent, "owner-pilot-v5-" + atomicRelease, "candidate")
     : initialSchema === 6 ? join(releaseParent, "owner-pilot-v5-r4/rollback") : join(repo, "dist/cingcing"));
   need(
     dirname(stage) === releaseParent,
@@ -358,7 +366,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5"].includes(action)) {
     const { ports } = await createOwnerDomainResolver({}).resolveOwnerDomain({
       namespaceOwnerRoot: stateDir, stateDirectory: stateDir,
     });
-    site.atomicPredecessor = { stage: dirname(oldRoot), ports };
+    site.atomicPredecessor = { ...atomic, stage: dirname(oldRoot), ports };
     assertLiveAtomic(site);
   }
   const current = hostQuery(site, ["plugin", "list"]).plugins.filter(
@@ -437,7 +445,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5"].includes(action)) {
     oldWorker,
     oldContext: site.oldContext,
     oldRoot,
-    oldManifestSha256: atomic ? r5ArtifactsHash : initialSchema === 6 ? r4ArtifactsHash : liveListDigest,
+    oldManifestSha256: atomic ? atomicInventories.get(atomicRelease) : initialSchema === 6 ? r4ArtifactsHash : liveListDigest,
     audit: auditBalances(hostProfile),
     projects: state.projects.length,
     active: state.projects.filter((p) => p.status === "active").length,
@@ -816,6 +824,8 @@ if (action === "reconcile") {
     post.ownerPilotLedger,
     "Owner approval anchor changed",
   );
+  if (post.ownerPilotRenewal) assert.deepEqual(current.ownerPilotRenewal,post.ownerPilotRenewal,
+    "Renewed login authority/source association changed");
   if (post.ownerPilotSuccessor) assert.deepEqual(current.ownerPilotSuccessor,post.ownerPilotSuccessor,
     "Successor authority/source association changed");
   for (const name of ["messages", "deliveries", "decisions", "events"]) {

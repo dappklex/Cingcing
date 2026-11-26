@@ -537,7 +537,7 @@ async function detail(id) {
       if (check.successor) {
         const s=check.successor;
         result.textContent += s.status==="observed"
-          ? ` 后继试验 ${s.operationId}，前序投递 ${s.predecessorDispatchId}。两次试验合计登录意图 ${s.loginIntents}/1、模型提交 ${s.submissions}/2。` +
+          ? ` 后继试验 ${s.operationId}，前序投递 ${s.predecessorDispatchId}。累计登录意图 ${s.loginIntents}、模型提交 ${s.submissions}/2。` +
             s.inputs.map(i=>` 输入 ${i.sourceKey} · 飞书回执 ${i.externalMessageId ?? "尚未确认"}`).join("；")
           : " 后继账本回执尚未核实。";
       }
@@ -571,7 +571,7 @@ async function detail(id) {
         const next = await request("prepare-owner-pilot-successor", {projectId:id});
         prefix.textContent = next.command;
         copy.hidden = !navigator.clipboard?.writeText;
-        result.textContent = `前序投递 ${next.predecessorDispatchId} 已结清。请在 ${Math.ceil(next.expiresInMs/1000)} 秒内从原负责人私聊发送下方指令，换行写入新的第一轮正文。此指令授权开立新试验；两次试验合计限一次登录、两次模型提交。`;
+        result.textContent = `前序投递 ${next.predecessorDispatchId} 已结清。请在 ${Math.ceil(next.expiresInMs/1000)} 秒内从原负责人私聊发送下方指令，换行写入新的第一轮正文。${next.renewedLogin ? "此指令明确授权同账户同工作区再登录一次，沿用剩余两次模型提交。" : "此指令授权开立新试验；两次试验合计限一次登录、两次模型提交。"}`;
       } catch {
         result.textContent = "无法准备后继试验。请核对前序结算、项目绑定和剩余额度。";
       }

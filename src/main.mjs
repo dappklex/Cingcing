@@ -40,7 +40,7 @@ import {
   snapshotManagedInteractiveStartupInputs,
   createManagedInteractiveAuthSource,
 } from "./managed-interactive-auth-source.mjs";
-import { successorOperationId, ownerPilotApprovalId, ownerPilotInput, ownerSuccessorApprovalId, ownerSuccessorChannelId, ownerSuccessorCommand, ownerApproval } from "./managed-owner-pilot-contract.mjs";
+import { ownerChannel, ownerRenewalApprovalId, successorOperationId, ownerPilotApprovalId, ownerPilotInput, ownerSuccessorApprovalId, ownerSuccessorCommand, ownerApproval } from "./managed-owner-pilot-contract.mjs";
 import { inspectOwnerPilotProject, resolveOwnerPilotApproval } from "./managed-owner-pilot-preflight.mjs";
 import { createManagedPilotAuthority } from "./managed-pilot-authority.mjs";
 import { pilotShape, copyPilotData, isManagedCodexRestricted170Registry, createManagedCodexRestricted170PilotProfiles } from "./managed-pilot-profile.mjs";
@@ -677,8 +677,8 @@ async function composePlugin(host, options, atomic) {
       const state = runtime.healthSnapshot(store.snapshot());
       const snapshot = panelSnapshot({ ...state, worker: workerHealth(state, startup) });
       return atomic ? { ...snapshot, ownerPilotInspection: true,
-        ...(atomic.ownerPilotConfigured && state.ownerPilotLedger && !state.ownerPilotSuccessor &&
-          state.managedRuntimeRoutes?.activations.some(r=>r.approvalId===ownerPilotApprovalId && r.code==="closed" && r.state==="blocked")
+        ...(atomic.ownerPilotConfigured && state.ownerPilotLedger && !state.ownerPilotRenewal &&
+          state.managedRuntimeRoutes?.activations.some(r=>r.approvalId===(state.ownerPilotSuccessor ? ownerSuccessorApprovalId : ownerPilotApprovalId) && r.code==="closed" && r.state==="blocked")
           ? {ownerPilotSuccessorProjectId: state.ownerPilotLedger.projectId} : {}),
         ...(atomic.ownerPilotConfigured ? { ownerPilotStartAvailable: true } : {}) } : snapshot;
     });
@@ -2623,7 +2623,7 @@ export function createAtomicPlugin(host, config, options = {}) {
         selection: { projectId },
       });
     const prior = current(),
-      r = prior.activation,
+      r = prior.successor ? prior.successorRoute : prior.activation,
       source = r?.sources[0];
     if (
       prior.status !== "matched" ||
@@ -2636,7 +2636,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       source.code !== "managed_admitted" ||
       !source.eventId ||
       !source.dispatchId ||
-      rawStore.snapshot().ownerPilotSuccessor
+      rawStore.snapshot().ownerPilotRenewal
     )
       throw managedCompositionError();
     const ledgerFileId = claimContextAuthorityService(service.raw).ledgerFileId;
@@ -2654,14 +2654,15 @@ export function createAtomicPlugin(host, config, options = {}) {
       });
       assertPath();
       const now = current();
+      const route = prior.successor ? now.successorRoute : now.activation;
       if (
         now.status !== "matched" ||
         now.anchor?.ledgerFileId !== ledgerFileId ||
-        now.activation?.activationId !== r.activationId ||
-        now.activation.state !== "blocked" ||
-        now.activation.code !== "closed" ||
-        now.activation.sources.length !== 1 ||
-        now.activation.sources[0].dispatchId !== source.dispatchId
+        route?.activationId !== r.activationId ||
+        route.state !== "blocked" ||
+        route.code !== "closed" ||
+        route.sources.length !== 1 ||
+        route.sources[0].dispatchId !== source.dispatchId
       )
         throw managedCompositionError();
     };
@@ -2672,6 +2673,9 @@ export function createAtomicPlugin(host, config, options = {}) {
     });
     check();
     if (
+      old.previousOperation !== prior.successor?.operationId ||
+      (prior.successor && (old.originalDispatchId !== prior.activation.sources[0].dispatchId ||
+        old.originalSourceKey !== prior.activation.sources[0].sourceKey)) ||
       old.enrollmentId !== r.enrollmentId ||
       old.dispatchId !== source.dispatchId ||
       old.sourceKey !== source.sourceKey ||
@@ -2692,7 +2696,7 @@ export function createAtomicPlugin(host, config, options = {}) {
     ) {
       const marker =
         ownerSuccessorCommand.slice("/cingcing-pilot ".length) +
-        " 开立后继 " +
+        (prior.successor ? " 授权再登录一次 同账户同工作区 " : " 开立后继 ") +
         old.dispatchId +
         " " +
         randomUUID();
@@ -2713,6 +2717,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       state: "ready",
       command: "/cingcing-pilot " + successorChallenge.marker,
       predecessorDispatchId: old.dispatchId,
+      ...(prior.successor && {renewedLogin:true}),
       remainingLogins: 1,
       remainingModelSubmissions: 2,
       maximumNewInputs: 2,
@@ -2781,6 +2786,7 @@ export function createAtomicPlugin(host, config, options = {}) {
         event.messageId,
         body,
         challenge.expiresAt,
+        old.nextApproval,
       ),
       marker,
       sourceKey: event.messageId,
@@ -2790,7 +2796,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       predecessorDispatchId: old.dispatchId,
       predecessorEnrollmentId: old.enrollmentId,
       originalApproval: ownerPilotApprovalId,
-      approvalId: ownerSuccessorApprovalId,
+      approvalId: old.nextApproval,
       projectId: prior.projectId,
       chatId: prior.chatId,
       ownerId: prior.ownerId,
@@ -2813,7 +2819,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       const freshCheck = () => {
         check();
         if (
-          !rawStore.snapshot().ownerPilotSuccessor &&
+          !rawStore.snapshot()[prior.successor ? "ownerPilotRenewal" : "ownerPilotSuccessor"] &&
           performance.now() >= challenge.deadline
         )
           throw managedCompositionError();
@@ -2895,7 +2901,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       const witness = await observeOwnerCodexAccount({ assertBindingCurrent,
         threadId: anchor.providerId, workspacePath: anchor.workspacePath });
       assertBindingCurrent("after");
-      const approvalId = successor ? ownerSuccessorApprovalId : candidate.approvalId;
+      const approvalId = successor?.approvalId ?? candidate.approvalId;
       const profile = {
         profileId: "owner-current-subscription", revision: 1, provider: "codex",
         providerVersion: restrictedLaunch.providerVersion, executableIdentity: restrictedLaunch.executableIdentity,
@@ -2905,7 +2911,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       };
       const record = {
         approvalId, approvalRevision: candidate.approvalRevision, decisionRef: successor?.operationId ?? approvalId, status: "approved",
-        scope: { projectId, channelId: successor ? ownerSuccessorChannelId : candidate.channelId, agentId: "owner" },
+        scope: { projectId, channelId: successor ? ownerChannel(successor.approvalId) : candidate.channelId, agentId: "owner" },
         sourceAudience: { externalChatId: candidate.chatId, chatType: "p2p" }, actorId: candidate.ownerId,
         endpoint: { endpointId: candidate.appId, appId: candidate.appId, brand: "feishu", ownerId: candidate.ownerId },
         targetId: "owner", bindingRevision: candidate.bindingRevision, workspaceRealpath: await realpath(anchor.workspacePath),
@@ -2996,10 +3002,10 @@ export function createAtomicPlugin(host, config, options = {}) {
           if (databasePath !== join(config.domain.actualRoot, "conversations.sqlite") ||
               typeof ledgerFileId !== "string" || !/^[a-f0-9]{64}$/.test(ledgerFileId) ||
               candidate.status !== "matched" || (Boolean(candidate.anchor && !managedAssembly) !== Boolean(successor)) ||
-              (successor ? ownerSuccessorApprovalId : candidate.approvalId) !== approvalId || record.approvalId !== approvalId ||
+              (successor?.approvalId ?? candidate.approvalId) !== approvalId || record.approvalId !== approvalId ||
               record.decisionRef !== (successor?.operationId ?? candidate.approvalId) ||
               record.approvalRevision !== candidate.approvalRevision ||
-              record.scope.channelId !== (successor ? ownerSuccessorChannelId : candidate.channelId) || record.scope.agentId !== "owner" ||
+              record.scope.channelId !== (successor ? ownerChannel(successor.approvalId) : candidate.channelId) || record.scope.agentId !== "owner" ||
               record.targetId !== "owner" || record.actorId !== candidate.ownerId ||
               record.endpoint?.appId !== candidate.appId ||
               record.bindingRevision !== candidate.bindingRevision)
@@ -3060,14 +3066,17 @@ export function createAtomicPlugin(host, config, options = {}) {
                   const candidate = resolveOwnerPilotApproval({ runtime: actualRuntime,
                     store, service: facade, selection: { projectId: ownerPilotAnchor.projectId } });
                   if (successor) {
-                    if (state.ownerPilotSuccessor || !state.ownerPilotLedger ||
+                    const renewal = successor.approvalId === ownerRenewalApprovalId;
+                    const key = renewal ? "ownerPilotRenewal" : "ownerPilotSuccessor";
+                    const prior = renewal ? candidate.successorRoute : candidate.activation;
+                    if (state[key] || !state.ownerPilotLedger ||
                         state.ownerPilotLedger.ledgerFileId!==ownerPilotAnchor.ledgerFileId ||
-                        candidate.status!=="matched" || candidate.activation?.sources[0]?.dispatchId!==successor.predecessorDispatchId)
+                        candidate.status!=="matched" || prior?.sources[0]?.dispatchId!==successor.predecessorDispatchId)
                       throw managedCompositionError();
                     assertSiteCurrent?.();
                     assertObservedBinding();
                     const {marker, ...durable}=successor;
-                    state.ownerPilotSuccessor=durable;
+                    state[key]=durable;
                     return;
                   }
                   if (state.ownerPilotLedger || candidate.status !== "matched" ||

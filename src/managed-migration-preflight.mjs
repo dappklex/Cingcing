@@ -1,4 +1,4 @@
-import { ownerApproval, ownerSuccessorChannelId, ownerPilotChannelId, matchesPilotChannel } from "./managed-owner-pilot-contract.mjs";
+import { ownerApproval, ownerSuccessorChannelId, ownerRenewalChannelId, ownerPilotChannelId, matchesPilotChannel } from "./managed-owner-pilot-contract.mjs";
 import { createHash } from "node:crypto";
 import {
   closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync,
@@ -702,7 +702,7 @@ export function readManagedMigrationPreflight(input) {
   if (!pathOK(corePath) || !pathOK(sqlitePath) || corePath === sqlitePath ||
       !shape(scope, ["projectId", "channelId", "agentId"]) || !Object.values(scope).every(id) ||
       (!/^(private|group):.+$/su.test(scope.channelId) &&
-        !([ownerPilotChannelId,ownerSuccessorChannelId].includes(scope.channelId) && scope.agentId === "owner")) || !positive(maxRows) || maxRows > MAX_ROWS)
+        !([ownerPilotChannelId,ownerSuccessorChannelId,ownerRenewalChannelId].includes(scope.channelId) && scope.agentId === "owner")) || !positive(maxRows) || maxRows > MAX_ROWS)
     fail("invalid_preflight_input");
 
   if (typeof DatabaseSync.prototype.setAuthorizer !== "function") fail("sqlite_readonly_unavailable");

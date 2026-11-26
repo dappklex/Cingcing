@@ -5,7 +5,9 @@ import { isDeepStrictEqual } from "node:util";
 import { managedSendTargetMetadata } from "./managed-outbound-store.mjs";
 import {
   ownerPilotApprovalId,
-  ownerPilotChannelId,
+  ownerChannel,
+  ownerSuccessorApprovalId,
+  ownerRenewalApprovalId,
 } from "./managed-owner-pilot-contract.mjs";
 
 const digest = (value) => createHash("sha256").update(value).digest("hex");
@@ -17,7 +19,48 @@ function one(rows) {
   if (rows.length !== 1) throw refusal();
   return rows[0];
 }
-export function inspectZeroSubmission(db, projectId) {
+export function inspectPredecessor(db, projectId, nextApproval) {
+  const root = inspectZeroSubmission(db, projectId);
+  if (nextApproval === ownerSuccessorApprovalId) return root;
+  if (nextApproval !== ownerRenewalApprovalId) throw refusal();
+  const prior = inspectZeroSubmission(db, projectId, ownerSuccessorApprovalId);
+  const link = one(
+    db
+      .prepare(
+        `SELECT * FROM managed_owner_successor_operations WHERE successor=?`,
+      )
+      .all(prior.dispatchId),
+  );
+  if (
+    link.original_approval !== ownerPilotApprovalId ||
+    link.predecessor !== root.dispatchId ||
+    link.evidence !== root.predecessor ||
+    link.owner_source !== prior.sourceKey ||
+    [
+      "workspace",
+      "profile",
+      "ownerId",
+      "appId",
+      "chatId",
+      "bindingRevision",
+    ].some((k) => root[k] !== prior[k])
+  )
+    throw refusal();
+  return {
+    ...prior,
+    previousOperation: link.operation,
+    originalDispatchId: root.dispatchId,
+    originalSourceKey: root.sourceKey,
+    predecessor: digest(
+      JSON.stringify([root.predecessor, link.operation, prior.predecessor]),
+    ),
+  };
+}
+export function inspectZeroSubmission(
+  db,
+  projectId,
+  approval = ownerPilotApprovalId,
+) {
   if (db.prepare("PRAGMA foreign_key_check").get()) throw refusal();
   const enrollment = one(
     db
@@ -26,12 +69,12 @@ export function inspectZeroSubmission(db, projectId) {
     JOIN conversations c ON c.id=enrollment.conversation LEFT JOIN managed_enrollment_lifecycle launch ON launch.enrollment=enrollment.id
     WHERE enrollment.approval=?`,
       )
-      .all(ownerPilotApprovalId),
+      .all(approval),
   );
   if (
     enrollment.project !== projectId ||
     enrollment.agent !== "owner" ||
-    enrollment.channel !== ownerPilotChannelId ||
+    enrollment.channel !== ownerChannel(approval) ||
     enrollment.lifecycle !== "revoked" ||
     enrollment.lifecycle_reason !== "revoked" ||
     enrollment.authorization_version !== 1
@@ -81,17 +124,24 @@ export function inspectZeroSubmission(db, projectId) {
     processes[0].exit_receipt === processes[1].exit_receipt
   )
     throw refusal();
+  const logins = db
+    .prepare("SELECT launch FROM managed_restricted_logins WHERE enrollment=?")
+    .all(enrollment.id);
+  const charged = approval === ownerSuccessorApprovalId;
+  if (
+    logins.length !== Number(charged) ||
+    (charged && logins[0].launch !== launch.id)
+  )
+    throw refusal();
   const used = db
     .prepare(
-      `SELECT 1 FROM managed_restricted_logins WHERE enrollment=$enrollment
-    UNION ALL SELECT 1 FROM managed_workspace_reservations WHERE workspace=$w OR launch=$launch
+      `SELECT 1 FROM managed_workspace_reservations WHERE workspace=$w OR launch=$launch
     UNION ALL SELECT 1 FROM owned_sessions WHERE conversation=$c
     UNION ALL SELECT 1 FROM managed_turns WHERE conversation=$c OR task=$target OR message=$m
     UNION ALL SELECT 1 FROM managed_outbox WHERE conversation=$c
     UNION ALL SELECT 1 FROM managed_deliveries WHERE dispatch=$dispatch LIMIT 1`,
     )
     .get({
-      enrollment: enrollment.id,
       w: enrollment.workspace,
       launch: launch.id,
       c: enrollment.conversation,
@@ -152,7 +202,7 @@ export function inspectZeroSubmission(db, projectId) {
     input.references?.length !== 0 ||
     !isDeepStrictEqual(input.target, JSON.parse(router.target_json)) ||
     digest(delivery.target_json) !== delivery.target_digest ||
-    target.approvalId !== ownerPilotApprovalId ||
+    target.approvalId !== approval ||
     target.approvalRevision !== 1 ||
     target.actorId !== canonical.actor ||
     target.actorId !== target.ownerId ||
@@ -183,7 +233,7 @@ export function inspectZeroSubmission(db, projectId) {
     bindingRevision: target.bindingRevision,
     predecessor: digest(
       JSON.stringify([
-        ownerPilotApprovalId,
+        approval,
         enrollment.id,
         enrollment.conversation,
         dispatch.id,

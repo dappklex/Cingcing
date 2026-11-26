@@ -4,7 +4,7 @@ import { mkdir, readFile, open, rename, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, normalize } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { types, isDeepStrictEqual } from "node:util";
-import { ownerPilotApprovalId, ownerApproval, ownerSuccessorApprovalId, closedOwnerPredecessor, matchesPilotChannel, ownerPilotClaimsSource } from "./managed-owner-pilot-contract.mjs";
+import { ownerFollowup, ownerRenewalApprovalId, ownerPilotApprovalId, ownerApproval, ownerSuccessorApprovalId, closedOwnerPredecessor, matchesPilotChannel, ownerPilotClaimsSource } from "./managed-owner-pilot-contract.mjs";
 import { managedAuthorityChanges } from "./authority-tracker.mjs";
 const intrinsicThen = Promise.prototype.then;
 const storeHooks = new WeakMap(),
@@ -327,16 +327,18 @@ function validateManagedRuntimeRoutes(state, before) {
           a.appId !== r.endpoint.appId || a.ownerId !== r.actorId ||
           a.bindingRevision !== r.bindingRevision) routeInvalid();
     }
-    if (r.approvalId === ownerSuccessorApprovalId && (!state.ownerPilotLedger ||
-        r.activationId!==state.ownerPilotSuccessor?.operationId ||
-        (r.sources.length>0 && (r.sources[0].sourceKey!==state.ownerPilotSuccessor.sourceKey ||
-          r.sources[0].eventId!==state.ownerPilotSuccessor.eventId || r.sources[0].inputDigest!==state.ownerPilotSuccessor.inputDigest)) ||
-        !metadata.activations.slice(0,i).some(previous => closedOwnerPredecessor(previous, r)))) routeInvalid();
+    const operation = r.approvalId === ownerRenewalApprovalId ? state.ownerPilotRenewal : state.ownerPilotSuccessor;
+    if (ownerFollowup(r.approvalId) && (!state.ownerPilotLedger ||
+        r.activationId!==operation?.operationId ||
+        (r.sources.length>0 && (r.sources[0].sourceKey!==operation.sourceKey ||
+          r.sources[0].eventId!==operation.eventId || r.sources[0].inputDigest!==operation.inputDigest)) ||
+        !metadata.activations.slice(0,i).some(previous =>
+          previous.enrollmentId === operation.predecessorEnrollmentId && closedOwnerPredecessor(previous, r)))) routeInvalid();
     const audience = JSON.stringify([r.scope.projectId, r.sourceAudience.chatType, r.sourceAudience.externalChatId]);
     const approval = JSON.stringify([r.approvalId, r.approvalRevision]);
     if (
       ids.has(r.activationId) ||
-      (audiences.has(audience) && !(r.approvalId === ownerSuccessorApprovalId &&
+      (audiences.has(audience) && !(ownerFollowup(r.approvalId) &&
         metadata.activations.slice(0,i).some(previous => closedOwnerPredecessor(previous, r)))) ||
       approvals.has(approval)
     )
@@ -757,55 +759,60 @@ function validate(state, before) {
         !["projectId", "appId", "ownerId", "chatId"].every((key) => routeId(anchor[key])) ||
         typeof anchor.ledgerFileId !== "string" || !/^[a-f0-9]{64}$/.test(anchor.ledgerFileId))))
     throw new TypeError("Invalid owner pilot ledger association");
-  const successor = state.ownerPilotSuccessor;
-  if (
-    before?.ownerPilotSuccessor &&
-    !isDeepStrictEqual(before.ownerPilotSuccessor, successor)
-  )
-    routeInvalid();
-  if (successor) {
-    const parent = state.managedRuntimeRoutes?.activations.find(
-      (r) => r.approvalId === ownerPilotApprovalId,
-    );
+  for (const [key, approval, parentApproval] of [
+    ["ownerPilotSuccessor", ownerSuccessorApprovalId, ownerPilotApprovalId],
+    ["ownerPilotRenewal", ownerRenewalApprovalId, ownerSuccessorApprovalId],
+  ]) {
+    const successor = state[key];
     if (
-      !routeShape(successor, [
-        "operationId",
-        "sourceKey",
-        "eventId",
-        "inputDigest",
-        "predecessor",
-        "predecessorDispatchId",
-        "predecessorEnrollmentId",
-        "originalApproval",
-        "approvalId",
-        "projectId",
-        "chatId",
-        "ownerId",
-        "appId",
-        "bindingRevision",
-      ]) ||
-      !anchor ||
-      successor.originalApproval !== anchor.approvalId ||
-      successor.approvalId !== ownerSuccessorApprovalId ||
-      ["projectId", "chatId", "appId", "ownerId", "bindingRevision"].some(
-        (k) => successor[k] !== anchor[k],
-      ) ||
-      !/^successor\.[0-9]{13}\.[a-f0-9]{64}$/.test(successor.operationId) ||
-      ![successor.inputDigest, successor.predecessor].every(
-        (v) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v),
-      ) ||
-      !routeId(successor.sourceKey) ||
-      !routeId(successor.eventId) ||
-      parent?.state !== "blocked" ||
-      parent.code !== "closed" ||
-      parent.enrollmentId !== successor.predecessorEnrollmentId ||
-      parent.sources.length !== 1 ||
-      parent.sources[0].state !== "admitted" ||
-      parent.sources[0].dispatchId !== successor.predecessorDispatchId ||
-      parent.sources[0].sourceKey === successor.sourceKey ||
-      parent.sources[0].eventId === successor.eventId
+      before?.[key] &&
+      !isDeepStrictEqual(before[key], successor)
     )
       routeInvalid();
+    if (successor) {
+      const parent = state.managedRuntimeRoutes?.activations.find(
+        (r) => r.approvalId === parentApproval,
+      );
+      if (
+        !routeShape(successor, [
+          "operationId",
+          "sourceKey",
+          "eventId",
+          "inputDigest",
+          "predecessor",
+          "predecessorDispatchId",
+          "predecessorEnrollmentId",
+          "originalApproval",
+          "approvalId",
+          "projectId",
+          "chatId",
+          "ownerId",
+          "appId",
+          "bindingRevision",
+        ]) ||
+        !anchor ||
+        successor.originalApproval !== anchor.approvalId ||
+        successor.approvalId !== approval ||
+        ["projectId", "chatId", "appId", "ownerId", "bindingRevision"].some(
+          (k) => successor[k] !== anchor[k],
+        ) ||
+        !/^successor\.[0-9]{13}\.[a-f0-9]{64}$/.test(successor.operationId) ||
+        ![successor.inputDigest, successor.predecessor].every(
+          (v) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v),
+        ) ||
+        !routeId(successor.sourceKey) ||
+        !routeId(successor.eventId) ||
+        parent?.state !== "blocked" ||
+        parent.code !== "closed" ||
+        parent.enrollmentId !== successor.predecessorEnrollmentId ||
+        parent.sources.length !== 1 ||
+        parent.sources[0].state !== "admitted" ||
+        parent.sources[0].dispatchId !== successor.predecessorDispatchId ||
+        parent.sources[0].sourceKey === successor.sourceKey ||
+        parent.sources[0].eventId === successor.eventId
+      )
+        routeInvalid();
+    }
   }
   validateFence(state);
   validateManagedRuntimeRoutes(state);

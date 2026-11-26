@@ -161,28 +161,35 @@ export async function inspectOwnerPilotProject(input) {
   let successor;
   if (candidate.successor) {
     successor = { status: "unknown" };
+    const operation = candidate.renewal ?? candidate.successor;
     try {
       const view = await original.service.control("inspectOwnerSuccessorLedger", {
         projectId: candidate.projectId,
         ledgerFileId: candidate.anchor.ledgerFileId,
-        operationId: candidate.successor.operationId,
+        operationId: operation.operationId,
       });
       const now = resolveOwnerPilotApproval(original);
+      const currentOperation = now.renewal ?? now.successor;
+      const parent = now.renewal ? now.successorRoute : now.activation;
+      const route = now.renewal ? now.renewalRoute : now.successorRoute;
       if (
         now.status === "matched" &&
-        now.successor?.operationId === candidate.successor.operationId &&
+        currentOperation?.operationId === operation.operationId &&
+        (!now.renewal || (view.previousOperationId === now.successor.operationId &&
+          view.originalDispatchId === now.activation?.sources[0]?.dispatchId &&
+          view.originalSourceKey === now.activation?.sources[0]?.sourceKey)) &&
         view.status === "observed" &&
-        view.operationId === now.successor.operationId &&
-        view.predecessorDispatchId === now.successor.predecessorDispatchId &&
-        view.firstSourceKey === now.successor.sourceKey &&
-        view.predecessorSourceKey === now.activation?.sources[0]?.sourceKey &&
-        now.successorRoute?.sources.some(
+        view.operationId === currentOperation.operationId &&
+        view.predecessorDispatchId === currentOperation.predecessorDispatchId &&
+        view.firstSourceKey === currentOperation.sourceKey &&
+        view.predecessorSourceKey === parent?.sources[0]?.sourceKey &&
+        route?.sources.some(
           (s) =>
             s.dispatchId === view.firstDispatchId &&
             s.sourceKey === view.firstSourceKey,
         ) &&
         view.inputs.every((i) =>
-          now.successorRoute?.sources.some(
+          route?.sources.some(
             (s) => s.sourceKey === i.sourceKey && s.dispatchId === i.dispatchId,
           ),
         )
@@ -246,6 +253,8 @@ export function resolveOwnerPilotApproval(input) {
   return Object.freeze({
     status: result.status, projectId, approvalId: ownerPilotApprovalId, anchor,
     activation: state.managedRuntimeRoutes?.activations.find((r) => r.approvalId === ownerPilotApprovalId),
+    ...(state.ownerPilotRenewal && {renewal:state.ownerPilotRenewal,
+      renewalRoute:state.managedRuntimeRoutes?.activations.find(r=>r.activationId===state.ownerPilotRenewal.operationId)}),
     ...(state.ownerPilotSuccessor && {successor:state.ownerPilotSuccessor,
       successorRoute:state.managedRuntimeRoutes?.activations.find(r=>r.activationId===state.ownerPilotSuccessor.operationId)}),
     approvalRevision: 1, channelId: ownerPilotChannelId, chatId: request.audience.chatId,

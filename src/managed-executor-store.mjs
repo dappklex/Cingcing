@@ -1,5 +1,5 @@
-import { inspectZeroSubmission, installSuccessorLinkSchema } from "./owner-pilot-successor-ledger.mjs";
-import { successorOperationId, matchesPilotChannel, ownerApproval, ownerSuccessorApprovalId, ownerSuccessorChannelId, ownerPilotApprovalId, ownerPilotChannelId } from "./managed-owner-pilot-contract.mjs";
+import { inspectPredecessor, installSuccessorLinkSchema } from "./owner-pilot-successor-ledger.mjs";
+import { ownerFollowup, ownerRenewalApprovalId, ownerRenewalChannelId, ownerChannel, successorOperationId, matchesPilotChannel, ownerApproval, ownerSuccessorApprovalId, ownerSuccessorChannelId, ownerPilotApprovalId, ownerPilotChannelId } from "./managed-owner-pilot-contract.mjs";
 import {
   managedSendTargetMetadata,
   persistManagedSendTarget,
@@ -433,13 +433,13 @@ export class ManagedExecutorStore {
       if (!isDeepStrictEqual(snapshot, record.snapshot))
         fail("activation_unconfirmed");
       const expectedHistory = {};
-      if (r.approvalId === ownerSuccessorApprovalId) {
+      if (ownerFollowup(r.approvalId)) {
         // Only the single attested stopped launch with its two exited processes
         // may already have used this workspace. Other audiences remain fresh.
-        const predecessor = inspectZeroSubmission(this.#db, r.scope.projectId);
+        const predecessor = inspectPredecessor(this.#db, r.scope.projectId,r.approvalId);
         if (predecessor.workspace !== r.workspacePath) fail("workspace_denied");
-        expectedHistory.launches = 1;
-        expectedHistory.processes = 2;
+        expectedHistory.launches = r.approvalId === ownerRenewalApprovalId ? 2 : 1;
+        expectedHistory.processes = 2 * expectedHistory.launches;
       }
       if (
         !snapshot.channel ||
@@ -483,16 +483,16 @@ export class ManagedExecutorStore {
       version = positive(a.authorizationVersion),
       path = workspace(a.workspacePath),
       profile = id(a.providerProfileId);
-    if (!privateClaim && (ownerApproval(approval) || [ownerPilotChannelId, ownerSuccessorChannelId].includes(scope.channelId)))
+    if (!privateClaim && (ownerApproval(approval) || [ownerPilotChannelId, ownerSuccessorChannelId, ownerRenewalChannelId].includes(scope.channelId)))
       fail("target_denied");
     const write = () => {
       if (!privateClaim) assertManagedGenericAdmissionAllowed(this.#db, scope);
       const c = this.#conversation(scope);
-      if (approval === ownerSuccessorApprovalId) {
+      if (ownerFollowup(approval)) {
         this.#assertPhysicalLedger();
-        const old = inspectZeroSubmission(this.#db,scope.projectId);
+        const old = inspectPredecessor(this.#db,scope.projectId,approval);
         if (!privateClaim || old.workspace !== path || old.profile !== profile ||
-            scope.channelId !== ownerSuccessorChannelId || scope.agentId !== "owner") fail("target_denied");
+            scope.channelId !== ownerChannel(approval) || scope.agentId !== "owner") fail("target_denied");
       }
       const prior = this.#db
         .prepare(
@@ -816,13 +816,13 @@ export class ManagedExecutorStore {
         fail("existing_journal_task");
       let predecessor;
       const successorFirst =
-        e.approval === ownerSuccessorApprovalId &&
+        ownerFollowup(e.approval) &&
         !this.#db
           .prepare("SELECT 1 FROM managed_dispatches WHERE enrollment=? LIMIT 1")
           .get(e.id);
-      if (e.approval === ownerSuccessorApprovalId) this.#assertPhysicalLedger();
+      if (ownerFollowup(e.approval)) this.#assertPhysicalLedger();
       if (successorFirst) {
-        predecessor = inspectZeroSubmission(this.#db, c.project);
+        predecessor = inspectPredecessor(this.#db, c.project,e.approval);
         const expiresAt = Number(pilot.request.activationId.split(".")[1]);
         if (
           !Number.isSafeInteger(expiresAt) ||
@@ -845,7 +845,7 @@ export class ManagedExecutorStore {
               predecessor.predecessor,
               captured.sourceKey,
               captured.body,
-              expiresAt,
+              expiresAt,e.approval,
             ) ||
           this.#db
             .prepare(
@@ -972,7 +972,7 @@ export class ManagedExecutorStore {
         SELECT 1 FROM managed_processes WHERE launch=? AND role='app-server' AND exit_receipt IS NULL
       `).get(launch.id);
       if (!activeChild) fail("launch_conflict");
-      if (enrollment.approval === ownerSuccessorApprovalId) {
+      if (ownerFollowup(enrollment.approval)) {
         this.#assertPhysicalLedger();
         const link = this.#db.prepare(`SELECT 1 FROM managed_owner_successor_operations o
           JOIN managed_dispatches d ON d.id=o.successor WHERE d.enrollment=? AND o.original_approval=?`)
@@ -980,9 +980,13 @@ export class ManagedExecutorStore {
         if (!link) fail("activation_unconfirmed");
       }
       if (ownerApproval(enrollment.approval)) {
-        const existing = this.#db.prepare(`SELECT 1 FROM managed_restricted_logins l JOIN managed_enrollments e
-          ON e.id=l.enrollment WHERE e.approval IN (?,?) LIMIT 1`).get(ownerPilotApprovalId,ownerSuccessorApprovalId);
-        if (existing) fail("login_budget");
+        const intents = this.#db.prepare(`SELECT e.approval, l.launch FROM managed_restricted_logins l
+          JOIN managed_enrollments e ON e.id=l.enrollment WHERE e.approval IN (?,?,?)`)
+          .all(ownerPilotApprovalId, ownerSuccessorApprovalId, ownerRenewalApprovalId);
+        if (enrollment.approval === ownerRenewalApprovalId) {
+          if (intents.length !== 1 || intents[0].approval !== ownerSuccessorApprovalId || !intents[0].launch)
+            fail("login_budget");
+        } else if (intents.length) fail("login_budget");
       }
       const reserved = this.#db.prepare(`
         INSERT INTO managed_restricted_logins(enrollment,launch) VALUES(?,?)

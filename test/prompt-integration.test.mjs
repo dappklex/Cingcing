@@ -1,4 +1,5 @@
 import { assertSharedSuccessorBudget } from "./helpers/assert-owner-successor-budget.mjs";
+import { assertAtomicPilotStopped } from "../scripts/release/owner-pilot-predecessor.mjs";
 import { inspectZeroSubmission } from "../src/owner-pilot-successor-ledger.mjs";
 import { restrictedFixtureThreadId } from "./helpers/restricted-auth-stdio.mjs";
 import test from "node:test";
@@ -220,7 +221,7 @@ async function setup(
             if (nativeLoginBoundary) preload.searchParams.set("ledger", args.databasePath);
             if (loseNativeBoundaryReply) preload.searchParams.set("lose", loseNativeBoundaryReply);
             if (holdSecondSubmit) preload.searchParams.set("holdSecondSubmit", "1");
-            if (exitBeforeLogin) preload.searchParams.set("dropReply", "initialize");
+            if (exitBeforeLogin) preload.searchParams.set("dropReply", typeof exitBeforeLogin === "string" ? exitBeforeLogin : "initialize");
             if (restrictedFixture === "lost") preload.searchParams.set("dropReply", "turn/start");
             options = { ...options, execArgv: [...options.execArgv, "--import", preload.href] };
           }
@@ -489,9 +490,9 @@ async function setup(
     routerAgent,
     historyEvidence,
     closeCurrent() { return f.handle.close(); },
-    async restart({ successor = false } = {}) {
+    async restart({ successor = false, dropLogin = false } = {}) {
       wsAcks.clear();
-      if (successor) exitBeforeLogin = false;
+      if (successor) exitBeforeLogin = dropLogin ? "account/login/start" : false;
       const restarted = await f.start(successor || nativeLoginBoundary ? startOverrides : {}).ready;
       await restarted.recovery;
       assert.equal(
@@ -1263,10 +1264,16 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
   const stopReceipt = deferred();
   const firstSend = deferred();
   let heldSendIndex;
+  const renewal = scenario.startsWith("prelogin-successor-renew");
+  const loseReceipt = scenario === "prelogin-successor-renew-lost-receipt";
+  const loseRenewedLogin = scenario === "prelogin-successor-renew-lost-login";
   const fixtureReceipt = i => ({code: 0, data: {message_id: "fixture-receipt-" + (i + 1)}});
   t.after(() => firstSend.resolve(fixtureReceipt(heldSendIndex ?? 0)));
   const f = await setup(t, { preflightOnly: true, restrictedFixture: "observed", ownerTerminalState, nativeLoginBoundary,
-    sdkReply: scenario === "prelogin-successor-native" ? i => i === heldSendIndex ? firstSend.promise : Promise.resolve(fixtureReceipt(i)) : undefined,
+    sdkReply: scenario === "prelogin-successor-native" || loseReceipt ? i => {
+      if (i !== heldSendIndex) return Promise.resolve(fixtureReceipt(i));
+      return loseReceipt ? Promise.resolve({code:0,data:{}}) : firstSend.promise;
+    } : undefined,
     exitBeforeLogin: scenario.startsWith("prelogin-"),
     holdSecondSubmit: scenario === "prelogin-successor-native",
     loseNativeBoundaryReply: scenario === "charged-login" ? "account/login/start" : scenario === "charged-turn" ? "turn/start" : undefined,
@@ -1550,7 +1557,7 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
         await fsPromises.unlink(copy);
       }
     }
-    const successor = await f.restart({successor:scenario.startsWith("prelogin-successor")});
+    const successor = await f.restart({successor:scenario.startsWith("prelogin-successor"),dropLogin:renewal});
     const reopened = await fsPromises.stat(path, {bigint:true});
     assert.equal(reopened.dev,physical.dev);
     assert.equal(reopened.ino,physical.ino);
@@ -1630,6 +1637,95 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
       assert.deepEqual(reopenedInspection.ledger,inspection.ledger);
       assert.deepEqual(reopenedInspection.successor,inspection.successor);
       assert.equal(dispatch().length,3);
+    } else if (renewal) {
+      const prepare = () => f.handlers.get("prepare-owner-pilot-successor")(selection);
+      const ingress = (id, text) => f.ingress(id,text,{chatId:privateChatId,chatType:"p2p"});
+      const initial = await prepare();
+      const r7Text = initial.command + "\nR7 input";
+      await ingress("r7-first",r7Text);
+      await eventually(() => f.sql.prepare("SELECT count(*) n FROM managed_launches WHERE state='stopped'").get().n,
+        n=>n===2,"R7 lost login reply and stopped");
+      assert.equal(counts().managed_restricted_logins,1);
+      assert.equal(counts().managed_turns,0);
+      const site = {stateDir:dirname(path),projectId:project.id,atomicPredecessor:{release:"r7"}};
+      assert.throws(()=>assertAtomicPilotStopped(site,successor.store.snapshot()));
+      await assert.rejects(prepare());
+      await f.handlers.get("end-owner-pilot-input")(selection);
+      await f.closeCurrent();
+      // R7 persisted the coarse open failure. Preserve this historical fixture
+      // even when the current worker reports a more specific login diagnosis.
+      const r7 = dispatch().find(row => row.source_key === "r7-first");
+      if (r7.code !== "store_unavailable") {
+        const fixture = new DatabaseSync(path);
+        try {
+          fixture.prepare("UPDATE managed_dispatches SET code='store_unavailable' WHERE id=?").run(r7.id);
+        } finally { fixture.close(); }
+      }
+      const previous = dispatch();
+      const beforeRenewal = await f.restart({successor:true,dropLogin:loseRenewedLogin});
+      const oldRoutes = beforeRenewal.store.snapshot().managedRuntimeRoutes.activations;
+      const oldLink = beforeRenewal.store.snapshot().ownerPilotSuccessor;
+      assertAtomicPilotStopped(site,beforeRenewal.store.snapshot());
+      const renewed = await prepare();
+      assert.match(renewed.command,/授权再登录一次/);
+      assert.equal(renewed.predecessorDispatchId,previous[1].id);
+      const text = renewed.command+"\nnew first";
+      await ingress("r7-first",text);
+      assert.deepEqual(dispatch(),previous);
+      await ingress("renew-1",text);
+      if (loseRenewedLogin) {
+        await eventually(() => f.sql.prepare("SELECT count(*) n FROM managed_launches WHERE state='stopped'").get().n,
+          n=>n===3,"renewed login reply lost and launch stopped");
+        await f.handlers.get("end-owner-pilot-input")(selection);
+        await f.closeCurrent();
+        await f.restart({successor:true});
+        await ingress("renew-1",text);
+        await assert.rejects(prepare());
+        const inspection = await f.handlers.get("inspect-owner-pilot")(selection);
+        assert.deepEqual(inspection.ledger,{status:"observed",loginIntents:2,submissions:0,
+          acceptedReceipts:0,terminalReceipts:0,inputs:[]});
+        assert.equal(dispatch().length,3);
+        assert.equal((await trace()).filter(m=>m==="account/login/start").length,2);
+        assert.equal(f.sdkCalls.length,priorSends);
+        return;
+      }
+      await eventually(status,v=>v.state==="login","renewed login");
+      writeFileSync(f.restrictedTrace+".verified","synthetic");
+      const next = await eventually(status,v=>v.state==="ready" && v.round===2,"renewed first receipt");
+      if (loseReceipt) heldSendIndex = f.sdkCalls.length;
+      await ingress("renew-2",next.prefix+"\nnew second");
+      if (loseReceipt) {
+        await eventually(() => f.sql.prepare("SELECT count(*) n FROM managed_deliveries WHERE state='uncertain'").get().n,
+          n=>n===1,"second send receipt missing");
+      } else {
+        await eventually(status,v=>v.state==="delivered" && v.sent===2,"renewed second receipt");
+      }
+      const sent = f.sdkCalls.length;
+      assert.equal(sent,priorSends+2);
+      const state = beforeRenewal.store.snapshot();
+      assert.deepEqual(state.ownerPilotSuccessor,oldLink);
+      assert.deepEqual(state.managedRuntimeRoutes.activations.slice(0,2),oldRoutes);
+      assert.equal(state.ownerPilotRenewal.sourceKey,"renew-1");
+      assert.equal(state.ownerPilotRenewal.predecessorDispatchId,r7.id);
+      const ledger=(await f.handlers.get("inspect-owner-pilot")(selection)).ledger;
+      assert.equal(ledger.loginIntents,2);
+      assert.equal(ledger.submissions,2);
+      assert.equal(ledger.acceptedReceipts,2);
+      assert.equal(ledger.terminalReceipts,2);
+      assert.deepEqual(ledger.inputs.map(i=>i.externalMessageId),[
+        fixtureReceipt(priorSends).data.message_id,loseReceipt ? null : fixtureReceipt(priorSends+1).data.message_id]);
+      assert.deepEqual(dispatch().slice(0,2),previous);
+      await f.handlers.get("end-owner-pilot-input")(selection);
+      await f.closeCurrent();
+      await f.restart({successor:true});
+      await assert.rejects(prepare());
+      await ingress("renew-1",text);
+      assert.deepEqual((await f.handlers.get("inspect-owner-pilot")(selection)).ledger,ledger);
+      await ingress("renew-2",next.prefix+"\nnew second");
+      assert.equal(f.sdkCalls.length,sent);
+      assert.equal(dispatch().length,4);
+      assert.equal((await trace()).filter(m=>m==="account/login/start").length,2);
+      assert.equal((await trace()).filter(m=>m==="turn/start").length,2);
     } else if (scenario === "prelogin-successor-native") {
       const hold = () => { heldSendIndex = f.sdkCalls.length; };
       const release = () => firstSend.resolve(fixtureReceipt(heldSendIndex));
@@ -1891,6 +1987,8 @@ test("a settled native prelogin failure keeps its original ledger and cannot reo
 for (const scenario of ["fresh", "collision", "native-aba", "prelogin-stop", "prelogin-unload", "prelogin-successor"])
   test("owner panel observes the original native thread with disconnected PTY: " + scenario,
     (t) => checkIndependentOwnerThread(t, scenario));
+for (const scenario of ["prelogin-successor-renew", "prelogin-successor-renew-lost-receipt", "prelogin-successor-renew-lost-login"])
+  test("stopped R7 requires fresh login authority: " + scenario, t => checkIndependentOwnerThread(t, scenario));
 for (const scenario of ["approval-before", "session-before", "feishu-before", "feishu-after", "approval-after", "session-after", "unrelated"])
   test("owner observation binding " + scenario, (t) => checkIndependentOwnerThread(t, "bind-" + scenario));
 
