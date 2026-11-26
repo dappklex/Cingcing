@@ -40,7 +40,7 @@ try {
         }
         if (name === 'owner-pilot-input') return {output: ++views === 1
           ? {state:'ready', round:1, prefix:'/cingcing-pilot fixture-marker', ordinaryReplyTarget:'original-owner'}
-          : {state:'login',verificationUrl:'https://auth.openai.com/codex/device',userCode:'FIXTURE-CODE'}};
+          : {state:'login',verificationUrl:'https://auth.openai.com/codex/device',userCode:'FIXTURE-CODE',expiresAt:Date.now()+3500,expiresInMs:3500}};
         if (name === 'end-owner-pilot-input') return {output:{state:'ended', ownerConnected:false}};
         if (name === 'inspect-owner-pilot') return {output:{status:'matched', ledger:{
           status:'observed', loginIntents:1, submissions:1, acceptedReceipts:1, terminalReceipts:1,
@@ -112,6 +112,9 @@ try {
   await page.getByRole("status").filter({ hasText: "原终端不可写时，其回复会受阻" }).waitFor();
   await page.getByRole("button", { name: "查看本轮输入或登录码" }).click();
   await page.getByRole("status").filter({ hasText: "FIXTURE-CODE" }).waitFor();
+  await page.getByRole("status").filter({hasText:"原授权剩余"}).waitFor({timeout:1500});
+  await page.getByRole("status").filter({hasText:"授权时限已到"}).waitFor({timeout:7000});
+  assert.equal(await page.getByText("FIXTURE-CODE",{exact:false}).count(), 0);
   await page.getByRole("button", { name: "结束试运行" }).click();
   await page.getByRole("status").filter({ hasText: "原负责人终端连接未确认" }).waitFor();
   assert.equal(await page.locator("#detail-dialog code").textContent(), "");

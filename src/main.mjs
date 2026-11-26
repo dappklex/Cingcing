@@ -2096,6 +2096,7 @@ export function createAtomicPlugin(host, config, options = {}) {
   function clearOwnerChallenge(pilot) {
     clearTimeout(pilot.challengeTimer);
     pilot.challenge = undefined;
+    pilot.challengeDeadline = undefined;
     pilot.challengeTimer = undefined;
   }
   function fenceManagedPilot(pilot) {
@@ -2958,8 +2959,12 @@ export function createAtomicPlugin(host, config, options = {}) {
           const pilot = managedAssembly?.pilot;
           if (!pilot?.active || pilot.ending || pilot.source !== source) throw managedCompositionError();
           pilot.assertApproved();
+          const deadline = pilot.auth.challengeDeadline();
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) throw managedCompositionError();
+          pilot.challengeDeadline = deadline;
           pilot.challenge = Object.freeze({ verificationUrl, userCode });
-          pilot.challengeTimer = setTimeout(() => clearOwnerChallenge(pilot), 300_000);
+          pilot.challengeTimer = setTimeout(() => clearOwnerChallenge(pilot), remaining);
           pilot.challengeTimer.unref();
         },
       }, anchor.providerId);
@@ -3553,11 +3558,15 @@ export function createAtomicPlugin(host, config, options = {}) {
         return { state: "owner_unavailable" };
       if (pilot.ending) return pilot.ending;
       if (!pilot.marker) {
+        if (pilot.challenge && Date.now() >= pilot.challengeDeadline) clearOwnerChallenge(pilot);
         if (pilot.challenge) {
           try {
             pilot.assertApproved();
             pilot.auth.assertCurrent();
-            return { state: "login", ...pilot.challenge, ...ordinaryOwner };
+            const expiresInMs = pilot.challengeDeadline - Date.now();
+            if (expiresInMs > 0)
+              return { state: "login", ...pilot.challenge, expiresAt: pilot.challengeDeadline, expiresInMs, ...ordinaryOwner };
+            clearOwnerChallenge(pilot);
           } catch { clearOwnerChallenge(pilot); }
         }
         return { state: "awaiting_receipt", round: pilot.round };

@@ -28,6 +28,11 @@ const species = Object.freeze({ [Symbol.species]: NativePromise }),
   sources = new WeakMap(),
   reserved = new WeakSet();
 const sourcePin = "086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a";
+// Restricted device login can use the remainder of its original 15-minute grant.
+// All earlier profiles retain their five-minute authentication window.
+export function managedInteractiveAuthDeadline(profile, grantDeadline) {
+  return profile.authMethodId === restrictedLaunch.authMethodId ? grantDeadline : grantDeadline - 600000;
+}
 // Frozen 0.167 PlanType wire values; "unknown" is deliberately not a precise
 // selection. The actual A3 account parser still independently validates RPCs.
 const plans = new Set([
@@ -259,8 +264,8 @@ export function createManagedInteractiveAuthSource(options, originalThreadId) {
   function checkAuth() {
     check(); // Includes Owner/currentness callbacks and grant-clock checks.
     // The worker grant starts at the original controller admission. Never
-    // restart the five-minute auth window when a delayed challenge arrives.
-    if (!run || Date.now() >= run.grantDeadline - 600000) {
+    // restart the original authentication window when a delayed challenge arrives.
+    if (!run || Date.now() >= managedInteractiveAuthDeadline(profile, run.grantDeadline)) {
       fence();
       throw failure();
     }
@@ -268,6 +273,11 @@ export function createManagedInteractiveAuthSource(options, originalThreadId) {
   const port = Object.freeze({
     declaration,
     assertCurrent: check,
+    // Display cutoff only. Read from the run already bound before its challenge.
+    challengeDeadline() {
+      if (!run || closed) throw failure();
+      return managedInteractiveAuthDeadline(profile, run.grantDeadline);
+    },
     beginRun(input) {
       input = copyPilotData(input, "AUTH_SOURCE_UNAVAILABLE");
       if (

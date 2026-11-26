@@ -117,6 +117,7 @@ async function setup(
   const wsFrames = [],
     wsAcks = new Set(),
     authFrames = [],
+    authCutoffs = [],
     forkFrames = [],
     sdkCalls = [],
     clients = [],
@@ -281,6 +282,7 @@ async function setup(
               values[0]?.channel === "managed-interactive-auth-v1"
             ) {
               authFrames.push(values[0].action);
+              if(values[0].action==="challenge") authCutoffs.push(values[0].grantDeadline);
               if (values[0].action === "declared" && withholdAuthAck) {
                 withholdAuthAck(() =>
                   Reflect.apply(emit, this, [type, ...values]),
@@ -477,6 +479,7 @@ async function setup(
     child,
     physicalClose,
     authFrames,
+    authCutoffs,
     forkFrames,
     sdkCalls,
     clients,
@@ -1736,6 +1739,36 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
   const challenge = await eventually(status, (v) => v.state === "login", "original panel login challenge");
   assert.equal(challenge.verificationUrl, "https://auth.openai.com/codex/device");
   assert.ok(challenge.userCode);
+  if (scenario === "panel-binding-changed") {
+    const original = f.live.runtime.connections.get(project.id);
+    f.live.runtime.connections.set(project.id, { ...original });
+    try {
+      const hidden = await status();
+      assert.equal(hidden.state,"awaiting_receipt");
+      assert.equal(Object.hasOwn(hidden,"userCode"),false);
+      assert.equal(f.sql.prepare("SELECT count(*) AS n FROM managed_restricted_logins").get().n,1);
+      assert.equal(f.sql.prepare("SELECT count(*) AS n FROM managed_turns").get().n,0);
+    } finally { f.live.runtime.connections.set(project.id,original); }
+    assert.equal((await f.handlers.get("end-owner-pilot-input")(selection)).state,"ended");
+    return;
+  }
+  if (scenario === "panel-original-cutoff") {
+    const [cutoff] = f.authCutoffs;
+    assert.ok(Number.isFinite(cutoff));
+    const clock = t.mock.method(Date,"now",()=>cutoff-599999);
+    try {
+      const active = await status();
+      assert.equal(active.state,"login");
+      assert.equal(active.expiresAt,cutoff);
+      assert.equal(active.expiresInMs,599999);
+      clock.mock.mockImplementation(()=>cutoff);
+      const expired = await status();
+      assert.equal(expired.state,"awaiting_receipt");
+      assert.equal(Object.hasOwn(expired,"userCode"),false);
+    } finally {clock.mock.restore();}
+    assert.equal((await f.handlers.get("end-owner-pilot-input")(selection)).state,"ended");
+    return;
+  }
   writeFileSync(f.restrictedTrace + ".verified", "synthetic owner verified");
   if (scenario === "collision") {
     const dispatch = f.live.store.snapshot().managedRuntimeRoutes.activations[0].sources[0].dispatchId;
@@ -1984,7 +2017,7 @@ test("two fresh successor DMs share the original budget and retain the old stopp
   checkIndependentOwnerThread(t, "prelogin-successor-native", { nativeLoginBoundary: true }));
 test("a settled native prelogin failure keeps its original ledger and cannot reopen the consumed marker", t =>
   checkIndependentOwnerThread(t, "prelogin-unload", { nativeLoginBoundary: true }));
-for (const scenario of ["fresh", "collision", "native-aba", "prelogin-stop", "prelogin-unload", "prelogin-successor"])
+for (const scenario of ["fresh", "collision", "native-aba", "panel-original-cutoff", "panel-binding-changed", "prelogin-stop", "prelogin-unload", "prelogin-successor"])
   test("owner panel observes the original native thread with disconnected PTY: " + scenario,
     (t) => checkIndependentOwnerThread(t, scenario));
 for (const scenario of ["prelogin-successor-renew", "prelogin-successor-renew-lost-receipt", "prelogin-successor-renew-lost-login"])

@@ -8,7 +8,7 @@ import {
   claimManagedAuthorityInteractiveProfile,
 } from "./managed-authority-relay.mjs";
 import { pilotShape, pilotId } from "./managed-pilot-profile.mjs";
-import { claimManagedInteractiveAuthSource } from "./managed-interactive-auth-source.mjs";
+import { claimManagedInteractiveAuthSource, managedInteractiveAuthDeadline } from "./managed-interactive-auth-source.mjs";
 import {
   INTERACTIVE_AUTH_CHANNEL,
   interactiveAuthFrame,
@@ -541,7 +541,7 @@ export async function startContextProcess({
     };
     let job;
     try {
-      r.authDeadline = frame.grantDeadline - 600000;
+      r.authDeadline = managedInteractiveAuthDeadline(r.data.profile, frame.grantDeadline);
       if (Date.now() >= r.authDeadline) throw 0;
       r.port.assertCurrent();
       r.port.beginRun({
