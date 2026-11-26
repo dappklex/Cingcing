@@ -232,7 +232,13 @@ function renderOnboarding() {
     const c = node("div", "card onboarding");
     c.append(
       node("h3", "", o.name),
-      node("p", "muted", statuses[o.status] ?? o.status),
+      node(
+        "p",
+        "muted",
+        o.status === "authorizing" && !o.url
+          ? "准备授权链接"
+          : (statuses[o.status] ?? o.status),
+      ),
     );
     if (o.error) c.append(node("p", "error-text", o.error));
     c.append(
@@ -254,7 +260,12 @@ function renderOnboarding() {
         node(
           "p",
           "footnote",
-          `已创建应用 ${o.resourceSummary.appId}；凭证${o.resourceSummary.credentialStatus === "saved" ? "已安全保存" : "保存未确认，请核对原应用"}。`,
+          `已创建应用 ${o.resourceSummary.appId}。` +
+            (o.resourceSummary.credentialStatus === "saved"
+              ? "凭证已安全保存。"
+              : o.resourceSummary.credentialStatus === "saving"
+                ? ""
+                : "凭证保存未确认，请核对原应用。"),
         ),
       );
     if (o.resourceReviewNeeded)

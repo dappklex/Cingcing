@@ -243,8 +243,7 @@ test("card v2 carries immutable decision routing and plain text user content", (
   const card = decisionCard(s.decisions[0], s.projects[0]);
   assert.equal(card.schema, "2.0");
   assert.equal(card.header.title.tag, "plain_text");
-  const button = card.body.elements.find((e) => e.tag === "column_set")
-    .columns[0].elements[0];
+  const button = card.body.elements.find((e) => e.tag === "button");
   assert.deepEqual(button.behaviors[0].value, {
     projectId: "p",
     decisionId: "d",
@@ -286,9 +285,7 @@ test("decision body preserves full long option text with matching numbered actio
   const before = structuredClone(decision);
   const card = decisionCard(decision, s.projects[0]);
   const bodyText = card.body.elements.filter((e) => e.tag === "div");
-  const buttons = card.body.elements
-    .find((e) => e.tag === "column_set")
-    .columns.map((column) => column.elements[0]);
+  const buttons = card.body.elements.filter((e) => e.tag === "button");
   for (const [i, option] of decision.options.entries()) {
     assert.ok(
       bodyText.some(
@@ -299,6 +296,9 @@ test("decision body preserves full long option text with matching numbered actio
       `full option ${i + 1} must be readable outside its button`,
     );
     assert.equal(buttons[i].text.content, `选项 ${i + 1}`);
+    assert.equal(buttons[i].width, "fill");
+    const buttonIndex = card.body.elements.indexOf(buttons[i]);
+    assert.equal(card.body.elements[buttonIndex - 1].text.content, `${i + 1}. ${option.label}`);
     assert.deepEqual(buttons[i].behaviors[0].value, {
       projectId: "p",
       decisionId: "d",
@@ -342,9 +342,7 @@ test("target and session picker body distinguishes long labels without changing 
   const bodyText = card.body.elements
     .filter((e) => e.tag === "div")
     .map((e) => e.text.content);
-  const buttons = card.body.elements
-    .find((e) => e.tag === "column_set")
-    .columns.map((column) => column.elements[0]);
+  const buttons = card.body.elements.filter((e) => e.tag === "button");
   for (const [i, option] of decision.options.entries()) {
     assert.ok(bodyText.includes(`${i + 1}. ${option.label}`));
     assert.equal(buttons[i].text.content, `选项 ${i + 1}`);
