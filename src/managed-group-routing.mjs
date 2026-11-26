@@ -13,6 +13,11 @@ import { createManagedProviderConfig } from "./managed-provider-config.mjs";
 import { buildCodexInput, openCodexSession } from "./codex-managed.mjs";
 import { managedProjectBlocked } from "./authority-tracker.mjs";
 import { createFeishuEgressDiagnostic } from "./feishu-egress-diagnostics.mjs";
+import {
+  createGroupInteractiveProvider,
+  groupProviderProfileId,
+} from "./managed-group-provider.mjs";
+import { snapshotCodex170AccountWitness } from "./codex-device-auth.mjs";
 
 const key = (...parts) => JSON.stringify(parts);
 const id = (value) =>
@@ -228,6 +233,7 @@ function bindings(groups) {
       ownerId,
       botOpenId,
       mainAgentId,
+      requireMention,
       tenantKey,
       endpoints: boundEndpoints,
       agents: channelAgents,
@@ -254,12 +260,65 @@ export async function startManagedGroupRouting({
   core,
   groups,
   profile,
+  live,
 }) {
+  if (
+    live &&
+    Array.isArray(groups) &&
+    groups.some(
+      (group) => group.endpoints !== undefined || group.tenantKey !== undefined,
+    )
+  )
+    throw new Error("Managed provider approval requires a single application");
   const { byChat, byChannel, workspaces, applications } = bindings(groups);
-  const profileId = profile.id;
+  const witness = live && snapshotCodex170AccountWitness(live.accountWitness);
+  const byProject = new Map();
+  if (live) {
+    if (
+      profile ||
+      !witness.planType ||
+      typeof live.assertBinding !== "function"
+    )
+      throw new Error("Invalid managed group proposal");
+    for (const group of byChat.values()) {
+      if (byProject.has(group.projectId))
+        throw new Error("One managed group per project");
+      const {
+        projectId,
+        channelId,
+        appId,
+        ownerId,
+        botOpenId,
+        requireMention,
+        mainAgentId,
+        agents,
+      } = group;
+      group.groupApprovalId =
+        "group-approval:" +
+        createHash("sha256")
+          .update(
+            key(
+              projectId,
+              channelId,
+              appId,
+              ownerId,
+              botOpenId,
+              requireMention !== false,
+              mainAgentId,
+              [...agents.values()],
+              witness,
+            ),
+          )
+          .digest("hex");
+      group.authenticated = new Set();
+      group.challenges = new Map();
+      byProject.set(projectId, group);
+    }
+  }
+  const profileId = live ? groupProviderProfileId : profile.id;
   const providerConfig = createManagedProviderConfig({
-    mode: "fixture",
-    profiles: [profile],
+    mode: live ? "live" : "fixture",
+    profiles: live ? [] : [profile],
     authorizedWorkspaces: [...workspaces],
     buildCodexInput,
   });
@@ -270,10 +329,11 @@ export async function startManagedGroupRouting({
     for (const group of byChat.values()) {
       const { projectId, channelId, mainAgentId } = group;
       for (const { agentId, workspacePath } of group.agents.values()) {
-        providerConfig.resolve({
-          providerProfileId: profileId,
-          workspacePath,
-        });
+        if (!live)
+          providerConfig.resolve({
+            providerProfileId: profileId,
+            workspacePath,
+          });
         store.registerAgent({ projectId, agentId });
       }
       store.registerChannel({
@@ -292,6 +352,42 @@ export async function startManagedGroupRouting({
         });
     }
     contextService = await createContextService({ store });
+    const groupInteractiveProvider =
+      live &&
+      createGroupInteractiveProvider({
+        accountWitness: witness,
+        onChallenge(config, { verificationUrl, userCode }, expiresAt) {
+          const group = byChannel.get(
+            key(config.scope.projectId, config.scope.channelId),
+          );
+          checkGroup(group);
+          group.challenges.set(config.scope.agentId, {
+            verificationUrl,
+            userCode,
+            expiresAt,
+          });
+        },
+        onAccount(config, launchId) {
+          const group = byChannel.get(
+            key(config.scope.projectId, config.scope.channelId),
+          );
+          checkGroup(group);
+          store.recordGroupAccount({
+            approvalId: group.groupApprovalId,
+            agentApprovalId: config.approvalId,
+            launchId,
+          });
+          group.challenges.delete(config.scope.agentId);
+          group.authenticated.add(config.scope.agentId);
+        },
+        onStop(config) {
+          const group = byChannel.get(
+            key(config.scope.projectId, config.scope.channelId),
+          );
+          group.challenges.delete(config.scope.agentId);
+          group.authenticated.delete(config.scope.agentId);
+        },
+      });
     controller = createManagedConversationExecutor({
       store,
       contextService,
@@ -300,6 +396,7 @@ export async function startManagedGroupRouting({
       providerFactory: openCodexSession,
       processRegistry: createManagedProcessRegistry,
       retainGenericEnrollments: true,
+      ...(live ? { groupInteractiveProvider } : {}),
       policy: {
         check({ scope, approvalId, sourceKey, actorId }) {
           const group = byChannel.get(key(scope.projectId, scope.channelId));
@@ -355,31 +452,64 @@ export async function startManagedGroupRouting({
         p.appId === group.appId &&
         p.ownerId === group.ownerId &&
         (p.brand ?? "feishu") === "feishu" &&
-        p.allowedChatIds.includes(group.chatId),
+        p.allowedChatIds.includes(group.chatId) &&
+        (!live ||
+          [...group.agents.values()].every((agent) =>
+            agent.agentId === "owner"
+              ? p.workspacePath === agent.workspacePath
+              : p.targets?.some(
+                  (target) =>
+                    target.id === agent.agentId &&
+                    target.workspacePath === agent.workspacePath,
+                ),
+          )),
     );
+  const approval = (group) => ({
+    approvalId: group.groupApprovalId,
+    projectId: group.projectId,
+    channelId: group.channelId,
+  });
   const checkGroup = (group) => {
-    if (closed || group.retired || !allowed(group, core.snapshot()))
+    if (
+      closed ||
+      group.retired ||
+      !allowed(group, core.snapshot()) ||
+      (live && store.groupApproval(approval(group)) !== "approved")
+    )
       throw denied();
+    if (live) live.assertBinding(group);
+  };
+  const retire = (group) => {
+    group.retired = true;
+    group.challenges?.clear();
+    contextService.revokeChannel(group);
+    for (const enrollmentId of group.enrollments) {
+      const stop = controller.stop({ enrollmentId, reason: "revoked" });
+      retirements.add(stop);
+      void stop.catch(() => {});
+    }
+    if (live) store.revokeGroup(approval(group));
   };
   const unsubscribe = core.subscribeCommitted(() => {
     const snapshot = core.snapshot();
     for (const group of byChat.values()) {
       const authorized = allowed(group, snapshot);
       if (group.authorized && !authorized && !group.retired) {
-        group.retired = true;
-        contextService.revokeChannel(group);
-        for (const enrollmentId of group.enrollments) {
-          const stop = controller.stop({ enrollmentId, reason: "revoked" });
-          retirements.add(stop);
-          void stop.catch(() => {});
-        }
+        retire(group);
       }
       group.authorized = authorized;
     }
   });
   const initial = core.snapshot();
-  for (const group of byChat.values())
+  for (const group of byChat.values()) {
     group.authorized = allowed(group, initial);
+    if (
+      live &&
+      !group.authorized &&
+      store.groupApproval(approval(group)) === "approved"
+    )
+      retire(group);
+  }
 
   async function deliver(outboxId, group, endpoint, send, check) {
     check();
@@ -430,7 +560,7 @@ export async function startManagedGroupRouting({
     }
   }
 
-  async function route(group, event, transport) {
+  async function route(group, event, transport, acknowledge) {
     const observing = group.endpoints.find((e) => e.appId === transport.appId);
     if (
       closed ||
@@ -444,6 +574,12 @@ export async function startManagedGroupRouting({
       event.actorId !== observing.ownerId ||
       event.mentionedBot !==
         event.mentions.some((m) => m.openId === observing.botOpenId)
+    )
+      return { status: "ignored" };
+    if (
+      live &&
+      (transport.botOpenId !== group.botOpenId ||
+        store.groupApproval(approval(group)) !== "approved")
     )
       return { status: "ignored" };
     const check = () => {
@@ -479,6 +615,7 @@ export async function startManagedGroupRouting({
       check();
       if (!store.recordGroupSelection({ ...audience, reason }))
         return { status: "duplicate" };
+      acknowledge?.({ status: "received" });
       await send(transport, check, text, randomUUID());
       return { status: "received", reason };
     };
@@ -568,6 +705,16 @@ export async function startManagedGroupRouting({
       );
 
     const agent = group.agents.get(result.target.agentId);
+    if (
+      live &&
+      store.groupLoginUsed({ agentApprovalId: agent.approvalId }) &&
+      !group.authenticated.has(agent.agentId) &&
+      !group.challenges.has(agent.agentId)
+    )
+      return notice(
+        "group_login_spent",
+        "此群会话的登录授权已用完，请在宿主面板核对。",
+      );
     const endpoint = group.tenantKey
       ? group.endpoints.find((e) => e.agentId === agent.agentId)
       : observing;
@@ -613,6 +760,7 @@ export async function startManagedGroupRouting({
         },
       });
       if (admission.state === "duplicate") return { status: "duplicate" };
+      acknowledge?.({ status: "received" });
       const settled = await controller.wait({
         dispatchId: admission.dispatchId,
       });
@@ -706,21 +854,91 @@ export async function startManagedGroupRouting({
       });
       return endpointStartup;
     },
+    control(projectId, action, proposalId) {
+      const group = byProject.get(projectId);
+      if (closed || !group) return { status: "unavailable" };
+      const target = approval(group);
+      const prior = store.groupApproval(target);
+      if (action !== "status" && proposalId !== target.approvalId)
+        throw denied();
+      if (action === "approve") {
+        if (
+          group.retired ||
+          prior !== "proposed" ||
+          !allowed(group, core.snapshot())
+        )
+          throw denied();
+        live.assertBinding(group);
+        store.approveGroup(target);
+      } else if (action === "revoke") {
+        if (prior !== "approved") throw denied();
+        retire(group);
+      }
+      let challenges = [];
+      if (group.challenges.size) {
+        try {
+          checkGroup(group);
+          challenges = [...group.challenges.entries()]
+            .filter(([, c]) => c.expiresAt > Date.now())
+            .map(([agentId, c]) => ({ agentId, ...c }));
+        } catch {
+          // A lost or stale Feishu slot cannot publish another device secret.
+        }
+      }
+      return {
+        status: store.groupApproval(target),
+        proposalId: target.approvalId,
+        scope: {
+          projectId,
+          chatId: group.chatId,
+          appId: group.appId,
+          botOpenId: group.botOpenId,
+          ownerId: group.ownerId,
+          mainAgentId: group.mainAgentId,
+          requireMention: group.requireMention !== false,
+          account: witness,
+          agents: [...group.agents.values()].map(
+            ({ agentId, workspacePath }) => ({ agentId, workspacePath }),
+          ),
+        },
+        challenges,
+        agents: [...group.agents.values()].map(({ agentId, approvalId }) => ({
+          agentId,
+          authorized: group.authenticated.has(agentId),
+          loginUsed: store.groupLoginUsed({ agentApprovalId: approvalId }),
+        })),
+      };
+    },
     receive(projectId, event, transport) {
       if (closed) return Promise.resolve({ status: "ignored" });
       const group = byChat.get(key(projectId, event.chatId));
       if (!group) return Promise.resolve({ status: "ignored" });
-      const operation = route(group, event, transport).catch((error) => {
+      // Feishu's owned callback has a shorter deadline than device approval.
+      // Return its exact protocol disposition after durable local admission.
+      // The separate owned group job retains the pending auth/send/receipt.
+      const acknowledgement = live && Promise.withResolvers();
+      const operation = route(
+        group,
+        event,
+        transport,
+        acknowledgement?.resolve,
+      ).catch((error) => {
         if (error?.code === "authorization_revoked")
           return { status: "ignored" };
         throw error;
       });
       operations.add(operation);
       void operation.then(
-        () => operations.delete(operation),
-        () => operations.delete(operation),
+        ({ status }) => {
+          operations.delete(operation);
+          acknowledgement?.resolve({ status });
+        },
+        (error) => {
+          operations.delete(operation);
+          acknowledgement?.reject(error);
+        },
       );
-      return operation;
+      return acknowledgement ? acknowledgement.promise : operation;
     },
     close() {
       if (closing) return closing;

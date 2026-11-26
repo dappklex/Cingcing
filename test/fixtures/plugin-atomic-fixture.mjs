@@ -19,13 +19,16 @@ export function deferred() {
   return { promise, resolve, reject };
 }
 export async function fixture(t, options = {}) {
+  const composition = options.composition ?? {
+    createOwnerDomainResolver, createCredentialBootstrapIssuer, createIsolatedFeishuAdapter,
+  };
   const base =
     options.base ?? (await fs.mkdtemp(join(tmpdir(), "plugin-atomic-")));
   let migrationLive = true;
   const platform = {},
     migration = {},
     fresh = {},
-    resolver = createOwnerDomainResolver({
+    resolver = composition.createOwnerDomainResolver({
       verifyPlatformEvidence: (e) => e === platform,
       verifyMigrationEvidence: (e) => e === migration && migrationLive,
     });
@@ -38,7 +41,7 @@ export async function fixture(t, options = {}) {
       platformEvidence: platform,
       migrationEvidence: migration,
     }),
-    issuer = createCredentialBootstrapIssuer({
+    issuer = composition.createCredentialBootstrapIssuer({
       verifyFreshNamespaceEvidence: (e) => e === fresh,
     });
   const handlers = new Map(),
@@ -142,7 +145,7 @@ export async function fixture(t, options = {}) {
           }
         },
       };
-      const pair = createIsolatedFeishuAdapter({
+      const pair = composition.createIsolatedFeishuAdapter({
         ...c,
         sdk,
         workerFactory(entry, opts) {

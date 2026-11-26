@@ -146,9 +146,12 @@ if (!isMainThread) {
             const n = Atomics.load(gate, 0);
             if (n <= last) continue;
             last = n;
-            const raw = structuredClone(workerData.raw ?? rawDefault);
-            raw.event_id += String(n);
-            raw.message.message_id += String(n);
+            const step = workerData.rawSteps?.[n - 1];
+            const raw = structuredClone(step ?? workerData.raw ?? rawDefault);
+            if (!step) {
+              raw.event_id += String(n);
+              raw.message.message_id += String(n);
+            }
             if (scenario === "burst")
               for (let i = 0; i < 129; i++) {
                 try {
