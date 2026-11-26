@@ -43,9 +43,11 @@ export class FeishuConnection extends FeishuRestClient {
     sdk = defaultSdk,
     clock = Date.now,
     ownRequest,
+    groupIdentity,
   }) {
     super({ appId, appSecret, sdk, ownRequest, observeTextEgress: true });
     this.clock = clock;
+    this.groupIdentity = groupIdentity;
     this.generation = 0;
     this.lifecycleStatus = "unknown";
     this.healthClosed = false;
@@ -122,14 +124,14 @@ export class FeishuConnection extends FeishuRestClient {
       /* Health observers cannot disrupt SDK reconnect or acknowledgment. */
     }
   }
-  dispatch(name, event) {
+  dispatch(name, event, context) {
     const generation = this.generation;
     if (name === "onMessage") {
       this.lastEventAt = this.clock();
       this.health(this.lifecycleStatus);
     }
     Promise.resolve()
-      .then(() => this.handlers[name]?.(event))
+      .then(() => this.handlers[name]?.(event, context))
       .catch(() => {
         if (generation === this.generation && !this.healthClosed) {
           this.diagnose(
@@ -149,6 +151,13 @@ export class FeishuConnection extends FeishuRestClient {
     const generation = ++this.generation;
     this.lifecycleStatus = "connecting";
     const { botId } = await this.getBotIdentity();
+    const identity = this.groupIdentity;
+    if (
+      identity &&
+      (identity.appId !== this.options.appId || botId !== identity.botId)
+    )
+      throw failure("connect", "INVALID_RESPONSE");
+    let connectionEpoch = 0;
     if (generation !== this.generation || this.healthClosed)
       throw failure("connect", "CANCELLED");
     let ws;
@@ -185,7 +194,31 @@ export class FeishuConnection extends FeishuRestClient {
         try {
           const event = parseFeishuInbound(raw, botId);
           this.diagnose("message", event ? "parsed" : "ignored");
-          if (event) this.dispatch("onMessage", event);
+          if (event && !identity) this.dispatch("onMessage", event);
+          if (
+            event?.chatType === "group" &&
+            identity &&
+            raw.app_id === identity.appId &&
+            raw.tenant_key === identity.tenantKey &&
+            (raw.sender.tenant_key === undefined ||
+              raw.sender.tenant_key === identity.tenantKey) &&
+            this.lifecycleStatus === "connected"
+          ) {
+            const epoch = connectionEpoch;
+            this.dispatch("onMessage", event, {
+              check: () => {
+                if (
+                  !active() ||
+                  this.lifecycleStatus !== "connected" ||
+                  epoch !== connectionEpoch
+                )
+                  throw Object.assign(new Error("Group transport retired"), {
+                    code: "authorization_revoked",
+                  });
+              },
+              tenantKey: identity.tenantKey,
+            });
+          }
         } catch (error) {
           this.diagnose(
             "message",
@@ -267,13 +300,17 @@ export class FeishuConnection extends FeishuRestClient {
         ready();
       },
       onReconnecting: () => {
-        if (active()) this.health("reconnecting");
+        if (active()) {
+          connectionEpoch++;
+          this.health("reconnecting");
+        }
       },
       onReconnected: () => {
         if (active()) this.health("connected");
       },
       onError: () => {
         if (!active()) return;
+        connectionEpoch++;
         failed(failure("connect"));
         this.health("error", { errorCode: "WS_CONNECTION_FAILED" });
         this.report("WS_CONNECTION_FAILED", "transport");

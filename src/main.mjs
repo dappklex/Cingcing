@@ -1226,6 +1226,15 @@ async function composePlugin(host, options, atomic) {
             }
           }
           if (!closed) await runtime.start();
+          if (!closed && groupRouting) {
+            const factory =
+              options.connectionFactory ?? ((config) => new FeishuConnection(config));
+            await groupRouting.startEndpoints(async (config) => {
+              const appSecret = await secrets.get(`group-app:${config.appId}`);
+              if (!appSecret) throw new Error("Group application credential unavailable");
+              return factory({ ...config, appSecret });
+            });
+          }
         })
         .then(async () => {
           if (closed) return;

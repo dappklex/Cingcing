@@ -18,7 +18,7 @@ const executable = fileURLToPath(
 );
 
 test(
-  "the plugin routes one bot's group messages through fresh owned sessions and keeps its DM separate",
+  "the plugin preserves group conversations across the single-bot to multi-app upgrade",
   { timeout: 30000 },
   async (t) => {
     const dir = await mkdtemp(join(tmpdir(), "cingcing-group-entry-"));
@@ -80,18 +80,30 @@ test(
 
     const outbound = [],
       privateInputs = [];
-    let handlers,
-      observed,
-      preReceiptState,
+    const handlers = new Map(),
+      sockets = new Map();
+    const observed = new Map();
+    let preReceiptState,
       loseReceipt = false;
+    const botIds = {
+      cli_fixture: "ou_bot",
+      cli_main: "ou_main_bot",
+      cli_review: "ou_review_bot",
+    };
     const sdk = {
       AppType: { SelfBuild: 0 },
       Client: class {
-        request = async () => ({ code: 0, bot: { open_id: "ou_bot" } });
+        constructor({ appId }) {
+          this.appId = appId;
+        }
+        request = async () => ({
+          code: 0,
+          bot: { open_id: botIds[this.appId] },
+        });
         im = {
           message: {
             create: async (request) => {
-              outbound.push(request);
+              outbound.push({ ...request, appId: this.appId });
               if (loseReceipt) {
                 preReceiptState = db
                   .prepare(
@@ -110,7 +122,7 @@ test(
       },
       EventDispatcher: class {
         register(map) {
-          handlers = map;
+          this.handlers = map;
           return this;
         }
       },
@@ -118,7 +130,9 @@ test(
         constructor(options) {
           this.options = options;
         }
-        async start() {
+        async start({ eventDispatcher }) {
+          handlers.set(this.options.appId, eventDispatcher.handlers);
+          sockets.set(this.options.appId, this.options);
           this.options.onReady();
         }
         close() {}
@@ -128,8 +142,16 @@ test(
     const host = {
       host: {
         has: () => true,
-        call: async (name) =>
-          name === "secrets.get" ? { value: "fixture-local-only" } : {},
+        call: async (name, input) => {
+          if (name !== "secrets.get") return {};
+          return [
+            "app:p",
+            "group-app:cli_main",
+            "group-app:cli_review",
+          ].includes(input.key)
+            ? { value: "fixture-local-only" }
+            : {};
+        },
       },
       panels: { handle: dispose, post() {} },
       commands: { register: dispose },
@@ -147,7 +169,10 @@ test(
         new FeishuConnection({
           ...config,
           sdk,
-          onMessage: (event) => (observed = config.onMessage(event)),
+          onMessage: (event, context) =>
+            observed
+              .set(config.appId, config.onMessage(event, context))
+              .get(config.appId),
         }),
       groupRouting: {
         groups: [
@@ -181,17 +206,30 @@ test(
         parent,
         chat = "oc_group",
         type = "group",
-        actor = "ou_owner",
+        app = "cli_fixture",
+        wireApp = app,
+        tenant,
+        senderTenant,
+        reconnectBeforeDispatch = false,
+        actor = { cli_main: "ou_main_owner", cli_review: "ou_review_owner" }[
+          app
+        ] ?? "ou_owner",
         at = false,
         senderType = "user",
         eventId = "evt_" + messageId,
       } = {},
     ) => {
-      observed = undefined;
+      observed.delete(app);
       assert.deepEqual(
-        handlers["im.message.receive_v1"]({
+        handlers.get(app)["im.message.receive_v1"]({
           event_id: eventId,
-          sender: { sender_type: senderType, sender_id: { open_id: actor } },
+          app_id: wireApp,
+          ...(tenant ? { tenant_key: tenant } : {}),
+          sender: {
+            sender_type: senderType,
+            sender_id: { open_id: actor },
+            ...(senderTenant ? { tenant_key: senderTenant } : {}),
+          },
           message: {
             message_id: messageId,
             chat_id: chat,
@@ -199,15 +237,26 @@ test(
             message_type: "text",
             ...(parent ? { parent_id: parent, root_id: parent } : {}),
             ...(at
-              ? { mentions: [{ key: "@_user_1", id: { open_id: "ou_bot" } }] }
+              ? {
+                  mentions: [
+                    {
+                      key: "@_user_1",
+                      id: { open_id: at === true ? botIds[app] : at },
+                    },
+                  ],
+                }
               : {}),
             content: JSON.stringify({ text: at ? "@_user_1 " + text : text }),
           },
         }),
         {},
       );
+      if (reconnectBeforeDispatch) {
+        sockets.get(app).onReconnecting();
+        sockets.get(app).onReconnected();
+      }
       await Promise.resolve();
-      return observed;
+      return observed.get(app);
     };
     const outboundText = () =>
       outbound.map(({ data }) => JSON.parse(data.content).text);
@@ -375,11 +424,197 @@ test(
       .get(outbound.at(-1).data.uuid);
     assert.equal(lost.state, "uncertain");
     assert.equal(lost.external_message_id, null);
+    await instance.close();
+    const bOptions = {
+      ...options,
+      groupRouting: {
+        ...options.groupRouting,
+        groups: [
+          {
+            ...options.groupRouting.groups[0],
+            tenantKey: "tenant_fixture",
+            endpoints: [
+              {
+                appId: "cli_main",
+                ownerId: "ou_main_owner",
+                agentId: "owner",
+                botOpenId: "ou_main_bot",
+                requireMention: false,
+                mentionIds: [
+                  { appId: "cli_review", openId: "ou_main_in_review" },
+                ],
+              },
+              {
+                appId: "cli_review",
+                ownerId: "ou_review_owner",
+                agentId: "review",
+                botOpenId: "ou_review_bot",
+                requireMention: false,
+                bindingRevision: 3,
+                mentionIds: [
+                  { appId: "cli_main", openId: "ou_review_in_main" },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    };
+    instance = await activatePlugin(host, bOptions);
+    await instance.recovery;
+    assert.ok(
+      handlers.has("cli_main") && handlers.has("cli_review"),
+      "the standalone plugin must connect both new group applications",
+    );
+    const main = { app: "cli_main", tenant: "tenant_fixture" };
+    const review = { app: "cli_review", tenant: "tenant_fixture" };
+    await receive("om_b_private", "secondary DMs are out of scope", {
+      ...review,
+      chat: "oc_dm",
+      type: "p2p",
+      at: true,
+    });
+    assert.equal(privateInputs.length, 2);
+    await receive("om_dm3", "primary DM after the upgrade", {
+      chat: "oc_dm",
+      type: "p2p",
+    });
+    assert.equal(privateInputs.length, 3);
+    assert.equal(privateInputs.at(-1).terminal, "dm-terminal");
+    await receive("om_b_at", "owner from another application", {
+      ...main,
+      actor: "ou_review_owner",
+    });
+    await receive("om_b_at", "wrong tenant", {
+      ...main,
+      tenant: "tenant_other",
+    });
+    await receive("om_b_at", "wrong app header", {
+      ...main,
+      wireApp: "cli_review",
+    });
+    await receive("om_b_at", "wrong sender tenant", {
+      ...main,
+      senderTenant: "tenant_other",
+    });
+    await receive(
+      "om_b_at",
+      "stale event must not enter the new connection epoch",
+      { ...review, at: true, reconnectBeforeDispatch: true },
+    );
+    await receive("om_b_at", "@_user_1 native mention for reviewer", {
+      ...main,
+      eventId: "evt_incomplete_observation",
+    });
+    await receive("om_b_at", "secondary app speaking", {
+      ...main,
+      senderType: "app",
+    });
+    assert.equal(outbound.length, 8);
+
+    const duplicate = await Promise.all([
+      receive("om_b_at", "native mention for reviewer", {
+        ...main,
+        at: "ou_review_in_main",
+      }),
+      receive("om_b_at", "native mention for reviewer", {
+        ...review,
+        at: true,
+        eventId: "evt_other_app",
+      }),
+    ]);
+    assert.deepEqual(duplicate.map((r) => r.status).sort(), [
+      "duplicate",
+      "received",
+    ]);
+    assert.equal(outbound.length, 9);
+    assert.equal(outbound.at(-1).appId, "cli_review");
+    assert.match(outboundText().at(-1), /^【审阅】/);
+    assert.deepEqual(
+      db
+        .prepare(
+          "SELECT endpoint_id, actor_id, event_id FROM group_route_observations WHERE message_id='om_b_at' ORDER BY endpoint_id",
+        )
+        .all()
+        .map((r) => [r.endpoint_id, r.actor_id, r.event_id]),
+      [
+        ["cli_main", "ou_main_owner", "evt_incomplete_observation"],
+        ["cli_review", "ou_review_owner", "evt_other_app"],
+      ],
+    );
+    assert.deepEqual(
+      db
+        .prepare("SELECT actor, agent FROM messages WHERE source_key='om_b_at'")
+        .all()
+        .map((r) => [r.actor, r.agent]),
+      [["ou_owner", "review"]],
+    );
+    const target = JSON.parse(
+      db
+        .prepare(
+          `SELECT st.target_json FROM managed_send_targets st JOIN managed_deliveries y ON y.dispatch=st.dispatch
+       WHERE y.external_message_id='om_out9'`,
+        )
+        .get().target_json,
+    );
+    assert.deepEqual(
+      [target.ownerId, target.endpointId, target.bindingRevision],
+      ["ou_review_owner", "cli_review", 3],
+    );
+
+    await receive(
+      "om_b_old",
+      "reply through the owner endpoint to original A result",
+      { ...main, parent: "om_out2" },
+    );
+    assert.equal(outbound.at(-1).appId, "cli_review");
+    assert.equal(
+      db
+        .prepare(
+          "SELECT o.conversation FROM managed_outbox o JOIN managed_deliveries d ON d.outbox_id=o.id WHERE d.external_message_id='om_out10'",
+        )
+        .get().conversation,
+      receipts[1].conversation,
+    );
+    await receive("om_b_new", "reply to a B result from another endpoint", {
+      ...main,
+      parent: "om_out9",
+    });
+    assert.equal(outbound.at(-1).appId, "cli_review");
+    await receive("om_b_conflict", "reply and mention a different bot", {
+      ...main,
+      parent: "om_out2",
+      at: true,
+    });
+    assert.match(outboundText().at(-1), /冲突/);
+    await receive(
+      "om_b_text",
+      "review mention as plain text @ou_review_bot",
+      main,
+    );
+    assert.match(outboundText().at(-1), /^【负责人】/);
+    await receive("om_b_default_duplicate", "reply to known user message", {
+      ...main,
+      parent: "om_b_at",
+    });
+    assert.match(outboundText().at(-1), /^【负责人】/);
+    assert.equal(outbound.length, 14);
+    await instance.close();
+    instance = await activatePlugin(host, bOptions);
+    await instance.recovery;
+    assert.deepEqual(
+      await receive("om_b_at", "native mention redelivery after restart", {
+        ...review,
+        at: true,
+      }),
+      { status: "duplicate" },
+    );
+    assert.equal(outbound.length, 14);
     await instance.store.transact((s) => {
       s.projects[0].allowedChatIds = [];
     });
-    await receive("om_revoked", "revoked group", { at: true });
-    assert.equal(outbound.length, 8);
+    await receive("om_revoked", "revoked group", { ...review, at: true });
+    assert.equal(outbound.length, 14);
     await instance.close();
     assert.equal(
       db
