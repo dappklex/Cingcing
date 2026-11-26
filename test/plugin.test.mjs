@@ -3302,8 +3302,9 @@ async function workerNoticeFixture(t, sendText) {
     workerView: async () =>
       (await f.handlers.get("snapshot")()).projects.find((p) => p.id === "p1")
         .workerWatch,
-    async restart() {
+    async restart(beforeOpen) {
       await (f.replacements.at(-1) ?? f.instance).close();
+      if (beforeOpen) await beforeOpen(join(f.dir, "state.json"));
       const next = await activatePlugin(f.host, f.options);
       f.replacements.push(next);
       await next.recovery;
@@ -3331,10 +3332,17 @@ test("opted-in worker notices delay, revalidate through restart, and send once t
   const [queued] = f.noticeRows();
   assert.equal(f.noticeRows().length, 1);
   assert.equal(queued.status, "queued");
+  assert.match(queued.text, /【阻塞】$/);
   assert.equal(sends.length, 0);
   assert.equal((await f.workerView()).delivery.queued, 1);
   f.unavailable(true);
-  const restarted = await f.restart();
+  const historicalText = "子 Agent 原任务 ctx_notice 的提供方回合报错。请在 Orca 核对原聊天及任务进展。";
+  const restarted = await f.restart(async (file) => {
+    const { writeFile } = await import("node:fs/promises");
+    const state = JSON.parse(await readFile(file, "utf8"));
+    state.messages.find((m) => m.id === queued.id).text = historicalText;
+    await writeFile(file, JSON.stringify(state));
+  });
   await f.snooze(null);
   await f.check();
   assert.equal(sends.length, 0);
@@ -3345,11 +3353,13 @@ test("opted-in worker notices delay, revalidate through restart, and send once t
   assert.equal(sent.id, queued.id);
   assert.equal(sent.status, "sent");
   assert.equal(sent.externalId, "notice-receipt");
+  assert.equal(sent.text, historicalText);
   assert.deepEqual(
     sends.map(({ appId, receiveId, uuid }) => ({ appId, receiveId, uuid })),
     [{ appId: "p1", receiveId: "fake-owner-p1", uuid: sent.id }],
   );
   assert.ok(!sends[0].text.includes("new-failure"));
+  assert.match(sends[0].text, /子 Agent 原任务 ctx_notice.*【阻塞】$/);
   f.failure(13, "new-failure");
   await f.check();
   assert.equal(f.noticeRows(restarted).length, 1);

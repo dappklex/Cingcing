@@ -25,6 +25,7 @@ import {
 } from "./owner-pilot-site.mjs";
 
 const site = __CINGCING_OWNER_SITE__;
+export { verifyWorkerOutboxState } from "../../src/core.mjs";
 let interlock, plugin;
 function current() {
   need(

@@ -876,6 +876,18 @@ function validate(state, before) {
   validateReportFaults(state, before);
   validateWorkerNotices(state, before);
 }
+function parseCoreState(serialized) {
+  const state = { ...initial(), ...JSON.parse(serialized) };
+  validate(state);
+  return state;
+}
+
+// Called by the staged entry without activating it or opening a writer.
+export function verifyWorkerOutboxState(serialized) {
+  parseCoreState(serialized);
+  return "cingcing-worker-outbox-v1";
+}
+
 class Store {
   #state = initial();
   #tail = Promise.resolve();
@@ -924,13 +936,11 @@ class Store {
       if (this.#loaded) return this.snapshot();
       let s;
       try {
-        s = JSON.parse(await readFile(this.file, "utf8"));
+        s = parseCoreState(await readFile(this.file, "utf8"));
       } catch (error) {
         if (error.code !== "ENOENT") throw error;
-        s = initial();
+        s = parseCoreState("{}");
       }
-      s = { ...initial(), ...s };
-      validate(s);
       this.#state = clone(s);
       this.#loaded = true;
       return this.snapshot();

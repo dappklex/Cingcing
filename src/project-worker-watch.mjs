@@ -67,8 +67,10 @@ const originalNoticeFields = [
   "text",
   "createdAt",
 ];
-const noticeText = (dispatchId) =>
+const historicalNoticeText = (dispatchId) =>
   `子 Agent 原任务 ${dispatchId} 的提供方回合报错。请在 Orca 核对原聊天及任务进展。`;
+export const workerFaultNoticeText = (dispatchId) =>
+  `子 Agent 原任务 ${dispatchId} 的提供方回合报错，尚未确认原任务结算。请在 Orca 核对原聊天。【阻塞】`;
 function noticeId(watch, occurrence) {
   const hex = createHash("sha256")
     .update(
@@ -139,7 +141,10 @@ export function validateWorkerNotices(state, before) {
       row.chatId !== undefined ||
       row.replyTo !== undefined ||
       row.decisionId !== undefined ||
-      row.text !== noticeText(row.workerDispatchId) ||
+      ![
+        historicalNoticeText(row.workerDispatchId),
+        workerFaultNoticeText(row.workerDispatchId),
+      ].includes(row.text) ||
       !Number.isFinite(row.createdAt) ||
       !Object.hasOwn(noticeStatuses, row.status)
     )
@@ -368,7 +373,7 @@ export function createProjectWorkerWatch({
         target: pinTarget(project),
         workerDispatchId: watch.dispatchId,
         workerOccurrence: occurrence,
-        text: noticeText(watch.dispatchId),
+        text: workerFaultNoticeText(watch.dispatchId),
         createdAt,
       });
     }

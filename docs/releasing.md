@@ -43,3 +43,7 @@ node --test --test-concurrency=1 test/bundle.test.mjs test/managed-executor-buil
 ```
 
 新 smoke 只在自己的临时输出运行，使用固定假 SDK 与真实 Worker，核对异步 handler 完成后才返回 IPC credit，以及实际 exit 和 terminate 完成证据。它不调用默认插件入口，不提供启用选择，也不能证明真实 loader/Owner 或业务持久性。打包成功不授权安装、reload 或激活；这些仍需另行审查，当前默认保持 legacy。
+
+## 子 Agent 告警回退
+
+回退发布包时，在停用当前候选前执行 `node scripts/stage-owner-pilot.mjs verify-rollback-state /absolute/release-dir`。该命令读取发布清单、当前 Core 和配对回退入口。失败时保持当前插件运行，换用兼容的配对回退包并重跑。正式交接仍走 `seal-rollback` 和 `reconcile`，沿用原 Core 与 SQLite 账本。另见[子 Agent 告警回退检查](agent-disconnect-01.md#回退前检查)。
