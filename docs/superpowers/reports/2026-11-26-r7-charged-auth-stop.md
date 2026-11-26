@@ -52,3 +52,5 @@ node --test --test-concurrency=1 \
   --test-name-pattern='charged fork retains redacted|original parent auth-source revoke|original executor grant timer retains|verified account still waiting on the original parent|panel-original-cutoff' \
   test/context-worker-interactive-auth.test.mjs test/prompt-integration.test.mjs
 ```
+
+合入生产主线源基线 `46ef905` 时保留了普通 enrollment 的原清理策略。合并后的打包 Context 串行 **23/23**。另一个受控时钟反例在原 grant 第 899 秒确认同一账户，只剩 1 秒时成功完成；第 900 秒即报 `GRANT_EXPIRED`，并且全程只发起一次模拟登录。 [合并后包复验](/private/tmp/cingcing-19e8448c.HDQtlLxN/integrated-package.log) · [剩余 1 秒的正常完成与硬截止](/private/tmp/cingcing-19e8448c.HDQtlLxN/remaining-grant.log)
