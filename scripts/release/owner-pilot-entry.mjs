@@ -180,6 +180,7 @@ export default async function activate(host) {
         stableAdministratorInputs: seal.stableAdministratorInputs,
         independentConfigServer: seal.independentConfigServer,
       },
+      ...(site.managedGroupRouting ? { managedGroupRouting: site.managedGroupRouting } : {}),
     });
   } catch (error) {
     if (!plugin) interlock.release();

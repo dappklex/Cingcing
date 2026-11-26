@@ -571,6 +571,44 @@ async function detail(id) {
     };
     body.append(watchForm);
   }
+  if (state.managedGroupProjects?.includes(id)) {
+    let proposalId;
+    const groupDetails = node("p", "footnote");
+    groupDetails.setAttribute("role", "status");
+    const approve = button("批准此群的独立设备认证", async () => {
+      renderGroup(await request("approve-managed-group", { projectId: id, proposalId }));
+    });
+    const revoke = button("撤销此群授权", async () => {
+      renderGroup(await request("revoke-managed-group", { projectId: id, proposalId }));
+    });
+    approve.hidden = revoke.hidden = true;
+    function renderGroup(result) {
+      proposalId = result.proposalId;
+      approve.hidden = result.status !== "proposed";
+      revoke.hidden = result.status !== "approved";
+      const scope = result.scope;
+      if (!scope) { groupDetails.textContent = "群聊授权不可用。"; return; }
+      const summary = [
+        `群 ${scope.chatId} · 飞书应用 ${scope.appId} · 机器人 ${scope.botOpenId} · 群发起人 ${scope.ownerId}`,
+        scope.requireMention ? "入站需要 @ 机器人。" : "入站配置允许不带 @，由飞书应用的群消息权限决定。",
+        `订阅账户标识摘要 ${scope.account.userIdSha256} · ChatGPT 工作区 ${scope.account.workspaceId} · 计划 ${scope.account.planType} · ${scope.account.backendOrigin}`,
+        `群默认 Agent ${scope.mainAgentId}`,
+        scope.agents.map((a) => `${a.agentId} · ${a.workspacePath}`).join("，"),
+        result.status === "proposed" ? "等待范围确认。每个群会话一次设备登录，最多提交两轮。" :
+          result.status === "revoked" ? "群授权已撤销。" : "群范围已批准。",
+        ...result.agents.map((a) => `${a.agentId}：${a.authorized ? "账户已核对" : a.loginUsed ? "登录意图已记录" : "等待群输入"}`),
+        ...result.challenges.map((c) => `${c.agentId} 请在 ${c.verificationUrl} 输入设备码 ${c.userCode}`),
+      ];
+      groupDetails.textContent = summary.join("\n");
+      groupDetails.style.whiteSpace = "pre-wrap";
+    }
+    body.append(
+      button("查看群聊授权范围与设备码", async () => {
+        renderGroup(await request("managed-group-status", { projectId: id }));
+      }),
+      groupDetails, approve, revoke,
+    );
+  }
   if (state.ownerPilotInspection && p.status === "active") {
     const result = node("p", "footnote");
     result.setAttribute("role", "status");

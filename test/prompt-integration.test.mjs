@@ -227,7 +227,9 @@ async function setup(
             options = { ...options, execArgv: [...options.execArgv, "--import", preload.href] };
           }
           child = originalFork(
-            entry,
+            process.env.CINGCING_GROUP_TEST_ENTRY
+              ? join(dirname(process.env.CINGCING_GROUP_TEST_ENTRY), "context-worker.mjs")
+              : entry,
             argv,
             historyFixture
               ? {

@@ -291,7 +291,8 @@ function assertLiveAtomic(site) {
 
 }
 if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7"].includes(action)) {
-  need(!flags.length && absent(stage), "Choose a new release directory");
+  need((!flags.length || (flags.length === 2 && flags[0] === "--managed-group-proposal" &&
+    resolve(flags[1]) === flags[1])) && absent(stage), "Choose a new release directory");
   execFileSync("git", ["diff", "--quiet", "HEAD"], { cwd: root });
   const repo = execFileSync("git", ["worktree", "list", "--porcelain"], {
     cwd: root, encoding: "utf8",
@@ -341,6 +342,16 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7"].incl
       "Unexpected production SQLite writer",
     );
   const state = JSON.parse(readFileSync(join(stateDir, "state.json")));
+  // Optional reviewed deployment input. It names an existing group and account
+  // scope. The candidate still needs a separate confirmation in the host panel.
+  const managedGroupRouting = flags.length ? JSON.parse(readFileSync(flags[1], "utf8")) : undefined;
+  if (flags.length) {
+    need(managedGroupRouting && Array.isArray(managedGroupRouting.groups) && managedGroupRouting.groups.length > 0 &&
+      managedGroupRouting.groups.every((g) => state.projects.some((p) =>
+        p.id === g.projectId && p.status === "active" && p.appId === g.appId &&
+        p.ownerId === g.ownerId && p.allowedChatIds.includes(g.chatId))),
+      "Use an existing project, app, owner and approved Feishu group");
+  }
   const original = pilotProject(state, atomic && identity(join(stateDir, "conversations.sqlite")));
   const dbFile = join(stateDir, "conversations.sqlite");
   verifyStartingJournal(stateDir, initialSchema);
@@ -379,6 +390,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7"].incl
     candidate: join(stage, "candidate"),
     backup: join(stage, "stopped-backup"),
     fallback: join(stage, "rollback"),
+    ...(managedGroupRouting ? { managedGroupRouting } : {}),
     ...original,
   };
   assertHost(site);
