@@ -1186,15 +1186,17 @@ async function composePlugin(host, options, atomic) {
     }
     if (atomic) atomic.assertAdmission();
     timer = setInterval(() => {
-      if (!closed)
-        runtime
-          .tick()
-          .catch(() =>
-            diagnostic(
-              "periodic_check_failed",
-              "定期检查失败，请检查项目状态后重试。",
-            ),
-          );
+      if (closed) return;
+      if (atomic && startup === "complete")
+        void runtime.recheckTransport().catch(() => {});
+      runtime
+        .tick()
+        .catch(() =>
+          diagnostic(
+            "periodic_check_failed",
+            "定期检查失败，请检查项目状态后重试。",
+          ),
+        );
     }, 30000);
     timer.unref?.();
     nativeTimer = setInterval(() => {

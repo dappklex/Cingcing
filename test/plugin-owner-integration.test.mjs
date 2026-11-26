@@ -184,8 +184,80 @@ test("close immediately after trusted constructor retains acquisition and preven
 });
 
 import { fixture, deferred } from "./fixtures/plugin-atomic-fixture.mjs";
+import { until } from "./fixtures/isolated-feishu-adapter.mjs";
 import { Runtime } from "../src/runtime.mjs";
 import { spawnSync } from "node:child_process";
+
+test("atomic terminal recovery confirms Worker exit and deduplicates the same Feishu message across generations", async (t) => {
+  let periodicCheck;
+  const setInterval = globalThis.setInterval;
+  t.mock.method(globalThis, "setInterval", (fn, delay, ...args) => {
+    if (delay === 30_000) periodicCheck = fn;
+    return setInterval(fn, delay, ...args);
+  });
+  const gates = [];
+  const f = await fixture(t, {
+    wsFixture(index) {
+      const gate = new Int32Array(new SharedArrayBuffer(64));
+      gates.push(gate);
+      return {
+        gate: gate.buffer,
+        scenario: index === 1 ? "post-ready-terminal" : "normal",
+        raw: {
+          event_id: "same-event",
+          sender: { sender_type: "user", sender_id: { open_id: "FAKE-OWNER" } },
+          message: {
+            message_id: "same-message",
+            chat_id: "FAKE-ORIGINAL",
+            chat_type: "p2p",
+            message_type: "text",
+            content: '{"text":"synthetic input"}',
+          },
+        },
+      };
+    },
+  });
+  const seed = await f.seed();
+  await seed.transact((s) => s.messages.push({
+    id: "unknown-send", projectId: "p", direction: "outbound",
+    status: "uncertain", text: "synthetic unknown send", createdAt: 1,
+  }));
+  const instance = await f.start().ready;
+  await instance.recovery;
+  const { runtime, store } = instance;
+  const first = gates[0];
+  const advance = (gate) => {
+    Atomics.add(gate, 0, 1);
+    Atomics.notify(gate, 0);
+  };
+  advance(first);
+  await until(() => Atomics.load(first, 4) === 1, "original ingress ACK");
+  assert.equal(f.counts.models, 1);
+  const before = store.snapshot();
+  assert.equal(before.deliveries.at(-1).status, "turn_started");
+  assert.equal(before.messages.find((m) => m.id === "unknown-send").status, "uncertain");
+
+  Atomics.store(first, 8, 1);
+  advance(first);
+  await until(() => runtime.project("p").connectionStatus === "error", "terminal SDK fault");
+  periodicCheck();
+  await until(() => runtime.project("p").connectionStatus === "connected", "periodic recovery");
+  assert.equal(f.counts.workers, 2);
+  assert.equal(f.hosts[0].getDisposalEvidence().grade, "isolated_worker_terminated");
+  assert.equal(f.workers[0].threadId, -1);
+  assert.equal(runtime.project("p").connectionStatus, "connected");
+  assert.equal(runtime.project("p").componentHealth.transport.generation, 2);
+
+  const next = gates[1];
+  advance(next);
+  await until(() => Atomics.load(next, 4) === 1, "cross-generation duplicate ingress ACK");
+  const after = store.snapshot();
+  assert.deepEqual(after.messages, before.messages);
+  assert.deepEqual(after.deliveries, before.deliveries);
+  assert.equal(f.counts.models, 1);
+  assert.equal(f.counts.sends, 0);
+});
+
 function held(domain) {
   const r = spawnSync(
     process.execPath,

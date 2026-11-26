@@ -2,6 +2,7 @@
 // actual Credentials/Owner/Runtime or pinned-SDK source qualification.
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { createServer } from "node:http";
 import { WSClient } from "@larksuiteoapi/node-sdk";
 import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
 import {
@@ -137,6 +138,11 @@ if (!isMainThread) {
             const current = Atomics.load(gate, 0);
             if (current === last) await Atomics.waitAsync(gate, 0, last).value;
             if (stopped) return;
+            if (scenario === "post-ready-terminal" && Atomics.load(gate, 8)) {
+              this.state = "failed";
+              this.o.onError(new Error("Synthetic reconnect exhaustion"));
+              return;
+            }
             const n = Atomics.load(gate, 0);
             if (n <= last) continue;
             last = n;
@@ -187,12 +193,45 @@ if (!isMainThread) {
       }
       async pullConnectConfig() { return { ok: true }; }
       async connect() {
-        if (scenario === "sdk-slow-retry") await new Promise(r => setTimeout(r, 10700));
+        if (scenario === "sdk-slow-retry") await new Promise(r => setTimeout(r, 15500));
         if (++this.attempts === 1) return false;
         this.wsConfig.setWSInstance(Object.assign(new EventEmitter(), { readyState: 1, terminate() {} }));
         return true;
       }
       communicate() {}
+    };
+  }
+  if (scenario === "sdk-silent-handshake") {
+    // A local peer accepts the first upgrade without answering. The same SDK
+    // then retries against a normal ws server, with no Feishu HTTP or socket I/O.
+    const server = createServer();
+    const { WebSocketServer } = await import("ws");
+    const sockets = new WebSocketServer({ noServer: true });
+    server.on("upgrade", (request, socket, head) => {
+      const attempt = Atomics.add(gate, 14, 1) + 1;
+      socket.on("error", () => {});
+      if (attempt === 1) {
+        socket.on("end", () => socket.destroy());
+        socket.resume();
+      } else {
+        sockets.handleUpgrade(request, socket, head, () => {});
+      }
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    sdk.WSClient = class extends WSClient {
+      constructor(options) {
+        // Accelerate the real SDK's optional watchdog when enabled.
+        super({ ...options, handshakeTimeoutMs: options.handshakeTimeoutMs ? 100 : undefined });
+      }
+      async pullConnectConfig() {
+        this.wsConfig.updateWs({
+          connectUrl: `ws://127.0.0.1:${server.address().port}/ws`,
+          reconnectNonce: 0,
+          reconnectInterval: 1,
+          pingInterval: 60_000,
+        });
+        return { ok: true };
+      }
     };
   }
   runFeishuWsWorker({ port: wire, sdk });

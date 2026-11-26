@@ -54,6 +54,8 @@ import {
 } from "./core.mjs";
 
 const execute = promisify(execFile);
+const transportStableMs = 60_000;
+const transportProbeWindowMs = 15 * 60_000;
 // SEND-only observational receipt. This does not claim, schedule or drain work;
 // only the latest durable status decides whether a queue explanation applies.
 function sendActionResult(runtime, projectId, messageId, originalProject) {
@@ -549,6 +551,85 @@ export class Runtime {
       await this.flushNow();
     });
   }
+  // Main's periodic check owns at most one replacement. Read-only health
+  // sampling and dial waits run outside the business serial queue.
+  #checkingTransport = false;
+  #lastTransportCheckAt = null;
+  #startupTimeouts = new Map();
+  #unconfirmedTransport = new Set();
+  #transportProbes = new Map();
+  async recheckTransport() {
+    const attempts = runtimeAttempts.get(this);
+    if (!attempts?.publishConnection || this.#checkingTransport) return;
+    this.assertOpen();
+    const now = this.clock();
+    const gap = this.#lastTransportCheckAt === null
+      ? 0 : now - this.#lastTransportCheckAt;
+    this.#lastTransportCheckAt = now;
+    const resumed = gap < 0 || gap > transportStableMs;
+    this.#checkingTransport = true;
+    try {
+      for (const p of this.store.snapshot().projects) {
+        if (p.status !== "active" || this.#unconfirmedTransport.has(p.id))
+          continue;
+        if (this.closed || attempts.closed || attempts.broken) return;
+        const id = p.id;
+        const generation = p.componentHealth?.transport?.generation;
+        if (!Number.isSafeInteger(generation)) continue;
+        const slot = this.connections.get(id);
+        const retirement = attempts.retirements.get(id);
+        const probe = this.#transportProbes.get(id);
+        const current = () =>
+          !this.closed && !attempts.closed && !attempts.broken &&
+          attempts.retirements.get(id) === retirement &&
+          attempts.projects.get(id)?.generation === generation &&
+          this.connections.get(id) === slot &&
+          this.store.snapshot().projects.some((item) =>
+            item.id === id && item.status === "active");
+        if (attempts.intents.get(id)?.generation > generation || !current())
+          continue;
+
+        let health = slot?.getHealthSnapshot?.();
+        const terminated = () =>
+          health?.state === "blocked" && health.faultCode === "sdk_failed";
+        let refreshed = false;
+        if (slot && !terminated() && (resumed || probe?.spent || health?.state !== "connected")) {
+          try {
+            health = await slot.refreshHealth({ timeoutMs: 1000 });
+            refreshed = true;
+          } catch {
+            // A terminal SDK fault fences the host and causes refresh to reject.
+            // Unavailable health, by itself, never authorizes replacement.
+            health = slot.getHealthSnapshot?.();
+          }
+        }
+        if (!current()) continue;
+        if (probe?.spent) {
+          if (refreshed && health?.state === "connected" && health.sdkState === "connected") {
+            const transition = this.getHealthSnapshot(id).transport.lastTransitionAt;
+            const stable = probe.stable;
+            if (stable && !resumed && stable.generation === generation && stable.transition === transition) {
+              if (now - stable.at >= transportStableMs) probe.spent = false;
+            } else probe.stable = { generation, transition, at: now };
+          } else probe.stable = null;
+          continue;
+        }
+        if (slot ? !terminated() : this.#startupTimeouts.get(id) !== generation) continue;
+        const starts = (probe?.starts ?? []).filter((at) => now - at < transportProbeWindowMs);
+        if (starts.length >= 3 || gap < 0) continue;
+        this.#transportProbes.set(id, { starts: [...starts, now], spent: true, stable: null });
+        try {
+          await this.connectNow(id, { [transportOnly]: true });
+        } catch {
+          // connectNow owns the typed fault and disposal evidence. This
+          // incident has spent its one automatic probe, even if it failed.
+        }
+        return;
+      }
+    } finally {
+      this.#checkingTransport = false;
+    }
+  }
   async connectNow(id, options = {}) {
     const { signal, check: suppliedCheck } = options;
     const attemptState = runtimeAttempts.get(this);
@@ -556,6 +637,11 @@ export class Runtime {
     this.assertOpen();
     signal?.throwIfAborted();
     suppliedCheck?.();
+    const repair = options[transportOnly] === true;
+    if (this.#unconfirmedTransport.has(id))
+      throw Object.assign(new Error("Feishu worker disposal unconfirmed"), {
+        connectionFault: "WS_DISPOSAL_UNCONFIRMED",
+      });
     const intent = options[connectionIntent] ?? captureRuntimeIntent(this, id);
     const check = intent
       ? (state) => {
@@ -567,6 +653,7 @@ export class Runtime {
     const change = options[pickerContinuation]
       ? (mutation) => this.#changeWhileCurrent(check, mutation)
       : (mutation) => this.change(mutation);
+    this.#startupTimeouts.delete(id);
     this.unreadyProjects.add(id);
     const p = this.project(id);
     // Retire the old observation before teardown can yield or emit callbacks.
@@ -950,7 +1037,7 @@ export class Runtime {
         check?.();
         slots = this.connections;
         slots.set(id, connection);
-        this.unreadyProjects.delete(id);
+        if (!repair) this.unreadyProjects.delete(id);
       } finally {
         this.connecting.delete(connection);
       }
@@ -961,6 +1048,8 @@ export class Runtime {
         check?.(s);
         const item = s.projects.find((p) => p.id === id);
         const observed = this.getHealthSnapshot(id, s).transport;
+        if (repair && (observed.capability !== "available" || observed.state !== "connected"))
+          throw attemptUnavailable();
         const readyState =
           observed.capability === "available" ? observed.state : "connected";
         item.connectionStatus = readyState === "blocked" ? "error" : readyState;
@@ -981,6 +1070,7 @@ export class Runtime {
         item.componentHealth.transport.lastTransitionAt = this.clock();
         const connected = readyState === "connected";
         if (
+          repair ||
           item.status !== "active" ||
           item.introductionEstablished ||
           s.messages.some(
@@ -1038,6 +1128,7 @@ export class Runtime {
           connection, attempt, assertPublished, assertSlot,
         ]);
       }
+      if (repair) this.unreadyProjects.delete(id);
     } catch (error) {
       const attempts = runtimeAttempts.get(this);
       const failedCurrent = !intent || runtimeIntentCurrent(this, intent);
@@ -1066,15 +1157,19 @@ export class Runtime {
         : undefined;
       if (intent) intent.failureCurrent = failureCurrent;
       // A stop or cancellation may win while invalidation is queued.
-      if (previous && this.connecting.has(previous))
-        await Promise.resolve()
-          .then(() => previous.close())
-          .then(() => this.connecting.delete(previous))
-          .catch(() => {});
-      if (connection)
-        await Promise.resolve()
-          .then(() => connection.close())
-          .catch(() => {});
+      let cleanupConfirmed = true;
+      for (const retired of [previous && this.connecting.has(previous) ? previous : null, connection]) {
+        if (!retired) continue;
+        try {
+          await retired.close();
+          this.connecting.delete(retired);
+        } catch {
+          cleanupConfirmed = false;
+          this.connecting.add(retired);
+        }
+      }
+      const fault = connectionFaultCode(error);
+      if (managedFactory && !cleanupConfirmed) this.#unconfirmedTransport.add(id);
       // Cancellation/source revocation has its own retained-resource receipts.
       // Never write after stop or replace those receipts with a connection fault.
       if (
@@ -1083,14 +1178,19 @@ export class Runtime {
         (!failureCurrent || failureCurrent()) &&
         !(intent && error?.code === "transport_attempt_unavailable") &&
         error?.code !== "ONBOARDING_SOURCE_INACTIVE"
-      )
+      ) {
         await this.markError(id, "无法恢复连接，请检查凭证与项目目录。", {
           stage: "transport",
-          code: connectionFaultCode(error),
+          code: managedFactory && !cleanupConfirmed ? "WS_DISPOSAL_UNCONFIRMED" : fault,
           ...(failureCurrent ? { guard: failureCurrent } : {}),
         });
+        if (managedFactory && cleanupConfirmed && connection && failureCurrent?.() &&
+            ["WS_START_TIMEOUT", "WS_RETRY_START_TIMEOUT"].includes(fault))
+          this.#startupTimeouts.set(id, generation);
+      }
       throw error;
     }
+    if (repair) return;
     // A slow owner terminal must not delay the first greeting.
     signal?.throwIfAborted();
     check?.();
@@ -5415,6 +5515,7 @@ const ownedRuntimes = new WeakMap();
 const runtimeAttempts = new WeakMap(),
   issuedAttempts = new WeakMap();
 const connectionIntent = Symbol("owned connection intent");
+const transportOnly = Symbol("transport-only replacement");
 const pickerContinuation = Symbol("original picker continuation");
 const connectPickerRuntime = Runtime.prototype.connectNow;
 const attemptUnavailable = () =>

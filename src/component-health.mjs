@@ -14,6 +14,7 @@ const startupFaults = new Set([
   "BOT_IDENTITY_API_REFUSED", "BOT_IDENTITY_TIMEOUT", "WS_START_FAILED",
   "WS_START_TIMEOUT", "WS_RETRY_START_TIMEOUT", "WS_READY_ACK_TIMEOUT",
   "WS_SDK_START_FAILED", "WS_HOST_START_FAILED",
+  "WS_DISPOSAL_UNCONFIRMED",
 ]);
 export function connectionFaultCode(error) {
   const code = error && typeof error === "object" && !types.isProxy(error)

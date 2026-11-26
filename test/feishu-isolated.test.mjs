@@ -1260,7 +1260,7 @@ test("nine separate startup slots recover four immediate, two reset identity rea
   }
 });
 
-test("a witnessed SDK startup retry can finish after the first 20 s on the same socket worker", async (t) => {
+test("a witnessed SDK startup retry can finish beyond the initial deadline on the same socket worker", async (t) => {
   const f = await fixture(t, { scenario: "sdk-slow-retry", appId: "cli_0000000000000001" });
   await f.connection.connect();
   const health = f.connection.getHealthSnapshot();
@@ -1269,4 +1269,18 @@ test("a witnessed SDK startup retry can finish after the first 20 s on the same 
   assert.equal(f.counts.starts, 1);
   assert.equal(f.counts.requests, 1);
   assert.equal(f.messages.length, 0);
+});
+
+test("the installed SDK times out a silent socket upgrade and retries in the same worker", async (t) => {
+  const f = await fixture(t, { scenario: "sdk-silent-handshake", appId: "cli_0000000000000001" });
+  const opening = f.connection.connect();
+  try {
+    await until(() => Atomics.load(f.gate, 14) >= 2, "SDK should retry the silent handshake");
+    await opening;
+    assert.equal(f.connection.getHealthSnapshot().state, "connected");
+    assert.equal(f.counts.starts, 1);
+  } finally {
+    await f.connection.close();
+    await opening.catch(() => {});
+  }
 });

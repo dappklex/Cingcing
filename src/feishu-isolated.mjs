@@ -501,9 +501,9 @@ export function createIsolatedFeishuAdapter(input, { observeTextEgress = false }
     runId,
     generation,
     workerFactory,
-    // Ordinary FeishuConnection allows 20 s, and the SDK configuration request
-    // alone may take 15 s before the socket handshake.
-    startTimeoutMs: 20000,
+    // Give SDK discovery (15 s) and the socket upgrade (10 s) time to
+    // settle and deliver health before applying the parent deadline.
+    startTimeoutMs: 30000,
     startupRetryLimitMs: 60000,
     enterParentCallback: use.enterParentCallback,
     beforeStartPost() {

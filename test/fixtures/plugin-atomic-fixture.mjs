@@ -154,6 +154,7 @@ export async function fixture(t, options = {}) {
               workerData: {
                 scenario: "normal",
                 gate: new SharedArrayBuffer(64),
+                ...options.wsFixture?.(counts.workers),
               },
             },
           );

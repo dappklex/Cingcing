@@ -328,6 +328,9 @@ export function runFeishuWsWorker({
       appId,
       appSecret,
       logger,
+      // SDK discovery already has its own 15 s timeout. Bound the subsequent
+      // upgrade so a silent peer can reach the SDK's normal retry path.
+      handshakeTimeoutMs: 10000,
       wsConfig: { pingTimeout: 30 },
       // The installed SDK clears isConnecting after invoking these callbacks
       // on a successful retry. Read the actual socket state after that stack.

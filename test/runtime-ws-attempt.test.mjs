@@ -9,7 +9,7 @@ const identity = (runtime, attempt) =>
   module.runtimeWsAttemptIdentity({ runtime, attempt });
 const current = (runtime, attempt) =>
   module.assertRuntimeWsAttemptCurrent({ runtime, attempt });
-async function setup(t, { publishConnection } = {}) {
+async function setup(t, { publishConnection, connectResult, closeResult, transport } = {}) {
   assert.equal(typeof module.runtimeWsAttemptIdentity, "function");
   assert.equal(typeof module.assertRuntimeWsAttemptCurrent, "function");
   const f = await fixture(null),
@@ -85,6 +85,7 @@ async function setup(t, { publishConnection } = {}) {
             b.entered.resolve();
             await b.release.promise;
           }
+          return connectResult?.(c);
         },
         async close() {
           events.push(["close", c.attempt]);
@@ -94,11 +95,13 @@ async function setup(t, { publishConnection } = {}) {
             b.entered.resolve();
             await b.release.promise;
           }
+          return closeResult?.(c);
         },
         async sendText() {
           events.push(["text"]);
           return { messageId: "FAKE" };
         },
+        ...transport?.(c),
       };
     },
   });
@@ -188,6 +191,122 @@ test("ready slot publication follows the actual connected commit and refuses a r
   const paused = f.runtime.setStatus("p", "paused");
   assert.throws(checkSlot, unavailable);
   await paused;
+});
+
+test("automatic recheck repairs a disposed startup timeout once without changing delivery receipts", async (t) => {
+  const attempts = [];
+  const f = await setup(t, {
+    publishConnection() {},
+    transport: () => ({ getHealthSnapshot: () => ({ state: "connected", capability: "available" }) }),
+    connectResult(c) {
+      attempts.push(c.attempt);
+      if (attempts.length === 1)
+        throw Object.assign(new Error(), { connectionFault: "WS_START_TIMEOUT" });
+    },
+  });
+  await assert.rejects(f.runtime.connect("p"), { connectionFault: "WS_START_TIMEOUT" });
+  assert.equal(f.runtime.project("p").componentHealth.transport.fault.code, "WS_START_TIMEOUT");
+  await f.store.transact((s) => {
+    s.projects[0].introductionEstablished = false;
+    s.messages.push({ id: "old-send", projectId: "p", direction: "outbound", status: "uncertain" });
+    s.messages.push({ id: "old-receipt", projectId: "p", direction: "outbound", status: "sent", feishuId: "original-id" });
+    s.messages.push({ id: "queued-send", projectId: "p", direction: "outbound", status: "queued" });
+  });
+  const before = f.snapshot();
+  const barrier = f.holdConnect();
+  const recovery = f.runtime.recheckTransport();
+  await barrier.entered.promise;
+  const duplicate = f.runtime.recheckTransport();
+  barrier.release.resolve();
+  await Promise.all([recovery, duplicate]);
+  const after = f.snapshot();
+  assert.equal(f.runtime.project("p").connectionStatus, "connected");
+  assert.equal(after.projects[0].componentHealth.transport.generation, 2);
+  assert.deepEqual(after.messages, before.messages);
+  assert.deepEqual(after.deliveries, before.deliveries);
+  assert.equal(after.projects[0].introductionEstablished, false);
+  assert.deepEqual(f.events.filter(([kind]) => ["connect", "close", "text", "agent"].includes(kind)), [
+    ["connect", attempts[0]], ["close", attempts[0]], ["connect", attempts[1]],
+  ]);
+});
+
+test("recheck after a sleep-like gap leaves an SDK retry in charge and only replaces a terminal generation", async (t) => {
+  const samples = [];
+  let now = 1_000_000;
+  const f = await setup(t, {
+    publishConnection() {},
+    transport() {
+      const sample = { state: "connected", sdkState: "connected", capability: "available", faultCode: null };
+      samples.push(sample);
+      return {
+        getHealthSnapshot: () => ({ ...sample }),
+        async refreshHealth() { return { ...sample }; },
+      };
+    },
+  });
+  f.runtime.clock = () => now;
+  await f.runtime.connect("p");
+  await f.runtime.recheckTransport();
+  // The cached transition missed the drop while the process was asleep.
+  Object.assign(samples[0], { state: "reconnecting", sdkState: "reconnecting", nextConnectTime: now + 1 });
+  now += 700_000;
+  await f.runtime.recheckTransport();
+  assert.equal(f.callbacks.length, 1, "an overdue schedule is still SDK-owned");
+  Object.assign(samples[0], { state: "blocked", faultCode: "sdk_failed" });
+  const old = f.callbacks[0].attempt;
+  await f.runtime.recheckTransport();
+  const next = f.callbacks[1].attempt;
+  assert.equal(f.runtime.project("p").connectionStatus, "connected");
+  assert.deepEqual(f.events.filter(([kind]) => kind === "connect" || kind === "close"), [
+    ["connect", old], ["close", old], ["connect", next],
+  ]);
+  assert.throws(() => current(f.runtime, old), unavailable);
+  Object.assign(samples[1], { state: "blocked", faultCode: "sdk_failed" });
+  now += 90_000;
+  await f.runtime.recheckTransport();
+  assert.equal(f.callbacks.length, 2, "a second failure before verified stability stays blocked");
+});
+
+test("startup timeout with unconfirmed disposal cannot start a successor", async (t) => {
+  const f = await setup(t, {
+    publishConnection() {},
+    connectResult() {
+      throw Object.assign(new Error(), { connectionFault: "WS_START_TIMEOUT" });
+    },
+    closeResult() { throw new Error("no physical stop receipt"); },
+  });
+  await assert.rejects(f.runtime.connect("p"), { connectionFault: "WS_START_TIMEOUT" });
+  assert.equal(f.runtime.project("p").componentHealth.transport.fault.code, "WS_DISPOSAL_UNCONFIRMED");
+  await f.runtime.recheckTransport();
+  assert.equal(f.callbacks.length, 1);
+});
+
+test("pause revokes a recheck waiting for health without waiting for the socket poll", async (t) => {
+  const entered = deferred(), release = deferred();
+  t.after(() => release.resolve());
+  let state = "connected";
+  const f = await setup(t, {
+    publishConnection() {},
+    transport() {
+      return {
+        getHealthSnapshot: () => ({ state, capability: "available" }),
+        async refreshHealth() {
+          entered.resolve();
+          await release.promise;
+          return { state: "blocked", faultCode: "sdk_failed" };
+        },
+      };
+    },
+  });
+  await f.runtime.connect("p");
+  state = "reconnecting";
+  const aging = f.runtime.recheckTransport();
+  await entered.promise;
+  await f.runtime.setStatus("p", "paused");
+  release.resolve();
+  await aging;
+  assert.equal(f.runtime.project("p").status, "paused");
+  assert.equal(f.callbacks.length, 1);
 });
 
 test("ready slot commit observer retirement cannot publish its superseded slot", async (t) => {
