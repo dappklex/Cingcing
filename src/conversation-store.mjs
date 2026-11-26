@@ -100,6 +100,19 @@ export class ConversationStore {
           project TEXT NOT NULL, channel TEXT NOT NULL, source_key TEXT NOT NULL,
           reason TEXT NOT NULL, PRIMARY KEY(project,channel,source_key),
           FOREIGN KEY(project,channel) REFERENCES channels(project,id));
+        CREATE TABLE IF NOT EXISTS group_route_channels (
+          project TEXT NOT NULL, channel TEXT NOT NULL, tenant_key TEXT NOT NULL,
+          chat_id TEXT NOT NULL, PRIMARY KEY(project,channel), UNIQUE(tenant_key,chat_id),
+          FOREIGN KEY(project,channel) REFERENCES channels(project,id));
+        CREATE TABLE IF NOT EXISTS group_route_endpoints (
+          project TEXT NOT NULL, channel TEXT NOT NULL, endpoint_id TEXT NOT NULL,
+          PRIMARY KEY(project,channel,endpoint_id),
+          FOREIGN KEY(project,channel) REFERENCES group_route_channels(project,channel));
+        CREATE TABLE IF NOT EXISTS group_route_observations (
+          tenant_key TEXT NOT NULL, chat_id TEXT NOT NULL, message_id TEXT NOT NULL,
+          endpoint_id TEXT NOT NULL, event_id TEXT NOT NULL, actor_id TEXT NOT NULL,
+          PRIMARY KEY(tenant_key,chat_id,message_id,endpoint_id),
+          FOREIGN KEY(tenant_key,chat_id) REFERENCES group_route_channels(tenant_key,chat_id));
       `);
       migrateOwnedLedger(this.#db);
       migrateManagedExecutor(this.#db);
@@ -301,18 +314,60 @@ export class ConversationStore {
        VALUES(?,?,?,?)`,
     ).run(id(projectId), id(channelId), id(sourceKey), id(reason)).changes === 1;
   }
-  groupReplySources({ projectId, channelId, externalChatId, endpointId, messageId }) {
-    // Only a confirmed send receipt establishes Agent authorship. Include its
-    // original audience so the router can reject a foreign-chat quote.
-    const results = this.#db.prepare(
-      `SELECT c.project AS projectId,c.channel AS channelId,c.agent AS agentId,
+  bindGroupTenant({ projectId, channelId, chatId, tenantKey, endpointIds }) {
+    const scope = [id(projectId), id(channelId)];
+    this.#transaction(() => {
+      this.#db.prepare(
+        `INSERT INTO group_route_channels(project,channel,tenant_key,chat_id)
+         VALUES(?,?,?,?) ON CONFLICT(project,channel) DO NOTHING`,
+      ).run(...scope, id(tenantKey), id(chatId));
+      const row = this.#db.prepare(
+        `SELECT tenant_key,chat_id FROM group_route_channels WHERE project=? AND channel=?`,
+      ).get(...scope);
+      if (row.tenant_key !== tenantKey || row.chat_id !== chatId)
+        throw new Error("Group tenant binding conflict");
+      for (const endpointId of endpointIds)
+        this.#db.prepare(
+          `INSERT OR IGNORE INTO group_route_endpoints(project,channel,endpoint_id)
+           VALUES(?,?,?)`,
+        ).run(...scope, id(endpointId));
+    });
+  }
+  recordGroupObservation({ tenantKey, chatId, messageId, endpointId, eventId, actorId }) {
+    this.#db.prepare(
+      `INSERT OR IGNORE INTO group_route_observations
+       (tenant_key,chat_id,message_id,endpoint_id,event_id,actor_id) VALUES(?,?,?,?,?,?)`,
+    ).run(...[tenantKey, chatId, messageId, endpointId, eventId, actorId].map(id));
+  }
+  groupReplySources({ projectId, channelId, externalChatId, endpointId, tenantKey, messageId }) {
+    // A receipt must match its original send target. B observes that same
+    // receipt from any authorized endpoint of the bound tenant and chat.
+    const base = `SELECT c.project AS projectId,c.channel AS channelId,c.agent AS agentId,
            json_extract(st.target_json,'$.externalChatId') AS externalChatId,
            json_extract(st.target_json,'$.chatType') AS chatType
        FROM managed_deliveries y JOIN managed_outbox o ON y.outbox_id=o.id
        JOIN managed_send_targets st ON st.dispatch=y.dispatch
        JOIN conversations c ON c.id=o.conversation
-       WHERE y.endpoint_id=? AND y.external_message_id=? AND y.state='sent'`,
-    ).all(id(endpointId), id(messageId)).map((row) => ({ ...row, messageId, authorType: "agent" }));
+       WHERE y.external_message_id=? AND y.state='sent'
+         AND y.target_digest=st.target_digest
+         AND y.endpoint_id=json_extract(st.target_json,'$.endpointId')
+         AND y.endpoint_id=json_extract(st.target_json,'$.appId')
+         AND c.id=json_extract(st.target_json,'$.conversationId')
+         AND c.agent=json_extract(st.target_json,'$.agentId')`;
+    const results = (tenantKey === undefined
+      ? this.#db.prepare(base + ` AND y.endpoint_id=?`).all(id(messageId), id(endpointId))
+      : this.#db.prepare(base + `
+        AND c.project=? AND c.channel=?
+        AND json_extract(st.target_json,'$.externalChatId')=?
+        AND json_extract(st.target_json,'$.chatType')='group'
+        AND EXISTS (
+          SELECT 1 FROM group_route_channels g
+          JOIN group_route_endpoints e USING(project,channel)
+          WHERE g.project=c.project AND g.channel=c.channel
+            AND g.tenant_key=? AND g.chat_id=?
+            AND e.endpoint_id=y.endpoint_id
+        )`).all(id(messageId), id(projectId), id(channelId), id(externalChatId), id(tenantKey), id(externalChatId))
+    ).map((row) => ({ ...row, messageId, authorType: "agent" }));
     const knownUser = this.hasGroupRoute({ projectId, channelId, sourceKey: messageId });
     if (knownUser)
       results.push({ projectId, channelId, externalChatId, messageId, chatType: "group", authorType: "user" });
