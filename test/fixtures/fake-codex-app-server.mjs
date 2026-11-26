@@ -9,12 +9,24 @@ import {
 } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
+import { join } from "node:path";
 import Ajv from "ajv";
-const mode = JSON.parse(await readFile(".fake-mode.json", "utf8")).mode;
+const fixtureDirectory =
+  process.argv
+    .find((arg) => arg.startsWith("--vision-fixture="))
+    ?.slice("--vision-fixture=".length) ?? ".";
+const mode = JSON.parse(
+  await readFile(join(fixtureDirectory, ".fake-mode.json"), "utf8"),
+).mode;
+const vision = mode.startsWith("vision-codex172");
 const wire170 = mode.startsWith("context-codex170");
-const fixtureVersion = wire170 ? "0.170.0" : "0.167.0";
-const fixtureModel = wire170 ? "gpt-6.1-sol" : "fake-model";
-const fixtureProvider = wire170 ? "openai" : "fake";
+const fixtureVersion = vision ? "0.172.0" : wire170 ? "0.170.0" : "0.167.0";
+const fixtureModel = wire170 || vision ? "gpt-6.1-sol" : "fake-model";
+const fixtureProvider = vision
+  ? "cingcing_openai_vision"
+  : wire170
+    ? "openai"
+    : "fake";
 if (process.argv.includes("--version")) {
   if (mode.startsWith("context-"))
     await writeFile(
@@ -304,7 +316,10 @@ const thread = () => ({
 for await (const line of createInterface({ input: process.stdin })) {
   const message = JSON.parse(line);
   check("JSONRPCMessage", message);
-  await appendFile(".fake-trace.jsonl", JSON.stringify(message) + "\n");
+  await appendFile(
+    join(fixtureDirectory, ".fake-trace.jsonl"),
+    JSON.stringify(message) + "\n",
+  );
   if (mode === "out-of-order") {
     reordered.push(message);
     if (reordered.length === 2)
@@ -408,7 +423,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
     if (mode === "stderr")
       process.stderr.write("FAKE_PRIVATE_TOKEN".repeat(100000));
-    if (mode === "request-timeout") continue;
+    if (mode === "request-timeout" || mode === "vision-codex172-lose") continue;
     if (mode === "early-events") notify("turn/started", params);
     send({ id: message.id, result: { turn: turn(id) } });
     if (!["early-events", "no-start"].includes(mode))
@@ -457,7 +472,12 @@ for await (const line of createInterface({ input: process.stdin })) {
       notify("turn/completed", done);
       continue;
     }
-    if (["turn-timeout", "hold", "stubborn"].includes(mode)) continue;
+    if (
+      ["turn-timeout", "hold", "stubborn", "vision-codex172-hold"].includes(
+        mode,
+      )
+    )
+      continue;
     if (mode === "unknown-event") {
       notify("future/completed", params);
       continue;

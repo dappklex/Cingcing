@@ -7,6 +7,8 @@ import {
   rm,
   writeFile,
 } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import {
@@ -17,6 +19,7 @@ import {
 import { contextMcpGuard } from "./codex-context-mcp.mjs";
 import { claimCodexInteractiveAuth } from "./codex-interactive-auth.mjs";
 import { assertCodexWireContract } from "./codex-wire-contract.mjs";
+import { takeInboundVisionInput } from "./inbound-image-service.mjs";
 import {
   MAX_MCP_ITEM_BYTES,
   MAX_MCP_TURN_BYTES,
@@ -43,6 +46,42 @@ const completed170Fields = [
   "completedAtMs",
   "contentTokenCount",
 ];
+const visionWire = Object.freeze({
+  providerVersion: "0.172.0",
+  modelId: "gpt-6.1-sol",
+  providerId: "cingcing_openai_vision",
+  nativeBytes: 304630320,
+  nativeSha256:
+    "f30a99714dc984876864239ef60563949b1e21421a7c9180422f51fd39186bc6",
+});
+const visionSessions = new WeakMap();
+const visionConfig = [
+  'cli_auth_credentials_store = "ephemeral"',
+  `model_provider = "${visionWire.providerId}"`,
+  'web_search = "disabled"',
+  `[model_providers.${visionWire.providerId}]`,
+  'name = "OpenAI vision"',
+  'base_url = "https://api.openai.com/v1"',
+  'env_key = "OPENAI_API_KEY"',
+  'wire_api = "responses"',
+  "supports_websockets = false",
+  "request_max_retries = 0",
+  "stream_max_retries = 0",
+  "[agents]",
+  "enabled = false",
+  "[features]",
+  ...[
+    "hooks",
+    "plugins",
+    "apps",
+    "shell_tool",
+    "unified_exec",
+    "multi_agent_v2",
+    "view_image",
+    "image_generation",
+  ].map((key) => `${key} = false`),
+  "",
+].join("\n");
 function bound(n, fallback) {
   if (n === undefined) return fallback;
   if (!Number.isInteger(n) || n < 10 || n > 300000)
@@ -87,9 +126,79 @@ function validTurn(turn) {
 export async function openCodexSession(options) {
   return openCodexWireSession(options);
 }
+// Dedicated, explicitly opened host session. Never select it via the existing
+// owner pilot profile, whose measured restricted v5 rejects image input.
+export async function openCodexVisionSession({
+  executable,
+  apiKey,
+  requestTimeoutMs,
+  turnTimeoutMs,
+  processRegistry,
+} = {}) {
+  if (
+    process.platform !== "darwin" ||
+    process.arch !== "arm64" ||
+    !string(executable) ||
+    !isAbsolute(executable) ||
+    !string(apiKey, 512) ||
+    /[^\x21-\x7e]/.test(apiKey)
+  )
+    throw protocolError("capability_unavailable", "not_submitted");
+  try {
+    executable = await realpath(executable);
+    let size = 0;
+    const hash = createHash("sha256");
+    for await (const chunk of createReadStream(executable)) {
+      size += chunk.length;
+      if (size > visionWire.nativeBytes) throw Error();
+      hash.update(chunk);
+    }
+    if (
+      size !== visionWire.nativeBytes ||
+      hash.digest("hex") !== visionWire.nativeSha256
+    )
+      throw Error();
+  } catch {
+    throw protocolError("unsupported_version", "not_submitted");
+  }
+  return openCodexWireSession(
+    {
+      executable,
+      model: visionWire.modelId,
+      contract:
+        "Respond to the current Feishu message and its attached images.",
+      requestTimeoutMs,
+      turnTimeoutMs,
+      processRegistry,
+    },
+    undefined,
+    { apiKey },
+  );
+}
+
+// Bind one real session to the exact route and caller proof for its lifetime.
+export function bindCodexVisionSession(session, { routingProof, callerProof }) {
+  const owned = visionSessions.get(session);
+  if (!owned || !routingProof || !callerProof)
+    throw protocolError("capability_unavailable", "not_submitted");
+  visionSessions.delete(session);
+  const binding = Object.freeze({ routingProof, callerProof });
+  return Object.freeze({
+    assertBinding(route, source) {
+      if (
+        route.sessionId !== owned.threadId ||
+        source.routingProof !== routingProof ||
+        source.callerProof !== callerProof
+      )
+        throw protocolError("capability_unavailable", "not_submitted");
+    },
+    assertCanPrepare: owned.assertCanPrepare,
+    submit: (proof) => owned.submit(proof, binding),
+  });
+}
 // 0.170 uses only a private auth claim or the unmounted protocol test seam.
-async function openCodexWireSession(options, selection) {
-  let wire = assertCodexWireContract(selection);
+async function openCodexWireSession(options, selection, vision) {
+  let wire = vision ? visionWire : assertCodexWireContract(selection);
   if (
     !only(options, [
       "executable",
@@ -130,8 +239,7 @@ async function openCodexWireSession(options, selection) {
   if (
     !string(executable) ||
     !isAbsolute(executable) ||
-    !string(options.cwd) ||
-    !isAbsolute(options.cwd) ||
+    (!vision && (!string(options.cwd) || !isAbsolute(options.cwd))) ||
     !string(model, 200) ||
     !string(contract, 8192)
   )
@@ -148,12 +256,12 @@ async function openCodexWireSession(options, selection) {
     throw protocolError("context_mcp_unavailable", "not_submitted");
   let cwd, home;
   try {
-    if (!ephemeral170) cwd = await realpath(options.cwd);
+    if (!ephemeral170 && !vision) cwd = await realpath(options.cwd);
     home = await realpath(
       await mkdtemp(join(tmpdir(), "cingcing-codex-owned-")),
     );
     await chmod(home, 0o700);
-    if (ephemeral170) {
+    if (ephemeral170 || vision) {
       cwd = join(home, "cwd");
       for (const name of ["cwd", "sqlite", "logs", "tmp"])
         await mkdir(join(home, name), { mode: 0o700 });
@@ -173,8 +281,9 @@ async function openCodexWireSession(options, selection) {
       : (process.env.PATH ?? ""),
     LANG: "C.UTF-8",
     CODEX_HOME: home,
-    ...(interactive ? { HOME: home } : {}),
-    ...(ephemeral170
+    ...(interactive || vision ? { HOME: home } : {}),
+    ...(vision ? { OPENAI_API_KEY: vision.apiKey } : {}),
+    ...(ephemeral170 || vision
       ? {
           TMPDIR: join(home, "tmp"),
           CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED: "1",
@@ -192,8 +301,10 @@ async function openCodexWireSession(options, selection) {
     startupEvents = 0;
   let transport, closing, threadId, active, threadNotice, stopOwnedProbe;
   let admissions = 0;
-  const turnLimit = ephemeral170 ? 2 : 1024;
-  const usedTurns = () => (ephemeral170 ? admissions : turnIds.size);
+  // Images from a completed turn remain in the native thread's history.
+  // A single vision turn prevents a later request from resending that history.
+  const turnLimit = vision ? 1 : ephemeral170 ? 2 : 1024;
+  const usedTurns = () => (ephemeral170 || vision ? admissions : turnIds.size);
   let state = { status: "opening" },
     failure;
   const listeners = new Set(),
@@ -228,7 +339,18 @@ async function openCodexWireSession(options, selection) {
   };
   const settle = (status, code, text = "") => {
     if (!active) return;
+    const finishing = active;
     clearTimeout(active.timer);
+    active.cleanup?.();
+    if (status === "completed" && active.assertImageCurrent) {
+      try {
+        active.assertImageCurrent();
+      } catch {
+        status = "outcome_unknown";
+        code = "vision_context_changed";
+      }
+    }
+    if (active !== finishing) return;
     const resolve = active.resolve;
     const next = {
       status,
@@ -489,7 +611,19 @@ async function openCodexWireSession(options, selection) {
   const notification = ({ method, params }) => {
     interactive?.guard();
     if (active) checkEnvelope(method, params);
-    if (interactive?.restricted && method === "remoteControl/status/changed") {
+    if (vision && method === "account/rateLimits/updated") {
+      if (
+        !only(params, ["rateLimits"]) ||
+        !object(params.rateLimits) ||
+        serializedBytes(params) > MAX_TURN_ENVELOPE_BYTES
+      )
+        throw protocolError("invalid_event");
+      return;
+    }
+    if (
+      (interactive?.restricted || vision) &&
+      method === "remoteControl/status/changed"
+    ) {
       if (
         ++startupEvents > 32 ||
         !only(params, [
@@ -547,6 +681,7 @@ async function openCodexWireSession(options, selection) {
       return;
     }
     if (
+      !(vision && method === "thread/tokenUsage/updated") &&
       ![
         "turn/started",
         "turn/completed",
@@ -566,6 +701,14 @@ async function openCodexWireSession(options, selection) {
     }
     const id = method.startsWith("turn/") ? params.turn?.id : params.turnId;
     if (id !== active.id) throw protocolError("foreign_turn");
+    if (method === "thread/tokenUsage/updated") {
+      if (
+        !only(params, ["threadId", "turnId", "tokenUsage"]) ||
+        !object(params.tokenUsage)
+      )
+        throw protocolError("invalid_event");
+      return;
+    }
     if (method === "turn/started") {
       if (
         !validTurn(params.turn) ||
@@ -609,7 +752,8 @@ async function openCodexWireSession(options, selection) {
       observeDelta(params.itemId, "mcpToolCall", params.message);
     } else {
       const completed170 =
-        wire.providerVersion === "0.170.0" && method === "item/completed";
+        (wire.providerVersion === "0.170.0" || vision) &&
+        method === "item/completed";
       if (
         completed170 &&
         (!only(params, completed170Fields) ||
@@ -698,13 +842,17 @@ async function openCodexWireSession(options, selection) {
     if (interactive?.assertVersion) interactive.assertVersion(version);
     else if (version.trim() !== `codex-cli ${wire.providerVersion}`)
       throw protocolError("unsupported_version", "not_submitted");
-    if (context || interactive) {
-      const storage = ephemeral170
-        ? `sqlite_home = ${JSON.stringify(join(home, "sqlite"))}\nlog_dir = ${JSON.stringify(join(home, "logs"))}\n`
-        : "";
+    if (context || interactive || vision) {
+      const storage =
+        ephemeral170 || vision
+          ? `sqlite_home = ${JSON.stringify(join(home, "sqlite"))}\nlog_dir = ${JSON.stringify(join(home, "logs"))}\n`
+          : "";
       await writeFile(
         join(home, "config.toml"),
-        (interactive?.config ?? "") + storage + (context?.config ?? ""),
+        (interactive?.config ?? "") +
+          storage +
+          (vision ? visionConfig : "") +
+          (context?.config ?? ""),
         {
           flag: "wx",
           mode: 0o600,
@@ -727,6 +875,7 @@ async function openCodexWireSession(options, selection) {
       timeoutMs: requestTimeoutMs,
       processRegistry: options.processRegistry,
       interactiveAuth: options.interactiveAuth,
+      timestampedNotifications: Boolean(vision),
       onNotification: notification,
       onFailure: fail,
       onBytes: (bytes) => {
@@ -745,7 +894,7 @@ async function openCodexWireSession(options, selection) {
         version: "0.1.0",
       },
       capabilities: {
-        experimentalApi: ephemeral170,
+        experimentalApi: ephemeral170 || Boolean(vision),
         requestAttestation: false,
       },
     });
@@ -794,10 +943,11 @@ async function openCodexWireSession(options, selection) {
       thread.cwd !== cwd ||
       response.cwd !== cwd ||
       response.model !== model ||
-      ((interactive || selection !== undefined) &&
-        response.modelProvider !== "openai") ||
-      (wire.providerVersion === "0.170.0" &&
-        thread.modelProvider !== "openai") ||
+      ((interactive || vision || selection !== undefined) &&
+        response.modelProvider !==
+          (vision ? visionWire.providerId : "openai")) ||
+      ((wire.providerVersion === "0.170.0" || vision) &&
+        thread.modelProvider !== (vision ? visionWire.providerId : "openai")) ||
       thread.model !== model ||
       thread.cliVersion !== wire.providerVersion ||
       thread.forkedFromId !== null ||
@@ -853,12 +1003,135 @@ async function openCodexWireSession(options, selection) {
         : "not_submitted",
     );
   }
-  return {
+  function submit(items, image) {
+    try {
+      interactive?.guard();
+    } catch (error) {
+      void close().catch(() => {});
+      return Promise.reject(error);
+    }
+    if (failure || closing)
+      return Promise.reject(
+        protocolError("session_unavailable", "not_submitted"),
+      );
+    if (active)
+      return Promise.reject(protocolError("session_busy", "not_submitted"));
+    if (transport.readCapacity().remainingBytes < MAX_TURN_WIRE_BYTES)
+      return Promise.reject(protocolError("session_capacity", "not_submitted"));
+    if (usedTurns() >= turnLimit)
+      return Promise.reject(protocolError("session_capacity", "not_submitted"));
+    let input;
+    try {
+      if (image) {
+        image.checkCurrent();
+        input = items;
+        if (items.length > 16 || serializedBytes(items) > 192 * 1024)
+          throw protocolError("input_budget", "not_submitted");
+      } else {
+        input = buildCodexInput(items);
+        if (input.some((i) => i.type !== "text"))
+          throw protocolError("capability_unavailable", "not_submitted");
+      }
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    if (ephemeral170 || vision) admissions++;
+    const result = new Promise((resolve) => {
+      active = {
+        resolve,
+        started: false,
+        items: new Map(),
+        calls: new Map(),
+        observed: new Map(),
+        mcpBytes: 0,
+        otherBytes: 0,
+        wireBytes: 0,
+        finalBytes: 0,
+        timer: setTimeout(() => transport.fail("turn_timeout"), turnTimeoutMs),
+      };
+    });
+    if (image) {
+      const revoke = () => {
+        if (image.written) transport.fail("vision_context_changed");
+      };
+      image.signal.addEventListener("abort", revoke, { once: true });
+      active.cleanup = () => image.signal.removeEventListener("abort", revoke);
+      active.assertImageCurrent = image.checkCurrent;
+    }
+    if (!publish({ status: "submitting", threadId })) return result;
+    if (ephemeral170) {
+      try {
+        interactive.guard();
+      } catch (error) {
+        settle("outcome_unknown", error.code);
+        void close().catch(() => {});
+        return result;
+      }
+    }
+    const beforeWrite =
+      image &&
+      (() => {
+        try {
+          image.checkCurrent();
+        } catch {
+          throw protocolError("vision_context_changed", "not_submitted");
+        }
+        image.written = true;
+      });
+    void transport.request("turn/start", { threadId, input }, beforeWrite).then(
+      (response) => {
+        if (!active || failure) return;
+        if (
+          !validTurn(response?.turn) ||
+          response.turn.status !== "inProgress" ||
+          turnIds.has(response.turn.id)
+        )
+          return transport.fail("invalid_turn_ack");
+        turnIds.add(response.turn.id);
+        active.id = response.turn.id;
+        if (
+          serializedBytes({
+            ...response,
+            turn: { ...response.turn, items: [] },
+          }) > MAX_TURN_ENVELOPE_BYTES
+        )
+          return transport.fail("turn_envelope_capacity_exceeded");
+        try {
+          for (const item of response.turn.items) {
+            checkItem(item);
+            observeItem(item, "snapshot");
+          }
+        } catch (error) {
+          return transport.fail(
+            isCapacityError(error) ? error.code : "invalid_turn_ack",
+          );
+        }
+        if (!publish({ status: "accepted", threadId, turnId: active.id }))
+          return;
+        try {
+          for (const event of early.splice(0)) notification(event);
+        } catch (error) {
+          transport.fail(
+            isCapacityError(error) ? error.code : "invalid_protocol",
+          );
+        }
+      },
+      (error) => {
+        if (image && error.outcome === "not_submitted") {
+          settle("not_submitted", error.code);
+          return;
+        }
+        transport.fail("turn_submission_unknown");
+      },
+    );
+    return result;
+  }
+  const session = {
     capabilities: Object.freeze({
       providerVersion: wire.providerVersion,
       ownedThread: true,
       tools: contextReady,
-      images: false,
+      images: Boolean(vision),
       resume: false,
     }),
     readTurn: () => structuredClone(state),
@@ -890,104 +1163,38 @@ async function openCodexWireSession(options, selection) {
       return () => listeners.delete(fn);
     },
     submit(items) {
-      try {
-        interactive?.guard();
-      } catch (error) {
-        void close().catch(() => {});
-        return Promise.reject(error);
-      }
-      if (failure || closing)
+      if (vision)
         return Promise.reject(
-          protocolError("session_unavailable", "not_submitted"),
+          protocolError("capability_unavailable", "not_submitted"),
         );
-      if (active)
-        return Promise.reject(protocolError("session_busy", "not_submitted"));
-      if (transport.readCapacity().remainingBytes < MAX_TURN_WIRE_BYTES)
-        return Promise.reject(
-          protocolError("session_capacity", "not_submitted"),
-        );
-      if (usedTurns() >= turnLimit)
-        return Promise.reject(
-          protocolError("session_capacity", "not_submitted"),
-        );
-      let input;
-      try {
-        input = buildCodexInput(items);
-        if (input.some((i) => i.type !== "text"))
-          throw protocolError("capability_unavailable", "not_submitted");
-      } catch (error) {
-        return Promise.reject(error);
-      }
-      if (ephemeral170) admissions++;
-      const result = new Promise((resolve) => {
-        active = {
-          resolve,
-          started: false,
-          items: new Map(),
-          calls: new Map(),
-          observed: new Map(),
-          mcpBytes: 0,
-          otherBytes: 0,
-          wireBytes: 0,
-          finalBytes: 0,
-          timer: setTimeout(
-            () => transport.fail("turn_timeout"),
-            turnTimeoutMs,
-          ),
-        };
-      });
-      if (!publish({ status: "submitting", threadId })) return result;
-      if (ephemeral170) {
-        try {
-          interactive.guard();
-        } catch (error) {
-          settle("outcome_unknown", error.code);
-          void close().catch(() => {});
-          return result;
-        }
-      }
-      void transport.request("turn/start", { threadId, input }).then(
-        (response) => {
-          if (!active || failure) return;
-          if (
-            !validTurn(response?.turn) ||
-            response.turn.status !== "inProgress" ||
-            turnIds.has(response.turn.id)
-          )
-            return transport.fail("invalid_turn_ack");
-          turnIds.add(response.turn.id);
-          active.id = response.turn.id;
-          if (
-            serializedBytes({
-              ...response,
-              turn: { ...response.turn, items: [] },
-            }) > MAX_TURN_ENVELOPE_BYTES
-          )
-            return transport.fail("turn_envelope_capacity_exceeded");
-          try {
-            for (const item of response.turn.items) {
-              checkItem(item);
-              observeItem(item, "snapshot");
-            }
-          } catch (error) {
-            return transport.fail(
-              isCapacityError(error) ? error.code : "invalid_turn_ack",
-            );
-          }
-          if (!publish({ status: "accepted", threadId, turnId: active.id }))
-            return;
-          try {
-            for (const event of early.splice(0)) notification(event);
-          } catch (error) {
-            transport.fail(
-              isCapacityError(error) ? error.code : "invalid_protocol",
-            );
-          }
-        },
-        () => transport.fail("turn_submission_unknown"),
-      );
-      return result;
+      return submit(items);
     },
     close,
   };
+  if (vision) {
+    visionSessions.set(session, {
+      threadId,
+      assertCanPrepare() {
+        if (failure || closing || active || usedTurns() >= turnLimit)
+          throw protocolError("session_unavailable", "not_submitted");
+      },
+      async submit(proof, binding) {
+        const image = takeInboundVisionInput(proof, binding, threadId);
+        let turn = await submit(image.items, image);
+        if (!image.written) return { status: "not_submitted" };
+        try {
+          image.checkCurrent();
+        } catch {
+          turn = {
+            status: "outcome_unknown",
+            code: "vision_context_changed",
+            threadId,
+            ...(turn.turnId ? { turnId: turn.turnId } : {}),
+          };
+        }
+        return { ...turn, imageEvidence: "serialized_unconfirmed" };
+      },
+    });
+  }
+  return session;
 }

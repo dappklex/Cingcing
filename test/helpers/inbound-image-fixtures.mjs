@@ -371,6 +371,9 @@ export async function imageFixture(
     get connection() {
       return connection;
     },
+    setConnection(current) {
+      connection = current;
+    },
     get catalog() {
       return catalog;
     },
