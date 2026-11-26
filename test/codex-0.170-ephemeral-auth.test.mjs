@@ -641,3 +641,23 @@ test("a copied launch descriptor cannot select the restricted grant clock", asyn
     restrictedLaunch:{...CODEX_RESTRICTED_170_LAUNCH}}), {code:"AUTH_CONFIG_UNAVAILABLE"});
   assert.equal(f.calls.length,0);
 });
+
+test("verified restricted login can complete after five minutes and still expires on its original grant", async () => {
+  const {CODEX_RESTRICTED_170_LAUNCH} = await import("../src/codex-restricted-app-server-profile.mjs");
+  const f = fakeOwnedAppServer({"hold:account/read": true});
+  const start = f.time.now();
+  const auth = createCodexDeviceAuth({...f.options(), wireSelection: selection,
+    accountWitness: witness, restrictedLaunch: CODEX_RESTRICTED_170_LAUNCH, grantDeadline: start + 900000});
+  const pending = auth.start();
+  await drain();
+  f.time.advance(899000);
+  f.emit();
+  await drain();
+  const read = f.calls.find(call => call.method === "account/read");
+  assert.ok(read);
+  read.source.resolve(account);
+  assert.equal((await pending).status,"auth-flow-completed");
+  assert.equal(f.calls.filter(call => call.method === "account/login/start").length,1);
+  f.time.advance(1000);
+  assert.equal(auth.status().code,"GRANT_EXPIRED");
+});
