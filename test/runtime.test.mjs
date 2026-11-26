@@ -1777,6 +1777,31 @@ test("restart repairs missing bootstrap once and never retries uncertain bootstr
   assert.equal(f.runtime.project("p1").bootstrapStatus, "failed");
 });
 
+test("restart submits a missing bootstrap ahead of owner text durably queued during initialization", async (t) => {
+  const f = await fixture(t);
+  await f.store.transact((s) => {
+    s.projects[0].bootstrapStatus = "queued";
+    s.deliveries = [{
+      id: "early-owner-message",
+      projectId: "p1",
+      kind: "message",
+      text: "original inbox text",
+      status: "queued",
+      duringInitialization: true,
+      target: f.runtime.pinTarget(s.projects[0]),
+      source: { actorId: "ou_owner", chatId: "dm", chatType: "p2p" },
+    }];
+  });
+  const before = f.prompts.length;
+  await f.runtime.start();
+  const submitted = f.prompts.slice(before).map(({ text }) => text);
+  assert.equal(submitted.length, 2);
+  assert.match(submitted[0], /你已成为项目负责人/);
+  assert.equal(submitted[1], "original inbox text");
+  await f.runtime.start();
+  assert.equal(f.prompts.length, before + 2);
+});
+
 test("allowed groups still cannot submit a decision from a different message", async (t) => {
   const f = await fixture(t);
   await f.store.transact((s) => (s.projects[0].allowedChatIds = ["group"]));
@@ -2216,7 +2241,7 @@ test("introduction is immediate and durable once across recovery", async (t) => 
     f.store.snapshot().messages.filter((m) => m.kind === "introduction");
   assert.equal(intros().length, 1);
   assert.equal(intros()[0].status, "sent");
-  assert.match(intros()[0].text, /我是 项目一 的项目负责人/);
+  assert.match(intros()[0].text, /项目一 的机器人已连接飞书。负责人初始化尚待确认/);
   assert.match(f.prompts[0].text, /replyTo/);
   await f.runtime.start();
   assert.equal(intros().length, 1);

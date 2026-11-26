@@ -38,13 +38,7 @@ export function onboardingView(row, state) {
     ?.filter((d) => d.projectId === row.projectId && d.kind === "bootstrap")
     .at(-1);
   const connection = p?.connectionStatus ?? "unknown";
-  let initialization =
-    bootstrap?.status ??
-    (p?.bootstrapStatus === "failed"
-      ? "blocked"
-      : p?.bootstrapStatus === "queued"
-        ? "queued"
-        : "unknown");
+  let initialization = bootstrap?.status ?? "unknown";
   const changed =
     current &&
     [
@@ -71,7 +65,7 @@ export function onboardingView(row, state) {
         ? "connection_failed"
         : initialization === "uncertain"
           ? "needs_review"
-          : p?.bootstrapStatus === "failed" || initialization === "blocked"
+          : initialization === "blocked"
             ? "initialization_failed"
             : connection === "connected" && initialization === "turn_started"
               ? "complete"
@@ -84,6 +78,31 @@ export function onboardingView(row, state) {
     needs_review:
       "初始化提交结果不明；请核对原会话，不能自动重发或另建负责人。",
   };
+  const initializationSummary = {
+    queued: "负责人初始化已排队，尚未提交。",
+    sending: "正在提交负责人初始化，尚未确认开始执行。",
+    input_accepted: "负责人已接收初始化输入，尚未确认开始执行。",
+    turn_started: "已观察到负责人启动初始化。收发试运行仍待验证。",
+    blocked: "负责人初始化暂未提交。",
+    uncertain: "系统未确认初始化提交结果。",
+  };
+  let summary = "正在准备飞书授权链接。";
+  if (resourcesCreated)
+    summary =
+      initializationSummary[initialization] ??
+      "资源已创建，连接与初始化仍需验证。";
+  else if (row.registration)
+    summary =
+      row.registration.credentialStatus === "saving"
+        ? "已收到飞书注册结果，正在保存凭证。"
+        : "飞书应用资源已保留；尚未完成工作区与负责人绑定。";
+  else if (row.status === "authorizing" && row.url)
+    summary = "等待你在飞书完成授权。";
+  else if (!activeStatuses.includes(row.status))
+    summary =
+      row.registrationStatus === "unconfirmed"
+        ? "注册结果未确认；请先核对是否已有应用。"
+        : "没有已确认的应用注册结果。";
   return {
     status,
     resourcesCreated,
@@ -104,18 +123,7 @@ export function onboardingView(row, state) {
       connection,
       initialization,
       trial: "unverified",
-      summary:
-        status === "complete"
-          ? "资源创建完成，初始化已开始；收发试运行仍待验证。"
-          : resourcesCreated
-            ? "资源已创建，连接与初始化仍需验证。"
-            : row.registration
-              ? "飞书应用资源已保留；尚未完成工作区与负责人绑定。"
-              : row.registrationStatus === "unconfirmed"
-                ? "注册结果未确认；请先核对是否已有应用，不要重复创建。"
-                : row.status === "complete"
-                  ? "历史创建记录缺少绑定证据；请先核对资源，不要直接重新创建。"
-                  : "等待注册应用资源。",
+      summary,
       unverified: [
         "平台发布与审批",
         "owner 收件",
@@ -304,9 +312,10 @@ export class Lifecycle {
         const row = state.onboardings.find((o) => o.id === id);
         row.registration = { ...registration, credentialStatus };
         row.registrationStatus = "confirmed";
-        if (activeStatuses.includes(row.status))
+        if (activeStatuses.includes(row.status)) {
+          row.status = "creating";
           row.phase = "credential_checkpoint";
-        else row.resourceReviewNeeded = true;
+        } else row.resourceReviewNeeded = true;
         delete row.url;
         delete row.authorizationExpiresAt;
       });

@@ -1288,42 +1288,33 @@ Recommendation: ${decision.recommendation ?? ""}`,
     },
   ];
   if (decision.status === "pending") {
-    elements.push(
-      ...decision.options.map((option, index) => ({
-        tag: "div",
-        text: {
-          tag: "plain_text",
-          content: `${index + 1}. ${String(option.label)}`,
+    for (const [index, option] of decision.options.entries())
+      elements.push(
+        {
+          tag: "div",
+          text: {
+            tag: "plain_text",
+            content: `${index + 1}. ${String(option.label)}`,
+          },
         },
-      })),
-      {
-        tag: "column_set",
-        columns: decision.options.map((option, index) => ({
-          tag: "column",
-          width: "weighted",
-          weight: 1,
-          elements: [
+        {
+          tag: "button",
+          width: "fill",
+          text: { tag: "plain_text", content: `选项 ${index + 1}` },
+          type: option.id === decision.recommendation ? "primary" : "default",
+          behaviors: [
             {
-              tag: "button",
-              text: { tag: "plain_text", content: `选项 ${index + 1}` },
-              type:
-                option.id === decision.recommendation ? "primary" : "default",
-              behaviors: [
-                {
-                  type: "callback",
-                  value: {
-                    projectId: project.id,
-                    decisionId: decision.id,
-                    version: decision.version,
-                    choice: option.id,
-                  },
-                },
-              ],
+              type: "callback",
+              value: {
+                projectId: project.id,
+                decisionId: decision.id,
+                version: decision.version,
+                choice: option.id,
+              },
             },
           ],
-        })),
-      },
-    );
+        },
+      );
   } else {
     elements.push({
       tag: "div",

@@ -386,6 +386,8 @@ for (const [
     "initialization_failed",
   ],
   ["queued bootstrap", "connected", "queued", "queued", "verifying"],
+  ["submitting bootstrap", "connected", "queued", "sending", "verifying"],
+  ["uncertain bootstrap", "connected", "failed", "uncertain", "needs_review"],
   [
     "accepted input only",
     "connected",
@@ -465,6 +467,12 @@ test("legacy complete is reprojected from current evidence without trusting the 
     deliveries: [],
   };
   assert.equal(panelSnapshot(state).onboardings[0].status, "verifying");
+  for (const legacyStatus of ["queued", "failed"]) {
+    state.projects[0].bootstrapStatus = legacyStatus;
+    const [row] = panelSnapshot(state).onboardings;
+    assert.equal(row.status, "verifying");
+    assert.equal(row.readiness.initialization, "unknown");
+  }
   state.deliveries.push({
     id: "b",
     projectId: "legacy",
@@ -475,6 +483,23 @@ test("legacy complete is reprojected from current evidence without trusting the 
   state.projects[0].connectionStatus = "error";
   assert.equal(panelSnapshot(state).onboardings[0].status, "connection_failed");
   assert.equal(state.onboardings[0].status, "complete");
+});
+
+test("changed owner binding cannot inherit an earlier initialization failure", () => {
+  const snapshot = panelSnapshot({
+    projects: [{
+      id: "p", terminalHandle: "new", connectionStatus: "connected",
+      bootstrapStatus: "failed",
+    }],
+    onboardings: [{
+      id: "p", projectId: "p", status: "initialization_failed",
+      bindingObservation: { terminalHandle: "old" },
+    }],
+    deliveries: [{ projectId: "p", kind: "bootstrap", status: "blocked" }],
+  });
+  assert.equal(snapshot.onboardings[0].status, "verifying");
+  assert.equal(snapshot.onboardings[0].readiness.initialization, "unknown");
+  assert.equal(snapshot.onboardings[0].error, null);
 });
 
 test("registration credentials and app/owner checkpoint are saved before provision", async (t) => {

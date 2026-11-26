@@ -565,6 +565,57 @@ if (!process.argv.includes("task5-child")) {
     },
   );
 
+  test("first owner text crosses the isolated worker and is acknowledged during a fresh bootstrap", { timeout: 15000 }, async (t) => {
+    const f = await integrated(t, { early: true });
+    await f.seedStore.transact((s) => {
+      s.projects = [];
+      s.deliveries = [];
+      s.messages = [];
+    });
+    const bootstrap = deferred();
+    f.controls.push(bootstrap);
+    const workspacePath = join(f.base, "workspace");
+    const prompts = [];
+    const live = await f.start({
+      orca: {
+        async workspaces() { return [{ id: "w", path: workspacePath, hostId: "local" }]; },
+        async terminals() { return [{ handle: "t", worktreeId: "w", agentIdentity: "codex" }]; },
+        async send(_, text) {
+          prompts.push(text);
+          f.counts.models++;
+          return f.counts.models === 1 ? bootstrap.promise : { status: "input_accepted" };
+        },
+      },
+    }).ready;
+    await live.recovery;
+    const binding = f.handlers.get("bind")({
+      name: "Fresh",
+      workspacePath,
+      worktreeId: "w",
+      terminalHandle: "t",
+      appId: "FAKE-APP",
+      appSecret: "FAKE-APP-SECRET",
+      ownerId: "FAKE-OWNER",
+    });
+    try {
+      await until(() => f.counts.models === 1 && f.acks() === 1);
+      const deliveries = live.store.snapshot().deliveries;
+      assert.equal(deliveries.find((d) => d.kind === "bootstrap").status, "sending");
+      assert.equal(deliveries.find((d) => d.kind === "message").status, "queued");
+      assert.match(prompts[0], /你已成为项目负责人/);
+      assert.doesNotMatch(prompts[0], /synthetic actual Runtime input/);
+      f.emit();
+      await until(() => f.acks() === 2);
+      assert.equal(live.store.snapshot().deliveries.length, 2);
+      assert.equal(f.counts.models, 1);
+    } finally {
+      bootstrap.resolve({ status: "input_accepted" });
+      await binding;
+    }
+    assert.equal(f.counts.models, 2);
+    assert.equal(live.store.snapshot().deliveries.find((d) => d.kind === "message").status, "input_accepted");
+  });
+
   test("pre-ready group IM acquires the genuine original managed source after slot publication", { timeout: 15000 }, async (t) => {
     const startupTrace = [];
     const f = await integrated(t, { early: true, group: true, startupTrace });

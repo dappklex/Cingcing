@@ -4,6 +4,7 @@ import { mkdtemp, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { activatePlugin } from "../src/main.mjs";
+import { parseFeishuInbound } from "../src/feishu-inbound.mjs";
 
 test("plugin initializes persistent settings, exposes panel handlers, and never leaks stored credentials", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "cingcing-plugin-"));
@@ -646,6 +647,196 @@ for (const harness of [undefined, "claude"]) {
     assert.equal(reloaded.snapshot().projects[0].harness, "claude");
   });
 }
+
+async function waitForRegistrationBinding(f, id) {
+  for (let attempt = 0; attempt < 200; attempt++) {
+    const row = f.store.snapshot().onboardings.find((item) => item.id === id);
+    if (row?.phase === "verification" || row?.status === "failed") return row;
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.fail("registration did not reach its binding checkpoint");
+}
+
+test("first owner messages are durable while bootstrap submission waits and then drain once", async (t) => {
+  let callbacks, startBootstrap;
+  const greeted = [];
+  const bootstrapStarted = new Promise((resolve) => { startBootstrap = resolve; });
+  const bootstrap = Promise.withResolvers();
+  const calls = [];
+  const f = await bindingFixture(t, {
+    connectionFactory: (descriptor) => {
+      callbacks = descriptor;
+      return {
+        connect: async () => {},
+        close: async () => {},
+        sendText: async ({ text }) => {
+          greeted.push(text);
+          return { messageId: "intro" };
+        },
+      };
+    },
+  });
+  f.runtime.orca.send = async (_, text) => {
+    calls.push(text);
+    if (calls.length === 1) {
+      startBootstrap();
+      return bootstrap.promise;
+    }
+    return { status: "input_accepted" };
+  };
+  const { id } = await f.handlers.get("register")(f.input);
+  await bootstrapStarted;
+  const dm = (messageId, eventId = messageId) => parseFeishuInbound({
+    event_id: eventId,
+    sender: { sender_type: "user", sender_id: { open_id: "owner" } },
+    message: {
+      message_id: messageId,
+      chat_id: "dm",
+      chat_type: "p2p",
+      message_type: "text",
+      content: JSON.stringify({ text: `Owner input ${messageId}` }),
+    },
+  }, "bot");
+  try {
+    const first = callbacks.onMessage(dm("first"));
+    const repeated = callbacks.onMessage(dm("first", "retry"));
+    const second = callbacks.onMessage(dm("second"));
+    let timer;
+    const admitted = await Promise.race([
+      Promise.all([first, repeated, second]),
+      new Promise((resolve) => { timer = setTimeout(resolve, 1000, "still waiting"); }),
+    ]).finally(() => clearTimeout(timer));
+    assert.notEqual(admitted, "still waiting");
+    assert.deepEqual(admitted.map((item) => item.status), [
+      "received", "duplicate", "received",
+    ]);
+    const durable = JSON.parse(await readFile(f.store.file, "utf8"));
+    assert.deepEqual(durable.deliveries.map((d) => [d.kind, d.status]), [
+      ["bootstrap", "sending"], ["message", "queued"], ["message", "queued"],
+    ]);
+    assert.equal(calls.length, 1);
+    assert.match(greeted[0], /初始化尚待确认/);
+    assert.doesNotMatch(greeted[0], /正在整理|【执行中】/);
+  } finally {
+    bootstrap.resolve({ status: "input_accepted" });
+    await waitForRegistrationBinding(f, id);
+  }
+  assert.equal(calls.length, 3);
+  assert.match(calls[1], /Owner input first/);
+  assert.match(calls[2], /Owner input second/);
+  const row = (await f.handlers.get("snapshot")()).onboardings[0];
+  assert.equal(row.readiness.initialization, "input_accepted");
+  assert.match(row.readiness.summary, /尚未确认开始执行/);
+});
+
+test("registration snapshot stops asking for authorization while credentials are being saved", async (t) => {
+  const authorizationShown = Promise.withResolvers();
+  const authorized = Promise.withResolvers();
+  const saving = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const f = await bindingFixture(t, {
+    async registerBot({ onUrl }) {
+      await onUrl("https://open.feishu.cn/example", { expireIn: 60 });
+      authorizationShown.resolve();
+      await authorized.promise;
+      return { appId: "app", ownerId: "owner", appSecret: "secret", brand: "feishu" };
+    },
+  });
+  const set = f.runtime.secrets.set.bind(f.runtime.secrets);
+  f.runtime.secrets.set = async (key, value) => {
+    if (key.startsWith("onboarding-app:")) {
+      saving.resolve();
+      await finish.promise;
+    }
+    return set(key, value);
+  };
+  const { id } = await f.handlers.get("register")(f.input);
+  try {
+    await authorizationShown.promise;
+    const [waiting] = (await f.handlers.get("snapshot")()).onboardings;
+    assert.equal(waiting.status, "authorizing");
+    assert.equal(waiting.url, "https://open.feishu.cn/example");
+    assert.match(waiting.readiness.summary, /等待你在飞书完成授权/);
+    authorized.resolve();
+    await saving.promise;
+    const [row] = (await f.handlers.get("snapshot")()).onboardings;
+    assert.equal(row.status, "creating");
+    assert.equal(row.phase, "credential_checkpoint");
+    assert.equal(row.resourceSummary.credentialStatus, "saving");
+    assert.equal(row.url, undefined);
+    assert.match(row.readiness.summary, /正在保存凭证/);
+  } finally {
+    authorized.resolve();
+    finish.resolve();
+    await waitForRegistrationBinding(f, id);
+  }
+});
+
+test("initial greeting is withheld while the transport reports reconnecting", async (t) => {
+  let greetings = 0;
+  const f = await bindingFixture(t, {
+    connectionFactory: () => ({
+      connect: async () => {},
+      close: async () => {},
+      getHealthSnapshot: () => ({ capability: "available", state: "reconnecting" }),
+      sendText: async () => {
+        greetings++;
+        return { messageId: "intro" };
+      },
+    }),
+  });
+  const project = await f.handlers.get("bind")(f.input);
+  assert.equal(project.connectionStatus, "reconnecting");
+  assert.equal(greetings, 0);
+  assert.equal(f.store.snapshot().messages.some((m) => m.kind === "introduction"), false);
+});
+
+test("sent mobile decision applies only the first of simultaneous choices", async (t) => {
+  let callbacks, sentCard;
+  const updates = [];
+  const f = await bindingFixture(t, {
+    connectionFactory: (descriptor) => {
+      callbacks = descriptor;
+      return {
+        connect: async () => {},
+        close: async () => {},
+        sendText: async () => ({ messageId: "intro" }),
+        sendCard: async ({ card }) => {
+          sentCard = card;
+          return { messageId: "mobile-card" };
+        },
+        updateCard: async (args) => updates.push(args),
+      };
+    },
+  });
+  const project = await f.handlers.get("bind")(f.input);
+  const options = Array.from({ length: 8 }, (_, i) => ({
+    id: `release-${i + 1}`,
+    label: i % 2 === 0
+      ? `第 ${i + 1} 个选项在检查完发布流程、回执和手机窄屏长文字后再继续`
+      : `Option ${i + 1} preserves all of its English text and the corresponding short selector at narrow widths.`,
+  }));
+  await f.runtime.agentAction(project.id, {
+    action: "decide", title: "手机发布选择", context: "选择后继续", options,
+  });
+  const buttons = sentCard.body.elements.filter((e) => e.tag === "button");
+  assert.equal(buttons.length, options.length);
+  const sendChoice = (button, eventId) => callbacks.onCard({
+    actorId: "owner", chatId: "dm", messageId: "mobile-card", eventId,
+    value: button.behaviors[0].value,
+  });
+  const results = await Promise.all([
+    sendChoice(buttons[7], "first"),
+    sendChoice(buttons[7], "first"),
+    sendChoice(buttons[0], "different-click"),
+  ]);
+  assert.deepEqual(results.map((r) => r.status), ["applied", "duplicate", "duplicate"]);
+  const state = f.store.snapshot();
+  assert.equal(state.decisions[0].choice, options[7].id);
+  assert.equal(state.deliveries.filter((d) => d.kind === "decision").length, 1);
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].card.body.elements.some((e) => e.tag === "button"), false);
+});
 
 test("Codex binding remains the default for actual Codex owners and cannot rebind to Claude", async (t) => {
   const f = await bindingFixture(t);

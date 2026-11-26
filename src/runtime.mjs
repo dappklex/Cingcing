@@ -138,6 +138,14 @@ const incomingAuthorized = (p, event) =>
   (event.chatType !== "group" ||
     (p.allowedChatIds.includes(event.chatId) && event.mentionedBot));
 const decisionChatType = (d) => d.chatType ?? (d.chatId ? "group" : "p2p");
+const sessionCommands = new Set([
+  "/sessions",
+  "/agents",
+  "/owner",
+  "/clear",
+  "/new",
+]);
+const initializationIngress = Symbol("current initialization ingress");
 
 const scheduledReport = (delivery) =>
   delivery.kind === "followup" && Number.isFinite(delivery.reportDueAt);
@@ -288,6 +296,7 @@ async function waitForSignal(promise, signal) {
 
 export class Runtime {
   #ingressObservations = new WeakMap();
+  #initializingInboxes = new Map();
   constructor({
     store,
     secrets,
@@ -812,6 +821,18 @@ export class Runtime {
                 () => this.#ingressObservations.get(connection) === observation,
               )
             : undefined;
+          const assertInitializationIngress =
+            eligible && this.#initializingInboxes.has(id)
+              ? () => {
+                  signal?.throwIfAborted();
+                  check?.();
+                  if (
+                    !current() ||
+                    this.#ingressObservations.get(connection) !== observation
+                  )
+                    throw attemptUnavailable();
+                }
+              : undefined;
           const faultEpoch = observation.faultEpoch;
           const after = async (result) => {
             if (
@@ -857,6 +878,7 @@ export class Runtime {
                   callbackCheck,
                 ),
               source,
+              assertInitializationIngress,
             );
           }
           return (async () => {
@@ -864,6 +886,7 @@ export class Runtime {
             try {
               result = await this.incoming(id, e, {
                 [managedRuntimeSource]: source,
+                [initializationIngress]: assertInitializationIngress,
               });
             } catch {
               return handlerFailed("message", "接收消息处理失败，请检查记录。");
@@ -1071,6 +1094,7 @@ export class Runtime {
         const connected = readyState === "connected";
         if (
           repair ||
+          !connected ||
           item.status !== "active" ||
           item.introductionEstablished ||
           s.messages.some(
@@ -1096,7 +1120,7 @@ export class Runtime {
           kind: "introduction",
           purpose: "introduction",
           urgency: "normal",
-          text: `我是 ${item.name} 的项目负责人，已接入飞书；正在整理现状和下一步。`,
+          text: `${item.name} 的机器人已连接飞书。负责人初始化尚待确认；你可以先发送消息。`,
           status: "queued",
           createdAt: this.clock(),
         });
@@ -1269,6 +1293,8 @@ export class Runtime {
     } finally {
       if (intent) intent.publishing = null;
     }
+    const inbox = { pending: new Set(), orderedBySerial: false, admitted: false };
+    this.#initializingInboxes.set(p.id, inbox);
     try {
       check();
       await this.writeConnection(p);
@@ -1281,6 +1307,12 @@ export class Runtime {
         ...initialization,
         projectId: signal || sourceProjectId ? p.id : undefined,
       });
+      check();
+      this.#initializingInboxes.delete(p.id);
+      await Promise.allSettled(inbox.pending);
+      check();
+      if (inbox.admitted)
+        await this.flushNow({ ...initialization, projectId: p.id });
       check();
     } catch (error) {
       // A failed current connect may already have retired its token, but only
@@ -1340,6 +1372,8 @@ export class Runtime {
         failureCurrent ? { guard: failureCurrent } : {},
       );
       if (failureCurrent && !failureCurrent()) throw error;
+    } finally {
+      this.#initializingInboxes.delete(p.id);
     }
     return this.project(p.id);
   }
@@ -1454,7 +1488,7 @@ export class Runtime {
     )
       throw new Error("文档原始群未启用，不能恢复交付。");
   }
-  context(p) {
+  context(p, { initializing = false } = {}) {
     const root = this.project(p.id);
     const reset = root.resetTargets?.[p.targetId ?? "owner"];
     const resetAt =
@@ -1465,6 +1499,7 @@ export class Runtime {
       .messages.filter(
         (m) =>
           m.projectId === p.id &&
+          (!initializing || !m.duringInitialization) &&
           (m.target?.id ?? "owner") === (p.targetId ?? "owner") &&
           (!m.target || this.sameTarget(m.target, p)) &&
           m.createdAt > resetAt,
@@ -1526,7 +1561,7 @@ export class Runtime {
         id: randomUUID(),
         projectId: id,
         text:
-          this.context(p) +
+          this.context(p, { initializing: true }) +
           "\n你已成为项目负责人。请立即简要汇报项目现状和下一步，再按项目策略与用户沟通。",
         status: "queued",
         kind: "bootstrap",
@@ -1590,7 +1625,7 @@ export class Runtime {
   }
   async sessionInput(id, event, text, { check } = {}) {
     check?.();
-    if (!["/sessions", "/agents", "/owner", "/clear", "/new"].includes(text))
+    if (!sessionCommands.has(text))
       return false;
     return this.serial(async () => {
       check?.();
@@ -2143,10 +2178,11 @@ export class Runtime {
       if (event.messageType && event.messageType !== "text")
         return await this.incomingMedia(id, event, key, { check });
       const text = nonempty(event.text, "消息", 50000);
-      if (await this.sessionInput(id, event, text.trim(), { check }))
-        return { status: "received" };
-      const accepted = await this.serial(async () => {
-        check?.();
+      const command = text.trim();
+      const inbox = this.#initializingInboxes.get(id);
+      if (inbox && sessionCommands.has(command)) inbox.orderedBySerial = true;
+      const admit = async (guard, duringInitialization = false) => {
+        guard();
         const current = this.project(id);
         if (!incomingAuthorized(current, event)) return false;
         const target = this.selectedTarget(current, event.chatId);
@@ -2154,8 +2190,13 @@ export class Runtime {
         const sessionAnchor = this.sessionProof(
           this.targetProject(current, target),
         );
-        return this.#changeWhileCurrent(check, (s) => {
-          if (s.events.some((e) => e.id === key)) return false;
+        return this.#changeWhileCurrent(guard, (s) => {
+          const project = s.projects.find((p) => p.id === id);
+          if (
+            !incomingAuthorized(project, event) ||
+            s.events.some((e) => e.id === key)
+          )
+            return false;
           s.events.push({ id: key, projectId: id, createdAt: this.clock() });
           s.messages.push({
             id: randomUUID(),
@@ -2163,12 +2204,12 @@ export class Runtime {
             direction: "inbound",
             kind: "message",
             target: pinned,
+            ...(duringInitialization && { duringInitialization }),
             text,
             source: clean(event),
             status: "received",
             createdAt: this.clock(),
           });
-          const project = s.projects.find((p) => p.id === id);
           project.lastUserAt = this.clock();
           const delivery = {
             id: randomUUID(),
@@ -2177,6 +2218,7 @@ export class Runtime {
             status: "queued",
             kind: "message",
             target: pinned,
+            ...(duringInitialization && { duringInitialization }),
             ...(sessionAnchor ? { sessionAnchor: clean(sessionAnchor) } : {}),
             text:
               this.context(this.targetProject(project, target)) +
@@ -2208,7 +2250,33 @@ export class Runtime {
           s.deliveries.push(delivery);
           return true;
         });
-      });
+      };
+      const assertIngress = options[initializationIngress];
+      if (
+        inbox &&
+        !inbox.orderedBySerial &&
+        assertIngress &&
+        event.chatType === "p2p" &&
+        isCanonicalFeishuInbound(event)
+      ) {
+        // Accept early owner text durably while bind holds the execution lane.
+        // Commands and all subsequent inputs keep their usual serialized order.
+        const pending = admit(() => {
+          check();
+          assertIngress();
+        }, true);
+        inbox.pending.add(pending);
+        try {
+          const accepted = await pending;
+          inbox.admitted ||= accepted;
+          return { status: accepted ? "received" : "duplicate" };
+        } finally {
+          inbox.pending.delete(pending);
+        }
+      }
+      if (await this.sessionInput(id, event, command, { check }))
+        return { status: "received" };
+      const accepted = await this.serial(() => admit(check));
       if (accepted) await this.flush({ check });
       return { status: accepted ? "received" : "duplicate" };
     } finally {
@@ -4052,12 +4120,28 @@ export class Runtime {
   async flushNow({ signal, projectId, check } = {}) {
     if (this.closed || signal?.aborted) return;
     check?.();
-    for (const delivery of this.store
+    const queuedDeliveries = this.store
       .snapshot()
       .deliveries.filter(
         (d) =>
           d.status === "queued" && (!projectId || d.projectId === projectId),
-      )) {
+      );
+    const earlyProjects = new Set(
+      queuedDeliveries
+        .filter((d) => d.duringInitialization === true)
+        .map((d) => d.projectId),
+    );
+    // A crash can leave an early message ahead of its bootstrap in the Store.
+    // Finish the queued bootstrap attempt before draining that project's inbox.
+    const prioritized = (d) =>
+      d.kind === "bootstrap" && earlyProjects.has(d.projectId);
+    const deliveries =
+      earlyProjects.size === 0
+        ? queuedDeliveries
+        : queuedDeliveries
+            .filter(prioritized)
+            .concat(queuedDeliveries.filter((d) => !prioritized(d)));
+    for (const delivery of deliveries) {
       if (this.closed || signal?.aborted) return;
       check?.();
       const p = this.project(delivery.projectId);
@@ -5399,6 +5483,7 @@ function observeRuntimeIncoming(
   after,
   failed,
   source,
+  assertInitializationIngress,
 ) {
   let yes, no;
   const result = new RuntimePromise((a, b) => {
@@ -5435,7 +5520,11 @@ function observeRuntimeIncoming(
     original = runtimeApply(method, runtime, [
       id,
       event,
-      { check, [managedRuntimeSource]: source },
+      {
+        check,
+        [managedRuntimeSource]: source,
+        [initializationIngress]: assertInitializationIngress,
+      },
     ]);
   } catch (e) {
     retain(e);
