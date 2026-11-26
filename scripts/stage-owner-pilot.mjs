@@ -8,6 +8,7 @@ import { verifyRestrictedArtifact } from "./release/verify-restricted-artifact.m
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
+  appendFileSync,
   constants,
   copyFileSync,
   cpSync,
@@ -35,7 +36,8 @@ import {
   retiredPluginRoot,
   exited,
   assertHost,
-  assertPilotConnections,
+  assertReleaseConnections,
+  connectedProjects,
   assertAtomicPortOwner,
   assertAtomicHandoff,
   assertRetired,
@@ -84,6 +86,20 @@ const jsonFile = (path, value) =>
     flag: "wx",
     mode: 0o600,
   });
+// A peer may recover between prepare and verify, then disconnect while the
+// old writer drains. Retain each successful pre-stop observation in the stage.
+function verifiedConnections(site) {
+  const file = join(site.stage, "prestop-connections.jsonl");
+  if (absent(file)) return [];
+  const ids = new Set();
+  for (const line of readFileSync(file, "utf8").trimEnd().split("\n")) {
+    const observed = JSON.parse(line);
+    need(Array.isArray(observed) && observed.every(id => site.activeProjects.includes(id)),
+      "Invalid pre-stop connection observation");
+    for (const id of observed) ids.add(id);
+  }
+  return [...ids];
+}
 function manifest(folder) {
   const names = execFileSync(
     "/usr/bin/find",
@@ -331,6 +347,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7"].incl
   );
   const site = {
     initialSchema,
+    ...(atomicRelease === "r7" && {connectedAtPrepare:connectedProjects(state)}),
     activeProjects: state.projects.filter(p => p.status === "active").map(p => p.id),
     restrictedExecutable: launch.executableIdentity,
     stage,
@@ -542,7 +559,13 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7"].incl
     assert.deepEqual(spec.restrictedExecutable, launch.executableIdentity, "Release executable pin differs");
     verifyRestrictedArtifact();
     if (spec.atomicPredecessor) assertAtomicPilotStopped(spec, state);
-    if (spec.activeProjects) assertPilotConnections(state, spec.activeProjects);
+    if (spec.atomicPredecessor?.release === "r7") {
+      const verified = verifiedConnections(spec);
+      assertReleaseConnections(state, spec, verified);
+      const online = connectedProjects(state);
+      if (online.some(id => !verified.includes(id)))
+        appendFileSync(join(stage, "prestop-connections.jsonl"), JSON.stringify(online) + "\n", {mode:0o600});
+    } else if (spec.activeProjects) assertReleaseConnections(state, spec);
     console.log(
       "Read-only pre-stop checks passed; a current operator decision is still required",
     );
@@ -602,6 +625,9 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7"].incl
         runtimeId: spec.runtimeId,
         oldWorker: spec.oldWorker,
         oldContext: spec.oldContext,
+        ...(spec.atomicPredecessor?.release === "r7" && {
+          connectedBeforeStop:[...new Set([...verifiedConnections(spec), ...connectedProjects(state)])],
+        }),
         stableAdministratorInputs: true,
         independentConfigServer: "absent",
         files,
@@ -686,6 +712,12 @@ if (action === "record-candidate") {
     receipt.startup === "complete",
     "Writer recorded. Wait for complete recovery before starting a trial",
   );
+  if (spec.atomicPredecessor?.release === "r7") {
+    const current = JSON.parse(readFileSync(join(spec.stateDir,"state.json")));
+    const seal = JSON.parse(readFileSync(join(spec.backup,"handoff.json")));
+    need(Array.isArray(seal.connectedBeforeStop), "Missing sealed connection observation");
+    assertReleaseConnections(current, spec, seal.connectedBeforeStop);
+  }
 }
 if (action === "seal-rollback") {
   need(!flags.length, "Unexpected flags");
@@ -924,4 +956,6 @@ if (action === "reconcile") {
         .length,
     }),
   );
+  if (spec.atomicPredecessor?.release === "r7")
+    assertReleaseConnections(current, spec, [...verifiedConnections(spec), ...connectedProjects(before), ...connectedProjects(post)]);
 }

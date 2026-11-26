@@ -15,7 +15,7 @@ import {
   writerExclusion,
   assertHost,
   assertAtomicHandoff,
-  assertPilotConnections,
+  assertReleaseConnections,
   assertPredecessorsExited,
   assertRetired,
   identity,
@@ -89,6 +89,8 @@ export default async function activate(host) {
         "Stopped-state originals do not match the release backup",
       );
     }
+    if (site.atomicPredecessor?.release === "r7")
+      need(Array.isArray(seal.connectedBeforeStop), "Missing sealed connection observation");
     const resolver = createOwnerDomainResolver({
       verifyPlatformEvidence: (e) => {
         current();
@@ -147,7 +149,7 @@ export default async function activate(host) {
         "Recorded Context worker changed",
       );
       if (site.activeProjects) {
-        assertPilotConnections(JSON.parse(readFileSync(join(site.stateDir, "state.json"))), site.activeProjects);
+        assertReleaseConnections(JSON.parse(readFileSync(join(site.stateDir, "state.json"))), site, seal.connectedBeforeStop);
       }
     }
     const publishedHost = Object.freeze({

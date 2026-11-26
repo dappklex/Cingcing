@@ -306,14 +306,33 @@ export function assertSettledJournal(dir) {
   );
 }
 
+export function connectedProjects(state) {
+  return state.projects.filter(p => p.status === "active" && p.connectionStatus === "connected").map(p => p.id);
+}
+
+export function assertReleaseConnections(state, site, connectedBeforeStop = []) {
+  if (site.atomicPredecessor?.release !== "r7") return assertPilotConnections(state, site.activeProjects);
+  need(Array.isArray(site.connectedAtPrepare) && site.activeProjects?.includes(site.projectId),
+    "Missing R7 connection baseline");
+  checkProjectRecovery(state, site.activeProjects,
+    [site.projectId, ...site.connectedAtPrepare, ...connectedBeforeStop]);
+}
+
 export function assertPilotConnections(state, projectIds) {
+  checkProjectRecovery(state, projectIds, projectIds);
+}
+
+function checkProjectRecovery(state, projectIds, requiredIds) {
   const active = state.projects.filter((p) => p.status === "active");
   const enabled = new Set(projectIds);
   need(
     enabled.size > 0 && enabled.size === projectIds.length &&
       active.length === enabled.size &&
-      active.every((p) => enabled.delete(p.id) && p.connectionStatus === "connected") &&
+      active.every((p) => enabled.delete(p.id)) &&
       state.worker?.lifecycle === "running" && state.worker?.startup === "complete",
-    "Pilot start blocked: the original projects have not all recovered",
+    "Pilot start blocked: the original project roster or worker has not recovered",
   );
+  const connected = new Set(connectedProjects(state));
+  const missing = [...new Set(requiredIds)].filter(id => !connected.has(id));
+  need(!missing.length, "Pilot start blocked: required connections have not all recovered: " + missing.join(", "));
 }
