@@ -1,0 +1,17 @@
+#!/usr/bin/python3
+import os, sys, json, pathlib, subprocess
+
+r = pathlib.Path(__file__).resolve().parent
+os.chdir(r)
+c = [str(r / "private-host"), "/Applications/Orca.app/Contents/Resources/bin/orca"]
+s = json.loads(subprocess.check_output(c + ["status", "--json"]))["result"]
+old = json.loads((r / "logs/status.json").read_text())["result"]
+assert (
+    s["runtime"]["runtimeId"] == old["runtime"]["runtimeId"]
+    and s["app"]["pid"] == old["app"]["pid"]
+    and str(r / "user-data")
+    in subprocess.check_output(
+        ["ps", "-p", str(s["app"]["pid"]), "-o", "command="], text=True
+    )
+)
+os.execv(c[0], c + sys.argv[1:])

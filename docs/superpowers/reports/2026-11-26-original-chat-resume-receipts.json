@@ -1,0 +1,162 @@
+{
+  "version": "1.4.267",
+  "runtimeId": "bc014311-3be0-47d5-ad8d-3d3c46401714",
+  "chat": "1b8c05b1-379b-4b36-ac4a-f8115958d1d6",
+  "thread": "d3cb3cb8-9f55-456f-9a62-359085023dc4",
+  "providerLogSha256": "124e0f706fe8e840b3481fdb4e69517017cf1f54c4164990ed1eb5f328e0c96d",
+  "providerEvents": [
+    {
+      "pid": 79112,
+      "ppid": 79110,
+      "ts": 1795685790.2372322,
+      "event": "bound",
+      "via": "thread/start",
+      "thread": "d3cb3cb8-9f55-456f-9a62-359085023dc4"
+    },
+    {
+      "pid": 79112,
+      "ppid": 79110,
+      "ts": 1795685790.294498,
+      "method": "turn/start",
+      "threadId": "d3cb3cb8-9f55-456f-9a62-359085023dc4"
+    },
+    {
+      "pid": 79112,
+      "ppid": 79110,
+      "ts": 1795685790.295409,
+      "event": "completed",
+      "thread": "d3cb3cb8-9f55-456f-9a62-359085023dc4",
+      "count": 1,
+      "input": "Record an initial inventory of three bolts."
+    },
+    {
+      "pid": 80532,
+      "ppid": 80531,
+      "ts": 1795686018.022182,
+      "method": "thread/resume",
+      "threadId": "d3cb3cb8-9f55-456f-9a62-359085023dc4"
+    },
+    {
+      "pid": 80532,
+      "ppid": 80531,
+      "ts": 1795686018.022263,
+      "event": "bound",
+      "via": "thread/resume",
+      "thread": "d3cb3cb8-9f55-456f-9a62-359085023dc4"
+    },
+    {
+      "pid": 80532,
+      "ppid": 80531,
+      "ts": 1795686018.055825,
+      "method": "turn/start",
+      "threadId": "d3cb3cb8-9f55-456f-9a62-359085023dc4"
+    },
+    {
+      "pid": 80532,
+      "ppid": 80531,
+      "ts": 1795686018.056479,
+      "event": "completed",
+      "thread": "d3cb3cb8-9f55-456f-9a62-359085023dc4",
+      "count": 2,
+      "input": "Add two bolts to the initial inventory and report the total."
+    },
+    {
+      "pid": 80755,
+      "ppid": 80754,
+      "ts": 1795686047.470957,
+      "method": "thread/resume",
+      "threadId": "d3cb3cb8-9f55-456f-9a62-359085023dc4"
+    },
+    {
+      "pid": 80755,
+      "ppid": 80754,
+      "ts": 1795686047.471394,
+      "method": "thread/unarchive",
+      "threadId": "d3cb3cb8-9f55-456f-9a62-359085023dc4"
+    },
+    {
+      "pid": 80755,
+      "ppid": 80754,
+      "ts": 1795686047.4719129,
+      "method": "thread/resume",
+      "threadId": "d3cb3cb8-9f55-456f-9a62-359085023dc4"
+    },
+    {
+      "pid": 80755,
+      "ppid": 80754,
+      "ts": 1795686047.4720929,
+      "event": "bound",
+      "via": "thread/resume",
+      "thread": "d3cb3cb8-9f55-456f-9a62-359085023dc4"
+    },
+    {
+      "pid": 80755,
+      "ppid": 80754,
+      "ts": 1795686047.507811,
+      "method": "turn/start",
+      "threadId": "d3cb3cb8-9f55-456f-9a62-359085023dc4"
+    },
+    {
+      "pid": 80755,
+      "ppid": 80754,
+      "ts": 1795686047.509409,
+      "event": "completed",
+      "thread": "d3cb3cb8-9f55-456f-9a62-359085023dc4",
+      "count": 3,
+      "input": "For the archived inventory check, confirm the latest total from our recorded deliveries."
+    },
+    {
+      "pid": 80956,
+      "ppid": 80955,
+      "ts": 1795686054.513029,
+      "method": "thread/resume",
+      "threadId": "d3cb3cb8-9f55-456f-9a62-359085023dc4"
+    }
+  ],
+  "exits": {
+    "normal": {
+      "exit": [
+        79110,
+        79112
+      ],
+      "thread": "d3cb3cb8-9f55-456f-9a62-359085023dc4",
+      "at": 1795685840.784744
+    },
+    "archived": {
+      "exit": [
+        80531,
+        80532
+      ],
+      "thread": "d3cb3cb8-9f55-456f-9a62-359085023dc4",
+      "at": 1795686043.592864
+    },
+    "missing": {
+      "exit": [
+        80754,
+        80755
+      ],
+      "thread": "d3cb3cb8-9f55-456f-9a62-359085023dc4",
+      "at": 1795686050.647454
+    }
+  },
+  "missingError": {
+    "kind": "error",
+    "text": "Codex couldn't find this chat's saved conversation. Start a new chat to continue."
+  },
+  "cleanup": {
+    "hostPid": 78472,
+    "hostExited": true,
+    "providerAndSupervisorPids": [
+      79110,
+      79112,
+      80531,
+      80532,
+      80754,
+      80755,
+      80955,
+      80956
+    ],
+    "testPidsStillPresent": [],
+    "matchedRootProcesses": []
+  }
+}
