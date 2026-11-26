@@ -62,6 +62,23 @@ const node = (tag, cls, text) => {
   if (text !== undefined) e.textContent = text;
   return e;
 };
+function showOwnerLogin(result, input) {
+  const line = node("span");
+  result.append(line);
+  const viewedAt = performance.now();
+  const tick = () => {
+    if (!line.isConnected) return;
+    const left = Math.min(input.expiresAt - Date.now(), input.expiresInMs - (performance.now() - viewedAt));
+    if (!Number.isFinite(left) || left <= 0 || !line.closest("dialog")?.open) {
+      line.textContent = "本次登录的授权时限已到或无法确认。请刷新并核对原试运行账本。";
+      return;
+    }
+    const seconds = Math.ceil(left / 1000);
+    line.textContent = `原授权剩余 ${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒。请在 ${input.verificationUrl} 输入设备码 ${input.userCode} 完成官方认证。`;
+    setTimeout(tick, Math.min(1000, left));
+  };
+  tick();
+}
 const button = (text, fn, cls = "") => {
   const b = node("button", cls, text);
   b.type = "button";
@@ -524,12 +541,13 @@ async function detail(id) {
         ? `请将下方前缀粘贴到项目私聊，换行写入第 ${input.round} 轮正文。`
         : input.state === "starting" ? "负责人启动核验仍在进行，请稍后查看本轮输入。"
         : input.state === "owner_unavailable" ? "原负责人终端未连接或不可写，可结束试运行。"
-        : input.state === "login" ? `请在 ${input.verificationUrl} 输入设备码 ${input.userCode} 完成官方认证。`
+        : input.state === "login" ? ""
         : input.state === "awaiting_receipt" ? "正在等待本轮飞书回执，可核对试运行账本。"
         : input.state === "delivered" ? "两轮飞书回执均已确认。"
         : "当前没有可选入输入的试运行会话。";
+      if (input.state === "login") showOwnerLogin(result,input);
       if (input.ordinaryReplyTarget === "original-owner")
-        result.textContent += " 普通飞书消息仍交给原负责人。原终端不可写时，其回复会受阻。";
+        result.append(" 普通飞书消息仍交给原负责人。原终端不可写时，其回复会受阻。");
     }), prefix, copy, stop);
   }
   const form = node("form");

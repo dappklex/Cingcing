@@ -545,7 +545,7 @@ test("parent completion permit rechecks auth cutoff after its own Owner callback
   }
 });
 
-async function restrictedFork(t, planType, dropReply, preloginProbe = false) {
+async function restrictedFork(t, planType, dropReply, preloginProbe = false, challengeCallback) {
   const { stat, mkdtemp, rm, readFile } = await import("node:fs/promises");
   const { createHash } = await import("node:crypto");
   const { tmpdir } = await import("node:os");
@@ -585,7 +585,11 @@ async function restrictedFork(t, planType, dropReply, preloginProbe = false) {
   const f = await fixture(t, "worker-restricted", {
     profiles,
     workerPreload: preload.href,
-    onChallenge() { writeFileSync(trace + ".verified", "synthetic"); },
+    onChallenge() {
+      const verified = () => writeFileSync(trace + ".verified", "synthetic");
+      if (challengeCallback) return challengeCallback(verified);
+      verified();
+    },
     accountSelection: {
       accountPredicate: {
         userIdSha256: createHash("sha256")
@@ -604,6 +608,7 @@ async function restrictedFork(t, planType, dropReply, preloginProbe = false) {
   });
   return {
     ...f,
+    expireFixtureGrant: () => writeFileSync(trace + ".fire-timers", ""),
     async rpcTrace() {
       return (await readFile(trace, "utf8")).trim().split("\n").map(JSON.parse);
     },
@@ -851,3 +856,159 @@ for (const fault of [
     },
   );
 }
+
+for (const [mode, code, readAccount] of [
+  ["native-poll-timeout", "auth_native_poll_timeout", false],
+  ["native-poll-http", "auth_native_poll_http_failure", false],
+  ["native-poll-rejected", "auth_native_poll_http_rejected", false],
+  ["native-other", "auth_native_completion_failed", false],
+  ["account/read", "auth_account_read_rpc_failed", true],
+  ["account-read-rejected", "auth_account_read_rpc_rejected", true],
+  ["account-read-deadline", "auth_account_read_deadline", true],
+  ["wrong-workspace", "auth_workspace_witness_mismatch", true],
+  ["missing-route", "auth_account_metadata_unavailable", true],
+  ["mismatch", "auth_account_witness_mismatch", true],
+  ["past-five", "auth_account_read_rpc_failed", true],
+  ["grant-deadline", "auth_grant_deadline", false],
+]) {
+  test(
+    "charged fork retains redacted authentication cause: " + mode,
+    async (t) => {
+      const { DatabaseSync } = await import("node:sqlite");
+      const f = await restrictedFork(
+        t,
+        mode === "mismatch" ? "plus" : "pro",
+        mode,
+      );
+      if (!f) return;
+      await f.declare();
+      const e = await f.enroll();
+      const d = await f.dispatch(
+        e.enrollmentId,
+        "auth-diagnostic",
+        "synthetic input",
+      );
+      const result = await terminal(f, d.dispatchId);
+      assert.deepEqual(result, { state: "blocked", code });
+      const rpc = await f.rpcTrace();
+      assert.equal(
+        rpc.filter((x) => x.method === "account/login/start").length,
+        1,
+      );
+      assert.equal(
+        rpc.some((x) => x.method === "account/read"),
+        readAccount,
+      );
+      assert.equal(
+        rpc.some((x) => x.method === "turn/start"),
+        false,
+      );
+      const db = new DatabaseSync(join(f.base, "source.sqlite"), {
+        readOnly: true,
+      });
+      try {
+        assert.equal(
+          db
+            .prepare("SELECT code FROM managed_dispatches WHERE id=?")
+            .get(d.dispatchId).code,
+          code,
+        );
+        assert.equal(
+          db.prepare("SELECT count(*) n FROM managed_restricted_logins").get()
+            .n,
+          1,
+        );
+        assert.equal(
+          db.prepare("SELECT count(*) n FROM managed_turns").get().n,
+          0,
+        );
+      } finally {
+        db.close();
+      }
+    },
+  );
+}
+
+test("original parent auth-source revoke remains distinct from a native login rejection", async (t) => {
+  const f = await restrictedFork(t, "pro", undefined, false, () => {});
+  if (!f) return;
+  await f.declare();
+  const e = await f.enroll();
+  const d = await f.dispatch(e.enrollmentId, "parent-revoked", "synthetic");
+  const until = performance.now() + 5000;
+  while (f.challenges.length === 0) {
+    if (performance.now() > until) throw Error("missing synthetic challenge");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  processModule.claimContextInteractiveAuthService(f.service).revoke(f.source);
+  assert.deepEqual(await terminal(f, d.dispatchId), {
+    state: "blocked",
+    code: "auth_parent_source_revoked",
+  });
+  const rpc = await f.rpcTrace();
+  assert.equal(rpc.filter((r) => r.method === "account/login/start").length, 1);
+  assert.equal(
+    rpc.some((r) => r.method === "account/read" || r.method === "turn/start"),
+    false,
+  );
+});
+
+test("original executor grant timer retains a charged opening deadline", async (t) => {
+  const f = await restrictedFork(t, "pro", "grant-timers", false, () => {});
+  if (!f) return;
+  await f.declare();
+  const e = await f.enroll(),
+    d = await f.dispatch(e.enrollmentId, "grant-timer", "synthetic");
+  const until = performance.now() + 5000;
+  while (!f.challenges.length && performance.now() < until)
+    await new Promise((r) => setTimeout(r, 10));
+  assert.equal(f.challenges.length, 1);
+  f.expireFixtureGrant();
+  assert.deepEqual(await terminal(f, d.dispatchId), {
+    state: "blocked",
+    code: "auth_grant_deadline",
+  });
+  assert.equal(
+    (await f.rpcTrace()).some((x) => x.method === "turn/start"),
+    false,
+  );
+});
+
+test("a verified account still waiting on the original parent receipt cannot outlive the grant", async (t) => {
+  let release;
+  const hold = new Promise((resolve) => {
+    release = resolve;
+  });
+  const f = await restrictedFork(
+    t,
+    "pro",
+    "parent-cutoff",
+    false,
+    (verified) => {
+      verified();
+      return hold;
+    },
+  );
+  if (!f) return;
+  try {
+    await f.declare();
+    const e = await f.enroll(),
+      d = await f.dispatch(
+        e.enrollmentId,
+        "held-original-receipt",
+        "synthetic",
+      );
+    assert.deepEqual(await terminal(f, d.dispatchId), {
+      state: "blocked",
+      code: "auth_parent_receipt_at_grant_deadline",
+    });
+    const rpc = await f.rpcTrace();
+    assert.equal(rpc.filter((r) => r.method === "account/read").length, 1);
+    assert.equal(
+      rpc.some((r) => r.method === "thread/start"),
+      false,
+    );
+  } finally {
+    release();
+  }
+});

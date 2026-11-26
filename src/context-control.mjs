@@ -16,7 +16,7 @@ import { createWorkerCodexInteractiveSession } from "./codex-interactive-auth.mj
 import { ownerPilotChannelId, ownerSuccessorChannelId } from "./managed-owner-pilot-contract.mjs";
 import { pilotShape } from "./managed-pilot-profile.mjs";
 import { CODEX_RESTRICTED_170_LAUNCH } from "./codex-restricted-app-server-profile.mjs";
-import { assertManagedInteractiveAccountSelection } from "./managed-interactive-auth-source.mjs";
+import { assertManagedInteractiveAccountSelection, managedInteractiveAuthDeadline } from "./managed-interactive-auth-source.mjs";
 import {
   interactiveAuthFrame,
   INTERACTIVE_AUTH_CHANNEL,
@@ -142,7 +142,7 @@ export function createContextControl({
             processRegistry: options.processRegistry,
             contextMcp: Object.freeze({ ...options.contextMcp }),
             grantDeadline: options.grantDeadline,
-            authDeadline: options.grantDeadline - 600000,
+            authDeadline: managedInteractiveAuthDeadline(a.auth.profile, options.grantDeadline),
             clock: Object.freeze({
               now: options.clock,
               setTimeout,
@@ -168,6 +168,7 @@ export function createContextControl({
               throw controlError("policy_unavailable");
           };
           r.cancel = () => stopAuthRun(r);
+          r.parentFailure = () => r.parentStopReason;
           r.postRevoke = () =>
             interactivePost(
               {
@@ -253,6 +254,7 @@ export function createContextControl({
                 "onChallenge",
                 "checkAccount",
                 "beforeThread",
+                "parentFailure",
                 "bindSession",
                 "retain",
               ].map((k) => [k, r[k]]),
@@ -572,6 +574,7 @@ export function createContextControl({
       if (!a.auth || a.auth.declaration.sourceId !== frame.sourceId)
         throw controlError("policy_unavailable");
       if (frame.action === "revoke") {
+        if (a.auth.run) a.auth.run.parentStopReason ??= "auth_parent_source_revoked";
         fenceAuth(a);
         return;
       }
@@ -589,7 +592,10 @@ export function createContextControl({
         try {
           authCurrent(a);
           r.assertCurrent();
-          if (frame.outcome !== "completed") throw 0;
+          if (frame.outcome !== "completed") {
+            r.parentStopReason ??= "auth_parent_receipt_refused";
+            throw 0;
+          }
           w.decision.resolve();
         } catch {
           w.decision.reject(controlError("policy_unavailable"));

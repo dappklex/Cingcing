@@ -11,6 +11,7 @@ import {
 } from "./managed-outbound-protocol.mjs";
 
 import { claimContextInteractiveProvider } from "./context-control.mjs";
+import { chargedCodexOpenFailure } from "./codex-interactive-auth.mjs";
 import { assertCodexWireContract } from "./codex-wire-contract.mjs";
 const pilotControllers = new WeakMap();
 const outboundControllers = new WeakMap();
@@ -538,12 +539,13 @@ export function createManagedConversationExecutor(options) {
       throw error("controller_callback_failed", "outcome_unknown");
     }
   };
+  const expireLease = s => {
+    if (s.chargedLogin && !s.handle) s.openingDeadlineReached = true;
+    void stop({ enrollmentId: s.enrollmentId, reason: "revoked" }).catch(() => {});
+  };
   const checkLease = (s) => {
     if (s.expires <= clock()) {
-      // Stop starts its durable/local fences synchronously before this throws.
-      void stop({ enrollmentId: s.enrollmentId, reason: "revoked" }).catch(
-        () => {},
-      );
+      expireLease(s);
       throw error("session_conflict");
     }
     if (s.fenced || s.blocked) throw error("session_conflict");
@@ -617,12 +619,7 @@ export function createManagedConversationExecutor(options) {
           { ttlMs: 900000 },
         );
         s.timer = setTimeout(
-          () => {
-            void stop({
-              enrollmentId: e.enrollmentId,
-              reason: "revoked",
-            }).catch(() => {});
-          },
+          () => expireLease(s),
           Math.max(0, s.expires - clock()),
         );
         s.timer.unref?.();
@@ -632,6 +629,7 @@ export function createManagedConversationExecutor(options) {
             reserveLogin: () => {
               checkLease(s);
               admin.reserveRestrictedLogin({ enrollmentId: e.enrollmentId, launchId });
+              s.chargedLogin = true;
             },
             grantDeadline: s.expires,
             clock,
@@ -781,12 +779,11 @@ export function createManagedConversationExecutor(options) {
       ]);
       if (!s.fenced && !ctx.terminal) uncertain(s);
     } catch (e) {
-      const code = safe(
-        e,
-        e?.code === "AUTH_THREAD_CONFLICT" ? "session_conflict" :
-          s?.handle ? "provider_unavailable" : "store_unavailable",
-        ctx?.permitted ? "outcome_unknown" : "not_submitted",
-      ).code;
+      const fallback = e?.code === "AUTH_THREAD_CONFLICT" ? "session_conflict" :
+        s?.handle ? "provider_unavailable" : "store_unavailable";
+      const code = chargedCodexOpenFailure(e) ?? (s?.openingDeadlineReached
+        ? "auth_grant_deadline"
+        : safe(e, fallback, ctx?.permitted ? "outcome_unknown" : "not_submitted").code);
       try {
         admin.blockDispatch({ dispatchId, code });
       } catch {}

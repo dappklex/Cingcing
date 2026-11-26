@@ -40,6 +40,9 @@ const NativePromise = Promise,
 const species = Object.freeze({ [Symbol.species]: NativePromise });
 const entries = new WeakMap();
 const reserved170 = new WeakSet();
+const chargedOpenFailures = new WeakMap();
+// Only an error issued by the original charged interactive open has this diagnostic.
+export const chargedCodexOpenFailure = (error) => chargedOpenFailures.get(error);
 const SOURCE = "086ccc833bc9cf01024ad2dd6af7dbd421b6bf9a";
 // Executable artifact bound ONLY: pinned 0.167 Darwin arm64 is 270815376
 // bytes. Independent of image/arena/input/wire budgets; hashing remains 64KiB.
@@ -441,6 +444,7 @@ function createInteractiveEngine({
     complete = deferred(),
     closedReceipt = deferred(),
     timers = new Set();
+  let charged = false, diagnostic, accountVerified = false, waitingForParent = false;
   let opened = false,
     fenced = false,
     claimed = false,
@@ -549,6 +553,12 @@ function createInteractiveEngine({
     if (!fenced) {
       fenced = true;
       code = reason;
+      if (charged && reason === "AUTH_EXPIRED")
+        diagnostic ??= waitingForParent ? "auth_parent_receipt_deadline" : "auth_local_open_deadline";
+      if (charged && reason === "GRANT_EXPIRED")
+        diagnostic ??= waitingForParent ? "auth_parent_receipt_at_grant_deadline" : "auth_grant_deadline";
+      if (charged && ["AUTH_CANCELLED", "AUTH_REVOKED"].includes(reason))
+        diagnostic ??= values.parentFailure?.() ?? "auth_run_cancelled";
       for (const t of timers) clearTimer(t);
       try {
         cancel?.();
@@ -576,7 +586,11 @@ function createInteractiveEngine({
     ...(restricted ? { assertVersion: assertCodexRestricted170Version } : {}),
     ephemeral170,
     restricted,
-    reserveLogin,
+    reserveLogin: reserveLogin && (() => {
+      const result = reserveLogin();
+      charged = true;
+      return result;
+    }),
     // This exclusion is private to the worker. Never put it in provider RPC parameters.
     assertNewThread(threadId) {
       if (values.excludedThreadHash && createHash("sha256").update(threadId).digest("hex") === values.excludedThreadHash)
@@ -731,15 +745,24 @@ function createInteractiveEngine({
         checkAccount,
         clock: time,
         grantDeadline,
+        ...(restricted ? { restrictedLaunch: restricted } : {}),
         ...(ephemeral170
           ? { wireSelection: verifiedWire, accountWitness }
           : {}),
       });
       guard();
-      await auth.start();
+      try {
+        await auth.start();
+        accountVerified = true;
+      } catch (error) {
+        if (charged) diagnostic ??= auth.status().diagnostic;
+        throw error;
+      }
       guard();
       if (beforeThread) {
-        await beforeThread();
+        waitingForParent = true;
+        try { await beforeThread(); }
+        finally { waitingForParent = false; }
         guard();
       }
       await policy();
@@ -768,12 +791,12 @@ function createInteractiveEngine({
       opened = true;
       try {
         last = readNow();
-        authDeadline = values.authDeadline ?? last + 300000;
         grantDeadline = values.grantDeadline ?? last + 900000;
+        authDeadline = values.authDeadline ?? (restricted ? grantDeadline : last + 300000);
         if (
           !Number.isFinite(authDeadline) ||
           !Number.isFinite(grantDeadline) ||
-          authDeadline > last + 300000 ||
+          authDeadline > (restricted ? grantDeadline : last + 300000) ||
           grantDeadline > last + 900000
         )
           throw fail();
@@ -783,7 +806,7 @@ function createInteractiveEngine({
         // interface cannot apply an exact final tool allowlist.
         if (ephemeral170 && !restricted) throw fail("AUTH_TOOLSET_UNQUALIFIED");
         retain(complete.promise);
-        authTimer = arm(authDeadline, () => stop("AUTH_EXPIRED"));
+        if (!restricted || authDeadline !== grantDeadline) authTimer = arm(authDeadline, () => stop("AUTH_EXPIRED"));
         if (!fenced) arm(grantDeadline, () => stop("GRANT_EXPIRED"));
         guard();
         const original = openCodexSession({
@@ -819,12 +842,10 @@ function createInteractiveEngine({
             stop(e.code ?? "AUTH_REQUEST_FAILED");
             if (!claimed) cleanupDone = true;
             finish();
-            result.reject(
-              fail(
-                code && code !== "AUTH_FLOW_CLOSED" ? code : e.code,
-                e.outcome,
-              ),
-            );
+            const failure = fail(code && code !== "AUTH_FLOW_CLOSED" ? code : e.code, e.outcome);
+            if (charged && failure.code !== "AUTH_THREAD_CONFLICT")
+              chargedOpenFailures.set(failure, diagnostic ?? (accountVerified ? "auth_postverification_open_failed" : "auth_charged_open_failed"));
+            result.reject(failure);
           },
         );
       } catch (e) {
