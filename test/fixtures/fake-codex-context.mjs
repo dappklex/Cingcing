@@ -30,7 +30,7 @@ export function checkContextSchema(name, value) {
   if (!checks.get(name)(value))
     throw Error("fake context schema mismatch: " + name);
 }
-export async function fakeContext(mode) {
+export async function fakeContext(mode, threadId = "owned-thread") {
   const source = await readFile(
     join(process.env.CODEX_HOME, "config.toml"),
     "utf8",
@@ -92,7 +92,7 @@ export async function fakeContext(mode) {
         connected = true;
       } catch {}
       const notice = {
-        threadId: "owned-thread",
+        threadId,
         name: "cingcing_context",
         status: connected ? "ready" : "failed",
         error: connected ? null : "FAKE_PRIVATE_AUTH",
@@ -172,7 +172,7 @@ export async function fakeContext(mode) {
         if (!validItem(value))
           throw Error("fake observed item schema mismatch");
         notify(method, {
-          threadId: "owned-thread",
+          threadId,
           turnId: id,
           item: value,
           ...(method === "item/started"
@@ -198,7 +198,7 @@ export async function fakeContext(mode) {
           emit("item/started", value);
           if (type === "commentary")
             notify("item/agentMessage/delta", {
-              threadId: "owned-thread",
+              threadId,
               turnId: id,
               itemId: value.id,
               delta: "fake delta",
@@ -225,7 +225,7 @@ export async function fakeContext(mode) {
         emit("item/completed", value);
         if (mode === "context-identity-late-delta")
           notify("item/agentMessage/delta", {
-            threadId: "owned-thread",
+            threadId,
             turnId: id,
             itemId: value.id,
             delta: "late",
@@ -262,13 +262,13 @@ export async function fakeContext(mode) {
       if (mode === "context-tool-foreign") item.server = "foreign";
       if (mode === "context-tool-scope") item.arguments = { scope: "foreign" };
       notify("item/started", {
-        threadId: "owned-thread",
+        threadId,
         turnId: id,
         item,
         startedAtMs: 1000,
       });
       const progress = {
-        threadId: "owned-thread",
+        threadId,
         turnId: id,
         itemId: mode === "context-progress-foreign" ? "foreign-item" : item.id,
         message: "FAKE_PRIVATE_PROGRESS",
@@ -298,7 +298,7 @@ export async function fakeContext(mode) {
       if (mode === "context-failed-result") item.status = "failed";
       if (mode === "context-tool-status") item.status = "futureCompleted";
       notify("item/completed", {
-        threadId: "owned-thread",
+        threadId,
         turnId: id,
         item,
         completedAtMs: 2000,
@@ -324,7 +324,7 @@ export async function fakeContext(mode) {
         answer.text = "";
         emit("item/started", answer);
         notify("item/agentMessage/delta", {
-          threadId: "owned-thread",
+          threadId,
           turnId: id,
           itemId: answer.id,
           delta: "result",

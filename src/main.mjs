@@ -260,7 +260,8 @@ async function composePlugin(host, options, atomic) {
     runtime,
     authority,
     lifecycle,
-    contextProcess;
+    contextProcess,
+    groupRouting;
   let closed = false,
     closePromise,
     recovery = Promise.resolve(),
@@ -392,6 +393,7 @@ async function composePlugin(host, options, atomic) {
         bridge?.close(),
         contextProcess?.close(),
         workerWatch?.drain(),
+        groupRouting?.close(),
       ]);
       await recovery;
       await healthJob;
@@ -501,9 +503,23 @@ async function composePlugin(host, options, atomic) {
             await callHost("secrets.set", { key, value });
           },
         };
+    if (options.groupRouting !== undefined) {
+      if (atomic) throw new Error("Managed group routing requires the standalone plugin entry.");
+      // Keep SQLite and the provider adapter out of the default plugin bundle.
+      const groupModule = new URL("./managed-group-routing.mjs", import.meta.url);
+      const { startManagedGroupRouting } = await import(groupModule.href);
+      groupRouting = await startManagedGroupRouting({
+        groups: options.groupRouting.groups,
+        profile: options.groupRouting.profile,
+        file: join(directory, "managed-groups.sqlite"),
+        core: store,
+      });
+    }
     if (atomic) atomic.stage("runtime");
     runtime = new Runtime({
       store,
+      groupRouting,
+      groupAudiences: store.snapshot().managedGroupAudiences,
       secrets,
       orca,
       // A caller supplying a custom Orca transport must explicitly supply its

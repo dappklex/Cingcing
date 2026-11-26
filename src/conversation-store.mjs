@@ -36,7 +36,7 @@ export class ConversationStore {
   #file;
   #ledgerFileId;
   get ledgerFileId() { return this.#ledgerFileId; }
-  constructor(file) {
+  constructor(file, { groupRouting = false } = {}) {
     let prior;
     if (file !== ":memory:") {
       try {
@@ -93,6 +93,14 @@ export class ConversationStore {
         id TEXT PRIMARY KEY, message TEXT UNIQUE NOT NULL REFERENCES messages(id),
         status TEXT NOT NULL CHECK(status IN ('queued','accepted','completed','uncertain')));
     `);
+      // The private pilot migration preflight expects its exact schema. Add
+      // group selection receipts only when constructing the dedicated ledger.
+      if (groupRouting) this.#db.exec(`
+        CREATE TABLE IF NOT EXISTS group_route_selections (
+          project TEXT NOT NULL, channel TEXT NOT NULL, source_key TEXT NOT NULL,
+          reason TEXT NOT NULL, PRIMARY KEY(project,channel,source_key),
+          FOREIGN KEY(project,channel) REFERENCES channels(project,id));
+      `);
       migrateOwnedLedger(this.#db);
       migrateManagedExecutor(this.#db);
       migrateManagedOutbound(this.#db, version);
@@ -278,6 +286,37 @@ export class ConversationStore {
   }
   managedOutboundState(identity) {
     return new ManagedOutboundStore(this.#db, identity);
+  }
+  hasGroupRoute({ projectId, channelId, sourceKey }) {
+    const bindings = [id(projectId), id(channelId), id(sourceKey)];
+    return Boolean(this.#db.prepare(
+      `SELECT 1 FROM messages WHERE project=? AND channel=? AND source_key=?
+       UNION ALL
+       SELECT 1 FROM group_route_selections WHERE project=? AND channel=? AND source_key=? LIMIT 1`,
+    ).get(...bindings, ...bindings));
+  }
+  recordGroupSelection({ projectId, channelId, sourceKey, reason }) {
+    return this.#db.prepare(
+      `INSERT OR IGNORE INTO group_route_selections(project,channel,source_key,reason)
+       VALUES(?,?,?,?)`,
+    ).run(id(projectId), id(channelId), id(sourceKey), id(reason)).changes === 1;
+  }
+  groupReplySources({ projectId, channelId, externalChatId, endpointId, messageId }) {
+    // Only a confirmed send receipt establishes Agent authorship. Include its
+    // original audience so the router can reject a foreign-chat quote.
+    const results = this.#db.prepare(
+      `SELECT c.project AS projectId,c.channel AS channelId,c.agent AS agentId,
+           json_extract(st.target_json,'$.externalChatId') AS externalChatId,
+           json_extract(st.target_json,'$.chatType') AS chatType
+       FROM managed_deliveries y JOIN managed_outbox o ON y.outbox_id=o.id
+       JOIN managed_send_targets st ON st.dispatch=y.dispatch
+       JOIN conversations c ON c.id=o.conversation
+       WHERE y.endpoint_id=? AND y.external_message_id=? AND y.state='sent'`,
+    ).all(id(endpointId), id(messageId)).map((row) => ({ ...row, messageId, authorType: "agent" }));
+    const knownUser = this.hasGroupRoute({ projectId, channelId, sourceKey: messageId });
+    if (knownUser)
+      results.push({ projectId, channelId, externalChatId, messageId, chatType: "group", authorType: "user" });
+    return results;
   }
   close() {
     if (this.#db) {

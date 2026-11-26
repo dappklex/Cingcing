@@ -8,9 +8,11 @@ import {
   rename,
 } from "node:fs/promises";
 import { createInterface } from "node:readline";
+import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import Ajv from "ajv";
-const mode = JSON.parse(await readFile(".fake-mode.json", "utf8")).mode;
+const { mode, uniqueThread } = JSON.parse(await readFile(".fake-mode.json", "utf8"));
+const threadId = uniqueThread ? randomUUID() : "owned-thread";
 const wire170 = mode.startsWith("context-codex170");
 const fixtureVersion = wire170 ? "0.170.0" : "0.167.0";
 const fixtureModel = wire170 ? "gpt-6.1-sol" : "fake-model";
@@ -74,7 +76,7 @@ function check(name, value) {
     throw new Error("fake peer schema mismatch: " + name);
 }
 const context = mode.startsWith("context-")
-  ? await (await import("./fake-codex-context.mjs")).fakeContext(mode)
+  ? await (await import("./fake-codex-context.mjs")).fakeContext(mode, threadId)
   : null;
 await writeFile(
   ".fake-process.json",
@@ -117,16 +119,16 @@ const send = (value) => {
       }[event];
       const params =
         event === "status"
-          ? { threadId: "owned-thread", status: { type: "active" } }
+          ? { threadId, status: { type: "active" } }
           : event === "error"
             ? {
-                threadId: "owned-thread",
+                threadId,
                 turnId: "turn-1",
                 willRetry: false,
                 error: { message: "FAKE_ERROR" },
               }
             : {
-                threadId: "owned-thread",
+                threadId,
                 name: "cingcing_context",
                 status: "ready",
                 error: null,
@@ -272,7 +274,7 @@ let initialized = false,
   turns = 0;
 const reordered = [];
 const thread = () => ({
-  id: "owned-thread",
+  id: threadId,
   sessionId: "owned-session",
   forkedFromId: null,
   parentThreadId: null,
@@ -372,22 +374,22 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (mode === "thread-notifications") {
       notify("thread/started", { thread: thread() });
       notify("thread/status/changed", {
-        threadId: "owned-thread",
+        threadId,
         status: { type: "idle" },
       });
     }
     send({ id: message.id, result });
   } else if (message.method === "turn/start") {
     check("TurnStartParams", message.params);
-    if (!opened || message.params.threadId !== "owned-thread")
+    if (!opened || message.params.threadId !== threadId)
       throw new Error("fake peer ownership violation");
     const id = mode === "reused-turn" ? (turns++, "turn-1") : "turn-" + ++turns,
-      params = { threadId: "owned-thread", turn: turn(id) };
+      params = { threadId, turn: turn(id) };
     check("TurnStartedNotification", params);
     if (mode === "early-completion") {
       notify("turn/started", params);
       notify("turn/completed", {
-        threadId: "owned-thread",
+        threadId,
         turn: turn(id, "completed", "early result"),
       });
       send({ id: message.id, result: { turn: turn(id) } });
@@ -416,13 +418,13 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (context) {
       const items = await context.turn({ notify, id });
       const done = {
-        threadId: "owned-thread",
+        threadId,
         turn: turn(id, "completed", "result " + turns),
       };
       done.turn.items.unshift(...items);
       if (wire170 || mode === "context-legacy-new-count") {
         const completed = {
-          threadId: "owned-thread",
+          threadId,
           turnId: id,
           item: done.turn.items.at(-1),
           completedAtMs: 2000,
@@ -445,7 +447,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (mode === "context-tool-item-reuse") {
         const answer = { ...done.turn.items.at(-1), id: items[0].id };
         notify("item/completed", {
-          threadId: "owned-thread",
+          threadId,
           turnId: id,
           item: answer,
           completedAtMs: 2000,
@@ -525,7 +527,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (mode.startsWith("final-") || mode.startsWith("duplicate-item-")) {
       const item = done.turn.items[0];
       const completed = {
-        threadId: "owned-thread",
+        threadId,
         turnId: id,
         item,
         completedAtMs: 2000,
@@ -559,20 +561,20 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (["item-events", "delta-only", "missing-item"].includes(mode)) {
       const item = done.turn.items[0];
       notify("item/started", {
-        threadId: "owned-thread",
+        threadId,
         turnId: id,
         item: { ...item, text: "" },
         startedAtMs: 1000,
       });
       notify("item/agentMessage/delta", {
-        threadId: "owned-thread",
+        threadId,
         turnId: id,
         itemId: item.id,
         delta: "partial FAKE_PRIVATE_TOKEN",
       });
       if (mode !== "delta-only") {
         const completed = {
-          threadId: "owned-thread",
+          threadId,
           turnId: id,
           item,
           completedAtMs: 2000,

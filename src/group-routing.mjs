@@ -1,5 +1,5 @@
 /**
- * Pure, synchronous shadow router. No dispatch, history reads or state changes.
+ * Pure, synchronous group router. No dispatch, history reads or state changes.
  *
  * routeGroupMessage(config, event) ->
  *   {status: "target", target: {projectId, channelId, agentId}, reason}

@@ -200,6 +200,7 @@ export function createManagedConversationExecutor(options) {
     "clock",
     "idFactory",
     "interactiveProvider",
+    "retainGenericEnrollments",
   ]);
   const {
     store,
@@ -211,12 +212,18 @@ export function createManagedConversationExecutor(options) {
     runtimeOwner,
     clock = Date.now,
     idFactory = randomUUID,
+    retainGenericEnrollments = false,
   } = options;
   const interactive =
     options.interactiveProvider === undefined
       ? null
       : claimContextInteractiveProvider(options.interactiveProvider);
   id(runtimeOwner);
+  if (
+    typeof retainGenericEnrollments !== "boolean" ||
+    (retainGenericEnrollments && interactive)
+  )
+    throw error("invalid_options");
   const hasCanonicalStore =
     !types.isProxy(store) &&
     Object.getPrototypeOf(store) === ConversationStore.prototype &&
@@ -247,6 +254,7 @@ export function createManagedConversationExecutor(options) {
     commitNotices = new Map();
   const sessions = new Map(),
     queues = new Map(),
+    running = new Map(),
     touched = new Set(),
     locallyDisabled = new Set();
   let closed = false,
@@ -280,7 +288,12 @@ export function createManagedConversationExecutor(options) {
         approvalId: e.approvalId,
         authorizationVersion: d?.authorizationVersion ?? e.authorizationVersion,
         ...(d
-          ? { actorId: d.actorId, references: d.references, target: d.target }
+          ? {
+              actorId: d.actorId,
+              references: d.references,
+              target: d.target,
+              sourceKey: d.sourceKey,
+            }
           : {}),
       });
       if (strict && result !== undefined) {
@@ -541,9 +554,10 @@ export function createManagedConversationExecutor(options) {
   const checkLease = (s) => {
     if (s.expires <= clock()) {
       // Stop starts its durable/local fences synchronously before this throws.
-      void stop({ enrollmentId: s.enrollmentId, reason: "revoked" }).catch(
-        () => {},
-      );
+      void stop(
+        { enrollmentId: s.enrollmentId, reason: "revoked" },
+        retainGenericEnrollments,
+      ).catch(() => {});
       throw error("session_conflict");
     }
     if (s.fenced || s.blocked) throw error("session_conflict");
@@ -618,10 +632,10 @@ export function createManagedConversationExecutor(options) {
         );
         s.timer = setTimeout(
           () => {
-            void stop({
-              enrollmentId: e.enrollmentId,
-              reason: "revoked",
-            }).catch(() => {});
+            void stop(
+              { enrollmentId: e.enrollmentId, reason: "revoked" },
+              retainGenericEnrollments,
+            ).catch(() => {});
           },
           Math.max(0, s.expires - clock()),
         );
@@ -796,7 +810,7 @@ export function createManagedConversationExecutor(options) {
       ctx?.unsubscribe?.();
     }
   };
-  const stop = async (input) => {
+  const stop = async (input, retain = false) => {
     shape(input, ["enrollmentId", "reason"]);
     id(input.enrollmentId);
     if (!["disabled", "revoked", "shutdown"].includes(input.reason))
@@ -804,7 +818,7 @@ export function createManagedConversationExecutor(options) {
     const s = sessions.get(input.enrollmentId);
     let persistenceError;
     try {
-      db(() => admin.disableEnrollment(input));
+      if (!retain) db(() => admin.disableEnrollment(input));
     } catch (e) {
       if (!s && !touched.has(input.enrollmentId))
         throw safe(
@@ -815,7 +829,7 @@ export function createManagedConversationExecutor(options) {
       persistenceError = error("store_unavailable", "outcome_unknown");
     }
     touched.add(input.enrollmentId);
-    locallyDisabled.add(input.enrollmentId);
+    if (!retain) locallyDisabled.add(input.enrollmentId);
     if (!s) {
       if (persistenceError) throw persistenceError;
       const prior = enrollment(input.enrollmentId).launch;
@@ -847,10 +861,13 @@ export function createManagedConversationExecutor(options) {
       const job = (queues.get(enrollmentId) ?? Promise.resolve()).then(() =>
         run(a.dispatchId),
       );
-      queues.set(
-        enrollmentId,
-        job.catch(() => {}),
-      );
+      const settled = job.catch(() => {});
+      queues.set(enrollmentId, settled);
+      running.set(a.dispatchId, settled);
+      void settled.then(() => {
+        running.delete(a.dispatchId);
+        if (queues.get(enrollmentId) === settled) queues.delete(enrollmentId);
+      });
     }
     return {
       dispatchId: a.dispatchId,
@@ -909,6 +926,11 @@ export function createManagedConversationExecutor(options) {
       shape(input, ["dispatchId"]);
       return status(input);
     },
+    async wait(input) {
+      shape(input, ["dispatchId"]);
+      await running.get(id(input.dispatchId));
+      return status(input);
+    },
     async reconcile(input) {
       shape(input, ["dispatchId"]);
       const d = db(() => admin.getDispatch(input));
@@ -953,7 +975,9 @@ export function createManagedConversationExecutor(options) {
       }
       return status(input);
     },
-    stop,
+    stop(input) {
+      return stop(input);
+    },
     close() {
       if (closing) return closing;
       closed = true;
@@ -961,7 +985,10 @@ export function createManagedConversationExecutor(options) {
         // Start all fences/cleanup attempts before waiting for any one process.
         const results = await Promise.allSettled(
           [...touched].map((enrollmentId) =>
-            stop({ enrollmentId, reason: "shutdown" }),
+            stop(
+              { enrollmentId, reason: "shutdown" },
+              retainGenericEnrollments,
+            ),
           ),
         );
         await Promise.all([...queues.values()]);
@@ -1110,7 +1137,8 @@ export function createManagedConversationExecutor(options) {
     },
   };
   for (const method of Object.values(pilotPort)) Object.freeze(method);
-  pilotControllers.set(controller, Object.freeze(pilotPort));
+  if (!retainGenericEnrollments)
+    pilotControllers.set(controller, Object.freeze(pilotPort));
   if (outbound) {
     const outboundSources = new WeakMap();
     function outboundRow(original, outboxId) {

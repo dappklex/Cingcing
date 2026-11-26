@@ -751,6 +751,29 @@ function validateReportFaults(state, before) {
 
 function validate(state, before) {
   validateProjectWorkerWatches(state.workerWatches, before?.workerWatches);
+  const groupAudiences = state.managedGroupAudiences === undefined
+    ? []
+    : state.managedGroupAudiences;
+  const audienceKey = ({ projectId, chatId }) =>
+    JSON.stringify([projectId, chatId]);
+  if (
+    !Array.isArray(groupAudiences) ||
+    groupAudiences.some(
+      (entry) =>
+        !routeShape(entry, ["projectId", "chatId"]) ||
+        !routeId(entry.projectId) ||
+        !routeId(entry.chatId),
+    )
+  )
+    throw new TypeError("Invalid managed group audiences");
+  const audienceKeys = new Set(groupAudiences.map(audienceKey));
+  if (
+    audienceKeys.size !== groupAudiences.length ||
+    (before?.managedGroupAudiences ?? []).some(
+      (entry) => !audienceKeys.has(audienceKey(entry)),
+    )
+  )
+    throw new TypeError("Managed group audiences must be retained");
   const anchor = state.ownerPilotLedger;
   if ((before?.ownerPilotLedger && !isDeepStrictEqual(before.ownerPilotLedger, anchor)) ||
       (anchor !== undefined && (!routeShape(anchor, ["approvalId", "projectId", "chatId",

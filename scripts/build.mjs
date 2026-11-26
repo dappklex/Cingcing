@@ -91,6 +91,8 @@ const mainBuild = await build({
 });
 if (!Object.hasOwn(mainBuild.metafile.inputs, "src/feishu-isolated.mjs"))
   throw new Error("Incomplete disabled isolated adapter bundle");
+if (Object.hasOwn(mainBuild.metafile.inputs, "src/conversation-store.mjs"))
+  throw new Error("Conversation storage must remain outside the default plugin bundle");
 await copyFile("src/cli.mjs", `${out}/cli.mjs`);
 await copyFile("src/owner-codex-account-probe.py", `${out}/owner-codex-account-probe.py`);
 // The independent worker cannot resolve dependencies from the plugin install's
@@ -123,6 +125,18 @@ for (const input of [
     )
   )
     throw new Error("Incomplete private worker bundle");
+// Opt-in standalone rehearsal. The default plugin loader never imports it.
+await build({
+  entryPoints: ["src/managed-group-routing.mjs"],
+  outfile: `${out}/managed-group-routing.mjs`,
+  bundle: true,
+  platform: "node",
+  target: "node24",
+  format: "esm",
+  banner: {
+    js: "import { createRequire as __cingcingCreateRequire } from 'node:module'; import { fileURLToPath as __cingcingFileURLToPath } from 'node:url'; import { dirname as __cingcingDirname } from 'node:path'; const require = __cingcingCreateRequire(import.meta.url); const __filename = __cingcingFileURLToPath(import.meta.url); const __dirname = __cingcingDirname(__filename);",
+  },
+});
 // Separate WS-only execution domain. Packaging does not select this adapter or
 // qualify the loader/Owner. SDK discovery HTTP remains inside the SDK bundle;
 // parent REST, Runtime, Store and model/provider modules must stay outside it.

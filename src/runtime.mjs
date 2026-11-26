@@ -56,6 +56,12 @@ import {
 const execute = promisify(execFile);
 const transportStableMs = 60_000;
 const transportProbeWindowMs = 15 * 60_000;
+const managedGroupAudiences = new WeakMap();
+const managedGroupKey = (projectId, chatId) =>
+  JSON.stringify([projectId, chatId]);
+const claimsManagedGroup = (runtime, projectId, chatId) =>
+  managedGroupAudiences.get(runtime)?.has(managedGroupKey(projectId, chatId)) ===
+  true;
 // SEND-only observational receipt. This does not claim, schedule or drain work;
 // only the latest durable status decides whether a queue explanation applies.
 function sendActionResult(runtime, projectId, messageId, originalProject) {
@@ -288,8 +294,11 @@ async function waitForSignal(promise, signal) {
 
 export class Runtime {
   #ingressObservations = new WeakMap();
+  #groupRouting;
   constructor({
     store,
+    groupRouting,
+    groupAudiences = [],
     secrets,
     orca,
     connectionFactory,
@@ -298,6 +307,13 @@ export class Runtime {
     cliPath,
     onChange = () => {},
   }) {
+    this.#groupRouting = groupRouting;
+    if (groupAudiences.length)
+      managedGroupAudiences.set(
+        this,
+        new Set(groupAudiences.map(({ projectId, chatId }) =>
+          managedGroupKey(projectId, chatId))),
+      );
     Object.assign(this, {
       store,
       secrets,
@@ -798,6 +814,29 @@ export class Runtime {
             Boolean(connection) &&
             current() &&
             this.#ingressObservations.get(connection) === observation;
+          if (e?.chatType === "group" && claimsManagedGroup(this, id, e.chatId)) {
+            if (!eligible || !this.#groupRouting)
+              return Promise.resolve({ status: "ignored" });
+            const checkGroupIngress = () => {
+              callbackCheck?.();
+              if (
+                !current() ||
+                this.#ingressObservations.get(connection) !== observation
+              )
+                throw Object.assign(new Error("Group transport retired"), {
+                  code: "authorization_revoked",
+                });
+            };
+            return this.#groupRouting.receive(id, e, {
+              appId: p.appId,
+              check: checkGroupIngress,
+              sendText: (input, assertCurrent) =>
+                createFeishuEgressDiagnostic(input.uuid, () => {
+                  assertCurrent();
+                  return true;
+                }).run(() => connection.sendText(input)),
+            });
+          }
           const source = eligible
             ? issueRuntimeManagedSource(
                 this,
@@ -2093,6 +2132,8 @@ export class Runtime {
     )
       return { status: "ignored" };
     const p = this.project(id);
+    if (event.chatType === "group" && claimsManagedGroup(this, id, event.chatId))
+      return { status: "ignored" };
     const arrival = {
       phase: p.ownerTerminalHandoff?.phase,
       epoch: ownerArrivalEpoch(this, p),
@@ -2217,6 +2258,7 @@ export class Runtime {
   }
   async card(id, event, { check, [pickerContinuation]: stage } = {}) {
     if (this.closed) return { status: "ignored" };
+    if (claimsManagedGroup(this, id, event.chatId)) return { status: "ignored" };
     check?.();
     if (check && managedLegacyBlocked(this, id, event))
       return { status: "ignored" };
@@ -5036,6 +5078,8 @@ function managedAudienceMatches(binding, id, source) {
   );
 }
 function managedLegacyBlocked(runtime, id, source) {
+  if (source?.chatType === "group" && claimsManagedGroup(runtime, id, source.chatId))
+    return true;
   const local = runtimeManaged.get(runtime);
   if (
     [...(local?.fences.values() ?? [])].some((b) =>
