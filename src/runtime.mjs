@@ -38,7 +38,10 @@ import { execFile } from "node:child_process";
 import { isDeepStrictEqual, promisify, types } from "node:util";
 import { pilotShape } from "./managed-pilot-profile.mjs";
 import { managedProjectBlocked } from "./authority-tracker.mjs";
-import { workerNoticeAuthorized } from "./project-worker-watch.mjs";
+import {
+  workerFaultNoticeText,
+  workerNoticeAuthorized,
+} from "./project-worker-watch.mjs";
 import {
   Store,
   createProject,
@@ -4741,7 +4744,7 @@ export class Runtime {
           result = await diagnostic.run(() =>
             Reflect.apply(sendText, c, [{
               receiveId: message.ownerId,
-              text: message.text,
+              text: workerFaultNoticeText(message.workerDispatchId),
               uuid: message.id,
             }]),
           );

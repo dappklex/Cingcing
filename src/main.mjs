@@ -200,6 +200,7 @@ export function startAtomicOwnerPilotInputs(input) {
   return original.startOwnerInputs(input.store, input.service, input.pilot);
 }
 let active;
+export { verifyWorkerOutboxState } from "./core.mjs";
 export default async function activate(orca) {
   active = await activatePlugin(orca);
 }

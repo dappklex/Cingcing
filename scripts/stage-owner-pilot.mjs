@@ -3,8 +3,10 @@
 import assert from "node:assert/strict";
 import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../src/codex-restricted-app-server-profile.mjs";
 import { ownerPilotApprovalId } from "../src/managed-owner-pilot-contract.mjs";
+import { validateProjectWorkerWatches } from "../src/project-worker-watch.mjs";
 import { assertAtomicPilotStopped } from "./release/owner-pilot-predecessor.mjs";
 import { verifyRestrictedArtifact } from "./release/verify-restricted-artifact.mjs";
+import { checkWorkerOutboxFallback } from "./release/worker-outbox-preflight.mjs";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
@@ -24,7 +26,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
-import { build } from "esbuild";
+import { bundleOwnerPair } from "./release/bundle-owner-pair.mjs";
 import { createOwnerDomainResolver } from "../src/plugin-owner-domain.mjs";
 import {
   absent,
@@ -70,11 +72,12 @@ need(
       "seal",
       "verify",
       "verify-packages",
+      "verify-rollback-state",
       "record-candidate",
       "seal-rollback",
       "reconcile",
     ].includes(action),
-  "Usage: stage-owner-pilot.mjs prepare|seal|verify ABSOLUTE_RELEASE_DIR",
+  "Usage: stage-owner-pilot.mjs prepare|seal|verify|verify-rollback-state ABSOLUTE_RELEASE_DIR",
 );
 const stage = resolve(rawDir),
   specFile = join(stage, "site.json");
@@ -107,6 +110,12 @@ function verifyManifests(site) {
         : join(stage, name);
     assert.deepEqual(manifest(pkg), expected[name]);
   }
+}
+function verifyRollbackState(site, attempted) {
+  const entry = attempted || site.initialSchema === 6
+    ? join(site.fallback, "main.mjs")
+    : join(site.fallback, "v5/main.mjs");
+  return checkWorkerOutboxFallback(join(site.stateDir, "state.json"), entry);
 }
 function sqliteFacts(file) {
   const db = new DatabaseSync(file, { readOnly: true });
@@ -397,23 +406,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7"].incl
   }
   cpSync(site.fallback, site.candidate, { recursive: true });
   site.candidateId = identity(site.candidate, true);
-  for (const [entry, folder] of [
-    ["owner-pilot-entry", site.candidate],
-    ["owner-pilot-fallback", site.fallback],
-  ])
-    await build({
-      absWorkingDir: root,
-      entryPoints: [`scripts/release/${entry}.mjs`],
-      bundle: true,
-      platform: "node",
-      target: "node22",
-      format: "esm",
-      outfile: join(folder, "main.mjs"),
-      define: { __CINGCING_OWNER_SITE__: JSON.stringify(site) },
-      banner: {
-        js: "import { createRequire as _require } from 'node:module';import {fileURLToPath as _path} from 'node:url';import {dirname as _dir} from 'node:path';const require=_require(import.meta.url),__filename=_path(import.meta.url),__dirname=_dir(__filename);",
-      },
-    });
+  await bundleOwnerPair(root, site);
   // A never-activated trial must not force a schema migration to restore service.
   if (initialSchema === 5) {
     const oldPair = join(site.fallback, "v5");
@@ -462,12 +455,14 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7"].incl
       oldContext: site.oldContext,
     }),
   );
-} else if (action === "verify" || action === "verify-packages") {
+} else if (["verify", "verify-packages", "verify-rollback-state"].includes(action)) {
   need(!flags.length, "Unexpected flags");
   const spec = JSON.parse(readFileSync(specFile));
   need(spec.stage === stage, "Wrong release root");
   verifyManifests(spec);
-  console.log("Both staged packages match the release manifest");
+  if (action === "verify-rollback-state") {
+    console.log(JSON.stringify(verifyRollbackState(spec, !absent(join(stage, "candidate-attempt.json")))));
+  } else console.log("Both staged packages match the release manifest");
   if (action === "verify") {
     assertHost(spec);
     const host = hostQuery(spec, ["status"]);
@@ -519,6 +514,8 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7"].incl
       "STOP BLOCKED: original ledger unavailable",
     );
     const state = JSON.parse(readFileSync(join(spec.stateDir, "state.json")));
+    checkWorkerOutboxFallback(join(spec.stateDir, "state.json"), join(spec.candidate, "main.mjs"));
+    verifyRollbackState(spec, false);
     need(
       pilotProject(state, spec.atomicPredecessor && spec.sqliteId).scopeDigest === spec.scopeDigest &&
         state.contextService?.projectIds?.includes(spec.projectId),
@@ -733,6 +730,7 @@ if (action === "seal-rollback") {
           ["-wal", "-shm", "-journal"].every((s) => absent(sql + s)),
         "Unexpected rollback ledger",
       );
+      verifyRollbackState(spec, attempted);
       if (!attempted && spec.atomicPredecessor) {
         assertAtomicHandoff(spec);
         assertAtomicPilotStopped(spec, JSON.parse(readFileSync(join(spec.stateDir, "state.json"))));
@@ -819,6 +817,7 @@ if (action === "reconcile") {
   const before = absent(join(spec.backup, "state.json"))
     ? post
     : JSON.parse(readFileSync(join(spec.backup, "state.json")));
+  validateProjectWorkerWatches(current.workerWatches, post.workerWatches);
   assert.deepEqual(
     current.ownerPilotLedger,
     post.ownerPilotLedger,
@@ -839,6 +838,9 @@ if (action === "reconcile") {
         "target",
         "externalId",
         "replyTo",
+        ...(row.kind === "worker-fault-notice"
+          ? ["workerDispatchId", "workerOccurrence", "text", "attemptedAt", "sentAt", "errorCode"]
+          : []),
       ])
         if (row[field] !== undefined) assert.deepEqual(seen[field], row[field]);
       if (row.status === "uncertain" || row.status === "sent")
@@ -846,6 +848,8 @@ if (action === "reconcile") {
           seen.status === row.status,
           "Original disposition changed; reconcile before retry",
         );
+      if (row.kind === "worker-fault-notice" && row.status === "sending")
+        need(seen.status === "uncertain", "Interrupted worker notice must stay unknown");
     }
   }
   const file = join(spec.stateDir, "conversations.sqlite");
