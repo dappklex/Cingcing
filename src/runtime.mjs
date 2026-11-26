@@ -38,6 +38,7 @@ import { execFile } from "node:child_process";
 import { isDeepStrictEqual, promisify, types } from "node:util";
 import { pilotShape } from "./managed-pilot-profile.mjs";
 import { managedProjectBlocked } from "./authority-tracker.mjs";
+import { workerNoticeAuthorized } from "./project-worker-watch.mjs";
 import {
   Store,
   createProject,
@@ -677,7 +678,13 @@ export class Runtime {
     this.connections.delete(id);
     if (previous) this.connecting.add(previous);
     let connection, slots;
-    const observation = { faultEpoch: Symbol(), intent };
+    const observation = {
+      faultEpoch: Symbol(),
+      intent,
+      appId: p.appId,
+      ownerId: p.ownerId,
+      brand: p.brand ?? "feishu",
+    };
     const generation =
       intent?.generation ?? (p.componentHealth?.transport?.generation ?? 0) + 1;
     const current = (s = this.store.snapshot()) =>
@@ -4452,17 +4459,56 @@ export class Runtime {
     }
     return latest;
   }
-  async flushMessagesNow({ signal, projectId, check } = {}) {
+  flushWorkerFaultNotices(workerScope) {
+    return this.serial(() =>
+      this.flushMessagesNow({ projectId: workerScope.projectId, workerScope }),
+    );
+  }
+  #workerNoticeCurrent(state, message, connection, scope, now) {
+    const project = state.projects.find((p) => p.id === message.projectId);
+    const observation = this.#ingressObservations.get(connection);
+    return (
+      message.workerDispatchId === scope?.dispatchId &&
+      workerNoticeAuthorized(state, message) &&
+      scope.current(state) &&
+      this.connections.get(project.id) === connection &&
+      !this.unreadyProjects.has(project.id) &&
+      project.connectionStatus === "connected" &&
+      !managedLegacyBlocked(this, project.id, undefined) &&
+      observation?.appId === project.appId &&
+      observation.ownerId === project.ownerId &&
+      observation.brand === (project.brand ?? "feishu") &&
+      runtimeIntentCurrent(this, observation.intent) &&
+      canNotify(state, project, message.urgency, now, message.purpose)
+    );
+  }
+  async flushMessagesNow({ signal, projectId, check, workerScope } = {}) {
     for (const message of this.store
       .snapshot()
       .messages.filter(
         (m) =>
           m.direction === "outbound" &&
           m.status === "queued" &&
-          (!projectId || m.projectId === projectId),
+          (!projectId || m.projectId === projectId) &&
+          (!workerScope ||
+            (m.kind === "worker-fault-notice" &&
+              m.workerDispatchId === workerScope.dispatchId)),
       )) {
       if (this.closed || signal?.aborted) return;
       check?.();
+      const workerNotice = message.kind === "worker-fault-notice";
+      if (workerNotice) {
+        const state = this.store.snapshot();
+        if (!workerNoticeAuthorized(state, message)) {
+          await this.change((s) => {
+            const item = s.messages.find((m) => m.id === message.id);
+            if (item?.status === "queued" && !workerNoticeAuthorized(s, item))
+              item.status = "cancelled";
+          });
+          continue;
+        }
+        if (!workerScope) continue;
+      }
       if (
         message.kind === "onboarding-invitation" &&
         !this.onboardingInvitationCurrent(this.store.snapshot(), message)
@@ -4535,6 +4581,13 @@ export class Runtime {
         continue;
       const claimed = await this.#changeWhileCurrent(check, (s) => {
         const item = s.messages.find((m) => m.id === message.id);
+        const attemptedAt = workerNotice ? this.clock() : undefined;
+        if (
+          workerNotice &&
+          (item?.status !== "queued" ||
+            !this.#workerNoticeCurrent(s, item, c, workerScope, attemptedAt))
+        )
+          return false;
         if (
           reportNotice &&
           (item?.status !== "queued" ||
@@ -4543,7 +4596,10 @@ export class Runtime {
           if (item?.status === "queued") item.status = "cancelled";
           return false;
         }
-        Object.assign(item, { status: "sending", attemptedAt: this.clock() });
+        Object.assign(item, {
+          status: "sending",
+          attemptedAt: attemptedAt ?? this.clock(),
+        });
         return true;
       });
       if (!claimed) continue;
@@ -4656,6 +4712,43 @@ export class Runtime {
           result = await c[message.kind === "image" ? "sendImage" : "sendFile"](
             { ...target, data: a.data, fileName: a.fileName, uuid: message.id },
           );
+        } else if (workerNotice) {
+          const sendText = c.sendText;
+          const isCurrent = () => {
+            const now = this.clock();
+            const state = this.store.snapshot();
+            const item = state.messages.find((m) => m.id === message.id);
+            return (
+              !this.closed &&
+              !signal?.aborted &&
+              item?.status === "sending" &&
+              this.#workerNoticeCurrent(state, item, c, workerScope, now)
+            );
+          };
+          diagnostic = createFeishuEgressDiagnostic(message.id, isCurrent);
+          if (!isCurrent()) {
+            await this.change((s) => {
+              const item = s.messages.find((m) => m.id === message.id);
+              if (item?.status === "sending") {
+                item.status = workerNoticeAuthorized(s, item)
+                  ? "queued"
+                  : "cancelled";
+                delete item.attemptedAt;
+              }
+            });
+            continue;
+          }
+          result = await diagnostic.run(() =>
+            Reflect.apply(sendText, c, [{
+              receiveId: message.ownerId,
+              text: message.text,
+              uuid: message.id,
+            }]),
+          );
+          if (typeof result?.messageId !== "string" || !result.messageId.trim())
+            throw Object.assign(new Error("Missing worker fault notice receipt"), {
+              code: "MISSING_RECEIPT",
+            });
         } else if (reportNotice) {
           const sendText = c.sendText;
           // Read the injected clock before the last authority checks.
@@ -4788,7 +4881,8 @@ export class Runtime {
           if (reusedLink) m.linkMessageId = reusedLink.id;
           else {
             const project = s.projects.find((item) => item.id === p.id);
-            project.lastContactAt = this.clock();
+            if (project && (!workerNotice || workerNoticeAuthorized(s, m)))
+              project.lastContactAt = this.clock();
           }
           if (decision)
             s.decisions.find((d) => d.id === decision.id).messageId =
@@ -4804,8 +4898,9 @@ export class Runtime {
           )
             ? error.code
             : "UNKNOWN";
-        await this.change((s) => {
+        const failureRecorded = await this.change((s) => {
           const m = s.messages.find((m) => m.id === message.id);
+          if (workerNotice && m.status === "sent") return false;
           // A synchronous post-commit notification can throw after the
           // receipt transaction committed. Its saved diagnostic is definitive.
           const failedDiagnostic = diagnostic?.snapshot(
@@ -4850,12 +4945,22 @@ export class Runtime {
               failedAt: this.clock(),
             },
           );
+          return true;
         });
-        await this.markError(
-          p.id,
-          "发送结果不确定，请检查飞书；系统不会自动重复发送。",
-          { stage: "egress", code: "SEND_UNCERTAIN" },
-        );
+        if (failureRecorded)
+          await this.markError(
+            p.id,
+            "发送结果不确定，请检查飞书；系统不会自动重复发送。",
+            {
+              stage: "egress",
+              code: "SEND_UNCERTAIN",
+              ...(workerNotice && {
+                guard: (state) =>
+                  this.connections.get(p.id) === c &&
+                  workerNoticeAuthorized(state, message),
+              }),
+            },
+          );
       }
     }
   }

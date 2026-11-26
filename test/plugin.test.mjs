@@ -972,7 +972,7 @@ async function healthEventually(check) {
 }
 async function healthFixture(
   t,
-  { failed = ["p1"], contextFailure = false } = {},
+  { failed = ["p1"], contextFailure = false, orca, sendText } = {},
 ) {
   const { Store, createProject } = await import("../src/core.mjs");
   const { mkdir } = await import("node:fs/promises");
@@ -1038,6 +1038,7 @@ async function healthFixture(
         calls.agent++;
         return { status: "input_accepted" };
       },
+      ...orca,
     },
     connectionFactory: (o) => {
       callbacks.set(o.appId, o);
@@ -1046,9 +1047,9 @@ async function healthFixture(
           if (failures.has(o.appId)) throw Error("PRIVATE_CONNECTION_ERROR");
         },
         close: async () => {},
-        sendText: async () => {
+        sendText: async (payload) => {
           calls.send++;
-          return { messageId: "FAKE_SENT" };
+          return sendText ? sendText(o.appId, payload) : { messageId: "FAKE_SENT" };
         },
       };
     },
@@ -3016,4 +3017,223 @@ test("project checks show a deduplicated original worker warning and stop after 
   const settledReads = reads;
   await handlers.get("check")();
   assert.equal(reads, settledReads);
+});
+
+async function workerNoticeFixture(t, sendText) {
+  const dispatchId = "ctx_notice",
+    runId = "run_notice",
+    taskId = "task_notice";
+  const assigneeHandle = "worker",
+    sessionId = "fixture";
+  const pane = "structured-agent-session-fixture:leaf",
+    worktreeId = "w-p1";
+  const view = {
+    dispatch: {
+      id: dispatchId,
+      runId,
+      taskId,
+      assigneeHandle,
+      assigneePaneKey: pane,
+      processIncarnation: "structured:" + sessionId,
+    },
+    worker: { dispatchId, worktreeId },
+    projection: {
+      dispatchId,
+      runId,
+      taskId,
+      host: { id: "local", kind: "local" },
+      workspace: { id: worktreeId },
+      stage: { detail: "input_accepted", activity: "working" },
+      liveness: { verdict: "live" },
+    },
+  };
+  const messages = [];
+  let unavailable = false;
+  const f = await healthFixture(t, {
+    failed: [],
+    sendText,
+    orca: {
+      async call(args) {
+        if (unavailable) throw Error("private Orca error");
+        assert.ok(["worker-show", "inbox"].includes(args[1]));
+        return structuredClone(args[1] === "worker-show" ? view : { messages });
+      },
+    },
+  });
+  await f.handlers.get("settings")({
+    timezone: "UTC",
+    quietStart: 0,
+    quietEnd: 0,
+    dailyBudget: 10,
+  });
+  const noticeRows = (instance = f.instance) =>
+    instance.store
+      .snapshot()
+      .messages.filter((m) => m.kind === "worker-fault-notice");
+  const mail = (sequence, type, payload) => ({
+    id: type === "escalation" ? "msg_chaterr_" + sequence : "msg_worker_done",
+    sequence,
+    type,
+    from_handle: assigneeHandle,
+    to_handle: "run:" + runId,
+    sender_pane_key: type === "escalation" ? null : pane,
+    run_id: runId,
+    payload: JSON.stringify({ taskId, dispatchId, ...payload }),
+  });
+  return {
+    ...f,
+    register: (notifyOwner = true, projectId = "p1") =>
+      f.handlers.get("watch-worker")({ projectId, dispatchId, notifyOwner }),
+    check: () => f.handlers.get("check")(),
+    snooze: (until) =>
+      f.handlers.get("policy")({ id: "p1", snoozedUntil: until }),
+    unavailable(value) {
+      unavailable = value;
+    },
+    failure(sequence, requestId) {
+      messages.push(
+        mail(sequence, "escalation", {
+          handle: assigneeHandle,
+          sessionId,
+          turnOutcome: "failure",
+          failureKind: "providerResponseFailed",
+          requestId,
+        }),
+      );
+    },
+    settle(sequence) {
+      messages.push(mail(sequence, "worker_done", { outcome: "succeeded" }));
+      view.dispatch.status = "completed";
+      view.projection.stage.detail = "settled";
+      view.projection.outcome = "succeeded";
+    },
+    noticeRows,
+    workerView: async () =>
+      (await f.handlers.get("snapshot")()).projects.find((p) => p.id === "p1")
+        .workerWatch,
+    async restart() {
+      await (f.replacements.at(-1) ?? f.instance).close();
+      const next = await activatePlugin(f.host, f.options);
+      f.replacements.push(next);
+      await next.recovery;
+      return next;
+    },
+  };
+}
+
+test("opted-in worker notices delay, revalidate through restart, and send once to the bound owner", async (t) => {
+  const sends = [];
+  const f = await workerNoticeFixture(t, async (appId, payload) => {
+    sends.push({ appId, ...payload });
+    return { messageId: "notice-receipt" };
+  });
+  await assert.rejects(f.register(true, "p2"), /无法核对项目工作区中的原任务/);
+  await f.register(false);
+  f.failure(10, "already-local");
+  await f.check();
+  assert.deepEqual(f.noticeRows(), []);
+  await f.register();
+  await f.snooze(Date.now() + 60_000);
+  f.failure(11, "new-failure");
+  f.failure(12, "new-failure");
+  await Promise.all([f.check(), f.check()]);
+  const [queued] = f.noticeRows();
+  assert.equal(f.noticeRows().length, 1);
+  assert.equal(queued.status, "queued");
+  assert.equal(sends.length, 0);
+  assert.equal((await f.workerView()).delivery.queued, 1);
+  f.unavailable(true);
+  const restarted = await f.restart();
+  await f.snooze(null);
+  await f.check();
+  assert.equal(sends.length, 0);
+  assert.equal(f.noticeRows(restarted)[0].status, "queued");
+  f.unavailable(false);
+  await Promise.all([f.check(), f.check()]);
+  const [sent] = f.noticeRows(restarted);
+  assert.equal(sent.id, queued.id);
+  assert.equal(sent.status, "sent");
+  assert.equal(sent.externalId, "notice-receipt");
+  assert.deepEqual(
+    sends.map(({ appId, receiveId, uuid }) => ({ appId, receiveId, uuid })),
+    [{ appId: "p1", receiveId: "fake-owner-p1", uuid: sent.id }],
+  );
+  assert.ok(!sends[0].text.includes("new-failure"));
+  f.failure(13, "new-failure");
+  await f.check();
+  assert.equal(f.noticeRows(restarted).length, 1);
+  assert.equal(sends.length, 1);
+});
+
+for (const reply of ["sent", "uncertain"])
+  test(`verified worker settlement cancels queued notices and preserves a late ${reply} result`, async (t) => {
+    const entered = Promise.withResolvers(),
+      receipt = Promise.withResolvers();
+    const f = await workerNoticeFixture(t, async (_app, payload) => {
+      entered.resolve(payload);
+      return receipt.promise;
+    });
+    t.after(() => receipt.resolve({}));
+    await f.register();
+    f.failure(20, "claimed");
+    const attempt = f.check();
+    try {
+      await entered.promise;
+      f.failure(21, "still-queued");
+      void f.check().catch(() => {});
+      await healthEventually(() => f.noticeRows().length === 2);
+      f.settle(22);
+      void f.check().catch(() => {});
+      await healthEventually(() =>
+        f.noticeRows().some((m) => m.status === "cancelled"),
+      );
+      assert.deepEqual(
+        f.noticeRows().map((m) => m.status),
+        ["sending", "cancelled"],
+      );
+    } finally {
+      receipt.resolve(reply === "sent" ? { messageId: "late-original" } : {});
+    }
+    await attempt;
+    const [record] = f.noticeRows();
+    assert.equal(record.status, reply);
+    if (reply === "sent") assert.equal(record.externalId, "late-original");
+    else assert.equal(record.errorCode, "MISSING_RECEIPT");
+    assert.equal((await f.workerView()).delivery[reply], 1);
+    const restarted = await f.restart();
+    await f.check();
+    assert.equal(f.calls.send, 1);
+    assert.deepEqual(
+      f.noticeRows(restarted).map((m) => m.status),
+      [reply, "cancelled"],
+    );
+  });
+
+test("a recovered sending claim is visible as unknown and a changed owner cannot receive a pending notice", async (t) => {
+  const f = await workerNoticeFixture(t);
+  await f.register();
+  await f.snooze(Date.now() + 60_000);
+  f.failure(31, "claimed-before-restart");
+  f.failure(32, "queued-before-rebind");
+  await f.check();
+  await f.store.transact((s) => {
+    const row = s.messages.find((m) => m.kind === "worker-fault-notice");
+    assert.equal(row.status, "queued");
+    row.status = "sending";
+    row.attemptedAt = Date.now();
+  });
+  const restarted = await f.restart();
+  assert.equal((await f.workerView()).delivery.uncertain, 1);
+  await restarted.store.transact((s) => {
+    const project = s.projects.find((p) => p.id === "p1");
+    project.ownerId = "new-owner";
+    project.bindingRevision = (project.bindingRevision ?? 0) + 1;
+    project.snoozedUntil = null;
+  });
+  await f.check();
+  assert.equal(f.calls.send, 0);
+  assert.deepEqual(
+    f.noticeRows(restarted).map((row) => row.status),
+    ["uncertain", "cancelled"],
+  );
 });

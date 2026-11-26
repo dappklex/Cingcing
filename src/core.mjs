@@ -1,5 +1,8 @@
 import { validateOwnerHandoffs } from "./owner-terminal-handoff-state.mjs";
-import { validateProjectWorkerWatches } from "./project-worker-watch.mjs";
+import {
+  validateProjectWorkerWatches,
+  validateWorkerNotices,
+} from "./project-worker-watch.mjs";
 import { mkdir, readFile, open, rename, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, normalize } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -871,6 +874,7 @@ function validate(state, before) {
   };
   check(state);
   validateReportFaults(state, before);
+  validateWorkerNotices(state, before);
 }
 class Store {
   #state = initial();

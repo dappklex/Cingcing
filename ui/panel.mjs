@@ -444,11 +444,17 @@ function workerWatchStatus(watch) {
     watch.noticeCount > 0 && `已记录 ${watch.noticeCount} 次回合告警`,
     watch.noticeLimit && "告警记录已满",
     watch.windowFull && "邮箱仅显示最近记录",
+    watch.notifyOwner && (watch.delivery.queued + watch.delivery.sending > 0) &&
+      `飞书待发送 ${watch.delivery.queued + watch.delivery.sending}`,
+    watch.notifyOwner && watch.delivery.sent > 0 && `飞书已发送 ${watch.delivery.sent}`,
+    watch.notifyOwner && watch.delivery.uncertain > 0 &&
+      `飞书送达结果不明 ${watch.delivery.uncertain}`,
+    watch.notifyOwner && watch.delivery.cancelled > 0 && `飞书已取消 ${watch.delivery.cancelled}`,
   ].filter(Boolean);
   const alert = [
     "provider_response_failed",
     "previous_failure_unresolved",
-  ].includes(watch.status);
+  ].includes(watch.status) || watch.delivery?.uncertain > 0;
   return node(
     "p",
     alert ? "error-text" : "footnote",
@@ -492,6 +498,17 @@ async function detail(id) {
     );
   if (p.workerWatch) body.append(workerWatchStatus(p.workerWatch));
   if (
+    p.status === "active" && p.workerWatch && !p.workerWatch.notifyOwner &&
+    !["original_task_completed", "original_task_failed"].includes(p.workerWatch.status)
+  )
+    body.append(button("向项目负责人发送后续飞书告警", async () => {
+      await request("watch-worker", {
+        projectId: id, dispatchId: p.workerWatch.dispatchId, notifyOwner: true,
+      });
+      await refresh();
+      $("#detail-dialog").close();
+    }));
+  if (
     p.status === "active" &&
     (!p.workerWatch ||
       ["original_task_completed", "original_task_failed"].includes(
@@ -505,15 +522,20 @@ async function detail(id) {
     dispatch.placeholder = "ctx_…";
     dispatch.maxLength = 104;
     label.append(dispatch);
+    const notifyLabel = node("label", "worker-watch-notify");
+    const notify = node("input");
+    notify.type = "checkbox";
+    notifyLabel.append(notify, "向项目负责人发送飞书告警");
     const submit = node("button", "secondary", "跟进原任务");
     submit.type = "submit";
-    watchForm.append(label, submit);
+    watchForm.append(label, notifyLabel, submit);
     watchForm.onsubmit = (event) => {
       event.preventDefault();
       run(async () => {
         await request("watch-worker", {
           projectId: id,
           dispatchId: dispatch.value.trim(),
+          notifyOwner: notify.checked,
         });
         await refresh();
         $("#detail-dialog").close();

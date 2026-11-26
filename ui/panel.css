@@ -297,6 +297,15 @@ textarea:focus {
   border-color: var(--accent);
   box-shadow: 0 0 0 2px #166b5717;
 }
+.worker-watch-notify {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.worker-watch-notify input {
+  width: auto;
+  margin: 0;
+}
 .row {
   display: flex;
   gap: 14px;

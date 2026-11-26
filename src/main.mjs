@@ -494,6 +494,8 @@ async function composePlugin(host, options, atomic) {
           ),
       },
       onChange: publishProjectStatus,
+      pinTarget: (project) => runtime.pinTarget(project),
+      sendNotices: (scope) => runtime.flushWorkerFaultNotices(scope),
     });
     const secrets = atomic
       ? atomic.credentials(authority)

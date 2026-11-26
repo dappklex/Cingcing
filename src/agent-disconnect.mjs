@@ -300,6 +300,15 @@ export async function inspectWorkerIncident(
   return {
     dispatchId: id,
     status,
+    settlementPending:
+      !settled &&
+      [view, current].some(
+        (snapshot) =>
+          snapshot.projection.stage?.detail === "settled" ||
+          ["completed", "failed", "circuit_broken"].includes(
+            snapshot.dispatch.status,
+          ),
+      ),
     progress,
     failureSequence: latestFailureSequence,
     providerFailureCount: failures.size,
