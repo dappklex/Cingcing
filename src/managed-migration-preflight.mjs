@@ -1,4 +1,5 @@
 import { ownerApproval, ownerSuccessorChannelId, ownerRenewalChannelId, ownerPilotChannelId, matchesPilotChannel } from "./managed-owner-pilot-contract.mjs";
+import { sameSessionAnchor } from "./native.mjs";
 import { createHash } from "node:crypto";
 import {
   closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync,
@@ -280,6 +281,27 @@ function index(rows, key) {
     result.set(value, result.has(value) ? null : row);
   }
   return result;
+}
+
+// Stored identity only. A matching digest cannot establish that a writer exited.
+function ownerCheckpoint(core, projectId) {
+  const projects = core.projects.filter(p => p?.id === projectId);
+  const p = projects.length === 1 ? projects[0] : null;
+  const native = p?.nativeSessions?.owner;
+  const a = native?.anchor;
+  const revision = p?.bindingRevision === undefined ? 0 : p.bindingRevision;
+  const matched = sameSessionAnchor(a, a) && a.providerKey === "session_id" &&
+    a.harness === "codex" && a.harness === p.harness && a.worktreeId === p.worktreeId &&
+    a.workspacePath === p.workspacePath && id(p.terminalHandle) &&
+    p.terminalHandle === native.terminalHandle && Number.isSafeInteger(revision) && revision >= 0;
+  const handoff = p?.ownerTerminalHandoff;
+  const phase = p && handoff === undefined ? "unprepared" :
+    ["prepared", "active"].includes(handoff?.phase) ? handoff.phase : "unknown";
+  return {
+    phase,
+    bindingDigest: matched ? hash(JSON.stringify([projectId, p.terminalHandle, revision,
+      a.worktreeId, a.workspacePath, a.harness, a.providerKey, a.providerId, a.transcriptPath])) : null,
+  };
 }
 
 function inspectCore(core, scope, issue) {
@@ -731,6 +753,7 @@ export function readManagedMigrationPreflight(input) {
       report = {
         scope: { projectId: scope.projectId, channelId: scope.channelId, agentId: scope.agentId },
         coreVersion: core.version, sqlite: ledger,
+        ...(scope.agentId === "owner" ? { ownerCheckpoint: ownerCheckpoint(core, scope.projectId) } : {}),
         preflight: issues.size ? "blocked" : "no_observed_blockers",
         liveAuthority: "unverified", externalWriter: "unverified",
         ...findings, issues: [...issues.values()],
