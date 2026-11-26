@@ -5,7 +5,7 @@ import { syncBuiltinESMExports } from "node:module";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
-import { appendFileSync, existsSync, watch } from "node:fs";
+import { appendFileSync, existsSync, watch, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../../src/codex-restricted-app-server-profile.mjs";
@@ -13,12 +13,56 @@ import { fakeRestrictedStdio } from "../helpers/restricted-auth-stdio.mjs";
 
 const self = fileURLToPath(import.meta.url);
 if (process.argv[1] !== self) {
+  const fixtureParams = new URL(import.meta.url).searchParams;
+  const mode = fixtureParams.get("dropReply");
+  if (
+    [
+      "past-five",
+      "grant-deadline",
+      "account-read-deadline",
+      "parent-cutoff",
+    ].includes(mode)
+  ) {
+    const now = Date.now;
+    Date.now = () =>
+      now() +
+      (existsSync(fixtureParams.get("trace") + ".deadline")
+        ? mode === "account-read-deadline"
+          ? 15001
+          : mode === "past-five"
+            ? 300001
+            : 900001
+        : 0);
+  }
+  if (mode === "grant-timers") {
+    const trace = fixtureParams.get("trace"),
+      now = Date.now,
+      nativeTimer = globalThis.setTimeout;
+    const timers = [];
+    let shifted = false;
+    Date.now = () => now() + (shifted ? 900001 : 0);
+    globalThis.setTimeout = (cb, delay, ...args) => {
+      const handle = nativeTimer(cb, delay, ...args);
+      if (delay >= 890000 && delay <= 900000) timers.push({ cb, args, handle });
+      return handle;
+    };
+    const watcher = watch(dirname(trace), () => {
+      if (shifted || !existsSync(trace + ".fire-timers")) return;
+      shifted = true;
+      watcher.close();
+      for (const { cb, args, handle } of timers) {
+        clearTimeout(handle);
+        cb(...args);
+      }
+    });
+    watcher.unref();
+  }
   const spawn = childProcess.spawn;
   childProcess.spawn = (path, argv, options) => {
     assert.equal(path, launch.executableIdentity.realpath);
     const probe = argv.length === 1;
     assert.deepEqual(argv, probe ? launch.probeArgv : launch.argv);
-    return spawn(
+    const child = spawn(
       process.execPath,
       [
         self,
@@ -28,6 +72,39 @@ if (process.argv[1] !== self) {
       ],
       options,
     );
+    if (!probe && mode === "parent-cutoff") {
+      const trace = fixtureParams.get("trace");
+      let pending = "";
+      child.stdout.on("data", (chunk) => {
+        pending += chunk;
+        let newline;
+        while ((newline = pending.indexOf("\n")) >= 0) {
+          const frame = JSON.parse(pending.slice(0, newline));
+          pending = pending.slice(newline + 1);
+          if (!frame.result?.workspaceRouting) continue;
+          // Existing data listeners process the real account receipt, then
+          // promise continuations reach the still-withheld parent receipt.
+          setImmediate(() => {
+            writeFileSync(trace + ".deadline", "");
+            child.stdout.emit(
+              "data",
+              Buffer.from(
+                JSON.stringify({
+                  method: "remoteControl/status/changed",
+                  params: {
+                    status: "disabled",
+                    serverName: "fixture",
+                    installationId: "fixture",
+                    environmentId: null,
+                  },
+                }) + "\n",
+              ),
+            );
+          });
+        }
+      });
+    }
+    return child;
   };
   syncBuiltinESMExports();
 } else if (process.argv[2] === "version") {
@@ -44,7 +121,11 @@ if (process.argv[1] !== self) {
         process.argv[3],
         JSON.stringify({ method, home: process.env.HOME }) + "\n",
       );
-      if (process.argv[4] === method) process.exit(0);
+      if (
+        process.argv[4] === method ||
+        (process.argv[4] === "past-five" && method === "account/read")
+      )
+        process.exit(0);
     },
   };
   function afterChallenge(complete) {
@@ -67,7 +148,37 @@ if (process.argv[1] !== self) {
     endpoint,
     afterChallenge,
   );
-  fake.stdout.pipe(process.stdout);
+  fake.stdout.on("data", (line) => {
+    const frame = JSON.parse(line);
+    if (frame.result && Object.hasOwn(frame.result, "workspaceRouting")) {
+      if (process.argv[4] === "wrong-workspace")
+        frame.result.workspaceRouting.chatgptAccountId =
+          "different-fixture-workspace";
+      if (process.argv[4] === "account-read-rejected") {
+        delete frame.result;
+        frame.error = {code:-32603, message:"synthetic-sensitive-rpc-error"};
+      }
+      if (process.argv[4] === "missing-route")
+        frame.result.workspaceRouting = null;
+      if (process.argv[4] === "account-read-deadline")
+        writeFileSync(process.argv[3] + ".deadline", "");
+    }
+    if (frame.method === "account/login/completed") {
+      const mode = process.argv[4];
+      if (mode === "past-five" || mode === "grant-deadline")
+        writeFileSync(process.argv[3] + ".deadline", "");
+      const reasons = {
+        "native-poll-timeout": "device auth timed out after 15 minutes",
+        "native-poll-http":
+          "device auth failed with status 503 Service Unavailable",
+        "native-poll-rejected": "device auth failed with status 400 Bad Request",
+        "native-other": "synthetic-sensitive-text",
+      };
+      if (Object.hasOwn(reasons, mode))
+        Object.assign(frame.params, { success: false, error: reasons[mode] });
+    }
+    process.stdout.write(JSON.stringify(frame) + "\n");
+  });
   for await (const line of createInterface({ input: process.stdin }))
     fake.stdin.write(line);
 }

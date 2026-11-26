@@ -121,6 +121,7 @@ test("late 0.170 account verification stays retained after timeout and cannot qu
   const { request, pending } = await reachRead(f, auth);
   f.time.advance(15000);
   await assert.rejects(pending, { code: "AUTH_ACCOUNT_UNQUALIFIED" });
+  assert.equal(auth.status().diagnostic, "auth_account_read_deadline");
   f.signalExit();
   await drain();
   assert.equal(auth.status().cleanup, "unconfirmed");
@@ -631,4 +632,12 @@ test("stock 0.170 is fenced before home creation or launch for its final tool su
   });
   await controller.close();
   assert.equal(fixture.launches, 0);
+});
+
+test("a copied launch descriptor cannot select the restricted grant clock", async () => {
+  const {CODEX_RESTRICTED_170_LAUNCH} = await import("../src/codex-restricted-app-server-profile.mjs");
+  const f = fakeOwnedAppServer();
+  assert.throws(() => createCodexDeviceAuth({...f.options(), wireSelection:selection, accountWitness:witness,
+    restrictedLaunch:{...CODEX_RESTRICTED_170_LAUNCH}}), {code:"AUTH_CONFIG_UNAVAILABLE"});
+  assert.equal(f.calls.length,0);
 });
