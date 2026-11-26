@@ -1,4 +1,8 @@
 import test from "node:test";
+import { fork } from "node:child_process";
+import { once } from "node:events";
+import { connect } from "node:net";
+import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { inspectWorkerIncident } from "../src/agent-disconnect.mjs";
 
@@ -233,4 +237,156 @@ test("sticky cursor bounds repeated warnings even when the mailbox rolls past th
   const next = await f.inspect({ after: r.cursor });
   assert.equal(next.status, "previous_failure_unresolved");
   assert.deepEqual(next.notices, []);
+});
+
+test("checked observations reject an original session change during mailbox read", async () => {
+  const f = setup();
+  const adapter = {
+    async call(args) {
+      if (args[1] === "worker-show") return structuredClone(f.view);
+      f.view.dispatch.assigneePaneKey += "-changed";
+      return { messages: [failed(20, "turn-A")] };
+    },
+  };
+  await assert.rejects(
+    inspectWorkerIncident(adapter, id, { verifyCurrent: true }),
+    /worker identity unavailable/,
+  );
+});
+
+test("host-observed human wait and unknown progress are separately visible", async () => {
+  const f = setup();
+  f.view.observation = { exactWorker: true, agentWait: { evidence: "hook" } };
+  assert.equal((await f.inspect()).progress, "waiting_for_human");
+  delete f.view.observation.agentWait;
+  f.view.projection.stage.activity = "working";
+  assert.equal((await f.inspect()).progress, "working");
+  f.view.projection.stage.activity = "unknown";
+  assert.equal((await f.inspect()).progress, "unverified");
+});
+
+test("a full mailbox cannot clear a previously observed newer failure", async () => {
+  const f = setup();
+  f.messages.push(failed(20, "turn-A"));
+  const initial = await f.inspect();
+  f.messages.splice(0, 1, done(19), ...Array(499).fill({}));
+  settle(f);
+  const result = await f.inspect({
+    after: initial.cursor,
+    failureSequence: 20,
+  });
+  assert.equal(result.status, "settlement_unverified");
+  assert.equal(result.completionMessageId, null);
+});
+
+test(
+  "a failed 25 ms diagnostic can leave a listener while the original task settles",
+  { timeout: 5000 },
+  async () => {
+    const child = fork(
+      fileURLToPath(
+        new URL(
+          "./fixtures/agent-disconnect-legacy-diagnostic.mjs",
+          import.meta.url,
+        ),
+      ),
+      { execArgv: [], silent: true },
+    );
+    const closed = once(child, "close");
+    // Only this fixture is signalled if its own graceful teardown fails.
+    const cutoff = setTimeout(() => child.kill("SIGKILL"), 3500);
+    let output = "";
+    child.stdout.on("data", (data) => {
+      output += data;
+    });
+    child.stderr.resume();
+    try {
+      const [message] = await Promise.race([
+        once(child, "message"),
+        closed.then(() => {
+          throw Error("Diagnostic exited before listener receipt");
+        }),
+      ]);
+      const ping = async () => {
+        const socket = connect({ host: "127.0.0.1", port: message.port });
+        try {
+          await once(socket, "connect", { signal: AbortSignal.timeout(500) });
+        } finally {
+          socket.destroy();
+        }
+      };
+      await ping();
+      const f = setup();
+      assert.equal((await f.inspect()).progress, "working");
+      f.view.projection.stage.activity = "idle";
+      const idle = await f.inspect();
+      assert.equal(idle.progress, "idle");
+      assert.deepEqual(idle.notices, []);
+      f.messages.push(failed(41, "matched-provider-failure"));
+      assert.equal((await f.inspect()).notices.length, 1);
+      f.messages.push(done(42));
+      settle(f);
+      assert.equal((await f.inspect()).status, "original_task_completed");
+      await ping();
+      assert.equal(child.exitCode, null);
+    } finally {
+      if (child.connected) child.send("close");
+      try {
+        const [code, signal] = await closed;
+        assert.equal(signal, null);
+        assert.equal(code, 1);
+        assert.match(output, /test timed out after 25ms/i);
+      } finally {
+        clearTimeout(cutoff);
+      }
+    }
+  },
+);
+
+test("failed dispatch stops only after the original task also has a failed terminal record", async () => {
+  const f = setup();
+  f.view.dispatch.status = "failed";
+  f.view.projection.stage.detail = "settled";
+  f.view.projection.outcome = "failed";
+  f.messages.push(
+    mail(
+      25,
+      "worker_done",
+      { outcome: "failed" },
+      {
+        sender_pane_key: f.view.dispatch.assigneePaneKey,
+      },
+    ),
+  );
+  let tasks = [{ id: task, run_id: run, status: "ready" }];
+  const adapter = {
+    async call(args) {
+      if (args[1] === "worker-show") return f.view;
+      if (args[1] === "task-list") return { runId: run, tasks };
+      return { messages: f.messages };
+    },
+  };
+  const inspect = () =>
+    inspectWorkerIncident(adapter, id, { verifyCurrent: true });
+  assert.equal((await inspect()).status, "settlement_unverified");
+  tasks = [{ id: task, run_id: run, status: "failed" }];
+  assert.equal((await inspect()).status, "original_task_failed");
+});
+
+test("late duplicate of an already observed failed request cannot block original settlement", async () => {
+  const f = setup();
+  f.messages.push(failed(20, "turn-A"));
+  const initial = await f.inspect();
+  f.messages.splice(0, 1, done(22), failed(23, "turn-A"));
+  settle(f);
+  const options = {
+    after: initial.cursor,
+    failureSequence: initial.failureSequence,
+  };
+  const result = await f.inspect(options);
+  assert.equal(result.status, "original_task_completed");
+  assert.deepEqual(result.notices, []);
+
+  f.messages.push(failed(24, "turn-B"));
+  assert.equal((await f.inspect(options)).status, "provider_response_failed");
 });

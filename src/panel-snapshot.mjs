@@ -1,4 +1,5 @@
 import { onboardingView } from "./lifecycle.mjs";
+import { projectWorkerWatchView } from "./project-worker-watch.mjs";
 import { reportFaultMatchesProject, reportFaultNoticeId } from "./core.mjs";
 // The panel is a bounded display view. Store snapshots and CLI history remain complete.
 const MAX_BYTES = 750000;
@@ -122,12 +123,14 @@ function preview(source, fields, limits) {
   }
   return row;
 }
-function projectPreview(project) {
+function projectPreview(project, state) {
   const row = preview(project, keys.projects, {
     name: 512,
     lastError: 2048,
     nativeError: 2048,
   });
+  const watch = projectWorkerWatchView(state, project);
+  if (watch) row.workerWatch = watch;
   if (project.targets)
     row.targets = project.targets.map((t) =>
       preview(
@@ -263,7 +266,7 @@ export function panelSnapshot(state, now = Date.now()) {
   const add = (key, entry, project = false) => {
     if (selected[key].has(entry.index)) return;
     const row = project
-      ? projectPreview(entry.row)
+      ? projectPreview(entry.row, state)
       : preview(
           entry.row,
           keys[key],

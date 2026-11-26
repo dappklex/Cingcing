@@ -8,6 +8,10 @@ import { mkdir, open, readFile, realpath, unlink } from "node:fs/promises";
 import { Store, createProject, communicationPolicy, decisionCard } from "./core.mjs";
 import { Runtime } from "./runtime.mjs";
 import { OrcaAdapter } from "./orca.mjs";
+import {
+  createProjectWorkerWatch,
+  projectWorkerWatchView,
+} from "./project-worker-watch.mjs";
 import { FeishuConnection, registerProjectBot } from "./feishu.mjs";
 import { createBridge } from "./server.mjs";
 import { Lifecycle } from "./lifecycle.mjs";
@@ -252,6 +256,7 @@ async function composePlugin(host, options, atomic) {
     timer,
     nativeTimer,
     nativePoll,
+    workerWatch,
     runtime,
     authority,
     lifecycle,
@@ -374,6 +379,7 @@ async function composePlugin(host, options, atomic) {
     closed = true;
     // One shared diagnostic authority; fence every proof before async teardown.
     authority?.close();
+    workerWatch?.stop();
     clearInterval(timer);
     clearInterval(nativeTimer);
     for (const d of disposables) d?.dispose();
@@ -385,6 +391,7 @@ async function composePlugin(host, options, atomic) {
         lifecycle?.close(),
         bridge?.close(),
         contextProcess?.close(),
+        workerWatch?.drain(),
       ]);
       await recovery;
       await healthJob;
@@ -415,6 +422,7 @@ async function composePlugin(host, options, atomic) {
       stop() {
         closed = true;
         authority?.close();
+        workerWatch?.stop();
         clearInterval(timer);
         clearInterval(nativeTimer);
         for (const d of disposables) atomic.dispose(d);
@@ -423,6 +431,7 @@ async function composePlugin(host, options, atomic) {
         await recovery;
         await healthJob;
         await nativePoll;
+        await workerWatch?.drain();
         await atomic.cleanup(bridge);
         await atomic.cleanup(contextProcess);
       },
@@ -438,6 +447,52 @@ async function composePlugin(host, options, atomic) {
     if (atomic) atomic.assertAdmission();
     // Shared by read diagnostics; committed epochs survive authorization ABA.
     authority = createAuthorityTracker(store);
+    const publishProjectStatus = () => {
+      if (closed) return;
+      const snapshot = store.snapshot();
+      const projects = snapshot.projects.filter((p) => p.status === "active");
+      const pending = snapshot.decisions.filter(
+        (d) => d.status === "pending",
+      ).length;
+      const workerAlerts = projects.filter((p) => {
+        const watch = projectWorkerWatchView(snapshot, p);
+        return [
+          "provider_response_failed",
+          "previous_failure_unresolved",
+        ].includes(watch?.status);
+      }).length;
+      postChanged();
+      callHost("statusBar.update", {
+        id: "cingcing-status",
+        text: `Cingcing · ${projects.length} 项目`,
+        tooltip: `${pending} 项待决策${workerAlerts ? ` · ${workerAlerts} 个子任务故障待核对` : ""}`,
+        tone: pending || workerAlerts ? "accent" : "neutral",
+      }).catch(() => {
+        if (!closed)
+          return diagnostic(
+            "status_bar_update_failed",
+            "状态栏更新失败，请检查宿主能力。",
+          );
+      });
+    };
+    const adapter = options.orca ?? new OrcaAdapter();
+    const orca = atomic ? atomic.port(adapter, "orca") : adapter;
+    // Pin orchestration queries to this host even with inherited remote settings.
+    workerWatch = createProjectWorkerWatch({
+      store,
+      authority,
+      adapter: {
+        call: (args, cwd, signal) =>
+          orca.call(
+            args[0] === "orchestration"
+              ? [...args, "--environment", "local"]
+              : args,
+            cwd,
+            signal,
+          ),
+      },
+      onChange: publishProjectStatus,
+    });
     const secrets = atomic
       ? atomic.credentials(authority)
       : {
@@ -450,9 +505,7 @@ async function composePlugin(host, options, atomic) {
     runtime = new Runtime({
       store,
       secrets,
-      orca: atomic
-        ? atomic.port(options.orca ?? new OrcaAdapter(), "orca")
-        : (options.orca ?? new OrcaAdapter()),
+      orca,
       // A caller supplying a custom Orca transport must explicitly supply its
       // matching history adapter too; never read a different local host.
       native: Object.hasOwn(options, "native")
@@ -471,24 +524,8 @@ async function composePlugin(host, options, atomic) {
           ((config) => new FeishuConnection(config))),
       onChange: () => {
         if (closed) return;
-        const snapshot = store.snapshot();
         void refreshHealth();
-        postChanged();
-        const pending = snapshot.decisions.filter(
-          (d) => d.status === "pending",
-        ).length;
-        callHost("statusBar.update", {
-          id: "cingcing-status",
-          text: `Cingcing · ${snapshot.projects.filter((p) => p.status === "active").length} 项目`,
-          tooltip: `${pending} 项待决策`,
-          tone: pending ? "accent" : "neutral",
-        }).catch((error) => {
-          if (closed) return;
-          return diagnostic(
-            "status_bar_update_failed",
-            "状态栏更新失败，请检查宿主能力。",
-          );
-        });
+        publishProjectStatus();
       },
     });
     if (atomic) atomic.attachRuntime(runtime);
@@ -1134,8 +1171,13 @@ async function composePlugin(host, options, atomic) {
       return safe;
     });
     handle("acknowledge", (input) => runtime.acknowledgeDelivery(input));
+    handle("watch-worker", (input) => workerWatch.register(input));
+    const checkProjects = async () => {
+      const [result] = await Promise.all([runtime.tick(), workerWatch.tick()]);
+      return result;
+    };
     handle("check", async () => {
-      await runtime.tick();
+      await checkProjects();
       return { ok: true };
     });
     const commands = host.commands,
@@ -1145,7 +1187,7 @@ async function composePlugin(host, options, atomic) {
         "cingcing.check",
         () => {
           if (closed) throw new Error("Cingcing 已关闭。");
-          return runtime.tick();
+          return checkProjects();
         },
       ]),
     );
@@ -1189,14 +1231,12 @@ async function composePlugin(host, options, atomic) {
       if (closed) return;
       if (atomic && startup === "complete")
         void runtime.recheckTransport().catch(() => {});
-      runtime
-        .tick()
-        .catch(() =>
-          diagnostic(
-            "periodic_check_failed",
-            "定期检查失败，请检查项目状态后重试。",
-          ),
-        );
+      checkProjects().catch(() =>
+        diagnostic(
+          "periodic_check_failed",
+          "定期检查失败，请检查项目状态后重试。",
+        ),
+      );
     }, 30000);
     timer.unref?.();
     nativeTimer = setInterval(() => {

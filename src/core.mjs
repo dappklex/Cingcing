@@ -1,4 +1,5 @@
 import { validateOwnerHandoffs } from "./owner-terminal-handoff-state.mjs";
+import { validateProjectWorkerWatches } from "./project-worker-watch.mjs";
 import { mkdir, readFile, open, rename, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, normalize } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
@@ -747,6 +748,7 @@ function validateReportFaults(state, before) {
 }
 
 function validate(state, before) {
+  validateProjectWorkerWatches(state.workerWatches, before?.workerWatches);
   const anchor = state.ownerPilotLedger;
   if ((before?.ownerPilotLedger && !isDeepStrictEqual(before.ownerPilotLedger, anchor)) ||
       (anchor !== undefined && (!routeShape(anchor, ["approvalId", "projectId", "chatId",

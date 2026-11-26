@@ -181,6 +181,7 @@ function renderProjects() {
       c.append(
         node("p", "footnote", "问题与回复同步暂不可用，请打开管理查看。"),
       );
+    if (p.workerWatch) c.append(workerWatchStatus(p.workerWatch));
     if (p.reportFault) {
       const fault = p.reportFault;
       const notice =
@@ -416,6 +417,45 @@ function renderHistory() {
       "消息、决策和文档评论会独立保存，不被执行日志淹没。",
     );
 }
+function workerWatchStatus(watch) {
+  const status = {
+    original_task_completed: "已确认原任务成功结算",
+    original_task_failed: "已确认原任务以失败结算",
+    provider_response_failed: "原回合报错，请核对原聊天",
+    settlement_unverified: "结算尚未核实",
+    worker_exited: "宿主报告会话已退出，原任务结算尚未核实",
+    liveness_unverified: "原会话活跃状态不明",
+    previous_failure_unresolved: "历史故障尚未核实结算",
+    no_failure_observed: "未观察到提供方错误",
+    identity_unverified: "无法核对原任务身份",
+    observation_unavailable: "暂时无法读取宿主记录",
+    paused: "项目已暂停检查",
+  }[watch.status];
+  const progress = {
+    waiting_for_human: "等待人工处理原聊天",
+    working: "宿主报告执行中",
+    waiting: "宿主报告等待中",
+    idle: "宿主报告空闲，任务进展不明",
+    unverified: "任务进展不明",
+  }[watch.progress];
+  const details = [
+    status,
+    watch.status !== "paused" && progress,
+    watch.noticeCount > 0 && `已记录 ${watch.noticeCount} 次回合告警`,
+    watch.noticeLimit && "告警记录已满",
+    watch.windowFull && "邮箱仅显示最近记录",
+  ].filter(Boolean);
+  const alert = [
+    "provider_response_failed",
+    "previous_failure_unresolved",
+  ].includes(watch.status);
+  return node(
+    "p",
+    alert ? "error-text" : "footnote",
+    `子 Agent 原任务 ${watch.dispatchId} · ${details.join(" · ")}`,
+  );
+}
+
 async function detail(id) {
   const p = state.projects.find((p) => p.id === id);
   $("#detail-title").textContent = p.name;
@@ -450,6 +490,37 @@ async function detail(id) {
         $("#detail-dialog").close();
       }),
     );
+  if (p.workerWatch) body.append(workerWatchStatus(p.workerWatch));
+  if (
+    p.status === "active" &&
+    (!p.workerWatch ||
+      ["original_task_completed", "original_task_failed"].includes(
+        p.workerWatch.status,
+      ))
+  ) {
+    const watchForm = node("form");
+    const label = node("label", "", "子 Agent 原任务 dispatch ID");
+    const dispatch = node("input");
+    dispatch.required = true;
+    dispatch.placeholder = "ctx_…";
+    dispatch.maxLength = 104;
+    label.append(dispatch);
+    const submit = node("button", "secondary", "跟进原任务");
+    submit.type = "submit";
+    watchForm.append(label, submit);
+    watchForm.onsubmit = (event) => {
+      event.preventDefault();
+      run(async () => {
+        await request("watch-worker", {
+          projectId: id,
+          dispatchId: dispatch.value.trim(),
+        });
+        await refresh();
+        $("#detail-dialog").close();
+      });
+    };
+    body.append(watchForm);
+  }
   if (state.ownerPilotInspection && p.status === "active") {
     const result = node("p", "footnote");
     result.setAttribute("role", "status");

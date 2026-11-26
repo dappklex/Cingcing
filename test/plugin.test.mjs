@@ -2841,3 +2841,179 @@ test("legacy exact anchor get rejects wrong message, chat, sender type, ID type 
   }
   assert.equal(f.calls.list, 0);
 });
+
+test("project checks show a deduplicated original worker warning and stop after verified settlement", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const dir = await mkdtemp(join(tmpdir(), "cingcing-worker-watch-"));
+  const handlers = new Map(),
+    commands = new Map();
+  const dispatchId = "ctx_project_worker",
+    runId = "run_project",
+    taskId = "task_project",
+    sessionId = "session-a",
+    handle = "structured-worker-a",
+    pane = "structured-agent-session-session-a:leaf",
+    worktreeId = "child-wt";
+  const dispatch = {
+    id: dispatchId,
+    runId,
+    taskId,
+    assigneeHandle: handle,
+    assigneePaneKey: pane,
+    processIncarnation: "structured:" + sessionId,
+  };
+  const projection = {
+    dispatchId,
+    runId,
+    taskId,
+    host: { id: "local", kind: "local" },
+    workspace: { id: worktreeId },
+    stage: { detail: "input_accepted", activity: "working" },
+    liveness: { verdict: "live" },
+  };
+  const view = { dispatch, projection, worker: { dispatchId, worktreeId } };
+  const messages = [];
+  const mail = (sequence, type, payload) => ({
+    id: type === "escalation" ? "msg_chaterr_" + sequence : "msg_done",
+    sequence,
+    type,
+    from_handle: handle,
+    to_handle: "run:" + runId,
+    sender_pane_key: type === "escalation" ? null : pane,
+    run_id: runId,
+    payload: JSON.stringify({ taskId, dispatchId, ...payload }),
+  });
+  let reads = 0,
+    inboxReads = 0,
+    parent = "root-wt";
+  const statusBar = [];
+  const host = {
+    host: {
+      has: () => true,
+      async call(name, args) {
+        if (name === "statusBar.update") statusBar.push(args);
+        return {};
+      },
+    },
+    panels: {
+      handle(name, fn) {
+        handlers.set(name, fn);
+        return { dispose() {} };
+      },
+      post() {},
+    },
+    commands: {
+      register(name, fn) {
+        commands.set(name, fn);
+        return { dispose() {} };
+      },
+    },
+    events: { on: () => ({ dispose() {} }) },
+  };
+  const options = {
+    stateDirectory: dir,
+    orca: {
+      async call(args) {
+        if (args[0] === "worktree") {
+          assert.equal(args[1], "show");
+          return {
+            worktree:
+              args[3] === "id:root-wt"
+                ? {
+                    id: "root-wt",
+                    path: dir,
+                    hostId: "local",
+                    childWorktreeIds: [worktreeId],
+                  }
+                : { id: worktreeId, hostId: "local", parentWorktreeId: parent },
+          };
+        }
+        reads++;
+        if (args[1] === "inbox") inboxReads++;
+        assert.ok(["worker-show", "inbox"].includes(args[1]));
+        return structuredClone(args[1] === "worker-show" ? view : { messages });
+      },
+    },
+    connectionFactory: () => {
+      throw Error("offline fixture");
+    },
+  };
+  let instance = await activatePlugin(host, options);
+  t.after(async () => {
+    await instance.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  await instance.recovery;
+  const { createProject } = await import("../src/core.mjs");
+  await instance.store.transact((state) =>
+    state.projects.push(
+      createProject({
+        id: "p",
+        name: "Project",
+        worktreeId: "root-wt",
+        workspacePath: dir,
+        terminalHandle: "owner",
+        appId: "fixture-app",
+        ownerId: "fixture-owner",
+        nextCheckAt: Date.now() + 3600_000,
+      }),
+    ),
+  );
+  const register = () =>
+    handlers.get("watch-worker")({ projectId: "p", dispatchId });
+  parent = "other-project";
+  await assert.rejects(register, /无法核对项目工作区中的原任务/);
+  assert.equal(inboxReads, 0);
+  parent = "root-wt";
+  await register();
+
+  const observed = async () =>
+    (await handlers.get("snapshot")()).projects[0].workerWatch;
+  assert.equal((await observed()).progress, "working");
+  for (const n of [11, 12])
+    messages.push(
+      mail(n, "escalation", {
+        handle,
+        sessionId,
+        turnOutcome: "failure",
+        failureKind: "providerResponseFailed",
+        requestId: "fixture-failed-turn",
+      }),
+    );
+  const initialReads = reads;
+  t.mock.timers.tick(30_000);
+  assert.equal(reads, initialReads + 1);
+  await Promise.all([
+    handlers.get("check")(),
+    commands.get("cingcing.check")(),
+  ]);
+  assert.equal(reads, initialReads + 3);
+  assert.equal((await observed()).status, "provider_response_failed");
+  assert.equal((await observed()).noticeCount, 1);
+  assert.match(statusBar.at(-1).tooltip, /1 个子任务故障待核对/);
+  await instance.close();
+  instance = await activatePlugin(host, options);
+  await instance.recovery;
+  await handlers.get("check")();
+  assert.equal((await observed()).noticeCount, 1);
+
+  parent = "other-project";
+  const attachedInboxReads = inboxReads;
+  await handlers.get("check")();
+  assert.equal((await observed()).status, "identity_unverified");
+  assert.equal(inboxReads, attachedInboxReads);
+  parent = "root-wt";
+  messages.push(mail(13, "worker_done", { outcome: "succeeded" }));
+  await handlers.get("check")();
+  assert.equal((await observed()).status, "provider_response_failed");
+  dispatch.status = "completed";
+  projection.stage.detail = "settled";
+  projection.outcome = "succeeded";
+  await handlers.get("check")();
+  assert.equal((await observed()).status, "original_task_completed");
+  assert.equal((await observed()).completionMessageId, "msg_done");
+  assert.doesNotMatch(statusBar.at(-1).tooltip, /子任务故障待核对/);
+  const settledReads = reads;
+  await handlers.get("check")();
+  assert.equal(reads, settledReads);
+});
