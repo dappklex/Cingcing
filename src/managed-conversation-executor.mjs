@@ -11,6 +11,7 @@ import {
 } from "./managed-outbound-protocol.mjs";
 
 import { claimContextInteractiveProvider } from "./context-control.mjs";
+import { claimGroupInteractiveProvider } from "./managed-group-provider.mjs";
 import { assertCodexWireContract } from "./codex-wire-contract.mjs";
 const pilotControllers = new WeakMap();
 const outboundControllers = new WeakMap();
@@ -200,6 +201,7 @@ export function createManagedConversationExecutor(options) {
     "clock",
     "idFactory",
     "interactiveProvider",
+    "groupInteractiveProvider",
     "retainGenericEnrollments",
   ]);
   const {
@@ -214,14 +216,19 @@ export function createManagedConversationExecutor(options) {
     idFactory = randomUUID,
     retainGenericEnrollments = false,
   } = options;
-  const interactive =
-    options.interactiveProvider === undefined
+  const groupInteractive = options.groupInteractiveProvider !== undefined;
+  if (groupInteractive && options.interactiveProvider !== undefined)
+    throw error("invalid_options");
+  const interactive = groupInteractive
+    ? claimGroupInteractiveProvider(options.groupInteractiveProvider)
+    : options.interactiveProvider === undefined
       ? null
       : claimContextInteractiveProvider(options.interactiveProvider);
   id(runtimeOwner);
   if (
     typeof retainGenericEnrollments !== "boolean" ||
-    (retainGenericEnrollments && interactive)
+    (retainGenericEnrollments && interactive && !groupInteractive) ||
+    (groupInteractive && !retainGenericEnrollments)
   )
     throw error("invalid_options");
   const hasCanonicalStore =
@@ -649,6 +656,10 @@ export function createManagedConversationExecutor(options) {
             },
             grantDeadline: s.expires,
             clock,
+            ...(groupInteractive ? { assertCurrent: () => {
+              checkLease(s);
+              authorize(e, s.handle ? undefined : d);
+            } } : {}),
             contextMcp: {
               endpoint: contextService.endpoint + "/mcp",
               token: s.token,

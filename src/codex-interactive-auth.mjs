@@ -408,6 +408,28 @@ export function createWorkerCodexInteractiveSession(input) {
     contextMcp: r.contextMcp,
   });
 }
+// The group controller owns a separate SQLite reservation and account receipt.
+// Use the same measured executable, prelogin checks, and correlated device
+// transport as the private route, without acquiring a private pilot attachment.
+export function createGroupCodexRestrictedSession({
+  profile, accountWitness, options, onChallenge, recordAccount, retain,
+}) {
+  assertManagedCodexRestricted170Profile(profile);
+  const clock = Object.freeze({ now: options.clock, setTimeout, clearTimeout });
+  return createInteractiveEngine({
+    values: { ...options, clock, authDeadline: options.grantDeadline - 600000 },
+    profile,
+    contextMcp: options.contextMcp,
+    restricted: CODEX_RESTRICTED_170_LAUNCH,
+    accountWitness: snapshotCodex170AccountWitness(accountWitness),
+    authorityGuard: options.assertCurrent,
+    reserveLogin: options.reserveLogin,
+    onChallenge,
+    checkAccount() {},
+    beforeThread: recordAccount,
+    retain,
+  });
+}
 function createInteractiveEngine({
   values,
   profile,

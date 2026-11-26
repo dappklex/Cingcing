@@ -100,6 +100,15 @@ export class ConversationStore {
           project TEXT NOT NULL, channel TEXT NOT NULL, source_key TEXT NOT NULL,
           reason TEXT NOT NULL, PRIMARY KEY(project,channel,source_key),
           FOREIGN KEY(project,channel) REFERENCES channels(project,id));
+        CREATE TABLE IF NOT EXISTS group_route_approvals (
+          id TEXT PRIMARY KEY, project TEXT NOT NULL, channel TEXT NOT NULL,
+          status TEXT NOT NULL CHECK(status IN ('approved','revoked')),
+          FOREIGN KEY(project,channel) REFERENCES channels(project,id));
+        CREATE TABLE IF NOT EXISTS group_route_account_receipts (
+          approval TEXT NOT NULL REFERENCES group_route_approvals(id),
+          launch TEXT NOT NULL UNIQUE REFERENCES managed_launches(id),
+          enrollment TEXT NOT NULL UNIQUE REFERENCES managed_enrollments(id),
+          PRIMARY KEY(approval,enrollment));
       `);
       migrateOwnedLedger(this.#db);
       migrateManagedExecutor(this.#db);
@@ -286,6 +295,37 @@ export class ConversationStore {
   }
   managedOutboundState(identity) {
     return new ManagedOutboundStore(this.#db, identity);
+  }
+  groupApproval({ approvalId }) {
+    return this.#db.prepare("SELECT status FROM group_route_approvals WHERE id=?")
+      .get(id(approvalId))?.status ?? "proposed";
+  }
+  approveGroup({ approvalId, projectId, channelId }) {
+    this.#db.prepare(
+      "INSERT INTO group_route_approvals VALUES(?,?,?,'approved')",
+    ).run(id(approvalId), id(projectId), id(channelId));
+  }
+  revokeGroup({ approvalId, projectId, channelId }) {
+    this.#db.prepare(`INSERT INTO group_route_approvals VALUES(?,?,?,'revoked')
+      ON CONFLICT(id) DO UPDATE SET status='revoked'`)
+      .run(id(approvalId), id(projectId), id(channelId));
+  }
+  groupLoginUsed({ agentApprovalId }) {
+    return Boolean(this.#db.prepare(`SELECT 1 FROM managed_restricted_logins l
+      JOIN managed_enrollments e ON l.enrollment=e.id WHERE e.approval=?`)
+      .get(id(agentApprovalId)));
+  }
+  recordGroupAccount({ approvalId, agentApprovalId, launchId }) {
+    // Only a current group consent and the exact pre-write login reservation
+    // can acquire a durable account receipt before the child starts a thread.
+    const change = this.#db.prepare(`INSERT INTO group_route_account_receipts
+      SELECT a.id,l.launch,l.enrollment FROM group_route_approvals a
+      JOIN managed_restricted_logins l ON l.launch=?
+      JOIN managed_enrollments e ON e.id=l.enrollment
+      JOIN conversations c ON c.id=e.conversation AND c.project=a.project AND c.channel=a.channel
+      WHERE a.id=? AND a.status='approved' AND e.approval=?`)
+      .run(id(launchId), id(approvalId), id(agentApprovalId)).changes;
+    if (change !== 1) throw new Error("Group account receipt unavailable");
   }
   hasGroupRoute({ projectId, channelId, sourceKey }) {
     const bindings = [id(projectId), id(channelId), id(sourceKey)];

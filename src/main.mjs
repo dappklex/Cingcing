@@ -261,7 +261,8 @@ async function composePlugin(host, options, atomic) {
     authority,
     lifecycle,
     contextProcess,
-    groupRouting;
+    groupRouting,
+    groupStopping;
   let closed = false,
     closePromise,
     recovery = Promise.resolve(),
@@ -423,6 +424,8 @@ async function composePlugin(host, options, atomic) {
     atomic.attachMain({
       stop() {
         closed = true;
+        groupStopping = groupRouting?.close();
+        void groupStopping?.catch(() => {});
         authority?.close();
         workerWatch?.stop();
         clearInterval(timer);
@@ -430,6 +433,7 @@ async function composePlugin(host, options, atomic) {
         for (const d of disposables) atomic.dispose(d);
       },
       async cleanup() {
+        await (groupStopping ?? groupRouting?.close());
         await recovery;
         await healthJob;
         await nativePoll;
@@ -503,14 +507,20 @@ async function composePlugin(host, options, atomic) {
             await callHost("secrets.set", { key, value });
           },
         };
-    if (options.groupRouting !== undefined) {
-      if (atomic) throw new Error("Managed group routing requires the standalone plugin entry.");
+    if (options.groupRouting !== undefined || atomic?.managedGroupRouting) {
+      if (atomic && options.groupRouting !== undefined)
+        throw new Error("Fixture group routing requires the standalone plugin entry.");
       // Keep SQLite and the provider adapter out of the default plugin bundle.
       const groupModule = new URL("./managed-group-routing.mjs", import.meta.url);
       const { startManagedGroupRouting } = await import(groupModule.href);
       groupRouting = await startManagedGroupRouting({
-        groups: options.groupRouting.groups,
-        profile: options.groupRouting.profile,
+        groups: atomic?.managedGroupRouting?.groups ?? options.groupRouting.groups,
+        ...(atomic?.managedGroupRouting ? {
+          live: {
+            accountWitness: atomic.managedGroupRouting.accountWitness,
+            assertBinding: atomic.assertManagedGroupBinding,
+          },
+        } : { profile: options.groupRouting.profile }),
         file: join(directory, "managed-groups.sqlite"),
         core: store,
       });
@@ -520,6 +530,7 @@ async function composePlugin(host, options, atomic) {
       store,
       groupRouting,
       groupAudiences: store.snapshot().managedGroupAudiences,
+      groupBotOpenId: atomic?.groupBotOpenId,
       secrets,
       orca,
       // A caller supplying a custom Orca transport must explicitly supply its
@@ -693,6 +704,7 @@ async function composePlugin(host, options, atomic) {
       const state = runtime.healthSnapshot(store.snapshot());
       const snapshot = panelSnapshot({ ...state, worker: workerHealth(state, startup) });
       return atomic ? { ...snapshot, ownerPilotInspection: true,
+        ...(atomic.managedGroupRouting ? { managedGroupProjects: atomic.managedGroupRouting.groups.map(g => g.projectId) } : {}),
         ...(atomic.ownerPilotConfigured && state.ownerPilotLedger && !state.ownerPilotRenewal &&
           state.managedRuntimeRoutes?.activations.some(r=>r.approvalId===(state.ownerPilotSuccessor ? ownerSuccessorApprovalId : ownerPilotApprovalId) && r.code==="closed" && r.state==="blocked")
           ? {ownerPilotSuccessorProjectId: state.ownerPilotLedger.projectId} : {}),
@@ -710,6 +722,15 @@ async function composePlugin(host, options, atomic) {
         atomic.startObservedOwnerPilot(input, runtime.contextJournal?.service));
       handle("owner-pilot-input", (input) => atomic.ownerInputControl(input, false));
       handle("end-owner-pilot-input", (input) => atomic.ownerInputControl(input, true));
+      if (atomic.managedGroupRouting) {
+        handle("managed-group-status", ({ projectId }) => groupRouting.control(projectId, "status"));
+        handle("approve-managed-group", ({ projectId, proposalId }) => {
+          atomic.assertManagedGroupOperator();
+          return groupRouting.control(projectId, "approve", proposalId);
+        });
+        handle("revoke-managed-group", ({ projectId, proposalId }) =>
+          groupRouting.control(projectId, "revoke", proposalId));
+      }
     }
     // Operator-only observations: no runtime mutation, send, receipt or retry.
     const outboundPages = new Map();
@@ -1291,7 +1312,7 @@ export function createAtomicPlugin(host, config, options = {}) {
     ) ||
     Reflect.ownKeys(config).some(
       (k) =>
-        ![...required, "projectBaseDirectory", "ownerPilotStartupInputs", "assertOwnerPilotSiteCurrent"].includes(k) ||
+        ![...required, "projectBaseDirectory", "ownerPilotStartupInputs", "assertOwnerPilotSiteCurrent", "managedGroupRouting"].includes(k) ||
         !Object.hasOwn(Object.getOwnPropertyDescriptor(config, k), "value"),
     ) ||
     (config.assertOwnerPilotSiteCurrent !== undefined && (types.isProxy(config.assertOwnerPilotSiteCurrent) || typeof config.assertOwnerPilotSiteCurrent !== "function")) ||
@@ -1318,6 +1339,13 @@ export function createAtomicPlugin(host, config, options = {}) {
   // Only the trusted local composition supplies these deployment inputs.
   const ownerStartup = config.ownerPilotStartupInputs === undefined ? undefined :
     snapshotManagedInteractiveStartupInputs(config.ownerPilotStartupInputs, restrictedLaunch);
+  const managedGroupRouting = config.managedGroupRouting === undefined ? undefined :
+    copyPilotData(config.managedGroupRouting, "managed_group_unavailable");
+  if (managedGroupRouting && (
+    !pilotShape(managedGroupRouting, ["groups", "accountWitness"]) ||
+    !ownerStartup || typeof config.assertOwnerPilotSiteCurrent !== "function"
+  ))
+    throw new Error("Invalid managed group proposal");
   const gate = createPluginWriteGate(),
     registry = createPluginWsRegistry(),
     jobs = new Set(),
@@ -2437,9 +2465,11 @@ export function createAtomicPlugin(host, config, options = {}) {
   // Capture the actual published project WS slot and its installed REST sender.
   // This is a readiness check. Each selected message still needs its own
   // original Runtime callback proof and each send needs its own outbox attempt.
-  function capturePilotFeishuPath({ projectId, appId, chatId }) {
-    const unavailable = () => Object.assign(new Error("试运行项目的飞书私聊连接不可用。"),
-      { code: "pilot_feishu_unavailable" });
+  function capturePilotFeishuPath({ projectId, appId, chatId, groupScope = false }) {
+    const unavailable = () => Object.assign(
+      new Error(groupScope ? "群聊机器人连接尚未确认。" : "试运行项目的飞书私聊连接不可用。"),
+      { code: groupScope ? "authorization_revoked" : "pilot_feishu_unavailable" },
+    );
     const connection = actualRuntime.connections.get(projectId);
     const group = connectionGroups.get(connection);
     if (!group?.assertIngressSlot || group.identity.projectId !== projectId ||
@@ -3488,6 +3518,21 @@ export function createAtomicPlugin(host, config, options = {}) {
       }
     },
     ownerPilotConfigured: !!ownerStartup,
+    managedGroupRouting,
+    assertManagedGroupOperator() {
+      assertAdmission();
+      config.assertOwnerPilotSiteCurrent();
+    },
+    groupBotOpenId(connection) {
+      const group = connectionGroups.get(connection);
+      return group && !group.retired ? group.botId : undefined;
+    },
+    assertManagedGroupBinding({ projectId, appId, chatId, botOpenId }) {
+      assertAdmission();
+      if (atomic.groupBotOpenId(actualRuntime.connections.get(projectId)) !== botOpenId)
+        throw Object.assign(new Error("群聊机器人连接尚未确认。"), { code: "authorization_revoked" });
+      capturePilotFeishuPath({ projectId, appId, chatId, groupScope: true });
+    },
     prepareSuccessor,
     startObservedOwnerPilot(input, facade) {
       if (!pilotShape(input, ["projectId"]) || !ownerStartup) throw managedCompositionError();
@@ -3918,6 +3963,7 @@ export function createAtomicPlugin(host, config, options = {}) {
               }
               try {
                 guard();
+                group.botId = botId;
                 d.resolve();
               } catch {
                 d.reject(failure());

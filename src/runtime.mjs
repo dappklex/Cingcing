@@ -295,10 +295,12 @@ async function waitForSignal(promise, signal) {
 export class Runtime {
   #ingressObservations = new WeakMap();
   #groupRouting;
+  #groupBotOpenId;
   constructor({
     store,
     groupRouting,
     groupAudiences = [],
+    groupBotOpenId,
     secrets,
     orca,
     connectionFactory,
@@ -308,6 +310,7 @@ export class Runtime {
     onChange = () => {},
   }) {
     this.#groupRouting = groupRouting;
+    this.#groupBotOpenId = groupBotOpenId;
     if (groupAudiences.length)
       managedGroupAudiences.set(
         this,
@@ -829,6 +832,7 @@ export class Runtime {
             };
             return this.#groupRouting.receive(id, e, {
               appId: p.appId,
+              botOpenId: this.#groupBotOpenId?.(connection),
               check: checkGroupIngress,
               sendText: (input, assertCurrent) =>
                 createFeishuEgressDiagnostic(input.uuid, () => {
