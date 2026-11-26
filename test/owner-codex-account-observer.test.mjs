@@ -33,6 +33,7 @@ async function fixture(t) {
     assert.deepEqual(JSON.parse(args[5]), [
       { version: "0.170.0", sha256: "9248cfeebec9b4cc3034d5114caab10fbf426cbfa79dba410c5fa1b72762abd6" },
       { version: "0.171.0", sha256: "fc8d77cf7585aded2b9bc487dad29c4ee2f066123e4e76dd3b17653a8322ce42" },
+      { version: "0.172.0", sha256: "f30a99714dc984876864239ef60563949b1e21421a7c9180422f51fd39186bc6" },
     ]);
     return JSON.stringify({ identity });
   });
