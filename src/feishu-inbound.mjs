@@ -139,7 +139,7 @@ function mentions(raw) {
     return result;
   });
 }
-function partsFor(type, content) {
+function partsFor(type, content, manifest) {
   if (!object(content)) fail();
   if (type === "text") {
     fields(content, ["text"]);
@@ -147,7 +147,8 @@ function partsFor(type, content) {
   }
   if (type === "image") {
     fields(content, ["image_key"]);
-    requireId(content.image_key);
+    const key = requireId(content.image_key);
+    manifest?.push({ index: 0, key });
     return [{ type: "image", index: 0 }];
   }
   if (type !== "post") return [{ type: "unsupported", kind: type }]; // Opaque body, never copied or interpreted.
@@ -188,7 +189,7 @@ function partsFor(type, content) {
           "origin_width",
           "origin_height",
         ]);
-        requireId(node.image_key);
+        const key = requireId(node.image_key);
         for (const k of ["width", "height", "origin_width", "origin_height"])
           if (
             node[k] !== undefined &&
@@ -196,6 +197,7 @@ function partsFor(type, content) {
           )
             fail();
         if (images >= 32) fail();
+        manifest?.push({ index: images, key });
         parts.push({ type: "image", index: images++ });
       } else {
         const schemas = {
@@ -320,7 +322,14 @@ function projectSender(value) {
 export function parseFeishuInbound(raw, botId) {
   return at("raw", () => parseInbound(raw, botId));
 }
-function parseInbound(raw, botId) {
+// Only the explicitly bound host ingress sees this manifest. The ordinary
+// WebSocket DTO, Runtime rows and provider wire never carry resource keys.
+export function parseFeishuInboundWithManifest(raw, botId) {
+  const privateManifest = [];
+  const canonical = at("raw", () => parseInbound(raw, botId, privateManifest));
+  return { canonical, privateManifest };
+}
+function parseInbound(raw, botId, manifest) {
   if (!object(raw)) fail();
   if (raw.sender?.sender_type !== "user") return null;
   requireId(botId);
@@ -415,7 +424,7 @@ function parseInbound(raw, botId) {
   });
   const type = types.includes(m.message_type) ? m.message_type : "unknown";
   const parts = at(type === "post" ? "post_node" : "content", () =>
-    partsFor(type, content),
+    partsFor(type, content, manifest),
   );
   const metadata = at("mentions", () => mentions(m.mentions));
   const event = {

@@ -1,4 +1,4 @@
-// Offline foundation: deliberately not imported by production entrypoints.
+// The trusted host supplies source authority, transport and cache capabilities.
 import { isCanonicalFeishuInbound } from "./feishu-inbound.mjs";
 import { fixedImageError } from "./inbound-image-store.mjs";
 
@@ -75,13 +75,30 @@ const sourceOf = (c) =>
   Object.fromEntries(
     sourceFields.filter((k) => c[k] !== undefined).map((k) => [k, c[k]]),
   );
-const summaryOf = (c) => ({
-  status: "unsupported",
+const summaryOf = (c, status) => ({
+  status,
   messageType: c.messageType,
   imageCount: c.parts.filter((p) => p.type === "image").length,
   unsupportedCount: c.parts.filter((p) => p.type === "unsupported").length,
   partTypes: c.parts.map((p) => (p.type === "unsupported" ? p.kind : p.type)),
 });
+const visionInputs = new WeakMap();
+const MAX_VISION_IMAGE_BYTES = 128 * 1024;
+
+// Only the exact bound provider thread may consume a prepared input.
+export function takeInboundVisionInput(proof, binding, threadId) {
+  const input = visionInputs.get(proof);
+  if (
+    !input ||
+    input.routingProof !== binding.routingProof ||
+    input.callerProof !== binding.callerProof ||
+    input.route.sessionId !== threadId
+  )
+    fail("IMAGE_UNAVAILABLE");
+  visionInputs.delete(proof);
+  input.checkCurrent();
+  return input;
+}
 
 export function createInboundImageService({
   store,
@@ -217,6 +234,7 @@ export function createInboundImageService({
   }
   function verify(r, snapshot = store.snapshot()) {
     if (r.unavailable) fail("SOURCE_UNAVAILABLE");
+    r.check?.();
     const p = projectFor(r.projectProof);
     if (
       !authorized(p, r.canonical) ||
@@ -241,7 +259,7 @@ export function createInboundImageService({
     if (
       row.direction !== "inbound" ||
       row.kind !== "inbound-media" ||
-      row.status !== "unsupported" ||
+      row.status !== r.status ||
       !allowedId(row.id) ||
       stable(row.source) !== r.sourceJson ||
       stable(row.mediaSummary) !== r.summaryJson
@@ -268,6 +286,7 @@ export function createInboundImageService({
     activeGrants.delete(proof);
     clock.clearTimeout(g.timer);
     for (const read of reads) if (read.grant === g) read.abort();
+    g.revoked.abort();
   }
   function ready(ref) {
     const job = catalog.cacheJob(ref);
@@ -350,17 +369,29 @@ export function createInboundImageService({
   }
 
   const api = {
+    assertVisionRoute({ projectId, canonical, routingProof, callerProof }) {
+      start();
+      const project = projectFor(authority.capture(projectId));
+      if (!authorized(project, canonical) || canonical.chatType !== "p2p")
+        fail("SOURCE_UNAVAILABLE");
+      const route = currentRoute(routingProof, project, canonical);
+      routingAuthority.assertCaller(callerProof, routingProof);
+      return route;
+    },
     captureReceive({
       projectId,
       canonical,
       privateManifest,
       routingProof,
+      vision = false,
+      check,
     } = {}) {
       const now = start();
       if (
         !allowedId(projectId) ||
         !canonical ||
-        !allowedId(canonical.messageId)
+        !allowedId(canonical.messageId) ||
+        (vision && typeof check !== "function")
       )
         fail("SOURCE_UNAVAILABLE");
       let projectProof, p;
@@ -435,6 +466,7 @@ export function createInboundImageService({
           fail("SOURCE_UNAVAILABLE");
         }
         if (
+          existing.status !== (vision ? "captured" : "unsupported") ||
           existing.routingProof !== routingProof ||
           existing.canonicalJson !== canonicalJson ||
           existing.manifestMac !== manifestMac ||
@@ -478,6 +510,7 @@ export function createInboundImageService({
         deadline,
       });
       const witness = Object.freeze({});
+      const status = vision ? "captured" : "unsupported";
       const r = {
         anchorId: saved.id,
         projectId,
@@ -489,9 +522,11 @@ export function createInboundImageService({
         canonical: JSON.parse(canonicalJson),
         canonicalJson,
         sourceJson: stable(sourceOf(canonical)),
-        summaryJson: stable(summaryOf(canonical)),
+        summaryJson: stable(summaryOf(canonical, status)),
+        status,
         manifestMac,
         connection,
+        check: vision ? check : undefined,
         deadline,
         witness,
         observed: false,
@@ -545,6 +580,87 @@ export function createInboundImageService({
       r.observed = true;
       r.mediaRefs = receipt.mediaRefs;
       return structuredClone(receipt);
+    },
+    async submitVision({ witness, callerProof, submit }) {
+      const r = witnesses.get(witness);
+      if (!r?.observed || r.status !== "captured" || r.visionClaimed)
+        fail("IMAGE_UNAVAILABLE");
+      r.visionClaimed = true;
+      const route = JSON.parse(r.routeJson);
+      const assertCurrent = () => {
+        start();
+        routingAuthority.assertCaller(callerProof, r.routingProof);
+        verify(r);
+      };
+      for (const mediaRef of r.mediaRefs) {
+        assertCurrent();
+        await api.ensure({ mediaRef });
+      }
+      assertCurrent();
+      const grant = api.issueReadGrant({
+        ...route,
+        routingProof: r.routingProof,
+        mediaRefs: r.mediaRefs,
+        expiresAt: tick() + GRANT_MS,
+      });
+      const g = grants.get(grant);
+      const proof = Object.freeze({});
+      const checkCurrent = () => {
+        checkGrant(grant, g, callerProof);
+        if (g.revoked.signal.aborted) fail("IMAGE_UNAVAILABLE");
+      };
+      try {
+        const images = [];
+        let bytes = 0;
+        for (const mediaRef of r.mediaRefs) {
+          checkCurrent();
+          const image = await api.read(grant, callerProof, { mediaRef });
+          try {
+            image.checkCurrent();
+            bytes += image.bytes.length;
+            if (bytes > MAX_VISION_IMAGE_BYTES) fail("CAPACITY_EXCEEDED");
+            images.push(
+              Object.freeze({
+                type: "image",
+                url: `data:${image.mimeType};base64,${image.bytes.toString("base64")}`,
+              }),
+            );
+          } finally {
+            image.dispose();
+          }
+        }
+        const items = [];
+        let text = "";
+        const flushText = () => {
+          if (text)
+            items.push(
+              Object.freeze({ type: "text", text, text_elements: [] }),
+            );
+          text = "";
+        };
+        for (const part of r.canonical.parts) {
+          if (part.type === "text") text += part.text;
+          else if (part.type === "break") text += "\n";
+          else if (part.type === "image") {
+            flushText();
+            items.push(images[part.index]);
+          } else fail("UNSUPPORTED_IMAGE");
+        }
+        flushText();
+        checkCurrent();
+        visionInputs.set(proof, {
+          routingProof: r.routingProof,
+          route,
+          callerProof,
+          items,
+          checkCurrent,
+          signal: g.revoked.signal,
+        });
+        return await submit(proof);
+      } finally {
+        visionInputs.delete(proof);
+        if (activeGrants.get(grant) === g) revokeGrant(grant, g);
+      }
     },
     async ensure({ mediaRef, signal } = {}) {
       if (!download) fail("CAPABILITY_UNAVAILABLE");
@@ -641,6 +757,7 @@ export function createInboundImageService({
           records: [...new Set(bound)],
           refs: [...input.mediaRefs],
           deadline,
+          revoked: new AbortController(),
         };
       grants.set(proof, g);
       activeGrants.set(proof, g);

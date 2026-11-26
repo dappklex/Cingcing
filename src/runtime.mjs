@@ -2074,11 +2074,45 @@ export class Runtime {
       return { status: "applied" };
     });
   }
-  async incomingMedia(id, event, key, { check } = {}) {
+  // Host-only entry for a private image ingress. Keep the same Runtime owner
+  // and route fences for the entire download and submission.
+  async runInboundImageSource(id, event, run) {
+    const check = () => {
+      this.assertOpen();
+      assertLegacyRuntime(this, id, event);
+      if (
+        event.chatType !== "p2p" ||
+        !isCanonicalFeishuInbound(event) ||
+        !incomingAuthorized(this.project(id), event)
+      )
+        throw managedRouteError();
+    };
+    check();
+    const operation = beginLegacyRuntime(this, id, event);
+    try {
+      const key = `${id}:message:${event.messageId}`;
+      return await run({
+        check,
+        duplicate: () =>
+          this.store.snapshot().events.some((e) => e.id === key),
+        record: (checkIngress) =>
+          this.incomingMedia(id, event, key, {
+            check: () => {
+              checkIngress();
+              check();
+            },
+            vision: true,
+          }),
+      });
+    } finally {
+      if (operation) runtimeManaged.get(this)?.operations.delete(operation);
+    }
+  }
+  async incomingMedia(id, event, key, { check, vision = false } = {}) {
     check?.();
     return this.serial(async () => {
       check?.();
-      const result = await this.change((s) => {
+      const update = (s) => {
         check?.();
         const p = s.projects.find((p) => p.id === id);
         if (!incomingAuthorized(p, event) || !isCanonicalFeishuInbound(event))
@@ -2108,15 +2142,16 @@ export class Runtime {
             : event.messageType === "post"
               ? "图文或富文本"
               : "不支持类型的消息";
+        const status = vision ? "captured" : "unsupported";
         const inbound = {
           id: randomUUID(),
           projectId: id,
           direction: "inbound",
           kind: "inbound-media",
-          status: "unsupported",
-          text: `【媒体未投递】${label}；图片数：${imageCount}。`,
+          status,
+          text: `【媒体${vision ? "已收件" : "未投递"}】${label}；图片数：${imageCount}。`,
           mediaSummary: {
-            status: "unsupported",
+            status,
             messageType: event.messageType,
             imageCount,
             unsupportedCount: event.parts.filter(
@@ -2130,24 +2165,29 @@ export class Runtime {
           createdAt: this.clock(),
         };
         s.events.push({ id: key, projectId: id, createdAt: this.clock() });
-        s.messages.push(inbound, {
-          id: randomUUID(),
-          projectId: id,
-          direction: "outbound",
-          kind: "message",
-          purpose: "reply",
-          inboundMediaId: inbound.id,
-          ownerId: p.ownerId,
-          chatId: source.chatId,
-          ownerChat: source.chatType === "p2p",
-          text: `已收到${label}（图片 ${imageCount} 张）。当前仅支持单独的文字消息；这条消息尚未下载或投递负责人，不会先提交其中的文字部分。【阻塞】`,
-          status: "queued",
-          urgency: "normal",
-          createdAt: this.clock(),
-        });
+        s.messages.push(inbound);
+        if (!vision)
+          s.messages.push({
+            id: randomUUID(),
+            projectId: id,
+            direction: "outbound",
+            kind: "message",
+            purpose: "reply",
+            inboundMediaId: inbound.id,
+            ownerId: p.ownerId,
+            chatId: source.chatId,
+            ownerChat: source.chatType === "p2p",
+            text: `已收到${label}（图片 ${imageCount} 张）。当前仅支持单独的文字消息；这条消息尚未下载或投递负责人，不会先提交其中的文字部分。【阻塞】`,
+            status: "queued",
+            urgency: "normal",
+            createdAt: this.clock(),
+          });
         p.lastUserAt = this.clock();
-        return { status: "unsupported", messageId: inbound.id };
-      });
+        return { status, messageId: inbound.id };
+      };
+      const result = vision
+        ? await this.#changeWhileCurrent(check, update)
+        : await this.change(update);
       if (result.status === "unsupported") {
         check?.();
         await this.flushMessagesNow({ check });

@@ -2,11 +2,13 @@ import { sdkHealth } from "./component-health.mjs";
 import * as defaultSdk from "@larksuiteoapi/node-sdk";
 import {
   parseFeishuInbound,
+  parseFeishuInboundWithManifest,
   inboundFailureDiagnostic,
   sanitizeIngressDiagnostics,
   ingressChannels,
   ingressPhases,
 } from "./feishu-inbound.mjs";
+import { feishuVisionIngressFor } from "./feishu-codex-vision.mjs";
 
 import {
   FeishuRestClient,
@@ -192,9 +194,22 @@ export class FeishuConnection extends FeishuRestClient {
         if (!eventSeen()) return {};
         this.diagnose("message", "seen");
         try {
-          const event = parseFeishuInbound(raw, botId);
+          const vision = identity ? undefined : feishuVisionIngressFor(this);
+          const { canonical: event, privateManifest } = vision
+            ? parseFeishuInboundWithManifest(raw, botId)
+            : { canonical: parseFeishuInbound(raw, botId) };
           this.diagnose("message", event ? "parsed" : "ignored");
-          if (event && !identity) this.dispatch("onMessage", event);
+          if (event && vision?.accepts(event, privateManifest)) {
+            this.lastEventAt = this.clock();
+            this.health(this.lifecycleStatus);
+            void Promise.resolve().then(() =>
+              vision.receive(event, privateManifest, () => {
+                if (!active()) throw failure("event", "CANCELLED");
+              }),
+            );
+          } else if (event && !identity) {
+            this.dispatch("onMessage", event);
+          }
           if (
             event?.chatType === "group" &&
             identity &&

@@ -201,12 +201,14 @@ export class CodexStdio {
     onBytes,
     processRegistry,
     interactiveAuth,
+    timestampedNotifications = false,
   }) {
     this.#processRegistry = processRegistry;
     this.timeoutMs = timeoutMs;
     this.onNotification = onNotification;
     this.onFailure = onFailure;
     this.onBytes = onBytes;
+    this.timestampedNotifications = timestampedNotifications;
     this.#interactive =
       interactiveAuth === undefined
         ? null
@@ -278,7 +280,10 @@ export class CodexStdio {
           throw Error();
         // The measured standalone server timestamps notifications before fanout.
         // Downstream notification validators consume the original method/params.
-        if (this.#interactive?.restricted && Object.hasOwn(value, "emittedAtMs")) {
+        if (
+          (this.#interactive?.restricted || this.timestampedNotifications) &&
+          Object.hasOwn(value, "emittedAtMs")
+        ) {
           if (
             !Object.hasOwn(value, "method") ||
             Object.hasOwn(value, "id") ||
@@ -337,7 +342,7 @@ export class CodexStdio {
       }
     }
   }
-  #write(value) {
+  #write(value, beforeWrite) {
     if (this.#failure) throw this.#failure;
     const data = JSON.stringify(value) + "\n";
     if (Buffer.byteLength(data) > 256 * 1024)
@@ -348,11 +353,14 @@ export class CodexStdio {
     // The restricted fork commits its one intent before any login bytes leave.
     if (value.method === "account/login/start")
       this.#interactive?.reserveLogin?.();
+    beforeWrite?.();
+    if (this.#failure || this.#closing)
+      throw this.#failure ?? protocolError("closed");
     this.#child.stdin.write(data, (error) => {
       if (error) this.fail("write_failed");
     });
   }
-  request(method, params) {
+  request(method, params, beforeWrite) {
     // Rejection ownership and protected species exist BEFORE any timer/write,
     // callbacks or escape. JSON replies cannot contain callable then values.
     const { promise, resolve, reject } = ownedDeferred();
@@ -371,12 +379,13 @@ export class CodexStdio {
     );
     this.#pending.set(id, { resolve, reject, timer });
     try {
-      this.#write({ id, method, params });
+      this.#write({ id, method, params }, beforeWrite);
     } catch (error) {
       this.#pending.delete(id);
       clearTimeout(timer);
       reject(error);
-      this.fail("write_failed");
+      if (!beforeWrite || error.code !== "vision_context_changed")
+        this.fail("write_failed");
     }
     return promise;
   }
