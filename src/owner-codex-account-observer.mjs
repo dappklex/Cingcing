@@ -19,6 +19,7 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const observerReleases = JSON.stringify([
   { version: CODEX_170_RELEASE.providerVersion, sha256: CODEX_170_RELEASE.nativeSha256 },
   { version: "0.171.0", sha256: "fc8d77cf7585aded2b9bc487dad29c4ee2f066123e4e76dd3b17653a8322ce42" },
+  { version: "0.172.0", sha256: "f30a99714dc984876864239ef60563949b1e21421a7c9180422f51fd39186bc6" },
 ]);
 const probeErrors = new Set([
   "OWNER_ACCOUNT_PLATFORM_UNAVAILABLE", "OWNER_ACCOUNT_PROCESS_UNAVAILABLE",

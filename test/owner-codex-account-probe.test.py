@@ -47,6 +47,21 @@ class OwnerAccountProbeTest(unittest.TestCase):
         with self.assertRaisesRegex(Refusal, "OWNER_ACCOUNT_ROUTE_UNAVAILABLE"):
             compare(self.cached, self.read, self.cached)
 
+    def test_account_and_routing_variants(self):
+        for provider in ("apiKey", "amazonBedrock", "gcp"):
+            with self.subTest(provider=provider), self.assertRaisesRegex(
+                    Refusal, "OWNER_ACCOUNT_ROUTE_UNAVAILABLE"):
+                compare(self.cached, {**self.read, "account": {"type": provider}}, self.cached)
+        for override in ("NO_CONSTRAINT", "us", "us_cr"):
+            route = {**self.read["workspaceRouting"], "accountRoutingOverride": override}
+            result = compare(self.cached, {**self.read, "workspaceRouting": route}, self.cached)
+            self.assertEqual(result["workspaceId"], self.row["selectedWorkspaceAccountId"])
+        for change in ({"chatgptAccountId": "other"}, {"accountRoutingOverride": "unknown"}):
+            route = {**self.read["workspaceRouting"], **change}
+            with self.subTest(change=change), self.assertRaisesRegex(
+                    Refusal, "OWNER_ACCOUNT_ROUTE_UNAVAILABLE"):
+                compare(self.cached, {**self.read, "workspaceRouting": route}, self.cached)
+
     def test_duplicate_active_and_missing_anchor(self):
         for rows in ([self.row, {**self.row, "sessionId": "other"}],
                      [{**self.row, "selectedWorkspaceAccountId": None}]):
@@ -55,15 +70,21 @@ class OwnerAccountProbeTest(unittest.TestCase):
 
     def test_exact_release_and_active_image(self):
         releases = [{"version": "0.170.0", "sha256": "1" * 64},
-                    {"version": "0.171.0", "sha256": "2" * 64}]
+                    {"version": "0.171.0", "sha256": "2" * 64},
+                    {"version": "0.172.0", "sha256": "4" * 64}]
         for release in releases:
             self.assertEqual(probe["select_release"](release["sha256"], releases), release)
             self.assertTrue(probe["matches_user_agent"](
                 "codex_cli_rs/" + release["version"] + " (Mac OS)", release["version"]))
         with self.assertRaisesRegex(Refusal, "OWNER_ACCOUNT_PUBLISHER_UNQUALIFIED"):
             probe["select_release"]("3" * 64, releases)
-        for label in ("codex_cli_rs/0.171.0-alpha.1 (Mac OS)", "codex_cli_rs/0.171.01"):
-            self.assertFalse(probe["matches_user_agent"](label, "0.171.0"))
+        for release in releases:
+            version = release["version"]
+            for suffix in ("-alpha.1", "+build", "1"):
+                self.assertFalse(probe["matches_user_agent"](
+                    "codex_cli_rs/" + version + suffix + " (Mac OS)", version))
+        with self.assertRaisesRegex(Refusal, "OWNER_ACCOUNT_PUBLISHER_UNQUALIFIED"):
+            probe["select_release"]("4" * 64, releases + [releases[-1]])
 
     def test_same_path_with_previous_loaded_image_is_refused(self):
         with tempfile.TemporaryDirectory() as directory:
