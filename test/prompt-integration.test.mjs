@@ -1315,8 +1315,10 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
   const lateEnd = scenario.endsWith("independent-late");
   const cardCollision = scenario.endsWith("independent-card-collision");
   const dbCollision = scenario.endsWith("independent-db-collision");
+  const withheldRenewal = scenario.endsWith("independent-recover-withheld");
   const refusedRenewal = scenario.endsWith("independent-recover-refused");
-  const renewIndependent = refusedRenewal || scenario.endsWith("independent-recover");
+  const issuerFailure = refusedRenewal || withheldRenewal;
+  const renewIndependent = issuerFailure || scenario.endsWith("independent-recover");
   const startupFailure = renewIndependent ? "fail" : scenario.split("independent-login-")[1];
   const afterOpen = independent || repeatOpen || scenario === "prelogin-successor-renew-after-open";
   const loseRenewedLogin = scenario === "prelogin-successor-renew-lost-login";
@@ -1962,12 +1964,13 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
                 } finally {controlDb.exec("ROLLBACK");}
               } finally {controlDb.close();await fsPromises.rm(copied,{recursive:true,force:true});}
               let issuerPort, requests=0;
-              if (refusedRenewal) {
+              if (issuerFailure) {
                 const issuer=createServer((req,res)=>{
                   req.resume();
                   assert.equal(req.url,"/api/accounts/deviceauth/usercode");
                   assert.equal(req.method,"POST");
                   requests++;
+                  if (withheldRenewal) return;
                   setTimeout(()=>{res.writeHead(403);res.end("synthetic issuer denial");},11000).unref();
                 });
                 await new Promise((resolve,reject)=>issuer.once("error",reject).listen(0,"127.0.0.1",resolve));
@@ -1983,10 +1986,10 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
               await ingress("independent-one",offer.command+"\nreplay");
               assert.equal(dispatch().length,5);
               await ingress("r11-one",offer.command+"\nnew first");
-              if (refusedRenewal) {
+              if (issuerFailure) {
                 const failure=await eventually(status,v=>v.state==="startup_failed" && v.additionalLoginSpent,
-                  "original native issuer response beyond the ordinary ten second bound",24000);
-                assert.equal(failure.code,"auth_login_start_http_403");
+                  "bounded renewed native issuer outcome",withheldRenewal ? 36000 : 24000);
+                assert.equal(failure.code,withheldRenewal ? "auth_login_start_rpc_timeout" : "auth_login_start_http_403");
                 assert.equal(requests,1);
                 const view=await f.handlers.get("inspect-owner-pilot")(selection);
                 assert.deepEqual([view.ledger.loginIntents,view.ledger.submissions,view.ledger.terminalReceipts],[2,0,0]);
@@ -2024,6 +2027,9 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
               assert.equal(updated.managedRuntimeRoutes.activations.at(-1).costApprovalId,independentApproval);
               assert.deepEqual(f.sql.prepare("SELECT * FROM managed_turns WHERE id=?").get(oldTurn.id),oldTurn);
               assert.deepEqual(currentDispatch(),d);
+              await assertSharedSuccessorBudget(f.sql,join(f.base,"independent-budget-copy.sqlite"),
+                {currentApproval:independentLoginRenewal,previousApproval:independentApproval});
+              assert.deepEqual(updated.messages.filter(m=>m.kind==="owner-pilot-startup-notice"),[previousNotice]);
               await f.handlers.get("end-owner-pilot-input")(selection);
               await f.closeCurrent();
               await f.restart({successor:true,recoveredOperation:originalOperation.operationId});
@@ -3883,3 +3889,5 @@ test("independent R9 refuses an ID already assigned in the same app by another C
 test("one independent login renewal preserves the original cost limit and both old outcomes", t => checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-recover"));
 
 test("renewed login waits for the isolated native issuer and preserves a final refusal", t => checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-recover-refused"));
+
+test("renewed login timeout keeps both charges without reopening or resending", t => checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-recover-withheld"));

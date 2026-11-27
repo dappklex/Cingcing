@@ -50,7 +50,7 @@ export const independentApproval = "owner-pilot-" + independentDecision.id;
 // One additional original-owner login within the independent trial's existing cost scope.
 export const independentLoginRenewal = independentApproval + "-login-renewal-1";
 export const independentApprovals = Object.freeze([independentApproval, independentLoginRenewal]);
-export const independentLoginCommand = "/cingcing-pilot 授权额外登录一次 同账户同工作区 沿用独立试验两轮总额";
+export const independentLoginCommand = "/cingcing-pilot 授权额外登录一次 同账户同工作区同模型 仅订阅只读 沿用两轮总额";
 export const isIndependentApproval = id => independentApprovals.includes(id);
 export const ownerPilotStartupNoticeKind = "owner-pilot-startup-notice";
 export const ownerPilotStartupFailureText =
