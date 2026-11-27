@@ -16,14 +16,18 @@ import sys
 import tempfile
 from pathlib import Path
 
-if len(sys.argv) not in (2, 3) or sys.argv[2:] not in ([], ["--unstarted"]):
+if len(sys.argv) not in (2, 3) or sys.argv[2:] not in (
+    [],
+    ["--unstarted"],
+    ["--review-pair"],
+):
     raise SystemExit(
-        "Usage: python3 scripts/fixtures/verify-r7-partial-handoff.py /path/to/owner-pilot-v5-r7 [--unstarted]"
+        "Usage: python3 scripts/fixtures/verify-r7-partial-handoff.py /path/to/owner-pilot-v5-r7-or-r8 [--unstarted|--review-pair]"
     )
 real = Path(sys.argv[1]).resolve(strict=True)
-if real.name not in {"owner-pilot-v5-r7","owner-pilot-v5-r8"}:
+if real.name not in {"owner-pilot-v5-r7", "owner-pilot-v5-r8"}:
     raise ValueError("Expected original R7 or R8 package")
-release = real.name.rsplit("-",1)[1]
+release = real.name.rsplit("-", 1)[1]
 
 
 def stop(signum, frame):
@@ -81,15 +85,33 @@ with tempfile.TemporaryDirectory(prefix="r7-partial-") as temporary:
         original = root / "synthetic-r8"
         original.mkdir()
         subprocess.run(
-            ["timeout","-k","4","90","node","--test","--test-name-pattern=renew-after-open","test/prompt-integration.test.mjs"],
-            env={**os.environ,"CINGCING_R8_HANDOFF_FIXTURE":str(original)}, check=True, timeout=100)
-        save(original / "credential-intents.json", {"version":1,"keys":{}})
+            [
+                "timeout",
+                "-k",
+                "4",
+                "90",
+                "node",
+                "--test",
+                "--test-name-pattern=renew-after-open",
+                "test/prompt-integration.test.mjs",
+            ],
+            env={**os.environ, "CINGCING_R8_HANDOFF_FIXTURE": str(original)},
+            check=True,
+            timeout=100,
+        )
+        save(original / "credential-intents.json", {"version": 1, "keys": {}})
     else:
         original = Path(old["stateDir"])
     sql = data / "conversations.sqlite"
     for sub in ["candidate", "rollback"]:
         shutil.copytree(
-            (real / "retired-pilot-root" if sub == "candidate" and (real / "retired-pilot-root").exists() else real / sub), previous_stage / sub, ignore=shutil.ignore_patterns(".orca")
+            (
+                real / "retired-pilot-root"
+                if sub == "candidate" and (real / "retired-pilot-root").exists()
+                else real / sub
+            ),
+            previous_stage / sub,
+            ignore=shutil.ignore_patterns(".orca"),
         )
     shutil.copy(real / "artifacts.json", previous_stage / "artifacts.json")
     for f in ["conversations.sqlite", "state.json", "credential-intents.json"]:
@@ -104,7 +126,9 @@ with tempfile.TemporaryDirectory(prefix="r7-partial-") as temporary:
             assert not any(
                 Path(str(origin) + e).exists() for e in ["-wal", "-shm", "-journal"]
             )
-            assert origin.read_bytes() == b and (release == "r8" or ident(origin) == old["sqliteId"])
+            assert origin.read_bytes() == b and (
+                release == "r8" or ident(origin) == old["sqliteId"]
+            )
     sqlid = ident(sql)
     sqlite3.connect(str(sql) + ".owner.sqlite").close()
     state = load(data / "state.json")
@@ -112,13 +136,28 @@ with tempfile.TemporaryDirectory(prefix="r7-partial-") as temporary:
     if release == "r8":
         anchor = state["ownerPilotLedger"]
         old["projectId"] = anchor["projectId"]
-        old["scopeDigest"] = sha(json.dumps([anchor[k] for k in
-            ["projectId","appId","ownerId","chatId","bindingRevision"]],separators=(",",":")).encode())
+        old["scopeDigest"] = sha(
+            json.dumps(
+                [
+                    anchor[k]
+                    for k in [
+                        "projectId",
+                        "appId",
+                        "ownerId",
+                        "chatId",
+                        "bindingRevision",
+                    ]
+                ],
+                separators=(",", ":"),
+            ).encode()
+        )
         project = next(p for p in state["projects"] if p["id"] == old["projectId"])
         project["bindingRevision"] = anchor["bindingRevision"]
-        state["contextService"] = {"projectIds":[project["id"]]}
-        state["worker"] = {"lifecycle":"running","startup":"complete"}
-        state["projects"].extend({**project,"id":f"other-project-{i}"} for i in range(8))
+        state["contextService"] = {"projectIds": [project["id"]]}
+        state["worker"] = {"lifecycle": "running", "startup": "complete"}
+        state["projects"].extend(
+            {**project, "id": f"other-project-{i}"} for i in range(8)
+        )
     target = old["projectId"]
     active = [a for a in state["projects"] if a["status"] == "active"]
     others = [a for a in active if a["id"] != target]
@@ -302,6 +341,81 @@ syncBuiltinESMExports();
             print(action, "passed", flush=True)
             return output
 
+    if "--review-pair" in sys.argv:
+        # Packaging-only review. No live site attestation, writer or load receipt is issued.
+        assert release == "r8"
+        assert (
+            sha((previous_stage / "artifacts.json").read_bytes())
+            == "5c590773feb9510d62a968c6e6602209771f0c4b2e806c6f0cc143d20074ed65"
+        )
+        run("verify-packages", previous_stage)
+        next_stage.mkdir()
+        candidate, rollback = next_stage / "candidate", next_stage / "rollback"
+        subprocess.run(
+            ["node", "scripts/build.mjs"],
+            env={**os.environ, "CINGCING_BUILD_DIR": str(rollback)},
+            check=True,
+            timeout=45,
+        )
+        shutil.copytree(rollback, candidate)
+        site = {
+            **old,
+            "stage": str(next_stage),
+            "candidate": str(candidate),
+            "fallback": str(rollback),
+            "candidateId": ident(candidate),
+            "atomicPredecessor": {"release": release, "stage": str(previous_stage)},
+            "retiredCandidate": str(next_stage / "retired-pilot-root"),
+            "activeProjects": [p["id"] for p in active],
+            "connectedAtPrepare": [
+                p["id"] for p in active if p["connectionStatus"] == "connected"
+            ],
+        }
+        save(next_stage / "site.json", site)
+        subprocess.run(
+            [
+                "node",
+                "--input-type=module",
+                "-e",
+                """import {readFileSync} from 'node:fs';
+               import {bundleOwnerPair} from './scripts/release/bundle-owner-pair.mjs';
+               await bundleOwnerPair(process.cwd(),JSON.parse(readFileSync(process.argv[1])));""",
+                next_stage / "site.json",
+            ],
+            check=True,
+            timeout=45,
+        )
+        save(
+            next_stage / "artifacts.json",
+            {
+                folder.name: {
+                    file.relative_to(folder).as_posix(): sha(file.read_bytes())
+                    for file in folder.rglob("*")
+                    if file.is_file()
+                }
+                for folder in (candidate, rollback)
+            },
+        )
+        run("verify-packages", next_stage)
+        for folder in (candidate, rollback):
+            subprocess.run(
+                [
+                    "node",
+                    "--input-type=module",
+                    "-e",
+                    """import assert from 'node:assert/strict'; import {pathToFileURL} from 'node:url';
+                   const entry=await import(pathToFileURL(process.argv[1]));
+                   await assert.rejects(entry.default({}), /Unexpected .*loader/);""",
+                    folder / "main.mjs",
+                ],
+                env={**os.environ, "HOME": str(home)},
+                check=True,
+                timeout=15,
+            )
+        print(
+            "Both review entries verified and refused a non-Orca loader; no cutover receipt created"
+        )
+        sys.exit(0)
     run("prepare-after-" + release, next_stage)
     site = load_site(next_stage)
     assert len(site["connectedAtPrepare"]) == 3
