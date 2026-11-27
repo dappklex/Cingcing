@@ -56,3 +56,7 @@ node --test test/{feishu-inbound,owned-session-ledger,managed-outbound-store,con
 ```
 
 首次安装依赖可用 npm ci。资格脚本退出码 0 表示断言通过。每轮 20 秒超时，finally 回收 CLI、两个本地服务和临时库。上述四个现有测试文件共 141 项通过。
+
+## 正常打包入口的系统测试（Tier A，2026-11-28）
+
+[ST 运行记录](st-tier-a-4886ef0.json) 由 `node scripts/claude-st/run.mjs --evidence <file>` 生成（基线 `4886ef0`，15/15 场景通过，退出码 0）：正常打包的 `main.mjs` 在独立 HOME/profile/账本中经 `claude-routing.json` 组合 Claude 私聊路由，同一 Claude Code 2.1.81 会话对两条合成消息各回复一次（本地回环模型），并覆盖去重、发送不确定、CLI 断连、优雅重启、硬崩溃与生产零影响。工具、场景与证明范围见 [scripts/claude-st/README.md](../../../scripts/claude-st/README.md)。记录只含非敏感事实（路径、pid、字节数、合成消息 id），不含任何凭证。
