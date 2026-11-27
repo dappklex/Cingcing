@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
 import { types } from "node:util";
 import { join } from "node:path";
+import { loginStartDiagnostics } from "./codex-login-start-diagnostics.mjs";
 import {
   assertManagedCodexRestricted170Profile,
   getManagedPilotProfile,
@@ -613,7 +614,7 @@ function createInteractiveEngine({
       if (restricted && accountVerified) openStage = stage;
     },
     loginWriteFailed() {
-      if (restricted && charged && !accountVerified) diagnostic ??= "auth_login_start_write_unknown";
+      if (restricted && charged && !accountVerified) diagnostic ??= loginStartDiagnostics.writeUnknown;
     },
     reserveLogin: reserveLogin && (() => {
       const result = reserveLogin();

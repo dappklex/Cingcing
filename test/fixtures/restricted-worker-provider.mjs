@@ -13,6 +13,20 @@ import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../../src/codex-restricte
 import { fakeRestrictedStdio } from "../helpers/restricted-auth-stdio.mjs";
 
 const self = fileURLToPath(import.meta.url);
+function afterLoginOutcome(trace, next) {
+  const marker = trace + ".login-outcome";
+  let finished = false;
+  const release = () => {
+    if (finished || !existsSync(marker)) return;
+    finished = true;
+    watcher.close();
+    next(readFileSync(marker, "utf8"));
+  };
+  const watcher = watch(dirname(marker), release);
+  release();
+  return watcher;
+}
+
 if (process.argv[1] !== self) {
   const fixtureParams = new URL(import.meta.url).searchParams;
   const mode = fixtureParams.get("dropReply");
@@ -73,6 +87,20 @@ if (process.argv[1] !== self) {
       ],
       options,
     );
+    if (!probe && mode === "login-start-write-gate") {
+      const trace = fixtureParams.get("trace");
+      const write = child.stdin.write.bind(child.stdin);
+      child.stdin.write = (data, callback) => {
+        if (JSON.parse(data).method !== "account/login/start")
+          return write(data, callback);
+        const watcher = afterLoginOutcome(trace, () =>
+          callback(new Error("Synthetic login pipe failure")),
+        );
+        child.once("close", () => watcher.close());
+        writeFileSync(trace + ".login-started", "");
+        return true;
+      };
+    }
     if (!probe && mode === "parent-cutoff") {
       const trace = fixtureParams.get("trace");
       let pending = "";
@@ -152,23 +180,34 @@ if (process.argv[1] !== self) {
     afterChallenge,
     process.argv[4] === "exit-after-accept" ? randomUUID() : undefined,
   );
+  let rejectAccountRead = false;
   let inventories = 0;
   fake.stdout.on("data", (line) => {
     const frame = JSON.parse(line);
     if (process.argv[4] === "login-start-gate" && frame.result?.userCode) {
-      const marker = process.argv[3] + ".login-outcome";
-      let finished = false;
-      const release = () => {
-        if (finished || !existsSync(marker)) return;
-        finished = true;
-        watcher.close();
-        if (readFileSync(marker, "utf8") === "fail") process.exit(0);
-        process.stdout.write(JSON.stringify({
-          id: frame.id, error: { code: -32603, message: "synthetic RPC refusal" },
-        }) + "\n" + JSON.stringify(frame) + "\n");
-      };
-      const watcher = watch(dirname(marker), release);
-      release();
+      afterLoginOutcome(process.argv[3], (outcome) => {
+        if (outcome === "fail") process.exit(0);
+        if (outcome === "timeout") return;
+        const send = (value) => process.stdout.write(JSON.stringify(value) + "\n");
+        if (outcome === "account-read") {
+          rejectAccountRead = true;
+          send(frame);
+        } else if (outcome === "challenge-invalid") {
+          send({ ...frame, result: { ...frame.result, userCode: "" } });
+        } else if (outcome === "reply-invalid") {
+          send({ id: frame.id, error: { code: "invalid", message: "" } });
+        } else if (outcome === "reject-late") {
+          send({ id: frame.id, error: { code: -32603, message: "synthetic RPC refusal" } });
+          send(frame);
+        } else if (outcome === "404") {
+          send({ id: frame.id, error: { code: -32600,
+            message: "device code login is not enabled for this Codex server. Use the browser login or verify the server URL." } });
+        } else {
+          assert.ok(["400", "403", "429", "503"].includes(outcome));
+          send({ id: frame.id, error: { code: -32603,
+            message: "failed to request device code: device code request failed with status " + outcome } });
+        }
+      });
       return;
     }
     if (frame.result?.data?.[0]?.tools) {
@@ -192,7 +231,7 @@ if (process.argv[1] !== self) {
       if (process.argv[4] === "wrong-workspace")
         frame.result.workspaceRouting.chatgptAccountId =
           "different-fixture-workspace";
-      if (process.argv[4] === "account-read-rejected") {
+      if (process.argv[4] === "account-read-rejected" || rejectAccountRead) {
         delete frame.result;
         frame.error = {code:-32603, message:"synthetic-sensitive-rpc-error"};
       }
