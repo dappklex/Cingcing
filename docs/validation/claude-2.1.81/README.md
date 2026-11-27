@@ -1,0 +1,45 @@
+# Claude Code 2.1.81 双向会话验收（2026-11-27）
+
+真实 CLI 可以在同一进程内接收两次增量输入。第二轮从 Cingcing 送入的用户帧只有新问题；Claude Code 发给本地 Messages 服务的第二轮 POST 含当前问题、旧对话、工具结果、系统提示与工具定义。节省的是 Cingcing 的重复拼装。上游 token 节省和真实模型记忆表现不能从这次实验推算。
+
+| 边界 | 成功轮数 | 证据 / 限制 |
+|---|---:|---|
+| 已安装的 Claude Code 2.1.81 | 2，另有第 3 轮断连 | 同一 PID 生命周期、显式 UUID，每轮 replay 与 result。无磁盘会话恢复。 |
+| 本地合成 Anthropic Messages 模型 | 2 | 第一轮 4 个 POST，第二轮 1 个，第 3 轮 1 个未完成请求。服务无会话缓存，从当前 POST 中提取合成词。实际模型费用 0。 |
+| 远端真实模型 | 0 | 当前配置通过第三方网关。官方账户两轮授权与该目的地不一致，独立确认前没有请求。登录状态本身不足以判定费用。 |
+| 真实飞书渠道 | 0 | 两次合成群事件通过正式 parser，两次准备、接纳、完成和 outbox 发送；正式 FeishuRestClient 由本地 SDK 替身返回 message_id。无线上群收发、无外部账单。 |
+
+## 从输入到回执
+
+[本次运行记录](loopback.json) 包含 stdin 用户帧、stdout 事件标识、每次模型请求的 messages、system、工具名及本地投递回执，过滤 HTTP 头和 MCP 配置。会话 ID 为 `5c832772-2126-4491-97d4-a916c901609d`，合成词为 `CC-334cf019-eeae-4528-a0de-3150010494c5`。
+
+| 轮次 | Cingcing 输入 | 模型 POST 消息数 | 接纳 / 终态 / 送达 |
+|---|---|---|---|
+| 1 | 含新生成词的记忆指令。系统契约通过启动参数单独注册 | 1、3、5、7 | 输入 455e4400… 得到同 UUID replay；result 0673b65d… 返回 stored；loopback-1 |
+| 2 | Return the remembered word.（references 为空） | 9 | 输入 49bd28ab… 得到同 UUID replay；result ccbbc441… 返回原词；loopback-2 |
+| 3 | disconnect-now | 11 | 已观察到 POST 后杀子进程；无可信成功终态、无 outbox；相同 sourceKey 再入只返回 duplicate |
+
+第一轮三次真实工具调用经过 Claude → HTTP MCP → Cingcing context-service → SQLite。conversation_read 返回授权子会话消息，message_get 分别读取异项目与同群其他 Agent 的真实记录 ID，两次均被拒。传给模型的请求里没有 capability、工作目录或被拒记录正文。凭据由父进程经环境变量交给 CLI，再由 CLI 展开到发往本机 MCP 的 Authorization header。模型可用工具只有 conversation_read、message_get。飞书收件目标来自可信 enrollment/dispatch 快照。第二次发送在返回合成回执后还注入了本地 TIMEOUT，原 attempt 再次领取没有发送许可，原回执仍可结算。
+
+## 正常产品入口和验证入口
+
+当前 runtime.mjs 的 context() 取最近 12 条、调用 ownerPrompt 并附完整通讯说明。普通消息 enqueue/delivery、flush 和 orca.send 走终端。context-control.mjs 的 managed executor 绑定 openCodexSession，能力校验固定为 Codex wire contract。现有产品入口未开启 Claude managed，并且无需为本实验更改共享插件或既有会话。
+
+验证入口 scripts/claude-validation/qualify.mjs 仅由显式命令启动。它把 parseFeishuInbound → managedExecutorState.admit → ownedSessions.prepareTurn/markSubmitting → session.submit → acceptTurn/completeTurn → managedOutboundState.beginAttempt → FeishuRestClient.sendText → recordReceipt 串在独立工作目录与 SQLite 中。session.mjs 负责一次运行期间的串行 frame/ack/result 对应关系。ledger 的会话建立和契约回执在此为本地受控启动配置记录；实际 CLI 和模型端是否采用契约由帧的 session_id、HTTP system 另验。实验自行构造可信 enrollment，没有覆盖正式用户授权入口、宿主事件鉴权、受管进程重启恢复和发送子进程。
+
+在产品中启用时，应在受信服务构造端增加显式的 Claude provider profile 与进程/会话所有权检查，沿用 durable admission、outbox 和授权策略，按 provider 分派 factory 和能力检查，然后让仅已登记的新会话进入 managed 路由。现阶段在默认终端路径直接删掉 context() 缺少这组保证。
+
+## 正式接口及复跑
+
+本机 claude --help 明列 -p、--input-format/--output-format stream-json、--verbose、--replay-user-messages、--session-id、--no-session-persistence、--strict-mcp-config 与 --mcp-config。--resume 按已保存的会话选择，--fork-session 使用新 ID；本实验保留 stdin，收到本轮终态才发下一帧。每轮均观察到 system/init，不能按 init 数量推断新会话数。
+
+另核对了本机 task-master-ai 所带 Anthropic Agent SDK 0.1.77 的 coreTypes.d.ts 与 runtimeTypes.d.ts。SDK 的 streamInput 接收 AsyncIterable&lt;SDKUserMessage&gt;；SDKUserMessageReplay 的 isReplay=true 表示消息已加入消息数组。result 是独立 SDK 消息，有自身 UUID、session_id、subtype、is_error 等字段，没有对应用户输入 UUID 的字段。适配器只允许一个在途输入，将已回显的输入 UUID 作为本地 providerTurnId，在同会话收到 subtype=success、is_error=false 且含文本的 result 后提交。本实验直接运行已安装 CLI，未通过该旧 SDK 包拉起其自带程序。参考 [Anthropic 程序化接口](https://code.claude.com/docs/en/headless) 和 [SDK 类型](https://code.claude.com/docs/en/agent-sdk/typescript)。
+
+需要 PATH 上的 Claude Code 2.1.81、Node 24+、仓库锁文件依赖及本地回环端口。此次使用 Node 25.2.1。依赖已安装时可从工作树根目录执行：
+
+```sh
+node scripts/claude-validation/qualify.mjs > /tmp/claude-loopback-evidence.json
+node --test test/{feishu-inbound,owned-session-ledger,managed-outbound-store,context-service}.test.mjs
+```
+
+首次安装依赖可用 npm ci。资格脚本退出码 0 表示断言通过。每轮 20 秒超时，finally 回收 CLI、两个本地服务和临时库。上述四个现有测试文件共 141 项通过。

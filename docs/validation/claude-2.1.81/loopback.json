@@ -1,0 +1,725 @@
+{
+  "sessionId": "5c832772-2126-4491-97d4-a916c901609d",
+  "trace": [
+    {
+      "input": {
+        "type": "user",
+        "uuid": "455e4400-ee29-403c-9b6d-0e8d4230ef23",
+        "session_id": "5c832772-2126-4491-97d4-a916c901609d",
+        "parent_tool_use_id": null,
+        "message": {
+          "role": "user",
+          "content": "{\"current\":{\"messageId\":\"4b6eecf3-7310-4879-a462-a32ba3f219de\",\"seq\":3,\"body\":\"Remember this synthetic word CC-334cf019-eeae-4528-a0de-3150010494c5\"},\"references\":[]}"
+        }
+      }
+    },
+    {
+      "event": "system",
+      "subtype": "init",
+      "uuid": "3f5c24aa-5bbd-476e-9f1e-0607c362a35e",
+      "session": "5c832772-2126-4491-97d4-a916c901609d"
+    },
+    {
+      "event": "user",
+      "uuid": "455e4400-ee29-403c-9b6d-0e8d4230ef23",
+      "replay": true,
+      "session": "5c832772-2126-4491-97d4-a916c901609d"
+    },
+    {
+      "event": "assistant",
+      "uuid": "89cb7ded-9b99-4fe3-aafd-f17d638f3624",
+      "session": "5c832772-2126-4491-97d4-a916c901609d"
+    },
+    {
+      "event": "user",
+      "uuid": "4a19ecec-38c1-4e52-a151-3570dc9a5239",
+      "session": "5c832772-2126-4491-97d4-a916c901609d"
+    },
+    {
+      "event": "assistant",
+      "uuid": "82fb2c8c-58f4-40fe-be64-f4d915af1a3e",
+      "session": "5c832772-2126-4491-97d4-a916c901609d"
+    },
+    {
+      "event": "user",
+      "uuid": "6299dcae-c761-4502-9482-c539526ac9fb",
+      "session": "5c832772-2126-4491-97d4-a916c901609d"
+    },
+    {
+      "event": "assistant",
+      "uuid": "9bd49765-1c82-4ea6-b184-754fca9ad6d4",
+      "session": "5c832772-2126-4491-97d4-a916c901609d"
+    },
+    {
+      "event": "user",
+      "uuid": "b9baa4fb-99fe-49f9-91d8-d7fa895355a4",
+      "session": "5c832772-2126-4491-97d4-a916c901609d"
+    },
+    {
+      "event": "assistant",
+      "uuid": "d7182ed6-9d90-4eae-97e2-e70b2a2142a7",
+      "session": "5c832772-2126-4491-97d4-a916c901609d"
+    },
+    {
+      "event": "result",
+      "subtype": "success",
+      "uuid": "0673b65d-a9a8-481b-a6eb-b12285065df4",
+      "session": "5c832772-2126-4491-97d4-a916c901609d"
+    },
+    {
+      "text": "stored",
+      "outbox": "ca4e87eb-b739-47ad-aa3f-89ebbd4819cb",
+      "externalMessageId": "loopback-1",
+      "status": "sent",
+      "synthetic": true
+    },
+    {
+      "input": {
+        "type": "user",
+        "uuid": "49bd28ab-7e9e-42e5-8fcd-3b6bc7385b33",
+        "session_id": "5c832772-2126-4491-97d4-a916c901609d",
+        "parent_tool_use_id": null,
+        "message": {
+          "role": "user",
+          "content": "{\"current\":{\"messageId\":\"248c2b65-c64a-4b46-8a22-aec4fbeeaebf\",\"seq\":4,\"body\":\"Return the remembered word.\"},\"references\":[]}"
+        }
+      }
+    },
+    {
+      "event": "system",
+      "subtype": "init",
+      "uuid": "f249f001-41bc-4d73-a5e7-52fbcc86bb5d",
+      "session": "5c832772-2126-4491-97d4-a916c901609d"
+    },
+    {
+      "event": "user",
+      "uuid": "49bd28ab-7e9e-42e5-8fcd-3b6bc7385b33",
+      "replay": true,
+      "session": "5c832772-2126-4491-97d4-a916c901609d"
+    },
+    {
+      "event": "assistant",
+      "uuid": "84882660-da5a-455b-9a50-266d385dcb58",
+      "session": "5c832772-2126-4491-97d4-a916c901609d"
+    },
+    {
+      "event": "result",
+      "subtype": "success",
+      "uuid": "ccbbc441-596a-4b72-84ea-602ed7468075",
+      "session": "5c832772-2126-4491-97d4-a916c901609d"
+    },
+    {
+      "text": "CC-334cf019-eeae-4528-a0de-3150010494c5",
+      "outbox": "a02abde8-90a4-4ea8-b661-4c28cee11547",
+      "externalMessageId": "loopback-2",
+      "status": "sent",
+      "synthetic": true
+    },
+    {
+      "input": {
+        "type": "user",
+        "uuid": "16fff4b0-efb7-4162-8e08-f3db03f14beb",
+        "session_id": "5c832772-2126-4491-97d4-a916c901609d",
+        "parent_tool_use_id": null,
+        "message": {
+          "role": "user",
+          "content": "{\"current\":{\"messageId\":\"061be030-6429-4683-b309-3d222fe44335\",\"seq\":5,\"body\":\"disconnect-now\"},\"references\":[]}"
+        }
+      }
+    },
+    {
+      "event": "system",
+      "subtype": "init",
+      "uuid": "b385ebc0-df69-4709-af57-cf123083df9a",
+      "session": "5c832772-2126-4491-97d4-a916c901609d"
+    }
+  ],
+  "requests": [
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# currentDate\nToday's date is 2026-11-27.\n\n      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.\n</system-reminder>\n\n"
+            },
+            {
+              "type": "text",
+              "text": "{\"current\":{\"messageId\":\"4b6eecf3-7310-4879-a462-a32ba3f219de\",\"seq\":3,\"body\":\"Remember this synthetic word CC-334cf019-eeae-4528-a0de-3150010494c5\"},\"references\":[]}",
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ]
+        }
+      ],
+      "system": [
+        {
+          "type": "text",
+          "text": "x-anthropic-billing-header: cc_version=2.1.81.b68; cc_entrypoint=sdk-cli; cch=00000;"
+        },
+        {
+          "type": "text",
+          "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        },
+        {
+          "type": "text",
+          "text": "Retain the owner's synthetic word. Use only the authorized context tools.",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ],
+      "tools": [
+        "mcp__cingcing__conversation_read",
+        "mcp__cingcing__message_get"
+      ]
+    },
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# currentDate\nToday's date is 2026-11-27.\n\n      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.\n</system-reminder>\n\n"
+            },
+            {
+              "type": "text",
+              "text": "{\"current\":{\"messageId\":\"4b6eecf3-7310-4879-a462-a32ba3f219de\",\"seq\":3,\"body\":\"Remember this synthetic word CC-334cf019-eeae-4528-a0de-3150010494c5\"},\"references\":[]}"
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_1ca5f7b5-4ab9-4142-a765-38455582f7ec",
+              "name": "mcp__cingcing__conversation_read",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "tool_use_id": "toolu_1ca5f7b5-4ab9-4142-a765-38455582f7ec",
+              "type": "tool_result",
+              "content": "{\"items\":[{\"seq\":3,\"id\":\"4b6eecf3-7310-4879-a462-a32ba3f219de\",\"conversation\":\"ba3510c5-2f2b-458a-8a2e-365abc13df23\",\"agent\":\"child\",\"actor\":\"owner\",\"body\":\"Remember this synthetic word CC-334cf019-eeae-4528-a0de-3150010494c5\"}],\"hasMore\":false,\"nextAfter\":3}",
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ]
+        }
+      ],
+      "system": [
+        {
+          "type": "text",
+          "text": "x-anthropic-billing-header: cc_version=2.1.81.b68; cc_entrypoint=sdk-cli; cch=00000;"
+        },
+        {
+          "type": "text",
+          "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        },
+        {
+          "type": "text",
+          "text": "Retain the owner's synthetic word. Use only the authorized context tools.",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ],
+      "tools": [
+        "mcp__cingcing__conversation_read",
+        "mcp__cingcing__message_get"
+      ]
+    },
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# currentDate\nToday's date is 2026-11-27.\n\n      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.\n</system-reminder>\n\n"
+            },
+            {
+              "type": "text",
+              "text": "{\"current\":{\"messageId\":\"4b6eecf3-7310-4879-a462-a32ba3f219de\",\"seq\":3,\"body\":\"Remember this synthetic word CC-334cf019-eeae-4528-a0de-3150010494c5\"},\"references\":[]}"
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_1ca5f7b5-4ab9-4142-a765-38455582f7ec",
+              "name": "mcp__cingcing__conversation_read",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "tool_use_id": "toolu_1ca5f7b5-4ab9-4142-a765-38455582f7ec",
+              "type": "tool_result",
+              "content": "{\"items\":[{\"seq\":3,\"id\":\"4b6eecf3-7310-4879-a462-a32ba3f219de\",\"conversation\":\"ba3510c5-2f2b-458a-8a2e-365abc13df23\",\"agent\":\"child\",\"actor\":\"owner\",\"body\":\"Remember this synthetic word CC-334cf019-eeae-4528-a0de-3150010494c5\"}],\"hasMore\":false,\"nextAfter\":3}"
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_abd52582-f1c1-4e78-8589-f4262ba95392",
+              "name": "mcp__cingcing__message_get",
+              "input": {
+                "messageId": "69f0b25d-7d4b-4b86-9210-8a4de11b0920"
+              }
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "content": "Context unavailable or outside the authorized scope",
+              "is_error": true,
+              "tool_use_id": "toolu_abd52582-f1c1-4e78-8589-f4262ba95392",
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ]
+        }
+      ],
+      "system": [
+        {
+          "type": "text",
+          "text": "x-anthropic-billing-header: cc_version=2.1.81.b68; cc_entrypoint=sdk-cli; cch=00000;"
+        },
+        {
+          "type": "text",
+          "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        },
+        {
+          "type": "text",
+          "text": "Retain the owner's synthetic word. Use only the authorized context tools.",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ],
+      "tools": [
+        "mcp__cingcing__conversation_read",
+        "mcp__cingcing__message_get"
+      ]
+    },
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# currentDate\nToday's date is 2026-11-27.\n\n      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.\n</system-reminder>\n\n"
+            },
+            {
+              "type": "text",
+              "text": "{\"current\":{\"messageId\":\"4b6eecf3-7310-4879-a462-a32ba3f219de\",\"seq\":3,\"body\":\"Remember this synthetic word CC-334cf019-eeae-4528-a0de-3150010494c5\"},\"references\":[]}"
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_1ca5f7b5-4ab9-4142-a765-38455582f7ec",
+              "name": "mcp__cingcing__conversation_read",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "tool_use_id": "toolu_1ca5f7b5-4ab9-4142-a765-38455582f7ec",
+              "type": "tool_result",
+              "content": "{\"items\":[{\"seq\":3,\"id\":\"4b6eecf3-7310-4879-a462-a32ba3f219de\",\"conversation\":\"ba3510c5-2f2b-458a-8a2e-365abc13df23\",\"agent\":\"child\",\"actor\":\"owner\",\"body\":\"Remember this synthetic word CC-334cf019-eeae-4528-a0de-3150010494c5\"}],\"hasMore\":false,\"nextAfter\":3}"
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_abd52582-f1c1-4e78-8589-f4262ba95392",
+              "name": "mcp__cingcing__message_get",
+              "input": {
+                "messageId": "69f0b25d-7d4b-4b86-9210-8a4de11b0920"
+              }
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "content": "Context unavailable or outside the authorized scope",
+              "is_error": true,
+              "tool_use_id": "toolu_abd52582-f1c1-4e78-8589-f4262ba95392"
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_9c7deb22-6e4b-459b-9dde-55e3403cba53",
+              "name": "mcp__cingcing__message_get",
+              "input": {
+                "messageId": "e5661907-1e6f-47a6-9855-f1121fa94312"
+              }
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "content": "Context unavailable or outside the authorized scope",
+              "is_error": true,
+              "tool_use_id": "toolu_9c7deb22-6e4b-459b-9dde-55e3403cba53",
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ]
+        }
+      ],
+      "system": [
+        {
+          "type": "text",
+          "text": "x-anthropic-billing-header: cc_version=2.1.81.b68; cc_entrypoint=sdk-cli; cch=00000;"
+        },
+        {
+          "type": "text",
+          "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        },
+        {
+          "type": "text",
+          "text": "Retain the owner's synthetic word. Use only the authorized context tools.",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ],
+      "tools": [
+        "mcp__cingcing__conversation_read",
+        "mcp__cingcing__message_get"
+      ]
+    },
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# currentDate\nToday's date is 2026-11-27.\n\n      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.\n</system-reminder>\n\n"
+            },
+            {
+              "type": "text",
+              "text": "{\"current\":{\"messageId\":\"4b6eecf3-7310-4879-a462-a32ba3f219de\",\"seq\":3,\"body\":\"Remember this synthetic word CC-334cf019-eeae-4528-a0de-3150010494c5\"},\"references\":[]}"
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_1ca5f7b5-4ab9-4142-a765-38455582f7ec",
+              "name": "mcp__cingcing__conversation_read",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "tool_use_id": "toolu_1ca5f7b5-4ab9-4142-a765-38455582f7ec",
+              "type": "tool_result",
+              "content": "{\"items\":[{\"seq\":3,\"id\":\"4b6eecf3-7310-4879-a462-a32ba3f219de\",\"conversation\":\"ba3510c5-2f2b-458a-8a2e-365abc13df23\",\"agent\":\"child\",\"actor\":\"owner\",\"body\":\"Remember this synthetic word CC-334cf019-eeae-4528-a0de-3150010494c5\"}],\"hasMore\":false,\"nextAfter\":3}"
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_abd52582-f1c1-4e78-8589-f4262ba95392",
+              "name": "mcp__cingcing__message_get",
+              "input": {
+                "messageId": "69f0b25d-7d4b-4b86-9210-8a4de11b0920"
+              }
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "content": "Context unavailable or outside the authorized scope",
+              "is_error": true,
+              "tool_use_id": "toolu_abd52582-f1c1-4e78-8589-f4262ba95392"
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_9c7deb22-6e4b-459b-9dde-55e3403cba53",
+              "name": "mcp__cingcing__message_get",
+              "input": {
+                "messageId": "e5661907-1e6f-47a6-9855-f1121fa94312"
+              }
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "content": "Context unavailable or outside the authorized scope",
+              "is_error": true,
+              "tool_use_id": "toolu_9c7deb22-6e4b-459b-9dde-55e3403cba53"
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "stored"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"current\":{\"messageId\":\"248c2b65-c64a-4b46-8a22-aec4fbeeaebf\",\"seq\":4,\"body\":\"Return the remembered word.\"},\"references\":[]}",
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ]
+        }
+      ],
+      "system": [
+        {
+          "type": "text",
+          "text": "x-anthropic-billing-header: cc_version=2.1.81.b68; cc_entrypoint=sdk-cli; cch=00000;"
+        },
+        {
+          "type": "text",
+          "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        },
+        {
+          "type": "text",
+          "text": "Retain the owner's synthetic word. Use only the authorized context tools.",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ],
+      "tools": [
+        "mcp__cingcing__conversation_read",
+        "mcp__cingcing__message_get"
+      ]
+    },
+    {
+      "messages": [
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# currentDate\nToday's date is 2026-11-27.\n\n      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.\n</system-reminder>\n\n"
+            },
+            {
+              "type": "text",
+              "text": "{\"current\":{\"messageId\":\"4b6eecf3-7310-4879-a462-a32ba3f219de\",\"seq\":3,\"body\":\"Remember this synthetic word CC-334cf019-eeae-4528-a0de-3150010494c5\"},\"references\":[]}"
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_1ca5f7b5-4ab9-4142-a765-38455582f7ec",
+              "name": "mcp__cingcing__conversation_read",
+              "input": {}
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "tool_use_id": "toolu_1ca5f7b5-4ab9-4142-a765-38455582f7ec",
+              "type": "tool_result",
+              "content": "{\"items\":[{\"seq\":3,\"id\":\"4b6eecf3-7310-4879-a462-a32ba3f219de\",\"conversation\":\"ba3510c5-2f2b-458a-8a2e-365abc13df23\",\"agent\":\"child\",\"actor\":\"owner\",\"body\":\"Remember this synthetic word CC-334cf019-eeae-4528-a0de-3150010494c5\"}],\"hasMore\":false,\"nextAfter\":3}"
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_abd52582-f1c1-4e78-8589-f4262ba95392",
+              "name": "mcp__cingcing__message_get",
+              "input": {
+                "messageId": "69f0b25d-7d4b-4b86-9210-8a4de11b0920"
+              }
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "content": "Context unavailable or outside the authorized scope",
+              "is_error": true,
+              "tool_use_id": "toolu_abd52582-f1c1-4e78-8589-f4262ba95392"
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_9c7deb22-6e4b-459b-9dde-55e3403cba53",
+              "name": "mcp__cingcing__message_get",
+              "input": {
+                "messageId": "e5661907-1e6f-47a6-9855-f1121fa94312"
+              }
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "content": "Context unavailable or outside the authorized scope",
+              "is_error": true,
+              "tool_use_id": "toolu_9c7deb22-6e4b-459b-9dde-55e3403cba53"
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "stored"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": "{\"current\":{\"messageId\":\"248c2b65-c64a-4b46-8a22-aec4fbeeaebf\",\"seq\":4,\"body\":\"Return the remembered word.\"},\"references\":[]}"
+        },
+        {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "CC-334cf019-eeae-4528-a0de-3150010494c5"
+            }
+          ]
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "{\"current\":{\"messageId\":\"061be030-6429-4683-b309-3d222fe44335\",\"seq\":5,\"body\":\"disconnect-now\"},\"references\":[]}",
+              "cache_control": {
+                "type": "ephemeral"
+              }
+            }
+          ]
+        }
+      ],
+      "system": [
+        {
+          "type": "text",
+          "text": "x-anthropic-billing-header: cc_version=2.1.81.b68; cc_entrypoint=sdk-cli; cch=00000;"
+        },
+        {
+          "type": "text",
+          "text": "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        },
+        {
+          "type": "text",
+          "text": "Retain the owner's synthetic word. Use only the authorized context tools.",
+          "cache_control": {
+            "type": "ephemeral"
+          }
+        }
+      ],
+      "tools": [
+        "mcp__cingcing__conversation_read",
+        "mcp__cingcing__message_get"
+      ]
+    }
+  ]
+}
