@@ -321,14 +321,17 @@ export function assertReleaseConnections(state, site, connectedBeforeStop = []) 
 
 // Daily operations use the recorded release generation and the target project's
 // current transport. Main separately proves the actual WS slot and REST lease.
-export function assertTargetConnections(state, site) {
+export function assertProjectRoster(state, site, {starting = false} = {}) {
   const active = state.projects.filter(p => p.status === "active");
   const roster = new Set(site.activeProjects);
   if (!roster.has(site.projectId) || roster.size !== site.activeProjects.length ||
       active.length !== roster.size || !active.every(p => roster.delete(p.id)) ||
-      state.worker?.lifecycle !== "running" || state.worker?.startup !== "complete")
+      state.worker?.lifecycle !== "running" || !(state.worker?.startup === "complete" || (starting && state.worker?.startup === "recovering")))
     throw Object.assign(Error("pilot_site_roster_changed"), {code:"pilot_site_roster_changed"});
-  if (!active.some(p => p.id === site.projectId && p.connectionStatus === "connected"))
+}
+export function assertTargetConnections(state, site) {
+  assertProjectRoster(state,site);
+  if (!state.projects.some(p => p.id === site.projectId && p.status === "active" && p.connectionStatus === "connected"))
     throw Object.assign(Error("pilot_feishu_unavailable"), {code:"pilot_feishu_unavailable"});
 }
 
@@ -351,10 +354,13 @@ export function candidateGeneration(site, pid, contextPid) {
     const holders = writableHolders(join(site.stateDir,file));
     need(holders.length===1 && holders[0]===contextPid, "Unexpected candidate SQLite writer");
   }
+  const ownerSqliteId = identity(join(site.stateDir,"conversations.sqlite.owner.sqlite"));
+  const lockId = identity(join(site.stateDir,"worker.lock"));
+  if (writer.mainProcess !== undefined) need(writer.mainProcess === main && writer.contextProcess === context &&
+    writer.ownerSqliteId === ownerSqliteId && writer.lockId === lockId, "Recorded writer generation changed");
   return {stage:site.stage, runtimeId:site.runtimeId, hostPid:site.hostPid, pid, contextPid,
     sqliteId:site.sqliteId, candidateId:site.candidateId, stateDirId:site.stateDirId, main, context,
-    ownerSqliteId:identity(join(site.stateDir,"conversations.sqlite.owner.sqlite")),
-    lockId:identity(join(site.stateDir,"worker.lock")),
+    ownerSqliteId, lockId,
     writerHash:sha(read("candidate-writer.json")), attemptHash:sha(read("candidate-attempt.json")),
     sealHash:sha(readFileSync(join(site.backup,"handoff.json")))};
 }

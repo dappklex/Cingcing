@@ -19,10 +19,11 @@ from pathlib import Path
 if len(sys.argv) not in (2, 3) or sys.argv[2:] not in (
     [],
     ["--unstarted"],
+    ["--unsampled"],
     ["--review-pair"],
 ):
     raise SystemExit(
-        "Usage: python3 scripts/fixtures/verify-r7-partial-handoff.py /path/to/owner-pilot-v5-{r7,r8,r9,r10} [--unstarted|--review-pair]"
+        "Usage: python3 scripts/fixtures/verify-r7-partial-handoff.py /path/to/owner-pilot-v5-{r7,r8,r9,r10} [--unstarted|--unsampled|--review-pair]"
     )
 real = Path(sys.argv[1]).resolve(strict=True)
 if real.name not in {"owner-pilot-v5-r7", "owner-pilot-v5-r8", "owner-pilot-v5-r9", "owner-pilot-v5-r10", "owner-pilot-v5-r11-selection"}:
@@ -239,7 +240,9 @@ cp.execFileSync = (exe, args, ...rest) => {
       worker:{startup:core.worker.startup,lifecycle:"running",connections:{active:core.projects.length,
         connected:core.projects.filter(p=>p.connectionStatus==="connected").length}},
       projects:core.projects.map(p=>({id:p.id,status:p.status,connectionStatus:p.connectionStatus,
-         componentHealth:{transport:{state:p.connectionStatus,capability:"available"}}})),
+         componentHealth:{transport:{state:p.id===environment.MOCK_UNKNOWN?"unknown":p.connectionStatus,
+           capability:p.id===environment.MOCK_UNKNOWN?"unavailable":"available",legacyReady:p.id===environment.MOCK_UNKNOWN,
+           generation:p.componentHealth?.transport?.generation??0}}})),
     };
     const result =
       args[0] === "status"
@@ -304,8 +307,10 @@ syncBuiltinESMExports();
         ).strip()
         return env
 
-    def run(action, stage, *flags, why=None):
+    def run(action, stage, *flags, why=None, unknown=None):
         env = mock_env()
+        if unknown:
+            env["MOCK_UNKNOWN"] = unknown
         process = subprocess.Popen(
             [
                 "node",
@@ -591,40 +596,72 @@ import {{registerHooks}} from 'node:module';
             assert not (next_stage/"candidate-complete.json").exists()
             state["worker"]["startup"]="complete"
             write_state()
-        run("record-candidate", next_stage, why="have not all recovered")
-        recovering_peer["connectionStatus"] = "connected"
-        write_state()
-        assert not (next_stage/"candidate-complete.json").exists()
-        run("record-candidate", next_stage)
-        complete=load(next_stage/"candidate-complete.json")
-        assert set(complete["connected"]) == {p["id"] for p in active if p["connectionStatus"]=="connected"}
-        recovering_peer["connectionStatus"] = "reconnecting"
-        write_state()
-        run("record-candidate", next_stage, why="have not all recovered")
-        assert load(next_stage/"candidate-complete.json") == complete
-        if release == "r11-selection":
-            assert (next_stage/"candidate-writer.json").read_bytes()==first_writer
-            subprocess.run(["node","--import",mock,"scripts/fixtures/check-r11-daily-guard.mjs",
-                            next_stage,previous_stage,root],env=mock_env(),check=True,timeout=20)
-            others[-1]["connectionStatus"]="connected"
+        if "--unsampled" not in sys.argv:
+            run("record-candidate", next_stage, why="have not all recovered")
+            recovering_peer["connectionStatus"] = "connected"
+            if release == "r11-selection":
+                complete_only = others[4]
+                complete_only["connectionStatus"] = "connected"
+                write_state()
+                required_peer = recovering_peer["id"]
+                run("record-candidate", next_stage, unknown=required_peer,
+                    why="handoff_connections_unrecovered: required connections have not all recovered: " + required_peer)
             write_state()
-            run("observe-before-rollback",next_stage)
-            others[-1]["connectionStatus"]="reconnecting"
+            assert not (next_stage/"candidate-complete.json").exists()
+            run("record-candidate", next_stage)
+            complete=load(next_stage/"candidate-complete.json")
+            assert set(complete["connected"]) == {p["id"] for p in active if p["connectionStatus"]=="connected"}
+            recovering_peer["connectionStatus"] = "reconnecting"
+            if release == "r11-selection":
+                complete_only["connectionStatus"]="reconnecting"
             write_state()
+            run("record-candidate", next_stage, why="have not all recovered")
+            assert load(next_stage/"candidate-complete.json") == complete
+            if release == "r11-selection":
+                assert (next_stage/"candidate-writer.json").read_bytes()==first_writer
+                subprocess.run(["node","--import",mock,"scripts/fixtures/check-r11-daily-guard.mjs",
+                                next_stage,previous_stage,root],env=mock_env(),check=True,timeout=20)
+                target_project["connectionStatus"]="reconnecting"
+                for peer in others[-3:]:
+                    peer["connectionStatus"]="connected"
+                write_state()
+                run("observe-before-rollback",next_stage)
+                sample=json.loads((next_stage/"rollback-connections.jsonl").read_text().splitlines()[-1])
+                assert set(sample["connected"]) == {p["id"] for p in others[:3]+others[-3:]}
+                assert not sample["unknown"]
+                for peer in others[-3:]:
+                    peer["connectionStatus"]="reconnecting"
+                write_state()
         phase = "stopped"
         (data / "worker.lock").unlink()
     retire(next_stage)
     run("seal-rollback", next_stage)
     state["worker"]["lifecycle"] = "running"
     write_state()
-    run("reconcile", next_stage, why="have not all recovered")
-    recovering_peer["connectionStatus"] = "connected"
-    write_state()
-    if release == "r11-selection" and "--unstarted" not in sys.argv:
-        run("reconcile",next_stage,why="have not all recovered")
-        others[-1]["connectionStatus"]="connected"
+    if release == "r11-selection":
+        target_project["connectionStatus"]="connected"
         write_state()
-    recovered = json.loads(run("reconcile", next_stage))
+        protected = set(site["connectedAtPrepare"]+[recovering_peer["id"]])
+        attempted = "--unstarted" not in sys.argv
+        sampled = attempted and "--unsampled" not in sys.argv
+        if attempted:
+            protected.update(p["id"] for p in others[4:])
+        def missing_error(ids):
+            return "rollback_connections_unrecovered: required connections have not all recovered: " + ", ".join(sorted(ids))
+        missing = protected - {p["id"] for p in active if p["connectionStatus"]=="connected"}
+        run("reconcile",next_stage,why=missing_error(missing))
+        for peer in active:
+            if peer["id"] in protected:
+                peer["connectionStatus"]="connected"
+        write_state()
+        run("reconcile",next_stage,unknown=recovering_peer["id"],why=missing_error([recovering_peer["id"]]))
+        recovered=json.loads(run("reconcile",next_stage))
+        assert recovered["connectionRecovery"] == {"attempted":attempted,"completed":sampled,"sampled":sampled,"protectedIds":sorted(protected)}
+    else:
+        run("reconcile", next_stage, why="have not all recovered")
+        recovering_peer["connectionStatus"] = "connected"
+        write_state()
+        recovered = json.loads(run("reconcile", next_stage))
     assert recovered["sameFile"] and recovered["sourceIdsPreserved"]
     assert ident(sql) == sqlid and not (data / "worker.lock").exists()
     print(

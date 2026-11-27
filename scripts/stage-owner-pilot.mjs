@@ -40,7 +40,7 @@ import {
   exited,
   assertHost,
   assertReleaseConnections,
-  assertTargetConnections, candidateGeneration,
+  assertTargetConnections, assertProjectRoster, candidateGeneration,
   connectedProjects,
   assertAtomicPortOwner,
   assertAtomicHandoff,
@@ -110,6 +110,75 @@ function verifiedConnections(site, fileName = "prestop-connections.jsonl") {
     for (const id of observed) ids.add(id);
   }
   return [...ids];
+}
+// The public connection label can be inherited from Core (legacyReady).
+// Only the running transport and the matching Core observation can prove recovery.
+function liveConnectionSets(snapshot, state, site) {
+  assertProjectRoster(snapshot, site, {starting:true});
+  assertProjectRoster(state, site, {starting:true});
+  const connected = [], unknown = [];
+  const downLabels = ["reconnecting", "connecting", "offline", "error"];
+  for (const id of site.activeProjects) {
+    const core = state.projects.find(project => project.id === id);
+    const live = snapshot.projects.find(project => project.id === id);
+    const transport = live.componentHealth?.transport;
+    const sameGeneration = (transport?.generation ?? 0) === (core.componentHealth?.transport?.generation ?? 0);
+    if (transport?.capability === "available" && sameGeneration) {
+      if (transport.state === "connected" && live.connectionStatus === "connected" && core.connectionStatus === "connected") {
+        connected.push(id);
+        continue;
+      }
+      if (["reconnecting", "connecting", "closed", "blocked"].includes(transport.state) &&
+          downLabels.includes(core.connectionStatus) && downLabels.includes(live.connectionStatus)) continue;
+    }
+    unknown.push(id);
+  }
+  return {connected, unknown};
+}
+
+function requireObservedConnections(connected, protectedIds, code) {
+  const missing = [...new Set(protectedIds)].filter(id => !connected.includes(id)).sort();
+  if (missing.length) throw Object.assign(
+    Error(code + ": required connections have not all recovered: " + missing.join(", ")), {code, missing});
+}
+
+function rollbackConnections(site, attempted, before, post) {
+  const completeFile = join(site.stage, "candidate-complete.json");
+  const sampleFile = join(site.stage, "rollback-connections.jsonl");
+  const sealBytes = readFileSync(join(site.backup, "handoff.json"));
+  const seal = JSON.parse(sealBytes);
+  const protectedIds = new Set([site.projectId, ...site.connectedAtPrepare, ...seal.connectedBeforeStop,
+    ...verifiedConnections(site), ...connectedProjects(before), ...connectedProjects(post)]);
+  const completed = !absent(completeFile), sampled = !absent(sampleFile);
+  need(attempted || (!completed && !sampled), "Unstarted candidate has writer recovery evidence");
+  let generation;
+  function includeObservation(record) {
+    const g = record.generation;
+    if (!generation) {
+      const writer = readFileSync(join(site.stage, "candidate-writer.json"));
+      const attempt = readFileSync(join(site.stage, "candidate-attempt.json"));
+      const w = JSON.parse(writer), a = JSON.parse(attempt);
+      need(g?.stage === site.stage && g.runtimeId === site.runtimeId && g.hostPid === site.hostPid &&
+        g.sqliteId === site.sqliteId && g.candidateId === site.candidateId && g.stateDirId === site.stateDirId &&
+        w.pid === g.pid && w.contextPid === g.contextPid && w.stage === site.stage && w.sqliteId === site.sqliteId &&
+        a.pid === w.pid && a.hostPid === site.hostPid && g.writerHash === sha(writer) &&
+        g.attemptHash === sha(attempt) && g.sealHash === sha(sealBytes), "Wrong recovery writer generation");
+      generation = g;
+    } else assert.deepEqual(g, generation, "Different recovery writer generations");
+    assert.deepEqual([...record.roster].sort(), [...site.activeProjects].sort(), "Changed observed project roster");
+    need(Number.isSafeInteger(record.recordedAt), "Missing observation time");
+    for (const id of [...record.connected, ...(record.unknown ?? [])]) {
+      need(site.activeProjects.includes(id), "Unknown observed project ID");
+      protectedIds.add(id);
+    }
+  }
+  if (completed) includeObservation(JSON.parse(readFileSync(completeFile)));
+  if (sampled) for (const line of readFileSync(sampleFile, "utf8").trimEnd().split("\n"))
+    includeObservation(JSON.parse(line));
+  // Without a pre-stop observation any peer might have recovered after the
+  // last record. Ordinary service may open first, then prove the whole roster.
+  if (attempted && !sampled) for (const id of site.activeProjects) protectedIds.add(id);
+  return {attempted, completed, sampled, protectedIds:[...protectedIds].sort()};
 }
 function manifest(folder) {
   const names = execFileSync(
@@ -448,7 +517,9 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
     site.atomicPredecessor = { ...atomic, stage: dirname(oldRoot), ports };
     const live = assertLiveAtomic(site);
     if (atomicRelease === "r11-selection") {
-      site.connectedAtPrepare = [...new Set([...site.connectedAtPrepare,...connectedProjects(live)])];
+      const observed = liveConnectionSets(live, state, site);
+      site.connectedAtPrepare = [...new Set([...site.connectedAtPrepare, ...observed.connected, ...observed.unknown])];
+      requireObservedConnections(observed.connected, site.connectedAtPrepare, "handoff_connections_unrecovered");
       assertReleaseConnections(live,site);
       assertReleaseConnections(state,site);
       assertTargetConnections(state,site);
@@ -622,7 +693,9 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
       assertReleaseConnections(state, spec, verified);
       const online = connectedProjects(state);
       if (spec.atomicPredecessor?.release === "r11-selection") {
-        online.push(...connectedProjects(live).filter(id=>!online.includes(id)));
+        const observed = liveConnectionSets(live, state, spec);
+        for (const id of [...observed.connected, ...observed.unknown]) if (!online.includes(id)) online.push(id);
+        requireObservedConnections(observed.connected, [...verified, ...online], "handoff_connections_unrecovered");
         assertReleaseConnections(live,spec,[...verified,...online]);
         assertReleaseConnections(state,spec,online);
       }
@@ -769,7 +842,9 @@ if (action === "record-candidate" || action === "observe-before-rollback") {
   const name = join(stage, "candidate-writer.json");
   if (absent(name)) {
     need(action === "record-candidate", "Record the original candidate writer first");
-    jsonFile(name, receipt);
+    jsonFile(name, {...receipt, mainProcess:originalProcess(p), contextProcess:originalProcess(receipt.contextPid),
+      ownerSqliteId:identity(join(spec.stateDir,"conversations.sqlite.owner.sqlite")),
+      lockId:identity(join(spec.stateDir,"worker.lock"))});
   }
   else {
     const saved = JSON.parse(readFileSync(name));
@@ -778,28 +853,37 @@ if (action === "record-candidate" || action === "observe-before-rollback") {
       "Writer generation changed",
     );
   }
-  need(
-    receipt.startup === "complete",
-    "Writer recorded. Wait for complete recovery before starting a trial",
-  );
+  if (action === "record-candidate") need(receipt.startup === "complete",
+    "Writer recorded. Wait for complete recovery before starting a trial");
   const current = JSON.parse(readFileSync(join(spec.stateDir,"state.json")));
   const seal = JSON.parse(readFileSync(join(spec.backup,"handoff.json")));
   if (spec.connectedAtPrepare)
     need(Array.isArray(seal.connectedBeforeStop), "Missing sealed connection observation");
-  if (spec.independentR10Operation) assertLiveTarget(snapshot,spec);
   if (action === "observe-before-rollback") {
-    assertTargetConnections(current,spec);
-    candidateGeneration(spec,p,receipt.contextPid);
     need(spec.atomicPredecessor?.release === "r11-selection", "Unsupported maintenance predecessor");
-    appendFileSync(join(stage,"rollback-connections.jsonl"), JSON.stringify([...new Set([...connectedProjects(current),...connectedProjects(snapshot)])])+"\n",{mode:0o600});
-    console.log("Current candidate connections recorded before rollback");
+    const generation=candidateGeneration(spec,p,receipt.contextPid);
+    const completeFile = join(stage,"candidate-complete.json");
+    if (!absent(completeFile)) assert.deepEqual(JSON.parse(readFileSync(completeFile)).generation, generation,
+      "Completed writer identity changed");
+    const sample = {generation,roster:spec.activeProjects,...liveConnectionSets(snapshot,current,spec),recordedAt:Date.now()};
+    appendFileSync(join(stage,"rollback-connections.jsonl"),JSON.stringify(sample)+"\n",{mode:0o600});
+    console.log(JSON.stringify({connected:sample.connected.length,unknown:sample.unknown.length}));
   } else {
-    if (spec.independentR10Operation) assertReleaseConnections(snapshot,spec,seal.connectedBeforeStop);
-    assertReleaseConnections(current,spec,seal.connectedBeforeStop);
+    let connected;
+    if (spec.atomicPredecessor?.release === "r11-selection" || spec.independentR10Operation) {
+      assertTargetConnections(snapshot, spec);
+      assertTargetConnections(current, spec);
+      ({connected} = liveConnectionSets(snapshot, current, spec));
+      requireObservedConnections(connected, [spec.projectId, ...spec.connectedAtPrepare, ...seal.connectedBeforeStop],
+        "handoff_connections_unrecovered");
+    } else {
+      assertReleaseConnections(current, spec, seal.connectedBeforeStop);
+      connected = connectedProjects(current);
+    }
     const generation = candidateGeneration(spec,p,receipt.contextPid);
     const completeFile = join(stage,"candidate-complete.json");
     if (absent(completeFile))
-      jsonFile(completeFile,{generation,roster:spec.activeProjects,connected:connectedProjects(current),recordedAt:Date.now()});
+      jsonFile(completeFile,{generation,roster:spec.activeProjects,connected,recordedAt:Date.now()});
     else
       assert.deepEqual(JSON.parse(readFileSync(completeFile)).generation,generation,"Completed writer identity changed");
     console.log(JSON.stringify(receipt));
@@ -898,8 +982,11 @@ if (action === "seal-rollback") {
       }
       checkQuiescentHost(spec, cutover);
       assertSettledJournal(spec.stateDir);
+      const recovery = spec.atomicPredecessor?.release === "r11-selection" ?
+        rollbackConnections(spec,attempted,JSON.parse(readFileSync(join(spec.backup,"state.json"))),
+          JSON.parse(readFileSync(join(dir,"state.json")))) : undefined;
       jsonFile(join(dir, "handoff.json"), {
-        stage,
+        ...(recovery && {connectionRecovery:recovery}), stage,
         runtimeId: spec.runtimeId,
         files,
         attempted,
@@ -1044,9 +1131,20 @@ if (action === "reconcile") {
     db.close();
     backup.close();
   }
+  let connectionRecovery;
+  if (spec.atomicPredecessor?.release === "r11-selection") {
+    const handoff=JSON.parse(readFileSync(join(stage,"postpilot-backup/handoff.json")));
+    const attempted=!absent(join(stage,"candidate-attempt.json"));
+    if (handoff.attempted !== undefined) need(handoff.attempted===attempted,"Wrong candidate attempt evidence");
+    connectionRecovery=rollbackConnections(spec,attempted,before,post);
+    if (handoff.connectionRecovery) assert.deepEqual(connectionRecovery,handoff.connectionRecovery,"Rollback observations changed since seal");
+    requireObservedConnections(liveConnectionSets(snap, current, spec).connected, connectionRecovery.protectedIds,
+      "rollback_connections_unrecovered");
+  } else if (spec.recoveredR8 || ["r7","r8","r9","r10"].includes(spec.atomicPredecessor?.release))
+    assertReleaseConnections(current, spec, [...verifiedConnections(spec), ...connectedProjects(before), ...connectedProjects(post)]);
   console.log(
     JSON.stringify({
-      schema: releaseSchema,
+      ...(connectionRecovery && {connectionRecovery}), schema: releaseSchema,
       sameFile: true,
       sourceIdsPreserved: true,
       postCutoverCoreMessages: post.messages.filter(
@@ -1058,6 +1156,5 @@ if (action === "reconcile") {
         .length,
     }),
   );
-  if (spec.recoveredR8 || ["r7","r8","r9","r10","r11-selection"].includes(spec.atomicPredecessor?.release))
-    assertReleaseConnections(current, spec, [...verifiedConnections(spec), ...verifiedConnections(spec,"rollback-connections.jsonl"), ...connectedProjects(before), ...connectedProjects(post)]);
+
 }
