@@ -7,7 +7,7 @@ import { mkdir, readFile, open, rename, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, normalize } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { types, isDeepStrictEqual } from "node:util";
-import { ownerFollowup, ownerOperations, ownerApprovals, ownerPilotApprovalId, ownerApproval, closedOwnerPredecessor, matchesPilotChannel, ownerPilotClaimsSource } from "./managed-owner-pilot-contract.mjs";
+import { independentApproval, ownerDepth, ownerFollowup, ownerOperations, ownerApprovals, ownerPilotApprovalId, ownerApproval, closedOwnerPredecessor, matchesPilotChannel, ownerPilotClaimsSource } from "./managed-owner-pilot-contract.mjs";
 import { managedAuthorityChanges } from "./authority-tracker.mjs";
 const intrinsicThen = Promise.prototype.then;
 const storeHooks = new WeakMap(),
@@ -330,7 +330,7 @@ function validateManagedRuntimeRoutes(state, before) {
           a.appId !== r.endpoint.appId || a.ownerId !== r.actorId ||
           a.bindingRevision !== r.bindingRevision) routeInvalid();
     }
-    const operation = ownerOperations(state)[ownerApprovals.indexOf(r.approvalId)-1];
+    const operation = ownerOperations(state)[ownerDepth(r.approvalId)-1];
     if (ownerFollowup(r.approvalId) && (!state.ownerPilotLedger ||
         r.activationId!==operation?.operationId ||
         (r.sources.length>0 && (r.sources[0].sourceKey!==operation.sourceKey ||
@@ -794,13 +794,16 @@ function validate(state, before) {
   const previousOperations = before ? ownerOperations(before) : [];
   if (!isDeepStrictEqual(operations.slice(0,previousOperations.length),previousOperations)) routeInvalid();
   for (const [index, successor] of operations.entries()) {
-    const approval = ownerApprovals[index+1], parentApproval = ownerApprovals[index];
+    const independent = successor === state.ownerIndependentTrial;
+    if (independent && (index !== 3 || operations.length !== 4)) routeInvalid();
+    const approval = independent ? independentApproval : ownerApprovals[index+1], parentApproval = ownerApprovals[index];
     if (successor) {
       const parent = state.managedRuntimeRoutes?.activations.find(
         (r) => r.approvalId === parentApproval,
       );
       if (
         !routeShape(successor, [
+          ...(independent ? ["decisionMessageId","decisionEventId"] : []),
           "operationId",
           "sourceKey",
           "eventId",
@@ -819,6 +822,7 @@ function validate(state, before) {
         !anchor ||
         successor.originalApproval !== anchor.approvalId ||
         successor.approvalId !== approval ||
+        (independent && (!routeId(successor.decisionMessageId) || !routeId(successor.decisionEventId))) ||
         ["projectId", "chatId", "appId", "ownerId", "bindingRevision"].some(
           (k) => successor[k] !== anchor[k],
         ) ||

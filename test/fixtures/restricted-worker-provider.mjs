@@ -1,5 +1,6 @@
 // Imported only via the original fork fixture's --import. Fail closed on every
 // spawn other than the two reviewed invocations. Neither invokes the native binary.
+import { randomUUID } from "node:crypto";
 import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import assert from "node:assert/strict";
@@ -147,6 +148,7 @@ if (process.argv[1] !== self) {
     trace,
     endpoint,
     afterChallenge,
+    process.argv[4] === "exit-after-accept" ? randomUUID() : undefined,
   );
   let inventories = 0;
   fake.stdout.on("data", (line) => {
@@ -194,6 +196,12 @@ if (process.argv[1] !== self) {
       };
       if (Object.hasOwn(reasons, mode))
         Object.assign(frame.params, { success: false, error: reasons[mode] });
+    }
+    if (frame.method === "turn/completed" && process.argv[4] === "exit-after-accept") {
+      const timer = setInterval(() => {
+        if (existsSync(process.argv[3] + ".accepted")) { clearInterval(timer); process.exit(0); }
+      }, 10);
+      return;
     }
     process.stdout.write(JSON.stringify(frame) + "\n");
     if (frame.method === "turn/started") {

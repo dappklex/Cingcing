@@ -25,8 +25,8 @@ if len(sys.argv) not in (2, 3) or sys.argv[2:] not in (
         "Usage: python3 scripts/fixtures/verify-r7-partial-handoff.py /path/to/owner-pilot-v5-r7-or-r8 [--unstarted|--review-pair]"
     )
 real = Path(sys.argv[1]).resolve(strict=True)
-if real.name not in {"owner-pilot-v5-r7", "owner-pilot-v5-r8"}:
-    raise ValueError("Expected original R7 or R8 package")
+if real.name not in {"owner-pilot-v5-r7", "owner-pilot-v5-r8", "owner-pilot-v5-r9"}:
+    raise ValueError("Expected original R7, R8 or R9 package")
 release = real.name.rsplit("-", 1)[1]
 
 
@@ -248,7 +248,7 @@ syncBuiltinESMExports();
             MOCK_REPO=str(repo),
             MOCK_PID=str(host),
             MOCK_PACKAGE=str(current_package),
-            MOCK_VERSION="1.4.278" if release == "r8" else "1.4.267",
+            MOCK_VERSION="1.4.278" if release in {"r8","r9"} else "1.4.267",
             MOCK_RUNTIME=old["runtimeId"],
             MOCK_PHASE=phase,
         )
@@ -461,12 +461,12 @@ import {{registerHooks}} from 'node:module';
             )
         run("prepare-after-r8-recovery", next_stage)
     else:
-        run("prepare-after-r7", next_stage)
+        run("prepare-after-" + release, next_stage)
     site = load_site(next_stage)
     assert len(site["connectedAtPrepare"]) == (9 if release == "r8" else 3)
     run("verify-packages", next_stage)
     # Set up the pre-closure predecessor lifecycle in the copy even if the owner has since ended it.
-    route = state["managedRuntimeRoutes"]["activations"][2 if release == "r8" else 1]
+    route = state["managedRuntimeRoutes"]["activations"][{"r7":1, "r8":2, "r9":3}[release]]
     route.update(state="enabled", code="enabled")
     with sqlite3.connect(sql) as c:
         c.execute(

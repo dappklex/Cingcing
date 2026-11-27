@@ -11,7 +11,7 @@ import {
   migrateRestrictedLogins,
   assertManagedGenericAdmissionAllowed,
 } from "./managed-executor-store.mjs";
-import { ownerChannel, ownerApprovals, ownerPilotApprovalId, ownerApproval } from "./managed-owner-pilot-contract.mjs";
+import { independentApproval, ownerChannel, ownerApprovals, ownerPilotApprovalId, ownerApproval } from "./managed-owner-pilot-contract.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID, createHash } from "node:crypto";
 import { chmodSync, lstatSync } from "node:fs";
@@ -154,7 +154,7 @@ export class ConversationStore {
   }
   // Original worker connection, one read snapshot. No opening or migrating a
   // supplied file, creating a conversation, or deriving a remaining allowance.
-  inspectOwnerSuccessorPredecessor({ ledgerFileId, projectId }) {
+  inspectOwnerSuccessorPredecessor({ ledgerFileId, projectId }, independent = false) {
     if (
       !ledgerFileId ||
       this.#ledgerFileId !== ledgerFileId ||
@@ -165,7 +165,8 @@ export class ConversationStore {
     try {
       const enrolled = this.#db.prepare("SELECT approval FROM managed_enrollments").all()
         .map(row=>row.approval).filter(ownerApproval);
-      const nextApproval = ownerApprovals[enrolled.length];
+      const nextApproval = independent ? independentApproval : ownerApprovals[enrolled.length];
+      if (independent && enrolled.length !== 4) throw Error("R9 settlement required");
       if (!nextApproval || !ownerApprovals.slice(0,enrolled.length).every(id=>enrolled.includes(id)))
         throw Error("Incomplete owner enrollment history");
       return {...inspectPredecessor(this.#db, projectId, nextApproval), nextApproval};
@@ -202,7 +203,7 @@ export class ConversationStore {
       const next = this.#observedEnrollment(link.approval, {projectId,channelId:ownerChannel(link.approval),agentId:"owner"});
       if (next.status !== "observed") return next;
       return {
-        ...next, operationId, loginIntents:next.loginIntents + prior.history.length - 1,
+        ...next, operationId, loginIntents:link.approval === independentApproval ? next.loginIntents : next.loginIntents + prior.history.length - 1,
         ...(prior.previousOperation && {previousOperationId:prior.previousOperation,
           originalDispatchId:prior.originalDispatchId,originalSourceKey:prior.originalSourceKey}),
         predecessorDispatchId:prior.dispatchId, predecessorSourceKey:prior.sourceKey,
@@ -908,7 +909,7 @@ class OwnedSessionLedger {
     // Count all historical writers of the enrolled conversation, including
     // unresolved submits. BEGIN IMMEDIATE serializes this with markSubmitting.
     if (!source) throw new Error("Restricted login and dispatch association unavailable");
-    if (ownerApproval(source.approval)) {
+    if (ownerApprovals.includes(source.approval)) {
       const spent = this.#db.prepare(`SELECT count(*) AS n FROM managed_turns t JOIN managed_enrollments e
         ON e.conversation=t.conversation WHERE e.approval IN (${ownerApprovals.map(()=>"?")}) AND
           (t.submission_id IS NOT NULL OR t.status IN ('submitting','accepted','uncertain','completed','failed'))`)

@@ -2,7 +2,7 @@ import { DatabaseSync } from "node:sqlite";
 import { join } from "node:path";
 import { inspectPredecessor } from "../../src/owner-pilot-successor-ledger.mjs";
 import {
-  ownerApprovals,
+  ownerApprovals, independentApproval, reconcileIndependentHistory,
   reconcileRetiredR8,
   retiredR8Route,
   matchesOwnerHistory,
@@ -26,7 +26,11 @@ export function assertAtomicPilotStopped(site, state) {
       .all(ownerPilotApprovalId);
     const routes = state.managedRuntimeRoutes?.activations ?? [];
     const release = site.recoveredR8 ? "r8" : site.atomicPredecessor?.release;
-    if (["r7", "r8"].includes(release)) {
+    if (release === "r9") {
+      const prior = inspectPredecessor(db,site.projectId,independentApproval);
+      need(routes.length === 4,"Unexpected R9 routes");
+      reconcileIndependentHistory(structuredClone(state),site.independentR9Operation,prior.history);
+    } else if (["r7", "r8"].includes(release)) {
       const depth = release === "r8" ? 3 : 2;
       const prior = inspectPredecessor(
         db,

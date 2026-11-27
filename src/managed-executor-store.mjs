@@ -1,5 +1,5 @@
 import { inspectPredecessor, installSuccessorLinkSchema } from "./owner-pilot-successor-ledger.mjs";
-import { ownerFollowup, ownerApprovals, isOwnerChannel, ownerChannel, successorOperationId, matchesPilotChannel, ownerApproval, ownerPilotApprovalId } from "./managed-owner-pilot-contract.mjs";
+import { independentApproval, ownerDepth, ownerFollowup, ownerApprovals, isOwnerChannel, ownerChannel, successorOperationId, matchesPilotChannel, ownerApproval, ownerPilotApprovalId } from "./managed-owner-pilot-contract.mjs";
 import {
   managedSendTargetMetadata,
   persistManagedSendTarget,
@@ -438,7 +438,7 @@ export class ManagedExecutorStore {
         // may already have used this workspace. Other audiences remain fresh.
         const predecessor = inspectPredecessor(this.#db, r.scope.projectId,r.approvalId);
         if (predecessor.workspace !== r.workspacePath) fail("workspace_denied");
-        expectedHistory.launches = ownerApprovals.indexOf(r.approvalId);
+        expectedHistory.launches = ownerDepth(r.approvalId);
         expectedHistory.processes = 2 * expectedHistory.launches;
       }
       if (
@@ -821,6 +821,9 @@ export class ManagedExecutorStore {
           .prepare("SELECT 1 FROM managed_dispatches WHERE enrollment=? LIMIT 1")
           .get(e.id);
       if (ownerFollowup(e.approval)) this.#assertPhysicalLedger();
+      if (e.approval === independentApproval && !successorFirst && this.#db.prepare(
+        "SELECT 1 FROM messages WHERE project=? AND source_key=? AND id<>? LIMIT 1"
+      ).get(c.project,captured.sourceKey,record.messageId)) fail("admission_conflict");
       if (successorFirst) {
         predecessor = inspectPredecessor(this.#db, c.project,e.approval);
         const expiresAt = Number(pilot.request.activationId.split(".")[1]);
@@ -979,7 +982,7 @@ export class ManagedExecutorStore {
           .get(enrollment.id,ownerPilotApprovalId);
         if (!link) fail("activation_unconfirmed");
       }
-      if (ownerApproval(enrollment.approval)) {
+      if (ownerApprovals.includes(enrollment.approval)) {
         const index = ownerApprovals.indexOf(enrollment.approval);
         const intents = this.#db.prepare(`SELECT e.approval, l.launch FROM managed_restricted_logins l
           JOIN managed_enrollments e ON e.id=l.enrollment WHERE e.approval IN (${ownerApprovals.map(()=>"?")})`)

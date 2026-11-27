@@ -652,14 +652,15 @@ async function detail(id) {
       result.textContent = "已复制前缀和换行，请在项目私聊粘贴后写入正文。";
     });
     copy.hidden = true;
-    if (state.ownerPilotSuccessorProjectId===id) body.append(button("准备后继试验指令", async () => {
+    const independent = state.ownerIndependentProjectId === id;
+    if (independent || state.ownerPilotSuccessorProjectId===id) body.append(button(independent ? "准备独立两轮试验" : "准备后继试验指令", async () => {
       prefix.textContent = "";
       copy.hidden = true;
       try {
-        const next = await request("prepare-owner-pilot-successor", {projectId:id});
+        const next = await request(independent ? "prepare-independent-owner-pilot" : "prepare-owner-pilot-successor", {projectId:id});
         prefix.textContent = next.command;
         copy.hidden = !navigator.clipboard?.writeText;
-        result.textContent = `前序投递 ${next.predecessorDispatchId} 已结清。请在 ${Math.ceil(next.expiresInMs/1000)} 秒内从原负责人私聊发送下方指令，换行写入新的第一轮正文。${next.renewedLogin ? "此指令明确授权同账户同工作区再登录一次，沿用剩余两次模型提交。" : "此指令授权开立新试验；两次试验合计限一次登录、两次模型提交。"}`;
+        result.textContent = `前序投递 ${next.predecessorDispatchId} 已结清。请在 ${Math.ceil(next.expiresInMs/1000)} 秒内从原负责人私聊发送下方指令，换行写入新的第一轮正文。${independent ? "新试验至多登录一次、提交两次；第一轮收到送达回执后才开放第二轮。" : next.renewedLogin ? "此指令明确授权同账户同工作区再登录一次，沿用剩余两次模型提交。" : "此指令授权开立新试验；两次试验合计限一次登录、两次模型提交。"}`;
       } catch {
         result.textContent = "无法准备后继试验。请核对前序结算、项目绑定和剩余额度。";
       }
