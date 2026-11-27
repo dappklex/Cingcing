@@ -2,6 +2,7 @@
 // evidence only. Authority for a different enrollment comes from new ingress.
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { isLoginStartDiagnostic } from "./codex-login-start-diagnostics.mjs";
 import { managedSendTargetMetadata } from "./managed-outbound-store.mjs";
 import {
   ownerPilotApprovalId, independentApproval, ownerDepth,
@@ -21,7 +22,7 @@ export function inspectIndependentStartupFailure(db, dispatchId) {
   const row = db
     .prepare(
       `
-    SELECT d.id AS dispatchId, d.source_key AS sourceKey, e.id AS enrollmentId, e.conversation,
+    SELECT d.id AS dispatchId, d.source_key AS sourceKey, d.code, e.id AS enrollmentId, e.conversation,
       l.id AS launchId, l.stop_receipt, t.target_json, t.target_digest
     FROM managed_dispatches d
     JOIN managed_enrollments e ON e.id=d.enrollment
@@ -29,7 +30,6 @@ export function inspectIndependentStartupFailure(db, dispatchId) {
     JOIN managed_launches l ON l.id=b.launch AND l.enrollment=e.id
     JOIN managed_send_targets t ON t.dispatch=d.id
     WHERE d.id=? AND e.approval=?
-      AND d.code IN ('auth_login_start_rpc_failed','auth_login_start_rpc_rejected')
       AND d.launch IS NULL AND d.session IS NULL AND d.generation IS NULL AND d.epoch IS NULL
       AND l.owner=e.owner AND l.workspace=e.workspace AND l.state='stopped'
       AND l.code IS NULL AND length(trim(l.stop_receipt))>0
@@ -42,7 +42,12 @@ export function inspectIndependentStartupFailure(db, dispatchId) {
   `,
     )
     .get(dispatchId, independentApproval);
-  if (!row || digest(row.target_json) !== row.target_digest) return;
+  if (
+    !row ||
+    !isLoginStartDiagnostic(row.code) ||
+    digest(row.target_json) !== row.target_digest
+  )
+    return;
   const target = JSON.parse(row.target_json);
   if (target?.conversationId !== row.conversation) return;
   const exits = db
