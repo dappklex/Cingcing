@@ -55,6 +55,85 @@ export const isIndependentApproval = id => independentApprovals.includes(id);
 export const ownerPilotStartupNoticeKind = "owner-pilot-startup-notice";
 export const ownerPilotStartupFailureText =
   "独立试运行的登录启动请求失败，没有可用的设备码。本轮输入已记录，尚未提交给模型，无需重发。";
+export const ownerPilotLoginDeadlineText =
+  "原试运行的本地授权期限已到，登录已结束。本轮输入已记录，尚未提交给模型，无需重发。";
+export const ownerPilotAdmissionNoticeKind = "owner-pilot-admission-notice";
+const admissionText =
+  "本轮试运行输入已受理。请在 Cingcing 面板查看本轮状态和下一步，无需重发。";
+const admissionId = (dispatchId) =>
+  "owner-admitted-" + successorDigest(dispatchId).slice(0, 32);
+
+export function ownerPilotPrivateRouteCurrent(state, route) {
+  if (
+    !route ||
+    !ownerApproval(route.approvalId) ||
+    route.targetId !== "owner" ||
+    route.scope.agentId !== "owner" ||
+    route.scope.channelId !== ownerChannel(route.approvalId) ||
+    route.sourceAudience.chatType !== "p2p" ||
+    route.endpoint.endpointId !== route.endpoint.appId
+  )
+    return false;
+  const project = state.projects.find((p) => p.id === route.scope.projectId);
+  const chatId = route.sourceAudience.externalChatId;
+  return (
+    project?.status === "active" &&
+    project.ownerId === route.actorId &&
+    project.ownerId === route.endpoint.ownerId &&
+    project.appId === route.endpoint.appId &&
+    (project.brand ?? "feishu") === route.endpoint.brand &&
+    (project.bindingRevision ?? 0) === route.bindingRevision &&
+    (project.ownerChatId === undefined || project.ownerChatId === chatId) &&
+    !project.allowedChatIds.includes(chatId)
+  );
+}
+
+export function queueOwnerPilotAdmissionNotice(state, route, source) {
+  if (!ownerPilotPrivateRouteCurrent(state, route)) return;
+  const id = admissionId(source.dispatchId);
+  if (state.messages.some((m) => m.id === id)) return;
+  state.messages.push({
+    id,
+    projectId: route.scope.projectId,
+    ownerId: route.actorId,
+    chatId: route.sourceAudience.externalChatId,
+    ownerChat: true,
+    ownerPilotActivationId: route.activationId,
+    ownerPilotDispatchId: source.dispatchId,
+    kind: ownerPilotAdmissionNoticeKind,
+    direction: "outbound",
+    purpose: "reply",
+    status: "queued",
+    urgency: "normal",
+    text: admissionText,
+    createdAt: Date.now(),
+  });
+}
+
+export function ownerPilotAdmissionNoticeCurrent(state, message) {
+  const route = state.managedRuntimeRoutes?.activations.find(
+    (r) =>
+      r.activationId === message.ownerPilotActivationId &&
+      r.scope.projectId === message.projectId,
+  );
+  return (
+    ownerPilotPrivateRouteCurrent(state, route) &&
+    message.ownerChat === true &&
+    message.ownerId === route.actorId &&
+    message.chatId === route.sourceAudience.externalChatId &&
+    message.direction === "outbound" &&
+    message.purpose === "reply" &&
+    message.text === admissionText &&
+    route.sources.some(
+      (s) =>
+        s.state === "admitted" &&
+        s.route === "managed" &&
+        s.dispatchId &&
+        s.dispatchId === message.ownerPilotDispatchId &&
+        message.id === admissionId(s.dispatchId),
+    )
+  );
+}
 
 // Core's first source binds an independent failure to the original private DM.
 export function independentStartupSource(state, projectId) {
@@ -114,7 +193,7 @@ export function ownerPilotStartupNoticeCurrent(state, message) {
     message.direction === "outbound" &&
     message.purpose === "reply" &&
     message.urgency === "normal" &&
-    message.text === ownerPilotStartupFailureText &&
+    [ownerPilotStartupFailureText, ownerPilotLoginDeadlineText].includes(message.text) &&
     message.ownerChat === true &&
     message.chatId === context.trial.chatId &&
     message.ownerId === context.trial.ownerId &&

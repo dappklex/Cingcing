@@ -46,6 +46,7 @@ import {
   legacySuccessorId, scopedRenewalId, renewalScopeDigest, renewalScopeFromOperation, independentLoginCommand, independentLoginRenewal, isIndependentApproval,
   independentApproval,
   independentStartupSource,
+  ownerPilotPrivateRouteCurrent,
   reconcileIndependentHistory,
   reconcileRetiredR8,
   retiredR8Route,
@@ -60,6 +61,7 @@ import {
   ownerSuccessorCommand,
   ownerApproval,
   ownerPilotStartupFailureText,
+  ownerPilotLoginDeadlineText,
   ownerPilotStartupNoticeId,
   ownerPilotStartupNoticeKind,
 } from "./managed-owner-pilot-contract.mjs";
@@ -2172,7 +2174,65 @@ export function createAtomicPlugin(host, config, options = {}) {
     clearTimeout(pilot.challengeTimer);
     pilot.challenge = undefined;
     pilot.challengeDeadline = undefined;
+    pilot.challengeRunId = undefined;
     pilot.challengeTimer = undefined;
+  }
+  function expireOwnerChallenge(pilot) {
+    pilot.challengeExpired = true;
+    clearOwnerChallenge(pilot);
+  }
+  async function observeOwnerInputProgress(projectId, facade, pilot) {
+    const state = rawStore.snapshot();
+    function select(s) {
+      const route = pilot
+        ? s.managedRuntimeRoutes?.activations.find(
+            (r) => r.activationId === pilot.activationId,
+          )
+        : independentStartupSource(s, projectId)?.route;
+      if (
+        !ownerPilotPrivateRouteCurrent(s, route) ||
+        route.scope.projectId !== projectId
+      )
+        return;
+      const source = route.sources.at(-1);
+      if (
+        source?.state === "admitted" &&
+        source.route === "managed" &&
+        source.dispatchId
+      )
+        return { route, source };
+    }
+    const selected = select(state);
+    if (!selected) return { state: "checking_trial" };
+    const { route, source } = selected;
+    const service = managedServiceFacades.get(facade);
+    const ledgerFileId = state.ownerPilotLedger?.ledgerFileId;
+    try {
+      assertManagedCurrent(service);
+      if (
+        !ledgerFileId ||
+        claimContextAuthorityService(service.raw).ledgerFileId !== ledgerFileId
+      )
+        return { state: "checking_trial" };
+      const progress = await facade.control("inspectOwnerInputProgress", {
+        ledgerFileId,
+        projectId,
+        approvalId: route.approvalId,
+        enrollmentId: route.enrollmentId,
+        dispatchId: source.dispatchId,
+        sourceKey: source.sourceKey,
+      });
+      assertManagedCurrent(service);
+      const current = select(rawStore.snapshot());
+      if (
+        current?.route.activationId === route.activationId &&
+        current.source.dispatchId === source.dispatchId
+      )
+        return progress;
+    } catch {
+      // A failed observation does not prove that the original process stopped.
+    }
+    return { state: "checking_trial" };
   }
   async function observeIndependentStartupFailure(projectId, facade) {
     const service = managedServiceFacades.get(facade);
@@ -2192,7 +2252,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       if (
         !fault ||
         !current ||
-        !["login_start","account_selection"].includes(fault.phase) ||
+        !["login_start","account_selection","login_deadline"].includes(fault.phase) ||
         successor.operationId !== current.trial.operationId ||
         fault.dispatchId !== current.source.dispatchId ||
         fault.sourceKey !== current.source.sourceKey ||
@@ -2593,17 +2653,26 @@ export function createAtomicPlugin(host, config, options = {}) {
       connection: group.outboundRawConnection, use: group.outboundUse,
       request: group.outboundUse.request, receiveId: chatId,
     });
-    const check = () => {
-      const health = connection.getHealthSnapshot();
-      if (group.retired || group.lease !== lease || health.state !== "connected" || health.sdkState !== "connected")
-        throw unavailable();
+    const ready = () => {
+      if (group.retired || group.lease !== lease ||
+          actualRuntime.connections.get(projectId) !== connection) throw unavailable();
       group.assertIngressSlot();
       assertRuntimeWsAttemptCurrent({ runtime: actualRuntime, attempt: group.attempt });
       assertAuthorityTrackerProofCurrent({ tracker: authorityTracker, proof: group.proof, projectId });
       assertTransportCredentialLeaseLocallyCurrent({ credentials, lease, owner, projectId });
       assertLocallyCurrent();
+      try {
+        const health = connection.getHealthSnapshot();
+        return health.state === "connected" && health.sdkState === "connected";
+      } catch {
+        return false;
+      }
+    };
+    const check = () => {
+      if (!ready()) throw unavailable();
     };
     check();
+    check.ready = ready;
     return check;
   }
   async function requireOwnerTerminal(projectId) {
@@ -2689,6 +2758,7 @@ export function createAtomicPlugin(host, config, options = {}) {
             throw managedCompositionError();
         };
         pilot.assertApproved = assertApproved;
+        pilot.displayReady = observed?.displayReady;
         pilot.round = 1;
         const successor = observed?.successor;
         pilot.successor = successor;
@@ -2756,6 +2826,7 @@ export function createAtomicPlugin(host, config, options = {}) {
           exact();
           if (outcome.state === "enabled") {
             pilot.active = true;
+            pilot.activationId = outcome.activationId;
             if (selectedOwner) pilot.marker = pilot.successor?.marker ?? randomUUID();
           } else fenceManagedPilot(pilot);
           return outcome;
@@ -3137,14 +3208,11 @@ export function createAtomicPlugin(host, config, options = {}) {
       catch (error) { changed ??= error?.code ?? "OWNER_ACCOUNT_BINDING_CHANGED"; }
     }]);
     const assertEpoch = (stage) => { if (changed) throw ownerAccountBindingFailure(changed, stage); };
-    const assertBindingCurrent = (stage = "before") => {
+    const assertBindingIdentity = (stage = "before") => {
       assertEpoch(stage);
-      ingressCheck?.();
       try {
         assertAuthorityTrackerProofCurrent({ tracker: authorityTracker, proof, projectId });
       } catch { throw ownerAccountBindingFailure("OWNER_ACCOUNT_PROJECT_CHANGED", stage); }
-      try { checkPilotPath(); }
-      catch { throw ownerAccountBindingFailure("OWNER_ACCOUNT_FEISHU_CHANGED", stage); }
       try { assertManagedCurrent(service); }
       catch { throw ownerAccountBindingFailure("OWNER_ACCOUNT_SERVICE_CHANGED", stage); }
       inspectSession(stage);
@@ -3154,6 +3222,12 @@ export function createAtomicPlugin(host, config, options = {}) {
           current.approvalId !== candidate.approvalId ||
           current.approvalRevision !== candidate.approvalRevision)
         throw ownerAccountBindingFailure("OWNER_ACCOUNT_APPROVAL_CHANGED", stage);
+    };
+    const assertBindingCurrent = (stage = "before") => {
+      ingressCheck?.();
+      assertBindingIdentity(stage);
+      try { checkPilotPath(); }
+      catch { throw ownerAccountBindingFailure("OWNER_ACCOUNT_FEISHU_CHANGED", stage); }
     };
     let source, retained = false;
     const authFork = claimContextInteractiveAuthService(service.raw);
@@ -3197,7 +3271,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       source = createManagedInteractiveAuthSource({
         ...attached, service: service.raw, owner, domain: config.domain, startupInputs: ownerStartup,
         accountPredicate: renewal ? selected.witness : witness.consume(),
-        onChallenge({ verificationUrl, userCode }) {
+        onChallenge({ runId, verificationUrl, userCode }) {
           const pilot = managedAssembly?.pilot;
           if (!pilot?.active || pilot.ending || pilot.source !== source) throw managedCompositionError();
           pilot.assertApproved();
@@ -3205,8 +3279,9 @@ export function createAtomicPlugin(host, config, options = {}) {
           const remaining = deadline - Date.now();
           if (remaining <= 0) throw managedCompositionError();
           pilot.challengeDeadline = deadline;
+          pilot.challengeRunId = runId;
           pilot.challenge = Object.freeze({ verificationUrl, userCode });
-          pilot.challengeTimer = setTimeout(() => clearOwnerChallenge(pilot), remaining);
+          pilot.challengeTimer = setTimeout(() => expireOwnerChallenge(pilot), remaining);
           pilot.challengeTimer.unref();
         },
       }, anchor.providerId, renewal ? async () => {
@@ -3229,6 +3304,10 @@ export function createAtomicPlugin(host, config, options = {}) {
         },
         assertEpoch() {
           if (changed) throw managedCompositionError();
+        },
+        displayReady() {
+          assertBindingIdentity();
+          return checkPilotPath.ready();
         },
         release: unsubscribe,
       });
@@ -3562,6 +3641,11 @@ export function createAtomicPlugin(host, config, options = {}) {
           },
           registerOutbound(input) {
             if (!pilotShape(input, ["proof"])) throw managedOutboundSourceError();
+            if (a.pilot?.ownerInputs) inCleanContext(() => {
+              const projectId = claim.binding.scope.projectId;
+              void run(() => actualRuntime.serial(() =>
+                actualRuntime.flushMessagesNow({ projectId }))).catch(() => {});
+            });
             registerManagedOutbound(
               a, service, claim, input.proof, waitOutboundReady,
             );
@@ -3810,7 +3894,7 @@ export function createAtomicPlugin(host, config, options = {}) {
           projectId,
           facade,
         );
-        if (!failure || failure.phase !== "login_start") return;
+        if (!failure || !["login_start", "login_deadline"].includes(failure.phase)) return;
         const service = managedServiceFacades.get(facade);
         await storeTransaction(
           (draft) => {
@@ -3834,7 +3918,7 @@ export function createAtomicPlugin(host, config, options = {}) {
               purpose: "reply",
               urgency: "normal",
               status: "queued",
-              text: ownerPilotStartupFailureText,
+              text: failure.phase === "login_deadline" ? ownerPilotLoginDeadlineText : ownerPilotStartupFailureText,
               createdAt: Date.now(),
             });
           },
@@ -3862,12 +3946,20 @@ export function createAtomicPlugin(host, config, options = {}) {
           if (canEnd) clearOwnerChallenge(pilot);
           if (failure.phase === "account_selection")
             return {state:"selection_stopped", ...(canEnd && {canEnd:true})};
+          if (failure.phase === "login_deadline")
+            return { state: "login_expired_stopped", ...(canEnd && { canEnd: true }) };
           return {
             state: "startup_failed", round: 1, phase: failure.phase, code:failure.code,
             ...(failure.trial.approvalId === independentLoginRenewal && {additionalLoginSpent:true}),
             ordinaryReplyTarget: "original-owner", ...(canEnd && { canEnd: true }),
           };
         }
+      }
+      const facade = actualRuntime.contextJournal?.service;
+      if (!end && !pilot?.active) {
+        const progress = await observeOwnerInputProgress(input.projectId, facade);
+        if (progress.state === "trial_stopped")
+          return { state: progress.state };
       }
       if (!pilot?.ownerInputs || pilot.binding.scope.projectId !== input.projectId)
         return { state: !end && observingOwner?.projectId === input.projectId ? "starting" : "inactive" };
@@ -3897,23 +3989,43 @@ export function createAtomicPlugin(host, config, options = {}) {
       if (!pilot.independentThread && (pilot.marker || pilot.challenge) && !await ownerTerminalAvailable(input.projectId))
         return { state: "owner_unavailable" };
       if (pilot.ending) return pilot.ending;
-      if (!pilot.marker) {
-        if (pilot.challenge && Date.now() >= pilot.challengeDeadline) clearOwnerChallenge(pilot);
-        if (pilot.challenge) {
-          try {
-            pilot.assertApproved();
-            pilot.auth.assertCurrent();
-            const expiresInMs = pilot.challengeDeadline - Date.now();
-            if (expiresInMs > 0)
-              return { state: "login", ...pilot.challenge, expiresAt: pilot.challengeDeadline, expiresInMs, ...ordinaryOwner };
-            clearOwnerChallenge(pilot);
-          } catch { clearOwnerChallenge(pilot); }
+      const panelState = (state) => ({ state, round: pilot.round, canEnd: true, ...ordinaryOwner });
+      let progress;
+      if (!pilot.marker || pilot.round > 1) {
+        progress = await observeOwnerInputProgress(input.projectId, facade, pilot);
+        if (pilot.ending) return pilot.ending;
+        if (progress.state === "trial_stopped") {
+          clearOwnerChallenge(pilot);
+          return panelState(progress.state);
         }
-        return { state: "awaiting_receipt", round: pilot.round };
       }
-      pilot.assertApproved();
-      a.relay.assertCurrent(a.attached.attachment);
-      pilot.auth.assertCurrent();
+      if (pilot.challenge && Date.now() >= pilot.challengeDeadline) expireOwnerChallenge(pilot);
+      if (pilot.challengeExpired && !["trial_processing", "awaiting_receipt"].includes(progress?.state))
+        return panelState("login_expired");
+      if (pilot.displayEnded) return panelState("authorization_ended");
+      try {
+        if (pilot.displayReady?.() === false) return panelState("connection_wait");
+        // No read while the same WS slot is unhealthy may call a fencing port.
+        pilot.assertApproved();
+        if (pilot.marker) a.relay.assertCurrent(a.attached.attachment);
+        if (pilot.marker || pilot.challenge) pilot.auth.assertCurrent();
+      } catch {
+        pilot.displayEnded = true;
+        clearOwnerChallenge(pilot);
+        return panelState("authorization_ended");
+      }
+      if (!pilot.marker) {
+        if (pilot.challenge && progress?.runId === pilot.challengeRunId) {
+          const expiresInMs = pilot.challengeDeadline - Date.now();
+          if (expiresInMs > 0)
+            return { state: "login", ...pilot.challenge, expiresAt: pilot.challengeDeadline, expiresInMs, ...ordinaryOwner };
+          expireOwnerChallenge(pilot);
+          return panelState("login_expired");
+        }
+        return panelState(progress?.state ?? "checking_trial");
+      }
+      if (pilot.round > 1 && progress?.state === "checking_trial")
+        return panelState("checking_trial");
       return { state: "ready", round: pilot.round, prefix: "/cingcing-pilot " + pilot.marker, ...ordinaryOwner };
     },
     startContext(factory, args) {

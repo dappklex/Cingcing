@@ -10,6 +10,8 @@ import {
   ownerPilotClaimsSource,
   ownerPilotStartupNoticeKind,
   ownerPilotStartupNoticeCurrent,
+  ownerPilotAdmissionNoticeKind,
+  ownerPilotAdmissionNoticeCurrent,
 } from "./managed-owner-pilot-contract.mjs";
 import {
   componentHealth,
@@ -4846,6 +4848,8 @@ export class Runtime {
       }
       const reportNotice = message.kind === "report-fault-notice";
       const startupNotice = message.kind === ownerPilotStartupNoticeKind;
+      const pilotNoticeCurrent = startupNotice ? ownerPilotStartupNoticeCurrent :
+        message.kind === ownerPilotAdmissionNoticeKind ? ownerPilotAdmissionNoticeCurrent : undefined;
       const cardFeedback = message.kind === "decision-card-feedback";
       if (
         reportNotice &&
@@ -4891,9 +4895,9 @@ export class Runtime {
           return false;
         }
         if (
-          startupNotice &&
+          pilotNoticeCurrent &&
           (item?.status !== "queued" ||
-            !ownerPilotStartupNoticeCurrent(s, item))
+            !pilotNoticeCurrent(s, item))
         ) {
           if (item?.status === "queued") item.status = "cancelled";
           return false;
@@ -4938,7 +4942,7 @@ export class Runtime {
       }
       let result, reusedLink, diagnostic, sentDiagnostic;
       try {
-        if (startupNotice && !ownerPilotStartupNoticeCurrent(this.store.snapshot(), message)) {
+        if (pilotNoticeCurrent && !pilotNoticeCurrent(this.store.snapshot(), message)) {
           await this.change((s) => {
             const item = s.messages.find((m) => m.id === message.id);
             if (item?.status === "sending") item.status = "cancelled";
@@ -5165,7 +5169,7 @@ export class Runtime {
               row.kind === message.kind &&
               row.ownerId === message.ownerId &&
               row.chatId === message.chatId &&
-              (!startupNotice || ownerPilotStartupNoticeCurrent(current, row)) &&
+              (!pilotNoticeCurrent || pilotNoticeCurrent(current, row)) &&
               (!cardFeedback || this.#cardFeedbackCurrent(project, row)) &&
               (message.kind !== "onboarding-invitation" ||
                 (Number.isFinite(invitationNow) &&

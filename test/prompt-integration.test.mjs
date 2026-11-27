@@ -53,18 +53,23 @@ const workerURL = new URL(
     encodeURIComponent(`
 import { parentPort, workerData } from "node:worker_threads";
 import { runFeishuWsWorker } from "${new URL("../src/feishu-ws-worker.mjs", import.meta.url).href}";
-let receive;
+let receive, syntheticSocket;
 const sdk = {
   EventDispatcher: class { register(h) { receive = h["im.message.receive_v1"]; return this; } },
   WSClient: class {
-    constructor(o) { this.options = o; }
+    constructor(o) { syntheticSocket = this; this.options = o; }
     getConnectionStatus() { return { state: this.state }; }
     start() { this.state = "connected"; this.options.onReady(); }
     close() { this.state = "idle"; }
   },
 };
 const fixturePort = workerData.fixturePort;
-fixturePort.on("message", (event) => receive(event));
+fixturePort.on("message", (event) => {
+  if (!event.syntheticSdkState) return receive(event);
+  syntheticSocket.state = event.syntheticSdkState;
+  if (syntheticSocket.state === "connected") syntheticSocket.options.onReconnected();
+  else syntheticSocket.options.onReconnecting();
+});
 parentPort.on("message", (encoded) => {
   const frame = JSON.parse(encoded);
   if (frame.type === "ack") fixturePort.postMessage({ ack: frame.payload.seq });
@@ -96,6 +101,7 @@ async function setup(
     pilotChatType = "group",
     historyFixture = false,
     sdkReply,
+    admissionReceiptLost = false,
     onIngressResult,
     onOutboundReady,
     onOutboundReply,
@@ -126,6 +132,7 @@ async function setup(
     authCutoffs = [],
     forkFrames = [],
     sdkCalls = [],
+    pilotNotices = [],
     clients = [],
     closePosts = [],
     challenges = [];
@@ -161,6 +168,11 @@ async function setup(
           im = {
             message: {
               create(input) {
+                if (input.data.uuid?.startsWith("owner-admitted-")) {
+                  pilotNotices.push(input);
+                  return Promise.resolve({ code: 0, data: admissionReceiptLost ? {} :
+                    { message_id: "fixture-admission-" + pilotNotices.length } });
+                }
                 const index = f.counts.sends++;
                 sdkCalls.push({ receiver: this, input });
                 return sdkReply
@@ -501,6 +513,8 @@ async function setup(
     authCutoffs,
     forkFrames,
     sdkCalls,
+    pilotNotices,
+    syntheticSdkState: (value) => inputPort.postMessage({ syntheticSdkState: value }),
     clients,
     closePosts,
     workspace,
@@ -520,7 +534,8 @@ async function setup(
         f.config.recoveredOwnerOperationId = recoveredOperation;
         f.config.assertOwnerPilotSiteCurrent = siteCheck ?? (() => {});
       }
-      if (successor) exitBeforeLogin = holdLogin === "write-unknown" ? "login-start-write-gate" :
+      if (successor) exitBeforeLogin = holdLogin === "deadline" ? "grant-timers" :
+        holdLogin === "write-unknown" ? "login-start-write-gate" :
         holdLogin ? "login-start-gate" : acceptedExit ? "exit-after-accept" : dropOpen ? "thread/start" : dropLogin ? "account/login/start" : false;
       const restarted = await f.start(successor || nativeLoginBoundary ? startOverrides : {}).ready;
       await restarted.recovery;
@@ -1326,11 +1341,13 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
   const partialRecovery = scenario.endsWith("independent-recover-partial");
   const renewIndependent = partialRecovery || ownerChangedBeforeSecond || ownerChangedBeforeLogin || ownerChangedBeforeThread || wrongIsolatedAccount || issuerFailure || scenario.endsWith("independent-recover");
   const startupFailure = renewIndependent ? "fail" : scenario.split("independent-login-")[1];
+  const loginDeadline = startupFailure === "deadline";
   const afterOpen = independent || repeatOpen || scenario === "prelogin-successor-renew-after-open";
   const loseRenewedLogin = scenario === "prelogin-successor-renew-lost-login";
   const fixtureReceipt = i => ({code: 0, data: {message_id: "fixture-receipt-" + (i + 1)}});
   t.after(() => firstSend.resolve(fixtureReceipt(heldSendIndex ?? 0)));
   const f = await setup(t, { preflightOnly: true, restrictedFixture: "observed", ownerTerminalState, nativeLoginBoundary, nativeThreadOpen: scenario === "native-open" || scenario === "wire-lab",
+    admissionReceiptLost: scenario === "panel-reconnect",
     wireLab: scenario === "wire-lab" ? process.env.CINGCING_TEST_WIRE_LAB : undefined,
     sdkReply: scenario === "wire-lab" ? async (_index, input) => {
       const port = Number(process.env.CINGCING_TEST_WIRE_PORT);
@@ -1490,6 +1507,7 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
   const ordinaryCalls = f.counts.models;
   const priorSends = f.sdkCalls.length;
   await f.claimed.transact((s) => {
+    if (scenario === "panel-reconnect") s.settings.dndUntil = Date.now() + 60000;
     for (const status of ["queued", "uncertain"])
       s.deliveries.push({ id: "existing-" + status, projectId: project.id, kind: "message", status,
         source: { messageId: "historical-" + status }, text: "existing ordinary input" });
@@ -1580,13 +1598,13 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
       await assert.rejects(f.handlers.get("prepare-owner-pilot-successor")(selection),{code:"atomic_managed_unavailable"});
     }
     const retained = () => { assert.deepEqual(dispatch(),[d]); assert.deepEqual(counts(),expected); };
-    assert.deepEqual(await status(), {state:"awaiting_receipt",round:1});
+    assert.equal((await status()).state, "trial_stopped");
     assert.deepEqual(await start(), {state:"enabled"});
     assert.equal((await f.service.control("managedReconcile",{dispatchId:d.id})).state,"blocked");
     await f.ingress("observed-T1", slot.prefix+"\n"+body, {chatId:privateChatId,chatType:"p2p"});
     await f.ingress("different-source", slot.prefix+"\n"+body, {chatId:privateChatId,chatType:"p2p"});
     retained();
-    assert.deepEqual(await status(), {state:"awaiting_receipt",round:1});
+    assert.equal((await status()).state, "trial_stopped");
     assert.equal(f.sdkCalls.length,priorSends);
     assert.equal(f.sql.prepare("SELECT count(*) AS n FROM managed_enrollment_lifecycle").get().n,0);
     if (scenario !== "prelogin-unload")
@@ -1888,13 +1906,38 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
           if (renewIndependent) onObserve = async () => ({...witness,workspaceId:"historical-workspace",
             userIdSha256:createHash("sha256").update("historical-user").digest("hex")});
           await ingress("independent-one",plan.command+"\nfirst");
+          if (loginDeadline) {
+            const login = await eventually(status, (v) => v.state === "login", "issued original device code");
+            assert.ok(login.userCode);
+            await eventually(() => f.pilotNotices.find((p) => p.data.receive_id === privateChatId), Boolean, "admission notice");
+            writeFileSync(f.restrictedTrace + ".fire-timers", "");
+            const stopped = await eventually(status, (v) => v.state === "login_expired_stopped", "settled local grant deadline");
+            assert.equal(Object.hasOwn(stopped, "userCode"), false);
+            assert.equal(Object.hasOwn(stopped, "prefix"), false);
+            const d = dispatch().find((d) => d.source_key === "independent-one");
+            assert.equal(d.code, "auth_grant_deadline");
+            assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_turns WHERE task=?").get(d.task).n, 0);
+            const check = () => f.handlers.get("check")();
+            await Promise.all([check(), check()]);
+            const notices = f.sdkCalls.slice(heldSendIndex);
+            assert.equal(notices.length, 1);
+            assert.equal(notices[0].input.data.receive_id, privateChatId);
+            assert.match(notices[0].input.data.content, /本地授权期限已到.*登录已结束.*无需重发/u);
+            assert.doesNotMatch(notices[0].input.data.content, /SYNTHETIC-ONLY|服务端|远端/u);
+            await f.closeCurrent();
+            await f.restart({successor:true});
+            assert.equal((await status()).state, "login_expired_stopped");
+            await check();
+            assert.equal(f.sdkCalls.length, heldSendIndex+1);
+            return;
+          }
           if (startupFailure) {
             const check = () => f.handlers.get("check")();
             const currentDispatch = () => dispatch().find(d=>d.source_key==="independent-one");
             const launch = () => f.sql.prepare("SELECT * FROM managed_launches WHERE enrollment=?").get(currentDispatch().enrollment);
             await eventually(() => existsSync(f.restrictedTrace + ".login-started"), Boolean, "login RPC entered");
             assert.equal(launch().state,"active");
-            assert.equal((await status()).state,"awaiting_receipt");
+            assert.equal((await status()).state,"login_starting");
             await check();
             assert.equal(f.sdkCalls.length,heldSendIndex);
 
@@ -1914,7 +1957,7 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
               });
             }
             if (startupFailure === "account-read" || startupFailure === "foreign-binding") {
-              assert.deepEqual(await status(), { state: "awaiting_receipt", round: 1 });
+              assert.equal((await status()).state, startupFailure === "foreign-binding" ? "authorization_ended" : "trial_stopped");
               await check();
               assert.equal(f.sdkCalls.length, heldSendIndex);
               assert.ok(!candidate.store.snapshot().messages.some(m=>m.kind==="owner-pilot-startup-notice"));
@@ -1922,7 +1965,9 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
             }
             if (renewIndependent) {
               await check();
-              const previousNotice = candidate.store.snapshot().messages.find(m=>m.ownerPilotDispatchId===d.id);
+              const previousNotice = candidate.store.snapshot().messages.find(
+                (m) => m.kind === "owner-pilot-startup-notice" && m.ownerPilotDispatchId === d.id,
+              );
               assert.equal(previousNotice.status,"sent");
               await f.handlers.get("end-owner-pilot-input")(selection);
               const originalOperation=candidate.store.snapshot().ownerIndependentTrial;
@@ -2181,7 +2226,7 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
                 const setCode = db.prepare("UPDATE managed_dispatches SET code=? WHERE id=?");
                 try {
                   setCode.run("auth_login_start_unrecognized", d.id);
-                  assert.deepEqual(await status(), { state: "awaiting_receipt", round: 1 });
+                  assert.equal((await status()).state, "trial_stopped");
                   await check();
                   assert.equal(f.sdkCalls.length, heldSendIndex);
                   setCode.run("auth_login_start_rpc_failed", d.id);
@@ -2304,7 +2349,7 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
             assert.equal((await ending).state,"ended");
             await f.closeCurrent(); await f.restart({successor:true});
             await assert.rejects(fresh());
-            assert.deepEqual(await status(),{state:"inactive"});
+            assert.deepEqual(await status(),{state:"trial_stopped"});
             assert.equal(dispatch().length,5);
             assert.equal((await trace()).filter(m=>m==="turn/start").length,2);
             return;
@@ -2440,16 +2485,59 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
     await f.handlers.get("end-owner-pilot-input")(selection);
     return;
   }
+  if (scenario === "panel-reconnect") {
+    const slot = f.live.runtime.connections.get(project.id);
+    const service = f.live.runtime.contextJournal.service;
+    const processRow = () => f.sql.prepare("SELECT pid,exit_receipt FROM managed_processes WHERE role='app-server'").get();
+    const original = processRow();
+    const generation = f.live.runtime.project(project.id).componentHealth.transport.generation;
+    async function socket(state) {
+      f.syntheticSdkState(state);
+      await eventually(() => slot.getHealthSnapshot().sdkState, (v) => v === state, "original SDK health");
+      assert.equal(f.live.runtime.connections.get(project.id), slot);
+      assert.equal(f.live.runtime.project(project.id).componentHealth.transport.generation, generation);
+      assert.equal(f.live.runtime.contextJournal.service, service);
+      assert.deepEqual(processRow(), original);
+    }
+    await socket("reconnecting");
+    await socket("connected");
+    assert.equal((await status()).state, "login");
+    await socket("reconnecting");
+    const hidden = await status();
+    assert.equal(hidden.state, "connection_wait");
+    assert.equal(Object.hasOwn(hidden,"userCode"), false);
+    await socket("connected");
+    const restored = await status();
+    assert.equal(restored.state, "login");
+    assert.deepEqual([restored.userCode,restored.expiresAt], [challenge.userCode,challenge.expiresAt]);
+    await eventually(() => f.pilotNotices.length, (n) => n === 1, "one original admission notice");
+    const [notice] = f.pilotNotices;
+    assert.equal(notice.params.receive_id_type, "chat_id");
+    assert.equal(notice.data.receive_id, privateChatId);
+    assert.match(notice.data.content, /已受理.*面板.*无需重发/u);
+    assert.doesNotMatch(notice.data.content, /SYNTHETIC-ONLY|\/cingcing-pilot/u);
+    await eventually(() => f.live.store.snapshot().messages.find(m=>m.id===notice.data.uuid)?.status,
+      (value) => value === "uncertain", "notice without a Feishu receipt stays unknown");
+    assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_restricted_logins").get().n, 1);
+    assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_turns").get().n, 0);
+    assert.equal((await f.handlers.get("end-owner-pilot-input")(selection)).state,"ended");
+    await f.closeCurrent();
+    await f.restart();
+    await f.handlers.get("check")();
+    assert.equal(f.pilotNotices.length, 1);
+    return;
+  }
   if (scenario === "panel-binding-changed") {
     const original = f.live.runtime.connections.get(project.id);
     f.live.runtime.connections.set(project.id, { ...original });
     try {
       const hidden = await status();
-      assert.equal(hidden.state,"awaiting_receipt");
+      assert.equal(hidden.state,"authorization_ended");
       assert.equal(Object.hasOwn(hidden,"userCode"),false);
       assert.equal(f.sql.prepare("SELECT count(*) AS n FROM managed_restricted_logins").get().n,1);
       assert.equal(f.sql.prepare("SELECT count(*) AS n FROM managed_turns").get().n,0);
     } finally { f.live.runtime.connections.set(project.id,original); }
+    assert.equal((await status()).state, "authorization_ended");
     assert.equal((await f.handlers.get("end-owner-pilot-input")(selection)).state,"ended");
     return;
   }
@@ -2464,7 +2552,7 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
       assert.equal(active.expiresInMs,599999);
       clock.mock.mockImplementation(()=>cutoff);
       const expired = await status();
-      assert.equal(expired.state,"awaiting_receipt");
+      assert.equal(expired.state,"login_expired");
       assert.equal(Object.hasOwn(expired,"userCode"),false);
     } finally {clock.mock.restore();}
     assert.equal((await f.handlers.get("end-owner-pilot-input")(selection)).state,"ended");
@@ -2500,7 +2588,7 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
       assert.equal(accepted.provider_turn, nativeTurn);
       assert.equal(accepted.source_key, "observed-T1");
       const before = await status();
-      assert.ok(["login","awaiting_receipt"].includes(before.state));
+      assert.ok(["trial_processing","awaiting_receipt"].includes(before.state));
       assert.equal(Object.hasOwn(before,"prefix"),false);
       assert.equal(counts().terminal,0);
       writeFileSync(join(lab,"accepted-observed"),"");
@@ -2517,7 +2605,7 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
       assert.equal(state.writer_held,1);
       if (fault !== "rollback") await eventually(()=>existsSync(join(lab,"late-terminal.json")), Boolean, "late native terminal held or ignored");
       const view = await status();
-      assert.ok(["login","awaiting_receipt"].includes(view.state));
+      assert.ok(["trial_processing","awaiting_receipt"].includes(view.state));
       if (view.state === "awaiting_receipt") assert.equal(view.round,1);
       assert.equal(Object.hasOwn(view,"prefix"),false);
       assert.deepEqual(counts(), {submissions:1,accepted:earlyFault ? 0 : 1,terminal:0,results:0,outbox:0,delivered:0});
@@ -2552,7 +2640,8 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
     for (const id of [randomUUID(), threadId]) await f.claimed.transact((s) => {
       s.projects[0].nativeSessions.owner.anchor.providerId = id;
     });
-    await assert.rejects(status(), { code: "atomic_managed_unavailable" });
+    assert.equal((await status()).state, "authorization_ended");
+    assert.equal((await status()).prefix, undefined);
     assert.deepEqual(await f.handlers.get("end-owner-pilot-input")(selection), { state: "ended", ownerConnected: false });
     return;
   }
@@ -2589,7 +2678,12 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
   for (const key of ["id", "ownerId", "appId", "worktreeId", "workspacePath", "terminalHandle",
       "bindingRevision", "targets", "defaultTarget", "chatTargets", "nativeSessions"])
     assert.deepEqual(binding[key], oldBinding[key], key);
-  for (const key of ["messages", "deliveries", "decisions"]) assert.deepEqual(after[key], before[key], key);
+  for (const key of ["deliveries", "decisions"]) assert.deepEqual(after[key], before[key], key);
+  const admission = (m) => m.kind === "owner-pilot-admission-notice";
+  assert.deepEqual(after.messages.filter((m) => !admission(m)), before.messages.filter((m) => !admission(m)));
+  const receipts = after.messages.filter(admission);
+  assert.equal(receipts.length, 2);
+  assert.ok(receipts.every((m) => m.status === "sent" && m.chatId === privateChatId && m.purpose === "reply"));
   assert.deepEqual(f.sql.prepare("SELECT state FROM managed_launches").all().map((r) => r.state), ["stopped"]);
   assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_processes WHERE exit_receipt IS NULL").get().n, 0);
   assert.equal(f.sql.prepare("SELECT count(*) n FROM owned_sessions WHERE state='released' AND stop_receipt IS NOT NULL").get().n, 1);
@@ -2809,7 +2903,7 @@ test("two fresh successor DMs share the original budget and retain the old stopp
   checkIndependentOwnerThread(t, "prelogin-successor-native", { nativeLoginBoundary: true }));
 test("a settled native prelogin failure keeps its original ledger and cannot reopen the consumed marker", t =>
   checkIndependentOwnerThread(t, "prelogin-unload", { nativeLoginBoundary: true }));
-for (const scenario of ["fresh", "collision", "native-aba", "panel-original-cutoff", "panel-binding-changed", "prelogin-stop", "prelogin-unload", "prelogin-successor"])
+for (const scenario of ["fresh", "collision", "native-aba", "panel-original-cutoff", "panel-binding-changed", "panel-reconnect", "prelogin-stop", "prelogin-unload", "prelogin-successor"])
   test("owner panel observes the original native thread with disconnected PTY: " + scenario,
     (t) => checkIndependentOwnerThread(t, scenario));
 for (const scenario of ["prelogin-successor-renew", "prelogin-successor-renew-lost-receipt", "prelogin-successor-renew-lost-login", "prelogin-successor-renew-after-open", "prelogin-successor-renew-repeat-open"])
@@ -4014,6 +4108,8 @@ test("packaged owner receives both live local native WS turn transcripts", {
 }, t => checkIndependentOwnerThread(t, "wire-lab", {nativeLoginBoundary:true}));
 
 test("independent R9 decision requires the original resolved card and two fresh owner DMs",t=>checkIndependentOwnerThread(t,"prelogin-successor-renew-independent"));
+test("independent pilot reports the settled original login deadline once", t =>
+  checkIndependentOwnerThread(t, "prelogin-successor-renew-independent-login-deadline"));
 for (const outcome of Object.keys(loginStartupOutcomes))
   test(`independent login startup feedback follows the ledger (${outcome})`, t =>
     checkIndependentOwnerThread(t, "prelogin-successor-renew-independent-login-" + outcome));

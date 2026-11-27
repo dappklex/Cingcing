@@ -34,6 +34,7 @@ const fields = {
   inspectIndependentPredecessor: ["ledgerFileId","projectId"],
   inspectOwnerSuccessorPredecessor: ["ledgerFileId", "projectId"],
   inspectOwnerPilotLedger: ["ledgerFileId", "scope"],
+  inspectOwnerInputProgress: ["ledgerFileId", "projectId", "approvalId", "enrollmentId", "dispatchId", "sourceKey"],
   managedStatus: ["dispatchId"],
   managedReconcile: ["dispatchId"],
   managedStop: ["enrollmentId", "reason"],

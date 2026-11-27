@@ -63,15 +63,26 @@ const node = (tag, cls, text) => {
   if (text !== undefined) e.textContent = text;
   return e;
 };
-function showOwnerLogin(result, input) {
+function showOwnerLogin(result, input, projectId) {
   const line = node("span");
   result.append(line);
+  const project = () => state.projects.find((p) => p.id === projectId);
+  const binding = (p) => JSON.stringify([
+    p?.ownerId, p?.appId, p?.bindingRevision, p?.componentHealth?.transport?.generation,
+  ]);
+  const original = binding(project());
   const viewedAt = performance.now();
   const tick = () => {
     if (!line.isConnected) return;
     const left = Math.min(input.expiresAt - Date.now(), input.expiresInMs - (performance.now() - viewedAt));
     if (!Number.isFinite(left) || left <= 0 || !line.closest("dialog")?.open) {
       line.textContent = "本次登录的授权时限已到或无法确认。请刷新并核对原试运行账本。";
+      return;
+    }
+    const current = project();
+    if (current?.status !== "active" || current.connectionStatus !== "connected" ||
+        binding(current) !== original) {
+      line.textContent = "暂时隐藏设备码。请在原连接恢复后再次查看本轮状态，无需重发。";
       return;
     }
     const seconds = Math.ceil(left / 1000);
@@ -690,6 +701,15 @@ async function detail(id) {
         ? `请将下方前缀粘贴到项目私聊，换行写入第 ${input.round} 轮正文。`
         : input.state === "preparation_failed" ? ownerPreparationError({code:input.code}) : input.state === "selection_stopped" ? "本次确认的账户或远端工作区未能复验，试验已停止。旧指令已失效，请负责人先核对已占用额度，再安排新的选择授权。" : input.state === "selection_changed" ? "原账号选择已失效。请重新准备，在面板核对当前账户与远端工作区，再使用新的指令。" : input.state === "starting" ? "负责人启动核验仍在进行，请稍后查看本轮输入。"
         : input.state === "owner_unavailable" ? "原负责人终端未连接或不可写，可结束试运行。"
+        : input.state === "connection_wait" ? "原飞书连接正在重新核验。请连接恢复后再次查看面板，无需重发输入。"
+        : input.state === "authorization_ended" ? "原绑定或授权已失效，本轮设备码不可用。请勿重发原输入。"
+        : input.state === "login_starting" ? "本轮输入已受理，正在等待原登录流程。请稍后查看面板，无需重发。"
+        : input.state === "checking_trial" ? "正在核对原输入和试运行进程。请稍后查看面板，无需重发。"
+        : input.state === "checking_stop" ? "正在核对原试运行的停止回执。请勿重发或重新登录。"
+        : input.state === "login_expired" ? "原本地登录期限已到，设备码已隐藏。请勿重发原输入。"
+        : input.state === "login_expired_stopped" ? "本地授权期限已到，原登录已结束。请勿重发原输入。"
+        : input.state === "trial_stopped" ? "原试运行进程已停止。请在账本中核对本轮结果，无需重发。"
+        : input.state === "trial_processing" ? "原登录已完成，试运行正在处理。本轮无需继续输入设备码或重发。"
         : input.state === "login" ? ""
         : input.state === "startup_failed" ? (/^auth_login_start_http_|^auth_login_start_device_unavailable$/.test(input.code)
           ? "设备登录服务返回错误，没有可用的设备码。请负责人核对设备登录可用性；原输入已记录，请勿重发。"
@@ -699,7 +719,7 @@ async function detail(id) {
         : input.state === "awaiting_receipt" ? "正在等待本轮飞书回执，可核对试运行账本。"
         : input.state === "delivered" ? "两轮飞书回执均已确认。"
         : "当前没有可选入输入的试运行会话。";
-      if (input.state === "login") showOwnerLogin(result,input);
+      if (input.state === "login") showOwnerLogin(result,input,id);
       if (input.ordinaryReplyTarget === "original-owner")
         result.append(" 普通飞书消息仍交给原负责人。原终端不可写时，其回复会受阻。");
     }), prefix, copy, stop);

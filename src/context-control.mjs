@@ -991,6 +991,7 @@ export function createContextControl({
       if (action === "inspectOwnerSuccessorPredecessor") return store.inspectOwnerSuccessorPredecessor(args);
       if (action === "inspectOwnerPilotLedger")
         return store.inspectOwnerPilotLedger(args);
+      if (action === "inspectOwnerInputProgress") return store.inspectOwnerInputProgress(args);
       if (action === "managedDispatch") return controller.dispatch(args);
       if (action === "managedStatus") return controller.status(args);
       if (action === "managedReconcile") return controller.reconcile(args);

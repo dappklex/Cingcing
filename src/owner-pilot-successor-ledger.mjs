@@ -18,12 +18,14 @@ const refusal = () =>
 
 // Called inside the original successor inspection's SQLite read transaction.
 // A dispatch diagnostic alone can precede physical cleanup.
-export function inspectIndependentStartupFailure(db, dispatchId, approval = independentApproval) {
+export function inspectIndependentStartupFailure(db, dispatchId, approval = independentApproval, { includeDeadline = false } = {}) {
   if (!isIndependentApproval(approval)) return;
   const row = db
     .prepare(
       `
     SELECT d.id AS dispatchId, d.source_key AS sourceKey, d.code, e.id AS enrollmentId, e.conversation,
+      EXISTS(SELECT 1 FROM managed_enrollment_lifecycle p WHERE p.enrollment=e.id
+        AND p.state='revoked' AND p.reason='revoked') AS enrollmentRevoked,
       l.id AS launchId, l.stop_receipt, t.target_json, t.target_digest
     FROM managed_dispatches d
     JOIN managed_enrollments e ON e.id=d.enrollment
@@ -45,9 +47,10 @@ export function inspectIndependentStartupFailure(db, dispatchId, approval = inde
     .get(dispatchId, approval);
   const selectionMismatch = approval === independentLoginRenewal &&
     ["auth_workspace_witness_mismatch","auth_account_witness_mismatch"].includes(row?.code);
+  const deadline = includeDeadline && row?.code === "auth_grant_deadline" && row.enrollmentRevoked;
   if (
     !row ||
-    (!isLoginStartDiagnostic(row.code) && !selectionMismatch) ||
+    (!isLoginStartDiagnostic(row.code) && !selectionMismatch && !deadline) ||
     digest(row.target_json) !== row.target_digest
   )
     return;
@@ -70,7 +73,7 @@ export function inspectIndependentStartupFailure(db, dispatchId, approval = inde
   )
     return;
   return {
-    phase: selectionMismatch ? "account_selection" : "login_start",
+    phase: deadline ? "login_deadline" : selectionMismatch ? "account_selection" : "login_start",
     code: row.code,
     dispatchId: row.dispatchId,
     sourceKey: row.sourceKey,

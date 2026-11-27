@@ -207,7 +207,7 @@ export class ConversationStore {
       if (next.status !== "observed") return next;
       const startupFailure = isIndependentApproval(link.approval) &&
         next.loginIntents === 1 && next.submissions === 0
-        ? inspectIndependentStartupFailure(this.#db, link.successor, link.approval)
+        ? inspectIndependentStartupFailure(this.#db, link.successor, link.approval, { includeDeadline: true })
         : undefined;
       return {
         ...next, operationId,
@@ -235,6 +235,67 @@ export class ConversationStore {
         fileIdentity(lstatSync(this.#file, { bigint: true })) !== this.#ledgerFileId)
       return { status: "unknown" };
     return this.#observedEnrollment(ownerPilotApprovalId,args.scope);
+  }
+  inspectOwnerInputProgress(args) {
+    const unknown = { state: "checking_trial" };
+    if (
+      !ownerApproval(args.approvalId) ||
+      !this.#ledgerFileId ||
+      args.ledgerFileId !== this.#ledgerFileId ||
+      fileIdentity(lstatSync(this.#file, { bigint: true })) !==
+        this.#ledgerFileId
+    )
+      return unknown;
+    const rows = this.#db
+      .prepare(
+        `
+      SELECT d.code, l.id AS launch, l.state AS launchState, l.stop_receipt AS stopReceipt,
+        EXISTS(SELECT 1 FROM managed_enrollment_lifecycle p WHERE p.enrollment=e.id) AS retired,
+        EXISTS(SELECT 1 FROM managed_processes p WHERE p.launch=l.id
+          AND p.role='app-server' AND p.exit_receipt IS NULL) AS running,
+        EXISTS(SELECT 1 FROM managed_processes p WHERE p.launch=l.id
+          AND p.role='app-server' AND p.exit_receipt IS NOT NULL) AS exited,
+        EXISTS(SELECT 1 FROM owned_sessions s WHERE s.conversation=e.conversation) AS opened,
+        EXISTS(SELECT 1 FROM managed_outbox o JOIN managed_turns t ON t.id=o.turn_id
+          WHERE t.task=d.task AND t.message=d.message AND o.conversation=e.conversation) AS replyQueued
+      FROM managed_dispatches d
+      JOIN managed_enrollments e ON e.id=d.enrollment
+      JOIN conversations c ON c.id=e.conversation
+      LEFT JOIN managed_launches l ON l.enrollment=e.id AND l.owner=e.owner
+        AND l.workspace=e.workspace AND (d.launch IS NULL OR l.id=d.launch)
+      WHERE d.id=? AND d.source_key=? AND e.id=? AND e.approval=? AND c.project=?
+        AND c.channel=? AND c.agent='owner'
+    `,
+      )
+      .all(
+        id(args.dispatchId),
+        id(args.sourceKey),
+        id(args.enrollmentId),
+        args.approvalId,
+        id(args.projectId),
+        ownerChannel(args.approvalId),
+      );
+    if (
+      rows.length !== 1 ||
+      fileIdentity(lstatSync(this.#file, { bigint: true })) !==
+        this.#ledgerFileId
+    )
+      return unknown;
+    const row = rows[0];
+    if (row.launchState === "stopped" && row.stopReceipt)
+      return { state: "trial_stopped" };
+    if (
+      row.retired ||
+      row.launchState === "orphaned" ||
+      row.exited ||
+      (row.code && !row.opened)
+    )
+      return { state: "checking_stop" };
+    if (row.replyQueued) return { state: "awaiting_receipt" };
+    if (row.opened) return { state: "trial_processing" };
+    if (row.launchState === "active" && row.running)
+      return { state: "login_starting", runId: row.launch };
+    return { state: "login_starting" };
   }
   #observedEnrollment(approvalId,{ projectId, channelId, agentId }) {
     const row = this.#db.prepare(`
