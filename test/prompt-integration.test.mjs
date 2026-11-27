@@ -1318,7 +1318,10 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
   const withheldRenewal = scenario.endsWith("independent-recover-withheld");
   const refusedRenewal = scenario.endsWith("independent-recover-refused");
   const issuerFailure = refusedRenewal || withheldRenewal;
-  const renewIndependent = issuerFailure || scenario.endsWith("independent-recover");
+  const wrongIsolatedAccount = scenario.endsWith("independent-recover-wrong-isolated");
+  const ownerChangedBeforeLogin = scenario.endsWith("independent-recover-changed-before-login");
+  const ownerChangedBeforeThread = scenario.endsWith("independent-recover-changed-before-thread");
+  const renewIndependent = ownerChangedBeforeLogin || ownerChangedBeforeThread || wrongIsolatedAccount || issuerFailure || scenario.endsWith("independent-recover");
   const startupFailure = renewIndependent ? "fail" : scenario.split("independent-login-")[1];
   const afterOpen = independent || repeatOpen || scenario === "prelogin-successor-renew-after-open";
   const loseRenewedLogin = scenario === "prelogin-successor-renew-lost-login";
@@ -1375,9 +1378,11 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
     return JSON.stringify({ identity });
   });
   t.mock.method(childProcess, "execFile", (exe, args, opts, callback) => {
-    check(exe, args, "observe");
+    const selecting = args[1] === "select";
+    check(exe, args, selecting ? "select" : "observe");
     queueMicrotask(() => onObserve().then((value) =>
-      callback(null, JSON.stringify({ identity, witness: value ?? witness })), callback));
+      callback(null, JSON.stringify({ identity, witness: value ?? witness,
+        ...(selecting && {display:{email:"owner@fixture.invalid",workspaceName:"Synthetic selected workspace"}}) })), callback));
   });
   await assert.rejects(start({ ...selection, threadId }), { code: "atomic_managed_unavailable" });
   await assert.rejects(start(), { code: "owner_session_unavailable" });
@@ -1877,6 +1882,8 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
           const oldTurn=f.sql.prepare("SELECT * FROM managed_turns").get();
           assert.equal(dispatch().length,4);
           heldSendIndex=f.sdkCalls.length;
+          if (renewIndependent) onObserve = async () => ({...witness,workspaceId:"historical-workspace",
+            userIdSha256:createHash("sha256").update("historical-user").digest("hex")});
           await ingress("independent-one",plan.command+"\nfirst");
           if (startupFailure) {
             const check = () => f.handlers.get("check")();
@@ -1978,14 +1985,58 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
                 issuerPort=issuer.address().port;
               }
               const successor = await f.restart({successor:true,native:true,issuerPort,recoveredOperation:originalOperation.operationId});
+              const selected = wrongIsolatedAccount ? {...witness,workspaceId:"newly-selected-workspace"} : witness;
+              onObserve = async () => selected;
+              if (scenario.endsWith("independent-recover")) {
+                for (const change of [{workspaceId:"replaced-workspace"},{userIdSha256:"6".repeat(64)},
+                    {planType:"plus"},{backendOrigin:"https://other.invalid"}]) {
+                  const old = await fresh();
+                  const count = f.sql.prepare("SELECT count(*) n FROM managed_restricted_logins").get().n;
+                  onObserve = async () => ({...selected,...change});
+                  await ingress("mismatch-"+Object.keys(change)[0],old.command+"\nnew input");
+                  assert.equal((await status()).state,"selection_changed");
+                  assert.equal(dispatch().length,5);
+                  assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_restricted_logins").get().n,count);
+                  assert.equal(successor.store.snapshot().ownerIndependentLoginRenewal,undefined);
+                  onObserve = async () => selected;
+                  assert.notEqual((await fresh()).command,old.command);
+                  await ingress("stale-"+Object.keys(change)[0],old.command+"\nstale");
+                  assert.equal(dispatch().length,5);
+                }
+              }
               const offer=await fresh();
               assert.match(offer.command,/授权额外登录一次/);
+              assert.equal(offer.selection.email,"owner@fixture.invalid");
+              assert.equal(offer.selection.workspaceId,selected.workspaceId);
+              assert.equal(offer.selection.workspaceName,"Synthetic selected workspace");
+              assert.ok(offer.command.includes(offer.selection.reference));
+              for (const privateLabel of [offer.selection.email, selected.workspaceId, selected.userIdSha256,offer.selection.workspaceName])
+                assert.ok(!offer.command.includes(privateLabel));
               assert.equal(offer.command,(await fresh()).command);
               await f.ingress("wrong-new-actor",offer.command+"\nnew first",{chatId:privateChatId,chatType:"p2p"},{actorId:"foreign"});
               await f.ingress("wrong-new-chat",offer.command+"\nnew first",{chatId:"foreign",chatType:"p2p"});
               await ingress("independent-one",offer.command+"\nreplay");
               assert.equal(dispatch().length,5);
+              const loginCount = () => f.sql.prepare("SELECT count(*) n FROM managed_restricted_logins").get().n;
+              const originalLogins = loginCount();
+              const callsTo = method => readFileSync(f.restrictedTrace,"utf8").trim().split("\n").map(JSON.parse)
+                .filter(f=>f.method===method && f.port!=="native-read").length;
+              const beforeWire = ["account/login/start","thread/start","turn/start"].map(callsTo);
+              if (ownerChangedBeforeLogin || ownerChangedBeforeThread)
+                onObserve = async () => successor.store.snapshot().ownerIndependentLoginRenewal &&
+                  (ownerChangedBeforeLogin || loginCount() > originalLogins)
+                  ? {...selected, workspaceId:"changed-after-confirmation"} : selected;
               await ingress("r11-one",offer.command+"\nnew first");
+              if (ownerChangedBeforeLogin) {
+                await eventually(status,v=>v.state==="selection_stopped","precharge account changed");
+                await eventually(()=>f.sql.prepare("SELECT count(*) n FROM managed_launches WHERE state!='stopped'").get().n,n=>n===0,"uncharged stop");
+                assert.equal(loginCount(),originalLogins);
+                assert.deepEqual(["account/login/start","thread/start","turn/start"].map(callsTo),beforeWire);
+                assert.equal(dispatch().length,6);
+                assert.equal((await f.handlers.get("inspect-owner-pilot")(selection)).ledger.submissions,0);
+                await f.handlers.get("end-owner-pilot-input")(selection);
+                return;
+              }
               if (issuerFailure) {
                 const failure=await eventually(status,v=>v.state==="startup_failed" && v.additionalLoginSpent,
                   "bounded renewed native issuer outcome",withheldRenewal ? 36000 : 24000);
@@ -2010,6 +2061,29 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
               }
               await eventually(status,v=>v.state==="login","new isolated login after explicit DM");
               writeFileSync(f.restrictedTrace+".verified","synthetic");
+              if (wrongIsolatedAccount || ownerChangedBeforeThread) {
+                assert.equal(callsTo("thread/start"),beforeWire[1]);
+                assert.equal(callsTo("turn/start"),beforeWire[2]);
+              }
+              if (ownerChangedBeforeThread) {
+                await eventually(status,v=>v.state==="selection_stopped","verified child but parent selection changed");
+                assert.equal(loginCount(),originalLogins+1);
+                assert.equal((await f.handlers.get("inspect-owner-pilot")(selection)).ledger.submissions,0);
+                assert.equal(f.sql.prepare("SELECT count(*) n FROM owned_sessions WHERE conversation=(SELECT conversation FROM managed_enrollments WHERE approval=?)").get(independentLoginRenewal).n,0);
+                await f.handlers.get("end-owner-pilot-input")(selection);
+                return;
+              }
+              if (wrongIsolatedAccount) {
+                const result=await eventually(()=>dispatch().find(r=>r.source_key==="r11-one"),r=>!!r?.code,"isolated account rejected");
+                assert.equal(result.code,"auth_workspace_witness_mismatch");
+                assert.equal((await eventually(status,v=>v.state==="selection_stopped","binding mismatch feedback")).canEnd,true);
+                const view=await f.handlers.get("inspect-owner-pilot")(selection);
+                assert.equal(view.ledger.loginIntents,2);
+                assert.equal(view.ledger.submissions,0);
+                assert.equal(f.sql.prepare("SELECT count(*) n FROM owned_sessions WHERE conversation=(SELECT conversation FROM managed_enrollments WHERE approval=?)").get(independentLoginRenewal).n,0);
+                await f.handlers.get("end-owner-pilot-input")(selection);
+                return;
+              }
               await eventually(status,v=>v.state==="ready" && v.round===2,"first renewed receipt");
               const second=await status();
               await ingress("independent-one",second.prefix+"\nold source");
@@ -2024,11 +2098,17 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
               assert.deepEqual(updated.ownerIndependentTrial,originalOperation);
               assert.equal(updated.ownerIndependentLoginRenewal.predecessorDispatchId,d.id);
               assert.equal(updated.ownerIndependentLoginRenewal.sourceKey,"r11-one");
+              const approvedScope = updated.ownerIndependentLoginRenewal.confirmedAccountScope;
+              assert.equal(approvedScope.slice(0,12),offer.selection.reference);
+              assert.ok(updated.ownerIndependentLoginRenewal.operationId.endsWith("."+approvedScope));
+              const durable = JSON.stringify(updated.ownerIndependentLoginRenewal);
+              for (const val of [offer.selection.email,selected.userIdSha256,selected.workspaceId,offer.selection.workspaceName])
+                assert.ok(!durable.includes(val));
               assert.equal(updated.managedRuntimeRoutes.activations.at(-1).costApprovalId,independentApproval);
               assert.deepEqual(f.sql.prepare("SELECT * FROM managed_turns WHERE id=?").get(oldTurn.id),oldTurn);
               assert.deepEqual(currentDispatch(),d);
               await assertSharedSuccessorBudget(f.sql,join(f.base,"independent-budget-copy.sqlite"),
-                {currentApproval:independentLoginRenewal,previousApproval:independentApproval});
+                {currentApproval:independentLoginRenewal,previousApproval:independentApproval,accountWitness:selected});
               assert.deepEqual(updated.messages.filter(m=>m.kind==="owner-pilot-startup-notice"),[previousNotice]);
               await f.handlers.get("end-owner-pilot-input")(selection);
               await f.closeCurrent();
@@ -3891,3 +3971,8 @@ test("one independent login renewal preserves the original cost limit and both o
 test("renewed login waits for the isolated native issuer and preserves a final refusal", t => checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-recover-refused"));
 
 test("renewed login timeout keeps both charges without reopening or resending", t => checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-recover-withheld"));
+
+test("renewal refuses a new isolated workspace that differs from the private confirmation", t => checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-recover-wrong-isolated"));
+
+for (const stage of ["login","thread"]) test("renewal fences a changed owner selection just before " + stage, t =>
+  checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-recover-changed-before-"+stage));

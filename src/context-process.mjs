@@ -1,3 +1,4 @@
+import { independentLoginRenewal } from "./managed-owner-pilot-contract.mjs";
 import { fork } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { isAbsolute } from "node:path";
@@ -459,7 +460,7 @@ export async function startContextProcess({
     if (r.closed || stopped || closing || !child.connected)
       throw controlError("policy_unavailable");
     if (
-      frame.action === "challengeReceipt" &&
+      (frame.action === "challengeReceipt" || frame.action === "scopeChecked") &&
       (!Number.isFinite(r.authDeadline) || Date.now() >= r.authDeadline)
     )
       throw controlError("policy_unavailable");
@@ -522,7 +523,32 @@ export async function startContextProcess({
       }
       return;
     }
+    if (frame.action === "scopeCheck") {
+      try {
+        if (!r.declared || r.checkingSelection || r.data.binding.approvalId !== independentLoginRenewal ||
+            (frame.stage === "beforeLogin" ? r.scopeStage || r.challenge :
+              r.scopeStage !== "beforeLogin" || !r.challenge?.confirmed || r.challenge.runId !== frame.runId))
+          throw controlError("policy_unavailable");
+        r.checkingSelection = true;
+        r.authDeadline = managedInteractiveAuthDeadline(r.data.profile,frame.grantDeadline);
+        r.port.beginRun({runId:frame.runId,grantDeadline:frame.grantDeadline});
+        const check = r.port.confirmSelection();
+        Reflect.apply(capturedThen, check, [() => {
+          try {
+            r.checkingSelection = false;
+            r.scopeStage = frame.stage;
+            authPost(r,{...authHead(r,"scopeChecked",frame.nonce),stage:frame.stage,runId:frame.runId});
+          }
+          catch { authFence(r); }
+        }, () => authFence(r)]);
+      } catch { authFence(r); }
+      return;
+    }
     if (frame.action !== "challenge") return;
+    if (r.data.binding.approvalId === independentLoginRenewal && r.scopeStage !== "beforeLogin") {
+      authFence(r);
+      return;
+    }
     // Keep correlation evidence, never the verification code itself. Only an
     // identical original repeat can join without re-invoking the private sink.
     const digest = createHash("sha256")
@@ -567,6 +593,7 @@ export async function startContextProcess({
           outcome: "completed",
         };
         try {
+          r.challenge.confirmed = true;
           authPost(r, receipt);
         } catch {
           authFence(r);

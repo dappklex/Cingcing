@@ -661,11 +661,12 @@ async function detail(id) {
       copy.hidden = true;
       try {
         const next = await request(independent ? "prepare-independent-owner-pilot" : "prepare-owner-pilot-successor", {projectId:id});
+        if (renewal && !next.selection) throw Error("缺少本次选择");
         prefix.textContent = next.command;
         copy.hidden = !navigator.clipboard?.writeText;
-        result.textContent = `前序投递 ${next.predecessorDispatchId} 已结清。请在 ${Math.ceil(next.expiresInMs/1000)} 秒内从原负责人私聊发送下方指令，换行写入新的第一轮正文。${renewal ? "发送即授权同账户同工作区额外登录一次，原试验总计仍限两次提交。第一轮确认送达后才开放第二轮。" : independent ? "新试验至多登录一次、提交两次；第一轮收到送达回执后才开放第二轮。" : next.renewedLogin ? "此指令明确授权同账户同工作区再登录一次，沿用剩余两次模型提交。" : "此指令授权开立新试验；两次试验合计限一次登录、两次模型提交。"}`;
+        result.textContent = `前序投递 ${next.predecessorDispatchId} 已结清。请在 ${Math.ceil(next.expiresInMs/1000)} 秒内从原负责人私聊发送下方指令，换行写入新的第一轮正文。${renewal ? `请核对本次选择：${next.selection.email}（${next.selection.planType}），远端工作区 ${next.selection.workspaceName ?? "未提供名称"}（${next.selection.workspaceId}），服务 ${next.selection.backendOrigin}，范围码 ${next.selection.reference}。仅当这些信息正确时发送指令，授权此范围登录一次，沿用 gpt-6.1-sol、订阅计费和两次只读提交上限。` : independent ? "新试验至多登录一次、提交两次；第一轮收到送达回执后才开放第二轮。" : next.renewedLogin ? "此指令明确授权同账户同工作区再登录一次，沿用剩余两次模型提交。" : "此指令授权开立新试验；两次试验合计限一次登录、两次模型提交。"}`;
       } catch {
-        result.textContent = independent ? "无法准备独立试验。请核对原卡批准、负责人绑定和 R9 结清回执。" : "无法准备后继试验。请核对前序结算、项目绑定和剩余额度。";
+        result.textContent = renewal ? "无法核实本次订阅账户与远端工作区，或前序试验尚未结清。请核对后重新准备。" : independent ? "无法准备独立试验。请核对原卡批准、负责人绑定和 R9 结清回执。" : "无法准备后继试验。请核对前序结算、项目绑定和剩余额度。";
       }
     }));
     const stop = button("结束试运行", async () => {
@@ -685,7 +686,7 @@ async function detail(id) {
       stop.hidden = !input.canEnd && !["ready", "login", "owner_unavailable", "awaiting_receipt", "delivered"].includes(input.state);
       result.textContent = input.state === "ready"
         ? `请将下方前缀粘贴到项目私聊，换行写入第 ${input.round} 轮正文。`
-        : input.state === "starting" ? "负责人启动核验仍在进行，请稍后查看本轮输入。"
+        : input.state === "selection_stopped" ? "本次确认的账户或远端工作区未能复验，试验已停止。旧指令已失效，请负责人先核对已占用额度，再安排新的选择授权。" : input.state === "selection_changed" ? "原账号选择已失效。请重新准备，在面板核对当前账户与远端工作区，再使用新的指令。" : input.state === "starting" ? "负责人启动核验仍在进行，请稍后查看本轮输入。"
         : input.state === "owner_unavailable" ? "原负责人终端未连接或不可写，可结束试运行。"
         : input.state === "login" ? ""
         : input.state === "startup_failed" ? (/^auth_login_start_http_|^auth_login_start_device_unavailable$/.test(input.code)

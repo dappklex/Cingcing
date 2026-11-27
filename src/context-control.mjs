@@ -13,7 +13,7 @@ import { createManagedProcessRegistry } from "./managed-process-registry.mjs";
 import { createManagedProviderConfig } from "./managed-provider-config.mjs";
 import { buildCodexInput, openCodexSession } from "./codex-managed.mjs";
 import { createWorkerCodexInteractiveSession } from "./codex-interactive-auth.mjs";
-import { isOwnerChannel } from "./managed-owner-pilot-contract.mjs";
+import { independentLoginRenewal, isOwnerChannel } from "./managed-owner-pilot-contract.mjs";
 import { pilotShape } from "./managed-pilot-profile.mjs";
 import { CODEX_RESTRICTED_170_LAUNCH } from "./codex-restricted-app-server-profile.mjs";
 import { assertManagedInteractiveAccountSelection, managedInteractiveAuthDeadline } from "./managed-interactive-auth-source.mjs";
@@ -90,6 +90,7 @@ export function createContextControl({
   function stopAuthRun(r) {
     if (r.closed) return;
     r.closed = true;
+    r.scopeWait?.decision.reject(controlError("policy_unavailable"));
     for (const w of r.waits.values())
       w.decision.reject(controlError("policy_unavailable"));
     try {
@@ -227,10 +228,31 @@ export function createContextControl({
             r.handle = handle;
             r.wire = wire;
           };
+          if (a.binding.approvalId === independentLoginRenewal) {
+            r.verifySelection = async stage => {
+              r.assertCurrent();
+              if (r.scopeWait || (stage === "beforeLogin" ? r.scopeStage : r.scopeStage !== "beforeLogin"))
+                throw controlError("policy_unavailable");
+              const nonce = randomUUID(), decision = authDefer();
+              r.scopeWait = {nonce,stage,decision};
+              const frame = interactiveAuthFrame({
+                channel:INTERACTIVE_AUTH_CHANNEL,version:1,bootId:authorityBoot,
+                attachmentId:a.auth.declaration.attachmentId,sourceId:a.auth.declaration.sourceId,nonce,
+                action:"scopeCheck",runId:r.runId,grantDeadline:r.grantDeadline,stage,
+              });
+              if (interactivePost(frame,r.assertCurrent) !== undefined) throw controlError("policy_unavailable");
+              await decision.promise;
+              r.assertCurrent();
+              r.scopeWait = undefined;
+              r.scopeStage = stage;
+            };
+          }
           r.beforeThread = async () => {
             r.assertCurrent();
             if (r.waits.size !== 1) throw controlError("policy_unavailable");
             await [...r.waits.values()][0].decision.promise;
+            r.assertCurrent();
+            await r.verifySelection?.("beforeThread");
             r.assertCurrent();
           };
           r.retain = (source) => {
@@ -256,6 +278,7 @@ export function createContextControl({
                 "onChallenge",
                 "checkAccount",
                 "beforeThread",
+                "verifySelection",
                 "parentFailure",
                 "bindSession",
                 "retain",
@@ -578,6 +601,14 @@ export function createContextControl({
       if (frame.action === "revoke") {
         if (a.auth.run) a.auth.run.parentStopReason ??= "auth_parent_source_revoked";
         fenceAuth(a);
+        return;
+      }
+      if (frame.action === "scopeChecked") {
+        const r = a.auth.run, w = r?.scopeWait;
+        if (!w || frame.nonce !== w.nonce || frame.stage !== w.stage || frame.runId !== r.runId)
+          throw controlError("policy_unavailable");
+        r.assertCurrent();
+        w.decision.resolve();
         return;
       }
       if (frame.action === "challengeReceipt") {

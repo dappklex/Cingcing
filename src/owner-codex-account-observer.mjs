@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { types } from "node:util";
 import { CODEX_170_PATH, CODEX_170_RELEASE } from "./codex-170-release.mjs";
 import { snapshotCodex170AccountWitness } from "./codex-device-auth.mjs";
-import { pilotPath, pilotShape } from "./managed-pilot-profile.mjs";
+import { pilotId, pilotPath, pilotShape } from "./managed-pilot-profile.mjs";
 
 const helper = fileURLToPath(new URL("./owner-codex-account-probe.py", import.meta.url));
 const python = "/usr/bin/python3";
@@ -75,7 +75,10 @@ function parseProbe(output, stage) {
   return result;
 }
 
-export async function observeOwnerCodexAccount(input) {
+export const observeOwnerCodexAccount = input => observeAccount(input, false);
+export const observeOwnerCodexSelection = input => observeAccount(input, true);
+
+async function observeAccount(input, showSelection) {
   if (!pilotShape(input, ["assertBindingCurrent", "threadId", "workspacePath"]) ||
       typeof input.assertBindingCurrent !== "function" || types.isProxy(input.assertBindingCurrent) ||
       typeof input.threadId !== "string" || !uuid.test(input.threadId) ||
@@ -119,7 +122,7 @@ export async function observeOwnerCodexAccount(input) {
   const identity = inspect("before");
   const response = await new Promise((resolve, reject) => {
     try {
-      childProcess.execFile(python, argumentsFor("observe"), {
+      childProcess.execFile(python, argumentsFor(showSelection ? "select" : "observe"), {
         ...options, timeout: 135_000, killSignal: "SIGTERM",
       }, (error, stdout) => {
         if (error) reject(helperFailure(error, "observe"));
@@ -130,7 +133,7 @@ export async function observeOwnerCodexAccount(input) {
     }
   });
   const observed = parseProbe(response, "observe");
-  if (!pilotShape(observed, ["identity", "witness"]))
+  if (!pilotShape(observed, showSelection ? ["identity", "witness", "display"] : ["identity", "witness"]))
     throw failure("OWNER_ACCOUNT_OBSERVATION_INVALID", "observe");
   if (observed.identity !== identity) throw failure("OWNER_ACCOUNT_PROCESS_CHANGED", "observe");
   assertProcess(identity, "after");
@@ -142,6 +145,15 @@ export async function observeOwnerCodexAccount(input) {
     if (!Object.hasOwn(witness, "planType")) throw Error();
   } catch {
     throw failure("OWNER_ACCOUNT_OBSERVATION_INVALID", "observe");
+  }
+  if (showSelection) {
+    const d = observed.display;
+    const label = (v, max) => pilotId(v,max) && !/[\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/u.test(v);
+    if (!pilotShape(d, ["email","workspaceName"]) || !label(d.email,320) ||
+        !/^[^\s@]+@[^\s@]+$/u.test(d.email) || !(d.workspaceName === null || label(d.workspaceName,256)) ||
+        !label(witness.workspaceId,512))
+      throw failure("OWNER_ACCOUNT_OBSERVATION_INVALID","observe");
+    witness = Object.freeze({witness, display:Object.freeze({...d}), processIdentity:identity});
   }
   const expires = performance.now() + ttlMs;
   const discard = setTimeout(() => { witness = undefined; }, ttlMs);

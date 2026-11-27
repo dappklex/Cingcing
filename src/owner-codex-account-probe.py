@@ -268,7 +268,7 @@ def compare_account(before, account_read, after):
             "planType": plan, "workspaceId": workspace, "backendOrigin": route["backendOrigin"]}
 
 
-def observe(binary, thread_id, workspace, home, identity, release, image):
+def observe(binary, thread_id, workspace, home, identity, release, image, *, display=False):
     require_stock_storage(home, workspace)
     installation = home / "installation_id"
     saved = installation_snapshot(installation)
@@ -312,7 +312,9 @@ def observe(binary, thread_id, workspace, home, identity, release, image):
                 before = selection(rpc.call("accountSession/list", cached, 2))
                 account = rpc.call("account/read", {"refreshToken": False}, 3, 25)
                 after = selection(rpc.call("accountSession/list", cached, 4))
-                result = compare_account(before, account, after)
+                result = {"witness": compare_account(before, account, after)}
+                if display:
+                    result["display"] = {"email": before[2], "workspaceName": account["account"].get("workspaceName")}
     finally:
         need(installation_snapshot(installation) == saved, "INSTALLATION_CHANGED")
     need(process_witness(binary, workspace, thread_id, home, image) == identity, "PROCESS_CHANGED")
@@ -326,8 +328,8 @@ def main():
     release, image = verify_binary(binary, json.loads(releases))
     identity = process_witness(binary, workspace, thread, home, image)
     result = {"identity": identity}
-    if action == "observe":
-        result["witness"] = observe(binary, thread, workspace, home, identity, release, image)
+    if action in ("observe", "select"):
+        result.update(observe(binary, thread, workspace, home, identity, release, image, display=action == "select"))
     elif action != "inspect":
         raise Refusal("OWNER_ACCOUNT_PROCESS_UNAVAILABLE")
     return result

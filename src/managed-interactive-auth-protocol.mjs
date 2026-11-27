@@ -41,6 +41,8 @@ function decodeAuthFrame(input) {
   const actions = Object.assign(Object.create(null), {
     declare: ["declaration"],
     declared: ["ok"],
+    scopeCheck: ["stage","runId","grantDeadline"],
+    scopeChecked: ["stage","runId"],
     challenge: [
       "runId",
       "grantDeadline",
@@ -63,6 +65,10 @@ function decodeAuthFrame(input) {
     Buffer.byteLength(JSON.stringify(v)) > 65536
   )
     throw controlError("policy_unavailable");
+  if (v.action === "scopeCheck" || v.action === "scopeChecked") {
+    if (!["beforeLogin","beforeThread"].includes(v.stage) || !validControlId(v.runId) ||
+        (v.action === "scopeCheck" && !Number.isFinite(v.grantDeadline))) throw controlError("policy_unavailable");
+  }
   if (v.action === "declare") {
     const d = v.declaration;
     if (

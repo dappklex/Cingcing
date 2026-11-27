@@ -15,7 +15,7 @@ import {
 import { FeishuConnection, registerProjectBot } from "./feishu.mjs";
 import { createBridge } from "./server.mjs";
 import { Lifecycle } from "./lifecycle.mjs";
-import { observeOwnerCodexAccount, ownerAccountBindingFailure } from "./owner-codex-account-observer.mjs";
+import { observeOwnerCodexSelection, observeOwnerCodexAccount, ownerAccountBindingFailure } from "./owner-codex-account-observer.mjs";
 import { CODEX_RESTRICTED_170_LAUNCH as restrictedLaunch } from "./codex-restricted-app-server-profile.mjs";
 import { NativeSessionAdapter, sameSessionAnchor } from "./native.mjs";
 import { panelSnapshot } from "./panel-snapshot.mjs";
@@ -43,7 +43,7 @@ import {
 import {
   claimIndependentReplyId,
   independentCommand,
-  independentLoginCommand, independentLoginRenewal, isIndependentApproval,
+  legacySuccessorId, scopedRenewalId, renewalScopeDigest, renewalScopeFromOperation, independentLoginCommand, independentLoginRenewal, isIndependentApproval,
   independentApproval,
   independentStartupSource,
   reconcileIndependentHistory,
@@ -1385,7 +1385,7 @@ export function createAtomicPlugin(host, config, options = {}) {
     snapshotManagedInteractiveStartupInputs(config.ownerPilotStartupInputs, restrictedLaunch);
   if (config.recoveredOwnerOperationId !== undefined && (!ownerStartup ||
       typeof config.assertOwnerPilotSiteCurrent !== "function" || typeof config.recoveredOwnerOperationId !== "string" ||
-      !/^successor\.[0-9]{13}\.[a-f0-9]{64}$/.test(config.recoveredOwnerOperationId))) throw managedCompositionError();
+      !(legacySuccessorId(config.recoveredOwnerOperationId) || scopedRenewalId(config.recoveredOwnerOperationId)))) throw managedCompositionError();
   const managedGroupRouting = config.managedGroupRouting === undefined ? undefined :
     copyPilotData(config.managedGroupRouting, "managed_group_unavailable");
   if (managedGroupRouting && (
@@ -2192,7 +2192,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       if (
         !fault ||
         !current ||
-        fault.phase !== "login_start" ||
+        !["login_start","account_selection"].includes(fault.phase) ||
         successor.operationId !== current.trial.operationId ||
         fault.dispatchId !== current.source.dispatchId ||
         fault.sourceKey !== current.source.sourceKey ||
@@ -2771,7 +2771,14 @@ export function createAtomicPlugin(host, config, options = {}) {
     }
   }
   const assertSiteCurrent = config.assertOwnerPilotSiteCurrent;
-  let observingOwner, successorChallenge;
+  let observingOwner, successorChallenge, selectionChanged;
+  function currentOwnerAnchor(project) {
+    const anchor = apply(mainSessionProof, actualRuntime, [project]);
+    if ((project.targetId && project.targetId !== "owner") || project.harness !== "codex" ||
+        project.nativeResetFences?.owner || anchor?.providerKey !== "session_id")
+      throw Object.assign(new Error("原负责人缺少可核对的 Codex 线程。"), {code:"owner_session_unavailable"});
+    return anchor;
+  }
   async function prepareSuccessor(input, facade, independent = false) {
     if (
       !ownerStartup ||
@@ -2893,21 +2900,46 @@ export function createAtomicPlugin(host, config, options = {}) {
     )
       throw managedCompositionError();
     if (successorChallenge?.pending) throw managedCompositionError();
+    let selected;
+    if (renewal) {
+      const previous = successorChallenge;
+      const anchor = currentOwnerAnchor(authorityTracker.assertCurrent(proof));
+      const assertBindingCurrent = () => {
+        check();
+        if (successorChallenge !== previous || previous?.pending || managedAssembly || observingOwner ||
+            !sameSessionAnchor(currentOwnerAnchor(authorityTracker.assertCurrent(proof)),anchor))
+          throw managedCompositionError();
+      };
+      try {
+        selected = (await observeOwnerCodexSelection({assertBindingCurrent,threadId:anchor.providerId,
+          workspacePath:anchor.workspacePath})).consume();
+        assertBindingCurrent();
+      } catch (error) {
+        if (previous === successorChallenge && !previous?.pending) successorChallenge = undefined;
+        throw error;
+      }
+    }
     if (
-      !successorChallenge ||
+      !successorChallenge || !isDeepStrictEqual(selected,successorChallenge.selected) ||
       performance.now() >= successorChallenge.deadline ||
       successorChallenge.group !== group ||
       successorChallenge.predecessorAction !== predecessorAction ||
       successorChallenge.old.predecessor !== old.predecessor
     ) {
+      const nonce = randomUUID();
+      const scope = renewal ? {nonce, digest:renewalScopeDigest(nonce,projectId,old.predecessor,selected.witness)} : undefined;
+      const hint = renewal ? (() => {
+        const [local, domain] = selected.display.email.split("@");
+        const initial = value => /^[a-z0-9]/i.test(value) ? value[0] : "*";
+        const workspace = /^[a-z0-9-]{8,}$/i.test(selected.witness.workspaceId) ? "…" + selected.witness.workspaceId.slice(-4) : "见面板";
+        return `账户 ${initial(local)}***@${initial(domain)}*** 工作区 ${workspace} 范围 ${scope.digest.slice(0,12)} `;
+      })() : "";
       const marker = (independent ? (renewal ? independentLoginCommand : independentCommand).slice("/cingcing-pilot ".length) + " " :
         ownerSuccessorCommand.slice("/cingcing-pilot ".length) +
         (prior.successor ? " 授权再登录一次 同账户同工作区 " : " 开立后继 ")) +
-        old.dispatchId +
-        " " +
-        randomUUID();
+        hint + old.dispatchId + " " + nonce;
       successorChallenge = {
-        predecessorAction, group,
+        selected, scope, predecessorAction, group,
         marker,
         prior,
         old,
@@ -2919,9 +2951,13 @@ export function createAtomicPlugin(host, config, options = {}) {
       };
     }
     successorChallenge.check();
+    selectionChanged = undefined;
     return {
       state: "ready",
       command: "/cingcing-pilot " + successorChallenge.marker,
+      ...(renewal && {selection:{...selected.display, workspaceId:selected.witness.workspaceId,
+        backendOrigin:selected.witness.backendOrigin, planType:selected.witness.planType,
+        reference:successorChallenge.scope.digest.slice(0,12)}}),
       predecessorDispatchId: old.dispatchId,
       ...(prior.successor && {renewedLogin:true}),
       remainingLogins: 1,
@@ -2992,7 +3028,7 @@ export function createAtomicPlugin(host, config, options = {}) {
         event.messageId,
         body,
         challenge.expiresAt,
-        old.nextApproval,
+        old.nextApproval, challenge.scope,
       ),
       marker,
       sourceKey: event.messageId,
@@ -3001,6 +3037,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       predecessor: old.predecessor,
       predecessorDispatchId: old.dispatchId,
       predecessorEnrollmentId: old.enrollmentId,
+      ...(challenge.scope && {confirmedAccountScope:challenge.scope.digest}),
       ...(old.nextApproval === independentApproval && {
         decisionMessageId: prior.independentCard.messageId, decisionEventId: prior.independentCard.eventId,
       }),
@@ -3037,7 +3074,7 @@ export function createAtomicPlugin(host, config, options = {}) {
         { projectId: prior.projectId },
         facade,
         successor,
-        freshCheck,
+        freshCheck, challenge.selected,
       );
       if (receipt?.state !== "enabled") return { status: "ignored" };
       check();
@@ -3045,6 +3082,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       return await forward();
     } catch (error) {
       if (forwarded) throw error;
+      if (challenge.selected && !managedAssembly) selectionChanged = {projectId:prior.projectId, predecessor:old.dispatchId};
       // The setup is one-use even on a lost handoff. Neither this command nor
       // its body may fall through to ordinary routing or enqueue a retry.
       return { status: "ignored" };
@@ -3052,7 +3090,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       if (successorChallenge === challenge) successorChallenge = undefined;
     }
   }
-  async function startObservedOwnerPilot(input, facade, successor, ingressCheck) {
+  async function startObservedOwnerPilot(input, facade, successor, ingressCheck, selected) {
     if (!ownerStartup || !pilotShape(input, ["projectId"])) throw managedCompositionError();
     const { projectId } = input;
     const service = managedServiceFacades.get(facade);
@@ -3067,9 +3105,7 @@ export function createAtomicPlugin(host, config, options = {}) {
     const checkPilotPath = capturePilotFeishuPath(candidate);
     const proof = authorityTracker.capture(projectId);
     const project = authorityTracker.assertCurrent(proof);
-    const anchor = apply(mainSessionProof, actualRuntime, [project]);
-    if ((project.targetId && project.targetId !== "owner") || project.harness !== "codex" || project.nativeResetFences?.owner || anchor?.providerKey !== "session_id")
-      throw Object.assign(new Error("原负责人缺少可核对的 Codex 线程。"), { code: "owner_session_unavailable" });
+    const anchor = currentOwnerAnchor(project);
     // The project tracker fences target/owner ABA. A native session may also
     // change on the same terminal without a binding revision.
     let changed;
@@ -3107,9 +3143,17 @@ export function createAtomicPlugin(host, config, options = {}) {
     const authFork = claimContextInteractiveAuthService(service.raw);
     try {
       assertBindingCurrent();
-      const witness = await observeOwnerCodexAccount({ assertBindingCurrent,
-        threadId: anchor.providerId, workspacePath: anchor.workspacePath });
+      const renewal = successor?.approvalId === independentLoginRenewal;
+      const observe = renewal ? observeOwnerCodexSelection : observeOwnerCodexAccount;
+      const witness = await observe({ assertBindingCurrent, threadId: anchor.providerId, workspacePath: anchor.workspacePath });
       assertBindingCurrent("after");
+      if (renewal) {
+        const confirmed = witness.consume();
+        const scope = renewalScopeFromOperation(successor.operationId);
+        if (!selected || !isDeepStrictEqual(confirmed,selected) ||
+            scope.digest !== renewalScopeDigest(scope.nonce,projectId,successor.predecessor,selected.witness))
+          throw managedCompositionError();
+      }
       const approvalId = successor?.approvalId ?? candidate.approvalId;
       const profile = {
         profileId: "owner-current-subscription", revision: 1, provider: "codex",
@@ -3134,7 +3178,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       assertBindingCurrent();
       source = createManagedInteractiveAuthSource({
         ...attached, service: service.raw, owner, domain: config.domain, startupInputs: ownerStartup,
-        accountPredicate: witness.consume(),
+        accountPredicate: renewal ? selected.witness : witness.consume(),
         onChallenge({ verificationUrl, userCode }) {
           const pilot = managedAssembly?.pilot;
           if (!pilot?.active || pilot.ending || pilot.source !== source) throw managedCompositionError();
@@ -3147,7 +3191,16 @@ export function createAtomicPlugin(host, config, options = {}) {
           pilot.challengeTimer = setTimeout(() => clearOwnerChallenge(pilot), remaining);
           pilot.challengeTimer.unref();
         },
-      }, anchor.providerId);
+      }, anchor.providerId, renewal ? async () => {
+        try {
+          const now = (await observeOwnerCodexSelection({assertBindingCurrent,
+            threadId:anchor.providerId,workspacePath:anchor.workspacePath})).consume();
+          if (!isDeepStrictEqual(now, selected)) throw managedCompositionError();
+        } catch (error) {
+          selectionChanged = {projectId, operationId:successor.operationId};
+          throw error;
+        }
+      } : undefined);
       // Route consumers keep their existing error contract after account observation.
       observedOwnerSources.set(source, {
         successor,
@@ -3737,7 +3790,7 @@ export function createAtomicPlugin(host, config, options = {}) {
           projectId,
           facade,
         );
-        if (!failure) return;
+        if (!failure || failure.phase !== "login_start") return;
         const service = managedServiceFacades.get(facade);
         await storeTransaction(
           (draft) => {
@@ -3772,6 +3825,13 @@ export function createAtomicPlugin(host, config, options = {}) {
     async ownerInputControl(input, end) {
       if (!pilotShape(input, ["projectId"])) throw managedCompositionError();
       const a = managedAssembly, pilot = a?.pilot;
+      if (!end && selectionChanged?.projectId === input.projectId) {
+        if (!selectionChanged.operationId) return {state:"selection_changed"};
+        if (pilot?.active && pilot.successor?.operationId === selectionChanged.operationId) {
+          clearOwnerChallenge(pilot);
+          return {state:"selection_stopped",canEnd:true};
+        }
+      }
       if (!end && !pilot?.ending && (!pilot?.active ||
           (pilot.independentThread && !pilot.marker && !pilot.sent))) {
         const failure = await observeIndependentStartupFailure(input.projectId, actualRuntime.contextJournal?.service);
@@ -3779,6 +3839,8 @@ export function createAtomicPlugin(host, config, options = {}) {
         if (failure) {
           const canEnd = pilot?.active && pilot.successor?.operationId === failure.trial.operationId;
           if (canEnd) clearOwnerChallenge(pilot);
+          if (failure.phase === "account_selection")
+            return {state:"selection_stopped", ...(canEnd && {canEnd:true})};
           return {
             state: "startup_failed", round: 1, phase: failure.phase, code:failure.code,
             ...(failure.trial.approvalId === independentLoginRenewal && {additionalLoginSpent:true}),

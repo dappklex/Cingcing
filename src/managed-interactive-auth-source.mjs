@@ -18,7 +18,7 @@ import {
   reserveRestrictedLoginAttachment,
 } from "./managed-authority-relay.mjs";
 import { retainOwnerForCompletion } from "./plugin-owner.mjs";
-import { ownerApproval } from "./managed-owner-pilot-contract.mjs";
+import { independentLoginRenewal, ownerApproval } from "./managed-owner-pilot-contract.mjs";
 import { validControlId } from "./context-protocol.mjs";
 import { assertCodexWireContract } from "./codex-wire-contract.mjs";
 const NativePromise = Promise,
@@ -162,7 +162,7 @@ export function assertManagedInteractiveAccountSelection(input, selection) {
   )
     throw failure();
 }
-export function createManagedInteractiveAuthSource(options, originalThreadId) {
+export function createManagedInteractiveAuthSource(options, originalThreadId, verifySelection) {
   if (
     !pilotShape(options, [
       "relay",
@@ -205,6 +205,9 @@ export function createManagedInteractiveAuthSource(options, originalThreadId) {
   });
   const original = captured.attachment,
     profile = captured.profile;
+  if (original.binding.approvalId === independentLoginRenewal ?
+      !launch || !originalThreadId || typeof verifySelection !== "function" || types.isProxy(verifySelection)
+      : verifySelection !== undefined) throw failure();
   if (originalThreadId !== undefined && !ownerApproval(original.binding.approvalId)) throw failure();
   if (launch) {
     assertManagedCodexRestricted170Profile(profile);
@@ -303,6 +306,17 @@ export function createManagedInteractiveAuthSource(options, originalThreadId) {
         grantDeadline: input.grantDeadline,
       });
       check();
+    },
+    async confirmSelection() {
+      checkAuth();
+      if (!verifySelection) throw failure();
+      const work = deferred();
+      try {
+        retainOwnerForCompletion(owner, work.promise);
+        checkAuth();
+        await verifySelection();
+        checkAuth();
+      } finally { work.resolve(); }
     },
     assertAccount(account) {
       if (launch) assertCodex170AccountObservation(account, accountPredicate);

@@ -659,9 +659,9 @@ export function createManagedConversationExecutor(options) {
         if (interactive)
           s.interactiveRun = interactive.prepare(config, {
             runId: launchId,
-            reserveLogin: () => {
+            reserveLogin: witness => {
               checkLease(s);
-              admin.reserveRestrictedLogin({ enrollmentId: e.enrollmentId, launchId });
+              admin.reserveRestrictedLogin({ enrollmentId: e.enrollmentId, launchId }, witness);
               s.chargedLogin = true;
             },
             grantDeadline: s.expires,
