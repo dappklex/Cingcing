@@ -7,7 +7,7 @@
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { copyFile, mkdir, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,6 +17,7 @@ import { DatabaseSync } from "node:sqlite";
 import { build } from "esbuild";
 import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../src/codex-restricted-app-server-profile.mjs";
 import { createProject } from "../src/core.mjs";
+import { FeishuConnection } from "../src/feishu.mjs";
 import { localModel } from "../scripts/claude-validation/model.mjs";
 import { fixture } from "./fixtures/plugin-atomic-fixture.mjs";
 
@@ -88,7 +89,7 @@ async function packageOwnedHost(out) {
     stdin: {
       resolveDir: root,
       contents: `
-      export { createAtomicPlugin, createIsolatedFeishuAdapter } from "./src/main.mjs";
+      export { activatePlugin, createAtomicPlugin, createIsolatedFeishuAdapter } from "./src/main.mjs";
       export { createOwnerDomainResolver } from "./src/plugin-owner-domain.mjs";
       export { createCredentialBootstrapIssuer } from "./src/credential-bootstrap.mjs";
     `,
@@ -142,6 +143,44 @@ async function harness() {
     legacy = [],
     gates = [],
     steps = [];
+  // The ordinary entry's Feishu stand-in: in-process handlers per application
+  // (no Worker), the same isolated REST recorder for sends.
+  const ordinaryHandlers = new Map(),
+    ordinaryResults = new Map();
+  let ordinaryConnections = 0;
+  const ordinarySdk = {
+    AppType: { SelfBuild: 0 },
+    EventDispatcher: class {
+      register(map) {
+        this.handlers = map;
+        return this;
+      }
+    },
+    Client: class {
+      constructor() {
+        this.request = async () => ({ code: 0, bot: { open_id: "FAKE-BOT" } });
+        this.im = {
+          message: {
+            create: async (request) => {
+              outbound.push(request);
+              return { code: 0, data: { message_id: "om_out" + outbound.length } };
+            },
+          },
+        };
+      }
+    },
+    WSClient: class {
+      constructor(options) {
+        this.options = options;
+      }
+      async start({ eventDispatcher }) {
+        ordinaryHandlers.set(this.options.appId, eventDispatcher.handlers);
+        ordinaryConnections++;
+        this.options.onReady();
+      }
+      close() {}
+    },
+  };
   const f = await fixture(
     { after: (fn) => cleanups.push(fn) },
     {
@@ -220,7 +259,9 @@ async function harness() {
   const diag = async () => {
     const file = join(f.domain.actualRoot, "managed-claude.sqlite");
     const db = existsSync(file) ? new DatabaseSync(file, { readOnly: true }) : null;
-    const out = { gates: gates.slice(-2).map((g) => Array.from(g).slice(0, 16)), outbound: outbound.length, requests: model.requests.length, legacy: legacy.map((l) => l.text.slice(0, 60)), resources: process.getActiveResourcesInfo() };
+    const out = { gates: gates.slice(-2).map((g) => Array.from(g).slice(0, 16)), outbound: outbound.length, requests: model.requests.length, legacy: legacy.map((l) => l.text.slice(0, 60)), resources: process.getActiveResourcesInfo(), workers: f.counts.workers,
+      projects: (f.handle?.store?.snapshot()?.projects ?? []).map((p) => ({ id: p.id, status: p.status, connectionStatus: p.connectionStatus, lastError: p.lastError, transport: p.componentHealth?.transport, ingress: p.componentHealth?.ingress })),
+      worker: f.handle?.store?.snapshot()?.worker, hosts: f.hosts.length };
     try {
       if (!db) return out;
       for (const t of ["claude_dm_sources", "managed_turns", "managed_launches", "managed_dispatches", "managed_processes", "managed_enrollments", "managed_enrollment_lifecycle", "managed_workspace_reservations", "managed_outbox", "owned_sessions"]) {
@@ -244,7 +285,13 @@ async function harness() {
     get requests() {
       return model.requests.length;
     },
-    async activate(claude, { p: pSteps = [], q: qSteps = [] } = {}) {
+    get stateDir() {
+      return f.domain.actualRoot;
+    },
+    async activate(
+      claude,
+      { p: pSteps = [], q: qSteps = [], ordinary = false, selectionFile } = {},
+    ) {
       // Each activation connects the two active projects in order; the stand-in
       // gives every connection its own gate. A Worker clones its data at start,
       // so every step a connection may deliver is declared here and emit()
@@ -254,46 +301,97 @@ async function harness() {
         new Int32Array(new SharedArrayBuffer(64)),
       );
       steps.push(pSteps, qSteps);
-      const before = f.callbacks.length;
-      const plugin = composition.createAtomicPlugin(
-        f.host,
-        {
-          ...f.config,
-          assertOwnerPilotSiteCurrent() {},
-          ownerPilotStartupInputs: {
-            sourceCommit: launch.buildSourceCommit,
-            stableAdministratorInputs: true,
-            independentConfigServer: "absent",
-          },
-          ...(claude ? { managedClaudeRouting: claude } : {}),
+      const before = f.callbacks.length,
+        ordinaryBefore = ordinaryConnections;
+      const orca = {
+        async workspaces() {
+          return [];
         },
-        {
-          native: null,
-          orca: {
-            async workspaces() {
-              return [];
-            },
-            async send(project, text) {
-              legacy.push({ terminal: project.terminalHandle, text });
-              return { status: "input_accepted" };
-            },
-          },
+        async send(project, text) {
+          legacy.push({ terminal: project.terminalHandle, text });
+          return { status: "input_accepted" };
         },
-      );
+      };
+      // The ordinary entry is the paired fallback's own path: it takes the
+      // state directory as an option and reads its selection file from there.
+      const stateDir = f.domain.actualRoot;
+      if (selectionFile)
+        await writeFile(
+          join(stateDir, "claude-routing.json"),
+          JSON.stringify(selectionFile),
+          { mode: 0o600 },
+        );
+      const plugin = ordinary
+        ? await composition.activatePlugin(f.host, {
+            stateDirectory: stateDir,
+            // The ordinary entry's own connection shape (an in-process Feishu
+            // stand-in, as in test/claude-routing-entry.test.mjs); the ingress
+            // disposition of each delivered event is kept per application.
+            connectionFactory: (config) =>
+              new FeishuConnection({
+                ...config,
+                sdk: ordinarySdk,
+                onMessage(event, context) {
+                  const settled = config.onMessage(event, context);
+                  ordinaryResults.set(config.appId, settled);
+                  return settled;
+                },
+              }),
+            native: null,
+            orca,
+            ...(claude ? { claudeRouting: claude } : {}),
+          })
+        : composition.createAtomicPlugin(
+            f.host,
+            {
+              ...f.config,
+              assertOwnerPilotSiteCurrent() {},
+              ownerPilotStartupInputs: {
+                sourceCommit: launch.buildSourceCommit,
+                stableAdministratorInputs: true,
+                independentConfigServer: "absent",
+              },
+              ...(claude ? { managedClaudeRouting: claude } : {}),
+            },
+            { native: null, orca },
+          );
       f.handle = plugin;
-      const instance = await plugin.ready;
+      const instance = plugin.ready ? await plugin.ready : plugin;
       await instance.recovery;
-      await eventually(() => f.callbacks.length >= before + 2, "both connections");
-      assert.equal(f.callbacks[before].appId, target.appId);
-      assert.equal(f.callbacks[before + 1].appId, other.appId);
+      if (ordinary) {
+        await eventually(
+          () => ordinaryConnections >= ordinaryBefore + 2,
+          "both ordinary connections",
+        );
+      } else {
+        await eventually(() => f.callbacks.length >= before + 2, "both connections");
+        assert.equal(f.callbacks[before].appId, target.appId);
+        assert.equal(f.callbacks[before + 1].appId, other.appId);
+      }
       const p = gates[gates.length - 2],
         q = gates[gates.length - 1];
       return {
         plugin,
         instance,
+        // Only the ordinary entry takes the worker lock in the state directory.
+        lock: ordinary ? join(stateDir, "worker.lock") : null,
         // Step numbers are 1-based. The acknowledgement proves the ingress
         // callback settled, whatever it decided.
         async emit(projectId, step) {
+          if (ordinary) {
+            // The ordinary entry's ingress disposition is the protocol result
+            // itself ({ status }); the settled turn is observed elsewhere.
+            const appId = projectId === "p" ? target.appId : other.appId;
+            const raw = (projectId === "p" ? pSteps : qSteps)[step - 1];
+            const handler = ordinaryHandlers.get(appId)?.["im.message.receive_v1"];
+            assert.ok(handler, projectId + " ordinary connection");
+            ordinaryResults.delete(appId);
+            void handler(raw, {});
+            await Promise.resolve();
+            const settled = ordinaryResults.get(appId);
+            assert.ok(settled, projectId + " ingress " + step + " settled");
+            return settled;
+          }
           const gate = projectId === "p" ? p : q;
           Atomics.add(gate, 0, 1);
           Atomics.notify(gate, 0);
@@ -541,6 +639,135 @@ test(
         assert.equal(h.requests, secondClaimed ? 2 : 0);
       },
     );
+  },
+);
+
+test(
+  "paired deactivation on one site: after the atomic candidate closes, the ordinary entry (the fallback's own path) keeps both ledgers, denies the old claims and serves new sources ordinarily; a leftover selection file is honoured by the ordinary entry (current inheritance fact, to be changed by the fallback work)",
+  { timeout: 240000, skip },
+  async () => {
+    const h = await harness();
+    const claimedFirst = privateEventFor("om_atomic8", "Remember WORD-atomic8. Reply OK.");
+    const claimedSecond = privateEventFor("om_atomic9", "Return the remembered word");
+    const before = await h.ledger();
+    const requestsBefore = h.requests,
+      outboundBefore = h.outbound.length,
+      legacyBefore = h.applied.length;
+    // A: the candidate claims two sources of the owner's private chat through
+    // the Claude route of the same state directory.
+    await withActivation(
+      h,
+      selection(target, profile(claudeExecutable, h.model.endpoint)),
+      { p: [claimedFirst, claimedSecond] },
+      async (a) => {
+        await a.emit("p", 1);
+        await eventually(() => h.outbound.length === outboundBefore + 1, "first receipt", 60000);
+        assert.equal(JSON.parse(h.outbound.at(-1).data.content).text, "stored WORD-atomic8");
+        await a.emit("p", 2);
+        await eventually(() => h.outbound.length === outboundBefore + 2, "second receipt", 60000);
+        assert.equal(JSON.parse(h.outbound.at(-1).data.content).text, "recalled WORD-atomic8");
+        assert.equal(h.requests, requestsBefore + 2);
+        assert.equal(h.applied.length, legacyBefore);
+      },
+    );
+    const claimed = await h.ledger();
+    assert.deepEqual(
+      claimed.claims.slice(before.claims.length).map((c) => c.messageId),
+      ["om_atomic8", "om_atomic9"],
+    );
+    assert.equal(claimed.sessions, before.sessions + 1);
+    assert.deepEqual(
+      claimed.turns.slice(before.turns.length).map((t) => t.status),
+      ["completed", "completed"],
+    );
+    // The candidate's launch is stopped by its own close, before any fallback.
+    assert.deepEqual(claimed.launches.slice(before.launches.length), ["stopped"]);
+    assert.deepEqual(
+      claimed.receipts.slice(before.receipts.length).map((r) => [r.state, r.externalId]),
+      [
+        ["sent", "om_out" + (outboundBefore + 1)],
+        ["sent", "om_out" + (outboundBefore + 2)],
+      ],
+    );
+    // This site starts no Context process, so its core ledger is state.json
+    // (conversations.sqlite is created only by that process); the Claude ledger
+    // is beside it in the same state directory.
+    assert.equal(existsSync(join(h.stateDir, "state.json")), true);
+    assert.equal(existsSync(join(h.stateDir, "managed-claude.sqlite")), true);
+    // B: the ordinary entry on the same state directory without a selection
+    // file. It holds the worker lock (the atomic entry never does), keeps the
+    // claimed source denied, and serves a genuinely new source and the
+    // ordinary project through the ordinary path; both ledgers are unchanged.
+    await withActivation(
+      h,
+      null,
+      {
+        ordinary: true,
+        p: [claimedFirst, privateEventFor("om_atomic10", "ordinary after rollback")],
+        q: [otherEvent("om_other5")],
+      },
+      async (b) => {
+        assert.equal(existsSync(b.lock), true);
+        // The ordinary entry's ingress disposition is the protocol result: the
+        // redelivered claimed source is ignored (never applied, never a turn),
+        // a genuinely new source and the ordinary project are received.
+        assert.deepEqual(await b.emit("p", 1), { status: "ignored" });
+        assert.deepEqual(await b.emit("p", 2), { status: "received" });
+        assert.deepEqual(await b.emit("q", 1), { status: "received" });
+        assert.deepEqual(
+          h.applied.slice(legacyBefore).map((l) => l.terminal),
+          ["t", "tq"],
+        );
+        assert.match(h.applied[legacyBefore].text, /"text":"ordinary after rollback"/);
+        assert.match(h.applied[legacyBefore + 1].text, /"text":"ordinary private request om_other5"/);
+        assert.equal(h.requests, requestsBefore + 2);
+        assert.equal(h.outbound.length, outboundBefore + 2);
+        assert.deepEqual(await h.ledger(), claimed);
+      },
+    );
+    const lock = join(h.stateDir, "worker.lock");
+    assert.equal(existsSync(lock), false);
+    // B': the ordinary entry reads claude-routing.json from the same state
+    // directory. Current fact: a leftover selection file re-composes the route
+    // for its target on the fallback path (a new source gets a Claude turn),
+    // while the ledger's old sources stay duplicates.
+    const requestsAfterB = h.requests;
+    const afterB = await h.ledger();
+    try {
+      await withActivation(
+        h,
+        null,
+        {
+          ordinary: true,
+          selectionFile: selection(target, profile(claudeExecutable, h.model.endpoint)),
+          p: [claimedFirst, privateEventFor("om_atomic11", "Remember WORD-atomic11. Reply OK.")],
+          q: [otherEvent("om_other6")],
+        },
+        async (c) => {
+          assert.deepEqual(await c.emit("p", 1), { status: "duplicate" });
+          assert.deepEqual(await c.emit("p", 2), { status: "received" });
+          assert.equal(h.outbound.length, outboundBefore + 3);
+          assert.deepEqual(await c.emit("q", 1), { status: "received" });
+          assert.equal(JSON.parse(h.outbound.at(-1).data.content).text, "stored WORD-atomic11");
+          assert.equal(h.requests, requestsAfterB + 1);
+          assert.deepEqual(
+            h.applied.slice(legacyBefore + 2).map((l) => l.terminal),
+            ["tq"],
+          );
+          const after = await h.ledger();
+          assert.deepEqual(
+            after.claims.map((c2) => c2.messageId),
+            [...afterB.claims.map((c2) => c2.messageId), "om_atomic11"],
+          );
+          assert.deepEqual(
+            after.turns.slice(afterB.turns.length).map((t) => t.status),
+            ["completed"],
+          );
+        },
+      );
+    } finally {
+      await rm(join(h.stateDir, "claude-routing.json"), { force: true });
+    }
   },
 );
 
