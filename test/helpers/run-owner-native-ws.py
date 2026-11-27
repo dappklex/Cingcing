@@ -2,6 +2,7 @@
 Usage: /usr/bin/caffeinate -i python3 test/helpers/run-owner-native-ws.py
 The private temp directory retains only synthetic experiment evidence.
 """
+import argparse
 import atexit
 import hashlib
 import json
@@ -14,6 +15,13 @@ import sys
 import tempfile
 import time
 
+flags = argparse.ArgumentParser()
+flags.add_argument("--fault", choices=["eof", "unknown", "malformed", "rollback"])
+flags.add_argument("--r9-control", action="store_true")
+flags.add_argument("--ws-disconnect", action="store_true", help="exercise native WS resets and HTTP fallback without a controller replay")
+args = flags.parse_args()
+if args.ws_disconnect and (args.r9_control or args.fault):
+    flags.error("use --ws-disconnect alone")
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE = Path("/Users/shuli/orca/projects/Cingcing/.cingcing/releases/restricted-v5")
 SHA = "2a46804752d7722bb3f1b321e77ea36b6f2abfc71e490e457e995854cccce62f"
@@ -93,6 +101,23 @@ sock = replace(sock, "  log({kind:'http',", """  if (req.method==='POST' && req.
   log({kind:'http',""")
 sock = replace(sock, """'{"messageId":"fixture"}'""",
                """JSON.stringify({messageId:JSON.parse(JSON.parse(fs.readFileSync(path.join(dir,'turn-1.request'))).input[0].text).current.messageId})""")
+# Pinned upstream core/tests/suite/client_websockets.rs sends this advisory
+# during sampling. It has neither a thread ID nor a terminal receipt.
+sock = replace(sock, "    for(const event of events)", """    if (n===1) {
+      const frame={type:'codex.rate_limits',plan_type:'pro',rate_limits:{allowed:true,limit_reached:false,
+        primary:{used_percent:42,window_minutes:60,reset_at:1700000000},secondary:null},
+        credits:{has_credits:true,unlimited:false,balance:'123'},promo:null};
+      log({kind:'rate-limit',connection,n,frame});ws.send(JSON.stringify(frame));
+    }
+    for(const event of events)""")
+if args.r9_control and args.fault == "rollback":
+    # Reach the terminal transaction in the old worker without first failing its quota parser.
+    sock = replace(sock, "if (n===1) {", "if (false) {")
+if args.ws_disconnect:
+    sock = replace(sock, "assert.ok(n<=4,'unexpected additional sample');", """assert.ok(n<=12,'unbounded retry');
+    log({kind:'dropped-sample',connection,n});
+    ws.send(JSON.stringify({type:'response.created',response:{id:'loss-'+n}}),()=>ws.terminate());
+    return;""")
 (WORK / "socket.cjs").write_text(sock)
 lab = source("binary_ws_fixture.py")
 lab = replace(lab, "start_new_session=True", "start_new_session=False")  # outer process group owns teardown
@@ -138,7 +163,25 @@ lab = replace(lab, "    for i in (1,2):", """    capturing=True
 lab = replace(lab, "[{'type':'text','text':f'local synthetic turn {i}'}]", "selected['input']")
 lab = replace(lab, "    assert len(set(turns))", """        if i==1: publish(i);turn_frames=[]
     assert len(set(turns))""")
+lab = replace(lab, "    child.stdin.close();assert child.wait(timeout=15)==0", """    capturing=False
+    reads={}
+    for i,method in [(51,'thread/read'),(52,'thread/turns/list')]:
+        query={'threadId':thread}
+        if method=='thread/read': query['includeTurns']=True
+        send({'id':i,'method':method,'params':query})
+        answer=receive(lambda f:f.get('id')==i,5)
+        assert 'result' not in answer and answer['error']['message']=='RPC unavailable in fixed Cingcing app-server'
+        reads[method]=answer['error']['code']
+    (case/'terminal-read.json').write_text(json.dumps(reads))
+    child.stdin.close();assert child.wait(timeout=15)==0""")
 lab = replace(lab, "finally:\n    if child.poll()", "    publish(2)\nfinally:\n    if child.poll()")
+if args.ws_disconnect:
+    lab = replace(lab, """        assert done['threadId']==thread and done['turn']['status']=='completed',done""",
+                  """        assert done['threadId']==thread and done['turn']['id']==turn and done['turn']['status']=='failed'
+        child.stdin.close()
+        assert child.wait(timeout=8)==0
+        (case/'native-failed.json').write_text(json.dumps({'accepted':True,'terminal':'failed','sameTurn':True,'exit':0}))
+        raise SystemExit(0)""")
 (WORK / "lab.py").write_text(lab)
 verify = replace(source("verify_frames.py"), "rule='OFFLINE_RULE_ONCE_78ce657a'", f"rule={rule!r}")
 verify = replace(verify, "b'local synthetic turn 2'", "b'second selected prompt'")
@@ -151,6 +194,8 @@ for n in (1,2):
     frames=load(case/f'turn-{n}.reply')['frames']
     warnings+=sum(f.get('method')=='warning' for f in frames)
     assert sum(f.get('method')=='thread/tokenUsage/updated' for f in frames)==2
+    if n==1:
+        assert any(f.get('method')=='account/rateLimits/updated' for f in frames)
     ack,=[f['result']['turn']['id'] for f in frames if 'id' in f]
     done,=[f['params']['turn'] for f in frames if f.get('method')=='turn/completed']
     assert done['status']=='completed' and done['id']==ack==status['turns'][n-1]
@@ -172,6 +217,11 @@ assert [r['provider_turn'] for r in ledger['chain']]==status['turns']
 
 try:
     assert spawn("package", ["node", "test/helpers/package-owner-wire-lab.mjs", str(WORK)]).wait(timeout=40) == 0
+    if args.r9_control:
+        old = RELEASE.parents[2] / ".superpowers/releases/owner-pilot-v5-r9/candidate/context-worker.mjs"
+        data = old.read_bytes()
+        assert hashlib.sha256(data).hexdigest() == "a5723485a7290af9ffc8b77aa93a15f9e73d1ed2d3ca0f9ef0ead8681648fab2"
+        (WORK / "context-worker.mjs").write_bytes(data)
     ws = spawn("socket", ["node", str(WORK / "socket.cjs"), str(CASE)], pipe=True)
     assert select.select([ws.stdout], [], [], 5)[0], "socket startup"
     port = int(ws.stdout.readline())
@@ -180,10 +230,36 @@ try:
     while not (CASE / "lab-ready").exists():
         assert native.poll() is None and time.monotonic() < deadline, "synthetic login"
         time.sleep(.05)
+    if args.ws_disconnect:
+        (CASE / "thread-request.json").write_text(json.dumps(dict(developerInstructions=rule,
+           approvalPolicy="never", sandbox="read-only", ephemeral=True, model="gpt-6.1-sol")))
+        # No managed submission or Feishu traffic in this independent transport control.
+        (CASE / "turn-1.request").write_text(json.dumps(dict(threadId="fixture",
+          input=[{"type":"text","text":json.dumps({"current":{"body":"only the selected prompt"}})}])))
+        assert native.wait(timeout=50)==0
+        frames=[json.loads(line) for line in (CASE/"socket.jsonl").read_text().splitlines()]
+        facts=json.loads((CASE/"native-failed.json").read_text())
+        facts.update(wsRequests=sum(f["kind"]=="dropped-sample" for f in frames),
+                     httpFallbackRequests=sum(f["kind"]=="http" and f["method"]=="POST"
+                       and f["path"].endswith("/responses") for f in frames))
+        assert facts["wsRequests"] and facts["httpFallbackRequests"]
+        print(json.dumps(facts),flush=True)
+        sys.exit(0)
     env = {**HOST_ENV, "CINGCING_TEST_WIRE_LAB": str(CASE), "CINGCING_TEST_WIRE_PORT": str(port)}
+    if args.fault:
+        (CASE / "fault").write_text(args.fault)
+    if args.r9_control:
+        (CASE / "r9-control").touch()
     host = spawn("owner", ["node", "--test", "--test-name-pattern", "packaged owner receives both",
                           str(WORK / "owner-host.test.mjs")], env)
     assert host.wait(timeout=40) == 0, "see owner.log"
+    if args.fault or args.r9_control:
+        facts = json.loads((CASE / "retained.json").read_text())
+        assert facts["submissions"] == facts["accepted"] == 1
+        assert facts["terminal"] == facts["outbox"] == facts["delivered"] == 0
+        assert not (CASE / "turn-2.request").exists()
+        print(json.dumps(facts), flush=True)
+        sys.exit(0)
     assert native.wait(timeout=6) == 0, "see native.log"
     assert spawn("frames", [sys.executable, str(WORK / "verify.py"), "lab"]).wait(timeout=6) == 0
 finally:

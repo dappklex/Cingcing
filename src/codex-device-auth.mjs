@@ -74,6 +74,30 @@ function deferred() {
   return {promise, resolve, reject};
 }
 const plans = new Set(['free', 'go', 'plus', 'pro', 'prolite', 'promax', 'team', 'self_serve_business_prolite', 'self_serve_business_usage_based', 'business', 'ent26', 'enterprise_cbp_automation', 'enterprise_cbp_usage_based', 'enterprise', 'edu', 'edu_plus', 'edu_pro', 'sci', 'sci_plus', 'unknown']);
+// v0.170 AccountRateLimitsUpdatedNotification is account-scoped telemetry.
+function rateLimits170(params) {
+  const exact = (v, keys) => only(v, keys) && keys.every(k => Object.hasOwn(v, k));
+  const count = v => Number.isSafeInteger(v) && v >= 0;
+  const nullable = (v, matches) => v === null || matches(v);
+  const label = v => text(v, 256);
+  const window = v => exact(v, ['usedPercent', 'windowDurationMins', 'resetsAt']) &&
+    count(v.usedPercent) && v.usedPercent <= 100 &&
+    nullable(v.windowDurationMins, count) && nullable(v.resetsAt, count);
+  const credits = v => exact(v, ['hasCredits', 'unlimited', 'balance']) &&
+    typeof v.hasCredits === 'boolean' && typeof v.unlimited === 'boolean' && nullable(v.balance, label);
+  const spend = v => exact(v, ['limit', 'used', 'remainingPercent', 'resetsAt']) &&
+    label(v.limit) && label(v.used) && count(v.remainingPercent) && v.remainingPercent <= 100 && count(v.resetsAt);
+  if (!exact(params, ['rateLimits'])) return false;
+  const v = params.rateLimits;
+  return exact(v, ['limitId', 'limitName', 'normalModelSlug', 'primary', 'secondary', 'credits',
+    'individualLimit', 'spendControlReached', 'planType', 'rateLimitReachedType']) &&
+    [v.limitId, v.limitName, v.normalModelSlug].every(x => nullable(x, label)) &&
+    nullable(v.primary, window) && nullable(v.secondary, window) && nullable(v.credits, credits) &&
+    nullable(v.individualLimit, spend) && nullable(v.spendControlReached, x => typeof x === 'boolean') &&
+    nullable(v.planType, x => plans.has(x)) && nullable(v.rateLimitReachedType, x => [
+      'rate_limit_reached', 'workspace_owner_credits_depleted', 'workspace_member_credits_depleted',
+      'workspace_owner_usage_limit_reached', 'workspace_member_usage_limit_reached'].includes(x));
+}
 function accountResult(v) {
   const a = v.account;
   return only(v, ['account', 'requiresOpenaiAuth']) && v.requiresOpenaiAuth === true && only(a, ['type', 'email', 'planType', 'workspaceName']) &&
@@ -262,7 +286,10 @@ export function createCodexDeviceAuth(options) {
     physicalStarted = true;
     const job = {kind: 'physical'}; jobs.add(job);
     let original;
-    try { original = apply(physicalClose, transport, []); }
+    try {
+      const invalidFrame = restrictedClock && published && code === 'AUTH_PROTOCOL_INVALID';
+      original = apply(physicalClose, transport, invalidFrame ? ['invalid_protocol'] : []);
+    }
     catch (e) { job.original = e; return; }
     observe(original, 'physical', value => { if (value === undefined) physicalStopped = true; }, () => {}, job);
   }
@@ -369,6 +396,12 @@ export function createCodexDeviceAuth(options) {
     try { v = data(frame, 8192); } catch { fail('AUTH_PROTOCOL_INVALID'); return; }
     if (!guard()) return;
     if (!only(v, ['method', 'params'])) { fail('AUTH_PROTOCOL_INVALID'); return; }
+    // A sealed original account may receive bounded quota telemetry during sampling.
+    // This observation changes no identity, authority, deadline or receipt.
+    if (restrictedClock && published && rpcStage === 'sealed' && v.method === 'account/rateLimits/updated') {
+      if (!rateLimits170(v.params)) fail('AUTH_PROTOCOL_INVALID');
+      return;
+    }
     // Initial/update notifications are real A0 wire, never a login receipt.
     if (v.method === 'account/updated') {
       const p = v.params;
