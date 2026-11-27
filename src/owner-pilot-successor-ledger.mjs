@@ -14,6 +14,62 @@ const refusal = () =>
   Object.assign(Error("Successor predecessor or scope is unconfirmed"), {
     code: "activation_unconfirmed",
   });
+
+// Called inside the original successor inspection's SQLite read transaction.
+// A dispatch diagnostic alone can precede physical cleanup.
+export function inspectIndependentStartupFailure(db, dispatchId) {
+  const row = db
+    .prepare(
+      `
+    SELECT d.id AS dispatchId, d.source_key AS sourceKey, e.id AS enrollmentId, e.conversation,
+      l.id AS launchId, l.stop_receipt, t.target_json, t.target_digest
+    FROM managed_dispatches d
+    JOIN managed_enrollments e ON e.id=d.enrollment
+    JOIN managed_restricted_logins b ON b.enrollment=e.id
+    JOIN managed_launches l ON l.id=b.launch AND l.enrollment=e.id
+    JOIN managed_send_targets t ON t.dispatch=d.id
+    WHERE d.id=? AND e.approval=?
+      AND d.code IN ('auth_login_start_rpc_failed','auth_login_start_rpc_rejected')
+      AND d.launch IS NULL AND d.session IS NULL AND d.generation IS NULL AND d.epoch IS NULL
+      AND l.owner=e.owner AND l.workspace=e.workspace AND l.state='stopped'
+      AND l.code IS NULL AND length(trim(l.stop_receipt))>0
+      AND NOT EXISTS (SELECT 1 FROM managed_workspace_reservations WHERE launch=l.id)
+      AND NOT EXISTS (SELECT 1 FROM owned_sessions WHERE conversation=e.conversation)
+      AND NOT EXISTS (SELECT 1 FROM managed_turns WHERE conversation=e.conversation OR task=d.task OR message=d.message)
+      AND NOT EXISTS (SELECT 1 FROM managed_outbox WHERE conversation=e.conversation)
+      AND NOT EXISTS (SELECT 1 FROM managed_deliveries WHERE dispatch=d.id)
+      AND NOT EXISTS (SELECT 1 FROM managed_dispatches WHERE enrollment=e.id AND id<>d.id)
+  `,
+    )
+    .get(dispatchId, independentApproval);
+  if (!row || digest(row.target_json) !== row.target_digest) return;
+  const target = JSON.parse(row.target_json);
+  if (target?.conversationId !== row.conversation) return;
+  const exits = db
+    .prepare(
+      "SELECT role, exit_receipt FROM managed_processes WHERE launch=? ORDER BY role",
+    )
+    .all(row.launchId);
+  if (
+    exits.length !== 2 ||
+    exits[0].role !== "app-server" ||
+    exits[1].role !== "probe" ||
+    exits.some(
+      ({ exit_receipt }) =>
+        !exit_receipt?.trim() || exit_receipt === row.stop_receipt,
+    ) ||
+    exits[0].exit_receipt === exits[1].exit_receipt
+  )
+    return;
+  return {
+    phase: "login_start",
+    dispatchId: row.dispatchId,
+    sourceKey: row.sourceKey,
+    enrollmentId: row.enrollmentId,
+    target,
+  };
+}
+
 function one(rows) {
   if (rows.length !== 1) throw refusal();
   return rows[0];

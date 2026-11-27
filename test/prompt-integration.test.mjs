@@ -505,13 +505,13 @@ async function setup(
     routerAgent,
     historyEvidence,
     closeCurrent() { return f.handle.close(); },
-    async restart({ successor = false, dropLogin = false, dropOpen = false, acceptedExit = false, recoveredOperation } = {}) {
+    async restart({ successor = false, dropLogin = false, dropOpen = false, acceptedExit = false, holdLogin = false, recoveredOperation } = {}) {
       wsAcks.clear();
       if (recoveredOperation) {
         f.config.recoveredOwnerOperationId = recoveredOperation;
         f.config.assertOwnerPilotSiteCurrent = () => {};
       }
-      if (successor) exitBeforeLogin = acceptedExit ? "exit-after-accept" : dropOpen ? "thread/start" : dropLogin ? "account/login/start" : false;
+      if (successor) exitBeforeLogin = holdLogin ? "login-start-gate" : acceptedExit ? "exit-after-accept" : dropOpen ? "thread/start" : dropLogin ? "account/login/start" : false;
       const restarted = await f.start(successor || nativeLoginBoundary ? startOverrides : {}).ready;
       await restarted.recovery;
       assert.equal(
@@ -1290,6 +1290,7 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
   const lateEnd = scenario.endsWith("independent-late");
   const cardCollision = scenario.endsWith("independent-card-collision");
   const dbCollision = scenario.endsWith("independent-db-collision");
+  const startupFailure = scenario.split("independent-login-")[1];
   const afterOpen = independent || repeatOpen || scenario === "prelogin-successor-renew-after-open";
   const loseRenewedLogin = scenario === "prelogin-successor-renew-lost-login";
   const fixtureReceipt = i => ({code: 0, data: {message_id: "fixture-receipt-" + (i + 1)}});
@@ -1306,6 +1307,8 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
       return reply.json();
     } : scenario === "prelogin-successor-native" || independent || loseReceipt ? i => {
       if (i !== heldSendIndex) return Promise.resolve(fixtureReceipt(i));
+      if (startupFailure)
+        return Promise.resolve(startupFailure === "reject-late" ? {code:0,data:{}} : fixtureReceipt(i));
       return loseReceipt ? Promise.resolve({code:0,data:{}}) : firstSend.promise;
     } : undefined,
     exitBeforeLogin: scenario.startsWith("prelogin-"),
@@ -1818,7 +1821,9 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
               reader.exec("ROLLBACK");
             }
           } finally { reader.close(); await fsPromises.unlink(verificationCopy); }
-          const candidate=await f.restart({successor:true,recoveredOperation:r9.activationId});
+          const candidate=await f.restart({
+            successor:true, recoveredOperation:r9.activationId, holdLogin: !!startupFailure,
+          });
           const fresh=()=>f.handlers.get("prepare-independent-owner-pilot")(selection);
           await assert.rejects(prepare());
           const card=decisions.independent;
@@ -1844,7 +1849,68 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
           assert.equal(dispatch().length,4);
           heldSendIndex=f.sdkCalls.length;
           await ingress("independent-one",plan.command+"\nfirst");
-          await eventually(status,v=>v.state==="login","independent login");
+          if (startupFailure) {
+            const check = () => f.handlers.get("check")();
+            const currentDispatch = () => dispatch().find(d=>d.source_key==="independent-one");
+            const launch = () => f.sql.prepare("SELECT * FROM managed_launches WHERE enrollment=?").get(currentDispatch().enrollment);
+            await eventually(() => existsSync(f.restrictedTrace + ".login-started"), Boolean, "login RPC entered");
+            assert.equal(launch().state,"active");
+            assert.equal((await status()).state,"awaiting_receipt");
+            await check();
+            assert.equal(f.sdkCalls.length,heldSendIndex);
+
+            writeFileSync(f.restrictedTrace+".login-outcome",startupFailure);
+            await eventually(()=>launch().state,v=>v==="stopped","R10 processes stopped");
+            const d=currentDispatch();
+            assert.equal(d.code,startupFailure==="fail" ? "auth_login_start_rpc_failed" : "auth_login_start_rpc_rejected");
+            assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_processes WHERE launch=? AND exit_receipt IS NOT NULL").get(launch().id).n,2);
+            const failed = {state:"startup_failed",round:1,phase:"login_start",ordinaryReplyTarget:"original-owner"};
+            assert.deepEqual(await status(),{...failed,canEnd:true});
+            let currentPlugin = candidate;
+            const notice = () => currentPlugin.store.snapshot().messages.filter(m=>m.kind==="owner-pilot-startup-notice");
+            assert.deepEqual(notice(),[]);
+            if (startupFailure === "fail") {
+              await f.closeCurrent();
+              currentPlugin = await f.restart({successor:true});
+              assert.deepEqual(await status(),failed);
+            }
+            const sent = f.sdkCalls.length;
+            const prior = dispatch().slice(0,4);
+            const ordinaryBefore = f.counts.models;
+            ownerTerminalState.connected = true;
+            await Promise.all([check(),check()]);
+            assert.equal(f.sdkCalls.length,sent+1);
+            assert.equal(notice().length,1);
+            assert.equal(notice()[0].ownerPilotDispatchId,d.id);
+            assert.equal(notice()[0].status,startupFailure==="reject-late" ? "uncertain" : "sent");
+            const {input}=f.sdkCalls[sent];
+            assert.equal(input.params.receive_id_type,"chat_id");
+            assert.equal(input.data.receive_id,privateChatId);
+            assert.equal(input.data.uuid,notice()[0].id);
+            assert.match(input.data.content,/登录启动请求失败.*无需重发/u);
+            assert.doesNotMatch(input.data.content,/SYNTHETIC-ONLY|synthetic RPC refusal/u);
+            await ingress("ordinary-after-r10","普通输入仍给负责人");
+            assert.equal(f.counts.models,ordinaryBefore+1);
+            await ingress("independent-one",plan.command+"\nsame attempt");
+            assert.deepEqual(await status(),startupFailure==="fail" ? failed : {...failed,canEnd:true});
+            await check();
+            assert.equal(f.sdkCalls.length,sent+1);
+            assert.deepEqual(dispatch(),[...prior,d]);
+            assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_deliveries WHERE dispatch=?").get(d.id).n,0);
+            assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_turns WHERE task=?").get(d.task).n,0);
+            assert.deepEqual((await f.handlers.get("inspect-owner-pilot")(selection)).ledger.inputs,[]);
+            await f.closeCurrent();
+            const restarted=await f.restart({successor:true});
+            assert.deepEqual(await status(),failed);
+            await check();
+            assert.equal(f.sdkCalls.length,sent+1);
+            assert.deepEqual(restarted.store.snapshot().messages.filter(m=>m.kind==="owner-pilot-startup-notice"),notice());
+            assert.deepEqual(dispatch(),[...prior,d]);
+            return;
+          }
+          const device = await eventually(status,v=>v.state==="login","independent login");
+          assert.equal(device.userCode,"SYNTHETIC-ONLY");
+          assert.equal(device.verificationUrl,"https://auth.openai.com/codex/device");
           writeFileSync(f.restrictedTrace+".verified","synthetic");
           await eventually(()=>f.sdkCalls.length,n=>n===heldSendIndex+1,"first sender awaits external receipt");
           assert.equal((await status()).prefix,undefined);
@@ -3624,6 +3690,9 @@ test("packaged owner receives both live local native WS turn transcripts", {
 }, t => checkIndependentOwnerThread(t, "wire-lab", {nativeLoginBoundary:true}));
 
 test("independent R9 decision requires the original resolved card and two fresh owner DMs",t=>checkIndependentOwnerThread(t,"prelogin-successor-renew-independent"));
+for (const outcome of ["fail", "reject-late"])
+  test(`independent login startup failure has one offline private notice (${outcome})`, t =>
+    checkIndependentOwnerThread(t, "prelogin-successor-renew-independent-login-" + outcome));
 test("independent R9 late receipt after end cannot unlock another round",t=>checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-late"));
 test("independent R9 refuses its original card as a Feishu reply receipt",t=>checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-card-collision"));
 test("independent R9 refuses an ID already assigned in the same app by another Context project",t=>checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-db-collision"));

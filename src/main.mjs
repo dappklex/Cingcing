@@ -40,7 +40,28 @@ import {
   snapshotManagedInteractiveStartupInputs,
   createManagedInteractiveAuthSource,
 } from "./managed-interactive-auth-source.mjs";
-import { claimIndependentReplyId, independentCommand, independentApproval, reconcileIndependentHistory, reconcileRetiredR8, retiredR8Route, ownerChannel, ownerOperations, ownerApprovals, appendOwnerOperation, matchesOwnerHistory, successorOperationId, ownerPilotApprovalId, ownerPilotInput, ownerSuccessorCommand, ownerApproval } from "./managed-owner-pilot-contract.mjs";
+import {
+  claimIndependentReplyId,
+  independentCommand,
+  independentApproval,
+  independentStartupSource,
+  reconcileIndependentHistory,
+  reconcileRetiredR8,
+  retiredR8Route,
+  ownerChannel,
+  ownerOperations,
+  ownerApprovals,
+  appendOwnerOperation,
+  matchesOwnerHistory,
+  successorOperationId,
+  ownerPilotApprovalId,
+  ownerPilotInput,
+  ownerSuccessorCommand,
+  ownerApproval,
+  ownerPilotStartupFailureText,
+  ownerPilotStartupNoticeId,
+  ownerPilotStartupNoticeKind,
+} from "./managed-owner-pilot-contract.mjs";
 import { inspectOwnerPilotProject, resolveOwnerPilotApproval } from "./managed-owner-pilot-preflight.mjs";
 import { createManagedPilotAuthority } from "./managed-pilot-authority.mjs";
 import { pilotShape, copyPilotData, isManagedCodexRestricted170Registry, createManagedCodexRestricted170PilotProfiles } from "./managed-pilot-profile.mjs";
@@ -1218,6 +1239,8 @@ async function composePlugin(host, options, atomic) {
     handle("acknowledge", (input) => runtime.acknowledgeDelivery(input));
     handle("watch-worker", (input) => workerWatch.register(input));
     const checkProjects = async () => {
+      if (atomic && startup === "complete")
+        await atomic.queueOwnerPilotStartupNotice(runtime.contextJournal?.service).catch(() => {});
       const [result] = await Promise.all([runtime.tick(), workerWatch.tick()]);
       return result;
     };
@@ -2146,6 +2169,60 @@ export function createAtomicPlugin(host, config, options = {}) {
     pilot.challenge = undefined;
     pilot.challengeDeadline = undefined;
     pilot.challengeTimer = undefined;
+  }
+  async function observeIndependentStartupFailure(projectId, facade) {
+    const service = managedServiceFacades.get(facade);
+    const selected = independentStartupSource(rawStore.snapshot(), projectId);
+    if (!service || !selected) return;
+    try {
+      assertManagedCurrent(service);
+      const { successor } = await inspectOwnerPilotProject({
+        runtime: actualRuntime,
+        store: storeFacade,
+        service: facade,
+        selection: { projectId },
+      });
+      assertManagedCurrent(service);
+      const fault = successor?.startupFailure;
+      const current = independentStartupSource(rawStore.snapshot(), projectId);
+      if (
+        !fault ||
+        !current ||
+        fault.phase !== "login_start" ||
+        successor.operationId !== current.trial.operationId ||
+        fault.dispatchId !== current.source.dispatchId ||
+        fault.sourceKey !== current.source.sourceKey ||
+        fault.enrollmentId !== current.route.enrollmentId
+      )
+        return;
+      const { trial, route, source } = current;
+      if (
+        !isDeepStrictEqual(fault.target, {
+          version: 1,
+          projectId,
+          channelId: route.scope.channelId,
+          agentId: "owner",
+          conversationId: fault.target?.conversationId,
+          ownerId: trial.ownerId,
+          endpointId: trial.appId,
+          actorId: trial.ownerId,
+          sourceKey: source.sourceKey,
+          authorizationVersion: 1,
+          approvalId: independentApproval,
+          approvalRevision: route.approvalRevision,
+          appId: trial.appId,
+          brand: "feishu",
+          externalChatId: trial.chatId,
+          chatType: "p2p",
+          targetId: "owner",
+          bindingRevision: trial.bindingRevision,
+        })
+      )
+        return;
+      return { trial, dispatchId: fault.dispatchId, phase: fault.phase };
+    } catch {
+      // The original service may be unavailable or replaced while reading.
+    }
   }
   function fenceManagedPilot(pilot) {
     if (!pilot || pilot.fenced) return;
@@ -3636,9 +3713,66 @@ export function createAtomicPlugin(host, config, options = {}) {
       );
       return done.promise;
     },
+    queueOwnerPilotStartupNotice(facade) {
+      return run(async () => {
+        const state = rawStore.snapshot();
+        const projectId = state.ownerIndependentTrial?.projectId;
+        const selected = independentStartupSource(state, projectId);
+        if (!selected) return;
+        const id = ownerPilotStartupNoticeId(selected.source.dispatchId);
+        if (state.messages.some((m) => m.id === id)) return;
+        const failure = await observeIndependentStartupFailure(
+          projectId,
+          facade,
+        );
+        if (!failure) return;
+        const service = managedServiceFacades.get(facade);
+        await storeTransaction(
+          (draft) => {
+            const current = independentStartupSource(draft, projectId);
+            if (
+              !current ||
+              !isDeepStrictEqual(current.trial, failure.trial) ||
+              current.source.dispatchId !== failure.dispatchId ||
+              draft.messages.some((m) => m.id === id)
+            )
+              return;
+            draft.messages.push({
+              id,
+              projectId,
+              ownerId: current.trial.ownerId,
+              chatId: current.trial.chatId,
+              ownerChat: true,
+              ownerPilotDispatchId: failure.dispatchId,
+              direction: "outbound",
+              kind: ownerPilotStartupNoticeKind,
+              purpose: "reply",
+              urgency: "normal",
+              status: "queued",
+              text: ownerPilotStartupFailureText,
+              createdAt: Date.now(),
+            });
+          },
+          () => assertManagedCurrent(service),
+        );
+      });
+    },
     async ownerInputControl(input, end) {
       if (!pilotShape(input, ["projectId"])) throw managedCompositionError();
       const a = managedAssembly, pilot = a?.pilot;
+      if (!end && !pilot?.ending && (!pilot?.active ||
+          (pilot.independentThread && !pilot.marker && !pilot.sent))) {
+        const failure = await observeIndependentStartupFailure(input.projectId, actualRuntime.contextJournal?.service);
+        if (pilot?.ending) return pilot.ending;
+        if (failure) {
+          const canEnd = pilot?.active && pilot.successor?.operationId === failure.trial.operationId;
+          if (canEnd) clearOwnerChallenge(pilot);
+          return {
+            state: "startup_failed", round: 1, phase: failure.phase,
+            ordinaryReplyTarget: "original-owner", ...(canEnd && { canEnd: true }),
+          };
+        }
+      }
       if (!pilot?.ownerInputs || pilot.binding.scope.projectId !== input.projectId)
         return { state: !end && observingOwner?.projectId === input.projectId ? "starting" : "inactive" };
       if (pilot.ending) return pilot.ending;

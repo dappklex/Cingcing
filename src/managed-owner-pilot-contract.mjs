@@ -47,6 +47,77 @@ export const independentDecision = Object.freeze({
   optionIds: Object.freeze(["approve_independent_two_turns", "offline_only"]),
 });
 export const independentApproval = "owner-pilot-" + independentDecision.id;
+export const ownerPilotStartupNoticeKind = "owner-pilot-startup-notice";
+export const ownerPilotStartupFailureText =
+  "独立试运行的登录启动请求失败，没有可用的设备码。本轮输入已记录，尚未提交给模型，无需重发。";
+
+// Core's first source binds an independent failure to the original private DM.
+export function independentStartupSource(state, projectId) {
+  const trial = state.ownerIndependentTrial;
+  if (
+    !trial ||
+    trial.projectId !== projectId ||
+    trial.approvalId !== independentApproval
+  )
+    return;
+  const project = state.projects.find((p) => p.id === projectId);
+  const route = state.managedRuntimeRoutes?.activations.find(
+    (r) =>
+      r.activationId === trial.operationId &&
+      r.approvalId === independentApproval,
+  );
+  const source = route?.sources[0];
+  if (
+    project?.status !== "active" ||
+    project.ownerId !== trial.ownerId ||
+    project.appId !== trial.appId ||
+    (project.brand ?? "feishu") !== "feishu" ||
+    (project.bindingRevision ?? 0) !== trial.bindingRevision ||
+    (project.ownerChatId !== undefined &&
+      project.ownerChatId !== trial.chatId) ||
+    project.allowedChatIds.includes(trial.chatId) ||
+    !route?.enrollmentId ||
+    route.scope.projectId !== projectId ||
+    route.scope.channelId !== ownerChannel(independentApproval) ||
+    route.scope.agentId !== "owner" ||
+    route.actorId !== trial.ownerId ||
+    route.targetId !== "owner" ||
+    route.endpoint.appId !== trial.appId ||
+    route.endpoint.endpointId !== trial.appId ||
+    route.bindingRevision !== trial.bindingRevision ||
+    route.sourceAudience.chatType !== "p2p" ||
+    route.sourceAudience.externalChatId !== trial.chatId ||
+    source?.route !== "managed" ||
+    source.state !== "admitted" ||
+    !source.dispatchId ||
+    source.sourceKey !== trial.sourceKey ||
+    source.eventId !== trial.eventId ||
+    source.inputDigest !== trial.inputDigest
+  )
+    return;
+  return { trial, route, source };
+}
+
+export const ownerPilotStartupNoticeId = (dispatchId) =>
+  "owner-startup-" + successorDigest(dispatchId).slice(0, 32);
+
+export function ownerPilotStartupNoticeCurrent(state, message) {
+  const context = independentStartupSource(state, message.projectId);
+  return (
+    !!context &&
+    message.kind === ownerPilotStartupNoticeKind &&
+    message.direction === "outbound" &&
+    message.purpose === "reply" &&
+    message.urgency === "normal" &&
+    message.text === ownerPilotStartupFailureText &&
+    message.ownerChat === true &&
+    message.chatId === context.trial.chatId &&
+    message.ownerId === context.trial.ownerId &&
+    message.ownerPilotDispatchId === context.source.dispatchId &&
+    message.id === ownerPilotStartupNoticeId(context.source.dispatchId)
+  );
+}
+
 export const ownerDepth = id => id === independentApproval ? 4 : ownerApprovals.indexOf(id);
 export const ownerFollowup = id => ownerDepth(id) > 0;
 export const ownerChannel = (approval) => "owner-pilot:" + approval;

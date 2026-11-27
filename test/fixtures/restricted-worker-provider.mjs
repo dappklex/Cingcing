@@ -6,7 +6,7 @@ import { syncBuiltinESMExports } from "node:module";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
-import { appendFileSync, existsSync, watch, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, watch, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../../src/codex-restricted-app-server-profile.mjs";
@@ -122,6 +122,8 @@ if (process.argv[1] !== self) {
         process.argv[3],
         JSON.stringify({ method, home: process.env.HOME }) + "\n",
       );
+      if (process.argv[4] === "login-start-gate" && method === "account/login/start")
+        writeFileSync(process.argv[3] + ".login-started", "");
       if (
         process.argv[4] === method ||
         (process.argv[4] === "past-five" && method === "account/read")
@@ -153,6 +155,22 @@ if (process.argv[1] !== self) {
   let inventories = 0;
   fake.stdout.on("data", (line) => {
     const frame = JSON.parse(line);
+    if (process.argv[4] === "login-start-gate" && frame.result?.userCode) {
+      const marker = process.argv[3] + ".login-outcome";
+      let finished = false;
+      const release = () => {
+        if (finished || !existsSync(marker)) return;
+        finished = true;
+        watcher.close();
+        if (readFileSync(marker, "utf8") === "fail") process.exit(0);
+        process.stdout.write(JSON.stringify({
+          id: frame.id, error: { code: -32603, message: "synthetic RPC refusal" },
+        }) + "\n" + JSON.stringify(frame) + "\n");
+      };
+      const watcher = watch(dirname(marker), release);
+      release();
+      return;
+    }
     if (frame.result?.data?.[0]?.tools) {
       inventories++;
       if (process.argv[4] === "pre-inventory-rejected" && inventories === 1) {

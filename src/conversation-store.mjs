@@ -1,4 +1,4 @@
-import { inspectPredecessor } from "./owner-pilot-successor-ledger.mjs";
+import { inspectIndependentStartupFailure, inspectPredecessor } from "./owner-pilot-successor-ledger.mjs";
 import {
   ManagedOutboundStore,
   migrateManagedOutbound,
@@ -202,9 +202,14 @@ export class ConversationStore {
       if (link.predecessor !== prior.dispatchId || link.evidence !== prior.predecessor) return {status:"unknown"};
       const next = this.#observedEnrollment(link.approval, {projectId,channelId:ownerChannel(link.approval),agentId:"owner"});
       if (next.status !== "observed") return next;
+      const startupFailure = link.approval === independentApproval &&
+        next.loginIntents === 1 && next.submissions === 0
+        ? inspectIndependentStartupFailure(this.#db, link.successor)
+        : undefined;
       return {
         ...next, operationId,
         ...(link.approval === independentApproval && {independentTrial: true}),
+        ...(startupFailure && {startupFailure}),
         loginIntents:link.approval === independentApproval ? next.loginIntents : next.loginIntents + prior.history.length - 1,
         ...(prior.previousOperation && {previousOperationId:prior.previousOperation,
           originalDispatchId:prior.originalDispatchId,originalSourceKey:prior.originalSourceKey}),

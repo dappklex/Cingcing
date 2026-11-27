@@ -681,12 +681,13 @@ async function detail(id) {
       const input = await request("owner-pilot-input", { projectId: id });
       prefix.textContent = input.prefix ?? "";
       copy.hidden = !input.prefix || !navigator.clipboard?.writeText;
-      stop.hidden = !["ready", "login", "owner_unavailable", "awaiting_receipt", "delivered"].includes(input.state);
+      stop.hidden = !input.canEnd && !["ready", "login", "owner_unavailable", "awaiting_receipt", "delivered"].includes(input.state);
       result.textContent = input.state === "ready"
         ? `请将下方前缀粘贴到项目私聊，换行写入第 ${input.round} 轮正文。`
         : input.state === "starting" ? "负责人启动核验仍在进行，请稍后查看本轮输入。"
         : input.state === "owner_unavailable" ? "原负责人终端未连接或不可写，可结束试运行。"
         : input.state === "login" ? ""
+        : input.state === "startup_failed" ? "独立试运行的登录启动请求失败，没有可用的设备码。本轮输入已记录，尚未提交给模型，无需重发。"
         : input.state === "awaiting_receipt" ? "正在等待本轮飞书回执，可核对试运行账本。"
         : input.state === "delivered" ? "两轮飞书回执均已确认。"
         : "当前没有可选入输入的试运行会话。";

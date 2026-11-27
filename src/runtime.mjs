@@ -8,6 +8,8 @@ import {
   ownerApproval,
   ownerPilotCommand,
   ownerPilotClaimsSource,
+  ownerPilotStartupNoticeKind,
+  ownerPilotStartupNoticeCurrent,
 } from "./managed-owner-pilot-contract.mjs";
 import {
   componentHealth,
@@ -4748,6 +4750,7 @@ export class Runtime {
         continue;
       }
       const reportNotice = message.kind === "report-fault-notice";
+      const startupNotice = message.kind === ownerPilotStartupNoticeKind;
       if (
         reportNotice &&
         !this.#reportFaultNoticeAuthorized(this.store.snapshot(), message)
@@ -4791,6 +4794,14 @@ export class Runtime {
           if (item?.status === "queued") item.status = "cancelled";
           return false;
         }
+        if (
+          startupNotice &&
+          (item?.status !== "queued" ||
+            !ownerPilotStartupNoticeCurrent(s, item))
+        ) {
+          if (item?.status === "queued") item.status = "cancelled";
+          return false;
+        }
         Object.assign(item, {
           status: "sending",
           attemptedAt: attemptedAt ?? this.clock(),
@@ -4820,6 +4831,13 @@ export class Runtime {
       }
       let result, reusedLink, diagnostic, sentDiagnostic;
       try {
+        if (startupNotice && !ownerPilotStartupNoticeCurrent(this.store.snapshot(), message)) {
+          await this.change((s) => {
+            const item = s.messages.find((m) => m.id === message.id);
+            if (item?.status === "sending") item.status = "cancelled";
+          });
+          continue;
+        }
         if (
           message.inboundMediaId &&
           !mediaNoticeAuthorized(this.store.snapshot(), message)
@@ -5040,6 +5058,7 @@ export class Runtime {
               row.kind === message.kind &&
               row.ownerId === message.ownerId &&
               row.chatId === message.chatId &&
+              (!startupNotice || ownerPilotStartupNoticeCurrent(current, row)) &&
               (message.kind !== "onboarding-invitation" ||
                 (Number.isFinite(invitationNow) &&
                   isDeepStrictEqual(
