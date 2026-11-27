@@ -6,21 +6,22 @@
 //
 // A/B contract for the implementer's revision:
 // - "REVIEW-FACT" tests pin down what the reviewed commits actually do. The
-//   defect ones (S1, S1b, S2, S3, S4, bad selection, B1) PASS on 855a67a,
+//   defect ones (S1, S1b, S2, S3, S4, S7, bad selection, B1) PASS on 855a67a,
 //   which means the defect is reproduced; each names the production
 //   expectation that the revision must satisfy, and once it does, the
 //   matching FACT assertions are expected to fail and should be replaced by
 //   the "desired" test. The verified ones (owner/chat binding, cross-project,
-//   lost receipt, S5, S6) record correct or benign behavior and must keep
-//   passing.
+//   lost receipt, S5, S6, S7 control) record correct or benign behavior and
+//   must keep passing.
 // - "REVIEW ... desired" tests (todo) state that expectation: they fail on
 //   855a67a without failing the run, and must pass once the todo flag is
 //   removed. S4: after re-enabling, new sources are served or handed to the
 //   ordinary path. S3: a group/other-writable or foreign-owned selection is
 //   refused. S1/S2: a stopped or crashed writer is released only after its
 //   exit is confirmed, old claims and unknown turns stay, new sources are
-//   served. Bad selection: only the affected project's private chat falls
-//   back; other projects keep serving. B1: the atomic composition composes a
+//   served. S7: a replaced sender does not strand a reply or drop sources.
+//   Bad selection: only the affected project's private chat is affected;
+//   other projects keep serving. B1: the atomic composition composes a
 //   reviewed selection.
 // - S5: an SDK-internal reconnect during a turn (same connection object and
 //   generation, the only disconnect the route can see in its non-atomic home)
@@ -28,7 +29,11 @@
 //   the stop with a confirmed exit receipt; the queued source is blocked on
 //   855a67a and ignored unclaimed on 0db4312 (node 3); nothing new is
 //   claimed while paused; re-enabling without a reload leaves the route
-//   retired and the ordinary path serves, with a reload S4 applies.
+//   retired and the ordinary path serves, with a reload S4 applies. S7: a
+//   runtime connection replacement (sender generation change) with a turn in
+//   flight strands the completed reply, drops the queued source and the next
+//   source, and the following one starts a new session; idle, it costs
+//   nothing (control).
 // - Run: node --test test/claude-routing-review.test.mjs (source) and
 //   CINGCING_CLAUDE_TEST_ENTRY=dist/cingcing/main.mjs node --test ... (package).
 import test from "node:test";
@@ -862,17 +867,21 @@ test(
 );
 
 test(
-  "REVIEW desired: a wrong binding only keeps that project's private chat on the ordinary path; the plugin and the other projects keep serving",
+  "REVIEW desired: a wrong binding only affects that project's private chat (ordinary path or an explicitly closed route); the plugin and the other projects keep serving",
   { timeout: 180000, skip: needsClaude, todo: "855a67a: startManagedClaudeRouting rejects the whole selection and composePlugin releases the worker, so every project loses service until the file is fixed" },
   async (t) => {
-    // q's binding names the wrong owner; p's is correct.
+    // q's binding names the wrong owner; p's is correct. p is served by the
+    // route; q's private chat is either handed to the ordinary path or its
+    // route is closed for the activation (ignored, with a suspended status the
+    // host can read); q's other chats and the worker keep serving.
     const h = await harness(t, {
       projects: [{ ...binding }, { projectId: "q", ownerId: "ou_imposter", appId: "cli_other" }],
     });
     const id = messageIds();
     assert.equal((await h.receive(id(1), "Remember WORD-ok. Reply OK.")).delivery, "sent");
-    await h.receive(id(2), "ordinary request on q", { app: "cli_other", actor: "ou_other", chat: "oc_other" });
-    assert.deepEqual(h.privateInputs.map((i) => i.terminal), ["other-terminal"]);
+    const q = await h.receive(id(2), "ordinary request on q", { app: "cli_other", actor: "ou_other", chat: "oc_other" });
+    assert.ok(h.privateInputs.length === 1 || q.status === "ignored", JSON.stringify(q));
+    if (h.privateInputs.length === 1) assert.deepEqual(h.privateInputs.map((i) => i.terminal), ["other-terminal"]);
     assert.deepEqual((await h.ledger()).claims.map((r) => [r.project, r.messageId]), [["p", id(1)]]);
     assert.equal(h.instance.store.snapshot().worker.status, "ready");
   },
@@ -1058,6 +1067,146 @@ test(
   },
 );
 
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// The sender generation changes when the runtime replaces a connection
+// (production: recheckTransport -> connectNow after a heartbeat loss). The
+// route's transport check is bound to the replaced connection.
+test(
+  "REVIEW-FACT S7: a connection replacement with a turn in flight strands the completed reply (ignored, outbox pending), drops the queued source and a new source arriving while the launch stops, and the next source starts a new session; a reload does not drain the stranded reply",
+  { timeout: 180000, skip: needsClaude },
+  async (t) => {
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const model = await localModel(async (body) => {
+      await gate;
+      return reply(body);
+    });
+    const h = await harness(t, { model, cleanup: () => model.close() });
+    const id = messageIds();
+    const transport = () =>
+      h.instance.store.snapshot().projects.find((p) => p.id === "p").componentHealth.transport;
+    const first = h.receive(id(1), "Remember WORD-s7. Reply OK.");
+    await waitUntil(() => model.requests.length === 1, "first turn at the model");
+    const second = h.receive(id(2), "queued behind the first turn");
+    // 855a67a admits the queued source right away; 0db4312 keeps it in the
+    // binding's chain until the first turn's terminal state (no ledger row).
+    await pause(300);
+    await h.instance.runtime.connectNow("p");
+    await waitUntil(() => transport().state === "connected" && transport().generation === 2, "the replacement connection", 10000);
+    // The model answers right after the replacement.
+    release();
+    // The turn completes but its reply is stranded: the route answers
+    // ignored, the outbox row and its delivery stay pending, nothing is sent.
+    assert.deepEqual({ status: (await first).status }, { status: "ignored" });
+    // The queued source is dropped without a reply: blocked on 855a67a
+    // (claimed), ignored unclaimed on 0db4312 (node 3).
+    const b = await second;
+    const queuedClaimed = b.status === "received";
+    if (queuedClaimed) {
+      assert.equal(b.state, "blocked");
+      assert.equal(b.code, "authorization_revoked");
+    } else assert.equal(b.status, "ignored");
+    assert.equal(h.outbound.length, 0);
+    assert.equal(h.privateInputs.length, 0);
+    const ledger = await h.ledger();
+    console.log("S7 ledger after the replacement:", JSON.stringify(ledger));
+    assert.deepEqual(ledger.turns.map((r) => [r.seq, r.status]), [[1, "completed"]]);
+    assert.deepEqual(ledger.receipts.map((r) => r.state), ["pending"]);
+    assert.deepEqual(ledger.outbox, ["pending"]);
+    assert.deepEqual(ledger.claims.map((r) => r.messageId), queuedClaimed ? [id(1), id(2)] : [id(1)]);
+    // Redeliveries are duplicates: by the durable claim on 855a67a, and for
+    // the unclaimed queued source on 0db4312 by the stale in-memory job.
+    assert.equal((await h.receive(id(1), "Remember WORD-s7. Reply OK.", { eventId: "evt_r1" })).status, "duplicate");
+    assert.equal((await h.receive(id(2), "queued behind the first turn", { eventId: "evt_r2" })).status, "duplicate");
+    // A new source on the new connection arrives while the launch stops.
+    const c = await h.receive(id(3), "Return the remembered word.");
+    assert.equal(c.state, "blocked");
+    assert.equal(c.code, "session_conflict");
+    assert.equal(h.outbound.length, 0);
+    // The next one is served on a new session: the first turn's memory is gone.
+    const d = await h.receive(id(4), "Return the remembered word.");
+    assert.equal(d.delivery, "sent");
+    assert.deepEqual(h.outboundText(), ["recalled WORD-none"]);
+    assert.equal(h.privateInputs.length, 0);
+    const after = await h.ledger();
+    assert.deepEqual(after.sessions.map((r) => r.state), ["released", "active"]);
+    assert.deepEqual(after.claims.map((r) => r.messageId), [...(queuedClaimed ? [id(1), id(2)] : [id(1)]), id(3), id(4)]);
+    // A reload settles the launch but never drains the stranded reply.
+    await h.reopen();
+    await pause(1000);
+    assert.deepEqual(h.outboundText(), ["recalled WORD-none"]);
+    const reopened = await h.ledger();
+    assert.deepEqual(reopened.outbox, ["pending", "pending"]);
+    assert.deepEqual(reopened.receipts.map((r) => r.state), ["pending", "sent"]);
+    assert.deepEqual(reopened.launches.map((r) => r.state), ["stopped", "stopped"]);
+  },
+);
+
+test(
+  "REVIEW-FACT S7 (control): a connection replacement while the route is idle costs nothing: the next source is served on the same session",
+  { timeout: 180000, skip: needsClaude },
+  async (t) => {
+    const h = await harness(t);
+    const id = messageIds();
+    assert.equal((await h.receive(id(1), "Remember WORD-s7c. Reply OK.")).delivery, "sent");
+    const transport = () =>
+      h.instance.store.snapshot().projects.find((p) => p.id === "p").componentHealth.transport;
+    await h.instance.runtime.connectNow("p");
+    await waitUntil(() => transport().state === "connected" && transport().generation === 2, "the replacement connection", 10000);
+    const second = await h.receive(id(2), "Return the remembered word.");
+    assert.equal(second.delivery, "sent");
+    assert.deepEqual(h.outboundText(), ["stored WORD-s7c", "recalled WORD-s7c"]);
+    assert.equal((await h.ledger()).sessions.length, 1);
+    assert.equal(h.privateInputs.length, 0);
+  },
+);
+
+test(
+  "REVIEW S7 desired: after a connection replacement the in-flight reply is delivered on the new connection (or recorded uncertain), the queued source is served or left unclaimed, the next source keeps the session, and no reply is stranded",
+  { timeout: 180000, skip: needsClaude, todo: "855a67a/0db4312: the route's transport check is bound to the replaced connection, so the completed reply is stranded pending, the queued source and the next source are dropped and the following one starts a new session" },
+  async (t) => {
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const model = await localModel(async (body) => {
+      await gate;
+      return reply(body);
+    });
+    const h = await harness(t, { model, cleanup: () => model.close() });
+    const id = messageIds();
+    const transport = () =>
+      h.instance.store.snapshot().projects.find((p) => p.id === "p").componentHealth.transport;
+    const first = h.receive(id(1), "Remember WORD-s7. Reply OK.");
+    await waitUntil(() => model.requests.length === 1, "first turn at the model");
+    const second = h.receive(id(2), "queued behind the first turn");
+    await h.instance.runtime.connectNow("p");
+    await waitUntil(() => transport().state === "connected" && transport().generation === 2, "the replacement connection", 10000);
+    release();
+    const a = await first;
+    assert.ok(a.delivery === "sent" || a.delivery === "uncertain", JSON.stringify(a));
+    const b = await second;
+    assert.ok(b.delivery === "sent" || b.status === "ignored", JSON.stringify(b));
+    assert.equal(h.privateInputs.length, 0);
+    // An unclaimed dropped source is not refused as a duplicate.
+    if (b.status === "ignored") {
+      const claimed = (await h.ledger()).claims.map((r) => r.messageId);
+      assert.equal(claimed.includes(id(2)), false);
+    }
+    const c = await h.receive(id(3), "Return the remembered word.");
+    assert.equal(c.delivery, "sent");
+    // Same session: the first turn's memory survives.
+    assert.deepEqual(h.outboundText().slice(-1), ["recalled WORD-s7"]);
+    const ledger = await h.ledger();
+    assert.equal(ledger.sessions.length, 1);
+    // No completed turn is left with an unsent reply.
+    assert.deepEqual(ledger.receipts.map((r) => r.state), ledger.turns.map(() => "sent"));
+  },
+);
+
 // Packaging facts: the production composition never composes the route.
 test("REVIEW-FACT B1: the atomic production composition has no Claude routing channel", async () => {
   const main = await readFile(new URL("../src/main.mjs", import.meta.url), "utf8");
@@ -1075,4 +1224,16 @@ test("REVIEW-FACT B1: the atomic production composition has no Claude routing ch
   assert.doesNotMatch(pair, /claude/i);
 });
 
-test("REVIEW B1 desired: the atomic composition composes a reviewed Claude selection through a site-config channel", { todo: "B1 node-5 blocker: production runs createAtomicPlugin; 855a67a only wires activatePlugin" }, async () => {});
+test("REVIEW B1 desired: the atomic composition composes a reviewed Claude selection through a site-config channel", { todo: "B1 node-5 blocker: production runs createAtomicPlugin; 855a67a only wires activatePlugin" }, async () => {
+  const main = await readFile(new URL("../src/main.mjs", import.meta.url), "utf8");
+  const entry = await readFile(new URL("../scripts/release/owner-pilot-entry.mjs", import.meta.url), "utf8");
+  const pair = await readFile(new URL("../scripts/release/bundle-owner-pair.mjs", import.meta.url), "utf8");
+  // createAtomicPlugin admits a managedClaudeRouting proposal and the atomic
+  // branch of composePlugin composes it with the same validation.
+  assert.match(main, /"managedGroupRouting", "managedClaudeRouting"\]/);
+  assert.match(main, /atomic\.managedClaudeRouting[\s\S]{0,600}startManagedClaudeRouting\(/);
+  // The production entry forwards the site's proposal, and the release bundle
+  // ships the route module the bundled main imports next to itself.
+  assert.match(entry, /managedClaudeRouting/);
+  assert.match(pair, /managed-claude-routing/);
+});

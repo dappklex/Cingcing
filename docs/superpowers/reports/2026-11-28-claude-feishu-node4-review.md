@@ -2,7 +2,7 @@
 
 ## 范围与方法
 
-审查 `e48c249..855a67a`（`56e94e6` 接入托管私聊路由，`855a67a` 经产品入口证明）。所有用例走真实 `activatePlugin` 入口（源码与 `CINGCING_CLAUDE_TEST_ENTRY=dist/cingcing/main.mjs` 打包入口各跑一遍），使用本机 Claude Code 2.1.81、回环模型夹具与飞书 SDK 替身，不触真实模型、飞书或生产写入。反例套件 `test/claude-routing-review.test.mjs` 与夹具 `test/fixtures/claude-crash-worker.mjs` 已提交为 `0b6ee44`，`11b8663`/`57e720a` 补上断线（S5）与带 in-flight 轮次停用（S6）两条已验证行为。共 18 个用例约 36–44 秒：12 个 `REVIEW-FACT` 通过，其中 7 个（S1、S1b、S2、S3、S4、错误选择、B1）通过即缺陷已复现，5 个（owner/会话绑定与跨项目、回执丢失、S5、S6 及其对照）记录正确或良性行为、修复后必须继续通过；6 个 todo 的 `desired` 用例写明上线期望，去掉 todo 标志后必须通过。
+审查 `e48c249..855a67a`（`56e94e6` 接入托管私聊路由，`855a67a` 经产品入口证明）。所有用例走真实 `activatePlugin` 入口（源码与 `CINGCING_CLAUDE_TEST_ENTRY=dist/cingcing/main.mjs` 打包入口各跑一遍），使用本机 Claude Code 2.1.81、回环模型夹具与飞书 SDK 替身，不触真实模型、飞书或生产写入。反例套件 `test/claude-routing-review.test.mjs` 与夹具 `test/fixtures/claude-crash-worker.mjs` 已提交为 `0b6ee44`，`11b8663`/`57e720a` 补上断线（S5）与带 in-flight 轮次停用（S6）两条已验证行为，S7 一并加入发送器换代反例。共 21 个用例：14 个 `REVIEW-FACT` 通过，其中 8 个（S1、S1b、S2、S3、S4、S7、错误选择、B1）通过即缺陷已复现，6 个（owner/会话绑定与跨项目、回执丢失、S5、S6 及其对照、S7 对照）记录正确或良性行为、修复后必须继续通过；7 个 todo 的 `desired` 用例写明上线期望，去掉 todo 标志后必须通过。
 
 复跑：`node --test --test-force-exit test/claude-routing-review.test.mjs`。基线：既有回归 703/703，入口用例 3/3（源码与打包），`claude-managed` 9/9，打包通过。
 
@@ -20,6 +20,8 @@ S1/S1b：`--version` 与 open 尚在挂起时停用项目，owner 文本得到 `
 
 S2：worker 带 in-flight 轮次被 SIGKILL，测试确认 CLI 写者已退出后同目录重启：launch 仍 `active`，turn 仍 `submitting`，进程行无退出回执，预留保留。重送正确判为 `duplicate`；新消息 `workspace_busy`，无 owner 反馈，worker 全程 `ready`，没有任何启动或准入时的对账。附带现象：被孤儿化的 CLI 的 HOME 目录 `cingcing-claude-owned-*` 无人清理。
 
+S7（发送器换代）：首轮挂在模型上、第二条已排队时，Runtime 换掉连接（`connectNow`，现网 atomic 组合里就是心跳断线后 `recheckTransport` 的自动修复；generation 1→2）。首轮在模型侧正常完成，但回复发送前的 transport check 绑定在被换掉的旧连接上，`deliver()` 抛 `authorization_revoked`：`receive()` 答 `ignored`，outbox 行与 delivery 回执停在 `pending`，重载也不补发。排队的第二条被 `blocked/authorization_revoked`；停止 launch 期间到达的第一条新消息被 `blocked/session_conflict`；再下一条才被服务，但已是新会话（首轮记住的内容丢失，回复 `recalled WORD-none`）。三条 owner 消息静默丢失、无反馈、不走普通路径，重送均判 `duplicate`。对照：路由空闲时换连接没有任何代价（同一会话继续）。S5 已证明 SDK 内部重连不触发此路径，只有 Runtime 层换代才会。
+
 错误选择：一个 binding 不匹配、重复项目或 profile 多字段都让整次激活失败，p 与无关项目 q 均为 0 连接，worker 锁已释放；修正文件后可干净恢复，被拒绝的选择不会打开账本。
 
 已验证正确：非 owner、群聊与跨项目私聊不被 claim；owner 文本绑定到 owner 的会话与应用；发送已提交但回执丢失记为 `uncertain`，重送不再发送。
@@ -30,11 +32,12 @@ S6（带 in-flight 轮次停用）：首轮挂在模型上、第二条已排队�
 
 ## 节点 3 增量（`0db4312`）独立复核
 
-方法：`git archive 0db4312` 导出到临时目录并复制本套件，不碰实现者工作区。实现者入口用例 6/6；本套件 18 个用例同样 12 pass / 6 todo / fail 0：S4、S3、S1/S1b、S2、错误选择与 B1 全部原样存在，节点 3 没有改变任何已复现缺陷。
+方法：`git archive 0db4312` 导出到临时目录并复制本套件，不碰实现者工作区。实现者入口用例 6/6；本套件 21 个用例同样 14 pass / 7 todo / fail 0：S4、S3、S1/S1b、S2、S7、错误选择与 B1 全部原样存在，节点 3 没有改变任何已复现缺陷。
 
 - `route()` 先查重（进程内 `jobs` 或持久 claim），再把 `turn()` 串到 `binding.chain` 上；持久 `claimClaudeSource` 移到 `turn()` 开头。排队窗口只靠进程内 `jobs`：重启后尚未开跑的排队来源没有 claim，飞书重送会被当作新来源处理（不同于 855a67a 的幻影 claim，但同一条消息在重载前后身份不同）。
-- `turn()` 的三处早退（`closed/retired/!authorized`、`check()` 抛错、重复）都在删除 job 的 `try/finally` 之前，会留下陈旧 `jobs` 条目：同一激活内该来源的重送被判 `duplicate`，而账本里没有 claim。停用场景因 binding 已 retired 而无害（`route()` 在查重前即答 `ignored`）；节点 5 接入 atomic 组合后连接换代会让 `check()` 在存活 binding 上抛错，此路径变为可达，须在节点 5 复核。
+- `turn()` 的三处早退（`closed/retired/!authorized`、`check()` 抛错、重复）都在删除 job 的 `try/finally` 之前，会留下陈旧 `jobs` 条目：同一激活内该来源的重送被判 `duplicate`，而账本里没有 claim。停用场景因 binding 已 retired 而无害（`route()` 在查重前即答 `ignored`）。S7 用发送器换代在存活 binding 上触发了这条路径：排队的第二条被 `ignored`、未 claim，但其在换线后的重送被判 `duplicate`，原来源、临时 jobs 与回执三者不一致；目前非原子入口也能经 `connectNow` 到达，不必等节点 5。
 - S6 差异：停用时排队中的第二条来源被 `ignored` 且不留 claim；不重载重新启用后它的重送会由普通路径服务。
+- S7 差异：换线时排队的第二条同样 `ignored` 且不留 claim，但重送被判 `duplicate`（陈旧 `jobs`）；首轮回复搁浅、停止窗口内的下一条 `session_conflict`、再下一条新会话，与 855a67a 相同。
 - “首轮结果未知不再派发第二轮”按入口用例通过：第二条来源已被 claim，既不派发也不走普通路径，owner 无反馈。与计划的门控措辞一致，但仍是静默丢弃，修复时应随 S4 一并给出 owner 反馈。
 - 启动与准入时仍无账本对账（S2），enrollment 撤销仍单向（S4）。
 
@@ -48,4 +51,4 @@ S6（带 in-flight 轮次停用）：首轮挂在模型上、第二条已排队�
 
 ## 修订验收
 
-修复提交后用同一组 A/B 复验：新代新输入得到回执；旧代旧输入仍判 `duplicate`；错误配置下未选项目正常回复；异常退出仅在确认原写者退出后释放，旧 claim 与未知 turn 保留；S5/S6 的已验证行为不回退。节点 3 增量已复核（见上），其后的修复提交再按同一套件跑源码与打包入口。
+修复提交后用同一组 A/B 复验：新代新输入得到回执；旧代旧输入仍判 `duplicate`；错误配置下未选项目正常回复；异常退出仅在确认原写者退出后释放，旧 claim 与未知 turn 保留；发送器换代后回复不搁浅、同会话继续；S5/S6 的已验证行为不回退。节点 3 增量已复核（见上），其后的修复提交再按同一套件跑源码与打包入口。
