@@ -332,7 +332,7 @@ function validateManagedRuntimeRoutes(state, before) {
     }
     const operation = ownerOperations(state)[ownerDepth(r.approvalId)-1];
     if (ownerFollowup(r.approvalId) && (!state.ownerPilotLedger ||
-        r.activationId!==operation?.operationId ||
+        operation?.approvalId !== r.approvalId || r.activationId!==operation.operationId ||
         (r.sources.length>0 && (r.sources[0].sourceKey!==operation.sourceKey ||
           r.sources[0].eventId!==operation.eventId || r.sources[0].inputDigest!==operation.inputDigest)) ||
         !metadata.activations.slice(0,i).some(previous =>

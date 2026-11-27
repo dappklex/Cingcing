@@ -435,7 +435,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
       !current[0].needsReconsent,
     "Original plugin is not current",
   );
-  for (const revision of [base, "71cc46a", "1339f80"])
+  for (const revision of [base, "71cc46a", "1339f80", ...(atomicRelease === "r9" ? ["f228e94ed05c97b656441e2680b315319b0d86b2"] : [])])
     execFileSync("git", ["merge-base", "--is-ancestor", revision, "HEAD"], {
       cwd: root,
     });
@@ -890,6 +890,8 @@ if (action === "reconcile") {
     post.ownerPilotLedger,
     "Owner approval anchor changed",
   );
+  if (post.ownerIndependentTrial) assert.deepEqual(current.ownerIndependentTrial,post.ownerIndependentTrial,
+    "Independent trial card or source association changed");
   if (post.ownerPilotRenewals) assert.deepEqual(current.ownerPilotRenewals,post.ownerPilotRenewals,
     "Owner trial history changed");
   if (post.ownerPilotRenewal) assert.deepEqual(current.ownerPilotRenewal,post.ownerPilotRenewal,

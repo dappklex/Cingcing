@@ -1,6 +1,6 @@
 import { assertSharedSuccessorBudget } from "./helpers/assert-owner-successor-budget.mjs";
 import { assertAtomicPilotStopped } from "../scripts/release/owner-pilot-predecessor.mjs";
-import { ownerApprovals } from "../src/managed-owner-pilot-contract.mjs";
+import { independentApproval, ownerApprovals } from "../src/managed-owner-pilot-contract.mjs";
 import { inspectPredecessor, inspectZeroSubmission } from "../src/owner-pilot-successor-ledger.mjs";
 import { restrictedFixtureThreadId } from "./helpers/restricted-auth-stdio.mjs";
 import test from "node:test";
@@ -1785,10 +1785,36 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
           await f.handlers.get("end-owner-pilot-input")(selection);
           await f.closeCurrent();
           await fsPromises.unlink(f.restrictedTrace+".verified");
+          // The original R9 binary predates accepted_transport_lost. Reproduce
+          // its persisted diagnostic only in the stopped temporary fixture.
+          const fixtureDb = new DatabaseSync(path);
+          try {
+            const r9Dispatch=dispatch()[3];
+            assert.ok(["provider_unavailable","accepted_transport_lost"].includes(r9Dispatch.code));
+            fixtureDb.prepare("UPDATE managed_dispatches SET code='provider_unavailable' WHERE id=?").run(r9Dispatch.id);
+          } finally { fixtureDb.close(); }
           const stale=JSON.parse(await readFile(beforeRenewal.store.file,"utf8"));
           const r9=stale.managedRuntimeRoutes.activations.at(-1);
           Object.assign(r9,{state:"enabled",code:"enabled"});
           await writeFile(beforeRenewal.store.file,JSON.stringify(stale));
+          const verificationCopy=path+".r9-settlement";
+          await fsPromises.copyFile(path,verificationCopy);
+          const reader=new DatabaseSync(verificationCopy);
+          try {
+            assert.equal(inspectPredecessor(reader,project.id,independentApproval).history.length,4);
+            for (const sql of [
+              "INSERT INTO managed_workspace_reservations SELECT workspace,id FROM managed_launches WHERE enrollment=(SELECT enrollment FROM managed_dispatches WHERE session IS NOT NULL)",
+              "UPDATE managed_turns SET writer_held=1",
+              "UPDATE managed_turns SET submission_id='changed'",
+              "UPDATE managed_receipts SET payload_hash='changed' WHERE kind='accepted'",
+              "UPDATE managed_turns SET terminal_receipt='late'",
+            ]) {
+              reader.exec("BEGIN");
+              reader.exec(sql);
+              assert.throws(()=>inspectPredecessor(reader,project.id,independentApproval),{code:"activation_unconfirmed"},sql);
+              reader.exec("ROLLBACK");
+            }
+          } finally { reader.close(); await fsPromises.unlink(verificationCopy); }
           const candidate=await f.restart({successor:true,recoveredOperation:r9.activationId});
           const fresh=()=>f.handlers.get("prepare-independent-owner-pilot")(selection);
           await assert.rejects(prepare());

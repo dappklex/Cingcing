@@ -172,11 +172,14 @@ function inspectSettled(db,projectId,approval,observing,acceptedUnknown) {
   let settledTurn;
   if (acceptedUnknown) {
     settledTurn = one(db.prepare(`
-      SELECT t.id,t.submission_id,t.provider_turn,t.accept_receipt FROM owned_sessions s
+      SELECT t.id,t.submission_id,t.provider_turn,t.accept_receipt,s.provider_session,
+             a.payload_hash AS accepted_hash,stop.payload_hash AS stopped_hash FROM owned_sessions s
       JOIN managed_turns t ON t.session=s.id AND t.conversation=s.conversation
       JOIN managed_receipts a ON a.session=s.id AND a.receipt=t.accept_receipt AND a.kind='accepted' AND a.turn_id=t.id
       JOIN managed_receipts stop ON stop.session=s.id AND stop.receipt=s.stop_receipt AND stop.kind='physical-stop' AND stop.turn_id=s.id
       WHERE s.conversation=? AND s.id=? AND s.state='released' AND s.stop_receipt=?
+        AND s.runtime_owner=? AND s.provider='codex' AND s.contract_version='owner-readonly-v1'
+        AND s.capability_version='codex-0.170.0-context-v1' AND s.access_mode='read-only' AND s.channel_kind='private'
         AND s.generation=? AND s.ownership_epoch=?+1 AND t.generation=s.generation AND t.ownership_epoch=?
         AND t.task=? AND t.message=? AND t.status='uncertain' AND t.uncertain_reason='physical_stop_unreconciled'
         AND t.writer_held=0 AND t.terminal_receipt IS NULL AND t.provider_turn IS NOT NULL AND t.submission_id IS NOT NULL
@@ -184,8 +187,14 @@ function inspectSettled(db,projectId,approval,observing,acceptedUnknown) {
         AND NOT EXISTS(SELECT 1 FROM managed_receipts WHERE turn_id=t.id AND kind IN ('completed','failed'))
         AND (SELECT count(*) FROM managed_turns WHERE conversation=s.conversation)=1
         AND (SELECT count(*) FROM owned_sessions WHERE conversation=s.conversation)=1`)
-      .all(enrollment.conversation,dispatch.session,launch.stop_receipt,dispatch.generation,dispatch.epoch,dispatch.epoch,dispatch.task,dispatch.message));
-    if (dispatch.launch !== launch.id) throw refusal();
+      .all(enrollment.conversation,dispatch.session,launch.stop_receipt,enrollment.owner,dispatch.generation,dispatch.epoch,dispatch.epoch,dispatch.task,dispatch.message));
+    if (dispatch.launch !== launch.id ||
+        settledTurn.accepted_hash !== digest(JSON.stringify({
+          submissionId:settledTurn.submission_id, providerTurnId:settledTurn.provider_turn,
+        })) ||
+        settledTurn.stopped_hash !== digest(JSON.stringify({
+          providerSessionId:settledTurn.provider_session, ownershipEpoch:dispatch.epoch,
+        }))) throw refusal();
   }
   const used = db
     .prepare(

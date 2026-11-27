@@ -145,7 +145,7 @@ export function matchesOwnerHistory(routes, operations, history) {
 export function closedOwnerPredecessor(row, successor) {
   return (
     ownerFollowup(successor.approvalId) &&
-    ownerApproval(row.approvalId) &&
+    ownerApprovals.includes(row.approvalId) &&
     ownerDepth(row.approvalId) < ownerDepth(successor.approvalId) &&
     row.state === "blocked" &&
     row.code === "closed" &&
