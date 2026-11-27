@@ -1761,6 +1761,7 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
             check.exec("ROLLBACK");
           }
         } finally { check.close(); await fsPromises.unlink(copy); }
+        assert.equal((await f.handlers.get("snapshot")()).ownerPilotSuccessorProjectId,project.id);
         const another = await prepare();
         assert.equal(another.predecessorDispatchId,history[2].id);
         const closedCore = restart.store.snapshot();
