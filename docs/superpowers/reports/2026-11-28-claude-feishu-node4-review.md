@@ -142,6 +142,8 @@ B/C 交付时的核对基线：凭证按项目 id 取（`app:<id>`、`token:<id>
 
 最小改动面：`core.mjs` validate（加法）、`managed-claude-routing.mjs`（`allowed`/`claims`/`route`/组合时 retire）、`runtime.mjs` 75-78（传 text）、`main.mjs`（交接决定处理器 + 互斥 + snapshot 字段）、暂存（提案项目 = 锚项目且记录存在）。不是只改一处的小改，但不触锚。
 
+独立复验用例（`test/claude-atomic-suspend-review.test.mjs`，9516905 导出上 11 用例 7/0/4 todo）：新增 H1b FACT——末条 Core activation 仍 `enabled`（`retiredR8Route` 为真，即 871-873 谓词会放行后继试验）时路由保持 `unauthorized`、`receive()` 答 `ignored`；H1 desired（todo）——该形态、仅部分 closed、全部 closed 但无交接记录三种情况 `claims()` 都必须为 false，现在三者都因 A4 返回 true；A4 desired 改为交接感知（无记录则组合时拒绝或组合但不认领）。正向用例（互斥旧 pilot 重启、新私聊只执行一次、旧 source/event 与控制指令两路都不执行、撤回先排空）待实现的记录与受信入口落地后按同一文件补写。
+
 ## 部署与回退影响范围
 
 - 选择在激活时读取，`claudeRouting` 选项只在内存：启用、停用、重新启用都要重载 worker，“opt-in”不等于无重载。停用后不重载直接重新启用，路由保持 retired，owner 新消息改由普通路径（owner-pilot 终端）服务直到重载，重载后命中 S4；两种结果都不通知 owner。

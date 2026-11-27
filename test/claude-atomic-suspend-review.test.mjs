@@ -22,6 +22,12 @@ import { createProject } from "../src/core.mjs";
 import { createAtomicPlugin } from "../src/main.mjs";
 import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../src/codex-restricted-app-server-profile.mjs";
 import { startManagedClaudeRouting } from "../src/managed-claude-routing.mjs";
+import {
+  ownerPilotApprovalId,
+  ownerRenewalApprovalId,
+  ownerSuccessorApprovalId,
+  retiredR8Route,
+} from "../src/managed-owner-pilot-contract.mjs";
 import { fixture } from "./fixtures/plugin-atomic-fixture.mjs";
 
 async function eventually(fn, label, timeout = 8000) {
@@ -385,37 +391,95 @@ test(
 
 // The owner-pilot project is refused per turn rather than at composition.
 // Pinned at the routing unit: the fixture composes no owner pilot.
+const pilotAnchor = {
+  approvalId: "owner_pilot",
+  projectId: target.projectId,
+  chatId: "oc_dm",
+  appId: target.appId,
+  ownerId: target.ownerId,
+  bindingRevision: 0,
+  ledgerFileId: "a".repeat(64),
+};
+// A Core activation that reached the normal closed disposition: every source
+// admitted with its receipt.
+const closedPilotRoute = (approvalId, activationId) => ({
+  approvalId,
+  activationId,
+  state: "blocked",
+  code: "closed",
+  scope: { projectId: target.projectId },
+  sources: [
+    {
+      state: "admitted",
+      dispatchId: "dispatch_" + activationId,
+      sourceKey: "om_" + activationId,
+      eventId: "evt_" + activationId,
+    },
+  ],
+});
+// The retired R8 shape: Core still enabled, SQLite already revoked.
+const r8OperationId =
+  "successor.1700000000000." + "b".repeat(64) + ".123e4567-e89b-42d3-a456-426614174000." + "c".repeat(64);
+const r8EnabledRoute = {
+  approvalId: ownerRenewalApprovalId,
+  activationId: r8OperationId,
+  state: "enabled",
+  code: "enabled",
+  scope: { projectId: target.projectId },
+  sources: [{ state: "pending", sourceKey: "om_r8", eventId: "evt_r8" }],
+};
+const pilotSnapshots = {
+  "last Core activation still enabled": {
+    ownerPilotSuccessor: { operationId: "op1" },
+    ownerPilotRenewal: { operationId: r8OperationId },
+    managedRuntimeRoutes: {
+      activations: [
+        closedPilotRoute(ownerPilotApprovalId, "op0"),
+        closedPilotRoute(ownerSuccessorApprovalId, "op1"),
+        r8EnabledRoute,
+      ],
+    },
+  },
+  "only part of the pilot activations closed": {
+    managedRuntimeRoutes: {
+      activations: [
+        closedPilotRoute(ownerPilotApprovalId, "op0"),
+        { ...closedPilotRoute(ownerSuccessorApprovalId, "op1"), state: "enabled", code: "enabled" },
+      ],
+    },
+  },
+  "all pilot activations closed, no handover record": {
+    managedRuntimeRoutes: {
+      activations: [
+        closedPilotRoute(ownerPilotApprovalId, "op0"),
+        closedPilotRoute(ownerSuccessorApprovalId, "op1"),
+      ],
+    },
+  },
+};
+async function composePilot(extra = {}, { anchor = pilotAnchor } = {}) {
+  const workspacePath = mkdtempSync(join(tmpdir(), "claude-pilot-unit-"));
+  cleanups.push(() => import("node:fs/promises").then((fs) => fs.rm(workspacePath, { recursive: true, force: true })));
+  const snapshot = {
+    projects: [{ id: target.projectId, status: "active", brand: "feishu", workspacePath, ...target }],
+    managedRuntimeRoutes: { activations: [] },
+    ...(anchor ? { ownerPilotLedger: anchor } : {}),
+    ...extra,
+  };
+  const core = { snapshot: () => snapshot, subscribeCommitted: () => () => {} };
+  const route = await startManagedClaudeRouting({
+    file: join(workspacePath, "managed-claude.sqlite"),
+    core,
+    projects: [target],
+    profile,
+  });
+  return { route, snapshot };
+}
 test(
   "REVIEW-FACT A4: a proposal that names the owner-pilot project composes as unauthorized: the route claims that project's private sources and answers ignored, and status() (unauthorized) is never read",
   { timeout: 60000 },
   async () => {
-    const anchor = {
-      approvalId: "owner_pilot",
-      projectId: target.projectId,
-      chatId: "oc_dm",
-      appId: target.appId,
-      ownerId: target.ownerId,
-      bindingRevision: 0,
-      ledgerFileId: "a".repeat(64),
-    };
-    const compose = async (ownerPilotLedger) => {
-      const workspacePath = mkdtempSync(join(tmpdir(), "claude-pilot-unit-"));
-      cleanups.push(() => import("node:fs/promises").then((fs) => fs.rm(workspacePath, { recursive: true, force: true })));
-      const snapshot = {
-        projects: [{ id: target.projectId, status: "active", brand: "feishu", workspacePath, ...target }],
-        managedRuntimeRoutes: { activations: [] },
-        ...(ownerPilotLedger ? { ownerPilotLedger } : {}),
-      };
-      const core = { snapshot: () => snapshot, subscribeCommitted: () => () => {} };
-      const route = await startManagedClaudeRouting({
-        file: join(workspacePath, "managed-claude.sqlite"),
-        core,
-        projects: [target],
-        profile,
-      });
-      return route;
-    };
-    const pilot = await compose(anchor);
+    const { route: pilot } = await composePilot();
     try {
       // Composed, not refused: the ingress claims every private source of the
       // pilot project and the route answers ignored for each of them.
@@ -425,12 +489,45 @@ test(
     } finally {
       await pilot.close();
     }
-    const control = await compose(null);
+    const { route: control } = await composePilot({}, { anchor: null });
     try {
       assert.equal(control.status(target.projectId).status, "active");
       assert.equal(control.claims(target.projectId, "oc_dm", "om_a4c"), true);
     } finally {
       await control.close();
+    }
+  },
+);
+
+test(
+  "REVIEW-FACT H1b: with the last Core pilot activation still enabled (SQLite revoked) the pilot project stays unauthorized although the host's successor predicate (retiredR8Route) is truthy",
+  { timeout: 60000 },
+  async () => {
+    const { route, snapshot } = await composePilot(pilotSnapshots["last Core activation still enabled"]);
+    try {
+      // main.mjs:871-873 would offer a successor pilot turn here; that is not
+      // a settlement and must never read as one for the Claude route.
+      assert.ok(retiredR8Route(snapshot, r8OperationId));
+      assert.equal(route.status(target.projectId).status, "unauthorized");
+      assert.deepEqual(await route.receive(target.projectId, {}, { appId: target.appId }), { status: "ignored" });
+    } finally {
+      await route.close();
+    }
+  },
+);
+
+test(
+  "REVIEW H1 desired: an unauthorized pilot binding never claims: last Core activation enabled, only partly closed, or fully closed without a handover record all leave the owner's private sources to the ordinary path",
+  { timeout: 60000, todo: "9516905: a never-authorized binding is composed with retired=false/drained=false, so claims() is true for the pilot project (A4)" },
+  async () => {
+    for (const [label, extra] of Object.entries(pilotSnapshots)) {
+      const { route } = await composePilot(extra);
+      try {
+        assert.equal(route.status(target.projectId).status, "unauthorized", label);
+        assert.equal(route.claims(target.projectId, "oc_dm", "om_h1_" + label), false, label);
+      } finally {
+        await route.close();
+      }
     }
   },
 );
@@ -491,38 +588,23 @@ test(
 );
 
 test(
-  "REVIEW A4 desired: a proposal that names the owner-pilot project is refused at composition (or at staging) and never claims the pilot project's private sources",
-  { timeout: 60000, todo: "8bbf2c6: bindings() does not consult ownerPilotLedger; the route composes unauthorized and claims the pilot project's private sources" },
+  "REVIEW A4 desired: without an explicit handover record the owner-pilot project is refused at composition (or composed without claiming), so its private sources are never claimed by the Claude route",
+  { timeout: 60000, todo: "9516905: bindings() does not consult ownerPilotLedger; the route composes unauthorized and claims the pilot project's private sources" },
   async () => {
-    const workspacePath = mkdtempSync(join(tmpdir(), "claude-pilot-unit-"));
-    cleanups.push(() => import("node:fs/promises").then((fs) => fs.rm(workspacePath, { recursive: true, force: true })));
-    const snapshot = {
-      projects: [{ id: target.projectId, status: "active", brand: "feishu", workspacePath, ...target }],
-      managedRuntimeRoutes: { activations: [] },
-      ownerPilotLedger: {
-        approvalId: "owner_pilot",
-        projectId: target.projectId,
-        chatId: "oc_dm",
-        appId: target.appId,
-        ownerId: target.ownerId,
-        bindingRevision: 0,
-        ledgerFileId: "a".repeat(64),
-      },
-    };
-    const core = { snapshot: () => snapshot, subscribeCommitted: () => () => {} };
-    let route;
-    await assert.rejects(
-      startManagedClaudeRouting({
-        file: join(workspacePath, "managed-claude.sqlite"),
-        core,
-        projects: [target],
-        profile,
-      }),
-      (error) => {
-        route = null;
-        return /owner pilot|试点|pilot/i.test(error.message);
-      },
-    );
-    assert.equal(route, null);
+    let composed;
+    try {
+      ({ route: composed } = await composePilot());
+    } catch (error) {
+      // Refusal at composition is the other acceptable shape.
+      assert.match(error.message, /owner pilot|试点|pilot/i);
+      return;
+    }
+    try {
+      assert.equal(composed.status(target.projectId).status, "unauthorized");
+      assert.equal(composed.claims(target.projectId, "oc_dm", "om_a4d"), false);
+      assert.deepEqual(await composed.receive(target.projectId, {}, { appId: target.appId }), { status: "ignored" });
+    } finally {
+      await composed.close();
+    }
   },
 );
