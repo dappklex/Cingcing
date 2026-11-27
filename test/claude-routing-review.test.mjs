@@ -34,6 +34,12 @@
 //   flight strands the completed reply, drops the queued source and the next
 //   source, and the following one starts a new session; idle, it costs
 //   nothing (control).
+// - 501db7c answers the ingress callback with { status } only and reports
+//   every settled operation (including a redelivery's "duplicate") through
+//   the route's observer; the harness merges this operation's record into the
+//   result so the same assertions read on every reviewed commit. B1 then
+//   pins the remaining packaging gap: the release entry forwards
+//   site.managedClaudeRouting, but the staging script produces none.
 // - Run: node --test test/claude-routing-review.test.mjs (source) and
 //   CINGCING_CLAUDE_TEST_ENTRY=dist/cingcing/main.mjs node --test ... (package).
 import test from "node:test";
@@ -45,11 +51,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { createServer } from "node:http";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { Store, createProject } from "../src/core.mjs";
 import { FeishuConnection } from "../src/feishu.mjs";
-import { localModel } from "../scripts/claude-validation/model.mjs";
 
 const { activatePlugin } = await import(
   process.env.CINGCING_CLAUDE_TEST_ENTRY
@@ -78,6 +85,59 @@ const claudeExecutable = await (async () => {
 const needsClaude = claudeExecutable ? false : "Claude Code 2.1.81 is not installed";
 const contract =
   "You answer the project owner's current Feishu message using only this conversation.";
+// An Anthropic Messages SSE text peer whose reply the test may hold: the HTTP
+// call stays pending until the returned promise settles, or forever when it
+// resolves to null (a turn in flight at the model). Kept here because the
+// 855a67a scripts/claude-validation/model.mjs does not await an async reply,
+// so a gate through it would not hold on every reviewed commit.
+async function gatedModel(reply) {
+  const requests = [];
+  const server = createServer(async (req, res) => {
+    try {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      const body = JSON.parse(raw);
+      requests.push(body);
+      const block = await reply(body);
+      if (!block) return;
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const send = (type, fields) =>
+        res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`);
+      send("message_start", {
+        message: {
+          id: "msg_" + randomUUID(),
+          type: "message",
+          role: "assistant",
+          model: body.model,
+          content: [],
+          stop_reason: null,
+          stop_sequence: null,
+          usage: { input_tokens: 20, output_tokens: 0 },
+        },
+      });
+      send("content_block_start", { index: 0, content_block: { type: "text", text: "" } });
+      send("content_block_delta", { index: 0, delta: { type: "text_delta", text: block.text } });
+      send("content_block_stop", { index: 0 });
+      send("message_delta", { delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 4 } });
+      send("message_stop", {});
+      res.end();
+    } catch (error) {
+      res.destroy(error);
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return {
+    requests,
+    endpoint: "http://127.0.0.1:" + server.address().port,
+    async close() {
+      const closed = once(server, "close");
+      server.close();
+      server.closeAllConnections();
+      await closed;
+    },
+  };
+}
 const profile = (executable, endpoint) => ({
   id: "claude-loopback",
   provider: "claude",
@@ -229,7 +289,7 @@ const sdkStandIn = (outbound, handlers, { loseSendReceipt = false, sockets = new
 async function harness(t, options = {}) {
   const dir = options.dir ?? (await mkdtemp(join(tmpdir(), "cingcing-claude-review-")));
   if (!options.dir) await seed(dir);
-  const model = options.model ?? (await localModel(reply));
+  const model = options.model ?? (await gatedModel(reply));
   const executable = options.openDelaySeconds
     ? await slowExecutable(dir, options.openDelaySeconds)
     : claudeExecutable;
@@ -304,6 +364,7 @@ async function harness(t, options = {}) {
     { chat = "oc_dm", type = "p2p", app = "cli_fixture", actor = "ou_owner", eventId = "evt_" + messageId } = {},
   ) => {
     observed.delete(app);
+    const before = events.length;
     handlers.get(app)["im.message.receive_v1"](
       {
         event_id: eventId,
@@ -320,7 +381,21 @@ async function harness(t, options = {}) {
       {},
     );
     await Promise.resolve();
-    return observed.get(app);
+    const result = await observed.get(app);
+    // 501db7c answers the ingress with { status } only and reports every
+    // settled operation through the observer (synchronously, before the ingress
+    // promise resolves); merge this operation's record into the result. A
+    // redelivery answered while the first copy is in flight reports its own
+    // { status: "duplicate" } record under the same message id, so match the
+    // status too and take the latest.
+    const settled = events
+      .slice(before)
+      .findLast(
+        (e) => e.kind === "settled" && e.messageId === messageId && e.status === result?.status,
+      );
+    if (!settled) return result;
+    const { kind, projectId, messageId: settledId, ...turn } = settled;
+    return { ...turn, ...result };
   };
   const setProjectStatus = (id, status) =>
     instance.store.transact((s) => {
@@ -432,7 +507,8 @@ test(
     // child is refused by the orphaned launch before it is ever recorded, so
     // no "open" is observed and no exit receipt exists.
     await settleDelayedOpen(h.dir);
-    assert.deepEqual(h.events, []);
+    // (501db7c also reports the blocked turn itself as a "settled" record.)
+    assert.deepEqual(h.events.filter((e) => e.kind !== "settled"), []);
     // A redelivery of the same source never reaches the ordinary path.
     assert.equal((await h.receive(id(1), "Remember WORD-s1. Reply OK.", { eventId: "evt_again" })).status, "ignored");
     assert.equal(h.privateInputs.length, 0);
@@ -639,7 +715,7 @@ test(
   { timeout: 180000, skip: needsClaude },
   async (t) => {
     const dir = await mkdtemp(join(tmpdir(), "cingcing-claude-crash-"));
-    const model = await localModel(reply);
+    const model = await gatedModel(reply);
     let released = false;
     const release = async () => {
       if (released) return;
@@ -692,7 +768,7 @@ test(
   { timeout: 180000, skip: needsClaude, todo: "855a67a: no startup or next-admission reconciliation for managed-claude.sqlite; the reservation blocks every later source (workspace_busy) until manual ledger surgery" },
   async (t) => {
     const dir = await mkdtemp(join(tmpdir(), "cingcing-claude-crash-"));
-    const model = await localModel(reply);
+    const model = await gatedModel(reply);
     let released = false;
     const release = async () => {
       if (released) return;
@@ -730,7 +806,8 @@ test(
     assert.equal((await stat(join(h.dir, "claude-routing.json"))).mode & 0o777, 0o666);
     const id = messageIds();
     const first = await h.receive(id(1), "Remember WORD-s3. Reply OK.");
-    assert.equal(first.delivery, "sent");
+    // (No observer in file mode: 501db7c answers { status } only here.)
+    assert.equal(first.status, "received");
     assert.deepEqual(h.outboundText(), ["stored WORD-s3"]);
     // The ledgers themselves are 0600.
     assert.equal((await stat(h.ledgerPath)).mode & 0o777, 0o600);
@@ -755,7 +832,7 @@ test(
   { timeout: 180000, skip: needsClaude },
   async (t) => {
     const dir = await mkdtemp(join(tmpdir(), "cingcing-claude-review-bad-"));
-    const model = await localModel(reply);
+    const model = await gatedModel(reply);
     let instance;
     t.after(async () => {
       try {
@@ -944,7 +1021,7 @@ test(
     const gate = new Promise((resolve) => {
       release = resolve;
     });
-    const model = await localModel(async (body) => {
+    const model = await gatedModel(async (body) => {
       await gate;
       return reply(body);
     });
@@ -1001,7 +1078,7 @@ test(
     const gate = new Promise((resolve) => {
       release = resolve;
     });
-    const model = await localModel(async (body) => {
+    const model = await gatedModel(async (body) => {
       await gate;
       return reply(body);
     });
@@ -1080,7 +1157,7 @@ test(
     const gate = new Promise((resolve) => {
       release = resolve;
     });
-    const model = await localModel(async (body) => {
+    const model = await gatedModel(async (body) => {
       await gate;
       return reply(body);
     });
@@ -1172,7 +1249,7 @@ test(
     const gate = new Promise((resolve) => {
       release = resolve;
     });
-    const model = await localModel(async (body) => {
+    const model = await gatedModel(async (body) => {
       await gate;
       return reply(body);
     });
@@ -1207,33 +1284,49 @@ test(
   },
 );
 
-// Packaging facts: the production composition never composes the route.
-test("REVIEW-FACT B1: the atomic production composition has no Claude routing channel", async () => {
+// Packaging facts: the staged production site never names a Claude target.
+// 855a67a: createAtomicPlugin admits no Claude key and the entry forwards
+// nothing. 501db7c: the entry forwards site.managedClaudeRouting and the
+// atomic branch composes it, but the site is assembled by
+// scripts/stage-owner-pilot.mjs, which only reads a reviewed group proposal
+// (flags[1]) and never produces managedClaudeRouting; so the release pair
+// still composes no route, whatever the test bundle proves.
+test("REVIEW-FACT B1: the staged production site carries no Claude proposal, so the release pair composes no route", async () => {
   const main = await readFile(new URL("../src/main.mjs", import.meta.url), "utf8");
   const entry = await readFile(new URL("../scripts/release/owner-pilot-entry.mjs", import.meta.url), "utf8");
   const pair = await readFile(new URL("../scripts/release/bundle-owner-pair.mjs", import.meta.url), "utf8");
-  // The selection block is guarded by `if (!atomic)`.
-  assert.match(main, /if \(!atomic\) \{\s*const selection = options\.claudeRouting \?\? \(await readClaudeRoutingSelection\(directory\)\);/);
-  // createAtomicPlugin admits exactly these config keys; none names Claude.
-  assert.match(main, /\[...required, "projectBaseDirectory", "ownerPilotStartupInputs", "assertOwnerPilotSiteCurrent", "recoveredOwnerOperationId", "managedGroupRouting"\]/);
-  // The production entry only forwards managedGroupRouting and its bundle has
-  // one entry per folder; managed-claude-routing.mjs is never shipped there.
-  assert.match(entry, /site\.managedGroupRouting \? \{ managedGroupRouting: site\.managedGroupRouting \}/);
-  assert.doesNotMatch(entry, /claude/i);
+  const stage = await readFile(new URL("../scripts/stage-owner-pilot.mjs", import.meta.url), "utf8");
+  // 855a67a only: the selection block is guarded by `if (!atomic)` and
+  // createAtomicPlugin admits no Claude key.
+  if (!/managedClaudeRouting/.test(entry)) {
+    assert.match(main, /if \(!atomic\) \{\s*const selection = options\.claudeRouting \?\? \(await readClaudeRoutingSelection\(directory\)\);/);
+    assert.match(main, /\[...required, "projectBaseDirectory", "ownerPilotStartupInputs", "assertOwnerPilotSiteCurrent", "recoveredOwnerOperationId", "managedGroupRouting"\]/);
+    assert.doesNotMatch(entry, /claude/i);
+  }
+  // The site spreads only the group proposal and the pilot project; no flag,
+  // decision or ledger input produces a Claude proposal.
+  assert.match(stage, /\.\.\.\(managedGroupRouting \? \{ managedGroupRouting \} : \{\}\),\s*\.\.\.original,/);
+  assert.doesNotMatch(stage, /managedClaudeRouting/);
+  // The candidate and fallback main.mjs are the entry bundles written over
+  // the ordinary build output (which ships the sidecars); the pair bundler
+  // names no route module itself.
+  assert.match(stage, /cpSync\(site\.fallback, site\.candidate, \{ recursive: true \}\);\s*site\.candidateId = identity\(site\.candidate, true\);\s*await bundleOwnerPair\(root, site\);/);
   assert.match(pair, /\["owner-pilot-entry", site\.candidate\],\s*\["owner-pilot-fallback", site\.fallback\]/);
-  assert.doesNotMatch(pair, /claude/i);
+  assert.match(pair, /define: \{ __CINGCING_OWNER_SITE__: JSON\.stringify\(site\) \}/);
 });
 
-test("REVIEW B1 desired: the atomic composition composes a reviewed Claude selection through a site-config channel", { todo: "B1 node-5 blocker: production runs createAtomicPlugin; 855a67a only wires activatePlugin" }, async () => {
+test("REVIEW B1 desired: the staging derives and validates a single-target Claude proposal like the group proposal and seals it into the site", { todo: "501db7c: the entry forwards site.managedClaudeRouting, but stage-owner-pilot.mjs produces none, so the release pair never composes the route" }, async () => {
   const main = await readFile(new URL("../src/main.mjs", import.meta.url), "utf8");
   const entry = await readFile(new URL("../scripts/release/owner-pilot-entry.mjs", import.meta.url), "utf8");
-  const pair = await readFile(new URL("../scripts/release/bundle-owner-pair.mjs", import.meta.url), "utf8");
+  const stage = await readFile(new URL("../scripts/stage-owner-pilot.mjs", import.meta.url), "utf8");
   // createAtomicPlugin admits a managedClaudeRouting proposal and the atomic
   // branch of composePlugin composes it with the same validation.
   assert.match(main, /"managedGroupRouting", "managedClaudeRouting"\]/);
   assert.match(main, /atomic\.managedClaudeRouting[\s\S]{0,600}startManagedClaudeRouting\(/);
-  // The production entry forwards the site's proposal, and the release bundle
-  // ships the route module the bundled main imports next to itself.
+  // The production entry forwards the site's proposal.
   assert.match(entry, /managedClaudeRouting/);
-  assert.match(pair, /managed-claude-routing/);
+  // The proposal is derived by the staging step from the stopped, sealed
+  // state.json and refused there (need) unless it names exactly one target.
+  assert.match(stage, /need\([^;]*managedClaudeRouting/);
+  assert.match(stage, /\.\.\.\(managedClaudeRouting \? \{ managedClaudeRouting \} : \{\}\),/);
 });
