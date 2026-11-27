@@ -7,7 +7,15 @@ import { validateProjectWorkerWatches } from "../src/project-worker-watch.mjs";
 import { readRecoveredR8, checkRecoveredBaseline, checkRecoveredWriter, recoveredPackageHash } from "./release/recovered-r8.mjs";
 import { assertAtomicPilotStopped } from "./release/owner-pilot-predecessor.mjs";
 import { managedExecutorRelease, pilotLedgerFileId, pilotSettlement } from "./release/pilot-settlement.mjs";
-import { claudeHandoverProposal } from "./release/claude-handover-proposal.mjs";
+import {
+  claudeHandoverProposal,
+  claudeHandoverSwitchReceiptRefusal,
+  claudeHandoverSwitchRefusal,
+  pilotStartCurrent,
+  readSwitched,
+  switchedFile,
+} from "./release/claude-handover-proposal.mjs";
+import { ownerPilotHandoverInEffect } from "../src/managed-owner-pilot-handover.mjs";
 import { verifyRestrictedArtifact } from "./release/verify-restricted-artifact.mjs";
 import { checkWorkerOutboxFallback } from "./release/worker-outbox-preflight.mjs";
 import { createHash } from "node:crypto";
@@ -86,6 +94,7 @@ need(
       "verify-rollback-state",
       "record-candidate",
       "observe-before-rollback",
+      "switch-claude-handover",
       "seal-rollback",
       "reconcile",
     ].includes(action),
@@ -380,8 +389,11 @@ function assertLiveAtomic(site) {
     "Recorded atomic writer or scope changed");
   assertAtomicPortOwner(prior.ports, site.oldWorker);
   const snap = hostQuery(site, ["plugin", "dev", "request", site.oldRoot, "snapshot"]).result;
-  need(snap.ownerPilotStartAvailable === true && snap.worker?.startup === "complete",
-    "Atomic predecessor panel is not current");
+  // The start is unavailable only for the handover this stage's candidate was
+  // derived from; any other report means the predecessor panel is not current.
+  const start = pilotStartCurrent(snap, { handover: site.managedClaudeHandover });
+  need(!start && snap.worker?.startup === "complete",
+    start?.message ?? "Atomic predecessor panel is not current");
   if (prior.release === "r11-selection") {
     assert.deepEqual([...original.activeProjects].sort(), [...site.activeProjects].sort(), "Predecessor roster changed");
     need(original.independentR10Operation === site.independentR10Operation &&
@@ -816,6 +828,82 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
   console.log("Stopped-state handoff verified; original data remains in place");
 }
 
+if (action === "switch-claude-handover") {
+  // The explicit switch step. Staging verifies the current settlement and the
+  // current binding read-only first; only then is the sole trusted writer (the
+  // running candidate's own handler) asked to append the Core handover.
+  need(!flags.length, "Unexpected flags");
+  const spec = JSON.parse(readFileSync(specFile));
+  need(spec.stage === stage, "Wrong release root");
+  verifyManifests(spec);
+  assertHost(spec);
+  assertRetired(spec);
+  const handover = spec.managedClaudeHandover;
+  need(handover, "Stage carries no Claude handover candidate");
+  const switched = readSwitched(stage);
+  need(!switched || switched.stage === stage, "Foreign switch receipt");
+  const host = hostQuery(spec, ["status"]);
+  need(
+    host.app.pid === spec.hostPid && host.runtime.runtimeId === spec.runtimeId,
+    "Wrong host",
+  );
+  const p = Number(readFileSync(join(spec.stateDir, "worker.lock"), "utf8"));
+  need(
+    Number(originalProcess(p).split(/\s+/)[0]) === spec.hostPid &&
+      originalProcess(p).endsWith(" " + loader),
+    "Wrong Main writer",
+  );
+  const ps = execFileSync("/bin/ps", ["-ww", "-axo", "pid=,ppid=,command="], {
+    encoding: "utf8",
+  });
+  const children = ps
+    .split("\n")
+    .map((s) => s.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/))
+    .filter(
+      (m) =>
+        m &&
+        Number(m[2]) === p &&
+        m[3].endsWith(" " + join(spec.candidate, "context-worker.mjs")),
+    );
+  const ledgerFile = join(spec.stateDir, "conversations.sqlite");
+  need(
+    children.length === 1 && identity(ledgerFile) === spec.sqliteId,
+    "Candidate Context unavailable or ledger replaced since prepare",
+  );
+  // Read-only: the Core state on disk, the writer's own view, the ledger.
+  const state = JSON.parse(readFileSync(join(spec.stateDir, "state.json")));
+  const snapshot = hostQuery(spec, ["plugin", "dev", "request", spec.candidate, "snapshot"]).result;
+  const settlement = pilotSettlement({ ledgerFile, state, projectId: handover.projectId });
+  const refused = claudeHandoverSwitchRefusal({ handover, state, settlement, snapshot, switched });
+  need(!refused, refused?.message);
+  // Only the unchanged, settled site reaches the sole trusted writer. A
+  // candidate derived while the handover was already in effect is verified.
+  const entry = handover.inEffect
+    ? ownerPilotHandoverInEffect(state, handover.projectId)
+    : hostQuery(spec, [
+        "plugin", "dev", "request", spec.candidate, "decide-owner-pilot-claude-handover",
+        "--data", JSON.stringify({ projectId: handover.projectId }), "--timeout-ms", "60000",
+      ]).result;
+  const after = JSON.parse(readFileSync(join(spec.stateDir, "state.json")));
+  const snapshotAfter = hostQuery(spec, ["plugin", "dev", "request", spec.candidate, "snapshot"]).result;
+  const receipt = claudeHandoverSwitchReceiptRefusal({ handover, entry, state: after, snapshot: snapshotAfter });
+  need(!receipt, receipt?.message);
+  // The receipt names the project the writer decided for.
+  jsonFile(join(stage, switchedFile), {
+    stage,
+    runtimeId: spec.runtimeId,
+    sqliteId: spec.sqliteId,
+    entry: { projectId: handover.projectId, ...entry },
+    settlement: settlement.facts,
+    decided: !handover.inEffect,
+    time: new Date().toISOString(),
+  });
+  console.log(
+    "Claude handover " + (handover.inEffect ? "verified in effect" : "appended by the trusted writer") +
+      "; pilot entries refuse until a trusted withdrawal",
+  );
+}
+
 if (action === "record-candidate" || action === "observe-before-rollback") {
   need(!flags.length, "Unexpected flags");
   const spec = JSON.parse(readFileSync(specFile));
@@ -834,10 +922,13 @@ if (action === "record-candidate" || action === "observe-before-rollback") {
     spec.candidate,
     "snapshot",
   ]).result;
-  need(
-    snapshot.ownerPilotStartAvailable === true,
-    "Controlled Main is not current",
-  );
+  // The start is unavailable only for the handover this stage switched (or the
+  // one its candidate was derived from); unknown or other reports are not current.
+  const start = pilotStartCurrent(snapshot, {
+    handover: spec.managedClaudeHandover,
+    switched: readSwitched(stage),
+  });
+  need(!start, start?.message ?? "Controlled Main is not current");
   const p = Number(readFileSync(join(spec.stateDir, "worker.lock"), "utf8"));
   need(
     Number(originalProcess(p).split(/\s+/)[0]) === spec.hostPid &&

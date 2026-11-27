@@ -223,7 +223,8 @@ export function hostQuery(spec, args) {
       stdio: ["ignore", "pipe", "pipe"],
     }),
   );
-  need(data.ok === true, "Original host receipt unavailable");
+  need(data.ok === true,
+    "Original host receipt unavailable" + (data.requestCode ? ": " + data.requestCode : ""));
   return data.result;
 }
 export function writableHolders(file) {

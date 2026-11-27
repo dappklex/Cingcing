@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { ConversationStore } from "../src/conversation-store.mjs";
 import { ownerPilotApprovalId } from "../src/managed-owner-pilot-contract.mjs";
-import { decideOwnerPilotHandover, handoverDigest, ownerPilotHandoverInEffect } from "../src/managed-owner-pilot-handover.mjs";
+import { decideOwnerPilotHandover, handoverDigest, ownerPilotHandoverInEffect, withdrawOwnerPilotHandover } from "../src/managed-owner-pilot-handover.mjs";
 import { pilotLedgerFileId, pilotSettlement } from "../scripts/release/pilot-settlement.mjs";
 import { claudeHandoverProposal } from "../scripts/release/claude-handover-proposal.mjs";
 import { sha } from "../scripts/release/owner-pilot-site.mjs";
@@ -124,7 +124,23 @@ test("a Claude proposal refuses whatever the switch step would refuse, without w
   // Core: the pilot route is not formally closed, or a handover is in effect.
   assert.equal(codes(undefined, (state) => { state.managedRuntimeRoutes.activations[0].state = "enabled"; }), "OWNER_PILOT_ROUTE_NOT_CLOSED");
   assert.equal(codes(undefined, (state) => { state.managedRuntimeRoutes.activations[0].sources = []; }), "OWNER_PILOT_ROUTE_NOT_CLOSED");
-  assert.equal(codes(undefined, (state) => { decideOwnerPilotHandover(state, { projectId: "p", decidedAt: 5, notBefore: 5 }); }), "owner_pilot_handover_in_effect");
+  // Core: a handover already in effect is derived again only as a verified
+  // candidate (the switch step then verifies, never decides again), and only
+  // when the record in effect carries exactly the derived digests; a withdrawn
+  // record leaves the route decidable again.
+  const live = s.derive(undefined, (state) => { decideOwnerPilotHandover(state, { projectId: "p", decidedAt: 5, notBefore: 5 }); });
+  assert.deepEqual(live.handover.inEffect, { decidedAt: 5, notBefore: 5 });
+  assert.equal(live.handover.anchorDigest, handoverDigest(s.anchor));
+  assert.deepEqual(live.proposal.projects[0].handoff, { version: 1, anchorDigest: live.handover.anchorDigest, activationsDigest: live.handover.activationsDigest });
+  assert.equal(codes(undefined, (state) => {
+    decideOwnerPilotHandover(state, { projectId: "p", decidedAt: 5, notBefore: 5 });
+    state.ownerPilotClaudeHandover.handovers[0].activationsDigest = "0".repeat(64);
+  }), "CLAUDE_HANDOVER_BINDING");
+  const withdrawn = s.derive(undefined, (state) => {
+    decideOwnerPilotHandover(state, { projectId: "p", decidedAt: 5, notBefore: 5 });
+    withdrawOwnerPilotHandover(state, "p", 6);
+  });
+  assert.equal(Object.hasOwn(withdrawn.handover, "inEffect"), false);
   // Binding: the project record no longer matches the anchor.
   assert.equal(codes(undefined, (state) => { state.projects[0].ownerId = "someone"; }), "CLAUDE_PROPOSAL_BINDING");
   assert.equal(codes(undefined, (state) => { state.projects[0].appId = "other-app"; }), "CLAUDE_PROPOSAL_BINDING");
