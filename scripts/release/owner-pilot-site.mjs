@@ -311,7 +311,7 @@ export function connectedProjects(state) {
 }
 
 export function assertReleaseConnections(state, site, connectedBeforeStop = []) {
-  if (site.atomicPredecessor?.release !== "r7") return assertPilotConnections(state, site.activeProjects);
+  if (!["r7","r8"].includes(site.atomicPredecessor?.release)) return assertPilotConnections(state, site.activeProjects);
   need(Array.isArray(site.connectedAtPrepare) && site.activeProjects?.includes(site.projectId),
     "Missing R7 connection baseline");
   checkProjectRecovery(state, site.activeProjects,

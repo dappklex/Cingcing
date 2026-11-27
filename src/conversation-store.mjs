@@ -11,7 +11,7 @@ import {
   migrateRestrictedLogins,
   assertManagedGenericAdmissionAllowed,
 } from "./managed-executor-store.mjs";
-import { ownerChannel, ownerRenewalApprovalId, ownerPilotApprovalId, ownerSuccessorApprovalId, ownerPilotChannelId, ownerSuccessorChannelId, ownerApproval } from "./managed-owner-pilot-contract.mjs";
+import { ownerChannel, ownerApprovals, ownerPilotApprovalId, ownerApproval } from "./managed-owner-pilot-contract.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID, createHash } from "node:crypto";
 import { chmodSync, lstatSync } from "node:fs";
@@ -163,9 +163,11 @@ export class ConversationStore {
       throw new Error("Original ledger unavailable");
     this.#db.exec("BEGIN");
     try {
-      const exists = approval => this.#db.prepare("SELECT 1 FROM managed_enrollments WHERE approval=?").get(approval);
-      if (exists(ownerRenewalApprovalId)) throw new Error("Renewal already enrolled");
-      const nextApproval = exists(ownerSuccessorApprovalId) ? ownerRenewalApprovalId : ownerSuccessorApprovalId;
+      const enrolled = this.#db.prepare("SELECT approval FROM managed_enrollments").all()
+        .map(row=>row.approval).filter(ownerApproval);
+      const nextApproval = ownerApprovals[enrolled.length];
+      if (!nextApproval || !ownerApprovals.slice(0,enrolled.length).every(id=>enrolled.includes(id)))
+        throw Error("Incomplete owner enrollment history");
       return {...inspectPredecessor(this.#db, projectId, nextApproval), nextApproval};
     } finally {
       this.#db.exec("ROLLBACK");
@@ -188,79 +190,27 @@ export class ConversationStore {
           .get()
       )
         return { status: "unknown" };
-      const link = this.#db
-        .prepare(
-          `SELECT o.operation,o.predecessor,o.successor,o.owner_source,e.conversation,e.id AS enrollment,e.approval
-      FROM managed_owner_successor_operations o JOIN managed_dispatches d ON d.id=o.successor
-      JOIN managed_enrollments e ON e.id=d.enrollment JOIN conversations c ON c.id=e.conversation
-      WHERE o.operation=? AND o.original_approval=? AND e.approval IN (?,?) AND c.project=?`,
-        )
-        .get(
-          operationId,
-          ownerPilotApprovalId,
-          ownerSuccessorApprovalId,ownerRenewalApprovalId,
-          projectId,
-        );
-      if (!link) return { status: "unknown" };
-      const old = this.#observedEnrollment(ownerPilotApprovalId, {
-        projectId,
-        channelId: ownerPilotChannelId,
-        agentId: "owner",
-      });
-      const renewed = link.approval === ownerRenewalApprovalId;
-      const next = this.#observedEnrollment(link.approval, {
-        projectId,
-        channelId: ownerChannel(link.approval),
-        agentId: "owner",
-      });
-      const first = this.#db
-        .prepare(
-          `SELECT d.source_key,old.source_key AS previous,e.approval,source.conversation
-      FROM managed_dispatches d JOIN managed_dispatches old ON old.id=?
-      JOIN managed_enrollments e ON e.id=old.enrollment
-      JOIN messages source ON source.id=d.message WHERE d.id=? AND d.enrollment=? AND source.source_key=d.source_key`,
-        )
-        .get(link.predecessor, link.successor, link.enrollment);
-      if (
-        old.status !== "observed" ||
-        next.status !== "observed" ||
-        first?.source_key !== link.owner_source ||
-        first.previous === first.source_key ||
-        first.approval !== (renewed ? ownerSuccessorApprovalId : ownerPilotApprovalId) ||
-        first.conversation !== link.conversation ||
-        old.loginIntents !== 0 ||
-        old.submissions !== 0
-      )
-        return { status: "unknown" };
-      let previousOperation;
-      if (renewed) {
-        const prior = this.#observedEnrollment(ownerSuccessorApprovalId, {
-          projectId, channelId:ownerSuccessorChannelId, agentId:"owner",
-        });
-        previousOperation = this.#db.prepare(`
-          SELECT o.operation, o.predecessor, o.owner_source, d.source_key AS original_source
-          FROM managed_owner_successor_operations o
-          JOIN managed_dispatches d ON d.id=o.predecessor
-          JOIN managed_enrollments e ON e.id=d.enrollment
-          WHERE o.successor=? AND o.original_approval=? AND e.approval=?
-        `).get(link.predecessor, ownerPilotApprovalId, ownerPilotApprovalId);
-        if (prior.status !== "observed" || prior.loginIntents !== 1 || prior.submissions !== 0 ||
-            previousOperation?.owner_source !== first.previous) return {status:"unknown"};
-      }
+      const link = this.#db.prepare(`SELECT o.*,e.approval,d.source_key FROM managed_owner_successor_operations o
+        JOIN managed_dispatches d ON d.id=o.successor JOIN managed_enrollments e ON e.id=d.enrollment
+        JOIN conversations c ON c.id=e.conversation
+        JOIN messages m ON m.id=d.message AND m.conversation=c.id AND m.source_key=d.source_key
+        JOIN tasks t ON t.id=d.task AND t.message=m.id WHERE o.operation=? AND o.original_approval=? AND c.project=?`)
+        .get(operationId, ownerPilotApprovalId, projectId);
+      if (!link || link.owner_source !== link.source_key) return {status:"unknown"};
+      const prior = inspectPredecessor(this.#db,projectId,link.approval,{observing:true});
+      if (link.predecessor !== prior.dispatchId || link.evidence !== prior.predecessor) return {status:"unknown"};
+      const next = this.#observedEnrollment(link.approval, {projectId,channelId:ownerChannel(link.approval),agentId:"owner"});
+      if (next.status !== "observed") return next;
       return {
-        ...next,
-        loginIntents: next.loginIntents + Number(renewed),
-        ...(previousOperation && {
-          previousOperationId:previousOperation.operation,
-          originalDispatchId:previousOperation.predecessor,
-          originalSourceKey:previousOperation.original_source,
-        }),
-        operationId,
-        predecessorDispatchId: link.predecessor,
-        predecessorSourceKey: first.previous,
-        firstDispatchId: link.successor,
-        firstSourceKey: link.owner_source,
+        ...next, operationId, loginIntents:next.loginIntents + prior.history.length - 1,
+        ...(prior.previousOperation && {previousOperationId:prior.previousOperation,
+          originalDispatchId:prior.originalDispatchId,originalSourceKey:prior.originalSourceKey}),
+        predecessorDispatchId:prior.dispatchId, predecessorSourceKey:prior.sourceKey,
+        predecessorEvidence:link.evidence,
+        firstDispatchId:link.successor, firstSourceKey:link.owner_source, history:prior.history,
       };
+    } catch {
+      return {status:"unknown"};
     } finally {
       this.#db.exec("ROLLBACK");
     }
@@ -960,9 +910,9 @@ class OwnedSessionLedger {
     if (!source) throw new Error("Restricted login and dispatch association unavailable");
     if (ownerApproval(source.approval)) {
       const spent = this.#db.prepare(`SELECT count(*) AS n FROM managed_turns t JOIN managed_enrollments e
-        ON e.conversation=t.conversation WHERE e.approval IN (?,?,?) AND
+        ON e.conversation=t.conversation WHERE e.approval IN (${ownerApprovals.map(()=>"?")}) AND
           (t.submission_id IS NOT NULL OR t.status IN ('submitting','accepted','uncertain','completed','failed'))`)
-        .get(ownerPilotApprovalId,ownerSuccessorApprovalId,ownerRenewalApprovalId).n;
+        .get(...ownerApprovals).n;
       if (spent>=2) throw Object.assign(Error("Restricted shared budget exhausted"),{code:"dispatch_budget"});
     }
     const { count } = this.#db.prepare(`

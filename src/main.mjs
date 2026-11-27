@@ -40,7 +40,7 @@ import {
   snapshotManagedInteractiveStartupInputs,
   createManagedInteractiveAuthSource,
 } from "./managed-interactive-auth-source.mjs";
-import { ownerChannel, ownerRenewalApprovalId, successorOperationId, ownerPilotApprovalId, ownerPilotInput, ownerSuccessorApprovalId, ownerSuccessorCommand, ownerApproval } from "./managed-owner-pilot-contract.mjs";
+import { ownerChannel, ownerOperations, ownerApprovals, appendOwnerOperation, matchesOwnerHistory, successorOperationId, ownerPilotApprovalId, ownerPilotInput, ownerSuccessorCommand, ownerApproval } from "./managed-owner-pilot-contract.mjs";
 import { inspectOwnerPilotProject, resolveOwnerPilotApproval } from "./managed-owner-pilot-preflight.mjs";
 import { createManagedPilotAuthority } from "./managed-pilot-authority.mjs";
 import { pilotShape, copyPilotData, isManagedCodexRestricted170Registry, createManagedCodexRestricted170PilotProfiles } from "./managed-pilot-profile.mjs";
@@ -708,8 +708,8 @@ async function composePlugin(host, options, atomic) {
       const snapshot = panelSnapshot({ ...state, worker: workerHealth(state, startup) });
       return atomic ? { ...snapshot, ownerPilotInspection: true,
         ...(atomic.managedGroupRouting ? { managedGroupProjects: atomic.managedGroupRouting.groups.map(g => g.projectId) } : {}),
-        ...(atomic.ownerPilotConfigured && state.ownerPilotLedger && !state.ownerPilotRenewal &&
-          state.managedRuntimeRoutes?.activations.some(r=>r.approvalId===(state.ownerPilotSuccessor ? ownerSuccessorApprovalId : ownerPilotApprovalId) && r.code==="closed" && r.state==="blocked")
+        ...(atomic.ownerPilotConfigured && state.ownerPilotLedger && ownerOperations(state).length+1 < ownerApprovals.length &&
+          state.managedRuntimeRoutes?.activations.some(r=>r.approvalId===(ownerOperations(state).at(-1)?.approvalId ?? ownerPilotApprovalId) && r.code==="closed" && r.state==="blocked")
           ? {ownerPilotSuccessorProjectId: state.ownerPilotLedger.projectId} : {}),
         ...(atomic.ownerPilotConfigured ? { ownerPilotStartAvailable: true } : {}) } : snapshot;
     });
@@ -2682,7 +2682,7 @@ export function createAtomicPlugin(host, config, options = {}) {
         selection: { projectId },
       });
     const prior = current(),
-      r = prior.successor ? prior.successorRoute : prior.activation,
+      r = prior.routes?.find(route=>route.approvalId===(prior.operations.at(-1)?.approvalId ?? ownerPilotApprovalId)),
       source = r?.sources[0];
     if (
       prior.status !== "matched" ||
@@ -2695,7 +2695,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       source.code !== "managed_admitted" ||
       !source.eventId ||
       !source.dispatchId ||
-      rawStore.snapshot().ownerPilotRenewal
+      !ownerApprovals[prior.operations.length+1]
     )
       throw managedCompositionError();
     const ledgerFileId = claimContextAuthorityService(service.raw).ledgerFileId;
@@ -2713,7 +2713,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       });
       assertPath();
       const now = current();
-      const route = prior.successor ? now.successorRoute : now.activation;
+      const route = now.routes?.find(route=>route.activationId===r.activationId);
       if (
         now.status !== "matched" ||
         now.anchor?.ledgerFileId !== ledgerFileId ||
@@ -2732,7 +2732,9 @@ export function createAtomicPlugin(host, config, options = {}) {
     });
     check();
     if (
-      old.previousOperation !== prior.successor?.operationId ||
+      old.nextApproval !== ownerApprovals[prior.operations.length+1] ||
+      !matchesOwnerHistory(prior.routes,prior.operations,old.history) ||
+      old.previousOperation !== prior.operations.at(-1)?.operationId ||
       (prior.successor && (old.originalDispatchId !== prior.activation.sources[0].dispatchId ||
         old.originalSourceKey !== prior.activation.sources[0].sourceKey)) ||
       old.enrollmentId !== r.enrollmentId ||
@@ -2878,7 +2880,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       const freshCheck = () => {
         check();
         if (
-          !rawStore.snapshot()[prior.successor ? "ownerPilotRenewal" : "ownerPilotSuccessor"] &&
+          !ownerOperations(rawStore.snapshot()).some(op=>op.operationId===successor.operationId) &&
           performance.now() >= challenge.deadline
         )
           throw managedCompositionError();
@@ -3129,17 +3131,15 @@ export function createAtomicPlugin(host, config, options = {}) {
                   const candidate = resolveOwnerPilotApproval({ runtime: actualRuntime,
                     store, service: facade, selection: { projectId: ownerPilotAnchor.projectId } });
                   if (successor) {
-                    const renewal = successor.approvalId === ownerRenewalApprovalId;
-                    const key = renewal ? "ownerPilotRenewal" : "ownerPilotSuccessor";
-                    const prior = renewal ? candidate.successorRoute : candidate.activation;
-                    if (state[key] || !state.ownerPilotLedger ||
+                    const prior = candidate.routes?.find(r=>r.enrollmentId===successor.predecessorEnrollmentId);
+                    if (ownerApprovals[ownerOperations(state).length+1] !== successor.approvalId || !state.ownerPilotLedger ||
                         state.ownerPilotLedger.ledgerFileId!==ownerPilotAnchor.ledgerFileId ||
                         candidate.status!=="matched" || prior?.sources[0]?.dispatchId!==successor.predecessorDispatchId)
                       throw managedCompositionError();
                     assertSiteCurrent?.();
                     assertObservedBinding();
                     const {marker, ...durable}=successor;
-                    state[key]=durable;
+                    appendOwnerOperation(state,durable);
                     return;
                   }
                   if (state.ownerPilotLedger || candidate.status !== "matched" ||

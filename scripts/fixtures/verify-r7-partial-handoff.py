@@ -1,4 +1,4 @@
-"""Exercise publisher commands with copies of the specified R7 package and original ledger.
+"""Exercise publisher commands with copies of the specified R7 or R8 package and original ledger.
 
 Run from a clean repository with the original release directory and optional --unstarted.
 The synthetic host redirects publisher inspection and writer observations into a
@@ -21,8 +21,9 @@ if len(sys.argv) not in (2, 3) or sys.argv[2:] not in ([], ["--unstarted"]):
         "Usage: python3 scripts/fixtures/verify-r7-partial-handoff.py /path/to/owner-pilot-v5-r7 [--unstarted]"
     )
 real = Path(sys.argv[1]).resolve(strict=True)
-if real.name != "owner-pilot-v5-r7":
-    raise ValueError("Expected original R7 package")
+if real.name not in {"owner-pilot-v5-r7","owner-pilot-v5-r8"}:
+    raise ValueError("Expected original R7 or R8 package")
+release = real.name.rsplit("-",1)[1]
 
 
 def stop(signum, frame):
@@ -64,27 +65,37 @@ with tempfile.TemporaryDirectory(prefix="r7-partial-") as temporary:
     profile = home / "Library/Application Support/orca"
     repo = root / "repo"
     archives = repo / ".superpowers/releases"
-    r7_stage = archives / real.name
+    previous_stage = archives / real.name
     next_stage = archives / "next-fixture"
     data.mkdir(parents=True)
     (profile / "plugins-data").mkdir(parents=True)
-    r7_stage.mkdir(parents=True)
+    previous_stage.mkdir(parents=True)
 
     def load_site(stage):
         return load(stage / "site.json")
 
     old = load_site(real)
-    original = Path(old["stateDir"])
+    if release == "r8":
+        # Build the post-verification failure using the local owner and provider fixtures.
+        # R8 may be in live writer recovery; do not open its state directory.
+        original = root / "synthetic-r8"
+        original.mkdir()
+        subprocess.run(
+            ["timeout","-k","4","90","node","--test","--test-name-pattern=renew-after-open","test/prompt-integration.test.mjs"],
+            env={**os.environ,"CINGCING_R8_HANDOFF_FIXTURE":str(original)}, check=True, timeout=100)
+        save(original / "credential-intents.json", {"version":1,"keys":{}})
+    else:
+        original = Path(old["stateDir"])
     sql = data / "conversations.sqlite"
     for sub in ["candidate", "rollback"]:
         shutil.copytree(
-            real / sub, r7_stage / sub, ignore=shutil.ignore_patterns(".orca")
+            (real / "retired-pilot-root" if sub == "candidate" and (real / "retired-pilot-root").exists() else real / sub), previous_stage / sub, ignore=shutil.ignore_patterns(".orca")
         )
-    shutil.copy(real / "artifacts.json", r7_stage / "artifacts.json")
+    shutil.copy(real / "artifacts.json", previous_stage / "artifacts.json")
     for f in ["conversations.sqlite", "state.json", "credential-intents.json"]:
         origin = original / f
         if f.endswith(".sqlite"):
-            assert ident(origin) == old["sqliteId"] and not any(
+            assert (release == "r8" or ident(origin) == old["sqliteId"]) and not any(
                 Path(str(origin) + e).exists() for e in ["-wal", "-shm", "-journal"]
             )
         b = origin.read_bytes()
@@ -93,11 +104,21 @@ with tempfile.TemporaryDirectory(prefix="r7-partial-") as temporary:
             assert not any(
                 Path(str(origin) + e).exists() for e in ["-wal", "-shm", "-journal"]
             )
-            assert origin.read_bytes() == b and ident(origin) == old["sqliteId"]
+            assert origin.read_bytes() == b and (release == "r8" or ident(origin) == old["sqliteId"])
     sqlid = ident(sql)
     sqlite3.connect(str(sql) + ".owner.sqlite").close()
     state = load(data / "state.json")
     state["ownerPilotLedger"]["ledgerFileId"] = sha(sqlid.encode())
+    if release == "r8":
+        anchor = state["ownerPilotLedger"]
+        old["projectId"] = anchor["projectId"]
+        old["scopeDigest"] = sha(json.dumps([anchor[k] for k in
+            ["projectId","appId","ownerId","chatId","bindingRevision"]],separators=(",",":")).encode())
+        project = next(p for p in state["projects"] if p["id"] == old["projectId"])
+        project["bindingRevision"] = anchor["bindingRevision"]
+        state["contextService"] = {"projectIds":[project["id"]]}
+        state["worker"] = {"lifecycle":"running","startup":"complete"}
+        state["projects"].extend({**project,"id":f"other-project-{i}"} for i in range(8))
     target = old["projectId"]
     active = [a for a in state["projects"] if a["status"] == "active"]
     others = [a for a in active if a["id"] != target]
@@ -129,7 +150,7 @@ with tempfile.TemporaryDirectory(prefix="r7-partial-") as temporary:
     retired = root / "previous-retired"
     retired.mkdir()
     old.update(
-        stage=str(r7_stage),
+        stage=str(previous_stage),
         hostPid=host,
         hostProfile=str(profile),
         home=str(home),
@@ -139,13 +160,13 @@ with tempfile.TemporaryDirectory(prefix="r7-partial-") as temporary:
         oldRootId=ident(retired),
         stateDirId=ident(data),
         sqliteId=sqlid,
-        candidate=str(r7_stage / "candidate"),
-        candidateId=ident(r7_stage / "candidate"),
-        retiredCandidate=str(r7_stage / "retired-pilot-root"),
-        fallback=str(r7_stage / "rollback"),
+        candidate=str(previous_stage / "candidate"),
+        candidateId=ident(previous_stage / "candidate"),
+        retiredCandidate=str(previous_stage / "retired-pilot-root"),
+        fallback=str(previous_stage / "rollback"),
         oldWorker=worker_pid,
         oldContext=context_pid,
-        backup=str(r7_stage / "stopped-backup"),
+        backup=str(previous_stage / "stopped-backup"),
     )
     # Model the already-retired R5 with an unused owner port.
     old["atomicPredecessor"] = {"stage": str(root / "r5"), "ports": [55001]}
@@ -154,7 +175,7 @@ with tempfile.TemporaryDirectory(prefix="r7-partial-") as temporary:
         env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
         text=True,
     ).strip()
-    save(r7_stage / "site.json", old)
+    save(previous_stage / "site.json", old)
 
     def record_writer(stage):
         save(stage / "candidate-attempt.json", dict(pid=worker_pid, hostPid=host))
@@ -165,7 +186,7 @@ with tempfile.TemporaryDirectory(prefix="r7-partial-") as temporary:
             ),
         )
 
-    record_writer(r7_stage)
+    record_writer(previous_stage)
     mock = root / "host.mjs"
     mock.write_text(
         r"""
@@ -224,7 +245,7 @@ syncBuiltinESMExports();
 """
     )
     phase = "running"
-    current_package = r7_stage / "candidate"
+    current_package = previous_stage / "candidate"
 
     def run(action, stage, *flags, why=None):
         env = dict(
@@ -281,12 +302,12 @@ syncBuiltinESMExports();
             print(action, "passed", flush=True)
             return output
 
-    run("prepare-after-r7", next_stage)
+    run("prepare-after-" + release, next_stage)
     site = load_site(next_stage)
     assert len(site["connectedAtPrepare"]) == 3
     run("verify-packages", next_stage)
-    # Set up the pre-closure R7 lifecycle in the copy even if the owner has since ended it.
-    route = state["managedRuntimeRoutes"]["activations"][1]
+    # Set up the pre-closure predecessor lifecycle in the copy even if the owner has since ended it.
+    route = state["managedRuntimeRoutes"]["activations"][2 if release == "r8" else 1]
     route.update(state="enabled", code="enabled")
     with sqlite3.connect(sql) as c:
         c.execute(
@@ -325,11 +346,11 @@ syncBuiltinESMExports();
         (stage / "candidate").mkdir()
         shutil.copy(stage / "retired-pilot-root/cli.mjs", stage / "candidate/cli.mjs")
 
-    retire(r7_stage)
+    retire(previous_stage)
     (data / "worker.lock").write_text(str(worker_pid))
-    run("seal-rollback", r7_stage, why="Legacy writer lock still present")
+    run("seal-rollback", previous_stage, why="Legacy writer lock still present")
     (data / "worker.lock").unlink()
-    run("seal-rollback", r7_stage)
+    run("seal-rollback", previous_stage)
     run(
         "seal",
         next_stage,

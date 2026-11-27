@@ -71,6 +71,7 @@ need(
       "prepare-after-r4",
       "prepare-after-r5",
       "prepare-after-r7",
+      "prepare-after-r8",
       "seal",
       "verify",
       "verify-packages",
@@ -226,6 +227,7 @@ const r4ArtifactsHash = "4b4272fb58790454d8b46f4cf92958b5b04ff0051b216c1df8c2e41
 const r5ArtifactsHash = "d561b0d743a4ae931864659842acf704164777170533d09e80f3a2749c900573";
 const atomicInventories = new Map([
   ["r5", r5ArtifactsHash],
+  ["r8", "5c590773feb9510d62a968c6e6602209771f0c4b2e806c6f0cc143d20074ed65"],
   ["r7", "a79409580944bbf269d83aabbea73c98bf31c1f275247866d7c859642f75581b"],
 ]);
 function verifyLivePackage(releaseParent, oldRoot, schema, atomic) {
@@ -290,7 +292,7 @@ function assertLiveAtomic(site) {
     "Atomic predecessor panel is not current");
 
 }
-if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7"].includes(action)) {
+if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "prepare-after-r8"].includes(action)) {
   need((!flags.length || (flags.length === 2 && flags[0] === "--managed-group-proposal" &&
     resolve(flags[1]) === flags[1])) && absent(stage), "Choose a new release directory");
   execFileSync("git", ["diff", "--quiet", "HEAD"], { cwd: root });
@@ -367,7 +369,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7"].incl
   );
   const site = {
     initialSchema,
-    ...(atomicRelease === "r7" && {connectedAtPrepare:connectedProjects(state)}),
+    ...(["r7","r8"].includes(atomicRelease) && {connectedAtPrepare:connectedProjects(state)}),
     activeProjects: state.projects.filter(p => p.status === "active").map(p => p.id),
     restrictedExecutable: launch.executableIdentity,
     stage,
@@ -568,7 +570,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7"].incl
     assert.deepEqual(spec.restrictedExecutable, launch.executableIdentity, "Release executable pin differs");
     verifyRestrictedArtifact();
     if (spec.atomicPredecessor) assertAtomicPilotStopped(spec, state);
-    if (spec.atomicPredecessor?.release === "r7") {
+    if (["r7","r8"].includes(spec.atomicPredecessor?.release)) {
       const verified = verifiedConnections(spec);
       assertReleaseConnections(state, spec, verified);
       const online = connectedProjects(state);
@@ -634,7 +636,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7"].incl
         runtimeId: spec.runtimeId,
         oldWorker: spec.oldWorker,
         oldContext: spec.oldContext,
-        ...(spec.atomicPredecessor?.release === "r7" && {
+        ...(["r7","r8"].includes(spec.atomicPredecessor?.release) && {
           connectedBeforeStop:[...new Set([...verifiedConnections(spec), ...connectedProjects(state)])],
         }),
         stableAdministratorInputs: true,
@@ -721,7 +723,7 @@ if (action === "record-candidate") {
     receipt.startup === "complete",
     "Writer recorded. Wait for complete recovery before starting a trial",
   );
-  if (spec.atomicPredecessor?.release === "r7") {
+  if (["r7","r8"].includes(spec.atomicPredecessor?.release)) {
     const current = JSON.parse(readFileSync(join(spec.stateDir,"state.json")));
     const seal = JSON.parse(readFileSync(join(spec.backup,"handoff.json")));
     need(Array.isArray(seal.connectedBeforeStop), "Missing sealed connection observation");
@@ -867,6 +869,8 @@ if (action === "reconcile") {
     post.ownerPilotLedger,
     "Owner approval anchor changed",
   );
+  if (post.ownerPilotRenewals) assert.deepEqual(current.ownerPilotRenewals,post.ownerPilotRenewals,
+    "Owner trial history changed");
   if (post.ownerPilotRenewal) assert.deepEqual(current.ownerPilotRenewal,post.ownerPilotRenewal,
     "Renewed login authority/source association changed");
   if (post.ownerPilotSuccessor) assert.deepEqual(current.ownerPilotSuccessor,post.ownerPilotSuccessor,
@@ -972,6 +976,6 @@ if (action === "reconcile") {
         .length,
     }),
   );
-  if (spec.atomicPredecessor?.release === "r7")
+  if (["r7","r8"].includes(spec.atomicPredecessor?.release))
     assertReleaseConnections(current, spec, [...verifiedConnections(spec), ...connectedProjects(before), ...connectedProjects(post)]);
 }

@@ -30,18 +30,80 @@ export const ownerSuccessorChannelId =
   "owner-pilot:" + ownerSuccessorApprovalId;
 export const ownerRenewalApprovalId = ownerPilotApprovalId + "-login-renewal-1";
 export const ownerRenewalChannelId = "owner-pilot:" + ownerRenewalApprovalId;
-export const ownerFollowup = (id) =>
-  id === ownerSuccessorApprovalId || id === ownerRenewalApprovalId;
+// Runtime permits at most 64 routes. Keep the original persisted identifiers for
+// the first two grants and issue one distinct enrollment per later owner DM.
+export const ownerApprovals = Object.freeze(
+  Array.from({ length: 64 }, (_, index) =>
+    index === 0
+      ? ownerPilotApprovalId
+      : index === 1
+        ? ownerSuccessorApprovalId
+        : ownerPilotApprovalId + "-login-renewal-" + (index - 1),
+  ),
+);
+export const ownerFollowup = (id) => ownerApprovals.indexOf(id) > 0;
 export const ownerChannel = (approval) => "owner-pilot:" + approval;
+export const ownerApproval = (id) => ownerApprovals.includes(id);
+export const isOwnerChannel = (channel) =>
+  typeof channel === "string" &&
+  channel.startsWith("owner-pilot:") &&
+  ownerApproval(channel.slice("owner-pilot:".length));
 export const ownerSuccessorCommand = "/cingcing-pilot 恢复这次零提交试验";
-export const ownerApproval = (id) =>
-  id === ownerPilotApprovalId || ownerFollowup(id);
+export function ownerOperations(state) {
+  return [
+    state.ownerPilotSuccessor,
+    state.ownerPilotRenewal,
+    ...(state.ownerPilotRenewals ?? []),
+  ].filter(Boolean);
+}
+export function appendOwnerOperation(state, record) {
+  if (record.approvalId !== ownerApprovals[ownerOperations(state).length + 1])
+    throw Error("Unexpected owner trial sequence");
+  if (record.approvalId === ownerSuccessorApprovalId)
+    state.ownerPilotSuccessor = record;
+  else if (record.approvalId === ownerRenewalApprovalId)
+    state.ownerPilotRenewal = record;
+  else (state.ownerPilotRenewals ??= []).push(record);
+}
+// Join SQLite facts to the original Core route and Feishu admission.
+export function matchesOwnerHistory(routes, operations, history) {
+  return (
+    Array.isArray(history) &&
+    history.length > 0 &&
+    history.every((row, i) => {
+      const route = routes.find((r) => r.approvalId === row.approvalId);
+      const source = route?.sources?.[0];
+      const op = operations[i - 1];
+      return (
+        ownerApprovals[i] === row.approvalId &&
+        route?.enrollmentId === row.enrollmentId &&
+        route.state === "blocked" &&
+        route.code === "closed" &&
+        route.sources.length === 1 &&
+        source.state === "admitted" &&
+        source.route === "managed" &&
+        source.code === "managed_admitted" &&
+        source.dispatchId === row.dispatchId &&
+        source.sourceKey === row.sourceKey &&
+        (i === 0 ||
+          (op?.operationId === row.operationId &&
+            route.activationId === op.operationId &&
+            op.predecessor === row.evidence &&
+            op.sourceKey === source.sourceKey &&
+            op.eventId === source.eventId &&
+            op.inputDigest === source.inputDigest &&
+            op.predecessorDispatchId === history[i - 1].dispatchId &&
+            op.predecessorEnrollmentId === history[i - 1].enrollmentId))
+      );
+    })
+  );
+}
 export function closedOwnerPredecessor(row, successor) {
   return (
     ownerFollowup(successor.approvalId) &&
-    (row.approvalId === ownerPilotApprovalId ||
-      (successor.approvalId === ownerRenewalApprovalId &&
-        row.approvalId === ownerSuccessorApprovalId)) &&
+    ownerApproval(row.approvalId) &&
+    ownerApprovals.indexOf(row.approvalId) <
+      ownerApprovals.indexOf(successor.approvalId) &&
     row.state === "blocked" &&
     row.code === "closed" &&
     row.sources?.length === 1 &&

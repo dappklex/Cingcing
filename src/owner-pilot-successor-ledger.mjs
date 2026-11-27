@@ -6,8 +6,7 @@ import { managedSendTargetMetadata } from "./managed-outbound-store.mjs";
 import {
   ownerPilotApprovalId,
   ownerChannel,
-  ownerSuccessorApprovalId,
-  ownerRenewalApprovalId,
+  ownerApprovals,
 } from "./managed-owner-pilot-contract.mjs";
 
 const digest = (value) => createHash("sha256").update(value).digest("hex");
@@ -19,47 +18,72 @@ function one(rows) {
   if (rows.length !== 1) throw refusal();
   return rows[0];
 }
-export function inspectPredecessor(db, projectId, nextApproval) {
-  const root = inspectZeroSubmission(db, projectId);
-  if (nextApproval === ownerSuccessorApprovalId) return root;
-  if (nextApproval !== ownerRenewalApprovalId) throw refusal();
-  const prior = inspectZeroSubmission(db, projectId, ownerSuccessorApprovalId);
-  const link = one(
-    db
-      .prepare(
-        `SELECT * FROM managed_owner_successor_operations WHERE successor=?`,
+export function inspectPredecessor(
+  db,
+  projectId,
+  nextApproval,
+  { observing = false } = {},
+) {
+  const depth = ownerApprovals.indexOf(nextApproval);
+  if (depth < 1) throw refusal();
+  const history = [];
+  let previous;
+  for (const approval of ownerApprovals.slice(0, depth)) {
+    const row = inspectZeroSubmission(db, projectId, approval, observing);
+    let link;
+    if (previous) {
+      link = one(
+        db
+          .prepare(
+            "SELECT * FROM managed_owner_successor_operations WHERE successor=?",
+          )
+          .all(row.dispatchId),
+      );
+      if (
+        link.original_approval !== ownerPilotApprovalId ||
+        link.predecessor !== previous.dispatchId ||
+        link.evidence !== previous.predecessor ||
+        link.owner_source !== row.sourceKey ||
+        [
+          "workspace",
+          "profile",
+          "ownerId",
+          "appId",
+          "chatId",
+          "bindingRevision",
+        ].some((k) => row[k] !== previous[k])
       )
-      .all(prior.dispatchId),
-  );
-  if (
-    link.original_approval !== ownerPilotApprovalId ||
-    link.predecessor !== root.dispatchId ||
-    link.evidence !== root.predecessor ||
-    link.owner_source !== prior.sourceKey ||
-    [
-      "workspace",
-      "profile",
-      "ownerId",
-      "appId",
-      "chatId",
-      "bindingRevision",
-    ].some((k) => root[k] !== prior[k])
-  )
-    throw refusal();
+        throw refusal();
+      row.predecessor = digest(
+        JSON.stringify([previous.predecessor, link.operation, row.predecessor]),
+      );
+    }
+    history.push({
+      approvalId: approval,
+      enrollmentId: row.enrollmentId,
+      dispatchId: row.dispatchId,
+      sourceKey: row.sourceKey,
+      launchId: row.launchId,
+      stopReceipt: row.stopReceipt,
+      loginLaunchId: row.loginLaunchId,
+      processExits: row.processExits,
+      ...(link && { operationId: link.operation, evidence: link.evidence }),
+    });
+    previous = row;
+  }
   return {
-    ...prior,
-    previousOperation: link.operation,
-    originalDispatchId: root.dispatchId,
-    originalSourceKey: root.sourceKey,
-    predecessor: digest(
-      JSON.stringify([root.predecessor, link.operation, prior.predecessor]),
-    ),
+    ...previous,
+    history,
+    previousOperation: history.at(-1).operationId,
+    originalDispatchId: history[0].dispatchId,
+    originalSourceKey: history[0].sourceKey,
   };
 }
 export function inspectZeroSubmission(
   db,
   projectId,
   approval = ownerPilotApprovalId,
+  observing = false,
 ) {
   if (db.prepare("PRAGMA foreign_key_check").get()) throw refusal();
   const enrollment = one(
@@ -96,7 +120,10 @@ export function inspectZeroSubmission(
     )
     .all(launch.id);
   if (
-    dispatch.code !== "store_unavailable" ||
+    dispatch.code !==
+      (ownerApprovals.indexOf(approval) >= 2
+        ? "auth_postverification_open_failed"
+        : "store_unavailable") ||
     [
       dispatch.launch,
       dispatch.session,
@@ -127,7 +154,7 @@ export function inspectZeroSubmission(
   const logins = db
     .prepare("SELECT launch FROM managed_restricted_logins WHERE enrollment=?")
     .all(enrollment.id);
-  const charged = approval === ownerSuccessorApprovalId;
+  const charged = approval !== ownerPilotApprovalId;
   if (
     logins.length !== Number(charged) ||
     (charged && logins[0].launch !== launch.id)
@@ -135,13 +162,14 @@ export function inspectZeroSubmission(
     throw refusal();
   const used = db
     .prepare(
-      `SELECT 1 FROM managed_workspace_reservations WHERE workspace=$w OR launch=$launch
+      `SELECT 1 FROM managed_workspace_reservations WHERE (workspace=$w AND $checkWorkspace) OR launch=$launch
     UNION ALL SELECT 1 FROM owned_sessions WHERE conversation=$c
     UNION ALL SELECT 1 FROM managed_turns WHERE conversation=$c OR task=$target OR message=$m
     UNION ALL SELECT 1 FROM managed_outbox WHERE conversation=$c
     UNION ALL SELECT 1 FROM managed_deliveries WHERE dispatch=$dispatch LIMIT 1`,
     )
     .get({
+      checkWorkspace: Number(!observing),
       w: enrollment.workspace,
       launch: launch.id,
       c: enrollment.conversation,
@@ -225,6 +253,13 @@ export function inspectZeroSubmission(
     enrollmentId: enrollment.id,
     dispatchId: dispatch.id,
     sourceKey: dispatch.source_key,
+    launchId: launch.id,
+    stopReceipt: launch.stop_receipt,
+    loginLaunchId: logins[0]?.launch ?? null,
+    processExits: processes.map((p) => ({
+      role: p.role,
+      receipt: p.exit_receipt,
+    })),
     workspace: enrollment.workspace,
     profile: enrollment.profile,
     ownerId: target.ownerId,

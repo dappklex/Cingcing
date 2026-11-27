@@ -1,5 +1,5 @@
 import { inspectPredecessor, installSuccessorLinkSchema } from "./owner-pilot-successor-ledger.mjs";
-import { ownerFollowup, ownerRenewalApprovalId, ownerRenewalChannelId, ownerChannel, successorOperationId, matchesPilotChannel, ownerApproval, ownerSuccessorApprovalId, ownerSuccessorChannelId, ownerPilotApprovalId, ownerPilotChannelId } from "./managed-owner-pilot-contract.mjs";
+import { ownerFollowup, ownerApprovals, isOwnerChannel, ownerChannel, successorOperationId, matchesPilotChannel, ownerApproval, ownerPilotApprovalId } from "./managed-owner-pilot-contract.mjs";
 import {
   managedSendTargetMetadata,
   persistManagedSendTarget,
@@ -438,7 +438,7 @@ export class ManagedExecutorStore {
         // may already have used this workspace. Other audiences remain fresh.
         const predecessor = inspectPredecessor(this.#db, r.scope.projectId,r.approvalId);
         if (predecessor.workspace !== r.workspacePath) fail("workspace_denied");
-        expectedHistory.launches = r.approvalId === ownerRenewalApprovalId ? 2 : 1;
+        expectedHistory.launches = ownerApprovals.indexOf(r.approvalId);
         expectedHistory.processes = 2 * expectedHistory.launches;
       }
       if (
@@ -483,7 +483,7 @@ export class ManagedExecutorStore {
       version = positive(a.authorizationVersion),
       path = workspace(a.workspacePath),
       profile = id(a.providerProfileId);
-    if (!privateClaim && (ownerApproval(approval) || [ownerPilotChannelId, ownerSuccessorChannelId, ownerRenewalChannelId].includes(scope.channelId)))
+    if (!privateClaim && (ownerApproval(approval) || isOwnerChannel(scope.channelId)))
       fail("target_denied");
     const write = () => {
       if (!privateClaim) assertManagedGenericAdmissionAllowed(this.#db, scope);
@@ -980,13 +980,13 @@ export class ManagedExecutorStore {
         if (!link) fail("activation_unconfirmed");
       }
       if (ownerApproval(enrollment.approval)) {
+        const index = ownerApprovals.indexOf(enrollment.approval);
         const intents = this.#db.prepare(`SELECT e.approval, l.launch FROM managed_restricted_logins l
-          JOIN managed_enrollments e ON e.id=l.enrollment WHERE e.approval IN (?,?,?)`)
-          .all(ownerPilotApprovalId, ownerSuccessorApprovalId, ownerRenewalApprovalId);
-        if (enrollment.approval === ownerRenewalApprovalId) {
-          if (intents.length !== 1 || intents[0].approval !== ownerSuccessorApprovalId || !intents[0].launch)
-            fail("login_budget");
-        } else if (intents.length) fail("login_budget");
+          JOIN managed_enrollments e ON e.id=l.enrollment WHERE e.approval IN (${ownerApprovals.map(()=>"?")})`)
+          .all(...ownerApprovals);
+        const prior = new Set(intents.filter(row=>row.launch).map(row=>row.approval));
+        const expected = ownerApprovals.slice(1,index);
+        if (intents.length !== expected.length || expected.some(id=>!prior.has(id))) fail("login_budget");
       }
       const reserved = this.#db.prepare(`
         INSERT INTO managed_restricted_logins(enrollment,launch) VALUES(?,?)

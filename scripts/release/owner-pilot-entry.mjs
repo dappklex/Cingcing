@@ -90,7 +90,7 @@ export default async function activate(host) {
         "Stopped-state originals do not match the release backup",
       );
     }
-    if (site.atomicPredecessor?.release === "r7")
+    if (["r7","r8"].includes(site.atomicPredecessor?.release))
       need(Array.isArray(seal.connectedBeforeStop), "Missing sealed connection observation");
     const resolver = createOwnerDomainResolver({
       verifyPlatformEvidence: (e) => {

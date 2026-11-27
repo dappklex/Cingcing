@@ -7,7 +7,7 @@ import { mkdir, readFile, open, rename, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, normalize } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { types, isDeepStrictEqual } from "node:util";
-import { ownerFollowup, ownerRenewalApprovalId, ownerPilotApprovalId, ownerApproval, ownerSuccessorApprovalId, closedOwnerPredecessor, matchesPilotChannel, ownerPilotClaimsSource } from "./managed-owner-pilot-contract.mjs";
+import { ownerFollowup, ownerOperations, ownerApprovals, ownerPilotApprovalId, ownerApproval, closedOwnerPredecessor, matchesPilotChannel, ownerPilotClaimsSource } from "./managed-owner-pilot-contract.mjs";
 import { managedAuthorityChanges } from "./authority-tracker.mjs";
 const intrinsicThen = Promise.prototype.then;
 const storeHooks = new WeakMap(),
@@ -330,7 +330,7 @@ function validateManagedRuntimeRoutes(state, before) {
           a.appId !== r.endpoint.appId || a.ownerId !== r.actorId ||
           a.bindingRevision !== r.bindingRevision) routeInvalid();
     }
-    const operation = r.approvalId === ownerRenewalApprovalId ? state.ownerPilotRenewal : state.ownerPilotSuccessor;
+    const operation = ownerOperations(state)[ownerApprovals.indexOf(r.approvalId)-1];
     if (ownerFollowup(r.approvalId) && (!state.ownerPilotLedger ||
         r.activationId!==operation?.operationId ||
         (r.sources.length>0 && (r.sources[0].sourceKey!==operation.sourceKey ||
@@ -785,16 +785,16 @@ function validate(state, before) {
         !["projectId", "appId", "ownerId", "chatId"].every((key) => routeId(anchor[key])) ||
         typeof anchor.ledgerFileId !== "string" || !/^[a-f0-9]{64}$/.test(anchor.ledgerFileId))))
     throw new TypeError("Invalid owner pilot ledger association");
-  for (const [key, approval, parentApproval] of [
-    ["ownerPilotSuccessor", ownerSuccessorApprovalId, ownerPilotApprovalId],
-    ["ownerPilotRenewal", ownerRenewalApprovalId, ownerSuccessorApprovalId],
-  ]) {
-    const successor = state[key];
-    if (
-      before?.[key] &&
-      !isDeepStrictEqual(before[key], successor)
-    )
-      routeInvalid();
+  const additional = state.ownerPilotRenewals;
+  if (additional !== undefined && (!Array.isArray(additional) || !additional.length ||
+      additional.length > ownerApprovals.length-3 || additional.some(op=>!op) || !state.ownerPilotRenewal)) routeInvalid();
+  if ((state.ownerPilotSuccessor && state.ownerPilotSuccessor.approvalId !== ownerApprovals[1]) ||
+      (state.ownerPilotRenewal && (!state.ownerPilotSuccessor || state.ownerPilotRenewal.approvalId !== ownerApprovals[2]))) routeInvalid();
+  const operations = ownerOperations(state);
+  const previousOperations = before ? ownerOperations(before) : [];
+  if (!isDeepStrictEqual(operations.slice(0,previousOperations.length),previousOperations)) routeInvalid();
+  for (const [index, successor] of operations.entries()) {
+    const approval = ownerApprovals[index+1], parentApproval = ownerApprovals[index];
     if (successor) {
       const parent = state.managedRuntimeRoutes?.activations.find(
         (r) => r.approvalId === parentApproval,

@@ -1,4 +1,4 @@
-import { reviewedTrial, reviewedLogin, ownerPilotApprovalId, ownerPilotChannelId } from "./managed-owner-pilot-contract.mjs";
+import { ownerOperations, matchesOwnerHistory, ownerApproval, reviewedTrial, reviewedLogin, ownerPilotApprovalId, ownerPilotChannelId } from "./managed-owner-pilot-contract.mjs";
 // Read-only inspection of the original atomic Main's committed Core.
 // A match is evidence about records. It carries no live capability or quota.
 import { isManagedRuntimeCoreFresh } from "./managed-runtime-route.mjs";
@@ -161,7 +161,7 @@ export async function inspectOwnerPilotProject(input) {
   let successor;
   if (candidate.successor) {
     successor = { status: "unknown" };
-    const operation = candidate.renewal ?? candidate.successor;
+    const operation = candidate.operations.at(-1);
     try {
       const view = await original.service.control("inspectOwnerSuccessorLedger", {
         projectId: candidate.projectId,
@@ -169,17 +169,17 @@ export async function inspectOwnerPilotProject(input) {
         operationId: operation.operationId,
       });
       const now = resolveOwnerPilotApproval(original);
-      const currentOperation = now.renewal ?? now.successor;
-      const parent = now.renewal ? now.successorRoute : now.activation;
-      const route = now.renewal ? now.renewalRoute : now.successorRoute;
+      const currentOperation = now.operations?.at(-1);
+      const parent = now.routes?.find(r=>r.enrollmentId===currentOperation?.predecessorEnrollmentId);
+      const route = now.routes?.find(r=>r.activationId===currentOperation?.operationId);
       if (
         now.status === "matched" &&
         currentOperation?.operationId === operation.operationId &&
-        (!now.renewal || (view.previousOperationId === now.successor.operationId &&
-          view.originalDispatchId === now.activation?.sources[0]?.dispatchId &&
-          view.originalSourceKey === now.activation?.sources[0]?.sourceKey)) &&
+        view.history?.length === now.operations.length &&
+        matchesOwnerHistory(now.routes,now.operations,view.history) &&
         view.status === "observed" &&
         view.operationId === currentOperation.operationId &&
+        view.predecessorEvidence === currentOperation.predecessor &&
         view.predecessorDispatchId === currentOperation.predecessorDispatchId &&
         view.firstSourceKey === currentOperation.sourceKey &&
         view.predecessorSourceKey === parent?.sources[0]?.sourceKey &&
@@ -253,10 +253,9 @@ export function resolveOwnerPilotApproval(input) {
   return Object.freeze({
     status: result.status, projectId, approvalId: ownerPilotApprovalId, anchor,
     activation: state.managedRuntimeRoutes?.activations.find((r) => r.approvalId === ownerPilotApprovalId),
-    ...(state.ownerPilotRenewal && {renewal:state.ownerPilotRenewal,
-      renewalRoute:state.managedRuntimeRoutes?.activations.find(r=>r.activationId===state.ownerPilotRenewal.operationId)}),
-    ...(state.ownerPilotSuccessor && {successor:state.ownerPilotSuccessor,
-      successorRoute:state.managedRuntimeRoutes?.activations.find(r=>r.activationId===state.ownerPilotSuccessor.operationId)}),
+    operations: ownerOperations(state),
+    routes: (state.managedRuntimeRoutes?.activations ?? []).filter(r=>ownerApproval(r.approvalId) && r.scope.projectId===projectId),
+    successor: state.ownerPilotSuccessor,
     approvalRevision: 1, channelId: ownerPilotChannelId, chatId: request.audience.chatId,
     ownerId: project.ownerId, appId: project.appId, bindingRevision: result.bindingRevision,
     coreFresh: isManagedRuntimeCoreFresh(state, projectId, request.audience.chatId),
