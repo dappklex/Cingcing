@@ -339,6 +339,8 @@ syncBuiltinESMExports();
             raise
         if why:
             assert process.returncode and why in errors, (action, why, errors[-1100:])
+            if why.startswith(("handoff_connections_unrecovered:", "rollback_connections_unrecovered:")):
+                assert "Error: " + why in errors.splitlines(), (why, errors)
             print(action, "refused:", why, flush=True)
         else:
             if process.returncode:
