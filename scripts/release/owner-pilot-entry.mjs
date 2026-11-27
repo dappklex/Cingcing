@@ -90,7 +90,7 @@ export default async function activate(host) {
         "Stopped-state originals do not match the release backup",
       );
     }
-    if (["r7","r8"].includes(site.atomicPredecessor?.release))
+    if (site.recoveredR8 || ["r7","r8"].includes(site.atomicPredecessor?.release))
       need(Array.isArray(seal.connectedBeforeStop), "Missing sealed connection observation");
     const resolver = createOwnerDomainResolver({
       verifyPlatformEvidence: (e) => {
@@ -168,6 +168,7 @@ export default async function activate(host) {
     });
     plugin = createAtomicPlugin(publishedHost, {
       assertOwnerPilotSiteCurrent,
+      ...(site.recoveredR8 && {recoveredOwnerOperationId:site.recoveredR8.operationId}),
       domain,
       qualification,
       bootstrapIssuer: issuer,

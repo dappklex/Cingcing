@@ -40,7 +40,7 @@ import {
   snapshotManagedInteractiveStartupInputs,
   createManagedInteractiveAuthSource,
 } from "./managed-interactive-auth-source.mjs";
-import { ownerChannel, ownerOperations, ownerApprovals, appendOwnerOperation, matchesOwnerHistory, successorOperationId, ownerPilotApprovalId, ownerPilotInput, ownerSuccessorCommand, ownerApproval } from "./managed-owner-pilot-contract.mjs";
+import { reconcileRetiredR8, retiredR8Route, ownerChannel, ownerOperations, ownerApprovals, appendOwnerOperation, matchesOwnerHistory, successorOperationId, ownerPilotApprovalId, ownerPilotInput, ownerSuccessorCommand, ownerApproval } from "./managed-owner-pilot-contract.mjs";
 import { inspectOwnerPilotProject, resolveOwnerPilotApproval } from "./managed-owner-pilot-preflight.mjs";
 import { createManagedPilotAuthority } from "./managed-pilot-authority.mjs";
 import { pilotShape, copyPilotData, isManagedCodexRestricted170Registry, createManagedCodexRestricted170PilotProfiles } from "./managed-pilot-profile.mjs";
@@ -709,7 +709,7 @@ async function composePlugin(host, options, atomic) {
       return atomic ? { ...snapshot, ownerPilotInspection: true,
         ...(atomic.managedGroupRouting ? { managedGroupProjects: atomic.managedGroupRouting.groups.map(g => g.projectId) } : {}),
         ...(atomic.ownerPilotConfigured && state.ownerPilotLedger && ownerOperations(state).length+1 < ownerApprovals.length &&
-          state.managedRuntimeRoutes?.activations.some(r=>r.approvalId===(ownerOperations(state).at(-1)?.approvalId ?? ownerPilotApprovalId) && r.code==="closed" && r.state==="blocked")
+          (retiredR8Route(state,atomic.recoveredOwnerOperationId) || state.managedRuntimeRoutes?.activations.some(r=>r.approvalId===(ownerOperations(state).at(-1)?.approvalId ?? ownerPilotApprovalId) && r.code==="closed" && r.state==="blocked"))
           ? {ownerPilotSuccessorProjectId: state.ownerPilotLedger.projectId} : {}),
         ...(atomic.ownerPilotConfigured ? { ownerPilotStartAvailable: true } : {}) } : snapshot;
     });
@@ -1324,7 +1324,7 @@ export function createAtomicPlugin(host, config, options = {}) {
     ) ||
     Reflect.ownKeys(config).some(
       (k) =>
-        ![...required, "projectBaseDirectory", "ownerPilotStartupInputs", "assertOwnerPilotSiteCurrent", "managedGroupRouting"].includes(k) ||
+        ![...required, "projectBaseDirectory", "ownerPilotStartupInputs", "assertOwnerPilotSiteCurrent", "recoveredOwnerOperationId", "managedGroupRouting"].includes(k) ||
         !Object.hasOwn(Object.getOwnPropertyDescriptor(config, k), "value"),
     ) ||
     (config.assertOwnerPilotSiteCurrent !== undefined && (types.isProxy(config.assertOwnerPilotSiteCurrent) || typeof config.assertOwnerPilotSiteCurrent !== "function")) ||
@@ -1351,6 +1351,9 @@ export function createAtomicPlugin(host, config, options = {}) {
   // Only the trusted local composition supplies these deployment inputs.
   const ownerStartup = config.ownerPilotStartupInputs === undefined ? undefined :
     snapshotManagedInteractiveStartupInputs(config.ownerPilotStartupInputs, restrictedLaunch);
+  if (config.recoveredOwnerOperationId !== undefined && (!ownerStartup ||
+      typeof config.assertOwnerPilotSiteCurrent !== "function" || typeof config.recoveredOwnerOperationId !== "string" ||
+      !/^successor\.[0-9]{13}\.[a-f0-9]{64}$/.test(config.recoveredOwnerOperationId))) throw managedCompositionError();
   const managedGroupRouting = config.managedGroupRouting === undefined ? undefined :
     copyPilotData(config.managedGroupRouting, "managed_group_unavailable");
   if (managedGroupRouting && (
@@ -2681,6 +2684,20 @@ export function createAtomicPlugin(host, config, options = {}) {
         service: facade,
         selection: { projectId },
       });
+    const initial = current();
+    if (initial.status === "matched" && retiredR8Route(rawStore.snapshot(),config.recoveredOwnerOperationId)) {
+      const ledgerFileId = claimContextAuthorityService(service.raw).ledgerFileId;
+      if (!initial.anchor || initial.anchor.ledgerFileId !== ledgerFileId) throw managedCompositionError();
+      const old = await facade.control("inspectOwnerSuccessorPredecessor",{projectId,ledgerFileId});
+      if (old.nextApproval !== ownerApprovals[3] || old.previousOperation !== config.recoveredOwnerOperationId)
+        throw managedCompositionError();
+      await storeFacade.transact(state => {
+        assertSiteCurrent();
+        if (managedAssembly || observingOwner || state.ownerPilotLedger?.projectId !== projectId ||
+            state.ownerPilotLedger.ledgerFileId !== ledgerFileId) throw managedCompositionError();
+        reconcileRetiredR8(state,config.recoveredOwnerOperationId,old.history);
+      });
+    }
     const prior = current(),
       r = prior.routes?.find(route=>route.approvalId===(prior.operations.at(-1)?.approvalId ?? ownerPilotApprovalId)),
       source = r?.sources[0];
@@ -3535,6 +3552,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       }
     },
     ownerPilotConfigured: !!ownerStartup,
+    recoveredOwnerOperationId: config.recoveredOwnerOperationId,
     managedGroupRouting,
     assertManagedGroupOperator() {
       assertAdmission();

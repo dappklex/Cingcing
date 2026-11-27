@@ -7,7 +7,10 @@ import {
   ownerSuccessorApprovalId,
 } from "../../src/managed-owner-pilot-contract.mjs";
 
-export async function assertSharedSuccessorBudget(source, copy) {
+export async function assertSharedSuccessorBudget(source, copy, {
+  currentApproval = ownerSuccessorApprovalId,
+  previousApproval = ownerPilotApprovalId,
+} = {}) {
   await backup(source, copy);
   const store = new ConversationStore(copy);
   const db = new DatabaseSync(copy);
@@ -16,7 +19,8 @@ export async function assertSharedSuccessorBudget(source, copy) {
       "SELECT * FROM managed_enrollments WHERE approval=?",
     );
     const original = lookup.get(ownerPilotApprovalId),
-      successor = lookup.get(ownerSuccessorApprovalId);
+      successor = lookup.get(currentApproval),
+      historical = lookup.get(previousApproval);
     const admin = store.managedExecutorState({ runtimeOwner: successor.owner });
     const currentLaunch = db
       .prepare("SELECT id FROM managed_launches WHERE enrollment=?")
@@ -44,7 +48,7 @@ export async function assertSharedSuccessorBudget(source, copy) {
     const lookupSource = db.prepare(
       "SELECT * FROM managed_dispatches WHERE enrollment=? ORDER BY rowid",
     );
-    const predecessor = lookupSource.get(original.id),
+    const predecessor = lookupSource.get(historical.id),
       [, second] = lookupSource.all(successor.id);
     const scope = db
       .prepare(
@@ -66,7 +70,7 @@ export async function assertSharedSuccessorBudget(source, copy) {
     const rootSession = {
       ...session,
       id: "historical-session",
-      conversation: original.conversation,
+      conversation: historical.conversation,
       provider_session: "historical-thread",
       creation_receipt: "historical-creation",
     };
@@ -84,7 +88,7 @@ export async function assertSharedSuccessorBudget(source, copy) {
         .get(secondTurn.id),
       id: "unknown-turn",
       session: rootSession.id,
-      conversation: original.conversation,
+      conversation: historical.conversation,
       task: predecessor.task,
       message: predecessor.message,
       writer_held: 0,

@@ -170,7 +170,7 @@ export function assertAtomicPortOwner(ports, requiredPid) {
     }
     const rows = result.split("\n");
     if (requiredPid)
-      need(rows.filter(r => r.startsWith("p")).join() === "p" + requiredPid &&
+      need((Array.isArray(requiredPid) ? requiredPid : [requiredPid]).some(pid=>rows.filter(r => r.startsWith("p")).join() === "p" + pid) &&
         rows.includes("n127.0.0.1:" + port), "R5 atomic owner listener changed");
     else need(!result, "Atomic owner listener still occupied");
   }
@@ -193,6 +193,7 @@ export function assertPredecessorsExited(spec) {
     "Original Main/Context exit unconfirmed",
   );
   if (spec.atomicPredecessor) assertAtomicPortOwner(spec.atomicPredecessor.ports);
+  if (spec.recoveredR8) assertAtomicPortOwner([spec.recoveredR8.port]);
 }
 export function assertHost(spec) {
   // Electron virtualizes app.asar as a directory. Hash its physical bytes.
@@ -201,7 +202,7 @@ export function assertHost(spec) {
     : { readFileSync };
   need(
     originalProcess(spec.hostPid) === spec.hostProcess &&
-      sha(fs.readFileSync(hostArchive)) === reviewedHostHash &&
+      sha(fs.readFileSync(hostArchive)) === (spec.recoveredR8 ? "a151f9da7aa65b0cce434e2bf605c9b3fedfed677aceca039fc40a912d616a44" : reviewedHostHash) &&
       sha(readFileSync(loader)) === spec.loaderHash,
     "Orca host/build changed since staging",
   );
@@ -311,7 +312,7 @@ export function connectedProjects(state) {
 }
 
 export function assertReleaseConnections(state, site, connectedBeforeStop = []) {
-  if (!["r7","r8"].includes(site.atomicPredecessor?.release)) return assertPilotConnections(state, site.activeProjects);
+  if (!site.recoveredR8 && !["r7","r8"].includes(site.atomicPredecessor?.release)) return assertPilotConnections(state, site.activeProjects);
   need(Array.isArray(site.connectedAtPrepare) && site.activeProjects?.includes(site.projectId),
     "Missing R7 connection baseline");
   checkProjectRecovery(state, site.activeProjects,

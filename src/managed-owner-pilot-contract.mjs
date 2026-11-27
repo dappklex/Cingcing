@@ -65,6 +65,35 @@ export function appendOwnerOperation(state, record) {
     state.ownerPilotRenewal = record;
   else (state.ownerPilotRenewals ??= []).push(record);
 }
+// The retired R8 process left Core enabled and SQLite revoked. Only the
+// publisher-attested operation may advance to the normal closed disposition.
+export function retiredR8Route(state, operationId) {
+  if (
+    !operationId ||
+    state.ownerPilotRenewal?.operationId !== operationId ||
+    ownerOperations(state).length !== 2
+  )
+    return;
+  return state.managedRuntimeRoutes?.activations.find(
+    (r) =>
+      r.approvalId === ownerRenewalApprovalId &&
+      r.activationId === operationId &&
+      r.state === "enabled" &&
+      r.code === "enabled",
+  );
+}
+export function reconcileRetiredR8(state, operationId, history) {
+  const route = retiredR8Route(state, operationId);
+  if (!route || history.length !== 3)
+    throw Error("Retired R8 association unavailable");
+  const closed = { ...route, state: "blocked", code: "closed" };
+  const routes = state.managedRuntimeRoutes.activations.map((r) =>
+    r === route ? closed : r,
+  );
+  if (!matchesOwnerHistory(routes, ownerOperations(state), history))
+    throw Error("Retired R8 receipts do not match");
+  Object.assign(route, { state: "blocked", code: "closed" });
+}
 // Join SQLite facts to the original Core route and Feishu admission.
 export function matchesOwnerHistory(routes, operations, history) {
   return (

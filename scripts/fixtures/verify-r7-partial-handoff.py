@@ -79,29 +79,9 @@ with tempfile.TemporaryDirectory(prefix="r7-partial-") as temporary:
         return load(stage / "site.json")
 
     old = load_site(real)
-    if release == "r8":
-        # Build the post-verification failure using the local owner and provider fixtures.
-        # R8 may be in live writer recovery; do not open its state directory.
-        original = root / "synthetic-r8"
-        original.mkdir()
-        subprocess.run(
-            [
-                "timeout",
-                "-k",
-                "4",
-                "90",
-                "node",
-                "--test",
-                "--test-name-pattern=renew-after-open",
-                "test/prompt-integration.test.mjs",
-            ],
-            env={**os.environ, "CINGCING_R8_HANDOFF_FIXTURE": str(original)},
-            check=True,
-            timeout=100,
-        )
-        save(original / "credential-intents.json", {"version": 1, "keys": {}})
-    else:
-        original = Path(old["stateDir"])
+    # On R8 use only the retired, immutable archive. The independent ordinary
+    # writer is serving the original ledger while this fixture runs.
+    original = real / "postpilot-backup" if release == "r8" else Path(old["stateDir"])
     sql = data / "conversations.sqlite"
     for sub in ["candidate", "rollback"]:
         shutil.copytree(
@@ -133,31 +113,6 @@ with tempfile.TemporaryDirectory(prefix="r7-partial-") as temporary:
     sqlite3.connect(str(sql) + ".owner.sqlite").close()
     state = load(data / "state.json")
     state["ownerPilotLedger"]["ledgerFileId"] = sha(sqlid.encode())
-    if release == "r8":
-        anchor = state["ownerPilotLedger"]
-        old["projectId"] = anchor["projectId"]
-        old["scopeDigest"] = sha(
-            json.dumps(
-                [
-                    anchor[k]
-                    for k in [
-                        "projectId",
-                        "appId",
-                        "ownerId",
-                        "chatId",
-                        "bindingRevision",
-                    ]
-                ],
-                separators=(",", ":"),
-            ).encode()
-        )
-        project = next(p for p in state["projects"] if p["id"] == old["projectId"])
-        project["bindingRevision"] = anchor["bindingRevision"]
-        state["contextService"] = {"projectIds": [project["id"]]}
-        state["worker"] = {"lifecycle": "running", "startup": "complete"}
-        state["projects"].extend(
-            {**project, "id": f"other-project-{i}"} for i in range(8)
-        )
     target = old["projectId"]
     active = [a for a in state["projects"] if a["status"] == "active"]
     others = [a for a in active if a["id"] != target]
@@ -348,6 +303,24 @@ syncBuiltinESMExports();
             sha((previous_stage / "artifacts.json").read_bytes())
             == "5c590773feb9510d62a968c6e6602209771f0c4b2e806c6f0cc143d20074ed65"
         )
+        subprocess.run(["node","--input-type=module","-e",
+          """import {readFileSync} from 'node:fs';
+             import {join} from 'node:path';
+             import assert from 'node:assert/strict';
+             import {readRecoveredR8, checkRecoveredBaseline} from './scripts/release/recovered-r8.mjs';
+             import {assertAtomicPilotStopped} from './scripts/release/owner-pilot-predecessor.mjs';
+             const [parent,copy]=process.argv.slice(1);
+             const {baseline,restart,operationId}=readRecoveredR8(parent);
+             const site={...restart,stage:join(parent,'review-only'),oldRoot:baseline.root,oldWorker:baseline.writerPid,
+               oldContext:baseline.contextPid,recoveredR8:{operationId},atomicPredecessor:undefined};
+             const core=JSON.parse(readFileSync(join(copy,'state.json')));
+             const receipt=JSON.parse(readFileSync(join(parent,'r8-restart-278','send-receipt.json')));
+             if (!core.messages.some(m=>m.id===receipt.id)) core.messages.push(receipt);
+             checkRecoveredBaseline(site,core);
+             assertAtomicPilotStopped({...site,stateDir:copy},core);
+             assert.throws(()=>assertAtomicPilotStopped({...site,stateDir:copy,recoveredR8:{operationId:'wrong'}},core));
+             console.log('Recovered baseline, stale R8 route and original exit receipts verified from archive');""",
+             real.parent,data],check=True,timeout=12)
         run("verify-packages", previous_stage)
         next_stage.mkdir()
         candidate, rollback = next_stage / "candidate", next_stage / "rollback"
@@ -364,7 +337,8 @@ syncBuiltinESMExports();
             "candidate": str(candidate),
             "fallback": str(rollback),
             "candidateId": ident(candidate),
-            "atomicPredecessor": {"release": release, "stage": str(previous_stage)},
+            "atomicPredecessor": None,
+            "recoveredR8": {"operationId": state["ownerPilotRenewal"]["operationId"], "port":60386},
             "retiredCandidate": str(next_stage / "retired-pilot-root"),
             "activeProjects": [p["id"] for p in active],
             "connectedAtPrepare": [

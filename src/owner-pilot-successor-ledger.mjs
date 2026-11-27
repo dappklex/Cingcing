@@ -119,11 +119,17 @@ export function inspectZeroSubmission(
       "SELECT process_key,role,pid,exit_receipt FROM managed_processes WHERE launch=? ORDER BY role",
     )
     .all(launch.id);
+  const index = ownerApprovals.indexOf(approval);
+  const verifiedOpen =
+    dispatch.code === "auth_postverification_open_failed" ||
+    (index > 2 &&
+      ["auth_thread_start_rpc", "auth_thread_start_contract"].includes(
+        dispatch.code,
+      ));
+  const eligibleFailure =
+    index < 2 ? dispatch.code === "store_unavailable" : verifiedOpen;
   if (
-    dispatch.code !==
-      (ownerApprovals.indexOf(approval) >= 2
-        ? "auth_postverification_open_failed"
-        : "store_unavailable") ||
+    !eligibleFailure ||
     [
       dispatch.launch,
       dispatch.session,
