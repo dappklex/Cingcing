@@ -87,6 +87,10 @@ function bindings(projects, profile, snapshot) {
           .digest("hex"),
       enrollments: new Set(),
       jobs: new Map(),
+      // Turns of one private chat are sequential: the next source is only
+      // dispatched after the previous turn reached a terminal state and its
+      // reply, if any, has a send receipt.
+      chain: Promise.resolve(),
       authorized: false,
       retired: false,
       drained: false,
@@ -295,16 +299,31 @@ export async function startManagedClaudeRouting(options) {
       transport.appId !== binding.appId
     )
       return { status: "ignored" };
+    // The claim is durable and ordered ahead of the turn it authorizes, so a
+    // redelivered source is a duplicate even while the first copy is queued.
+    const sourceKey = event.messageId;
+    if (binding.jobs.has(sourceKey) || store.hasClaudeSource(binding.projectId, sourceKey))
+      return { status: "duplicate" };
+    binding.jobs.set(sourceKey, { check: null });
+    const previous = binding.chain;
+    const run = previous.then(
+      () => turn(binding, event, transport),
+      () => turn(binding, event, transport),
+    );
+    // A rejected turn is this caller's result, never the next source's.
+    binding.chain = run.catch(() => {});
+    return run;
+  }
+
+  // One claimed source, executed in the binding's turn order.
+  async function turn(binding, event, transport) {
     const check = () => {
       transport.check();
       checkBinding(binding);
     };
     const sourceKey = event.messageId;
+    if (closed || binding.retired || !binding.authorized) return { status: "ignored" };
     check();
-    if (binding.jobs.has(sourceKey) || store.hasClaudeSource(binding.projectId, sourceKey))
-      return { status: "duplicate" };
-    // Durable claim precedes admission: a redelivered source can never fall
-    // back to the ordinary path, whatever happens next.
     if (
       !store.claimClaudeSource({
         projectId: binding.projectId,
@@ -324,8 +343,7 @@ export async function startManagedClaudeRouting(options) {
         text,
         uuid,
       }, check);
-    const checkJob = check;
-    binding.jobs.set(sourceKey, { check: checkJob });
+    binding.jobs.set(sourceKey, { check });
     try {
       const { enrollmentId } = await controller.enroll({
         scope: { projectId: binding.projectId, channelId: binding.channelId, agentId: claudeAgentId },
@@ -338,7 +356,7 @@ export async function startManagedClaudeRouting(options) {
         audience: "new",
       });
       binding.enrollments.add(enrollmentId);
-      checkJob();
+      check();
       const admission = await controller.dispatch({
         enrollmentId,
         authorizationVersion: 1,
@@ -361,7 +379,7 @@ export async function startManagedClaudeRouting(options) {
       if (admission.state === "duplicate") return { status: "duplicate" };
       const settled = await controller.wait({ dispatchId: admission.dispatchId });
       if (settled.outboxId) {
-        const delivery = await deliver(settled.outboxId, binding, event, send, checkJob);
+        const delivery = await deliver(settled.outboxId, binding, event, send, check);
         return { status: "received", delivery, dispatchId: admission.dispatchId };
       }
       // No model reply to send: report the durable state, never invent text.

@@ -54,15 +54,18 @@ const profile = (executable, endpoint) => ({
   endpoint,
 });
 
-async function harness(t, { file = false } = {}) {
+async function harness(t, { file = false, reply, turnTimeoutMs } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "cingcing-claude-entry-"));
   const t0 = Date.now();
-  const model = await localModel((body) => {
-    const wire = JSON.stringify(body.messages);
-    if (wire.includes("Return the remembered word"))
-      return { type: "text", text: "recalled " + (/WORD-[0-9a-z]+/i.exec(wire)?.[0] ?? "none") };
-    return { type: "text", text: "stored " + (/WORD-[0-9a-z]+/i.exec(wire)?.[0] ?? "none") };
-  });
+  const model = await localModel(
+    reply ??
+      ((body) => {
+        const wire = JSON.stringify(body.messages);
+        if (wire.includes("Return the remembered word"))
+          return { type: "text", text: "recalled " + (/WORD-[0-9a-z]+/i.exec(wire)?.[0] ?? "none") };
+        return { type: "text", text: "stored " + (/WORD-[0-9a-z]+/i.exec(wire)?.[0] ?? "none") };
+      }),
+  );
   const workspace = join(dir, "private");
   const other = join(dir, "other");
   await Promise.all([mkdir(workspace), mkdir(other)]);
@@ -121,7 +124,7 @@ async function harness(t, { file = false } = {}) {
       im = {
         message: {
           create: async (request) => {
-            outbound.push({ ...request, appId: this.appId });
+            outbound.push({ ...request, appId: this.appId, at: Date.now() - t0 });
             return { code: 0, data: { message_id: "om_out" + outbound.length } };
           },
         },
@@ -179,6 +182,7 @@ async function harness(t, { file = false } = {}) {
       : {
           claudeRouting: {
             ...selection,
+            ...(turnTimeoutMs ? { turnTimeoutMs } : {}),
             observe: (record) => events.push({ ...record, at: Date.now() - t0 }),
           },
         }),
@@ -519,5 +523,168 @@ test(
     const ledger = await h.ledger();
     assert.deepEqual(ledger.claims.map((r) => r.messageId), ["om_dm6"]);
     assert.deepEqual(ledger.launches, ["stopped"]);
+  },
+);
+
+test(
+  "a second source is dispatched only after the first turn's terminal state and send receipt",
+  { timeout: 180000, skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed" },
+  async (t) => {
+    // The first reply is held at the model so the second source arrives while
+    // the first turn is still in flight.
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const h = await harness(t, {
+      reply: async (body) => {
+        // Only the newest user turn carries the current word.
+        const last = body.messages.at(-1);
+        const text = typeof last.content === "string" ? last.content : last.content.map((b) => b.text).join("");
+        const word = /WORD-[0-9a-z]+/i.exec(text)?.[0];
+        if (word === "WORD-gate1") await gate;
+        return { type: "text", text: "stored " + word };
+      },
+    });
+    const first = h.receive("om_g1", "Remember WORD-gate1. Reply OK.");
+    const second = h.receive("om_g2", "Remember WORD-gate2. Reply OK.");
+    // Both sources are claimed immediately and in order; the first turn reaches
+    // the model and is held there, and nothing else moves.
+    const deadline = Date.now() + 30000;
+    while (h.model.requests.length < 1) {
+      assert.ok(Date.now() < deadline, "first turn never reached the model");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(h.events.filter((e) => e.kind === "frame").length, 1);
+    assert.equal(h.model.requests.length, 1);
+    assert.equal(h.outbound.length, 0);
+    // Release the first turn: its receipt precedes the second frame.
+    release();
+    const [a, b] = await Promise.all([first, second]);
+    assert.equal(a.delivery, "sent");
+    assert.equal(b.delivery, "sent");
+    assert.deepEqual(h.outbound.map((o) => JSON.parse(o.data.content).text), [
+      "stored WORD-gate1",
+      "stored WORD-gate2",
+    ]);
+    const frames = h.events.filter((e) => e.kind === "frame");
+    assert.equal(frames.length, 2);
+    assert.equal(frames[1].at >= h.outbound[0].at, true);
+    assert.equal(h.events.filter((e) => e.kind === "open").length, 1);
+    assert.equal(h.model.requests.length, 2);
+    const ledger = await h.ledger();
+    assert.deepEqual(
+      ledger.claims.map((r) => r.messageId),
+      ["om_g1", "om_g2"],
+    );
+    assert.deepEqual(
+      ledger.turns.map((r) => [r.status, r.seq]),
+      [["completed", 1], ["completed", 2]],
+    );
+  },
+);
+
+test(
+  "an unknown first-turn result never dispatches a second turn on that session",
+  { timeout: 180000, skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed" },
+  async (t) => {
+    // The model never answers the first turn; the adapter retires the session
+    // at its turn timeout and the outcome is unknown.
+    const h = await harness(t, {
+      turnTimeoutMs: 1500,
+      reply: (body) =>
+        /WORD-hang1/.test(JSON.stringify(body.messages))
+          ? null
+          : { type: "text", text: "stored WORD-hang2" },
+    });
+    const first = await h.receive("om_h1", "Remember WORD-hang1. Reply OK.");
+    assert.equal(first.status, "received");
+    assert.equal(first.delivery, "none");
+    assert.notEqual(first.state, "completed");
+    assert.equal(h.outbound.length, 0);
+    // The second source is still claimed and attributed, but the session is
+    // no longer trusted: no frame, no reply, never the ordinary path.
+    const second = await h.receive("om_h2", "Remember WORD-hang2. Reply OK.");
+    assert.equal(second.status, "received");
+    assert.equal(second.delivery, "none");
+    assert.equal(h.events.filter((e) => e.kind === "frame").length, 1);
+    assert.equal(h.model.requests.length, 1);
+    assert.equal(h.outbound.length, 0);
+    assert.equal(h.privateInputs.length, 0);
+    await h.close();
+    const ledger = await h.ledger();
+    assert.deepEqual(
+      ledger.claims.map((r) => r.messageId),
+      ["om_h1", "om_h2"],
+    );
+    assert.ok(ledger.turns.every((r) => r.status !== "completed"), JSON.stringify(ledger.turns));
+    assert.deepEqual(ledger.launches, ["stopped"]);
+  },
+);
+
+test(
+  "measurement: the same message and history cost less on the wire than the ordinary path, and the second turn applies only the new question",
+  { timeout: 180000, skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed" },
+  async (t) => {
+    const h = await harness(t);
+    const question1 = "Remember WORD-measure. Reply OK.";
+    const question2 = "Return the remembered word.";
+    assert.equal((await h.receive("om_m1", question1)).delivery, "sent");
+    assert.equal((await h.receive("om_m2", question2)).delivery, "sent");
+    // The ordinary path for the same project state receives the full owner
+    // prompt for each source (see the exit regression); measure it once.
+    await h.setProjectStatus("p", "paused");
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    await h.setProjectStatus("p", "active");
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    await h.receive("om_m3", question2);
+    assert.equal(h.privateInputs.length, 1);
+    const ordinaryBytes = Buffer.byteLength(h.privateInputs[0].text);
+    const frames = h.events.filter((e) => e.kind === "frame");
+    const turns = h.events.filter((e) => e.kind === "turn");
+    const results = h.events.filter((e) => e.kind === "event" && e.type === "result");
+    const requestBytes = h.model.requests.map((r) => Buffer.byteLength(JSON.stringify(r)));
+    const usage = results.map((r) => ({
+      input: r.usage?.input_tokens,
+      output: r.usage?.output_tokens,
+      cacheRead: r.usage?.cache_read_input_tokens,
+      cacheCreate: r.usage?.cache_creation_input_tokens,
+    }));
+    t.diagnostic(
+      JSON.stringify({
+        ordinary: { appliedBytes: ordinaryBytes },
+        managed: {
+          frameBytes: frames.map((f) => f.bytes),
+          turnElapsedMs: turns.map((e) => e.elapsedMs),
+          modelRequestBytes: requestBytes,
+          modelMessages: h.model.requests.map((r) => r.messages.length),
+          modelSystemBlocks: h.model.requests.map((r) => r.system.length),
+          usage,
+        },
+      }),
+    );
+    // Applied input: each frame is exactly one question plus the frame envelope.
+    const envelope = (text) =>
+      Buffer.byteLength(
+        JSON.stringify({
+          type: "user",
+          uuid: "00000000-0000-4000-8000-000000000000",
+          session_id: "00000000-0000-4000-8000-000000000000",
+          parent_tool_use_id: null,
+          message: { role: "user", content: text },
+        }),
+      ) + 1;
+    assert.equal(frames[0].bytes, envelope(question1));
+    assert.equal(frames[1].bytes, envelope(question2));
+    assert.ok(frames[1].bytes < ordinaryBytes / 10);
+    // Upstream request: the second request carries the conversation the CLI
+    // keeps itself; the applied input did not grow with history.
+    assert.ok(requestBytes[1] > requestBytes[0]);
+    assert.ok(frames[1].bytes <= frames[0].bytes + 64);
+    // Real usage is reported per turn by the provider result.
+    assert.equal(usage.length, 2);
+    assert.ok(usage.every((u) => Number.isSafeInteger(u.input) && Number.isSafeInteger(u.output)));
+    await h.close();
   },
 );
