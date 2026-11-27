@@ -143,6 +143,7 @@ with tempfile.TemporaryDirectory(prefix="r7-partial-") as temporary:
     assert len(active) == 9
     if release == "r11-selection":
         old["activeProjects"] = [p["id"] for p in active]
+        old["connectedAtPrepare"] = old["activeProjects"]
         old["independentR10Operation"] = state["ownerIndependentTrial"]["operationId"]
     other_count = 3 if release == "r11-selection" else 2
     recovering_peer = others[other_count]
@@ -235,7 +236,8 @@ cp.execFileSync = (exe, args, ...rest) => {
     const core=JSON.parse(fs.readFileSync(environment.MOCK_CORE,"utf8"));
     const snapshot = {
       ownerPilotStartAvailable:true, ownerIndependentRenewalProjectId:core.ownerPilotLedger.projectId,
-      worker:{startup:"complete",lifecycle:"running"},
+      worker:{startup:core.worker.startup,lifecycle:"running",connections:{active:core.projects.length,
+        connected:core.projects.filter(p=>p.connectionStatus==="connected").length}},
       projects:core.projects.map(p=>({id:p.id,status:p.status,connectionStatus:p.connectionStatus,
          componentHealth:{transport:{state:p.connectionStatus,capability:"available"}}})),
     };
@@ -278,7 +280,7 @@ syncBuiltinESMExports();
     phase = "running"
     current_package = previous_stage / "candidate"
 
-    def run(action, stage, *flags, why=None):
+    def mock_env():
         env = dict(
             os.environ,
             HOME=str(home),
@@ -300,6 +302,10 @@ syncBuiltinESMExports();
             text=True,
             timeout=4,
         ).strip()
+        return env
+
+    def run(action, stage, *flags, why=None):
+        env = mock_env()
         process = subprocess.Popen(
             [
                 "node",
@@ -499,6 +505,14 @@ import {{registerHooks}} from 'node:module';
             )
         run("prepare-after-r8-recovery", next_stage)
     else:
+        if release == "r11-selection":
+            target_project=next(p for p in active if p["id"]==target)
+            target_project["connectionStatus"]="reconnecting"
+            write_state()
+            run("prepare-after-"+release,next_stage,why="pilot_feishu_unavailable")
+            assert not next_stage.exists()
+            target_project["connectionStatus"]="connected"
+            write_state()
         run("prepare-after-" + release, next_stage)
     site = load_site(next_stage)
     assert len(site["connectedAtPrepare"]) == (9 if release == "r8" else other_count+1)
@@ -569,6 +583,14 @@ import {{registerHooks}} from 'node:module';
         current_package = next_stage / "candidate"
         (data / "worker.lock").write_text(str(worker_pid))
         save(next_stage / "candidate-attempt.json", dict(pid=worker_pid, hostPid=host))
+        if release == "r11-selection":
+            state["worker"]["startup"]="recovering"
+            write_state()
+            run("record-candidate",next_stage,why="Wait for complete recovery")
+            first_writer=(next_stage/"candidate-writer.json").read_bytes()
+            assert not (next_stage/"candidate-complete.json").exists()
+            state["worker"]["startup"]="complete"
+            write_state()
         run("record-candidate", next_stage, why="have not all recovered")
         recovering_peer["connectionStatus"] = "connected"
         write_state()
@@ -581,6 +603,9 @@ import {{registerHooks}} from 'node:module';
         run("record-candidate", next_stage, why="have not all recovered")
         assert load(next_stage/"candidate-complete.json") == complete
         if release == "r11-selection":
+            assert (next_stage/"candidate-writer.json").read_bytes()==first_writer
+            subprocess.run(["node","--import",mock,"scripts/fixtures/check-r11-daily-guard.mjs",
+                            next_stage,previous_stage,root],env=mock_env(),check=True,timeout=20)
             others[-1]["connectionStatus"]="connected"
             write_state()
             run("observe-before-rollback",next_stage)

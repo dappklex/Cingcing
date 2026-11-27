@@ -1,5 +1,6 @@
 import { ConversationStore } from "../src/conversation-store.mjs";
 import { assertSharedSuccessorBudget } from "./helpers/assert-owner-successor-budget.mjs";
+import { assertTargetConnections } from "../scripts/release/owner-pilot-site.mjs";
 import { assertAtomicPilotStopped } from "../scripts/release/owner-pilot-predecessor.mjs";
 import { independentApproval, independentLoginRenewal, ownerApprovals } from "../src/managed-owner-pilot-contract.mjs";
 import { inspectPredecessor, inspectZeroSubmission } from "../src/owner-pilot-successor-ledger.mjs";
@@ -511,13 +512,13 @@ async function setup(
     routerAgent,
     historyEvidence,
     closeCurrent() { return f.handle.close(); },
-    async restart({ successor = false, dropLogin = false, dropOpen = false, acceptedExit = false, holdLogin = false, recoveredOperation, native = false, issuerPort } = {}) {
+    async restart({ successor = false, dropLogin = false, dropOpen = false, acceptedExit = false, holdLogin = false, recoveredOperation, native = false, issuerPort, siteCheck } = {}) {
       renewalIssuerPort = issuerPort;
       if (native) nativeLoginBoundary = true;
       wsAcks.clear();
       if (recoveredOperation) {
         f.config.recoveredOwnerOperationId = recoveredOperation;
-        f.config.assertOwnerPilotSiteCurrent = () => {};
+        f.config.assertOwnerPilotSiteCurrent = siteCheck ?? (() => {});
       }
       if (successor) exitBeforeLogin = holdLogin === "write-unknown" ? "login-start-write-gate" :
         holdLogin ? "login-start-gate" : acceptedExit ? "exit-after-accept" : dropOpen ? "thread/start" : dropLogin ? "account/login/start" : false;
@@ -1322,7 +1323,8 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
   const ownerChangedBeforeLogin = scenario.endsWith("independent-recover-changed-before-login");
   const ownerChangedBeforeThread = scenario.endsWith("independent-recover-changed-before-thread");
   const ownerChangedBeforeSecond = scenario.endsWith("independent-recover-changed-before-second");
-  const renewIndependent = ownerChangedBeforeSecond || ownerChangedBeforeLogin || ownerChangedBeforeThread || wrongIsolatedAccount || issuerFailure || scenario.endsWith("independent-recover");
+  const partialRecovery = scenario.endsWith("independent-recover-partial");
+  const renewIndependent = partialRecovery || ownerChangedBeforeSecond || ownerChangedBeforeLogin || ownerChangedBeforeThread || wrongIsolatedAccount || issuerFailure || scenario.endsWith("independent-recover");
   const startupFailure = renewIndependent ? "fail" : scenario.split("independent-login-")[1];
   const afterOpen = independent || repeatOpen || scenario === "prelogin-successor-renew-after-open";
   const loseRenewedLogin = scenario === "prelogin-successor-renew-lost-login";
@@ -1985,7 +1987,41 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
                 t.after(()=>new Promise(resolve=>{issuer.close(resolve);issuer.closeAllConnections();}));
                 issuerPort=issuer.address().port;
               }
-              const successor = await f.restart({successor:true,native:true,issuerPort,recoveredOperation:originalOperation.operationId});
+              let successor;
+              const operationSite = {projectId:project.id,activeProjects:[project.id,...Array.from({length:8},(_,i)=>`peer-${i}`)]};
+              const siteCheck = partialRecovery ? () => assertTargetConnections(successor.store.snapshot(),operationSite) : undefined;
+              successor = await f.restart({successor:true,native:true,issuerPort,siteCheck,recoveredOperation:originalOperation.operationId});
+              if (partialRecovery) {
+                await successor.store.transact(s=>{
+                  const [p]=s.projects;
+                  for (const [index,id] of operationSite.activeProjects.slice(1).entries()) s.projects.push({
+                    ...p,id,appId:id,terminalHandle:id,worktreeId:id,connectionStatus:index<3?"connected":"reconnecting",
+                  });
+                });
+                const counts=()=>f.sql.prepare("SELECT (SELECT count(*) FROM managed_restricted_logins) logins,(SELECT count(*) FROM managed_turns WHERE submission_id IS NOT NULL) submissions").get();
+                const priorCounts=counts();
+                const beforeReads=calls.filter(x=>x==="select").length;
+                const actual=successor.runtime.connections.get(project.id);
+                successor.runtime.connections.set(project.id,{...actual});
+                try { await assert.rejects(fresh(),{code:"pilot_feishu_unavailable"}); }
+                finally {successor.runtime.connections.set(project.id,actual);}
+                await successor.store.transact(s=>s.projects.at(-1).status="paused");
+                await assert.rejects(fresh(),{code:"pilot_site_roster_changed"});
+                await successor.store.transact(s=>s.projects.at(-1).status="active");
+                const tmp = new DatabaseSync(path);
+                const stopped=launch();
+                try {
+                  tmp.prepare("UPDATE managed_launches SET stop_receipt=NULL WHERE id=?").run(stopped.id);
+                  await assert.rejects(fresh(),{code:"pilot_predecessor_unconfirmed"});
+                } finally {
+                  tmp.prepare("UPDATE managed_launches SET stop_receipt=? WHERE id=?").run(stopped.stop_receipt,stopped.id);
+                  tmp.close();
+                }
+                assert.equal(calls.filter(x=>x==="select").length,beforeReads);
+                onObserve=async()=>({error:"synthetic-invalid",email:"private-test@example.invalid"});
+                await assert.rejects(fresh(),{code:"OWNER_ACCOUNT_OBSERVATION_INVALID"});
+                assert.deepEqual(counts(),priorCounts);
+              }
               const selected = wrongIsolatedAccount ? {...witness,workspaceId:"newly-selected-workspace"} : witness;
               onObserve = async () => selected;
               if (scenario.endsWith("independent-recover")) {
@@ -2013,6 +2049,9 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
               assert.ok(offer.command.includes(offer.selection.reference));
               for (const privateLabel of [offer.selection.email, selected.workspaceId, selected.userIdSha256,offer.selection.workspaceName])
                 assert.ok(!offer.command.includes(privateLabel));
+              if (partialRecovery) {
+                await successor.store.transact(s=>{s.projects[1].connectionStatus="reconnecting";s.projects[5].connectionStatus="connected";});
+              }
               assert.equal(offer.command,(await fresh()).command);
               await f.ingress("wrong-new-actor",offer.command+"\nnew first",{chatId:privateChatId,chatType:"p2p"},{actorId:"foreign"});
               await f.ingress("wrong-new-chat",offer.command+"\nnew first",{chatId:"foreign",chatType:"p2p"});
@@ -2061,6 +2100,7 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
                 return;
               }
               await eventually(status,v=>v.state==="login","new isolated login after explicit DM");
+              if (partialRecovery) await successor.store.transact(s=>s.projects[2].connectionStatus="reconnecting");
               writeFileSync(f.restrictedTrace+".verified","synthetic");
               if (wrongIsolatedAccount || ownerChangedBeforeThread) {
                 assert.equal(callsTo("thread/start"),beforeWire[1]);
@@ -3988,3 +4028,5 @@ test("renewal refuses a new isolated workspace that differs from the private con
 
 for (const stage of ["login","thread","second"]) test("renewal fences a changed owner selection just before " + stage, t =>
   checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-recover-changed-before-"+stage));
+
+test("target-only operation prepares at four of nine and retains the selected scope through peer reconnects", t => checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-recover-partial"));

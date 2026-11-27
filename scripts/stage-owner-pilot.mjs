@@ -317,7 +317,7 @@ function assertLiveAtomic(site) {
       snap.ownerIndependentRenewalProjectId === site.projectId, "R11 selection is not unopened");
     assertLiveTarget(snap,site);
   }
-
+  return snap;
 }
 if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "prepare-after-r8", "prepare-after-r8-recovery", "prepare-after-r9", "prepare-after-r10","prepare-after-r11-selection"].includes(action)) {
   need((!flags.length || (flags.length === 2 && flags[0] === "--managed-group-proposal" &&
@@ -446,8 +446,11 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
       namespaceOwnerRoot: stateDir, stateDirectory: stateDir,
     });
     site.atomicPredecessor = { ...atomic, stage: dirname(oldRoot), ports };
-    assertLiveAtomic(site);
+    const live = assertLiveAtomic(site);
     if (atomicRelease === "r11-selection") {
+      site.connectedAtPrepare = [...new Set([...site.connectedAtPrepare,...connectedProjects(live)])];
+      assertReleaseConnections(live,site);
+      assertReleaseConnections(state,site);
       assertTargetConnections(state,site);
       assertAtomicPilotStopped(site,state);
     }
@@ -561,7 +564,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
       "STOP BLOCKED: original directories changed",
     );
     verifyLivePackage(dirname(stage), spec.oldRoot, spec.initialSchema, spec.atomicPredecessor, spec.recoveredR8);
-    if (spec.atomicPredecessor) assertLiveAtomic(spec);
+    const live = spec.atomicPredecessor ? assertLiveAtomic(spec) : undefined;
     verifyStartingJournal(spec.stateDir, spec.initialSchema);
     const worker = originalProcess(spec.oldWorker),
       child = originalProcess(spec.oldContext);
@@ -618,6 +621,11 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
       const verified = verifiedConnections(spec);
       assertReleaseConnections(state, spec, verified);
       const online = connectedProjects(state);
+      if (spec.atomicPredecessor?.release === "r11-selection") {
+        online.push(...connectedProjects(live).filter(id=>!online.includes(id)));
+        assertReleaseConnections(live,spec,[...verified,...online]);
+        assertReleaseConnections(state,spec,online);
+      }
       if (online.some(id => !verified.includes(id)))
         appendFileSync(join(stage, "prestop-connections.jsonl"), JSON.stringify(online) + "\n", {mode:0o600});
     } else if (spec.activeProjects) assertReleaseConnections(state, spec);
@@ -780,7 +788,7 @@ if (action === "record-candidate" || action === "observe-before-rollback") {
     assertTargetConnections(current,spec);
     candidateGeneration(spec,p,receipt.contextPid);
     need(spec.atomicPredecessor?.release === "r11-selection", "Unsupported maintenance predecessor");
-    appendFileSync(join(stage,"rollback-connections.jsonl"), JSON.stringify(connectedProjects(current))+"\n",{mode:0o600});
+    appendFileSync(join(stage,"rollback-connections.jsonl"), JSON.stringify([...new Set([...connectedProjects(current),...connectedProjects(snapshot)])])+"\n",{mode:0o600});
     console.log("Current candidate connections recorded before rollback");
   } else {
     if (spec.atomicPredecessor?.release === "r11-selection") assertReleaseConnections(snapshot,spec,seal.connectedBeforeStop);
