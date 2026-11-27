@@ -1,4 +1,5 @@
 import { types } from "node:util";
+import { isFeishuWsDisconnect } from "./feishu-ws-control.mjs";
 // Display facts only. None of these fields grants source/routing authority.
 const states = new Set([
   "connecting",
@@ -127,6 +128,7 @@ export function componentHealth(
       "lastConnectTime",
       "nextConnectTime",
       "lastCanonicalEventAt",
+      "lastDisconnect",
     ],
   );
   const capability =
@@ -154,6 +156,9 @@ export function componentHealth(
     reconnectAttempts: healthTime(observed?.reconnectAttempts),
     lastConnectTime: healthTime(observed?.lastConnectTime),
     nextConnectTime: healthTime(observed?.nextConnectTime),
+    ...(isFeishuWsDisconnect(observed?.lastDisconnect) && {
+      lastDisconnect: { ...observed.lastDisconnect },
+    }),
     fault: fault(saved.transport?.fault),
   };
   const messages = (state.messages ?? []).filter(

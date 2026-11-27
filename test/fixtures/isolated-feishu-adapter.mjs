@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { createServer } from "node:http";
-import { WSClient } from "@larksuiteoapi/node-sdk";
+import { WSClient, LoggerLevel } from "@larksuiteoapi/node-sdk";
 import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
 import {
   Worker,
@@ -75,6 +75,16 @@ if (!isMainThread) {
       }
       if (scenario === "foreign" && f.type === "canonical-event")
         f.generation++;
+      if (scenario === "invalid-disconnect" && f.type === "health")
+        f.payload.lastDisconnect = {
+          reason: "socket_closed",
+          at: 1,
+          lastPingAt: null,
+          lastPongAt: null,
+          watchdogElapsedMs: null,
+          watchdogWallElapsedMs: null,
+          upstream: "PRIVATE",
+        };
       if (
         scenario === "withheld-refresh" &&
         f.type === "health" &&
@@ -232,6 +242,37 @@ if (!isMainThread) {
           reconnectNonce: 0,
           reconnectInterval: 1,
           pingInterval: 60_000,
+        });
+        return { ok: true };
+      }
+    };
+  }
+  if (scenario.startsWith("sdk-heartbeat-")) {
+    sdk.LoggerLevel = LoggerLevel;
+    Math.random = () => 0.75;
+    sdk.WSClient = class extends WSClient {
+      constructor(options) {
+        super({
+          ...options,
+          wsConfig: { ...options.wsConfig, pingTimeout: 0.3 },
+          onReady: () => {
+            options.onReady();
+            if (["sdk-heartbeat-delay", "sdk-heartbeat-queued-pong"].includes(scenario)) {
+              setTimeout(() => {
+                Atomics.store(gate, 14, 1);
+                Atomics.wait(gate, 15, 0, 650);
+              }, 60);
+            }
+          },
+        });
+      }
+      async pullConnectConfig() {
+        this.wsConfig.updateWs({
+          connectUrl: `ws://127.0.0.1:${workerData.heartbeatPort}/ws`,
+          serviceId: 1,
+          reconnectNonce: 2000,
+          reconnectInterval: 1000,
+          pingInterval: 3000,
         });
         return { ok: true };
       }
@@ -496,6 +537,7 @@ export async function fixture(t, options = {}) {
         workerData: {
           scenario: options.scenario ?? "normal",
           raw: options.raw,
+          heartbeatPort: options.heartbeatPort,
           gate: gate.buffer,
         },
       });

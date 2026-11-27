@@ -9,6 +9,7 @@ import {
 } from "./fixtures/isolated-feishu-adapter.mjs";
 import { FeishuConnection } from "../src/feishu.mjs";
 import * as isolated from "../src/feishu-isolated.mjs";
+import { WebSocketServer } from "ws";
 
 test("synchronous factory creates actual claimable host and no client, request or Worker; unused close is distinct", async (t) => {
   const f = await fixture(t);
@@ -1283,4 +1284,71 @@ test("the installed SDK times out a silent socket upgrade and retries in the sam
     await f.connection.close();
     await opening.catch(() => {});
   }
+});
+
+function heartbeatPong() {
+  // SDK Frame method=control, header type=pong and valid JSON data.
+  const json = Buffer.from(JSON.stringify({
+    PingInterval: 3, ReconnectCount: 5, ReconnectInterval: 1, ReconnectNonce: 2,
+  }));
+  return Buffer.concat([
+    Buffer.from([8, 0, 16, 0, 24, 1, 32, 0, 42, 12, 10, 4]),
+    Buffer.from("type"),
+    Buffer.from([18, 4]),
+    Buffer.from("pong"),
+    Buffer.from([66, json.length]),
+    json,
+  ]);
+}
+
+for (const scenario of ["silent", "peer-close", "delay", "queued-pong"])
+  test(`installed SDK reports the first reconnect schedule and distinguishes heartbeat ${scenario}`, async (t) => {
+    const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+    t.after(() => new Promise((resolve) => {
+      for (const client of server.clients) client.terminate();
+      server.close(resolve);
+    }));
+    const socket = new Promise((resolve) => server.once("connection", resolve));
+    await new Promise((resolve) => server.once("listening", resolve));
+    server.on("connection", (peer) => {
+      if (scenario !== "peer-close") return;
+      peer.on("message", () => peer.send(heartbeatPong()));
+    });
+    const f = await fixture(t, {
+      scenario: "sdk-heartbeat-" + scenario,
+      heartbeatPort: server.address().port,
+      appId: "cli_0000000000000001",
+    });
+    await f.connection.connect();
+    const answered = scenario === "peer-close" || scenario === "queued-pong";
+    if (scenario === "queued-pong") {
+      await until(() => Atomics.load(f.gate, 14) === 1, "Worker is paused");
+      (await socket).send(heartbeatPong());
+      const refreshed = await f.connection.refreshHealth({ timeoutMs: 2000 });
+      assert.equal(refreshed.state, "connected", "queued pong was read after the simulated resume");
+      assert.equal(refreshed.lastDisconnect, undefined);
+    }
+    if (scenario === "peer-close") {
+      await new Promise((resolve) => setTimeout(resolve, 375));
+      assert.equal(f.connection.getHealthSnapshot().state, "connected", "valid pong prevents false timeout");
+    }
+    if (answered) (await socket).close(1012, "PRIVATE_SERVER_CLOSE_REASON");
+    await until(() => f.health.some((h) => h.status === "reconnecting"));
+    const snapshot = f.connection.getHealthSnapshot();
+    assert.ok(snapshot.nextConnectTime > snapshot.observedAt,
+      "the first reconnect frame carries the current SDK schedule");
+    const close = snapshot.lastDisconnect;
+    assert.equal(close?.reason, answered ? "socket_closed" : "heartbeat_timeout");
+    assert.equal(JSON.stringify(close).includes("PRIVATE_SERVER_CLOSE_REASON"), false);
+    assert.ok(close.lastPingAt <= close.at);
+    if (answered) assert.ok(close.lastPongAt >= close.lastPingAt);
+    else assert.equal(close.lastPongAt, null);
+    if (scenario === "delay") assert.ok(close.watchdogElapsedMs >= 600);
+  });
+
+test("the health boundary rejects unexpected raw data inside disconnect observations", async (t) => {
+  const f = await fixture(t, { scenario: "invalid-disconnect" });
+  await assert.rejects(f.connection.connect(), { connectionFault: "WS_HOST_START_FAILED" });
+  assert.equal(f.wsHost.getHealthSnapshot().faultCode, "protocol_error");
+  assert.equal(f.connection.getHealthSnapshot().lastDisconnect, undefined);
 });

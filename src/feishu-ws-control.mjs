@@ -32,6 +32,21 @@ function fields(v, required, optional = []) {
     required.every((key) => Object.hasOwn(v, key))
   );
 }
+// Disconnect observations carry fixed facts only, never SDK logger arguments.
+const disconnectTimes = [
+  "lastPingAt", "lastPongAt", "watchdogElapsedMs", "watchdogWallElapsedMs",
+];
+export function isFeishuWsDisconnect(value) {
+  return (
+    fields(value, ["reason", "at", ...disconnectTimes]) &&
+    ["heartbeat_timeout", "socket_closed"].includes(value.reason) &&
+    Number.isSafeInteger(value.at) && value.at >= 0 &&
+    disconnectTimes.every((key) =>
+      value[key] === null || (Number.isSafeInteger(value[key]) && value[key] >= 0)) &&
+    (value.reason === "heartbeat_timeout" ||
+      (value.watchdogElapsedMs === null && value.watchdogWallElapsedMs === null))
+  );
+}
 const cardKeys = ["eventId", "actorId", "chatId", "messageId"];
 const commentKeys = [
   "eventId",

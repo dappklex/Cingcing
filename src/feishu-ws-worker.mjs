@@ -1,6 +1,7 @@
 // Trusted entry only. No module/method selection is accepted over IPC.
 import { isMainThread, parentPort } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
+import { performance } from "node:perf_hooks";
 import * as sdkDefault from "@larksuiteoapi/node-sdk";
 import {
   parseFeishuWsControl,
@@ -42,6 +43,8 @@ function tree(v, depth = 0, budget = { n: 0 }) {
   }
 }
 const quiet = { trace() {}, debug() {}, info() {}, warn() {}, error() {} };
+// This SDK has no public heartbeat or socket-close-reason callback.
+const watchdogWarning = /^no pong\/inbound within [0-9]{1,3}(?:\.[0-9]{1,3})?s of last ping, terminating to trigger reconnect$/;
 const consume = (v) => {
   if (v == null) return;
   let native = false;
@@ -76,7 +79,8 @@ export function runFeishuWsWorker({
     bytes = 0,
     overflow = false,
     disposedSent = false,
-    lastCanonicalEventAt = null;
+    lastCanonicalEventAt = null,
+    lastDisconnect = null;
   const send = (type, payload, reserved = false) => {
     if (!context) return;
     if (!reserved && sent >= Number.MAX_SAFE_INTEGER - 1) {
@@ -171,6 +175,7 @@ export function runFeishuWsWorker({
         ? time(Math.ceil(raw.nextConnectTime))
         : null,
       lastCanonicalEventAt,
+      ...(lastDisconnect && { lastDisconnect }),
       observedAt: Date.now(),
       requestId,
     };
@@ -278,17 +283,58 @@ export function runFeishuWsWorker({
     started = true;
     const { appId, appSecret, botId } = f.payload;
     let opened = false, pendingRetryObservation = false;
-    const logger = { ...quiet, error() {
-      fault("sdk_event_error", false);
-      if (opened || closed || pendingRetryObservation) return;
-      pendingRetryObservation = true;
-      // The first SDK retry has no onReconnecting callback. Read its own
-      // schedule after this turn, without copying SDK log arguments.
-      setImmediate(() => {
-        pendingRetryObservation = false;
-        if (!opened && !closed) health();
-      });
-    } };
+    let ping = null, lastPongAt = null, watchdog = null;
+    const logger = {
+      ...quiet,
+      trace(args) {
+        if (!Array.isArray(args) || args.length !== 2) return;
+        const [channel, event] = args;
+        if (channel !== "[ws]") return;
+        if (event === "ping success") {
+          ping = { at: Date.now(), monotonic: performance.now() };
+          watchdog = null;
+        } else if (event === "update wsConfig with pong data") lastPongAt = Date.now();
+      },
+      warn(args) {
+        if (!Array.isArray(args) || args.length !== 2) return;
+        const [channel, event] = args;
+        if (channel !== "[ws]" || typeof event !== "string" || !watchdogWarning.test(event))
+          return;
+        const at = Date.now();
+        watchdog = {
+          at,
+          elapsed: ping ? time(Math.round(performance.now() - ping.monotonic)) : null,
+          wallElapsed: ping ? time(at - ping.at) : null,
+        };
+      },
+      debug(args) {
+        if (!Array.isArray(args) || args.length !== 2) return;
+        const [channel, event] = args;
+        if (channel !== "[ws]" || event !== "client closed") return;
+        lastDisconnect = {
+          reason: watchdog ? "heartbeat_timeout" : "socket_closed",
+          at: watchdog?.at ?? Date.now(),
+          lastPingAt: ping?.at ?? null,
+          lastPongAt,
+          watchdogElapsedMs: watchdog?.elapsed ?? null,
+          watchdogWallElapsedMs: watchdog?.wallElapsed ?? null,
+        };
+        ping = null;
+        lastPongAt = null;
+        watchdog = null;
+      },
+      error() {
+        fault("sdk_event_error", false);
+        if (opened || closed || pendingRetryObservation) return;
+        pendingRetryObservation = true;
+        // The first SDK retry has no onReconnecting callback. Read its own
+        // schedule after this turn, without copying SDK log arguments.
+        setImmediate(() => {
+          pendingRetryObservation = false;
+          if (!opened && !closed) health();
+        });
+      },
+    };
     const handlers = {
       "im.message.receive_v1": (raw) => {
         if (closed) throw new Error("WS event not accepted");
@@ -331,6 +377,7 @@ export function runFeishuWsWorker({
       appId,
       appSecret,
       logger,
+      loggerLevel: sdk.LoggerLevel?.trace,
       // SDK discovery already has its own 15 s timeout. Bound the subsequent
       // upgrade so a silent peer can reach the SDK's normal retry path.
       handshakeTimeoutMs: 10000,
@@ -342,7 +389,8 @@ export function runFeishuWsWorker({
         queueMicrotask(() => health());
       },
       onReconnected: () => queueMicrotask(() => health()),
-      onReconnecting: () => health(),
+      // SDK publishes the newly scheduled retry after onReconnecting returns.
+      onReconnecting: () => queueMicrotask(() => health()),
       onError: () => fault("sdk_failed"),
     });
     health();

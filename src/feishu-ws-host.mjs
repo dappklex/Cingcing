@@ -7,7 +7,7 @@ import { Worker } from "node:worker_threads";
 import { types } from "node:util";
 import { performance } from "node:perf_hooks";
 import { randomUUID } from "node:crypto";
-import { isFeishuWsControl } from "./feishu-ws-control.mjs";
+import { isFeishuWsControl, isFeishuWsDisconnect } from "./feishu-ws-control.mjs";
 import { isCanonicalFeishuInbound } from "./feishu-inbound.mjs";
 const apply = Reflect.apply,
   intrinsicThen = Promise.prototype.then,
@@ -72,6 +72,23 @@ const id = (v) =>
   v.isWellFormed() &&
   !v.includes("\0") &&
   Buffer.byteLength(v) <= 512;
+const healthKeys = [
+  "state", "reconnectAttempts", "lastConnectTime", "nextConnectTime",
+  "lastCanonicalEventAt", "observedAt", "requestId",
+];
+function validHealth(p) {
+  if (!p || typeof p !== "object") return false;
+  const includesDisconnect = Object.hasOwn(p, "lastDisconnect");
+  return (
+    exact(p, includesDisconnect ? [...healthKeys, "lastDisconnect"] : healthKeys) &&
+    ["idle", "unknown", "connecting", "connected", "reconnecting", "failed"].includes(p.state) &&
+    [p.reconnectAttempts, p.lastConnectTime, p.nextConnectTime, p.lastCanonicalEventAt]
+      .every((v) => v === null || (Number.isSafeInteger(v) && v >= 0)) &&
+    Number.isSafeInteger(p.observedAt) && p.observedAt >= 0 &&
+    (p.requestId === null || id(p.requestId)) &&
+    (!includesDisconnect || isFeishuWsDisconnect(p.lastDisconnect))
+  );
+}
 function tree(v, depth = 0, b = { n: 0 }) {
   if (depth > 12 || ++b.n > 4096) throw error("protocol_error");
   if (v && typeof v === "object") {
@@ -644,35 +661,7 @@ function createHost(options, asyncObservers) {
         if (!isFeishuWsControl(f.type, f.payload)) throw error("protocol_error");
       } else if (f.type === "health") {
         const p = f.payload;
-        if (
-          !exact(p, [
-            "state",
-            "reconnectAttempts",
-            "lastConnectTime",
-            "nextConnectTime",
-            "lastCanonicalEventAt",
-            "observedAt",
-            "requestId",
-          ]) ||
-          ![
-            "idle",
-            "unknown",
-            "connecting",
-            "connected",
-            "reconnecting",
-            "failed",
-          ].includes(p.state) ||
-          [
-            p.reconnectAttempts,
-            p.lastConnectTime,
-            p.nextConnectTime,
-            p.lastCanonicalEventAt,
-          ].some((v) => v !== null && (!Number.isSafeInteger(v) || v < 0)) ||
-          !Number.isSafeInteger(p.observedAt) ||
-          p.observedAt < 0 ||
-          (p.requestId !== null && !id(p.requestId))
-        )
-          throw error("protocol_error");
+        if (!validHealth(p)) throw error("protocol_error");
         if (
           p.requestId !== null &&
           p.requestId !== refreshPending?.requestId &&
@@ -730,35 +719,7 @@ function createHost(options, asyncObservers) {
       received = f.seq;
       if (f.type === "health") {
         const p = f.payload;
-        if (
-          !exact(p, [
-            "state",
-            "reconnectAttempts",
-            "lastConnectTime",
-            "nextConnectTime",
-            "lastCanonicalEventAt",
-            "observedAt",
-            "requestId",
-          ]) ||
-          ![
-            "idle",
-            "unknown",
-            "connecting",
-            "connected",
-            "reconnecting",
-            "failed",
-          ].includes(p.state) ||
-          [
-            p.reconnectAttempts,
-            p.lastConnectTime,
-            p.nextConnectTime,
-            p.lastCanonicalEventAt,
-          ].some((v) => v !== null && (!Number.isSafeInteger(v) || v < 0)) ||
-          !Number.isSafeInteger(p.observedAt) ||
-          p.observedAt < 0 ||
-          (p.requestId !== null && !id(p.requestId))
-        )
-          throw error("protocol_error");
+        if (!validHealth(p)) throw error("protocol_error");
         if (p.requestId !== null && p.requestId !== refreshPending?.requestId) {
           if (!expiredRefresh.has(p.requestId)) throw error("protocol_error");
           expiredRefresh.delete(p.requestId);
