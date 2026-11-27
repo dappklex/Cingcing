@@ -729,6 +729,75 @@ test("first owner messages are durable while bootstrap submission waits and then
   assert.match(row.readiness.summary, /尚未确认开始执行/);
 });
 
+test("the ordinary entry accepts a real message's 13-digit create_time, keeps it in the stored source and still serves the old shape", async (t) => {
+  let callbacks;
+  const f = await bindingFixture(t, {
+    connectionFactory: (descriptor) => {
+      callbacks = descriptor;
+      return {
+        connect: async () => {},
+        close: async () => {},
+        sendText: async () => ({ messageId: "intro" }),
+      };
+    },
+  });
+  const receipts = [];
+  f.runtime.orca.send = async (project, text) => {
+    receipts.push({ project, text });
+    return { status: "input_accepted" };
+  };
+  await f.handlers.get("bind")({ ...f.input, terminalHandle: "codex-owner" });
+  // Feishu sends message.create_time as epoch milliseconds in a decimal string;
+  // the parser carries it as createdAt and every real receive_v1 message has it.
+  const createTime = String(Date.now());
+  const dm = (messageId, time) =>
+    parseFeishuInbound(
+      {
+        event_id: "evt_" + messageId,
+        sender: { sender_type: "user", sender_id: { open_id: "owner" } },
+        message: {
+          message_id: messageId,
+          chat_id: "dm",
+          chat_type: "p2p",
+          message_type: "text",
+          content: JSON.stringify({ text: `Owner input ${messageId}` }),
+          ...(time === undefined ? {} : { create_time: time }),
+        },
+      },
+      "bot",
+    );
+  const timed = dm("timed", createTime);
+  assert.equal(timed.createdAt, Number(createTime));
+  assert.deepEqual(
+    [
+      await callbacks.onMessage(timed),
+      await callbacks.onMessage(dm("legacy")),
+      await callbacks.onMessage({ ...dm("bad", createTime), createdAt: 1.5 }),
+    ],
+    [{ status: "received" }, { status: "received" }, { status: "ignored" }],
+  );
+  for (let attempt = 0; attempt < 200 && receipts.length < 3; attempt++)
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  // receipts[0] is the binding bootstrap; the owner inputs reached the terminal.
+  assert.equal(receipts.length, 3);
+  assert.match(receipts[1].text, /Owner input timed/);
+  assert.match(receipts[2].text, /Owner input legacy/);
+  assert.ok(
+    receipts.slice(1).every((r) => r.project.terminalHandle === "codex-owner"),
+  );
+  const snapshot = f.store.snapshot();
+  assert.deepEqual(
+    snapshot.messages
+      .filter((m) => m.direction === "inbound")
+      .map((m) => [m.source.messageId, m.source.createdAt]),
+    [["timed", Number(createTime)], ["legacy", undefined]],
+  );
+  assert.equal(
+    snapshot.events.filter((e) => e.id.endsWith(":message:bad")).length,
+    0,
+  );
+});
+
 test("registration snapshot stops asking for authorization while credentials are being saved", async (t) => {
   const authorizationShown = Promise.withResolvers();
   const authorized = Promise.withResolvers();

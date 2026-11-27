@@ -250,7 +250,12 @@ async function setup(
     return route;
   };
   const route = mount ? makeRoute() : undefined;
-  const event = (id = "one", text = " exact current text ", patch = {}) => ({
+  const event = (
+    id = "one",
+    text = " exact current text ",
+    patch = {},
+    { createTime } = {},
+  ) => ({
     ...parseFeishuInbound(
       {
         event_id: "event-" + id,
@@ -262,6 +267,8 @@ async function setup(
           ...(group ? { mentions: [{ id: { open_id: "bot" } }] } : {}),
           message_type: "text",
           content: JSON.stringify({ text }),
+          // Feishu's message.create_time, as a real receive_v2 event carries it.
+          ...(createTime === undefined ? {} : { create_time: createTime }),
         },
       },
       "bot",
@@ -353,6 +360,40 @@ test("genuine registered two turns use one managed thread, exact text and no leg
     f.rows().sources.map((s) => s.state),
     ["admitted", "admitted"],
   );
+});
+test("a registered owner message carrying Feishu's 13-digit create_time is admitted by the managed entry and reaches the managed thread", async (t) => {
+  const f = await setup(t);
+  assert.equal((await f.route.activate()).state, "enabled");
+  const createTime = String(Date.now()),
+    body = " timed current only ";
+  const timed = f.event("timed", body, {}, { createTime });
+  assert.equal(timed.createdAt, Number(createTime));
+  assert.deepEqual(await f.input(timed), { status: "received" });
+  // A carried creation time that is not a positive epoch-millisecond integer
+  // is refused by the entry, before any lane.
+  assert.deepEqual(
+    await f.input({ ...timed, createdAt: Number(createTime) + 0.5 }),
+    { status: "ignored" },
+  );
+  await f.wait((s) => s.submits === 1);
+  await f.command("complete");
+  const s = await f.command("snapshot");
+  assert.deepEqual(
+    s.inputs.map((i) => i.bodyHash),
+    [createHash("sha256").update(body).digest("hex")],
+  );
+  // The admitted source is recorded under the digest of the whole event, the
+  // authenticated creation time included.
+  assert.deepEqual(
+    f.rows().sources.map((x) => [x.sourceKey, x.state, x.inputDigest]),
+    [["timed", "admitted", routeModule.managedRuntimeSourceDigest(timed)]],
+  );
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_dispatches").get().n,
+    1,
+  );
+  assert.equal(f.legacy.length, 0);
+  assert.equal(f.store.snapshot().deliveries.length, 0);
 });
 test("plain incoming DTO cannot mint registered source permission or enter legacy after activation", async (t) => {
   const f = await setup(t);

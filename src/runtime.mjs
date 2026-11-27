@@ -248,6 +248,10 @@ const inboundFields = new Set([
   "originalCreatedAt",
   "messageType",
   "parts",
+  // The authenticated Feishu event's own creation time (epoch milliseconds),
+  // carried by every real receive_v1 message; validated like the canonical
+  // event validates it. Older shapes without it keep their ordinary path.
+  "createdAt",
 ]);
 function mediaNoticeAuthorized(state, message) {
   const p = state.projects.find((p) => p.id === message.projectId);
@@ -2305,7 +2309,11 @@ export class Runtime {
       ) ||
       (event.chatType !== undefined &&
         !["p2p", "group"].includes(event.chatType)) ||
-      (event.senderType !== undefined && event.senderType !== "user")
+      (event.senderType !== undefined && event.senderType !== "user") ||
+      // Same rule as the canonical event: a carried creation time is a
+      // positive epoch-millisecond integer, or the source is not accepted.
+      (event.createdAt !== undefined &&
+        !(Number.isSafeInteger(event.createdAt) && event.createdAt >= 1))
     )
       return { status: "ignored" };
     if (
