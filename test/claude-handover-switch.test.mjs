@@ -147,7 +147,10 @@ async function site(t) {
       projectId: "p",
       settlement: pilotSettlement({ ledgerFile, state: await disk(), projectId: "p" }),
     });
-  const activate = async () => {
+  // The candidate as the publisher would compose it: the atomic plugin with
+  // the site's inputs and, like the formal candidate, the proposal it carries
+  // (`claude`: { projects, profile }; none = a candidate without a proposal).
+  const activate = async (claude) => {
     const current = { ok: true };
     const plugin = createAtomicPlugin(
       f.host,
@@ -162,6 +165,7 @@ async function site(t) {
           stableAdministratorInputs: true,
           independentConfigServer: "absent",
         },
+        ...(claude ? { managedClaudeRouting: claude } : {}),
       },
       { native: null, orca: { async workspaces() { return []; }, async send() { return { status: "input_accepted" }; } } },
     );
@@ -172,6 +176,7 @@ async function site(t) {
     return {
       snapshot: () => call("snapshot"),
       decide: () => call("decide-owner-pilot-claude-handover"),
+      withdraw: () => call("withdraw-owner-pilot-claude-handover"),
       oldEntries: () => oldEntries.map((name) => [name, () => call(name)]),
       async close() {
         await plugin.close();
@@ -189,12 +194,13 @@ async function site(t) {
   return { f, root, file, ledgerFile, db, anchor, history, proposalFile, disk, derive, activate, check };
 }
 
-test("the switch refuses a replaced ledger, an unreleased writer and a changed private chat without touching the old path, then the trusted handler appends the unchanged candidate", { timeout: 180000 }, async (t) => {
+test("the switch refuses a replaced ledger, an unreleased writer and a changed private chat without touching the old path, then the trusted handler appends the unchanged candidate and composes the route in the same instance", { timeout: 180000 }, async (t) => {
   const s = await site(t);
-  const a = await s.activate();
+  const derived = await s.derive();
+  const a = await s.activate({ projects: derived.proposal.projects, profile });
   try {
-    const { proposal, handover } = await s.derive();
-    assert.deepEqual(proposal.projects[0], {
+    const { handover } = derived;
+    assert.deepEqual(derived.proposal.projects[0], {
       projectId: "p",
       ownerId: "FAKE-OWNER",
       appId: "FAKE-APP",
@@ -262,17 +268,37 @@ test("the switch refuses a replaced ledger, an unreleased writer and a changed p
     await oldPath();
     // Only the unchanged, settled site reaches the real trusted handler.
     assert.equal(await s.check(a, handover), null);
+    // Before the decision the carried handoff is not in effect: nothing is
+    // composed for the target and nothing is fenced (the route is suspended
+    // as a whole, with its code visible).
+    assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, {
+      projectId: "p",
+      status: "suspended",
+      code: "managed_claude_unavailable",
+      fenced: false,
+    });
     const entry = await a.decide();
     assert.equal(entry.anchorDigest, handover.anchorDigest);
     assert.equal(entry.activationsDigest, handover.activationsDigest);
+    // The same instance composed the route for the persisted decision: the
+    // receipt says so and the target-level state is visible.
+    assert.deepEqual(entry.routing, { status: "composed" });
+    assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
     const after = await s.disk();
     assert.equal(
       claudeHandoverSwitchReceiptRefusal({ handover, entry, state: after, snapshot: await a.snapshot() }),
       null,
     );
-    assert.deepEqual(after.ownerPilotClaudeHandover, { version: 1, projectId: "p", handovers: [entry] });
+    // The record holds the decision alone; the routing state is the receipt's.
+    const { routing, ...persisted } = entry;
+    assert.deepEqual(after.ownerPilotClaudeHandover, { version: 1, projectId: "p", handovers: [persisted] });
     for (const [name, run] of a.oldEntries())
       await assert.rejects(run, { code: "owner_pilot_handed_over" }, name);
+    // The same decision asked again is composed nothing again: the same entry,
+    // no second record.
+    const againEntry = await a.decide();
+    assert.deepEqual(againEntry, entry);
+    assert.deepEqual((await s.disk()).ownerPilotClaudeHandover, { version: 1, projectId: "p", handovers: [persisted] });
     // A second switch on the same candidate is refused before any write.
     const again = await s.check(a, handover);
     assert.equal(again.code, "owner_pilot_handover_in_effect");
@@ -306,6 +332,98 @@ test("the switch refuses a replaced ledger, an unreleased writer and a changed p
     assert.equal(await s.check(a, live), null);
     assert.equal((await s.check(a, { ...live, inEffect: { decidedAt: entry.decidedAt + 1, notBefore: entry.notBefore } })).code, "CLAUDE_HANDOVER_BINDING");
     assert.ok(existsSync(s.proposalFile));
+  } finally {
+    await a.close();
+  }
+});
+
+test("a candidate that carries no handoff refuses the decision before any write; the old path is unchanged", { timeout: 180000 }, async (t) => {
+  const s = await site(t);
+  const a = await s.activate();
+  try {
+    const { handover } = await s.derive();
+    assert.equal(await s.check(a, handover), null);
+    const before = sha(await readFileSync(s.file, "utf8"));
+    await assert.rejects(a.decide(), { code: "OWNER_PILOT_HANDOVER_NOT_CARRIED" });
+    assert.equal(sha(await readFileSync(s.file, "utf8")), before);
+    assert.equal((await s.disk()).ownerPilotClaudeHandover, undefined);
+    for (const [name, run] of a.oldEntries())
+      await assert.rejects(run, { code: "atomic_managed_unavailable" }, name);
+  } finally {
+    await a.close();
+  }
+});
+
+test("a composition that fails after the decision keeps the decision, fences the target visibly, resumes without a second decision and is released by the trusted withdrawal in the same instance", { timeout: 180000 }, async (t) => {
+  const s = await site(t);
+  const derived = await s.derive();
+  // The executable the staging verified is gone by the time the decision
+  // composes (the read-only pre-check only narrows the window).
+  const a = await s.activate({
+    projects: derived.proposal.projects,
+    profile: { ...profile, executable: join(s.f.base, "absent-claude") },
+  });
+  try {
+    const { handover } = derived;
+    assert.equal(await s.check(a, handover), null);
+    const entry = await a.decide();
+    assert.equal(entry.anchorDigest, handover.anchorDigest);
+    assert.deepEqual(entry.routing, { status: "suspended", code: "managed_claude_unavailable" });
+    const suspended = { projectId: "p", status: "suspended", code: "managed_claude_unavailable", fenced: true };
+    assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, suspended);
+    const { routing, ...persisted } = entry;
+    assert.deepEqual((await s.disk()).ownerPilotClaudeHandover, { version: 1, projectId: "p", handovers: [persisted] });
+    // The decision alone is the exclusion: the old pilot entries refuse.
+    for (const [name, run] of a.oldEntries())
+      await assert.rejects(run, { code: "owner_pilot_handed_over" }, name);
+    assert.equal((await a.snapshot()).ownerPilotStartAvailable, false);
+    // Resumed: the same decision composed again, failing again — no second
+    // record, the target stays fenced with the same code.
+    const resumed = await a.decide();
+    assert.deepEqual(resumed, entry);
+    assert.deepEqual((await s.disk()).ownerPilotClaudeHandover, { version: 1, projectId: "p", handovers: [persisted] });
+    assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, suspended);
+    // The trusted withdrawal releases the fence in the same instance: the old
+    // path is back exactly as before the decision (no rollback needed).
+    const withdrawn = await a.withdraw();
+    assert.equal(withdrawn.decidedAt, entry.decidedAt);
+    assert.ok(withdrawn.withdrawnAt >= entry.decidedAt);
+    assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, { projectId: "p", status: "unavailable" });
+    assert.equal((await a.snapshot()).ownerPilotStartAvailable, true);
+    for (const [name, run] of a.oldEntries())
+      await assert.rejects(run, { code: "atomic_managed_unavailable" }, name);
+    const after = await s.disk();
+    assert.equal(after.ownerPilotClaudeHandover.handovers.length, 1);
+    assert.equal(after.ownerPilotClaudeHandover.handovers[0].withdrawnAt, withdrawn.withdrawnAt);
+    // A new decision after the withdrawal is a new entry (the proof is checked again).
+    const fresh = await a.decide();
+    assert.equal(fresh.decidedAt >= withdrawn.withdrawnAt, true);
+    assert.equal((await s.disk()).ownerPilotClaudeHandover.handovers.length, 2);
+    assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, suspended);
+  } finally {
+    await a.close();
+  }
+});
+
+test("two concurrent decisions on the same project compose once: the second is refused as busy and leaves the record to the first", { timeout: 180000 }, async (t) => {
+  const s = await site(t);
+  const derived = await s.derive();
+  const a = await s.activate({ projects: derived.proposal.projects, profile });
+  try {
+    assert.equal(await s.check(a, derived.handover), null);
+    const [first, second] = await Promise.allSettled([a.decide(), a.decide()]);
+    assert.equal(first.status, "fulfilled");
+    assert.equal(second.status, "rejected");
+    assert.equal(second.reason.code, "claude_handover_busy");
+    assert.deepEqual(first.value.routing, { status: "composed" });
+    const { routing, ...persisted } = first.value;
+    const record = (await s.disk()).ownerPilotClaudeHandover;
+    assert.deepEqual(record, { version: 1, projectId: "p", handovers: [persisted] });
+    assert.equal(record.handovers.length, 1);
+    assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
+    // A later retry of the same decision is the idempotent resumption.
+    assert.deepEqual(await a.decide(), first.value);
+    assert.equal((await s.disk()).ownerPilotClaudeHandover.handovers.length, 1);
   } finally {
     await a.close();
   }

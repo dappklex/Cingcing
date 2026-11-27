@@ -322,6 +322,7 @@ export class Runtime {
   #ingressObservations = new WeakMap();
   #groupRouting;
   #claudeRouting;
+  #claudeHandover = new Map();
   #initializingInboxes = new Map();
   #groupBotOpenId;
   constructor({
@@ -388,6 +389,43 @@ export class Runtime {
       intents: new Map(),
       retirements: new Map(),
     });
+  }
+  // The Claude handover boundary. While the trusted decision for a project is
+  // being persisted and its route composed, the project's private-chat sources
+  // wait here; they resume through whichever route the decision attached and
+  // never fall to the ordinary path meanwhile. Other projects never wait.
+  claudeTargetHeld(projectId) {
+    return this.#claudeHandover.has(projectId);
+  }
+  async claudeTargetReady(projectId) {
+    await this.#claudeHandover.get(projectId)?.ready;
+  }
+  holdClaudeTarget(projectId) {
+    if (this.#claudeHandover.has(projectId))
+      throw Object.assign(new Error("Claude handover already in progress"), {
+        code: "claude_handover_busy",
+      });
+    let release;
+    const ready = new Promise((resolve) => {
+      release = resolve;
+    });
+    this.#claudeHandover.set(projectId, { ready, release });
+    return ready;
+  }
+  attachClaudeRouting(route) {
+    this.#claudeRouting = route;
+    if (route) managedClaudeRouting.set(this, route);
+    else managedClaudeRouting.delete(this);
+  }
+  // Resumes the held sources after the route is in place; with no route the
+  // previous one keeps serving them (a refused decision changes nothing).
+  releaseClaudeTarget(projectId, route) {
+    const held = this.#claudeHandover.get(projectId);
+    if (!held) return false;
+    this.#claudeHandover.delete(projectId);
+    if (route) this.attachClaudeRouting(route);
+    held.release(route ?? this.#claudeRouting);
+    return true;
   }
   assertOpen() {
     assertRuntimeManagedStore(this);
@@ -872,6 +910,12 @@ export class Runtime {
             Boolean(connection) &&
             current() &&
             this.#ingressObservations.get(connection) === observation;
+          // Held at the handover boundary: the same source resumes once the
+          // decision attached its route, through the ordinary checks again.
+          if (e?.chatType === "p2p" && this.claudeTargetHeld(id))
+            return this.claudeTargetReady(id).then(() =>
+              descriptor.onMessage(e, { check: originalCheck }),
+            );
           if (e?.chatType === "group" && claimsManagedGroup(this, id, e.chatId)) {
             if (!eligible || !this.#groupRouting)
               return Promise.resolve({ status: "ignored" });
@@ -2286,6 +2330,12 @@ export class Runtime {
     const p = this.project(id);
     if (event.chatType === "group" && claimsManagedGroup(this, id, event.chatId))
       return { status: "ignored" };
+    // Held at the handover boundary: the same source resumes once the decision
+    // attached its route; the claim below then keeps it off the ordinary path.
+    if (event.chatType === "p2p" && this.claudeTargetHeld(id)) {
+      await this.claudeTargetReady(id);
+      return this.incoming(id, event, options);
+    }
     if (claimsManagedClaude(this, id, event)) return { status: "ignored" };
     const arrival = {
       phase: p.ownerTerminalHandoff?.phase,

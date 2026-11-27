@@ -1,7 +1,9 @@
 // The actual paired publisher output (bundleOwnerPair) for a synthetic site.
 // Static facts of the formal entries that no fixture may contradict: the
-// candidate's startup is one-time per stage, and the fallback never inherits
-// the candidate's attempt, its proposal or a trusted handover handler.
+// candidate's startup is one-time per stage, its trusted decision persists
+// before it composes behind the runtime's boundary, and the fallback never
+// inherits the candidate's attempt, its proposal, a trusted handover handler
+// or a composition from a residual selection file.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
@@ -92,21 +94,69 @@ test("the published candidate writes its one-time attempt before createAtomicPlu
   assert.match(fallback, /receipt\.attempted === true/);
 });
 
-test("the published candidate's trusted decision handler appends only: a route is composed at activation alone, and the fallback registers no trusted handler", async (t) => {
+test("the published candidate's trusted decision handler persists first and composes in the same instance behind the runtime's boundary; the fallback registers no trusted handler and never carries the site's proposal", async (t) => {
   const { candidate, fallback } = await pair(t);
   const start = candidate.indexOf('handle("decide-owner-pilot-claude-handover"');
-  const end = candidate.indexOf('handle("withdraw-owner-pilot-claude-handover"', start);
-  assert.ok(start > 0 && end > start);
-  const handler = candidate.slice(start, end);
-  assert.match(handler, /decideOwnerPilotHandover\(state, \{ projectId: input\.projectId, decidedAt, notBefore: decidedAt \}\)/);
-  // Composition-stage fact: the Claude route is started where the atomic plugin
-  // composes, never inside the decision handler.
-  const compositions = positions(candidate, "startManagedClaudeRouting(selection)");
-  assert.equal(compositions.length, 1);
-  assert.ok(compositions[0] < start);
-  assert.match(candidate.slice(compositions[0] - 200, compositions[0] + 200), /claudeRouting = await claude\.startManagedClaudeRouting\(selection\)/);
-  // The composition attaches once; the runtime keeps the route it was built with.
+  const withdraw = candidate.indexOf('handle("withdraw-owner-pilot-claude-handover"', start);
+  const end = candidate.indexOf('handle("owner-pilot-input"', withdraw);
+  assert.ok(start > 0 && withdraw > start && end > withdraw);
+  const handler = candidate.slice(start, withdraw);
+  // The decision is appended once, inside the transaction; a resumption of the
+  // same decision composes again and never appends.
+  assert.match(handler, /if \(!resuming\) \{\s*const decidedAt = Date\.now\(\);\s*entry = await conflictOf\(\s*ownerPilotHandoverDecisionRefusal,\s*input,\s*\(state\) =>\s*decideOwnerPilotHandover\(state, \{\s*projectId,\s*decidedAt,\s*notBefore: decidedAt\s*\}\)\s*\);\s*\}/);
+  assert.equal(positions(handler, "decideOwnerPilotHandover(").length, 1);
+  // The boundary of the async window, in order: the target's private-chat
+  // sources are held, the decision is persisted, the route is composed
+  // against it, attached to the instance, and only then are the sources
+  // resumed through it.
+  const order = [
+    'if (resuming && claudeRoutingStatus.status === "composed")',
+    "runtime.holdClaudeTarget(projectId)",
+    "decideOwnerPilotHandover(",
+    "composeClaudeRoute({ resuming })",
+    "atomic.attachClaudeRouting(composed.route)",
+    "runtime.releaseClaudeTarget(projectId, composed.route)",
+  ].map((needle) => {
+    const at = handler.indexOf(needle);
+    assert.ok(at > 0, needle);
+    return at;
+  });
+  assert.deepEqual(order, [...order].sort((a, b) => a - b));
+  // A refusal or a failed persistence releases the boundary with the previous
+  // route: the held sources take the path they had.
+  assert.match(handler, /catch \(error\d*\) \{\s*runtime\.releaseClaudeTarget\(projectId, null\);\s*throw error\d*;\s*\}/);
+  // A resumed decision that failed again keeps its suspended route: the
+  // previous route is closed only when it is another one (closing it would
+  // close the residual claims the attached route still answers with).
+  assert.match(handler, /runtime\.releaseClaudeTarget\(projectId, composed\.route\);\s*if \((previous\w*) !== composed\.route\) await \1\?\.close\?\.\(\);/);
+  // The handler's composition (the helper defined beside it) is the route
+  // module's own start, with the carried proposal and the Core store; a
+  // failure leaves a suspended route, and a resumed failure keeps it.
+  assert.match(candidate, /const route = await claude\.startManagedClaudeRouting\(\{\s*projects,\s*profile,\s*file: claudeLedger,\s*core: store\s*\}\)/);
+  assert.match(candidate, /route: suspendedClaudeRouting\(named, code, claude\.openManagedClaudeClaims\)/);
+  assert.match(candidate, /if \(resuming && claudeRoutingStatus\.status === "suspended" && claudeRouting\)\s*return \{ route: claudeRouting, routing: claudeRoutingStatus \};/);
+  // Exactly three compositions exist in the entry: the ordinary selection, the
+  // activation, and the decision's own — none anywhere else.
+  assert.equal(positions(candidate, "startManagedClaudeRouting(").length, 3);
+  const activation = candidate.indexOf("claude.startManagedClaudeRouting(selection)");
+  assert.ok(activation > 0 && activation < start);
+  // The runtime holds the target's private-chat sources at both entries (the
+  // ingress descriptor and incoming) and resumes them through the attached
+  // route; the atomic composition attaches once at activation.
+  assert.equal(positions(candidate, "this.claudeTargetHeld(id").length, 2);
+  assert.match(candidate, /holdClaudeTarget\(projectId\) \{\s*if \(this\.#claudeHandover\.has\(projectId\)\)\s*throw Object\.assign\(new Error\("Claude handover already in progress"\), \{\s*code: "claude_handover_busy"\s*\}\);/);
   assert.match(candidate, /attachClaudeRouting\(route\) \{\n      claudeRouting = route;\n    \}/);
+  // The trusted withdrawal takes the same per-project boundary before it
+  // touches the route or the record (a withdrawal and a decision of one
+  // project never cross), and releases a suspended route's fence in the same
+  // instance: residual claims only, visible as unavailable; the held sources
+  // resume through the route the withdrawal left.
+  const release = candidate.slice(withdraw, end);
+  assert.match(release, /runtime\.holdClaudeTarget\(projectId\);\s*let withdrawn;\s*try \{\s*await claudeRouting\?\.withdraw\?\.\(projectId\);/);
+  assert.equal(positions(candidate, "runtime.holdClaudeTarget(").length, 2);
+  assert.match(release, /if \(claudeRoutingStatus\.status === "suspended"\) \{/);
+  assert.match(release, /claudeRouting = claude\.openManagedClaudeClaims\(\{ file: claudeLedger \}\);\s*claudeRoutingStatus = \{ status: "unavailable" \};\s*atomic\.attachClaudeRouting\(claudeRouting\);\s*await previous\w*\?\.close\?\.\(\);/);
+  assert.match(release, /catch \(error\d*\) \{\s*runtime\.releaseClaudeTarget\(projectId, null\);\s*throw error\d*;\s*\}\s*runtime\.attachClaudeRouting\(claudeRouting\);\s*runtime\.releaseClaudeTarget\(projectId\);\s*return withdrawn;/);
   // The fallback (ordinary entry) carries the handler source but registers it
   // under `if (atomic)` only; it reads the state-directory selection file and
   // never the site's proposal.

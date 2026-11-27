@@ -69,6 +69,7 @@ import {
   decideOwnerPilotHandover,
   ownerPilotHandoverDecisionRefusal,
   ownerPilotHandoverInEffect,
+  ownerPilotHandoverProof,
   ownerPilotHandoverRefusal,
   ownerPilotHandoverWithdrawalRefusal,
   withdrawOwnerPilotHandover,
@@ -324,7 +325,10 @@ async function composePlugin(host, options, atomic) {
     groupRouting,
     groupStopping,
     claudeStopping,
-    claudeRouting;
+    claudeRouting,
+    // How the Claude private-chat route of the anchor project stands in this
+    // instance: composed, suspended (with its code), or unavailable.
+    claudeRoutingStatus = { status: "unavailable" };
   let closed = false,
     closePromise,
     recovery = Promise.resolve(),
@@ -711,10 +715,12 @@ async function composePlugin(host, options, atomic) {
         // The same validation as the ordinary entry: an invalid binding or
         // profile throws here and suspends only the listed projects.
         claudeRouting = await claude.startManagedClaudeRouting(selection);
+        claudeRoutingStatus = { status: "composed" };
       } catch (error) {
         const named = claudeNamedProjects(claude.isClaudeIdentity, projects);
         const code = error?.code ?? "managed_claude_unavailable";
         claudeRouting = suspendedClaudeRouting(named, code, claude.openManagedClaudeClaims);
+        claudeRoutingStatus = { status: "suspended", code };
         // Composition-stage fact: logged, never a worker fault. A proposal
         // naming no verifiable target is refused as a whole (only its old
         // claims stay denied); one naming targets suspends exactly those.
@@ -918,6 +924,18 @@ async function composePlugin(host, options, atomic) {
         ...(atomic.managedGroupRouting ? { managedGroupProjects: atomic.managedGroupRouting.groups.map(g => g.projectId) } : {}),
         ...(handover ? { ownerPilotClaudeHandover: { projectId: state.ownerPilotLedger.projectId,
           decidedAt: handover.decidedAt, notBefore: handover.notBefore } } : {}),
+        // Target-level visible state of the route this instance holds for the
+        // anchor project: composed; or suspended with its code and whether it
+        // fences the target (a decision is in effect but its route is not).
+        ...(atomic.ownerPilotConfigured && atomic.managedClaudeRouting && state.ownerPilotLedger
+          ? { ownerPilotClaudeRouting: {
+              projectId: state.ownerPilotLedger.projectId,
+              ...claudeRoutingStatus,
+              ...(claudeRoutingStatus.status === "suspended"
+                ? { fenced: claudeRouting?.status?.(state.ownerPilotLedger.projectId)?.fenced === true }
+                : {}),
+            } }
+          : {}),
         ...(atomic.ownerPilotConfigured && state.ownerIndependentTrial && !state.ownerIndependentLoginRenewal &&
           state.ownerIndependentTrial.operationId === atomic.recoveredOwnerOperationId
           ? {ownerIndependentRenewalProjectId:state.ownerPilotLedger.projectId} : {}),
@@ -963,29 +981,177 @@ async function composePlugin(host, options, atomic) {
           return outcome.entry;
         });
       if (atomic.ownerPilotConfigured) {
+        // The same instance composes the route for its own decision. The record
+        // is persisted first — it is the exclusion — then the route is composed
+        // against it and attached. From the moment the decision starts, the
+        // target's private-chat sources wait at the runtime's handover boundary
+        // instead of falling to the ordinary path; a refused decision changes
+        // nothing. A composition that fails once the record is durable leaves a
+        // suspended route that fences the target and tells the owner; the same
+        // decision is then resumed — composed again, never decided again, and
+        // nothing is re-sent.
+        const carriedHandoff = (projectId) =>
+          atomic.managedClaudeRouting?.projects.find(
+            (p) => p.projectId === projectId,
+          )?.handoff;
+        // Composes the route for the persisted decision. A failed composition
+        // leaves a suspended route that fences the target and tells the owner
+        // once; a resumed decision that fails again keeps that same route (no
+        // second notice).
+        const composeClaudeRoute = async ({ resuming } = {}) => {
+          const { projects, profile } = atomic.managedClaudeRouting;
+          const claudeModule = new URL("./managed-claude-routing.mjs", import.meta.url);
+          const claude = await import(claudeModule.href);
+          const named = claudeNamedProjects(claude.isClaudeIdentity, projects);
+          try {
+            const route = await claude.startManagedClaudeRouting({
+              projects,
+              profile,
+              file: claudeLedger,
+              core: store,
+            });
+            return { route, routing: { status: "composed" } };
+          } catch (error) {
+            const code = error?.code ?? "managed_claude_unavailable";
+            console.error(
+              `[Cingcing] Claude 私聊路由在交接决定后未装配（${code}），目标保持围栏直至同一决定恢复装配；其他项目不受影响。`,
+              error?.message ?? error,
+            );
+            if (resuming && claudeRoutingStatus.status === "suspended" && claudeRouting)
+              return { route: claudeRouting, routing: claudeRoutingStatus };
+            return {
+              route: suspendedClaudeRouting(named, code, claude.openManagedClaudeClaims),
+              routing: { status: "suspended", code },
+            };
+          }
+        };
         handle("decide-owner-pilot-claude-handover", async (input) => {
           atomic.assertManagedOperator();
           if (!pilotShape(input, ["projectId"])) throw managedCompositionError();
-          const refused = ownerPilotHandoverDecisionRefusal(store.snapshot(), input.projectId);
-          if (refused) throw refused;
-          const decidedAt = Date.now();
-          return conflictOf(
-            ownerPilotHandoverDecisionRefusal,
-            input,
-            (state) => decideOwnerPilotHandover(state, { projectId: input.projectId, decidedAt, notBefore: decidedAt }),
-          );
+          const { projectId } = input;
+          let entry = ownerPilotHandoverInEffect(store.snapshot(), projectId);
+          if (entry) {
+            // Resumption: only the decision this candidate carries (identical
+            // digests) is composed again; any other is refused as before.
+            const handoff = carriedHandoff(projectId);
+            if (
+              !handoff ||
+              entry.anchorDigest !== handoff.anchorDigest ||
+              entry.activationsDigest !== handoff.activationsDigest
+            )
+              throw ownerPilotHandoverDecisionRefusal(store.snapshot(), projectId);
+          } else {
+            const refused = ownerPilotHandoverDecisionRefusal(store.snapshot(), projectId);
+            if (refused) throw refused;
+            // Read-only pre-checks before anything is held or written: the
+            // candidate carries the proposal, the sealed proof still fits
+            // Core, and the old path is at rest.
+            const handoff = carriedHandoff(projectId);
+            if (!handoff)
+              throw Object.assign(
+                new Error("This candidate carries no Claude handoff for the project"),
+                { code: "OWNER_PILOT_HANDOVER_NOT_CARRIED" },
+              );
+            const proof = ownerPilotHandoverProof(store.snapshot(), projectId);
+            if (
+              proof.anchorDigest !== handoff.anchorDigest ||
+              proof.activationsDigest !== handoff.activationsDigest
+            )
+              throw Object.assign(
+                new Error("The sealed handoff no longer matches the project's history"),
+                { code: "CLAUDE_HANDOVER_BINDING" },
+              );
+            const inFlight = store
+              .snapshot()
+              .deliveries.filter(
+                (d) =>
+                  d.projectId === projectId &&
+                  ["queued", "sending"].includes(d.status),
+              );
+            if (inFlight.length)
+              throw Object.assign(
+                new Error(
+                  `The project still has ${inFlight.length} delivery(ies) in flight on the ordinary path`,
+                ),
+                { code: "OWNER_PILOT_HANDOVER_IN_FLIGHT" },
+              );
+          }
+          const resuming = Boolean(entry);
+          if (resuming && claudeRoutingStatus.status === "composed")
+            return { ...entry, routing: claudeRoutingStatus };
+          // The boundary: held sources resume through whichever route results.
+          runtime.holdClaudeTarget(projectId);
+          let composed;
+          try {
+            if (!resuming) {
+              const decidedAt = Date.now();
+              entry = await conflictOf(
+                ownerPilotHandoverDecisionRefusal,
+                input,
+                (state) =>
+                  decideOwnerPilotHandover(state, {
+                    projectId,
+                    decidedAt,
+                    notBefore: decidedAt,
+                  }),
+              );
+            }
+            composed = await composeClaudeRoute({ resuming });
+          } catch (error) {
+            // A refused decision changed nothing durable: the old route keeps
+            // serving the held sources.
+            runtime.releaseClaudeTarget(projectId, null);
+            throw error;
+          }
+          const previous = claudeRouting;
+          claudeRouting = composed.route;
+          claudeRoutingStatus = composed.routing;
+          atomic.attachClaudeRouting(composed.route);
+          runtime.releaseClaudeTarget(projectId, composed.route);
+          // A resumed decision that failed again keeps its suspended route: the
+          // previous route is closed only when it is another one.
+          if (previous !== composed.route) await previous?.close?.();
+          return { ...entry, routing: composed.routing };
         });
         handle("withdraw-owner-pilot-claude-handover", async (input) => {
           atomic.assertManagedOperator();
           if (!pilotShape(input, ["projectId"])) throw managedCompositionError();
-          const refused = ownerPilotHandoverWithdrawalRefusal(store.snapshot(), input.projectId);
+          const { projectId } = input;
+          const refused = ownerPilotHandoverWithdrawalRefusal(store.snapshot(), projectId);
           if (refused) throw refused;
-          await claudeRouting?.withdraw?.(input.projectId);
-          return conflictOf(
-            ownerPilotHandoverWithdrawalRefusal,
-            input,
-            (state) => withdrawOwnerPilotHandover(state, input.projectId, Date.now()),
-          );
+          // The same per-project boundary as the decision: a withdrawal and a
+          // decision of one project never cross, and the target's private-chat
+          // sources wait while its record and its route change together.
+          runtime.holdClaudeTarget(projectId);
+          let withdrawn;
+          try {
+            await claudeRouting?.withdraw?.(projectId);
+            withdrawn = await conflictOf(
+              ownerPilotHandoverWithdrawalRefusal,
+              input,
+              (state) => withdrawOwnerPilotHandover(state, projectId, Date.now()),
+            );
+            // A suspended route fenced the target when it was built and keeps
+            // that fence for its lifetime: the same instance releases it with the
+            // record, keeping only the sources the route claimed (they stay
+            // denied to the ordinary path) — otherwise only a rollback would.
+            if (claudeRoutingStatus.status === "suspended") {
+              const claude = await import(new URL("./managed-claude-routing.mjs", import.meta.url).href);
+              const previous = claudeRouting;
+              claudeRouting = claude.openManagedClaudeClaims({ file: claudeLedger });
+              claudeRoutingStatus = { status: "unavailable" };
+              atomic.attachClaudeRouting(claudeRouting);
+              await previous?.close?.();
+            }
+          } catch (error) {
+            // Nothing changed durable: the held sources take the path they had.
+            runtime.releaseClaudeTarget(projectId, null);
+            throw error;
+          }
+          // The held sources resume through the route the withdrawal left.
+          runtime.attachClaudeRouting(claudeRouting);
+          runtime.releaseClaudeTarget(projectId);
+          return withdrawn;
         });
       }
       handle("owner-pilot-input", (input) => atomic.ownerInputControl(input, false));
