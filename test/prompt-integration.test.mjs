@@ -1,3 +1,4 @@
+import { ConversationStore } from "../src/conversation-store.mjs";
 import { assertSharedSuccessorBudget } from "./helpers/assert-owner-successor-budget.mjs";
 import { assertAtomicPilotStopped } from "../scripts/release/owner-pilot-predecessor.mjs";
 import { independentApproval, ownerApprovals } from "../src/managed-owner-pilot-contract.mjs";
@@ -1287,6 +1288,7 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
   const repeatOpen = scenario === "prelogin-successor-renew-repeat-open";
   const independent = scenario.startsWith("prelogin-successor-renew-independent");
   const lateEnd = scenario.endsWith("independent-late");
+  const cardCollision = scenario.endsWith("independent-card-collision");
   const afterOpen = independent || repeatOpen || scenario === "prelogin-successor-renew-after-open";
   const loseRenewedLogin = scenario === "prelogin-successor-renew-lost-login";
   const fixtureReceipt = i => ({code: 0, data: {message_id: "fixture-receipt-" + (i + 1)}});
@@ -1847,6 +1849,43 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
           assert.equal((await status()).prefix,undefined);
           await ingress("early-second",plan.command+"\nearly");
           assert.equal(dispatch().length,5);
+          if (cardCollision) {
+            // This copy exercises Context's final transaction even when a
+            // conflicting prior source has no corresponding receipt in Main.
+            const copy=path+".receipt-collision";
+            await fsPromises.copyFile(path,copy);
+            const db=new DatabaseSync(copy);
+            const attempt=db.prepare("SELECT outbox_id,attempt_id,target_digest,runtime_owner FROM managed_deliveries").get();
+            db.close();
+            const copiedStore=new ConversationStore(copy);
+            try {
+              const out=copiedStore.managedOutboundState({runtimeOwner:attempt.runtime_owner});
+              const receipt={attemptId:attempt.attempt_id,targetDigest:attempt.target_digest,receiptId:randomUUID(),externalMessageId:"after-open-1"};
+              assert.deepEqual(out.settleForkReceipt(receipt),{receiptConflict:true});
+              assert.equal(out.readStatus({outboxId:attempt.outbox_id}).state,"uncertain");
+            } finally { copiedStore.close(); await fsPromises.unlink(copy); }
+
+            firstSend.resolve({code:0,data:{message_id:original.messageId}});
+            await eventually(()=>f.sql.prepare("SELECT state FROM managed_deliveries ORDER BY rowid DESC LIMIT 1").get()?.state,v=>v==="uncertain","card cannot become a reply receipt");
+            const disposition=f.sql.prepare("SELECT attempt_id,blocked_code,receipt_id,external_message_id FROM managed_deliveries").get();
+            assert.ok(disposition.attempt_id);
+            assert.equal(disposition.blocked_code,"INVALID_RESPONSE");
+            assert.equal(disposition.receipt_id,null);
+            assert.equal(disposition.external_message_id,null);
+            assert.equal((await status()).prefix,undefined);
+            await f.handlers.get("end-owner-pilot-input")(selection);
+            await f.closeCurrent(); const restarted=await f.restart({successor:true});
+            await assert.rejects(fresh());
+            await ingress("independent-one",plan.command+"\nsame attempt");
+            const core=restarted.store.snapshot();
+            assert.deepEqual(core.decisions.find(d=>d.id===card.id),original);
+            assert.deepEqual(f.sql.prepare("SELECT * FROM managed_turns WHERE id=?").get(oldTurn.id),oldTurn);
+            assert.equal(dispatch().length,5);
+            assert.equal((await trace()).filter(m=>m==="turn/start").length,2);
+            assert.equal(f.sdkCalls.length,heldSendIndex+1);
+            assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_deliveries WHERE state='sent'").get().n,0);
+            return;
+          }
           if (lateEnd) {
             const ending=f.handlers.get("end-owner-pilot-input")(selection);
             await eventually(()=>candidate.store.snapshot().managedRuntimeRoutes.activations.at(-1).state,v=>v==="blocked","sender fenced");
@@ -3561,3 +3600,4 @@ test("packaged owner receives both live local native WS turn transcripts", {
 
 test("independent R9 decision requires the original resolved card and two fresh owner DMs",t=>checkIndependentOwnerThread(t,"prelogin-successor-renew-independent"));
 test("independent R9 late receipt after end cannot unlock another round",t=>checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-late"));
+test("independent R9 refuses its original card as a Feishu reply receipt",t=>checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-card-collision"));

@@ -40,7 +40,7 @@ import {
   snapshotManagedInteractiveStartupInputs,
   createManagedInteractiveAuthSource,
 } from "./managed-interactive-auth-source.mjs";
-import { independentCommand, independentApproval, reconcileIndependentHistory, reconcileRetiredR8, retiredR8Route, ownerChannel, ownerOperations, ownerApprovals, appendOwnerOperation, matchesOwnerHistory, successorOperationId, ownerPilotApprovalId, ownerPilotInput, ownerSuccessorCommand, ownerApproval } from "./managed-owner-pilot-contract.mjs";
+import { claimIndependentReplyId, independentCommand, independentApproval, reconcileIndependentHistory, reconcileRetiredR8, retiredR8Route, ownerChannel, ownerOperations, ownerApprovals, appendOwnerOperation, matchesOwnerHistory, successorOperationId, ownerPilotApprovalId, ownerPilotInput, ownerSuccessorCommand, ownerApproval } from "./managed-owner-pilot-contract.mjs";
 import { inspectOwnerPilotProject, resolveOwnerPilotApproval } from "./managed-owner-pilot-preflight.mjs";
 import { createManagedPilotAuthority } from "./managed-pilot-authority.mjs";
 import { pilotShape, copyPilotData, isManagedCodexRestricted170Registry, createManagedCodexRestricted170PilotProfiles } from "./managed-pilot-profile.mjs";
@@ -2085,7 +2085,19 @@ export function createAtomicPlugin(host, config, options = {}) {
                       throw error;
                     }
                     // Only this captured SDK invocation follows the passive check.
-                    return apply(invoke, undefined, []);
+                    const response = apply(invoke, undefined, []);
+                    if (binding.approvalId !== independentApproval || !branded) return response;
+                    return apply(then, response, [async raw => {
+                      // REST supplies its captured native fulfillment. Reserve
+                      // its ID before the fork receives any completion metadata.
+                      const externalId=raw?.data?.message_id;
+                      if (raw?.code !== undefined && raw.code !== 0) return raw;
+                      const held=await receipt(()=>storeTransaction(draft=>claimIndependentReplyId(draft,{
+                        appId:target.appId,outboxId:uuid,externalId,
+                      }),assertManagedIdentity));
+                      if (held !== true) throw Object.assign(Error("Conflicting Feishu receipt"),{code:"INVALID_RESPONSE"});
+                      return raw;
+                    }]);
                   };
                   const assertPredispatchRefusal = () => {
                     if (!knownRefusal)

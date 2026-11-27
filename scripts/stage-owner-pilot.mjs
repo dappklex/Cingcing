@@ -890,6 +890,8 @@ if (action === "reconcile") {
     post.ownerPilotLedger,
     "Owner approval anchor changed",
   );
+  assert.deepEqual(current.ownerIndependentReplyClaims,post.ownerIndependentReplyClaims,
+    "Independent trial reply claims changed");
   if (post.ownerIndependentTrial) assert.deepEqual(current.ownerIndependentTrial,post.ownerIndependentTrial,
     "Independent trial card or source association changed");
   if (post.ownerPilotRenewals) assert.deepEqual(current.ownerPilotRenewals,post.ownerPilotRenewals,

@@ -246,3 +246,28 @@ export function reconcileIndependentHistory(state, operationId, history) {
     throw Error("R9 predecessor receipts disagree");
   Object.assign(route,closed);
 }
+
+// Main serializes this observation with Core publications. A claim only
+// reserves an observed reply ID for its outbox; SQLite owns the sent fact.
+export function claimIndependentReplyId(state, {appId, outboxId, externalId}) {
+  const trial = state.ownerIndependentTrial;
+  if (!trial || trial.appId !== appId || typeof externalId !== "string" ||
+      !externalId || externalId.trim()!==externalId || !externalId.isWellFormed() || /[\x00-\x1f\x7f-\x9f]/u.test(externalId) ||
+      Buffer.byteLength(externalId)>512) return false;
+  const claims = state.ownerIndependentReplyClaims ?? [];
+  const prior = claims.find(c=>c.outboxId===outboxId);
+  if (prior) return prior.externalId===externalId;
+  const projects = new Set(state.projects.filter(p=>p.appId===appId).map(p=>p.id));
+  const routes = (state.managedRuntimeRoutes?.activations ?? []).filter(r=>r.endpoint.appId===appId);
+  if (claims.length >= 2 || claims.some(c=>c.externalId===externalId) ||
+      trial.decisionMessageId===externalId ||
+      state.decisions.some(d=>projects.has(d.projectId) && d.messageId===externalId) ||
+      state.messages.some(m=>projects.has(m.projectId) &&
+        (m.externalId===externalId || m.source?.messageId===externalId)) ||
+      state.deliveries.some(d=>projects.has(d.projectId) && d.source?.messageId===externalId) ||
+      routes.some(r=>r.sources.some(s=>s.sourceKey===externalId)) ||
+      state.managedInputLimitNotices?.some(n=>n.externalMessageId===externalId &&
+        routes.some(r=>r.activationId===n.activationId))) return false;
+  (state.ownerIndependentReplyClaims ??= []).push({outboxId,externalId});
+  return true;
+}

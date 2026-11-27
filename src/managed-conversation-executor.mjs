@@ -21,7 +21,7 @@ const canonicalLedger = ConversationStore.prototype.ownedSessions;
 const canonicalOutbound = ConversationStore.prototype.managedOutboundState;
 const readCanonicalOutbound = ManagedOutboundStore.prototype.readStatus;
 const beginCanonicalOutbound = ManagedOutboundStore.prototype.beginAttempt;
-const completeCanonicalOutbound = ManagedOutboundStore.prototype.recordReceipt;
+const completeCanonicalOutbound = ManagedOutboundStore.prototype.settleForkReceipt;
 const markCanonicalOutboundUncertain =
   ManagedOutboundStore.prototype.markUncertain;
 
@@ -1390,7 +1390,7 @@ function createCanonicalOutboundKernel({
           ? {
               nonce: input.operationNonce,
               payloadDigest: fact.payloadDigest,
-              state: fact.state,
+              state: fact.result?.code === "INVALID_RESPONSE" ? "receipt_conflict" : fact.state,
             }
           : null;
       return {
@@ -1416,7 +1416,8 @@ function createCanonicalOutboundKernel({
       if (row.state === "sent")
         require(isDeepStrictEqual(row.receipt, candidate), "receipt_conflict");
       receipt ??= Object.freeze(candidate);
-      mutate(complete, receipt);
+      const disposition=mutate(complete, receipt);
+      if (disposition?.receiptConflict) return {state:"uncertain",...attemptFields(input),code:"INVALID_RESPONSE"};
       return { state: "sent", outboxId: row.outboxId, ...receipt };
     }
 

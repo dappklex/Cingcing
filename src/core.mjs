@@ -790,6 +790,14 @@ function validate(state, before) {
       additional.length > ownerApprovals.length-3 || additional.some(op=>!op) || !state.ownerPilotRenewal)) routeInvalid();
   if ((state.ownerPilotSuccessor && state.ownerPilotSuccessor.approvalId !== ownerApprovals[1]) ||
       (state.ownerPilotRenewal && (!state.ownerPilotSuccessor || state.ownerPilotRenewal.approvalId !== ownerApprovals[2]))) routeInvalid();
+  const replyClaims = state.ownerIndependentReplyClaims;
+  if (replyClaims !== undefined && (!state.ownerIndependentTrial || !Array.isArray(replyClaims) ||
+      replyClaims.length > 2 || replyClaims.some(c=>!routeShape(c,["outboxId","externalId"]) ||
+        !routeId(c.outboxId) || !routeId(c.externalId,true)) ||
+      new Set(replyClaims.map(c=>c.outboxId)).size !== replyClaims.length ||
+      new Set(replyClaims.map(c=>c.externalId)).size !== replyClaims.length)) routeInvalid();
+  if (before?.ownerIndependentReplyClaims && !isDeepStrictEqual(
+    replyClaims?.slice(0,before.ownerIndependentReplyClaims.length),before.ownerIndependentReplyClaims)) routeInvalid();
   const operations = ownerOperations(state);
   const previousOperations = before ? ownerOperations(before) : [];
   if (!isDeepStrictEqual(operations.slice(0,previousOperations.length),previousOperations)) routeInvalid();
