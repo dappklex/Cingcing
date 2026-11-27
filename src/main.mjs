@@ -591,22 +591,32 @@ async function composePlugin(host, options, atomic) {
     // plugin worker reload; nothing is hot-swapped.
     const claudeLedger = join(directory, "managed-claude.sqlite");
     // A listed project whose selection cannot be composed stays suspended: its
-    // sources never reach the ordinary path, and nothing is sent anywhere. A
-    // broken proposal may not even list its projects readably, so every project
-    // that already holds claims in this ledger is suspended with them.
-    const suspendedClaudeRouting = (projects, code, openManagedClaudeClaims) => {
-      const listed = new Set(
-        projects.map((p) => p?.projectId).filter((v) => typeof v === "string"),
+    // sources never reach the ordinary path, and nothing is sent anywhere. Only
+    // a proposal whose bindings carry verifiable ownership (project, owner and
+    // application identities) names the projects it may have targeted; a
+    // proposal that names none is refused as a whole with a diagnostic, and the
+    // ledger's residual claims keep their old sources denied. Ordinary projects
+    // are never suspended by a Claude proposal.
+    // Projects a proposal names with verifiable ownership identities (the
+    // route's own identity shape, so the two never disagree).
+    const claudeNamedProjects = (isIdentity, projects) =>
+      new Set(
+        (Array.isArray(projects) ? projects : [])
+          .filter(
+            (input) =>
+              input &&
+              isIdentity(input.projectId) &&
+              isIdentity(input.ownerId) &&
+              isIdentity(input.appId) &&
+              (input.chatId === undefined || isIdentity(input.chatId)),
+          )
+          .map((input) => input.projectId),
       );
-      let residual = null;
-      if (existsSync(claudeLedger)) residual = openManagedClaudeClaims({ file: claudeLedger });
-      for (const projectId of residual?.projects() ?? []) listed.add(projectId);
-      // An unreadable proposal names no project reliably: every active Feishu
-      // project is suspended, since any of them may have been the target.
-      if (!listed.size)
-        for (const p of store.snapshot().projects)
-          if (p.status === "active" && (p.brand ?? "feishu") === "feishu")
-            listed.add(p.id);
+    const suspendedClaudeRouting = (named, code, openManagedClaudeClaims) => {
+      const listed = new Set(named);
+      const residual = existsSync(claudeLedger)
+        ? openManagedClaudeClaims({ file: claudeLedger })
+        : null;
       return Object.freeze({
         claims(projectId, chatId, messageId) {
           return residual?.claims(projectId, chatId, messageId) === true || listed.has(projectId);
@@ -652,12 +662,17 @@ async function composePlugin(host, options, atomic) {
         // profile throws here and suspends only the listed projects.
         claudeRouting = await claude.startManagedClaudeRouting(selection);
       } catch (error) {
-        claudeRouting = suspendedClaudeRouting(
-          // A single binding object is read like a one-element list; a
-          // malformed value names nothing and suspends every Feishu project.
-          typeof projects === "string" ? [{ projectId: projects }] : Array.isArray(projects) ? projects : [],
-          error?.code ?? "managed_claude_unavailable",
-          claude.openManagedClaudeClaims,
+        const named = claudeNamedProjects(claude.isClaudeIdentity, projects);
+        const code = error?.code ?? "managed_claude_unavailable";
+        claudeRouting = suspendedClaudeRouting(named, code, claude.openManagedClaudeClaims);
+        // Composition-stage fact: logged, never a worker fault. A proposal
+        // naming no verifiable target is refused as a whole (only its old
+        // claims stay denied); one naming targets suspends exactly those.
+        console.error(
+          named.size
+            ? `[Cingcing] Claude 私聊路由未装配（${code}），仅挂起提案中归属可验证的项目 ${[...named].join(", ")}；其他项目不受影响。`
+            : `[Cingcing] Claude 私聊选择无法读取出可信目标（${code}），该路由整体未装配，旧 claim 保持拒绝；其他项目不受影响。`,
+          error?.message ?? error,
         );
       }
     } else if (existsSync(claudeLedger)) {

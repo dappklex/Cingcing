@@ -390,7 +390,7 @@ test(
 );
 
 test(
-  "packaged atomic host suspends only a misselected project: its old and new sources never reach the old terminal while ordinary projects still start and send",
+  "packaged atomic host suspends only a misselected project (old and new sources never reach the old terminal, ordinary projects still send); an unreadable proposal is refused as a whole and only old claims stay denied",
   { timeout: 120000, skip },
   async () => {
     const h = await harness();
@@ -422,23 +422,55 @@ test(
         assert.equal((await h.ledger()).claims.length, claimsBefore);
       },
     );
-    // An unreadable proposal: the registered project stays suspended from the
-    // same ledger instead of falling back to the old terminal.
+    // A structured proposal whose binding carries a wrong owner identity: only
+    // that verifiable target is suspended from the same ledger; the ordinary
+    // project keeps serving and the old claim stays denied.
+    const appliedBeforeSecond = h.applied.length;
+    const secondClaimed = (await h.ledger()).claims.some((c) => c.messageId === "om_atomic2");
     await withActivation(
       h,
-      { projects: "p", profile: profile(claudeExecutable, h.model.endpoint) },
+      {
+        projects: [
+          { projectId: "p", ownerId: "FAKE-OWNER-OTHER", appId: "FAKE-APP" },
+        ],
+        profile: profile(claudeExecutable, h.model.endpoint),
+      },
       {
         p: [
-          privateEventFor("om_atomic4", "new source under an unreadable proposal"),
+          privateEventFor("om_atomic4", "new source under a wrong-owner proposal"),
           second,
         ],
+        q: [otherEvent("om_other4")],
       },
       async (b) => {
         await b.emit("p", 1);
         await b.emit("p", 2);
-        assert.equal(h.applied.length, legacyBefore + 1);
+        await b.emit("q", 1);
+        // Both new and formerly claimed sources of p are suspended (p is the
+        // verifiable target); only the ordinary project's source is applied.
+        assert.equal(h.applied.length, appliedBeforeSecond + 1);
+        assert.equal(h.applied.at(-1).terminal, "tq");
         assert.equal(h.outbound.length, outboundBefore);
         assert.equal(h.requests, requestsBefore);
+      },
+    );
+    // An unreadable proposal (no verifiable target) is refused as a whole: the
+    // optional route is not composed, no project is suspended, only the
+    // ledger's old claims stay denied and genuinely new sources go ordinary.
+    const appliedBeforeThird = h.applied.length;
+    await withActivation(
+      h,
+      { projects: "p", profile: profile(claudeExecutable, h.model.endpoint) },
+      { p: [privateEventFor("om_atomic7", "new source under an unreadable proposal"), second] },
+      async (c) => {
+        await c.emit("p", 1);
+        await c.emit("p", 2);
+        // om_atomic7 is genuinely new; om_atomic2 only when never claimed.
+        const applied = h.applied.slice(appliedBeforeThird);
+        assert.deepEqual(applied.map((l) => l.terminal), secondClaimed ? ["t"] : ["t", "t"]);
+        assert.match(applied[0].text, /"text":"new source under an unreadable proposal"/);
+        assert.equal(h.requests, requestsBefore);
+        assert.equal((await h.ledger()).claims.length, claimsBefore);
       },
     );
   },

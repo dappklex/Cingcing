@@ -17,7 +17,8 @@ import { managedProjectBlocked } from "./authority-tracker.mjs";
 export const claudeRuntimeOwner = "claude-dm-a";
 export const claudeAgentId = "claude";
 const key = (...parts) => JSON.stringify(parts);
-const id = (value) =>
+// The identity shape every binding, profile and owner field must have.
+export const isClaudeIdentity = (value) =>
   typeof value === "string" &&
   /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(value);
 const denied = () =>
@@ -35,7 +36,7 @@ function bindings(projects, profile, snapshot) {
   if (
     !profile || Reflect.ownKeys(profile).some((k) => !profileKeys.includes(k)) ||
     profile.provider !== "claude" ||
-    !id(profile.id)
+    !isClaudeIdentity(profile.id)
   )
     throw new Error("A Claude provider profile is required");
   if (!Array.isArray(projects) || !projects.length || projects.length > 8)
@@ -46,8 +47,8 @@ function bindings(projects, profile, snapshot) {
     const { projectId, ownerId, appId, chatId } = input;
     if (
       Reflect.ownKeys(input).some((k) => !["projectId", "ownerId", "appId", "chatId"].includes(k)) ||
-      ![projectId, ownerId, appId].every(id) ||
-      (chatId !== undefined && !id(chatId)) ||
+      ![projectId, ownerId, appId].every(isClaudeIdentity) ||
+      (chatId !== undefined && !isClaudeIdentity(chatId)) ||
       byProject.has(projectId)
     )
       throw new Error("Invalid Claude private-chat binding");
