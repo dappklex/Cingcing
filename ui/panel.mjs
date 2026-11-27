@@ -654,15 +654,16 @@ async function detail(id) {
       result.textContent = "已复制前缀和换行，请在项目私聊粘贴后写入正文。";
     });
     copy.hidden = true;
-    const independent = state.ownerIndependentProjectId === id;
-    if (independent || state.ownerPilotSuccessorProjectId===id) body.append(button(independent ? "准备独立两轮试验" : "准备后继试验指令", async () => {
+    const renewal = state.ownerIndependentRenewalProjectId === id;
+    const independent = renewal || state.ownerIndependentProjectId === id;
+    if (independent || state.ownerPilotSuccessorProjectId===id) body.append(button(renewal ? "准备一次额外登录授权" : independent ? "准备独立两轮试验" : "准备后继试验指令", async () => {
       prefix.textContent = "";
       copy.hidden = true;
       try {
         const next = await request(independent ? "prepare-independent-owner-pilot" : "prepare-owner-pilot-successor", {projectId:id});
         prefix.textContent = next.command;
         copy.hidden = !navigator.clipboard?.writeText;
-        result.textContent = `前序投递 ${next.predecessorDispatchId} 已结清。请在 ${Math.ceil(next.expiresInMs/1000)} 秒内从原负责人私聊发送下方指令，换行写入新的第一轮正文。${independent ? "新试验至多登录一次、提交两次；第一轮收到送达回执后才开放第二轮。" : next.renewedLogin ? "此指令明确授权同账户同工作区再登录一次，沿用剩余两次模型提交。" : "此指令授权开立新试验；两次试验合计限一次登录、两次模型提交。"}`;
+        result.textContent = `前序投递 ${next.predecessorDispatchId} 已结清。请在 ${Math.ceil(next.expiresInMs/1000)} 秒内从原负责人私聊发送下方指令，换行写入新的第一轮正文。${renewal ? "发送即授权同账户同工作区额外登录一次，原试验总计仍限两次提交。第一轮确认送达后才开放第二轮。" : independent ? "新试验至多登录一次、提交两次；第一轮收到送达回执后才开放第二轮。" : next.renewedLogin ? "此指令明确授权同账户同工作区再登录一次，沿用剩余两次模型提交。" : "此指令授权开立新试验；两次试验合计限一次登录、两次模型提交。"}`;
       } catch {
         result.textContent = independent ? "无法准备独立试验。请核对原卡批准、负责人绑定和 R9 结清回执。" : "无法准备后继试验。请核对前序结算、项目绑定和剩余额度。";
       }
@@ -687,7 +688,11 @@ async function detail(id) {
         : input.state === "starting" ? "负责人启动核验仍在进行，请稍后查看本轮输入。"
         : input.state === "owner_unavailable" ? "原负责人终端未连接或不可写，可结束试运行。"
         : input.state === "login" ? ""
-        : input.state === "startup_failed" ? "独立试运行的登录启动请求失败，没有可用的设备码。本轮输入已记录，尚未提交给模型，无需重发。"
+        : input.state === "startup_failed" ? (/^auth_login_start_http_|^auth_login_start_device_unavailable$/.test(input.code)
+          ? "设备登录服务返回错误，没有可用的设备码。请负责人核对设备登录可用性；原输入已记录，请勿重发。"
+          : input.code === "auth_login_start_rpc_rejected"
+          ? "登录程序返回错误，没有可用的设备码。请负责人核对原程序的启动诊断；原输入已记录，请勿重发。"
+          : "未取得可信设备码，远端签发结果未知。本次登录已占用，未提交模型；请勿重发。") + (input.additionalLoginSpent ? " 本次试验的额外登录授权也已用尽，请负责人核对账本。" : "")
         : input.state === "awaiting_receipt" ? "正在等待本轮飞书回执，可核对试运行账本。"
         : input.state === "delivered" ? "两轮飞书回执均已确认。"
         : "当前没有可选入输入的试运行会话。";

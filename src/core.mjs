@@ -7,7 +7,7 @@ import { mkdir, readFile, open, rename, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, normalize } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { types, isDeepStrictEqual } from "node:util";
-import { independentApproval, ownerDepth, ownerFollowup, ownerOperations, ownerApprovals, ownerPilotApprovalId, ownerApproval, closedOwnerPredecessor, matchesPilotChannel, ownerPilotClaimsSource } from "./managed-owner-pilot-contract.mjs";
+import { independentApproval, independentLoginRenewal, ownerDepth, ownerFollowup, ownerOperations, ownerApprovals, ownerPilotApprovalId, ownerApproval, closedOwnerPredecessor, matchesPilotChannel, ownerPilotClaimsSource } from "./managed-owner-pilot-contract.mjs";
 import { managedAuthorityChanges } from "./authority-tracker.mjs";
 const intrinsicThen = Promise.prototype.then;
 const storeHooks = new WeakMap(),
@@ -803,8 +803,11 @@ function validate(state, before) {
   if (!isDeepStrictEqual(operations.slice(0,previousOperations.length),previousOperations)) routeInvalid();
   for (const [index, successor] of operations.entries()) {
     const independent = successor === state.ownerIndependentTrial;
-    if (independent && (index !== 3 || operations.length !== 4)) routeInvalid();
-    const approval = independent ? independentApproval : ownerApprovals[index+1], parentApproval = ownerApprovals[index];
+    const renewal = successor === state.ownerIndependentLoginRenewal;
+    if (independent && (index !== 3 || operations.length > 5)) routeInvalid();
+    if (renewal && (index !== 4 || operations.length !== 5 || !state.ownerIndependentTrial)) routeInvalid();
+    const approval = renewal ? independentLoginRenewal : independent ? independentApproval : ownerApprovals[index+1];
+    const parentApproval = renewal ? independentApproval : ownerApprovals[index];
     if (successor) {
       const parent = state.managedRuntimeRoutes?.activations.find(
         (r) => r.approvalId === parentApproval,

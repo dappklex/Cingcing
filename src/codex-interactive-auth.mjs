@@ -33,6 +33,7 @@ import {
   assertCodexRestricted170Version,
   CODEX_RESTRICTED_170_LAUNCH,
 } from "./codex-restricted-app-server-profile.mjs";
+import { independentLoginRenewal } from "./managed-owner-pilot-contract.mjs";
 import { openCodexSession } from "./codex-managed.mjs";
 import { claimContextInteractiveRun } from "./context-control.mjs";
 const NativePromise = Promise,
@@ -400,6 +401,7 @@ export function createWorkerCodexInteractiveSession(input) {
         }
       : {}),
     values: r,
+    renewedDeviceStart: restricted && r.approvalId === independentLoginRenewal,
     profile: r.profile,
     onChallenge: r.onChallenge,
     checkAccount: r.checkAccount,
@@ -445,6 +447,7 @@ function createInteractiveEngine({
   beforeThread,
   bindSession,
   reserveLogin,
+  renewedDeviceStart,
   contextMcp,
   accountWitness,
   restricted,
@@ -610,6 +613,12 @@ function createInteractiveEngine({
     ...(restricted ? { assertVersion: assertCodexRestricted170Version } : {}),
     ephemeral170,
     restricted,
+    // Only a genuine worker run for the one additional login gets this bound.
+    // The independent grant and auth timers remain armed throughout the POST.
+    deviceStartWait: renewedDeviceStart ? () => {
+      guard();
+      return Math.max(1, Math.min(30000, authDeadline - readNow()));
+    } : undefined,
     markOpenStage(stage) {
       if (restricted && accountVerified) openStage = stage;
     },
@@ -939,6 +948,6 @@ export function codexInteractiveStartup(cap) {
     argv: s.argv,
     guard: s.guard,
     reserveLogin: s.reserveLogin,
-    ...(s.restricted ? { restricted: s.restricted, loginWriteFailed: s.loginWriteFailed } : {}),
+    ...(s.restricted ? { restricted: s.restricted, loginWriteFailed: s.loginWriteFailed, deviceStartWait: s.deviceStartWait } : {}),
   };
 }

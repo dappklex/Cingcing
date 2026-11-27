@@ -410,10 +410,12 @@ export class CodexStdio {
       return promise;
     }
     const id = `cingcing-${++this.#id}`;
-    const timer = setTimeout(
-      () => this.fail("request_timeout"),
-      this.timeoutMs,
-    );
+    let timeoutMs = this.timeoutMs;
+    if (method === "account/login/start" && this.#interactive?.deviceStartWait) {
+      try { timeoutMs = this.#interactive.deviceStartWait(); }
+      catch (error) { reject(error); return promise; }
+    }
+    const timer = setTimeout(() => this.fail("request_timeout"), timeoutMs);
     this.#pending.set(id, { resolve, reject, timer, method });
     try {
       this.#write({ id, method, params }, beforeWrite);

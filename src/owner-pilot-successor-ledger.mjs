@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { isLoginStartDiagnostic } from "./codex-login-start-diagnostics.mjs";
 import { managedSendTargetMetadata } from "./managed-outbound-store.mjs";
 import {
-  ownerPilotApprovalId, independentApproval, ownerDepth,
+  ownerPilotApprovalId, independentApproval, ownerPredecessorApprovals, isIndependentApproval, ownerDepth,
   ownerChannel,
   ownerApprovals,
 } from "./managed-owner-pilot-contract.mjs";
@@ -18,7 +18,8 @@ const refusal = () =>
 
 // Called inside the original successor inspection's SQLite read transaction.
 // A dispatch diagnostic alone can precede physical cleanup.
-export function inspectIndependentStartupFailure(db, dispatchId) {
+export function inspectIndependentStartupFailure(db, dispatchId, approval = independentApproval) {
+  if (!isIndependentApproval(approval)) return;
   const row = db
     .prepare(
       `
@@ -41,7 +42,7 @@ export function inspectIndependentStartupFailure(db, dispatchId) {
       AND NOT EXISTS (SELECT 1 FROM managed_dispatches WHERE enrollment=e.id AND id<>d.id)
   `,
     )
-    .get(dispatchId, independentApproval);
+    .get(dispatchId, approval);
   if (
     !row ||
     !isLoginStartDiagnostic(row.code) ||
@@ -68,6 +69,7 @@ export function inspectIndependentStartupFailure(db, dispatchId) {
     return;
   return {
     phase: "login_start",
+    code: row.code,
     dispatchId: row.dispatchId,
     sourceKey: row.sourceKey,
     enrollmentId: row.enrollmentId,
@@ -89,8 +91,8 @@ export function inspectPredecessor(
   if (depth < 1) throw refusal();
   const history = [];
   let previous;
-  for (const approval of ownerApprovals.slice(0, depth)) {
-    const row = inspectSettled(db, projectId, approval, observing, nextApproval === independentApproval && approval === ownerApprovals[3]);
+  for (const approval of ownerPredecessorApprovals(nextApproval)) {
+    const row = inspectSettled(db, projectId, approval, observing, isIndependentApproval(nextApproval) && approval === ownerApprovals[3]);
     let link;
     if (previous) {
       link = one(
@@ -191,6 +193,7 @@ function inspectSettled(db,projectId,approval,observing,acceptedUnknown) {
         dispatch.code,
       ));
   const eligibleFailure =
+    approval === independentApproval ? !!inspectIndependentStartupFailure(db, dispatch.id) :
     index < 2 ? dispatch.code === "store_unavailable" : verifiedOpen;
   if (
     (acceptedUnknown ? dispatch.code !== "provider_unavailable" : !eligibleFailure) ||

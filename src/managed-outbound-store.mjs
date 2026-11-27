@@ -1,6 +1,6 @@
 // Trusted canonical SQLite storage, not approval/request evidence or a sender.
 // Never open a second database here or expose these methods through model tools.
-import { independentApproval } from "./managed-owner-pilot-contract.mjs";
+import { isIndependentApproval } from "./managed-owner-pilot-contract.mjs";
 import { createHash } from "node:crypto";
 import { types } from "node:util";
 const faults = new WeakSet();
@@ -469,7 +469,7 @@ export class ManagedOutboundStore {
       const known = this.#db.prepare(
         "SELECT 1 FROM managed_deliveries WHERE receipt_id=? OR (endpoint_id=? AND external_message_id=?)"
       ).get(a.receiptId,r.endpoint_id,a.externalMessageId);
-      const independent = target?.approvalId === independentApproval;
+      const independent = isIndependentApproval(target?.approvalId);
       // Endpoint handles may differ across projects sharing a Feishu app.
       // Include the immutable incoming source IDs as well as outgoing receipts.
       const assigned = independent && this.#db.prepare(`

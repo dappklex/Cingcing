@@ -75,6 +75,7 @@ need(
       "prepare-after-r8",
       "prepare-after-r8-recovery",
       "prepare-after-r9",
+      "prepare-after-r10",
       "seal",
       "verify",
       "verify-packages",
@@ -230,6 +231,7 @@ const r4ArtifactsHash = "4b4272fb58790454d8b46f4cf92958b5b04ff0051b216c1df8c2e41
 const r5ArtifactsHash = "d561b0d743a4ae931864659842acf704164777170533d09e80f3a2749c900573";
 const atomicInventories = new Map([
   ["r5", r5ArtifactsHash],
+  ["r10", "2870244233e8febeecc1eb9a85ad59d7386e2ad0244cb1686b00a9179527da03"],
   ["r9", "f6ad4ed6a662c47349f41298fbd7f8a50fe927126e192947b3f570eae6fca932"],
   ["r8", "5c590773feb9510d62a968c6e6602209771f0c4b2e806c6f0cc143d20074ed65"],
   ["r7", "a79409580944bbf269d83aabbea73c98bf31c1f275247866d7c859642f75581b"],
@@ -301,7 +303,7 @@ function assertLiveAtomic(site) {
     "Atomic predecessor panel is not current");
 
 }
-if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "prepare-after-r8", "prepare-after-r8-recovery", "prepare-after-r9"].includes(action)) {
+if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "prepare-after-r8", "prepare-after-r8-recovery", "prepare-after-r9", "prepare-after-r10"].includes(action)) {
   need((!flags.length || (flags.length === 2 && flags[0] === "--managed-group-proposal" &&
     resolve(flags[1]) === flags[1])) && absent(stage), "Choose a new release directory");
   execFileSync("git", ["diff", "--quiet", "HEAD"], { cwd: root });
@@ -377,11 +379,16 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
     state.contextService?.projectIds?.includes(original.projectId),
     "Pilot project is not enrolled in the original Context",
   );
+  if (atomicRelease === "r10")
+    need(state.ownerIndependentTrial?.operationId &&
+      ownerOperations(state).at(-1) === state.ownerIndependentTrial && !state.ownerIndependentReplyClaims?.length,
+      "Expected the original R10 independent operation with no reply claims");
   const site = {
     initialSchema,
+    ...(atomicRelease === "r10" && {independentR10Operation: state.ownerIndependentTrial?.operationId}),
     ...(atomicRelease === "r9" && {independentR9Operation: ownerOperations(state).at(-1)?.operationId}),
     ...(recovered && {recoveredR8:{operationId:recovered.operationId,port:recovered.baseline.port}}),
-    ...((recovered || ["r7","r8","r9"].includes(atomicRelease)) && {connectedAtPrepare:recovered ? recovered.restart.activeProjects : connectedProjects(state)}),
+    ...((recovered || ["r7","r8","r9","r10"].includes(atomicRelease)) && {connectedAtPrepare:recovered ? recovered.restart.activeProjects : connectedProjects(state)}),
     activeProjects: state.projects.filter(p => p.status === "active").map(p => p.id),
     restrictedExecutable: launch.executableIdentity,
     stage,
@@ -410,7 +417,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
   assertHost(site);
   const host = hostQuery(site, ["status"]);
   need(
-    host.app.pid === hostPid && host.runtime.appVersion === (recovered || atomicRelease === "r9" ? "1.4.278" : "1.4.267"),
+    host.app.pid === hostPid && host.runtime.appVersion === (recovered || ["r9","r10"].includes(atomicRelease) ? "1.4.278" : "1.4.267"),
     "Unexpected running publish host",
   );
   site.runtimeId = host.runtime.runtimeId;
@@ -435,7 +442,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
       !current[0].needsReconsent,
     "Original plugin is not current",
   );
-  for (const revision of [base, "71cc46a", "1339f80", ...(atomicRelease === "r9" ? ["f228e94ed05c97b656441e2680b315319b0d86b2"] : [])])
+  for (const revision of [base, "71cc46a", "1339f80", ...(["r9","r10"].includes(atomicRelease) ? ["f228e94ed05c97b656441e2680b315319b0d86b2"] : []), ...(atomicRelease === "r10" ? ["c30283aab219159de65826f9497f18a8221a1b02"] : [])])
     execFileSync("git", ["merge-base", "--is-ancestor", revision, "HEAD"], {
       cwd: root,
     });
@@ -587,7 +594,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
     verifyRestrictedArtifact();
     if (spec.recoveredR8) checkRecoveredWriter(spec,state,readRecoveredR8(dirname(stage)));
     if (spec.atomicPredecessor || spec.recoveredR8) assertAtomicPilotStopped(spec, state);
-    if (spec.recoveredR8 || ["r7","r8","r9"].includes(spec.atomicPredecessor?.release)) {
+    if (spec.recoveredR8 || ["r7","r8","r9","r10"].includes(spec.atomicPredecessor?.release)) {
       const verified = verifiedConnections(spec);
       assertReleaseConnections(state, spec, verified);
       const online = connectedProjects(state);
@@ -655,7 +662,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
         runtimeId: spec.runtimeId,
         oldWorker: spec.oldWorker,
         oldContext: spec.oldContext,
-        ...((spec.recoveredR8 || ["r7","r8","r9"].includes(spec.atomicPredecessor?.release)) && {
+        ...((spec.recoveredR8 || ["r7","r8","r9","r10"].includes(spec.atomicPredecessor?.release)) && {
           connectedBeforeStop:[...new Set([...verifiedConnections(spec), ...connectedProjects(state)])],
         }),
         stableAdministratorInputs: true,
@@ -742,7 +749,7 @@ if (action === "record-candidate") {
     receipt.startup === "complete",
     "Writer recorded. Wait for complete recovery before starting a trial",
   );
-  if (spec.recoveredR8 || ["r7","r8","r9"].includes(spec.atomicPredecessor?.release)) {
+  if (spec.recoveredR8 || ["r7","r8","r9","r10"].includes(spec.atomicPredecessor?.release)) {
     const current = JSON.parse(readFileSync(join(spec.stateDir,"state.json")));
     const seal = JSON.parse(readFileSync(join(spec.backup,"handoff.json")));
     need(Array.isArray(seal.connectedBeforeStop), "Missing sealed connection observation");
@@ -892,6 +899,7 @@ if (action === "reconcile") {
   );
   assert.deepEqual(current.ownerIndependentReplyClaims,post.ownerIndependentReplyClaims,
     "Independent trial reply claims changed");
+  assert.deepEqual(current.ownerIndependentLoginRenewal,post.ownerIndependentLoginRenewal,"Independent additional login association changed");
   if (post.ownerIndependentTrial) assert.deepEqual(current.ownerIndependentTrial,post.ownerIndependentTrial,
     "Independent trial card or source association changed");
   if (post.ownerPilotRenewals) assert.deepEqual(current.ownerPilotRenewals,post.ownerPilotRenewals,
@@ -1001,6 +1009,6 @@ if (action === "reconcile") {
         .length,
     }),
   );
-  if (spec.recoveredR8 || ["r7","r8","r9"].includes(spec.atomicPredecessor?.release))
+  if (spec.recoveredR8 || ["r7","r8","r9","r10"].includes(spec.atomicPredecessor?.release))
     assertReleaseConnections(current, spec, [...verifiedConnections(spec), ...connectedProjects(before), ...connectedProjects(post)]);
 }
