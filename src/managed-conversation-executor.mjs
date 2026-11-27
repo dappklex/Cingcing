@@ -14,7 +14,6 @@ import {
 import { claimContextInteractiveProvider } from "./context-control.mjs";
 import { chargedCodexOpenFailure } from "./codex-interactive-auth.mjs";
 import { claimGroupInteractiveProvider } from "./managed-group-provider.mjs";
-import { assertCodexWireContract } from "./codex-wire-contract.mjs";
 const pilotControllers = new WeakMap();
 const outboundControllers = new WeakMap();
 const canonicalAdmin = ConversationStore.prototype.managedExecutorState;
@@ -609,14 +608,17 @@ export function createManagedConversationExecutor(options) {
         throw error("waiting_credentials");
       // Preflight canonical input before granting a token or launching anything.
       const canonical = db(() => store.message(d.scope, d.messageId));
-      providerConfig.buildInput({
-        current: {
-          messageId: canonical.id,
-          seq: canonical.seq,
-          body: canonical.body,
+      providerConfig.buildInput(
+        {
+          current: {
+            messageId: canonical.id,
+            seq: canonical.seq,
+            body: canonical.body,
+          },
+          references: d.references,
         },
-        references: d.references,
-      });
+        config,
+      );
       s = sessions.get(e.enrollmentId);
       if (s) checkLease(s);
       if (
@@ -727,16 +729,15 @@ export function createManagedConversationExecutor(options) {
             accessMode: "read-only",
           },
           s.wire,
+          config,
         );
         const ready = s.handle.readTurn();
         if (ready.status !== "ready") throw error("capability_unavailable");
         s.threadId = id(ready.threadId);
         const created = db(() =>
           ledger.createSession(d.scope, {
-            provider: "codex",
+            ...providerConfig.sessionIdentity(config, s.wire),
             providerSessionId: s.threadId,
-            capabilityVersion: assertCodexWireContract(s.wire)
-              .capabilityVersion,
             contractVersion: config.contractVersion,
             creationReceiptId: id(idFactory()),
             origin: "new-owned",
@@ -787,7 +788,7 @@ export function createManagedConversationExecutor(options) {
           references: d.references,
         }),
       );
-      const items = providerConfig.buildInput(turn.input);
+      const items = providerConfig.buildInput(turn.input, config);
       ctx = {
         d,
         turnId: turn.id,

@@ -125,6 +125,16 @@ for (const input of [
     )
   )
     throw new Error("Incomplete private worker bundle");
+// The default plugin bundle composes managed routes only through dynamic
+// imports; SQLite, the provider adapters and the route modules stay outside it.
+for (const input of [
+  "src/conversation-store.mjs",
+  "src/claude-managed.mjs",
+  "src/managed-claude-routing.mjs",
+  "src/managed-group-routing.mjs",
+])
+  if (Object.hasOwn(mainBuild.metafile.inputs, input))
+    throw new Error("Managed route modules must remain outside the default plugin bundle");
 // Opt-in standalone rehearsal. The default plugin loader never imports it.
 await build({
   entryPoints: ["src/managed-group-routing.mjs"],
@@ -137,6 +147,33 @@ await build({
     js: "import { createRequire as __cingcingCreateRequire } from 'node:module'; import { fileURLToPath as __cingcingFileURLToPath } from 'node:url'; import { dirname as __cingcingDirname } from 'node:path'; const require = __cingcingCreateRequire(import.meta.url); const __filename = __cingcingFileURLToPath(import.meta.url); const __dirname = __cingcingDirname(__filename);",
   },
 });
+// Opt-in Claude private-chat route, composed only by an explicit selection.
+const claudeBuild = await build({
+  metafile: true,
+  entryPoints: ["src/managed-claude-routing.mjs"],
+  outfile: `${out}/managed-claude-routing.mjs`,
+  bundle: true,
+  platform: "node",
+  target: "node24",
+  format: "esm",
+  banner: {
+    js: "import { createRequire as __cingcingCreateRequire } from 'node:module'; import { fileURLToPath as __cingcingFileURLToPath } from 'node:url'; import { dirname as __cingcingDirname } from 'node:path'; const require = __cingcingCreateRequire(import.meta.url); const __filename = __cingcingFileURLToPath(import.meta.url); const __dirname = __cingcingDirname(__filename);",
+  },
+});
+for (const input of [
+  "managed-claude-routing.mjs",
+  "claude-managed.mjs",
+  "managed-conversation-executor.mjs",
+  "managed-provider-config.mjs",
+  "conversation-store.mjs",
+  "context-service.mjs",
+])
+  if (
+    !Object.keys(claudeBuild.metafile.inputs).some((path) =>
+      path.endsWith("src/" + input),
+    )
+  )
+    throw new Error("Incomplete Claude private-chat route bundle");
 // Separate WS-only execution domain. Packaging does not select this adapter or
 // qualify the loader/Owner. SDK discovery HTTP remains inside the SDK bundle;
 // parent REST, Runtime, Store and model/provider modules must stay outside it.

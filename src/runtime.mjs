@@ -69,6 +69,13 @@ const managedGroupKey = (projectId, chatId) =>
 const claimsManagedGroup = (runtime, projectId, chatId) =>
   managedGroupAudiences.get(runtime)?.has(managedGroupKey(projectId, chatId)) ===
   true;
+// The opt-in Claude private-chat route owns its claimed sources durably; the
+// service answers synchronously so the ordinary path can deny them.
+const managedClaudeRouting = new WeakMap();
+const claimsManagedClaude = (runtime, projectId, source) =>
+  source?.chatType === "p2p" &&
+  typeof source.messageId === "string" &&
+  managedClaudeRouting.get(runtime)?.claims(projectId, source.chatId, source.messageId) === true;
 // SEND-only observational receipt. This does not claim, schedule or drain work;
 // only the latest durable status decides whether a queue explanation applies.
 function sendActionResult(runtime, projectId, messageId, originalProject) {
@@ -310,12 +317,14 @@ async function waitForSignal(promise, signal) {
 export class Runtime {
   #ingressObservations = new WeakMap();
   #groupRouting;
+  #claudeRouting;
   #initializingInboxes = new Map();
   #groupBotOpenId;
   constructor({
     store,
     groupRouting,
     groupAudiences = [],
+    claudeRouting,
     groupBotOpenId,
     secrets,
     orca,
@@ -326,6 +335,7 @@ export class Runtime {
     onChange = () => {},
   }) {
     this.#groupRouting = groupRouting;
+    this.#claudeRouting = claudeRouting;
     this.#groupBotOpenId = groupBotOpenId;
     if (groupAudiences.length)
       managedGroupAudiences.set(
@@ -333,6 +343,7 @@ export class Runtime {
         new Set(groupAudiences.map(({ projectId, chatId }) =>
           managedGroupKey(projectId, chatId))),
       );
+    if (claudeRouting) managedClaudeRouting.set(this, claudeRouting);
     Object.assign(this, {
       store,
       secrets,
@@ -874,6 +885,33 @@ export class Runtime {
               appId: p.appId,
               botOpenId: this.#groupBotOpenId?.(connection),
               check: checkGroupIngress,
+              sendText: (input, assertCurrent) =>
+                createFeishuEgressDiagnostic(input.uuid, () => {
+                  assertCurrent();
+                  return true;
+                }).run(() => connection.sendText(input)),
+            });
+          }
+          if (e?.chatType === "p2p" && claimsManagedClaude(this, id, e)) {
+            // A claimed private-chat source never falls to the ordinary path,
+            // including redeliveries after the route retired or only its
+            // durable claims remain.
+            const routing = this.#claudeRouting;
+            if (!eligible || typeof routing?.receive !== "function")
+              return Promise.resolve({ status: "ignored" });
+            const checkClaudeIngress = () => {
+              callbackCheck?.();
+              if (
+                !current() ||
+                this.#ingressObservations.get(connection) !== observation
+              )
+                throw Object.assign(new Error("Claude transport retired"), {
+                  code: "authorization_revoked",
+                });
+            };
+            return routing.receive(id, e, {
+              appId: p.appId,
+              check: checkClaudeIngress,
               sendText: (input, assertCurrent) =>
                 createFeishuEgressDiagnostic(input.uuid, () => {
                   assertCurrent();
@@ -2244,6 +2282,7 @@ export class Runtime {
     const p = this.project(id);
     if (event.chatType === "group" && claimsManagedGroup(this, id, event.chatId))
       return { status: "ignored" };
+    if (claimsManagedClaude(this, id, event)) return { status: "ignored" };
     const arrival = {
       phase: p.ownerTerminalHandoff?.phase,
       epoch: ownerArrivalEpoch(this, p),
@@ -5507,6 +5546,7 @@ function managedAudienceMatches(binding, id, source) {
 function managedLegacyBlocked(runtime, id, source) {
   if (source?.chatType === "group" && claimsManagedGroup(runtime, id, source.chatId))
     return true;
+  if (claimsManagedClaude(runtime, id, source)) return true;
   const local = runtimeManaged.get(runtime);
   if (
     [...(local?.fences.values() ?? [])].some((b) =>

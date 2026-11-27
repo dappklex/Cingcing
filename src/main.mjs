@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { mkdir, open, readFile, realpath, unlink } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { Store, createProject, communicationPolicy, decisionCard } from "./core.mjs";
 import { Runtime } from "./runtime.mjs";
 import { OrcaAdapter } from "./orca.mjs";
@@ -223,6 +224,33 @@ export function startAtomicOwnerPilotInputs(input) {
 }
 let active;
 export { verifyWorkerOutboxState } from "./core.mjs";
+// The normal package's trusted selection entry for the Claude private-chat
+// route. Only the shape is checked here; the route module qualifies the
+// bindings and profile. An absent file keeps the route uncomposed.
+export async function readClaudeRoutingSelection(directory) {
+  let raw;
+  try {
+    raw = await readFile(join(directory, "claude-routing.json"), "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  }
+  if (Buffer.byteLength(raw) > 65536) throw new Error("Claude 路由配置过大。");
+  let selection;
+  try {
+    selection = JSON.parse(raw);
+  } catch {
+    throw new Error("Claude 路由配置不是合法 JSON。");
+  }
+  if (
+    !selection ||
+    Object.getPrototypeOf(selection) !== Object.prototype ||
+    Reflect.ownKeys(selection).some((k) => !["projects", "profile"].includes(k)) ||
+    !Array.isArray(selection.projects)
+  )
+    throw new Error("Claude 路由配置需要 projects 和 profile。");
+  return selection;
+}
 export default async function activate(orca) {
   active = await activatePlugin(orca);
 }
@@ -285,7 +313,8 @@ async function composePlugin(host, options, atomic) {
     lifecycle,
     contextProcess,
     groupRouting,
-    groupStopping;
+    groupStopping,
+    claudeRouting;
   let closed = false,
     closePromise,
     recovery = Promise.resolve(),
@@ -418,6 +447,7 @@ async function composePlugin(host, options, atomic) {
         contextProcess?.close(),
         workerWatch?.drain(),
         groupRouting?.close(),
+        claudeRouting?.close(),
       ]);
       await recovery;
       await healthJob;
@@ -550,10 +580,37 @@ async function composePlugin(host, options, atomic) {
         core: store,
       });
     }
+    // Trusted Claude private-chat selection. The normal package has no host
+    // option channel, so it reads the selection file in its own state
+    // directory (mode 0700, same trust as state.json). Composing the route is
+    // an activation-time fact: enabling, changing or disabling it requires a
+    // plugin worker reload; nothing is hot-swapped.
+    const claudeLedger = join(directory, "managed-claude.sqlite");
+    let claudeRouting;
+    if (!atomic) {
+      const selection = options.claudeRouting ?? (await readClaudeRoutingSelection(directory));
+      if (selection) {
+        // Keep SQLite and the provider adapter out of the default plugin bundle.
+        const claudeModule = new URL("./managed-claude-routing.mjs", import.meta.url);
+        const { startManagedClaudeRouting } = await import(claudeModule.href);
+        claudeRouting = await startManagedClaudeRouting({
+          ...selection,
+          file: claudeLedger,
+          core: store,
+        });
+      } else if (existsSync(claudeLedger)) {
+        // Residual claims: sources claimed earlier stay denied to the ordinary
+        // path after the selection lost a project or disappeared.
+        const claudeModule = new URL("./managed-claude-routing.mjs", import.meta.url);
+        const { openManagedClaudeClaims } = await import(claudeModule.href);
+        claudeRouting = openManagedClaudeClaims({ file: claudeLedger });
+      }
+    }
     if (atomic) atomic.stage("runtime");
     runtime = new Runtime({
       store,
       groupRouting,
+      claudeRouting,
       groupAudiences: store.snapshot().managedGroupAudiences,
       groupBotOpenId: atomic?.groupBotOpenId,
       secrets,

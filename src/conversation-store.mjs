@@ -36,7 +36,7 @@ export class ConversationStore {
   #file;
   #ledgerFileId;
   get ledgerFileId() { return this.#ledgerFileId; }
-  constructor(file, { groupRouting = false } = {}) {
+  constructor(file, { groupRouting = false, claudeRouting = false } = {}) {
     let prior;
     if (file !== ":memory:") {
       try {
@@ -122,6 +122,15 @@ export class ConversationStore {
           launch TEXT NOT NULL UNIQUE REFERENCES managed_launches(id),
           enrollment TEXT NOT NULL UNIQUE REFERENCES managed_enrollments(id),
           PRIMARY KEY(approval,enrollment));
+      `);
+      // The Claude private-chat route records each claimed source before
+      // admission, so a retired audience never lets an old source fall back.
+      if (claudeRouting) this.#db.exec(`
+        CREATE TABLE IF NOT EXISTS claude_dm_sources (
+          project TEXT NOT NULL, channel TEXT NOT NULL, message_id TEXT NOT NULL,
+          event_id TEXT NOT NULL, actor_id TEXT NOT NULL, claimed_at INTEGER NOT NULL,
+          PRIMARY KEY(project,message_id),
+          FOREIGN KEY(project,channel) REFERENCES channels(project,id));
       `);
       migrateOwnedLedger(this.#db);
       migrateManagedExecutor(this.#db);
@@ -316,6 +325,22 @@ export class ConversationStore {
       `INSERT OR IGNORE INTO group_route_selections(project,channel,source_key,reason)
        VALUES(?,?,?,?)`,
     ).run(id(projectId), id(channelId), id(sourceKey), id(reason)).changes === 1;
+  }
+  // Durable claim of one private-chat source by the Claude route. The first
+  // claim wins; a later delivery of the same message is a duplicate forever.
+  claimClaudeSource({ projectId, channelId, messageId, eventId, actorId, claimedAt }) {
+    if (!Number.isSafeInteger(claimedAt) || claimedAt < 0) throw new TypeError("Invalid claim time");
+    return this.#db.prepare(
+      `INSERT OR IGNORE INTO claude_dm_sources(project,channel,message_id,event_id,actor_id,claimed_at)
+       VALUES(?,?,?,?,?,?)`,
+    ).run(
+      id(projectId), id(channelId), id(messageId), id(eventId), id(actorId), claimedAt,
+    ).changes === 1;
+  }
+  hasClaudeSource(projectId, messageId) {
+    return Boolean(this.#db.prepare(
+      "SELECT 1 FROM claude_dm_sources WHERE project=? AND message_id=?",
+    ).get(id(projectId), id(messageId)));
   }
   bindGroupTenant({ projectId, channelId, chatId, tenantKey, endpointIds }) {
     const scope = [id(projectId), id(channelId)];

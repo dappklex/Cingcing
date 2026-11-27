@@ -3,6 +3,7 @@
 import { realpathSync, statSync } from "node:fs";
 import { isAbsolute, relative, sep } from "node:path";
 import { assertCodexWireContract } from "./codex-wire-contract.mjs";
+import { assertClaudeStreamCapabilities, claudeStreamContract } from "./claude-managed.mjs";
 
 const fail = (code) => {
   throw Object.assign(new Error(`Managed provider: ${code}`), {
@@ -25,6 +26,8 @@ const shape = (value, keys) => {
   );
 };
 const identifier = (value) => text(value, 512);
+// A Claude profile is qualified only against the isolated loopback model.
+const claudeFixtureEndpoint = /^http:\/\/127\.0\.0\.1:\d+$/;
 function directory(path) {
   if (!text(path, 4096) || !isAbsolute(path)) fail("workspace_denied");
   try {
@@ -75,11 +78,13 @@ export function createManagedProviderConfig(options) {
     if (
       !shape(profile, [
         "id",
+        "provider",
         "mode",
         "executable",
         "model",
         "contractVersion",
         "contract",
+        "endpoint",
       ]) ||
       !identifier(profile.id) ||
       registered.has(profile.id) ||
@@ -90,6 +95,19 @@ export function createManagedProviderConfig(options) {
       !text(profile.contract, 8192)
     )
       fail("invalid_options");
+    const provider = profile.provider ?? "codex";
+    if (
+      !["codex", "claude"].includes(provider) ||
+      (profile.endpoint !== undefined && !text(profile.endpoint, 4096)) ||
+      // Only the loopback model fixture is qualified for Claude; live stays
+      // behind the existing waiting_credentials gate below.
+      (provider === "claude" &&
+        profile.mode === "fixture" &&
+        !claudeFixtureEndpoint.test(profile.endpoint ?? ""))
+    )
+      fail("invalid_options");
+    // Codex keeps its exact resolved shape; a Claude profile names its provider
+    // and isolated endpoint explicitly.
     registered.set(
       profile.id,
       Object.freeze({
@@ -98,6 +116,9 @@ export function createManagedProviderConfig(options) {
         model: typeof profile.model === "string" ? profile.model : null,
         contractVersion: profile.contractVersion,
         contract: profile.contract,
+        ...(provider === "claude"
+          ? { provider, endpoint: profile.endpoint ?? null }
+          : {}),
       }),
     );
   }
@@ -131,7 +152,15 @@ export function createManagedProviderConfig(options) {
     // Ownership/read-only are requested service policy, not advertised adapter
     // fields. The existing open() separately validates real thread/start sandbox
     // and freshness; passing this structural gate is not physical attestation.
-    assertCapabilities(capabilities, ownership, selection) {
+    // Without a resolved config the Codex wire contract remains the only
+    // qualified selection, exactly as before.
+    assertCapabilities(capabilities, ownership, selection, config) {
+      if (config?.provider === "claude") {
+        if (config.endpoint !== null && !claudeFixtureEndpoint.test(config.endpoint))
+          fail("capability_unavailable");
+        assertClaudeStreamCapabilities(capabilities, ownership);
+        return;
+      }
       const wire = assertCodexWireContract(selection);
       if (
         !shape(ownership, ["origin", "accessMode"]) ||
@@ -153,10 +182,25 @@ export function createManagedProviderConfig(options) {
         fail("capability_unavailable");
     },
 
+    // The ledger identity of a session opened under this resolved config.
+    sessionIdentity(config, selection) {
+      if (config?.provider === "claude")
+        return {
+          provider: claudeStreamContract.provider,
+          capabilityVersion: claudeStreamContract.capabilityVersion,
+        };
+      return {
+        provider: "codex",
+        capabilityVersion: assertCodexWireContract(selection).capabilityVersion,
+      };
+    },
+
     // Input is the immutable prepareTurn snapshot, not arbitrary model items or
     // a prompt override. Authorization and same-conversation checks remain the
     // ledger/controller's responsibility; IDs here are not permission proofs.
-    buildInput(snapshot) {
+    // A Claude session already holds the conversation, so it applies only the
+    // new question; references stay MCP-readable grants, never inline history.
+    buildInput(snapshot, config) {
       if (
         !shape(snapshot, ["current", "references"]) ||
         !shape(snapshot.current, ["messageId", "seq", "body"]) ||
@@ -168,6 +212,11 @@ export function createManagedProviderConfig(options) {
         snapshot.references.length > 32
       )
         fail("invalid_input");
+      if (config?.provider === "claude") {
+        if (Buffer.byteLength(snapshot.current.body) > 128 * 1024)
+          fail("input_budget");
+        return [{ type: "text", text: snapshot.current.body }];
+      }
       const current = {
         messageId: snapshot.current.messageId,
         seq: snapshot.current.seq,
