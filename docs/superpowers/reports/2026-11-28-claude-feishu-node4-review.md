@@ -2,7 +2,7 @@
 
 ## 范围与方法
 
-审查 `e48c249..855a67a`（`56e94e6` 接入托管私聊路由，`855a67a` 经产品入口证明）。所有用例走真实 `activatePlugin` 入口（源码与 `CINGCING_CLAUDE_TEST_ENTRY=dist/cingcing/main.mjs` 打包入口各跑一遍），使用本机 Claude Code 2.1.81、回环模型夹具与飞书 SDK 替身，不触真实模型、飞书或生产写入。反例套件 `test/claude-routing-review.test.mjs` 与夹具 `test/fixtures/claude-crash-worker.mjs` 已提交为 `0b6ee44`，15 个用例约 35 秒：9 个 `REVIEW-FACT` 在 855a67a 上通过，即缺陷已复现；6 个 todo 的 `desired` 用例写明上线期望，去掉 todo 标志后必须通过。
+审查 `e48c249..855a67a`（`56e94e6` 接入托管私聊路由，`855a67a` 经产品入口证明）。所有用例走真实 `activatePlugin` 入口（源码与 `CINGCING_CLAUDE_TEST_ENTRY=dist/cingcing/main.mjs` 打包入口各跑一遍），使用本机 Claude Code 2.1.81、回环模型夹具与飞书 SDK 替身，不触真实模型、飞书或生产写入。反例套件 `test/claude-routing-review.test.mjs` 与夹具 `test/fixtures/claude-crash-worker.mjs` 已提交为 `0b6ee44`，`11b8663`/`57e720a` 补上断线（S5）与带 in-flight 轮次停用（S6）两条已验证行为。共 18 个用例约 36–44 秒：12 个 `REVIEW-FACT` 通过，其中 7 个（S1、S1b、S2、S3、S4、错误选择、B1）通过即缺陷已复现，5 个（owner/会话绑定与跨项目、回执丢失、S5、S6 及其对照）记录正确或良性行为、修复后必须继续通过；6 个 todo 的 `desired` 用例写明上线期望，去掉 todo 标志后必须通过。
 
 复跑：`node --test --test-force-exit test/claude-routing-review.test.mjs`。基线：既有回归 703/703，入口用例 3/3（源码与打包），`claude-managed` 9/9，打包通过。
 
@@ -24,9 +24,23 @@ S2：worker 带 in-flight 轮次被 SIGKILL，测试确认 CLI 写者已退出�
 
 已验证正确：非 owner、群聊与跨项目私聊不被 claim；owner 文本绑定到 owner 的会话与应用；发送已提交但回执丢失记为 `uncertain`，重送不再发送。
 
+S5（断线）：路由唯一的落地入口是非原子 `activatePlugin`，其中飞书断线是 SDK 内部重连（同一连接对象、同一 generation，`onReconnecting`/`onReconnected` 之间暂停 ingress，回复走 REST）；Runtime 层的连接换代只在 atomic 模式发生。首轮挂在模型上时触发重连：claim 与回复保留，重连后同源重送判 `duplicate`，第二轮正常服务，只打开一次会话。
+
+S6（带 in-flight 轮次停用）：首轮挂在模型上、第二条已排队时停用项目。首轮记 `uncertain/provider_unavailable`，排队来源在 855a67a 记 `blocked/enrollment_disabled`；两者都无回复、无反馈。停止自行结算：launch `stopped`、CLI 退出有回执、预留与会话释放。停用期间新来源不被 claim，与没有路由的停用项目一样由普通路径答 `ignored`（对照用例）。不重载直接重新启用不会让路由回来：retired binding 先于查重答 `ignored`，新来源由普通路径（owner-pilot 终端）服务直到重载，重载后命中 S4。
+
+## 节点 3 增量（`0db4312`）独立复核
+
+方法：`git archive 0db4312` 导出到临时目录并复制本套件，不碰实现者工作区。实现者入口用例 6/6；本套件 18 个用例同样 12 pass / 6 todo / fail 0：S4、S3、S1/S1b、S2、错误选择与 B1 全部原样存在，节点 3 没有改变任何已复现缺陷。
+
+- `route()` 先查重（进程内 `jobs` 或持久 claim），再把 `turn()` 串到 `binding.chain` 上；持久 `claimClaudeSource` 移到 `turn()` 开头。排队窗口只靠进程内 `jobs`：重启后尚未开跑的排队来源没有 claim，飞书重送会被当作新来源处理（不同于 855a67a 的幻影 claim，但同一条消息在重载前后身份不同）。
+- `turn()` 的三处早退（`closed/retired/!authorized`、`check()` 抛错、重复）都在删除 job 的 `try/finally` 之前，会留下陈旧 `jobs` 条目：同一激活内该来源的重送被判 `duplicate`，而账本里没有 claim。停用场景因 binding 已 retired 而无害（`route()` 在查重前即答 `ignored`）；节点 5 接入 atomic 组合后连接换代会让 `check()` 在存活 binding 上抛错，此路径变为可达，须在节点 5 复核。
+- S6 差异：停用时排队中的第二条来源被 `ignored` 且不留 claim；不重载重新启用后它的重送会由普通路径服务。
+- “首轮结果未知不再派发第二轮”按入口用例通过：第二条来源已被 claim，既不派发也不走普通路径，owner 无反馈。与计划的门控措辞一致，但仍是静默丢弃，修复时应随 S4 一并给出 owner 反馈。
+- 启动与准入时仍无账本对账（S2），enrollment 撤销仍单向（S4）。
+
 ## 部署与回退影响范围
 
-- 选择在激活时读取，`claudeRouting` 选项只在内存：启用、停用、重新启用都要重载 worker，“opt-in”不等于无重载。
+- 选择在激活时读取，`claudeRouting` 选项只在内存：启用、停用、重新启用都要重载 worker，“opt-in”不等于无重载。停用后不重载直接重新启用，路由保持 retired，owner 新消息改由普通路径（owner-pilot 终端）服务直到重载，重载后命中 S4；两种结果都不通知 owner。
 - 现网 atomic 组合不组合路由，上线 855a67a 本身不需要也不获得重载；节点 5 接通后才存在影响。
 - 错误选择文件的最大爆炸半径是整个 worker：为一个项目写错一行会让全部项目失去服务，回退只能修正或删除文件后重载。
 - 账本 `managed-claude.sqlite` 按状态目录持久：被 claim 但从未服务的来源永久留在 claim 表；enrollment 的 revoked 是单向的；崩溃后 active launch 与预留会阻塞该项目私聊直到手工修账。回退删除选择文件不清理这些状态，再次启用时若曾停用过即命中 S4。
@@ -34,4 +48,4 @@ S2：worker 带 in-flight 轮次被 SIGKILL，测试确认 CLI 写者已退出�
 
 ## 修订验收
 
-修复提交后用同一组 A/B 复验：新代新输入得到回执；旧代旧输入仍判 `duplicate`；错误配置下未选项目正常回复；异常退出仅在确认原写者退出后释放，旧 claim 与未知 turn 保留。节点 3 在 `shuli/claude-feishu-product` 的增量待最终再看。
+修复提交后用同一组 A/B 复验：新代新输入得到回执；旧代旧输入仍判 `duplicate`；错误配置下未选项目正常回复；异常退出仅在确认原写者退出后释放，旧 claim 与未知 turn 保留；S5/S6 的已验证行为不回退。节点 3 增量已复核（见上），其后的修复提交再按同一套件跑源码与打包入口。
