@@ -610,6 +610,24 @@ test("native question form values are preserved in canonical card callbacks", as
   await c.close();
 });
 
+test("card callback without original message ID gets immediate rejection feedback", async () => {
+  const { sdk, state } = boundary();
+  const cards = [];
+  const c = new FeishuConnection({ appId: "a", appSecret: "s", sdk, onCard: (e) => cards.push(e) });
+  await c.connect();
+  try {
+    const result = await state.handlers["card.action.trigger"]({
+      event_id: "no-card-id",
+      operator: { open_id: "owner" },
+      context: { open_chat_id: "dm" },
+      action: { value: { projectId: "p", decisionId: "d", version: 1, choice: "yes" } },
+    });
+    assert.equal(result.toast.type, "warning");
+    assert.match(result.toast.content, /无法核对原卡片.*本次点击未执行/u);
+    assert.deepEqual(cards, []);
+  } finally { await c.close(); }
+});
+
 test("WebSocket enables the supported heartbeat watchdog and reports reconnect lifecycle", async () => {
   const { sdk } = boundary();
   const health = [];

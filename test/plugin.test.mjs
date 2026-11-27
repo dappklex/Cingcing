@@ -838,6 +838,70 @@ test("sent mobile decision applies only the first of simultaneous choices", asyn
   assert.equal(updates[0].card.body.elements.some((e) => e.tag === "button"), false);
 });
 
+test("decision card callback reports saved, cancelled and unverified clicks without executing again", async (t) => {
+  let callbacks, card, failCard = false;
+  const sent = [];
+  const f = await bindingFixture(t, {
+    connectionFactory: (descriptor) => {
+      callbacks = descriptor;
+      return {
+        connect: async () => {},
+        close: async () => {},
+        sendText: async (message) => {
+          sent.push(message);
+          return { messageId: "text-" + sent.length };
+        },
+        sendCard: async ({ card: value }) => {
+          card = value;
+          if (failCard) throw Object.assign(new Error(), { code: "TIMEOUT" });
+          return { messageId: "original-card" };
+        },
+        updateCard: async () => {},
+      };
+    },
+  });
+  const project = await f.handlers.get("bind")(f.input);
+  const createCard = async () => {
+    await f.runtime.agentAction(project.id, {
+      action: "decide", title: "项目选择", context: "原始卡片",
+      options: [{ id: "yes", label: "确认" }, { id: "no", label: "取消" }],
+    });
+    return card.body.elements.filter((e) => e.tag === "button").map((b) => b.behaviors[0].value);
+  };
+  const click = (value, eventId, extra = {}) => callbacks.onCard({
+    actorId: "owner", chatId: "dm", messageId: "original-card", eventId, value, ...extra,
+  });
+  const [yes, no] = await createCard();
+  assert.equal((await click(yes, "first")).status, "applied");
+  const before = sent.length;
+  await Promise.all([click(no, "repeat"), click(no, "repeat")]);
+  assert.equal(sent.length, before + 1);
+  assert.match(sent.at(-1).text, /选择已保存.*无需再次点击/u);
+  assert.equal(sent.at(-1).receiveId, "owner");
+
+  const [cancelled] = await createCard();
+  await f.runtime.agentAction(project.id, { action: "resolve", decisionId: cancelled.decisionId, status: "cancelled" });
+  await click(cancelled, "cancelled");
+  assert.match(sent.at(-1).text, /已取消.*本次点击未执行/u);
+
+  failCard = true;
+  const [uncertain] = await createCard();
+  assert.equal((await click(uncertain, "no-id", { messageId: undefined })).status, "unauthorized");
+  assert.equal(f.store.snapshot().decisions.find((d) => d.id === uncertain.decisionId).status, "pending");
+  await f.runtime.agentAction(project.id, { action: "resolve", decisionId: uncertain.decisionId, status: "cancelled" });
+  await click(uncertain, "unverified", { messageId: "unconfirmed-card" });
+  assert.match(sent.at(-1).text, /无法核对原卡片.*本次点击未执行/u);
+  assert.equal(sent.length, before + 3);
+  await click(uncertain, "foreign", { actorId: "other" });
+  assert.equal(sent.length, before + 3);
+  const state = f.store.snapshot();
+  assert.equal(state.decisions.find((d) => d.id === yes.decisionId).choice, "yes");
+  assert.equal(state.decisions.find((d) => d.id === cancelled.decisionId).status, "cancelled");
+  assert.equal(state.decisions.find((d) => d.id === uncertain.decisionId).status, "cancelled");
+  assert.equal(state.messages.find((m) => m.decisionId === uncertain.decisionId).status, "uncertain");
+  assert.equal(state.deliveries.filter((d) => d.kind === "decision").length, 1);
+});
+
 test("Codex binding remains the default for actual Codex owners and cannot rebind to Claude", async (t) => {
   const f = await bindingFixture(t);
   const p = await f.handlers.get("bind")({

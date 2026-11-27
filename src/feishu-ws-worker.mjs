@@ -2,7 +2,10 @@
 import { isMainThread, parentPort } from "node:worker_threads";
 import { fileURLToPath } from "node:url";
 import * as sdkDefault from "@larksuiteoapi/node-sdk";
-import { parseFeishuWsControl } from "./feishu-ws-control.mjs";
+import {
+  parseFeishuWsControl,
+  unverifiedCardClickResponse,
+} from "./feishu-ws-control.mjs";
 import { parseFeishuInbound } from "./feishu-inbound.mjs";
 const MAX = 1024 * 1024,
   COUNT = 128,
@@ -311,7 +314,7 @@ export function runFeishuWsWorker({
         event = parseFeishuWsControl(type, raw);
       } catch {
         fault("event_invalid", false);
-        return {};
+          return type === "card-event" ? unverifiedCardClickResponse() : {};
       }
       lastCanonicalEventAt = Date.now();
       if (!send(type, event)) throw new Error("WS event not accepted");

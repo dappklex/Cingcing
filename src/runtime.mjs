@@ -21,6 +21,7 @@ import {
 import { randomUUID, randomBytes, createHash } from "node:crypto";
 import { readAttachment } from "./attachments.mjs";
 import { createFeishuEgressDiagnostic } from "./feishu-egress-diagnostics.mjs";
+import { unverifiedCardClickText } from "./feishu-ws-control.mjs";
 import {
   isCanonicalFeishuInbound,
   sanitizeIngressDiagnostics,
@@ -794,8 +795,25 @@ export class Runtime {
         ]).then(() => undefined);
       };
       const controlCallback = (name, event, callbackCheck, message, stagePicker) => {
+        // SDK ingress rejects missing original IDs before invoking Runtime.
+        if (
+          name === "card" &&
+          (typeof event?.messageId !== "string" || !event.messageId.trim())
+        )
+          return Promise.resolve({ status: "unauthorized" });
+        const feedback = (result, check) =>
+          name === "card"
+            ? this.#reportCardRejection(id, event, result, check)
+            : undefined;
         if (!managedFactory)
-          return this[name](id, event).catch(() => handlerFailed(name, message));
+          return this[name](id, event)
+            .then(async (result) => {
+              await feedback(result, () => {
+                if (!current()) throw attemptUnavailable();
+              });
+              return result;
+            })
+            .catch(() => handlerFailed(name, message));
         const check = () => {
           callbackCheck();
           assertRuntimeManagedStore(this);
@@ -804,7 +822,7 @@ export class Runtime {
         return (async () => {
           check();
           try {
-            await runtimeApply(runtimeControlHandlers[name], this, [
+            const result = await runtimeApply(runtimeControlHandlers[name], this, [
               id,
               event,
               {
@@ -814,6 +832,7 @@ export class Runtime {
                     this.#connectPickerSuccessor(id, connection, intent, current))),
               },
             ]);
+            await feedback(result, check);
           } catch (error) {
             check();
             await handlerFailed(name, message, check);
@@ -2397,6 +2416,82 @@ export class Runtime {
     } finally {
       if (operation) runtimeManaged.get(this)?.operations.delete(operation);
     }
+  }
+  async #reportCardRejection(projectId, event, result, check) {
+    if (
+      ![
+        "unauthorized",
+        "not_found",
+        "duplicate",
+        "superseded",
+        "expired",
+      ].includes(result?.status) ||
+      event.value?.projectId !== projectId ||
+      typeof event.eventId !== "string" ||
+      !event.eventId.trim()
+    )
+      return;
+    const eventKey = `${projectId}:card:${event.eventId}`;
+    const id =
+      "card-feedback-" +
+      createHash("sha256").update(eventKey).digest("hex").slice(0, 32);
+    await this.serial(async () => {
+      const queued = await this.#changeWhileCurrent(check, (s) => {
+        const project = s.projects.find((p) => p.id === projectId);
+        if (
+          project?.status !== "active" ||
+          project.ownerId !== event.actorId ||
+          s.events.some((e) => e.id === eventKey) ||
+          s.messages.some((m) => m.id === id)
+        )
+          return false;
+        const d = s.decisions.find(
+          (d) => d.projectId === projectId && d.id === event.value.decisionId,
+        );
+        if (d?.native || d?.kind === "target-picker") return false;
+        let text = unverifiedCardClickText;
+        if (
+          this.cardAuthorized(project, event, d) &&
+          d.version === event.value.version
+        ) {
+          if (result.status === "duplicate" && d.status === "resolved")
+            text = "这张卡片的选择已保存，本次点击未更改原选择，无需再次点击。";
+          else if (result.status === "duplicate" && d.status === "cancelled")
+            text = "这张卡片已取消，本次点击未执行。";
+          else if (
+            result.status === "expired" ||
+            result.status === "superseded"
+          )
+            text = "这张卡片已失效，本次点击未执行。请以项目中的最新记录为准。";
+        }
+        // Reply only to the verified owner, never an unconfirmed callback chat.
+        s.messages.push({
+          id,
+          projectId,
+          ownerId: project.ownerId,
+          cardFeedbackAppId: project.appId,
+          cardFeedbackBindingRevision: project.bindingRevision ?? 0,
+          direction: "outbound",
+          kind: "decision-card-feedback",
+          purpose: "reply",
+          text,
+          status: "queued",
+          urgency: "normal",
+          createdAt: this.clock(),
+        });
+        return true;
+      });
+      if (queued) await this.flushMessagesNow({ projectId, check });
+    });
+  }
+  #cardFeedbackCurrent(project, message) {
+    return (
+      project?.status === "active" &&
+      project.ownerId === message.ownerId &&
+      project.appId === message.cardFeedbackAppId &&
+      (project.bindingRevision ?? 0) === message.cardFeedbackBindingRevision &&
+      message.chatId === undefined
+    );
   }
   async #applyCard(id, event, check, stage) {
     const p = this.project(id);
@@ -4751,6 +4846,7 @@ export class Runtime {
       }
       const reportNotice = message.kind === "report-fault-notice";
       const startupNotice = message.kind === ownerPilotStartupNoticeKind;
+      const cardFeedback = message.kind === "decision-card-feedback";
       if (
         reportNotice &&
         !this.#reportFaultNoticeAuthorized(this.store.snapshot(), message)
@@ -4798,6 +4894,17 @@ export class Runtime {
           startupNotice &&
           (item?.status !== "queued" ||
             !ownerPilotStartupNoticeCurrent(s, item))
+        ) {
+          if (item?.status === "queued") item.status = "cancelled";
+          return false;
+        }
+        if (
+          cardFeedback &&
+          (item?.status !== "queued" ||
+            !this.#cardFeedbackCurrent(
+              s.projects.find((p) => p.id === item.projectId),
+              item,
+            ))
         ) {
           if (item?.status === "queued") item.status = "cancelled";
           return false;
@@ -5059,6 +5166,7 @@ export class Runtime {
               row.ownerId === message.ownerId &&
               row.chatId === message.chatId &&
               (!startupNotice || ownerPilotStartupNoticeCurrent(current, row)) &&
+              (!cardFeedback || this.#cardFeedbackCurrent(project, row)) &&
               (message.kind !== "onboarding-invitation" ||
                 (Number.isFinite(invitationNow) &&
                   isDeepStrictEqual(

@@ -1,6 +1,13 @@
 // Fixed projections for control callbacks carried by the owned Feishu Worker.
 import { types } from "node:util";
 
+export const unverifiedCardClickText =
+  "无法核对原卡片，本次点击未执行。请以项目中的最新记录为准。";
+
+export const unverifiedCardClickResponse = () => ({
+  toast: { type: "warning", content: unverifiedCardClickText },
+});
+
 const plain = (v) =>
   v &&
   typeof v === "object" &&

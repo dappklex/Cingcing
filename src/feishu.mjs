@@ -9,6 +9,7 @@ import {
   ingressPhases,
 } from "./feishu-inbound.mjs";
 import { feishuVisionIngressFor } from "./feishu-codex-vision.mjs";
+import { unverifiedCardClickResponse } from "./feishu-ws-control.mjs";
 
 import {
   FeishuRestClient,
@@ -266,6 +267,7 @@ export class FeishuConnection extends FeishuRestClient {
             reason: "invalid_type",
           });
           this.report();
+          return unverifiedCardClickResponse();
         }
         // Card acknowledgment must finish inside Feishu's three-second window.
         return {};

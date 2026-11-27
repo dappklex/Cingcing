@@ -1861,10 +1861,12 @@ if (!process.argv.includes("task5-child")) {
         controlEvents: [
           sdkCard({ operator: { open_id: "FOREIGN-ACTOR" } }),
           sdkCard({
+            event_id: "unverified-sdk-card",
             context: { open_chat_id: "FAKE-CHAT", open_message_id: "foreign-card" },
           }),
           sdkCard(),
           sdkCard(),
+          sdkCard({ event_id: "old-sdk-card" }),
           sdkComment,
         ],
         restSetup: controlRest,
@@ -1879,13 +1881,16 @@ if (!process.argv.includes("task5-child")) {
         f.pairs[0].wsHost.getHealthSnapshot().capabilities.commentEvents,
         true,
       );
-      for (let seq = 1; seq <= 5; seq++) {
+      for (let seq = 1; seq <= 6; seq++) {
         f.emit();
         await until(() => f.acks() === seq);
         if (seq === 2) {
           assert.equal(live.store.snapshot().decisions[0].status, "pending");
           assert.equal(f.counts.models, 0);
-          assert.deepEqual(f.rest.map(([kind]) => kind), ["identity"]);
+          const calls = f.rest.filter(([kind]) => kind === "send");
+          assert.equal(calls.length, 1);
+          assert.equal(calls[0][1].data.receive_id, "FAKE-OWNER");
+          assert.match(calls[0][1].data.content, /无法核对原卡片.*本次点击未执行/u);
         }
       }
       const s = live.store.snapshot();
@@ -1893,6 +1898,11 @@ if (!process.argv.includes("task5-child")) {
       assert.equal(card.status, "resolved");
       assert.equal(card.resolvedBy, "FAKE-OWNER");
       assert.equal(card.choice, "a");
+      assert.deepEqual(f.rest.filter(([kind]) => kind === "send").map(([, p]) =>
+        JSON.parse(p.data.content).text), [
+        "无法核对原卡片，本次点击未执行。请以项目中的最新记录为准。",
+        "这张卡片的选择已保存，本次点击未更改原选择，无需再次点击。",
+      ]);
       assert.ok(s.events.some((e) => e.id === "p:card:control-sdk-card"));
       const doc = s.deliveries.find(
         (d) => d.source?.source?.kind === "comment",
@@ -1910,7 +1920,7 @@ if (!process.argv.includes("task5-child")) {
         { file_token: "original-document", comment_id: "original-comment" },
       );
       f.emit();
-      await until(() => f.acks() === 6);
+      await until(() => f.acks() === 7);
       assert.equal(f.counts.models, 3);
       assert.equal(f.workers.length, 1);
     },

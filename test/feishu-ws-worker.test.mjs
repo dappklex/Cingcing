@@ -1,7 +1,47 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Worker } from "node:worker_threads";
+import { runFeishuWsWorker } from "../src/feishu-ws-worker.mjs";
 const context = { v: 2, runId: "r", instanceId: "i", generation: 1 };
+test("owned WS worker returns immediate card rejection without forwarding a missing message ID", () => {
+  let receive, onCard;
+  const frames = [];
+  runFeishuWsWorker({
+    port: {
+      on: (_name, listener) => { receive = listener; },
+      postMessage: (frame) => frames.push(JSON.parse(frame)),
+      close() {},
+    },
+    sdk: {
+      EventDispatcher: class {
+        register(handlers) {
+          onCard = handlers["card.action.trigger"];
+          return this;
+        }
+      },
+      WSClient: class {
+        getConnectionStatus() { return { state: "connected" }; }
+        async start() {}
+        close() {}
+      },
+    },
+  });
+  receive(JSON.stringify({
+    ...context, type: "start",
+    payload: { appId: "app", appSecret: "fake", botId: "bot", controlEvents: ["card-event"] },
+  }));
+  const raw = {
+    event_id: "event",
+    operator: { open_id: "owner" },
+    context: { open_chat_id: "dm" },
+    action: { value: { projectId: "p", decisionId: "d", version: 1, choice: "yes" } },
+  };
+  assert.match(onCard(raw).toast.content, /无法核对原卡片.*本次点击未执行/u);
+  assert.ok(!frames.some((f) => f.type === "card-event"));
+  raw.context.open_message_id = "original";
+  assert.deepEqual(onCard(raw), {});
+  assert.equal(frames.find((f) => f.type === "card-event").payload.messageId, "original");
+});
 for (const type of ["import", "send", "start-extra"])
   test(`worker refuses ${type} command without import/send capability`, async (t) => {
     const worker = new Worker(
