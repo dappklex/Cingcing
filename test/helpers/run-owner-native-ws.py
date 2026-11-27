@@ -16,7 +16,7 @@ import tempfile
 import time
 
 flags = argparse.ArgumentParser()
-flags.add_argument("--fault", choices=["eof", "unknown", "malformed", "rollback"])
+flags.add_argument("--fault", choices=["eof", "unknown", "unknown-before-ack", "malformed-before-ack", "malformed", "rollback"])
 flags.add_argument("--r9-control", action="store_true")
 flags.add_argument("--ws-disconnect", action="store_true", help="exercise native WS resets and HTTP fallback without a controller replay")
 args = flags.parse_args()
@@ -145,14 +145,35 @@ def publish(i):
     p.write_text(json.dumps(payload));p.rename(case/f'turn-{i}.reply')
 turn_frames=[]
 capturing=False""")
-lab = replace(lab, "frame=json.loads(line);messages.put(frame)", """frame=json.loads(line)
-        if capturing: turn_frames.append(frame)
-        messages.put(frame)""")
+# Record in the same consumer that correlates replies. No reader thread mutates
+# the current round while it is being published or replaced.
+lab = replace(lab, "        assert frame is not None,'unexpected child EOF'", """        assert frame is not None,'unexpected child EOF'
+        if capturing: turn_frames.append(frame)""")
 lab = replace(lab, "    thread=request(4,", """    (case/'lab-ready').touch()
     setup=packet('thread-request.json')
     assert setup['developerInstructions']==rule and setup['approvalPolicy']=='never' and setup['sandbox']=='read-only' and setup['ephemeral'] is True and setup['model']=='gpt-6.1-sol'
+    capturing=True
     thread=request(4,""")
-lab = replace(lab, "    for i in (1,2):", """    capturing=True
+lab = replace(lab, "    for i in (1,2):", """    # Finish this native process's startup before opening its first turn.
+    # receive() also checks frames retained before the thread/start reply.
+    start_reply,=[f for f in turn_frames if f.get('id')==4]
+    assert start_reply['result']['thread']['id']==thread
+    startup=[start_reply]
+    notice=receive(lambda f:f.get('method')=='thread/started',5)
+    assert notice['params']['thread']['id']==thread
+    startup.append(notice)
+    for expected in ('starting','ready'):
+        notice=receive(lambda f:f.get('method')=='mcpServer/startupStatus/updated',5)
+        assert notice['params']=={'threadId':thread,'name':'cingcing_context','status':expected,'error':None,'failureReason':None}
+        startup.append(notice)
+    def startup_label(f):
+        if f is start_reply: return 'thread/start reply'
+        if f['method']=='thread/started': return f['method']
+        return f['params']['status']
+    observed=[startup_label(f) for f in turn_frames if any(f is ev for ev in startup)]
+    assert len(observed)==4
+    (case/'native-startup.json').write_text(json.dumps({'thread':thread,'order':observed}))
+    turn_frames=[f for f in turn_frames if not any(f is ev for ev in startup)]
     for i in (1,2):
         selected=packet(f'turn-{i}.request')
         current=json.loads(selected['input'][0]['text'])['current']
@@ -253,9 +274,36 @@ try:
     host = spawn("owner", ["node", "--test", "--test-name-pattern", "packaged owner receives both",
                           str(WORK / "owner-host.test.mjs")], env)
     assert host.wait(timeout=40) == 0, "see owner.log"
+    # Both processes must have their own correlated startup. The controller
+    # receives its own native notifications directly; only the lab turns cross.
+    original = json.loads((CASE/"turn-1.request").read_text())["threadId"]
+    source = json.loads((CASE/"native-startup.json").read_text())
+    owned = [json.loads(line) for line in (CASE/"owner-startup.jsonl").read_text().splitlines()]
+    assert source["thread"] != original and all(f["thread"] == original for f in owned)
+    assert sorted(source["order"]) == sorted(f["event"] for f in owned) == sorted(
+        ["thread/start reply","thread/started","starting","ready"])
+    turn = json.loads((CASE/"turn-1.reply").read_text())
+    assert turn["thread"] == source["thread"]
+    assert not any(f.get("method") in ("thread/started","mcpServer/startupStatus/updated") for f in turn["frames"])
+    def check_injection(position, method):
+        evidence = json.loads((CASE / (position + ".json")).read_text())
+        assert evidence == {"method": method, "durableAcceptance": position == "after-ack"}
+
+    if args.fault in ("unknown", "unknown-before-ack", "malformed", "malformed-before-ack", "eof"):
+        early = args.fault.endswith("-before-ack")
+        method = "fixture/unknown" if args.fault.startswith("unknown") else (
+            "EOF" if args.fault == "eof" else "account/rateLimits/updated")
+        check_injection("before-ack" if early else "after-ack", method)
+        assert not (CASE / ("after-ack.json" if early else "before-ack.json")).exists()
+        if early:
+            assert json.loads((CASE/"late-terminal.json").read_text())["ackAfterFence"] is True
+    elif not args.fault and not args.r9_control:
+        for position in ("before-ack", "after-ack"):
+            check_injection(position, "account/rateLimits/updated")
     if args.fault or args.r9_control:
         facts = json.loads((CASE / "retained.json").read_text())
-        assert facts["submissions"] == facts["accepted"] == 1
+        assert facts["submissions"] == 1
+        assert facts["accepted"] == (0 if args.fault in ("unknown-before-ack", "malformed-before-ack") else 1)
         assert facts["terminal"] == facts["outbox"] == facts["delivered"] == 0
         assert not (CASE / "turn-2.request").exists()
         print(json.dumps(facts), flush=True)
