@@ -36,6 +36,7 @@ export async function workerInteractiveFixture(
     });
   const f = await interactiveSourceFixture(t, {
       realWorker: true,
+      workerEntry: options.workerEntry,
       profiles,
       observeWorker: options.observeWorker,
       workerPreload: options.workerPreload,

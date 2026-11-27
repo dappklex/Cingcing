@@ -176,6 +176,24 @@ export async function probeCodexVersion({
     throw protocolError("version_probe_failed", "not_submitted");
   }
 }
+// Only the measured restricted device-start RPC emits these pinned errors. Do
+// not propagate native message text, HTTP body, URL or arbitrary status prose.
+function deviceStartError(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value) ||
+      !Number.isSafeInteger(value.code) || typeof value.message !== "string")
+    return "invalid_protocol";
+  const msg = value.message;
+  if (msg.length > 256 || /[\r\n]/.test(msg)) return "request_rejected";
+  if (value.code === -32600 && msg ===
+      "device code login is not enabled for this Codex server. Use the browser login or verify the server URL.")
+    return "device_start_unavailable";
+  if (value.code !== -32603) return "request_rejected";
+  const status = /^failed to request device code: device code request failed with status ([45][0-9]{2})(?: [A-Za-z '-]+)?$/.exec(msg)?.[1];
+  if (!status) return "request_rejected";
+  if (status === "403") return "device_start_http_403";
+  if (status === "429") return "device_start_http_429";
+  return status[0] === "4" ? "device_start_http_4xx" : "device_start_http_5xx";
+}
 export class CodexStdio {
   #child;
   #pending = new Map();
@@ -334,7 +352,10 @@ export class CodexStdio {
           this.#pending.delete(value.id);
           clearTimeout(entry.timer);
           if (Object.hasOwn(value, "error"))
-            entry.reject(protocolError("request_rejected"));
+            entry.reject(protocolError(
+              this.#interactive?.restricted && entry.method === "account/login/start"
+                ? deviceStartError(value.error) : "request_rejected",
+            ));
           else entry.resolve(value.result);
         }
       } catch (error) {
@@ -358,9 +379,23 @@ export class CodexStdio {
     beforeWrite?.();
     if (this.#failure || this.#closing)
       throw this.#failure ?? protocolError("closed");
-    this.#child.stdin.write(data, (error) => {
-      if (error) this.fail("write_failed");
-    });
+    const restrictedLogin = this.#interactive?.restricted && value.method === "account/login/start";
+    const writeFailed = () => {
+      if (restrictedLogin && !this.#failure && this.#pending.has(value.id))
+        this.#interactive.loginWriteFailed();
+      this.fail("write_failed");
+    };
+    try {
+      this.#child.stdin.write(data, error => { if (error) writeFailed(); });
+    } catch (error) {
+      if (restrictedLogin) {
+        // Capture the actual pipe stage before synchronous cleanup can fence
+        // the original auth promise. A write exception cannot refund its intent.
+        writeFailed();
+        throw protocolError("write_failed");
+      }
+      throw error;
+    }
   }
   request(method, params, beforeWrite) {
     // Rejection ownership and protected species exist BEFORE any timer/write,
@@ -379,7 +414,7 @@ export class CodexStdio {
       () => this.fail("request_timeout"),
       this.timeoutMs,
     );
-    this.#pending.set(id, { resolve, reject, timer });
+    this.#pending.set(id, { resolve, reject, timer, method });
     try {
       this.#write({ id, method, params }, beforeWrite);
     } catch (error) {
