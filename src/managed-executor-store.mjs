@@ -1,5 +1,5 @@
 import { inspectPredecessor, installSuccessorLinkSchema } from "./owner-pilot-successor-ledger.mjs";
-import { independentApproval, ownerDepth, ownerFollowup, ownerApprovals, isOwnerChannel, ownerChannel, successorOperationId, matchesPilotChannel, ownerApproval, ownerPilotApprovalId } from "./managed-owner-pilot-contract.mjs";
+import { independentApprovals, isIndependentApproval, ownerDepth, ownerFollowup, ownerApprovals, isOwnerChannel, ownerChannel, successorOperationId, matchesPilotChannel, ownerApproval, ownerPilotApprovalId } from "./managed-owner-pilot-contract.mjs";
 import {
   managedSendTargetMetadata,
   persistManagedSendTarget,
@@ -821,7 +821,7 @@ export class ManagedExecutorStore {
           .prepare("SELECT 1 FROM managed_dispatches WHERE enrollment=? LIMIT 1")
           .get(e.id);
       if (ownerFollowup(e.approval)) this.#assertPhysicalLedger();
-      if (e.approval === independentApproval && !successorFirst && this.#db.prepare(
+      if (isIndependentApproval(e.approval) && !successorFirst && this.#db.prepare(
         "SELECT 1 FROM messages WHERE project=? AND source_key=? AND id<>? LIMIT 1"
       ).get(c.project,captured.sourceKey,record.messageId)) fail("admission_conflict");
       if (successorFirst) {
@@ -982,13 +982,14 @@ export class ManagedExecutorStore {
           .get(enrollment.id,ownerPilotApprovalId);
         if (!link) fail("activation_unconfirmed");
       }
-      if (ownerApprovals.includes(enrollment.approval)) {
-        const index = ownerApprovals.indexOf(enrollment.approval);
+      const approvals = isIndependentApproval(enrollment.approval) ? independentApprovals : ownerApprovals;
+      if (approvals.includes(enrollment.approval)) {
+        const index = approvals.indexOf(enrollment.approval);
         const intents = this.#db.prepare(`SELECT e.approval, l.launch FROM managed_restricted_logins l
-          JOIN managed_enrollments e ON e.id=l.enrollment WHERE e.approval IN (${ownerApprovals.map(()=>"?")})`)
-          .all(...ownerApprovals);
+          JOIN managed_enrollments e ON e.id=l.enrollment WHERE e.approval IN (${approvals.map(()=>"?")})`)
+          .all(...approvals);
         const prior = new Set(intents.filter(row=>row.launch).map(row=>row.approval));
-        const expected = ownerApprovals.slice(1,index);
+        const expected = approvals.slice(isIndependentApproval(enrollment.approval) ? 0 : 1,index);
         if (intents.length !== expected.length || expected.some(id=>!prior.has(id))) fail("login_budget");
       }
       const reserved = this.#db.prepare(`

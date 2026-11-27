@@ -47,24 +47,29 @@ export const independentDecision = Object.freeze({
   optionIds: Object.freeze(["approve_independent_two_turns", "offline_only"]),
 });
 export const independentApproval = "owner-pilot-" + independentDecision.id;
+// One additional original-owner login within the independent trial's existing cost scope.
+export const independentLoginRenewal = independentApproval + "-login-renewal-1";
+export const independentApprovals = Object.freeze([independentApproval, independentLoginRenewal]);
+export const independentLoginCommand = "/cingcing-pilot 授权额外登录一次 同账户同工作区 沿用独立试验两轮总额";
+export const isIndependentApproval = id => independentApprovals.includes(id);
 export const ownerPilotStartupNoticeKind = "owner-pilot-startup-notice";
 export const ownerPilotStartupFailureText =
   "独立试运行的登录启动请求失败，没有可用的设备码。本轮输入已记录，尚未提交给模型，无需重发。";
 
 // Core's first source binds an independent failure to the original private DM.
 export function independentStartupSource(state, projectId) {
-  const trial = state.ownerIndependentTrial;
+  const trial = state.ownerIndependentLoginRenewal ?? state.ownerIndependentTrial;
   if (
     !trial ||
     trial.projectId !== projectId ||
-    trial.approvalId !== independentApproval
+    !isIndependentApproval(trial.approvalId)
   )
     return;
   const project = state.projects.find((p) => p.id === projectId);
   const route = state.managedRuntimeRoutes?.activations.find(
     (r) =>
       r.activationId === trial.operationId &&
-      r.approvalId === independentApproval,
+      r.approvalId === trial.approvalId,
   );
   const source = route?.sources[0];
   if (
@@ -78,7 +83,7 @@ export function independentStartupSource(state, projectId) {
     project.allowedChatIds.includes(trial.chatId) ||
     !route?.enrollmentId ||
     route.scope.projectId !== projectId ||
-    route.scope.channelId !== ownerChannel(independentApproval) ||
+    route.scope.channelId !== ownerChannel(trial.approvalId) ||
     route.scope.agentId !== "owner" ||
     route.actorId !== trial.ownerId ||
     route.targetId !== "owner" ||
@@ -118,7 +123,7 @@ export function ownerPilotStartupNoticeCurrent(state, message) {
   );
 }
 
-export const ownerDepth = id => id === independentApproval ? 4 : ownerApprovals.indexOf(id);
+export const ownerDepth = id => isIndependentApproval(id) ? 4 + independentApprovals.indexOf(id) : ownerApprovals.indexOf(id);
 export const ownerFollowup = id => ownerDepth(id) > 0;
 export const ownerChannel = (approval) => "owner-pilot:" + approval;
 export const ownerApproval = (id) => ownerDepth(id) >= 0;
@@ -134,9 +139,16 @@ export function ownerOperations(state) {
     state.ownerPilotRenewal,
     ...(state.ownerPilotRenewals ?? []),
     state.ownerIndependentTrial,
+    state.ownerIndependentLoginRenewal,
   ].filter(Boolean);
 }
 export function appendOwnerOperation(state, record) {
+  if (record.approvalId === independentLoginRenewal) {
+    if (!state.ownerIndependentTrial || state.ownerIndependentLoginRenewal || ownerOperations(state).length !== 4)
+      throw Error("Unexpected independent login renewal history");
+    state.ownerIndependentLoginRenewal = record;
+    return;
+  }
   if (record.approvalId === independentApproval) {
     if (state.ownerIndependentTrial || ownerOperations(state).length !== 3)
       throw Error("Unexpected independent trial history");
@@ -190,7 +202,7 @@ export function matchesOwnerHistory(routes, operations, history) {
       const source = route?.sources?.[0];
       const op = operations[i - 1];
       return (
-        ownerApprovals[i] === row.approvalId &&
+        (i === 4 && operations[3]?.approvalId === independentApproval ? independentApproval : ownerApprovals[i]) === row.approvalId &&
         route?.enrollmentId === row.enrollmentId &&
         route.state === "blocked" &&
         route.code === "closed" &&
@@ -216,7 +228,8 @@ export function matchesOwnerHistory(routes, operations, history) {
 export function closedOwnerPredecessor(row, successor) {
   return (
     ownerFollowup(successor.approvalId) &&
-    ownerApprovals.includes(row.approvalId) &&
+    (ownerApprovals.includes(row.approvalId) ||
+      (row.approvalId === independentApproval && successor.approvalId === independentLoginRenewal)) &&
     ownerDepth(row.approvalId) < ownerDepth(successor.approvalId) &&
     row.state === "blocked" &&
     row.code === "closed" &&
@@ -239,8 +252,9 @@ export function closedOwnerPredecessor(row, successor) {
     row.profileId === successor.profileId &&
     row.profileRevision === successor.profileRevision &&
     row.contractVersion === successor.contractVersion &&
-    (successor.approvalId === independentApproval
-      ? successor.costApprovalId === independentApproval && row.costApprovalId === ownerPilotApprovalId
+    (isIndependentApproval(successor.approvalId)
+      ? successor.costApprovalId === independentApproval &&
+        row.costApprovalId === (row.approvalId === independentApproval ? independentApproval : ownerPilotApprovalId)
       : successor.costApprovalId === row.costApprovalId)
   );
 }
@@ -303,18 +317,20 @@ function successorDigest(value) {
 
 // Only the paired R9 handoff may close a stale enabled route. The caller
 // supplies the joined, immutable history from the original Context ledger.
-export function reconcileIndependentHistory(state, operationId, history) {
+export function reconcileIndependentHistory(state, operationId, history, nextApproval = independentApproval) {
+  const renewal = nextApproval === independentLoginRenewal;
+  const depth = renewal ? 5 : 4;
   const operations = ownerOperations(state);
   const route = state.managedRuntimeRoutes?.activations.at(-1);
-  if (operations.length !== 3 || history.length !== 4 || !operationId ||
-      route?.approvalId !== ownerApprovals[3] || route.activationId !== operationId ||
+  if (!isIndependentApproval(nextApproval) || operations.length !== depth-1 || history.length !== depth || !operationId ||
+      route?.approvalId !== (renewal ? independentApproval : ownerApprovals[3]) || route.activationId !== operationId ||
       operations.at(-1).operationId !== operationId)
-    throw Error("R9 predecessor unavailable");
+    throw Error("Independent predecessor unavailable");
   const closed = {...route, state:"blocked", code:"closed"};
   if (!(route.state === "enabled" && route.code === "enabled" ||
         route.state === "blocked" && route.code === "closed") ||
       !matchesOwnerHistory([...state.managedRuntimeRoutes.activations.slice(0,-1),closed],operations,history))
-    throw Error("R9 predecessor receipts disagree");
+    throw Error("Independent predecessor receipts disagree");
   Object.assign(route,closed);
 }
 

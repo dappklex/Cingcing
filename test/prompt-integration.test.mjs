@@ -505,7 +505,8 @@ async function setup(
     routerAgent,
     historyEvidence,
     closeCurrent() { return f.handle.close(); },
-    async restart({ successor = false, dropLogin = false, dropOpen = false, acceptedExit = false, holdLogin = false, recoveredOperation } = {}) {
+    async restart({ successor = false, dropLogin = false, dropOpen = false, acceptedExit = false, holdLogin = false, recoveredOperation, native = false } = {}) {
+      if (native) nativeLoginBoundary = true;
       wsAcks.clear();
       if (recoveredOperation) {
         f.config.recoveredOwnerOperationId = recoveredOperation;
@@ -1307,7 +1308,8 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
   const lateEnd = scenario.endsWith("independent-late");
   const cardCollision = scenario.endsWith("independent-card-collision");
   const dbCollision = scenario.endsWith("independent-db-collision");
-  const startupFailure = scenario.split("independent-login-")[1];
+  const renewIndependent = scenario.endsWith("independent-recover");
+  const startupFailure = renewIndependent ? "fail" : scenario.split("independent-login-")[1];
   const afterOpen = independent || repeatOpen || scenario === "prelogin-successor-renew-after-open";
   const loseRenewedLogin = scenario === "prelogin-successor-renew-lost-login";
   const fixtureReceipt = i => ({code: 0, data: {message_id: "fixture-receipt-" + (i + 1)}});
@@ -1898,7 +1900,42 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
               assert.ok(!candidate.store.snapshot().messages.some(m=>m.kind==="owner-pilot-startup-notice"));
               return;
             }
-            const failed = {state:"startup_failed",round:1,phase:"login_start",ordinaryReplyTarget:"original-owner"};
+            if (renewIndependent) {
+              await f.handlers.get("end-owner-pilot-input")(selection);
+              const originalOperation=candidate.store.snapshot().ownerIndependentTrial;
+              await f.closeCurrent();
+              const successor = await f.restart({successor:true,native:true,recoveredOperation:originalOperation.operationId});
+              const offer=await fresh();
+              assert.match(offer.command,/授权额外登录一次/);
+              await ingress("independent-one",offer.command+"\nreplay");
+              assert.equal(dispatch().length,5);
+              await ingress("r11-one",offer.command+"\nnew first");
+              await eventually(status,v=>v.state==="login","new isolated login after explicit DM");
+              writeFileSync(f.restrictedTrace+".verified","synthetic");
+              await eventually(status,v=>v.state==="ready" && v.round===2,"first renewed receipt");
+              const second=await status();
+              await ingress("r11-two",second.prefix+"\nnew second");
+              await eventually(status,v=>v.state==="delivered","second renewed receipt");
+              const observation=await f.handlers.get("inspect-owner-pilot")(selection);
+              assert.deepEqual([observation.ledger.loginIntents,observation.ledger.submissions,
+                observation.ledger.acceptedReceipts,observation.ledger.terminalReceipts],[2,2,2,2]);
+              assert.deepEqual(observation.ledger.inputs.map(i=>i.sourceKey),["r11-one","r11-two"]);
+              const updated=successor.store.snapshot();
+              assert.deepEqual(updated.ownerIndependentTrial,originalOperation);
+              assert.equal(updated.ownerIndependentLoginRenewal.predecessorDispatchId,d.id);
+              assert.equal(updated.ownerIndependentLoginRenewal.sourceKey,"r11-one");
+              assert.equal(updated.managedRuntimeRoutes.activations.at(-1).costApprovalId,independentApproval);
+              assert.deepEqual(f.sql.prepare("SELECT * FROM managed_turns WHERE id=?").get(oldTurn.id),oldTurn);
+              assert.deepEqual(currentDispatch(),d);
+              await f.handlers.get("end-owner-pilot-input")(selection);
+              await f.closeCurrent();
+              await f.restart({successor:true,recoveredOperation:originalOperation.operationId});
+              await assert.rejects(fresh());
+              await ingress("r11-one",offer.command+"\nagain");
+              assert.equal(dispatch().length,7);
+              return;
+            }
+            const failed = {state:"startup_failed",round:1,phase:"login_start",code:d.code,ordinaryReplyTarget:"original-owner"};
             if (startupFailure === "fail") {
               // Older receipts still describe the same stopped dispatch.
               const db = new DatabaseSync(path);
@@ -1910,7 +1947,7 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
                   await check();
                   assert.equal(f.sdkCalls.length, heldSendIndex);
                   setCode.run("auth_login_start_rpc_failed", d.id);
-                  assert.deepEqual(await status(), {...failed,canEnd:true});
+                  assert.deepEqual(await status(), {...failed,code:"auth_login_start_rpc_failed",canEnd:true});
                 } finally { setCode.run(d.code, d.id); }
               } finally { db.close(); }
             }
@@ -3745,3 +3782,5 @@ for (const outcome of Object.keys(loginStartupOutcomes))
 test("independent R9 late receipt after end cannot unlock another round",t=>checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-late"));
 test("independent R9 refuses its original card as a Feishu reply receipt",t=>checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-card-collision"));
 test("independent R9 refuses an ID already assigned in the same app by another Context project",t=>checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-db-collision"));
+
+test("one independent login renewal preserves the original cost limit and both old outcomes", t => checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-recover"));
