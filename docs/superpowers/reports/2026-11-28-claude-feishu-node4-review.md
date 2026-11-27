@@ -236,6 +236,8 @@ E4（P0，912b94f 引入，19eef41 与 59f8603 均未改）：
 
 切换前的站点检查（代码事实，S4 正则，未执行）：`identity(ledgerFile) === spec.sqliteId`（prepare 以来账本未被替换）、Main 写者下恰好一个运行候选 `context-worker.mjs` 的 Context 子进程、`worker.lock` 的 pid 是宿主子进程且带 loader、宿主 pid/runtimeId 一致。
 
+预登记（协调者据 SW1 改派"同一实例受信切换"，即上面的替代 (b)；撰写时实现分支最新仍为 1d90e4c，无新提交）。入口套件新增 `SW2`（第 16 个用例，1d90e4c 上为 todo：提交前断言全部成立，恰在"决定后同一激活内的新来源"处失败——模型 0 次、普通路径入账），新提交落地后去掉 todo 直接跑。判定标准：(1) 提交前无认领——受信决定前锚私聊普通文本走普通路径，无 Claude 账本、无模型请求、无通知，被拒绝的切换不留回执；(2) 提交后互斥——同一激活内决定后锚私聊及时来源恰好一次到模型（`claims=[id]`、`turns=["completed"]`），普通路径不再入账，重投不产生第二轮，旧入口 `owner_pilot_handed_over`，二次决定 `owner_pilot_handover_in_effect` 且不追加，迟到 `before_handover` / 缺时间 `missing_time` / 封存 `sealed_source` 不弱化，另一私聊仍走普通路径；(3) 回执写前中断——同一 spec 重跑不得二次追加或二次组合，若原地补写回执则 `decided` 必须为 false，撤销后重决（decidedAt 不同）不得被认作丢失的那次；否则确切失败点仍是 `spec.managedClaudeHandover`（prepare 时编入，stage-owner-pilot.mjs:841）不可原地重导出；(4) verify-only 物理边界——是否重验结清/身份（S2），以及对账本与 `managed-claude.sqlite` 是否有任何写；(5) 正式包时序——`candidate-attempt.json` 一次性约束下，若仍需重启才组合路由，失败点即 reload 时第二次激活 EEXIST。普通项目持续正常由 E4（无试运行、真实 create_time）与 M2 另一私聊覆盖。
+
 ## 部署与回退影响范围
 
 - 912b94f 起（含 19eef41、59f8603）：E4 未修前，真实形状的飞书消息在两个入口的普通路径上都被 `ignored`——上线即全部项目私聊无服务，与是否交接、是否组合 Claude 路由无关；可见挂起、时间围栏与 D3 闭环只能在无时间戳的替身事件下观察到。交接记录追加在 Core（`ownerPilotClaudeHandover`），回退到同代 fallback 仍认识该字段；退回更旧的已安装版本前是否需要先撤回记录未核对。挂起中的目标在受信撤回后要重载才恢复普通路径（M3）；在途轮次遇撤回静默丢失（H5）。

@@ -1481,3 +1481,88 @@ test(
     await h.close(third);
   },
 );
+
+// SW2: the same-instance trusted switch re-dispatched after SW1. One
+// activation carries the pre-decision candidate (no inEffect). Before the
+// trusted decision commits, nothing is claimed: the anchor chat is ordinary,
+// no route ledger, no model, no notice. After it — in this activation, with no
+// restart — the route must be the anchor chat's only server, exactly once,
+// while the time fences, the pilot refusals and the other private chat stay as
+// they are and a second decision appends nothing. The steps are released in
+// order, so the raw events below are in emission order; the timely source
+// carries a future create_time because the time fence has no upper bound and
+// the decision's notBefore is unknown before the activation.
+test(
+  "REVIEW SW2 desired managed entry, same instance: before the trusted decision nothing is claimed; after it, without a restart, the anchor chat's timely source turns exactly once on the Claude route and never takes the ordinary path again, pilot commands and old entries stay refused, sealed/old/timeless sources stay fenced, the other private chat stays ordinary, a second decision appends nothing",
+  {
+    timeout: 420000,
+    todo: "1d90e4c: the trusted decision in the switch stage's activation composes no route; the anchor chat's next source still takes the ordinary path until a restart with a candidate derived in effect (SW1)",
+  },
+  async (t) => {
+    if (!requiresCli(t)) return;
+    const h = await managed(t);
+    const first = await h.activate(null);
+    const proof = h.proof(first);
+    await h.close(first);
+    const future = Date.now() + 3_600_000;
+    const second = await h.activate(h.proposal(proof), {
+      p: [
+        rawEvent("om_before", "Remember WORD-before. Reply OK."),
+        rawEvent("om_after", "Remember WORD-after. Reply OK.", { createdAt: future }),
+        rawEvent("om_after", "Remember WORD-after. Reply OK.", { createdAt: future, eventId: "evt_again" }),
+        rawEvent("om_pilot_decision", "Remember WORD-sealed. Reply OK.", { createdAt: future, eventId: "evt_sealed_again" }),
+        rawEvent("om_old", "Remember WORD-old. Reply OK.", { createdAt: future - 7_200_000 }),
+        rawEvent("om_notime", "Remember WORD-notime. Reply OK."),
+        rawEvent("om_cmd", pilotCommand),
+        rawEvent("om_other", "Remember WORD-other. Reply OK.", { chat: "oc_other" }),
+      ],
+    });
+    // (1) Nothing is claimed before the decision commits.
+    await second.emit("before the decision");
+    await managedChecks(h, second, { model: 0, sends: 0 });
+    assert.deepEqual(h.legacy.map((l) => l.text.match(/WORD-[a-z]+\./)?.[0]), ["WORD-before."]);
+    assert.equal(h.ledger(), null);
+    assert.equal(h.sendRequests().length, 0);
+    const entry = await h.decide();
+    assert.equal((await h.snapshot()).ownerPilotStartAvailable, false);
+    assert.equal(h.sendRequests().length, 0, "the target was never occupied by another route: no suspension to announce");
+    // (2) Mutual exclusion after the commit, in the same activation.
+    await second.emit("timely source after the decision");
+    await managedChecks(h, second, { model: 1, sends: 1 });
+    assert.equal(h.legacy.length, 1, "the anchor chat no longer takes the ordinary path");
+    assert.deepEqual(h.ledger().claims, ["om_after"]);
+    assert.deepEqual(h.ledger().turns, ["completed"]);
+    await second.emit("redelivery");
+    await managedChecks(h, second, { model: 1, sends: 1 });
+    assert.deepEqual(h.ledger().claims, ["om_after"]);
+    assert.deepEqual(h.ledger().turns, ["completed"]);
+    for (const [label, id, reason] of [
+      ["sealed source", "om_pilot_decision", "sealed_source"],
+      ["old source", "om_old", "before_handover"],
+      ["timeless source", "om_notime", "missing_time"],
+    ]) {
+      await second.emit(label);
+      await managedChecks(h, second, { model: 1, sends: 1 });
+      assert.equal(h.legacy.length, 1, label);
+      assert.equal(h.ledger().fenced.find((r) => r.messageId === id)?.reason, reason, label);
+    }
+    await second.emit("pilot command");
+    await managedChecks(h, second, { model: 1, sends: 1 });
+    assert.equal(h.legacy.length, 1);
+    // The other private chat of the same owner: not this route's, ordinary as
+    // before (timeless; a real-shaped one there is E4's business).
+    await second.emit("other chat");
+    await managedChecks(h, second, { model: 1, sends: 1 });
+    assert.equal(h.legacy.length, 2);
+    assert.match(h.legacy[1].text, /WORD-other\./);
+    for (const name of oldEntries)
+      await assert.rejects(
+        h.handler(name, { projectId: "p" }),
+        (error) => error.code === "owner_pilot_handed_over",
+        name,
+      );
+    await assert.rejects(h.decide(), (error) => error.code === "owner_pilot_handover_in_effect");
+    assert.deepEqual(second.store.snapshot().ownerPilotClaudeHandover.handovers, [entry]);
+    await h.close(second);
+  },
+);
