@@ -218,10 +218,29 @@ E4（P0，912b94f 引入，19eef41 与 59f8603 均未改）：
 
 重构等价性：`assertAtomicPilotStopped` 与 seal-rollback 改调 `pilotEnrollmentRelease`/`managedExecutorRelease`，执行器谓词是同样四条查询（顺序不同、报错文案相同），`enrolledPilot` 是同一 join 加 LIMIT 1，predecessor 用例 3/3。提案派生（B 点）不写：`claudeHandoverProposal` 纯函数，prepare 只向新 release 目录写 `site.json`（`flag:"wx"`）并带上 `managedClaudeRouting`/`managedClaudeHandover`；Core 的 `state.json` 只读，交接记录只由受信写者在切换步骤追加。
 
+## 1d90e4c 独立复验（切换步骤：只读复验 → 唯一受信写入者追加）
+
+方法同上，导出到临时目录；只改 `scripts/`（提案派生、stage 动作），插件代码未动，19eef41 的结论原样成立，E4 未改。新增 `test/claude-handover-switch-review.test.mjs`（5 用例，4 pass / 0 fail / 1 todo）与入口级 `SW1`（入口套件第 15 个用例，真实 CLI，1/1）；实现者 `claude-handover-switch` 1/1、`claude-handover-proposal` 2/2。
+
+流程序事实（最优先）：
+
+- 切换步骤向运行中候选自己的处理器发请求（`hostQuery(spec, ["plugin","dev","request", spec.candidate, "decide-owner-pilot-claude-handover", …])`），所以切换所在阶段的候选必然在交接存在之前激活。那次激活里提案被组合期拒绝（"not in effect"），锚项目并不挂起——它从未被占用，owner 私聊走普通路径、无通知、无 Claude 账本（SW1、M5）。同一激活里受信决定追加后什么也不组合：owner 下一条文本仍走普通路径；只有记录生效后的新激活才组合路由（SW1 第三次激活、M4）。
+- 正式入口每个阶段只激活一次：`owner-pilot-entry.mjs:120-128` 在 `createAtomicPlugin` 之前以 `wx` 写 `candidate-attempt.json`（"Do not turn a lost loader ACK or reload into another live startup"），没有任何发布脚本删除它（S4）。因此“激活（挂起）→ 切换 → 重启候选重组路由”经正式入口不可行：重启切换阶段的候选被拒。
+- 最窄可行替代：(a) 流程上两阶段——阶段 N 切换；阶段 N+1 的 prepare 派生出带 `inEffect` 的候选（`assertLiveAtomic` 经 `handover.inEffect` 接受前任面板的 `ownerPilotStartAvailable:false`），其候选激活即组合路由，其切换步骤只做复验（回执 `decided:false`）；代价是再走一次停机/封印，且整个切换阶段锚私聊由普通路径服务、pilot 指令被拒——E3 在这里是该阶段的常态而非边角。(b) 插件改动——受信决定处理器先组合路由再追加（组合失败即冲突拒绝、不写），让切换阶段自己的候选携带路由；它逆转“组合只发生一次”（与 M3 同一机制），须保持排空/撤回语义。
+
+复验顺序（`claudeHandoverSwitchRefusal`）：候选形状 → 本阶段已有回执（任何真值都拒绝，含外来阶段的回执；脚本另查 `switched.stage === stage`）→ 锚摘要 → activation 摘要 → 项目绑定 + 私聊绑定（bindingRevision、项目全部 owner 入站决定消息的 chatId 都等于锚且至少一条）→ 带 `inEffect` 的候选只复验（Core 生效条目 = 候选的 inEffect 与摘要，写者快照报告同一交接）| 生效但候选不带 inEffect → 拒绝 | 结清（settled 且 anchor/activation 摘要与 ledgerFileId 一致）→ 写者快照（可检查、可启动、无交接）。未发现绕过：伪造或外来回执只会导致拒绝；`pilotStartCurrent` 以写者的实时视图为锚，回执与候选只决定拿哪个条目去比对（S3）。边界（S2，todo）：verify-only 分支在结清检查之前返回——带 `inEffect` 的候选即使账本已不再结清（遗留预留）或已不是保留文件也会被放行；prepare 核过，切换不再核。
+
+回执充分性：`claude-handover-switched.json` 只在 `claudeHandoverSwitchReceiptRefusal`（条目摘要与 epoch、磁盘生效条目 = 条目、写者快照报告同一条目）通过后写入；`record-candidate`/`observe-before-rollback` 只在（回执条目 | 候选 inEffect）与写者报告的交接一致时接受不可用的 pilot 启动（S3）。对条件验收足够；`assertLiveAtomic` 从不读回执（只认候选的 inEffect），对下一阶段的 prepare 一致，在回执丢失时同样拒绝。
+
+失败窗口（S1）：写者已追加而回执未写（`decide` 请求与 `jsonFile` 之间崩溃或超时）时，该阶段既不能重切（`owner_pilot_handover_in_effect`）也不能 record（`PILOT_START_UNAVAILABLE`）——安全（不会二次写入）但原地不可恢复：只能重新 prepare（候选带 `inEffect`，切换步骤只复验）或受信撤回后另起证明。建议让 switch 动作把“无回执、Core 生效条目与候选摘要一致、写者报告它”识别为已完成的切换并补写回执。
+
+切换前的站点检查（代码事实，S4 正则，未执行）：`identity(ledgerFile) === spec.sqliteId`（prepare 以来账本未被替换）、Main 写者下恰好一个运行候选 `context-worker.mjs` 的 Context 子进程、`worker.lock` 的 pid 是宿主子进程且带 loader、宿主 pid/runtimeId 一致。
+
 ## 部署与回退影响范围
 
 - 912b94f 起（含 19eef41、59f8603）：E4 未修前，真实形状的飞书消息在两个入口的普通路径上都被 `ignored`——上线即全部项目私聊无服务，与是否交接、是否组合 Claude 路由无关；可见挂起、时间围栏与 D3 闭环只能在无时间戳的替身事件下观察到。交接记录追加在 Core（`ownerPilotClaudeHandover`），回退到同代 fallback 仍认识该字段；退回更旧的已安装版本前是否需要先撤回记录未核对。挂起中的目标在受信撤回后要重载才恢复普通路径（M3）；在途轮次遇撤回静默丢失（H5）。
 - 59f8603 起：`prepare --managed-claude-proposal` 对运行中的旧账本只读扫描（不写字节；WAL 账本会被创建 sidecar，现网不是 WAL）；身份判定不能识别原地覆盖的账本（R4），只识别产生新 inode 的丢失、替换与重建。
+- 1d90e4c 起：切换步骤所在阶段的候选不携带 Claude 路由（组合期拒绝 not in effect，目标不挂起、走普通路径，pilot 指令被拒）；正式入口每阶段只激活一次（`candidate-attempt.json`，wx），路由要到下一阶段的候选才组合；写者已写而回执丢失时该阶段既不能重切也不能 record，只能重新 prepare 或受信撤回。
 - 选择在激活时读取，`claudeRouting` 选项只在内存：启用、停用、重新启用都要重载 worker，“opt-in”不等于无重载。停用后不重载直接重新启用，路由保持 retired，owner 新消息改由普通路径（owner-pilot 终端）服务直到重载，重载后命中 S4；两种结果都不通知 owner。
 - 现网 atomic 组合不组合路由，上线 855a67a 本身不需要也不获得重载；节点 5 接通后才存在影响。
 - 错误选择文件的最大爆炸半径是整个 worker：为一个项目写错一行会让全部项目失去服务，回退只能修正或删除文件后重载。
@@ -233,4 +252,4 @@ E4（P0，912b94f 引入，19eef41 与 59f8603 均未改）：
 
 ## 修订验收
 
-修复提交后用同一组 A/B 复验：新代新输入得到回执；旧代旧输入仍判 `duplicate`；错误配置下未选项目正常回复；异常退出仅在确认原写者退出后释放，旧 claim 与未知 turn 保留；发送器换代后回复不搁浅、同会话继续；S5/S6 的已验证行为不回退。节点 3 增量已复核（见上），其后的修复提交再按同一套件跑源码与打包入口。501db7c 的 atomic 挂起边界修复后，`test/claude-atomic-suspend-review.test.mjs` 的 A1 desired 去掉 todo 必须通过，A1/A2 FACT 改写为新的已验证行为（8bbf2c6 已完成 A1 部分）；A3（profile 可打开性）、A4（pilot 项目）与 A2 的静默挂起修复后，对应 desired 去掉 todo 必须通过；发布入口接通后 B1 desired 去掉 todo 必须通过，且 atomic 用例须经 `owner-pilot-entry.mjs` 与真实 `bundleOwnerPair` 产物跑。pilot 交接按协调者定的顺序验收（`msg_533dab782c34`）：先隔离（未授权/配置错误不认领 pilot；末条 Core 仍 `enabled` 即使 SQLite 已撤销也拒绝），再正向（全部正式 closed 且退出齐全 → 持久交接互斥旧 pilot 重启，新私聊只执行一次，旧 source/event 与控制指令不执行），写入与撤回只走受信入口，撤回先排空、未知永久保留；独立复验沿用原互斥与受众反例（A4 FACT 改为 desired）。326ffb9 上隔离与路由级正向已通过（见上节）；19eef41 上 H2 受众、I6 正向互斥（Core 拒绝新 activation）、持久记录与受信撤回入口、A1/A3/A4 与 A2 静默挂起均已通过对应 FACT。仍待：E4（`inboundFields` 收下 `createdAt`，E4 desired 去掉 todo 必须通过，且实现者入口夹具至少一条带 13 位 `create_time`）；M3 desired（撤回后不重载即恢复、宿主可读到挂起）；E3 desired（记录生效期间锚私聊不被普通路径静默服务）；H5 desired（撤回等待在途轮次或告知 owner）。59f8603 上 R2 desired（判定不在账本旁创建任何文件）与 R4 desired（原地替换的账本被拒）按实现者取舍；predecessor/seal 共用判定后 `owner-pilot-atomic-predecessor` 与 `pilot-settlement` 必须继续通过。入口套件 `claude-routing-entry`、`group-routing-entry` 以串行结果为准。
+修复提交后用同一组 A/B 复验：新代新输入得到回执；旧代旧输入仍判 `duplicate`；错误配置下未选项目正常回复；异常退出仅在确认原写者退出后释放，旧 claim 与未知 turn 保留；发送器换代后回复不搁浅、同会话继续；S5/S6 的已验证行为不回退。节点 3 增量已复核（见上），其后的修复提交再按同一套件跑源码与打包入口。501db7c 的 atomic 挂起边界修复后，`test/claude-atomic-suspend-review.test.mjs` 的 A1 desired 去掉 todo 必须通过，A1/A2 FACT 改写为新的已验证行为（8bbf2c6 已完成 A1 部分）；A3（profile 可打开性）、A4（pilot 项目）与 A2 的静默挂起修复后，对应 desired 去掉 todo 必须通过；发布入口接通后 B1 desired 去掉 todo 必须通过，且 atomic 用例须经 `owner-pilot-entry.mjs` 与真实 `bundleOwnerPair` 产物跑。pilot 交接按协调者定的顺序验收（`msg_533dab782c34`）：先隔离（未授权/配置错误不认领 pilot；末条 Core 仍 `enabled` 即使 SQLite 已撤销也拒绝），再正向（全部正式 closed 且退出齐全 → 持久交接互斥旧 pilot 重启，新私聊只执行一次，旧 source/event 与控制指令不执行），写入与撤回只走受信入口，撤回先排空、未知永久保留；独立复验沿用原互斥与受众反例（A4 FACT 改为 desired）。326ffb9 上隔离与路由级正向已通过（见上节）；19eef41 上 H2 受众、I6 正向互斥（Core 拒绝新 activation）、持久记录与受信撤回入口、A1/A3/A4 与 A2 静默挂起均已通过对应 FACT。仍待：E4（`inboundFields` 收下 `createdAt`，E4 desired 去掉 todo 必须通过，且实现者入口夹具至少一条带 13 位 `create_time`）；M3 desired（撤回后不重载即恢复、宿主可读到挂起）；E3 desired（记录生效期间锚私聊不被普通路径静默服务）；H5 desired（撤回等待在途轮次或告知 owner）。59f8603 上 R2 desired（判定不在账本旁创建任何文件）与 R4 desired（原地替换的账本被拒）按实现者取舍；predecessor/seal 共用判定后 `owner-pilot-atomic-predecessor` 与 `pilot-settlement` 必须继续通过。入口套件 `claude-routing-entry`、`group-routing-entry` 以串行结果为准。1d90e4c：S2 desired（verify-only 分支也复验结清）按实现者取舍；S1 的回执丢失恢复路径须写明（重新 prepare 或受信撤回）或让 switch 动作识别已写入的交接；流程序须按正式入口的一次性激活改写为两阶段或“先组合再追加”，且阶段 N 的候选不携带路由期间锚私聊由普通路径服务（E3）这一事实要进入发布说明。

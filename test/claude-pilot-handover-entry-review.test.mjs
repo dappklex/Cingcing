@@ -1426,3 +1426,58 @@ test(
     await h.close(second);
   },
 );
+
+// SW1 (1d90e4c): the switch step asks the running candidate's own handler, so
+// the switch stage's candidate is activated before the handover exists. With the
+// proposal sealed and no decision in effect the route is refused at composition
+// and the anchor chat takes the ordinary path (M5); the trusted decision
+// appended in that same activation composes nothing — the owner's next text
+// still takes the ordinary path — and only a new activation with the record in
+// effect composes the route (M4). The formal entry activates a stage's candidate
+// once (candidate-attempt.json, wx; see claude-handover-switch-review S4), so
+// through owner-pilot-entry the route composes in the NEXT stage's candidate,
+// never by restarting the switch stage's.
+test(
+  "REVIEW-FACT SW1 managed entry: the switch stage's candidate never carries the Claude route — the trusted decision appended in the activation that was refused 'not in effect' composes nothing without a restart, and the next activation with the record in effect composes it",
+  { timeout: 420000 },
+  async (t) => {
+    if (!requiresCli(t)) return;
+    const h = await managed(t);
+    const first = await h.activate(null);
+    const proof = h.proof(first);
+    await h.close(first);
+    const second = await h.activate(h.proposal(proof), {
+      p: [
+        rawEvent("om_before", "Remember WORD-before. Reply OK."),
+        rawEvent("om_after", "Remember WORD-after. Reply OK."),
+      ],
+    });
+    assert.match(second.claudeDiagnostic(), /not in effect/);
+    assert.equal(h.ledger(), null);
+    await second.emit("before the decision");
+    await managedChecks(h, second, { model: 0, sends: 0 });
+    assert.deepEqual(h.legacy.map((l) => l.text.match(/WORD-[a-z]+\./)?.[0]), ["WORD-before."]);
+    // The switch step: the trusted writer appends while this candidate runs.
+    const entry = await h.decide();
+    assert.equal((await h.snapshot()).ownerPilotStartAvailable, false);
+    assert.equal(h.ledger(), null, "the decision composed no route");
+    assert.equal(h.sendRequests().length, 0, "and announced no suspension: the target was never occupied");
+    const live = h.proof(second);
+    await second.emit("after the decision, same activation");
+    await managedChecks(h, second, { model: 0, sends: 0 });
+    assert.equal(h.legacy.length, 2, "the owner's next text still takes the ordinary path");
+    assert.match(h.legacy[1].text, /WORD-after\./);
+    await h.close(second);
+    assert.equal(h.ledger(), null);
+    // The next activation with the record in effect composes the route.
+    const third = await h.activate(h.proposal(live), {
+      p: [rawEvent("om_switched", "Remember WORD-switched. Reply OK.", { createdAt: entry.notBefore + 1000 })],
+    });
+    await third.emit("after the restart");
+    await managedChecks(h, third, { model: 1, sends: 1 });
+    assert.equal(h.legacy.length, 2);
+    assert.deepEqual(h.ledger().claims, ["om_switched"]);
+    assert.deepEqual(h.ledger().turns, ["completed"]);
+    await h.close(third);
+  },
+);
