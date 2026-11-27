@@ -17,6 +17,12 @@ import {
 import { ownerApproval } from "./managed-owner-pilot-contract.mjs";
 import { CODEX_RESTRICTED_170_LAUNCH as restrictedLaunch } from "./codex-restricted-app-server-profile.mjs";
 export const INTERACTIVE_AUTH_CHANNEL = "managed-interactive-auth-v1";
+const selectionStages = Object.freeze(["beforeLogin","beforeThread","beforeFirstTurn","beforeSecondTurn"]);
+export function nextSelectionStage(previous) {
+  if (previous === undefined) return selectionStages[0];
+  const index = selectionStages.indexOf(previous);
+  return index < 0 ? undefined : selectionStages[index + 1];
+}
 const head = [
   "channel",
   "version",
@@ -66,7 +72,7 @@ function decodeAuthFrame(input) {
   )
     throw controlError("policy_unavailable");
   if (v.action === "scopeCheck" || v.action === "scopeChecked") {
-    if (!["beforeLogin","beforeThread"].includes(v.stage) || !validControlId(v.runId) ||
+    if (!selectionStages.includes(v.stage) || !validControlId(v.runId) ||
         (v.action === "scopeCheck" && !Number.isFinite(v.grantDeadline))) throw controlError("policy_unavailable");
   }
   if (v.action === "declare") {

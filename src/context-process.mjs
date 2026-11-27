@@ -12,6 +12,7 @@ import { pilotShape, pilotId } from "./managed-pilot-profile.mjs";
 import { claimManagedInteractiveAuthSource, managedInteractiveAuthDeadline } from "./managed-interactive-auth-source.mjs";
 import {
   INTERACTIVE_AUTH_CHANNEL,
+  nextSelectionStage,
   interactiveAuthFrame,
   interactiveAuthWire,
 } from "./managed-interactive-auth-protocol.mjs";
@@ -526,8 +527,8 @@ export async function startContextProcess({
     if (frame.action === "scopeCheck") {
       try {
         if (!r.declared || r.checkingSelection || r.data.binding.approvalId !== independentLoginRenewal ||
-            (frame.stage === "beforeLogin" ? r.scopeStage || r.challenge :
-              r.scopeStage !== "beforeLogin" || !r.challenge?.confirmed || r.challenge.runId !== frame.runId))
+            frame.stage !== nextSelectionStage(r.scopeStage) ||
+            (frame.stage === "beforeLogin" ? !!r.challenge : !r.challenge?.confirmed || r.challenge.runId !== frame.runId))
           throw controlError("policy_unavailable");
         r.checkingSelection = true;
         r.authDeadline = managedInteractiveAuthDeadline(r.data.profile,frame.grantDeadline);

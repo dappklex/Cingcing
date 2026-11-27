@@ -18,6 +18,7 @@ import { pilotShape } from "./managed-pilot-profile.mjs";
 import { CODEX_RESTRICTED_170_LAUNCH } from "./codex-restricted-app-server-profile.mjs";
 import { assertManagedInteractiveAccountSelection, managedInteractiveAuthDeadline } from "./managed-interactive-auth-source.mjs";
 import {
+  nextSelectionStage,
   interactiveAuthFrame,
   INTERACTIVE_AUTH_CHANNEL,
 } from "./managed-interactive-auth-protocol.mjs";
@@ -231,7 +232,7 @@ export function createContextControl({
           if (a.binding.approvalId === independentLoginRenewal) {
             r.verifySelection = async stage => {
               r.assertCurrent();
-              if (r.scopeWait || (stage === "beforeLogin" ? r.scopeStage : r.scopeStage !== "beforeLogin"))
+              if (r.scopeWait || stage !== nextSelectionStage(r.scopeStage))
                 throw controlError("policy_unavailable");
               const nonce = randomUUID(), decision = authDefer();
               r.scopeWait = {nonce,stage,decision};
@@ -293,6 +294,14 @@ export function createContextControl({
           const r = interactiveRuns.get(cap);
           if (!r) throw controlError("policy_unavailable");
           return r.control.open();
+        },
+        async verifyTurnSelection(cap, handle) {
+          const r = interactiveRuns.get(cap);
+          if (!r || r.handle !== handle || !r.verifySelection) throw controlError("policy_unavailable");
+          const stage = nextSelectionStage(r.scopeStage);
+          if (stage !== "beforeFirstTurn" && stage !== "beforeSecondTurn") throw controlError("policy_unavailable");
+          await r.verifySelection(stage);
+          r.assertCurrent();
         },
         sessionWire(cap, handle) {
           const r = interactiveRuns.get(cap);

@@ -1,3 +1,4 @@
+import { independentLoginRenewal } from "./managed-owner-pilot-contract.mjs";
 // Trusted service-only controller. No IPC, journal polling, sender or live auth.
 import { randomUUID } from "node:crypto";
 import { types, isDeepStrictEqual } from "node:util";
@@ -763,6 +764,11 @@ export function createManagedConversationExecutor(options) {
         },
         s.wire,
       );
+      if (e.approvalId === independentLoginRenewal) {
+        await interactive.verifyTurnSelection(s.interactiveRun, s.handle);
+        authorize(e,d);
+        checkLease(s);
+      }
       const observed = s.handle.readTurn();
       if (
         observed.threadId !== s.threadId ||

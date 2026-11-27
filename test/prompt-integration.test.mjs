@@ -1321,7 +1321,8 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
   const wrongIsolatedAccount = scenario.endsWith("independent-recover-wrong-isolated");
   const ownerChangedBeforeLogin = scenario.endsWith("independent-recover-changed-before-login");
   const ownerChangedBeforeThread = scenario.endsWith("independent-recover-changed-before-thread");
-  const renewIndependent = ownerChangedBeforeLogin || ownerChangedBeforeThread || wrongIsolatedAccount || issuerFailure || scenario.endsWith("independent-recover");
+  const ownerChangedBeforeSecond = scenario.endsWith("independent-recover-changed-before-second");
+  const renewIndependent = ownerChangedBeforeSecond || ownerChangedBeforeLogin || ownerChangedBeforeThread || wrongIsolatedAccount || issuerFailure || scenario.endsWith("independent-recover");
   const startupFailure = renewIndependent ? "fail" : scenario.split("independent-login-")[1];
   const afterOpen = independent || repeatOpen || scenario === "prelogin-successor-renew-after-open";
   const loseRenewedLogin = scenario === "prelogin-successor-renew-lost-login";
@@ -2088,7 +2089,18 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
               const second=await status();
               await ingress("independent-one",second.prefix+"\nold source");
               assert.equal(dispatch().length,6);
+              if (ownerChangedBeforeSecond) onObserve = async () => ({...selected, userIdSha256:"9".repeat(64)});
               await ingress("r11-two",second.prefix+"\nnew second");
+              if (ownerChangedBeforeSecond) {
+                await eventually(status,v=>v.state==="selection_stopped","owner switched before second submission");
+                const view=await f.handlers.get("inspect-owner-pilot")(selection);
+                assert.equal(view.ledger.submissions,1);
+                assert.equal(view.ledger.terminalReceipts,1);
+                assert.equal(callsTo("turn/start"),beforeWire[2]+1);
+                assert.deepEqual(view.ledger.inputs.map(i=>i.sourceKey),["r11-one"]);
+                await f.handlers.get("end-owner-pilot-input")(selection);
+                return;
+              }
               await eventually(status,v=>v.state==="delivered","second renewed receipt");
               const observation=await f.handlers.get("inspect-owner-pilot")(selection);
               assert.deepEqual([observation.ledger.loginIntents,observation.ledger.submissions,
@@ -3974,5 +3986,5 @@ test("renewed login timeout keeps both charges without reopening or resending", 
 
 test("renewal refuses a new isolated workspace that differs from the private confirmation", t => checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-recover-wrong-isolated"));
 
-for (const stage of ["login","thread"]) test("renewal fences a changed owner selection just before " + stage, t =>
+for (const stage of ["login","thread","second"]) test("renewal fences a changed owner selection just before " + stage, t =>
   checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-recover-changed-before-"+stage));
