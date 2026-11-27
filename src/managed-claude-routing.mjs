@@ -643,6 +643,14 @@ export function openManagedClaudeClaims({ file }) {
     projects() {
       return store.claudeSourceProjects();
     },
+    // Whether the route ever wrote a row for the project: a claim or a fenced
+    // source. Such a project was occupied by this route.
+    retained(projectId) {
+      return (
+        store.claudeSourceProjects().includes(projectId) ||
+        store.claudeFencedSources(projectId).length > 0
+      );
+    },
     receive() {
       return Promise.resolve({ status: "ignored" });
     },

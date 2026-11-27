@@ -59,7 +59,9 @@ export function ownerPilotHandoverProof(state, projectId) {
   const anchor = state.ownerPilotLedger;
   const activations = projectActivations(state, projectId);
   if (anchor?.projectId !== projectId || !formallyClosed(activations))
-    throw new Error("Owner pilot route is not formally closed");
+    throw Object.assign(new Error("Owner pilot route is not formally closed"), {
+      code: "OWNER_PILOT_ROUTE_NOT_CLOSED",
+    });
   return Object.freeze({
     version: 1,
     anchorDigest: handoverDigest(anchor),
@@ -167,25 +169,51 @@ export function validateOwnerPilotHandover(state, before) {
       throw invalid();
   }
 }
-// Trusted entry, inside a Core transaction on a draft: append the decision.
-export function decideOwnerPilotHandover(state, { projectId, decidedAt, notBefore }) {
-  if (!handoverId(projectId) || !epochMs(decidedAt) || !epochMs(notBefore) || notBefore > decidedAt)
-    throw Object.assign(new TypeError("Invalid owner pilot Claude handover decision"), {
-      code: "OWNER_PILOT_HANDOVER_INVALID",
-    });
+// Every refusal of a decision, decided on the current state before any
+// write: a refused write would be an unconfirmed cleanup for the whole
+// plugin, so the trusted entry asks this first and the transaction only
+// appends. Pure; decides exactly what decideOwnerPilotHandover refuses.
+export function ownerPilotHandoverDecisionRefusal(state, projectId) {
+  if (!handoverId(projectId)) return invalidDecision();
   const record = state[ownerPilotClaudeHandover];
   // Only the anchor project can be handed over, whether or not a record exists.
   if (
     state.ownerPilotLedger?.projectId !== projectId ||
     record?.projectId !== undefined && record.projectId !== projectId
   )
-    throw Object.assign(new Error("Owner pilot Claude handover names another project"), {
-      code: "owner_pilot_handover_project_mismatch",
-    });
+    return Object.assign(
+      new Error("Owner pilot Claude handover names another project"),
+      { code: "owner_pilot_handover_project_mismatch" },
+    );
   if (record && ownerPilotHandoverInEffect(state, projectId))
-    throw Object.assign(new Error("Owner pilot Claude handover already in effect"), {
+    return Object.assign(new Error("Owner pilot Claude handover already in effect"), {
       code: "owner_pilot_handover_in_effect",
     });
+  try {
+    ownerPilotHandoverProof(state, projectId);
+  } catch (error) {
+    return error;
+  }
+  return null;
+}
+const invalidDecision = () =>
+  Object.assign(new TypeError("Invalid owner pilot Claude handover decision"), {
+    code: "OWNER_PILOT_HANDOVER_INVALID",
+  });
+// The same for a withdrawal: nothing in effect, nothing to withdraw.
+export function ownerPilotHandoverWithdrawalRefusal(state, projectId) {
+  return ownerPilotHandoverInEffect(state, projectId)
+    ? null
+    : Object.assign(new Error("Owner pilot Claude handover is not in effect"), {
+        code: "owner_pilot_handover_not_in_effect",
+      });
+}
+// Trusted entry, inside a Core transaction on a draft: append the decision.
+export function decideOwnerPilotHandover(state, { projectId, decidedAt, notBefore }) {
+  if (!epochMs(decidedAt) || !epochMs(notBefore) || notBefore > decidedAt)
+    throw invalidDecision();
+  const refused = ownerPilotHandoverDecisionRefusal(state, projectId);
+  if (refused) throw refused;
   const proof = ownerPilotHandoverProof(state, projectId);
   const entry = {
     decidedAt,
@@ -193,6 +221,7 @@ export function decideOwnerPilotHandover(state, { projectId, decidedAt, notBefor
     anchorDigest: proof.anchorDigest,
     activationsDigest: proof.activationsDigest,
   };
+  const record = state[ownerPilotClaudeHandover];
   if (record) record.handovers.push(entry);
   else state[ownerPilotClaudeHandover] = { version: 1, projectId, handovers: [entry] };
   return entry;
@@ -200,11 +229,10 @@ export function decideOwnerPilotHandover(state, { projectId, decidedAt, notBefor
 // Trusted entry, after the Claude route drained the project: record the
 // withdrawal. The decision itself is never rewritten.
 export function withdrawOwnerPilotHandover(state, projectId, withdrawnAt) {
+  const refused = ownerPilotHandoverWithdrawalRefusal(state, projectId);
+  if (refused) throw refused;
   const entry = ownerPilotHandoverInEffect(state, projectId);
-  if (!entry || !epochMs(withdrawnAt) || withdrawnAt < entry.decidedAt)
-    throw Object.assign(new Error("Owner pilot Claude handover is not in effect"), {
-      code: "owner_pilot_handover_not_in_effect",
-    });
+  if (!epochMs(withdrawnAt) || withdrawnAt < entry.decidedAt) throw invalidDecision();
   entry.withdrawnAt = withdrawnAt;
   return entry;
 }

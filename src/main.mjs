@@ -57,6 +57,7 @@ import {
   matchesOwnerHistory,
   successorOperationId,
   ownerPilotApprovalId,
+  ownerPilotCommand,
   ownerPilotInput,
   ownerSuccessorCommand,
   ownerApproval,
@@ -66,8 +67,10 @@ import {
 } from "./managed-owner-pilot-contract.mjs";
 import {
   decideOwnerPilotHandover,
+  ownerPilotHandoverDecisionRefusal,
   ownerPilotHandoverInEffect,
   ownerPilotHandoverRefusal,
+  ownerPilotHandoverWithdrawalRefusal,
   withdrawOwnerPilotHandover,
 } from "./managed-owner-pilot-handover.mjs";
 import { inspectOwnerPilotProject, resolveOwnerPilotApproval } from "./managed-owner-pilot-preflight.mjs";
@@ -596,13 +599,21 @@ async function composePlugin(host, options, atomic) {
     // an activation-time fact: enabling, changing or disabling it requires a
     // plugin worker reload; nothing is hot-swapped.
     const claudeLedger = join(directory, "managed-claude.sqlite");
-    // A listed project whose selection cannot be composed stays suspended: its
-    // sources never reach the ordinary path, and nothing is sent anywhere. Only
-    // a proposal whose bindings carry verifiable ownership (project, owner and
-    // application identities) names the projects it may have targeted; a
-    // proposal that names none is refused as a whole with a diagnostic, and the
-    // ledger's residual claims keep their old sources denied. Ordinary projects
-    // are never suspended by a Claude proposal.
+    // A proposal that cannot be composed is refused with a diagnostic. Only a
+    // proposal whose bindings carry verifiable ownership (project, owner and
+    // application identities) names the projects it may have targeted; one
+    // that names none is refused as a whole. For a named project, what the
+    // Claude route left behind decides:
+    //  - a target the route occupied before (a handover in effect, or ledger
+    //    rows the route wrote for it) is suspended visibly: its new private
+    //    sources are fenced, never executed and never returned to the
+    //    ordinary path; its old claimed sources stay denied; the owner is
+    //    told once per worker lifetime and the host can read the suspension;
+    //  - a target proven free of old occupation takes the ordinary path
+    //    exactly as before the proposal.
+    // Pilot commands are never claimed by a suspension: an unauthorized
+    // proposal never truncates the running pilot. Projects the proposal does
+    // not name are never suspended.
     // Projects a proposal names with verifiable ownership identities (the
     // route's own identity shape, so the two never disagree).
     const claudeNamedProjects = (isIdentity, projects) =>
@@ -623,16 +634,49 @@ async function composePlugin(host, options, atomic) {
       const residual = existsSync(claudeLedger)
         ? openManagedClaudeClaims({ file: claudeLedger })
         : null;
+      const snapshot = store.snapshot();
+      // Old occupation is read once, from the durable facts the route left.
+      const occupied = new Set(
+        [...listed].filter(
+          (projectId) =>
+            residual?.retained(projectId) === true ||
+            Boolean(ownerPilotHandoverInEffect(snapshot, projectId)),
+        ),
+      );
+      const notified = new Set();
       return Object.freeze({
-        claims(projectId, chatId, messageId) {
-          return residual?.claims(projectId, chatId, messageId) === true || listed.has(projectId);
+        claims(projectId, chatId, messageId, text) {
+          if (residual?.claims(projectId, chatId, messageId) === true) return true;
+          return occupied.has(projectId) && !ownerPilotCommand(text);
         },
-        receive() {
-          return Promise.resolve({ status: "ignored" });
+        // One visible notice per occupied target, sent only to the project
+        // owner's own private chat; the fenced source itself is never executed.
+        async receive(projectId, event, transport) {
+          if (!occupied.has(projectId) || notified.has(projectId))
+            return { status: "ignored" };
+          const owner = store.snapshot().projects.find((p) => p.id === projectId)?.ownerId;
+          if (event?.actorId !== owner || typeof transport?.sendText !== "function")
+            return { status: "ignored" };
+          notified.add(projectId);
+          try {
+            await transport.sendText(
+              {
+                receiveId: event.chatId,
+                receiveIdType: "chat_id",
+                text: `Claude 私聊路由已暂停（${code}）：本项目的私聊消息暂不处理，已交接的旧来源与试运行指令不受影响。`,
+                uuid: randomUUID(),
+              },
+              transport.check,
+            );
+          } catch {
+            // Undelivered: the owner's next fenced source tries again.
+            notified.delete(projectId);
+          }
+          return { status: "ignored" };
         },
         status(projectId) {
           return listed.has(projectId)
-            ? { status: "suspended", code }
+            ? { status: "suspended", code, fenced: occupied.has(projectId) }
             : { status: "unavailable" };
         },
         close() {
@@ -687,6 +731,7 @@ async function composePlugin(host, options, atomic) {
       const { openManagedClaudeClaims } = await import(claudeModule.href);
       claudeRouting = openManagedClaudeClaims({ file: claudeLedger });
     }
+    if (atomic) atomic.attachClaudeRouting(claudeRouting);
     if (atomic) atomic.stage("runtime");
     runtime = new Runtime({
       store,
@@ -898,23 +943,48 @@ async function composePlugin(host, options, atomic) {
         atomic.prepareSuccessor(input, runtime.contextJournal?.service));
       if (atomic.ownerPilotConfigured) handle("start-owner-pilot", (input) =>
         atomic.startObservedOwnerPilot(input, runtime.contextJournal?.service));
-      // Trusted handover decisions. The decision appends the persistent record
-      // Core validates; the withdrawal drains the Claude route first.
+      // Trusted handover decisions. The store queues writes, so a decision or
+      // withdrawal is re-checked on its own draft inside the transaction; a
+      // normal conflict (a double click, a decision and a withdrawal crossing,
+      // a history that changed meanwhile) leaves the draft untouched and is
+      // returned as an ordinary refusal, never a failed write. The decision
+      // appends the persistent record Core validates with the digests of that
+      // very draft; the withdrawal drains the Claude route first. A
+      // transaction's result is copied, so a conflict travels as plain data.
+      const conflictOf = (check, input, apply) =>
+        store.transact((state) => {
+          const conflict = check(state, input.projectId);
+          return conflict
+            ? { conflict: { code: conflict.code, message: conflict.message } }
+            : { entry: apply(state) };
+        }).then((outcome) => {
+          if (outcome.conflict)
+            throw Object.assign(new Error(outcome.conflict.message), { code: outcome.conflict.code });
+          return outcome.entry;
+        });
       if (atomic.ownerPilotConfigured) {
         handle("decide-owner-pilot-claude-handover", async (input) => {
           atomic.assertManagedOperator();
           if (!pilotShape(input, ["projectId"])) throw managedCompositionError();
+          const refused = ownerPilotHandoverDecisionRefusal(store.snapshot(), input.projectId);
+          if (refused) throw refused;
           const decidedAt = Date.now();
-          return store.transact((state) =>
-            decideOwnerPilotHandover(state, { projectId: input.projectId, decidedAt, notBefore: decidedAt }),
+          return conflictOf(
+            ownerPilotHandoverDecisionRefusal,
+            input,
+            (state) => decideOwnerPilotHandover(state, { projectId: input.projectId, decidedAt, notBefore: decidedAt }),
           );
         });
         handle("withdraw-owner-pilot-claude-handover", async (input) => {
           atomic.assertManagedOperator();
           if (!pilotShape(input, ["projectId"])) throw managedCompositionError();
+          const refused = ownerPilotHandoverWithdrawalRefusal(store.snapshot(), input.projectId);
+          if (refused) throw refused;
           await claudeRouting?.withdraw?.(input.projectId);
-          return store.transact((state) =>
-            withdrawOwnerPilotHandover(state, input.projectId, Date.now()),
+          return conflictOf(
+            ownerPilotHandoverWithdrawalRefusal,
+            input,
+            (state) => withdrawOwnerPilotHandover(state, input.projectId, Date.now()),
           );
         });
       }
@@ -1890,6 +1960,7 @@ export function createAtomicPlugin(host, config, options = {}) {
     rawStore,
     storeFacade,
     storeTransaction,
+    claudeRouting,
     currentManagedService,
     managedAssembly,
     managedIdentityBroken = false,
@@ -2976,11 +3047,12 @@ export function createAtomicPlugin(host, config, options = {}) {
     )
       throw managedCompositionError();
     assertSiteCurrent?.();
-    const { projectId } = input,
-      service = managedServiceFacades.get(facade);
-    if (!service) throw managedCompositionError();
+    const { projectId } = input;
+    // The persistent record refuses before any service or live-route state.
     const handedOver = pilotEntryRefusal(projectId);
     if (handedOver) throw handedOver;
+    const service = managedServiceFacades.get(facade);
+    if (!service) throw managedCompositionError();
     const current = () =>
       resolveOwnerPilotApproval({
         runtime: actualRuntime,
@@ -3295,10 +3367,10 @@ export function createAtomicPlugin(host, config, options = {}) {
   async function startObservedOwnerPilot(input, facade, successor, ingressCheck, selected) {
     if (!ownerStartup || !pilotShape(input, ["projectId"])) throw managedCompositionError();
     const { projectId } = input;
-    const service = managedServiceFacades.get(facade);
-    if (!service) throw managedCompositionError();
     const handedOver = pilotEntryRefusal(projectId);
     if (handedOver) throw handedOver;
+    const service = managedServiceFacades.get(facade);
+    if (!service) throw managedCompositionError();
     const context = { runtime: actualRuntime, store: storeFacade, service: facade };
     const approved = () => resolveOwnerPilotApproval({ ...context, selection: { projectId } });
     const candidate = approved();
@@ -3813,6 +3885,12 @@ export function createAtomicPlugin(host, config, options = {}) {
     },
     storeLoaded() {
       storeLoaded = true;
+    },
+    // The composition attaches the live Claude route once it exists; the
+    // persistent handover record is the exclusion, the live route is only
+    // additional protection.
+    attachClaudeRouting(route) {
+      claudeRouting = route;
     },
     attachMain(control) {
       main = control;

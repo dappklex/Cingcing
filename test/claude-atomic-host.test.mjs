@@ -515,7 +515,14 @@ test(
           h.applied.slice(legacyBefore).map((l) => l.terminal),
           ["tq"],
         );
-        assert.equal(h.outbound.length, outboundBefore);
+        // p was occupied by this ledger's earlier turns: the refusal is visible
+        // to its owner once per worker lifetime, in the owner's own chat, and
+        // nothing reaches the model.
+        const notices = h.outbound.slice(outboundBefore);
+        assert.equal(notices.length, 1);
+        assert.equal(notices[0].data.receive_id, "oc_dm");
+        assert.equal(notices[0].params.receive_id_type, "chat_id");
+        assert.match(JSON.parse(notices[0].data.content).text, /Claude 私聊路由已暂停/);
         assert.equal(h.requests, requestsBefore);
         assert.equal((await h.ledger()).claims.length, claimsBefore);
       },
@@ -546,9 +553,12 @@ test(
         await b.emit("q", 1);
         // Both new and formerly claimed sources of p are suspended (p is the
         // verifiable target); only the ordinary project's source is applied.
+        // A new worker lifetime tells the owner once more.
         assert.equal(h.applied.length, appliedBeforeSecond + 1);
         assert.equal(h.applied.at(-1).terminal, "tq");
-        assert.equal(h.outbound.length, outboundBefore);
+        assert.equal(h.outbound.length, outboundBefore + 2);
+        assert.equal(h.outbound.at(-1).data.receive_id, "oc_dm");
+        assert.match(JSON.parse(h.outbound.at(-1).data.content).text, /Claude 私聊路由已暂停/);
         assert.equal(h.requests, requestsBefore);
       },
     );
@@ -567,6 +577,8 @@ test(
         const applied = h.applied.slice(appliedBeforeThird);
         assert.deepEqual(applied.map((l) => l.terminal), secondClaimed ? ["t"] : ["t", "t"]);
         assert.match(applied[0].text, /"text":"new source under an unreadable proposal"/);
+        // No verifiable target, no suspension, no notice.
+        assert.equal(h.outbound.length, outboundBefore + 2);
         assert.equal(h.requests, requestsBefore);
         assert.equal((await h.ledger()).claims.length, claimsBefore);
       },
@@ -580,6 +592,7 @@ test(
   async () => {
     const h = await harness();
     const legacyBefore = h.applied.length;
+    const outboundBefore = h.outbound.length;
     // Sources this ledger already claimed earlier stay denied; only a source
     // never claimed anywhere is new. (Running this file alone claims none.)
     const claimedBefore = new Set((await h.ledger()).claims.map((c) => c.messageId));
@@ -610,7 +623,8 @@ test(
           ["t", "tq"],
         );
         assert.equal(h.requests, claimedBefore.has("om_atomic1") ? 2 : 0);
-        assert.equal(h.outbound.length, claimedBefore.has("om_atomic1") ? 2 : 0);
+        // Without a proposal nothing is suspended: no notice, no receipt.
+        assert.equal(h.outbound.length, outboundBefore);
       },
     );
   },
