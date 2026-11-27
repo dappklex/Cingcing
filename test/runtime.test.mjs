@@ -4934,6 +4934,170 @@ async function anchorFixture(t) {
   return { ...f, anchor };
 }
 
+test("blocked decision feedback requires the saved choice from the original card callback", async (t) => {
+  const cases = [
+    ["saved", "applied"],
+    ["explicit terminal refusal", "applied"],
+    ["different actor", "unauthorized", { actorId: "ou_other" }],
+    ["other card", "unauthorized", { messageId: "unrelated-card" }],
+    ["expired", "expired"],
+    ["missing card identity", "applied", { messageId: undefined }],
+    [
+      "different chat",
+      "applied",
+      {},
+      (d) => {
+        d.source.chatId = "other-dm";
+      },
+    ],
+    [
+      "different event in delivery",
+      "applied",
+      {},
+      (d) => {
+        d.source.eventId = "other-event";
+      },
+    ],
+    [
+      "different actor in delivery",
+      "applied",
+      {},
+      (d) => {
+        d.source.actorId = "ou_other";
+      },
+    ],
+    [
+      "different choice in delivery",
+      "applied",
+      {},
+      (d) => {
+        d.source.value.choice = "b";
+      },
+    ],
+    [
+      "different target in delivery",
+      "applied",
+      {},
+      (d) => {
+        d.target.id = "other";
+      },
+    ],
+    ["unknown send", "applied"],
+  ];
+  for (const [scenario, status, patch, drift] of cases) {
+    await t.test(scenario, async (t) => {
+      const f = await anchorFixture(t);
+      const opened = await f.runtime.agentAction("p1", {
+        action: "decide",
+        title: "是否继续",
+        context: "请选择",
+        options: [
+          { id: "a", label: "继续" },
+          { id: "b", label: "暂停" },
+        ],
+      });
+      const before = f.store.snapshot();
+      const original = before.decisions.find((d) => d.id === opened.id);
+      const event = {
+        eventId: "decision-callback",
+        actorId: "ou_owner",
+        chatId: "dm",
+        messageId: original.messageId,
+        value: {
+          projectId: "p1",
+          decisionId: original.id,
+          version: 1,
+          choice: "a",
+        },
+        ...patch,
+      };
+      assert.ok(original.messageId);
+      if (scenario === "expired")
+        f.advance(original.expiresAt - f.runtime.clock());
+      f.sent.length = 0;
+      const calls = [];
+      const updates = [];
+      const refusal = scenario === "explicit terminal refusal";
+      const receipt = refusal
+        ? { status: "blocked", requestId: "original-terminal-request" }
+        : {
+            status: "blocked",
+            errorCode: "terminal_binding_missing",
+            error: "test terminal missing",
+          };
+      f.runtime.connections.get("p1").updateCard = async (update) =>
+        updates.push(update.messageId);
+      f.runtime.orca.send = async (p, text) => {
+        calls.push(p.terminalHandle);
+        assert.match(text, /用户决定：是否继续 → a/);
+        if (scenario === "unknown send") throw new Error("Transport closed");
+        if (drift)
+          await f.store.transact((s) =>
+            drift(s.deliveries.find((d) => d.kind === "decision")),
+          );
+        return receipt;
+      };
+
+      assert.equal((await f.runtime.card("p1", event)).status, status);
+      const saved = f.store.snapshot();
+      if (status !== "applied") {
+        assert.deepEqual(saved, before);
+        assert.deepEqual(calls, []);
+        assert.deepEqual(updates, []);
+        assert.deepEqual(f.sent, []);
+        return;
+      }
+
+      const [delivery] = saved.deliveries.filter((d) => d.kind === "decision");
+      assert.deepEqual(calls, ["term1"]);
+      assert.deepEqual(updates, [original.messageId]);
+      const decision = saved.decisions.find((d) => d.id === original.id);
+      assert.deepEqual(decision, {
+        ...original,
+        status: "resolved",
+        choice: "a",
+        resolvedBy: "ou_owner",
+        resolvedAt: f.runtime.clock(),
+      });
+      assert.deepEqual(
+        saved.messages.slice(0, before.messages.length),
+        before.messages,
+      );
+      assert.equal(
+        delivery.status,
+        scenario === "unknown send" ? "uncertain" : "blocked",
+      );
+      assert.deepEqual(delivery.sessionAnchor, f.anchor);
+      if (scenario === "unknown send") {
+        assert.equal(delivery.error, "无法确认消息是否提交。");
+        assert.deepEqual(f.sent, []);
+      } else {
+        for (const key of ["errorCode", "error", "requestId"])
+          assert.equal(delivery[key], receipt[key]);
+        assert.equal(f.sent.length, 1);
+        assert.equal(f.sent[0].receiveId, event.chatId);
+        if (scenario === "saved" || refusal) {
+          assert.match(
+            f.sent[0].text,
+            /选择已保存。通知原负责人会话时受阻，无需再次点击。/,
+          );
+        } else {
+          assert.match(f.sent[0].text, /消息尚未提交，正在核对原会话/);
+        }
+      }
+
+      const restored = new Store(join(f.dir, "state.json"));
+      await restored.load();
+      f.runtime.store = restored;
+      assert.equal((await f.runtime.card("p1", event)).status, "duplicate");
+      await f.runtime.blockedNotice(f.runtime.project("p1"), delivery);
+      await f.runtime.flush();
+      assert.equal(f.sent.length, scenario === "unknown send" ? 0 : 1);
+      assert.deepEqual(restored.snapshot(), saved);
+    });
+  }
+});
+
 test("native synchronization records provider identity separately from ephemeral terminal handle", async (t) => {
   const f = await anchorFixture(t);
   assert.deepEqual(

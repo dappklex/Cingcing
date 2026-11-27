@@ -4525,11 +4525,80 @@ export class Runtime {
     }
     await this.flushMessagesNow({ signal, projectId, check });
   }
+  #savedCardChoice(state, project, delivery) {
+    const { source, target } = delivery;
+    const value = source?.value;
+    if (
+      delivery.kind !== "decision" ||
+      !value ||
+      !source.messageId ||
+      !source.eventId ||
+      !target?.id
+    )
+      return false;
+    const decision = state.decisions.find(
+      (d) =>
+        d.projectId === project.id &&
+        d.id === value.decisionId &&
+        d.version === value.version,
+    );
+    if (
+      !this.cardAuthorized(project, source, decision) ||
+      decision.native ||
+      decision.kind === "target-picker" ||
+      decision.status !== "resolved" ||
+      !Number.isFinite(decision.resolvedAt) ||
+      decision.resolvedBy !== source.actorId ||
+      !decision.choice ||
+      decision.choice !== value.choice ||
+      source.chatType !== decisionChatType(decision) ||
+      !isDeepStrictEqual(decision.target, target)
+    )
+      return false;
+    // The generic callback saves the decision, event and inbound record in
+    // one transaction. The inbound record also binds the actual private chat.
+    return (
+      state.events.some(
+        (e) =>
+          e.id === `${project.id}:card:${source.eventId}` &&
+          e.projectId === project.id &&
+          e.createdAt === decision.resolvedAt,
+      ) &&
+      state.messages.some(
+        (m) =>
+          m.projectId === project.id &&
+          m.direction === "inbound" &&
+          m.kind === "decision" &&
+          m.status === "received" &&
+          m.source &&
+          isDeepStrictEqual(m.target, target) &&
+          isDeepStrictEqual({ ...m.source, chatType: source.chatType }, source),
+      )
+    );
+  }
   async blockedNotice(p, delivery, { check } = {}) {
     if (!delivery.source?.chatId) return;
     await this.#changeWhileCurrent(check, (s) => {
-      const current = s.deliveries.find((d) => d.id === delivery.id);
-      if (current.failureNoticeSent) return;
+      const current = s.deliveries.find(
+        (d) => d.projectId === p.id && d.id === delivery.id,
+      );
+      if (current?.status !== "blocked" || current.failureNoticeSent) return;
+      const project = s.projects.find((item) => item.id === p.id);
+      const savedChoice =
+        project &&
+        this.#savedCardChoice(s, project, current) &&
+        isDeepStrictEqual(current.source, delivery.source) &&
+        isDeepStrictEqual(current.target, delivery.target);
+      let text =
+        "消息未能提交，目标会话或模型当前不可用。请检查该会话配置；没有改发其他会话，也不会自动重试。";
+      if (savedChoice)
+        text = "选择已保存。通知原负责人会话时受阻，无需再次点击。";
+      else if (
+        current.errorCode === "terminal_binding_missing" &&
+        sameSessionAnchor(current.sessionAnchor, current.sessionAnchor)
+      )
+        text =
+          "消息尚未提交，正在核对原会话；仅确认原会话恢复后继续提交，无需重发。";
       current.failureNoticeSent = true;
       s.messages.push({
         id: randomUUID(),
@@ -4539,12 +4608,7 @@ export class Runtime {
         purpose: "reply",
         chatId: delivery.source.chatId,
         ownerChat: delivery.source.chatType !== "group",
-        text:
-          `【${delivery.target?.label ?? "核心负责人"}】` +
-          (current.errorCode === "terminal_binding_missing" &&
-          sameSessionAnchor(current.sessionAnchor, current.sessionAnchor)
-            ? "消息尚未提交，正在核对原会话；仅确认原会话恢复后继续提交，无需重发。"
-            : "消息未能提交，目标会话或模型当前不可用。请检查该会话配置；没有改发其他会话，也不会自动重试。"),
+        text: `【${delivery.target?.label ?? "核心负责人"}】${text}`,
         status: "queued",
         urgency: "normal",
         createdAt: this.clock(),
