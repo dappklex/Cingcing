@@ -11,7 +11,7 @@ import {
   migrateRestrictedLogins,
   assertManagedGenericAdmissionAllowed,
 } from "./managed-executor-store.mjs";
-import { independentApproval, independentLoginRenewal, independentApprovals, isIndependentApproval, ownerChannel, ownerApprovals, ownerPilotApprovalId, ownerApproval } from "./managed-owner-pilot-contract.mjs";
+import { independentApproval, independentLoginRenewal, independentApprovals, isIndependentApproval, ownerPredecessorApprovals, ownerChannel, ownerApprovals, ownerPilotApprovalId, ownerApproval } from "./managed-owner-pilot-contract.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID, createHash } from "node:crypto";
 import { chmodSync, lstatSync } from "node:fs";
@@ -168,9 +168,9 @@ export class ConversationStore {
       const nextApproval = independent
         ? (enrolled.includes(independentApproval) ? independentLoginRenewal : independentApproval)
         : ownerApprovals[enrolled.length];
-      const expected = independent ? [...ownerApprovals.slice(0,4), ...(nextApproval===independentLoginRenewal ? [independentApproval] : [])]
-        : ownerApprovals.slice(0,enrolled.length);
-      if (!nextApproval || expected.length !== enrolled.length || !expected.every(id=>enrolled.includes(id)))
+      if (!nextApproval) throw Error("Owner enrollment budget exhausted");
+      const expected = ownerPredecessorApprovals(nextApproval);
+      if (expected.length !== enrolled.length || !expected.every(id=>enrolled.includes(id)))
         throw Error("Incomplete owner enrollment history");
       return {...inspectPredecessor(this.#db, projectId, nextApproval), nextApproval};
     } finally {

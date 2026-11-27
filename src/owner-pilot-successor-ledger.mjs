@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { isLoginStartDiagnostic } from "./codex-login-start-diagnostics.mjs";
 import { managedSendTargetMetadata } from "./managed-outbound-store.mjs";
 import {
-  ownerPilotApprovalId, independentApproval, independentLoginRenewal, isIndependentApproval, ownerDepth,
+  ownerPilotApprovalId, independentApproval, ownerPredecessorApprovals, isIndependentApproval, ownerDepth,
   ownerChannel,
   ownerApprovals,
 } from "./managed-owner-pilot-contract.mjs";
@@ -91,9 +91,7 @@ export function inspectPredecessor(
   if (depth < 1) throw refusal();
   const history = [];
   let previous;
-  const approvals = nextApproval === independentLoginRenewal
-    ? [...ownerApprovals.slice(0,4), independentApproval] : ownerApprovals.slice(0,depth);
-  for (const approval of approvals) {
+  for (const approval of ownerPredecessorApprovals(nextApproval)) {
     const row = inspectSettled(db, projectId, approval, observing, isIndependentApproval(nextApproval) && approval === ownerApprovals[3]);
     let link;
     if (previous) {

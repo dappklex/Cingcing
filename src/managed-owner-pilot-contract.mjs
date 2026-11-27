@@ -125,6 +125,10 @@ export function ownerPilotStartupNoticeCurrent(state, message) {
 
 export const ownerDepth = id => isIndependentApproval(id) ? 4 + independentApprovals.indexOf(id) : ownerApprovals.indexOf(id);
 export const ownerFollowup = id => ownerDepth(id) > 0;
+export function ownerPredecessorApprovals(next) {
+  if (next === independentLoginRenewal) return [...ownerApprovals.slice(0,4), independentApproval];
+  return ownerApprovals.slice(0, ownerDepth(next));
+}
 export const ownerChannel = (approval) => "owner-pilot:" + approval;
 export const ownerApproval = (id) => ownerDepth(id) >= 0;
 export const isOwnerChannel = (channel) =>
@@ -322,7 +326,7 @@ export function reconcileIndependentHistory(state, operationId, history, nextApp
   const depth = renewal ? 5 : 4;
   const operations = ownerOperations(state);
   const route = state.managedRuntimeRoutes?.activations.at(-1);
-  if (!isIndependentApproval(nextApproval) || operations.length !== depth-1 || history.length !== depth || !operationId ||
+  if (!isIndependentApproval(nextApproval) || (renewal && state.ownerIndependentReplyClaims?.length) || operations.length !== depth-1 || history.length !== depth || !operationId ||
       route?.approvalId !== (renewal ? independentApproval : ownerApprovals[3]) || route.activationId !== operationId ||
       operations.at(-1).operationId !== operationId)
     throw Error("Independent predecessor unavailable");

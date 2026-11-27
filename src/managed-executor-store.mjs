@@ -1,5 +1,5 @@
 import { inspectPredecessor, installSuccessorLinkSchema } from "./owner-pilot-successor-ledger.mjs";
-import { independentApprovals, isIndependentApproval, ownerDepth, ownerFollowup, ownerApprovals, isOwnerChannel, ownerChannel, successorOperationId, matchesPilotChannel, ownerApproval, ownerPilotApprovalId } from "./managed-owner-pilot-contract.mjs";
+import { independentApprovals, independentLoginRenewal, isIndependentApproval, ownerDepth, ownerFollowup, ownerApprovals, isOwnerChannel, ownerChannel, successorOperationId, matchesPilotChannel, ownerApproval, ownerPilotApprovalId } from "./managed-owner-pilot-contract.mjs";
 import {
   managedSendTargetMetadata,
   persistManagedSendTarget,
@@ -977,10 +977,16 @@ export class ManagedExecutorStore {
       if (!activeChild) fail("launch_conflict");
       if (ownerFollowup(enrollment.approval)) {
         this.#assertPhysicalLedger();
-        const link = this.#db.prepare(`SELECT 1 FROM managed_owner_successor_operations o
-          JOIN managed_dispatches d ON d.id=o.successor WHERE d.enrollment=? AND o.original_approval=?`)
+        const link = this.#db.prepare(`SELECT o.predecessor,o.evidence,c.project FROM managed_owner_successor_operations o
+          JOIN managed_dispatches d ON d.id=o.successor
+          JOIN managed_enrollments e ON e.id=d.enrollment JOIN conversations c ON c.id=e.conversation
+          WHERE d.enrollment=? AND o.original_approval=? AND o.owner_source=d.source_key`)
           .get(enrollment.id,ownerPilotApprovalId);
         if (!link) fail("activation_unconfirmed");
+        if (enrollment.approval === independentLoginRenewal) {
+          const prior = inspectPredecessor(this.#db,link.project,enrollment.approval,{observing:true});
+          if (link.predecessor !== prior.dispatchId || link.evidence !== prior.predecessor) fail("activation_unconfirmed");
+        }
       }
       const approvals = isIndependentApproval(enrollment.approval) ? independentApprovals : ownerApprovals;
       if (approvals.includes(enrollment.approval)) {

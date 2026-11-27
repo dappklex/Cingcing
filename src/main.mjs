@@ -3779,6 +3779,7 @@ export function createAtomicPlugin(host, config, options = {}) {
           if (canEnd) clearOwnerChallenge(pilot);
           return {
             state: "startup_failed", round: 1, phase: failure.phase, code:failure.code,
+            ...(failure.trial.approvalId === independentLoginRenewal && {additionalLoginSpent:true}),
             ordinaryReplyTarget: "original-owner", ...(canEnd && { canEnd: true }),
           };
         }

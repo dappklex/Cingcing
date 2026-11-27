@@ -1,4 +1,4 @@
-"""Exercise publisher commands with copies of the specified R7, R8 or R9 package and original ledger.
+"""Exercise publisher commands with copies of the specified R7, R8, R9 or R10 package and original ledger.
 
 Run from a clean repository with the original release directory and optional --unstarted.
 The synthetic host redirects publisher inspection and writer observations into a
@@ -22,11 +22,11 @@ if len(sys.argv) not in (2, 3) or sys.argv[2:] not in (
     ["--review-pair"],
 ):
     raise SystemExit(
-        "Usage: python3 scripts/fixtures/verify-r7-partial-handoff.py /path/to/owner-pilot-v5-{r7,r8,r9} [--unstarted|--review-pair]"
+        "Usage: python3 scripts/fixtures/verify-r7-partial-handoff.py /path/to/owner-pilot-v5-{r7,r8,r9,r10} [--unstarted|--review-pair]"
     )
 real = Path(sys.argv[1]).resolve(strict=True)
-if real.name not in {"owner-pilot-v5-r7", "owner-pilot-v5-r8", "owner-pilot-v5-r9"}:
-    raise ValueError("Expected original R7, R8 or R9 package")
+if real.name not in {"owner-pilot-v5-r7", "owner-pilot-v5-r8", "owner-pilot-v5-r9", "owner-pilot-v5-r10"}:
+    raise ValueError("Expected original R7, R8, R9 or R10 package")
 release = real.name.rsplit("-", 1)[1]
 
 
@@ -84,6 +84,15 @@ with tempfile.TemporaryDirectory(prefix="r7-partial-") as temporary:
     archive = real / "postpilot-backup"
     sealed = release == "r8" or (release == "r9" and archive.is_dir())
     original = archive if sealed else Path(old["stateDir"])
+    if release == "r10":
+        # Never open the production ledger or credential journal for this rehearsal.
+        original = root / "synthetic-r10"
+        original.mkdir(mode=0o700)
+        subprocess.run(["node","--test","--test-timeout=65000","--test-name-pattern",
+                        "one independent login renewal","test/prompt-integration.test.mjs"],
+                       env={**os.environ,"CINGCING_TEST_R10_HANDOFF_DIR":str(original)},check=True,timeout=90)
+        assert load(original/"state.json")["ownerIndependentTrial"]["sourceKey"]=="independent-one"
+        sealed=True
     sql = data / "conversations.sqlite"
     for sub in ["candidate", "rollback"]:
         shutil.copytree(
@@ -115,6 +124,14 @@ with tempfile.TemporaryDirectory(prefix="r7-partial-") as temporary:
     sqlite3.connect(str(sql) + ".owner.sqlite").close()
     state = load(data / "state.json")
     state["ownerPilotLedger"]["ledgerFileId"] = sha(sqlid.encode())
+    if release == "r10":
+        old["projectId"] = state["ownerIndependentTrial"]["projectId"]
+        p = next(p for p in state["projects"] if p["id"]==old["projectId"])
+        assert len(state["projects"])==1
+        for i in range(8):
+            state["projects"].append({**p, "id":f"synthetic-peer-{i}", "appId":f"peer-app-{i}"})
+        state["worker"].update(lifecycle="running",startup="complete")
+        state["contextService"]={"projectIds":[old["projectId"]]}
     target = old["projectId"]
     active = [a for a in state["projects"] if a["status"] == "active"]
     others = [a for a in active if a["id"] != target]
@@ -250,7 +267,7 @@ syncBuiltinESMExports();
             MOCK_REPO=str(repo),
             MOCK_PID=str(host),
             MOCK_PACKAGE=str(current_package),
-            MOCK_VERSION="1.4.278" if release in {"r8","r9"} else "1.4.267",
+            MOCK_VERSION="1.4.278" if release in {"r8","r9","r10"} else "1.4.267",
             MOCK_RUNTIME=old["runtimeId"],
             MOCK_PHASE=phase,
         )
@@ -468,7 +485,7 @@ import {{registerHooks}} from 'node:module';
     assert len(site["connectedAtPrepare"]) == (9 if release == "r8" else 3)
     run("verify-packages", next_stage)
     # Set up the pre-closure predecessor lifecycle in the copy even if the owner has since ended it.
-    route = state["managedRuntimeRoutes"]["activations"][{"r7":1, "r8":2, "r9":3}[release]]
+    route = state["managedRuntimeRoutes"]["activations"][{"r7":1, "r8":2, "r9":3, "r10":4}[release]]
     route.update(state="enabled", code="enabled")
     with sqlite3.connect(sql) as c:
         c.execute(
