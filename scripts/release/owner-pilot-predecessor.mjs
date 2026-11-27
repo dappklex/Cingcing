@@ -10,6 +10,7 @@ import {
   ownerPilotApprovalId,
 } from "../../src/managed-owner-pilot-contract.mjs";
 import { need } from "./owner-pilot-site.mjs";
+import { managedExecutorRelease, pilotEnrollmentRelease } from "./pilot-settlement.mjs";
 
 export function assertAtomicPilotStopped(site, state) {
   const db = new DatabaseSync(join(site.stateDir, "conversations.sqlite"), {
@@ -17,13 +18,6 @@ export function assertAtomicPilotStopped(site, state) {
   });
   try {
     db.exec("BEGIN");
-    const rows = db
-      .prepare(
-        `SELECT e.id, c.project, l.state FROM managed_enrollments e
-      JOIN conversations c ON c.id=e.conversation
-      LEFT JOIN managed_enrollment_lifecycle l ON l.enrollment=e.id WHERE e.approval=?`,
-      )
-      .all(ownerPilotApprovalId);
     const routes = state.managedRuntimeRoutes?.activations ?? [];
     const release = site.recoveredR8 ? "r8" : site.atomicPredecessor?.release;
     if (["r9","r10","r11-selection"].includes(release)) {
@@ -61,35 +55,21 @@ export function assertAtomicPilotStopped(site, state) {
         );
       }
     } else if (state.ownerPilotLedger) {
-      need(
-        rows.length === 1 &&
-          rows[0].project === site.projectId &&
-          ["disabled", "revoked"].includes(rows[0].state) &&
-          routes.length === 1 &&
-          routes[0].enrollmentId === rows[0].id &&
-          routes[0].approvalId === ownerPilotApprovalId &&
-          routes[0].state === "blocked",
-        "STOP BLOCKED: R5 pilot has not durably ended",
-      );
+      // The same determination the Claude handover switch makes.
+      const refusal = pilotEnrollmentRelease(db, state, site.projectId);
+      need(refusal.settled !== false, refusal.message);
     } else
-      need(rows.length === 0 && routes.length === 0, "Unmatched R5 enrollment");
-    need(
-      !db
-        .prepare("SELECT 1 FROM managed_workspace_reservations LIMIT 1")
-        .get() &&
-        !db
-          .prepare(
-            "SELECT 1 FROM managed_launches WHERE state!='stopped' OR stop_receipt IS NULL LIMIT 1",
-          )
-          .get() &&
-        !db
-          .prepare(
-            "SELECT 1 FROM managed_processes WHERE exit_receipt IS NULL LIMIT 1",
-          )
-          .get(),
-      "STOP BLOCKED: managed executor cleanup unconfirmed",
-    );
+      need(!enrolledPilot(db) && routes.length === 0, "Unmatched R5 enrollment");
+    const cleanup = managedExecutorRelease(db);
+    need(!cleanup, cleanup?.message);
   } finally {
     db.close();
   }
 }
+// Exactly the enrollment rows the original determination joined for.
+const enrolledPilot = (db) =>
+  db
+    .prepare(
+      "SELECT 1 FROM managed_enrollments e JOIN conversations c ON c.id=e.conversation WHERE e.approval=? LIMIT 1",
+    )
+    .get(ownerPilotApprovalId);

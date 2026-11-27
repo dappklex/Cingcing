@@ -6,6 +6,8 @@ import { ownerOperations, ownerPilotApprovalId } from "../src/managed-owner-pilo
 import { validateProjectWorkerWatches } from "../src/project-worker-watch.mjs";
 import { readRecoveredR8, checkRecoveredBaseline, checkRecoveredWriter, recoveredPackageHash } from "./release/recovered-r8.mjs";
 import { assertAtomicPilotStopped } from "./release/owner-pilot-predecessor.mjs";
+import { managedExecutorRelease, pilotLedgerFileId, pilotSettlement } from "./release/pilot-settlement.mjs";
+import { claudeHandoverProposal } from "./release/claude-handover-proposal.mjs";
 import { verifyRestrictedArtifact } from "./release/verify-restricted-artifact.mjs";
 import { checkWorkerOutboxFallback } from "./release/worker-outbox-preflight.mjs";
 import { createHash } from "node:crypto";
@@ -389,8 +391,22 @@ function assertLiveAtomic(site) {
   return snap;
 }
 if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "prepare-after-r8", "prepare-after-r8-recovery", "prepare-after-r9", "prepare-after-r10","prepare-after-r11-selection"].includes(action)) {
-  need((!flags.length || (flags.length === 2 && flags[0] === "--managed-group-proposal" &&
-    resolve(flags[1]) === flags[1])) && absent(stage), "Choose a new release directory");
+  // Optional reviewed deployment inputs, each an absolute file path. The Claude
+  // proposal is read-only toward Core: it derives a candidate handover, and the
+  // trusted writer decides at the explicit switch step, never here.
+  const proposals = {};
+  need(flags.length % 2 === 0, "Choose a new release directory");
+  for (let i = 0; i < flags.length; i += 2) {
+    need(
+      ["--managed-group-proposal", "--managed-claude-proposal"].includes(flags[i]) &&
+        typeof flags[i + 1] === "string" &&
+        resolve(flags[i + 1]) === flags[i + 1] &&
+        proposals[flags[i]] === undefined,
+      "Choose a new release directory",
+    );
+    proposals[flags[i]] = flags[i + 1];
+  }
+  need(absent(stage), "Choose a new release directory");
   execFileSync("git", ["diff", "--quiet", "HEAD"], { cwd: root });
   const repo = execFileSync("git", ["worktree", "list", "--porcelain"], {
     cwd: root, encoding: "utf8",
@@ -443,8 +459,10 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
   const state = JSON.parse(readFileSync(join(stateDir, "state.json")));
   // Optional reviewed deployment input. It names an existing group and account
   // scope. The candidate still needs a separate confirmation in the host panel.
-  const managedGroupRouting = flags.length ? JSON.parse(readFileSync(flags[1], "utf8")) : undefined;
-  if (flags.length) {
+  const managedGroupRouting = proposals["--managed-group-proposal"]
+    ? JSON.parse(readFileSync(proposals["--managed-group-proposal"], "utf8"))
+    : undefined;
+  if (managedGroupRouting !== undefined) {
     need(managedGroupRouting && Array.isArray(managedGroupRouting.groups) && managedGroupRouting.groups.length > 0 &&
       managedGroupRouting.groups.every((g) => state.projects.some((p) =>
         p.id === g.projectId && p.status === "active" && p.appId === g.appId &&
@@ -453,6 +471,18 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
   }
   const original = pilotProject(state, (atomic || recovered) && identity(join(stateDir, "conversations.sqlite")));
   const dbFile = join(stateDir, "conversations.sqlite");
+  // Optional reviewed Claude proposal for the anchor project: read-only toward
+  // Core and the ledger. It requires the pilot route formally closed in Core
+  // and the pilot physically settled in its ledger; the handover record itself
+  // is appended only by the trusted writer at the switch step.
+  const managedClaude = proposals["--managed-claude-proposal"]
+    ? claudeHandoverProposal({
+        file: proposals["--managed-claude-proposal"],
+        state,
+        projectId: original.projectId,
+        settlement: pilotSettlement({ ledgerFile: dbFile, state, projectId: original.projectId }),
+      })
+    : null;
   verifyStartingJournal(stateDir, initialSchema);
   need(sqliteFacts(dbFile) === initialSchema, "Wrong predecessor schema");
   if (initialSchema === 6 && !atomic && !recovered) {
@@ -497,6 +527,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
     backup: join(stage, "stopped-backup"),
     fallback: join(stage, "rollback"),
     ...(managedGroupRouting ? { managedGroupRouting } : {}),
+    ...(managedClaude ? { managedClaudeRouting: managedClaude.proposal, managedClaudeHandover: managedClaude.handover } : {}),
     ...original,
   };
   assertHost(site);
@@ -952,22 +983,9 @@ if (action === "seal-rollback") {
         try {
           // Stop receipts must come from the actual registry. An unresolved
           // model submission can remain charged, but no launch may still own it.
-          need(
-            !ledger
-              .prepare(
-                "SELECT 1 FROM managed_launches WHERE state!='stopped' OR stop_receipt IS NULL LIMIT 1",
-              )
-              .get() &&
-              !ledger
-                .prepare(
-                  "SELECT 1 FROM managed_processes WHERE exit_receipt IS NULL LIMIT 1",
-                )
-                .get() &&
-              !ledger
-                .prepare("SELECT 1 FROM managed_workspace_reservations LIMIT 1")
-                .get(),
-            "Managed process cleanup unconfirmed",
-          );
+          // The same determination the Claude handover switch makes.
+          const release = managedExecutorRelease(ledger);
+          need(!release, "Managed process cleanup unconfirmed");
         } finally {
           ledger.close();
         }
