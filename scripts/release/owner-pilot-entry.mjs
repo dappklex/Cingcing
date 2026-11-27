@@ -170,6 +170,7 @@ export default async function activate(host) {
         independentConfigServer: seal.independentConfigServer,
       },
       ...(site.managedGroupRouting ? { managedGroupRouting: site.managedGroupRouting } : {}),
+      ...(site.managedClaudeRouting ? { managedClaudeRouting: site.managedClaudeRouting } : {}),
     });
   } catch (error) {
     if (!plugin) interlock.release();

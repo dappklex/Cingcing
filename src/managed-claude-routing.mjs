@@ -413,7 +413,24 @@ export async function startManagedClaudeRouting(options) {
       });
       operations.add(operation);
       void operation.finally(() => operations.delete(operation));
-      return operation;
+      // The ingress callback result is the protocol disposition only: the owned
+      // Feishu callback admits exactly { status }. The settled turn is an
+      // observation for the owner's measurements, never a business receipt.
+      return operation.then((settled) => {
+        if (observe) {
+          try {
+            observe(
+              Object.freeze({
+                kind: "settled",
+                projectId,
+                messageId: event.messageId,
+                ...settled,
+              }),
+            );
+          } catch {}
+        }
+        return { status: settled.status };
+      });
     },
     status(projectId) {
       const binding = byProject.get(projectId);
@@ -459,6 +476,9 @@ export function openManagedClaudeClaims({ file }) {
   return Object.freeze({
     claims(projectId, chatId, messageId) {
       return store.hasClaudeSource(projectId, messageId);
+    },
+    projects() {
+      return store.claudeSourceProjects();
     },
     receive() {
       return Promise.resolve({ status: "ignored" });

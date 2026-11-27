@@ -342,6 +342,13 @@ export class ConversationStore {
       "SELECT 1 FROM claude_dm_sources WHERE project=? AND message_id=?",
     ).get(id(projectId), id(messageId)));
   }
+  // Projects holding at least one durable Claude claim in this ledger.
+  claudeSourceProjects() {
+    return this.#db
+      .prepare("SELECT DISTINCT project FROM claude_dm_sources")
+      .all()
+      .map((row) => row.project);
+  }
   bindGroupTenant({ projectId, channelId, chatId, tenantKey, endpointIds }) {
     const scope = [id(projectId), id(channelId)];
     this.#transaction(() => {

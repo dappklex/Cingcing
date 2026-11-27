@@ -314,6 +314,7 @@ async function composePlugin(host, options, atomic) {
     contextProcess,
     groupRouting,
     groupStopping,
+    claudeStopping,
     claudeRouting;
   let closed = false,
     closePromise,
@@ -479,6 +480,8 @@ async function composePlugin(host, options, atomic) {
         closed = true;
         groupStopping = groupRouting?.close();
         void groupStopping?.catch(() => {});
+        claudeStopping = claudeRouting?.close();
+        void claudeStopping?.catch(() => {});
         authority?.close();
         workerWatch?.stop();
         clearInterval(timer);
@@ -487,6 +490,7 @@ async function composePlugin(host, options, atomic) {
       },
       async cleanup() {
         await (groupStopping ?? groupRouting?.close());
+        await (claudeStopping ?? claudeRouting?.close());
         await recovery;
         await healthJob;
         await nativePoll;
@@ -586,6 +590,40 @@ async function composePlugin(host, options, atomic) {
     // an activation-time fact: enabling, changing or disabling it requires a
     // plugin worker reload; nothing is hot-swapped.
     const claudeLedger = join(directory, "managed-claude.sqlite");
+    // A listed project whose selection cannot be composed stays suspended: its
+    // sources never reach the ordinary path, and nothing is sent anywhere. A
+    // broken proposal may not even list its projects readably, so every project
+    // that already holds claims in this ledger is suspended with them.
+    const suspendedClaudeRouting = (projects, code, openManagedClaudeClaims) => {
+      const listed = new Set(
+        projects.map((p) => p?.projectId).filter((v) => typeof v === "string"),
+      );
+      let residual = null;
+      if (existsSync(claudeLedger)) residual = openManagedClaudeClaims({ file: claudeLedger });
+      for (const projectId of residual?.projects() ?? []) listed.add(projectId);
+      // An unreadable proposal names no project reliably: every active Feishu
+      // project is suspended, since any of them may have been the target.
+      if (!listed.size)
+        for (const p of store.snapshot().projects)
+          if (p.status === "active" && (p.brand ?? "feishu") === "feishu")
+            listed.add(p.id);
+      return Object.freeze({
+        claims(projectId, chatId, messageId) {
+          return residual?.claims(projectId, chatId, messageId) === true || listed.has(projectId);
+        },
+        receive() {
+          return Promise.resolve({ status: "ignored" });
+        },
+        status(projectId) {
+          return listed.has(projectId)
+            ? { status: "suspended", code }
+            : { status: "unavailable" };
+        },
+        close() {
+          residual?.close();
+        },
+      });
+    };
     if (!atomic) {
       const selection = options.claudeRouting ?? (await readClaudeRoutingSelection(directory));
       if (selection) {
@@ -604,6 +642,29 @@ async function composePlugin(host, options, atomic) {
         const { openManagedClaudeClaims } = await import(claudeModule.href);
         claudeRouting = openManagedClaudeClaims({ file: claudeLedger });
       }
+    } else if (atomic.managedClaudeRouting) {
+      const claudeModule = new URL("./managed-claude-routing.mjs", import.meta.url);
+      const claude = await import(claudeModule.href);
+      const { projects, profile } = atomic.managedClaudeRouting;
+      const selection = { projects, profile, file: claudeLedger, core: store };
+      try {
+        // The same validation as the ordinary entry: an invalid binding or
+        // profile throws here and suspends only the listed projects.
+        claudeRouting = await claude.startManagedClaudeRouting(selection);
+      } catch (error) {
+        claudeRouting = suspendedClaudeRouting(
+          // A single binding object is read like a one-element list; a
+          // malformed value names nothing and suspends every Feishu project.
+          typeof projects === "string" ? [{ projectId: projects }] : Array.isArray(projects) ? projects : [],
+          error?.code ?? "managed_claude_unavailable",
+          claude.openManagedClaudeClaims,
+        );
+      }
+    } else if (existsSync(claudeLedger)) {
+      // Same ledger without a Claude proposal: residual claims only.
+      const claudeModule = new URL("./managed-claude-routing.mjs", import.meta.url);
+      const { openManagedClaudeClaims } = await import(claudeModule.href);
+      claudeRouting = openManagedClaudeClaims({ file: claudeLedger });
     }
     if (atomic) atomic.stage("runtime");
     runtime = new Runtime({
@@ -1412,7 +1473,7 @@ export function createAtomicPlugin(host, config, options = {}) {
     ) ||
     Reflect.ownKeys(config).some(
       (k) =>
-        ![...required, "projectBaseDirectory", "ownerPilotStartupInputs", "assertOwnerPilotSiteCurrent", "recoveredOwnerOperationId", "managedGroupRouting"].includes(k) ||
+        ![...required, "projectBaseDirectory", "ownerPilotStartupInputs", "assertOwnerPilotSiteCurrent", "recoveredOwnerOperationId", "managedGroupRouting", "managedClaudeRouting"].includes(k) ||
         !Object.hasOwn(Object.getOwnPropertyDescriptor(config, k), "value"),
     ) ||
     (config.assertOwnerPilotSiteCurrent !== undefined && (types.isProxy(config.assertOwnerPilotSiteCurrent) || typeof config.assertOwnerPilotSiteCurrent !== "function")) ||
@@ -1449,6 +1510,11 @@ export function createAtomicPlugin(host, config, options = {}) {
     !ownerStartup || typeof config.assertOwnerPilotSiteCurrent !== "function"
   ))
     throw new Error("Invalid managed group proposal");
+  // A Claude private-chat selection is validated lazily by the route, so an
+  // invalid proposal suspends only its own project; the rest of the site still
+  // activates. Only the structural copy is made here.
+  const managedClaudeRouting = config.managedClaudeRouting === undefined ? undefined :
+    copyPilotData(config.managedClaudeRouting, "managed_claude_unavailable");
   const gate = createPluginWriteGate(),
     registry = createPluginWsRegistry(),
     jobs = new Set(),
@@ -3819,6 +3885,7 @@ export function createAtomicPlugin(host, config, options = {}) {
     ownerPilotConfigured: !!ownerStartup,
     recoveredOwnerOperationId: config.recoveredOwnerOperationId,
     managedGroupRouting,
+    managedClaudeRouting,
     assertManagedGroupOperator() {
       assertAdmission();
       config.assertOwnerPilotSiteCurrent();

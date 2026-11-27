@@ -253,6 +253,10 @@ async function harness(t, { file = false, reply, turnTimeoutMs } = {}) {
     outbound,
     privateInputs,
     events,
+    // The ingress result is the protocol disposition only; the settled turn
+    // is an observation. A selection file carries no observer.
+    settled: (messageId) =>
+      events.findLast((e) => e.kind === "settled" && e.messageId === messageId),
     receive,
     setProjectStatus,
     close,
@@ -302,7 +306,7 @@ test(
     const h = await harness(t);
     const first = await h.receive("om_dm1", "Remember WORD-abc123. Reply OK.");
     assert.equal(first.status, "received");
-    assert.equal(first.delivery, "sent");
+    assert.equal(h.settled("om_dm1").delivery, "sent");
     assert.deepEqual(
       h.outbound.map(({ appId, params, data }) => [
         appId,
@@ -352,7 +356,8 @@ test(
 
     // Second turn: same owned session, only the new question applied.
     const second = await h.receive("om_dm2", "Return the remembered word.");
-    assert.equal(second.delivery, "sent");
+    assert.equal(second.status, "received");
+    assert.equal(h.settled("om_dm2").delivery, "sent");
     assert.deepEqual(h.outboundText(), ["stored WORD-abc123", "recalled WORD-abc123"]);
     const next = await h.ledger();
     assert.equal(next.sessions.length, 1);
@@ -475,8 +480,9 @@ test(
     const result = await pending;
     assert.ok(["ignored", "received"].includes(result.status), JSON.stringify(result));
     if (result.status === "received") {
-      assert.equal(result.delivery, "none");
-      assert.notEqual(result.state, "completed");
+      const settled = h.settled("om_dm5");
+      assert.equal(settled.delivery, "none");
+      assert.notEqual(settled.state, "completed");
     }
     assert.equal(h.outbound.length, 0);
     assert.equal(h.privateInputs.length, 0);
@@ -501,7 +507,7 @@ test(
   async (t) => {
     const h = await harness(t, { file: true });
     const first = await h.receive("om_dm6", "Remember WORD-file. Reply OK.");
-    assert.equal(first.delivery, "sent");
+    assert.equal(first.status, "received");
     assert.deepEqual(h.outboundText(), ["stored WORD-file"]);
     assert.equal((await stat(join(h.dir, "claude-routing.json"))).mode & 0o777, 0o600);
 
@@ -561,9 +567,9 @@ test(
     assert.equal(h.outbound.length, 0);
     // Release the first turn: its receipt precedes the second frame.
     release();
-    const [a, b] = await Promise.all([first, second]);
-    assert.equal(a.delivery, "sent");
-    assert.equal(b.delivery, "sent");
+    await Promise.all([first, second]);
+    assert.equal(h.settled("om_g1").delivery, "sent");
+    assert.equal(h.settled("om_g2").delivery, "sent");
     assert.deepEqual(h.outbound.map((o) => JSON.parse(o.data.content).text), [
       "stored WORD-gate1",
       "stored WORD-gate2",
@@ -600,14 +606,14 @@ test(
     });
     const first = await h.receive("om_h1", "Remember WORD-hang1. Reply OK.");
     assert.equal(first.status, "received");
-    assert.equal(first.delivery, "none");
-    assert.notEqual(first.state, "completed");
+    assert.equal(h.settled("om_h1").delivery, "none");
+    assert.notEqual(h.settled("om_h1").state, "completed");
     assert.equal(h.outbound.length, 0);
     // The second source is still claimed and attributed, but the session is
     // no longer trusted: no frame, no reply, never the ordinary path.
     const second = await h.receive("om_h2", "Remember WORD-hang2. Reply OK.");
     assert.equal(second.status, "received");
-    assert.equal(second.delivery, "none");
+    assert.equal(h.settled("om_h2").delivery, "none");
     assert.equal(h.events.filter((e) => e.kind === "frame").length, 1);
     assert.equal(h.model.requests.length, 1);
     assert.equal(h.outbound.length, 0);
@@ -630,8 +636,10 @@ test(
     const h = await harness(t);
     const question1 = "Remember WORD-measure. Reply OK.";
     const question2 = "Return the remembered word.";
-    assert.equal((await h.receive("om_m1", question1)).delivery, "sent");
-    assert.equal((await h.receive("om_m2", question2)).delivery, "sent");
+    assert.equal((await h.receive("om_m1", question1)).status, "received");
+    assert.equal((await h.receive("om_m2", question2)).status, "received");
+    assert.equal(h.settled("om_m1").delivery, "sent");
+    assert.equal(h.settled("om_m2").delivery, "sent");
     // The ordinary path for the same project state receives the full owner
     // prompt for each source (see the exit regression); measure it once.
     await h.setProjectStatus("p", "paused");
