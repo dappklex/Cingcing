@@ -2772,6 +2772,9 @@ export function createAtomicPlugin(host, config, options = {}) {
   }
   const assertSiteCurrent = config.assertOwnerPilotSiteCurrent;
   const preparationError = code => Object.assign(new Error(code), {code});
+  const readinessReason = error => error?.code === "OWNER_ACCOUNT_FEISHU_CHANGED" ? "pilot_feishu_unavailable" :
+    ["pilot_feishu_unavailable","pilot_site_identity_changed","pilot_handoff_unconfirmed","pilot_site_roster_changed",
+     "pilot_predecessor_unconfirmed","pilot_approval_unconfirmed"].includes(error?.code) ? error.code : undefined;
   let observingOwner, successorChallenge, selectionChanged;
   function currentOwnerAnchor(project) {
     const anchor = apply(mainSessionProof, actualRuntime, [project]);
@@ -3094,7 +3097,8 @@ export function createAtomicPlugin(host, config, options = {}) {
       return await forward();
     } catch (error) {
       if (forwarded) throw error;
-      if (challenge.selected && !managedAssembly) selectionChanged = {projectId:prior.projectId, predecessor:old.dispatchId};
+      if (challenge.selected && !managedAssembly)
+        selectionChanged = {projectId:prior.projectId, predecessor:old.dispatchId, reason:readinessReason(error)};
       // The setup is one-use even on a lost handoff. Neither this command nor
       // its body may fall through to ordinary routing or enqueue a retry.
       return { status: "ignored" };
@@ -3213,7 +3217,7 @@ export function createAtomicPlugin(host, config, options = {}) {
           assertSiteCurrent?.();
           if (!isDeepStrictEqual(now, selected)) throw managedCompositionError();
         } catch (error) {
-          selectionChanged = {projectId, operationId:successor.operationId};
+          selectionChanged = {projectId, operationId:successor.operationId, reason:readinessReason(error)};
           throw error;
         }
       } : undefined);
@@ -3842,10 +3846,11 @@ export function createAtomicPlugin(host, config, options = {}) {
       if (!pilotShape(input, ["projectId"])) throw managedCompositionError();
       const a = managedAssembly, pilot = a?.pilot;
       if (!end && selectionChanged?.projectId === input.projectId) {
-        if (!selectionChanged.operationId) return {state:"selection_changed"};
+        const preparation = selectionChanged.reason && {state:"preparation_failed", code:selectionChanged.reason};
+        if (!selectionChanged.operationId) return preparation || {state:"selection_changed"};
         if (pilot?.active && pilot.successor?.operationId === selectionChanged.operationId) {
           clearOwnerChallenge(pilot);
-          return {state:"selection_stopped",canEnd:true};
+          return {...(preparation || {state:"selection_stopped"}),canEnd:true};
         }
       }
       if (!end && !pilot?.ending && (!pilot?.active ||

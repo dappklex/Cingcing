@@ -11,6 +11,7 @@ export async function createDemo(port = 0) {
       "/panel.html": "ui/panel.html",
       "/panel.css": "ui/panel.css",
       "/panel.mjs": "ui/panel.mjs",
+      "/owner-preparation-error.mjs": "ui/owner-preparation-error.mjs",
       "/demo-adapter.mjs": "scripts/demo-adapter.mjs",
     };
     if (!files[path]) {

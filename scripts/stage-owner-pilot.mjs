@@ -646,6 +646,9 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
   const cutoverLock = writerExclusion(spec.stateDir);
   try {
     if (spec.atomicPredecessor || spec.recoveredR8) {
+      if (spec.atomicPredecessor?.release === "r11-selection")
+        need([spec.projectId,...spec.connectedAtPrepare].every(id=>verifiedConnections(spec).includes(id)),
+          "Missing current maintenance pre-stop observation");
       if (spec.atomicPredecessor) assertAtomicHandoff(spec);
       const state = JSON.parse(readFileSync(join(spec.stateDir, "state.json")));
       if (spec.recoveredR8) checkRecoveredBaseline(spec,state,readRecoveredR8(dirname(stage)));
@@ -783,7 +786,7 @@ if (action === "record-candidate" || action === "observe-before-rollback") {
   const seal = JSON.parse(readFileSync(join(spec.backup,"handoff.json")));
   if (spec.connectedAtPrepare)
     need(Array.isArray(seal.connectedBeforeStop), "Missing sealed connection observation");
-  if (spec.atomicPredecessor?.release === "r11-selection") assertLiveTarget(snapshot,spec);
+  if (spec.independentR10Operation) assertLiveTarget(snapshot,spec);
   if (action === "observe-before-rollback") {
     assertTargetConnections(current,spec);
     candidateGeneration(spec,p,receipt.contextPid);
@@ -791,7 +794,7 @@ if (action === "record-candidate" || action === "observe-before-rollback") {
     appendFileSync(join(stage,"rollback-connections.jsonl"), JSON.stringify([...new Set([...connectedProjects(current),...connectedProjects(snapshot)])])+"\n",{mode:0o600});
     console.log("Current candidate connections recorded before rollback");
   } else {
-    if (spec.atomicPredecessor?.release === "r11-selection") assertReleaseConnections(snapshot,spec,seal.connectedBeforeStop);
+    if (spec.independentR10Operation) assertReleaseConnections(snapshot,spec,seal.connectedBeforeStop);
     assertReleaseConnections(current,spec,seal.connectedBeforeStop);
     const generation = candidateGeneration(spec,p,receipt.contextPid);
     const completeFile = join(stage,"candidate-complete.json");

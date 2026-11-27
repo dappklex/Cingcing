@@ -1,3 +1,4 @@
+import { ownerPreparationError } from "./owner-preparation-error.mjs";
 const $ = (s) => document.querySelector(s);
 let state = {
     projects: [],
@@ -98,24 +99,6 @@ const request = async (name, input = {}) => {
     })
   ).output;
 };
-// Plugin hosts can retain a fixed error code in the message even when the
-// outer code is plugin_request_failed. Never render upstream diagnostic text.
-function ownerPreparationError(error) {
-  const evidence = [error?.code,error?.requestCode,error?.message].filter(s=>typeof s==="string").join(" ");
-  if (/\b(pilot_feishu_unavailable|OWNER_ACCOUNT_FEISHU_CHANGED)\b/.test(evidence))
-    return "当前项目的飞书连接不可用。请等本项目重新连接后，再准备指令。";
-  if (/\bpilot_predecessor_unconfirmed\b/.test(evidence))
-    return "未能核实前序试验的结清回执，请负责人核对原账本。";
-  if (/\b(pilot_handoff_unconfirmed|pilot_site_identity_changed|pilot_site_roster_changed)\b/.test(evidence))
-    return "当前发布交接、进程身份或项目名单未通过核验，请联系负责人。";
-  if (/\b(pilot_approval_unconfirmed|OWNER_ACCOUNT_APPROVAL_CHANGED)\b/.test(evidence))
-    return "项目原授权未通过核验，请负责人核对原私聊决定。";
-  if (/\bOWNER_ACCOUNT_(?:PROJECT|SERVICE|SESSION|BINDING)_CHANGED\b/.test(evidence))
-    return "负责人会话或项目绑定已变化，请核对后重新准备。";
-  if (/\bOWNER_ACCOUNT_[A-Z_]+\b/.test(evidence))
-    return "无法核验本次订阅账户与远端工作区。请检查本机账户选择后重新准备。";
-  return "本次未能准备指令，请负责人查看运行状态后再试。";
-}
 function notice(text) {
   $("#notice").textContent = text;
   $("#notice").hidden = !text;
@@ -678,6 +661,7 @@ async function detail(id) {
       prefix.textContent = "";
       copy.hidden = true;
       try {
+        result.textContent = "正在核对发布状态、目标项目连接和前序回执。";
         const next = await request(independent ? "prepare-independent-owner-pilot" : "prepare-owner-pilot-successor", {projectId:id});
         if (renewal && !next.selection) throw Error("缺少本次选择");
         prefix.textContent = next.command;
@@ -704,7 +688,7 @@ async function detail(id) {
       stop.hidden = !input.canEnd && !["ready", "login", "owner_unavailable", "awaiting_receipt", "delivered"].includes(input.state);
       result.textContent = input.state === "ready"
         ? `请将下方前缀粘贴到项目私聊，换行写入第 ${input.round} 轮正文。`
-        : input.state === "selection_stopped" ? "本次确认的账户或远端工作区未能复验，试验已停止。旧指令已失效，请负责人先核对已占用额度，再安排新的选择授权。" : input.state === "selection_changed" ? "原账号选择已失效。请重新准备，在面板核对当前账户与远端工作区，再使用新的指令。" : input.state === "starting" ? "负责人启动核验仍在进行，请稍后查看本轮输入。"
+        : input.state === "preparation_failed" ? ownerPreparationError({code:input.code}) : input.state === "selection_stopped" ? "本次确认的账户或远端工作区未能复验，试验已停止。旧指令已失效，请负责人先核对已占用额度，再安排新的选择授权。" : input.state === "selection_changed" ? "原账号选择已失效。请重新准备，在面板核对当前账户与远端工作区，再使用新的指令。" : input.state === "starting" ? "负责人启动核验仍在进行，请稍后查看本轮输入。"
         : input.state === "owner_unavailable" ? "原负责人终端未连接或不可写，可结束试运行。"
         : input.state === "login" ? ""
         : input.state === "startup_failed" ? (/^auth_login_start_http_|^auth_login_start_device_unavailable$/.test(input.code)

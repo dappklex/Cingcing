@@ -353,6 +353,8 @@ export function candidateGeneration(site, pid, contextPid) {
   }
   return {stage:site.stage, runtimeId:site.runtimeId, hostPid:site.hostPid, pid, contextPid,
     sqliteId:site.sqliteId, candidateId:site.candidateId, stateDirId:site.stateDirId, main, context,
+    ownerSqliteId:identity(join(site.stateDir,"conversations.sqlite.owner.sqlite")),
+    lockId:identity(join(site.stateDir,"worker.lock")),
     writerHash:sha(read("candidate-writer.json")), attemptHash:sha(read("candidate-attempt.json")),
     sealHash:sha(readFileSync(join(site.backup,"handoff.json")))};
 }

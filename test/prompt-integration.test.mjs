@@ -2041,6 +2041,8 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
                   assert.equal(dispatch().length,5);
                 }
               }
+              const preselectCounts = () => f.sql.prepare("SELECT (SELECT count(*) FROM managed_restricted_logins) logins,(SELECT count(*) FROM managed_turns WHERE submission_id IS NOT NULL) submits").get();
+              const snapshotBeforePrepare = preselectCounts();
               const offer=await fresh();
               assert.match(offer.command,/授权额外登录一次/);
               assert.equal(offer.selection.email,"owner@fixture.invalid");
@@ -2053,6 +2055,7 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
                 await successor.store.transact(s=>{s.projects[1].connectionStatus="reconnecting";s.projects[5].connectionStatus="connected";});
               }
               assert.equal(offer.command,(await fresh()).command);
+              assert.deepEqual(preselectCounts(),snapshotBeforePrepare);
               await f.ingress("wrong-new-actor",offer.command+"\nnew first",{chatId:privateChatId,chatType:"p2p"},{actorId:"foreign"});
               await f.ingress("wrong-new-chat",offer.command+"\nnew first",{chatId:"foreign",chatType:"p2p"});
               await ingress("independent-one",offer.command+"\nreplay");

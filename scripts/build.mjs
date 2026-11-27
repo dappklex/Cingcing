@@ -168,7 +168,7 @@ if (
   throw new Error("Invalid standalone Feishu WS worker dependency boundary");
 for (const file of ["context-service.mjs", "conversation-store.mjs"])
   await rm(join(out, file), { force: true });
-for (const file of ["panel.html", "panel.css", "panel.mjs"])
+for (const file of ["panel.html", "panel.css", "panel.mjs", "owner-preparation-error.mjs"])
   await copyFile(`ui/${file}`, `${out}/${file}`);
 await copyFile("orca-plugin.json", `${out}/orca-plugin.json`);
 for (const file of ["README.md", "LICENSE", "CONTRIBUTING.md", "SECURITY.md"])
