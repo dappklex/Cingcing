@@ -100,6 +100,7 @@ async function setup(
     restrictedFixture = false,
     nativeLoginBoundary = false,
     nativeThreadOpen = false,
+    wireLab,
     loseNativeBoundaryReply,
     holdSecondSubmit = false,
     exitBeforeLogin = false,
@@ -159,7 +160,7 @@ async function setup(
                 const index = f.counts.sends++;
                 sdkCalls.push({ receiver: this, input });
                 return sdkReply
-                  ? sdkReply(index)
+                  ? sdkReply(index, input)
                   : Promise.resolve({
                       code: 0,
                       data: { message_id: "fixture-receipt-" + (index + 1) },
@@ -217,11 +218,16 @@ async function setup(
         childProcess,
         "fork",
         (entry, argv, options) => {
+          if (wireLab) {
+            assert.equal(process.env.CINGCING_GROUP_TEST_ENTRY, undefined);
+            assert.equal(entry instanceof URL ? fileURLToPath(entry) : entry, join(dirname(wireLab), "context-worker.mjs"));
+          }
           if (restrictedFixture) {
             const preload = new URL(nativeLoginBoundary ? "./fixtures/restricted-native-login-boundary.mjs" : "./fixtures/restricted-worker-provider.mjs", import.meta.url);
             preload.searchParams.set("trace", restrictedTrace);
             if (nativeLoginBoundary) preload.searchParams.set("ledger", args.databasePath);
             if (nativeThreadOpen) preload.searchParams.set("open", "native");
+            if (wireLab) preload.searchParams.set("wireLab", wireLab);
             if (loseNativeBoundaryReply) preload.searchParams.set("lose", loseNativeBoundaryReply);
             if (holdSecondSubmit) preload.searchParams.set("holdSecondSubmit", "1");
             if (exitBeforeLogin) preload.searchParams.set("dropReply", typeof exitBeforeLogin === "string" ? exitBeforeLogin : "initialize");
@@ -1276,15 +1282,24 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
   const loseRenewedLogin = scenario === "prelogin-successor-renew-lost-login";
   const fixtureReceipt = i => ({code: 0, data: {message_id: "fixture-receipt-" + (i + 1)}});
   t.after(() => firstSend.resolve(fixtureReceipt(heldSendIndex ?? 0)));
-  const f = await setup(t, { preflightOnly: true, restrictedFixture: "observed", ownerTerminalState, nativeLoginBoundary, nativeThreadOpen: scenario === "native-open",
-    sdkReply: scenario === "prelogin-successor-native" || loseReceipt ? i => {
+  const f = await setup(t, { preflightOnly: true, restrictedFixture: "observed", ownerTerminalState, nativeLoginBoundary, nativeThreadOpen: scenario === "native-open" || scenario === "wire-lab",
+    wireLab: scenario === "wire-lab" ? process.env.CINGCING_TEST_WIRE_LAB : undefined,
+    sdkReply: scenario === "wire-lab" ? async (_index, input) => {
+      const port = Number(process.env.CINGCING_TEST_WIRE_PORT);
+      assert.ok(Number.isInteger(port) && port > 0 && port < 65536);
+      const reply = await fetch(`http://127.0.0.1:${port}/synthetic-feishu/messages`, {
+        method:"POST", body:JSON.stringify(input), redirect:"error", signal:AbortSignal.timeout(3000),
+      });
+      assert.equal(reply.status, 200);
+      return reply.json();
+    } : scenario === "prelogin-successor-native" || loseReceipt ? i => {
       if (i !== heldSendIndex) return Promise.resolve(fixtureReceipt(i));
       return loseReceipt ? Promise.resolve({code:0,data:{}}) : firstSend.promise;
     } : undefined,
     exitBeforeLogin: scenario.startsWith("prelogin-"),
     holdSecondSubmit: scenario === "prelogin-successor-native",
     loseNativeBoundaryReply: scenario === "charged-login" ? "account/login/start" : scenario === "charged-turn" ? "turn/start" : undefined,
-    onOwnerStopReceipt: scenario === "fresh" ? stopReceipt.resolve : undefined });
+    onOwnerStopReceipt: ["fresh", "wire-lab"].includes(scenario) ? stopReceipt.resolve : undefined });
   const { publish, project, privateChatId, decisions } = ownerDecisionFixture(f);
   await publish();
   const selection = { projectId: project.id };
@@ -1845,7 +1860,7 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
   assert.equal(sessions.length, 1);
   assert.notEqual(sessions[0].provider_session, threadId);
   const rpc = (await readFile(f.restrictedTrace, "utf8")).trim().split("\n").map(JSON.parse);
-  assert.equal(rpc.filter((r) => r.method === "thread/start").length, 1);
+  assert.equal(rpc.filter((r) => r.method === "thread/start" && r.port !== "native-read").length, 1);
   assert.equal(rpc.filter((r) => r.method === "thread/resume" || r.method === "thread/fork").length, 0);
   assert.equal(rpc.filter((r) => r.method === "turn/start").length, 2);
   assert.equal(row.source_key, "observed-T1");
@@ -1869,7 +1884,40 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
   assert.equal(f.sql.prepare("SELECT count(*) n FROM owned_sessions WHERE state='released' AND stop_receipt IS NOT NULL").get().n, 1);
   assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_workspace_reservations").get().n, 0);
   await assert.rejects(fsPromises.stat(rpc[0].home), { code: "ENOENT" });
-  if (nativeLoginBoundary) assertNativeBoundaryTrace(rpc, f.sql, ["observed-T1", "observed-T2"]);
+  if (scenario === "wire-lab") {
+    const { ledger } = await f.handlers.get("inspect-owner-pilot")(selection);
+    assert.equal(ledger.loginIntents, 1);
+    assert.equal(ledger.submissions, 2);
+    assert.equal(ledger.acceptedReceipts, 2);
+    assert.equal(ledger.terminalReceipts, 2);
+    assert.deepEqual(ledger.inputs.map(i => i.externalMessageId), [row.external_message_id, second.external_message_id]);
+    const messages = f.sdkCalls.slice(priorSends).map(call => JSON.parse(call.input.data.content).text);
+    assert.deepEqual(messages, ["local final 2", "local final 4"]);
+    const ids = f.sql.prepare("SELECT provider_turn FROM managed_turns ORDER BY input_seq").all().map(r => r.provider_turn);
+    const lab = JSON.parse(await readFile(join(process.env.CINGCING_TEST_WIRE_LAB, "result.json"), "utf8"));
+    assert.deepEqual(ids, lab.turns);
+    assert.deepEqual([row.state, second.state], ["sent","sent"]);
+    const chain = f.sql.prepare(`
+      SELECT d.source_key, t.provider_turn, t.accept_receipt, t.terminal_receipt,
+             y.receipt_id, y.external_message_id
+      FROM managed_dispatches d JOIN managed_turns t ON t.task=d.task AND t.session=d.session
+      JOIN managed_receipts ar ON ar.receipt=t.accept_receipt AND ar.turn_id=t.id AND ar.session=t.session
+      JOIN managed_receipts tr ON tr.receipt=t.terminal_receipt AND tr.turn_id=t.id AND tr.session=t.session
+      JOIN managed_outbox o ON o.turn_id=t.id
+      JOIN managed_deliveries y ON y.outbox_id=o.id AND y.dispatch=d.id
+      WHERE t.status='completed' AND y.state='sent' ORDER BY t.input_seq`).all();
+    assert.deepEqual(chain.map(r => r.provider_turn), ids);
+    for (const field of ["accept_receipt","terminal_receipt","receipt_id","external_message_id"]) {
+      assert.ok(chain.every(r => typeof r[field] === "string" && r[field].length));
+      assert.notEqual(chain[0][field], chain[1][field]);
+    }
+    await writeFile(join(process.env.CINGCING_TEST_WIRE_LAB, "owner-ledger.json"),
+      JSON.stringify({originalThread:sessions[0].provider_session,labThread:lab.thread,chain,
+        loginIntents:ledger.loginIntents, releasedSessions:1, unconfirmedProcessExits:0}, null, 2));
+    assert.notEqual(lab.thread, sessions[0].provider_session);
+    assert.deepEqual(lab.actualMcpCalls, ["message_get", "conversation_read"]);
+    t.diagnostic("One original session, two distinct lab provider turn IDs, two accepted/terminal/sent receipts, both child exits observed.");
+  } else if (nativeLoginBoundary) assertNativeBoundaryTrace(rpc, f.sql, ["observed-T1", "observed-T2"]);
 }
 async function checkNativeSuccessor(t, f, live, selection, status, privateChatId, old, hold, release) {
   const { sql } = f;
@@ -3248,3 +3296,8 @@ test("verified original fork opens the actual native thread and validates both i
   { timeout: 30000 },
   t => checkIndependentOwnerThread(t, "native-open", { nativeLoginBoundary: true }),
 );
+
+test("packaged owner receives both live local native WS turn transcripts", {
+  skip: !process.env.CINGCING_TEST_WIRE_LAB && "requires isolated WS lab runner",
+  timeout: 35000,
+}, t => checkIndependentOwnerThread(t, "wire-lab", {nativeLoginBoundary:true}));

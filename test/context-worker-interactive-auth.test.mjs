@@ -1017,3 +1017,23 @@ test("a verified account still waiting on the original parent receipt cannot out
     release();
   }
 });
+
+for (const mode of ["warning-unrecognized", "warning-repeated", "usage-negative", "usage-foreign-turn"]) {
+  test("restricted native turn metadata refuses " + mode, { timeout: 18000 }, async t => {
+    const f = await restrictedFork(t, "pro", mode);
+    if (!f) return;
+    await f.declare();
+    const enrollment = await f.enroll();
+    const d = await f.dispatch(enrollment.enrollmentId, "fixture-one", "synthetic");
+    assert.equal((await terminal(f, d.dispatchId)).state, "uncertain");
+    const { DatabaseSync } = await import("node:sqlite");
+    const sql = new DatabaseSync(join(f.base, "source.sqlite"), { readOnly: true });
+    try {
+      assert.equal(sql.prepare("SELECT count(*) n FROM managed_turns WHERE submission_id IS NOT NULL").get().n, 1);
+      assert.equal(sql.prepare("SELECT count(*) n FROM managed_outbox").get().n, 0);
+    } finally {
+      sql.close();
+    }
+    assert.equal((await f.rpcTrace()).filter(r => r.method === "turn/start").length, 1);
+  });
+}

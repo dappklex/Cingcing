@@ -196,6 +196,25 @@ if (process.argv[1] !== self) {
         Object.assign(frame.params, { success: false, error: reasons[mode] });
     }
     process.stdout.write(JSON.stringify(frame) + "\n");
+    if (frame.method === "turn/started") {
+      const mode = process.argv[4];
+      const { threadId, turn } = frame.params;
+      const emit = (method, params) => process.stdout.write(JSON.stringify({method, params}) + "\n");
+      if (mode === "warning-unrecognized" || mode === "warning-repeated") {
+        const host = join(dirname(launch.executableIdentity.realpath), "codex-code-mode-host");
+        const message = "Code Mode is unavailable because failed to spawn code-mode host " +
+          host + ": host executable was not found. Code mode will fail closed; " +
+          "enable `features.code_mode_host` and install `codex-code-mode-host`.";
+        if (mode === "warning-repeated") emit("warning", { threadId, message });
+        emit("warning", { threadId, message: mode === "warning-repeated" ? message : "unqualified warning" });
+      }
+      if (mode === "usage-negative" || mode === "usage-foreign-turn") {
+        const counts = {totalTokens:1,inputTokens:1,cachedInputTokens:0,cacheWriteInputTokens:0,
+          outputTokens:mode === "usage-negative" ? -1 : 0, reasoningOutputTokens:0};
+        emit("thread/tokenUsage/updated", {threadId, turnId:mode === "usage-foreign-turn" ? "foreign" : turn.id,
+          tokenUsage:{total:counts,last:counts,modelContextWindow:null}});
+      }
+    }
   });
   for await (const line of createInterface({ input: process.stdin }))
     fake.stdin.write(line);

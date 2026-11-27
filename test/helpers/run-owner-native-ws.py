@@ -1,0 +1,190 @@
+"""Run the packaged owner/Context harness and the reviewed isolated v5 WS lab on a Mac.
+Usage: /usr/bin/caffeinate -i python3 test/helpers/run-owner-native-ws.py
+The private temp directory retains only synthetic experiment evidence.
+"""
+import atexit
+import hashlib
+import json
+import os
+import select
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+RELEASE = Path("/Users/shuli/orca/projects/Cingcing/.cingcing/releases/restricted-v5")
+SHA = "2a46804752d7722bb3f1b321e77ea36b6f2abfc71e490e457e995854cccce62f"
+BINARY = RELEASE / "artifacts" / SHA / "mount/codex-app-server"
+PINS = {
+    "models.json": "d50b6749506d97e5f334dbabcb666eb1689f423cf3e88cfabdcf3c536b873068",
+    "tools.json": "5ceaf8727945c21db0a4db3d670b6d502f11bccc9f6239ccb2e712e8155d164a",
+    "launch-contract.json": "377bffa17296d804fd72c4437479141c6ab8783a776f754d42d89d73e809f10d",
+    "binary_ws_fixture.py": "045ce936c0560b29b305b7a8368d2f0e7a63c021d15753de2405fe55b9a0485a",
+    "socket.cjs": "e0d340c761f444527e6d041a85eb6202e542502bb99f3a377a4c39654d25492e",
+    "verify_frames.py": "9506441bd2b121b5c4994c018ff4db37ed738b10c8f52a304a96303e06e0606c",
+}
+WORK = Path(tempfile.mkdtemp(prefix="cingcing-owner-wire-", dir="/private/tmp"))
+CASE = WORK / "lab"
+CASE.mkdir(mode=0o700)
+host_home = WORK / "host-home"
+host_home.mkdir(mode=0o700)
+HOST_ENV = {"PATH": os.environ["PATH"], "LANG": "C.UTF-8", "HOME": str(host_home)}
+JOBS = []
+print(WORK, flush=True)
+
+
+def close():
+    while JOBS:
+        job = JOBS.pop()
+        if job.poll() is None:
+            os.killpg(job.pid, signal.SIGTERM)
+            try:
+                job.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                os.killpg(job.pid, signal.SIGKILL)
+                job.wait(timeout=3)
+
+
+atexit.register(close)
+for sig in [signal.SIGTERM, signal.SIGINT]:
+    signal.signal(sig, lambda *_: sys.exit(2))
+
+
+def spawn(name, args, env=None, pipe=False):
+    with (WORK / (name + ".log")).open("wb") as log:
+        job = subprocess.Popen(args, cwd=ROOT, env=env if env is not None else HOST_ENV, start_new_session=True,
+                               stdout=subprocess.PIPE if pipe else log, stderr=log)
+    JOBS.append(job)
+    return job
+
+
+def replace(text, old, new):
+    assert text.count(old) == 1, old
+    return text.replace(old, new)
+
+
+def source(name):
+    data = (RELEASE / "validation" / name).read_bytes()
+    assert hashlib.sha256(data).hexdigest() == PINS[name], name
+    return data.decode()
+
+
+with BINARY.open("rb") as f:
+    assert hashlib.file_digest(f, "sha256").hexdigest() == SHA
+for name in ["tools.json", "models.json", "launch-contract.json"]:
+    (WORK / name).write_text(source(name))
+(WORK / "candidate.sha256").write_text(SHA)
+(WORK / "artifact-manifest.json").write_text(json.dumps({"realpath": str(BINARY), "sha256": SHA}))
+rule = "Read only the current authorized conversation."
+sock = replace(source("socket.cjs"), "/Users/shuli/orca/projects/Cingcing/node_modules/ws", str(ROOT / "node_modules/ws"))
+sock = replace(sock, "role:'assistant',content:", "role:'assistant',phase:'final_answer',content:")
+sock = replace(sock, "const server = http.createServer", "let deliveries=0;\nconst server = http.createServer")
+sock = replace(sock, "  log({kind:'http',", """  if (req.method==='POST' && req.url==='/synthetic-feishu/messages') {
+    let bytes=''; req.on('data', chunk=>{bytes+=chunk;assert.ok(bytes.length<65536)});
+    req.on('end',()=>{const message=JSON.parse(bytes);
+      const receipt='fixture-receipt-'+(++deliveries);
+      log({kind:'feishu', target:message.data.receive_id, content:message.data.content, receipt});
+      res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify({code:0,data:{message_id:receipt}}));
+    });return;
+  }
+  log({kind:'http',""")
+sock = replace(sock, """'{"messageId":"fixture"}'""",
+               """JSON.stringify({messageId:JSON.parse(JSON.parse(fs.readFileSync(path.join(dir,'turn-1.request'))).input[0].text).current.messageId})""")
+(WORK / "socket.cjs").write_text(sock)
+lab = source("binary_ws_fixture.py")
+lab = replace(lab, "start_new_session=True", "start_new_session=False")  # outer process group owns teardown
+assert lab.count("os.killpg(child.pid,") == 2
+lab = lab.replace("os.killpg(child.pid,", "os.kill(child.pid,")
+lab = replace(lab, '(deny file-read* (subpath "/Users/shuli"))',
+              '(deny file-read* (subpath "/Users/shuli"))\n(allow file-read* (literal "{exe}"))')
+lab = replace(lab, "rule='OFFLINE_RULE_ONCE_78ce657a'", f"rule={rule!r}")
+lab = replace(lab, """calls.append(name);result={'content':[{'type':'text','text':'local MCP receipt '+name}]}""",
+              """calls.append(name);n=len(calls)
+                tool={'name':name,'arguments':req['params'].get('arguments')}
+                p=case/f'mcp-{n}.tmp';p.write_text(json.dumps(tool));p.rename(case/f'mcp-{n}.request')
+                result=packet(f'mcp-{n}.reply')""")
+lab = replace(lab, "messages=queue.Queue()", """messages=queue.Queue()
+def packet(name):
+    deadline=time.monotonic()+35
+    path=case/name
+    while not path.exists():
+        if time.monotonic()>=deadline: raise TimeoutError(name)
+        time.sleep(.01)
+    return json.loads(path.read_text())
+def publish(i):
+    payload={'thread':thread,'rpcId':i+4,'frames':turn_frames}
+    p=case/f'turn-{i}.tmp'
+    p.write_text(json.dumps(payload));p.rename(case/f'turn-{i}.reply')
+turn_frames=[]
+capturing=False""")
+lab = replace(lab, "frame=json.loads(line);messages.put(frame)", """frame=json.loads(line)
+        if capturing: turn_frames.append(frame)
+        messages.put(frame)""")
+lab = replace(lab, "    thread=request(4,", """    (case/'lab-ready').touch()
+    setup=packet('thread-request.json')
+    assert setup['developerInstructions']==rule and setup['approvalPolicy']=='never' and setup['sandbox']=='read-only' and setup['ephemeral'] is True and setup['model']=='gpt-6.1-sol'
+    thread=request(4,""")
+lab = replace(lab, "    for i in (1,2):", """    capturing=True
+    for i in (1,2):
+        selected=packet(f'turn-{i}.request')
+        current=json.loads(selected['input'][0]['text'])['current']
+        assert current['body']==('only the selected prompt' if i==1 else 'second selected prompt')
+        assert len(selected['input'])==1 and len(selected)==2
+        if i==1: original=selected['threadId']
+        assert selected['threadId']==original and original!=thread""")
+lab = replace(lab, "[{'type':'text','text':f'local synthetic turn {i}'}]", "selected['input']")
+lab = replace(lab, "    assert len(set(turns))", """        if i==1: publish(i);turn_frames=[]
+    assert len(set(turns))""")
+lab = replace(lab, "finally:\n    if child.poll()", "    publish(2)\nfinally:\n    if child.poll()")
+(WORK / "lab.py").write_text(lab)
+verify = replace(source("verify_frames.py"), "rule='OFFLINE_RULE_ONCE_78ce657a'", f"rule={rule!r}")
+verify = replace(verify, "b'local synthetic turn 2'", "b'second selected prompt'")
+verify = replace(verify, "{'messageId':'fixture'}",
+                 "{'messageId':json.loads(load(case/'turn-1.request')['input'][0]['text'])['current']['messageId']}")
+verify = verify.replace('local MCP receipt message_get', 'only the selected prompt').replace('local MCP receipt conversation_read', 'second selected prompt')
+verify += """
+warnings=0
+for n in (1,2):
+    frames=load(case/f'turn-{n}.reply')['frames']
+    warnings+=sum(f.get('method')=='warning' for f in frames)
+    assert sum(f.get('method')=='thread/tokenUsage/updated' for f in frames)==2
+    ack,=[f['result']['turn']['id'] for f in frames if 'id' in f]
+    done,=[f['params']['turn'] for f in frames if f.get('method')=='turn/completed']
+    assert done['status']=='completed' and done['id']==ack==status['turns'][n-1]
+    selected=load(case/f'turn-{n}.request')['input']
+    frame=[e['frame'] for e in wire if e['kind']=='request'][2*(n-1)]
+    users=[i for i in frame['input'] if i.get('role')=='user']
+    assert users[-1]['content']==[{'type':'input_text','text':selected[0]['text']}]
+    assert load(case/f'mcp-{n}.reply')['structuredContent']
+assert warnings==1
+sent=[e for e in wire if e['kind']=='feishu'][-2:]
+assert [json.loads(e['content'])['text'] for e in sent]==['local final 2','local final 4']
+assert sent[0]['target']==sent[1]['target'] and sent[0]['receipt']!=sent[1]['receipt']
+ledger=load(case/'owner-ledger.json')
+assert [e['receipt'] for e in sent]==[r['external_message_id'] for r in ledger['chain']]
+assert ledger['originalThread']!=ledger['labThread']==status['thread']
+assert [r['provider_turn'] for r in ledger['chain']]==status['turns']
+"""
+(WORK / "verify.py").write_text(verify)
+
+try:
+    assert spawn("package", ["node", "test/helpers/package-owner-wire-lab.mjs", str(WORK)]).wait(timeout=40) == 0
+    ws = spawn("socket", ["node", str(WORK / "socket.cjs"), str(CASE)], pipe=True)
+    assert select.select([ws.stdout], [], [], 5)[0], "socket startup"
+    port = int(ws.stdout.readline())
+    native = spawn("native", [sys.executable, str(WORK / "lab.py"), "lab", str(port)])
+    deadline = time.monotonic() + 20
+    while not (CASE / "lab-ready").exists():
+        assert native.poll() is None and time.monotonic() < deadline, "synthetic login"
+        time.sleep(.05)
+    env = {**HOST_ENV, "CINGCING_TEST_WIRE_LAB": str(CASE), "CINGCING_TEST_WIRE_PORT": str(port)}
+    host = spawn("owner", ["node", "--test", "--test-name-pattern", "packaged owner receives both",
+                          str(WORK / "owner-host.test.mjs")], env)
+    assert host.wait(timeout=40) == 0, "see owner.log"
+    assert native.wait(timeout=6) == 0, "see native.log"
+    assert spawn("frames", [sys.executable, str(WORK / "verify.py"), "lab"]).wait(timeout=6) == 0
+finally:
+    close()

@@ -10,7 +10,7 @@ import {
 import { createReadStream } from "node:fs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import {
   CodexStdio,
   protocolError,
@@ -39,6 +39,19 @@ const string = (v, max = 4096) =>
   Buffer.byteLength(v) <= max;
 const only = (o, keys) =>
   object(o) && Object.keys(o).every((k) => keys.includes(k));
+const tokenCounts170 = [
+  "totalTokens", "inputTokens", "cachedInputTokens", "cacheWriteInputTokens",
+  "outputTokens", "reasoningOutputTokens",
+];
+function validUsage170(usage) {
+  const count = (n) => Number.isSafeInteger(n) && n >= 0;
+  return (
+    only(usage, ["total", "last", "modelContextWindow"]) &&
+    (usage.modelContextWindow === null || count(usage.modelContextWindow)) &&
+    [usage.total, usage.last].every((part) =>
+      only(part, tokenCounts170) && tokenCounts170.every((key) => count(part[key])))
+  );
+}
 const completed170Fields = [
   "threadId",
   "turnId",
@@ -301,6 +314,7 @@ async function openCodexWireSession(options, selection, vision) {
     startupEvents = 0;
   let transport, closing, threadId, active, threadNotice, stopOwnedProbe;
   let admissions = 0;
+  let codeModeWarningSeen = false;
   // Images from a completed turn remain in the native thread's history.
   // A single vision turn prevents a later request from resending that history.
   const turnLimit = vision ? 1 : ephemeral170 ? 2 : 1024;
@@ -668,6 +682,22 @@ async function openCodexWireSession(options, selection, vision) {
     }
     if (!threadId || !object(params) || params.threadId !== threadId)
       throw protocolError("foreign_thread");
+    if (interactive?.restricted && method === "warning") {
+      // The pinned standalone emits this once when its optional sibling is absent.
+      const missingHost = join(dirname(executable), "codex-code-mode-host");
+      const expected = "Code Mode is unavailable because failed to spawn code-mode host " +
+        missingHost + ": host executable was not found. Code mode will fail closed; " +
+        "enable `features.code_mode_host` and install `codex-code-mode-host`.";
+      if (
+        !active ||
+        codeModeWarningSeen ||
+        !only(params, ["threadId", "message"]) ||
+        params.message !== expected
+      )
+        throw protocolError("unsupported_event");
+      codeModeWarningSeen = true;
+      return;
+    }
     if (method === "thread/status/changed") {
       if (
         !object(params.status) ||
@@ -681,7 +711,7 @@ async function openCodexWireSession(options, selection, vision) {
       return;
     }
     if (
-      !(vision && method === "thread/tokenUsage/updated") &&
+      !((interactive?.restricted || vision) && method === "thread/tokenUsage/updated") &&
       ![
         "turn/started",
         "turn/completed",
@@ -704,7 +734,8 @@ async function openCodexWireSession(options, selection, vision) {
     if (method === "thread/tokenUsage/updated") {
       if (
         !only(params, ["threadId", "turnId", "tokenUsage"]) ||
-        !object(params.tokenUsage)
+        !object(params.tokenUsage) ||
+        (interactive?.restricted && !validUsage170(params.tokenUsage))
       )
         throw protocolError("invalid_event");
       return;
