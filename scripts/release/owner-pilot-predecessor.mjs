@@ -26,8 +26,15 @@ export function assertAtomicPilotStopped(site, state) {
       .all(ownerPilotApprovalId);
     const routes = state.managedRuntimeRoutes?.activations ?? [];
     const release = site.recoveredR8 ? "r8" : site.atomicPredecessor?.release;
-    if (release === "r9" || release === "r10") {
-      const renewing = release === "r10";
+    if (["r9","r10","r11-selection"].includes(release)) {
+      const renewing = release !== "r9";
+      if (release === "r11-selection") {
+        need(!state.ownerIndependentLoginRenewal && state.ownerIndependentTrial?.operationId === site.independentR10Operation &&
+          !state.ownerIndependentReplyClaims?.length &&
+          !db.prepare("SELECT 1 FROM managed_enrollments WHERE approval=? LIMIT 1").get(independentLoginRenewal) &&
+          !db.prepare("SELECT 1 FROM conversations WHERE channel=? LIMIT 1").get("owner-pilot:"+independentLoginRenewal),
+          "R11 selection already admitted or unconfirmed");
+      }
       const next = renewing ? independentLoginRenewal : independentApproval;
       const operation = renewing ? site.independentR10Operation : site.independentR9Operation;
       const prior = inspectPredecessor(db,site.projectId,next);

@@ -98,6 +98,24 @@ const request = async (name, input = {}) => {
     })
   ).output;
 };
+// Plugin hosts can retain a fixed error code in the message even when the
+// outer code is plugin_request_failed. Never render upstream diagnostic text.
+function ownerPreparationError(error) {
+  const evidence = [error?.code,error?.requestCode,error?.message].filter(s=>typeof s==="string").join(" ");
+  if (/\b(pilot_feishu_unavailable|OWNER_ACCOUNT_FEISHU_CHANGED)\b/.test(evidence))
+    return "当前项目的飞书连接不可用。请等本项目重新连接后，再准备指令。";
+  if (/\bpilot_predecessor_unconfirmed\b/.test(evidence))
+    return "未能核实前序试验的结清回执，请负责人核对原账本。";
+  if (/\b(pilot_handoff_unconfirmed|pilot_site_identity_changed|pilot_site_roster_changed)\b/.test(evidence))
+    return "当前发布交接、进程身份或项目名单未通过核验，请联系负责人。";
+  if (/\b(pilot_approval_unconfirmed|OWNER_ACCOUNT_APPROVAL_CHANGED)\b/.test(evidence))
+    return "项目原授权未通过核验，请负责人核对原私聊决定。";
+  if (/\bOWNER_ACCOUNT_(?:PROJECT|SERVICE|SESSION|BINDING)_CHANGED\b/.test(evidence))
+    return "负责人会话或项目绑定已变化，请核对后重新准备。";
+  if (/\bOWNER_ACCOUNT_[A-Z_]+\b/.test(evidence))
+    return "无法核验本次订阅账户与远端工作区。请检查本机账户选择后重新准备。";
+  return "本次未能准备指令，请负责人查看运行状态后再试。";
+}
 function notice(text) {
   $("#notice").textContent = text;
   $("#notice").hidden = !text;
@@ -665,8 +683,8 @@ async function detail(id) {
         prefix.textContent = next.command;
         copy.hidden = !navigator.clipboard?.writeText;
         result.textContent = `前序投递 ${next.predecessorDispatchId} 已结清。请在 ${Math.ceil(next.expiresInMs/1000)} 秒内从原负责人私聊发送下方指令，换行写入新的第一轮正文。${renewal ? `请核对本次选择：${next.selection.email}（${next.selection.planType}），远端工作区 ${next.selection.workspaceName ?? "未提供名称"}（${next.selection.workspaceId}），服务 ${next.selection.backendOrigin}，范围码 ${next.selection.reference}。仅当这些信息正确时发送指令，授权此范围登录一次，沿用 gpt-6.1-sol、订阅计费和两次只读提交上限。` : independent ? "新试验至多登录一次、提交两次；第一轮收到送达回执后才开放第二轮。" : next.renewedLogin ? "此指令明确授权同账户同工作区再登录一次，沿用剩余两次模型提交。" : "此指令授权开立新试验；两次试验合计限一次登录、两次模型提交。"}`;
-      } catch {
-        result.textContent = renewal ? "无法核实本次订阅账户与远端工作区，或前序试验尚未结清。请核对后重新准备。" : independent ? "无法准备独立试验。请核对原卡批准、负责人绑定和 R9 结清回执。" : "无法准备后继试验。请核对前序结算、项目绑定和剩余额度。";
+      } catch (error) {
+        result.textContent = ownerPreparationError(error);
       }
     }));
     const stop = button("结束试运行", async () => {

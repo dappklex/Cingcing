@@ -58,6 +58,8 @@ function checkBinding(assertCurrent, stage) {
     if (value === undefined) return;
     if (types.isPromise(value)) void Promise.prototype.then.call(value, () => {}, () => {});
   } catch (error) {
+    if (error?.code === "pilot_feishu_unavailable")
+      throw ownerAccountBindingFailure("OWNER_ACCOUNT_FEISHU_CHANGED", stage);
     throw ownerAccountBindingFailure(error?.code, stage);
   }
   throw ownerAccountBindingFailure(undefined, stage);

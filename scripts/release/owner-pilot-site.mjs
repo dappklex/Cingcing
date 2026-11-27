@@ -312,11 +312,77 @@ export function connectedProjects(state) {
 }
 
 export function assertReleaseConnections(state, site, connectedBeforeStop = []) {
-  if (!site.recoveredR8 && !["r7","r8","r9","r10"].includes(site.atomicPredecessor?.release)) return assertPilotConnections(state, site.activeProjects);
+  if (!site.recoveredR8 && !["r7","r8","r9","r10","r11-selection"].includes(site.atomicPredecessor?.release)) return assertPilotConnections(state, site.activeProjects);
   need(Array.isArray(site.connectedAtPrepare) && site.activeProjects?.includes(site.projectId),
     "Missing R7 connection baseline");
   checkProjectRecovery(state, site.activeProjects,
     [site.projectId, ...site.connectedAtPrepare, ...connectedBeforeStop]);
+}
+
+// Daily operations use the recorded release generation and the target project's
+// current transport. Main separately proves the actual WS slot and REST lease.
+export function assertTargetConnections(state, site) {
+  const active = state.projects.filter(p => p.status === "active");
+  const roster = new Set(site.activeProjects);
+  if (!roster.has(site.projectId) || roster.size !== site.activeProjects.length ||
+      active.length !== roster.size || !active.every(p => roster.delete(p.id)) ||
+      state.worker?.lifecycle !== "running" || state.worker?.startup !== "complete")
+    throw Object.assign(Error("pilot_site_roster_changed"), {code:"pilot_site_roster_changed"});
+  if (!active.some(p => p.id === site.projectId && p.connectionStatus === "connected"))
+    throw Object.assign(Error("pilot_feishu_unavailable"), {code:"pilot_feishu_unavailable"});
+}
+
+export function candidateGeneration(site, pid, contextPid) {
+  const read = file => readFileSync(join(site.stage, file));
+  const writer = JSON.parse(read("candidate-writer.json"));
+  const attempt = JSON.parse(read("candidate-attempt.json"));
+  need(writer.stage === site.stage && writer.pid === pid && writer.contextPid === contextPid &&
+    writer.sqliteId === site.sqliteId && attempt.hostPid === site.hostPid && attempt.pid === pid &&
+    originalProcess(site.hostPid) === site.hostProcess &&
+    identity(site.stateDir,true) === site.stateDirId && identity(site.candidate,true) === site.candidateId &&
+    identity(join(site.stateDir,"conversations.sqlite")) === site.sqliteId &&
+    Number(readFileSync(join(site.stateDir,"worker.lock"),"utf8")) === pid,
+    "Candidate writer, host or ledger identity changed");
+  const main = originalProcess(pid), context = originalProcess(contextPid);
+  need(Number(main.split(/\s+/)[0]) === site.hostPid && main.endsWith(" " + loader) &&
+    Number(context.split(/\s+/)[0]) === pid && context.endsWith(" " + join(site.candidate,"context-worker.mjs")),
+    "Candidate process identity changed");
+  for (const file of ["conversations.sqlite","conversations.sqlite.owner.sqlite"]) {
+    const holders = writableHolders(join(site.stateDir,file));
+    need(holders.length===1 && holders[0]===contextPid, "Unexpected candidate SQLite writer");
+  }
+  return {stage:site.stage, runtimeId:site.runtimeId, hostPid:site.hostPid, pid, contextPid,
+    sqliteId:site.sqliteId, candidateId:site.candidateId, stateDirId:site.stateDirId, main, context,
+    writerHash:sha(read("candidate-writer.json")), attemptHash:sha(read("candidate-attempt.json")),
+    sealHash:sha(readFileSync(join(site.backup,"handoff.json")))};
+}
+
+export function assertRecordedCandidate(site, pid, state) {
+  if (absent(join(site.stage,"candidate-complete.json")))
+    throw Object.assign(Error("pilot_handoff_unconfirmed"),{code:"pilot_handoff_unconfirmed"});
+  try {
+    const receipt = JSON.parse(readFileSync(join(site.stage,"candidate-complete.json")));
+    const generation = candidateGeneration(site,pid,receipt.generation.contextPid);
+    const seal = JSON.parse(readFileSync(join(site.backup,"handoff.json")));
+    const protectedIds = site.connectedAtPrepare ? [site.projectId,...site.connectedAtPrepare,...(seal.connectedBeforeStop ?? [])] : site.activeProjects;
+    need(JSON.stringify(generation) === JSON.stringify(receipt.generation) &&
+      Array.isArray(receipt.connected) && receipt.connected.every(id => site.activeProjects.includes(id)) &&
+      protectedIds.every(id => receipt.connected.includes(id)) &&
+      receipt.roster.length === site.activeProjects.length && site.activeProjects.every(id => receipt.roster.includes(id)),
+      "Recorded handoff changed");
+    const anchor = state.ownerPilotLedger;
+    if (site.independentR10Operation) {
+      const target = state.projects.find(p=>p.id===site.projectId);
+      need(anchor?.ledgerFileId===sha(site.sqliteId) && anchor.projectId===site.projectId &&
+        target?.appId===anchor.appId && target?.ownerId===anchor.ownerId &&
+        target.bindingRevision===anchor.bindingRevision &&
+        sha(JSON.stringify([anchor.projectId,anchor.appId,anchor.ownerId,anchor.chatId,anchor.bindingRevision]))===site.scopeDigest,
+        "Original project scope changed");
+    }
+  } catch {
+    throw Object.assign(Error("pilot_site_identity_changed"),{code:"pilot_site_identity_changed"});
+  }
+  assertTargetConnections(state,site);
 }
 
 export function assertPilotConnections(state, projectIds) {

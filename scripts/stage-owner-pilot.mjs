@@ -40,6 +40,7 @@ import {
   exited,
   assertHost,
   assertReleaseConnections,
+  assertTargetConnections, candidateGeneration,
   connectedProjects,
   assertAtomicPortOwner,
   assertAtomicHandoff,
@@ -76,11 +77,13 @@ need(
       "prepare-after-r8-recovery",
       "prepare-after-r9",
       "prepare-after-r10",
+      "prepare-after-r11-selection",
       "seal",
       "verify",
       "verify-packages",
       "verify-rollback-state",
       "record-candidate",
+      "observe-before-rollback",
       "seal-rollback",
       "reconcile",
     ].includes(action),
@@ -96,8 +99,8 @@ const jsonFile = (path, value) =>
   });
 // A peer may recover between prepare and verify, then disconnect while the
 // old writer drains. Retain each successful pre-stop observation in the stage.
-function verifiedConnections(site) {
-  const file = join(site.stage, "prestop-connections.jsonl");
+function verifiedConnections(site, fileName = "prestop-connections.jsonl") {
+  const file = join(site.stage, fileName);
   if (absent(file)) return [];
   const ids = new Set();
   for (const line of readFileSync(file, "utf8").trimEnd().split("\n")) {
@@ -231,6 +234,7 @@ const r4ArtifactsHash = "4b4272fb58790454d8b46f4cf92958b5b04ff0051b216c1df8c2e41
 const r5ArtifactsHash = "d561b0d743a4ae931864659842acf704164777170533d09e80f3a2749c900573";
 const atomicInventories = new Map([
   ["r5", r5ArtifactsHash],
+  ["r11-selection","910a33cde3b47ef43e1d8b354069aa29c709102d6960b0b9aedc9b035dfa1617"],
   ["r10", "2870244233e8febeecc1eb9a85ad59d7386e2ad0244cb1686b00a9179527da03"],
   ["r9", "f6ad4ed6a662c47349f41298fbd7f8a50fe927126e192947b3f570eae6fca932"],
   ["r8", "5c590773feb9510d62a968c6e6602209771f0c4b2e806c6f0cc143d20074ed65"],
@@ -282,6 +286,12 @@ function verifyStartingJournal(dir, schema) {
     need(absent(file), "Unexpected pre-journal state");
   }
 }
+function assertLiveTarget(snapshot, site) {
+  assertTargetConnections(snapshot, site);
+  const target = snapshot.projects.find(p => p.id === site.projectId);
+  need(target.componentHealth?.transport?.capability === "available" &&
+    target.componentHealth.transport.state === "connected", "Original target transport is not ready");
+}
 function assertLiveAtomic(site) {
   const prior = site.atomicPredecessor;
   const original = JSON.parse(readFileSync(join(prior.stage, "site.json")));
@@ -301,9 +311,15 @@ function assertLiveAtomic(site) {
   const snap = hostQuery(site, ["plugin", "dev", "request", site.oldRoot, "snapshot"]).result;
   need(snap.ownerPilotStartAvailable === true && snap.worker?.startup === "complete",
     "Atomic predecessor panel is not current");
+  if (prior.release === "r11-selection") {
+    assert.deepEqual([...original.activeProjects].sort(), [...site.activeProjects].sort(), "Predecessor roster changed");
+    need(original.independentR10Operation === site.independentR10Operation &&
+      snap.ownerIndependentRenewalProjectId === site.projectId, "R11 selection is not unopened");
+    assertLiveTarget(snap,site);
+  }
 
 }
-if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "prepare-after-r8", "prepare-after-r8-recovery", "prepare-after-r9", "prepare-after-r10"].includes(action)) {
+if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "prepare-after-r8", "prepare-after-r8-recovery", "prepare-after-r9", "prepare-after-r10","prepare-after-r11-selection"].includes(action)) {
   need((!flags.length || (flags.length === 2 && flags[0] === "--managed-group-proposal" &&
     resolve(flags[1]) === flags[1])) && absent(stage), "Choose a new release directory");
   execFileSync("git", ["diff", "--quiet", "HEAD"], { cwd: root });
@@ -379,16 +395,16 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
     state.contextService?.projectIds?.includes(original.projectId),
     "Pilot project is not enrolled in the original Context",
   );
-  if (atomicRelease === "r10")
+  if (["r10","r11-selection"].includes(atomicRelease))
     need(state.ownerIndependentTrial?.operationId &&
       ownerOperations(state).at(-1) === state.ownerIndependentTrial && !state.ownerIndependentReplyClaims?.length,
       "Expected the original R10 independent operation with no reply claims");
   const site = {
     initialSchema,
-    ...(atomicRelease === "r10" && {independentR10Operation: state.ownerIndependentTrial?.operationId}),
+    ...(["r10","r11-selection"].includes(atomicRelease) && {independentR10Operation: state.ownerIndependentTrial?.operationId}),
     ...(atomicRelease === "r9" && {independentR9Operation: ownerOperations(state).at(-1)?.operationId}),
     ...(recovered && {recoveredR8:{operationId:recovered.operationId,port:recovered.baseline.port}}),
-    ...((recovered || ["r7","r8","r9","r10"].includes(atomicRelease)) && {connectedAtPrepare:recovered ? recovered.restart.activeProjects : connectedProjects(state)}),
+    ...((recovered || ["r7","r8","r9","r10","r11-selection"].includes(atomicRelease)) && {connectedAtPrepare:recovered ? recovered.restart.activeProjects : connectedProjects(state)}),
     activeProjects: state.projects.filter(p => p.status === "active").map(p => p.id),
     restrictedExecutable: launch.executableIdentity,
     stage,
@@ -417,7 +433,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
   assertHost(site);
   const host = hostQuery(site, ["status"]);
   need(
-    host.app.pid === hostPid && host.runtime.appVersion === (recovered || ["r9","r10"].includes(atomicRelease) ? "1.4.278" : "1.4.267"),
+    host.app.pid === hostPid && host.runtime.appVersion === (recovered || ["r9","r10","r11-selection"].includes(atomicRelease) ? "1.4.278" : "1.4.267"),
     "Unexpected running publish host",
   );
   site.runtimeId = host.runtime.runtimeId;
@@ -431,6 +447,10 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
     });
     site.atomicPredecessor = { ...atomic, stage: dirname(oldRoot), ports };
     assertLiveAtomic(site);
+    if (atomicRelease === "r11-selection") {
+      assertTargetConnections(state,site);
+      assertAtomicPilotStopped(site,state);
+    }
   }
   const current = hostQuery(site, ["plugin", "list"]).plugins.filter(
     (p) => p.pluginKey === "local.cingcing",
@@ -442,7 +462,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
       !current[0].needsReconsent,
     "Original plugin is not current",
   );
-  for (const revision of [base, "71cc46a", "1339f80", ...(["r9","r10"].includes(atomicRelease) ? ["f228e94ed05c97b656441e2680b315319b0d86b2"] : []), ...(atomicRelease === "r10" ? ["c30283aab219159de65826f9497f18a8221a1b02"] : [])])
+  for (const revision of [base, "71cc46a", "1339f80", ...(["r9","r10","r11-selection"].includes(atomicRelease) ? ["f228e94ed05c97b656441e2680b315319b0d86b2"] : []), ...(["r10","r11-selection"].includes(atomicRelease) ? ["c30283aab219159de65826f9497f18a8221a1b02"] : []), ...(atomicRelease === "r11-selection" ? ["52db3e0f30e3181ca8c81ce3c46805beadad6cdf"] : [])])
     execFileSync("git", ["merge-base", "--is-ancestor", revision, "HEAD"], {
       cwd: root,
     });
@@ -594,7 +614,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
     verifyRestrictedArtifact();
     if (spec.recoveredR8) checkRecoveredWriter(spec,state,readRecoveredR8(dirname(stage)));
     if (spec.atomicPredecessor || spec.recoveredR8) assertAtomicPilotStopped(spec, state);
-    if (spec.recoveredR8 || ["r7","r8","r9","r10"].includes(spec.atomicPredecessor?.release)) {
+    if (spec.recoveredR8 || ["r7","r8","r9","r10","r11-selection"].includes(spec.atomicPredecessor?.release)) {
       const verified = verifiedConnections(spec);
       assertReleaseConnections(state, spec, verified);
       const online = connectedProjects(state);
@@ -662,7 +682,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
         runtimeId: spec.runtimeId,
         oldWorker: spec.oldWorker,
         oldContext: spec.oldContext,
-        ...((spec.recoveredR8 || ["r7","r8","r9","r10"].includes(spec.atomicPredecessor?.release)) && {
+        ...((spec.recoveredR8 || ["r7","r8","r9","r10","r11-selection"].includes(spec.atomicPredecessor?.release)) && {
           connectedBeforeStop:[...new Set([...verifiedConnections(spec), ...connectedProjects(state)])],
         }),
         stableAdministratorInputs: true,
@@ -681,7 +701,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
   console.log("Stopped-state handoff verified; original data remains in place");
 }
 
-if (action === "record-candidate") {
+if (action === "record-candidate" || action === "observe-before-rollback") {
   need(!flags.length, "Unexpected flags");
   const spec = JSON.parse(readFileSync(specFile));
   verifyManifests(spec);
@@ -736,7 +756,10 @@ if (action === "record-candidate") {
   };
   need(receipt.sqliteId === spec.sqliteId, "Replaced ledger");
   const name = join(stage, "candidate-writer.json");
-  if (absent(name)) jsonFile(name, receipt);
+  if (absent(name)) {
+    need(action === "record-candidate", "Record the original candidate writer first");
+    jsonFile(name, receipt);
+  }
   else {
     const saved = JSON.parse(readFileSync(name));
     need(
@@ -744,16 +767,31 @@ if (action === "record-candidate") {
       "Writer generation changed",
     );
   }
-  console.log(JSON.stringify(receipt));
   need(
     receipt.startup === "complete",
     "Writer recorded. Wait for complete recovery before starting a trial",
   );
-  if (spec.recoveredR8 || ["r7","r8","r9","r10"].includes(spec.atomicPredecessor?.release)) {
-    const current = JSON.parse(readFileSync(join(spec.stateDir,"state.json")));
-    const seal = JSON.parse(readFileSync(join(spec.backup,"handoff.json")));
+  const current = JSON.parse(readFileSync(join(spec.stateDir,"state.json")));
+  const seal = JSON.parse(readFileSync(join(spec.backup,"handoff.json")));
+  if (spec.connectedAtPrepare)
     need(Array.isArray(seal.connectedBeforeStop), "Missing sealed connection observation");
-    assertReleaseConnections(current, spec, seal.connectedBeforeStop);
+  if (spec.atomicPredecessor?.release === "r11-selection") assertLiveTarget(snapshot,spec);
+  if (action === "observe-before-rollback") {
+    assertTargetConnections(current,spec);
+    candidateGeneration(spec,p,receipt.contextPid);
+    need(spec.atomicPredecessor?.release === "r11-selection", "Unsupported maintenance predecessor");
+    appendFileSync(join(stage,"rollback-connections.jsonl"), JSON.stringify(connectedProjects(current))+"\n",{mode:0o600});
+    console.log("Current candidate connections recorded before rollback");
+  } else {
+    if (spec.atomicPredecessor?.release === "r11-selection") assertReleaseConnections(snapshot,spec,seal.connectedBeforeStop);
+    assertReleaseConnections(current,spec,seal.connectedBeforeStop);
+    const generation = candidateGeneration(spec,p,receipt.contextPid);
+    const completeFile = join(stage,"candidate-complete.json");
+    if (absent(completeFile))
+      jsonFile(completeFile,{generation,roster:spec.activeProjects,connected:connectedProjects(current),recordedAt:Date.now()});
+    else
+      assert.deepEqual(JSON.parse(readFileSync(completeFile)).generation,generation,"Completed writer identity changed");
+    console.log(JSON.stringify(receipt));
   }
 }
 if (action === "seal-rollback") {
@@ -1009,6 +1047,6 @@ if (action === "reconcile") {
         .length,
     }),
   );
-  if (spec.recoveredR8 || ["r7","r8","r9","r10"].includes(spec.atomicPredecessor?.release))
-    assertReleaseConnections(current, spec, [...verifiedConnections(spec), ...connectedProjects(before), ...connectedProjects(post)]);
+  if (spec.recoveredR8 || ["r7","r8","r9","r10","r11-selection"].includes(spec.atomicPredecessor?.release))
+    assertReleaseConnections(current, spec, [...verifiedConnections(spec), ...verifiedConnections(spec,"rollback-connections.jsonl"), ...connectedProjects(before), ...connectedProjects(post)]);
 }

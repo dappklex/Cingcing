@@ -2771,6 +2771,7 @@ export function createAtomicPlugin(host, config, options = {}) {
     }
   }
   const assertSiteCurrent = config.assertOwnerPilotSiteCurrent;
+  const preparationError = code => Object.assign(new Error(code), {code});
   let observingOwner, successorChallenge, selectionChanged;
   function currentOwnerAnchor(project) {
     const anchor = apply(mainSessionProof, actualRuntime, [project]);
@@ -2802,20 +2803,27 @@ export function createAtomicPlugin(host, config, options = {}) {
     const renewal = independent && initial.operations?.at(-1)?.approvalId === independentApproval;
     const nextIndependent = renewal ? independentLoginRenewal : independentApproval;
     const predecessorAction = independent ? "inspectIndependentPredecessor" : "inspectOwnerSuccessorPredecessor";
+    const readPredecessor = async args => {
+      try { return await facade.control(predecessorAction,args); }
+      catch { throw preparationError("pilot_predecessor_unconfirmed"); }
+    };
     if (independent) {
       const ledgerFileId = claimContextAuthorityService(service.raw).ledgerFileId;
-      if (initial.status !== "matched" || !initial.independentCard || initial.anchor?.ledgerFileId !== ledgerFileId ||
+      if (initial.status !== "matched" || !initial.independentCard) throw preparationError("pilot_approval_unconfirmed");
+      if (initial.anchor?.ledgerFileId !== ledgerFileId) throw preparationError("pilot_site_identity_changed");
+      if (
           initial.operations.length !== (renewal ? 4 : 3) || initial.operations.at(-1).operationId !== config.recoveredOwnerOperationId ||
           (renewal && (initial.independentCard.messageId !== initial.operations.at(-1).decisionMessageId ||
             initial.independentCard.eventId !== initial.operations.at(-1).decisionEventId)))
-        throw managedCompositionError();
-      const predecessor = await facade.control(predecessorAction,{projectId,ledgerFileId});
+        throw preparationError("pilot_predecessor_unconfirmed");
+      const predecessor = await readPredecessor({projectId,ledgerFileId});
       await storeFacade.transact(state=>{
         assertSiteCurrent();
         if (managedAssembly || observingOwner || !current().independentCard ||
             state.ownerPilotLedger?.ledgerFileId !== ledgerFileId) throw managedCompositionError();
-        if (predecessor.nextApproval !== nextIndependent) throw managedCompositionError();
-        reconcileIndependentHistory(state,config.recoveredOwnerOperationId,predecessor.history,nextIndependent);
+        if (predecessor.nextApproval !== nextIndependent) throw preparationError("pilot_predecessor_unconfirmed");
+        try { reconcileIndependentHistory(state,config.recoveredOwnerOperationId,predecessor.history,nextIndependent); }
+        catch { throw preparationError("pilot_predecessor_unconfirmed"); }
       });
     }
     if (!independent && initial.status === "matched" && retiredR8Route(rawStore.snapshot(),config.recoveredOwnerOperationId)) {
@@ -2851,8 +2859,10 @@ export function createAtomicPlugin(host, config, options = {}) {
     const ledgerFileId = claimContextAuthorityService(service.raw).ledgerFileId;
     if (ledgerFileId !== prior.anchor.ledgerFileId)
       throw managedCompositionError();
-    const assertPath = capturePilotFeishuPath(prior),
-      proof = authorityTracker.capture(projectId);
+    let assertPath;
+    try { assertPath = capturePilotFeishuPath(prior); }
+    catch { throw preparationError("pilot_feishu_unavailable"); }
+    const proof = authorityTracker.capture(projectId);
     const group = connectionGroups.get(actualRuntime.connections.get(projectId));
     const check = () => {
       assertManagedCurrent(service);
@@ -2861,7 +2871,7 @@ export function createAtomicPlugin(host, config, options = {}) {
         proof,
         projectId,
       });
-      assertPath();
+      try { assertPath(); } catch { throw preparationError("pilot_feishu_unavailable"); }
       const now = current();
       const route = now.routes?.find(route=>route.activationId===r.activationId);
       if (
@@ -2877,7 +2887,7 @@ export function createAtomicPlugin(host, config, options = {}) {
         throw managedCompositionError();
     };
     check();
-    const old = await facade.control(predecessorAction, {
+    const old = await readPredecessor({
       ledgerFileId,
       projectId,
     });
@@ -2898,7 +2908,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       old.chatId !== prior.chatId ||
       old.bindingRevision !== prior.bindingRevision
     )
-      throw managedCompositionError();
+      throw preparationError("pilot_predecessor_unconfirmed");
     if (successorChallenge?.pending) throw managedCompositionError();
     let selected;
     if (renewal) {
@@ -2911,9 +2921,11 @@ export function createAtomicPlugin(host, config, options = {}) {
           throw managedCompositionError();
       };
       try {
+        assertSiteCurrent?.();
         selected = (await observeOwnerCodexSelection({assertBindingCurrent,threadId:anchor.providerId,
           workspacePath:anchor.workspacePath})).consume();
         assertBindingCurrent();
+        assertSiteCurrent?.();
       } catch (error) {
         if (previous === successorChallenge && !previous?.pending) successorChallenge = undefined;
         throw error;
@@ -3145,9 +3157,11 @@ export function createAtomicPlugin(host, config, options = {}) {
       assertBindingCurrent();
       const renewal = successor?.approvalId === independentLoginRenewal;
       const observe = renewal ? observeOwnerCodexSelection : observeOwnerCodexAccount;
+      assertSiteCurrent?.();
       const witness = await observe({ assertBindingCurrent, threadId: anchor.providerId, workspacePath: anchor.workspacePath });
       assertBindingCurrent("after");
       if (renewal) {
+        assertSiteCurrent?.();
         const confirmed = witness.consume();
         const scope = renewalScopeFromOperation(successor.operationId);
         if (!selected || !isDeepStrictEqual(confirmed,selected) ||
@@ -3193,8 +3207,10 @@ export function createAtomicPlugin(host, config, options = {}) {
         },
       }, anchor.providerId, renewal ? async () => {
         try {
+          assertSiteCurrent?.();
           const now = (await observeOwnerCodexSelection({assertBindingCurrent,
             threadId:anchor.providerId,workspacePath:anchor.workspacePath})).consume();
+          assertSiteCurrent?.();
           if (!isDeepStrictEqual(now, selected)) throw managedCompositionError();
         } catch (error) {
           selectionChanged = {projectId, operationId:successor.operationId};

@@ -1,7 +1,6 @@
 // Production-only build target. Its paths and predecessor observations are
 // compiled into the reviewed package. The ordinary default build is unchanged.
 import { lstatSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -15,7 +14,7 @@ import {
   writerExclusion,
   assertHost,
   assertAtomicHandoff,
-  assertReleaseConnections,
+  assertRecordedCandidate,
   assertPredecessorsExited,
   assertRetired,
   identity,
@@ -90,7 +89,7 @@ export default async function activate(host) {
         "Stopped-state originals do not match the release backup",
       );
     }
-    if (site.recoveredR8 || ["r7","r8","r9","r10"].includes(site.atomicPredecessor?.release))
+    if (site.recoveredR8 || ["r7","r8","r9","r10","r11-selection"].includes(site.atomicPredecessor?.release))
       need(Array.isArray(seal.connectedBeforeStop), "Missing sealed connection observation");
     const resolver = createOwnerDomainResolver({
       verifyPlatformEvidence: (e) => {
@@ -130,27 +129,14 @@ export default async function activate(host) {
     // The operator's read-only record-candidate step binds the actual
     // writer pair before the panel may initiate any account or model action.
     function assertOwnerPilotSiteCurrent() {
-      const w = JSON.parse(
-        readFileSync(join(site.stage, "candidate-writer.json")),
-      );
-      need(
-        w.stage === site.stage &&
-          w.pid === process.pid &&
-          w.sqliteId === site.sqliteId,
-        "Record the current candidate writer first",
-      );
-      const ctx = execFileSync(
-        "/bin/ps",
-        ["-ww", "-p", String(w.contextPid), "-o", "ppid=,command="],
-        { encoding: "utf8" },
-      ).trim();
-      need(
-        Number(ctx.split(/\s+/)[0]) === process.pid &&
-          ctx.endsWith(" " + join(site.candidate, "context-worker.mjs")),
-        "Recorded Context worker changed",
-      );
-      if (site.activeProjects) {
-        assertReleaseConnections(JSON.parse(readFileSync(join(site.stateDir, "state.json"))), site, seal.connectedBeforeStop);
+      try {
+        current();
+        const state = JSON.parse(readFileSync(join(site.stateDir,"state.json")));
+        assertRecordedCandidate(site, process.pid, state);
+      } catch (error) {
+        if (["pilot_handoff_unconfirmed","pilot_site_identity_changed","pilot_site_roster_changed","pilot_feishu_unavailable"].includes(error.code))
+          throw error;
+        throw Object.assign(Error("pilot_site_identity_changed"), {code:"pilot_site_identity_changed"});
       }
     }
     const publishedHost = Object.freeze({

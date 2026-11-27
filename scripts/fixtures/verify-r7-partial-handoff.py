@@ -25,9 +25,9 @@ if len(sys.argv) not in (2, 3) or sys.argv[2:] not in (
         "Usage: python3 scripts/fixtures/verify-r7-partial-handoff.py /path/to/owner-pilot-v5-{r7,r8,r9,r10} [--unstarted|--review-pair]"
     )
 real = Path(sys.argv[1]).resolve(strict=True)
-if real.name not in {"owner-pilot-v5-r7", "owner-pilot-v5-r8", "owner-pilot-v5-r9", "owner-pilot-v5-r10"}:
+if real.name not in {"owner-pilot-v5-r7", "owner-pilot-v5-r8", "owner-pilot-v5-r9", "owner-pilot-v5-r10", "owner-pilot-v5-r11-selection"}:
     raise ValueError("Expected original R7, R8, R9 or R10 package")
-release = real.name.rsplit("-", 1)[1]
+release = real.name.removeprefix("owner-pilot-v5-")
 
 
 def stop(signum, frame):
@@ -84,7 +84,7 @@ with tempfile.TemporaryDirectory(prefix="r7-partial-") as temporary:
     archive = real / "postpilot-backup"
     sealed = release == "r8" or (release == "r9" and archive.is_dir())
     original = archive if sealed else Path(old["stateDir"])
-    if release == "r10":
+    if release in {"r10","r11-selection"}:
         # Never open the production ledger or credential journal for this rehearsal.
         original = root / "synthetic-r10"
         original.mkdir(mode=0o700)
@@ -124,7 +124,7 @@ with tempfile.TemporaryDirectory(prefix="r7-partial-") as temporary:
     sqlite3.connect(str(sql) + ".owner.sqlite").close()
     state = load(data / "state.json")
     state["ownerPilotLedger"]["ledgerFileId"] = sha(sqlid.encode())
-    if release == "r10":
+    if release in {"r10","r11-selection"}:
         old["projectId"] = state["ownerIndependentTrial"]["projectId"]
         p = next(p for p in state["projects"] if p["id"]==old["projectId"])
         assert len(state["projects"])==1
@@ -141,10 +141,15 @@ with tempfile.TemporaryDirectory(prefix="r7-partial-") as temporary:
     active = [a for a in state["projects"] if a["status"] == "active"]
     others = [a for a in active if a["id"] != target]
     assert len(active) == 9
+    if release == "r11-selection":
+        old["activeProjects"] = [p["id"] for p in active]
+        old["independentR10Operation"] = state["ownerIndependentTrial"]["operationId"]
+    other_count = 3 if release == "r11-selection" else 2
+    recovering_peer = others[other_count]
     # Use the actual project records, model the reported three online deterministically.
     for a in active:
         a["connectionStatus"] = (
-            "connected" if a["id"] == target or a in others[:2] else "reconnecting"
+            "connected" if a["id"] == target or a in others[:other_count] else "reconnecting"
         )
 
     def write_state():
@@ -205,10 +210,15 @@ with tempfile.TemporaryDirectory(prefix="r7-partial-") as temporary:
         )
 
     record_writer(previous_stage)
+    if release == "r11-selection":
+        old_writer = load(previous_stage/"candidate-writer.json")
+        save(previous_stage/"candidate-writer.json", {**old_writer,"startup":"recovering",
+            "connections":{"active":9,"connected":0,"unavailable":9,"status":"degraded"}})
     mock = root / "host.mjs"
     mock.write_text(
         r"""
 import cp from "node:child_process";
+import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 const original = cp.execFileSync,
   environment = process.env,
@@ -222,9 +232,12 @@ cp.execFileSync = (exe, args, ...rest) => {
   if (exe === "git" && args[0] === "worktree")
     return "worktree " + environment.MOCK_REPO + "\n";
   if (exe === "/Applications/Orca.app/Contents/Resources/bin/orca") {
+    const core=JSON.parse(fs.readFileSync(environment.MOCK_CORE,"utf8"));
     const snapshot = {
-      ownerPilotStartAvailable: true,
-      worker: { startup: "complete" },
+      ownerPilotStartAvailable:true, ownerIndependentRenewalProjectId:core.ownerPilotLedger.projectId,
+      worker:{startup:"complete",lifecycle:"running"},
+      projects:core.projects.map(p=>({id:p.id,status:p.status,connectionStatus:p.connectionStatus,
+         componentHealth:{transport:{state:p.connectionStatus,capability:"available"}}})),
     };
     const result =
       args[0] === "status"
@@ -270,9 +283,10 @@ syncBuiltinESMExports();
             os.environ,
             HOME=str(home),
             MOCK_REPO=str(repo),
+            MOCK_CORE=str(data/"state.json"),
             MOCK_PID=str(host),
             MOCK_PACKAGE=str(current_package),
-            MOCK_VERSION="1.4.278" if release in {"r8","r9","r10"} else "1.4.267",
+            MOCK_VERSION="1.4.278" if release in {"r8","r9","r10","r11-selection"} else "1.4.267",
             MOCK_RUNTIME=old["runtimeId"],
             MOCK_PHASE=phase,
         )
@@ -487,10 +501,10 @@ import {{registerHooks}} from 'node:module';
     else:
         run("prepare-after-" + release, next_stage)
     site = load_site(next_stage)
-    assert len(site["connectedAtPrepare"]) == (9 if release == "r8" else 3)
+    assert len(site["connectedAtPrepare"]) == (9 if release == "r8" else other_count+1)
     run("verify-packages", next_stage)
     # Set up the pre-closure predecessor lifecycle in the copy even if the owner has since ended it.
-    route = state["managedRuntimeRoutes"]["activations"][{"r7":1, "r8":2, "r9":3, "r10":4}[release]]
+    route = state["managedRuntimeRoutes"]["activations"][{"r7":1, "r8":2, "r9":3, "r10":4, "r11-selection":4}[release]]
     route.update(state="enabled", code="enabled")
     with sqlite3.connect(sql) as c:
         c.execute(
@@ -513,13 +527,13 @@ import {{registerHooks}} from 'node:module';
     write_state()
     run("verify", next_stage)
     others[0]["connectionStatus"] = "reconnecting"
-    others[2]["connectionStatus"] = "connected"
+    recovering_peer["connectionStatus"] = "connected"
     write_state()
     run("verify", next_stage, why="have not all recovered")
     others[0]["connectionStatus"] = "connected"
     write_state()
     run("verify", next_stage)
-    others[2]["connectionStatus"] = "reconnecting"
+    recovering_peer["connectionStatus"] = "reconnecting"
     state["worker"]["lifecycle"] = "stopped"
     write_state()  # late drain must not erase verified peer
     phase = "stopped"
@@ -556,12 +570,22 @@ import {{registerHooks}} from 'node:module';
         (data / "worker.lock").write_text(str(worker_pid))
         save(next_stage / "candidate-attempt.json", dict(pid=worker_pid, hostPid=host))
         run("record-candidate", next_stage, why="have not all recovered")
-        others[2]["connectionStatus"] = "connected"
+        recovering_peer["connectionStatus"] = "connected"
         write_state()
+        assert not (next_stage/"candidate-complete.json").exists()
         run("record-candidate", next_stage)
-        others[2]["connectionStatus"] = "reconnecting"
+        complete=load(next_stage/"candidate-complete.json")
+        assert set(complete["connected"]) == {p["id"] for p in active if p["connectionStatus"]=="connected"}
+        recovering_peer["connectionStatus"] = "reconnecting"
         write_state()
         run("record-candidate", next_stage, why="have not all recovered")
+        assert load(next_stage/"candidate-complete.json") == complete
+        if release == "r11-selection":
+            others[-1]["connectionStatus"]="connected"
+            write_state()
+            run("observe-before-rollback",next_stage)
+            others[-1]["connectionStatus"]="reconnecting"
+            write_state()
         phase = "stopped"
         (data / "worker.lock").unlink()
     retire(next_stage)
@@ -569,8 +593,12 @@ import {{registerHooks}} from 'node:module';
     state["worker"]["lifecycle"] = "running"
     write_state()
     run("reconcile", next_stage, why="have not all recovered")
-    others[2]["connectionStatus"] = "connected"
+    recovering_peer["connectionStatus"] = "connected"
     write_state()
+    if release == "r11-selection" and "--unstarted" not in sys.argv:
+        run("reconcile",next_stage,why="have not all recovered")
+        others[-1]["connectionStatus"]="connected"
+        write_state()
     recovered = json.loads(run("reconcile", next_stage))
     assert recovered["sameFile"] and recovered["sourceIdsPreserved"]
     assert ident(sql) == sqlid and not (data / "worker.lock").exists()
