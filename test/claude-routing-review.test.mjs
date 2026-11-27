@@ -5,11 +5,14 @@
 // live gateway or Feishu.
 //
 // A/B contract for the implementer's revision:
-// - "REVIEW-FACT" tests pin down what the reviewed commits actually do. On
-//   855a67a they PASS, which means the defect is reproduced. Each one names
-//   the production expectation that the revision must satisfy; once it does,
-//   the matching FACT assertions are expected to fail and should be replaced
-//   by the "desired" test.
+// - "REVIEW-FACT" tests pin down what the reviewed commits actually do. The
+//   defect ones (S1, S1b, S2, S3, S4, bad selection, B1) PASS on 855a67a,
+//   which means the defect is reproduced; each names the production
+//   expectation that the revision must satisfy, and once it does, the
+//   matching FACT assertions are expected to fail and should be replaced by
+//   the "desired" test. The verified ones (owner/chat binding, cross-project,
+//   lost receipt, S5, S6) record correct or benign behavior and must keep
+//   passing.
 // - "REVIEW ... desired" tests (todo) state that expectation: they fail on
 //   855a67a without failing the run, and must pass once the todo flag is
 //   removed. S4: after re-enabling, new sources are served or handed to the
@@ -19,6 +22,12 @@
 //   served. Bad selection: only the affected project's private chat falls
 //   back; other projects keep serving. B1: the atomic composition composes a
 //   reviewed selection.
+// - S5: an SDK-internal reconnect during a turn (same connection object and
+//   generation, the only disconnect the route can see in its non-atomic home)
+//   keeps the claim and the reply. S6: pausing with a turn in flight settles
+//   the stop with a confirmed exit receipt; while paused nothing is claimed;
+//   re-enabling without a reload leaves the route retired and the ordinary
+//   path serves, with a reload S4 applies.
 // - Run: node --test test/claude-routing-review.test.mjs (source) and
 //   CINGCING_CLAUDE_TEST_ENTRY=dist/cingcing/main.mjs node --test ... (package).
 import test from "node:test";
@@ -173,7 +182,7 @@ async function settleDelayedOpen(dir) {
   await new Promise((resolve) => setTimeout(resolve, 1000));
 }
 
-const sdkStandIn = (outbound, handlers, { loseSendReceipt = false } = {}) => ({
+const sdkStandIn = (outbound, handlers, { loseSendReceipt = false, sockets = new Map() } = {}) => ({
   AppType: { SelfBuild: 0 },
   Client: class {
     constructor({ appId }) {
@@ -204,6 +213,7 @@ const sdkStandIn = (outbound, handlers, { loseSendReceipt = false } = {}) => ({
     }
     async start({ eventDispatcher }) {
       handlers.set(this.options.appId, eventDispatcher.handlers);
+      sockets.set(this.options.appId, [...(sockets.get(this.options.appId) ?? []), this]);
       this.options.onReady();
     }
     close() {}
@@ -229,9 +239,10 @@ async function harness(t, options = {}) {
   const outbound = [],
     privateInputs = [],
     handlers = new Map(),
+    sockets = new Map(),
     observed = new Map(),
     events = [];
-  const sdk = sdkStandIn(outbound, handlers, { loseSendReceipt: options.loseSendReceipt });
+  const sdk = sdkStandIn(outbound, handlers, { loseSendReceipt: options.loseSendReceipt, sockets });
   const dispose = () => ({ dispose() {} });
   const host = {
     host: {
@@ -309,6 +320,13 @@ async function harness(t, options = {}) {
     instance.store.transact((s) => {
       s.projects.find((p) => p.id === id).status = status;
     });
+  // The SDK reconnects on its own: same connection object and generation,
+  // ingress paused between the two callbacks, replies go over REST.
+  const reconnect = async (app = "cli_fixture") => {
+    const socket = sockets.get(app).at(-1);
+    await socket.options.onReconnecting();
+    await socket.options.onReconnected();
+  };
   const reopen = async () => {
     await instance.close();
     instance = await activatePlugin(host, activateOptions);
@@ -365,6 +383,7 @@ async function harness(t, options = {}) {
     events,
     receive,
     setProjectStatus,
+    reconnect,
     reopen,
     reactivate,
     closeWithLog,
@@ -904,6 +923,128 @@ test(
     const second = await h.receive(id(2), "Return the remembered word.");
     assert.equal(second.delivery, "uncertain");
     assert.equal((await h.ledger()).sessions.length, 1);
+  },
+);
+
+test(
+  "REVIEW-FACT S5: an SDK reconnect during a turn keeps the claim and the reply; a redelivery on the reconnected socket is a duplicate and the next turn is served",
+  { timeout: 180000, skip: needsClaude },
+  async (t) => {
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const model = await localModel(async (body) => {
+      await gate;
+      return reply(body);
+    });
+    const h = await harness(t, { model, cleanup: () => model.close() });
+    const id = messageIds();
+    const pending = h.receive(id(1), "Remember WORD-s5. Reply OK.");
+    await waitUntil(() => model.requests.length === 1, "first turn at the model");
+    // The long connection drops and the SDK reconnects while the model holds
+    // the first turn: same connection object and generation.
+    await h.reconnect();
+    const transport = h.instance.store.snapshot().projects.find((p) => p.id === "p").componentHealth.transport;
+    console.log("S5 transport after the reconnect:", JSON.stringify(transport));
+    assert.equal(transport.state, "connected");
+    assert.equal(h.events.filter((e) => e.kind === "frame").length, 1);
+    assert.equal(h.outbound.length, 0);
+    // Feishu redelivers on the reconnected socket: a duplicate, never a second turn.
+    assert.equal((await h.receive(id(1), "Remember WORD-s5. Reply OK.", { eventId: "evt_redelivered" })).status, "duplicate");
+    release();
+    assert.equal((await pending).delivery, "sent");
+    assert.deepEqual(h.outboundText(), ["stored WORD-s5"]);
+    assert.equal(h.privateInputs.length, 0);
+    const second = await h.receive(id(2), "Return the remembered word.");
+    assert.equal(second.delivery, "sent");
+    assert.deepEqual(h.outboundText(), ["stored WORD-s5", "recalled WORD-s5"]);
+    const ledger = await h.ledger();
+    console.log("S5 ledger:", JSON.stringify(ledger));
+    assert.deepEqual(ledger.claims.map((r) => r.messageId), [id(1), id(2)]);
+    assert.deepEqual(ledger.turns.map((r) => [r.seq, r.status]), [[1, "completed"], [2, "completed"]]);
+    assert.deepEqual(ledger.sessions.map((r) => r.state), ["active"]);
+    assert.equal(h.events.filter((e) => e.kind === "open").length, 1);
+  },
+);
+
+test(
+  "REVIEW-FACT S6 (control): without any route activity a paused project's ordinary path ignores the owner's private source and serves it again once active",
+  { timeout: 60000, skip: needsClaude },
+  async (t) => {
+    const h = await harness(t);
+    await h.setProjectStatus("p", "paused");
+    assert.equal((await h.receive("om_s6ctl_1", "paused, no route activity")).status, "ignored");
+    assert.equal(h.privateInputs.length, 0);
+    await h.setProjectStatus("p", "active");
+    assert.equal((await h.receive("om_s6ctl_2", "active, no route activity")).status, "received");
+    assert.equal(h.privateInputs.length, 1);
+    assert.equal((await h.ledger()).claims.length, 0);
+  },
+);
+
+test(
+  "REVIEW-FACT S6: pausing with a turn in flight records the turn uncertain and the queued source blocked, stops the launch with a confirmed exit receipt and releases the workspace; new sources are not claimed, and after re-enabling without a reload the ordinary path serves them",
+  { timeout: 180000, skip: needsClaude },
+  async (t) => {
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const model = await localModel(async (body) => {
+      await gate;
+      return reply(body);
+    });
+    const h = await harness(t, { model, cleanup: () => model.close() });
+    const id = messageIds();
+    const first = h.receive(id(1), "Remember WORD-s6. Reply OK.");
+    await waitUntil(() => model.requests.length === 1, "first turn at the model");
+    const second = h.receive(id(2), "queued behind the first turn");
+    await h.setProjectStatus("p", "paused");
+    // Neither source gets a reply or feedback: the owner removed the audience.
+    const a = await first;
+    assert.deepEqual(
+      { status: a.status, delivery: a.delivery, state: a.state, code: a.code },
+      { status: "received", delivery: "none", state: "uncertain", code: "provider_unavailable" },
+    );
+    blocked(await second);
+    assert.equal(h.outbound.length, 0);
+    assert.equal(h.privateInputs.length, 0);
+    // The stop settles on its own: the launch is stopped, the CLI exit has a
+    // receipt, the workspace reservation and the session are released.
+    await waitUntil(async () => {
+      const l = await h.ledger();
+      return (
+        l.launches.every((r) => r.state === "stopped") &&
+        l.processes.every((r) => r.exitReceipt && exited(r.pid)) &&
+        l.reservations.length === 0
+      );
+    }, "the stop to settle", 10000);
+    const ledger = await h.ledger();
+    console.log("S6 ledger after the stop:", JSON.stringify(ledger));
+    assert.deepEqual(ledger.turns.map((r) => [r.seq, r.status]), [[1, "uncertain"]]);
+    assert.deepEqual(ledger.dispatches.map((r) => r.code), ["provider_unavailable", "enrollment_disabled"]);
+    assert.deepEqual(ledger.sessions.map((r) => r.state), ["released"]);
+    assert.deepEqual(ledger.lifecycle.map((r) => r.state), ["revoked"]);
+    assert.deepEqual(ledger.claims.map((r) => r.messageId), [id(1), id(2)]);
+    // While paused a new source is neither claimed nor served, as for any
+    // paused project (see the control).
+    assert.equal((await h.receive(id(3), "while paused")).status, "ignored");
+    assert.equal(h.privateInputs.length, 0);
+    assert.deepEqual((await h.ledger()).claims.map((r) => r.messageId), [id(1), id(2)]);
+    // Re-enabling without a reload does not bring the route back: the retired
+    // binding answers ignored before its duplicate check (no second turn), and
+    // the ordinary path serves the owner's new sources for the rest of the
+    // activation.
+    await h.setProjectStatus("p", "active");
+    assert.equal((await h.receive(id(1), "Remember WORD-s6. Reply OK.", { eventId: "evt_again" })).status, "ignored");
+    assert.equal((await h.receive(id(2), "queued behind the first turn", { eventId: "evt_again2" })).status, "ignored");
+    assert.equal((await h.receive(id(4), "after re-enable")).status, "received");
+    assert.equal(h.privateInputs.length, 1);
+    assert.equal(h.outbound.length, 0);
+    assert.deepEqual((await h.ledger()).claims.map((r) => r.messageId), [id(1), id(2)]);
+    assert.deepEqual((await h.ledger()).turns.map((r) => [r.seq, r.status]), [[1, "uncertain"]]);
+    release();
   },
 );
 
