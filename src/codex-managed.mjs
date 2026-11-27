@@ -912,20 +912,19 @@ async function openCodexWireSession(options, selection, vision) {
       await interactive.authenticate(transport, cwd, context, home);
       interactive.guard();
       if (context) {
-        context.checkInventory(
-          await transport.request("mcpServerStatus/list", {
-            detail: "full",
-            limit: 10,
-          }),
-        );
+        interactive.markOpenStage("auth_prethread_inventory_rpc");
+        const inventory = await transport.request("mcpServerStatus/list", { detail: "full", limit: 10 });
+        interactive.markOpenStage("auth_prethread_inventory_invalid");
+        context.checkInventory(inventory, "before-thread");
         interactive.guard();
       }
     }
-    if (context)
-      context.checkConfig(
-        await transport.request("config/read", { cwd, includeLayers: false }),
-      );
+    if (context) {
+      interactive?.markOpenStage("auth_verified_context_config");
+      context.checkConfig(await transport.request("config/read", { cwd, includeLayers: false }));
+    }
     interactive?.guard();
+    interactive?.markOpenStage("auth_thread_start_rpc");
     const response = await transport.request("thread/start", {
       cwd,
       model,
@@ -935,6 +934,7 @@ async function openCodexWireSession(options, selection, vision) {
       ephemeral: true,
     });
     interactive?.guard();
+    interactive?.markOpenStage("auth_thread_start_contract");
     const thread = response?.thread;
     if (
       failure ||
@@ -966,17 +966,15 @@ async function openCodexWireSession(options, selection, vision) {
     if (contextThread && contextThread !== threadId)
       throw protocolError("foreign_thread");
     if (context) {
-      context.checkInventory(
-        await transport.request("mcpServerStatus/list", {
-          threadId,
-          detail: "full",
-          limit: 10,
-        }),
-      );
+      interactive?.markOpenStage("auth_thread_inventory_rpc");
+      const inventory = await transport.request("mcpServerStatus/list", { threadId, detail: "full", limit: 10 });
+      interactive?.markOpenStage("auth_thread_inventory_invalid");
+      context.checkInventory(inventory);
       if (failure || closing)
         throw failure ?? protocolError("session_unavailable");
       contextReady = true;
     }
+    interactive?.markOpenStage("auth_thread_ready");
     for (const event of earlyThread) notification(event);
     if (failure || closing)
       throw failure ?? protocolError("session_unavailable");

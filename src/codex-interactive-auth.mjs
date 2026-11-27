@@ -466,6 +466,7 @@ function createInteractiveEngine({
     complete = deferred(),
     closedReceipt = deferred(),
     timers = new Set();
+  let openStage;
   let charged = false, diagnostic, accountVerified = false, waitingForParent = false;
   let opened = false,
     fenced = false,
@@ -608,6 +609,9 @@ function createInteractiveEngine({
     ...(restricted ? { assertVersion: assertCodexRestricted170Version } : {}),
     ephemeral170,
     restricted,
+    markOpenStage(stage) {
+      if (restricted && accountVerified) openStage = stage;
+    },
     reserveLogin: reserveLogin && (() => {
       const result = reserveLogin();
       charged = true;
@@ -782,11 +786,13 @@ function createInteractiveEngine({
       }
       guard();
       if (beforeThread) {
+        state.markOpenStage("auth_verified_parent_receipt");
         waitingForParent = true;
         try { await beforeThread(); }
         finally { waitingForParent = false; }
         guard();
       }
+      state.markOpenStage("auth_verified_policy_check");
       await policy();
       guard();
     },
@@ -866,7 +872,7 @@ function createInteractiveEngine({
             finish();
             const failure = fail(code && code !== "AUTH_FLOW_CLOSED" ? code : e.code, e.outcome);
             if (charged && failure.code !== "AUTH_THREAD_CONFLICT")
-              chargedOpenFailures.set(failure, diagnostic ?? (accountVerified ? "auth_postverification_open_failed" : "auth_charged_open_failed"));
+              chargedOpenFailures.set(failure, diagnostic ?? openStage ?? (accountVerified ? "auth_postverification_open_failed" : "auth_charged_open_failed"));
             result.reject(failure);
           },
         );

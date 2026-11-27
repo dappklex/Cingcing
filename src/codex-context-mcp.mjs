@@ -102,7 +102,7 @@ export function contextMcpGuard(descriptor, cwd, restricted) {
       )
         deny();
     },
-    checkInventory(response) {
+    checkInventory(response, phase) {
       if (
         response?.nextCursor !== null ||
         !Array.isArray(response.data) ||
@@ -110,9 +110,14 @@ export function contextMcpGuard(descriptor, cwd, restricted) {
       )
         deny();
       const server = response.data[0];
+      // 0.170 reports null for discovery without a thread. The second call
+      // names the new thread and must prove its connected runtime.
       if (
         server.name !== SERVER ||
-        server.runtimeStatus !== "connected" ||
+        (server.runtimeStatus !== "connected" &&
+          !(restricted === CODEX_RESTRICTED_170_LAUNCH &&
+            phase === "before-thread" &&
+            server.runtimeStatus === null)) ||
         server.authStatus !== "bearerToken" ||
         server.httpOrigin !== origin ||
         server.pluginId !== null ||

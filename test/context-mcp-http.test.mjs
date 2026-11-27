@@ -409,3 +409,24 @@ test("closing an MCP client transport and aborting a request do not leak active 
   await client.close();
   await f.service.close();
 });
+
+test("native full inventory accepts bounded progress tokens and reports unsupported resource methods", async (t) => {
+  const f = await fixture(t);
+  const list = (method, params) => f.rpc({ jsonrpc: "2.0", id: 7, method, params });
+  for (const progressToken of [1, "progress-1"]) {
+    const params = { _meta: { progressToken } };
+    const inventory = await list("tools/list", params);
+    assert.equal(inventory.status, 200);
+    assert.deepEqual(JSON.parse(inventory.text).result.tools.map(t => t.name), ["conversation_read", "message_get"]);
+    for (const method of ["resources/list", "resources/templates/list"]) {
+      const reply = await list(method, params);
+      assert.equal(reply.status, 200);
+      assert.deepEqual(JSON.parse(reply.text), {jsonrpc:"2.0", id:7, error:{code:-32601, message:"Context request rejected"}});
+    }
+  }
+  for (const params of [{cursor:"other"}, {_meta:{progressToken:{}}}, {_meta:{progressToken:"x".repeat(129)}},
+    {_meta:{progressToken:1, project:"other"}}]) {
+    assert.equal((await list("tools/list", params)).status, 400);
+  }
+  assert.equal((await list("resources/read", {})).status, 400);
+});

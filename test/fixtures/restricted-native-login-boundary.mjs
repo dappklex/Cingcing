@@ -34,19 +34,26 @@ childProcess.spawn = (path, argv, options) => {
   assert.equal(path, launch.executableIdentity.realpath);
   const probe = argv.length === 1;
   assert.deepEqual(argv, probe ? launch.probeArgv : launch.argv);
-  const child = spawn(
-    "/usr/bin/sandbox-exec",
-    ["-p", policy, path, ...argv],
-    options,
-  );
-  if (probe) return child;
-
+  const nativeOpen = params.get("open") === "native";
   const home = options.env.CODEX_HOME;
   assert.equal(options.env.HOME, home);
   assert.equal(options.cwd, join(home, "cwd"));
-  const config = readFileSync(join(home, "config.toml"), "utf8");
-  const endpoint = JSON.parse(/^url = (.+)$/m.exec(config)[1]);
-  assert.match(endpoint, /^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
+  let endpoint;
+  if (!probe) {
+    const config = readFileSync(join(home, "config.toml"), "utf8");
+    endpoint = JSON.parse(/^url = (.+)$/m.exec(config)[1]);
+    assert.match(endpoint, /^http:\/\/127\.0\.0\.1:\d+\/mcp$/);
+  }
+  const localMcp =
+    nativeOpen && endpoint
+      ? `(allow network-outbound (remote ip "localhost:${new URL(endpoint).port}"))`
+      : "";
+  const child = spawn(
+    "/usr/bin/sandbox-exec",
+    ["-p", policy + localMcp, path, ...argv],
+    options,
+  );
+  if (probe) return child;
   let fake;
   function afterMarker(suffix, next) {
     const marker = trace + suffix;
@@ -67,6 +74,33 @@ childProcess.spawn = (path, argv, options) => {
         afterMarker(".verified", complete);
     });
   const native = child.stdout;
+  const pendingNative = new Map();
+  if (nativeOpen) {
+    let pending = "";
+    native.on("data", (chunk) => {
+      pending += chunk;
+      let end;
+      while ((end = pending.indexOf("\n")) >= 0) {
+        const frame = JSON.parse(pending.slice(0, end));
+        pending = pending.slice(end + 1);
+        const method = pendingNative.get(frame.id);
+        pendingNative.delete(frame.id);
+        const row = {
+          method: method ?? frame.method,
+          port: "native-read",
+          pid: child.pid,
+        };
+        if (method === "mcpServerStatus/list") {
+          row.runtimeStatus = frame.result?.data?.[0]?.runtimeStatus;
+          row.toolCount = Object.keys(
+            frame.result?.data?.[0]?.tools ?? {},
+          ).length;
+        }
+        if (method || frame.method)
+          appendFileSync(trace, JSON.stringify(row) + "\n");
+      }
+    });
+  }
   const combined = new PassThrough();
   // One injected malformed initialization reply gives the predecessor the
   // retained pre-login failure shape without writing a device request. Its
@@ -102,13 +136,15 @@ childProcess.spawn = (path, argv, options) => {
   let loginSeen = false;
   let turnWrites = 0;
   child.stdin.write = (data, ...args) => {
-    const { method } = JSON.parse(data);
-    const nativeMethod = [
-      "initialize",
-      "initialized",
-      "config/read",
-      "configRequirements/read",
-    ].includes(method);
+    const { method, id } = JSON.parse(data);
+    const nativeMethod =
+      [
+        "initialize",
+        "initialized",
+        "config/read",
+        "configRequirements/read",
+      ].includes(method) ||
+      (nativeOpen && ["mcpServerStatus/list", "thread/start"].includes(method));
     const entry = {
       method,
       home,
@@ -116,8 +152,13 @@ childProcess.spawn = (path, argv, options) => {
       port: nativeMethod ? "native" : "stand-in",
     };
     if (nativeMethod) {
+      if (nativeOpen && id !== undefined) pendingNative.set(id, method);
       appendFileSync(trace, JSON.stringify(entry) + "\n");
       return write(data, ...args);
+    }
+    if (nativeOpen && method === "turn/start") {
+      appendFileSync(trace, JSON.stringify({ method, port: "blocked" }) + "\n");
+      throw Error("No model submission in native-open fixture");
     }
     if (!loginSeen) {
       assert.equal(method, "account/login/start");

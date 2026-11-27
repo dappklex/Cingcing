@@ -858,6 +858,11 @@ for (const fault of [
 }
 
 for (const [mode, code, readAccount] of [
+  ["invalid-pre-inventory", "auth_prethread_inventory_invalid", true],
+  ["pre-inventory-rejected", "auth_prethread_inventory_rpc", true],
+  ["thread-rejected", "auth_thread_start_rpc", true],
+  ["invalid-thread", "auth_thread_start_contract", true],
+  ["missing-thread-status", "auth_thread_inventory_invalid", true],
   ["native-poll-timeout", "auth_native_poll_timeout", false],
   ["native-poll-http", "auth_native_poll_http_failure", false],
   ["native-poll-rejected", "auth_native_poll_http_rejected", false],

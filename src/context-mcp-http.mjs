@@ -27,6 +27,16 @@ const error = (status, message) =>
       },
     },
   );
+function boundedId(value) {
+  return (
+    Number.isSafeInteger(value) ||
+    (typeof value === "string" &&
+      value.length > 0 &&
+      value.length <= 128 &&
+      !/[\x00-\x1f\x7f]/.test(value) &&
+      value.isWellFormed())
+  );
+}
 function valid(input) {
   if (
     !only(input, ["jsonrpc", "id", "method", "params"]) ||
@@ -36,17 +46,7 @@ function valid(input) {
   const params = input.params ?? {};
   if (input.method === "notifications/initialized")
     return input.id === undefined && only(params, []);
-  if (
-    !(
-      Number.isSafeInteger(input.id) ||
-      (typeof input.id === "string" &&
-        input.id.length > 0 &&
-        input.id.length <= 128 &&
-        !/[\x00-\x1f\x7f]/.test(input.id) &&
-        input.id.isWellFormed())
-    )
-  )
-    return false;
+  if (!boundedId(input.id)) return false;
   switch (input.method) {
     case "initialize":
       return (
@@ -58,8 +58,18 @@ function valid(input) {
         ]) && InitializeRequestSchema.safeParse(input).success
       );
     case "ping":
-    case "tools/list":
       return only(params, []);
+    // The native inventory also probes the two listing methods. The SDK has
+    // no resource handlers and returns JSON-RPC Method Not Found for both.
+    case "resources/list":
+    case "resources/templates/list":
+    case "tools/list":
+      return (
+        only(params, ["_meta"]) &&
+        (!Object.hasOwn(params, "_meta") ||
+          (only(params._meta, ["progressToken"]) &&
+            boundedId(params._meta.progressToken)))
+      );
     case "tools/call":
       return (
         only(params, ["name", "arguments", "_meta"]) &&

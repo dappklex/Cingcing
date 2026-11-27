@@ -99,6 +99,7 @@ async function setup(
     preflightOnly = false,
     restrictedFixture = false,
     nativeLoginBoundary = false,
+    nativeThreadOpen = false,
     loseNativeBoundaryReply,
     holdSecondSubmit = false,
     exitBeforeLogin = false,
@@ -220,6 +221,7 @@ async function setup(
             const preload = new URL(nativeLoginBoundary ? "./fixtures/restricted-native-login-boundary.mjs" : "./fixtures/restricted-worker-provider.mjs", import.meta.url);
             preload.searchParams.set("trace", restrictedTrace);
             if (nativeLoginBoundary) preload.searchParams.set("ledger", args.databasePath);
+            if (nativeThreadOpen) preload.searchParams.set("open", "native");
             if (loseNativeBoundaryReply) preload.searchParams.set("lose", loseNativeBoundaryReply);
             if (holdSecondSubmit) preload.searchParams.set("holdSecondSubmit", "1");
             if (exitBeforeLogin) preload.searchParams.set("dropReply", typeof exitBeforeLogin === "string" ? exitBeforeLogin : "initialize");
@@ -1274,7 +1276,7 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
   const loseRenewedLogin = scenario === "prelogin-successor-renew-lost-login";
   const fixtureReceipt = i => ({code: 0, data: {message_id: "fixture-receipt-" + (i + 1)}});
   t.after(() => firstSend.resolve(fixtureReceipt(heldSendIndex ?? 0)));
-  const f = await setup(t, { preflightOnly: true, restrictedFixture: "observed", ownerTerminalState, nativeLoginBoundary,
+  const f = await setup(t, { preflightOnly: true, restrictedFixture: "observed", ownerTerminalState, nativeLoginBoundary, nativeThreadOpen: scenario === "native-open",
     sdkReply: scenario === "prelogin-successor-native" || loseReceipt ? i => {
       if (i !== heldSendIndex) return Promise.resolve(fixtureReceipt(i));
       return loseReceipt ? Promise.resolve({code:0,data:{}}) : firstSend.promise;
@@ -1741,6 +1743,35 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
   const challenge = await eventually(status, (v) => v.state === "login", "original panel login challenge");
   assert.equal(challenge.verificationUrl, "https://auth.openai.com/codex/device");
   assert.ok(challenge.userCode);
+  if (scenario === "native-open") {
+    const db = new DatabaseSync(join(f.domain.actualRoot, "conversations.sqlite"));
+    try {
+      // Stop at the SQLite submission boundary after creation and binding.
+      db.exec("CREATE TRIGGER offline_stop_before_turn BEFORE INSERT ON managed_turns BEGIN SELECT RAISE(ABORT,'offline boundary'); END");
+      writeFileSync(f.restrictedTrace + ".verified", "synthetic owner completion");
+      const { id: dispatchId } = f.sql.prepare("SELECT id FROM managed_dispatches").get();
+      const result = await eventually(
+        () => f.service.control("managedStatus", { dispatchId }),
+        v => ["failed", "blocked", "uncertain"].includes(v.state), "open boundary",
+      );
+      const trace = (await fsPromises.readFile(f.restrictedTrace, "utf8")).trim().split("\n").map(JSON.parse);
+      const native = trace.filter(row => row.port === "native-read");
+      const inventory = native.filter(row => row.method === "mcpServerStatus/list")
+        .map(row => [row.runtimeStatus, row.toolCount]);
+      t.diagnostic(JSON.stringify({ code: result.code, methods: native.map(row => row.method), inventory }));
+      assert.deepEqual(inventory, [[null, 2], ["connected", 2]]);
+      assert.equal(native.filter(row => row.method === "thread/start").length, 1);
+      assert.equal(f.sql.prepare("SELECT count(*) n FROM owned_sessions WHERE creation_receipt IS NOT NULL AND contract_receipt IS NOT NULL").get().n, 1);
+      assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_dispatches WHERE session IS NOT NULL AND launch IS NOT NULL").get().n, 1);
+      assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_turns").get().n, 0);
+      assert.equal(trace.some(row => row.method === "turn/start"), false);
+      assert.equal(f.sdkCalls.length, priorSends);
+    } finally {
+      db.close();
+    }
+    await f.handlers.get("end-owner-pilot-input")(selection);
+    return;
+  }
   if (scenario === "panel-binding-changed") {
     const original = f.live.runtime.connections.get(project.id);
     f.live.runtime.connections.set(project.id, { ...original });
@@ -3211,4 +3242,9 @@ test(
     assert.equal(f.counts.sends, 1);
     assert.equal(f.closePosts.length, 1);
   },
+);
+
+test("verified original fork opens the actual native thread and validates both inventories before any model submission",
+  { timeout: 30000 },
+  t => checkIndependentOwnerThread(t, "native-open", { nativeLoginBoundary: true }),
 );

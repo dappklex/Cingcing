@@ -148,8 +148,26 @@ if (process.argv[1] !== self) {
     endpoint,
     afterChallenge,
   );
+  let inventories = 0;
   fake.stdout.on("data", (line) => {
     const frame = JSON.parse(line);
+    if (frame.result?.data?.[0]?.tools) {
+      inventories++;
+      if (process.argv[4] === "pre-inventory-rejected" && inventories === 1) {
+        delete frame.result;
+        frame.error = {code:-32603, message:"synthetic-private-diagnostic"};
+      }
+      if (process.argv[4] === "invalid-pre-inventory" && inventories === 1)
+        delete frame.result.data[0].tools.message_get;
+      if (process.argv[4] === "missing-thread-status" && inventories === 2)
+        frame.result.data[0].runtimeStatus = null;
+    }
+    if (frame.result?.thread && process.argv[4] === "thread-rejected") {
+      delete frame.result;
+      frame.error = {code:-32603, message:"synthetic-private-diagnostic"};
+    }
+    if (frame.result?.thread && process.argv[4] === "invalid-thread")
+      frame.result.sandbox.networkAccess = true;
     if (frame.result && Object.hasOwn(frame.result, "workspaceRouting")) {
       if (process.argv[4] === "wrong-workspace")
         frame.result.workspaceRouting.chatgptAccountId =
