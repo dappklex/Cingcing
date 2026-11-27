@@ -2798,7 +2798,9 @@ export function createAtomicPlugin(host, config, options = {}) {
     if (independent) {
       const ledgerFileId = claimContextAuthorityService(service.raw).ledgerFileId;
       if (initial.status !== "matched" || !initial.independentCard || initial.anchor?.ledgerFileId !== ledgerFileId ||
-          initial.operations.length !== (renewal ? 4 : 3) || initial.operations.at(-1).operationId !== config.recoveredOwnerOperationId)
+          initial.operations.length !== (renewal ? 4 : 3) || initial.operations.at(-1).operationId !== config.recoveredOwnerOperationId ||
+          (renewal && (initial.independentCard.messageId !== initial.operations.at(-1).decisionMessageId ||
+            initial.independentCard.eventId !== initial.operations.at(-1).decisionEventId)))
         throw managedCompositionError();
       const predecessor = await facade.control(predecessorAction,{projectId,ledgerFileId});
       await storeFacade.transact(state=>{

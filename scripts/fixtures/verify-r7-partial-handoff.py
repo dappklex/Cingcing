@@ -131,6 +131,8 @@ with tempfile.TemporaryDirectory(prefix="r7-partial-") as temporary:
         # Core defaults an absent synthetic binding revision to zero. The
         # production publisher expects the stored explicit form.
         p.setdefault("bindingRevision",0)
+        old["scopeDigest"] = sha(json.dumps([p["id"],p["appId"],p["ownerId"],
+            state["ownerPilotLedger"]["chatId"],p["bindingRevision"]],separators=(",",":")).encode())
         for i in range(8):
             state["projects"].append({**p, "id":f"synthetic-peer-{i}", "appId":f"peer-app-{i}"})
         state["worker"].update(lifecycle="running",startup="complete")
