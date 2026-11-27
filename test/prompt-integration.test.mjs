@@ -1,7 +1,7 @@
 import { ConversationStore } from "../src/conversation-store.mjs";
 import { assertSharedSuccessorBudget } from "./helpers/assert-owner-successor-budget.mjs";
 import { assertAtomicPilotStopped } from "../scripts/release/owner-pilot-predecessor.mjs";
-import { independentApproval, ownerApprovals } from "../src/managed-owner-pilot-contract.mjs";
+import { independentApproval, independentLoginRenewal, ownerApprovals } from "../src/managed-owner-pilot-contract.mjs";
 import { inspectPredecessor, inspectZeroSubmission } from "../src/owner-pilot-successor-ledger.mjs";
 import { restrictedFixtureThreadId } from "./helpers/restricted-auth-stdio.mjs";
 import test from "node:test";
@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import childProcess from "node:child_process";
 import { once } from "node:events";
+import { createServer } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import fsPromises, { readFile, realpath, writeFile } from "node:fs/promises";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -188,6 +189,7 @@ async function setup(
     });
   let fixtureOwner;
   const restrictedTrace = join(workspace, ".restricted-rpc.jsonl");
+  let renewalIssuerPort;
   if (restrictedFixture === "observed") f.config.ownerPilotStartupInputs = {
     sourceCommit: restricted.buildSourceCommit, stableAdministratorInputs: true, independentConfigServer: "absent",
   };
@@ -225,8 +227,12 @@ async function setup(
             assert.equal(entry instanceof URL ? fileURLToPath(entry) : entry, join(dirname(wireLab), "context-worker.mjs"));
           }
           if (restrictedFixture) {
-            const preload = new URL(nativeLoginBoundary ? "./fixtures/restricted-native-login-boundary.mjs" : "./fixtures/restricted-worker-provider.mjs", import.meta.url);
+            const preload = new URL(renewalIssuerPort ? "./fixtures/restricted-prelogin-probe.mjs" : nativeLoginBoundary ? "./fixtures/restricted-native-login-boundary.mjs" : "./fixtures/restricted-worker-provider.mjs", import.meta.url);
             preload.searchParams.set("trace", restrictedTrace);
+            if (renewalIssuerPort) {
+              preload.searchParams.set("issuerPort",String(renewalIssuerPort));
+              preload.searchParams.set("dropReply","issuer-403");
+            }
             if (nativeLoginBoundary) preload.searchParams.set("ledger", args.databasePath);
             if (nativeThreadOpen) preload.searchParams.set("open", "native");
             if (wireLab) preload.searchParams.set("wireLab", wireLab);
@@ -505,7 +511,9 @@ async function setup(
     routerAgent,
     historyEvidence,
     closeCurrent() { return f.handle.close(); },
-    async restart({ successor = false, dropLogin = false, dropOpen = false, acceptedExit = false, holdLogin = false, recoveredOperation } = {}) {
+    async restart({ successor = false, dropLogin = false, dropOpen = false, acceptedExit = false, holdLogin = false, recoveredOperation, native = false, issuerPort } = {}) {
+      renewalIssuerPort = issuerPort;
+      if (native) nativeLoginBoundary = true;
       wsAcks.clear();
       if (recoveredOperation) {
         f.config.recoveredOwnerOperationId = recoveredOperation;
@@ -1307,7 +1315,11 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
   const lateEnd = scenario.endsWith("independent-late");
   const cardCollision = scenario.endsWith("independent-card-collision");
   const dbCollision = scenario.endsWith("independent-db-collision");
-  const startupFailure = scenario.split("independent-login-")[1];
+  const withheldRenewal = scenario.endsWith("independent-recover-withheld");
+  const refusedRenewal = scenario.endsWith("independent-recover-refused");
+  const issuerFailure = refusedRenewal || withheldRenewal;
+  const renewIndependent = issuerFailure || scenario.endsWith("independent-recover");
+  const startupFailure = renewIndependent ? "fail" : scenario.split("independent-login-")[1];
   const afterOpen = independent || repeatOpen || scenario === "prelogin-successor-renew-after-open";
   const loseRenewedLogin = scenario === "prelogin-successor-renew-lost-login";
   const fixtureReceipt = i => ({code: 0, data: {message_id: "fixture-receipt-" + (i + 1)}});
@@ -1898,7 +1910,135 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
               assert.ok(!candidate.store.snapshot().messages.some(m=>m.kind==="owner-pilot-startup-notice"));
               return;
             }
-            const failed = {state:"startup_failed",round:1,phase:"login_start",ordinaryReplyTarget:"original-owner"};
+            if (renewIndependent) {
+              await check();
+              const previousNotice = candidate.store.snapshot().messages.find(m=>m.ownerPilotDispatchId===d.id);
+              assert.equal(previousNotice.status,"sent");
+              await f.handlers.get("end-owner-pilot-input")(selection);
+              const originalOperation=candidate.store.snapshot().ownerIndependentTrial;
+              const r10Core = candidate.store.snapshot();
+              await f.closeCurrent();
+              // Optional input for the private paired publisher rehearsal.
+              const exportDir = process.env.CINGCING_TEST_R10_HANDOFF_DIR;
+              if (exportDir) {
+                if ((await fsPromises.readdir(exportDir)).length) throw Error("Expected empty test export");
+                await fsPromises.copyFile(path,join(exportDir,"conversations.sqlite"));
+                await fsPromises.copyFile(candidate.store.file,join(exportDir,"state.json"));
+                await writeFile(join(exportDir,"credential-intents.json"),JSON.stringify({version:1,keys:{}}),{flag:"wx"});
+              }
+              // All tampering happens on a detached copy of the synthetic predecessor.
+              const copied = await fsPromises.mkdtemp(join(f.base, "r10-handoff-"));
+              const copyPath = join(copied, "conversations.sqlite");
+              await fsPromises.copyFile(path, copyPath);
+              const controlDb = new DatabaseSync(copyPath);
+              const site = {stateDir:copied,projectId:project.id,atomicPredecessor:{release:"r10"},
+                independentR10Operation:originalOperation.operationId};
+              try {
+                assertAtomicPilotStopped(site,r10Core);
+                assert.throws(()=>assertAtomicPilotStopped(site,{...r10Core,ownerIndependentReplyClaims:[
+                  {outboxId:"unjoined",externalId:"unjoined"}]}));
+                assert.throws(()=>assertAtomicPilotStopped({...site,independentR10Operation:"wrong"},r10Core));
+                assert.equal(inspectPredecessor(controlDb,project.id,independentLoginRenewal).history.length,5);
+                const originalLaunch=launch().id;
+                const enrollment=d.enrollment;
+                for (const [sql,args] of [
+                  ["UPDATE managed_processes SET exit_receipt=NULL WHERE launch=? AND role='app-server'",[originalLaunch]],
+                  ["UPDATE managed_launches SET stop_receipt=NULL WHERE id=?",[originalLaunch]],
+                  ["UPDATE managed_dispatches SET code='auth_account_read_rpc_failed' WHERE id=?",[d.id]],
+                  ["DELETE FROM managed_restricted_logins WHERE enrollment=?",[enrollment]],
+                  ["INSERT INTO managed_workspace_reservations SELECT workspace,id FROM managed_launches WHERE id=?",[originalLaunch]],
+                ]) {
+                  controlDb.exec("BEGIN");
+                  try {
+                    controlDb.prepare(sql).run(...args);
+                    assert.throws(()=>inspectPredecessor(controlDb,project.id,independentLoginRenewal),{code:"activation_unconfirmed"});
+                  } finally {controlDb.exec("ROLLBACK");}
+                }
+                controlDb.exec("BEGIN");
+                try {
+                  const priorSession={...controlDb.prepare("SELECT * FROM owned_sessions").get(),
+                    id:randomUUID(),provider_session:randomUUID(),creation_receipt:randomUUID(),
+                    conversation:controlDb.prepare("SELECT conversation FROM managed_enrollments WHERE id=?").get(enrollment).conversation};
+                  controlDb.prepare("INSERT INTO owned_sessions VALUES ("+Object.keys(priorSession).map(()=>"?")+")").run(...Object.values(priorSession));
+                  assert.throws(()=>inspectPredecessor(controlDb,project.id,independentLoginRenewal),{code:"activation_unconfirmed"});
+                } finally {controlDb.exec("ROLLBACK");}
+              } finally {controlDb.close();await fsPromises.rm(copied,{recursive:true,force:true});}
+              let issuerPort, requests=0;
+              if (issuerFailure) {
+                const issuer=createServer((req,res)=>{
+                  req.resume();
+                  assert.equal(req.url,"/api/accounts/deviceauth/usercode");
+                  assert.equal(req.method,"POST");
+                  requests++;
+                  if (withheldRenewal) return;
+                  setTimeout(()=>{res.writeHead(403);res.end("synthetic issuer denial");},11000).unref();
+                });
+                await new Promise((resolve,reject)=>issuer.once("error",reject).listen(0,"127.0.0.1",resolve));
+                t.after(()=>new Promise(resolve=>{issuer.close(resolve);issuer.closeAllConnections();}));
+                issuerPort=issuer.address().port;
+              }
+              const successor = await f.restart({successor:true,native:true,issuerPort,recoveredOperation:originalOperation.operationId});
+              const offer=await fresh();
+              assert.match(offer.command,/授权额外登录一次/);
+              assert.equal(offer.command,(await fresh()).command);
+              await f.ingress("wrong-new-actor",offer.command+"\nnew first",{chatId:privateChatId,chatType:"p2p"},{actorId:"foreign"});
+              await f.ingress("wrong-new-chat",offer.command+"\nnew first",{chatId:"foreign",chatType:"p2p"});
+              await ingress("independent-one",offer.command+"\nreplay");
+              assert.equal(dispatch().length,5);
+              await ingress("r11-one",offer.command+"\nnew first");
+              if (issuerFailure) {
+                const failure=await eventually(status,v=>v.state==="startup_failed" && v.additionalLoginSpent,
+                  "bounded renewed native issuer outcome",withheldRenewal ? 36000 : 24000);
+                assert.equal(failure.code,withheldRenewal ? "auth_login_start_rpc_timeout" : "auth_login_start_http_403");
+                assert.equal(requests,1);
+                const view=await f.handlers.get("inspect-owner-pilot")(selection);
+                assert.deepEqual([view.ledger.loginIntents,view.ledger.submissions,view.ledger.terminalReceipts],[2,0,0]);
+                await Promise.all([check(),check()]);
+                const notices=successor.store.snapshot().messages.filter(m=>m.kind==="owner-pilot-startup-notice");
+                assert.equal(notices.length,2);
+                assert.deepEqual(notices.find(m=>m.id===previousNotice.id),previousNotice);
+                assert.notEqual(notices[0].ownerPilotDispatchId,notices[1].ownerPilotDispatchId);
+                const newOperation=successor.store.snapshot().ownerIndependentLoginRenewal;
+                await f.handlers.get("end-owner-pilot-input")(selection);
+                await f.closeCurrent();
+                await f.restart({successor:true,recoveredOperation:newOperation.operationId});
+                await assert.rejects(fresh());
+                await ingress("r11-one",offer.command+"\nold");
+                assert.equal(requests,1);
+                assert.equal(dispatch().length,6);
+                return;
+              }
+              await eventually(status,v=>v.state==="login","new isolated login after explicit DM");
+              writeFileSync(f.restrictedTrace+".verified","synthetic");
+              await eventually(status,v=>v.state==="ready" && v.round===2,"first renewed receipt");
+              const second=await status();
+              await ingress("independent-one",second.prefix+"\nold source");
+              assert.equal(dispatch().length,6);
+              await ingress("r11-two",second.prefix+"\nnew second");
+              await eventually(status,v=>v.state==="delivered","second renewed receipt");
+              const observation=await f.handlers.get("inspect-owner-pilot")(selection);
+              assert.deepEqual([observation.ledger.loginIntents,observation.ledger.submissions,
+                observation.ledger.acceptedReceipts,observation.ledger.terminalReceipts],[2,2,2,2]);
+              assert.deepEqual(observation.ledger.inputs.map(i=>i.sourceKey),["r11-one","r11-two"]);
+              const updated=successor.store.snapshot();
+              assert.deepEqual(updated.ownerIndependentTrial,originalOperation);
+              assert.equal(updated.ownerIndependentLoginRenewal.predecessorDispatchId,d.id);
+              assert.equal(updated.ownerIndependentLoginRenewal.sourceKey,"r11-one");
+              assert.equal(updated.managedRuntimeRoutes.activations.at(-1).costApprovalId,independentApproval);
+              assert.deepEqual(f.sql.prepare("SELECT * FROM managed_turns WHERE id=?").get(oldTurn.id),oldTurn);
+              assert.deepEqual(currentDispatch(),d);
+              await assertSharedSuccessorBudget(f.sql,join(f.base,"independent-budget-copy.sqlite"),
+                {currentApproval:independentLoginRenewal,previousApproval:independentApproval});
+              assert.deepEqual(updated.messages.filter(m=>m.kind==="owner-pilot-startup-notice"),[previousNotice]);
+              await f.handlers.get("end-owner-pilot-input")(selection);
+              await f.closeCurrent();
+              await f.restart({successor:true,recoveredOperation:originalOperation.operationId});
+              await assert.rejects(fresh());
+              await ingress("r11-one",offer.command+"\nagain");
+              assert.equal(dispatch().length,7);
+              return;
+            }
+            const failed = {state:"startup_failed",round:1,phase:"login_start",code:d.code,ordinaryReplyTarget:"original-owner"};
             if (startupFailure === "fail") {
               // Older receipts still describe the same stopped dispatch.
               const db = new DatabaseSync(path);
@@ -1910,7 +2050,7 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
                   await check();
                   assert.equal(f.sdkCalls.length, heldSendIndex);
                   setCode.run("auth_login_start_rpc_failed", d.id);
-                  assert.deepEqual(await status(), {...failed,canEnd:true});
+                  assert.deepEqual(await status(), {...failed,code:"auth_login_start_rpc_failed",canEnd:true});
                 } finally { setCode.run(d.code, d.id); }
               } finally { db.close(); }
             }
@@ -3745,3 +3885,9 @@ for (const outcome of Object.keys(loginStartupOutcomes))
 test("independent R9 late receipt after end cannot unlock another round",t=>checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-late"));
 test("independent R9 refuses its original card as a Feishu reply receipt",t=>checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-card-collision"));
 test("independent R9 refuses an ID already assigned in the same app by another Context project",t=>checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-db-collision"));
+
+test("one independent login renewal preserves the original cost limit and both old outcomes", t => checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-recover"));
+
+test("renewed login waits for the isolated native issuer and preserves a final refusal", t => checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-recover-refused"));
+
+test("renewed login timeout keeps both charges without reopening or resending", t => checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-recover-withheld"));

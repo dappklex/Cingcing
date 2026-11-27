@@ -136,6 +136,7 @@ export function createContextControl({
             closed: false,
             waits: new Map(),
             runId: options.runId,
+            approvalId: a.binding.approvalId,
             profile: a.auth.profile,
             reserveLogin: options.reserveLogin,
             workspaceRealpath: config.cwd,
@@ -239,6 +240,7 @@ export function createContextControl({
             Object.fromEntries(
               [
                 "profile",
+                "approvalId",
                 "workspaceRealpath",
                 "processRegistry",
                 "contextMcp",

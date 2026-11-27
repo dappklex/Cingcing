@@ -11,7 +11,7 @@ import {
   migrateRestrictedLogins,
   assertManagedGenericAdmissionAllowed,
 } from "./managed-executor-store.mjs";
-import { independentApproval, ownerChannel, ownerApprovals, ownerPilotApprovalId, ownerApproval } from "./managed-owner-pilot-contract.mjs";
+import { independentApproval, independentLoginRenewal, independentApprovals, isIndependentApproval, ownerPredecessorApprovals, ownerChannel, ownerApprovals, ownerPilotApprovalId, ownerApproval } from "./managed-owner-pilot-contract.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID, createHash } from "node:crypto";
 import { chmodSync, lstatSync } from "node:fs";
@@ -165,9 +165,12 @@ export class ConversationStore {
     try {
       const enrolled = this.#db.prepare("SELECT approval FROM managed_enrollments").all()
         .map(row=>row.approval).filter(ownerApproval);
-      const nextApproval = independent ? independentApproval : ownerApprovals[enrolled.length];
-      if (independent && enrolled.length !== 4) throw Error("R9 settlement required");
-      if (!nextApproval || !ownerApprovals.slice(0,enrolled.length).every(id=>enrolled.includes(id)))
+      const nextApproval = independent
+        ? (enrolled.includes(independentApproval) ? independentLoginRenewal : independentApproval)
+        : ownerApprovals[enrolled.length];
+      if (!nextApproval) throw Error("Owner enrollment budget exhausted");
+      const expected = ownerPredecessorApprovals(nextApproval);
+      if (expected.length !== enrolled.length || !expected.every(id=>enrolled.includes(id)))
         throw Error("Incomplete owner enrollment history");
       return {...inspectPredecessor(this.#db, projectId, nextApproval), nextApproval};
     } finally {
@@ -202,15 +205,17 @@ export class ConversationStore {
       if (link.predecessor !== prior.dispatchId || link.evidence !== prior.predecessor) return {status:"unknown"};
       const next = this.#observedEnrollment(link.approval, {projectId,channelId:ownerChannel(link.approval),agentId:"owner"});
       if (next.status !== "observed") return next;
-      const startupFailure = link.approval === independentApproval &&
+      const startupFailure = isIndependentApproval(link.approval) &&
         next.loginIntents === 1 && next.submissions === 0
-        ? inspectIndependentStartupFailure(this.#db, link.successor)
+        ? inspectIndependentStartupFailure(this.#db, link.successor, link.approval)
         : undefined;
       return {
         ...next, operationId,
-        ...(link.approval === independentApproval && {independentTrial: true}),
+        ...(isIndependentApproval(link.approval) && {independentTrial: true}),
         ...(startupFailure && {startupFailure}),
-        loginIntents:link.approval === independentApproval ? next.loginIntents : next.loginIntents + prior.history.length - 1,
+        loginIntents: next.loginIntents + (isIndependentApproval(link.approval)
+          ? prior.history.filter(row => row.approvalId === independentApproval && row.loginLaunchId).length
+          : prior.history.length-1),
         ...(prior.previousOperation && {previousOperationId:prior.previousOperation,
           originalDispatchId:prior.originalDispatchId,originalSourceKey:prior.originalSourceKey}),
         predecessorDispatchId:prior.dispatchId, predecessorSourceKey:prior.sourceKey,
@@ -916,11 +921,12 @@ class OwnedSessionLedger {
     // Count all historical writers of the enrolled conversation, including
     // unresolved submits. BEGIN IMMEDIATE serializes this with markSubmitting.
     if (!source) throw new Error("Restricted login and dispatch association unavailable");
-    if (ownerApprovals.includes(source.approval)) {
+    const approvals = isIndependentApproval(source.approval) ? independentApprovals : ownerApprovals;
+    if (approvals.includes(source.approval)) {
       const spent = this.#db.prepare(`SELECT count(*) AS n FROM managed_turns t JOIN managed_enrollments e
-        ON e.conversation=t.conversation WHERE e.approval IN (${ownerApprovals.map(()=>"?")}) AND
+        ON e.conversation=t.conversation WHERE e.approval IN (${approvals.map(()=>"?")}) AND
           (t.submission_id IS NOT NULL OR t.status IN ('submitting','accepted','uncertain','completed','failed'))`)
-        .get(...ownerApprovals).n;
+        .get(...approvals).n;
       if (spent>=2) throw Object.assign(Error("Restricted shared budget exhausted"),{code:"dispatch_budget"});
     }
     const { count } = this.#db.prepare(`

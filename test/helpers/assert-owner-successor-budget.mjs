@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { backup, DatabaseSync } from "node:sqlite";
 import { ConversationStore } from "../../src/conversation-store.mjs";
 import {
+  independentLoginRenewal,
   ownerPilotApprovalId,
   ownerSuccessorApprovalId,
 } from "../../src/managed-owner-pilot-contract.mjs";
@@ -28,22 +29,30 @@ export async function assertSharedSuccessorBudget(source, copy, {
     const oldLaunch = db
       .prepare("SELECT id FROM managed_launches WHERE enrollment=?")
       .get(original.id);
-    // Charge the one intent to the other enrollment; the successor has no
-    // local intent in this counterexample and its app-server is still live.
-    db.prepare(
-      "UPDATE managed_restricted_logins SET enrollment=?,launch=? WHERE enrollment=?",
-    ).run(original.id, oldLaunch.id, successor.id);
-    assert.throws(
-      () =>
-        admin.reserveRestrictedLogin({
-          enrollmentId: successor.id,
-          launchId: currentLaunch.id,
-        }),
-      { code: "login_budget" },
-    );
-    db.prepare(
-      "UPDATE managed_restricted_logins SET enrollment=?,launch=? WHERE enrollment=?",
-    ).run(successor.id, currentLaunch.id, original.id);
+    // The independent renewal already has both allowed intents in this
+    // snapshot. The legacy fixture instead models one charge held elsewhere.
+    if (currentApproval === independentLoginRenewal) {
+      assert.throws(() => admin.reserveRestrictedLogin({
+        enrollmentId: successor.id, launchId: currentLaunch.id,
+      }), {code:"login_budget"});
+    } else {
+      // Charge the one intent to the other enrollment; the successor has no
+      // local intent in this counterexample and its app-server is still live.
+      db.prepare(
+        "UPDATE managed_restricted_logins SET enrollment=?,launch=? WHERE enrollment=?",
+      ).run(original.id, oldLaunch.id, successor.id);
+      assert.throws(
+        () =>
+          admin.reserveRestrictedLogin({
+            enrollmentId: successor.id,
+            launchId: currentLaunch.id,
+          }),
+        { code: "login_budget" },
+      );
+      db.prepare(
+        "UPDATE managed_restricted_logins SET enrollment=?,launch=? WHERE enrollment=?",
+      ).run(successor.id, currentLaunch.id, original.id);
+    }
 
     const lookupSource = db.prepare(
       "SELECT * FROM managed_dispatches WHERE enrollment=? ORDER BY rowid",
