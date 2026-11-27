@@ -17,7 +17,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -25,6 +25,7 @@ import { DatabaseSync } from "node:sqlite";
 import { Store, createProject } from "../src/core.mjs";
 import { activatePlugin, createAtomicPlugin } from "../src/main.mjs";
 import { FeishuConnection } from "../src/feishu.mjs";
+import { parseFeishuInbound } from "../src/feishu-inbound.mjs";
 import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../src/codex-restricted-app-server-profile.mjs";
 import { localModel } from "../scripts/claude-validation/model.mjs";
 import { ownerPilotApprovalId, ownerSuccessorApprovalId } from "../src/managed-owner-pilot-contract.mjs";
@@ -412,6 +413,15 @@ async function ordinary(t, { decide = true, pilot = true } = {}) {
       }),
   };
   const instances = [];
+  // The runtime's ingress as the connection receives it, for canonical events
+  // the real parser would never produce (a carried creation time that is not
+  // a positive integer).
+  const ingress = [];
+  const originalFactory = options.connectionFactory;
+  options.connectionFactory = (config) => {
+    ingress.push(config.onMessage);
+    return originalFactory(config);
+  };
   const start = async (selection) => {
     await writeFile(join(dir, "claude-routing.json"), JSON.stringify(selection), { mode: 0o600 });
     const instance = await activatePlugin(host, options);
@@ -462,6 +472,8 @@ async function ordinary(t, { decide = true, pilot = true } = {}) {
     options,
     start,
     receive,
+    // A canonical event handed straight to the current runtime's ingress.
+    canonical: (event) => ingress.at(-1)(event, {}),
     ledger: () => ledgerAt(join(dir, "managed-claude.sqlite")),
     // The pilot state as the next activation will read it from disk.
     pilotState: async () => {
@@ -681,12 +693,15 @@ test(
 // `createdAt` to every canonical event whose message carries Feishu's
 // 13-digit create_time (every real message does); the ordinary path's field
 // whitelist in runtime.mjs (inboundFields) was not extended, so the ordinary
-// path ignores every real-shaped message on every project — with or without a
-// pilot, a handover or a Claude route. No entry-level fixture of the
-// implementer's carries create_time (only the route-level stand-in does), so
-// their suites cannot see it. Unchanged in 19eef41.
+// path ignored every real-shaped message on every project — with or without a
+// pilot, a handover or a Claude route (912b94f..1d90e4c: the former fact test
+// expected { status: "ignored" } for the real-shaped message and passed).
+// 15fcc46 admits the field and validates it. Pinned here on 15fcc46: the
+// real-shaped message is received, stored on disk with its creation time and
+// delivered to the terminal; the old shape is unchanged; a carried creation
+// time that is not a positive integer is ignored before any lane.
 test(
-  "REVIEW-FACT E4 ordinary entry, no pilot at all: a real-shaped Feishu text message (13-digit create_time) is ignored on a plain project and never reaches the terminal; the same message without create_time is received",
+  "REVIEW-FACT E4 ordinary entry, no pilot at all, 15fcc46: a real-shaped Feishu text message (13-digit create_time) is received on a plain project, stored on disk with its creation time and delivered to the terminal; the old shape is still received; a carried creation time that is not a positive integer is ignored",
   { timeout: 120000 },
   async (t) => {
     if (!requiresCli(t)) return;
@@ -698,41 +713,61 @@ test(
     const state = instance.store.snapshot();
     assert.equal(state.ownerPilotLedger, undefined);
     assert.equal(state.managedRuntimeRoutes, undefined);
+    const createdAt = Date.now();
     assert.deepEqual(
-      await h.receive("om_real", "Remember WORD-real. Reply OK.", { createdAt: Date.now() }),
-      { status: "ignored" },
+      await h.receive("om_real", "Remember WORD-real. Reply OK.", { createdAt }),
+      { status: "received" },
     );
-    await sleep(300);
-    assert.equal(h.privateInputs.length, 0);
-    assert.deepEqual(instance.store.snapshot().messages.filter((m) => m.direction === "inbound"), []);
     assert.deepEqual(
       await h.receive("om_fixture", "Remember WORD-fixture. Reply OK."),
       { status: "received" },
     );
+    // A carried creation time the real parser never produces: refused at the
+    // entry, whatever the text.
+    for (const [id, bad] of [["om_half", 1.5], ["om_zero", 0], ["om_string", String(createdAt)]]) {
+      const parsed = parseFeishuInbound(
+        {
+          event_id: "evt_" + id,
+          sender: { sender_type: "user", sender_id: { open_id: "ou_owner" } },
+          message: {
+            message_id: id,
+            chat_id: "oc_dm",
+            chat_type: "p2p",
+            message_type: "text",
+            content: JSON.stringify({ text: "Remember WORD-bad. Reply OK." }),
+            create_time: wireTime(createdAt),
+          },
+        },
+        "cli_fixture",
+      );
+      assert.equal(parsed.createdAt, createdAt);
+      assert.deepEqual(await h.canonical({ ...parsed, createdAt: bad }), { status: "ignored" }, String(bad));
+    }
     await sleep(300);
-    assert.equal(h.privateInputs.length, 1);
-    assert.match(h.privateInputs[0].text, /WORD-fixture/);
-  },
-);
-test(
-  "REVIEW E4 desired: a real-shaped Feishu text message (13-digit create_time) is received by the ordinary path on a plain project",
-  {
-    timeout: 120000,
-    todo: "912b94f, unchanged in 19eef41: feishu-inbound.mjs adds createdAt to the canonical event; runtime.mjs inboundFields (the ordinary path's field whitelist) does not admit it, so incoming() ignores every real-shaped message on every project",
-  },
-  async (t) => {
-    if (!requiresCli(t)) return;
-    const h = await ordinary(t, { pilot: false, decide: false });
-    const instance = await activatePlugin(h.host, h.options);
-    t.after(() => instance.close().catch(() => {}));
-    await instance.recovery;
+    // The terminal input embeds the project's history: the new message is the
+    // last WORD block of each input.
     assert.deepEqual(
-      await h.receive("om_real", "Remember WORD-real. Reply OK.", { createdAt: Date.now() }),
-      { status: "received" },
+      h.privateInputs.map((i) => [i.terminal, i.text.match(/WORD-[a-z]+\./g)?.at(-1)]),
+      [
+        ["dm-terminal", "WORD-real."],
+        ["dm-terminal", "WORD-fixture."],
+      ],
+      "both accepted messages reached the terminal, the refused ones did not",
     );
-    await sleep(300);
-    assert.equal(h.privateInputs.length, 1);
-    assert.match(h.privateInputs[0].text, /WORD-real/);
+    assert.deepEqual(h.outbound, []);
+    assert.deepEqual(h.model.requests, []);
+    // On disk, as the next activation reads it.
+    const onDisk = JSON.parse(readFileSync(join(h.dir, "state.json"), "utf8"));
+    assert.deepEqual(
+      onDisk.messages
+        .filter((m) => m.direction === "inbound")
+        .map((m) => [m.source.messageId, m.source.createdAt]),
+      [
+        ["om_real", createdAt],
+        ["om_fixture", undefined],
+      ],
+    );
+    assert.equal(onDisk.events.filter((e) => /om_(half|zero|string)/.test(e.id)).length, 0);
   },
 );
 // E3: with the handover decided but no route composed at all (the owner never
@@ -1093,32 +1128,35 @@ test(
     });
     assert.deepEqual(h.ledger(), { claims: [], turns: [], launches: [], fenced: [] });
     // Another private chat of the same owner and application: not this route's.
-    // Real-shaped: swallowed by the ordinary path's field whitelist (E4).
+    // Real-shaped: received by the ordinary path since 15fcc46 (E4); it was
+    // swallowed on 912b94f..1d90e4c.
     await second.emit("other chat, real create_time");
     await managedChecks(h, second, { model: 0, sends: 0 });
-    assert.equal(h.legacy.length, 0);
+    assert.equal(h.legacy.length, 1);
+    assert.equal(h.legacy[0].terminal, "t");
+    assert.match(h.legacy[0].text, /WORD-other-timed\./);
     assert.deepEqual(h.ledger().claims, []);
     // Timeless: the ordinary path handles it, as before the handover.
     await second.emit("other chat");
     await managedChecks(h, second, { model: 0, sends: 0 });
-    assert.equal(h.legacy.length, 1);
-    assert.equal(h.legacy[0].terminal, "t");
-    assert.match(h.legacy[0].text, /WORD-other\./);
+    assert.equal(h.legacy.length, 2);
+    assert.equal(h.legacy[1].terminal, "t");
+    assert.match(h.legacy[1].text, /WORD-other\./);
     assert.deepEqual(h.ledger().claims, []);
     // Pilot commands: refused by the ordinary path on the anchor project.
     await second.emit("pilot command");
     await managedChecks(h, second, { model: 0, sends: 0 });
-    assert.equal(h.legacy.length, 1);
+    assert.equal(h.legacy.length, 2);
     // The sealed pilot source with its command text: still a pilot command,
     // refused by the ordinary path; the route never sees it.
     await second.emit("sealed pilot source, command text");
     await managedChecks(h, second, { model: 0, sends: 0 });
-    assert.equal(h.legacy.length, 1);
+    assert.equal(h.legacy.length, 2);
     assert.equal(h.ledger().fenced.length, 0);
     // The same sealed identity as ordinary text: fenced by identity.
     await second.emit("sealed pilot source, ordinary text");
     await managedChecks(h, second, { model: 0, sends: 0 });
-    assert.equal(h.legacy.length, 1);
+    assert.equal(h.legacy.length, 2);
     assert.deepEqual(h.ledger().fenced, [{ messageId: "om_pilot_decision", reason: "sealed_source" }]);
     // Old, timeless and seconds-level sources.
     for (const [label, id, reason] of [
@@ -1128,7 +1166,7 @@ test(
     ]) {
       await second.emit(label);
       await managedChecks(h, second, { model: 0, sends: 0 });
-      assert.equal(h.legacy.length, 1, label);
+      assert.equal(h.legacy.length, 2, label);
       assert.equal(h.ledger().fenced.find((r) => r.messageId === id)?.reason, reason, label);
     }
     assert.deepEqual(h.ledger().claims, []);
@@ -1137,7 +1175,7 @@ test(
     await managedChecks(h, second, { model: 1, sends: 1 });
     assert.deepEqual(h.ledger().claims, ["om_new1"]);
     assert.deepEqual(h.ledger().turns, ["completed"]);
-    assert.equal(h.legacy.length, 1);
+    assert.equal(h.legacy.length, 2);
     // Redelivery: a duplicate.
     await second.emit("redelivery");
     await managedChecks(h, second, { model: 1, sends: 1 });
@@ -1151,16 +1189,18 @@ test(
     // claim stays denied and is never a second turn.
     await second.emit("redelivered claim after withdrawal");
     await managedChecks(h, second, { model: 1, sends: 1 });
-    assert.equal(h.legacy.length, 1);
+    assert.equal(h.legacy.length, 2);
     await second.emit("new source after withdrawal");
     await managedChecks(h, second, { model: 1, sends: 1 });
-    assert.equal(h.legacy.length, 2);
-    assert.match(h.legacy[1].text, /ordinary after withdrawal/);
+    assert.equal(h.legacy.length, 3);
+    assert.match(h.legacy[2].text, /ordinary after withdrawal/);
     assert.deepEqual(h.ledger().claims, ["om_new1"]);
-    // The same new source as a real-shaped event: swallowed (E4).
+    // The same new source as a real-shaped event: ordinary again (15fcc46;
+    // swallowed on 912b94f..1d90e4c, E4), still never a second turn.
     await second.emit("new source after withdrawal, real create_time");
     await managedChecks(h, second, { model: 1, sends: 1 });
-    assert.equal(h.legacy.length, 2);
+    assert.equal(h.legacy.length, 4);
+    assert.match(h.legacy[3].text, /ordinary after withdrawal, real create_time/);
     assert.deepEqual(h.ledger().claims, ["om_new1"]);
     await h.close(second);
   },
@@ -1337,7 +1377,7 @@ test(
 );
 
 test(
-  "REVIEW-FACT M5 managed entry: a refused proposal for a formally closed pilot with no decision in effect names a target the route never occupied — no ledger row, no handover — and the target stays on the ordinary path with no notice; there a real-shaped source is still swallowed (E4) and pilot commands are still refused",
+  "REVIEW-FACT M5 managed entry: a refused proposal for a formally closed pilot with no decision in effect names a target the route never occupied — no ledger row, no handover — and the target stays on the ordinary path with no notice; there a real-shaped source is received like a timeless one (15fcc46) and pilot commands are still refused",
   { timeout: 240000 },
   async (t) => {
     if (!requiresCli(t)) return;
@@ -1359,12 +1399,16 @@ test(
     assert.equal(h.legacy.length, 1);
     assert.equal(h.legacy[0].terminal, "t");
     assert.match(h.legacy[0].text, /WORD-plain\./);
+    // Real-shaped: ordinary as well since 15fcc46 (E4); the route is not
+    // involved and still owns no ledger.
     await second.emit("never occupied, real-shaped source");
     await managedChecks(h, second, { model: 0, sends: 0 });
-    assert.equal(h.legacy.length, 1);
+    assert.equal(h.legacy.length, 2);
+    assert.equal(h.legacy[1].terminal, "t");
+    assert.match(h.legacy[1].text, /WORD-plain-timed\./);
     await second.emit("pilot command");
     await managedChecks(h, second, { model: 0, sends: 0 });
-    assert.equal(h.legacy.length, 1);
+    assert.equal(h.legacy.length, 2);
     assert.equal(h.ledger(), null);
     assert.equal(h.sendRequests().length, 0);
     await h.close(second);
