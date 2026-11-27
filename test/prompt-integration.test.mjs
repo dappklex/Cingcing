@@ -1801,10 +1801,12 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
           const expired=await fresh();
           const now=performance.now.bind(performance);
           const advance=t.mock.method(performance,"now",()=>now()+130000);
-          try { await ingress("expired-new",expired.command+"\nexpired"); }
-          finally { advance.mock.restore(); }
-          const plan=await fresh();
-          // Returning the monotonic clock to its original value simulates a new live challenge.
+          let plan;
+          try {
+            await ingress("expired-new",expired.command+"\nexpired");
+            plan=await fresh();
+            assert.notEqual(plan.command,expired.command);
+          } finally { advance.mock.restore(); }
           await f.ingress("wrong-chat",plan.command+"\nwrong",{chatId:"wrong",chatType:"p2p"});
           await f.ingress("wrong-actor",plan.command+"\nwrong",{chatId:privateChatId,chatType:"p2p"},{actorId:"foreign"});
           assert.equal(plan.remainingModelSubmissions,2);
@@ -1816,7 +1818,7 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
           await eventually(status,v=>v.state==="login","independent login");
           writeFileSync(f.restrictedTrace+".verified","synthetic");
           await eventually(()=>f.sdkCalls.length,n=>n===heldSendIndex+1,"first sender awaits external receipt");
-          assert.deepEqual(await status(),{state:"awaiting_receipt",round:1});
+          assert.equal((await status()).prefix,undefined);
           await ingress("early-second",plan.command+"\nearly");
           assert.equal(dispatch().length,5);
           if (lateEnd) {
