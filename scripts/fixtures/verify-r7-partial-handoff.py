@@ -1,4 +1,4 @@
-"""Exercise publisher commands with copies of the specified R7 or R8 package and original ledger.
+"""Exercise publisher commands with copies of the specified R7, R8 or R9 package and original ledger.
 
 Run from a clean repository with the original release directory and optional --unstarted.
 The synthetic host redirects publisher inspection and writer observations into a
@@ -22,7 +22,7 @@ if len(sys.argv) not in (2, 3) or sys.argv[2:] not in (
     ["--review-pair"],
 ):
     raise SystemExit(
-        "Usage: python3 scripts/fixtures/verify-r7-partial-handoff.py /path/to/owner-pilot-v5-r7-or-r8 [--unstarted|--review-pair]"
+        "Usage: python3 scripts/fixtures/verify-r7-partial-handoff.py /path/to/owner-pilot-v5-{r7,r8,r9} [--unstarted|--review-pair]"
     )
 real = Path(sys.argv[1]).resolve(strict=True)
 if real.name not in {"owner-pilot-v5-r7", "owner-pilot-v5-r8", "owner-pilot-v5-r9"}:
@@ -81,7 +81,9 @@ with tempfile.TemporaryDirectory(prefix="r7-partial-") as temporary:
     old = load_site(real)
     # On R8 use only the retired, immutable archive. The independent ordinary
     # writer is serving the original ledger while this fixture runs.
-    original = real / "postpilot-backup" if release == "r8" else Path(old["stateDir"])
+    archive = real / "postpilot-backup"
+    sealed = release == "r8" or (release == "r9" and archive.is_dir())
+    original = archive if sealed else Path(old["stateDir"])
     sql = data / "conversations.sqlite"
     for sub in ["candidate", "rollback"]:
         shutil.copytree(
@@ -97,7 +99,7 @@ with tempfile.TemporaryDirectory(prefix="r7-partial-") as temporary:
     for f in ["conversations.sqlite", "state.json", "credential-intents.json"]:
         origin = original / f
         if f.endswith(".sqlite"):
-            assert (release == "r8" or ident(origin) == old["sqliteId"]) and not any(
+            assert (sealed or ident(origin) == old["sqliteId"]) and not any(
                 Path(str(origin) + e).exists() for e in ["-wal", "-shm", "-journal"]
             )
         b = origin.read_bytes()
@@ -107,7 +109,7 @@ with tempfile.TemporaryDirectory(prefix="r7-partial-") as temporary:
                 Path(str(origin) + e).exists() for e in ["-wal", "-shm", "-journal"]
             )
             assert origin.read_bytes() == b and (
-                release == "r8" or ident(origin) == old["sqliteId"]
+                sealed or ident(origin) == old["sqliteId"]
             )
     sqlid = ident(sql)
     sqlite3.connect(str(sql) + ".owner.sqlite").close()

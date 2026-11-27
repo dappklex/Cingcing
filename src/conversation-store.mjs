@@ -203,7 +203,9 @@ export class ConversationStore {
       const next = this.#observedEnrollment(link.approval, {projectId,channelId:ownerChannel(link.approval),agentId:"owner"});
       if (next.status !== "observed") return next;
       return {
-        ...next, operationId, loginIntents:link.approval === independentApproval ? next.loginIntents : next.loginIntents + prior.history.length - 1,
+        ...next, operationId,
+        ...(link.approval === independentApproval && {independentTrial: true}),
+        loginIntents:link.approval === independentApproval ? next.loginIntents : next.loginIntents + prior.history.length - 1,
         ...(prior.previousOperation && {previousOperationId:prior.previousOperation,
           originalDispatchId:prior.originalDispatchId,originalSourceKey:prior.originalSourceKey}),
         predecessorDispatchId:prior.dispatchId, predecessorSourceKey:prior.sourceKey,
