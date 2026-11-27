@@ -10,6 +10,9 @@ import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../../src/codex-restricte
 const query = new URL(import.meta.url).searchParams;
 const trace = query.get("trace");
 const fault = query.get("dropReply");
+const issuerPort = query.get("issuerPort");
+if (issuerPort) assert.match(issuerPort, /^[1-9][0-9]{0,4}$/);
+const issuer = issuerPort ? "http://127.0.0.1:" + issuerPort : null;
 function alter(frame, method) {
   const before = JSON.stringify(frame);
   if (frame.method === "remoteControl/status/changed") {
@@ -38,8 +41,8 @@ childProcess.spawn = (path, argv, options) => {
     '(version 1)(allow default)(deny network*)(deny file-read* (subpath "/Users/shuli/.codex"))';
   const child = spawn(
     "/usr/bin/sandbox-exec",
-    ["-p", sandbox, path, ...argv],
-    options,
+    ["-p", sandbox + (issuer && !probe ? `(allow network-outbound (remote ip "localhost:${issuerPort}"))` : ""), path, ...argv],
+    issuer && !probe ? {...options, env:{...options.env, CODEX_APP_SERVER_LOGIN_ISSUER:issuer}} : options,
   );
   if (!probe) {
     const methods = new Map();
@@ -53,7 +56,24 @@ childProcess.spawn = (path, argv, options) => {
             while ((newline = pending.indexOf("\n")) >= 0) {
               const frame = JSON.parse(pending.slice(0, newline));
               pending = pending.slice(newline + 1);
-              alter(frame, methods.get(frame.id));
+              const method = methods.get(frame.id);
+              if (issuer && method === "account/login/start") {
+                const issued = frame.result?.type === "chatgptDeviceCode" &&
+                  frame.result.verificationUrl === issuer + "/codex/device" &&
+                  typeof frame.result.userCode === "string" && frame.result.userCode.length > 0;
+                appendFileSync(trace, JSON.stringify({method:"native-login-reply", issued,
+                  rpcError:frame.error?.code ?? null}) + "\n");
+                if (fault === "issuer-corrupt" && issued) {
+                  delete frame.result;
+                  frame.error = { code: "invalid", message: "synthetic" };
+                }
+                if ((fault === "issuer-lost" && issued) ||
+                    (fault === "issuer-lost-negative" && frame.error?.code === -32603)) {
+                  child.kill("SIGTERM");
+                  continue;
+                }
+              }
+              alter(frame, method);
               this.push(JSON.stringify(frame) + "\n");
             }
             done();
@@ -66,7 +86,7 @@ childProcess.spawn = (path, argv, options) => {
     child.stdin.write = (data, ...args) => {
       const { id, method } = JSON.parse(data);
       if (id !== undefined) methods.set(id, method);
-      if (method === "account/login/start") {
+      if (!issuer && method === "account/login/start") {
         appendFileSync(
           trace,
           JSON.stringify({ method: "withheld-login" }) + "\n",
@@ -79,6 +99,7 @@ childProcess.spawn = (path, argv, options) => {
           "initialized",
           "config/read",
           "configRequirements/read",
+          ...(issuer ? ["account/login/start"] : []),
         ].includes(method),
       );
       appendFileSync(trace, JSON.stringify({ method }) + "\n");

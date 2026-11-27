@@ -612,6 +612,9 @@ function createInteractiveEngine({
     markOpenStage(stage) {
       if (restricted && accountVerified) openStage = stage;
     },
+    loginWriteFailed() {
+      if (restricted && charged && !accountVerified) diagnostic ??= "auth_login_start_write_unknown";
+    },
     reserveLogin: reserveLogin && (() => {
       const result = reserveLogin();
       charged = true;
@@ -935,6 +938,6 @@ export function codexInteractiveStartup(cap) {
     argv: s.argv,
     guard: s.guard,
     reserveLogin: s.reserveLogin,
-    ...(s.restricted ? { restricted: s.restricted } : {}),
+    ...(s.restricted ? { restricted: s.restricted, loginWriteFailed: s.loginWriteFailed } : {}),
   };
 }

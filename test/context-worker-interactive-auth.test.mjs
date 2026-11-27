@@ -6,8 +6,8 @@ import { fileURLToPath } from "node:url";
 import * as processModule from "../src/context-process.mjs";
 import { workerInteractiveFixture as fixture } from "./helpers/context-worker-interactive-fixture.mjs";
 
-async function terminal(f, dispatchId) {
-  const deadline = performance.now() + 8000;
+async function terminal(f, dispatchId, observationMs = 8000) {
+  const deadline = performance.now() + observationMs;
   for (;;) {
     const s = await f.service.control("managedStatus", { dispatchId });
     if (
@@ -545,7 +545,7 @@ test("parent completion permit rechecks auth cutoff after its own Owner callback
   }
 });
 
-async function restrictedFork(t, planType, dropReply, preloginProbe = false, challengeCallback) {
+async function restrictedFork(t, planType, dropReply, preloginProbe = false, challengeCallback, issuerPort) {
   const { stat, mkdtemp, rm, readFile } = await import("node:fs/promises");
   const { createHash } = await import("node:crypto");
   const { tmpdir } = await import("node:os");
@@ -582,7 +582,20 @@ async function restrictedFork(t, planType, dropReply, preloginProbe = false, cha
   const trace = join(scratch, "rpc.jsonl");
   preload.searchParams.set("trace", trace);
   if (dropReply) preload.searchParams.set("dropReply", dropReply);
+  let workerEntry;
+  if (issuerPort) {
+    preload.searchParams.set("issuerPort", String(issuerPort));
+    if (process.env.CINGCING_TEST_R10_CONTROL === "1") {
+      const original="/Users/shuli/orca/projects/Cingcing/.superpowers/releases/owner-pilot-v5-r10/candidate/context-worker.mjs";
+      const bytes=await readFile(original);
+      assert.equal(createHash("sha256").update(bytes).digest("hex"),
+        "71809046643601afbad5d83d91fcfbd05c61fb019f3e654958b021a645ffd796");
+      workerEntry=join(scratch,"r10-context-worker.mjs");
+      writeFileSync(workerEntry,bytes);
+    }
+  }
   const f = await fixture(t, "worker-restricted", {
+    workerEntry,
     profiles,
     workerPreload: preload.href,
     onChallenge() {
@@ -776,7 +789,7 @@ test("original restricted fork with the real binary admits the login intent only
     "offline-probe",
     "synthetic",
   );
-  assert.equal((await terminal(f, dispatch.dispatchId)).state, "blocked");
+  assert.deepEqual(await terminal(f, dispatch.dispatchId), {state:"blocked", code:"auth_login_start_write_unknown"});
   const trace = await f.rpcTrace();
   assert.deepEqual(
     trace.map((row) => row.method),
@@ -1035,5 +1048,68 @@ for (const mode of ["warning-unrecognized", "warning-repeated", "usage-negative"
       sql.close();
     }
     assert.equal((await f.rpcTrace()).filter(r => r.method === "turn/start").length, 1);
+  });
+}
+
+for (const [mode, originalCode, fixedCode, nativeError] of [
+  ["issued","auth_charged_open_failed","auth_login_start_challenge_invalid",null],
+  ["lost","auth_login_start_rpc_failed","auth_login_start_transport_lost",null],
+  ["withhold","auth_login_start_rpc_failed","auth_login_start_rpc_timeout",undefined],
+  ["403","auth_login_start_rpc_rejected","auth_login_start_http_403",-32603],
+  ["lost-negative","auth_login_start_rpc_failed","auth_login_start_transport_lost",-32603],
+  ["400","auth_login_start_rpc_rejected","auth_login_start_http_4xx",-32603],
+  ["429","auth_login_start_rpc_rejected","auth_login_start_http_429",-32603],
+  ["corrupt","auth_login_start_rpc_rejected","auth_login_start_reply_invalid",null],
+  ["404","auth_login_start_rpc_rejected","auth_login_start_device_unavailable",-32600],
+  ["503","auth_login_start_rpc_rejected","auth_login_start_http_5xx",-32603],
+  ["bad-json","auth_login_start_rpc_rejected","auth_login_start_rpc_rejected",-32603],
+]) {
+  test("restricted native device issuer boundary: " + mode, {timeout:24000}, async t => {
+    const { createServer } = await import("node:http");
+    const { DatabaseSync } = await import("node:sqlite");
+    let userCodeRequests = 0;
+    const server = createServer((req,res) => {
+      req.resume();
+      assert.equal(req.method,"POST");
+      if (req.url === "/api/accounts/deviceauth/token") return; // Never authorize this synthetic code.
+      assert.equal(req.url,"/api/accounts/deviceauth/usercode");
+      userCodeRequests++;
+      assert.equal(userCodeRequests,1);
+      if (mode === "withhold") return;
+      if (mode === "bad-json") return res.end("{}");
+      if (["400","403","404","429","503","lost-negative"].includes(mode)) {
+        res.writeHead(mode === "lost-negative" ? 403 : Number(mode));
+        return res.end("synthetic upstream error");
+      }
+      res.setHeader("content-type","application/json");
+      res.end(JSON.stringify({device_auth_id:"fixture",user_code:"FIXTURE-ONLY",interval:"30"}));
+    });
+    await new Promise((resolve,reject)=>server.once("error",reject).listen(0,"127.0.0.1",resolve));
+    t.after(()=>new Promise(resolve=>{server.close(resolve);server.closeAllConnections();}));
+    const f = await restrictedFork(t,"pro","issuer-"+mode,true,undefined,server.address().port);
+    if (!f) return;
+    await f.declare();
+    const e = await f.enroll();
+    const d = await f.dispatch(e.enrollmentId,"isolated-"+mode,"synthetic");
+    // The withhold case deliberately spans the unchanged ten-second stdio RPC timer.
+    const outcome = await terminal(f,d.dispatchId,mode==="withhold" ? 15000 : 8000);
+    const trace = await f.rpcTrace();
+    const reply = trace.filter(f=>f.method==="native-login-reply");
+    assert.equal(reply.length,nativeError===undefined ? 0 : 1);
+    if (reply.length) {
+      assert.equal(reply[0].rpcError,nativeError);
+      assert.equal(reply[0].issued,["issued","lost","corrupt"].includes(mode));
+    }
+    assert.equal(userCodeRequests,1);
+    assert.equal(f.challenges.length,0);
+    assert.equal(trace.filter(f=>f.method==="account/login/start").length,1);
+    const code=process.env.CINGCING_TEST_R10_CONTROL==="1" ? originalCode : fixedCode;
+    assert.deepEqual(outcome,{state:"blocked",code});
+    const db=new DatabaseSync(join(f.base,"source.sqlite"),{readOnly:true});
+    try {
+      assert.equal(db.prepare("SELECT count(*) n FROM managed_restricted_logins").get().n,1);
+      assert.equal(db.prepare("SELECT count(*) n FROM managed_turns").get().n,0);
+      assert.equal(db.prepare("SELECT code FROM managed_dispatches WHERE id=?").get(d.dispatchId).code,code);
+    } finally { db.close(); }
   });
 }

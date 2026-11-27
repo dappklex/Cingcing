@@ -66,6 +66,20 @@ export function buildCodexDeviceAuthConfig(requirements) {
     return CONFIG;
   } catch { throw error('AUTH_CONFIG_UNAVAILABLE'); }
 }
+const deviceStartFailure = new Map([
+  ['device_start_unavailable', 'auth_login_start_device_unavailable'],
+  ['device_start_http_403', 'auth_login_start_http_403'],
+  ['device_start_http_429', 'auth_login_start_http_429'],
+  ['device_start_http_4xx', 'auth_login_start_http_4xx'],
+  ['device_start_http_5xx', 'auth_login_start_http_5xx'],
+  ['request_timeout', 'auth_login_start_rpc_timeout'],
+  ['stream_ended', 'auth_login_start_transport_lost'],
+  ['process_exit', 'auth_login_start_transport_lost'],
+  ['process_error', 'auth_login_start_transport_lost'],
+  ['write_failed', 'auth_login_start_write_unknown'],
+  ['partial_frame', 'auth_login_start_reply_invalid'],
+  ['invalid_protocol', 'auth_login_start_reply_invalid'],
+]);
 function deferred() {
   let resolve, reject;
   const promise = new NativePromise((a, b) => { resolve = a; reject = b; });
@@ -340,10 +354,11 @@ export function createCodexDeviceAuth(options) {
       success(snapshot);
     }, reason => {
       if (cleanup) return;
-      const negativeAck = types.isNativeError(reason) && !types.isProxy(reason) &&
-        Object.getOwnPropertyDescriptor(reason, 'code')?.value === 'request_rejected';
+      const cause = types.isNativeError(reason) && !types.isProxy(reason)
+        ? Object.getOwnPropertyDescriptor(reason, 'code')?.value : undefined;
+      const startDetail = restrictedClock && method === 'account/login/start' ? deviceStartFailure.get(cause) : undefined;
       const rejection = method === 'account/read' ? 'auth_account_read_rpc_rejected' : 'auth_login_start_rpc_rejected';
-      fail('AUTH_REQUEST_FAILED', negativeAck ? rejection : rpcFailure);
+      fail('AUTH_REQUEST_FAILED', startDetail ?? (cause === 'request_rejected' ? rejection : rpcFailure));
     }, job) && !cleanup) fail('AUTH_SOURCE_UNSUPPORTED');
   }
   function finishAccount(v) {
@@ -423,7 +438,10 @@ export function createCodexDeviceAuth(options) {
   }
   function startResponse(v) {
     if (!only(v, ['type', 'loginId', 'verificationUrl', 'userCode']) || v.type !== 'chatgptDeviceCode' || !uuid(v.loginId) ||
-      v.verificationUrl !== 'https://auth.openai.com/codex/device' || !text(v.userCode, 256)) { fail('AUTH_PROTOCOL_INVALID'); return; }
+      v.verificationUrl !== 'https://auth.openai.com/codex/device' || !text(v.userCode, 256)) {
+      fail('AUTH_PROTOCOL_INVALID', restrictedClock ? 'auth_login_start_challenge_invalid' : undefined);
+      return;
+    }
     loginId = v.loginId;
     if (early) { const saved = early; early = undefined; completion(saved); return; }
     phase = 'challenge';

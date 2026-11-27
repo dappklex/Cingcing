@@ -43,7 +43,7 @@ export async function interactiveSourceFixture(t, options = {}) {
     t.mock.method(childProcess, "fork", (path, args, forkOptions) => {
       const child = originalFork(
         options.realWorker
-          ? path
+          ? options.workerEntry ?? path
           : fileURLToPath(
               new URL(
                 "../fixtures/managed-authority-child.mjs",
