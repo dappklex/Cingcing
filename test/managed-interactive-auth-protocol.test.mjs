@@ -20,6 +20,9 @@ const base = {
 };
 test("private channel rejects unknown/inherited actions and malformed receipts with fixed errors", () => {
   for (const frame of [
+    { ...base, action:"scopeCheck", runId:"run", grantDeadline:100, stage:"ready" },
+    { ...base, action:"scopeCheck", runId:"run", stage:"beforeLogin" },
+    { ...base, action:"scopeChecked", runId:"run", stage:"beforeThread", accountPredicate:{} },
     { ...base, action: "toString" },
     { ...base, action: "__proto__" },
     { ...base, action: "ready", ready: true },

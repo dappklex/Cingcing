@@ -18,7 +18,7 @@ import {
   reserveRestrictedLoginAttachment,
 } from "./managed-authority-relay.mjs";
 import { retainOwnerForCompletion } from "./plugin-owner.mjs";
-import { ownerApproval } from "./managed-owner-pilot-contract.mjs";
+import { independentLoginRenewal, ownerApproval } from "./managed-owner-pilot-contract.mjs";
 import { validControlId } from "./context-protocol.mjs";
 import { assertCodexWireContract } from "./codex-wire-contract.mjs";
 const NativePromise = Promise,
@@ -162,7 +162,7 @@ export function assertManagedInteractiveAccountSelection(input, selection) {
   )
     throw failure();
 }
-export function createManagedInteractiveAuthSource(options, originalThreadId) {
+export function createManagedInteractiveAuthSource(options, originalThreadId, verifySelection) {
   if (
     !pilotShape(options, [
       "relay",
@@ -205,6 +205,9 @@ export function createManagedInteractiveAuthSource(options, originalThreadId) {
   });
   const original = captured.attachment,
     profile = captured.profile;
+  if (original.binding.approvalId === independentLoginRenewal ?
+      !launch || !originalThreadId || typeof verifySelection !== "function" || types.isProxy(verifySelection)
+      : verifySelection !== undefined) throw failure();
   if (originalThreadId !== undefined && !ownerApproval(original.binding.approvalId)) throw failure();
   if (launch) {
     assertManagedCodexRestricted170Profile(profile);
@@ -229,6 +232,7 @@ export function createManagedInteractiveAuthSource(options, originalThreadId) {
   });
   if (Buffer.byteLength(JSON.stringify(declaration)) > 32768) throw failure();
   const jobs = new Map();
+  let selectionPending = false;
   let closed = false,
     run,
     last = Date.now();
@@ -303,6 +307,21 @@ export function createManagedInteractiveAuthSource(options, originalThreadId) {
         grantDeadline: input.grantDeadline,
       });
       check();
+    },
+    async confirmSelection() {
+      checkAuth();
+      if (!verifySelection || selectionPending) throw failure();
+      const work = deferred();
+      selectionPending = true;
+      try {
+        retainOwnerForCompletion(owner, work.promise);
+        checkAuth();
+        await verifySelection();
+        checkAuth();
+      } finally {
+        selectionPending = false;
+        work.resolve();
+      }
     },
     assertAccount(account) {
       if (launch) assertCodex170AccountObservation(account, accountPredicate);
@@ -411,9 +430,9 @@ export function createManagedInteractiveAuthSource(options, originalThreadId) {
       return Object.freeze({
         closed,
         runCount: run ? 1 : 0,
-        retainedParentJobs: [...jobs.values()].filter((j) => !j.settled).length,
+        retainedParentJobs: Number(selectionPending) + [...jobs.values()].filter((j) => !j.settled).length,
         parentCleanup:
-          closed && [...jobs.values()].every((j) => j.settled)
+          closed && !selectionPending && [...jobs.values()].every((j) => j.settled)
             ? "confirmed"
             : "unconfirmed",
         productionEligibility: "unqualified",

@@ -11,6 +11,7 @@ import {
 export async function assertSharedSuccessorBudget(source, copy, {
   currentApproval = ownerSuccessorApprovalId,
   previousApproval = ownerPilotApprovalId,
+  accountWitness,
 } = {}) {
   await backup(source, copy);
   const store = new ConversationStore(copy);
@@ -32,9 +33,10 @@ export async function assertSharedSuccessorBudget(source, copy, {
     // The independent renewal already has both allowed intents in this
     // snapshot. The legacy fixture instead models one charge held elsewhere.
     if (currentApproval === independentLoginRenewal) {
-      assert.throws(() => admin.reserveRestrictedLogin({
-        enrollmentId: successor.id, launchId: currentLaunch.id,
-      }), {code:"login_budget"});
+      const attempt = {enrollmentId:successor.id, launchId:currentLaunch.id};
+      assert.throws(() => admin.reserveRestrictedLogin(attempt, {...accountWitness, workspaceId:"mismatch"}),
+        {code:"activation_unconfirmed"});
+      assert.throws(() => admin.reserveRestrictedLogin(attempt, accountWitness), {code:"login_budget"});
     } else {
       // Charge the one intent to the other enrollment; the successor has no
       // local intent in this counterexample and its app-server is still live.

@@ -16,7 +16,7 @@ const witness = {
 };
 
 async function fixture(t) {
-  const { observeOwnerCodexAccount } = await loader();
+  const { observeOwnerCodexAccount, observeOwnerCodexSelection } = await loader();
   assert.equal(typeof observeOwnerCodexAccount, "function");
   let current = true, identity = "2".repeat(64), checks = 0, onRead = () => {};
   const calls = [];
@@ -40,7 +40,7 @@ async function fixture(t) {
   t.mock.method(childProcess, "execFile", (_exe, args, options, callback) => {
     calls.push(args[1]);
     assert.equal(options.shell, false);
-    const result = { identity, witness };
+    const result = { identity, witness, ...(args[1] === "select" && {display:{email:"person@example.invalid",workspaceName:null}}) };
     queueMicrotask(() => {
       onRead(result);
       callback(result.launchError ?? null, JSON.stringify(result.envelope ?? result));
@@ -48,6 +48,7 @@ async function fixture(t) {
   });
   return {
     async observe() { return observeOwnerCodexAccount(input); },
+    async select() { return observeOwnerCodexSelection(input); },
     invalidate() { current = false; },
     replace() { identity = "3".repeat(64); },
     mutate(fn) { onRead = fn; },
@@ -113,4 +114,17 @@ test("owner witness exposes only safe stage and failure codes across the Orca er
     code: "OWNER_ACCOUNT_ROUTE_UNAVAILABLE",
     message: "Owner Codex account observation unavailable (observe/OWNER_ACCOUNT_ROUTE_UNAVAILABLE)",
   });
+});
+
+test("local selection displays the matched account and remote workspace separately from the ordinary witness", async t => {
+  const f = await fixture(t);
+  const chosen = (await f.select()).consume();
+  assert.deepEqual(chosen.witness,witness);
+  assert.deepEqual(chosen.display,{email:"person@example.invalid",workspaceName:null});
+  assert.deepEqual(f.calls,["inspect","select","inspect","inspect"]);
+  for (const display of [{email:"unidentified",workspaceName:null},
+    {email:"person@example.invalid",workspaceName:"bad\u202ename"}, {email:"person@example.invalid"}]) {
+    f.mutate(r=>{r.display=display});
+    await assert.rejects(f.select(),{code:"OWNER_ACCOUNT_OBSERVATION_INVALID"});
+  }
 });

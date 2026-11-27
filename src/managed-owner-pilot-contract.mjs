@@ -50,7 +50,7 @@ export const independentApproval = "owner-pilot-" + independentDecision.id;
 // One additional original-owner login within the independent trial's existing cost scope.
 export const independentLoginRenewal = independentApproval + "-login-renewal-1";
 export const independentApprovals = Object.freeze([independentApproval, independentLoginRenewal]);
-export const independentLoginCommand = "/cingcing-pilot 授权额外登录一次 同账户同工作区同模型 仅订阅只读 沿用两轮总额";
+export const independentLoginCommand = "/cingcing-pilot 授权额外登录一次 确认本次所选账户和远端工作区 gpt-6.1-sol 订阅只读 沿用两轮总额";
 export const isIndependentApproval = id => independentApprovals.includes(id);
 export const ownerPilotStartupNoticeKind = "owner-pilot-startup-notice";
 export const ownerPilotStartupFailureText =
@@ -148,7 +148,8 @@ export function ownerOperations(state) {
 }
 export function appendOwnerOperation(state, record) {
   if (record.approvalId === independentLoginRenewal) {
-    if (!state.ownerIndependentTrial || state.ownerIndependentLoginRenewal || ownerOperations(state).length !== 4)
+    if (!state.ownerIndependentTrial || state.ownerIndependentLoginRenewal || ownerOperations(state).length !== 4 ||
+        !scopedRenewalId(record.operationId) || renewalScopeFromOperation(record.operationId).digest !== record.confirmedAccountScope)
       throw Error("Unexpected independent login renewal history");
     state.ownerIndependentLoginRenewal = record;
     return;
@@ -294,25 +295,27 @@ export function ownerPilotClaimsSource(route, source) {
   );
 }
 
-export const successorOperationId = (
-  predecessor,
-  sourceKey,
-  body,
-  expiresAt,
-  approval = ownerSuccessorApprovalId,
-) =>
-  "successor." +
-  expiresAt +
-  "." +
-  successorDigest(
-    JSON.stringify([
-      approval,
-      predecessor,
-      sourceKey,
-      successorDigest(body),
-      expiresAt,
-    ]),
-  );
+const renewalScopeId = /^successor\.[0-9]{13}\.[a-f0-9]{64}\.([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})\.([a-f0-9]{64})$/;
+export const legacySuccessorId = id => typeof id === "string" && /^successor\.[0-9]{13}\.[a-f0-9]{64}$/.test(id);
+export const scopedRenewalId = id => typeof id === "string" && renewalScopeId.test(id);
+export function renewalScopeFromOperation(id) {
+  const match = typeof id === "string" && renewalScopeId.exec(id);
+  if (!match) throw Error("Missing confirmed account selection");
+  return {nonce:match[1], digest:match[2]};
+}
+export function renewalScopeDigest(nonce, projectId, predecessor, witness) {
+  return successorDigest(JSON.stringify(["independent-login-selection-v1", nonce, projectId, predecessor,
+    independentApproval, witness.userIdSha256, witness.workspaceId, witness.backendOrigin, witness.planType]));
+}
+export function successorOperationId(predecessor, sourceKey, body, expiresAt, approval = ownerSuccessorApprovalId, scope) {
+  const fields = [approval, predecessor, sourceKey, successorDigest(body), expiresAt];
+  if (approval === independentLoginRenewal) {
+    if (!scope) throw Error("Missing confirmed account selection");
+    fields.push(scope.nonce,scope.digest);
+    return "successor."+expiresAt+"."+successorDigest(JSON.stringify(fields))+"."+scope.nonce+"."+scope.digest;
+  }
+  return "successor."+expiresAt+"."+successorDigest(JSON.stringify(fields));
+}
 
 function successorDigest(value) {
   return createHash("sha256").update(value).digest("hex");

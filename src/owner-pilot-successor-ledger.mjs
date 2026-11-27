@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import { isLoginStartDiagnostic } from "./codex-login-start-diagnostics.mjs";
 import { managedSendTargetMetadata } from "./managed-outbound-store.mjs";
 import {
-  ownerPilotApprovalId, independentApproval, ownerPredecessorApprovals, isIndependentApproval, ownerDepth,
+  ownerPilotApprovalId, independentApproval, independentLoginRenewal, ownerPredecessorApprovals, isIndependentApproval, ownerDepth,
   ownerChannel,
   ownerApprovals,
 } from "./managed-owner-pilot-contract.mjs";
@@ -43,9 +43,11 @@ export function inspectIndependentStartupFailure(db, dispatchId, approval = inde
   `,
     )
     .get(dispatchId, approval);
+  const selectionMismatch = approval === independentLoginRenewal &&
+    ["auth_workspace_witness_mismatch","auth_account_witness_mismatch"].includes(row?.code);
   if (
     !row ||
-    !isLoginStartDiagnostic(row.code) ||
+    (!isLoginStartDiagnostic(row.code) && !selectionMismatch) ||
     digest(row.target_json) !== row.target_digest
   )
     return;
@@ -68,7 +70,7 @@ export function inspectIndependentStartupFailure(db, dispatchId, approval = inde
   )
     return;
   return {
-    phase: "login_start",
+    phase: selectionMismatch ? "account_selection" : "login_start",
     code: row.code,
     dispatchId: row.dispatchId,
     sourceKey: row.sourceKey,
