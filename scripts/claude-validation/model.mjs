@@ -14,7 +14,9 @@ export async function localModel(reply) {
       for await (const chunk of req) raw += chunk;
       const body = JSON.parse(raw);
       requests.push(body);
-      const block = reply(body);
+      // A reply may be gated by the caller: the HTTP call stays pending until
+      // the returned promise settles (or never settles: deliberate disconnect).
+      const block = await reply(body);
       if (!block) {
         return;
       } // deliberate disconnect test: leave the HTTP call pending
