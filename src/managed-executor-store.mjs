@@ -1,5 +1,5 @@
 import { inspectPredecessor, installSuccessorLinkSchema } from "./owner-pilot-successor-ledger.mjs";
-import { independentApprovals, independentLoginRenewal, isIndependentApproval, ownerDepth, ownerFollowup, ownerApprovals, isOwnerChannel, ownerChannel, successorOperationId, matchesPilotChannel, ownerApproval, ownerPilotApprovalId } from "./managed-owner-pilot-contract.mjs";
+import { renewalScopeDigest, renewalScopeFromOperation, independentApprovals, independentLoginRenewal, isIndependentApproval, ownerDepth, ownerFollowup, ownerApprovals, isOwnerChannel, ownerChannel, successorOperationId, matchesPilotChannel, ownerApproval, ownerPilotApprovalId } from "./managed-owner-pilot-contract.mjs";
 import {
   managedSendTargetMetadata,
   persistManagedSendTarget,
@@ -849,6 +849,7 @@ export class ManagedExecutorStore {
               captured.sourceKey,
               captured.body,
               expiresAt,e.approval,
+              e.approval === independentLoginRenewal ? renewalScopeFromOperation(pilot.request.activationId) : undefined,
             ) ||
           this.#db
             .prepare(
@@ -963,7 +964,7 @@ export class ManagedExecutorStore {
       return { launchId: a.launchId, workspacePath: e.workspace };
     });
   }
-  reserveRestrictedLogin(a) {
+  reserveRestrictedLogin(a, accountWitness) {
     shape(a, ["enrollmentId", "launchId"]);
     return this.#tx(() => {
       const enrollment = this.#enrollment(a.enrollmentId);
@@ -977,7 +978,7 @@ export class ManagedExecutorStore {
       if (!activeChild) fail("launch_conflict");
       if (ownerFollowup(enrollment.approval)) {
         this.#assertPhysicalLedger();
-        const link = this.#db.prepare(`SELECT o.predecessor,o.evidence,c.project FROM managed_owner_successor_operations o
+        const link = this.#db.prepare(`SELECT o.operation,o.predecessor,o.evidence,c.project FROM managed_owner_successor_operations o
           JOIN managed_dispatches d ON d.id=o.successor
           JOIN managed_enrollments e ON e.id=d.enrollment JOIN conversations c ON c.id=e.conversation
           WHERE d.enrollment=? AND o.original_approval=? AND o.owner_source=d.source_key`)
@@ -986,6 +987,9 @@ export class ManagedExecutorStore {
         if (enrollment.approval === independentLoginRenewal) {
           const prior = inspectPredecessor(this.#db,link.project,enrollment.approval,{observing:true});
           if (link.predecessor !== prior.dispatchId || link.evidence !== prior.predecessor) fail("activation_unconfirmed");
+          const scope = renewalScopeFromOperation(link.operation);
+          if (!accountWitness || scope.digest !== renewalScopeDigest(scope.nonce,link.project,prior.predecessor,accountWitness))
+            fail("activation_unconfirmed");
         }
       }
       const approvals = isIndependentApproval(enrollment.approval) ? independentApprovals : ownerApprovals;

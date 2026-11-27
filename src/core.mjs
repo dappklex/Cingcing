@@ -7,7 +7,7 @@ import { mkdir, readFile, open, rename, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, normalize } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { types, isDeepStrictEqual } from "node:util";
-import { independentApproval, independentLoginRenewal, ownerDepth, ownerFollowup, ownerOperations, ownerApprovals, ownerPilotApprovalId, ownerApproval, closedOwnerPredecessor, matchesPilotChannel, ownerPilotClaimsSource } from "./managed-owner-pilot-contract.mjs";
+import { legacySuccessorId, scopedRenewalId, renewalScopeFromOperation, independentApproval, independentLoginRenewal, ownerDepth, ownerFollowup, ownerOperations, ownerApprovals, ownerPilotApprovalId, ownerApproval, closedOwnerPredecessor, matchesPilotChannel, ownerPilotClaimsSource } from "./managed-owner-pilot-contract.mjs";
 import { managedAuthorityChanges } from "./authority-tracker.mjs";
 const intrinsicThen = Promise.prototype.then;
 const storeHooks = new WeakMap(),
@@ -815,6 +815,7 @@ function validate(state, before) {
       if (
         !routeShape(successor, [
           ...(independent ? ["decisionMessageId","decisionEventId"] : []),
+          ...(renewal && scopedRenewalId(successor.operationId) ? ["confirmedAccountScope"] : []),
           "operationId",
           "sourceKey",
           "eventId",
@@ -837,7 +838,10 @@ function validate(state, before) {
         ["projectId", "chatId", "appId", "ownerId", "bindingRevision"].some(
           (k) => successor[k] !== anchor[k],
         ) ||
-        !/^successor\.[0-9]{13}\.[a-f0-9]{64}$/.test(successor.operationId) ||
+        !(legacySuccessorId(successor.operationId) ||
+          (renewal && scopedRenewalId(successor.operationId) &&
+           renewalScopeFromOperation(successor.operationId).digest === successor.confirmedAccountScope)) ||
+        (renewal && before && !before.ownerIndependentLoginRenewal && !scopedRenewalId(successor.operationId)) ||
         ![successor.inputDigest, successor.predecessor].every(
           (v) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v),
         ) ||

@@ -408,7 +408,7 @@ export function createWorkerCodexInteractiveSession(input) {
     authorityGuard: r.assertCurrent,
     retain: r.retain,
     bindSession: r.bindSession,
-    reserveLogin: restricted ? r.reserveLogin : undefined,
+    reserveLogin: r.approvalId === independentLoginRenewal && restricted ? () => r.reserveLogin(r.accountWitness) : restricted ? r.reserveLogin : undefined,
     cancel: r.cancel,
     beforeThread: r.beforeThread,
     contextMcp: r.contextMcp,
@@ -771,6 +771,10 @@ function createInteractiveEngine({
         );
       }
       const requirements = await policy();
+      if (renewedDeviceStart) {
+        await values.verifySelection("beforeLogin");
+        guard();
+      }
       if (restricted && typeof state.reserveLogin !== "function")
         throw fail("AUTH_LOGIN_LEDGER_REQUIRED");
       guard();
