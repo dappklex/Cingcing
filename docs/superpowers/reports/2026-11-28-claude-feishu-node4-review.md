@@ -4,7 +4,7 @@
 
 审查 `e48c249..855a67a`（`56e94e6` 接入托管私聊路由，`855a67a` 经产品入口证明）。所有用例走真实 `activatePlugin` 入口（源码与 `CINGCING_CLAUDE_TEST_ENTRY=dist/cingcing/main.mjs` 打包入口各跑一遍），使用本机 Claude Code 2.1.81、回环模型夹具与飞书 SDK 替身，不触真实模型、飞书或生产写入。反例套件 `test/claude-routing-review.test.mjs` 与夹具 `test/fixtures/claude-crash-worker.mjs` 已提交为 `0b6ee44`，`11b8663`/`57e720a` 补上断线（S5）与带 in-flight 轮次停用（S6）两条已验证行为，S7 一并加入发送器换代反例。共 21 个用例：14 个 `REVIEW-FACT` 通过，其中 8 个（S1、S1b、S2、S3、S4、S7、错误选择、B1）通过即缺陷已复现，6 个（owner/会话绑定与跨项目、回执丢失、S5、S6 及其对照、S7 对照）记录正确或良性行为、修复后必须继续通过；7 个 todo 的 `desired` 用例写明上线期望，去掉 todo 标志后必须通过。`test/claude-atomic-suspend-review.test.mjs`（`620c314`，按 8bbf2c6 改写于 `06606d0`）用真实 `createAtomicPlugin` 加隔离飞书替身另加 9 个用例，钉住 atomic 挂起边界（见“501db7c 增量”与“8bbf2c6 独立复验”）。
 
-复跑：`node --test --test-force-exit test/claude-routing-review.test.mjs` 与 `node --test --test-force-exit test/claude-atomic-suspend-review.test.mjs`。基线：既有回归 703/703，入口用例 3/3（源码与打包），`claude-managed` 9/9，打包通过。
+复跑：`node --test --test-force-exit test/claude-routing-review.test.mjs` 与 `node --test --test-force-exit test/claude-atomic-suspend-review.test.mjs`；912b94f 之后另加 `test/claude-pilot-handoff-review.test.mjs`、`test/claude-pilot-handover-entry-review.test.mjs`（入口级，需本机 CLI）与 `node --experimental-sqlite --test test/pilot-settlement-review.test.mjs`（59f8603 之后）。基线：既有回归 703/703，入口用例 3/3（源码与打包），`claude-managed` 9/9，打包通过。
 
 ## 入口核对
 
@@ -166,8 +166,62 @@ B/C 交付时的核对基线：凭证按项目 id 取（`app:<id>`、`token:<id>
 - fence 是组合期快照：Core 有记录的旧来源都被围住；此前被静默挂起吞掉、任何地方都没记录的来源无法被识别为旧输入（残余边界）。
 - 撤回后果（desired，todo）：没有 `withdraw` 入口；"先排空、未知永久保留、再交接需新记录"尚无法驱动。
 
+## 912b94f → 19eef41 独立复验（持久交接、受信决定与可见挂起）
+
+方法：`git archive` 把 912b94f 与 19eef41 分别导出到临时目录（不碰实现者工作区），真实 `createAtomicPlugin` 源码入口、隔离飞书替身与回环模型，全部在临时目录，不部署。19eef41 上实现者套件独立串行复跑：`claude-pilot-handoff` 9/9、`owner-pilot-claude-handover` 3/3、`claude-atomic-suspend` 3/3、`owner-pilot-claude-handover-entry` 3/3、`claude-atomic-host` 5/5、`claude-routing-entry` 6/6、`group-routing-entry` 1/1。本套件：新增 `test/claude-pilot-handover-entry-review.test.mjs`（14 用例，11 pass / 0 fail / 3 todo）；`test/claude-pilot-handoff-review.test.mjs` 按 19eef41 重写（7 用例，6 pass / 0 fail / 1 todo）；`test/claude-atomic-suspend-review.test.mjs` 按 19eef41 重写（9 用例 9/0/0，A2 的期望按设计翻转：从未被路由占用的项目不再挂起，只有占用过的目标被可见挂起）；`test/claude-routing-review.test.mjs` 21 用例仍为 14/0/7 todo。
+
+E4（P0，912b94f 引入，19eef41 与 59f8603 均未改）：
+
+- 912b94f 的 D4 让 `feishu-inbound.mjs:434-452` 给每条带 13 位 `create_time` 的飞书消息（即每条真实消息）的规范事件加上 `createdAt`，而普通路径的字段白名单 `inboundFields`（`runtime.mjs:234-251`，只认 `originalCreatedAt`）没有扩：`incoming()`（`runtime.mjs:2294`）对任何未知键一律 `{status:"ignored"}`。
+- 已执行（E4 FACT，普通入口、无 pilot、无交接、无路由）：带 13 位 `create_time` 的 owner 私聊被 `ignored`，无终端输入、不入消息表；同一条去掉 `create_time` 即 `received`。影响面是两个入口下每个项目的普通路径，与交接无关。
+- 实现者套件看不见它：入口级夹具全是不带时间的替身事件，唯一的 13 位 `create_time` 是 `plugin.test.mjs:1651` 的出站夹具；只有路由级替身（`claude-pilot-handoff.test.mjs:259`）带 `create_time`。因此 D2/D3 的“通过”都建立在真实消息到不了入口的前提上；E4 修复前不能据此宣称入口可用。E4 desired（todo）：真实形状的消息被普通路径 `received`。
+
+912b94f 上复现、19eef41 已消除：
+
+- 旧 pilot 入口（prepare/start）在无交接时抛 `ReferenceError`（A1）；现在无交接可调用（`atomic_managed_unavailable`），有交接一律 `owner_pilot_handed_over`，重载后不变，受信撤回后恢复。
+- 拒绝落在写事务内（A3）：现在决定/撤回的拒绝先经 `conflictOf` 在写之外判定，被拒的并发点击不污染写者，插件继续可写（M1、M6：三人并发 `["ok","owner_pilot_handover_in_effect","owner_pilot_handover_not_in_effect"]`，恰好一次撤回，`close()` 结清）。
+- 二次决定的错误码、组合即开库、确认超时（C1、M1–M4）均通过。
+
+19eef41 已证实（我的快照与事件形状）：
+
+- D1 持久记录：追加式、≤16 条、每条摘要由 Core 重算，篡改/改写拒绝；记录生效期间 Core 拒绝锚项目的任何新 activation（含空断言对照与超集形态）。
+- D3 闭环：受信决定 → 旧入口拒绝 → 受信撤回先排空路由再追加撤回 → 旧入口恢复；撤回提交到 Core 时存活路由自行 retire（H4，无需重载）。
+- 受众：handoff 的 chatId 省略则取锚，不等则组合期拒绝（`chat differs from the owner pilot anchor`），appId 同理；同 owner 的其他私聊永不被认领；非 owner、群聊与跨项目私聊不 claim。
+- 时间围栏：`before_handover`、`missing_time`、`sealed_source` 各有账本行；边界 `createTime === notBefore` 放行并只跑一轮（H2 positive）。
+- D2 可见挂起：只有占用过的目标（残留 claim 或交接生效）被挂起；owner 在锚私聊收到一次“Claude 私聊路由已暂停（code）…”，发送被拒后重发，陌生人围住不发，pilot 指令不被认领；从未占用的项目与 profile 不可打开时，两位 owner 文本都走普通路径。
+
+19eef41 新反例与边界：
+
+- M3（todo）：挂起在组合时算一次（`main.mjs:632-686`），受信撤回后目标仍被围住直到重载；宿主快照只暴露 `ownerPilotClaudeHandover`，读不到 `suspended`（`main.mjs:911-933`）。期望：撤回后不重载即回到普通路径，且宿主可读到挂起。
+- E3（todo）：交接已决定但没有任何路由组合（无提案）时，普通路径照常服务锚私聊（两路都到终端），只在原地拒绝 pilot 指令：持久记录本身不是普通路径的排除条件（`managedLegacyBlocked` 不读它）。期望：记录生效期间锚私聊不被静默服务。
+- H5（todo，路由级真实一轮）：模型未回复时受信撤回——`withdraw()` 在回复前就返回 true，在途轮次被 `stop()` 封存记 `uncertain`，ingress 早已答 `received`，owner 得不到回复也没有通知，该来源已被 claim 永不回到普通路径。期望：撤回等待在途轮次（以轮次超时为界）或告知 owner。
+- 排空未确认窗口（仅代码推断，未执行）：`withdraw()` 抛 "Claude private-chat drain unconfirmed" 时记录仍在生效，而 binding 已 retired、`claims()` 为假，新来源走普通路径直到下一次撤回成功。
+- 负载问题：`claude-routing-entry`（unknown first-turn）与 `group-routing-entry`（upgrade）在两个 `node --test` 进程与其他重套件并行时各失败一次，串行两次均 6/6、1/1；没有复现真实竞态，失败形态与机器负载下的时序预算一致，串行可视为全绿，并行不能。
+
+## 59f8603 独立复验（账本物理结清判定与只读提案）
+
+方法同上，导出到临时目录。新增 `test/pilot-settlement-review.test.mjs`（7 用例，5 pass / 0 fail / 2 todo），实现者 `pilot-settlement` 4/4、`claude-handover-proposal` 2/2、`owner-pilot-atomic-predecessor` 3/3。E4 原样（`inboundFields` 未动）。
+
+只读性（现网账本形状：`ConversationStore` 不设 journal_mode，即回滚日志，文件头 18/19 字节为 1/1）：
+
+- R1：`pilotSettlement` 连跑两次、`assertAtomicPilotStopped`、再把目录置为 0555 跑一次——目录清单与目录 mtime、文件 sha256、size、mtime、ctime、ino、birthtime 全部不变，不创建 `-journal/-shm/-wal`。
+- R2（todo）：若账本是 WAL 模式（现网不是；只有 `inbound-image-store` 显式 DELETE），只读连接会在账本旁创建 `-wal` 与 `-shm` 并在关闭后留下，账本字节不变，但下一次判定因自己留下的 sidecar 拒绝 `PILOT_LEDGER_UNSETTLED`；只读目录下直接抛 "attempt to write a readonly database"（没有编码拒绝）。`assertAtomicPilotStopped` 同样的打开方式（原有）。建议：打开前先读文件头 18/19 字节，2 即拒绝，或以 `immutable=1` 打开。
+- `prepare --managed-claude-proposal` 在 `verifyStartingJournal` 之前对仍在运行的旧插件账本跑 `pilotSettlement`：旧写者正在提交时存在 `-journal`，安全拒绝（重试即可）；`quick_check` 扫描期间持 SHARED 锁，旧写者的提交最多等其 `busy_timeout=5000`（`conversation-store.mjs:53`）。不写。
+
+身份判定（`sha(dev/ino/birthtimeNs)`，路径 lstat，要求普通文件、同 uid、`realpath === path`）：
+
+- 能识别（R3）：另一路径的字节相同副本；同名重建——unlink 后复制回来、或把字节相同副本 rename 覆盖原名；APFS 克隆（`cp -c`）。20 次同名重建得到 20 个不同身份（本机 APFS 不即时复用 inode）。
+- 接受：同一文件 rename 走再 rename 回、硬链接（都是同一个文件）。拒绝：符号链接路径（即使指向保留文件，保守）。
+- 不能识别（R4，todo）：原地覆盖——`cp x conversations.sqlite` 保留 dev/ino/birthtime，身份通过，判定只剩行级检查：把一个空的 v6 账本复制到原名得到 `PILOT_ENROLLMENT_ACTIVE`（不是 `PILOT_LEDGER_IDENTITY`），把另一份已结清账本复制到原名则被当作保留账本接受。代码注释“substituted or recreated ledger is a lost ledger”只对产生新 inode 的替换成立。残余风险低（需要运维把外来账本复制到现网文件上；同站旧备份会被行检查拒绝，除非它晚于结清）。若要补：在 `facts.settlement` 里保留 pilot 自身行的内容摘要（enrollment/lifecycle/launches/processes/reservations），整文件摘要不能钉（普通路径仍在写这份账本）。
+- 代码级备注（未执行）：身份在 open 之前按路径 lstat 取得，读完不再复核（TOCTOU 窗口）；可在读后重算 `pilotLedgerFileId` 不等即拒绝。本机 darwin/APFS 的 `birthtimeNs` 恒有值；Linux 无 statx btime 的文件系统上为 0，身份退化为 dev/ino，ext4 会很快复用 inode 号，同名重建可能通过身份（未执行；发布脚本按 Homebrew 路径写死 macOS）。
+- R5：`-journal/-wal/-shm` 不论内容（含空文件）都在开连接之前判 `PILOT_LEDGER_UNSETTLED`，删除后恢复。
+
+重构等价性：`assertAtomicPilotStopped` 与 seal-rollback 改调 `pilotEnrollmentRelease`/`managedExecutorRelease`，执行器谓词是同样四条查询（顺序不同、报错文案相同），`enrolledPilot` 是同一 join 加 LIMIT 1，predecessor 用例 3/3。提案派生（B 点）不写：`claudeHandoverProposal` 纯函数，prepare 只向新 release 目录写 `site.json`（`flag:"wx"`）并带上 `managedClaudeRouting`/`managedClaudeHandover`；Core 的 `state.json` 只读，交接记录只由受信写者在切换步骤追加。
+
 ## 部署与回退影响范围
 
+- 912b94f 起（含 19eef41、59f8603）：E4 未修前，真实形状的飞书消息在两个入口的普通路径上都被 `ignored`——上线即全部项目私聊无服务，与是否交接、是否组合 Claude 路由无关；可见挂起、时间围栏与 D3 闭环只能在无时间戳的替身事件下观察到。交接记录追加在 Core（`ownerPilotClaudeHandover`），回退到同代 fallback 仍认识该字段；退回更旧的已安装版本前是否需要先撤回记录未核对。挂起中的目标在受信撤回后要重载才恢复普通路径（M3）；在途轮次遇撤回静默丢失（H5）。
+- 59f8603 起：`prepare --managed-claude-proposal` 对运行中的旧账本只读扫描（不写字节；WAL 账本会被创建 sidecar，现网不是 WAL）；身份判定不能识别原地覆盖的账本（R4），只识别产生新 inode 的丢失、替换与重建。
 - 选择在激活时读取，`claudeRouting` 选项只在内存：启用、停用、重新启用都要重载 worker，“opt-in”不等于无重载。停用后不重载直接重新启用，路由保持 retired，owner 新消息改由普通路径（owner-pilot 终端）服务直到重载，重载后命中 S4；两种结果都不通知 owner。
 - 现网 atomic 组合不组合路由，上线 855a67a 本身不需要也不获得重载；节点 5 接通后才存在影响。
 - 错误选择文件的最大爆炸半径是整个 worker：为一个项目写错一行会让全部项目失去服务，回退只能修正或删除文件后重载。
@@ -179,4 +233,4 @@ B/C 交付时的核对基线：凭证按项目 id 取（`app:<id>`、`token:<id>
 
 ## 修订验收
 
-修复提交后用同一组 A/B 复验：新代新输入得到回执；旧代旧输入仍判 `duplicate`；错误配置下未选项目正常回复；异常退出仅在确认原写者退出后释放，旧 claim 与未知 turn 保留；发送器换代后回复不搁浅、同会话继续；S5/S6 的已验证行为不回退。节点 3 增量已复核（见上），其后的修复提交再按同一套件跑源码与打包入口。501db7c 的 atomic 挂起边界修复后，`test/claude-atomic-suspend-review.test.mjs` 的 A1 desired 去掉 todo 必须通过，A1/A2 FACT 改写为新的已验证行为（8bbf2c6 已完成 A1 部分）；A3（profile 可打开性）、A4（pilot 项目）与 A2 的静默挂起修复后，对应 desired 去掉 todo 必须通过；发布入口接通后 B1 desired 去掉 todo 必须通过，且 atomic 用例须经 `owner-pilot-entry.mjs` 与真实 `bundleOwnerPair` 产物跑。pilot 交接按协调者定的顺序验收（`msg_533dab782c34`）：先隔离（未授权/配置错误不认领 pilot；末条 Core 仍 `enabled` 即使 SQLite 已撤销也拒绝），再正向（全部正式 closed 且退出齐全 → 持久交接互斥旧 pilot 重启，新私聊只执行一次，旧 source/event 与控制指令不执行），写入与撤回只走受信入口，撤回先排空、未知永久保留；独立复验沿用原互斥与受众反例（A4 FACT 改为 desired）。326ffb9 上隔离与路由级正向已通过（见上节）；仍待：H2 受众（chatId 钉住锚私聊）、I6 正向互斥、持久记录与受信撤回入口、以及入口在组合期拒绝后不再挂起被提名项目（A1/A3 desired 去掉 todo 必须通过）。
+修复提交后用同一组 A/B 复验：新代新输入得到回执；旧代旧输入仍判 `duplicate`；错误配置下未选项目正常回复；异常退出仅在确认原写者退出后释放，旧 claim 与未知 turn 保留；发送器换代后回复不搁浅、同会话继续；S5/S6 的已验证行为不回退。节点 3 增量已复核（见上），其后的修复提交再按同一套件跑源码与打包入口。501db7c 的 atomic 挂起边界修复后，`test/claude-atomic-suspend-review.test.mjs` 的 A1 desired 去掉 todo 必须通过，A1/A2 FACT 改写为新的已验证行为（8bbf2c6 已完成 A1 部分）；A3（profile 可打开性）、A4（pilot 项目）与 A2 的静默挂起修复后，对应 desired 去掉 todo 必须通过；发布入口接通后 B1 desired 去掉 todo 必须通过，且 atomic 用例须经 `owner-pilot-entry.mjs` 与真实 `bundleOwnerPair` 产物跑。pilot 交接按协调者定的顺序验收（`msg_533dab782c34`）：先隔离（未授权/配置错误不认领 pilot；末条 Core 仍 `enabled` 即使 SQLite 已撤销也拒绝），再正向（全部正式 closed 且退出齐全 → 持久交接互斥旧 pilot 重启，新私聊只执行一次，旧 source/event 与控制指令不执行），写入与撤回只走受信入口，撤回先排空、未知永久保留；独立复验沿用原互斥与受众反例（A4 FACT 改为 desired）。326ffb9 上隔离与路由级正向已通过（见上节）；19eef41 上 H2 受众、I6 正向互斥（Core 拒绝新 activation）、持久记录与受信撤回入口、A1/A3/A4 与 A2 静默挂起均已通过对应 FACT。仍待：E4（`inboundFields` 收下 `createdAt`，E4 desired 去掉 todo 必须通过，且实现者入口夹具至少一条带 13 位 `create_time`）；M3 desired（撤回后不重载即恢复、宿主可读到挂起）；E3 desired（记录生效期间锚私聊不被普通路径静默服务）；H5 desired（撤回等待在途轮次或告知 owner）。59f8603 上 R2 desired（判定不在账本旁创建任何文件）与 R4 desired（原地替换的账本被拒）按实现者取舍；predecessor/seal 共用判定后 `owner-pilot-atomic-predecessor` 与 `pilot-settlement` 必须继续通过。入口套件 `claude-routing-entry`、`group-routing-entry` 以串行结果为准。

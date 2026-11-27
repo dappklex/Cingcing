@@ -1,10 +1,17 @@
-// Independent re-verification of the owner-pilot handoff (implementer commit
-// 326ffb9): the anchor project enters the Claude private-chat route only through
-// an explicit handoff record, only while every pilot activation of the project
-// is formally closed, and never for pilot commands or sources sealed before
-// the handoff. Real route, ledger, executor and Claude Code CLI against the
-// loopback model; the Core snapshot is a stand-in. Nothing reaches the live
-// gateway, Feishu or production.
+// Independent re-verification of the owner-pilot handoff at the route level
+// (implementer commits 326ffb9 → 912b94f → 19eef41): the anchor project enters
+// the Claude private-chat route only through the persistent handover record Core
+// validates, only while every pilot activation of the project is formally
+// closed, with the audience derived from the anchor, and never for pilot
+// commands, sources sealed before the handover or sources without a timely
+// creation time. Real route, ledger, executor and Claude Code CLI against the
+// loopback model; the Core snapshot is a stand-in shaped like Core's read-only
+// record, and the decision is appended by the same trusted helper the normal
+// Main uses. Nothing reaches the live gateway, Feishu or production.
+//
+// A/B contract: a FACT pins the behaviour of the reviewed revision; a desired
+// test (todo) states the expectation and must pass once the todo flag is
+// removed.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -23,9 +30,11 @@ import {
   retiredR8Route,
 } from "../src/managed-owner-pilot-contract.mjs";
 import {
-  claudeHandoffRecord,
-  startManagedClaudeRouting,
-} from "../src/managed-claude-routing.mjs";
+  decideOwnerPilotHandover,
+  ownerPilotHandoverProof,
+  withdrawOwnerPilotHandover,
+} from "../src/managed-owner-pilot-handover.mjs";
+import { startManagedClaudeRouting } from "../src/managed-claude-routing.mjs";
 
 const claudeExecutable = await (async () => {
   for (const candidate of [
@@ -53,7 +62,18 @@ const eventually = async (probe, what, timeout = 30000) => {
   }
   throw new Error("Timed out waiting for " + what);
 };
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const requiresCli = (t) => {
+  if (!claudeExecutable) {
+    t.skip("Claude Code 2.1.81 is required");
+    return false;
+  }
+  return true;
+};
 
+// The trusted decision's epoch milliseconds; every authenticated event time
+// is expressed against it.
+const T0 = 1764000000000;
 // The immutable pilot anchor exactly as Core retains it.
 const anchor = Object.freeze({
   approvalId: ownerPilotApprovalId,
@@ -64,13 +84,13 @@ const anchor = Object.freeze({
   bindingRevision: 0,
   ledgerFileId: "a".repeat(64),
 });
-const pilotSource = (key, i) => ({
+const pilotSource = (key, i, state = "admitted") => ({
   sourceKey: key,
   eventId: "evt_" + key,
   route: "managed",
-  state: "admitted",
-  code: "managed_admitted",
-  dispatchId: "dsp_" + i,
+  state,
+  code: state === "admitted" ? "managed_admitted" : "activation_unconfirmed",
+  ...(state === "admitted" ? { dispatchId: "dsp_" + i } : {}),
   inputDigest: "d".repeat(64),
 });
 const closedActivation = (i, workspace) => ({
@@ -131,7 +151,14 @@ const snapshotOf = (workspace, activations, extra = {}) => ({
   ],
   ...extra,
 });
+// Core history for the R8 shape: two operations, the last being the renewal
+// whose route Core still shows as enabled.
+const r8History = {
+  ownerPilotSuccessor: { operationId: "op_2" },
+  ownerPilotRenewal: { operationId: r8OperationId },
+};
 
+// The route only asks the Core for snapshots and committed updates.
 function standInCore(initial) {
   let current = initial;
   const listeners = new Set();
@@ -148,15 +175,21 @@ function standInCore(initial) {
   };
 }
 
-async function harness(t, build, extra = {}) {
+const textOf = (body) => {
+  // The session keeps the conversation, so a later turn's wire carries the
+  // earlier messages too: the current message is the last WORD in the wire.
+  const wire = JSON.stringify(body.messages);
+  const word = wire.match(/WORD-[0-9a-z]+/gi)?.at(-1) ?? "none";
+  return { type: "text", text: "stored " + word };
+};
+
+async function harness(t, build, extra = {}, { reply = textOf } = {}) {
+  assert.ok(claudeExecutable, "Claude Code 2.1.81 is required");
   const dir = await realpath(await mkdtemp(join(tmpdir(), "cingcing-review-handoff-")));
   const workspace = join(dir, "private");
   await mkdir(workspace);
   await mkdir(join(dir, "other"));
-  const model = await localModel((body) => {
-    const wire = JSON.stringify(body.messages);
-    return { type: "text", text: "stored " + (/WORD-[0-9a-z]+/i.exec(wire)?.[0] ?? "none") };
-  });
+  const model = await localModel(reply);
   const core = standInCore(snapshotOf(workspace, build(workspace), extra));
   const file = join(dir, "managed-claude.sqlite");
   const outbound = [];
@@ -171,11 +204,11 @@ async function harness(t, build, extra = {}) {
     endpoint: model.endpoint,
   };
   const services = [];
-  const start = async (binding) => {
+  const start = async (handoff, binding = {}) => {
     const service = await startManagedClaudeRouting({
       file,
       core,
-      projects: [binding],
+      projects: [{ projectId: "p", ownerId: "ou_owner", appId: "cli_fixture", ...binding, ...(handoff ? { handoff } : {}) }],
       profile,
     });
     services.push(service);
@@ -189,7 +222,9 @@ async function harness(t, build, extra = {}) {
       return { messageId: "om_out" + outbound.length };
     },
   };
-  const event = (messageId, text, chatId = "oc_dm") =>
+  // An authenticated Feishu event carrying its own creation time (epoch
+  // milliseconds as Feishu sends it); createTime null omits the field.
+  const event = (messageId, text, { chatId = "oc_dm", createTime = String(T0 + 60000) } = {}) =>
     parseFeishuInbound(
       {
         event_id: "evt_" + messageId,
@@ -201,18 +236,24 @@ async function harness(t, build, extra = {}) {
           chat_type: "p2p",
           message_type: "text",
           content: JSON.stringify({ text }),
+          ...(createTime === null ? {} : { create_time: createTime }),
         },
       },
       "FAKE-BOT",
     );
-  const ledgerClaims = () => {
-    if (!existsSync(file)) return null;
+  const rows = (sql) => {
+    if (!existsSync(file)) return [];
     const db = new DatabaseSync(file, { readOnly: true });
     try {
-      return db.prepare("SELECT message_id FROM claude_dm_sources ORDER BY message_id").all().map((r) => r.message_id);
+      return db.prepare(sql).all().map((r) => ({ ...r }));
     } finally {
       db.close();
     }
+  };
+  const commit = (change) => {
+    const next = structuredClone(core.snapshot());
+    change(next);
+    core.commit(next);
   };
   t.after(async () => {
     let failure;
@@ -227,41 +268,42 @@ async function harness(t, build, extra = {}) {
     await rm(dir, { recursive: true, force: true });
     if (failure) throw failure;
   });
-  const binding = (extra = {}) => ({ projectId: "p", ownerId: "ou_owner", appId: "cli_fixture", ...extra });
   return {
     dir,
     workspace,
     file,
     core,
+    model,
     outbound,
     start,
-    binding,
-    record: () => claudeHandoffRecord(core.snapshot(), "p"),
-    receive: (service, messageId, text, chatId) =>
-      service.receive("p", event(messageId, text, chatId), transport),
+    event,
+    commit,
+    // The proof a sealed proposal carries, derived from the live shape.
+    record: () => ownerPilotHandoverProof(core.snapshot(), "p"),
+    // The trusted entry's decision and withdrawal, committed like Core does.
+    decide: (at = T0) =>
+      commit((state) =>
+        decideOwnerPilotHandover(state, { projectId: "p", decidedAt: at, notBefore: at }),
+      ),
+    withdrawRecord: (at = T0 + 5000) =>
+      commit((state) => withdrawOwnerPilotHandover(state, "p", at)),
+    receive: (service, messageId, text, options) =>
+      service.receive("p", event(messageId, text, options), transport),
     claims: (service, messageId, text, chatId = "oc_dm") =>
       service.claims("p", chatId, messageId, text),
-    ledgerClaims,
+    ledgerClaims: () =>
+      rows("SELECT message_id FROM claude_dm_sources ORDER BY message_id").map((r) => r.message_id),
+    fenced: () =>
+      rows("SELECT message_id, reason FROM claude_fenced_sources ORDER BY message_id").map((r) => ({
+        messageId: r.message_id,
+        reason: r.reason,
+      })),
+    turns: () => rows("SELECT status FROM managed_turns ORDER BY input_seq").map((r) => r.status),
   };
 }
 
-const requiresCli = (t) => {
-  if (!claudeExecutable) {
-    t.skip("Claude Code 2.1.81 is required");
-    return false;
-  }
-  return true;
-};
-
-// Core history for the R8 shape: two operations, the last being the renewal
-// whose route Core still shows as enabled.
-const r8History = {
-  ownerPilotSuccessor: { operationId: "op_2" },
-  ownerPilotRenewal: { operationId: r8OperationId },
-};
-
 test(
-  "REVIEW-FACT H2 isolation: last Core entry enabled, partly closed, or no record → refused at composition before any ledger opens, with or without a record sealed against the closed shape",
+  "REVIEW-FACT H1 isolation: last Core entry enabled, only partly closed, or no record → refused at composition before any ledger opens; a proof sealed against the closed shape does not fit another shape; a decision bound to another history, a withdrawn decision, or a project without the anchor is refused as well",
   async (t) => {
     if (!requiresCli(t)) return;
     const shapes = {
@@ -272,128 +314,268 @@ test(
       const h = await harness(t, build, extra);
       if (label === "last Core entry still enabled")
         assert.ok(retiredR8Route(h.core.snapshot(), r8OperationId), "the host's successor predicate would offer a new pilot turn here");
-      assert.throws(() => h.record(), /not formally closed/, label);
-      // No record: the anchor project needs one.
-      await assert.rejects(h.start(h.binding()), /explicit Claude handoff record/, label);
-      // A record sealed against the closed shape does not fit this shape.
-      const sealed = claudeHandoffRecord(
-        snapshotOf(h.workspace, formallyClosed(h.workspace)),
-        "p",
+      assert.throws(
+        () => h.record(),
+        (error) => error.code === "OWNER_PILOT_ROUTE_NOT_CLOSED" && /not formally closed/.test(error.message),
+        label,
       );
-      await assert.rejects(h.start(h.binding({ handoff: sealed })), /not formally closed as recorded/, label);
+      // No proof: the anchor project needs one.
+      await assert.rejects(h.start(undefined), /explicit Claude handoff record/, label);
+      // A proof sealed against the closed shape does not fit this shape.
+      const sealed = ownerPilotHandoverProof(snapshotOf(h.workspace, formallyClosed(h.workspace)), "p");
+      await assert.rejects(h.start(sealed), /not formally closed as recorded/, label);
       assert.equal(existsSync(h.file), false, label);
     }
-    // Fully closed without a record: still refused.
+    // Fully closed without a decision: still refused, proof or not.
     const closed = await harness(t, formallyClosed);
-    await assert.rejects(closed.start(closed.binding()), /explicit Claude handoff record/);
+    await assert.rejects(closed.start(undefined), /explicit Claude handoff record/);
+    await assert.rejects(closed.start(closed.record()), /not in effect/);
     assert.equal(existsSync(closed.file), false);
     // A record for a project without the anchor is refused.
     await assert.rejects(
-      closed.start({ projectId: "q", ownerId: "ou_owner", appId: "cli_fixture", handoff: closed.record() }),
+      closed.start(closed.record(), { projectId: "q" }),
       /without the owner pilot anchor/,
     );
     assert.equal(existsSync(closed.file), false);
+    // The decision is bound to the history it reviewed: a further closed
+    // activation appended afterwards makes the live shape differ from the
+    // record, and the proof of that live shape differ from the record.
+    closed.decide();
+    closed.commit((state) =>
+      state.managedRuntimeRoutes.activations.push(closedActivation(7, closed.workspace)),
+    );
+    await assert.rejects(closed.start(closed.record()), /differs from the persistent handover/);
+    assert.equal(existsSync(closed.file), false);
+    closed.commit((state) => state.managedRuntimeRoutes.activations.pop());
+    const restored = await closed.start(closed.record());
+    assert.equal(restored.status("p").status, "active");
+    await restored.close();
+    // A withdrawn decision is no decision.
+    closed.withdrawRecord();
+    await assert.rejects(closed.start(closed.record()), /not in effect/);
   },
 );
 
 test(
-  "REVIEW-FACT H2 positive: formally closed + record → a new private source runs exactly one turn; commands and sealed sources are neither claimed nor executed; a later open activation retires the route",
+  "REVIEW-FACT H2 positive: formally closed + decided → only an unsealed source created at or after notBefore turns, exactly once; commands stay with the ordinary path; sealed, pre-decision and timeless sources are fenced by this route and never handed back; a later open activation retires the route",
+  { timeout: 180000 },
   async (t) => {
     if (!requiresCli(t)) return;
     const h = await harness(t, formallyClosed);
-    const service = await h.start(h.binding({ chatId: "oc_dm", handoff: h.record() }));
+    h.decide();
+    const service = await h.start(h.record());
     assert.equal(service.status("p").status, "active");
-    for (const [id, text] of [
-      ["om_cmd", "/cingcing-pilot 恢复这次零提交试验"],
-      ["om_decision_3", "/cingcing-pilot start trial"],
-      ["om_old1", "before the handoff"],
-      ["om_old2", "before the handoff"],
+    assert.equal(service.status("p").channelId, "dm:oc_dm");
+    // The ordinary path's audience test: commands answer false, so that path
+    // handles them exactly as before the handover; every sealed source answers
+    // true: this route fences it, it never goes back to the ordinary path.
+    assert.equal(h.claims(service, "om_cmd", "/cingcing-pilot start"), false);
+    assert.equal(h.claims(service, "om_decision_6", "start trial"), true);
+    assert.equal(h.claims(service, "om_old1", "before the handoff"), true);
+    assert.equal(h.claims(service, "om_old2", "before the handoff"), true);
+    assert.equal(h.claims(service, "om_late", "old input"), true);
+    assert.equal(h.claims(service, "om_notime", "no time"), true);
+    assert.equal(h.claims(service, "om_new1", "hello"), true);
+    for (const [id, text, options, reason] of [
+      ["om_cmd", "/cingcing-pilot start", undefined, null],
+      ["om_decision_6", "start trial", undefined, "sealed_source"],
+      ["om_old1", "before the handoff", undefined, "sealed_source"],
+      ["om_old2", "before the handoff", undefined, "sealed_source"],
+      ["om_late", "old input", { createTime: String(T0 - 1000) }, "before_handover"],
+      ["om_notime", "no time", { createTime: null }, "missing_time"],
+      ["om_seconds", "seconds", { createTime: "1764000060" }, "missing_time"],
     ]) {
-      assert.equal(h.claims(service, id, text), false, id);
-      assert.deepEqual(await h.receive(service, id, text), { status: "ignored" }, id);
+      assert.deepEqual(await h.receive(service, id, text, options), { status: "ignored" }, id);
+      if (reason) assert.deepEqual(h.fenced().find((r) => r.messageId === id), { messageId: id, reason }, id);
     }
+    assert.equal(h.fenced().length, 6);
+    assert.equal(service.status("p").fenced, 6);
     assert.deepEqual(h.outbound, []);
     assert.deepEqual(h.ledgerClaims(), []);
+    // The boundary: a source created exactly at notBefore is timely.
+    assert.deepEqual(
+      await h.receive(service, "om_edge", "Remember WORD-edge. Reply OK.", { createTime: String(T0) }),
+      { status: "received" },
+    );
     assert.deepEqual(await h.receive(service, "om_new1", "Remember WORD-review1. Reply OK."), { status: "received" });
-    assert.deepEqual(h.ledgerClaims(), ["om_new1"]);
-    assert.equal(h.outbound.length, 1);
-    assert.match(h.outbound[0].text, /stored WORD-review1/);
-    assert.equal(h.outbound[0].receiveId, "oc_dm");
+    await eventually(() => h.outbound.length === 2, "both turns");
+    assert.deepEqual(h.ledgerClaims(), ["om_edge", "om_new1"]);
+    assert.deepEqual(h.turns(), ["completed", "completed"]);
+    for (const [index, word] of [[0, "edge"], [1, "review1"]]) {
+      assert.match(h.outbound[index].text, new RegExp("stored WORD-" + word));
+      assert.equal(h.outbound[index].receiveId, "oc_dm");
+    }
     // Redelivery: duplicate, never a second turn.
     assert.deepEqual(await h.receive(service, "om_new1", "Remember WORD-review1. Reply OK."), { status: "duplicate" });
-    assert.equal(h.outbound.length, 1);
+    assert.equal(h.outbound.length, 2);
     // The pilot route opens again (new activation): eligibility is withdrawn.
-    h.core.commit(snapshotOf(h.workspace, r8Enabled(h.workspace)));
+    h.commit((state) => {
+      state.managedRuntimeRoutes.activations = r8Enabled(h.workspace);
+    });
     await eventually(() => service.status("p").status === "retired", "retirement");
     assert.equal(h.claims(service, "om_new2", "hello"), false);
     assert.equal(h.claims(service, "om_new1", "hello"), true);
     assert.deepEqual(await h.receive(service, "om_new2", "hello"), { status: "ignored" });
+    assert.deepEqual(h.ledgerClaims(), ["om_edge", "om_new1"]);
+    assert.equal(h.outbound.length, 2);
+  },
+);
+
+test(
+  "REVIEW-FACT H2 audience (fixed since 912b94f): a proposal naming another chat is refused at composition before any ledger opens; an omitted chat is the anchor's chat; no other private chat of the same owner is ever claimed; a re-bound application is refused",
+  { timeout: 180000 },
+  async (t) => {
+    if (!requiresCli(t)) return;
+    const h = await harness(t, formallyClosed);
+    h.decide();
+    await assert.rejects(h.start(h.record(), { chatId: "oc_other" }), /chat differs from the owner pilot anchor/);
+    assert.equal(existsSync(h.file), false);
+    h.commit((state) => {
+      state.projects[0].appId = "cli_other";
+    });
+    await assert.rejects(h.start(h.record(), { appId: "cli_other" }), /differs from the owner pilot anchor/);
+    assert.equal(existsSync(h.file), false);
+    h.commit((state) => {
+      state.projects[0].appId = "cli_fixture";
+    });
+    const service = await h.start(h.record());
+    assert.equal(service.status("p").channelId, "dm:oc_dm");
+    assert.equal(h.claims(service, "om_other", "hello", "oc_other"), false);
+    assert.deepEqual(
+      await h.receive(service, "om_other", "Remember WORD-review2. Reply OK.", { chatId: "oc_other" }),
+      { status: "ignored" },
+    );
+    assert.deepEqual(h.outbound, []);
+    assert.deepEqual(h.fenced(), []);
+    assert.deepEqual(await h.receive(service, "om_new1", "Remember WORD-review3. Reply OK."), { status: "received" });
+    assert.equal(h.outbound.length, 1);
+    assert.equal(h.outbound[0].receiveId, "oc_dm");
+  },
+);
+
+test(
+  "REVIEW-FACT H3 trusted withdrawal (route level): withdraw() drains the project first and confirms; new sources then stay with the ordinary path while the durable claim stays denied; a new composition is refused once the record is withdrawn",
+  { timeout: 180000 },
+  async (t) => {
+    if (!requiresCli(t)) return;
+    const h = await harness(t, formallyClosed);
+    h.decide();
+    const service = await h.start(h.record());
+    assert.deepEqual(await h.receive(service, "om_new1", "Remember WORD-review4. Reply OK."), { status: "received" });
+    assert.equal(await service.withdraw("p"), true);
+    assert.equal(service.status("p").status, "retired");
+    assert.equal(h.claims(service, "om_new2", "hello"), false);
+    assert.equal(h.claims(service, "om_new1", "hello"), true);
+    assert.deepEqual(await h.receive(service, "om_new2", "hello"), { status: "ignored" });
+    assert.deepEqual(h.ledgerClaims(), ["om_new1"]);
+    assert.equal(h.outbound.length, 1);
+    // The record still in effect (the entry has not withdrawn it yet): a new
+    // composition over the same ledger is admitted — the exclusion lives in
+    // the record, not in this route object.
+    await service.close();
+    const again = await h.start(h.record());
+    assert.equal(again.status("p").status, "active");
+    await again.close();
+    h.withdrawRecord();
+    await assert.rejects(h.start(h.record()), /not in effect/);
     assert.deepEqual(h.ledgerClaims(), ["om_new1"]);
   },
 );
 
 test(
-  "REVIEW-FACT H2 audience: a handoff binding without chatId claims and runs a private source from a chat that is not the anchor's; a chatId different from the anchor's claims the anchor chat's sources and answers ignored (never the ordinary path)",
+  "REVIEW-FACT H4 persistent record governs the live route: a withdrawal committed to Core while the route is active retires it without a reload; new sources stay with the ordinary path, the claim stays durable, no second turn",
   { timeout: 180000 },
   async (t) => {
     if (!requiresCli(t)) return;
-    // (a) chatId omitted: the anchor's chat is not derived from the anchor.
-    const omitted = await harness(t, formallyClosed);
-    const a = await omitted.start(omitted.binding({ handoff: omitted.record() }));
-    try {
-      assert.equal(omitted.claims(a, "om_other_chat", "hello", "oc_other"), true);
-      assert.deepEqual(await omitted.receive(a, "om_other_chat", "Remember WORD-review2. Reply OK.", "oc_other"), { status: "received" });
-      assert.equal(omitted.outbound.length, 1);
-      assert.equal(omitted.outbound[0].receiveId, "oc_other");
-    } finally {
-      await a.close().catch(() => {});
-    }
-    // (b) chatId different from the anchor's: the owner's anchor-chat sources
-    // are claimed by the audience test and then ignored by the route.
-    const wrong = await harness(t, formallyClosed);
-    const b = await wrong.start(wrong.binding({ chatId: "oc_other", handoff: wrong.record() }));
-    try {
-      assert.equal(wrong.claims(b, "om_dm_1", "hello", "oc_dm"), true);
-      assert.deepEqual(await wrong.receive(b, "om_dm_1", "Remember WORD-review3. Reply OK.", "oc_dm"), { status: "ignored" });
-      assert.deepEqual(wrong.outbound, []);
-      assert.deepEqual(wrong.ledgerClaims(), []);
-    } finally {
-      await b.close().catch(() => {});
-    }
-  },
-);
-
-test(
-  "REVIEW H2 audience desired: the handoff binding's chat is the anchor's chat — a wrong chatId is refused at composition and an omitted one is derived from the anchor, so no other private chat is claimed",
-  { timeout: 180000, todo: "326ffb9: pilotHandoff pins the anchor by digest but never compares the binding's chatId with anchor.chatId; claims() ignores chatId" },
-  async (t) => {
-    if (!requiresCli(t)) return;
-    const wrong = await harness(t, formallyClosed);
-    await assert.rejects(wrong.start(wrong.binding({ chatId: "oc_other", handoff: wrong.record() })), /anchor|chat/i);
-    assert.equal(existsSync(wrong.file), false);
-    const omitted = await harness(t, formallyClosed);
-    const a = await omitted.start(omitted.binding({ handoff: omitted.record() }));
-    try {
-      assert.equal(omitted.claims(a, "om_other_chat", "hello", "oc_other"), false);
-      assert.deepEqual(await omitted.receive(a, "om_other_chat", "Remember WORD-review4. Reply OK.", "oc_other"), { status: "ignored" });
-      assert.deepEqual(omitted.outbound, []);
-    } finally {
-      await a.close().catch(() => {});
-    }
-  },
-);
-
-test(
-  "REVIEW H2 withdrawal desired: a withdrawal through the trusted entry drains the route first, keeps durable claims and unknown turns, and returns new private sources to the ordinary path; a later re-handoff needs a new record",
-  { timeout: 180000, todo: "326ffb9: the handoff record lives in the composition proposal, not in Core state; there is no trusted write/withdraw entry and main.mjs still allows a pilot restart during the handoff" },
-  async (t) => {
-    if (!requiresCli(t)) return;
     const h = await harness(t, formallyClosed);
-    const service = await h.start(h.binding({ chatId: "oc_dm", handoff: h.record() }));
+    h.decide();
+    const service = await h.start(h.record());
     assert.deepEqual(await h.receive(service, "om_new1", "Remember WORD-review5. Reply OK."), { status: "received" });
-    // Withdrawal (whatever trusted entry records it) must retire and drain
-    // before the project is released, and must not abandon an in-flight turn.
-    // The entry and the record do not exist yet: this cannot be driven.
-    assert.equal(typeof service.withdraw, "function");
+    // The record withdrawn underneath the live route (as a trusted withdrawal
+    // by another instance would commit it).
+    h.withdrawRecord();
+    await eventually(() => service.status("p").status === "retired", "retirement");
+    assert.equal(h.claims(service, "om_new2", "hello"), false);
+    assert.equal(h.claims(service, "om_new1", "hello"), true);
+    assert.deepEqual(await h.receive(service, "om_new2", "Remember WORD-review6. Reply OK."), { status: "ignored" });
+    assert.equal(h.outbound.length, 1);
+    assert.deepEqual(h.ledgerClaims(), ["om_new1"]);
+  },
+);
+
+test(
+  "REVIEW-FACT H5 withdrawal with a turn in flight: the trusted withdrawal does not wait for the owner's reply — it seals the in-flight session (the model call is abandoned, the turn is recorded 'uncertain'), the ingress had already answered 'received', no reply and no notice reach the owner, the source is never returned to the ordinary path, and withdraw() reports true",
+  { timeout: 180000 },
+  async (t) => {
+    if (!requiresCli(t)) return;
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const h = await harness(t, formallyClosed, {}, {
+      reply: async (body) => {
+        await gate;
+        return textOf(body);
+      },
+    });
+    h.decide();
+    const service = await h.start(h.record());
+    const turn = h.receive(service, "om_new1", "Remember WORD-inflight. Reply OK.");
+    await eventually(() => h.model.requests.length === 1, "the model call");
+    let settled = false;
+    const withdrawal = service.withdraw("p").then(
+      (value) => {
+        settled = true;
+        return value;
+      },
+      (error) => {
+        settled = true;
+        return error.message;
+      },
+    );
+    // The model has not answered: the withdrawal settles anyway.
+    await sleep(1500);
+    assert.equal(settled, true, "the withdrawal settled before the model replied");
+    release();
+    assert.deepEqual(await turn, { status: "received" });
+    assert.equal(await withdrawal, true);
+    assert.equal(service.status("p").status, "retired");
+    await sleep(300);
+    assert.deepEqual(h.outbound, [], "no reply, no notice");
+    assert.deepEqual(h.turns(), ["uncertain"]);
+    assert.equal(h.claims(service, "om_new2", "hello"), false);
+    assert.equal(h.claims(service, "om_new1", "hello"), true);
+    assert.deepEqual(h.ledgerClaims(), ["om_new1"]);
+  },
+);
+test(
+  "REVIEW H5 desired: a withdrawal with a turn in flight lets the owner's reply land (the withdrawal waits for the in-flight turn, bounded by the turn timeout) or tells the owner — a claimed source is never dropped silently",
+  {
+    timeout: 180000,
+    todo: "19eef41: withdraw() retires the binding and the executor's stop seals the in-flight session (turn 'uncertain'); the model call is abandoned, nothing reaches the owner, and withdraw() reports true",
+  },
+  async (t) => {
+    if (!requiresCli(t)) return;
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const h = await harness(t, formallyClosed, {}, {
+      reply: async (body) => {
+        await gate;
+        return textOf(body);
+      },
+    });
+    h.decide();
+    const service = await h.start(h.record());
+    const turn = h.receive(service, "om_new1", "Remember WORD-inflight. Reply OK.");
+    await eventually(() => h.model.requests.length === 1, "the model call");
+    const withdrawal = service.withdraw("p");
+    await sleep(1500);
+    release();
+    await turn;
+    await withdrawal;
+    await eventually(() => h.outbound.length === 1, "the owner's reply");
+    assert.match(h.outbound[0].text, /stored WORD-inflight/);
   },
 );

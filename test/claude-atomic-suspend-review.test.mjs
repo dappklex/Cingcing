@@ -7,10 +7,13 @@
 //
 // A/B contract: the FACT pins the behaviour of the reviewed revision; the
 // desired test (todo) states the expectation and must pass once the todo flag
-// is removed. FACTs A1/A2 are restated for 8bbf2c6: on 501db7c A1 fails
-// (suspend-all) and A2 fails for the string and malformed-entry cases. Tests
-// that need the atomic Claude key are skipped on commits whose
-// createAtomicPlugin admits no managedClaudeRouting (855a67a).
+// is removed. History: on 501db7c every named project was suspended silently;
+// since 19eef41 a named target the route never occupied takes the ordinary
+// path (the former A1/A3 desired tests, now met), and a target the route
+// occupied before (ledger rows, or a handover in effect) is suspended visibly:
+// fenced, the owner told once in the owner's own private chat, pilot commands
+// never claimed (A2). The former FACT "被拒组合吞掉所有具名目标来源" flipped by
+// that design and is restated below for both kinds of target.
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, realpath } from "node:fs/promises";
@@ -21,7 +24,9 @@ import { DatabaseSync } from "node:sqlite";
 import { createProject } from "../src/core.mjs";
 import { createAtomicPlugin } from "../src/main.mjs";
 import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../src/codex-restricted-app-server-profile.mjs";
-import { startManagedClaudeRouting, claudeHandoffRecord } from "../src/managed-claude-routing.mjs";
+import { startManagedClaudeRouting } from "../src/managed-claude-routing.mjs";
+import { ConversationStore } from "../src/conversation-store.mjs";
+import { ownerPilotHandoverProof } from "../src/managed-owner-pilot-handover.mjs";
 import {
   ownerPilotApprovalId,
   ownerRenewalApprovalId,
@@ -48,7 +53,7 @@ after(async () => {
 const target = { projectId: "p", ownerId: "FAKE-OWNER", appId: "FAKE-APP" };
 const other = { projectId: "q", ownerId: "FAKE-OWNER-Q", appId: "FAKE-APP-Q" };
 // Shape-valid; its executable does not exist, so a composed route fails at
-// the first turn's open and never spawns a process.
+// composition and never spawns a process.
 const profile = {
   id: "claude-loopback",
   provider: "claude",
@@ -71,17 +76,27 @@ const privateEventFor = (messageId, text, { chat = "oc_dm", actor = target.owner
     content: JSON.stringify({ text }),
   },
 });
+const suspensionNotice = /^Claude 私聊路由已暂停（[^（）]+）：本项目的私聊消息暂不处理，已交接的旧来源与试运行指令不受影响。$/;
 
 async function harness(t) {
   const base = await realpath(await mkdtemp(join(tmpdir(), "claude-atomic-suspend-")));
   const legacy = [],
     gates = [],
     steps = [],
-    diagnostics = [];
+    diagnostics = [],
+    outbound = [];
   const f = await fixture(t, {
     base,
     wsFixture(n) {
       return { gate: gates[n - 1].buffer, rawSteps: steps[n - 1] };
+    },
+    // The isolated REST recorder: a suspension's visible notice is the only
+    // send a refused composition can make.
+    onRestClient(client) {
+      client.im.message.create = async (request) => {
+        outbound.push(request);
+        return { code: 0, data: { message_id: "om_out" + outbound.length } };
+      };
     },
   });
   const store = await f.seed();
@@ -104,14 +119,13 @@ async function harness(t) {
   });
   f.values.set("app:q", "FAKE-APP-Q-SECRET");
   f.values.set("token:q", "c".repeat(64));
+  const ledgerPath = join(f.domain.actualRoot, "managed-claude.sqlite");
   return {
     base,
     legacy,
-    diagnostics,
-    ledgerPath: join(f.domain.actualRoot, "managed-claude.sqlite"),
-    ledgerExists() {
-      return existsSync(this.ledgerPath);
-    },
+    outbound,
+    ledgerPath,
+    ledgerExists: () => existsSync(ledgerPath),
     // Read-only view of the route ledger while the route holds it open.
     ledger() {
       if (!this.ledgerExists()) return null;
@@ -125,9 +139,31 @@ async function harness(t) {
           launches: rows("SELECT state, code FROM managed_launches ORDER BY rowid"),
           processes: rows("SELECT pid FROM managed_processes"),
           reservations: rows("SELECT workspace, launch FROM managed_workspace_reservations"),
+          fenced: rows("SELECT message_id AS messageId FROM claude_fenced_sources ORDER BY message_id").map((r) => r.messageId),
         };
       } finally {
         db.close();
+      }
+    },
+    // Ledger rows a formerly composed route left for a project.
+    async seedClaim(projectId, messageId) {
+      const ledger = new ConversationStore(ledgerPath, { claudeRouting: true });
+      try {
+        ledger.registerAgent({ projectId, agentId: "claude" });
+        ledger.registerChannel({ projectId, channelId: "dm:oc_dm", kind: "private", mainAgentId: "claude" });
+        assert.equal(
+          ledger.claimClaudeSource({
+            projectId,
+            channelId: "dm:oc_dm",
+            messageId,
+            eventId: "evt_" + messageId,
+            actorId: target.ownerId,
+            claimedAt: 1,
+          }),
+          true,
+        );
+      } finally {
+        ledger.close();
       }
     },
     // Each activation connects the two active projects in order; a Worker
@@ -255,7 +291,7 @@ test(
 );
 
 test(
-  "REVIEW-FACT A1: an atomic Claude proposal that names no verifiable target is refused as a whole: both projects' owner texts reach their terminals through the ordinary path, with a stderr diagnostic, no ledger and a ready worker",
+  "REVIEW-FACT A1: an atomic Claude proposal that names no verifiable target is refused as a whole: both projects' owner texts reach their terminals through the ordinary path, with a stderr diagnostic, no ledger, no notice and a ready worker",
   { timeout: 180000 },
   async (t) => {
     const h = await harness(t);
@@ -277,6 +313,7 @@ test(
         assert.match(h.legacy.slice(legacyBefore)[0].text, /"text":"target private request"/, label);
         assert.equal(a.instance.store.snapshot().worker.status, "ready", label);
         assert.equal(h.ledgerExists(), false, label);
+        assert.deepEqual(h.outbound, [], label);
         // The refusal is a stderr line only.
         assert.match(a.claudeDiagnostic() ?? "", /无法读取出可信目标/, label);
       } finally {
@@ -287,7 +324,7 @@ test(
 );
 
 test(
-  "REVIEW-FACT A2: a refused proposal that names verifiable targets suspends exactly those projects: the named project's owner text is swallowed with no terminal input, no reply and no ledger, the unrelated project is served, and a stderr diagnostic names the suspended project",
+  "REVIEW-FACT A2 (19eef41, flipped by design): a refused proposal that names verifiable targets the route never occupied silences nobody — both projects' owner texts reach their terminals through the ordinary path, no ledger, no notice, and a stderr diagnostic still names the listed project",
   { timeout: 180000 },
   async (t) => {
     const h = await harness(t);
@@ -303,12 +340,13 @@ test(
         await a.emit("q", 1);
         assert.deepEqual(
           h.legacy.slice(legacyBefore).map((l) => l.terminal),
-          ["tq"],
+          ["t", "tq"],
           label,
         );
-        assert.match(h.legacy.at(-1).text, /"text":"unrelated private request"/, label);
+        assert.match(h.legacy.slice(legacyBefore)[0].text, /"text":"target private request"/, label);
         assert.equal(a.instance.store.snapshot().worker.status, "ready", label);
         assert.equal(h.ledgerExists(), false, label);
+        assert.deepEqual(h.outbound, [], label);
         assert.match(a.claudeDiagnostic() ?? "", /仅挂起提案中归属可验证的项目 p/, label);
       } finally {
         await a.plugin.close();
@@ -318,13 +356,78 @@ test(
 );
 
 test(
-  "REVIEW-FACT A2 (bounds): a refused proposal naming an unknown project suspends nobody; naming both projects suspends both",
+  "REVIEW-FACT A2 occupied (19eef41): a refused proposal naming a target the route occupied before (ledger rows) suspends it visibly — new private sources are fenced with no terminal input, the owner is told once in the owner's own private chat only, a stranger's private source is fenced silently, pilot commands are never claimed, the unrelated project is served; after a reload without the proposal the target is back on the ordinary path and the old claim stays denied",
+  { timeout: 240000 },
+  async (t) => {
+    const h = await harness(t);
+    await h.seedClaim("p", "om_old_claim");
+    const a = await h.activate({ projects: [target], profile }, {
+      p: [
+        privateEventFor("om_s3_new1", "target private request"),
+        privateEventFor("om_s3_new2", "second private request"),
+        privateEventFor("om_s3_stranger", "stranger", { chat: "oc_stranger", actor: "ou_stranger" }),
+        privateEventFor("om_s3_cmd", "/cingcing-pilot start"),
+        privateEventFor("om_old_claim", "redelivered old claim"),
+      ],
+      q: [privateEventFor("om_s3_q", "unrelated private request", { chat: "oc_other", actor: other.ownerId })],
+    });
+    if (a.unsupported) return t.skip("createAtomicPlugin admits no Claude proposal on this commit");
+    try {
+      await a.emit("p", 1);
+      // The first fenced owner source carries the notice: to the owner's own
+      // chat, as a chat_id message, and nothing else happens.
+      await eventually(() => h.outbound.length === 1, "the suspension notice");
+      assert.equal(h.outbound[0].params.receive_id_type, "chat_id");
+      assert.equal(h.outbound[0].data.receive_id, "oc_dm");
+      assert.match(JSON.parse(h.outbound[0].data.content).text, suspensionNotice);
+      assert.equal(h.legacy.length, 0);
+      await a.emit("p", 2);
+      await a.emit("p", 3);
+      await a.emit("p", 4);
+      await a.emit("q", 1);
+      assert.equal(h.outbound.length, 1, "one notice");
+      // Only the pilot command and the unrelated project reached a terminal.
+      assert.deepEqual(h.legacy.map((l) => l.terminal), ["t", "tq"]);
+      assert.match(h.legacy[0].text, /"text":"cingcing-pilot start"|cingcing-pilot start/);
+      assert.match(h.legacy[1].text, /"text":"unrelated private request"/);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      assert.equal(h.outbound.length, 1);
+      assert.match(a.claudeDiagnostic() ?? "", /Claude executable unavailable/);
+      // The ledger keeps only the rows the earlier route wrote.
+      assert.deepEqual(h.ledger().claims.map((c) => c.messageId), ["om_old_claim"]);
+      assert.deepEqual(h.ledger().fenced, []);
+      assert.equal(a.instance.store.snapshot().worker.status, "ready");
+    } finally {
+      await a.plugin.close().catch(() => {});
+      a.forget();
+    }
+    // A reload without the proposal: the suspension was that composition's;
+    // the residual claim alone keeps the old source denied and nothing else.
+    const reloaded = await h.activate(null, {
+      p: [
+        privateEventFor("om_old_claim", "redelivered old claim after the reload"),
+        privateEventFor("om_after_reload", "ordinary after the reload"),
+      ],
+    });
+    await reloaded.emit("p", 1);
+    await reloaded.emit("p", 2);
+    assert.deepEqual(h.legacy.slice(2).map((l) => l.terminal), ["t"]);
+    assert.match(h.legacy[2].text, /"text":"ordinary after the reload"/);
+    assert.equal(h.outbound.length, 1);
+    assert.equal(reloaded.instance.store.snapshot().worker.status, "ready");
+    await reloaded.plugin.close();
+    reloaded.forget();
+  },
+);
+
+test(
+  "REVIEW-FACT A2 (bounds): a refused proposal naming an unknown project, or both never-occupied projects, silences nobody; the diagnostic lists what it names",
   { timeout: 180000 },
   async (t) => {
     const h = await harness(t);
     const cases = [
       ["an unknown project", { projects: [{ projectId: "zzz", ownerId: "x", appId: "y" }], profile: codexProfile }, ["t", "tq"], /zzz/],
-      ["both projects", { projects: [target, other], profile: codexProfile }, [], /p, q/],
+      ["both projects", { projects: [target, other], profile: codexProfile }, ["t", "tq"], /p, q/],
     ];
     for (const [index, [label, proposal, served, diagnostic]] of cases.entries()) {
       const legacyBefore = h.legacy.length;
@@ -343,6 +446,8 @@ test(
         );
         assert.equal(a.instance.store.snapshot().worker.status, "ready", label);
         assert.match(a.claudeDiagnostic() ?? "", diagnostic, label);
+        assert.deepEqual(h.outbound, [], label);
+        assert.equal(h.ledgerExists(), false, label);
       } finally {
         await a.plugin.close();
       }
@@ -351,7 +456,7 @@ test(
 );
 
 test(
-  "REVIEW-FACT A3 (326ffb9): a profile whose executable cannot be opened is refused at composition (diagnostic: Claude executable unavailable; no ledger, no claim, close() settles), but the entry then suspends the named project: the owner's text is swallowed with no terminal input and no reply",
+  "REVIEW-FACT A3 (19eef41): a profile whose executable cannot be opened is refused at composition (diagnostic: Claude executable unavailable; no ledger, no claim, no notice, close() settles) and a never-occupied named project keeps the ordinary path: both owners' texts reach their terminals",
   { timeout: 180000 },
   async (t) => {
     const h = await harness(t);
@@ -363,20 +468,24 @@ test(
     try {
       await a.emit("p", 1);
       await a.emit("q", 1);
-      assert.deepEqual(h.legacy.map((l) => l.terminal), ["tq"]);
+      assert.deepEqual(h.legacy.map((l) => l.terminal), ["t", "tq"]);
+      assert.match(h.legacy[0].text, /"text":"target private request"/);
       assert.match(a.claudeDiagnostic() ?? "", /Claude executable unavailable/);
       assert.equal(h.ledgerExists(), false);
+      assert.deepEqual(h.outbound, []);
       assert.equal(a.instance.store.snapshot().worker.status, "ready");
     } finally {
-      await a.plugin.close();
+      await a.plugin.close().catch(() => {});
+      a.forget();
     }
   },
 );
 
 // The owner-pilot project: since 326ffb9 the route refuses it at composition
-// unless the proposal carries a handoff record, and re-derives eligibility
-// from every snapshot. Pinned at the routing unit with a stand-in Core; the
-// executable only has to exist (no turn runs here).
+// unless the proposal carries a handoff record, and since 912b94f it enters
+// only while the persistent handover record is in effect. Pinned at the
+// routing unit with a stand-in Core; the executable only has to exist (no
+// turn runs here).
 const unitProfile = { ...profile, executable: realpathSync(process.execPath) };
 const pilotAnchor = {
   approvalId: "owner_pilot",
@@ -464,7 +573,7 @@ async function composePilot(extra = {}, { anchor = pilotAnchor, handoff } = {}) 
   return { route, snapshot, file };
 }
 test(
-  "REVIEW-FACT A4 (326ffb9): a proposal that names the owner-pilot project without a handoff record is refused at composition and no ledger opens; the same proposal without the anchor composes active",
+  "REVIEW-FACT A4: a proposal that names the owner-pilot project without a handoff proof is refused at composition and no ledger opens; with a proof but no trusted decision it is refused as well; the same proposal without the anchor composes active",
   { timeout: 60000 },
   async () => {
     let refused;
@@ -473,8 +582,10 @@ test(
       return true;
     });
     assert.match(refused?.message ?? "", /explicit Claude handoff record/);
-    // No ledger was opened for the refused composition (the workspace dir
-    // holds only the ledger path that was never created).
+    const closed = pilotSnapshots["all pilot activations closed, no handover record"];
+    const proof = ownerPilotHandoverProof({ ownerPilotLedger: pilotAnchor, ...closed }, target.projectId);
+    await assert.rejects(composePilot(closed, { handoff: proof }), /not in effect/);
+    // No ledger was opened for the refused compositions.
     const control = await composePilot({}, { anchor: null });
     try {
       assert.equal(control.route.status(target.projectId).status, "active");
@@ -487,20 +598,23 @@ test(
 );
 
 test(
-  "REVIEW-FACT H1b (326ffb9): with the last Core pilot activation still enabled (SQLite revoked) no record can be derived, a record sealed against the closed shape is refused, although the host's successor predicate (retiredR8Route) is truthy",
+  "REVIEW-FACT H1b: with the last Core pilot activation still enabled (SQLite revoked) no proof can be derived, a proof sealed against the closed shape is refused, although the host's successor predicate (retiredR8Route) is truthy",
   { timeout: 60000 },
   async () => {
     const r8 = pilotSnapshots["last Core activation still enabled"];
-    // main.mjs:871-873 would offer a successor pilot turn here; that is not
-    // a settlement and must never read as one for the Claude route.
+    // The host would offer a successor pilot turn here; that is not a
+    // settlement and must never read as one for the Claude route.
     assert.ok(retiredR8Route(r8, r8OperationId));
-    assert.throws(() => claudeHandoffRecord(r8, target.projectId), /not formally closed/);
-    // A record sealed against the closed shape does not fit this shape.
+    assert.throws(
+      () => ownerPilotHandoverProof({ ownerPilotLedger: pilotAnchor, ...r8 }, target.projectId),
+      (error) => error.code === "OWNER_PILOT_ROUTE_NOT_CLOSED" && /not formally closed/.test(error.message),
+    );
+    // A proof sealed against the closed shape does not fit this shape.
     const closedSnapshot = {
       ownerPilotLedger: pilotAnchor,
       ...pilotSnapshots["all pilot activations closed, no handover record"],
     };
-    const sealed = claudeHandoffRecord(closedSnapshot, target.projectId);
+    const sealed = ownerPilotHandoverProof(closedSnapshot, target.projectId);
     let refused;
     const outcome = await composePilot(r8, { handoff: sealed }).catch((error) => {
       refused = error;
@@ -512,7 +626,7 @@ test(
 );
 
 test(
-  "REVIEW-FACT H1 (326ffb9): only partly closed, or fully closed without a record → refused at composition, no ledger, nothing claimed",
+  "REVIEW-FACT H1: only partly closed, or fully closed without a record → refused at composition, no ledger, nothing claimed",
   { timeout: 60000 },
   async () => {
     for (const label of ["only part of the pilot activations closed", "all pilot activations closed, no handover record"]) {
@@ -523,83 +637,6 @@ test(
       });
       assert.equal(outcome, null, label);
       assert.match(refused?.message ?? "", /explicit Claude handoff record/, label);
-    }
-  },
-);
-
-test(
-  "REVIEW A1 desired: a refused proposal never silences a project: its genuinely new sources take the ordinary path, or the owner is told and the host can read the suspension",
-  { timeout: 180000, todo: "326ffb9: a refused proposal with verifiable targets still suspends them silently (no terminal input, no reply); the refusal is a stderr line and status() is never read" },
-  async (t) => {
-    const h = await harness(t);
-    for (const [index, [label, proposal]] of named.entries()) {
-      const legacyBefore = h.legacy.length;
-      const a = await h.activate(proposal, {
-        p: [privateEventFor("om_a1d_p_" + index, "target private request")],
-        q: [privateEventFor("om_a1d_q_" + index, "unrelated private request", { chat: "oc_other", actor: other.ownerId })],
-      });
-      if (a.unsupported) return t.skip("createAtomicPlugin admits no Claude proposal on this commit");
-      try {
-        await a.emit("p", 1);
-        await a.emit("q", 1);
-        // The unrelated project keeps its ordinary path, and so does the
-        // named project for a genuinely new source (nothing was ever claimed
-        // for it on this revision).
-        assert.deepEqual(
-          h.legacy.slice(legacyBefore).map((l) => l.terminal),
-          ["t", "tq"],
-          label,
-        );
-      } finally {
-        await a.plugin.close();
-      }
-    }
-  },
-);
-
-test(
-  "REVIEW A3 desired: an unopenable profile is refused before any claim (at composition or staging), so the owner's first text takes the ordinary path and close() settles",
-  { timeout: 180000, todo: "326ffb9: the unopenable profile is refused at composition, but createAtomicPlugin then suspends the named projects and the owner's first text is swallowed instead of taking the ordinary path" },
-  async (t) => {
-    const h = await harness(t);
-    const a = await h.activate({ projects: [target], profile }, {
-      p: [privateEventFor("om_a3d_p", "target private request")],
-      q: [privateEventFor("om_a3d_q", "unrelated private request", { chat: "oc_other", actor: other.ownerId })],
-    });
-    if (a.unsupported) return t.skip("createAtomicPlugin admits no Claude proposal on this commit");
-    try {
-      await a.emit("p", 1);
-      await a.emit("q", 1);
-      assert.deepEqual(
-        h.legacy.map((l) => l.terminal),
-        ["t", "tq"],
-      );
-      assert.equal(h.ledgerExists(), false);
-    } finally {
-      await a.plugin.close().catch(() => {});
-      a.forget();
-    }
-  },
-);
-
-test(
-  "REVIEW A4 desired: without an explicit handover record the owner-pilot project is refused at composition (or composed without claiming), so its private sources are never claimed by the Claude route",
-  { timeout: 60000 },
-  async () => {
-    let composed;
-    try {
-      ({ route: composed } = await composePilot());
-    } catch (error) {
-      // Refusal at composition is the other acceptable shape.
-      assert.match(error.message, /owner pilot|试点|pilot/i);
-      return;
-    }
-    try {
-      assert.equal(composed.status(target.projectId).status, "unauthorized");
-      assert.equal(composed.claims(target.projectId, "oc_dm", "om_a4d"), false);
-      assert.deepEqual(await composed.receive(target.projectId, {}, { appId: target.appId }), { status: "ignored" });
-    } finally {
-      await composed.close();
     }
   },
 );
