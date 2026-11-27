@@ -128,6 +128,9 @@ with tempfile.TemporaryDirectory(prefix="r7-partial-") as temporary:
         old["projectId"] = state["ownerIndependentTrial"]["projectId"]
         p = next(p for p in state["projects"] if p["id"]==old["projectId"])
         assert len(state["projects"])==1
+        # Core defaults an absent synthetic binding revision to zero. The
+        # production publisher expects the stored explicit form.
+        p.setdefault("bindingRevision",0)
         for i in range(8):
             state["projects"].append({**p, "id":f"synthetic-peer-{i}", "appId":f"peer-app-{i}"})
         state["worker"].update(lifecycle="running",startup="complete")
