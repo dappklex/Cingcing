@@ -338,7 +338,9 @@ export class CodexStdio {
           else entry.resolve(value.result);
         }
       } catch (error) {
-        this.fail(isCapacityError(error) ? error.code : "invalid_protocol");
+        this.fail(isCapacityError(error) ||
+          (this.#interactive?.restricted && error?.code === "unsupported_event")
+          ? error.code : "invalid_protocol");
       }
     }
   }
@@ -413,7 +415,10 @@ export class CodexStdio {
         };
       },
       request: (method, params) => this.request(method, params),
-      close: () => this.close(),
+      close: (cause) => {
+        if (this.#interactive?.restricted && cause === "invalid_protocol") this.fail("invalid_protocol");
+        return this.close();
+      },
     }));
   }
   notify(method) {

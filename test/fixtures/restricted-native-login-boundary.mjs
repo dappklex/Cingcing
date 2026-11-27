@@ -283,11 +283,18 @@ childProcess.spawn = (path, argv, options) => {
         clearTimeout(timer);
       };
       child.once("close", stop);
-      function deliver() {
+      async function deliver() {
         if (!existsSync(reply)) return;
         stop();
         child.off("close", stop);
         const result = JSON.parse(readFileSync(reply, "utf8"));
+        const faultFile = join(wireLab, "fault");
+        const fault = existsSync(faultFile) ? readFileSync(faultFile, "utf8") : null;
+        if (!fault && round === 1 && !existsSync(join(wireLab, "r9-control"))) {
+          const quota = result.frames.find(f => f.method === "account/rateLimits/updated");
+          assert.ok(quota);
+          combined.write(JSON.stringify(quota) + "\n"); // Auth sealed, before the turn ACK.
+        }
         for (const frame of result.frames) {
           if (Object.hasOwn(frame, "id")) {
             assert.equal(frame.id, result.rpcId);
@@ -297,8 +304,34 @@ childProcess.spawn = (path, argv, options) => {
             assert.equal(frame.params.threadId, result.thread);
             frame.params.threadId = rpcParams.threadId;
           }
+          if (round === 1 && frame.method === "account/rateLimits/updated") {
+            if (fault === "unknown") {
+              combined.write(JSON.stringify({method:"fixture/unknown", params:{threadId:rpcParams.threadId,turnId:result.frames.find(f=>f.result?.turn).result.turn.id}}) + "\n");
+            } else if (fault === "malformed") {
+              combined.write(JSON.stringify({...frame, params:{rateLimits:{}}}) + "\n");
+            } else if (fault === "eof") {
+              native.unpipe(combined);
+              fake.stdout.unpipe(combined);
+              combined.end();
+              postLab("late-terminal.json", {arrivedAtLab:result.frames.some(f=>f.method==="turn/completed"), pipeClosed:true});
+              break;
+            }
+          }
           combined.write(JSON.stringify(frame) + "\n");
+          // A real ACK can already be durable when the next native frame arrives.
+          await new Promise(resolve => setImmediate(resolve));
+          if (frame.result?.turn && round === 1) {
+            const deadline = performance.now() + 5000;
+            while (!existsSync(join(wireLab, "accepted-observed")) && performance.now() < deadline)
+              await new Promise(resolve => setTimeout(resolve, 5));
+            assert.ok(existsSync(join(wireLab, "accepted-observed")));
+          }
           if (child.killed) {
+            const late = result.frames.find(f=>f.method === "turn/completed");
+            if (late && frame !== late) {
+              combined.write(JSON.stringify({...late,params:{...late.params,threadId:rpcParams.threadId}}) + "\n");
+              postLab("late-terminal.json", {arrivedAtLab:true, afterFence:true});
+            }
             postLab("turn-" + round + ".refused", {
               frame: frame.method ?? "turn/start response",
             });

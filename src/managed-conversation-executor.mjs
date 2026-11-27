@@ -125,6 +125,15 @@ function capturePilotData(input) {
     throw error("invalid_arguments");
   return result;
 }
+// Only fixed local causes may enter the ledger. Wire strings are never retained.
+const acceptedFailure = new Map([
+  ["stream_ended", "accepted_transport_lost"], ["process_exit", "accepted_transport_lost"],
+  ["process_error", "accepted_transport_lost"], ["write_failed", "accepted_transport_lost"],
+  ["partial_frame", "accepted_protocol_invalid"], ["invalid_protocol", "accepted_protocol_invalid"],
+  ["unsupported_event", "accepted_notification_unsupported"],
+  ["turn_timeout", "accepted_deadline"], ["request_timeout", "accepted_deadline"],
+  ["controller_callback_failed", "controller_callback_failed"],
+]);
 const codes = new Set([
   "input_budget",
   "invalid_input",
@@ -488,6 +497,7 @@ export function createManagedConversationExecutor(options) {
           providerTurnId: id(state.turnId),
           receiptId: "accepted:" + ctx.submissionId,
         });
+        ctx.acceptedProviderTurn = state.turnId;
         return;
       }
       if (["completed", "failed", "interrupted"].includes(state.status)) {
@@ -553,7 +563,10 @@ export function createManagedConversationExecutor(options) {
         }
         return;
       }
-      uncertain(s);
+      const cause = s.chargedLogin && state.status === "outcome_unknown" &&
+        ctx.acceptedProviderTurn && state.turnId === ctx.acceptedProviderTurn
+        ? acceptedFailure.get(state.code) : undefined;
+      uncertain(s, cause);
     } catch (e) {
       uncertain(s, "controller_callback_failed");
       throw error("controller_callback_failed", "outcome_unknown");

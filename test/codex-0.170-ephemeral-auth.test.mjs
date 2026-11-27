@@ -10,6 +10,8 @@ import {
 } from "../src/codex-170-release.mjs";
 import { fakeOwnedAppServer, drain } from "./fixtures/codex-device-auth.mjs";
 
+import { CODEX_RESTRICTED_170_LAUNCH } from "../src/codex-restricted-app-server-profile.mjs";
+
 const selection = selectCodex170WireContract(CODEX_170_RELEASE);
 const sha = (value) => createHash("sha256").update(value).digest("hex");
 const witness = {
@@ -327,6 +329,7 @@ test("selected managed wire keeps private paths, exact inventory and a two-admis
     ephemeral170: true,
     config: 'cli_auth_credentials_store = "ephemeral"\n',
     guard() {},
+    markOpenStage() {},
     assertNewThread(threadId) { assert.equal(threadId, "thread"); },
     async verifyExecutable() {
       events.push("verify");
@@ -660,4 +663,32 @@ test("verified restricted login can complete after five minutes and still expire
   assert.equal(f.calls.filter(call => call.method === "account/login/start").length,1);
   f.time.advance(1000);
   assert.equal(auth.status().code,"GRANT_EXPIRED");
+});
+
+test("restricted quota telemetry cannot complete authentication or regrant an expired session", async () => {
+  const quota = { method: "account/rateLimits/updated", params: {rateLimits:{
+    limitId:"codex",limitName:null,normalModelSlug:null,primary:null,secondary:null,credits:null,
+    individualLimit:null,spendControlReached:null,planType:"pro",rateLimitReachedType:null,
+  }}};
+  for (const stage of ["checking","sealed","expired","malformed"]) {
+    const f = fakeOwnedAppServer({"hold:account/read":true});
+    const auth = createCodexDeviceAuth({...f.options(), wireSelection:selection, accountWitness:witness,
+      restrictedLaunch:CODEX_RESTRICTED_170_LAUNCH, grantDeadline:f.time.now()+100});
+    const {request,pending} = await reachRead(f,auth);
+    if (stage === "checking") {
+      f.emit(quota);
+      await assert.rejects(pending, {code:"AUTH_PROTOCOL_INVALID"});
+      request.source.resolve(account);
+    } else {
+      request.source.resolve(account);
+      await pending;
+      if (stage === "expired") f.time.advance(100);
+      f.emit(stage === "malformed" ? {method:quota.method,params:{rateLimits:{planType:"pro"}}} : quota);
+      if (stage === "sealed") assert.equal(auth.status().status, "completed");
+      else assert.equal(auth.status().code, stage === "expired" ? "GRANT_EXPIRED" : "AUTH_PROTOCOL_INVALID");
+    }
+    auth.close();
+    await drain();
+    assert.deepEqual(f.calls.map(c => c.method), ["account/login/start","account/read"]);
+  }
 });

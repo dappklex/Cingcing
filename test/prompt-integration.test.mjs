@@ -10,7 +10,7 @@ import childProcess from "node:child_process";
 import { once } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
 import fsPromises, { readFile, realpath, writeFile } from "node:fs/promises";
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1994,7 +1994,61 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
     assert.equal((await f.handlers.get("end-owner-pilot-input")(selection)).state,"ended");
     return;
   }
+  const lab = scenario === "wire-lab" ? process.env.CINGCING_TEST_WIRE_LAB : null;
+  const fault = lab && existsSync(join(lab, "fault")) ? readFileSync(join(lab, "fault"), "utf8") : null;
+  const control = lab && existsSync(join(lab, "r9-control"));
+  if (fault === "rollback") {
+    const local = new DatabaseSync(join(f.domain.actualRoot,"conversations.sqlite"));
+    try { local.exec("CREATE TRIGGER test_terminal_rollback BEFORE INSERT ON managed_results BEGIN SELECT RAISE(ABORT,'fixture'); END"); }
+    finally { local.close(); }
+  }
   writeFileSync(f.restrictedTrace + ".verified", "synthetic owner verified");
+  if (lab) {
+    const counts = () => ({...f.sql.prepare(`SELECT
+      (SELECT count(*) FROM managed_turns WHERE submission_id IS NOT NULL) submissions,
+      (SELECT count(*) FROM managed_receipts WHERE kind='accepted') accepted,
+      (SELECT count(*) FROM managed_turns WHERE terminal_receipt IS NOT NULL) terminal,
+      (SELECT count(*) FROM managed_results) results,
+      (SELECT count(*) FROM managed_outbox) outbox,
+      (SELECT count(*) FROM managed_deliveries WHERE state='sent') delivered`).get()});
+    await eventually(counts, c=>c.accepted===1, "durable native acceptance before held terminal");
+    const accepted = f.sql.prepare(`
+      SELECT t.provider_turn, d.source_key FROM managed_turns t
+      JOIN managed_dispatches d ON d.session=t.session AND d.task=t.task AND d.message=t.message
+      JOIN managed_receipts a ON a.session=t.session AND a.turn_id=t.id AND a.receipt=t.accept_receipt
+      WHERE a.kind='accepted'`).get();
+    const nativeTurn = JSON.parse(readFileSync(join(lab, "turn-1.reply"), "utf8")).frames
+      .find(frame => frame.result?.turn)?.result.turn.id;
+    assert.equal(accepted.provider_turn, nativeTurn);
+    assert.equal(accepted.source_key, "observed-T1");
+    const before = await status();
+    assert.ok(["login","awaiting_receipt"].includes(before.state));
+    assert.equal(Object.hasOwn(before,"prefix"),false);
+    assert.equal(counts().terminal,0);
+    writeFileSync(join(lab,"accepted-observed"),"");
+    if (control || fault) {
+      const expected = control && fault !== "rollback" ? "provider_unavailable" : {
+        eof:"accepted_transport_lost",unknown:"accepted_notification_unsupported",
+        malformed:"accepted_protocol_invalid",rollback:"controller_callback_failed",
+      }[fault];
+      const read = () => f.sql.prepare("SELECT t.status,t.writer_held,d.code FROM managed_turns t JOIN managed_dispatches d ON t.task=d.task").get();
+      const state = await eventually(read, r=>r?.status==="uncertain" && !!r.code, "original turn uncertain");
+      assert.equal(state.code,expected);
+      assert.equal(state.writer_held,1);
+      if (fault !== "rollback") await eventually(()=>existsSync(join(lab,"late-terminal.json")), Boolean, "late native terminal held or ignored");
+      const view = await status();
+      assert.ok(["login","awaiting_receipt"].includes(view.state));
+      if (view.state === "awaiting_receipt") assert.equal(view.round,1);
+      assert.equal(Object.hasOwn(view,"prefix"),false);
+      assert.deepEqual(counts(), {submissions:1,accepted:1,terminal:0,results:0,outbox:0,delivered:0});
+      assert.equal(f.sdkCalls.length,priorSends);
+      writeFileSync(join(lab,"retained.json"),JSON.stringify({...counts(),...state,panel:view.state,secondMarker:Object.hasOwn(view,"prefix")}));
+      const ending = f.handlers.get("end-owner-pilot-input")(selection);
+      (await stopReceipt.promise)();
+      await ending;
+      return;
+    }
+  }
   if (scenario === "collision") {
     const dispatch = f.live.store.snapshot().managedRuntimeRoutes.activations[0].sources[0].dispatchId;
     const result = await eventually(() => f.service.control("managedStatus", {dispatchId: dispatch}),

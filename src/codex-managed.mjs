@@ -1141,7 +1141,8 @@ async function openCodexWireSession(options, selection, vision) {
           for (const event of early.splice(0)) notification(event);
         } catch (error) {
           transport.fail(
-            isCapacityError(error) ? error.code : "invalid_protocol",
+            isCapacityError(error) || (interactive?.restricted && error?.code === "unsupported_event")
+              ? error.code : "invalid_protocol",
           );
         }
       },
