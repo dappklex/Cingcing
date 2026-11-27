@@ -1,0 +1,927 @@
+// Independent review regression for e48c249..855a67a (Claude private-chat
+// route, node 4). Every test drives the normal activatePlugin entry (source or
+// CINGCING_CLAUDE_TEST_ENTRY package build) with the real Claude Code 2.1.81
+// CLI, the isolated loopback model and a Feishu stand-in. Nothing reaches the
+// live gateway or Feishu.
+//
+// A/B contract for the implementer's revision:
+// - "REVIEW-FACT" tests pin down what the reviewed commits actually do. On
+//   855a67a they PASS, which means the defect is reproduced. Each one names
+//   the production expectation that the revision must satisfy; once it does,
+//   the matching FACT assertions are expected to fail and should be replaced
+//   by the "desired" test.
+// - "REVIEW ... desired" tests (todo) state that expectation: they fail on
+//   855a67a without failing the run, and must pass once the todo flag is
+//   removed. S4: after re-enabling, new sources are served or handed to the
+//   ordinary path. S3: a group/other-writable or foreign-owned selection is
+//   refused. S1/S2: a stopped or crashed writer is released only after its
+//   exit is confirmed, old claims and unknown turns stay, new sources are
+//   served. Bad selection: only the affected project's private chat falls
+//   back; other projects keep serving. B1: the atomic composition composes a
+//   reviewed selection.
+// - Run: node --test test/claude-routing-review.test.mjs (source) and
+//   CINGCING_CLAUDE_TEST_ENTRY=dist/cingcing/main.mjs node --test ... (package).
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+import { once } from "node:events";
+import { DatabaseSync } from "node:sqlite";
+import { Store, createProject } from "../src/core.mjs";
+import { FeishuConnection } from "../src/feishu.mjs";
+import { localModel } from "../scripts/claude-validation/model.mjs";
+
+const { activatePlugin } = await import(
+  process.env.CINGCING_CLAUDE_TEST_ENTRY
+    ? pathToFileURL(process.env.CINGCING_CLAUDE_TEST_ENTRY).href
+    : "../src/main.mjs",
+);
+const crashWorker = new URL("./fixtures/claude-crash-worker.mjs", import.meta.url);
+
+const claudeExecutable = await (async () => {
+  for (const candidate of [
+    process.env.CLAUDE_CODE_EXECUTABLE,
+    "/opt/homebrew/bin/claude",
+    "/usr/local/bin/claude",
+  ].filter(Boolean)) {
+    try {
+      const binary = await realpath(candidate);
+      const { stdout } = await promisify(execFile)(binary, ["--version"], {
+        env: { PATH: process.env.PATH },
+        timeout: 20000,
+      });
+      if (stdout.trim().startsWith("2.1.81 ")) return binary;
+    } catch {}
+  }
+  return null;
+})();
+const needsClaude = claudeExecutable ? false : "Claude Code 2.1.81 is not installed";
+const contract =
+  "You answer the project owner's current Feishu message using only this conversation.";
+const profile = (executable, endpoint) => ({
+  id: "claude-loopback",
+  provider: "claude",
+  mode: "fixture",
+  executable,
+  model: "claude-sonnet-4-6",
+  contractVersion: "claude-dm-v1",
+  contract,
+  endpoint,
+});
+const binding = { projectId: "p", ownerId: "ou_owner", appId: "cli_fixture" };
+const reply = (body) => {
+  const wire = JSON.stringify(body.messages);
+  if (wire.includes("CRASH-INFLIGHT")) return null; // pending until the CLI is killed
+  const word = "WORD-" + (/WORD-([0-9a-z]+)/i.exec(wire)?.[1] ?? "none");
+  return { type: "text", text: (wire.includes("Return the remembered word") ? "recalled " : "stored ") + word };
+};
+// Feishu message ids unique per test run.
+let serial = 0;
+const messageIds = () => {
+  const run = process.pid.toString(36) + (serial++).toString(36);
+  return (n) => "om_r" + run + "_" + n;
+};
+const exited = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return error.code === "ESRCH";
+  }
+};
+async function waitUntil(predicate, what, ms = 30000) {
+  const deadline = Date.now() + ms;
+  while (!(await predicate())) {
+    assert.ok(Date.now() < deadline, `timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+const text = (request) => JSON.parse(request.data.content).text;
+
+async function seed(dir) {
+  const workspace = join(dir, "private"),
+    other = join(dir, "other");
+  await Promise.all([mkdir(workspace), mkdir(other)]);
+  const store = new Store(join(dir, "state.json"));
+  await store.load();
+  const project = (id, name, workspacePath, appId, ownerId, terminal) =>
+    createProject({
+      id,
+      name,
+      workspacePath,
+      worktreeId: id + "-worktree",
+      terminalHandle: id + "-terminal",
+      appId,
+      ownerId,
+      allowedChatIds: [],
+      defaultTarget: "dm-agent",
+      targets: [
+        {
+          id: "dm-agent",
+          label: "私聊对象",
+          workspacePath,
+          worktreeId: id + "-dm-worktree",
+          terminalHandle: terminal,
+          harness: "codex",
+        },
+      ],
+      bootstrapStatus: "delivered",
+      introductionEstablished: true,
+    });
+  await store.transact((s) => {
+    s.projects.push(
+      project("p", "Project", workspace, "cli_fixture", "ou_owner", "dm-terminal"),
+      project("q", "Other", other, "cli_other", "ou_other", "other-terminal"),
+    );
+  });
+  await store.drain();
+  return { workspace, other };
+}
+
+// A wrapper that delays `--version`, and therefore the session open, so the
+// executor's open is observably pending while the audience is removed. Every
+// invocation appends its pid (kept across exec) so the test can confirm the
+// physical processes are gone.
+async function slowExecutable(dir, seconds) {
+  const path = join(dir, "claude-slow");
+  await writeFile(
+    path,
+    `#!/bin/sh\necho $$ >> ${JSON.stringify(join(dir, "claude-slow.pids"))}\nsleep ${seconds}\nexec ${JSON.stringify(claudeExecutable)} "$@"\n`,
+    { mode: 0o700 },
+  );
+  return path;
+}
+const slowPids = async (dir) =>
+  (await readFile(join(dir, "claude-slow.pids"), "utf8").catch(() => ""))
+    .split("\n")
+    .filter(Boolean)
+    .map(Number);
+// The delayed open cannot continue before its --version wrapper exits. The
+// executor then refuses the launch child and kills it within the same turn
+// (before it runs a line, so it never appends a pid); the grace lets those
+// events flush before the test reads the ledger or reloads.
+async function settleDelayedOpen(dir) {
+  await waitUntil(async () => {
+    const pids = await slowPids(dir);
+    return pids.length >= 1 && pids.every(exited);
+  }, "the delayed open to settle", 60000);
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+}
+
+const sdkStandIn = (outbound, handlers, { loseSendReceipt = false } = {}) => ({
+  AppType: { SelfBuild: 0 },
+  Client: class {
+    constructor({ appId }) {
+      this.appId = appId;
+    }
+    request = async () => ({ code: 0, bot: { open_id: "ou_bot_" + this.appId } });
+    im = {
+      message: {
+        create: async (request) => {
+          // Feishu accepted and persisted the message; only the response was
+          // lost. This is a committed send with an unknown result.
+          if (loseSendReceipt) throw new Error("socket hang up");
+          outbound.push({ ...request, appId: this.appId });
+          return { code: 0, data: { message_id: "om_out" + (outbound.length + (loseSendReceipt ? 1 : 0)) } };
+        },
+      },
+    };
+  },
+  EventDispatcher: class {
+    register(map) {
+      this.handlers = map;
+      return this;
+    }
+  },
+  WSClient: class {
+    constructor(options) {
+      this.options = options;
+    }
+    async start({ eventDispatcher }) {
+      handlers.set(this.options.appId, eventDispatcher.handlers);
+      this.options.onReady();
+    }
+    close() {}
+  },
+});
+
+async function harness(t, options = {}) {
+  const dir = options.dir ?? (await mkdtemp(join(tmpdir(), "cingcing-claude-review-")));
+  if (!options.dir) await seed(dir);
+  const model = options.model ?? (await localModel(reply));
+  const executable = options.openDelaySeconds
+    ? await slowExecutable(dir, options.openDelaySeconds)
+    : claudeExecutable;
+  const selection = options.selection ?? {
+    projects: options.projects ?? [{ ...binding }],
+    profile: profile(executable, model.endpoint),
+  };
+  if (options.file) {
+    const path = join(dir, "claude-routing.json");
+    await writeFile(path, JSON.stringify(selection), { mode: 0o600 });
+    if (options.selectionMode !== undefined) await chmod(path, options.selectionMode);
+  }
+  const outbound = [],
+    privateInputs = [],
+    handlers = new Map(),
+    observed = new Map(),
+    events = [];
+  const sdk = sdkStandIn(outbound, handlers, { loseSendReceipt: options.loseSendReceipt });
+  const dispose = () => ({ dispose() {} });
+  const host = {
+    host: {
+      has: () => true,
+      call: async (name, input) =>
+        name === "secrets.get" && ["app:p", "app:q"].includes(input.key)
+          ? { value: "fixture-local-only" }
+          : {},
+    },
+    panels: { handle: dispose, post() {} },
+    commands: { register: dispose },
+    events: { on: dispose },
+  };
+  const activateOptions = {
+    stateDirectory: dir,
+    orca: {
+      send: async (p, body) => {
+        privateInputs.push({ terminal: p.terminalHandle, text: body });
+        return { status: "input_accepted" };
+      },
+    },
+    connectionFactory: (config) =>
+      new FeishuConnection({
+        ...config,
+        sdk,
+        onMessage: (event, context) =>
+          observed.set(config.appId, config.onMessage(event, context)).get(config.appId),
+      }),
+    ...(options.file
+      ? {}
+      : { claudeRouting: { ...selection, observe: (record) => events.push({ ...record }) } }),
+  };
+  // Registered before activation so a refused selection still releases the
+  // model and the temporary directory. node:test runs after hooks in
+  // registration order, so a caller that owns dir/model (crash scenarios)
+  // passes options.cleanup to release them after the instance is closed.
+  let instance;
+  t.after(async () => {
+    try {
+      await instance?.close();
+    } finally {
+      if (!options.model) await model.close();
+      if (!options.dir) await rm(dir, { recursive: true, force: true });
+      await options.cleanup?.();
+    }
+  });
+  instance = await activatePlugin(host, activateOptions);
+  await instance.recovery;
+  assert.deepEqual([...handlers.keys()].sort(), ["cli_fixture", "cli_other"], "both applications connected");
+  const receive = async (
+    messageId,
+    body,
+    { chat = "oc_dm", type = "p2p", app = "cli_fixture", actor = "ou_owner", eventId = "evt_" + messageId } = {},
+  ) => {
+    observed.delete(app);
+    handlers.get(app)["im.message.receive_v1"](
+      {
+        event_id: eventId,
+        app_id: app,
+        sender: { sender_type: "user", sender_id: { open_id: actor } },
+        message: {
+          message_id: messageId,
+          chat_id: chat,
+          chat_type: type,
+          message_type: "text",
+          content: JSON.stringify({ text: body }),
+        },
+      },
+      {},
+    );
+    await Promise.resolve();
+    return observed.get(app);
+  };
+  const setProjectStatus = (id, status) =>
+    instance.store.transact((s) => {
+      s.projects.find((p) => p.id === id).status = status;
+    });
+  const reopen = async () => {
+    await instance.close();
+    instance = await activatePlugin(host, activateOptions);
+    await instance.recovery;
+  };
+  // Close while capturing the plugin's own stderr lines, then reactivate.
+  const closeWithLog = async () => {
+    const logged = [];
+    const original = console.error;
+    console.error = (...args) => logged.push(args.join(" "));
+    try {
+      await instance.close();
+    } finally {
+      console.error = original;
+    }
+    return logged.join("\n");
+  };
+  const reactivate = async () => {
+    instance = await activatePlugin(host, activateOptions);
+    await instance.recovery;
+  };
+  const ledgerPath = join(dir, "managed-claude.sqlite");
+  const ledger = async () => {
+    if (!existsSync(ledgerPath)) return null;
+    const db = new DatabaseSync(ledgerPath, { readOnly: true });
+    const rows = (sql) => db.prepare(sql).all().map((r) => ({ ...r }));
+    try {
+      return {
+        claims: rows("SELECT project, message_id AS messageId FROM claude_dm_sources ORDER BY claimed_at"),
+        sessions: rows("SELECT provider, provider_session AS providerSession, state FROM owned_sessions"),
+        turns: rows("SELECT status, provider_turn AS providerTurn, input_seq AS seq FROM managed_turns ORDER BY input_seq"),
+        dispatches: rows("SELECT launch, session, code FROM managed_dispatches ORDER BY rowid"),
+        receipts: rows(
+          `SELECT y.external_message_id AS externalId, y.state, c.agent FROM managed_deliveries y
+           JOIN managed_outbox o ON y.outbox_id=o.id JOIN conversations c ON c.id=o.conversation ORDER BY o.seq`,
+        ),
+        launches: rows("SELECT state, code FROM managed_launches ORDER BY rowid"),
+        processes: rows("SELECT launch, role, pid, exit_receipt AS exitReceipt FROM managed_processes ORDER BY rowid"),
+        reservations: rows("SELECT workspace, launch FROM managed_workspace_reservations"),
+        enrollments: rows("SELECT id, owner, workspace FROM managed_enrollments"),
+        lifecycle: rows("SELECT enrollment, state, reason FROM managed_enrollment_lifecycle"),
+        outbox: rows("SELECT status FROM managed_outbox ORDER BY seq").map((r) => r.status),
+      };
+    } finally {
+      db.close();
+    }
+  };
+  return {
+    dir,
+    model,
+    outbound,
+    outboundText: () => outbound.map(text),
+    privateInputs,
+    events,
+    receive,
+    setProjectStatus,
+    reopen,
+    reactivate,
+    closeWithLog,
+    ledger,
+    ledgerPath,
+    get instance() {
+      return instance;
+    },
+  };
+}
+
+const blocked = (result) =>
+  assert.deepEqual(result, {
+    status: "received",
+    delivery: "none",
+    state: "blocked",
+    code: result.code,
+    dispatchId: result.dispatchId,
+  });
+
+test(
+  "REVIEW-FACT S1: pausing while the session open is pending blocks the owner's text with session_conflict and orphans the launch without process evidence; the workspace stays reserved until the next shutdown settles it",
+  { timeout: 180000, skip: needsClaude },
+  async (t) => {
+    const h = await harness(t, { openDelaySeconds: 6 });
+    const id = messageIds();
+    const pending = h.receive(id(1), "Remember WORD-s1. Reply OK.");
+    // The audience is removed while `--version`, and therefore the open, is
+    // still running: no launch has been observed yet.
+    assert.equal(h.events.filter((e) => e.kind === "open").length, 0);
+    await h.setProjectStatus("p", "paused");
+    // The owner's text was claimed and is blocked with session_conflict: no
+    // reply, no ordinary path, no owner feedback.
+    const result = await pending;
+    blocked(result);
+    assert.equal(result.code, "session_conflict");
+    assert.equal(h.outbound.length, 0);
+    assert.equal(h.privateInputs.length, 0);
+    // Let the delayed open settle: --version resolves first, then the launch
+    // child is refused by the orphaned launch before it is ever recorded, so
+    // no "open" is observed and no exit receipt exists.
+    await settleDelayedOpen(h.dir);
+    assert.deepEqual(h.events, []);
+    // A redelivery of the same source never reaches the ordinary path.
+    assert.equal((await h.receive(id(1), "Remember WORD-s1. Reply OK.", { eventId: "evt_again" })).status, "ignored");
+    assert.equal(h.privateInputs.length, 0);
+    const paused = await h.ledger();
+    console.log("S1 ledger after the pause:", JSON.stringify(paused));
+    assert.deepEqual(paused.claims.map((r) => r.messageId), [id(1)]);
+    assert.deepEqual(paused.dispatches, [{ launch: null, session: null, code: "session_conflict" }]);
+    assert.deepEqual(paused.launches, [{ state: "orphaned", code: "close_unconfirmed" }]);
+    // No process row, no exit receipt: the cleanup ran while the open was
+    // pending, so it kept the reservation without physical evidence.
+    assert.deepEqual(paused.processes, []);
+    assert.deepEqual(paused.turns, []);
+    assert.deepEqual(paused.sessions, []);
+    assert.deepEqual(paused.lifecycle.map((r) => [r.state, r.reason]), [["revoked", "revoked"]]);
+    assert.equal(paused.reservations.length, 1);
+    assert.equal(paused.reservations[0].workspace, await realpath(join(h.dir, "private")));
+    // The worker reports healthy the whole time: nothing surfaces the stall.
+    assert.equal(h.instance.store.snapshot().worker.status, "ready");
+    // Re-enable and reload. The orphaned launch is only settled by that
+    // shutdown, once the late open has settled: the workspace is released
+    // then, but the enrollment revoked by the pause stays revoked.
+    await h.setProjectStatus("p", "active");
+    await h.reopen();
+    assert.equal((await h.receive(id(1), "Remember WORD-s1. Reply OK.", { eventId: "evt_after" })).status, "duplicate");
+    // The new source is claimed, then the revoked enrollment (one per project
+    // conversation, deterministic approval) refuses it. The owner's text is
+    // ignored: no reply, no ordinary path, no feedback (see S4).
+    const later = await h.receive(id(2), "new source after the pending-open pause");
+    assert.deepEqual(later, { status: "ignored" });
+    const after = await h.ledger();
+    console.log("S1 ledger after re-enable and reload:", JSON.stringify(after));
+    assert.equal(h.privateInputs.length, 0);
+    assert.equal(h.outbound.length, 0);
+    assert.deepEqual(after.launches, [{ state: "stopped", code: "close_unconfirmed" }]);
+    assert.equal(after.reservations.length, 0);
+    assert.deepEqual(after.dispatches.map((r) => r.code), ["session_conflict"]);
+    assert.deepEqual(after.claims.map((r) => r.messageId), [id(1), id(2)]);
+    assert.deepEqual(after.lifecycle.map((r) => [r.state, r.reason]), [["revoked", "revoked"]]);
+    assert.equal(h.instance.store.snapshot().worker.status, "ready");
+    // Another reload changes nothing.
+    await h.reopen();
+    assert.deepEqual(await h.receive(id(3), "still ignored after another reload"), { status: "ignored" });
+    assert.equal(h.privateInputs.length, 0);
+  },
+);
+
+test(
+  "REVIEW-FACT S1b: a reload while the open is still pending reports an unconfirmed shutdown and keeps the orphaned reservation across activations",
+  { timeout: 180000, skip: needsClaude },
+  async (t) => {
+    const h = await harness(t, { openDelaySeconds: 6 });
+    const id = messageIds();
+    const pending = h.receive(id(1), "Remember WORD-s1b. Reply OK.");
+    await h.setProjectStatus("p", "paused");
+    assert.equal((await pending).code, "session_conflict");
+    await h.setProjectStatus("p", "active");
+    // Reload at once: the delayed open is still running.
+    const log = await h.closeWithLog();
+    assert.match(log, /后台关闭未全部完成/);
+    await h.reactivate();
+    // Wait for the orphaned open of the previous activation to settle.
+    await settleDelayedOpen(h.dir);
+    const ledger = await h.ledger();
+    console.log("S1b ledger after the reload:", JSON.stringify(ledger));
+    assert.deepEqual(ledger.launches, [{ state: "orphaned", code: "close_unconfirmed" }], JSON.stringify(ledger));
+    assert.deepEqual(ledger.processes, [], JSON.stringify(ledger));
+    assert.equal(ledger.reservations.length, 1, JSON.stringify(ledger));
+    // The redelivered source stays a duplicate; the new one is claimed and
+    // ignored by the revoked enrollment, as in S4.
+    assert.equal((await h.receive(id(1), "Remember WORD-s1b. Reply OK.", { eventId: "evt_again" })).status, "duplicate");
+    assert.deepEqual(await h.receive(id(2), "new source after the reload"), { status: "ignored" });
+    assert.equal(h.privateInputs.length, 0);
+    assert.equal(h.outbound.length, 0);
+  },
+);
+
+test(
+  "REVIEW-FACT S4: after an ordinary pause, re-enabling and reloading routes the owner's new sources to the revoked enrollment: claimed and ignored on every activation",
+  { timeout: 180000, skip: needsClaude },
+  async (t) => {
+    const h = await harness(t);
+    const id = messageIds();
+    const first = await h.receive(id(1), "Remember WORD-s4. Reply OK.");
+    assert.equal(first.delivery, "sent");
+    const served = await h.ledger();
+    assert.deepEqual(served.launches, [{ state: "active", code: null }]);
+    // The documented exit: the audience is removed, the session stops.
+    await h.setProjectStatus("p", "paused");
+    await waitUntil(async () => (await h.ledger()).launches[0]?.state === "stopped", "launch stopped");
+    const paused = await h.ledger();
+    console.log("S4 ledger after the pause:", JSON.stringify(paused));
+    assert.equal(paused.reservations.length, 0);
+    // The documented re-enable: activation-time change, so a reload.
+    await h.setProjectStatus("p", "active");
+    await h.reopen();
+    assert.equal(h.instance.store.snapshot().projects.find((p) => p.id === "p").status, "active");
+    const later = await h.receive(id(2), "Remember WORD-s4b. Reply OK.");
+    assert.deepEqual(later, { status: "ignored" });
+    assert.equal(h.outbound.length, 1);
+    assert.equal(h.privateInputs.length, 0);
+    const ledger = await h.ledger();
+    console.log("S4 ledger after re-enable and reload:", JSON.stringify(ledger));
+    assert.deepEqual(ledger.claims.map((r) => r.messageId), [id(1), id(2)]);
+    assert.deepEqual(ledger.lifecycle.map((r) => [r.state, r.reason]), [["revoked", "revoked"]]);
+    assert.equal(ledger.reservations.length, 0);
+    assert.equal(h.instance.store.snapshot().worker.status, "ready");
+    await h.reopen();
+    assert.deepEqual(await h.receive(id(3), "still ignored after another reload"), { status: "ignored" });
+    assert.deepEqual((await h.ledger()).claims.map((r) => r.messageId), [id(1), id(2), id(3)]);
+    assert.equal(h.privateInputs.length, 0);
+    assert.equal(h.outbound.length, 1);
+  },
+);
+
+test(
+  "REVIEW S4 desired: after re-enabling, the owner's new sources are served by the route or handed to the ordinary path",
+  { timeout: 180000, skip: needsClaude, todo: "855a67a: retire() revokes the only enrollment of the project conversation; #enroll refuses it forever (authorization_revoked) while the durable claim keeps the source off the ordinary path" },
+  async (t) => {
+    const h = await harness(t);
+    const id = messageIds();
+    assert.equal((await h.receive(id(1), "Remember WORD-s4. Reply OK.")).delivery, "sent");
+    await h.setProjectStatus("p", "paused");
+    await waitUntil(async () => (await h.ledger()).launches[0]?.state === "stopped", "launch stopped");
+    await h.setProjectStatus("p", "active");
+    await h.reopen();
+    const later = await h.receive(id(2), "Remember WORD-s4b. Reply OK.");
+    assert.ok(later.delivery === "sent" || h.privateInputs.length === 1, JSON.stringify(later));
+  },
+);
+
+test(
+  "REVIEW S1 desired: a stop during the open settles the handle, confirms exit, releases the workspace and later sources are served",
+  { timeout: 180000, skip: needsClaude, todo: "855a67a: cleanup() with pendingOpen returns orphaned and never releases the reservation; later sources get workspace_busy with no owner feedback" },
+  async (t) => {
+    const h = await harness(t, { openDelaySeconds: 6 });
+    const id = messageIds();
+    const pending = h.receive(id(1), "Remember WORD-s1. Reply OK.");
+    await h.setProjectStatus("p", "paused");
+    await pending;
+    await settleDelayedOpen(h.dir);
+    await h.setProjectStatus("p", "active");
+    await h.reopen();
+    const later = await h.receive(id(2), "Remember WORD-s1b. Reply OK.");
+    assert.equal(later.delivery, "sent");
+    assert.deepEqual(h.outboundText(), ["stored WORD-s1b"]);
+    assert.equal((await h.ledger()).reservations.length, 0);
+  },
+);
+
+// Worker 1 dies by SIGKILL with one turn in flight at the model; the orphaned
+// CLI writer is then stopped and its exit confirmed by the test. Returns the
+// CLI pid and the ledger rows observed before the crash.
+async function crashWithTurnInFlight(dir, model) {
+  await seed(dir);
+  const child = spawn(
+    process.execPath,
+    [crashWorker.pathname, dir, model.endpoint],
+    { env: { ...process.env, CINGCING_CLAUDE_TEST_EXECUTABLE: claudeExecutable }, stdio: ["ignore", "pipe", "inherit"] },
+  );
+  let openPid;
+  await new Promise((resolve, reject) => {
+    let buffer = "";
+    child.stdout.on("data", (chunk) => {
+      buffer += chunk;
+      const index = buffer.indexOf("\n");
+      if (index >= 0) {
+        openPid = JSON.parse(buffer.slice(0, index)).openPid;
+        resolve();
+      }
+    });
+    child.once("exit", (code) => reject(new Error("worker exited early: " + code)));
+    child.once("error", reject);
+  });
+  assert.ok(openPid, "CLI pid was observed");
+  // The question is on the wire at the model before the worker dies, so the
+  // submission is genuinely unknown: sent, never answered, never settled.
+  await waitUntil(() => model.requests.length === 1, "model request");
+  const before = await (async () => {
+    const db = new DatabaseSync(join(dir, "managed-claude.sqlite"), { readOnly: true });
+    try {
+      return {
+        turns: db.prepare("SELECT status FROM managed_turns").all().map((r) => r.status),
+        launches: db.prepare("SELECT state FROM managed_launches").all().map((r) => r.state),
+        processes: db.prepare("SELECT pid, exit_receipt AS exitReceipt FROM managed_processes").all().map((r) => ({ ...r })),
+      };
+    } finally {
+      db.close();
+    }
+  })();
+  child.kill("SIGKILL");
+  await once(child, "exit");
+  assert.ok(exited(child.pid), "plugin worker is gone");
+  assert.equal(existsSync(join(dir, "worker.lock")), true, "stale lock left behind");
+  // The orphaned CLI writer outlives the worker. Recovery must not assume its
+  // exit: confirm it is alive, then stop it and confirm it is gone.
+  assert.equal(exited(openPid), false);
+  process.kill(openPid, "SIGKILL");
+  await waitUntil(() => exited(openPid), "CLI writer exit");
+  return { openPid, before };
+}
+
+test(
+  "REVIEW-FACT S2: a crashed worker leaves an active launch and a submitting turn; with both writers confirmed gone the route still only blocks new sources",
+  { timeout: 180000, skip: needsClaude },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "cingcing-claude-crash-"));
+    const model = await localModel(reply);
+    let released = false;
+    const release = async () => {
+      if (released) return;
+      released = true;
+      await model.close();
+      await rm(dir, { recursive: true, force: true });
+    };
+    // Only used when the crash step fails before the harness owns the release.
+    let h;
+    t.after(async () => {
+      if (!h) await release();
+    });
+    const { openPid, before } = await crashWithTurnInFlight(dir, model);
+    assert.deepEqual(before.turns, ["submitting"]);
+    assert.deepEqual(before.launches, ["active"]);
+    assert.deepEqual(before.processes.map((r) => [r.pid, r.exitReceipt]), [[openPid, null]]);
+    // Worker 2: same state directory, same ledger, stale lock naming a dead pid.
+    h = await harness(t, { dir, model, cleanup: release });
+    assert.equal(existsSync(join(dir, "worker.lock")), true);
+    const id = messageIds();
+    // The route is active again and the claim is durable: the redelivered
+    // source is a duplicate, never a new turn and never the ordinary path.
+    assert.equal((await h.receive("om_crash1", "Remember WORD-crash. Reply OK.", { eventId: "evt_redelivered" })).status, "duplicate");
+    const later = await h.receive(id(1), "new source after the crash");
+    blocked(later);
+    assert.equal(later.code, "workspace_busy");
+    const ledger = await h.ledger();
+    console.log("S2 ledger after the crash and a clean restart:", JSON.stringify(ledger));
+    // The old source claim and the unknown submission are preserved verbatim;
+    // nothing was replayed, completed or sent.
+    assert.deepEqual(ledger.claims.map((r) => r.messageId), ["om_crash1", id(1)]);
+    assert.deepEqual(ledger.turns.map((r) => r.status), ["submitting"]);
+    assert.deepEqual(ledger.launches.map((r) => [r.state, r.code]), [["active", null]]);
+    assert.equal(ledger.reservations.length, 1);
+    // The writer was confirmed exited by the test, yet its row still has no
+    // exit receipt: the restart recorded nothing about the dead process.
+    assert.deepEqual(ledger.processes.map((r) => [r.pid, r.exitReceipt]), [[openPid, null]]);
+    assert.equal(h.outbound.length, 0);
+    assert.equal(h.privateInputs.length, 0);
+    assert.equal(h.model.requests.length, 1);
+    assert.equal(h.instance.store.snapshot().worker.status, "ready");
+    // The only symptom is a stderr line at the next shutdown; the running
+    // worker never leaves "ready" and the owner is never told.
+    assert.match(await h.closeWithLog(), /后台关闭未全部完成/);
+  },
+);
+
+test(
+  "REVIEW S2 desired: once the writer is confirmed exited, a reconciliation releases the reservation, keeps old claims and unknown turns, and serves new sources",
+  { timeout: 180000, skip: needsClaude, todo: "855a67a: no startup or next-admission reconciliation for managed-claude.sqlite; the reservation blocks every later source (workspace_busy) until manual ledger surgery" },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "cingcing-claude-crash-"));
+    const model = await localModel(reply);
+    let released = false;
+    const release = async () => {
+      if (released) return;
+      released = true;
+      await model.close();
+      await rm(dir, { recursive: true, force: true });
+    };
+    let h;
+    t.after(async () => {
+      if (!h) await release();
+    });
+    const { openPid } = await crashWithTurnInFlight(dir, model);
+    h = await harness(t, { dir, model, cleanup: release });
+    const id = messageIds();
+    assert.equal((await h.receive("om_crash1", "Remember WORD-crash. Reply OK.", { eventId: "evt_redelivered" })).status, "duplicate");
+    const later = await h.receive(id(1), "Remember WORD-after. Reply OK.");
+    assert.equal(later.delivery, "sent");
+    assert.deepEqual(h.outboundText(), ["stored WORD-after"]);
+    const ledger = await h.ledger();
+    // Old generation stays denied and unsettled; the new one has its receipt.
+    assert.deepEqual(ledger.claims.map((r) => r.messageId), ["om_crash1", id(1)]);
+    assert.ok(["submitting", "uncertain", "interrupted"].includes(ledger.turns[0].status), JSON.stringify(ledger.turns));
+    assert.equal(ledger.turns[1].status, "completed");
+    assert.equal(ledger.reservations.length, 0);
+    assert.ok(ledger.processes.find((r) => r.pid === openPid)?.exitReceipt, "the dead writer has an exit receipt");
+    assert.doesNotMatch(await h.closeWithLog(), /后台关闭未全部完成/);
+  },
+);
+
+test(
+  "REVIEW-FACT S3: the selection file's mode and owner are not checked; a world-writable selection composes the route",
+  { timeout: 180000, skip: needsClaude },
+  async (t) => {
+    const h = await harness(t, { file: true, selectionMode: 0o666 });
+    assert.equal((await stat(join(h.dir, "claude-routing.json"))).mode & 0o777, 0o666);
+    const id = messageIds();
+    const first = await h.receive(id(1), "Remember WORD-s3. Reply OK.");
+    assert.equal(first.delivery, "sent");
+    assert.deepEqual(h.outboundText(), ["stored WORD-s3"]);
+    // The ledgers themselves are 0600.
+    assert.equal((await stat(h.ledgerPath)).mode & 0o777, 0o600);
+    assert.equal((await stat(join(h.dir, "state.json"))).mode & 0o777, 0o600);
+  },
+);
+
+test(
+  "REVIEW S3 desired: a selection file with group/other bits or a foreign owner is refused before composing the route",
+  { timeout: 180000, skip: needsClaude, todo: "main.mjs readClaudeRoutingSelection only checks JSON shape; the state directory's 0700 mode is the sole protection" },
+  async (t) => {
+    const h = await harness(t, { file: true, selectionMode: 0o666 });
+    const id = messageIds();
+    const first = await h.receive(id(1), "Remember WORD-s3. Reply OK.");
+    assert.equal(first.status, "ignored");
+    assert.equal(existsSync(h.ledgerPath), false);
+  },
+);
+
+test(
+  "REVIEW-FACT: one wrong binding or a malformed selection fails the whole plugin activation; a later clean activation recovers",
+  { timeout: 180000, skip: needsClaude },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "cingcing-claude-review-bad-"));
+    const model = await localModel(reply);
+    let instance;
+    t.after(async () => {
+      try {
+        await instance?.close();
+      } finally {
+        await model.close();
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+    await seed(dir);
+    const host = {
+      host: {
+        has: () => true,
+        call: async (name, input) =>
+          name === "secrets.get" && ["app:p", "app:q"].includes(input.key) ? { value: "fixture-local-only" } : {},
+      },
+      panels: { handle: () => ({ dispose() {} }), post() {} },
+      commands: { register: () => ({ dispose() {} }) },
+      events: { on: () => ({ dispose() {} }) },
+    };
+    // Every activation attempt uses the same real Feishu connection path, so
+    // the connection count shows whether any application was served at all.
+    const handlers = new Map(),
+      outbound = [],
+      privateInputs = [],
+      observed = new Map();
+    let connections = 0;
+    const base = {
+      stateDirectory: dir,
+      orca: {
+        send: async (p, body) => {
+          privateInputs.push({ terminal: p.terminalHandle, text: body });
+          return { status: "input_accepted" };
+        },
+      },
+      connectionFactory: (config) => {
+        connections++;
+        return new FeishuConnection({
+          ...config,
+          sdk: sdkStandIn(outbound, handlers),
+          onMessage: (event, context) => observed.set(config.appId, config.onMessage(event, context)).get(config.appId),
+        });
+      },
+    };
+    const receive = async (messageId, body, { app, actor, chat }) => {
+      observed.delete(app);
+      handlers.get(app)["im.message.receive_v1"](
+        {
+          event_id: "evt_" + messageId,
+          app_id: app,
+          sender: { sender_type: "user", sender_id: { open_id: actor } },
+          message: {
+            message_id: messageId,
+            chat_id: chat,
+            chat_type: "p2p",
+            message_type: "text",
+            content: JSON.stringify({ text: body }),
+          },
+        },
+        {},
+      );
+      await Promise.resolve();
+      return observed.get(app);
+    };
+    const attempts = [
+      ["wrong owner", { projects: [{ ...binding, ownerId: "ou_imposter" }], profile: profile(claudeExecutable, model.endpoint) }],
+      ["second binding mismatched", { projects: [{ ...binding }, { projectId: "q", ownerId: "ou_other", appId: "cli_fixture" }], profile: profile(claudeExecutable, model.endpoint) }],
+      ["duplicate project", { projects: [{ ...binding }, { ...binding }], profile: profile(claudeExecutable, model.endpoint) }],
+      ["profile shape", { projects: [{ ...binding }], profile: { ...profile(claudeExecutable, model.endpoint), extra: 1 } }],
+    ];
+    const rejected = [];
+    for (const [what, selection] of attempts) {
+      await assert.rejects(
+        activatePlugin(host, { ...base, claudeRouting: selection }),
+        (error) => {
+          rejected.push([what, error.message]);
+          return typeof error.message === "string";
+        },
+        what,
+      );
+      // The selection is validated before the runtime exists: not only the
+      // bound project, but the unrelated project q has no connection either.
+      assert.equal(connections, 0, "no application connected after " + what);
+      assert.equal(existsSync(join(dir, "worker.lock")), false, "lock released after " + what);
+    }
+    console.log("REVIEW rejections:", JSON.stringify(rejected));
+    await writeFile(join(dir, "claude-routing.json"), "{not json", { mode: 0o600 });
+    await assert.rejects(activatePlugin(host, base), /Claude 路由配置不是合法 JSON/);
+    assert.equal(connections, 0);
+    assert.equal(existsSync(join(dir, "worker.lock")), false);
+    // Rejected selections never open the ledger, so no claim exists to protect
+    // a source that Feishu may have delivered while nothing was listening.
+    assert.equal(existsSync(join(dir, "managed-claude.sqlite")), false, "rejected selections never open the ledger");
+    // Removing the selection restores activation; both projects are back on
+    // their ordinary paths.
+    await rm(join(dir, "claude-routing.json"));
+    instance = await activatePlugin(host, base);
+    await instance.recovery;
+    assert.equal(connections, 2, "both applications connected after recovery");
+    assert.equal(instance.store.snapshot().worker.status, "ready");
+    assert.deepEqual(instance.store.snapshot().projects.map((p) => p.status), ["active", "active"]);
+    const id = messageIds();
+    await receive(id(1), "ordinary request on q", { app: "cli_other", actor: "ou_other", chat: "oc_other" });
+    await receive(id(2), "ordinary request on p", { app: "cli_fixture", actor: "ou_owner", chat: "oc_dm" });
+    assert.deepEqual(privateInputs.map((i) => i.terminal), ["other-terminal", "dm-terminal"]);
+    assert.equal(outbound.length, 0);
+    assert.equal(existsSync(join(dir, "managed-claude.sqlite")), false);
+  },
+);
+
+test(
+  "REVIEW desired: a wrong binding only keeps that project's private chat on the ordinary path; the plugin and the other projects keep serving",
+  { timeout: 180000, skip: needsClaude, todo: "855a67a: startManagedClaudeRouting rejects the whole selection and composePlugin releases the worker, so every project loses service until the file is fixed" },
+  async (t) => {
+    // q's binding names the wrong owner; p's is correct.
+    const h = await harness(t, {
+      projects: [{ ...binding }, { projectId: "q", ownerId: "ou_imposter", appId: "cli_other" }],
+    });
+    const id = messageIds();
+    assert.equal((await h.receive(id(1), "Remember WORD-ok. Reply OK.")).delivery, "sent");
+    await h.receive(id(2), "ordinary request on q", { app: "cli_other", actor: "ou_other", chat: "oc_other" });
+    assert.deepEqual(h.privateInputs.map((i) => i.terminal), ["other-terminal"]);
+    assert.deepEqual((await h.ledger()).claims.map((r) => [r.project, r.messageId]), [["p", id(1)]]);
+    assert.equal(h.instance.store.snapshot().worker.status, "ready");
+  },
+);
+
+test(
+  "REVIEW-FACT: non-owner, group and cross-project private chats are not claimed; owner text is bound to the owner's chat and application",
+  { timeout: 180000, skip: needsClaude },
+  async (t) => {
+    const h = await harness(t);
+    const id = messageIds();
+    // A non-owner private chat on the bound application: ignored (the status
+    // the ordinary path also returns), nothing sent or claimed.
+    assert.equal((await h.receive(id(1), "who is this", { actor: "ou_stranger", chat: "oc_stranger" })).status, "ignored");
+    // The owner of another project on that project's application: not bound,
+    // so its ordinary path serves it and the Claude ledger never sees it.
+    await h.receive(id(2), "ordinary request on q", { app: "cli_other", actor: "ou_other", chat: "oc_other" });
+    assert.deepEqual(h.privateInputs.map((i) => i.terminal), ["other-terminal"]);
+    assert.equal((await h.receive(id(3), "group text", { type: "group", chat: "oc_group" })).status, "ignored");
+    assert.deepEqual((await h.ledger()).claims, []);
+    assert.equal(h.outbound.length, 0);
+    // Owner text: one turn, one send, bound to the owner's chat and app.
+    const first = await h.receive(id(4), "Remember WORD-x. Reply OK.");
+    assert.equal(first.delivery, "sent");
+    assert.deepEqual(
+      h.outbound.map(({ appId, params, data }) => [appId, params.receive_id_type, data.receive_id, text({ data })]),
+      [["cli_fixture", "chat_id", "oc_dm", "stored WORD-x"]],
+    );
+    assert.deepEqual((await h.ledger()).claims.map((r) => [r.project, r.messageId]), [["p", id(4)]]);
+    assert.equal(h.privateInputs.length, 1);
+  },
+);
+
+test(
+  "REVIEW-FACT: a committed send whose receipt is lost is recorded uncertain and a redelivery never sends again",
+  { timeout: 180000, skip: needsClaude },
+  async (t) => {
+    const h = await harness(t, { loseSendReceipt: true });
+    const id = messageIds();
+    const first = await h.receive(id(1), "Remember WORD-u. Reply OK.");
+    assert.equal(first.status, "received");
+    assert.equal(first.delivery, "uncertain");
+    assert.equal((await h.receive(id(1), "Remember WORD-u. Reply OK.", { eventId: "evt_again" })).status, "duplicate");
+    const ledger = await h.ledger();
+    assert.deepEqual(ledger.turns.map((r) => r.status), ["completed"]);
+    assert.deepEqual(ledger.receipts.map((r) => [r.state, r.externalId]), [["uncertain", null]]);
+    assert.equal(h.privateInputs.length, 0);
+    // A later new source is served by the same session.
+    const second = await h.receive(id(2), "Return the remembered word.");
+    assert.equal(second.delivery, "uncertain");
+    assert.equal((await h.ledger()).sessions.length, 1);
+  },
+);
+
+// Packaging facts: the production composition never composes the route.
+test("REVIEW-FACT B1: the atomic production composition has no Claude routing channel", async () => {
+  const main = await readFile(new URL("../src/main.mjs", import.meta.url), "utf8");
+  const entry = await readFile(new URL("../scripts/release/owner-pilot-entry.mjs", import.meta.url), "utf8");
+  const pair = await readFile(new URL("../scripts/release/bundle-owner-pair.mjs", import.meta.url), "utf8");
+  // The selection block is guarded by `if (!atomic)`.
+  assert.match(main, /if \(!atomic\) \{\s*const selection = options\.claudeRouting \?\? \(await readClaudeRoutingSelection\(directory\)\);/);
+  // createAtomicPlugin admits exactly these config keys; none names Claude.
+  assert.match(main, /\[...required, "projectBaseDirectory", "ownerPilotStartupInputs", "assertOwnerPilotSiteCurrent", "recoveredOwnerOperationId", "managedGroupRouting"\]/);
+  // The production entry only forwards managedGroupRouting and its bundle has
+  // one entry per folder; managed-claude-routing.mjs is never shipped there.
+  assert.match(entry, /site\.managedGroupRouting \? \{ managedGroupRouting: site\.managedGroupRouting \}/);
+  assert.doesNotMatch(entry, /claude/i);
+  assert.match(pair, /\["owner-pilot-entry", site\.candidate\],\s*\["owner-pilot-fallback", site\.fallback\]/);
+  assert.doesNotMatch(pair, /claude/i);
+});
+
+test("REVIEW B1 desired: the atomic composition composes a reviewed Claude selection through a site-config channel", { todo: "B1 node-5 blocker: production runs createAtomicPlugin; 855a67a only wires activatePlugin" }, async () => {});
