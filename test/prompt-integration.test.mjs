@@ -1,6 +1,7 @@
+import { ConversationStore } from "../src/conversation-store.mjs";
 import { assertSharedSuccessorBudget } from "./helpers/assert-owner-successor-budget.mjs";
 import { assertAtomicPilotStopped } from "../scripts/release/owner-pilot-predecessor.mjs";
-import { ownerApprovals } from "../src/managed-owner-pilot-contract.mjs";
+import { independentApproval, ownerApprovals } from "../src/managed-owner-pilot-contract.mjs";
 import { inspectPredecessor, inspectZeroSubmission } from "../src/owner-pilot-successor-ledger.mjs";
 import { restrictedFixtureThreadId } from "./helpers/restricted-auth-stdio.mjs";
 import test from "node:test";
@@ -504,13 +505,13 @@ async function setup(
     routerAgent,
     historyEvidence,
     closeCurrent() { return f.handle.close(); },
-    async restart({ successor = false, dropLogin = false, dropOpen = false, recoveredOperation } = {}) {
+    async restart({ successor = false, dropLogin = false, dropOpen = false, acceptedExit = false, recoveredOperation } = {}) {
       wsAcks.clear();
       if (recoveredOperation) {
         f.config.recoveredOwnerOperationId = recoveredOperation;
         f.config.assertOwnerPilotSiteCurrent = () => {};
       }
-      if (successor) exitBeforeLogin = dropOpen ? "thread/start" : dropLogin ? "account/login/start" : false;
+      if (successor) exitBeforeLogin = acceptedExit ? "exit-after-accept" : dropOpen ? "thread/start" : dropLogin ? "account/login/start" : false;
       const restarted = await f.start(successor || nativeLoginBoundary ? startOverrides : {}).ready;
       await restarted.recovery;
       assert.equal(
@@ -1285,7 +1286,11 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
   const renewal = scenario.startsWith("prelogin-successor-renew");
   const loseReceipt = scenario === "prelogin-successor-renew-lost-receipt";
   const repeatOpen = scenario === "prelogin-successor-renew-repeat-open";
-  const afterOpen = repeatOpen || scenario === "prelogin-successor-renew-after-open";
+  const independent = scenario.startsWith("prelogin-successor-renew-independent");
+  const lateEnd = scenario.endsWith("independent-late");
+  const cardCollision = scenario.endsWith("independent-card-collision");
+  const dbCollision = scenario.endsWith("independent-db-collision");
+  const afterOpen = independent || repeatOpen || scenario === "prelogin-successor-renew-after-open";
   const loseRenewedLogin = scenario === "prelogin-successor-renew-lost-login";
   const fixtureReceipt = i => ({code: 0, data: {message_id: "fixture-receipt-" + (i + 1)}});
   t.after(() => firstSend.resolve(fixtureReceipt(heldSendIndex ?? 0)));
@@ -1299,7 +1304,7 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
       });
       assert.equal(reply.status, 200);
       return reply.json();
-    } : scenario === "prelogin-successor-native" || loseReceipt ? i => {
+    } : scenario === "prelogin-successor-native" || independent || loseReceipt ? i => {
       if (i !== heldSendIndex) return Promise.resolve(fixtureReceipt(i));
       return loseReceipt ? Promise.resolve({code:0,data:{}}) : firstSend.promise;
     } : undefined,
@@ -1308,6 +1313,10 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
     loseNativeBoundaryReply: scenario === "charged-login" ? "account/login/start" : scenario === "charged-turn" ? "turn/start" : undefined,
     onOwnerStopReceipt: ["fresh", "wire-lab"].includes(scenario) ? stopReceipt.resolve : undefined });
   const { publish, project, privateChatId, decisions } = ownerDecisionFixture(f);
+  if (independent) decisions.independent = {
+    id:"20b76786-523f-4b73-80a4-6a328ad97182", version:1, choice:"approve_independent_two_turns",
+    options:["approve_independent_two_turns","offline_only"].map(id=>({id,label:id})),
+  };
   await publish();
   const selection = { projectId: project.id };
   const start = (input = selection) => f.handlers.get("start-owner-pilot")(input);
@@ -1742,7 +1751,7 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
         Object.assign(staleRoute,{state:"enabled",code:"enabled"});
         await writeFile(beforeRenewal.store.file,JSON.stringify(staleCore));
         const recoveredOperation = staleCore.ownerPilotRenewal.operationId;
-        const restart = await f.restart({successor:true,recoveredOperation,dropOpen:repeatOpen});
+        const restart = await f.restart({successor:true,recoveredOperation,dropOpen:repeatOpen,acceptedExit:independent});
         const r8site = {...site,atomicPredecessor:undefined,recoveredR8:{operationId:recoveredOperation}};
         assert.throws(()=>assertAtomicPilotStopped({...site,atomicPredecessor:{release:"r8"}},restart.store.snapshot()));
         assertAtomicPilotStopped(r8site,restart.store.snapshot());
@@ -1772,6 +1781,164 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
         await ingress("after-open-1",another.command+"\nnew first");
         await eventually(status,v=>v.state==="login","new grant");
         writeFileSync(f.restrictedTrace+".verified","synthetic");
+        if (independent) {
+          await eventually(()=>f.sql.prepare("SELECT accept_receipt FROM managed_turns").get()?.accept_receipt,Boolean,"R9 accepted");
+          writeFileSync(f.restrictedTrace+".accepted","exit fixture");
+          await eventually(()=>f.sql.prepare("SELECT status FROM managed_turns").get()?.status,v=>v==="uncertain","R9 unknown");
+          await f.handlers.get("end-owner-pilot-input")(selection);
+          await f.closeCurrent();
+          await fsPromises.unlink(f.restrictedTrace+".verified");
+          // The original R9 binary predates accepted_transport_lost. Reproduce
+          // its persisted diagnostic only in the stopped temporary fixture.
+          const fixtureDb = new DatabaseSync(path);
+          try {
+            const r9Dispatch=dispatch()[3];
+            assert.ok(["provider_unavailable","accepted_transport_lost"].includes(r9Dispatch.code));
+            fixtureDb.prepare("UPDATE managed_dispatches SET code='provider_unavailable' WHERE id=?").run(r9Dispatch.id);
+          } finally { fixtureDb.close(); }
+          const stale=JSON.parse(await readFile(beforeRenewal.store.file,"utf8"));
+          const r9=stale.managedRuntimeRoutes.activations.at(-1);
+          Object.assign(r9,{state:"enabled",code:"enabled"});
+          await writeFile(beforeRenewal.store.file,JSON.stringify(stale));
+          const verificationCopy=path+".r9-settlement";
+          await fsPromises.copyFile(path,verificationCopy);
+          const reader=new DatabaseSync(verificationCopy);
+          try {
+            assert.equal(inspectPredecessor(reader,project.id,independentApproval).history.length,4);
+            for (const sql of [
+              "INSERT INTO managed_workspace_reservations SELECT workspace,id FROM managed_launches WHERE enrollment=(SELECT enrollment FROM managed_dispatches WHERE session IS NOT NULL)",
+              "UPDATE managed_turns SET writer_held=1",
+              "UPDATE managed_turns SET submission_id='changed'",
+              "UPDATE managed_receipts SET payload_hash='changed' WHERE kind='accepted'",
+              "UPDATE managed_turns SET terminal_receipt='late'",
+            ]) {
+              reader.exec("BEGIN");
+              reader.exec(sql);
+              assert.throws(()=>inspectPredecessor(reader,project.id,independentApproval),{code:"activation_unconfirmed"},sql);
+              reader.exec("ROLLBACK");
+            }
+          } finally { reader.close(); await fsPromises.unlink(verificationCopy); }
+          const candidate=await f.restart({successor:true,recoveredOperation:r9.activationId});
+          const fresh=()=>f.handlers.get("prepare-independent-owner-pilot")(selection);
+          await assert.rejects(prepare());
+          const card=decisions.independent;
+          const setCard=patch=>candidate.store.transact(s=>Object.assign(s.decisions.find(d=>d.id===card.id),patch));
+          const original=candidate.store.snapshot().decisions.find(d=>d.id===card.id);
+          for (const patch of [{status:"pending"},{choice:"offline_only"},{resolvedBy:"foreign"},{expiresAt:original.createdAt}]) {
+            await setCard(patch); await assert.rejects(fresh()); await setCard(original);
+          }
+          const expired=await fresh();
+          const now=performance.now.bind(performance);
+          const advance=t.mock.method(performance,"now",()=>now()+130000);
+          let plan;
+          try {
+            await ingress("expired-new",expired.command+"\nexpired");
+            plan=await fresh();
+            assert.notEqual(plan.command,expired.command);
+          } finally { advance.mock.restore(); }
+          await f.ingress("wrong-chat",plan.command+"\nwrong",{chatId:"wrong",chatType:"p2p"});
+          await f.ingress("wrong-actor",plan.command+"\nwrong",{chatId:privateChatId,chatType:"p2p"},{actorId:"foreign"});
+          assert.equal(plan.remainingModelSubmissions,2);
+          await ingress("after-open-1",plan.command+"\nold");
+          const oldTurn=f.sql.prepare("SELECT * FROM managed_turns").get();
+          assert.equal(dispatch().length,4);
+          heldSendIndex=f.sdkCalls.length;
+          await ingress("independent-one",plan.command+"\nfirst");
+          await eventually(status,v=>v.state==="login","independent login");
+          writeFileSync(f.restrictedTrace+".verified","synthetic");
+          await eventually(()=>f.sdkCalls.length,n=>n===heldSendIndex+1,"first sender awaits external receipt");
+          assert.equal((await status()).prefix,undefined);
+          await ingress("early-second",plan.command+"\nearly");
+          assert.equal(dispatch().length,5);
+          if (cardCollision || dbCollision) {
+            // This copy exercises Context's final transaction even when a
+            // conflicting prior source has no corresponding receipt in Main.
+            const copy=path+".receipt-collision";
+            await fsPromises.copyFile(path,copy);
+            const db=new DatabaseSync(copy);
+            const attempt=db.prepare("SELECT outbox_id,attempt_id,target_digest,runtime_owner FROM managed_deliveries").get();
+            db.close();
+            const copiedStore=new ConversationStore(copy);
+            try {
+              const out=copiedStore.managedOutboundState({runtimeOwner:attempt.runtime_owner});
+              const receipt={attemptId:attempt.attempt_id,targetDigest:attempt.target_digest,receiptId:randomUUID(),externalMessageId:"after-open-1"};
+              assert.deepEqual(out.settleForkReceipt(receipt),{receiptConflict:true});
+              assert.equal(out.readStatus({outboxId:attempt.outbox_id}).state,"uncertain");
+            } finally { copiedStore.close(); await fsPromises.unlink(copy); }
+
+            let externalId=original.messageId;
+            if (dbCollision) {
+              // A different local project with the same app received this ID.
+              // Seed only Context so Main must rely on its original fork's CAS.
+              const db=new ConversationStore(path);
+              try {
+                const scope={projectId:"peer-project",channelId:"other-chat",agentId:"owner"};
+                db.registerAgent({projectId:scope.projectId,agentId:"owner"});
+                db.registerChannel({...scope,mainAgentId:"owner",kind:"private"});
+                const ctl=db.managedExecutorState({runtimeOwner:"peer-fixture"});
+                const approvalId="peer-approval";
+                const peer=ctl.enroll({scope,approvalId,authorizationVersion:1,
+                  providerProfileId:"peer",workspacePath:f.workspace});
+                externalId="peer-already-received";
+                ctl.admit({enrollmentId:peer.enrollmentId,authorizationVersion:1,sourceKey:externalId,actorId:"peer-owner",
+                  body:"unrelated",references:[],target:{ownerId:"peer-owner",endpointId:"peer-endpoint"},
+                  sendTarget:{approvalId,approvalRevision:1,appId:project.appId,brand:"feishu",externalChatId:scope.channelId,
+                    chatType:"p2p",targetId:"owner",bindingRevision:0}});
+              } finally { db.close(); }
+            }
+            firstSend.resolve({code:0,data:{message_id:externalId}});
+            await eventually(()=>f.sql.prepare("SELECT state FROM managed_deliveries ORDER BY rowid DESC LIMIT 1").get()?.state,v=>v==="uncertain","card cannot become a reply receipt");
+            const disposition=f.sql.prepare("SELECT attempt_id,blocked_code,receipt_id,external_message_id FROM managed_deliveries").get();
+            assert.ok(disposition.attempt_id);
+            assert.equal(disposition.blocked_code,"INVALID_RESPONSE");
+            assert.equal(disposition.receipt_id,null);
+            assert.equal(disposition.external_message_id,null);
+            assert.equal((await status()).prefix,undefined);
+            await f.handlers.get("end-owner-pilot-input")(selection);
+            await f.closeCurrent(); const restarted=await f.restart({successor:true});
+            await assert.rejects(fresh());
+            await ingress("independent-one",plan.command+"\nsame attempt");
+            const core=restarted.store.snapshot();
+            assert.deepEqual(core.decisions.find(d=>d.id===card.id),original);
+            assert.deepEqual(f.sql.prepare("SELECT * FROM managed_turns WHERE id=?").get(oldTurn.id),oldTurn);
+            assert.equal(dispatch().length,dbCollision ? 6 : 5);
+            assert.equal((await trace()).filter(m=>m==="turn/start").length,2);
+            assert.equal(f.sdkCalls.length,heldSendIndex+1);
+            assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_deliveries WHERE state='sent'").get().n,0);
+            return;
+          }
+          if (lateEnd) {
+            const ending=f.handlers.get("end-owner-pilot-input")(selection);
+            await eventually(()=>candidate.store.snapshot().managedRuntimeRoutes.activations.at(-1).state,v=>v==="blocked","sender fenced");
+            firstSend.resolve(fixtureReceipt(heldSendIndex));
+            assert.equal((await ending).state,"ended");
+            await f.closeCurrent(); await f.restart({successor:true});
+            await assert.rejects(fresh());
+            assert.deepEqual(await status(),{state:"inactive"});
+            assert.equal(dispatch().length,5);
+            assert.equal((await trace()).filter(m=>m==="turn/start").length,2);
+            return;
+          }
+          firstSend.resolve(fixtureReceipt(heldSendIndex));
+          const second=await eventually(status,v=>v.state==="ready" && v.round===2,"first sent");
+          await ingress("renew-1",second.prefix+"\nstale historical source");
+          assert.equal((await status()).prefix,second.prefix);
+          await ingress("independent-two",second.prefix+"\nsecond");
+          await eventually(status,v=>v.state==="delivered" && v.sent===2,"second sent");
+          assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_turns WHERE submission_id IS NOT NULL").get().n,3);
+          assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_deliveries WHERE state='sent' AND external_message_id IS NOT NULL").get().n,2);
+          assert.deepEqual(f.sql.prepare("SELECT * FROM managed_turns WHERE id=?").get(oldTurn.id),oldTurn);
+          await f.handlers.get("end-owner-pilot-input")(selection);
+          await f.closeCurrent(); await f.restart({successor:true});
+          await assert.rejects(fresh()); await assert.rejects(prepare());
+          await ingress("independent-one",plan.command+"\nfirst");
+          assert.equal(dispatch().length,6);
+          const ledger=(await f.handlers.get("inspect-owner-pilot")(selection)).ledger;
+          assert.equal(ledger.loginIntents,1);
+          assert.deepEqual([ledger.submissions,ledger.acceptedReceipts,ledger.terminalReceipts],[2,2,2]);
+          assert.equal((await trace()).filter(m=>m==="turn/start").length,3);
+          return;
+        }
         if (repeatOpen) {
           await eventually(()=>dispatch()[3]?.code,code=>code==="auth_thread_start_rpc","narrow verified-open failure");
           await f.handlers.get("end-owner-pilot-input")(selection);
@@ -3455,3 +3622,8 @@ test("packaged owner receives both live local native WS turn transcripts", {
   skip: !process.env.CINGCING_TEST_WIRE_LAB && "requires isolated WS lab runner",
   timeout: 35000,
 }, t => checkIndependentOwnerThread(t, "wire-lab", {nativeLoginBoundary:true}));
+
+test("independent R9 decision requires the original resolved card and two fresh owner DMs",t=>checkIndependentOwnerThread(t,"prelogin-successor-renew-independent"));
+test("independent R9 late receipt after end cannot unlock another round",t=>checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-late"));
+test("independent R9 refuses its original card as a Feishu reply receipt",t=>checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-card-collision"));
+test("independent R9 refuses an ID already assigned in the same app by another Context project",t=>checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-db-collision"));

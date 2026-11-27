@@ -1,5 +1,6 @@
 // Trusted canonical SQLite storage, not approval/request evidence or a sender.
 // Never open a second database here or expose these methods through model tools.
+import { independentApproval } from "./managed-owner-pilot-contract.mjs";
 import { createHash } from "node:crypto";
 import { types } from "node:util";
 const faults = new WeakSet();
@@ -438,6 +439,12 @@ export class ManagedOutboundStore {
     });
   }
   recordReceipt(a) {
+    return this.#recordReceipt(a,false);
+  }
+  settleForkReceipt(a) {
+    return this.#recordReceipt(a,true);
+  }
+  #recordReceipt(a, classify) {
     shape(a, ["attemptId", "targetDigest", "externalMessageId", "receiptId"]);
     id(a.attemptId);
     digest(a.targetDigest);
@@ -458,14 +465,24 @@ export class ManagedOutboundStore {
         return { duplicate: true };
       }
       if (!["sending", "uncertain"].includes(r.state)) fail("attempt_conflict");
-      if (
-        this.#db
-          .prepare(
-            "SELECT 1 FROM managed_deliveries WHERE receipt_id=? OR (endpoint_id=? AND external_message_id=?)",
-          )
-          .get(a.receiptId, r.endpoint_id, a.externalMessageId)
-      )
-        fail("receipt_conflict");
+      const target = classify ? targetOf(r) : null;
+      const known = this.#db.prepare(
+        "SELECT 1 FROM managed_deliveries WHERE receipt_id=? OR (endpoint_id=? AND external_message_id=?)"
+      ).get(a.receiptId,r.endpoint_id,a.externalMessageId);
+      const independent = target?.approvalId === independentApproval;
+      // Endpoint handles may differ across projects sharing a Feishu app.
+      // Include the immutable incoming source IDs as well as outgoing receipts.
+      const assigned = independent && this.#db.prepare(`
+        SELECT 1 FROM managed_send_targets s JOIN managed_dispatches d ON d.id=s.dispatch
+        LEFT JOIN managed_deliveries y ON y.dispatch=d.id
+        WHERE json_extract(s.target_json,'$.appId')=? AND
+          (d.source_key=? OR y.external_message_id=?) LIMIT 1
+      `).get(target.appId,a.externalMessageId,a.externalMessageId);
+      if (known || assigned) {
+        if (!independent) fail("receipt_conflict");
+        this.#db.prepare("UPDATE managed_deliveries SET state='uncertain',blocked_code='INVALID_RESPONSE' WHERE outbox_id=?").run(r.outbox_id);
+        return {receiptConflict:true};
+      }
       this.#db
         .prepare(
           "UPDATE managed_deliveries SET state='sent',external_message_id=?,receipt_id=?,receipt_json=?,blocked_code=NULL WHERE outbox_id=?",

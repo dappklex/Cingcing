@@ -293,7 +293,7 @@ export function createForkManagedOutboundSender(input) {
     if (
       !j.intent ||
       j.write ||
-      (j.receipt ? j.persisted === "sent" : !j.disposition || j.persisted)
+      (j.receipt ? j.persisted === "sent" || j.receiptConflict : !j.disposition || j.persisted)
     )
       return;
     const write = { kind: j.receipt ? "complete" : "uncertain", packet: null };
@@ -309,6 +309,16 @@ export function createForkManagedOutboundSender(input) {
         j,
         packet,
         (result) => {
+          if (write.kind === "complete" && result.state === "uncertain" &&
+              (result.code === "INVALID_RESPONSE" || result.operation?.state === "receipt_conflict")) {
+            j.receiptConflict = true;
+            j.write=null;
+            j.persisted="uncertain";
+            j.disposition="INVALID_RESPONSE";
+            j.durability=false;
+            report(j);
+            return;
+          }
           if (
             (write.kind === "complete" &&
               (result.state !== "sent" ||
@@ -710,7 +720,7 @@ export function createForkManagedOutboundSender(input) {
                 () => {},
               );
               const report = await lookup.decision;
-              if (report.operation?.state !== "completed") durability(j);
+              if (!["completed","receipt_conflict"].includes(report.operation?.state)) durability(j);
             } catch {
               durability(j);
             }

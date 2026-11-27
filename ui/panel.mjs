@@ -625,7 +625,9 @@ async function detail(id) {
       if (check.successor) {
         const s=check.successor;
         result.textContent += s.status==="observed"
-          ? ` 后继试验 ${s.operationId}，前序投递 ${s.predecessorDispatchId}。累计登录意图 ${s.loginIntents}、模型提交 ${s.submissions}/2。` +
+          ? (s.independentTrial
+              ? ` 独立试验 ${s.operationId} 已用登录 ${s.loginIntents}/1、模型提交 ${s.submissions}/2。原 R9 投递 ${s.predecessorDispatchId} 已接纳一次，终态未知，计入原额度。`
+              : ` 后继试验 ${s.operationId}，前序投递 ${s.predecessorDispatchId}。累计登录意图 ${s.loginIntents}、模型提交 ${s.submissions}/2。`) +
             s.inputs.map(i=>` 输入 ${i.sourceKey} · 飞书回执 ${i.externalMessageId ?? "尚未确认"}`).join("；")
           : " 后继账本回执尚未核实。";
       }
@@ -652,16 +654,17 @@ async function detail(id) {
       result.textContent = "已复制前缀和换行，请在项目私聊粘贴后写入正文。";
     });
     copy.hidden = true;
-    if (state.ownerPilotSuccessorProjectId===id) body.append(button("准备后继试验指令", async () => {
+    const independent = state.ownerIndependentProjectId === id;
+    if (independent || state.ownerPilotSuccessorProjectId===id) body.append(button(independent ? "准备独立两轮试验" : "准备后继试验指令", async () => {
       prefix.textContent = "";
       copy.hidden = true;
       try {
-        const next = await request("prepare-owner-pilot-successor", {projectId:id});
+        const next = await request(independent ? "prepare-independent-owner-pilot" : "prepare-owner-pilot-successor", {projectId:id});
         prefix.textContent = next.command;
         copy.hidden = !navigator.clipboard?.writeText;
-        result.textContent = `前序投递 ${next.predecessorDispatchId} 已结清。请在 ${Math.ceil(next.expiresInMs/1000)} 秒内从原负责人私聊发送下方指令，换行写入新的第一轮正文。${next.renewedLogin ? "此指令明确授权同账户同工作区再登录一次，沿用剩余两次模型提交。" : "此指令授权开立新试验；两次试验合计限一次登录、两次模型提交。"}`;
+        result.textContent = `前序投递 ${next.predecessorDispatchId} 已结清。请在 ${Math.ceil(next.expiresInMs/1000)} 秒内从原负责人私聊发送下方指令，换行写入新的第一轮正文。${independent ? "新试验至多登录一次、提交两次；第一轮收到送达回执后才开放第二轮。" : next.renewedLogin ? "此指令明确授权同账户同工作区再登录一次，沿用剩余两次模型提交。" : "此指令授权开立新试验；两次试验合计限一次登录、两次模型提交。"}`;
       } catch {
-        result.textContent = "无法准备后继试验。请核对前序结算、项目绑定和剩余额度。";
+        result.textContent = independent ? "无法准备独立试验。请核对原卡批准、负责人绑定和 R9 结清回执。" : "无法准备后继试验。请核对前序结算、项目绑定和剩余额度。";
       }
     }));
     const stop = button("结束试运行", async () => {

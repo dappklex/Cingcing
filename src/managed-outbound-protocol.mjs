@@ -272,6 +272,12 @@ function copyResult(action, raw) {
       return value;
     case "complete":
     case "uncertain":
+      if (action === "complete" && state === "uncertain") {
+        value=record(raw,["state",...attemptKeys,"code"]);
+        checkAttempt(value);
+        requireFact(value.code==="INVALID_RESPONSE");
+        return value;
+      }
       if (action === "uncertain" && state === "uncertain") {
         value = record(raw, ["state", ...attemptKeys]);
         checkAttempt(value);
@@ -308,7 +314,7 @@ function copyResult(action, raw) {
         requireFact(
           uuid(value.operation.nonce) &&
             hash(value.operation.payloadDigest) &&
-            ["completed", "unknown", "unobserved"].includes(
+            ["completed", "unknown", "unobserved","receipt_conflict"].includes(
               value.operation.state,
             ),
         );
@@ -536,13 +542,15 @@ export function createOutboundOperationLedger() {
         result.operation.payloadDigest === peer.payloadDigest,
       "outbound_conflict",
     );
+    const conflict = result.operation.state === "receipt_conflict";
+    if (conflict) requireFact(peer.frame.action==="complete" && result.state==="uncertain","outbound_conflict");
     if (
-      result.operation.state !== "completed" ||
+      (!conflict && result.operation.state !== "completed") ||
       flights.get(peer.frame.nonce) !== peer
     )
       return;
     const action = peer.frame.action;
-    if (action === "complete") {
+    if (action === "complete" && !conflict) {
       requireFact(
         result.state === "sent" &&
           matches(result.receipt, peer.frame.input, receiptKeys),

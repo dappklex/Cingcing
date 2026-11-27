@@ -2,7 +2,7 @@
 // seal is an explicit operator operation AFTER the old plugin has been unloaded.
 import assert from "node:assert/strict";
 import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../src/codex-restricted-app-server-profile.mjs";
-import { ownerPilotApprovalId } from "../src/managed-owner-pilot-contract.mjs";
+import { ownerOperations, ownerPilotApprovalId } from "../src/managed-owner-pilot-contract.mjs";
 import { validateProjectWorkerWatches } from "../src/project-worker-watch.mjs";
 import { readRecoveredR8, checkRecoveredBaseline, checkRecoveredWriter, recoveredPackageHash } from "./release/recovered-r8.mjs";
 import { assertAtomicPilotStopped } from "./release/owner-pilot-predecessor.mjs";
@@ -74,6 +74,7 @@ need(
       "prepare-after-r7",
       "prepare-after-r8",
       "prepare-after-r8-recovery",
+      "prepare-after-r9",
       "seal",
       "verify",
       "verify-packages",
@@ -229,6 +230,7 @@ const r4ArtifactsHash = "4b4272fb58790454d8b46f4cf92958b5b04ff0051b216c1df8c2e41
 const r5ArtifactsHash = "d561b0d743a4ae931864659842acf704164777170533d09e80f3a2749c900573";
 const atomicInventories = new Map([
   ["r5", r5ArtifactsHash],
+  ["r9", "f6ad4ed6a662c47349f41298fbd7f8a50fe927126e192947b3f570eae6fca932"],
   ["r8", "5c590773feb9510d62a968c6e6602209771f0c4b2e806c6f0cc143d20074ed65"],
   ["r7", "a79409580944bbf269d83aabbea73c98bf31c1f275247866d7c859642f75581b"],
 ]);
@@ -299,7 +301,7 @@ function assertLiveAtomic(site) {
     "Atomic predecessor panel is not current");
 
 }
-if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "prepare-after-r8", "prepare-after-r8-recovery"].includes(action)) {
+if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "prepare-after-r8", "prepare-after-r8-recovery", "prepare-after-r9"].includes(action)) {
   need((!flags.length || (flags.length === 2 && flags[0] === "--managed-group-proposal" &&
     resolve(flags[1]) === flags[1])) && absent(stage), "Choose a new release directory");
   execFileSync("git", ["diff", "--quiet", "HEAD"], { cwd: root });
@@ -377,8 +379,9 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
   );
   const site = {
     initialSchema,
+    ...(atomicRelease === "r9" && {independentR9Operation: ownerOperations(state).at(-1)?.operationId}),
     ...(recovered && {recoveredR8:{operationId:recovered.operationId,port:recovered.baseline.port}}),
-    ...((recovered || ["r7","r8"].includes(atomicRelease)) && {connectedAtPrepare:recovered ? recovered.restart.activeProjects : connectedProjects(state)}),
+    ...((recovered || ["r7","r8","r9"].includes(atomicRelease)) && {connectedAtPrepare:recovered ? recovered.restart.activeProjects : connectedProjects(state)}),
     activeProjects: state.projects.filter(p => p.status === "active").map(p => p.id),
     restrictedExecutable: launch.executableIdentity,
     stage,
@@ -407,7 +410,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
   assertHost(site);
   const host = hostQuery(site, ["status"]);
   need(
-    host.app.pid === hostPid && host.runtime.appVersion === (recovered ? "1.4.278" : "1.4.267"),
+    host.app.pid === hostPid && host.runtime.appVersion === (recovered || atomicRelease === "r9" ? "1.4.278" : "1.4.267"),
     "Unexpected running publish host",
   );
   site.runtimeId = host.runtime.runtimeId;
@@ -432,7 +435,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
       !current[0].needsReconsent,
     "Original plugin is not current",
   );
-  for (const revision of [base, "71cc46a", "1339f80"])
+  for (const revision of [base, "71cc46a", "1339f80", ...(atomicRelease === "r9" ? ["f228e94ed05c97b656441e2680b315319b0d86b2"] : [])])
     execFileSync("git", ["merge-base", "--is-ancestor", revision, "HEAD"], {
       cwd: root,
     });
@@ -584,7 +587,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
     verifyRestrictedArtifact();
     if (spec.recoveredR8) checkRecoveredWriter(spec,state,readRecoveredR8(dirname(stage)));
     if (spec.atomicPredecessor || spec.recoveredR8) assertAtomicPilotStopped(spec, state);
-    if (spec.recoveredR8 || ["r7","r8"].includes(spec.atomicPredecessor?.release)) {
+    if (spec.recoveredR8 || ["r7","r8","r9"].includes(spec.atomicPredecessor?.release)) {
       const verified = verifiedConnections(spec);
       assertReleaseConnections(state, spec, verified);
       const online = connectedProjects(state);
@@ -652,7 +655,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
         runtimeId: spec.runtimeId,
         oldWorker: spec.oldWorker,
         oldContext: spec.oldContext,
-        ...((spec.recoveredR8 || ["r7","r8"].includes(spec.atomicPredecessor?.release)) && {
+        ...((spec.recoveredR8 || ["r7","r8","r9"].includes(spec.atomicPredecessor?.release)) && {
           connectedBeforeStop:[...new Set([...verifiedConnections(spec), ...connectedProjects(state)])],
         }),
         stableAdministratorInputs: true,
@@ -739,7 +742,7 @@ if (action === "record-candidate") {
     receipt.startup === "complete",
     "Writer recorded. Wait for complete recovery before starting a trial",
   );
-  if (spec.recoveredR8 || ["r7","r8"].includes(spec.atomicPredecessor?.release)) {
+  if (spec.recoveredR8 || ["r7","r8","r9"].includes(spec.atomicPredecessor?.release)) {
     const current = JSON.parse(readFileSync(join(spec.stateDir,"state.json")));
     const seal = JSON.parse(readFileSync(join(spec.backup,"handoff.json")));
     need(Array.isArray(seal.connectedBeforeStop), "Missing sealed connection observation");
@@ -887,6 +890,10 @@ if (action === "reconcile") {
     post.ownerPilotLedger,
     "Owner approval anchor changed",
   );
+  assert.deepEqual(current.ownerIndependentReplyClaims,post.ownerIndependentReplyClaims,
+    "Independent trial reply claims changed");
+  if (post.ownerIndependentTrial) assert.deepEqual(current.ownerIndependentTrial,post.ownerIndependentTrial,
+    "Independent trial card or source association changed");
   if (post.ownerPilotRenewals) assert.deepEqual(current.ownerPilotRenewals,post.ownerPilotRenewals,
     "Owner trial history changed");
   if (post.ownerPilotRenewal) assert.deepEqual(current.ownerPilotRenewal,post.ownerPilotRenewal,
@@ -994,6 +1001,6 @@ if (action === "reconcile") {
         .length,
     }),
   );
-  if (spec.recoveredR8 || ["r7","r8"].includes(spec.atomicPredecessor?.release))
+  if (spec.recoveredR8 || ["r7","r8","r9"].includes(spec.atomicPredecessor?.release))
     assertReleaseConnections(current, spec, [...verifiedConnections(spec), ...connectedProjects(before), ...connectedProjects(post)]);
 }

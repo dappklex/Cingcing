@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { managedSendTargetMetadata } from "./managed-outbound-store.mjs";
 import {
-  ownerPilotApprovalId,
+  ownerPilotApprovalId, independentApproval, ownerDepth,
   ownerChannel,
   ownerApprovals,
 } from "./managed-owner-pilot-contract.mjs";
@@ -24,12 +24,12 @@ export function inspectPredecessor(
   nextApproval,
   { observing = false } = {},
 ) {
-  const depth = ownerApprovals.indexOf(nextApproval);
+  const depth = ownerDepth(nextApproval);
   if (depth < 1) throw refusal();
   const history = [];
   let previous;
   for (const approval of ownerApprovals.slice(0, depth)) {
-    const row = inspectZeroSubmission(db, projectId, approval, observing);
+    const row = inspectSettled(db, projectId, approval, observing, nextApproval === independentApproval && approval === ownerApprovals[3]);
     let link;
     if (previous) {
       link = one(
@@ -85,6 +85,9 @@ export function inspectZeroSubmission(
   approval = ownerPilotApprovalId,
   observing = false,
 ) {
+  return inspectSettled(db,projectId,approval,observing,false);
+}
+function inspectSettled(db,projectId,approval,observing,acceptedUnknown) {
   if (db.prepare("PRAGMA foreign_key_check").get()) throw refusal();
   const enrollment = one(
     db
@@ -129,13 +132,13 @@ export function inspectZeroSubmission(
   const eligibleFailure =
     index < 2 ? dispatch.code === "store_unavailable" : verifiedOpen;
   if (
-    !eligibleFailure ||
-    [
+    (acceptedUnknown ? dispatch.code !== "provider_unavailable" : !eligibleFailure) ||
+    (!acceptedUnknown && [
       dispatch.launch,
       dispatch.session,
       dispatch.generation,
       dispatch.epoch,
-    ].some((x) => x !== null) ||
+    ].some((x) => x !== null)) ||
     launch.state !== "stopped" ||
     launch.code !== null ||
     typeof launch.stop_receipt !== "string" ||
@@ -166,16 +169,43 @@ export function inspectZeroSubmission(
     (charged && logins[0].launch !== launch.id)
   )
     throw refusal();
+  let settledTurn;
+  if (acceptedUnknown) {
+    settledTurn = one(db.prepare(`
+      SELECT t.id,t.submission_id,t.provider_turn,t.accept_receipt,s.provider_session,
+             a.payload_hash AS accepted_hash,stop.payload_hash AS stopped_hash FROM owned_sessions s
+      JOIN managed_turns t ON t.session=s.id AND t.conversation=s.conversation
+      JOIN managed_receipts a ON a.session=s.id AND a.receipt=t.accept_receipt AND a.kind='accepted' AND a.turn_id=t.id
+      JOIN managed_receipts stop ON stop.session=s.id AND stop.receipt=s.stop_receipt AND stop.kind='physical-stop' AND stop.turn_id=s.id
+      WHERE s.conversation=? AND s.id=? AND s.state='released' AND s.stop_receipt=?
+        AND s.runtime_owner=? AND s.provider='codex' AND s.contract_version='owner-readonly-v1'
+        AND s.capability_version='codex-0.170.0-context-v1' AND s.access_mode='read-only' AND s.channel_kind='private'
+        AND s.generation=? AND s.ownership_epoch=?+1 AND t.generation=s.generation AND t.ownership_epoch=?
+        AND t.task=? AND t.message=? AND t.status='uncertain' AND t.uncertain_reason='physical_stop_unreconciled'
+        AND t.writer_held=0 AND t.terminal_receipt IS NULL AND t.provider_turn IS NOT NULL AND t.submission_id IS NOT NULL
+        AND NOT EXISTS(SELECT 1 FROM managed_results WHERE turn_id=t.id)
+        AND NOT EXISTS(SELECT 1 FROM managed_receipts WHERE turn_id=t.id AND kind IN ('completed','failed'))
+        AND (SELECT count(*) FROM managed_turns WHERE conversation=s.conversation)=1
+        AND (SELECT count(*) FROM owned_sessions WHERE conversation=s.conversation)=1`)
+      .all(enrollment.conversation,dispatch.session,launch.stop_receipt,enrollment.owner,dispatch.generation,dispatch.epoch,dispatch.epoch,dispatch.task,dispatch.message));
+    if (dispatch.launch !== launch.id ||
+        settledTurn.accepted_hash !== digest(JSON.stringify({
+          submissionId:settledTurn.submission_id, providerTurnId:settledTurn.provider_turn,
+        })) ||
+        settledTurn.stopped_hash !== digest(JSON.stringify({
+          providerSessionId:settledTurn.provider_session, ownershipEpoch:dispatch.epoch,
+        }))) throw refusal();
+  }
   const used = db
     .prepare(
       `SELECT 1 FROM managed_workspace_reservations WHERE (workspace=$w AND $checkWorkspace) OR launch=$launch
-    UNION ALL SELECT 1 FROM owned_sessions WHERE conversation=$c
-    UNION ALL SELECT 1 FROM managed_turns WHERE conversation=$c OR task=$target OR message=$m
+    UNION ALL SELECT 1 FROM owned_sessions WHERE conversation=$c AND NOT $settled
+    UNION ALL SELECT 1 FROM managed_turns WHERE (conversation=$c OR task=$target OR message=$m) AND NOT $settled
     UNION ALL SELECT 1 FROM managed_outbox WHERE conversation=$c
     UNION ALL SELECT 1 FROM managed_deliveries WHERE dispatch=$dispatch LIMIT 1`,
     )
     .get({
-      checkWorkspace: Number(!observing),
+      settled: Number(acceptedUnknown), checkWorkspace: Number(!observing),
       w: enrollment.workspace,
       launch: launch.id,
       c: enrollment.conversation,
@@ -227,7 +257,7 @@ export function inspectZeroSubmission(
     canonical.project !== enrollment.project ||
     canonical.channel !== enrollment.channel ||
     canonical.agent !== enrollment.agent ||
-    canonical.status !== "queued" ||
+    canonical.status !== (acceptedUnknown ? "uncertain" : "queued") ||
     !canonical.body ||
     canonical.body !== input.body ||
     canonical.actor !== input.actorId ||
@@ -285,6 +315,7 @@ export function inspectZeroSubmission(
         delivery.target_digest,
         launch.id,
         launch.stop_receipt,
+        ...(settledTurn ? [settledTurn.id,settledTurn.submission_id,settledTurn.provider_turn,settledTurn.accept_receipt] : []),
         processes.map((p) => [p.process_key, p.role, p.exit_receipt]),
       ]),
     ),

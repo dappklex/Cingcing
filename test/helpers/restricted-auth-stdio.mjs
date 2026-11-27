@@ -8,7 +8,7 @@ import { PassThrough, Writable } from "node:stream";
 import { contextToolDefinitions } from "../../src/context-tools.mjs";
 
 export const restrictedFixtureThreadId = "00000000-0000-4000-8000-000000000123";
-export function fakeRestrictedStdio(probe, { cwd, env }, requests, endpoint, afterChallenge = setImmediate) {
+export function fakeRestrictedStdio(probe, { cwd, env }, requests, endpoint, afterChallenge = setImmediate, threadId = restrictedFixtureThreadId) {
   const child = new EventEmitter();
   child.stdout = new PassThrough();
   child.stderr = new PassThrough();
@@ -114,7 +114,7 @@ export function fakeRestrictedStdio(probe, { cwd, env }, requests, endpoint, aft
       sandbox: { type: "readOnly", networkAccess: false },
       thread: {
         ...common,
-        id: restrictedFixtureThreadId,
+        id: threadId,
         cliVersion: launch.providerVersion,
         ephemeral: true,
         turns: [],
@@ -134,7 +134,7 @@ export function fakeRestrictedStdio(probe, { cwd, env }, requests, endpoint, aft
           assert.equal(params.ephemeral, true);
         }
         if (method === "turn/start") {
-          assert.equal(params.threadId, restrictedFixtureThreadId);
+          assert.equal(params.threadId, threadId);
           const turn = {
             id: `turn-${++turns}`,
             status: "inProgress",
@@ -145,7 +145,7 @@ export function fakeRestrictedStdio(probe, { cwd, env }, requests, endpoint, aft
           send({ id, result: { turn } });
           send({
             method: "turn/started",
-            params: { threadId: restrictedFixtureThreadId, turn },
+            params: { threadId, turn },
           });
           const item = {
             type: "agentMessage",
@@ -156,7 +156,7 @@ export function fakeRestrictedStdio(probe, { cwd, env }, requests, endpoint, aft
           send({
             method: "turn/completed",
             params: {
-              threadId: restrictedFixtureThreadId,
+              threadId,
               turn: { ...turn, status: "completed", items: [item] },
             },
           });

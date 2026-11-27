@@ -1,4 +1,4 @@
-import { ownerOperations, matchesOwnerHistory, ownerApproval, reviewedTrial, reviewedLogin, ownerPilotApprovalId, ownerPilotChannelId } from "./managed-owner-pilot-contract.mjs";
+import { independentDecision, ownerOperations, matchesOwnerHistory, ownerApproval, reviewedTrial, reviewedLogin, ownerPilotApprovalId, ownerPilotChannelId } from "./managed-owner-pilot-contract.mjs";
 // Read-only inspection of the original atomic Main's committed Core.
 // A match is evidence about records. It carries no live capability or quota.
 import { isManagedRuntimeCoreFresh } from "./managed-runtime-route.mjs";
@@ -245,6 +245,8 @@ export function resolveOwnerPilotApproval(input) {
   if (!validRequest(request)) return refused("owner_binding_mismatch");
   const result = inspectCandidate(state, request);
   if (result.status !== "matched") return result;
+  const independent = inspectDecision(state, project, independentDecision, request.audience.chatId, Date.now());
+  const independentCard = state.decisions.find(row=>row.id===independentDecision.id);
   const anchor = state.ownerPilotLedger;
   if (anchor && (anchor.projectId !== projectId || anchor.ownerId !== project.ownerId ||
       anchor.appId !== project.appId || anchor.bindingRevision !== result.bindingRevision ||
@@ -253,6 +255,8 @@ export function resolveOwnerPilotApproval(input) {
   return Object.freeze({
     status: result.status, projectId, approvalId: ownerPilotApprovalId, anchor,
     activation: state.managedRuntimeRoutes?.activations.find((r) => r.approvalId === ownerPilotApprovalId),
+    ...(independent.status === "matched" && independentCard.expiresAt > Date.now() &&
+      {independentCard: {messageId:independent.messageId,eventId:independent.eventId}}),
     operations: ownerOperations(state),
     routes: (state.managedRuntimeRoutes?.activations ?? []).filter(r=>ownerApproval(r.approvalId) && r.scope.projectId===projectId),
     successor: state.ownerPilotSuccessor,

@@ -202,7 +202,7 @@ export function assertHost(spec) {
     : { readFileSync };
   need(
     originalProcess(spec.hostPid) === spec.hostProcess &&
-      sha(fs.readFileSync(hostArchive)) === (spec.recoveredR8 ? "a151f9da7aa65b0cce434e2bf605c9b3fedfed677aceca039fc40a912d616a44" : reviewedHostHash) &&
+      sha(fs.readFileSync(hostArchive)) === (spec.recoveredR8 || spec.independentR9Operation ? "a151f9da7aa65b0cce434e2bf605c9b3fedfed677aceca039fc40a912d616a44" : reviewedHostHash) &&
       sha(readFileSync(loader)) === spec.loaderHash,
     "Orca host/build changed since staging",
   );
@@ -312,7 +312,7 @@ export function connectedProjects(state) {
 }
 
 export function assertReleaseConnections(state, site, connectedBeforeStop = []) {
-  if (!site.recoveredR8 && !["r7","r8"].includes(site.atomicPredecessor?.release)) return assertPilotConnections(state, site.activeProjects);
+  if (!site.recoveredR8 && !["r7","r8","r9"].includes(site.atomicPredecessor?.release)) return assertPilotConnections(state, site.activeProjects);
   need(Array.isArray(site.connectedAtPrepare) && site.activeProjects?.includes(site.projectId),
     "Missing R7 connection baseline");
   checkProjectRecovery(state, site.activeProjects,
