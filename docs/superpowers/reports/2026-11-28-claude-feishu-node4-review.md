@@ -114,6 +114,34 @@ pilot 项目排除的核对：
 
 B/C 交付时的核对基线：凭证按项目 id 取（`app:<id>`、`token:<id>`），来自项目记录而非提案；binding 的 `appId` 必须等于项目记录的 `appId`；profile 键不含任何 secret，endpoint 必须回环——当前提案无法指定任意 secret 键，后续改动应保持这一点。
 
+## 原 pilot 项目交接核对（锚不动，9516905 源码）
+
+结论：可以在不改 `ownerPilotLedger` 的前提下改路由规则接入原项目（`core.mjs:780-787` 的深比较校验原样保留），但 `main.mjs:871-873` 的“写者已结清”谓词不是结清证明，而且必须同时满足下列不变量，缺一条就回到 A4。已发实现者（`msg_f83c0601562c`）与协调者（`msg_60a45595ac99`）。
+
+核对到的事实：
+
+- 入口顺序 `runtime.mjs`：群 claim 871 → Claude p2p claim 895（`claimsManagedClaude` → `routing.claims`，75-78）→ 普通路径 922；Claude claim 为真时消息永不进普通路径（896-898）。
+- 普通路径对 pilot 项目的现状（`runtime.mjs:5565-5571`）：`/cingcing-pilot` 文本一律拒（5567）；命中任一 pilot activation 的 `sourceKey`/`eventId` 的来源一律拒（5568-5570 → `ownerPilotClaimsSource`，contract 287-296）；其他 owner 私聊文本走普通路径。后继/独立三条指令在 host 包装层 `main.mjs:4688-4691` 被截获，先于 Claude claim。
+- A4 根因（代码定位，单测已证）：`allowed()` 197 无条件排除 pilot 项目，但未授权 binding 组合时 `retired=false`、`drained=false`（241 只置 `authorized=false`，236 只在“曾授权→失权”时 retire），所以 `claims()` 401-406 对 pilot 项目返回 true、`route()` 293 返回 `ignored`。
+- 871-873 的谓词 = `retiredR8Route(...) || 最后一次 operation 对应的 activation 为 closed/blocked`。`retiredR8Route`（contract 173-187）是 Core 仍 `enabled`、SQLite 已撤销、待 publisher 证明后 `reconcileRetiredR8` 的未结清态。
+
+不变量：
+
+- I1 锚不动：交接记录是新的顶层状态字段（如 `ownerPilotClaudeHandover`），在 `validate()` 中加法校验：形状固定；引用锚的 `projectId/chatId/appId/ownerId/bindingRevision/ledgerFileId` + Claude `binding.approvalId` + `profileId` + 结清证据摘要；写入后只能追加 `withdrawn` 转换，不得删除或改写。
+- I2 资格（每次快照重算，不作存储真值）：记录存在且与 binding 全等，并且该项目所有 pilot activation 均 `state==="blocked" && code==="closed"` 且 sources 均 `admitted` 且有 `dispatchId`（`managed-runtime-route.mjs:461` 的 pending/unknown 任一存在即未结清）；不存在 `retiredR8Route` 为真的 enabled 路由；无 in-memory `pilot.active/ending`、无 local fence（`runtime.mjs:5550-5556`）命中该受众；既有 `managedProjectBlocked` 等条件照旧。
+- I3 未授权即不认领：组合时 `!authorized` 的 binding 立即 `retire()`（或不进 `byProject`），使 `drained=true`、`claims()` 为假——同时修掉 A4。
+- I4 控制指令不入新路径：`claims()` 需拿到 text（75-78 现只传 `chatId`/`messageId`），`ownerPilotCommand(text)` 为真返回 false；`route()` 同样返回 `ignored`。指令回到普通路径被 5567 拒绝，与今天一致。
+- I5 旧来源不入新路径：`claims()`/`route()` 对 (a) 任一 pilot activation 的 `ownerPilotClaimsSource(activation, source)` 为真，或 (b) `snapshot.events` 已有 `${projectId}:message:${messageId||eventId}`（`runtime.mjs:1751/2316` 键形）的来源返回 false/`ignored`，由普通路径按现状处理；新来源仅限交接提交之后到达、且由 Claude 持久 claim 首次记录者，不得回填。
+- I6 互斥：交接有效期间 pilot 再启动路径（`main.mjs:4688-4691` 的 `receiveSuccessor` 与 inspect/start 处理器）必须拒绝，先显式撤回才能再启动；任何非 closed 的 pilot activation 出现 → I2 使 Claude 失权 → retire。
+
+停用/撤回后果：
+
+- 停用（失权、回退、profile 失效）：retire → 停新入站 → 排空在途会话 → drained；此后该项目 owner 私聊新来源回到今天的普通路径行为。Claude 已 claim 的来源永久不进普通路径（`hasClaudeSource`），未完成 turn 不“结清”，owner 需重发新消息；owner-pilot 库与锚零改动。
+- 撤回：显式 owner 决定；前提 Claude binding 已 drained（有在途 turn 时拒绝撤回，避免 A3 的 `close_unconfirmed`）；记录追加 `withdrawn`（不删除）；之后 `allowed()` 重新排除该项目；再交接需新记录并重核 I2。
+- 两库：owner-pilot ledger 不追加任何行；Claude 库只含自己的 claim；交接记录不复制 `ledgerFileId` 以外的内容。
+
+最小改动面：`core.mjs` validate（加法）、`managed-claude-routing.mjs`（`allowed`/`claims`/`route`/组合时 retire）、`runtime.mjs` 75-78（传 text）、`main.mjs`（交接决定处理器 + 互斥 + snapshot 字段）、暂存（提案项目 = 锚项目且记录存在）。不是只改一处的小改，但不触锚。
+
 ## 部署与回退影响范围
 
 - 选择在激活时读取，`claudeRouting` 选项只在内存：启用、停用、重新启用都要重载 worker，“opt-in”不等于无重载。停用后不重载直接重新启用，路由保持 retired，owner 新消息改由普通路径（owner-pilot 终端）服务直到重载，重载后命中 S4；两种结果都不通知 owner。
@@ -122,8 +150,8 @@ B/C 交付时的核对基线：凭证按项目 id 取（`app:<id>`、`token:<id>
 - 账本 `managed-claude.sqlite` 按状态目录持久：被 claim 但从未服务的来源永久留在 claim 表；enrollment 的 revoked 是单向的；崩溃后 active launch 与预留会阻塞该项目私聊直到手工修账。回退删除选择文件不清理这些状态，再次启用时若曾停用过即命中 S4。
 - 除关闭时的 stderr 外没有任何症状暴露给 owner 或宿主状态。
 - 501db7c 起 atomic 组合接受 `managedClaudeRouting`：不可读提案的爆炸半径从“整次激活失败”变成“全部 active 项目静默吞 owner 私聊、worker 仍 ready”（A1）。提案只在内存，去掉提案重载即恢复普通路径（对照用例），但停用期间被吞的消息不补发，账本未打开也无从对账。
-- 8bbf2c6 起不可读提案不再挂起任何项目，但被点名的可验证目标仍静默挂起（A2），profile 不可打开时第一条 owner 文件被 claim 后丢失且关闭不被确认（A3）。回退到 fallback 不会禁用路由：普通入口尊重残留的 `claude-routing.json`（B′），fallback 包带着这段读取代码；两库（`state.json` 与 `managed-claude.sqlite`）并存但没有结清。pilot 项目被无条件排除且锚不可变，现行代码无法把它接入 Claude 路由。
+- 8bbf2c6 起不可读提案不再挂起任何项目，但被点名的可验证目标仍静默挂起（A2），profile 不可打开时第一条 owner 文件被 claim 后丢失且关闭不被确认（A3）。回退到 fallback 不会禁用路由：普通入口尊重残留的 `claude-routing.json`（B′），fallback 包带着这段读取代码；两库（`state.json` 与 `managed-claude.sqlite`）并存但没有结清。pilot 项目被无条件排除且锚不可变，现行代码无法把它接入 Claude 路由；若按上节不变量接入，停用/撤回后该项目回到今天的普通路径行为，Claude 已 claim 的来源永久被拒、不结清。
 
 ## 修订验收
 
-修复提交后用同一组 A/B 复验：新代新输入得到回执；旧代旧输入仍判 `duplicate`；错误配置下未选项目正常回复；异常退出仅在确认原写者退出后释放，旧 claim 与未知 turn 保留；发送器换代后回复不搁浅、同会话继续；S5/S6 的已验证行为不回退。节点 3 增量已复核（见上），其后的修复提交再按同一套件跑源码与打包入口。501db7c 的 atomic 挂起边界修复后，`test/claude-atomic-suspend-review.test.mjs` 的 A1 desired 去掉 todo 必须通过，A1/A2 FACT 改写为新的已验证行为（8bbf2c6 已完成 A1 部分）；A3（profile 可打开性）、A4（pilot 项目）与 A2 的静默挂起修复后，对应 desired 去掉 todo 必须通过；发布入口接通后 B1 desired 去掉 todo 必须通过，且 atomic 用例须经 `owner-pilot-entry.mjs` 与真实 `bundleOwnerPair` 产物跑。
+修复提交后用同一组 A/B 复验：新代新输入得到回执；旧代旧输入仍判 `duplicate`；错误配置下未选项目正常回复；异常退出仅在确认原写者退出后释放，旧 claim 与未知 turn 保留；发送器换代后回复不搁浅、同会话继续；S5/S6 的已验证行为不回退。节点 3 增量已复核（见上），其后的修复提交再按同一套件跑源码与打包入口。501db7c 的 atomic 挂起边界修复后，`test/claude-atomic-suspend-review.test.mjs` 的 A1 desired 去掉 todo 必须通过，A1/A2 FACT 改写为新的已验证行为（8bbf2c6 已完成 A1 部分）；A3（profile 可打开性）、A4（pilot 项目）与 A2 的静默挂起修复后，对应 desired 去掉 todo 必须通过；发布入口接通后 B1 desired 去掉 todo 必须通过，且 atomic 用例须经 `owner-pilot-entry.mjs` 与真实 `bundleOwnerPair` 产物跑。pilot 交接按协调者定的顺序验收（`msg_533dab782c34`）：先隔离（未授权/配置错误不认领 pilot；末条 Core 仍 `enabled` 即使 SQLite 已撤销也拒绝），再正向（全部正式 closed 且退出齐全 → 持久交接互斥旧 pilot 重启，新私聊只执行一次，旧 source/event 与控制指令不执行），写入与撤回只走受信入口，撤回先排空、未知永久保留；独立复验沿用原互斥与受众反例（A4 FACT 改为 desired）。
