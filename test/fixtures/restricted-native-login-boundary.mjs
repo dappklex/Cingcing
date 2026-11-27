@@ -106,6 +106,16 @@ childProcess.spawn = (path, argv, options) => {
           port: "native-read",
           pid: child.pid,
         };
+        if (wireLab) {
+          let startup;
+          if (method === "thread/start")
+            startup = {event:"thread/start reply", thread:frame.result?.thread?.id};
+          if (frame.method === "thread/started")
+            startup = {event:frame.method, thread:frame.params.thread.id};
+          if (frame.method === "mcpServer/startupStatus/updated")
+            startup = {event:frame.params.status, thread:frame.params.threadId, server:frame.params.name};
+          if (startup) appendFileSync(join(wireLab, "owner-startup.jsonl"), JSON.stringify(startup) + "\n");
+        }
         if (method === "mcpServerStatus/list") {
           row.runtimeStatus = frame.result?.data?.[0]?.runtimeStatus;
           row.toolCount = Object.keys(
@@ -224,6 +234,7 @@ childProcess.spawn = (path, argv, options) => {
       const round = turnWrites;
       const mcpRequest = join(wireLab, "mcp-" + round + ".request");
       let toolStarted = false;
+      let delivering = false;
       async function callSelectedTool() {
         const { current } = JSON.parse(rpcParams.input[0].text);
         const tool = JSON.parse(readFileSync(mcpRequest, "utf8"));
@@ -284,59 +295,104 @@ childProcess.spawn = (path, argv, options) => {
       };
       child.once("close", stop);
       async function deliver() {
-        if (!existsSync(reply)) return;
+        if (delivering || !existsSync(reply)) return;
+        delivering = true;
         stop();
         child.off("close", stop);
         const result = JSON.parse(readFileSync(reply, "utf8"));
         const faultFile = join(wireLab, "fault");
         const fault = existsSync(faultFile) ? readFileSync(faultFile, "utf8") : null;
-        if (!fault && round === 1 && !existsSync(join(wireLab, "r9-control"))) {
-          const quota = result.frames.find(f => f.method === "account/rateLimits/updated");
-          assert.ok(quota);
-          combined.write(JSON.stringify(quota) + "\n"); // Auth sealed, before the turn ACK.
+        const control = existsSync(join(wireLab, "r9-control"));
+        const quota = result.frames.find(f => f.method === "account/rateLimits/updated");
+        const acks = result.frames.filter(f => f.id === result.rpcId && f.result?.turn);
+        assert.equal(acks.length, 1);
+        const turnId = acks[0].result.turn.id;
+        let accepted = false;
+        const heldQuota = [];
+
+        async function writeFrame(frame, lateAck) {
+          combined.write(JSON.stringify(frame) + "\n");
+          await new Promise(resolve => setImmediate(resolve));
+          if (!child.killed) return true;
+          if (lateAck) combined.write(JSON.stringify(lateAck) + "\n");
+          const late = result.frames.find(f => f.method === "turn/completed");
+          if (late && frame !== late) {
+            combined.write(JSON.stringify({...late, params:{...late.params, threadId:rpcParams.threadId}}) + "\n");
+            postLab("late-terminal.json", {arrivedAtLab:true, afterFence:true, ackAfterFence:!!lateAck});
+          }
+          postLab("turn-" + round + ".refused", {frame:frame.method ?? "turn/start response"});
+          return false;
+        }
+        function recordInjection(position, method) {
+          const row = sql.prepare(`SELECT t.status, t.provider_turn, a.receipt IS NOT NULL AS accepted
+            FROM managed_dispatches d JOIN managed_turns t ON t.task=d.task AND t.session=d.session
+            LEFT JOIN managed_receipts a ON a.turn_id=t.id AND a.session=t.session AND a.receipt=t.accept_receipt
+            WHERE d.id=? AND t.submission_id=?`).get(entry.dispatch, entry.submission);
+          const durable = position === "after-ack";
+          assert.equal(row.status, durable ? "accepted" : "submitting");
+          assert.equal(row.provider_turn, durable ? turnId : null);
+          assert.equal(row.accepted, Number(durable));
+          postLab(position + ".json", {method, durableAcceptance:durable});
         }
         for (const frame of result.frames) {
-          if (Object.hasOwn(frame, "id")) {
-            assert.equal(frame.id, result.rpcId);
+          const ack = frame === acks[0];
+          if (ack) {
             frame.id = id;
+            if (round === 1 && ["unknown-before-ack", "malformed-before-ack"].includes(fault)) {
+              assert.ok(quota);
+              const invalid = fault === "malformed-before-ack" ? {...quota, params:{rateLimits:{}}}
+                : {method:"fixture/unknown", params:{threadId:rpcParams.threadId, turnId}};
+              recordInjection("before-ack", invalid.method);
+              // The real provider ACK and terminal are delivered after rejection.
+              assert.equal(await writeFrame(invalid, frame), false);
+              return;
+            }
+            if (round === 1 && !fault && !control) {
+              assert.ok(quota);
+              recordInjection("before-ack", quota.method);
+              assert.equal(await writeFrame(quota), true);
+            }
           }
           if (Object.hasOwn(frame.params ?? {}, "threadId")) {
             assert.equal(frame.params.threadId, result.thread);
             frame.params.threadId = rpcParams.threadId;
           }
-          if (round === 1 && frame.method === "account/rateLimits/updated") {
-            if (fault === "unknown") {
-              combined.write(JSON.stringify({method:"fixture/unknown", params:{threadId:rpcParams.threadId,turnId:result.frames.find(f=>f.result?.turn).result.turn.id}}) + "\n");
-            } else if (fault === "malformed") {
-              combined.write(JSON.stringify({...frame, params:{rateLimits:{}}}) + "\n");
-            } else if (fault === "eof") {
-              native.unpipe(combined);
-              fake.stdout.unpipe(combined);
-              combined.end();
-              postLab("late-terminal.json", {arrivedAtLab:result.frames.some(f=>f.method==="turn/completed"), pipeClosed:true});
-              break;
-            }
+          // The R9 rejection control specifically measures a durable ACK.
+          // Retain only early lab quota advisories for that experiment.
+          if (round === 1 && control && !accepted && frame.method === "account/rateLimits/updated") {
+            heldQuota.push(frame);
+            continue;
           }
-          combined.write(JSON.stringify(frame) + "\n");
-          // A real ACK can already be durable when the next native frame arrives.
-          await new Promise(resolve => setImmediate(resolve));
-          if (frame.result?.turn && round === 1) {
-            const deadline = performance.now() + 5000;
-            while (!existsSync(join(wireLab, "accepted-observed")) && performance.now() < deadline)
-              await new Promise(resolve => setTimeout(resolve, 5));
-            assert.ok(existsSync(join(wireLab, "accepted-observed")));
+          if (!await writeFrame(frame)) return;
+          if (!ack || round !== 1) continue;
+          const deadline = performance.now() + 5000;
+          while (!existsSync(join(wireLab, "accepted-observed")) && performance.now() < deadline)
+            await new Promise(resolve => setTimeout(resolve, 5));
+          assert.ok(existsSync(join(wireLab, "accepted-observed")));
+          accepted = true;
+
+          if (fault === "eof") {
+            recordInjection("after-ack", "EOF");
+            native.unpipe(combined);
+            fake.stdout.unpipe(combined);
+            combined.end();
+            postLab("late-terminal.json", {arrivedAtLab:result.frames.some(f => f.method === "turn/completed"), pipeClosed:true});
+            return;
           }
-          if (child.killed) {
-            const late = result.frames.find(f=>f.method === "turn/completed");
-            if (late && frame !== late) {
-              combined.write(JSON.stringify({...late,params:{...late.params,threadId:rpcParams.threadId}}) + "\n");
-              postLab("late-terminal.json", {arrivedAtLab:true, afterFence:true});
-            }
-            postLab("turn-" + round + ".refused", {
-              frame: frame.method ?? "turn/start response",
-            });
-            break;
+          if (fault === "malformed" || fault === "unknown") {
+            assert.ok(quota);
+            const invalid = fault === "malformed" ? {...quota, params:{rateLimits:{}}}
+              : {method:"fixture/unknown", params:{threadId:rpcParams.threadId, turnId}};
+            recordInjection("after-ack", invalid.method);
+            assert.equal(await writeFrame(invalid), false);
+            return;
           }
+          if (!fault && !control) {
+            recordInjection("after-ack", quota.method);
+            assert.equal(await writeFrame(quota), true);
+          }
+          for (const advisory of heldQuota)
+            if (!await writeFrame(advisory)) return;
         }
       }
       postLab("turn-" + turnWrites + ".request", rpcParams);

@@ -1930,25 +1930,29 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
       (SELECT count(*) FROM managed_results) results,
       (SELECT count(*) FROM managed_outbox) outbox,
       (SELECT count(*) FROM managed_deliveries WHERE state='sent') delivered`).get()});
-    await eventually(counts, c=>c.accepted===1, "durable native acceptance before held terminal");
-    const accepted = f.sql.prepare(`
-      SELECT t.provider_turn, d.source_key FROM managed_turns t
-      JOIN managed_dispatches d ON d.session=t.session AND d.task=t.task AND d.message=t.message
-      JOIN managed_receipts a ON a.session=t.session AND a.turn_id=t.id AND a.receipt=t.accept_receipt
-      WHERE a.kind='accepted'`).get();
-    const nativeTurn = JSON.parse(readFileSync(join(lab, "turn-1.reply"), "utf8")).frames
-      .find(frame => frame.result?.turn)?.result.turn.id;
-    assert.equal(accepted.provider_turn, nativeTurn);
-    assert.equal(accepted.source_key, "observed-T1");
-    const before = await status();
-    assert.ok(["login","awaiting_receipt"].includes(before.state));
-    assert.equal(Object.hasOwn(before,"prefix"),false);
-    assert.equal(counts().terminal,0);
-    writeFileSync(join(lab,"accepted-observed"),"");
+    const earlyFault = ["unknown-before-ack", "malformed-before-ack"].includes(fault);
+    if (!earlyFault) {
+      await eventually(counts, c=>c.accepted===1, "durable native acceptance before held terminal");
+      const accepted = f.sql.prepare(`
+        SELECT t.provider_turn, d.source_key FROM managed_turns t
+        JOIN managed_dispatches d ON d.session=t.session AND d.task=t.task AND d.message=t.message
+        JOIN managed_receipts a ON a.session=t.session AND a.turn_id=t.id AND a.receipt=t.accept_receipt
+        WHERE a.kind='accepted'`).get();
+      const nativeTurn = JSON.parse(readFileSync(join(lab, "turn-1.reply"), "utf8")).frames
+        .find(frame => frame.result?.turn)?.result.turn.id;
+      assert.equal(accepted.provider_turn, nativeTurn);
+      assert.equal(accepted.source_key, "observed-T1");
+      const before = await status();
+      assert.ok(["login","awaiting_receipt"].includes(before.state));
+      assert.equal(Object.hasOwn(before,"prefix"),false);
+      assert.equal(counts().terminal,0);
+      writeFileSync(join(lab,"accepted-observed"),"");
+    }
     if (control || fault) {
       const expected = control && fault !== "rollback" ? "provider_unavailable" : {
         eof:"accepted_transport_lost",unknown:"accepted_notification_unsupported",
         malformed:"accepted_protocol_invalid",rollback:"controller_callback_failed",
+        "unknown-before-ack":"provider_unavailable", "malformed-before-ack":"provider_unavailable",
       }[fault];
       const read = () => f.sql.prepare("SELECT t.status,t.writer_held,d.code FROM managed_turns t JOIN managed_dispatches d ON t.task=d.task").get();
       const state = await eventually(read, r=>r?.status==="uncertain" && !!r.code, "original turn uncertain");
@@ -1959,7 +1963,7 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
       assert.ok(["login","awaiting_receipt"].includes(view.state));
       if (view.state === "awaiting_receipt") assert.equal(view.round,1);
       assert.equal(Object.hasOwn(view,"prefix"),false);
-      assert.deepEqual(counts(), {submissions:1,accepted:1,terminal:0,results:0,outbox:0,delivered:0});
+      assert.deepEqual(counts(), {submissions:1,accepted:earlyFault ? 0 : 1,terminal:0,results:0,outbox:0,delivered:0});
       assert.equal(f.sdkCalls.length,priorSends);
       writeFileSync(join(lab,"retained.json"),JSON.stringify({...counts(),...state,panel:view.state,secondMarker:Object.hasOwn(view,"prefix")}));
       const ending = f.handlers.get("end-owner-pilot-input")(selection);
