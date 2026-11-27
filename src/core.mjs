@@ -9,6 +9,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { types, isDeepStrictEqual } from "node:util";
 import { legacySuccessorId, scopedRenewalId, renewalScopeFromOperation, independentApproval, independentLoginRenewal, ownerDepth, ownerFollowup, ownerOperations, ownerApprovals, ownerPilotApprovalId, ownerApproval, closedOwnerPredecessor, matchesPilotChannel, ownerPilotClaimsSource } from "./managed-owner-pilot-contract.mjs";
 import { managedAuthorityChanges } from "./authority-tracker.mjs";
+import { ownerPilotHandoverInEffect, validateOwnerPilotHandover } from "./managed-owner-pilot-handover.mjs";
 const intrinsicThen = Promise.prototype.then;
 const storeHooks = new WeakMap(),
   hookStores = new WeakMap();
@@ -350,6 +351,14 @@ function validateManagedRuntimeRoutes(state, before) {
     audiences.add(audience);
     approvals.add(approval);
     if (before && !previous && r.state !== "activating") routeInvalid();
+    // While the anchor project's Claude handover is in effect (in either the
+    // old or the new state), no pilot activation may be added for it.
+    if (
+      before && !previous &&
+      (ownerPilotHandoverInEffect(before, r.scope.projectId) ||
+        ownerPilotHandoverInEffect(state, r.scope.projectId))
+    )
+      routeInvalid();
     if (
       previous &&
       (activationIdentity.some((k) => !isDeepStrictEqual(previous[k], r[k])) ||
@@ -861,6 +870,7 @@ function validate(state, before) {
   }
   validateFence(state);
   validateManagedRuntimeRoutes(state);
+  validateOwnerPilotHandover(state, before);
   if (state.version !== 1) throw new TypeError("Unsupported store version");
   for (const key of [
     "projects",

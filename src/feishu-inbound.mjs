@@ -114,6 +114,7 @@ const routeFields = [
   "messageType",
   "parts",
   "text",
+  "createdAt",
 ];
 function mentions(raw) {
   if (raw === undefined) return [];
@@ -427,6 +428,12 @@ function parseInbound(raw, botId, manifest) {
     partsFor(type, content, manifest),
   );
   const metadata = at("mentions", () => mentions(m.mentions));
+  // The authenticated event's own creation time, in one explicit unit: Feishu
+  // message.create_time is epoch milliseconds as a decimal string. Anything
+  // else carries no time at all; consumers that need one must refuse it.
+  const createdAt = /^\d{13}$/.test(m.create_time ?? "")
+    ? Number(m.create_time)
+    : undefined;
   const event = {
     eventId: at("raw", () => requireId(raw.event_id)),
     messageId: at("message", () => requireId(m.message_id)),
@@ -442,6 +449,7 @@ function parseInbound(raw, botId, manifest) {
     messageType: type,
     parts,
     ...(type === "text" ? { text: parts[0].text } : {}),
+    ...(createdAt !== undefined ? { createdAt } : {}),
   };
   for (const [a, b] of [
     ["parent_id", "parentId"],
@@ -467,6 +475,11 @@ export function isCanonicalFeishuInbound(event) {
       return false;
     for (const k of ["parentId", "rootId", "threadId"])
       if (event[k] !== undefined) requireId(event[k]);
+    if (
+      event.createdAt !== undefined &&
+      !(Number.isSafeInteger(event.createdAt) && event.createdAt >= 1)
+    )
+      return false;
     if (!Array.isArray(event.mentions) || event.mentions.length > 100)
       return false;
     for (const m of event.mentions) {

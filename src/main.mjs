@@ -64,6 +64,12 @@ import {
   ownerPilotStartupNoticeId,
   ownerPilotStartupNoticeKind,
 } from "./managed-owner-pilot-contract.mjs";
+import {
+  decideOwnerPilotHandover,
+  ownerPilotHandoverInEffect,
+  ownerPilotHandoverRefusal,
+  withdrawOwnerPilotHandover,
+} from "./managed-owner-pilot-handover.mjs";
 import { inspectOwnerPilotProject, resolveOwnerPilotApproval } from "./managed-owner-pilot-preflight.mjs";
 import { createManagedPilotAuthority } from "./managed-pilot-authority.mjs";
 import { pilotShape, copyPilotData, isManagedCodexRestricted170Registry, createManagedCodexRestricted170PilotProfiles } from "./managed-pilot-profile.mjs";
@@ -860,8 +866,13 @@ async function composePlugin(host, options, atomic) {
     handle("snapshot", () => {
       const state = runtime.healthSnapshot(store.snapshot());
       const snapshot = panelSnapshot({ ...state, worker: workerHealth(state, startup) });
+      const handover = atomic?.ownerPilotConfigured
+        ? ownerPilotHandoverInEffect(state, state.ownerPilotLedger?.projectId)
+        : null;
       return atomic ? { ...snapshot, ownerPilotInspection: true,
         ...(atomic.managedGroupRouting ? { managedGroupProjects: atomic.managedGroupRouting.groups.map(g => g.projectId) } : {}),
+        ...(handover ? { ownerPilotClaudeHandover: { projectId: state.ownerPilotLedger.projectId,
+          decidedAt: handover.decidedAt, notBefore: handover.notBefore } } : {}),
         ...(atomic.ownerPilotConfigured && state.ownerIndependentTrial && !state.ownerIndependentLoginRenewal &&
           state.ownerIndependentTrial.operationId === atomic.recoveredOwnerOperationId
           ? {ownerIndependentRenewalProjectId:state.ownerPilotLedger.projectId} : {}),
@@ -871,7 +882,9 @@ async function composePlugin(host, options, atomic) {
         ...(atomic.ownerPilotConfigured && !state.ownerIndependentTrial && state.ownerPilotLedger && ownerOperations(state).length+1 < ownerApprovals.length &&
           (retiredR8Route(state,atomic.recoveredOwnerOperationId) || state.managedRuntimeRoutes?.activations.some(r=>r.approvalId===(ownerOperations(state).at(-1)?.approvalId ?? ownerPilotApprovalId) && r.code==="closed" && r.state==="blocked"))
           ? {ownerPilotSuccessorProjectId: state.ownerPilotLedger.projectId} : {}),
-        ...(atomic.ownerPilotConfigured ? { ownerPilotStartAvailable: true } : {}) } : snapshot;
+        // While the anchor project's Claude handover is in effect, no pilot
+        // start is available until the trusted withdrawal.
+        ...(atomic.ownerPilotConfigured ? { ownerPilotStartAvailable: !handover } : {}) } : snapshot;
     });
     if (atomic) handle("inspect-owner-pilot", (selection) =>
       inspectOwnerPilotProject({
@@ -885,6 +898,26 @@ async function composePlugin(host, options, atomic) {
         atomic.prepareSuccessor(input, runtime.contextJournal?.service));
       if (atomic.ownerPilotConfigured) handle("start-owner-pilot", (input) =>
         atomic.startObservedOwnerPilot(input, runtime.contextJournal?.service));
+      // Trusted handover decisions. The decision appends the persistent record
+      // Core validates; the withdrawal drains the Claude route first.
+      if (atomic.ownerPilotConfigured) {
+        handle("decide-owner-pilot-claude-handover", async (input) => {
+          atomic.assertManagedOperator();
+          if (!pilotShape(input, ["projectId"])) throw managedCompositionError();
+          const decidedAt = Date.now();
+          return store.transact((state) =>
+            decideOwnerPilotHandover(state, { projectId: input.projectId, decidedAt, notBefore: decidedAt }),
+          );
+        });
+        handle("withdraw-owner-pilot-claude-handover", async (input) => {
+          atomic.assertManagedOperator();
+          if (!pilotShape(input, ["projectId"])) throw managedCompositionError();
+          await claudeRouting?.withdraw?.(input.projectId);
+          return store.transact((state) =>
+            withdrawOwnerPilotHandover(state, input.projectId, Date.now()),
+          );
+        });
+      }
       handle("owner-pilot-input", (input) => atomic.ownerInputControl(input, false));
       handle("end-owner-pilot-input", (input) => atomic.ownerInputControl(input, true));
       if (atomic.managedGroupRouting) {
@@ -2920,6 +2953,20 @@ export function createAtomicPlugin(host, config, options = {}) {
       throw Object.assign(new Error("原负责人缺少可核对的 Codex 线程。"), {code:"owner_session_unavailable"});
     return anchor;
   }
+  // Every old pilot prepare/authorize/start entry refuses while the project's
+  // Claude handover is in effect, until the trusted withdrawal. The persistent
+  // record is the exclusion (it survives restarts and holds during startup);
+  // the live route's state is an additional guard only.
+  const pilotEntryRefusal = (projectId) => {
+    const handedOver = ownerPilotHandoverRefusal(rawStore.snapshot(), projectId);
+    if (handedOver) return handedOver;
+    if (claudeRouting?.status?.(projectId)?.status === "active")
+      return Object.assign(
+        new Error("Owner pilot handed over to the Claude private-chat route"),
+        { code: "owner_pilot_handed_over", projectId },
+      );
+    return null;
+  };
   async function prepareSuccessor(input, facade, independent = false) {
     if (
       !ownerStartup ||
@@ -2932,6 +2979,8 @@ export function createAtomicPlugin(host, config, options = {}) {
     const { projectId } = input,
       service = managedServiceFacades.get(facade);
     if (!service) throw managedCompositionError();
+    const handedOver = pilotEntryRefusal(projectId);
+    if (handedOver) throw handedOver;
     const current = () =>
       resolveOwnerPilotApproval({
         runtime: actualRuntime,
@@ -3248,6 +3297,8 @@ export function createAtomicPlugin(host, config, options = {}) {
     const { projectId } = input;
     const service = managedServiceFacades.get(facade);
     if (!service) throw managedCompositionError();
+    const handedOver = pilotEntryRefusal(projectId);
+    if (handedOver) throw handedOver;
     const context = { runtime: actualRuntime, store: storeFacade, service: facade };
     const approved = () => resolveOwnerPilotApproval({ ...context, selection: { projectId } });
     const candidate = approved();
@@ -3905,6 +3956,10 @@ export function createAtomicPlugin(host, config, options = {}) {
       assertAdmission();
       config.assertOwnerPilotSiteCurrent();
     },
+    assertManagedOperator() {
+      assertAdmission();
+      config.assertOwnerPilotSiteCurrent();
+    },
     groupBotOpenId(connection) {
       const group = connectionGroups.get(connection);
       return group && !group.retired ? group.botId : undefined;
@@ -3918,6 +3973,8 @@ export function createAtomicPlugin(host, config, options = {}) {
     prepareSuccessor,
     startObservedOwnerPilot(input, facade) {
       if (!pilotShape(input, ["projectId"]) || !ownerStartup) throw managedCompositionError();
+      const handedOver = pilotEntryRefusal(input.projectId);
+      if (handedOver) throw handedOver;
       const running = managedAssembly?.pilot;
       if (running?.ownerInputs && running.active && !running.ending &&
           running.binding.scope.projectId === input.projectId) {

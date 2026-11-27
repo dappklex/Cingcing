@@ -14,6 +14,11 @@ import { buildCodexInput } from "./codex-managed.mjs";
 import { openClaudeSession } from "./claude-managed.mjs";
 import { managedProjectBlocked } from "./authority-tracker.mjs";
 import { ownerPilotCommand } from "./managed-owner-pilot-contract.mjs";
+import {
+  handoverDigest,
+  ownerPilotHandoverInEffect,
+  projectActivations,
+} from "./managed-owner-pilot-handover.mjs";
 
 export const claudeRuntimeOwner = "claude-dm-a";
 export const claudeAgentId = "claude";
@@ -31,40 +36,20 @@ const profileKeys = [
   "contractVersion", "contract", "endpoint",
 ];
 // Owner-pilot handoff. Core keeps the pilot anchor (ownerPilotLedger) forever,
-// so the anchor project never enters this route on the ordinary terms. The only
-// way in is an explicit, durable handoff record carried by the sealed proposal:
-// it names the exact anchor and the reviewed activation history by digest. The
-// route accepts it only while the live snapshot still shows that anchor
-// unchanged and every activation of the project formally closed (blocked/
-// closed); a pilot that is merely stopped is refused. Pilot commands and every
-// source the pilot or Core recorded for the owner's private chat stay fenced
-// for good: never Claude input, never ordinary input.
+// so the anchor project never enters this route on the ordinary terms. It
+// enters only when two things agree on every snapshot: the persistent handover
+// record Core validated (ownerPilotClaudeHandover, written by the trusted
+// entry, in effect) and the proof the sealed proposal carries (the same anchor
+// and activation digests). Either one alone refuses. The audience is the
+// anchor's own private chat: the binding's owner, application and chat are
+// the anchor's (a proposal may name the chat only to agree with it), so no
+// other private chat of the same owner is ever claimed and the anchor chat is
+// never swallowed by a misaddressed proposal. While in effect, a source
+// executes only if the authenticated event's own creation time is at or after
+// the recorded notBefore; pilot commands, sources recorded before the handover
+// and sources without a valid time are kept out of this route for good and
+// never handed back to the ordinary path.
 const handoffKeys = ["version", "anchorDigest", "activationsDigest"];
-const digestOf = (value) => {
-  const stable = (v) =>
-    Array.isArray(v)
-      ? v.map(stable)
-      : v && typeof v === "object"
-        ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, stable(v[k])]))
-        : v;
-  return createHash("sha256").update(JSON.stringify(stable(value))).digest("hex");
-};
-const projectActivations = (snapshot, projectId) =>
-  (snapshot.managedRuntimeRoutes?.activations ?? []).filter(
-    (a) => a.scope?.projectId === projectId,
-  );
-// Formal closure as Core records it: every activation closed, every source it
-// recorded admitted with its dispatch (a pending or unknown source is not
-// settled, however many processes have exited).
-const formallyClosed = (activations) =>
-  activations.length > 0 &&
-  activations.every(
-    (a) =>
-      a.state === "blocked" &&
-      a.code === "closed" &&
-      a.sources?.length > 0 &&
-      a.sources.every((s) => s.state === "admitted" && Boolean(s.dispatchId)),
-  );
 function pilotHandoff(input, snapshot) {
   const { projectId, handoff } = input;
   const anchor = snapshot.ownerPilotLedger;
@@ -80,15 +65,28 @@ function pilotHandoff(input, snapshot) {
     !["anchorDigest", "activationsDigest"].every((k) => /^[a-f0-9]{64}$/.test(handoff[k] ?? ""))
   )
     throw new Error("Owner pilot project requires an explicit Claude handoff record");
+  // The audience comes from the trusted anchor, never from the proposal.
+  if (input.ownerId !== anchor.ownerId || input.appId !== anchor.appId)
+    throw new Error("Claude handoff binding differs from the owner pilot anchor");
+  if (input.chatId !== undefined && input.chatId !== anchor.chatId)
+    throw new Error("Claude handoff chat differs from the owner pilot anchor");
   const activations = projectActivations(snapshot, projectId);
-  if (digestOf(anchor) !== handoff.anchorDigest)
+  if (handoverDigest(anchor) !== handoff.anchorDigest)
     throw new Error("Claude handoff anchor changed");
-  if (digestOf(activations) !== handoff.activationsDigest || !formallyClosed(activations))
+  if (handoverDigest(activations) !== handoff.activationsDigest)
     throw new Error("Owner pilot route is not formally closed as recorded");
+  const live = ownerPilotHandoverInEffect(snapshot, projectId);
+  if (!live) throw new Error("Owner pilot Claude handover is not in effect");
+  if (live.anchorDigest !== handoff.anchorDigest || live.activationsDigest !== handoff.activationsDigest)
+    throw new Error("Claude handoff differs from the persistent handover");
   return {
     projectId,
+    chatId: anchor.chatId,
+    ownerId: anchor.ownerId,
+    appId: anchor.appId,
     anchorDigest: handoff.anchorDigest,
     activationsDigest: handoff.activationsDigest,
+    notBefore: live.notBefore,
   };
 }
 // Sources the pilot recorded (activation sources) and sources Core recorded
@@ -112,28 +110,25 @@ function sealedSources(snapshot, projectId) {
     }
   return fence;
 }
-const handoffCurrent = (handoff, snapshot) =>
-  snapshot.ownerPilotLedger?.projectId === handoff.projectId &&
-  digestOf(snapshot.ownerPilotLedger) === handoff.anchorDigest &&
-  digestOf(projectActivations(snapshot, handoff.projectId)) === handoff.activationsDigest;
-
-/**
- * The handoff record a sealed proposal must carry for the anchor project,
- * derived from the sealed state. Refuses unless the pilot route is formally
- * closed there; the route later re-derives both digests from every live
- * snapshot, so a changed anchor or any later activation withdraws eligibility.
- */
-export function claudeHandoffRecord(snapshot, projectId) {
-  const anchor = snapshot.ownerPilotLedger;
-  const activations = projectActivations(snapshot, projectId);
-  if (anchor?.projectId !== projectId || !formallyClosed(activations))
-    throw new Error("Owner pilot route is not formally closed");
-  return Object.freeze({
-    version: 1,
-    anchorDigest: digestOf(anchor),
-    activationsDigest: digestOf(activations),
-  });
-}
+const handoffCurrent = (handoff, snapshot) => {
+  const live = ownerPilotHandoverInEffect(snapshot, handoff.projectId);
+  return (
+    live &&
+    live.anchorDigest === handoff.anchorDigest &&
+    live.activationsDigest === handoff.activationsDigest &&
+    handoverDigest(snapshot.ownerPilotLedger) === handoff.anchorDigest &&
+    handoverDigest(projectActivations(snapshot, handoff.projectId)) === handoff.activationsDigest
+  );
+};
+// Why a handoff binding keeps a source out without executing it.
+const fencedReason = (binding, event) =>
+  binding.fence.has(event.messageId) || binding.fence.has(event.eventId)
+    ? "sealed_source"
+    : !Number.isSafeInteger(event.createdAt) || event.createdAt < 1
+      ? "missing_time"
+      : event.createdAt < binding.handoff.notBefore
+        ? "before_handover"
+        : null;
 
 // Explicit selection: one private chat per project, bound to the project's
 // owner and application. The workspace comes from the core project record.
@@ -185,12 +180,15 @@ function bindings(projects, profile, snapshot) {
     if (workspaces.has(workspacePath))
       throw new Error("Each Claude private chat requires a distinct workspace");
     workspaces.add(workspacePath);
-    const channelId = "dm:" + (chatId ?? ownerId);
     const handoff = pilotHandoff(input, snapshot);
+    // A handoff binding is pinned to the anchor's chat from the start; an
+    // ordinary binding is pinned by its proposal, or by its first source.
+    const boundChatId = handoff ? handoff.chatId : (chatId ?? null);
+    const channelId = "dm:" + (boundChatId ?? ownerId);
     byProject.set(projectId, {
       projectId,
       channelId,
-      chatId: chatId ?? null,
+      chatId: boundChatId,
       ownerId,
       appId,
       workspacePath,
@@ -341,10 +339,14 @@ export async function startManagedClaudeRouting(options) {
       [...binding.enrollments].map((enrollmentId) =>
         controller.stop({ enrollmentId, reason: "revoked" }),
       ),
-    ).then(() => {
+    ).then((results) => {
+      binding.unconfirmed = results.some(
+        (r) => r.status === "rejected" || r.value?.state === "orphaned",
+      );
       binding.drained = true;
       drainings.delete(draining);
     });
+    binding.draining = draining;
     drainings.add(draining);
     void draining.catch(() => {});
   };
@@ -423,15 +425,24 @@ export async function startManagedClaudeRouting(options) {
       transport.appId !== binding.appId
     )
       return { status: "ignored" };
-    // Pilot commands and every source sealed before the handoff never enter
-    // this route, whether or not they are redelivered.
-    if (
-      binding.fence &&
-      (ownerPilotCommand(event.text) ||
-        binding.fence.has(event.messageId) ||
-        binding.fence.has(event.eventId))
-    )
-      return { status: "ignored" };
+    // A handoff binding keeps pilot commands, every source sealed before the
+    // handover and every source without a valid time at or after notBefore
+    // out of this route for good, and never hands them to the ordinary path.
+    if (binding.fence) {
+      if (ownerPilotCommand(event.text)) return { status: "ignored" };
+      const reason = fencedReason(binding, event);
+      if (reason) {
+        store.fenceClaudeSource({
+          projectId: binding.projectId,
+          channelId: binding.channelId,
+          messageId: event.messageId,
+          eventId: event.eventId,
+          reason,
+          fencedAt: Date.now(),
+        });
+        return { status: "ignored" };
+      }
+    }
     // The claim is durable and ordered ahead of the turn it authorizes, so a
     // redelivered source is a duplicate even while the first copy is queued.
     const sourceKey = event.messageId;
@@ -530,15 +541,18 @@ export async function startManagedClaudeRouting(options) {
 
   const service = Object.freeze({
     // Synchronous audience test for the ordinary path's deny gate. Pilot
-    // commands and sealed sources answer false so the ordinary path handles
-    // them exactly as it did before the handoff.
+    // commands answer false so the ordinary path denies them exactly as it
+    // did before the handover; every other private source of an authorized,
+    // undrained binding is this route's to admit or to fence. A pinned
+    // binding claims only its own chat: another private chat of the same
+    // owner stays with the ordinary path instead of being swallowed here.
     claims(projectId, chatId, messageId, text) {
       if (closed) return false;
       if (store.hasClaudeSource(projectId, messageId)) return true;
       const binding = byProject.get(projectId);
       if (!binding || binding.drained) return false;
-      if (ownerPilotCommand(text)) return false;
-      return !(binding.fence?.has(messageId));
+      if (binding.chatId !== null && chatId !== binding.chatId) return false;
+      return !ownerPilotCommand(text);
     },
     receive(projectId, event, transport) {
       if (closed) return Promise.resolve({ status: "ignored" });
@@ -576,7 +590,19 @@ export async function startManagedClaudeRouting(options) {
         status: binding.retired ? (binding.drained ? "retired" : "draining") : binding.authorized ? "active" : "unauthorized",
         channelId: binding.channelId,
         pending: binding.jobs.size,
+        // Sources kept out without a turn, correlatable through the ledger.
+        fenced: store.claudeFencedSources(projectId).length,
       };
+    },
+    // Trusted withdrawal: the project's sessions stop first and every stop
+    // must be confirmed before the persistent handover may be withdrawn.
+    async withdraw(projectId) {
+      const binding = byProject.get(projectId);
+      if (closed || !binding) throw new Error("Claude private-chat binding unavailable");
+      retire(binding);
+      await Promise.allSettled([binding.draining, ...operations]);
+      if (binding.unconfirmed) throw new Error("Claude private-chat drain unconfirmed");
+      return true;
     },
     close() {
       if (closing) return closing;

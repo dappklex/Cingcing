@@ -131,6 +131,10 @@ export class ConversationStore {
           event_id TEXT NOT NULL, actor_id TEXT NOT NULL, claimed_at INTEGER NOT NULL,
           PRIMARY KEY(project,message_id),
           FOREIGN KEY(project,channel) REFERENCES channels(project,id));
+        CREATE TABLE IF NOT EXISTS claude_fenced_sources (
+          project TEXT NOT NULL, channel TEXT NOT NULL, message_id TEXT NOT NULL,
+          event_id TEXT NOT NULL, reason TEXT NOT NULL, fenced_at INTEGER NOT NULL,
+          PRIMARY KEY(project,message_id));
       `);
       migrateOwnedLedger(this.#db);
       migrateManagedExecutor(this.#db);
@@ -341,6 +345,22 @@ export class ConversationStore {
     return Boolean(this.#db.prepare(
       "SELECT 1 FROM claude_dm_sources WHERE project=? AND message_id=?",
     ).get(id(projectId), id(messageId)));
+  }
+  // Durable record of a source the route kept out without executing it (a
+  // sealed or pre-handover source): correlatable later, never a turn.
+  fenceClaudeSource({ projectId, channelId, messageId, eventId, reason, fencedAt }) {
+    if (!Number.isSafeInteger(fencedAt) || fencedAt < 0) throw new TypeError("Invalid fence time");
+    return this.#db.prepare(
+      `INSERT OR IGNORE INTO claude_fenced_sources(project,channel,message_id,event_id,reason,fenced_at)
+       VALUES(?,?,?,?,?,?)`,
+    ).run(
+      id(projectId), id(channelId), id(messageId), id(eventId), id(reason), fencedAt,
+    ).changes === 1;
+  }
+  claudeFencedSources(projectId) {
+    return this.#db.prepare(
+      "SELECT message_id, event_id, reason, fenced_at FROM claude_fenced_sources WHERE project=? ORDER BY fenced_at, message_id",
+    ).all(id(projectId));
   }
   // Projects holding at least one durable Claude claim in this ledger.
   claudeSourceProjects() {
