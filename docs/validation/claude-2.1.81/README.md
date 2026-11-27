@@ -6,8 +6,21 @@
 |---|---:|---|
 | 已安装的 Claude Code 2.1.81 | 2，另有第 3 轮断连 | 同一 PID 生命周期、显式 UUID，每轮 replay 与 result。无磁盘会话恢复。 |
 | 本地合成 Anthropic Messages 模型 | 2 | 第一轮 4 个 POST，第二轮 1 个，第 3 轮 1 个未完成请求。服务无会话缓存，从当前 POST 中提取合成词。实际模型费用 0。 |
-| 远端真实模型 | 0 | 当前配置通过第三方网关。官方账户两轮授权与该目的地不一致，独立确认前没有请求。登录状态本身不足以判定费用。 |
+| 远端真实模型 | 2 | 用户另行明确批准 open.bigmodel.cn 与 glm-5.4 后，经现有网关完成两个合成回合。下表列出真实用量。 |
 | 真实飞书渠道 | 0 | 两次合成群事件通过正式 parser，两次准备、接纳、完成和 outbox 发送；正式 FeishuRestClient 由本地 SDK 替身返回 message_id。无线上群收发、无外部账单。 |
+
+## 真实网关两轮（独立执行）
+
+[真实 CLI / 网关回执](gateway.json) 记录了输入、replay、assistant.message.model 与 ID、result UUID、累计 modelUsage 和本地请求计数。会话 ID 为 `1b8b1d08-46d8-4758-99fb-d1c5d7bbf574`。第一轮收到成功 result 后才发送第二轮。Claude 的两个 POST 都显式请求 glm-5.4，网关均返回 HTTP 200，两个 assistant 事件也均标识 glm-5.4。
+
+| 轮次 | 送入 CLI 的用户输入 | 回复 | POST 消息数 | 本轮输入 / 输出 token | CLI 累计费用估算（USD） |
+|---|---|---|---:|---:|---:|
+| 1 | Remember MAPLE-97AA3ED9. Reply only OK. | OK | 1 | 120 / 54 | 0.00195 |
+| 2 | Return only the remembered word. | MAPLE-97AA3ED9 | 3 | 182 / 40 | 0.00386 |
+
+result.modelUsage 的累计输入/输出是 302/94；第二行的单轮数值取相邻累计值之差。assistant 事件自身的 usage 为 0/0。真实网关结算金额未取得账单。此次只验证授权的远端模型边界，未向飞书发送，线上请求含零个工具。前一节所述 Cingcing 收件、MCP 和出件均由独立 loopback 验收覆盖。
+
+真实运行使用全新空工作目录、临时 HOME / 配置目录和全新会话 ID，由 CLI 读取既有网关设置。运行时禁用 hooks、MCP、内置工具及会话持久化，本地 fetch 守卫在发送前核对网关、模型、当轮合成输入和常见本机路径，限制两次请求。记录只保留计数与结构化回执，未采集认证头。隔离目录及进程均已清理。
 
 ## 从输入到回执
 

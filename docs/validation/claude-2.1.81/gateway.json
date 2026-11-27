@@ -1,0 +1,90 @@
+{
+  "cli": "Claude Code 2.1.81",
+  "destination": "open.bigmodel.cn",
+  "requestedModel": "glm-5.4",
+  "sessionId": "1b8b1d08-46d8-4758-99fb-d1c5d7bbf574",
+  "turns": [
+    {
+      "input": "Remember MAPLE-97AA3ED9. Reply only OK.",
+      "inputUuid": "c2fcbecc-f313-48a7-9312-51c919974cf6",
+      "accepted": true,
+      "model": "glm-5.4",
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0
+      },
+      "messageId": "msg_202611271129240bc45942b1254554",
+      "stopReason": null,
+      "resultUuid": "8101b8f1-0952-4283-b3fa-2881d84ffd49",
+      "subtype": "success",
+      "isError": false,
+      "cliTotalCostUsd": 0.00195,
+      "modelUsage": {
+        "glm-5.4": {
+          "inputTokens": 120,
+          "outputTokens": 54,
+          "cacheReadInputTokens": 0,
+          "cacheCreationInputTokens": 0,
+          "webSearchRequests": 0,
+          "costUSD": 0.00195,
+          "contextWindow": 200000,
+          "maxOutputTokens": 32000
+        }
+      },
+      "matchesExpected": true,
+      "reply": "OK"
+    },
+    {
+      "input": "Return only the remembered word.",
+      "inputUuid": "e14127c7-8864-41ea-be14-6cf76d0cfb60",
+      "accepted": true,
+      "model": "glm-5.4",
+      "usage": {
+        "input_tokens": 0,
+        "output_tokens": 0
+      },
+      "messageId": "msg_20261127112928916e9638f9e642bc",
+      "stopReason": null,
+      "resultUuid": "80299a66-064d-43f3-9fa9-d6c0e339f446",
+      "subtype": "success",
+      "isError": false,
+      "cliTotalCostUsd": 0.0038599999999999997,
+      "modelUsage": {
+        "glm-5.4": {
+          "inputTokens": 302,
+          "outputTokens": 94,
+          "cacheReadInputTokens": 0,
+          "cacheCreationInputTokens": 0,
+          "webSearchRequests": 0,
+          "costUSD": 0.0038599999999999997,
+          "contextWindow": 200000,
+          "maxOutputTokens": 32000
+        }
+      },
+      "matchesExpected": true,
+      "reply": "MAPLE-97AA3ED9"
+    }
+  ],
+  "wire": [
+    {
+      "request": 1,
+      "model": "glm-5.4",
+      "messages": 1,
+      "tools": 0
+    },
+    {
+      "request": 1,
+      "http": 200
+    },
+    {
+      "request": 2,
+      "model": "glm-5.4",
+      "messages": 3,
+      "tools": 0
+    },
+    {
+      "request": 2,
+      "http": 200
+    }
+  ]
+}
