@@ -2,7 +2,7 @@
 
 ## 范围与方法
 
-审查 `e48c249..855a67a`（`56e94e6` 接入托管私聊路由，`855a67a` 经产品入口证明）。所有用例走真实 `activatePlugin` 入口（源码与 `CINGCING_CLAUDE_TEST_ENTRY=dist/cingcing/main.mjs` 打包入口各跑一遍），使用本机 Claude Code 2.1.81、回环模型夹具与飞书 SDK 替身，不触真实模型、飞书或生产写入。反例套件 `test/claude-routing-review.test.mjs` 与夹具 `test/fixtures/claude-crash-worker.mjs` 已提交为 `0b6ee44`，`11b8663`/`57e720a` 补上断线（S5）与带 in-flight 轮次停用（S6）两条已验证行为，S7 一并加入发送器换代反例。共 21 个用例：14 个 `REVIEW-FACT` 通过，其中 8 个（S1、S1b、S2、S3、S4、S7、错误选择、B1）通过即缺陷已复现，6 个（owner/会话绑定与跨项目、回执丢失、S5、S6 及其对照、S7 对照）记录正确或良性行为、修复后必须继续通过；7 个 todo 的 `desired` 用例写明上线期望，去掉 todo 标志后必须通过。`test/claude-atomic-suspend-review.test.mjs`（`620c314`）用真实 `createAtomicPlugin` 加隔离飞书替身另加 4 个用例，钉住 501db7c 的 atomic 挂起边界（见“501db7c 增量”）。
+审查 `e48c249..855a67a`（`56e94e6` 接入托管私聊路由，`855a67a` 经产品入口证明）。所有用例走真实 `activatePlugin` 入口（源码与 `CINGCING_CLAUDE_TEST_ENTRY=dist/cingcing/main.mjs` 打包入口各跑一遍），使用本机 Claude Code 2.1.81、回环模型夹具与飞书 SDK 替身，不触真实模型、飞书或生产写入。反例套件 `test/claude-routing-review.test.mjs` 与夹具 `test/fixtures/claude-crash-worker.mjs` 已提交为 `0b6ee44`，`11b8663`/`57e720a` 补上断线（S5）与带 in-flight 轮次停用（S6）两条已验证行为，S7 一并加入发送器换代反例。共 21 个用例：14 个 `REVIEW-FACT` 通过，其中 8 个（S1、S1b、S2、S3、S4、S7、错误选择、B1）通过即缺陷已复现，6 个（owner/会话绑定与跨项目、回执丢失、S5、S6 及其对照、S7 对照）记录正确或良性行为、修复后必须继续通过；7 个 todo 的 `desired` 用例写明上线期望，去掉 todo 标志后必须通过。`test/claude-atomic-suspend-review.test.mjs`（`620c314`，按 8bbf2c6 改写于 `06606d0`）用真实 `createAtomicPlugin` 加隔离飞书替身另加 9 个用例，钉住 atomic 挂起边界（见“501db7c 增量”与“8bbf2c6 独立复验”）。
 
 复跑：`node --test --test-force-exit test/claude-routing-review.test.mjs` 与 `node --test --test-force-exit test/claude-atomic-suspend-review.test.mjs`。基线：既有回归 703/703，入口用例 3/3（源码与打包），`claude-managed` 9/9，打包通过。
 
@@ -72,6 +72,48 @@ S6（带 in-flight 轮次停用）：首轮挂在模型上、第二条已排队�
 - `createAtomicPlugin` 对提案做与 group 提案同样的结构校验，失败即抛出：整次激活失败、全部项目 0 连接、修正后干净恢复（错误选择已验证的半径），`projects` 不是非空数组一律拒绝；`status()` 的 suspended 至少要被宿主状态读出。
 - 若要超出运维授权的 owner 授权，沿用两条保留决议的模式新增一条 owner 决议。
 
+## 8bbf2c6 独立复验（挂起边界收窄）
+
+方法同上，`git archive 8bbf2c6` 导出到临时目录。本套件 21 用例仍为 14 pass / 0 fail / 7 todo（改动只在 atomic 分支）；实现者 10/10。`test/claude-atomic-suspend-review.test.mjs` 按 8bbf2c6 改写为 9 个用例（`06606d0`）：8bbf2c6 上 6 pass / 0 fail / 3 todo；501db7c 上 3 pass / 3 fail / 3 todo（A1、A2、A2 bounds 在旧代失败即旧缺陷仍在）。
+
+已消除：
+
+- 读不出可信目标（缺 `projects`、空数组、binding 对象、id 字符串、只有 `projectId` 的条目、owner 非身份串）的提案整体拒绝：p、q 两位 owner 的私聊都走普通路径到达各自终端，stderr 打出“无法读取出可信目标（code），该路由整体未装配”，账本未打开，worker `ready`（A1 FACT，六种形态逐一验证）。`claudeNamedProjects` 只把 `projectId/ownerId/appId`（及可选 `chatId`）都符合身份形状的条目算作被点名。
+- 点名不存在的项目（`zzz`）不再牵连任何人（A2 bounds）。
+
+仍存在：
+
+- 被点名的可验证目标仍被静默挂起：非 Claude profile、owner 不匹配、可验证条目旁带畸形条目三种形态下，p 的 owner 私聊被吞——无终端输入、无回复、账本未打开，只有一行 stderr“仅挂起提案中归属可验证的项目 p”；`status()` 的 suspended/unauthorized 仍无读者（A2 FACT）。同时点名 p、q 则两者都挂起。期望（todo）：被拒提案不得让任何项目静默，新来源走普通路径或 owner 被告知且宿主可读到挂起状态。
+- A3（新钉）：profile 的 `executable` 不存在时提案照样装配、无任何诊断、账本打开；owner 第一条文本被持久 claim 后丢失——`dispatch invalid_options`、无 turn、无回复、无终端输入；launch 记 `orphaned/close_unconfirmed`（`openClaudeSession` 在 `realpath` 处失败，从未 track 子进程，而进程注册表的 `assertStopped()` 在没有子进程时一律判 `close_unconfirmed`），工作区预留保留，`plugin.close()` 以 `owner_cleanup_unconfirmed` 拒绝（宿主看到后台关闭未确认）。期望（todo）：组合或暂存阶段就校验 profile 可打开，不发生 claim。
+- A4（新钉，路由单元级，夹具没有 owner pilot）：提案点名 owner-pilot 项目时 `bindings()` 不查 `ownerPilotLedger`，路由照常装配为 `unauthorized`，`claims()` 对该项目为真、`receive()` 一律 `ignored`：pilot 项目的 owner 私聊（含 owner-pilot 命令）会被静默吞掉，`status()` 报 `unauthorized` 但无人读。对照：无 ledger 锚时同一提案 `active`。期望（todo）：组合或暂存阶段拒绝。
+
+pilot 项目排除的核对：
+
+- 确实适用：`allowed()`（`src/managed-claude-routing.mjs:195-209`）无条件排除 `snapshot.ownerPilotLedger.projectId`，每轮 `check()` 与提交后的重算都走它。
+- 不变量：`state.ownerPilotLedger` 一旦写入便不可变——`core.mjs:780-781` 要求它与其前值深度相等，不能改也不能删（"Invalid owner pilot ledger association"）。因此不存在“旧试验正式结清后清掉锚”的路径：在这个 state 里 pilot 项目永远不能成为 Claude 目标，与试验是否结清无关。排除的理由在 `runtime.mjs:5567`：pilot 项目的私聊就是 owner-pilot 的命令通道（普通路径对 `ownerPilotCommand` 也拒绝），Claude 路由会 claim 该项目全部 owner 私聊。
+- 能否交接给 Cingcing 自己：现行代码下不能，也不应通过改 `allowed()` 绕过所有权。所有权尊重的现成路径只有已有的继任项目机制（`ownerPilotSuccessorProjectId`：owner 明确决定新建的项目，天然不在锚里）；若要让 pilot 项目本身接入，需要一次正式的 owner 决议把 pilot 路由结清并修改锚不变量，属于另一个节点，不是本节点的接线。
+
+实际入口的最小可行路线（给实现者）：
+
+1. 暂存：flag 文件只写 `projectId`；从已封印的 `state.json` 推导 `projects:[{projectId, ownerId, appId, chatId}]`——项目 active/飞书/非 pilot/非群路由/未被封禁，`chatId` 取该项目在 `state.messages` 里 owner 私聊的 `source.chatId`（没有记录就拒绝），工作区为目录；profile 由暂存端给出并当场验证（`realpath` 与 `--version`），endpoint 限回环；任何不满足用 `need()` 拒绝整次暂存。像 `pilotProject()` 一样封 `scopeDigest = sha(JSON.stringify([projectId, appId, ownerId, chatId, bindingRevision]))`。
+2. 入口：`assertOwnerPilotSiteCurrent` 用 store 快照重算摘要，不符即抛出（整次激活拒绝，不是挂起）。
+3. `composePlugin` atomic 分支：像 group 提案一样先校验形状；`projects` 非非空数组一律拒绝；点名 pilot 项目、群路由项目、被封禁项目或与项目记录不符即抛出；组合时验证 profile 可打开（消除 A3）；保留残留 claim 的拒绝；让宿主快照能读到路由状态，并至少给 owner 一条“路由不可用”的反馈。
+4. 非原子选择文件通道从生产入口移除或只留给测试：否则回退到 fallback 时残留的 `claude-routing.json` 会重新组合路由（见 9516905 的 B′ 事实）。
+
+## 9516905 独立复验（配对包与回退 A/B/B′）
+
+结果：实现者 `claude-atomic-host` 5/5（含新加的“同站配对停用”A/B/B′）；`scripts/verify-claude-paired-package.mjs` 在本机安装版 Orca Helper（`ELECTRON_RUN_AS_NODE=1`）下独立复跑通过：candidate 与 rollback 各 26 个文件，两个精确入口都在安装版 loader 里以“Orca host/build changed since staging”拒绝，拒绝前没有打开任何 writer（无 `worker.lock`、无 attempt/writer 文件，状态目录清单与 `conversations.sqlite` 身份不变，无 `managed-claude.sqlite`）。注意脚本要求真实的 `node_modules`：软链接会让 `build.mjs` 的 WS worker 依赖边界检查失败，这是我的导出方式造成的，不是缺陷。
+
+证据边界：
+
+- 只证明了拒绝路径：合成站点没有发布血统与生产封印，在本机必然在 host digest 处被拒；“真实站点被接受并组合路由”这条路径没有被执行，也不能在本节点执行。
+- 提案是直接注入合成站点的；`stage-owner-pilot.mjs` 仍没有 `managedClaudeRouting` 生产者，真实发布对依旧不组合路由（B1 缺口不变）。profile 写死 `/opt/homebrew/bin/claude`、endpoint 是 `127.0.0.1:9` 占位，没有任何可打开性验证（A3 在这里同样成立）。
+- A/B/B′ 的“普通入口”是源码 `activatePlugin`，不是 fallback 包自己的包装（`owner-pilot-fallback.mjs` 的 loader、备份、handoff、writer 退役检查只以拒绝形态被跑过）。
+- B：残留 claim 让重送答 `ignored`，新来源由普通终端服务，Claude 账本原样不动——两库并存但没有结清：被 claim 却从未服务的来源永久被拒，`state.json` 里没有任何记录说明它们被吞过。
+- B′（实现者自己记为现状）：普通入口尊重状态目录里残留的 `claude-routing.json`，fallback 包里也带着这段读取代码——回退到 fallback 并不会禁用路由，只要文件还在就会经非原子路径重新组合，且文件 mode/owner 不检查（S3）。
+
+B/C 交付时的核对基线：凭证按项目 id 取（`app:<id>`、`token:<id>`），来自项目记录而非提案；binding 的 `appId` 必须等于项目记录的 `appId`；profile 键不含任何 secret，endpoint 必须回环——当前提案无法指定任意 secret 键，后续改动应保持这一点。
+
 ## 部署与回退影响范围
 
 - 选择在激活时读取，`claudeRouting` 选项只在内存：启用、停用、重新启用都要重载 worker，“opt-in”不等于无重载。停用后不重载直接重新启用，路由保持 retired，owner 新消息改由普通路径（owner-pilot 终端）服务直到重载，重载后命中 S4；两种结果都不通知 owner。
@@ -80,7 +122,8 @@ S6（带 in-flight 轮次停用）：首轮挂在模型上、第二条已排队�
 - 账本 `managed-claude.sqlite` 按状态目录持久：被 claim 但从未服务的来源永久留在 claim 表；enrollment 的 revoked 是单向的；崩溃后 active launch 与预留会阻塞该项目私聊直到手工修账。回退删除选择文件不清理这些状态，再次启用时若曾停用过即命中 S4。
 - 除关闭时的 stderr 外没有任何症状暴露给 owner 或宿主状态。
 - 501db7c 起 atomic 组合接受 `managedClaudeRouting`：不可读提案的爆炸半径从“整次激活失败”变成“全部 active 项目静默吞 owner 私聊、worker 仍 ready”（A1）。提案只在内存，去掉提案重载即恢复普通路径（对照用例），但停用期间被吞的消息不补发，账本未打开也无从对账。
+- 8bbf2c6 起不可读提案不再挂起任何项目，但被点名的可验证目标仍静默挂起（A2），profile 不可打开时第一条 owner 文件被 claim 后丢失且关闭不被确认（A3）。回退到 fallback 不会禁用路由：普通入口尊重残留的 `claude-routing.json`（B′），fallback 包带着这段读取代码；两库（`state.json` 与 `managed-claude.sqlite`）并存但没有结清。pilot 项目被无条件排除且锚不可变，现行代码无法把它接入 Claude 路由。
 
 ## 修订验收
 
-修复提交后用同一组 A/B 复验：新代新输入得到回执；旧代旧输入仍判 `duplicate`；错误配置下未选项目正常回复；异常退出仅在确认原写者退出后释放，旧 claim 与未知 turn 保留；发送器换代后回复不搁浅、同会话继续；S5/S6 的已验证行为不回退。节点 3 增量已复核（见上），其后的修复提交再按同一套件跑源码与打包入口。501db7c 的 atomic 挂起边界修复后，`test/claude-atomic-suspend-review.test.mjs` 的 A1 desired 去掉 todo 必须通过，A1/A2 FACT 改写为新的已验证行为；发布入口接通后 B1 desired 去掉 todo 必须通过，且 atomic 用例须经 `owner-pilot-entry.mjs` 与真实 `bundleOwnerPair` 产物跑。
+修复提交后用同一组 A/B 复验：新代新输入得到回执；旧代旧输入仍判 `duplicate`；错误配置下未选项目正常回复；异常退出仅在确认原写者退出后释放，旧 claim 与未知 turn 保留；发送器换代后回复不搁浅、同会话继续；S5/S6 的已验证行为不回退。节点 3 增量已复核（见上），其后的修复提交再按同一套件跑源码与打包入口。501db7c 的 atomic 挂起边界修复后，`test/claude-atomic-suspend-review.test.mjs` 的 A1 desired 去掉 todo 必须通过，A1/A2 FACT 改写为新的已验证行为（8bbf2c6 已完成 A1 部分）；A3（profile 可打开性）、A4（pilot 项目）与 A2 的静默挂起修复后，对应 desired 去掉 todo 必须通过；发布入口接通后 B1 desired 去掉 todo 必须通过，且 atomic 用例须经 `owner-pilot-entry.mjs` 与真实 `bundleOwnerPair` 产物跑。
