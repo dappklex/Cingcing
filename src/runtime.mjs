@@ -75,7 +75,7 @@ const managedClaudeRouting = new WeakMap();
 const claimsManagedClaude = (runtime, projectId, source) =>
   source?.chatType === "p2p" &&
   typeof source.messageId === "string" &&
-  managedClaudeRouting.get(runtime)?.claims(projectId, source.chatId, source.messageId) === true;
+  managedClaudeRouting.get(runtime)?.claims(projectId, source.chatId, source.messageId, source.text) === true;
 // SEND-only observational receipt. This does not claim, schedule or drain work;
 // only the latest durable status decides whether a queue explanation applies.
 function sendActionResult(runtime, projectId, messageId, originalProject) {

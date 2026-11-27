@@ -13,6 +13,7 @@ import { createManagedProviderConfig } from "./managed-provider-config.mjs";
 import { buildCodexInput } from "./codex-managed.mjs";
 import { openClaudeSession } from "./claude-managed.mjs";
 import { managedProjectBlocked } from "./authority-tracker.mjs";
+import { ownerPilotCommand } from "./managed-owner-pilot-contract.mjs";
 
 export const claudeRuntimeOwner = "claude-dm-a";
 export const claudeAgentId = "claude";
@@ -29,6 +30,110 @@ const profileKeys = [
   "id", "provider", "mode", "executable", "model",
   "contractVersion", "contract", "endpoint",
 ];
+// Owner-pilot handoff. Core keeps the pilot anchor (ownerPilotLedger) forever,
+// so the anchor project never enters this route on the ordinary terms. The only
+// way in is an explicit, durable handoff record carried by the sealed proposal:
+// it names the exact anchor and the reviewed activation history by digest. The
+// route accepts it only while the live snapshot still shows that anchor
+// unchanged and every activation of the project formally closed (blocked/
+// closed); a pilot that is merely stopped is refused. Pilot commands and every
+// source the pilot or Core recorded for the owner's private chat stay fenced
+// for good: never Claude input, never ordinary input.
+const handoffKeys = ["version", "anchorDigest", "activationsDigest"];
+const digestOf = (value) => {
+  const stable = (v) =>
+    Array.isArray(v)
+      ? v.map(stable)
+      : v && typeof v === "object"
+        ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, stable(v[k])]))
+        : v;
+  return createHash("sha256").update(JSON.stringify(stable(value))).digest("hex");
+};
+const projectActivations = (snapshot, projectId) =>
+  (snapshot.managedRuntimeRoutes?.activations ?? []).filter(
+    (a) => a.scope?.projectId === projectId,
+  );
+// Formal closure as Core records it: every activation closed, every source it
+// recorded admitted with its dispatch (a pending or unknown source is not
+// settled, however many processes have exited).
+const formallyClosed = (activations) =>
+  activations.length > 0 &&
+  activations.every(
+    (a) =>
+      a.state === "blocked" &&
+      a.code === "closed" &&
+      a.sources?.length > 0 &&
+      a.sources.every((s) => s.state === "admitted" && Boolean(s.dispatchId)),
+  );
+function pilotHandoff(input, snapshot) {
+  const { projectId, handoff } = input;
+  const anchor = snapshot.ownerPilotLedger;
+  if (anchor?.projectId !== projectId) {
+    if (handoff !== undefined)
+      throw new Error("Claude handoff names a project without the owner pilot anchor");
+    return null;
+  }
+  if (
+    !handoff || typeof handoff !== "object" ||
+    Reflect.ownKeys(handoff).some((k) => !handoffKeys.includes(k)) ||
+    handoff.version !== 1 ||
+    !["anchorDigest", "activationsDigest"].every((k) => /^[a-f0-9]{64}$/.test(handoff[k] ?? ""))
+  )
+    throw new Error("Owner pilot project requires an explicit Claude handoff record");
+  const activations = projectActivations(snapshot, projectId);
+  if (digestOf(anchor) !== handoff.anchorDigest)
+    throw new Error("Claude handoff anchor changed");
+  if (digestOf(activations) !== handoff.activationsDigest || !formallyClosed(activations))
+    throw new Error("Owner pilot route is not formally closed as recorded");
+  return {
+    projectId,
+    anchorDigest: handoff.anchorDigest,
+    activationsDigest: handoff.activationsDigest,
+  };
+}
+// Sources the pilot recorded (activation sources) and sources Core recorded
+// for the owner's private chat before the handoff (messages and ingress events).
+function sealedSources(snapshot, projectId) {
+  const fence = new Set();
+  for (const activation of projectActivations(snapshot, projectId))
+    for (const s of activation.sources ?? []) {
+      if (isClaudeIdentity(s.sourceKey)) fence.add(s.sourceKey);
+      if (isClaudeIdentity(s.eventId)) fence.add(s.eventId);
+    }
+  for (const m of snapshot.messages ?? [])
+    if (m.projectId === projectId && m.direction === "inbound" && m.source?.chatType === "p2p") {
+      if (isClaudeIdentity(m.source.messageId)) fence.add(m.source.messageId);
+      if (isClaudeIdentity(m.source.eventId)) fence.add(m.source.eventId);
+    }
+  for (const e of snapshot.events ?? [])
+    if (e.projectId === projectId && e.source?.chatType === "p2p") {
+      if (isClaudeIdentity(e.source.messageId)) fence.add(e.source.messageId);
+      if (isClaudeIdentity(e.source.eventId)) fence.add(e.source.eventId);
+    }
+  return fence;
+}
+const handoffCurrent = (handoff, snapshot) =>
+  snapshot.ownerPilotLedger?.projectId === handoff.projectId &&
+  digestOf(snapshot.ownerPilotLedger) === handoff.anchorDigest &&
+  digestOf(projectActivations(snapshot, handoff.projectId)) === handoff.activationsDigest;
+
+/**
+ * The handoff record a sealed proposal must carry for the anchor project,
+ * derived from the sealed state. Refuses unless the pilot route is formally
+ * closed there; the route later re-derives both digests from every live
+ * snapshot, so a changed anchor or any later activation withdraws eligibility.
+ */
+export function claudeHandoffRecord(snapshot, projectId) {
+  const anchor = snapshot.ownerPilotLedger;
+  const activations = projectActivations(snapshot, projectId);
+  if (anchor?.projectId !== projectId || !formallyClosed(activations))
+    throw new Error("Owner pilot route is not formally closed");
+  return Object.freeze({
+    version: 1,
+    anchorDigest: digestOf(anchor),
+    activationsDigest: digestOf(activations),
+  });
+}
 
 // Explicit selection: one private chat per project, bound to the project's
 // owner and application. The workspace comes from the core project record.
@@ -39,6 +144,13 @@ function bindings(projects, profile, snapshot) {
     !isClaudeIdentity(profile.id)
   )
     throw new Error("A Claude provider profile is required");
+  // Composition-time: the executable must be openable before any ledger opens
+  // or any source is claimed.
+  try {
+    if (!statSync(realpathSync(profile.executable)).isFile()) throw Error();
+  } catch {
+    throw new Error("Claude executable unavailable");
+  }
   if (!Array.isArray(projects) || !projects.length || projects.length > 8)
     throw new Error("Claude private-chat bindings required");
   const byProject = new Map(),
@@ -46,7 +158,7 @@ function bindings(projects, profile, snapshot) {
   for (const input of structuredClone(projects)) {
     const { projectId, ownerId, appId, chatId } = input;
     if (
-      Reflect.ownKeys(input).some((k) => !["projectId", "ownerId", "appId", "chatId"].includes(k)) ||
+      Reflect.ownKeys(input).some((k) => !["projectId", "ownerId", "appId", "chatId", "handoff"].includes(k)) ||
       ![projectId, ownerId, appId].every(isClaudeIdentity) ||
       (chatId !== undefined && !isClaudeIdentity(chatId)) ||
       byProject.has(projectId)
@@ -74,6 +186,7 @@ function bindings(projects, profile, snapshot) {
       throw new Error("Each Claude private chat requires a distinct workspace");
     workspaces.add(workspacePath);
     const channelId = "dm:" + (chatId ?? ownerId);
+    const handoff = pilotHandoff(input, snapshot);
     byProject.set(projectId, {
       projectId,
       channelId,
@@ -86,6 +199,7 @@ function bindings(projects, profile, snapshot) {
         createHash("sha256")
           .update(key(profile.id, projectId, channelId, ownerId, appId))
           .digest("hex"),
+      ...(handoff && { handoff, fence: sealedSources(snapshot, projectId) }),
       enrollments: new Set(),
       jobs: new Map(),
       // Turns of one private chat are sequential: the next source is only
@@ -194,10 +308,15 @@ export async function startManagedClaudeRouting(options) {
   };
   const allowed = (binding, snapshot) =>
     !managedProjectBlocked(snapshot, binding.projectId) &&
-    snapshot.ownerPilotLedger?.projectId !== binding.projectId &&
-    !(snapshot.managedRuntimeRoutes?.activations ?? []).some(
-      (b) => b.scope?.projectId === binding.projectId,
-    ) &&
+    // The anchor project is eligible only through a current handoff record;
+    // every other project must stay clear of the anchor and of every pilot
+    // or managed activation.
+    (binding.handoff
+      ? handoffCurrent(binding.handoff, snapshot)
+      : snapshot.ownerPilotLedger?.projectId !== binding.projectId &&
+        !(snapshot.managedRuntimeRoutes?.activations ?? []).some(
+          (b) => b.scope?.projectId === binding.projectId,
+        )) &&
     snapshot.projects.some(
       (p) =>
         p.id === binding.projectId &&
@@ -239,6 +358,10 @@ export async function startManagedClaudeRouting(options) {
   });
   const initial = core.snapshot();
   for (const binding of byProject.values()) binding.authorized = allowed(binding, initial);
+  // A binding that is not authorized at composition never claims anything:
+  // its sources stay with the ordinary path (and that path's own denials),
+  // exactly as before the route was composed.
+  for (const binding of byProject.values()) if (!binding.authorized) retire(binding);
 
   async function deliver(outboxId, binding, event, send, check) {
     check();
@@ -298,6 +421,15 @@ export async function startManagedClaudeRouting(options) {
       event.actorId !== binding.ownerId ||
       (binding.chatId !== null && event.chatId !== binding.chatId) ||
       transport.appId !== binding.appId
+    )
+      return { status: "ignored" };
+    // Pilot commands and every source sealed before the handoff never enter
+    // this route, whether or not they are redelivered.
+    if (
+      binding.fence &&
+      (ownerPilotCommand(event.text) ||
+        binding.fence.has(event.messageId) ||
+        binding.fence.has(event.eventId))
     )
       return { status: "ignored" };
     // The claim is durable and ordered ahead of the turn it authorizes, so a
@@ -397,12 +529,16 @@ export async function startManagedClaudeRouting(options) {
   }
 
   const service = Object.freeze({
-    // Synchronous audience test for the ordinary path's deny gate.
-    claims(projectId, chatId, messageId) {
+    // Synchronous audience test for the ordinary path's deny gate. Pilot
+    // commands and sealed sources answer false so the ordinary path handles
+    // them exactly as it did before the handoff.
+    claims(projectId, chatId, messageId, text) {
       if (closed) return false;
       if (store.hasClaudeSource(projectId, messageId)) return true;
       const binding = byProject.get(projectId);
-      return Boolean(binding && !binding.drained);
+      if (!binding || binding.drained) return false;
+      if (ownerPilotCommand(text)) return false;
+      return !(binding.fence?.has(messageId));
     },
     receive(projectId, event, transport) {
       if (closed) return Promise.resolve({ status: "ignored" });
