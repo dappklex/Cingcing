@@ -25,9 +25,10 @@
 // - S5: an SDK-internal reconnect during a turn (same connection object and
 //   generation, the only disconnect the route can see in its non-atomic home)
 //   keeps the claim and the reply. S6: pausing with a turn in flight settles
-//   the stop with a confirmed exit receipt; while paused nothing is claimed;
-//   re-enabling without a reload leaves the route retired and the ordinary
-//   path serves, with a reload S4 applies.
+//   the stop with a confirmed exit receipt; the queued source is blocked on
+//   855a67a and ignored unclaimed on 0db4312 (node 3); nothing new is
+//   claimed while paused; re-enabling without a reload leaves the route
+//   retired and the ordinary path serves, with a reload S4 applies.
 // - Run: node --test test/claude-routing-review.test.mjs (source) and
 //   CINGCING_CLAUDE_TEST_ENTRY=dist/cingcing/main.mjs node --test ... (package).
 import test from "node:test";
@@ -1002,12 +1003,19 @@ test(
     const second = h.receive(id(2), "queued behind the first turn");
     await h.setProjectStatus("p", "paused");
     // Neither source gets a reply or feedback: the owner removed the audience.
+    // 855a67a admits the queued source and records it blocked
+    // (enrollment_disabled); 0db4312 (node 3) answers ignored before claiming
+    // it, because turn() exits on the retired binding before its try/finally.
     const a = await first;
     assert.deepEqual(
       { status: a.status, delivery: a.delivery, state: a.state, code: a.code },
       { status: "received", delivery: "none", state: "uncertain", code: "provider_unavailable" },
     );
-    blocked(await second);
+    const b = await second;
+    if (b.status === "received") blocked(b);
+    else assert.equal(b.status, "ignored");
+    const queuedClaimed = b.status === "received";
+    const claimed = queuedClaimed ? [id(1), id(2)] : [id(1)];
     assert.equal(h.outbound.length, 0);
     assert.equal(h.privateInputs.length, 0);
     // The stop settles on its own: the launch is stopped, the CLI exit has a
@@ -1023,26 +1031,28 @@ test(
     const ledger = await h.ledger();
     console.log("S6 ledger after the stop:", JSON.stringify(ledger));
     assert.deepEqual(ledger.turns.map((r) => [r.seq, r.status]), [[1, "uncertain"]]);
-    assert.deepEqual(ledger.dispatches.map((r) => r.code), ["provider_unavailable", "enrollment_disabled"]);
+    assert.deepEqual(ledger.dispatches.map((r) => r.code), ["provider_unavailable", ...(queuedClaimed ? ["enrollment_disabled"] : [])]);
     assert.deepEqual(ledger.sessions.map((r) => r.state), ["released"]);
     assert.deepEqual(ledger.lifecycle.map((r) => r.state), ["revoked"]);
-    assert.deepEqual(ledger.claims.map((r) => r.messageId), [id(1), id(2)]);
+    assert.deepEqual(ledger.claims.map((r) => r.messageId), claimed);
     // While paused a new source is neither claimed nor served, as for any
     // paused project (see the control).
     assert.equal((await h.receive(id(3), "while paused")).status, "ignored");
     assert.equal(h.privateInputs.length, 0);
-    assert.deepEqual((await h.ledger()).claims.map((r) => r.messageId), [id(1), id(2)]);
+    assert.deepEqual((await h.ledger()).claims.map((r) => r.messageId), claimed);
     // Re-enabling without a reload does not bring the route back: the retired
-    // binding answers ignored before its duplicate check (no second turn), and
-    // the ordinary path serves the owner's new sources for the rest of the
-    // activation.
+    // binding answers ignored before its duplicate check (no second turn),
+    // and the ordinary path serves the owner's new sources for the rest of
+    // the activation. A redelivery of the queued source follows its claim:
+    // ignored when 855a67a claimed it, served by the ordinary path when
+    // 0db4312 dropped it unclaimed.
     await h.setProjectStatus("p", "active");
     assert.equal((await h.receive(id(1), "Remember WORD-s6. Reply OK.", { eventId: "evt_again" })).status, "ignored");
-    assert.equal((await h.receive(id(2), "queued behind the first turn", { eventId: "evt_again2" })).status, "ignored");
+    assert.equal((await h.receive(id(2), "queued behind the first turn", { eventId: "evt_again2" })).status, queuedClaimed ? "ignored" : "received");
     assert.equal((await h.receive(id(4), "after re-enable")).status, "received");
-    assert.equal(h.privateInputs.length, 1);
+    assert.equal(h.privateInputs.length, queuedClaimed ? 1 : 2);
     assert.equal(h.outbound.length, 0);
-    assert.deepEqual((await h.ledger()).claims.map((r) => r.messageId), [id(1), id(2)]);
+    assert.deepEqual((await h.ledger()).claims.map((r) => r.messageId), claimed);
     assert.deepEqual((await h.ledger()).turns.map((r) => [r.seq, r.status]), [[1, "uncertain"]]);
     release();
   },
