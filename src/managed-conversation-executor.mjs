@@ -764,6 +764,7 @@ export function createManagedConversationExecutor(options) {
           accessMode: "read-only",
         },
         s.wire,
+        config,
       );
       if (e.approvalId === independentLoginRenewal) {
         await interactive.verifyTurnSelection(s.interactiveRun, s.handle);

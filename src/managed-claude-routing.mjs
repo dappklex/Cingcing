@@ -178,6 +178,15 @@ export async function startManagedClaudeRouting(options) {
     drainings = new Set();
   // A project stays claimed while active or draining; a claimed source stays
   // attributed to this route forever through its durable claim.
+  // The core record may name the workspace through a symlinked temporary
+  // path; the binding holds its real path, so compare canonical forms.
+  const canonical = (path) => {
+    try {
+      return realpathSync(path);
+    } catch {
+      return null;
+    }
+  };
   const allowed = (binding, snapshot) =>
     !managedProjectBlocked(snapshot, binding.projectId) &&
     snapshot.ownerPilotLedger?.projectId !== binding.projectId &&
@@ -191,7 +200,7 @@ export async function startManagedClaudeRouting(options) {
         p.appId === binding.appId &&
         p.ownerId === binding.ownerId &&
         (p.brand ?? "feishu") === "feishu" &&
-        p.workspacePath === binding.workspacePath,
+        canonical(p.workspacePath) === binding.workspacePath,
     );
   const checkBinding = (binding) => {
     if (closed || binding.retired || !allowed(binding, core.snapshot()))
@@ -243,8 +252,9 @@ export async function startManagedClaudeRouting(options) {
       target.bindingRevision !== 0 ||
       target.approvalId !== binding.approvalId ||
       target.actorId !== binding.ownerId ||
+      // The outbound row names its canonical source key; sourceMessageId is
+      // the ledger's own message identity, not the Feishu id.
       target.sourceKey !== event.messageId ||
-      row.sourceMessageId !== event.messageId ||
       row.blockedCode
     )
       throw denied();

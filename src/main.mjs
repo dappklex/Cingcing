@@ -586,7 +586,6 @@ async function composePlugin(host, options, atomic) {
     // an activation-time fact: enabling, changing or disabling it requires a
     // plugin worker reload; nothing is hot-swapped.
     const claudeLedger = join(directory, "managed-claude.sqlite");
-    let claudeRouting;
     if (!atomic) {
       const selection = options.claudeRouting ?? (await readClaudeRoutingSelection(directory));
       if (selection) {

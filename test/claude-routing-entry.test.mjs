@@ -1,0 +1,523 @@
+// Product-entry regression for the Claude private-chat route: the normal
+// Main -> Runtime p2p ingress, the managed ledger and outbox, the real
+// Claude Code 2.1.81 CLI against the isolated loopback model, and a Feishu
+// stand-in. Nothing here reaches the live gateway or Feishu.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+import { DatabaseSync } from "node:sqlite";
+import { Store, createProject } from "../src/core.mjs";
+import { FeishuConnection } from "../src/feishu.mjs";
+import { localModel } from "../scripts/claude-validation/model.mjs";
+
+const { activatePlugin } = await import(
+  process.env.CINGCING_CLAUDE_TEST_ENTRY
+    ? pathToFileURL(process.env.CINGCING_CLAUDE_TEST_ENTRY).href
+    : "../src/main.mjs"
+);
+
+// Only the qualified CLI build is accepted, and only against the loopback
+// model fixture: ANTHROPIC_BASE_URL is 127.0.0.1 and the key is a placeholder.
+const claudeExecutable = await (async () => {
+  for (const candidate of [
+    process.env.CLAUDE_CODE_EXECUTABLE,
+    "/opt/homebrew/bin/claude",
+    "/usr/local/bin/claude",
+  ].filter(Boolean)) {
+    try {
+      const binary = await realpath(candidate);
+      const { stdout } = await promisify(execFile)(binary, ["--version"], {
+        env: { PATH: process.env.PATH },
+        timeout: 20000,
+      });
+      if (stdout.trim().startsWith("2.1.81 ")) return binary;
+    } catch {}
+  }
+  return null;
+})();
+
+const contract =
+  "You answer the project owner's current Feishu message using only this conversation.";
+const profile = (executable, endpoint) => ({
+  id: "claude-loopback",
+  provider: "claude",
+  mode: "fixture",
+  executable,
+  model: "claude-sonnet-4-6",
+  contractVersion: "claude-dm-v1",
+  contract,
+  endpoint,
+});
+
+async function harness(t, { file = false } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), "cingcing-claude-entry-"));
+  const t0 = Date.now();
+  const model = await localModel((body) => {
+    const wire = JSON.stringify(body.messages);
+    if (wire.includes("Return the remembered word"))
+      return { type: "text", text: "recalled " + (/WORD-[0-9a-z]+/i.exec(wire)?.[0] ?? "none") };
+    return { type: "text", text: "stored " + (/WORD-[0-9a-z]+/i.exec(wire)?.[0] ?? "none") };
+  });
+  const workspace = join(dir, "private");
+  const other = join(dir, "other");
+  await Promise.all([mkdir(workspace), mkdir(other)]);
+  const store = new Store(join(dir, "state.json"));
+  await store.load();
+  const project = (id, name, workspacePath, appId, ownerId, terminal) =>
+    createProject({
+      id,
+      name,
+      workspacePath,
+      worktreeId: id + "-worktree",
+      terminalHandle: id + "-terminal",
+      appId,
+      ownerId,
+      allowedChatIds: [],
+      defaultTarget: "dm-agent",
+      targets: [
+        {
+          id: "dm-agent",
+          label: "私聊对象",
+          workspacePath,
+          worktreeId: id + "-dm-worktree",
+          terminalHandle: terminal,
+          harness: "codex",
+        },
+      ],
+      bootstrapStatus: "delivered",
+      introductionEstablished: true,
+    });
+  await store.transact((s) => {
+    s.projects.push(
+      project("p", "Project", workspace, "cli_fixture", "ou_owner", "dm-terminal"),
+      project("q", "Other", other, "cli_other", "ou_other", "other-terminal"),
+    );
+  });
+  const selection = {
+    projects: [{ projectId: "p", ownerId: "ou_owner", appId: "cli_fixture" }],
+    profile: profile(claudeExecutable, model.endpoint),
+  };
+  if (file)
+    await writeFile(join(dir, "claude-routing.json"), JSON.stringify(selection), {
+      mode: 0o600,
+    });
+  const outbound = [],
+    privateInputs = [],
+    handlers = new Map(),
+    observed = new Map(),
+    events = [];
+  const sdk = {
+    AppType: { SelfBuild: 0 },
+    Client: class {
+      constructor({ appId }) {
+        this.appId = appId;
+      }
+      request = async () => ({ code: 0, bot: { open_id: "ou_bot_" + this.appId } });
+      im = {
+        message: {
+          create: async (request) => {
+            outbound.push({ ...request, appId: this.appId });
+            return { code: 0, data: { message_id: "om_out" + outbound.length } };
+          },
+        },
+      };
+    },
+    EventDispatcher: class {
+      register(map) {
+        this.handlers = map;
+        return this;
+      }
+    },
+    WSClient: class {
+      constructor(options) {
+        this.options = options;
+      }
+      async start({ eventDispatcher }) {
+        handlers.set(this.options.appId, eventDispatcher.handlers);
+        this.options.onReady();
+      }
+      close() {}
+    },
+  };
+  const dispose = () => ({ dispose() {} });
+  const host = {
+    host: {
+      has: () => true,
+      call: async (name, input) =>
+        name === "secrets.get" && ["app:p", "app:q"].includes(input.key)
+          ? { value: "fixture-local-only" }
+          : {},
+    },
+    panels: { handle: dispose, post() {} },
+    commands: { register: dispose },
+    events: { on: dispose },
+  };
+  const options = {
+    stateDirectory: dir,
+    orca: {
+      send: async (p, text) => {
+        privateInputs.push({ terminal: p.terminalHandle, text });
+        return { status: "input_accepted" };
+      },
+    },
+    connectionFactory: (config) =>
+      new FeishuConnection({
+        ...config,
+        sdk,
+        onMessage: (event, context) =>
+          observed
+            .set(config.appId, config.onMessage(event, context))
+            .get(config.appId),
+      }),
+    ...(file
+      ? {}
+      : {
+          claudeRouting: {
+            ...selection,
+            observe: (record) => events.push({ ...record, at: Date.now() - t0 }),
+          },
+        }),
+  };
+  let instance = await activatePlugin(host, options);
+  await instance.recovery;
+  t.after(async () => {
+    try {
+      await instance?.close();
+    } finally {
+      await model.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+  const receive = async (
+    messageId,
+    text,
+    {
+      chat = "oc_dm",
+      type = "p2p",
+      app = "cli_fixture",
+      actor = "ou_owner",
+      eventId = "evt_" + messageId,
+    } = {},
+  ) => {
+    observed.delete(app);
+    assert.deepEqual(
+      handlers.get(app)["im.message.receive_v1"](
+        {
+          event_id: eventId,
+          app_id: app,
+          sender: { sender_type: "user", sender_id: { open_id: actor } },
+          message: {
+            message_id: messageId,
+            chat_id: chat,
+            chat_type: type,
+            message_type: "text",
+            content: JSON.stringify({ text }),
+          },
+        },
+        {},
+      ),
+      {},
+    );
+    await Promise.resolve();
+    return observed.get(app);
+  };
+  // Status changes must go through the activated plugin's own store: the
+  // harness Store above only seeds state.json before activation.
+  const setProjectStatus = (id, status) =>
+    instance.store.transact((s) => {
+      s.projects.find((p) => p.id === id).status = status;
+    });
+  // Close for good: the harness teardown must not close a second time.
+  const close = async () => {
+    await instance.close();
+    instance = { close: async () => {} };
+  };
+  const reopen = async () => {
+    await instance.close();
+    instance = await activatePlugin(host, options);
+    await instance.recovery;
+  };
+  return {
+    dir,
+    model,
+    store,
+    outbound,
+    privateInputs,
+    events,
+    receive,
+    setProjectStatus,
+    close,
+    reopen,
+    get instance() {
+      return instance;
+    },
+    outboundText: () => outbound.map(({ data }) => JSON.parse(data.content).text),
+    ledger: async () => {
+      const db = new DatabaseSync(join(dir, "managed-claude.sqlite"), { readOnly: true });
+      // SQLite rows have a null prototype; compare plain objects.
+      const rows = (sql) => db.prepare(sql).all().map((r) => ({ ...r }));
+      try {
+        return {
+          claims: rows(
+            "SELECT project, message_id AS messageId FROM claude_dm_sources ORDER BY claimed_at",
+          ),
+          sessions: rows(
+            "SELECT provider, provider_session AS providerSession, capability_version AS capability, state, channel_kind AS kind FROM owned_sessions",
+          ),
+          turns: rows(
+            "SELECT status, provider_turn AS providerTurn, input_seq AS seq, input_json AS input FROM managed_turns ORDER BY input_seq",
+          ),
+          receipts: rows(
+            `SELECT y.external_message_id AS externalId, y.state, c.agent, o.turn_id AS turn
+             FROM managed_deliveries y JOIN managed_outbox o ON y.outbox_id=o.id
+             JOIN conversations c ON c.id=o.conversation ORDER BY o.seq`,
+          ),
+          launches: rows("SELECT state FROM managed_launches ORDER BY id").map(
+            (r) => r.state,
+          ),
+          processes: rows(
+            "SELECT role, exit_receipt AS exitReceipt FROM managed_processes",
+          ),
+        };
+      } finally {
+        db.close();
+      }
+    },
+  };
+}
+
+test(
+  "the normal private-chat entry completes an owned Claude turn, a second turn on the same session, and exits without leaking old sources",
+  { timeout: 180000, skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed" },
+  async (t) => {
+    const h = await harness(t);
+    const first = await h.receive("om_dm1", "Remember WORD-abc123. Reply OK.");
+    assert.equal(first.status, "received");
+    assert.equal(first.delivery, "sent");
+    assert.deepEqual(
+      h.outbound.map(({ appId, params, data }) => [
+        appId,
+        params.receive_id_type,
+        data.receive_id,
+        JSON.parse(data.content).text,
+      ]),
+      [["cli_fixture", "chat_id", "oc_dm", "stored WORD-abc123"]],
+    );
+    // The sender is bound to the original message and the private chat.
+    const after = await h.ledger();
+    assert.deepEqual(after.claims, [{ project: "p", messageId: "om_dm1" }]);
+    assert.equal(after.sessions.length, 1);
+    assert.equal(after.sessions[0].provider, "claude");
+    assert.equal(after.sessions[0].capability, "claude-2.1.81-stream-json-v1");
+    assert.equal(after.sessions[0].kind, "private");
+    assert.deepEqual(
+      after.turns.map((r) => [r.status, r.seq]),
+      [["completed", 1]],
+    );
+    assert.deepEqual(
+      after.receipts.map((r) => [r.externalId, r.state, r.agent]),
+      [["om_out1", "sent", "claude"]],
+    );
+    // Only the new question is applied on the wire.
+    const frames = h.events.filter((e) => e.kind === "frame");
+    assert.equal(frames.length, 1);
+    const wire = (text) =>
+      Buffer.byteLength(
+        JSON.stringify({
+          type: "user",
+          uuid: "00000000-0000-4000-8000-000000000000",
+          session_id: "00000000-0000-4000-8000-000000000000",
+          parent_tool_use_id: null,
+          message: { role: "user", content: text },
+        }),
+      ) + 1;
+    assert.equal(frames[0].bytes, wire("Remember WORD-abc123. Reply OK."));
+    assert.equal(h.events.filter((e) => e.kind === "open").length, 1);
+    assert.equal(h.model.requests.length, 1);
+    // The CLI prepends its own billing header and agent preamble; the contract
+    // is the final system block.
+    const system = h.model.requests[0].system;
+    assert.equal(system.at(-1).text, contract);
+    assert.equal(system.length, 3);
+    assert.equal(h.privateInputs.length, 0);
+
+    // Second turn: same owned session, only the new question applied.
+    const second = await h.receive("om_dm2", "Return the remembered word.");
+    assert.equal(second.delivery, "sent");
+    assert.deepEqual(h.outboundText(), ["stored WORD-abc123", "recalled WORD-abc123"]);
+    const next = await h.ledger();
+    assert.equal(next.sessions.length, 1);
+    assert.equal(next.sessions[0].providerSession, after.sessions[0].providerSession);
+    assert.deepEqual(
+      next.turns.map((r) => [r.status, r.seq]),
+      [["completed", 1], ["completed", 2]],
+    );
+    assert.notEqual(next.turns[0].providerTurn, next.turns[1].providerTurn);
+    assert.deepEqual(
+      next.receipts.map((r) => [r.externalId, r.state]),
+      [["om_out1", "sent"], ["om_out2", "sent"]],
+    );
+    // The launch stays open between turns; it is only stopped at close.
+    assert.deepEqual(next.launches, ["active"]);
+    const frames2 = h.events.filter((e) => e.kind === "frame");
+    assert.equal(frames2.length, 2);
+    assert.equal(frames2[1].bytes, wire("Return the remembered word."));
+    assert.equal(h.events.filter((e) => e.kind === "open").length, 1);
+    assert.equal(h.model.requests.length, 2);
+    assert.equal(h.model.requests[1].messages.length, 3);
+    // The CLI marks the trailing user block with cache_control; the text is
+    // exactly the new question.
+    const last = h.model.requests[1].messages.at(-1).content;
+    assert.equal(
+      Array.isArray(last) ? last.map((b) => b.text).join("") : last,
+      "Return the remembered word.",
+    );
+
+    // A redelivered source is a duplicate and never reaches the ordinary path.
+    assert.equal(
+      (await h.receive("om_dm1", "Remember WORD-abc123. Reply OK.", { eventId: "evt_again" }))
+        .status,
+      "duplicate",
+    );
+    assert.equal(h.outbound.length, 2);
+    assert.equal(h.privateInputs.length, 0);
+
+    // A project outside the selection keeps the ordinary path untouched.
+    await h.receive("om_other", "ordinary private request", {
+      app: "cli_other",
+      actor: "ou_other",
+      chat: "oc_other",
+    });
+    // The ordinary path receives the full owner prompt; the new source text is
+    // embedded verbatim, and nothing is sent back through the managed outbox.
+    assert.deepEqual(
+      h.privateInputs.map((i) => i.terminal),
+      ["other-terminal"],
+    );
+    assert.match(h.privateInputs[0].text, /"text":"ordinary private request"/);
+
+    // Exit: the audience is removed while the route is active. New managed
+    // inbound stops, in-flight work drains or seals, old sources keep their
+    // attribution and only later new sources may take the ordinary path.
+    await h.setProjectStatus("p", "paused");
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(h.instance.store.snapshot().projects.find((p) => p.id === "p").status, "paused");
+    assert.equal(
+      (await h.receive("om_dm1", "Remember WORD-abc123. Reply OK.", { eventId: "evt_redelivered" }))
+        .status,
+      "ignored",
+    );
+    assert.equal(h.outbound.length, 2);
+    assert.equal(h.privateInputs.length, 1);
+    assert.equal(
+      (await h.receive("om_dm3", "new source while the project is paused")).status,
+      "ignored",
+    );
+    assert.equal(h.privateInputs.length, 1);
+
+    await h.setProjectStatus("p", "active");
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(
+      (await h.receive("om_dm2", "Return the remembered word.", { eventId: "evt_old" })).status,
+      "ignored",
+    );
+    const later = await h.receive("om_dm4", "later new source takes the ordinary path");
+    assert.equal(later.status, "received");
+    assert.equal(h.privateInputs.length, 2);
+    assert.equal(h.privateInputs[1].terminal, "dm-terminal");
+    assert.match(h.privateInputs[1].text, /"text":"later new source takes the ordinary path"/);
+    assert.equal(h.outbound.length, 2);
+    await h.close();
+    const exited = await h.ledger();
+    assert.deepEqual(
+      exited.claims.map((r) => r.messageId),
+      ["om_dm1", "om_dm2"],
+    );
+    assert.deepEqual(exited.launches, ["stopped"]);
+    assert.deepEqual(
+      exited.processes.map((r) => [r.role, typeof r.exitReceipt]),
+      [["app-server", "string"]],
+    );
+    assert.equal(
+      h.events.find((e) => e.kind === "turn" && e.status === "completed").code,
+      undefined,
+    );
+    // Observe records never carry prompt or reply bodies.
+    assert.equal(/WORD-abc123|Remember|Reply OK/.test(JSON.stringify(h.events)), false);
+    await readFile(join(h.dir, "state.json"));
+    assert.equal((await stat(join(h.dir, "state.json"))).mode & 0o777, 0o600);
+  },
+);
+
+test(
+  "an in-flight turn is sealed without a reply when the audience is removed",
+  { timeout: 180000, skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed" },
+  async (t) => {
+    const h = await harness(t);
+    const pending = h.receive("om_dm5", "Remember WORD-inflight. Reply OK.");
+    // The audience is removed only once the frame is on the wire, i.e. the
+    // turn is genuinely in flight at the provider.
+    const deadline = Date.now() + 30000;
+    while (!h.events.some((e) => e.kind === "frame")) {
+      assert.ok(Date.now() < deadline, "frame was never written");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await h.setProjectStatus("p", "paused");
+    const result = await pending;
+    assert.ok(["ignored", "received"].includes(result.status), JSON.stringify(result));
+    if (result.status === "received") {
+      assert.equal(result.delivery, "none");
+      assert.notEqual(result.state, "completed");
+    }
+    assert.equal(h.outbound.length, 0);
+    assert.equal(h.privateInputs.length, 0);
+    assert.equal(
+      (await h.receive("om_dm5", "Remember WORD-inflight. Reply OK.", { eventId: "evt_redelivered" }))
+        .status,
+      "ignored",
+    );
+    assert.equal(h.outbound.length, 0);
+    await h.close();
+    const sealed = await h.ledger();
+    assert.deepEqual(sealed.claims.map((r) => r.messageId), ["om_dm5"]);
+    assert.ok(sealed.turns.every((r) => r.status !== "completed"), JSON.stringify(sealed.turns));
+    assert.equal(sealed.receipts.length, 0);
+    assert.deepEqual(sealed.launches, ["stopped"]);
+  },
+);
+
+test(
+  "the state-directory selection file composes the route and residual claims survive a restart without it",
+  { timeout: 180000, skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed" },
+  async (t) => {
+    const h = await harness(t, { file: true });
+    const first = await h.receive("om_dm6", "Remember WORD-file. Reply OK.");
+    assert.equal(first.delivery, "sent");
+    assert.deepEqual(h.outboundText(), ["stored WORD-file"]);
+    assert.equal((await stat(join(h.dir, "claude-routing.json"))).mode & 0o777, 0o600);
+
+    // Removing the selection is an activation-time change: after the reload
+    // only residual claims remain, old sources stay denied and new sources
+    // take the ordinary path.
+    await rm(join(h.dir, "claude-routing.json"));
+    await h.reopen();
+    assert.equal(
+      (await h.receive("om_dm6", "Remember WORD-file. Reply OK.", { eventId: "evt_redelivered" }))
+        .status,
+      "ignored",
+    );
+    await h.receive("om_dm7", "ordinary after exit");
+    assert.equal(h.privateInputs.length, 1);
+    assert.equal(h.privateInputs[0].terminal, "dm-terminal");
+    assert.match(h.privateInputs[0].text, /"text":"ordinary after exit"/);
+    assert.equal(h.outbound.length, 1);
+    const ledger = await h.ledger();
+    assert.deepEqual(ledger.claims.map((r) => r.messageId), ["om_dm6"]);
+    assert.deepEqual(ledger.launches, ["stopped"]);
+  },
+);
