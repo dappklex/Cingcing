@@ -465,11 +465,11 @@ export class ManagedOutboundStore {
         return { duplicate: true };
       }
       if (!["sending", "uncertain"].includes(r.state)) fail("attempt_conflict");
-      const target=targetOf(r);
+      const target = classify ? targetOf(r) : null;
       const known = this.#db.prepare(
         "SELECT 1 FROM managed_deliveries WHERE receipt_id=? OR (endpoint_id=? AND external_message_id=?)"
       ).get(a.receiptId,r.endpoint_id,a.externalMessageId);
-      const independent = classify && target.approvalId===independentApproval;
+      const independent = target?.approvalId === independentApproval;
       // Endpoint handles may differ across projects sharing a Feishu app.
       // Include the immutable incoming source IDs as well as outgoing receipts.
       const assigned = independent && this.#db.prepare(`

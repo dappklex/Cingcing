@@ -1289,6 +1289,7 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
   const independent = scenario.startsWith("prelogin-successor-renew-independent");
   const lateEnd = scenario.endsWith("independent-late");
   const cardCollision = scenario.endsWith("independent-card-collision");
+  const dbCollision = scenario.endsWith("independent-db-collision");
   const afterOpen = independent || repeatOpen || scenario === "prelogin-successor-renew-after-open";
   const loseRenewedLogin = scenario === "prelogin-successor-renew-lost-login";
   const fixtureReceipt = i => ({code: 0, data: {message_id: "fixture-receipt-" + (i + 1)}});
@@ -1849,7 +1850,7 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
           assert.equal((await status()).prefix,undefined);
           await ingress("early-second",plan.command+"\nearly");
           assert.equal(dispatch().length,5);
-          if (cardCollision) {
+          if (cardCollision || dbCollision) {
             // This copy exercises Context's final transaction even when a
             // conflicting prior source has no corresponding receipt in Main.
             const copy=path+".receipt-collision";
@@ -1865,7 +1866,27 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
               assert.equal(out.readStatus({outboxId:attempt.outbox_id}).state,"uncertain");
             } finally { copiedStore.close(); await fsPromises.unlink(copy); }
 
-            firstSend.resolve({code:0,data:{message_id:original.messageId}});
+            let externalId=original.messageId;
+            if (dbCollision) {
+              // A different local project with the same app received this ID.
+              // Seed only Context so Main must rely on its original fork's CAS.
+              const db=new ConversationStore(path);
+              try {
+                const scope={projectId:"peer-project",channelId:"other-chat",agentId:"owner"};
+                db.registerAgent({projectId:scope.projectId,agentId:"owner"});
+                db.registerChannel({...scope,mainAgentId:"owner",kind:"private"});
+                const ctl=db.managedExecutorState({runtimeOwner:"peer-fixture"});
+                const approvalId="peer-approval";
+                const peer=ctl.enroll({scope,approvalId,authorizationVersion:1,
+                  providerProfileId:"peer",workspacePath:f.workspace});
+                externalId="peer-already-received";
+                ctl.admit({enrollmentId:peer.enrollmentId,authorizationVersion:1,sourceKey:externalId,actorId:"peer-owner",
+                  body:"unrelated",references:[],target:{ownerId:"peer-owner",endpointId:"peer-endpoint"},
+                  sendTarget:{approvalId,approvalRevision:1,appId:project.appId,brand:"feishu",externalChatId:scope.channelId,
+                    chatType:"p2p",targetId:"owner",bindingRevision:0}});
+              } finally { db.close(); }
+            }
+            firstSend.resolve({code:0,data:{message_id:externalId}});
             await eventually(()=>f.sql.prepare("SELECT state FROM managed_deliveries ORDER BY rowid DESC LIMIT 1").get()?.state,v=>v==="uncertain","card cannot become a reply receipt");
             const disposition=f.sql.prepare("SELECT attempt_id,blocked_code,receipt_id,external_message_id FROM managed_deliveries").get();
             assert.ok(disposition.attempt_id);
@@ -1880,7 +1901,7 @@ async function checkIndependentOwnerThread(t, scenario, { nativeLoginBoundary = 
             const core=restarted.store.snapshot();
             assert.deepEqual(core.decisions.find(d=>d.id===card.id),original);
             assert.deepEqual(f.sql.prepare("SELECT * FROM managed_turns WHERE id=?").get(oldTurn.id),oldTurn);
-            assert.equal(dispatch().length,5);
+            assert.equal(dispatch().length,dbCollision ? 6 : 5);
             assert.equal((await trace()).filter(m=>m==="turn/start").length,2);
             assert.equal(f.sdkCalls.length,heldSendIndex+1);
             assert.equal(f.sql.prepare("SELECT count(*) n FROM managed_deliveries WHERE state='sent'").get().n,0);
@@ -3601,3 +3622,4 @@ test("packaged owner receives both live local native WS turn transcripts", {
 test("independent R9 decision requires the original resolved card and two fresh owner DMs",t=>checkIndependentOwnerThread(t,"prelogin-successor-renew-independent"));
 test("independent R9 late receipt after end cannot unlock another round",t=>checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-late"));
 test("independent R9 refuses its original card as a Feishu reply receipt",t=>checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-card-collision"));
+test("independent R9 refuses an ID already assigned in the same app by another Context project",t=>checkIndependentOwnerThread(t,"prelogin-successor-renew-independent-db-collision"));
