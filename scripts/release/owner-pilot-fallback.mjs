@@ -86,7 +86,9 @@ export default async function activate(host) {
   auditBalances(site.hostProfile);
   if (receipt.schema === 6) {
     stop = stopV6;
-    await legacy(host);
+    // The fallback never composes a Claude route from a residual selection
+    // file; the ledger alone keeps the sources claimed earlier denied.
+    await legacy(host, { claudeSelectionFile: false });
   } else {
     const v5 = await import(new URL("./v5/main.mjs", import.meta.url).href);
     stop = v5.deactivate;

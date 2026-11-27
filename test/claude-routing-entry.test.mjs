@@ -241,9 +241,9 @@ async function harness(t, { file = false, reply, turnTimeoutMs } = {}) {
     await instance.close();
     instance = { close: async () => {} };
   };
-  const reopen = async () => {
+  const reopen = async (overrides = {}) => {
     await instance.close();
-    instance = await activatePlugin(host, options);
+    instance = await activatePlugin(host, { ...options, ...overrides });
     await instance.recovery;
   };
   return {
@@ -528,6 +528,33 @@ test(
     assert.equal(h.outbound.length, 1);
     const ledger = await h.ledger();
     assert.deepEqual(ledger.claims.map((r) => r.messageId), ["om_dm6"]);
+    assert.deepEqual(ledger.launches, ["stopped"]);
+  },
+);
+
+test(
+  "the rollback entry's explicit switch disables a selection file that is still there: nothing is composed from it, old claims stay denied and new sources take the ordinary path",
+  { timeout: 180000, skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed" },
+  async (t) => {
+    const h = await harness(t, { file: true });
+    assert.equal((await h.receive("om_dm8", "Remember WORD-disabled. Reply OK.")).status, "received");
+    assert.deepEqual(h.outboundText(), ["stored WORD-disabled"]);
+    // The selection file stays exactly where the product left it; only the
+    // audited switch keeps this entry from composing a route from it.
+    await h.reopen({ claudeSelectionFile: false });
+    assert.ok((await stat(join(h.dir, "claude-routing.json"))).isFile());
+    assert.equal(
+      (await h.receive("om_dm8", "Remember WORD-disabled. Reply OK.", { eventId: "evt_redelivered" }))
+        .status,
+      "ignored",
+    );
+    await h.receive("om_dm9", "ordinary under rollback");
+    assert.equal(h.privateInputs.length, 1);
+    assert.equal(h.privateInputs[0].terminal, "dm-terminal");
+    assert.match(h.privateInputs[0].text, /"text":"ordinary under rollback"/);
+    assert.equal(h.outbound.length, 1);
+    const ledger = await h.ledger();
+    assert.deepEqual(ledger.claims.map((r) => r.messageId), ["om_dm8"]);
     assert.deepEqual(ledger.launches, ["stopped"]);
   },
 );

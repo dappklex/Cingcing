@@ -689,7 +689,14 @@ async function composePlugin(host, options, atomic) {
       });
     };
     if (!atomic) {
-      const selection = options.claudeRouting ?? (await readClaudeRoutingSelection(directory));
+      // An audited caller may disable the selection file explicitly (the
+      // rollback entry does): a residual claude-routing.json then never
+      // re-composes a route, and old claims stay denied by the ledger below.
+      const selection =
+        options.claudeRouting ??
+        (options.claudeSelectionFile === false
+          ? null
+          : await readClaudeRoutingSelection(directory));
       if (selection) {
         // Keep SQLite and the provider adapter out of the default plugin bundle.
         const claudeModule = new URL("./managed-claude-routing.mjs", import.meta.url);
