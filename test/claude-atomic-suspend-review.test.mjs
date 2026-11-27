@@ -14,14 +14,14 @@
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, realpath } from "node:fs/promises";
-import { existsSync, mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { createProject } from "../src/core.mjs";
 import { createAtomicPlugin } from "../src/main.mjs";
 import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../src/codex-restricted-app-server-profile.mjs";
-import { startManagedClaudeRouting } from "../src/managed-claude-routing.mjs";
+import { startManagedClaudeRouting, claudeHandoffRecord } from "../src/managed-claude-routing.mjs";
 import {
   ownerPilotApprovalId,
   ownerRenewalApprovalId,
@@ -351,7 +351,7 @@ test(
 );
 
 test(
-  "REVIEW-FACT A3: a profile whose executable cannot be opened composes without a diagnostic; the owner's first text is claimed and lost (dispatch invalid_options, no turn, no reply, no terminal input), the launch is orphaned with close_unconfirmed, the reservation stays and close() rejects with owner_cleanup_unconfirmed",
+  "REVIEW-FACT A3 (326ffb9): a profile whose executable cannot be opened is refused at composition (diagnostic: Claude executable unavailable; no ledger, no claim, close() settles), but the entry then suspends the named project: the owner's text is swallowed with no terminal input and no reply",
   { timeout: 180000 },
   async (t) => {
     const h = await harness(t);
@@ -360,37 +360,24 @@ test(
       q: [privateEventFor("om_a3_q", "unrelated private request", { chat: "oc_other", actor: other.ownerId })],
     });
     if (a.unsupported) return t.skip("createAtomicPlugin admits no Claude proposal on this commit");
-    let closeError;
     try {
       await a.emit("p", 1);
       await a.emit("q", 1);
-      const ledger = await eventually(() => {
-        const l = h.ledger();
-        return l?.dispatches.length ? l : null;
-      }, "the failed dispatch");
-      assert.deepEqual(
-        h.legacy.map((l) => l.terminal),
-        ["tq"],
-      );
-      assert.equal(a.claudeDiagnostic(), null);
-      assert.deepEqual(ledger.claims.map((r) => r.messageId), ["om_a3_p"]);
-      assert.deepEqual(ledger.dispatches, ["invalid_options"]);
-      assert.deepEqual(ledger.turns, []);
-      assert.deepEqual(ledger.launches, [{ state: "orphaned", code: "close_unconfirmed" }]);
-      // No process was ever tracked, so the registry can confirm no exit.
-      assert.deepEqual(ledger.processes, []);
-      assert.equal(ledger.reservations.length, 1);
+      assert.deepEqual(h.legacy.map((l) => l.terminal), ["tq"]);
+      assert.match(a.claudeDiagnostic() ?? "", /Claude executable unavailable/);
+      assert.equal(h.ledgerExists(), false);
       assert.equal(a.instance.store.snapshot().worker.status, "ready");
     } finally {
-      closeError = await a.plugin.close().catch((error) => error);
-      a.forget();
+      await a.plugin.close();
     }
-    assert.equal(closeError?.code, "owner_cleanup_unconfirmed");
   },
 );
 
-// The owner-pilot project is refused per turn rather than at composition.
-// Pinned at the routing unit: the fixture composes no owner pilot.
+// The owner-pilot project: since 326ffb9 the route refuses it at composition
+// unless the proposal carries a handoff record, and re-derives eligibility
+// from every snapshot. Pinned at the routing unit with a stand-in Core; the
+// executable only has to exist (no turn runs here).
+const unitProfile = { ...profile, executable: realpathSync(process.execPath) };
 const pilotAnchor = {
   approvalId: "owner_pilot",
   projectId: target.projectId,
@@ -457,7 +444,7 @@ const pilotSnapshots = {
     },
   },
 };
-async function composePilot(extra = {}, { anchor = pilotAnchor } = {}) {
+async function composePilot(extra = {}, { anchor = pilotAnchor, handoff } = {}) {
   const workspacePath = mkdtempSync(join(tmpdir(), "claude-pilot-unit-"));
   cleanups.push(() => import("node:fs/promises").then((fs) => fs.rm(workspacePath, { recursive: true, force: true })));
   const snapshot = {
@@ -467,74 +454,82 @@ async function composePilot(extra = {}, { anchor = pilotAnchor } = {}) {
     ...extra,
   };
   const core = { snapshot: () => snapshot, subscribeCommitted: () => () => {} };
+  const file = join(workspacePath, "managed-claude.sqlite");
   const route = await startManagedClaudeRouting({
-    file: join(workspacePath, "managed-claude.sqlite"),
+    file,
     core,
-    projects: [target],
-    profile,
+    projects: [handoff ? { ...target, handoff } : target],
+    profile: unitProfile,
   });
-  return { route, snapshot };
+  return { route, snapshot, file };
 }
 test(
-  "REVIEW-FACT A4: a proposal that names the owner-pilot project composes as unauthorized: the route claims that project's private sources and answers ignored, and status() (unauthorized) is never read",
+  "REVIEW-FACT A4 (326ffb9): a proposal that names the owner-pilot project without a handoff record is refused at composition and no ledger opens; the same proposal without the anchor composes active",
   { timeout: 60000 },
   async () => {
-    const { route: pilot } = await composePilot();
+    let refused;
+    await assert.rejects(composePilot(), (error) => {
+      refused = error;
+      return true;
+    });
+    assert.match(refused?.message ?? "", /explicit Claude handoff record/);
+    // No ledger was opened for the refused composition (the workspace dir
+    // holds only the ledger path that was never created).
+    const control = await composePilot({}, { anchor: null });
     try {
-      // Composed, not refused: the ingress claims every private source of the
-      // pilot project and the route answers ignored for each of them.
-      assert.equal(pilot.status(target.projectId).status, "unauthorized");
-      assert.equal(pilot.claims(target.projectId, "oc_dm", "om_a4"), true);
-      assert.deepEqual(await pilot.receive(target.projectId, {}, { appId: target.appId }), { status: "ignored" });
+      assert.equal(control.route.status(target.projectId).status, "active");
+      assert.equal(control.route.claims(target.projectId, "oc_dm", "om_a4c"), true);
+      assert.equal(existsSync(control.file), true);
     } finally {
-      await pilot.close();
-    }
-    const { route: control } = await composePilot({}, { anchor: null });
-    try {
-      assert.equal(control.status(target.projectId).status, "active");
-      assert.equal(control.claims(target.projectId, "oc_dm", "om_a4c"), true);
-    } finally {
-      await control.close();
+      await control.route.close();
     }
   },
 );
 
 test(
-  "REVIEW-FACT H1b: with the last Core pilot activation still enabled (SQLite revoked) the pilot project stays unauthorized although the host's successor predicate (retiredR8Route) is truthy",
+  "REVIEW-FACT H1b (326ffb9): with the last Core pilot activation still enabled (SQLite revoked) no record can be derived, a record sealed against the closed shape is refused, although the host's successor predicate (retiredR8Route) is truthy",
   { timeout: 60000 },
   async () => {
-    const { route, snapshot } = await composePilot(pilotSnapshots["last Core activation still enabled"]);
-    try {
-      // main.mjs:871-873 would offer a successor pilot turn here; that is not
-      // a settlement and must never read as one for the Claude route.
-      assert.ok(retiredR8Route(snapshot, r8OperationId));
-      assert.equal(route.status(target.projectId).status, "unauthorized");
-      assert.deepEqual(await route.receive(target.projectId, {}, { appId: target.appId }), { status: "ignored" });
-    } finally {
-      await route.close();
-    }
+    const r8 = pilotSnapshots["last Core activation still enabled"];
+    // main.mjs:871-873 would offer a successor pilot turn here; that is not
+    // a settlement and must never read as one for the Claude route.
+    assert.ok(retiredR8Route(r8, r8OperationId));
+    assert.throws(() => claudeHandoffRecord(r8, target.projectId), /not formally closed/);
+    // A record sealed against the closed shape does not fit this shape.
+    const closedSnapshot = {
+      ownerPilotLedger: pilotAnchor,
+      ...pilotSnapshots["all pilot activations closed, no handover record"],
+    };
+    const sealed = claudeHandoffRecord(closedSnapshot, target.projectId);
+    let refused;
+    const outcome = await composePilot(r8, { handoff: sealed }).catch((error) => {
+      refused = error;
+      return null;
+    });
+    assert.equal(outcome, null);
+    assert.match(refused?.message ?? "", /not formally closed as recorded/);
   },
 );
 
 test(
-  "REVIEW H1 desired: an unauthorized pilot binding never claims: last Core activation enabled, only partly closed, or fully closed without a handover record all leave the owner's private sources to the ordinary path",
-  { timeout: 60000, todo: "9516905: a never-authorized binding is composed with retired=false/drained=false, so claims() is true for the pilot project (A4)" },
+  "REVIEW-FACT H1 (326ffb9): only partly closed, or fully closed without a record → refused at composition, no ledger, nothing claimed",
+  { timeout: 60000 },
   async () => {
-    for (const [label, extra] of Object.entries(pilotSnapshots)) {
-      const { route } = await composePilot(extra);
-      try {
-        assert.equal(route.status(target.projectId).status, "unauthorized", label);
-        assert.equal(route.claims(target.projectId, "oc_dm", "om_h1_" + label), false, label);
-      } finally {
-        await route.close();
-      }
+    for (const label of ["only part of the pilot activations closed", "all pilot activations closed, no handover record"]) {
+      let refused;
+      const outcome = await composePilot(pilotSnapshots[label]).catch((error) => {
+        refused = error;
+        return null;
+      });
+      assert.equal(outcome, null, label);
+      assert.match(refused?.message ?? "", /explicit Claude handoff record/, label);
     }
   },
 );
 
 test(
   "REVIEW A1 desired: a refused proposal never silences a project: its genuinely new sources take the ordinary path, or the owner is told and the host can read the suspension",
-  { timeout: 180000, todo: "8bbf2c6: a refused proposal with verifiable targets suspends them silently (no terminal input, no reply); the refusal is a stderr line and status() is never read" },
+  { timeout: 180000, todo: "326ffb9: a refused proposal with verifiable targets still suspends them silently (no terminal input, no reply); the refusal is a stderr line and status() is never read" },
   async (t) => {
     const h = await harness(t);
     for (const [index, [label, proposal]] of named.entries()) {
@@ -564,7 +559,7 @@ test(
 
 test(
   "REVIEW A3 desired: an unopenable profile is refused before any claim (at composition or staging), so the owner's first text takes the ordinary path and close() settles",
-  { timeout: 180000, todo: "8bbf2c6: the profile's executable is only resolved at the first turn's open; the failed launch never tracks a process, stays orphaned and makes close() reject" },
+  { timeout: 180000, todo: "326ffb9: the unopenable profile is refused at composition, but createAtomicPlugin then suspends the named projects and the owner's first text is swallowed instead of taking the ordinary path" },
   async (t) => {
     const h = await harness(t);
     const a = await h.activate({ projects: [target], profile }, {
@@ -589,7 +584,7 @@ test(
 
 test(
   "REVIEW A4 desired: without an explicit handover record the owner-pilot project is refused at composition (or composed without claiming), so its private sources are never claimed by the Claude route",
-  { timeout: 60000, todo: "9516905: bindings() does not consult ownerPilotLedger; the route composes unauthorized and claims the pilot project's private sources" },
+  { timeout: 60000 },
   async () => {
     let composed;
     try {
