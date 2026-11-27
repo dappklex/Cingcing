@@ -208,7 +208,7 @@ cp.execFileSync = (exe, args, ...rest) => {
             app: { pid: +environment.MOCK_PID },
             runtime: {
               runtimeId: environment.MOCK_RUNTIME,
-              appVersion: "1.4.267",
+              appVersion: environment.MOCK_VERSION,
             },
           }
         : args[1] === "list"
@@ -248,6 +248,7 @@ syncBuiltinESMExports();
             MOCK_REPO=str(repo),
             MOCK_PID=str(host),
             MOCK_PACKAGE=str(current_package),
+            MOCK_VERSION="1.4.278" if release == "r8" else "1.4.267",
             MOCK_RUNTIME=old["runtimeId"],
             MOCK_PHASE=phase,
         )
@@ -303,24 +304,33 @@ syncBuiltinESMExports();
             sha((previous_stage / "artifacts.json").read_bytes())
             == "5c590773feb9510d62a968c6e6602209771f0c4b2e806c6f0cc143d20074ed65"
         )
-        subprocess.run(["node","--input-type=module","-e",
-          """import {readFileSync} from 'node:fs';
+        subprocess.run(
+            [
+                "node",
+                "--input-type=module",
+                "-e",
+                """import {readFileSync} from 'node:fs';
              import {join} from 'node:path';
              import assert from 'node:assert/strict';
              import {readRecoveredR8, checkRecoveredBaseline} from './scripts/release/recovered-r8.mjs';
              import {assertAtomicPilotStopped} from './scripts/release/owner-pilot-predecessor.mjs';
              const [parent,copy]=process.argv.slice(1);
-             const {baseline,restart,operationId}=readRecoveredR8(parent);
+             const proof=readRecoveredR8(parent), {baseline,restart,operationId}=proof;
              const site={...restart,stage:join(parent,'review-only'),oldRoot:baseline.root,oldWorker:baseline.writerPid,
-               oldContext:baseline.contextPid,recoveredR8:{operationId},atomicPredecessor:undefined};
+               oldContext:baseline.contextPid,recoveredR8:{operationId,port:baseline.port},atomicPredecessor:undefined};
              const core=JSON.parse(readFileSync(join(copy,'state.json')));
              const receipt=JSON.parse(readFileSync(join(parent,'r8-restart-278','send-receipt.json')));
              if (!core.messages.some(m=>m.id===receipt.id)) core.messages.push(receipt);
-             checkRecoveredBaseline(site,core);
+             checkRecoveredBaseline(site,core,proof);
              assertAtomicPilotStopped({...site,stateDir:copy},core);
              assert.throws(()=>assertAtomicPilotStopped({...site,stateDir:copy,recoveredR8:{operationId:'wrong'}},core));
              console.log('Recovered baseline, stale R8 route and original exit receipts verified from archive');""",
-             real.parent,data],check=True,timeout=12)
+                real.parent,
+                data,
+            ],
+            check=True,
+            timeout=12,
+        )
         run("verify-packages", previous_stage)
         next_stage.mkdir()
         candidate, rollback = next_stage / "candidate", next_stage / "rollback"
@@ -338,7 +348,10 @@ syncBuiltinESMExports();
             "fallback": str(rollback),
             "candidateId": ident(candidate),
             "atomicPredecessor": None,
-            "recoveredR8": {"operationId": state["ownerPilotRenewal"]["operationId"], "port":60386},
+            "recoveredR8": {
+                "operationId": state["ownerPilotRenewal"]["operationId"],
+                "port": 60386,
+            },
             "retiredCandidate": str(next_stage / "retired-pilot-root"),
             "activeProjects": [p["id"] for p in active],
             "connectedAtPrepare": [
@@ -390,9 +403,67 @@ syncBuiltinESMExports();
             "Both review entries verified and refused a non-Orca loader; no cutover receipt created"
         )
         sys.exit(0)
-    run("prepare-after-" + release, next_stage)
+    if release == "r8":
+        recovery = real.parent / "r8-restart-278"
+        current_package = archives / "r8-restart-278" / "ordinary"
+        shutil.copytree(
+            recovery / "ordinary",
+            current_package,
+            ignore=shutil.ignore_patterns(".orca"),
+        )
+        state["messages"].append(load(recovery / "send-receipt.json"))
+        for project in active:
+            project["connectionStatus"] = "connected"
+        state["worker"]["lifecycle"] = "running"
+        state["worker"]["startup"] = "complete"
+        write_state()
+        # The package and receipt inventory reader is exercised without mocks
+        # by --review-pair. Here only remap its path/PID/inode observations
+        # to the private host. The writer, receipt, ledger and package checks
+        # run in the publisher itself.
+        proof = {
+            "baseline": {
+                **load(recovery / "verified-baseline.json"),
+                "root": str(current_package),
+                "sqliteId": sqlid,
+                "writerPid": worker_pid,
+                "contextPid": context_pid,
+                "hostPid": host,
+                "runtimeId": old["runtimeId"],
+                "writerLockInode": (data / "worker.lock").stat().st_ino,
+                "ownerSqliteInode": (data / "conversations.sqlite.owner.sqlite")
+                .stat()
+                .st_ino,
+            },
+            "restart": {**old, "loaderHash":load(recovery / "restart-site.json")["loaderHash"]},
+            "prior": {"pid": 999995, "contextPid": 999996},
+            "operationId": state["ownerPilotRenewal"]["operationId"],
+        }
+        proof_file = root / "fixture-proof.json"
+        save(proof_file, proof)
+        adapter = root / "receipt-reader.mjs"
+        actual = (
+            Path.cwd() / "scripts/release/recovered-r8.mjs"
+        ).as_uri() + "?original"
+        adapter.write_text(
+            f"""export * from {json.dumps(actual)};
+            import {{readFileSync}} from 'node:fs';
+            export function readRecoveredR8() {{return JSON.parse(readFileSync({json.dumps(str(proof_file))}));}}"""
+        )
+        with mock.open("a") as shim:
+            shim.write(
+                f"""
+import {{registerHooks}} from 'node:module';
+               registerHooks({{resolve(specifier,context,next) {{
+                 if(specifier === './release/recovered-r8.mjs') return {{url:{json.dumps(adapter.as_uri())},shortCircuit:true}};
+                 return next(specifier,context);
+               }}}});"""
+            )
+        run("prepare-after-r8-recovery", next_stage)
+    else:
+        run("prepare-after-r7", next_stage)
     site = load_site(next_stage)
-    assert len(site["connectedAtPrepare"]) == 3
+    assert len(site["connectedAtPrepare"]) == (9 if release == "r8" else 3)
     run("verify-packages", next_stage)
     # Set up the pre-closure predecessor lifecycle in the copy even if the owner has since ended it.
     route = state["managedRuntimeRoutes"]["activations"][2 if release == "r8" else 1]
@@ -406,7 +477,8 @@ syncBuiltinESMExports();
     write_state()
     run("verify", next_stage, why="unconfirmed")
     # Model the old Main's acknowledged end only inside this disposable copy.
-    route.update(state="blocked", code="closed")
+    if release == "r7":
+        route.update(state="blocked", code="closed")
     c = sqlite3.connect(sql)
     c.execute(
         "INSERT INTO managed_enrollment_lifecycle VALUES(?,'revoked','revoked')",
@@ -434,11 +506,17 @@ syncBuiltinESMExports();
         (stage / "candidate").mkdir()
         shutil.copy(stage / "retired-pilot-root/cli.mjs", stage / "candidate/cli.mjs")
 
-    retire(previous_stage)
-    (data / "worker.lock").write_text(str(worker_pid))
-    run("seal-rollback", previous_stage, why="Legacy writer lock still present")
-    (data / "worker.lock").unlink()
-    run("seal-rollback", previous_stage)
+    if release == "r8":
+        archive = Path(site["retiredRoot"])
+        current_package.rename(archive)
+        current_package.mkdir()
+        shutil.copy(archive / "cli.mjs", current_package / "cli.mjs")
+    else:
+        retire(previous_stage)
+        (data / "worker.lock").write_text(str(worker_pid))
+        run("seal-rollback", previous_stage, why="Legacy writer lock still present")
+        (data / "worker.lock").unlink()
+        run("seal-rollback", previous_stage)
     run(
         "seal",
         next_stage,
@@ -473,6 +551,6 @@ syncBuiltinESMExports();
     assert recovered["sameFile"] and recovered["sourceIdsPreserved"]
     assert ident(sql) == sqlid and not (data / "worker.lock").exists()
     print(
-        "4/9 recovered and ledger identity retained; temporary data removed on exit",
+        "Protected connections recovered and ledger identity retained; temporary data removed on exit",
         flush=True,
     )

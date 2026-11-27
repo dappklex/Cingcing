@@ -1,6 +1,6 @@
 // Evidence from the independently recovered 1.4.278 ordinary release.
 import { readFileSync, lstatSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { join } from "node:path";
 import {
   need,
   sha,
@@ -78,10 +78,8 @@ export function readRecoveredR8(releaseParent) {
   };
 }
 
-export function checkRecoveredBaseline(site, state) {
-  const { baseline, restart, prior, operationId } = readRecoveredR8(
-    dirname(site.stage),
-  );
+export function checkRecoveredBaseline(site, state, proof) {
+  const { baseline, restart, prior, operationId } = proof;
   const receipt = state.messages.find((m) => m.id === baseline.testMessageId);
   need(
     site.oldRoot === baseline.root &&
@@ -96,6 +94,7 @@ export function checkRecoveredBaseline(site, state) {
       site.hostProcess === restart.hostProcess &&
       site.loaderHash === restart.loaderHash &&
       site.recoveredR8.operationId === operationId &&
+      site.recoveredR8.port === baseline.port &&
       state.ownerPilotRenewal?.operationId === operationId &&
       receipt?.projectId === site.projectId &&
       receipt.direction === "outbound" &&
@@ -112,8 +111,8 @@ export function checkRecoveredBaseline(site, state) {
   return { baseline, prior };
 }
 
-export function checkRecoveredWriter(site, state) {
-  const { baseline, prior } = checkRecoveredBaseline(site, state);
+export function checkRecoveredWriter(site, state, proof) {
+  const { baseline, prior } = checkRecoveredBaseline(site, state, proof);
   need(
     exited(prior.pid) && exited(prior.contextPid),
     "R8 writer exit unconfirmed",

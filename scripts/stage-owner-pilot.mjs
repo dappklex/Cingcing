@@ -412,7 +412,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
   );
   site.runtimeId = host.runtime.runtimeId;
   if (recovered) {
-    checkRecoveredWriter(site,state);
+    checkRecoveredWriter(site,state,recovered);
     assertReleaseConnections(state,site);
   }
   if (atomic) {
@@ -582,7 +582,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
     );
     assert.deepEqual(spec.restrictedExecutable, launch.executableIdentity, "Release executable pin differs");
     verifyRestrictedArtifact();
-    if (spec.recoveredR8) checkRecoveredWriter(spec,state);
+    if (spec.recoveredR8) checkRecoveredWriter(spec,state,readRecoveredR8(dirname(stage)));
     if (spec.atomicPredecessor || spec.recoveredR8) assertAtomicPilotStopped(spec, state);
     if (spec.recoveredR8 || ["r7","r8"].includes(spec.atomicPredecessor?.release)) {
       const verified = verifiedConnections(spec);
@@ -610,7 +610,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
     if (spec.atomicPredecessor || spec.recoveredR8) {
       if (spec.atomicPredecessor) assertAtomicHandoff(spec);
       const state = JSON.parse(readFileSync(join(spec.stateDir, "state.json")));
-      if (spec.recoveredR8) checkRecoveredBaseline(spec,state);
+      if (spec.recoveredR8) checkRecoveredBaseline(spec,state,readRecoveredR8(dirname(stage)));
       assertAtomicPilotStopped(spec, state);
     }
     const currentAudit = auditBalances(spec.hostProfile);
@@ -796,7 +796,7 @@ if (action === "seal-rollback") {
       if (!attempted && (spec.atomicPredecessor || spec.recoveredR8)) {
         if (spec.atomicPredecessor) assertAtomicHandoff(spec);
         const state = JSON.parse(readFileSync(join(spec.stateDir, "state.json")));
-        if (spec.recoveredR8) checkRecoveredBaseline(spec,state);
+        if (spec.recoveredR8) checkRecoveredBaseline(spec,state,readRecoveredR8(dirname(stage)));
         assertAtomicPilotStopped(spec, state);
       } else if (!attempted)
         need(
