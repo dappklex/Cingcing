@@ -1027,7 +1027,12 @@ export async function startManagedClaudeRouting(options) {
       if (!binding || binding.retired || !binding.authorized) return;
       let candidates;
       try {
-        candidates = store.claudeClaimedNeverStarted(projectId);
+        candidates = store
+          .claudeClaimedNeverStarted(projectId)
+          // A source refused session_conflict before any launch was answered:
+          // the dispatch refusal is the settled reply (F2), in the timeout
+          // lane and in a withdrawal's lane alike — never replayed.
+          .filter((source) => source.code !== "session_conflict");
       } catch {
         return;
       }
@@ -1050,8 +1055,13 @@ export async function startManagedClaudeRouting(options) {
       if (closed || !binding) return { status: "unavailable" };
       // Claimed sources that provably never started, split by what a live
       // transport would still do: resumable (proof and payload agree) and
-      // stranded (no usable payload) — both visible, neither replayed.
-      const claimed = store.claudeClaimedNeverStarted(projectId);
+      // stranded (no usable payload) — both visible, neither replayed. A
+      // source refused session_conflict before any launch is neither: the
+      // dispatch refusal settled it (F2), in the timeout lane and in a
+      // withdrawal's lane alike.
+      const claimed = store
+        .claudeClaimedNeverStarted(projectId)
+        .filter((source) => source.code !== "session_conflict");
       const resumable = claimed.filter((source) => pendingEvent(binding, source) !== null).length;
       return {
         status: binding.retired ? (binding.drained ? "retired" : "draining") : binding.authorized ? "active" : "unauthorized",
