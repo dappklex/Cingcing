@@ -1210,9 +1210,11 @@ async function composePlugin(host, options, atomic) {
               // their lifetime across restarts: a withdrawal's marking moves
               // its lane's entries to neverServed.
               ...(route?.refusedBeforeStart ? { refusedBeforeStart: route.refusedBeforeStart } : {}),
-              // What the last withdrawal's stop disposed before it refused,
-              // until a later withdrawal settles it: the turns it cut, the
-              // sources refused behind it, the claims served through it.
+              // What this binding's last withdrawal named as its stop's own
+              // work, standing until a later withdrawal re-snapshots: the
+              // turns it cut, the sources refused behind it, the claims
+              // served through it — drained keeps growing while the refused
+              // binding serves on.
               ...(route?.interrupted ? { interrupted: route.interrupted } : {}),
               ...(route?.refused ? { refused: route.refused } : {}),
               ...(route?.drained ? { drained: route.drained } : {}),
