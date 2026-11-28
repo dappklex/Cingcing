@@ -17,7 +17,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -351,7 +351,8 @@ async function ordinary(t, { decide = true, pilot = true } = {}) {
   const outbound = [],
     privateInputs = [],
     handlers = new Map(),
-    observed = new Map();
+    observed = new Map(),
+    panelHandlers = new Map();
   const sdk = {
     AppType: { SelfBuild: 0 },
     Client: class {
@@ -392,7 +393,10 @@ async function ordinary(t, { decide = true, pilot = true } = {}) {
       call: async (name, input) =>
         name === "secrets.get" && input.key === "app:p" ? { value: "fixture-local-only" } : {},
     },
-    panels: { handle: dispose, post() {} },
+    panels: {
+      handle: (name, fn) => (panelHandlers.set(name, fn), dispose()),
+      post() {},
+    },
     commands: { register: dispose },
     events: { on: dispose },
   };
@@ -482,6 +486,8 @@ async function ordinary(t, { decide = true, pilot = true } = {}) {
     start,
     reopen,
     receive,
+    // The panel snapshot the current activation registered.
+    snapshot: () => panelHandlers.get("snapshot")(),
     // A canonical event handed straight to the current runtime's ingress.
     canonical: (event) => ingress.at(-1)(event, {}),
     ledger: () => ledgerAt(join(dir, "managed-claude.sqlite")),
@@ -779,15 +785,15 @@ test(
     assert.equal(onDisk.events.filter((e) => /om_(half|zero|string)/.test(e.id)).length, 0);
   },
 );
-// E3: with the handover decided but no route composed at all (the owner never
-// sealed a selection file, or the managed composition carries no proposal),
-// the anchor chat has no Claude route and nothing fences it: the ordinary path
-// serves both private chats — the anchor chat's ordinary text included — and
-// refuses only its pilot commands. The persistent record alone is not an
-// exclusion for the ordinary path (runtime.mjs managedLegacyBlocked never reads
-// it); a refused proposal is fenced (M3), no proposal is not.
+// E3 (3a4777a): with the handover decided and no Claude selection sealed, the
+// ordinary entry composes no route — but the record alone now fences the
+// anchor project's private chat through the suspended route
+// (claude_handover_without_route): the owner is told once, neither private
+// chat reaches a terminal or a model, pilot commands stay refused, no ledger
+// is created, the record is untouched, and the panel shows the fenced state.
+// (19eef41..730c8d8: the ordinary path served both private chats silently.)
 test(
-  "REVIEW-FACT E3 ordinary entry: with the handover decided but no Claude selection sealed, the ordinary path serves both private chats — the anchor chat's ordinary text included — refuses its pilot commands there, and nothing reaches a model or the reply transport",
+  "REVIEW-FACT E3 ordinary entry (3a4777a): with the handover decided and no Claude selection sealed, the record alone fences the anchor project — the anchor chat's source is ignored with one owner notice, another private chat silently, pilot commands refused; nothing reaches a terminal or a model, no ledger is created, the record is untouched and the panel shows the fenced suspension",
   { timeout: 120000 },
   async (t) => {
     if (!requiresCli(t)) return;
@@ -796,60 +802,49 @@ test(
     const instance = await activatePlugin(h.host, h.options);
     await instance.recovery;
     t.after(() => instance.close().catch(() => {}));
-    assert.equal((await h.receive("om_dm", "Remember WORD-dm. Reply OK.")).status, "received");
-    assert.equal((await h.receive("om_other", "Remember WORD-other. Reply OK.", { chat: "oc_other" })).status, "received");
-    await sleep(300);
-    // The terminal input embeds the project's history (the first message) in
-    // the second one; the new-message block is the one that carries the
-    // message's own chatId and source.
-    assert.deepEqual(
-      h.privateInputs.map(
-        (input) => [input.terminal, .../"text":"Remember WORD-(\w+)\. Reply OK\.","chatId":"(\w+)","source":"feishu"\}/.exec(input.text)?.slice(1)],
-      ),
-      [
-        ["dm-terminal", "dm", "oc_dm"],
-        ["dm-terminal", "other", "oc_other"],
-      ],
+    assert.equal((await h.receive("om_dm", "Remember WORD-dm. Reply OK.")).status, "ignored");
+    await eventually(() => h.outbound.length === 1, "the owner's notice");
+    assert.match(
+      JSON.parse(h.outbound[0].data.content).text,
+      /^Claude 私聊路由已暂停（claude_handover_without_route）：/,
+    );
+    assert.equal(h.outbound[0].data.receive_id, "oc_dm");
+    assert.equal(h.outbound[0].params.receive_id_type, "chat_id");
+    // The suspension's scope is the whole target (M3): the other private chat
+    // is fenced too, silently.
+    assert.equal(
+      (await h.receive("om_other", "Remember WORD-other. Reply OK.", { chat: "oc_other" })).status,
+      "ignored",
     );
     assert.equal((await h.receive("om_cmd", pilotCommand)).status, "ignored");
     await sleep(300);
-    assert.equal(h.privateInputs.length, 2);
-    assert.deepEqual(h.outbound, []);
+    assert.equal(h.outbound.length, 1, "no second notice");
+    assert.deepEqual(h.privateInputs, []);
     assert.deepEqual(h.model.requests, []);
     assert.equal(existsSync(join(h.dir, "managed-claude.sqlite")), false);
     assert.deepEqual((await h.pilotState()).handover.handovers.length, 1);
-  },
-);
-test(
-  "REVIEW E3 desired: with the handover in effect and no Claude route composed, the anchor chat's new sources are not served silently by the ordinary path (the target stays protected or the owner is told), as a refused proposal already does",
-  {
-    timeout: 120000,
-    todo: "19eef41: the ordinary path's deny gate (runtime.mjs managedLegacyBlocked) never reads the persistent handover record; only a live or composition-suspended Claude route claims the anchor chat, so with no proposal the record alone does not protect it",
-  },
-  async (t) => {
-    if (!requiresCli(t)) return;
-    const h = await ordinary(t);
-    const instance = await activatePlugin(h.host, h.options);
-    t.after(() => instance.close().catch(() => {}));
-    await instance.recovery;
-    assert.equal((await h.receive("om_dm", "Remember WORD-dm. Reply OK.")).status, "ignored");
-    assert.equal(
-      (await h.receive("om_other", "Remember WORD-other. Reply OK.", { chat: "oc_other" })).status,
-      "received",
-    );
+    const panel = await h.snapshot();
+    assert.deepEqual(panel.ownerPilotClaudeRouting, {
+      projectId: "p",
+      status: "suspended",
+      code: "claude_handover_without_route",
+      fenced: true,
+    });
+    // The ordinary panel gains that one key only.
+    assert.equal(panel.ownerPilotClaudeHandover, undefined);
+    assert.equal(panel.ownerPilotStartAvailable, undefined);
   },
 );
 
-// E3b: the same gap through the rollback entry's switch (730c8d8): a residual
-// claude-routing.json is no longer composed, the ledger keeps the old claims
-// denied, and the anchor chat — with the handover record still in effect — is
-// served by the ordinary path again, silently.
+// E3b (3a4777a): the rollback entry's switch (730c8d8) still composes no route
+// from the residual selection file — but with the record in effect the anchor
+// chat is fenced the same way: the old claim stays denied, the new source is
+// ignored with one notice, nothing reaches a terminal or a model, the record
+// is untouched, and the panel shows the state. (730c8d8: the anchor chat was
+// served by the ordinary path again, silently.)
 test(
-  "REVIEW E3b desired, rollback shape (730c8d8): after a reload with the rollback entry's switch (claudeSelectionFile: false), the selection file still in place and the handover in effect, the anchor chat's new sources are not served silently by the ordinary path",
-  {
-    timeout: 180000,
-    todo: "730c8d8: the rollback entry composes no route from the residual selection file and the ordinary path's deny gate never reads the handover record, so the anchor chat is ordinary again while the record stays in effect (E3); only the sources claimed before the rollback stay denied by the ledger",
-  },
+  "REVIEW-FACT E3b ordinary entry, the rollback switch (3a4777a): after a reload with claudeSelectionFile false, the selection file still in place and the handover in effect, the anchor chat's new sources are fenced by the record with one owner notice — never the ordinary path, no model — the old claim stays denied, the record is untouched and the panel shows the fenced suspension",
+  { timeout: 180000 },
   async (t) => {
     if (!requiresCli(t)) return;
     const h = await ordinary(t);
@@ -861,20 +856,42 @@ test(
     await eventually(() => h.outbound.length === 1 && h.model.requests.length === 1, "the turn");
     await h.reopen({ claudeSelectionFile: false });
     assert.ok(existsSync(join(h.dir, "claude-routing.json")));
-    // The claim made before the rollback stays denied; it is never a turn.
+    // The claim made before the rollback stays denied — never a turn, never the
+    // ordinary path. It is the first fenced delivery of the occupied project,
+    // so it carries the route's one notice to the owner (the 94d44a9 rule: a
+    // residual claim is claimed, and the suspended route's receive tells the
+    // owner once per occupied project, whatever delivery comes first).
     assert.equal(
       (await h.receive("om_dm", "Remember WORD-rollback. Reply OK.", { createdAt: Date.now(), eventId: "evt_again" })).status,
       "ignored",
     );
-    await sleep(300);
-    assert.equal(h.model.requests.length, 1);
-    // A new anchor-chat source: served silently by the ordinary path.
+    await eventually(() => h.outbound.length === 2, "the owner's notice");
+    assert.match(
+      JSON.parse(h.outbound[1].data.content).text,
+      /^Claude 私聊路由已暂停（claude_handover_without_route）：/,
+    );
+    assert.equal(h.outbound[1].data.receive_id, "oc_dm");
+    // A new anchor-chat source: fenced by the record, no second notice.
     assert.equal(
       (await h.receive("om_new", "Remember WORD-after-rollback. Reply OK.", { createdAt: Date.now() })).status,
       "ignored",
     );
-    assert.equal(h.privateInputs.length, 0);
+    await sleep(100);
+    assert.equal(h.outbound.length, 2, "no second notice");
+    assert.equal((await h.receive("om_new2", "again, timeless")).status, "ignored");
+    await sleep(300);
+    assert.equal(h.outbound.length, 2, "no second notice");
+    assert.deepEqual(h.privateInputs, []);
+    assert.equal(h.model.requests.length, 1);
+    assert.deepEqual((await h.ledger()).claims, ["om_dm"]);
     assert.deepEqual((await h.pilotState()).handover.handovers.length, 1);
+    const panel = await h.snapshot();
+    assert.deepEqual(panel.ownerPilotClaudeRouting, {
+      projectId: "p",
+      status: "suspended",
+      code: "claude_handover_without_route",
+      fenced: true,
+    });
   },
 );
 
@@ -969,6 +986,8 @@ async function managed(t) {
       instance,
       store: instance.store,
       claudeDiagnostic: () => diagnostics.filter((d) => /Claude 私聊/.test(d)).at(-1) ?? null,
+      // Every Claude diagnostic so far, in order (a call may log several).
+      claudeDiagnostics: () => diagnostics.filter((d) => /Claude 私聊/.test(d)),
       // Steps are released in order; the acknowledgement proves the ingress
       // callback settled, whatever it decided.
       async emit(label) {
@@ -1890,112 +1909,138 @@ test(
   },
 );
 
-// SW5: a harsh edge of the failed-composition path. When the suspended route
-// itself cannot be built — the ledger path is a directory — the decision
-// handler rejects after its record is already durable. Nothing is attached
-// and no notice is sent, so the anchor chat is served by the ordinary path
-// while the record says otherwise. A retry then does not reject: resuming, the
-// failed composition keeps the activation-time route object (a carried
-// proposal, no decision in effect) as if it were the decision's own suspended
-// route — it claims nothing, so the receipt says "suspended" and the anchor
-// chat stays ordinary. The trusted withdrawal then rejects on the same ledger
-// after removing the record: the pilot entries are available again, the anchor
-// chat is ordinary, but the caller is told "refused". A corrupted ledger path
-// is not a normal condition; the facts are that a rejection here does not
-// mean "nothing changed" and that the resume branch's test (status
-// "suspended") cannot tell its own suspended route from the activation's.
-test(
-  "REVIEW-FACT SW5 managed entry, rejected after the commit (94d44a9): with the ledger path unopenable the decision rejects after its record is durable — nothing attached, no notice, the anchor chat silently ordinary, pilot commands still refused; a retry resolves 'suspended' with the activation-time route that fences nothing, no second record; the trusted withdrawal rejects after removing the record — the pilot entries available again, the anchor chat ordinary",
-  { timeout: 300000 },
-  async (t) => {
-    if (!requiresCli(t)) return;
-    const h = await managed(t);
-    const first = await h.activate(null);
-    const proof = h.proof(first);
-    await h.close(first);
-    const future = Date.now() + 3_600_000;
-    const second = await h.activate(h.proposal(proof), {
-      p: [
-        rawEvent("om_edge", "Remember WORD-edge. Reply OK.", { createdAt: future }),
-        rawEvent("om_cmd", pilotCommand),
-        rawEvent("om_edge2", "Remember WORD-edge2. Reply OK.", { createdAt: future }),
-      ],
-    });
-    await mkdir(join(h.f.domain.actualRoot, "managed-claude.sqlite"));
-    // The activation-time route object (a carried proposal, no decision in
-    // effect): the activation's own failed composition suspended nothing.
-    const before = (await h.snapshot()).ownerPilotClaudeRouting;
-    assert.deepEqual(before, {
-      projectId: "p",
-      status: "suspended",
-      code: "managed_claude_unavailable",
-      fenced: false,
-    });
-    const rejected = (error) => {
-      t.diagnostic("rejection: " + (error.code ?? "-") + " " + error.message);
-      return true;
-    };
-    await assert.rejects(h.capture(() => h.decide()), rejected);
-    assert.equal(runtimeHeld(second), false);
-    const handovers = second.store.snapshot().ownerPilotClaudeHandover.handovers;
-    assert.equal(handovers.length, 1, "the record is durable although the handler rejected");
-    assert.equal((await h.snapshot()).ownerPilotStartAvailable, false);
-    assert.deepEqual(
-      (await h.snapshot()).ownerPilotClaudeRouting,
-      before,
-      "nothing attached: the handler rejected before its route existed",
-    );
-    assert.match(
-      second.claudeDiagnostic(),
-      /交接决定后未装配（ERR_SQLITE_ERROR），目标保持围栏直至同一决定恢复装配/,
-      "the diagnostic promises a fence that is not there",
-    );
-    // Nothing attached: the anchor chat is ordinary, silently.
-    await second.emit("anchor source after the rejection");
-    await managedChecks(h, second, { model: 0, sends: 0 });
-    assert.equal(h.legacy.length, 1);
-    assert.match(h.legacy[0].text, /WORD-edge\./);
-    assert.equal(h.sendRequests().length, 0);
-    await second.emit("pilot command");
-    await managedChecks(h, second, { model: 0, sends: 0 });
-    assert.equal(h.legacy.length, 1);
-    // A retry does not reject: resuming, the failed composition keeps the
-    // activation-time route object as the decision's own suspended route. It
-    // claims nothing, so the receipt says "suspended" while the target is not
-    // fenced; the record is unchanged (one decision, one record).
-    const retry = await h.capture(() => h.decide());
-    assert.deepEqual(retry, {
-      ...handovers[0],
-      routing: { status: "suspended", code: "managed_claude_unavailable" },
-    });
-    assert.equal(runtimeHeld(second), false);
-    assert.equal(second.store.snapshot().ownerPilotClaudeHandover.handovers.length, 1);
-    assert.deepEqual((await h.snapshot()).ownerPilotClaudeRouting, {
-      projectId: "p",
-      status: "suspended",
-      code: "managed_claude_unavailable",
-      fenced: false,
-    });
-    await second.emit("anchor source after the retry");
-    await managedChecks(h, second, { model: 0, sends: 0 });
-    assert.equal(h.legacy.length, 2);
-    assert.match(h.legacy[1].text, /WORD-edge2\./);
-    assert.equal(h.sendRequests().length, 0, "still no notice");
-    // The withdrawal rejects as well — on the same unopenable ledger, after
-    // its record is gone: the pilot entries are available again and the
-    // anchor chat is ordinary, but the caller is told "refused" and the route
-    // object (status "suspended", fencing nothing) stays until a reload.
-    await assert.rejects(h.capture(() => h.withdraw()), rejected);
-    assert.equal(runtimeHeld(second), false);
-    assert.equal((await h.snapshot()).ownerPilotStartAvailable, true);
-    assert.equal((await h.snapshot()).ownerPilotClaudeHandover, undefined);
-    assert.deepEqual((await h.snapshot()).ownerPilotClaudeRouting, {
-      projectId: "p",
-      status: "suspended",
-      code: "managed_claude_unavailable",
-      fenced: false,
-    });
-    assert.equal(h.legacy.length, 2);
-    await h.close(second);
-  },
-);
+// SW5 (3a4777a): the ledger path cannot be opened once the decision is in
+// effect — a directory, or a file that is not the ledger. The decision
+// persists the record first and then composes nothing; the suspension's own
+// residue is absent (logged, never a failed composition) and the fence stands
+// on the record alone: the decision resolves suspended with the actual error
+// code, the boundary is released, the anchor chat's sources are fenced with
+// one notice across a resumed decision, pilot commands stay refused, the
+// panel shows the fenced state, the ledger path is untouched, and the
+// withdrawal resolves with the record withdrawn — the anchor chat ordinary
+// again. (94d44a9: the decision rejected after its record, the retry
+// answered "suspended" while fencing nothing, the withdrawal rejected after
+// deleting the record.)
+for (const [shape, plant, untouched] of [
+  [
+    "a directory",
+    (file) => mkdir(file),
+    (file) => assert.equal(statSync(file).isDirectory(), true),
+  ],
+  [
+    "a file that is not the ledger",
+    (file) => writeFile(file, "not a database\n"),
+    (file) => assert.equal(readFileSync(file, "utf8"), "not a database\n"),
+  ],
+])
+  test(
+    `REVIEW-FACT SW5 managed entry, the ledger path holding ${shape} (3a4777a): the decision resolves suspended and fenced with its record durable and the boundary released; the anchor chat's sources are fenced with one owner notice across a resumed decision, pilot commands stay refused, the panel shows the fenced state; the withdrawal resolves with the record withdrawn and the anchor chat ordinary again`,
+    { timeout: 300000 },
+    async (t) => {
+      if (!requiresCli(t)) return;
+      const h = await managed(t);
+      const first = await h.activate(null);
+      const proof = h.proof(first);
+      await h.close(first);
+      const future = Date.now() + 3_600_000;
+      const second = await h.activate(h.proposal(proof), {
+        p: [
+          rawEvent("om_edge", "Remember WORD-edge. Reply OK.", { createdAt: future }),
+          rawEvent("om_cmd", pilotCommand),
+          rawEvent("om_edge2", "Remember WORD-edge2. Reply OK.", { createdAt: future }),
+          // After the trusted withdrawal.
+          rawEvent("om_after", "ordinary after the withdrawal"),
+        ],
+      });
+      // The activation-time route (a carried proposal, no decision in effect)
+      // names the target but fences nothing.
+      assert.deepEqual((await h.snapshot()).ownerPilotClaudeRouting, {
+        projectId: "p",
+        status: "suspended",
+        code: "managed_claude_unavailable",
+        fenced: false,
+      });
+      const ledgerFile = join(h.f.domain.actualRoot, "managed-claude.sqlite");
+      await plant(ledgerFile);
+      // Resolved, not rejected: the record is durable and the target fenced by
+      // the route this instance holds for it.
+      const decided = await h.capture(() => h.decide());
+      const { routing, ...entry } = decided;
+      assert.deepEqual(routing, { status: "suspended", code: "ERR_SQLITE_ERROR" });
+      assert.equal(runtimeHeld(second), false);
+      const handovers = second.store.snapshot().ownerPilotClaudeHandover.handovers;
+      assert.equal(handovers.length, 1);
+      assert.deepEqual(handovers[0], entry);
+      // The decide logs the failed composition, then the route its absent
+      // residue: two lines, in that order.
+      const lines = second.claudeDiagnostics().slice(-2);
+      assert.match(
+        lines[0],
+        /交接决定后未装配（ERR_SQLITE_ERROR），目标保持围栏直至同一决定恢复装配/,
+        "the diagnostic now describes a fence that is there",
+      );
+      assert.match(
+        lines[1],
+        /Claude 私聊账本无法打开，挂起的路由只以交接记录围栏；账本不可读期间旧 claim 无法拒绝普通路径。 (unable to open database file|file is not a database)$/,
+        "the residue is absent, logged",
+      );
+      // The first anchor source: fenced, and the owner told once (that notice
+      // is the one send).
+      await second.emit("anchor source after the decision");
+      await managedChecks(h, second, { model: 0, sends: 1 });
+      assert.equal(h.legacy.length, 0, "never the ordinary path");
+      assert.equal(h.sendRequests().length, 1, "exactly one notice");
+      assert.match(
+        JSON.parse(h.sendRequests()[0].data.content).text,
+        /^Claude 私聊路由已暂停（ERR_SQLITE_ERROR）：/,
+      );
+      assert.equal(h.sendRequests()[0].data.receive_id, "oc_dm");
+      // Pilot commands are never claimed (the notice above is the one send).
+      await second.emit("pilot command");
+      await managedChecks(h, second, { model: 0, sends: 1 });
+      assert.equal(h.legacy.length, 0);
+      const panel = await h.snapshot();
+      assert.deepEqual(panel.ownerPilotClaudeRouting, {
+        projectId: "p",
+        status: "suspended",
+        code: "ERR_SQLITE_ERROR",
+        fenced: true,
+      });
+      assert.equal(panel.ownerPilotStartAvailable, false);
+      // A resumed decision: the same receipt, one record, and the next source
+      // fenced without a second notice.
+      assert.deepEqual(await h.capture(() => h.decide()), decided);
+      assert.equal(runtimeHeld(second), false);
+      assert.equal(second.store.snapshot().ownerPilotClaudeHandover.handovers.length, 1);
+      await second.emit("anchor source after the resumed decision");
+      await managedChecks(h, second, { model: 0, sends: 1 });
+      assert.equal(h.legacy.length, 0);
+      assert.equal(h.sendRequests().length, 1, "no second notice");
+      // The ledger path is untouched.
+      untouched(ledgerFile);
+      // The withdrawal resolves: the record is withdrawn, the fence gone with
+      // it, the pilot start available again, the next source ordinary.
+      const withdrawn = await h.capture(() => h.withdraw());
+      assert.ok(withdrawn.withdrawnAt >= entry.decidedAt);
+      assert.equal(runtimeHeld(second), false);
+      // The residue still cannot be opened after the record is gone: logged,
+      // the withdrawal resolved regardless.
+      assert.match(
+        second.claudeDiagnostic(),
+        /Claude 私聊账本无法打开，撤回后旧 claim 无法拒绝普通路径。 (unable to open database file|file is not a database)$/,
+      );
+      await assert.rejects(h.capture(() => h.withdraw()), {
+        code: "owner_pilot_handover_not_in_effect",
+      });
+      const after = await h.snapshot();
+      assert.deepEqual(after.ownerPilotClaudeRouting, { projectId: "p", status: "unavailable" });
+      assert.equal(after.ownerPilotClaudeHandover, undefined);
+      assert.equal(after.ownerPilotStartAvailable, true);
+      await second.emit("ordinary after the withdrawal");
+      await managedChecks(h, second, { model: 0, sends: 1 });
+      assert.equal(h.legacy.length, 1);
+      assert.match(h.legacy[0].text, /ordinary after the withdrawal/);
+      assert.equal(h.sendRequests().length, 1, "no further notice");
+      await h.close(second);
+    },
+  );
