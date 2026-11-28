@@ -2423,6 +2423,87 @@ test(
   },
 );
 
+// The bound's own refusal, through the handler, with a source queued behind
+// the cut that opens a fresh turn during the grace and keeps the chain busy
+// past the bound: the refusal names THIS stop's own work — the turn it cut,
+// the source the blocked session refused behind it, nothing served through,
+// nothing marked — in the operator log and on the panel, and the route
+// serves on.
+test(
+  "W9, a withdrawal refused by a turn still in flight past the bound (a source queued behind the cut opens a fresh hung turn during the grace): the refusal's operator log and the panel name this stop's own dispositions — the cut turn, the source refused behind it, nothing drained, nothing marked — and the route serves on",
+  { timeout: 240000, skip },
+  async (t) => {
+    const h = await open(t);
+    const s1 = source("om_w9x", "Remember WORD-w9x. Reply OK.", { createdAt: fresh() });
+    const s2 = source("om_w9y", "Remember WORD-w9y. Reply OK.", { createdAt: fresh() + 5000 });
+    const s3 = source("om_w9z", "Remember WORD-w9z. Reply OK.", { createdAt: fresh() + 10000 });
+    const a = await h.activate({ p: [s1, s2, s3] });
+    t.after(async () => {
+      await a.plugin.close();
+      await h.close();
+    });
+    const decided = await a.decide();
+    assert.deepEqual(decided.routing, { status: "composed" });
+    h.gateModel();
+    h.release(a.p);
+    await eventually(() => h.requests === 1, "the gated model request", 120000);
+    // The second and third sources while the turn is in flight: each callback
+    // settles on its durable receipt, so the lane frees; the route claims
+    // them behind the first source's still-running turn.
+    h.release(a.p);
+    await h.sent(a.p, 2);
+    h.release(a.p);
+    await h.sent(a.p, 3);
+    await eventually(() => h.arrivals.length === 3, "the queued sources at the descriptor", 120000);
+    assert.deepEqual(h.arrivals.map((x) => [x.messageId, x.held, x.status]), [
+      ["om_w9x", false, "received"],
+      ["om_w9y", false, "received"],
+      ["om_w9z", false, "received"],
+    ]);
+    // The withdrawal stops the turn it finds, the second source is refused by
+    // the session the cut leaves blocked, and the third opens a fresh hung
+    // turn — the chain stays busy past the bound, and the withdrawal refuses.
+    const startedAt = Date.now();
+    const refusal = await a.withdraw().then(
+      () => null,
+      (error) => error,
+    );
+    const elapsed = Date.now() - startedAt;
+    assert.equal(refusal?.code, "claude_handover_turn_in_flight");
+    assert.ok(elapsed >= 29_000, "the turn got its bound: " + elapsed);
+    assert.ok(elapsed < 95_000, "bounded: " + elapsed);
+    // The refusal's own fields and the operator log name this stop's work.
+    assert.deepEqual(
+      {
+        interrupted: refusal.interrupted,
+        refused: refusal.refused,
+        neverServed: refusal.neverServed,
+        drained: refusal.drained,
+      },
+      { interrupted: 1, refused: 1, neverServed: 0, drained: 0 },
+    );
+    const refusedLine = withdrawalDiagnostics(h).find((l) => l.includes("claude_handover_turn_in_flight"));
+    assert.ok(refusedLine, "the refusal reached the operator log");
+    assert.match(refusedLine, /路由与交接记录未变/);
+    assert.match(refusedLine, /本次停止：切断 1 回合，其后拒答 1 来源，标为未服务 0，经排空送达 0/);
+    // The panel names the same, beside the route's status.
+    const snapshot = await a.snapshot();
+    assert.deepEqual(snapshot.ownerPilotClaudeRouting, {
+      projectId: "p", status: "composed", interrupted: 1, refused: 1,
+    });
+    // The route serves on: the third source's turn answers once the gate
+    // opens; the cut and refused sources stay answered by nobody.
+    h.release(a.p);
+    await eventually(() => h.sends.length === 1, "the third source's reply", 120000);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(h.requests, 2, "one request for the cut turn, one for the served one");
+    assert.match(JSON.parse(h.sends[0].request.data.content).text, /stored WORD-w9z/);
+    const served = await a.snapshot();
+    assert.equal(served.ownerPilotClaudeRouting.interrupted, 1, "the cut turn is still this stop's to account");
+    assert.equal(served.ownerPilotClaudeRouting.refused, 1);
+  },
+);
+
 // The pre-check's two moments against a turn in flight. A withdrawal that
 // refuses before anything is stopped must not cut the turn off (the refused
 // withdrawal of a route whose reply ended unknown used to stop the session
