@@ -642,27 +642,29 @@ async function composePlugin(host, options, atomic) {
           .map((input) => input.projectId),
       );
     // What a refused withdrawal names for the operator, after its code: the
-    // replies whose send began and ended unknown (source, attempt, state) and
-    // the turns the refusal leaves unsettled — never a count alone. The exit
-    // for an unknown reply is the operator's, by authoritative receipt for
-    // that very source and attempt (the release notes): never a resend, a
-    // forced status or a deleted ledger.
-    const claudeWithdrawalRefusalDetail = (error) => {
-      const unconfirmed = Array.isArray(error?.unconfirmed) ? error.unconfirmed : [];
-      const unsettled = Array.isArray(error?.unsettled) ? error.unsettled : [];
-      return (
-        (unconfirmed.length
-          ? `；未知投递 ${unconfirmed.length}：${unconfirmed
-              .map((r) => `来源 ${r.sourceKey ?? r.turnId}（尝试 ${r.attemptId ?? "无"}，状态 ${r.state}）`)
-              .join("、")}；仅接受可关联该来源与投递的权威回执，禁止重发、强标状态或删除账本`
-          : "") +
-        (unsettled.length
-          ? `；本次未结清轮次 ${unsettled.length}：${unsettled
-              .map((t) => `${t.sourceKey ?? t.turnId}（轮次状态 ${t.status ?? "未知"}）`)
-              .join("、")}，保持保护直到对账`
-          : "")
-      );
-    };
+    // stop's own dispositions (the turns this stop cut, the sources refused
+    // after it, the ones marked never served and the claims served through —
+    // present when the refusal is the bound's own), the replies whose send
+    // began and ended unknown (source, attempt, state) and the turns the
+    // refusal leaves unsettled — never a count alone. The exit for an
+    // unknown reply is the operator's, by authoritative receipt for that very
+    // source and attempt (the release notes): never a resend, a forced status
+    // or a deleted ledger.
+    const claudeWithdrawalRefusalDetail = (error) => (
+      (Number.isFinite(error?.interrupted)
+        ? `；本次停止：切断 ${error.interrupted} 回合，其后拒答 ${error.refused} 来源，标为未服务 ${error.neverServed}，经排空送达 ${error.drained}`
+        : "") +
+      (Array.isArray(error?.unconfirmed) && error.unconfirmed.length
+        ? `；未知投递 ${error.unconfirmed.length}：${error.unconfirmed
+            .map((r) => `来源 ${r.sourceKey ?? r.turnId}（尝试 ${r.attemptId ?? "无"}，状态 ${r.state}）`)
+            .join("、")}；仅接受可关联该来源与投递的权威回执，禁止重发、强标状态或删除账本`
+        : "") +
+      (Array.isArray(error?.unsettled) && error.unsettled.length
+        ? `；本次未结清轮次 ${error.unsettled.length}：${error.unsettled
+            .map((t) => `${t.sourceKey ?? t.turnId}（轮次状态 ${t.status ?? "未知"}）`)
+            .join("、")}，保持保护直到对账`
+        : "")
+    );
     // `claude` is the route module: its residual reader and its ledger-trust
     // reader. The residual is what Core lets a reader trust — the file Core
     // fixed, read-only — so a registered path holding anything else, or
@@ -1204,6 +1206,12 @@ async function composePlugin(host, options, atomic) {
               // Sources claimed but provably never started, marked so at a
               // withdrawal: deduped still, never replayed.
               ...(route?.neverServed ? { neverServed: route.neverServed } : {}),
+              // What the last withdrawal's stop disposed before it refused,
+              // until a later withdrawal settles it: the turns it cut, the
+              // sources refused behind it, the claims served through it.
+              ...(route?.interrupted ? { interrupted: route.interrupted } : {}),
+              ...(route?.refused ? { refused: route.refused } : {}),
+              ...(route?.drained ? { drained: route.drained } : {}),
               ...(route?.unconfirmed ? { unconfirmed: route.unconfirmed } : {}),
             } }
           : {}),
