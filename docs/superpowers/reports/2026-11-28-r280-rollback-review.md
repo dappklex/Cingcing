@@ -45,7 +45,7 @@
 
 - 带残留选择文件：不可读 → 整站失败（"unable to open database file"）；非库 → 整站失败（"file is not a database"）。两例坏文件未写、无项目被服务。原地清空 → 静默初始化（同 inode，0 → 331776 字节、81 页），已答来源 om_s1 又跑了一轮 Claude（3 次模型请求，回复 "stored WORD-s1"）。
 - 不带选择文件：三例都只围栏锚私聊（`claude_handover_without_route`，一次 owner 通知），坏文件未写，已答来源未重跑（0 次模型请求）；锚项目的另一私聊与另一项目走普通路径。
-- 非库文件（原账本同大小、整文件写成 0x5a，331776 字节）被原地改写过两次：run5 在带选择文件的那次（整站失败之后，sha 5244591c… → 0b1439f7…，mtime +205 ms）、run6 在不带选择文件的那次（sha → 4fba15d1…，mtime +12 s）；两次都同 inode、同大小，路径旁没有 SQLite 旁件（运行前后都是 []）。run8 / 9 / 10 两种形态各一次都记为“未写”（`layerB-run5.txt`、`layerB-33bbd2e-g2-run{6,8,9,10}.txt`）。写者未定位。
+- 非库文件（原账本同大小、整文件写成 0x5a，331776 字节）被原地改写过两次：run5 在带选择文件的那次（整站失败之后，sha 5244591c… → 0b1439f7…，mtime +205 ms）、run6 在不带选择文件的那次（sha → 4fba15d1…，mtime +12 s）；两次都同 inode、同大小，路径旁没有 SQLite 旁件（运行前后都是 []）。run8 / 9 / 10 两种形态各一次都记为“未写”（`layerB-run5.txt`、`layerB-33bbd2e-g2-run{6,8,9,10}.txt`）。写者未定位。run7 不计入：当时改写检测给出的后指纹是 undefined（大小 undefined、mtime +NaN ms），六例都被记成“已写”，属测量无效；它留下的副本目录在系统临时目录下，已随临时目录清除，无法回查（`layerB-33bbd2e-g2-run7.txt`）。
 
 e534929 自己的成对回退入口套件（`test/claude-paired-fallback-entry.test.mjs` 原样）在 33bbd2e 上 4/4（`/tmp/r280rr/layerB-e534929-on-33bbd2e.txt`），其中两条是它钉住的基线缺口：Claude 账本不在回退入口任何 guard 的哈希范围内，移走之后已建立的回退入口照常重开，把已认领的来源 om_rb1 当普通消息投递；残留的 claude-routing.json 点名被回退的目标，会在正式回退入口上为它重新组装 Claude 路由。另两条是入口的既有拒绝（备份不匹配、旧写者仍在、凭据日志未结、外来 loader）与已建立回退入口重开双库站点时保留每一行 Claude 记录、拒旧 claim、不重发结果不明回执。
 
