@@ -21,6 +21,9 @@ export const cli = "/Applications/Orca.app/Contents/Resources/bin/orca";
 export const hostArchive = "/Applications/Orca.app/Contents/Resources/app.asar";
 export const reviewedHostHash =
   "0a779c1cb7dbd17fd231f84b575521dd4b56edd3fb24f9494967534ab7a35a9d";
+// Orca 1.4.280 host generation of the ordinary r13-diagnostics-280 line.
+export const ordinary280HostHash =
+  "d31765857e93329a0d23fa63d0bced93ed1f94f3283a2e1f19fe5cf8e8102d5c";
 export const sha = (value) => createHash("sha256").update(value).digest("hex");
 export function need(value, message) {
   if (!value) throw Error(message);
@@ -202,7 +205,7 @@ export function assertHost(spec) {
     : { readFileSync };
   need(
     originalProcess(spec.hostPid) === spec.hostProcess &&
-      sha(fs.readFileSync(hostArchive)) === (spec.recoveredR8 || spec.independentR9Operation || spec.independentR10Operation ? "a151f9da7aa65b0cce434e2bf605c9b3fedfed677aceca039fc40a912d616a44" : reviewedHostHash) &&
+      sha(fs.readFileSync(hostArchive)) === (spec.ordinaryR13 ? ordinary280HostHash : spec.recoveredR8 || spec.independentR9Operation || spec.independentR10Operation ? "a151f9da7aa65b0cce434e2bf605c9b3fedfed677aceca039fc40a912d616a44" : reviewedHostHash) &&
       sha(readFileSync(loader)) === spec.loaderHash,
     "Orca host/build changed since staging",
   );
@@ -313,11 +316,21 @@ export function connectedProjects(state) {
 }
 
 export function assertReleaseConnections(state, site, connectedBeforeStop = []) {
-  if (!site.recoveredR8 && !["r7","r8","r9","r10","r11-selection"].includes(site.atomicPredecessor?.release)) return assertPilotConnections(state, site.activeProjects);
+  // The ordinary r13-diagnostics-280 generation keeps the full active roster
+  // and the target project protected, and verifies per id the union of what
+  // was already connected at prepare and before the stop; unprotected offline
+  // peers are listed by the caller instead of blocking the release.
+  if (!site.recoveredR8 && !site.ordinaryR13 && !["r7","r8","r9","r10","r11-selection"].includes(site.atomicPredecessor?.release)) return assertPilotConnections(state, site.activeProjects);
   need(Array.isArray(site.connectedAtPrepare) && site.activeProjects?.includes(site.projectId),
     "Missing R7 connection baseline");
   checkProjectRecovery(state, site.activeProjects,
     [site.projectId, ...site.connectedAtPrepare, ...connectedBeforeStop]);
+}
+export function unprotectedOfflineIds(state, site, connectedBeforeStop = []) {
+  const protectedIds = new Set([site.projectId, ...site.connectedAtPrepare, ...connectedBeforeStop]);
+  return state.projects
+    .filter((p) => p.status === "active" && p.connectionStatus !== "connected" && !protectedIds.has(p.id))
+    .map((p) => p.id);
 }
 
 // Daily operations use the recorded release generation and the target project's

@@ -16,6 +16,7 @@ import {
   switchedFile,
 } from "./release/claude-handover-proposal.mjs";
 import { ownerPilotHandoverInEffect } from "../src/managed-owner-pilot-handover.mjs";
+import { claudeLedgerFileId, claudeLedgerPhase } from "../src/managed-claude-ledger-identity.mjs";
 import { verifyRestrictedArtifact } from "./release/verify-restricted-artifact.mjs";
 import { checkWorkerOutboxFallback } from "./release/worker-outbox-preflight.mjs";
 import { createHash } from "node:crypto";
@@ -64,6 +65,8 @@ import {
   need,
   originalProcess,
   reviewedHostHash,
+  ordinary280HostHash,
+  unprotectedOfflineIds,
   sha,
 } from "./release/owner-pilot-site.mjs";
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -88,6 +91,7 @@ need(
       "prepare-after-r9",
       "prepare-after-r10",
       "prepare-after-r11-selection",
+      "prepare-after-r13-diagnostics",
       "seal",
       "verify",
       "verify-packages",
@@ -108,6 +112,30 @@ const jsonFile = (path, value) =>
     flag: "wx",
     mode: 0o600,
   });
+// The authorized Claude routing scope, exactly as the staged state's own
+// selection file names it (the same shape readClaudeRoutingSelection checks):
+// the project ids the release may later attribute on a rollback. An absent
+// file records nothing — the rollback then attributes only its own target.
+function claudeSelectionProjectIds(stateDir) {
+  let raw;
+  try {
+    raw = readFileSync(join(stateDir, "claude-routing.json"), "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  }
+  const selection = JSON.parse(raw);
+  need(
+    selection &&
+      !Array.isArray(selection) &&
+      Object.keys(selection).every((k) => ["projects", "profile"].includes(k)) &&
+      Array.isArray(selection.projects),
+    "Malformed claude-routing selection",
+  );
+  return selection.projects
+    .map((p) => p?.projectId)
+    .filter((id) => typeof id === "string");
+}
 // A peer may recover between prepare and verify, then disconnect while the
 // old writer drains. Retain each successful pre-stop observation in the stage.
 function verifiedConnections(site, fileName = "prestop-connections.jsonl") {
@@ -311,6 +339,42 @@ function pilotProject(state, retainedLedgerId) {
   };
 }
 const r4ArtifactsHash = "4b4272fb58790454d8b46f4cf92958b5b04ff0051b216c1df8c2e412579478a3";
+// The ordinary r13-diagnostics-280 predecessor on Orca 1.4.280: its reviewed
+// release records, the approved package bytes, and the physical ledger the
+// approved writer owns. Any drift of any of these refuses the next prepare.
+const ordinaryR13RecordHash = "c4e9fd57e2e965920f80a2a64b75ca964b817e25383a37cf355ff0c0f10d27e7";
+const ordinaryR13BaselineHash = "5099ad54ea323de3ddb2076070d6195ddca1b077e55c25ac284df76852ac7ed2";
+const ordinaryR13Files = {
+  "main.mjs": "94ad92bafb9514b1bcc4f0ceb0ef8d8aa6eec2b14901b6baae661c12cab9e752",
+  "cli.mjs": "5085f921b1d20c35684af121d6b92253358df43963b1331d9bc181e8611d95fa",
+  "context-worker.mjs": "190d386b083136d91074f9c8f282520a30a13af4c4c27aceb65debd27036eebc",
+  "feishu-ws-worker.mjs": "8702429294d56459fcf6f470b71115cdd6043f75e90d743bb1264564896f4374",
+  "orca-plugin.json": "16a1ae1559066c8ab8c9d9aca42498d96b309ec611f5ee70174d3b9e79cb82d6",
+};
+const ordinaryR13Approval = {
+  fingerprint: "ap1-4554c30a8f5f8885131218a8c2e292f7",
+  contentIdentity: "dev:/Users/shuli/orca/projects/Cingcing/.superpowers/releases/r13-diagnostics-280/ordinary",
+  consentFingerprint: "sha256-t8ojuUGJ0btWzlmsmMbArwntJsOx6LrzpLzMhZ+P8OU=",
+};
+const ordinaryR13Sqlite = {
+  sqliteId: "16777234/20003217/1794560851365693092",
+  ownerSqliteId: "16777234/20003215/1794560851365182925",
+};
+const ordinaryR13Commit = "772e40ff4f91552cea720e6feeba85532e088571";
+function readOrdinaryR13(releaseParent) {
+  const root = join(releaseParent, "r13-diagnostics-280");
+  const recordFile = join(root, "release-site.json");
+  const baselineFile = join(root, "verified-baseline.json");
+  need(sha(readFileSync(recordFile)) === ordinaryR13RecordHash, "Unreviewed r13-diagnostics-280 release record");
+  need(sha(readFileSync(baselineFile)) === ordinaryR13BaselineHash, "Unreviewed r13-diagnostics-280 verified baseline");
+  const record = JSON.parse(readFileSync(recordFile, "utf8"));
+  const baseline = JSON.parse(readFileSync(baselineFile, "utf8"));
+  need(record.approval.fingerprint === baseline.approval.fingerprint &&
+    record.sqliteId === baseline.sqliteId && record.hostPid === baseline.hostPid &&
+    record.loaderHash === baseline.loaderSha256 && record.asarSha256 === baseline.asarSha256,
+    "r13-diagnostics-280 records disagree");
+  return { root, record, baseline };
+}
 const r5ArtifactsHash = "d561b0d743a4ae931864659842acf704164777170533d09e80f3a2749c900573";
 const atomicInventories = new Map([
   ["r5", r5ArtifactsHash],
@@ -320,7 +384,19 @@ const atomicInventories = new Map([
   ["r8", "5c590773feb9510d62a968c6e6602209771f0c4b2e806c6f0cc143d20074ed65"],
   ["r7", "a79409580944bbf269d83aabbea73c98bf31c1f275247866d7c859642f75581b"],
 ]);
-function verifyLivePackage(releaseParent, oldRoot, schema, atomic, recovered) {
+function verifyLivePackage(releaseParent, oldRoot, schema, atomic, recovered, ordinaryR13 = false) {
+  if (ordinaryR13) {
+    const { root, record } = readOrdinaryR13(releaseParent);
+    need(oldRoot === join(root, "ordinary"), "Expected the r13-diagnostics-280 ordinary predecessor");
+    need(record.approval.fingerprint === ordinaryR13Approval.fingerprint &&
+      record.approval.contentIdentity === ordinaryR13Approval.contentIdentity &&
+      record.approval.consentFingerprint === ordinaryR13Approval.consentFingerprint &&
+      record.approval.approval === "approve-flag" && record.source.commit === ordinaryR13Commit,
+      "r13-diagnostics-280 approval provenance changed");
+    for (const [name, hash] of Object.entries(ordinaryR13Files))
+      need(sha(readFileSync(join(oldRoot, name))) === hash, "r13-diagnostics-280 predecessor package drifted: " + name);
+    return;
+  }
   if (recovered) {
     need(oldRoot===join(releaseParent,"r8-restart-278","ordinary") &&
       sha(JSON.stringify(manifest(oldRoot)))===recoveredPackageHash, "Recovered ordinary package changed");
@@ -402,7 +478,7 @@ function assertLiveAtomic(site) {
   }
   return snap;
 }
-if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "prepare-after-r8", "prepare-after-r8-recovery", "prepare-after-r9", "prepare-after-r10","prepare-after-r11-selection"].includes(action)) {
+if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "prepare-after-r8", "prepare-after-r8-recovery", "prepare-after-r9", "prepare-after-r10","prepare-after-r11-selection","prepare-after-r13-diagnostics"].includes(action)) {
   // Optional reviewed deployment inputs, each an absolute file path. The Claude
   // proposal is read-only toward Core: it derives a candidate handover, and the
   // trusted writer decides at the explicit switch step, never here.
@@ -425,16 +501,18 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
   }).split("\n")[0].slice("worktree ".length);
   const releaseParent = realpathSync(join(repo, ".superpowers/releases"));
   const recovered = action === "prepare-after-r8-recovery" ? readRecoveredR8(releaseParent) : null;
+  const ordinaryR13 = action === "prepare-after-r13-diagnostics";
+  const ordinaryR13Record = ordinaryR13 ? readOrdinaryR13(releaseParent) : null;
   const atomicRelease = action.slice("prepare-after-".length);
   const atomic = atomicInventories.has(atomicRelease) && {release:atomicRelease};
   const initialSchema = action === "prepare" ? 5 : 6;
-  const oldRoot = realpathSync(recovered ? join(releaseParent,"r8-restart-278","ordinary") : atomic ? join(releaseParent, "owner-pilot-v5-" + atomicRelease, "candidate")
+  const oldRoot = realpathSync(recovered ? join(releaseParent,"r8-restart-278","ordinary") : ordinaryR13 ? join(ordinaryR13Record.root, "ordinary") : atomic ? join(releaseParent, "owner-pilot-v5-" + atomicRelease, "candidate")
     : initialSchema === 6 ? join(releaseParent, "owner-pilot-v5-r4/rollback") : join(repo, "dist/cingcing"));
   need(
     dirname(stage) === releaseParent,
     "Stage under the existing unwatched release archive",
   );
-  verifyLivePackage(releaseParent, oldRoot, initialSchema, atomic, recovered);
+  verifyLivePackage(releaseParent, oldRoot, initialSchema, atomic, recovered, ordinaryR13);
   const stateDir = realpathSync(join(homedir(), ".local/share/cingcing"));
   const hostProfile = realpathSync(
     join(homedir(), "Library/Application Support/orca"),
@@ -481,7 +559,10 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
         p.ownerId === g.ownerId && p.allowedChatIds.includes(g.chatId))),
       "Use an existing project, app, owner and approved Feishu group");
   }
-  const original = pilotProject(state, (atomic || recovered) && identity(join(stateDir, "conversations.sqlite")));
+  // The ordinary r13 predecessor owns the same physical ledger the R10-era
+  // anchor bound, so its reservation is verified against the file — not
+  // demanded pristine.
+  const original = pilotProject(state, (atomic || recovered || ordinaryR13) && identity(join(stateDir, "conversations.sqlite")));
   const dbFile = join(stateDir, "conversations.sqlite");
   // Optional reviewed Claude proposal for the anchor project: read-only toward
   // Core and the ledger. It requires the pilot route formally closed in Core
@@ -497,10 +578,17 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
     : null;
   verifyStartingJournal(stateDir, initialSchema);
   need(sqliteFacts(dbFile) === initialSchema, "Wrong predecessor schema");
-  if (initialSchema === 6 && !atomic && !recovered) {
+  if (initialSchema === 6 && !atomic && !recovered && !ordinaryR13) {
     const prior = JSON.parse(readFileSync(join(dirname(oldRoot), "fallback-established.json")));
     need(prior.stage === dirname(oldRoot) && prior.sqliteId === identity(dbFile),
       "R4 established ledger mismatch");
+  }
+  if (ordinaryR13) {
+    // Bind the ordinary predecessor to the physical ledger the approved r13
+    // writer owns, before anything else trusts the live plugin.
+    need(identity(dbFile) === ordinaryR13Record.record.sqliteId &&
+      identity(join(stateDir, "conversations.sqlite.owner.sqlite")) === ordinaryR13Sqlite.ownerSqliteId,
+      "r13-diagnostics-280 physical ledger changed");
   }
   need(
     state.contextService?.projectIds?.includes(original.projectId),
@@ -510,12 +598,26 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
     need(state.ownerIndependentTrial?.operationId &&
       ownerOperations(state).at(-1) === state.ownerIndependentTrial && !state.ownerIndependentReplyClaims?.length,
       "Expected the original R10 independent operation with no reply claims");
+  // The Claude ledger evidence the fallback later verifies: the physical
+  // identity of the ledger Core had already fixed (null when none existed —
+  // recorded explicitly, so a later file can qualify only through the seal
+  // receipt, never by its presence), and the authorized selection scope.
+  const claudeLedgerPath = join(stateDir, "managed-claude.sqlite");
+  const claudeRoutingSelectionIds = claudeSelectionProjectIds(stateDir);
   const site = {
     initialSchema,
+    claudeLedgerId: absent(claudeLedgerPath)
+      ? null
+      : identity(claudeLedgerPath),
+    ...(claudeRoutingSelectionIds && {
+      claudeRoutingSelection: claudeRoutingSelectionIds,
+    }),
     ...(["r10","r11-selection"].includes(atomicRelease) && {independentR10Operation: state.ownerIndependentTrial?.operationId}),
     ...(atomicRelease === "r9" && {independentR9Operation: ownerOperations(state).at(-1)?.operationId}),
     ...(recovered && {recoveredR8:{operationId:recovered.operationId,port:recovered.baseline.port}}),
-    ...((recovered || ["r7","r8","r9","r10","r11-selection"].includes(atomicRelease)) && {connectedAtPrepare:recovered ? recovered.restart.activeProjects : connectedProjects(state)}),
+    ...(ordinaryR13 && {ordinaryR13:{release:"r13-diagnostics-280", commit:ordinaryR13Commit,
+      approvalFingerprint:ordinaryR13Approval.fingerprint, asarSha256:ordinary280HostHash}}),
+    ...((recovered || ordinaryR13 || ["r7","r8","r9","r10","r11-selection"].includes(atomicRelease)) && {connectedAtPrepare:recovered ? recovered.restart.activeProjects : connectedProjects(state)}),
     activeProjects: state.projects.filter(p => p.status === "active").map(p => p.id),
     restrictedExecutable: launch.executableIdentity,
     stage,
@@ -545,7 +647,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
   assertHost(site);
   const host = hostQuery(site, ["status"]);
   need(
-    host.app.pid === hostPid && host.runtime.appVersion === (recovered || ["r9","r10","r11-selection"].includes(atomicRelease) ? "1.4.278" : "1.4.267"),
+    host.app.pid === hostPid && host.runtime.appVersion === (ordinaryR13 ? "1.4.280" : recovered || ["r9","r10","r11-selection"].includes(atomicRelease) ? "1.4.278" : "1.4.267"),
     "Unexpected running publish host",
   );
   site.runtimeId = host.runtime.runtimeId;
@@ -579,7 +681,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
       !current[0].needsReconsent,
     "Original plugin is not current",
   );
-  for (const revision of [base, "71cc46a", "1339f80", ...(["r9","r10","r11-selection"].includes(atomicRelease) ? ["f228e94ed05c97b656441e2680b315319b0d86b2"] : []), ...(["r10","r11-selection"].includes(atomicRelease) ? ["c30283aab219159de65826f9497f18a8221a1b02"] : []), ...(atomicRelease === "r11-selection" ? ["52db3e0f30e3181ca8c81ce3c46805beadad6cdf"] : [])])
+  for (const revision of [base, "71cc46a", "1339f80", ...(ordinaryR13 ? [ordinaryR13Commit] : []), ...(["r9","r10","r11-selection"].includes(atomicRelease) ? ["f228e94ed05c97b656441e2680b315319b0d86b2"] : []), ...(["r10","r11-selection"].includes(atomicRelease) ? ["c30283aab219159de65826f9497f18a8221a1b02"] : []), ...(atomicRelease === "r11-selection" ? ["52db3e0f30e3181ca8c81ce3c46805beadad6cdf"] : [])])
     execFileSync("git", ["merge-base", "--is-ancestor", revision, "HEAD"], {
       cwd: root,
     });
@@ -629,7 +731,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
     oldWorker,
     oldContext: site.oldContext,
     oldRoot,
-    oldManifestSha256: recovered ? recoveredPackageHash : atomic ? atomicInventories.get(atomicRelease) : initialSchema === 6 ? r4ArtifactsHash : liveListDigest,
+    oldManifestSha256: recovered ? recoveredPackageHash : ordinaryR13 ? ordinaryR13RecordHash : atomic ? atomicInventories.get(atomicRelease) : initialSchema === 6 ? r4ArtifactsHash : liveListDigest,
     audit: auditBalances(hostProfile),
     projects: state.projects.length,
     active: state.projects.filter((p) => p.status === "active").length,
@@ -677,7 +779,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
         identity(spec.stateDir, true) === spec.stateDirId,
       "STOP BLOCKED: original directories changed",
     );
-    verifyLivePackage(dirname(stage), spec.oldRoot, spec.initialSchema, spec.atomicPredecessor, spec.recoveredR8);
+    verifyLivePackage(dirname(stage), spec.oldRoot, spec.initialSchema, spec.atomicPredecessor, spec.recoveredR8, Boolean(spec.ordinaryR13));
     const live = spec.atomicPredecessor ? assertLiveAtomic(spec) : undefined;
     verifyStartingJournal(spec.stateDir, spec.initialSchema);
     const worker = originalProcess(spec.oldWorker),
@@ -708,7 +810,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
     checkWorkerOutboxFallback(join(spec.stateDir, "state.json"), join(spec.candidate, "main.mjs"));
     verifyRollbackState(spec, false);
     need(
-      pilotProject(state, (spec.atomicPredecessor || spec.recoveredR8) && spec.sqliteId).scopeDigest === spec.scopeDigest &&
+      pilotProject(state, (spec.atomicPredecessor || spec.recoveredR8 || spec.ordinaryR13) && spec.sqliteId).scopeDigest === spec.scopeDigest &&
         state.contextService?.projectIds?.includes(spec.projectId),
       "STOP BLOCKED: project or namespace changed",
     );
@@ -731,7 +833,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
     verifyRestrictedArtifact();
     if (spec.recoveredR8) checkRecoveredWriter(spec,state,readRecoveredR8(dirname(stage)));
     if (spec.atomicPredecessor || spec.recoveredR8) assertAtomicPilotStopped(spec, state);
-    if (spec.recoveredR8 || ["r7","r8","r9","r10","r11-selection"].includes(spec.atomicPredecessor?.release)) {
+    if (spec.recoveredR8 || spec.ordinaryR13 || ["r7","r8","r9","r10","r11-selection"].includes(spec.atomicPredecessor?.release)) {
       const verified = verifiedConnections(spec);
       assertReleaseConnections(state, spec, verified);
       const online = connectedProjects(state);
@@ -744,6 +846,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
       }
       if (online.some(id => !verified.includes(id)))
         appendFileSync(join(stage, "prestop-connections.jsonl"), JSON.stringify(online) + "\n", {mode:0o600});
+      console.log(JSON.stringify({unprotectedOffline: unprotectedOfflineIds(state, spec, verified)}));
     } else if (spec.activeProjects) assertReleaseConnections(state, spec);
     console.log(
       "Read-only pre-stop checks passed; a current operator decision is still required",
@@ -809,7 +912,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
         runtimeId: spec.runtimeId,
         oldWorker: spec.oldWorker,
         oldContext: spec.oldContext,
-        ...((spec.recoveredR8 || ["r7","r8","r9","r10","r11-selection"].includes(spec.atomicPredecessor?.release)) && {
+        ...((spec.recoveredR8 || spec.ordinaryR13 || ["r7","r8","r9","r10","r11-selection"].includes(spec.atomicPredecessor?.release)) && {
           connectedBeforeStop:[...new Set([...verifiedConnections(spec), ...connectedProjects(state)])],
         }),
         stableAdministratorInputs: true,
@@ -1080,6 +1183,44 @@ if (action === "seal-rollback") {
         } finally {
           ledger.close();
         }
+      }
+      // The Claude ledger the approved candidate may have created: qualified
+      // only here, against the fileId Core itself fixed, with the candidate
+      // writer provably retired — and only when prepare explicitly recorded
+      // that no ledger existed before the release. An old ledger keeps its
+      // prepare identity and is verified, never re-qualified; a file nobody
+      // can attribute refuses the rollback. The receipt is unoverwritable.
+      {
+        const claudeLedgerPath = join(spec.stateDir, "managed-claude.sqlite");
+        const claudeLedgerLive = absent(claudeLedgerPath)
+          ? null
+          : identity(claudeLedgerPath);
+        const evidenceFile = join(stage, "claude-ledger-evidence.json");
+        if (spec.claudeLedgerId === null) {
+          if (claudeLedgerLive) {
+            need(attempted, "Claude ledger appeared without a candidate");
+            const writer = JSON.parse(readFileSync(join(stage, "candidate-writer.json")));
+            const core = JSON.parse(readFileSync(join(spec.stateDir, "state.json")));
+            need(
+              claudeLedgerPhase(core) === "fixed" &&
+                claudeLedgerFileId(core) === sha(claudeLedgerLive),
+              "Rollback Claude ledger is not the file Core fixed",
+            );
+            jsonFile(evidenceFile, {
+              stage,
+              stateDirId: spec.stateDirId,
+              sqliteId: spec.sqliteId,
+              runtimeId: spec.runtimeId,
+              ledgerFileId: sha(claudeLedgerLive),
+              writer: { pid: writer.pid, contextPid: writer.contextPid },
+              time: new Date().toISOString(),
+            });
+          } else need(absent(evidenceFile), "Stale Claude ledger evidence");
+        } else if (typeof spec.claudeLedgerId === "string") {
+          need(absent(evidenceFile), "Claude ledger evidence may not replace the staged identity");
+          need(claudeLedgerLive === spec.claudeLedgerId, "Old Claude ledger replaced since prepare");
+        } else
+          need(!claudeLedgerLive && absent(evidenceFile), "Unstaged Claude ledger requires a re-staged release");
       }
       const files = {};
       for (const name of ["state.json", "conversations.sqlite", ...(spec.initialSchema === 6 ? ["credential-intents.json"] : [])]) {

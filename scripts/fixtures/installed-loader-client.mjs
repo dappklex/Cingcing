@@ -12,7 +12,9 @@ export async function startInstalledLoader({
   const child = fork(loader, [], {
     execPath: executable,
     execArgv: [],
-    serialization: "advanced",
+    // The installed 1.4.280 loader runs Electron's Node 24; a Node >=25
+    // supervisor must speak JSON IPC or every message silently fails to parse.
+    serialization: "json",
     cwd: home,
     stdio: ["ignore", "ignore", "ignore", "ipc"],
     env: {
