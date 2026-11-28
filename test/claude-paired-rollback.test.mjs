@@ -736,6 +736,19 @@ test(
       async (b) => {
         h.failNextSends(1);
         assert.equal((await b.emit("r", 1)).status, "received");
+        // Since cc85236 receive() settles on the durable claim and returns
+        // immediately; the turn runs in the background (routing's track()
+        // owns its outcome). Wait until the background turn has been
+        // observed — its failed send recorded the second uncertain row —
+        // BEFORE ending the activation, so close() no longer lands in the
+        // enroll/admission window (where the just-claimed source is refused
+        // session_conflict and fenced, never served). Tests follow the
+        // receipt; same fix as the long-turn line's fa1a491.
+        await eventually(
+          async () => (await h.ledger()).tables.managed_deliveries.filter((d) => d.state === "uncertain").length === 2,
+          "the independent route's failed send recorded uncertain",
+          30000,
+        );
       },
     );
     const middle = await h.ledger();
@@ -768,7 +781,27 @@ test(
         (error) => error,
       );
       t.diagnostic("independent reply with both slots held: " + (outcome?.code ?? outcome?.delivery ?? outcome?.status));
-      assert.equal(outcome?.code ?? "sent", "capacity_exhausted");
+      // cc85236's receive() settles on the durable claim and returns
+      // {status:"received"}; the refusal no longer surfaces to the caller.
+      // The background turn still runs to completion — its reply enters the
+      // outbox and a delivery row is joined — but the send is refused by the
+      // exhausted slots, so the row stays "pending" forever: never sent, no
+      // attempt, no receipt (nothing writes a dispatch code here either).
+      // Assert the same facts from the ledger: om_r5's dispatch row exists
+      // and its delivery row is pending (the outbound and request counts
+      // below carry the "turn ran, reply never left" half).
+      await eventually(
+        async () => {
+          const tables = (await h.ledger()).tables;
+          const dispatch = tables.managed_dispatches.find((row) => row.source_key === "om_r5");
+          return (
+            dispatch != null &&
+            tables.managed_deliveries.some((row) => row.dispatch === dispatch.id && row.state === "pending")
+          );
+        },
+        "om_r5's delivery row exists and stays pending (never sent)",
+        30000,
+      );
       await new Promise((resolve) => setImmediate(resolve));
       closed = await c.instance.close().then(
         () => "closed",
