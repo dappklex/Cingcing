@@ -2,7 +2,11 @@ import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
-import legacy, { deactivate as stopV6 } from "../../src/main.mjs";
+import {
+  activatePlugin,
+  deactivate as stopV6,
+  readClaudeRoutingSelection,
+} from "../../src/main.mjs";
 import {
   absent,
   assertBackup,
@@ -12,15 +16,109 @@ import {
   assertSettledJournal,
   auditBalances,
   exited,
+  identity,
   loader,
   need,
   retiredPluginRoot,
+  sha,
 } from "./owner-pilot-site.mjs";
+import {
+  claudeLedgerFileId,
+  claudeLedgerPhase,
+} from "../../src/managed-claude-ledger-identity.mjs";
 const site = __CINGCING_OWNER_SITE__;
 export { verifyWorkerOutboxState } from "../../src/core.mjs";
 let stop;
 export async function deactivate() {
   if (stop) await stop();
+}
+// The rollback's Claude scope is decided by the staged record, never by the
+// residual selection file alone. The ledger that keeps earlier claimed
+// sources denied must be the one the record fixed (at prepare, or in the
+// stage's own seal-time evidence); a ledger nobody staged, or a different
+// file at the path, refuses activation — earlier claimed sources must never
+// fall back to the ordinary path on an unverifiable ledger.
+function assertFallbackClaudeLedger(site) {
+  const file = join(site.stateDir, "managed-claude.sqlite");
+  const live = absent(file) ? null : identity(file);
+  const evidence = join(site.stage, "claude-ledger-evidence.json");
+  const receipt = absent(evidence)
+    ? null
+    : JSON.parse(readFileSync(evidence, "utf8"));
+  if (typeof site.claudeLedgerId === "string") {
+    // A ledger Core had already fixed before this release keeps the identity
+    // prepare staged; no seal-time evidence may replace or stand beside it.
+    need(!receipt, "Claude ledger evidence contradicts the staged identity");
+    need(live === site.claudeLedgerId, "Fallback Claude ledger identity changed");
+    return;
+  }
+  // Only a prepare that explicitly recorded the absence may later qualify a
+  // ledger the approved candidate created, and only through the seal receipt.
+  need(site.claudeLedgerId === null, "Fallback Claude ledger was never staged");
+  if (!live) {
+    need(!receipt, "Claude ledger evidence names no file");
+    return;
+  }
+  const writerFile = join(site.stage, "candidate-writer.json");
+  const writer = absent(writerFile)
+    ? null
+    : JSON.parse(readFileSync(writerFile));
+  need(
+    receipt &&
+      writer &&
+      receipt.stage === site.stage &&
+      receipt.stateDirId === site.stateDirId &&
+      receipt.sqliteId === site.sqliteId &&
+      typeof receipt.ledgerFileId === "string" &&
+      receipt.ledgerFileId === sha(live) &&
+      receipt.writer?.pid === writer.pid &&
+      receipt.writer?.contextPid === writer.contextPid &&
+      exited(writer.pid) &&
+      exited(writer.contextPid),
+    "Fallback Claude ledger lacks qualified evidence",
+  );
+  // Core, the actual file and the sealed receipt must all name the same one.
+  const core = JSON.parse(
+    readFileSync(join(site.stateDir, "state.json"), "utf8"),
+  );
+  need(
+    claudeLedgerPhase(core) === "fixed" &&
+      claudeLedgerFileId(core) === sha(live),
+    "Fallback Claude ledger disagrees with Core",
+  );
+}
+// A residual selection file is evidence only while the staged record can
+// attribute every entry: each project must be one the release staged as
+// authorized, and this round's returned target (always attributable, never
+// re-composed) is dropped. Other authorized routes survive; an empty
+// remainder explicitly disables the composition. Anything the record cannot
+// attribute refuses activation instead of guessing.
+async function rollbackClaudeRouting(site) {
+  assertFallbackClaudeLedger(site);
+  const selection = await readClaudeRoutingSelection(site.stateDir);
+  if (!selection) return false;
+  need(
+    Array.isArray(site.activeProjects) &&
+      site.activeProjects.includes(site.projectId),
+    "Fallback Claude scope was never staged",
+  );
+  const staged = new Set([
+    ...(Array.isArray(site.claudeRoutingSelection)
+      ? site.claudeRoutingSelection
+      : []),
+    site.projectId,
+  ]);
+  for (const entry of selection.projects)
+    need(
+      entry &&
+        typeof entry.projectId === "string" &&
+        staged.has(entry.projectId),
+      "Fallback Claude selection is not attributable to the staged scope",
+    );
+  const projects = selection.projects.filter(
+    (entry) => entry.projectId !== site.projectId,
+  );
+  return projects.length ? { ...selection, projects } : false;
 }
 export default async function activate(host) {
   need(
@@ -85,10 +183,18 @@ export default async function activate(host) {
   assertSettledJournal(site.stateDir);
   auditBalances(site.hostProfile);
   if (receipt.schema === 6) {
-    stop = stopV6;
-    // The fallback never composes a Claude route from a residual selection
-    // file; the ledger alone keeps the sources claimed earlier denied.
-    await legacy(host, { claudeSelectionFile: false });
+    // The rollback calls the entry that actually receives options. This
+    // round's returned target is never re-composed; the other routes the
+    // staged record attributes survive, and the ledger evidence is verified
+    // before anything serves. Refusal here keeps earlier claimed sources
+    // off the ordinary path instead of guessing a scope.
+    const plugin = await activatePlugin(host, {
+      claudeRouting: await rollbackClaudeRouting(site),
+    });
+    stop = async () => {
+      await plugin?.close();
+      await stopV6();
+    };
   } else {
     const v5 = await import(new URL("./v5/main.mjs", import.meta.url).href);
     stop = v5.deactivate;

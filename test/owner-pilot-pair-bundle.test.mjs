@@ -213,10 +213,19 @@ test("the published candidate's trusted decision handler persists first and comp
   assert.match(release, /catch \(error\d*\) \{\s*console\.error\(\s*drained\d*\s*\?\s*`\[Cingcing\] Claude [^`]*\$\{projectId\}[^`]*\$\{error\d*\?\.code \?\? error\d*\?\.message \?\? "unknown"\}[^`]*`\s*:\s*`\[Cingcing\] Claude [^`]*\$\{error\d*\?\.code \?\? error\d*\?\.message \?\? "unknown"\}[^`]*\$\{projectId\}[^`]*`\s*\);\s*runtime\.releaseClaudeTarget\(projectId, null\);\s*throw error\d*;\s*\}\s*runtime\.attachClaudeRouting\(claudeRouting\);\s*runtime\.releaseClaudeTarget\(projectId\);\s*return withdrawn;/);
   // The fallback (ordinary entry) carries the handler source but registers it
   // under `if (atomic)` only; it never carries the site's proposal, and its
-  // activation disables the state-directory selection file explicitly.
+  // activation calls the options-receiving entry with a scope the staged
+  // record decides: this round's returned target is dropped, other routes
+  // the record attributes survive, and an empty remainder disables the
+  // composition explicitly. The ledger is verified against the staged
+  // identity or the qualified seal receipt before anything serves.
   assert.doesNotMatch(fallback, /managedClaudeRouting:\s*\w+\.managedClaudeRouting/);
   assert.match(fallback, /claude-routing\.json/);
-  assert.match(fallback, /await activate\(host, \{ claudeSelectionFile: false \}\);/);
+  assert.match(fallback, /await activatePlugin\(host, \{\s*claudeRouting: await rollbackClaudeRouting\(site\),?\s*\}\)/);
+  assert.match(fallback, /selection\.projects\.filter\(\s*\(entry\) => entry\.projectId !== site\d*\.projectId,?\s*\)/);
+  assert.match(fallback, /Fallback Claude selection is not attributable to the staged scope/);
+  assert.match(fallback, /Fallback Claude ledger lacks qualified evidence/);
+  assert.match(fallback, /Fallback Claude ledger identity changed/);
+  assert.match(fallback, /Fallback Claude ledger was never staged/);
   assert.match(fallback, /options\.claudeRouting \?\? \(options\.claudeSelectionFile === false \? null : await readClaudeRoutingSelection\(directory\)\)/);
   // The candidate's ordinary entry keeps the same explicit switch.
   assert.match(candidate, /options\.claudeSelectionFile === false \? null : await readClaudeRoutingSelection\(directory\d*\)/);
