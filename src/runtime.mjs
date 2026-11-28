@@ -1258,6 +1258,33 @@ export class Runtime {
         slots = this.connections;
         slots.set(id, connection);
         if (!repair) this.unreadyProjects.delete(id);
+        // A fresh transport is the route's one chance to serve what an
+        // earlier transport received but provably never started: the route
+        // decides from its own ledger, idempotently, whatever connected
+        // here. Fire and forget — this connect's callback budget is not the
+        // resumed turn's, and the transport's own checks guard every send.
+        const resumeRouting = this.#claudeRouting;
+        if (typeof resumeRouting?.resume === "function") {
+          try {
+            resumeRouting.resume(id, {
+              appId: p.appId,
+              check: () => {
+                if (
+                  !current() ||
+                  this.#ingressObservations.get(connection) !== observation
+                )
+                  throw Object.assign(new Error("Claude transport retired"), {
+                    code: "authorization_revoked",
+                  });
+              },
+              sendText: (input, assertCurrent) =>
+                createFeishuEgressDiagnostic(input.uuid, () => {
+                  assertCurrent();
+                  return true;
+                }).run(() => connection.sendText(input)),
+            });
+          } catch {}
+        }
       } finally {
         this.connecting.delete(connection);
       }

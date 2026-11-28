@@ -131,7 +131,8 @@ export class ConversationStore {
       `);
       // The Claude private-chat route records each claimed source before
       // admission, so a retired audience never lets an old source fall back.
-      if (claudeRouting) this.#db.exec(`
+      if (claudeRouting) {
+        this.#db.exec(`
         CREATE TABLE IF NOT EXISTS claude_dm_sources (
           project TEXT NOT NULL, channel TEXT NOT NULL, message_id TEXT NOT NULL,
           event_id TEXT NOT NULL, actor_id TEXT NOT NULL, claimed_at INTEGER NOT NULL,
@@ -147,6 +148,20 @@ export class ConversationStore {
           source_key TEXT, settled_at INTEGER NOT NULL,
           PRIMARY KEY(project,turn_id));
       `);
+        // The pending event a claim carries: the canonical source itself, so
+        // the turn a transport received but never started can be served by
+        // the next one. Nullable by design — claims predate the column and
+        // over-cap payloads claim without one — so no version moves and a
+        // reader that ignores it reads the same ledger.
+        if (
+          !this.#db
+            .prepare(
+              "SELECT 1 FROM pragma_table_info('claude_dm_sources') WHERE name='pending_event'",
+            )
+            .get()
+        )
+          this.#db.exec("ALTER TABLE claude_dm_sources ADD COLUMN pending_event TEXT");
+      }
       migrateOwnedLedger(this.#db);
       migrateManagedExecutor(this.#db);
       migrateManagedOutbound(this.#db, version);
@@ -352,13 +367,18 @@ export class ConversationStore {
   }
   // Durable claim of one private-chat source by the Claude route. The first
   // claim wins; a later delivery of the same message is a duplicate forever.
-  claimClaudeSource({ projectId, channelId, messageId, eventId, actorId, claimedAt }) {
+  // `pendingEvent` is the serialized canonical source the turn will need if
+  // the receiving transport dies before the turn starts — written in this
+  // same row, this same write, or not at all.
+  claimClaudeSource({ projectId, channelId, messageId, eventId, actorId, claimedAt, pendingEvent = null }) {
     if (!Number.isSafeInteger(claimedAt) || claimedAt < 0) throw new TypeError("Invalid claim time");
+    if (pendingEvent !== null && typeof pendingEvent !== "string")
+      throw new TypeError("Invalid pending event");
     return this.#db.prepare(
-      `INSERT OR IGNORE INTO claude_dm_sources(project,channel,message_id,event_id,actor_id,claimed_at)
-       VALUES(?,?,?,?,?,?)`,
+      `INSERT OR IGNORE INTO claude_dm_sources(project,channel,message_id,event_id,actor_id,claimed_at,pending_event)
+       VALUES(?,?,?,?,?,?,?)`,
     ).run(
-      id(projectId), id(channelId), id(messageId), id(eventId), id(actorId), claimedAt,
+      id(projectId), id(channelId), id(messageId), id(eventId), id(actorId), claimedAt, pendingEvent,
     ).changes === 1;
   }
   hasClaudeSource(projectId, messageId) {
@@ -403,7 +423,7 @@ export class ConversationStore {
   claudeClaimedNeverStarted(projectId) {
     return this.#db
       .prepare(
-        `SELECT s.message_id, s.event_id, s.actor_id, s.claimed_at, d.code
+        `SELECT s.message_id, s.event_id, s.actor_id, s.channel, s.claimed_at, s.pending_event, d.code
          FROM claude_dm_sources s
          LEFT JOIN managed_dispatches d
            ON d.source_key=s.message_id

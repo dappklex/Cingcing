@@ -21,6 +21,7 @@ import { DatabaseSync } from "node:sqlite";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createAtomicPlugin } from "../src/main.mjs";
+import { ConversationStore } from "../src/conversation-store.mjs";
 import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../src/codex-restricted-app-server-profile.mjs";
 import { localModel } from "../scripts/claude-validation/model.mjs";
 import { fixture } from "./fixtures/plugin-atomic-fixture.mjs";
@@ -99,17 +100,20 @@ after(async () => {
 async function harness() {
   if (site) return site;
   const base = await realpath(await mkdtemp(join(tmpdir(), "ws-long-turn-reliability-")));
-  // The FIRST model request stays pending until released; every later one
-  // answers at once. The pending request is the long model turn.
+  // The long model turn is om_ws1's request: it stays pending until
+  // released; every other request answers at once. The pending request is
+  // the turn that must not hold an ingress callback open.
   let modelRequests = 0,
     released = false,
     releaseFirst;
   const firstHeld = new Promise((r) => (releaseFirst = r));
   const model = await localModel((body) => {
     const wire = JSON.stringify(body.messages);
-    const word = /WORD-[0-9a-z]+/i.exec(wire)?.[0] ?? "none";
+    // The session carries its history on every request: the word that matters
+    // is the current message's, which arrives last on the wire.
+    const word = [...wire.matchAll(/WORD-[0-9a-z]+/gi)].at(-1)?.[0] ?? "none";
     modelRequests++;
-    if (modelRequests === 1)
+    if (!released && wire.includes("WORD-slow1"))
       return firstHeld.then(() => ({ type: "text", text: "late stored " + word }));
     return Promise.resolve({
       type: "text",
@@ -161,7 +165,27 @@ async function harness() {
   let claimClock = Date.now();
   const claimedAt = () => ++claimClock;
   const ledgerPath = join(f.domain.actualRoot, "managed-claude.sqlite");
+  // The route-shaped ledger, even when this file's earlier tests never ran:
+  // the schema (and its pending_event column) and the registered audience the
+  // composition itself would have written before its first claim.
+  const ensureLedger = () => {
+    if (!existsSync(ledgerPath)) {
+      const store = new ConversationStore(ledgerPath, { claudeRouting: true });
+      try {
+        store.registerAgent({ projectId: "p", agentId: "claude" });
+        store.registerChannel({
+          projectId: "p",
+          channelId: channel,
+          kind: "private",
+          mainAgentId: "claude",
+        });
+      } finally {
+        store.close();
+      }
+    }
+  };
   const seedClaim = ({ messageId, text, approval = approvalId, withPending = true, at }) => {
+    ensureLedger();
     const db = new DatabaseSync(ledgerPath, { timeout: 10000 });
     try {
       const columns = db
@@ -189,6 +213,7 @@ async function harness() {
     }
   };
   const seedFence = (messageId, reason) => {
+    ensureLedger();
     const db = new DatabaseSync(ledgerPath, { timeout: 10000 });
     try {
       db.prepare(
@@ -309,8 +334,15 @@ test("the ingress callback settles on the durable receipt while the model turn i
     const before = { requests: h.modelRequests, outbound: h.outbound.length };
     h.emit(a.gate); // step 1: om_ws1, its model reply held
     await h.eventually(() => Atomics.load(a.gate, 4) >= 1, "early ack within 15 s", 15000);
+    // The ack settles while the turn is still running: the model request is
+    // in flight and held — it arrived after the durable receipt, never
+    // behind the callback.
+    await h.eventually(
+      () => h.modelRequests >= before.requests + 1,
+      "the model request arrives and is held",
+      30000,
+    );
     assert.equal(h.released, false, "the model reply is still pending at the ack");
-    assert.ok(h.modelRequests <= before.requests + 1, "no extra model work at the ack");
     assert.equal(h.hostHealth()?.faultCode ?? null, null, "the host never fenced the callback");
     h.releaseFirst();
     await h.eventually(
