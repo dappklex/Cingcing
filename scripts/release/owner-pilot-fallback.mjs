@@ -2,6 +2,7 @@ import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
+import { DatabaseSync } from "node:sqlite";
 import {
   activatePlugin,
   deactivate as stopV6,
@@ -32,13 +33,69 @@ let stop;
 export async function deactivate() {
   if (stop) await stop();
 }
+// A fixed ledger is verified by what it physically is, read-only, before any
+// route serves: a sqlite database that passes full integrity, carries the
+// conversation structure this route's writer creates, and answers for the
+// claimed-source tables whose denials the rollback must preserve. The file's
+// size is never proof.
+function verifyClaudeLedgerFile(file) {
+  let db = null;
+  try {
+    db = new DatabaseSync(file, { readOnly: true });
+    need(
+      db.prepare("PRAGMA quick_check").get().quick_check === "ok" &&
+        !db.prepare("PRAGMA foreign_key_check").get(),
+      "Fallback Claude ledger integrity failed",
+    );
+    const tables = new Set(
+      db
+        .prepare(
+          "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+        )
+        .all()
+        .map((row) => row.name),
+    );
+    need(
+      [
+        "agents",
+        "channels",
+        "conversations",
+        "messages",
+        "claude_dm_sources",
+        "claude_fenced_sources",
+        "claude_withdrawn_turns",
+      ].every((name) => tables.has(name)),
+      "Fallback Claude ledger structure is not this route's ledger",
+    );
+    for (const name of [
+      "claude_dm_sources",
+      "claude_fenced_sources",
+      "claude_withdrawn_turns",
+    ])
+      db.prepare(`SELECT COUNT(*) AS count FROM "${name}"`).get();
+  } catch (error) {
+    // This helper's own refusals pass through; anything sqlite could not read
+    // is the same refusal to activate.
+    if (
+      error instanceof Error &&
+      error.message.startsWith("Fallback Claude ledger")
+    )
+      throw error;
+    throw Error("Fallback Claude ledger cannot be read as a database");
+  } finally {
+    db?.close();
+  }
+}
 // The rollback's Claude scope is decided by the staged record, never by the
 // residual selection file alone. The ledger that keeps earlier claimed
 // sources denied must be the one the record fixed (at prepare, or in the
 // stage's own seal-time evidence); a ledger nobody staged, or a different
 // file at the path, refuses activation — earlier claimed sources must never
-// fall back to the ordinary path on an unverifiable ledger.
-function assertFallbackClaudeLedger(site) {
+// fall back to the ordinary path on an unverifiable ledger. A path Core still
+// records (intent, fixed or blocked) with no file at all is the same refusal:
+// whatever denials that ledger carried are gone with it, so no residual
+// selection may compose against a fresh one.
+function assertFallbackClaudeLedger(site, core) {
   const file = join(site.stateDir, "managed-claude.sqlite");
   const live = absent(file) ? null : identity(file);
   const evidence = join(site.stage, "claude-ledger-evidence.json");
@@ -50,6 +107,7 @@ function assertFallbackClaudeLedger(site) {
     // prepare staged; no seal-time evidence may replace or stand beside it.
     need(!receipt, "Claude ledger evidence contradicts the staged identity");
     need(live === site.claudeLedgerId, "Fallback Claude ledger identity changed");
+    verifyClaudeLedgerFile(file);
     return;
   }
   // Only a prepare that explicitly recorded the absence may later qualify a
@@ -57,6 +115,10 @@ function assertFallbackClaudeLedger(site) {
   need(site.claudeLedgerId === null, "Fallback Claude ledger was never staged");
   if (!live) {
     need(!receipt, "Claude ledger evidence names no file");
+    need(
+      claudeLedgerPhase(core) === "unregistered",
+      "Fallback Claude ledger is gone while Core still records it",
+    );
     return;
   }
   const writerFile = join(site.stage, "candidate-writer.json");
@@ -78,14 +140,12 @@ function assertFallbackClaudeLedger(site) {
     "Fallback Claude ledger lacks qualified evidence",
   );
   // Core, the actual file and the sealed receipt must all name the same one.
-  const core = JSON.parse(
-    readFileSync(join(site.stateDir, "state.json"), "utf8"),
-  );
   need(
     claudeLedgerPhase(core) === "fixed" &&
       claudeLedgerFileId(core) === sha(live),
     "Fallback Claude ledger disagrees with Core",
   );
+  verifyClaudeLedgerFile(file);
 }
 // A residual selection file is evidence only while the staged record can
 // attribute every entry: each project must be one the release staged as
@@ -94,7 +154,10 @@ function assertFallbackClaudeLedger(site) {
 // remainder explicitly disables the composition. Anything the record cannot
 // attribute refuses activation instead of guessing.
 async function rollbackClaudeRouting(site) {
-  assertFallbackClaudeLedger(site);
+  assertFallbackClaudeLedger(
+    site,
+    JSON.parse(readFileSync(join(site.stateDir, "state.json"), "utf8")),
+  );
   const selection = await readClaudeRoutingSelection(site.stateDir);
   if (!selection) return false;
   need(

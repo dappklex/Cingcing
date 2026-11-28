@@ -559,7 +559,10 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
         p.ownerId === g.ownerId && p.allowedChatIds.includes(g.chatId))),
       "Use an existing project, app, owner and approved Feishu group");
   }
-  const original = pilotProject(state, (atomic || recovered) && identity(join(stateDir, "conversations.sqlite")));
+  // The ordinary r13 predecessor owns the same physical ledger the R10-era
+  // anchor bound, so its reservation is verified against the file — not
+  // demanded pristine.
+  const original = pilotProject(state, (atomic || recovered || ordinaryR13) && identity(join(stateDir, "conversations.sqlite")));
   const dbFile = join(stateDir, "conversations.sqlite");
   // Optional reviewed Claude proposal for the anchor project: read-only toward
   // Core and the ledger. It requires the pilot route formally closed in Core

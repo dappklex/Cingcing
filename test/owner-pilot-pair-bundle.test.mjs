@@ -226,6 +226,14 @@ test("the published candidate's trusted decision handler persists first and comp
   assert.match(fallback, /Fallback Claude ledger lacks qualified evidence/);
   assert.match(fallback, /Fallback Claude ledger identity changed/);
   assert.match(fallback, /Fallback Claude ledger was never staged/);
+  // The vanished-ledger refusal and the read-only physical verification of
+  // whatever file the record does qualify.
+  assert.match(fallback, /Fallback Claude ledger is gone while Core still records it/);
+  assert.match(fallback, /Fallback Claude ledger cannot be read as a database/);
+  assert.match(fallback, /Fallback Claude ledger integrity failed/);
+  assert.match(fallback, /Fallback Claude ledger structure is not this route's ledger/);
+  assert.match(fallback, /PRAGMA quick_check/);
+  assert.match(fallback, /PRAGMA foreign_key_check/);
   assert.match(fallback, /options\.claudeRouting \?\? \(options\.claudeSelectionFile === false \? null : await readClaudeRoutingSelection\(directory\)\)/);
   // The candidate's ordinary entry keeps the same explicit switch.
   assert.match(candidate, /options\.claudeSelectionFile === false \? null : await readClaudeRoutingSelection\(directory\d*\)/);
