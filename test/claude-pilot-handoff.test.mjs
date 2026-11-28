@@ -169,7 +169,11 @@ const snapshotOf = (workspace, activations) => ({
     },
   ],
 });
-// The route only asks the Core for snapshots and committed updates.
+// The route only asks the Core for snapshots and committed updates. The
+// ledger's identity is recorded in Core (the creation intent, the temporary
+// ledger's identity and the fix), so the stand-in commits a transaction's
+// draft the way the real store does — the draft replaces the snapshot and the
+// committed listeners run — without the real store's validation.
 function standInCore(initial) {
   let current = initial;
   const listeners = new Set();
@@ -183,6 +187,12 @@ function standInCore(initial) {
       current = next;
       for (const fn of listeners) fn();
     },
+    async transact(change) {
+      const draft = structuredClone(current);
+      const result = await change(draft);
+      this.commit(draft);
+      return structuredClone(result);
+    },
   };
 }
 
@@ -192,7 +202,21 @@ async function harness(t, build, { executable = claudeExecutable } = {}) {
   const workspace = join(dir, "private");
   await mkdir(workspace);
   await mkdir(join(dir, "other"));
-  const model = await localModel((body) => {
+  // A held model: while `hold.on`, every reply waits for `hold.open()`, so the
+  // turn that asked for it stays in flight.
+  const held = [];
+  const hold = {
+    on: false,
+    get requests() {
+      return model.requests.length;
+    },
+    open() {
+      hold.on = false;
+      for (const release of held.splice(0)) release();
+    },
+  };
+  const model = await localModel(async (body) => {
+    if (hold.on) await new Promise((resolve) => held.push(resolve));
     const wire = JSON.stringify(body.messages);
     return { type: "text", text: "stored " + (/WORD-[0-9a-z]+/i.exec(wire)?.[0] ?? "none") };
   });
@@ -234,10 +258,24 @@ async function harness(t, build, { executable = claudeExecutable } = {}) {
     services.push(service);
     return service;
   };
+  // A hung transport send: while `send.hang`, sendText waits for `send.open()`,
+  // so the reply's delivery stays in flight.
+  const sending = [];
+  const send = {
+    hang: false,
+    get inFlight() {
+      return sending.length;
+    },
+    open() {
+      send.hang = false;
+      for (const release of sending.splice(0)) release();
+    },
+  };
   const transport = {
     appId: "cli_fixture",
     check() {},
     sendText: async (input) => {
+      if (send.hang) await new Promise((resolve) => sending.push(resolve));
       outbound.push(input);
       return { messageId: "om_out" + outbound.length };
     },
@@ -298,6 +336,8 @@ async function harness(t, build, { executable = claudeExecutable } = {}) {
     start,
     event,
     commit,
+    hold,
+    send,
     // The proof a sealed proposal carries, derived from the live shape.
     record: () => ownerPilotHandoverProof(core.snapshot(), "p"),
     // The trusted entry's decision and withdrawal, committed like Core does.
@@ -313,6 +353,15 @@ async function harness(t, build, { executable = claudeExecutable } = {}) {
       service.claims("p", chatId, messageId, text),
     ledgerClaims: () =>
       rows("SELECT message_id FROM claude_dm_sources ORDER BY message_id").map((r) => r.message_id),
+    // The project's turns by the status the ledger gives them, and what a
+    // withdrawal settled as never answered.
+    ledgerTurns: () =>
+      rows(
+        "SELECT d.source_key, t.status, t.uncertain_reason FROM managed_turns t LEFT JOIN managed_dispatches d ON d.task = t.task AND d.message = t.message ORDER BY t.id",
+      ),
+    deliveries: () => rows("SELECT state FROM managed_deliveries ORDER BY outbox_id"),
+    settled: () =>
+      rows("SELECT kind, source_key FROM claude_withdrawn_turns ORDER BY settled_at, turn_id"),
     fenced: () =>
       rows("SELECT message_id, reason FROM claude_fenced_sources ORDER BY message_id"),
   };
@@ -643,6 +692,79 @@ test("trusted withdrawal: the route drains the project first; the record is with
   h.withdrawRecord();
   await assert.rejects(h.start(h.record()), /not in effect/);
   assert.deepEqual(h.ledgerClaims(), ["om_new1"]);
+});
+
+// A turn the model still holds when the withdrawal comes gets its bound (30 s)
+// to finish on its own. Past it, with nothing unknown at stake, the sessions
+// stop and the cut turn is settled as never answered — kept in the ledger as
+// uncertain with the stop's own reason, no reply ever sent — and the withdrawal
+// resolves within that one bound.
+test("a turn the model still holds at the withdrawal gets its bound, is then stopped and settled as never answered: the withdrawal resolves within one bound past it, the cut turn kept uncertain with the stop's reason and no reply ever sent", { timeout: 120000 }, async (t) => {
+  const h = await harness(t, (workspace) => formallyClosedVariant(workspace));
+  h.decide();
+  const service = await h.start(h.record());
+  h.hold.on = true;
+  const first = h.receive(service, "om_new1", "Remember WORD-bound1. Reply OK.");
+  await eventually(() => h.hold.requests === 1, "the held model request");
+  const startedAt = Date.now();
+  assert.deepEqual(await service.withdraw("p"), { abandoned: 1 });
+  const elapsed = Date.now() - startedAt;
+  t.diagnostic("a withdrawal over a turn the model held resolved in " + elapsed + " ms");
+  assert.ok(elapsed >= 29_000 && elapsed < 59_000, "one bound given, not two: " + elapsed);
+  assert.deepEqual(await first, { status: "received" });
+  assert.deepEqual(h.ledgerTurns(), [
+    { source_key: "om_new1", status: "uncertain", uncertain_reason: "physical_stop_unreconciled" },
+  ]);
+  assert.deepEqual(h.settled(), [{ kind: "interrupted", source_key: "om_new1" }]);
+  assert.equal(h.outbound.length, 0);
+  assert.equal(h.hold.requests, 1);
+  assert.equal(service.status("p").status, "retired");
+  assert.equal(service.status("p").abandoned, 1);
+  assert.equal(service.status("p").unconfirmed, 0);
+  h.hold.open();
+});
+
+// The bound's own refusal. A reply whose transport send is still in flight when
+// both bounds expired (the send keeps its own timeout in production) leaves the
+// withdrawal refusing with the typed in-flight refusal after the sessions
+// stopped: the record untouched, nothing settled, the send neither resent nor
+// marked, the route serving on. Once the send ended well, the withdrawal
+// resolves, the turn judged by its receipt.
+test("a reply whose transport send is still in flight past both bounds: the withdrawal stops the sessions and refuses with claude_handover_turn_in_flight (the record untouched, nothing settled, the send neither resent nor marked, the route serving on), then resolves once the send ended well, the turn judged by its receipt", { timeout: 180000 }, async (t) => {
+  const h = await harness(t, (workspace) => formallyClosedVariant(workspace));
+  h.decide();
+  const service = await h.start(h.record());
+  h.send.hang = true;
+  const first = h.receive(service, "om_new1", "Remember WORD-bound2. Reply OK.");
+  await eventually(() => h.send.inFlight === 1, "the send in flight");
+  const startedAt = Date.now();
+  await assert.rejects(service.withdraw("p"), { code: "claude_handover_turn_in_flight" });
+  const elapsed = Date.now() - startedAt;
+  t.diagnostic("a withdrawal refused by a send in flight past both bounds resolved in " + elapsed + " ms");
+  assert.ok(elapsed >= 59_000 && elapsed < 95_000, "both bounds were given: " + elapsed);
+  assert.equal(h.outbound.length, 0);
+  assert.deepEqual(h.settled(), []);
+  assert.deepEqual(h.ledgerTurns(), [
+    { source_key: "om_new1", status: "completed", uncertain_reason: null },
+  ]);
+  assert.deepEqual(h.deliveries(), [{ state: "sending" }]);
+  const during = service.status("p");
+  assert.equal(during.status, "active");
+  assert.equal(during.pending, 1);
+  assert.equal(during.abandoned, 0);
+  assert.equal(during.unconfirmed, 1);
+  // The send ends well: its receipt is recorded, nothing is resent.
+  h.send.open();
+  assert.deepEqual(await first, { status: "received" });
+  assert.equal(h.outbound.length, 1);
+  assert.equal(h.outbound[0].text, "stored WORD-bound2");
+  assert.deepEqual(h.deliveries(), [{ state: "sent" }]);
+  assert.deepEqual(await service.withdraw("p"), { abandoned: 0 });
+  assert.equal(service.status("p").status, "retired");
+  assert.equal(service.status("p").abandoned, 0);
+  assert.equal(service.status("p").unconfirmed, 0);
+  assert.deepEqual(h.settled(), []);
+  assert.equal(h.outbound.length, 1);
 });
 
 test("a profile whose executable cannot be opened is refused at composition, before any ledger opens", async (t) => {

@@ -139,7 +139,12 @@ test("the published candidate's trusted decision handler persists first and comp
   // Every composition passes that same reader; nothing else reads a secret
   // for the route.
   assert.equal(positions(candidate, "credentials: claudeCredentials").length, 3);
-  assert.match(candidate, /route: suspendedClaudeRouting\(named, code, claude\.openManagedClaudeClaims\)/);
+  assert.match(candidate, /route: suspendedClaudeRouting\(named, code, claude\)/);
+  // Every residual reader is handed the Core store beside the ledger path —
+  // a ledger is trusted by Core's record alone, never opened for reading
+  // without it — at all three sites (the suspended route, the ordinary
+  // residual, the activation residual).
+  assert.equal(positions(candidate, "openManagedClaudeClaims({ file: claudeLedger, core: store })").length, 3);
   assert.match(candidate, /if \(resuming && claudeRoutingStatus\.status === "suspended" && claudeRouting\)\s*return \{ route: claudeRouting, routing: claudeRoutingStatus \};/);
   // Exactly three compositions exist in the entry: the ordinary selection, the
   // activation, and the decision's own — none anywhere else.
@@ -174,22 +179,37 @@ test("the published candidate's trusted decision handler persists first and comp
   assert.doesNotMatch(release, /openManagedClaudeClaims\(/);
   assert.match(release, /if \(drained\d*\?\.abandoned\)\s*console\.error\(\s*`\[Cingcing\] Claude [^`]*\$\{projectId\}[^`]*\$\{drained\d*\.abandoned\}[^`]*claude_withdrawn_turns[^`]*`\s*\);/);
   // The suspended route's own withdrawal settles before the record: without
-  // a residual (an unopenable or an absent ledger), a ledger that was
-  // replaced, a launch in flight, a turn holding its writer, or a reply whose
-  // send ended unknown, refuses. An absent path is pinned as a refusal
-  // explicitly: nothing may reintroduce a release on path existence alone,
-  // and nothing may read a launch count in place of the settlement.
+  // a residual — an unopenable or an absent ledger, or a path Core registered
+  // but does not let a reader trust (a blocked path, a pending intent, a file
+  // that is not the one Core fixed) — a ledger that was replaced, a launch in
+  // flight, a turn holding its writer, or a reply whose send ended unknown,
+  // refuses; a registered path names Core's own refusal code and phase. An
+  // absent path is pinned as a refusal explicitly: nothing may reintroduce a
+  // release on path existence alone, and nothing may read a launch count in
+  // place of the settlement.
   const suspendedWithdraw = candidate.indexOf("withdraw(projectId) {", candidate.indexOf("const suspendedClaudeRouting = ("));
   assert.ok(suspendedWithdraw > 0);
   assert.match(
-    candidate.slice(suspendedWithdraw, suspendedWithdraw + 1600),
-    /withdraw\(projectId\) \{\s*const unconfirmed = \(cause\) =>\s*Object\.assign\(\s*new Error\("Claude private-chat drain unconfirmed", cause \? \{ cause \} : (?:undefined|void 0)\),\s*\{ code: "claude_handover_drain_unconfirmed" \},?\s*\);\s*if \(!residual\) throw unconfirmed\(\);\s*let drained\d*;\s*try \{\s*residual\.assertLedgerFile\(\);\s*drained\d* = residual\.settle\(projectId\);\s*\} catch \(error\d*\) \{\s*throw unconfirmed\(error\d*\);\s*\}\s*if \(drained\d*\.refused\)\s*throw Object\.assign\(\s*new Error\(\s*drained\d*\.refused\.code === "claude_handover_send_unconfirmed"\s*\? "Claude private-chat send unconfirmed"\s*: "Claude private-chat drain unconfirmed",?\s*\),\s*drained\d*\.refused,?\s*\);\s*return \{ abandoned: drained\d*\.settled\.length \};\s*\},/,
+    candidate.slice(suspendedWithdraw, suspendedWithdraw + 1800),
+    /withdraw\(projectId\) \{\s*const unconfirmed = \(cause\) =>\s*Object\.assign\(\s*new Error\("Claude private-chat drain unconfirmed", cause \? \{ cause \} : (?:undefined|void 0)\),\s*\{ code: "claude_handover_drain_unconfirmed" \},?\s*\);\s*if \(!residual \|\| !residual\.trust\.fileId\) \{\s*const trust = claude\.claudeLedgerTrust\(store\.snapshot\(\), claudeLedger\);\s*const code\d* = trust\.code \?\? \(residual \? "claude_handover_ledger_untrusted" : "claude_handover_drain_unconfirmed"\);\s*throw Object\.assign\(new Error\("Claude private-chat drain unconfirmed"\), \{\s*code: code\d*,\s*detail: trust\.code \? \{ phase: trust\.phase \} : (?:undefined|void 0),?\s*\}\);\s*\}\s*let drained\d*;\s*try \{\s*residual\.assertLedgerFile\(\);\s*drained\d* = residual\.settle\(projectId\);\s*\} catch \(error\d*\) \{\s*if \(claude\.isClaudeLedgerRefusal\(error\d*\)\) throw error\d*;\s*throw unconfirmed\(error\d*\);\s*\}\s*if \(drained\d*\.refused\)\s*throw Object\.assign\(\s*new Error\(\s*drained\d*\.refused\.code === "claude_handover_send_unconfirmed"\s*\? "Claude private-chat send unconfirmed"\s*: "Claude private-chat drain unconfirmed",?\s*\),\s*drained\d*\.refused,?\s*\);\s*return \{ abandoned: drained\d*\.settled\.length \};\s*\},/,
   );
-  assert.doesNotMatch(candidate.slice(suspendedWithdraw, suspendedWithdraw + 1600), /existsSync\(|notStopped\(/);
+  assert.doesNotMatch(candidate.slice(suspendedWithdraw, suspendedWithdraw + 1800), /existsSync\(|notStopped\(/);
   assert.match(
     candidate.slice(suspendedWithdraw, suspendedWithdraw + 2600),
     /takeResidual\(\) \{\s*const kept = residual;\s*residual = null;\s*return kept;\s*\},/,
   );
+  // A refusal names what it refuses on — the unknown deliveries one by one
+  // (source, attempt, state) and the turns left unsettled with their status —
+  // with the operator's only exit stated: an authoritative receipt for that
+  // very source and delivery, never a resend, a forced status or a deleted
+  // ledger.
+  const refusalDetail = candidate.indexOf("const claudeWithdrawalRefusalDetail = (");
+  assert.ok(refusalDetail > 0);
+  assert.match(
+    candidate.slice(refusalDetail, refusalDetail + 900),
+    /const claudeWithdrawalRefusalDetail = \(error\d*\) => \{\s*const unconfirmed = Array\.isArray\(error\d*\?\.unconfirmed\) \? error\d*\.unconfirmed : \[\];\s*const unsettled = Array\.isArray\(error\d*\?\.unsettled\) \? error\d*\.unsettled : \[\];/,
+  );
+  assert.match(release, /\$\{claudeWithdrawalRefusalDetail\(error\d*\)\}/);
   assert.match(release, /catch \(error\d*\) \{\s*console\.error\(\s*drained\d*\s*\?\s*`\[Cingcing\] Claude [^`]*\$\{projectId\}[^`]*\$\{error\d*\?\.code \?\? error\d*\?\.message \?\? "unknown"\}[^`]*`\s*:\s*`\[Cingcing\] Claude [^`]*\$\{error\d*\?\.code \?\? error\d*\?\.message \?\? "unknown"\}[^`]*\$\{projectId\}[^`]*`\s*\);\s*runtime\.releaseClaudeTarget\(projectId, null\);\s*throw error\d*;\s*\}\s*runtime\.attachClaudeRouting\(claudeRouting\);\s*runtime\.releaseClaudeTarget\(projectId\);\s*return withdrawn;/);
   // The fallback (ordinary entry) carries the handler source but registers it
   // under `if (atomic)` only; it never carries the site's proposal, and its
@@ -204,19 +224,31 @@ test("the published candidate's trusted decision handler persists first and comp
   // without a composed route (the rollback switch, or a composition that
   // failed) fences the anchor project through the suspended route alone: the
   // route opens the ledger itself (old claims stay denied when it is readable)
-  // and the record is its visible state on the panel.
+  // and the record is its visible state on the panel. The route module is what
+  // the suspended route is given — its residual reader decides by Core's
+  // ledger record what at the path may be read (the file Core fixed, read-only;
+  // anything else at a registered path nothing) — and the ordinary entry hands
+  // the same reader Core for the same decision.
   for (const [name, bundle] of [["candidate", candidate], ["fallback", fallback]]) {
     const ordinary = bundle.indexOf("const anchorProject = store.snapshot().ownerPilotLedger?.projectId;");
     assert.ok(ordinary > 0, name);
     assert.match(
       bundle.slice(ordinary, ordinary + 2500),
-      /else if \(anchorProject && ownerPilotHandoverInEffect\(store\.snapshot\(\), anchorProject\)\) \{\s*const claudeModule = new URL\("\.\/managed-claude-routing\.mjs", import\.meta\.url\);\s*const claude = await import\(claudeModule\.href\);\s*claudeRouting = suspendedClaudeRouting\(\s*\[anchorProject\],\s*"claude_handover_without_route",\s*claude\.openManagedClaudeClaims\s*\);\s*claudeRoutingStatus = \{ status: "suspended", code: "claude_handover_without_route" \};/,
+      /else if \(anchorProject && ownerPilotHandoverInEffect\(store\.snapshot\(\), anchorProject\)\) \{\s*const claudeModule = new URL\("\.\/managed-claude-routing\.mjs", import\.meta\.url\);\s*const claude = await import\(claudeModule\.href\);\s*claudeRouting = suspendedClaudeRouting\(\s*\[anchorProject\],\s*"claude_handover_without_route",\s*claude,?\s*\);\s*claudeRoutingStatus = \{ status: "suspended", code: "claude_handover_without_route" \};/,
+    );
+    // The ordinary entry opens the path only as the module's reader trusts it,
+    // and says once, with Core's own code, when it opened nothing.
+    assert.match(
+      bundle.slice(ordinary, ordinary + 3500),
+      /else if \(existsSync\(claudeLedger\)\) \{\s*(?:\/\/[^\n]*\n\s*)*const claudeModule = new URL\("\.\/managed-claude-routing\.mjs", import\.meta\.url\);\s*const claude\d* = await import\(claudeModule\.href\);\s*claudeRouting = claude\d*\.openManagedClaudeClaims\(\{ file: claudeLedger, core: store \}\);\s*if \(!claudeRouting\)\s*console\.error\(\s*`\[Cingcing\] Claude [^`]*\$\{claude\d*\.claudeLedgerTrust\(store\.snapshot\(\), claudeLedger\)\.code \?\? "claude_handover_ledger_untrusted"\}[^`]*`,?\s*\);\s*\}/,
     );
     // A ledger that cannot be opened or read never fails the route: the
     // residue is absent (logged) and the fence stands on the record — the
     // occupation is asked of the durable facts on every claim, receive and
     // status, never fixed at composition.
-    assert.match(bundle, /let residual = null;\s*if \(existsSync\(claudeLedger\)\)\s*try \{\s*residual = openManagedClaudeClaims\(\{ file: claudeLedger \}\);\s*\} catch \(error\d*\) \{\s*console\.error\([^;]*\);\s*\}\s*const occupied = \(projectId\) => \{/);
+    assert.match(bundle, /let residual = null;\s*if \(existsSync\(claudeLedger\)\)\s*try \{\s*residual = claude\.openManagedClaudeClaims\(\{ file: claudeLedger, core: store \}\);\s*\} catch \(error\d*\) \{\s*console\.error\([^;]*\);\s*\}\s*const occupied = \(projectId\) => \{/);
+    // The fallback's residual entry: the same reader, the same diagnostic.
+    assert.match(bundle, /const claude\d* = await import\(claudeModule\.href\);\s*claudeRouting = claude\d*\.openManagedClaudeClaims\(\{ file: claudeLedger, core: store \}\);\s*if \(!claudeRouting\)\s*console\.error\(\s*`\[Cingcing\] Claude [^`]*\$\{claude\d*\.claudeLedgerTrust\(store\.snapshot\(\), claudeLedger\)\.code \?\? "claude_handover_ledger_untrusted"\}[^`]*`,?\s*\);\s*\}\s*if \(atomic\) atomic\.attachClaudeRouting\(claudeRouting\);/);
     assert.match(bundle, /let retained\w* = false;\s*try \{\s*retained\w* = residual\?\.retained\(projectId\) === true;\s*\} catch \(error\d*\) \{\s*console\.error\([^;]*\);\s*\}\s*return retained\w* \|\| Boolean\(ownerPilotHandoverInEffect\(store\.snapshot\(\), projectId\)\);/);
     assert.match(bundle, /return listed\.has\(projectId\) \? \{ status: "suspended", code, fenced: occupied\(projectId\) \} : \{ status: "unavailable" \};/);
     // The suspension fences the anchor's own private chat alone where the

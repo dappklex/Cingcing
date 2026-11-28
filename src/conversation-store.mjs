@@ -14,7 +14,7 @@ import {
 import { independentApproval, independentLoginRenewal, independentApprovals, isIndependentApproval, ownerPredecessorApprovals, ownerChannel, ownerApprovals, ownerPilotApprovalId, ownerApproval } from "./managed-owner-pilot-contract.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID, createHash } from "node:crypto";
-import { chmodSync, lstatSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync } from "node:fs";
 
 function id(value) {
   if (
@@ -27,7 +27,7 @@ function id(value) {
     throw new TypeError("Invalid identifier");
   return value;
 }
-function fileIdentity(stat) {
+export function fileIdentity(stat) {
   if (!stat?.isFile() || stat.ino <= 0n || stat.birthtimeNs <= 0n) return undefined;
   return createHash("sha256").update([stat.dev, stat.ino, stat.birthtimeNs].join("/")).digest("hex");
 }
@@ -36,7 +36,12 @@ export class ConversationStore {
   #file;
   #ledgerFileId;
   get ledgerFileId() { return this.#ledgerFileId; }
-  constructor(file, { groupRouting = false, claudeRouting = false } = {}) {
+  // readOnly: a reader over an existing ledger — never creates the file, never
+  // writes a byte (no schema creation, no migration); the residual reader and
+  // the identity audit open this way.
+  constructor(file, { groupRouting = false, claudeRouting = false, readOnly = false } = {}) {
+    if (readOnly && (file === ":memory:" || !existsSync(file)))
+      throw new Error("Readable ledger required");
     let prior;
     if (file !== ":memory:") {
       try {
@@ -47,12 +52,12 @@ export class ConversationStore {
         if (e.code !== "ENOENT") throw e;
       }
     }
-    this.#db = new DatabaseSync(file);
+    this.#db = readOnly ? new DatabaseSync(file, { readOnly: true }) : new DatabaseSync(file);
     let transactionStarted = false;
     try {
       this.#db.exec("PRAGMA busy_timeout=5000;");
       if (file !== ":memory:") {
-        chmodSync(file, 0o600);
+        if (!readOnly) chmodSync(file, 0o600);
         this.#file = file;
         const current = fileIdentity(lstatSync(file, { bigint: true }));
         if (!prior || fileIdentity(prior) === current) this.#ledgerFileId = current;
@@ -65,6 +70,7 @@ export class ConversationStore {
         return user_version;
       };
       readVersion();
+      if (readOnly) return;
       this.#db.exec("PRAGMA foreign_keys=ON;");
       this.#db.exec("BEGIN IMMEDIATE");
       transactionStarted = true;

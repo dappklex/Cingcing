@@ -640,7 +640,33 @@ async function composePlugin(host, options, atomic) {
           )
           .map((input) => input.projectId),
       );
-    const suspendedClaudeRouting = (named, code, openManagedClaudeClaims) => {
+    // What a refused withdrawal names for the operator, after its code: the
+    // replies whose send began and ended unknown (source, attempt, state) and
+    // the turns the refusal leaves unsettled — never a count alone. The exit
+    // for an unknown reply is the operator's, by authoritative receipt for
+    // that very source and attempt (the release notes): never a resend, a
+    // forced status or a deleted ledger.
+    const claudeWithdrawalRefusalDetail = (error) => {
+      const unconfirmed = Array.isArray(error?.unconfirmed) ? error.unconfirmed : [];
+      const unsettled = Array.isArray(error?.unsettled) ? error.unsettled : [];
+      return (
+        (unconfirmed.length
+          ? `；未知投递 ${unconfirmed.length}：${unconfirmed
+              .map((r) => `来源 ${r.sourceKey ?? r.turnId}（尝试 ${r.attemptId ?? "无"}，状态 ${r.state}）`)
+              .join("、")}；仅接受可关联该来源与投递的权威回执，禁止重发、强标状态或删除账本`
+          : "") +
+        (unsettled.length
+          ? `；本次未结清轮次 ${unsettled.length}：${unsettled
+              .map((t) => `${t.sourceKey ?? t.turnId}（轮次状态 ${t.status ?? "未知"}）`)
+              .join("、")}，保持保护直到对账`
+          : "")
+      );
+    };
+    // `claude` is the route module: its residual reader and its ledger-trust
+    // reader. The residual is what Core lets a reader trust — the file Core
+    // fixed, read-only — so a registered path holding anything else leaves
+    // none of it readable, exactly like a ledger that cannot be opened.
+    const suspendedClaudeRouting = (named, code, claude) => {
       const listed = new Set(named);
       // The route's durable residue: old claims and fenced sources. A ledger
       // that cannot be opened or read leaves none of it readable: the fence
@@ -649,7 +675,7 @@ async function composePlugin(host, options, atomic) {
       let residual = null;
       if (existsSync(claudeLedger))
         try {
-          residual = openManagedClaudeClaims({ file: claudeLedger });
+          residual = claude.openManagedClaudeClaims({ file: claudeLedger, core: store });
         } catch (error) {
           console.error(
             "[Cingcing] Claude 私聊账本无法打开，挂起的路由只以交接记录围栏；账本不可读期间旧 claim 无法拒绝普通路径。",
@@ -717,24 +743,41 @@ async function composePlugin(host, options, atomic) {
         // before the record is touched — the residual's ledger is still the
         // file at its path, no launch of the project's conversations is left
         // unstopped and no turn holds its writer, and every reply is either
-        // sent or provably never attempted. Without a residual nothing can be
-        // confirmed, whether the path holds a ledger this route could not
-        // open or holds nothing at all: an absent path is no evidence (a run,
-        // a shutdown and a deleted ledger look exactly like a path that never
-        // held one). The record and its fence stay until a resumed decision
-        // composes and the composed route's withdrawal drains.
+        // sent or provably never attempted. The ledger is Core's: only the
+        // file Core fixed is read for the audit (read-only), and written only
+        // when the audit found rows to settle — into that same file, in one
+        // transaction, verified again afterwards. Without a fixed ledger
+        // nothing can be confirmed, whether the path holds a ledger Core never
+        // verified, holds something else, or holds nothing at all: an absent
+        // path is no evidence (a run, a shutdown and a deleted ledger look
+        // exactly like a path that never held one). The record and its fence
+        // stay until a resumed decision composes and the composed route's
+        // withdrawal drains.
         withdraw(projectId) {
           const unconfirmed = (cause) =>
             Object.assign(
               new Error("Claude private-chat drain unconfirmed", cause ? { cause } : undefined),
               { code: "claude_handover_drain_unconfirmed" },
             );
-          if (!residual) throw unconfirmed();
+          if (!residual || !residual.trust.fileId) {
+            // A registered path names its refusal; an unregistered site keeps
+            // the one refusal it always had, unless a file Core never verified
+            // sits at the path.
+            const trust = claude.claudeLedgerTrust(store.snapshot(), claudeLedger);
+            const code =
+              trust.code ??
+              (residual ? "claude_handover_ledger_untrusted" : "claude_handover_drain_unconfirmed");
+            throw Object.assign(new Error("Claude private-chat drain unconfirmed"), {
+              code,
+              detail: trust.code ? { phase: trust.phase } : undefined,
+            });
+          }
           let drained;
           try {
             residual.assertLedgerFile();
             drained = residual.settle(projectId);
           } catch (error) {
+            if (claude.isClaudeLedgerRefusal(error)) throw error;
             throw unconfirmed(error);
           }
           if (drained.refused)
@@ -755,6 +798,13 @@ async function composePlugin(host, options, atomic) {
           const kept = residual;
           residual = null;
           return kept;
+        },
+        // What the withdrawal's record change re-checks inside its own
+        // transaction: the ledger the drain was confirmed on is still the file
+        // at its path. A route without a residual confirmed nothing and refused
+        // before; this asserts nothing it could not.
+        assertLedger() {
+          residual?.assertLedgerFile();
         },
         // One visible notice per occupied target, sent only to the project
         // owner's own private chat; the fenced source itself is never executed.
@@ -821,13 +871,30 @@ async function composePlugin(host, options, atomic) {
       if (selection) {
         // Keep SQLite and the provider adapter out of the default plugin bundle.
         const claudeModule = new URL("./managed-claude-routing.mjs", import.meta.url);
-        const { startManagedClaudeRouting } = await import(claudeModule.href);
-        claudeRouting = await startManagedClaudeRouting({
-          ...selection,
-          file: claudeLedger,
-          core: store,
-          credentials: claudeCredentials,
-        });
+        const claude = await import(claudeModule.href);
+        try {
+          claudeRouting = await claude.startManagedClaudeRouting({
+            ...selection,
+            file: claudeLedger,
+            core: store,
+            credentials: claudeCredentials,
+          });
+        } catch (error) {
+          // The ledger's identity refused this composition (Core holds a
+          // ledger identity, a creation intent or a block at the path, and the
+          // path holds anything but the fixed file): this route alone is
+          // isolated — its verifiable targets fenced, the owner told once —
+          // and every other project serves and writes as before. Any other
+          // composition failure is the worker's, as before.
+          if (!claude.isClaudeLedgerRefusal(error)) throw error;
+          const named = claudeNamedProjects(claude.isClaudeIdentity, selection.projects);
+          claudeRouting = suspendedClaudeRouting(named, error.code, claude);
+          claudeRoutingStatus = { status: "suspended", code: error.code };
+          console.error(
+            `[Cingcing] Claude 私聊路由未装配（${error.code}），仅隔离提案中归属可验证的项目 ${[...named].join(", ")}；账本身份以 Core 记录为准，路径上的文件未被修改；其他项目不受影响。`,
+            error?.message ?? error,
+          );
+        }
       } else if (
         anchorProject &&
         ownerPilotHandoverInEffect(store.snapshot(), anchorProject)
@@ -837,15 +904,22 @@ async function composePlugin(host, options, atomic) {
         claudeRouting = suspendedClaudeRouting(
           [anchorProject],
           "claude_handover_without_route",
-          claude.openManagedClaudeClaims,
+          claude,
         );
         claudeRoutingStatus = { status: "suspended", code: "claude_handover_without_route" };
       } else if (existsSync(claudeLedger)) {
         // Residual claims: sources claimed earlier stay denied to the ordinary
-        // path after the selection lost a project or disappeared.
+        // path after the selection lost a project or disappeared. A path Core
+        // registered but does not let a reader trust (blocked, pending, or a
+        // file that is not the one Core fixed) is not opened at all: its claims
+        // deny nothing meanwhile — said once, with Core's own code.
         const claudeModule = new URL("./managed-claude-routing.mjs", import.meta.url);
-        const { openManagedClaudeClaims } = await import(claudeModule.href);
-        claudeRouting = openManagedClaudeClaims({ file: claudeLedger });
+        const claude = await import(claudeModule.href);
+        claudeRouting = claude.openManagedClaudeClaims({ file: claudeLedger, core: store });
+        if (!claudeRouting)
+          console.error(
+            `[Cingcing] Claude 私聊账本未被打开（${claude.claudeLedgerTrust(store.snapshot(), claudeLedger).code ?? "claude_handover_ledger_untrusted"}）：账本身份以 Core 记录为准，路径上的文件未被修改；旧 claim 暂无法拒绝普通路径，其他项目照常。`,
+          );
       }
     } else if (atomic.managedClaudeRouting) {
       const claudeModule = new URL("./managed-claude-routing.mjs", import.meta.url);
@@ -866,7 +940,7 @@ async function composePlugin(host, options, atomic) {
       } catch (error) {
         const named = claudeNamedProjects(claude.isClaudeIdentity, projects);
         const code = error?.code ?? "managed_claude_unavailable";
-        claudeRouting = suspendedClaudeRouting(named, code, claude.openManagedClaudeClaims);
+        claudeRouting = suspendedClaudeRouting(named, code, claude);
         claudeRoutingStatus = { status: "suspended", code };
         // Composition-stage fact: logged, never a worker fault. A proposal
         // naming no verifiable target is refused as a whole (only its old
@@ -879,10 +953,16 @@ async function composePlugin(host, options, atomic) {
         );
       }
     } else if (existsSync(claudeLedger)) {
-      // Same ledger without a Claude proposal: residual claims only.
+      // Same ledger without a Claude proposal: residual claims only, under the
+      // same trust decision (a registered path Core does not let a reader
+      // trust is not opened; said once, with Core's own code).
       const claudeModule = new URL("./managed-claude-routing.mjs", import.meta.url);
-      const { openManagedClaudeClaims } = await import(claudeModule.href);
-      claudeRouting = openManagedClaudeClaims({ file: claudeLedger });
+      const claude = await import(claudeModule.href);
+      claudeRouting = claude.openManagedClaudeClaims({ file: claudeLedger, core: store });
+      if (!claudeRouting)
+        console.error(
+          `[Cingcing] Claude 私聊账本未被打开（${claude.claudeLedgerTrust(store.snapshot(), claudeLedger).code ?? "claude_handover_ledger_untrusted"}）：账本身份以 Core 记录为准，路径上的文件未被修改；旧 claim 暂无法拒绝普通路径，其他项目照常。`,
+        );
     }
     if (atomic) atomic.attachClaudeRouting(claudeRouting);
     if (atomic) atomic.stage("runtime");
@@ -1199,7 +1279,7 @@ async function composePlugin(host, options, atomic) {
             if (resuming && claudeRoutingStatus.status === "suspended" && claudeRouting)
               return { route: claudeRouting, routing: claudeRoutingStatus };
             return {
-              route: suspendedClaudeRouting(named, code, claude.openManagedClaudeClaims),
+              route: suspendedClaudeRouting(named, code, claude),
               routing: { status: "suspended", code },
             };
           }
@@ -1308,7 +1388,14 @@ async function composePlugin(host, options, atomic) {
             withdrawn = await conflictOf(
               ownerPilotHandoverWithdrawalRefusal,
               input,
-              (state) => withdrawOwnerPilotHandover(state, projectId, Date.now()),
+              (state) => {
+                // Inside the record's own transaction: the ledger the drain
+                // was confirmed on is still the file at its path (and, for a
+                // composed route, still the file Core fixed). A ledger that
+                // changed underneath leaves the record as it was.
+                claudeRouting?.assertLedger?.();
+                return withdrawOwnerPilotHandover(state, projectId, Date.now());
+              },
             );
             // A suspended route fenced the target when it was built and keeps
             // that fence for its lifetime: the same instance releases it with the
@@ -1340,7 +1427,7 @@ async function composePlugin(host, options, atomic) {
             console.error(
               drained
                 ? `[Cingcing] Claude 私聊撤回：项目 ${projectId} 的路由已排空，但交接记录撤回失败（${error?.code ?? error?.message ?? "unknown"}）；记录与其围栏保持。`
-                : `[Cingcing] Claude 私聊撤回被拒（${error?.code ?? error?.message ?? "unknown"}）：项目 ${projectId} 的路由与交接记录未变，被持有的私聊来源按原路径处理。`,
+                : `[Cingcing] Claude 私聊撤回被拒（${error?.code ?? error?.message ?? "unknown"}）：项目 ${projectId} 的路由与交接记录未变，被持有的私聊来源按原路径处理${claudeWithdrawalRefusalDetail(error)}。`,
             );
             runtime.releaseClaudeTarget(projectId, null);
             throw error;

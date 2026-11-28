@@ -5,6 +5,14 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { ConversationStore } from "./conversation-store.mjs";
+import {
+  claudeLedgerTrust,
+  claudeLedgerUntrusted,
+  ensureClaudeLedger,
+} from "./managed-claude-ledger.mjs";
+// The ledger identity's typed refusals and its trust reader, for the host
+// that isolates this route alone when it meets one.
+export { isClaudeLedgerRefusal, claudeLedgerTrust } from "./managed-claude-ledger.mjs";
 import { createContextService } from "./context-service.mjs";
 import { isCanonicalFeishuInbound } from "./feishu-inbound.mjs";
 import { createManagedConversationExecutor } from "./managed-conversation-executor.mjs";
@@ -60,37 +68,90 @@ const within = (promise, ms) =>
 //    pending with no attempt, the attempt being written in the very transition
 //    that leaves pending. The latter is settled as unsent. A reply whose send
 //    began and ended unknown (sending, uncertain) is a refusal for the operator
-//    to reconcile: never a settlement, never a resend.
+//    to reconcile: never a settlement, never a resend. A refusal names what it
+//    is about — every unknown reply and every turn it leaves unsettled.
 // A turn an earlier withdrawal settled is neither counted again nor refused.
-export function settleWithdrawnClaudeTurns(store, projectId) {
+// With `write` false this is the read-only audit of the same rules: what
+// would be settled and what refuses, from the ledger alone, nothing written.
+// Every refusal names the turns it leaves as it found them (`unsettled`, with
+// the status each has in the ledger): what a refusal before the stop leaves
+// running is not "interrupted" — it is a turn still in flight.
+export function settleWithdrawnClaudeTurns(store, projectId, { write = true } = {}) {
   const turns = store.claudeTurns(projectId),
     launches = store.claudeLaunchesNotStopped(projectId),
     writer = turns.filter((turn) => turn.writerHeld),
     known = new Set(store.claudeWithdrawnTurns(projectId).map((t) => t.turnId)),
-    settled = [];
-  let unknown = 0;
+    settled = [],
+    // Every reply whose send began and ended unknown, named one by one: what
+    // a refusal tells the operator to reconcile.
+    unconfirmed = [];
   for (const turn of turns) {
     if (turn.status === "completed" || known.has(turn.id)) continue;
-    settled.push({ turnId: turn.id, kind: "interrupted", sourceKey: turn.sourceKey });
+    settled.push({ turnId: turn.id, kind: "interrupted", sourceKey: turn.sourceKey, status: turn.status });
   }
   for (const reply of store.claudeReplyDeliveries(projectId)) {
     if (reply.state === "sent" || known.has(reply.turnId)) continue;
     if (reply.state === "pending" && reply.attemptId === null) {
-      settled.push({ turnId: reply.turnId, kind: "unsent", sourceKey: reply.sourceKey });
+      settled.push({ turnId: reply.turnId, kind: "unsent", sourceKey: reply.sourceKey, status: "completed" });
       continue;
     }
-    unknown++;
+    unconfirmed.push({
+      turnId: reply.turnId,
+      outboxId: reply.outboxId,
+      sourceKey: reply.sourceKey,
+      attemptId: reply.attemptId,
+      state: reply.state,
+    });
   }
   if (launches.length || writer.length)
     return {
       settled: [],
-      refused: { code: "claude_handover_drain_unconfirmed", launches: launches.length, writer: writer.length, unknown },
+      refused: {
+        code: "claude_handover_drain_unconfirmed",
+        launches: launches.length,
+        writer: writer.length,
+        unknown: unconfirmed.length,
+        unconfirmed,
+        unsettled: settled,
+      },
     };
-  if (unknown)
-    return { settled: [], refused: { code: "claude_handover_send_unconfirmed", unknown } };
-  store.settleClaudeWithdrawnTurns(projectId, settled, Date.now());
+  if (unconfirmed.length)
+    return {
+      settled: [],
+      refused: {
+        code: "claude_handover_send_unconfirmed",
+        unknown: unconfirmed.length,
+        unconfirmed,
+        // What this refusal leaves as it found it: the turns that would have
+        // been settled as never answered — cut off by the stop, or ended
+        // before it — unsettled, uncounted, and named here.
+        unsettled: settled,
+      },
+    };
+  if (write) store.settleClaudeWithdrawnTurns(projectId, settled, Date.now());
   return { settled, refused: null };
 }
+// A settlement's refusal as the route throws it: the typed code, and what it
+// names (the unknown replies and the turns left unsettled).
+const drainRefusal = (refused) =>
+  Object.assign(
+    new Error(
+      refused.code === "claude_handover_send_unconfirmed"
+        ? "Claude private-chat send unconfirmed"
+        : "Claude private-chat drain unconfirmed",
+    ),
+    refused,
+  );
+// A pre-check's refusal: the unknown deliveries it hit on (a subset of the
+// audit's), and the turns the audit leaves as it found them. The live launch
+// and the turn in flight are not the reason — the unknown delivery is.
+const unknownRefusal = (audit, hits) =>
+  drainRefusal({
+    code: "claude_handover_send_unconfirmed",
+    unknown: hits.length,
+    unconfirmed: hits,
+    unsettled: audit.refused?.unsettled ?? audit.settled,
+  });
 const profileKeys = [
   "id", "provider", "mode", "executable", "model",
   "contractVersion", "contract", "endpoint",
@@ -311,10 +372,31 @@ export async function startManagedClaudeRouting(options) {
     authorizedWorkspaces: [...workspaces],
     buildCodexInput,
   });
+  // The ledger's identity comes first. Core's record and the file at the path
+  // must agree before any route opens the file: the handover's composition
+  // creates the ledger under a persisted intent (nothing at the path), or
+  // verifies the fixed identity; any other composition verifies alone. A path
+  // holding anything Core never recorded is refused with a typed refusal —
+  // the caller isolates this route alone, never another project. Only after
+  // that is the file opened for writing, and the opened file is compared with
+  // the identity Core fixed.
+  const handover =
+    [...byProject.values()].find((b) => b.handoff)?.handoff.projectId ?? null;
+  const trust = await ensureClaudeLedger({ file, core, handover });
   const store = new ConversationStore(file, { claudeRouting: true });
+  if (trust.fileId && store.ledgerFileId !== trust.fileId) {
+    store.close();
+    throw Object.assign(
+      new Error("The Claude ledger opened is not the file Core fixed"),
+      { code: "claude_handover_ledger_replaced", detail: { fileId: trust.fileId } },
+    );
+  }
   const assertLedgerFile = () => {
     try {
       store.assertLedgerFile();
+      // The record must still name this very file.
+      if (trust.fileId && claudeLedgerTrust(core.snapshot(), file).fileId !== trust.fileId)
+        throw Error();
     } catch {
       throw drainUnconfirmed("Claude private-chat ledger replaced");
     }
@@ -770,20 +852,41 @@ export async function startManagedClaudeRouting(options) {
     },
     // Trusted withdrawal, in this order: the ledger this route opened is still
     // the file at its path; the binding's in-flight turns get a bound to finish
-    // on their own; the sessions stop, the enrollment staying; the turns that
+    // on their own; a read-only pre-check refuses a reply whose send already
+    // ended unknown before anything is stopped — at once, before any wait, so
+    // a turn in flight runs on — and a second one after the wait catches a
+    // send that ended unknown during it (nothing is cut off, the binding
+    // serves on); the sessions stop, the enrollment staying; the turns that
     // never completed and every reply are settled or refused from the ledger
-    // (settleWithdrawnClaudeTurns); and only then is the binding retired, so
-    // the record may change after it. A refusal anywhere leaves the binding
-    // serving as it was and the record untouched.
+    // (settleWithdrawnClaudeTurns) and the settlement is audited again,
+    // read-only; and only then is the binding retired, so the record may
+    // change after it. A refusal anywhere leaves the record untouched, and
+    // names the unknown deliveries and the turns left as they are.
     async withdraw(projectId) {
       const binding = byProject.get(projectId);
       if (closed || !binding) throw new Error("Claude private-chat binding unavailable");
       assertLedgerFile();
-      await within(binding.chain, WITHDRAW_GRACE_MS);
+      // Read-only, at once: a send that already ended unknown is a hit
+      // whatever the chain does.
+      const stood = settleWithdrawnClaudeTurns(store, projectId, { write: false });
+      const ended = stood.refused?.unconfirmed?.filter((r) => r.state === "uncertain") ?? [];
+      if (ended.length) throw unknownRefusal(stood, ended);
+      const quiet = await within(binding.chain, WITHDRAW_GRACE_MS);
+      // Read-only again, before anything is stopped. A send still in flight
+      // may still end well, so with the bound expired and a turn running only
+      // a send that ended unknown is a hit; with the chain quiet (no live send
+      // left) a send still marked sending is one too: it ended without its
+      // result.
+      const pre = settleWithdrawnClaudeTurns(store, projectId, { write: false });
+      const hits = pre.refused?.unconfirmed?.filter((r) => quiet || r.state === "uncertain") ?? [];
+      if (hits.length) throw unknownRefusal(pre, hits);
       await stopBinding(binding);
-      // The stop settles the turns it cut off; a source already queued behind
-      // them runs on (a new session of the kept enrollment) within the same
-      // bound, and a send in flight ends on its own, within its own timeout.
+      // The stop settles the turns it cut off. What remains of the chain gets
+      // the same bound to go quiet: a send in flight, ending within its own
+      // timeout; a source already queued behind the cut-off turns, dispatched
+      // after the stop on the controller's own terms (a new session once the
+      // stop released the fenced one, otherwise session_conflict and no turn).
+      // Still busy past it: refused, nothing settled.
       if (!(await within(binding.chain, WITHDRAW_GRACE_MS)))
         throw Object.assign(new Error("Claude private-chat turn still in flight"), {
           code: "claude_handover_turn_in_flight",
@@ -791,19 +894,20 @@ export async function startManagedClaudeRouting(options) {
       assertLedgerFile();
       if (binding.unconfirmed) throw drainUnconfirmed();
       const drained = settleWithdrawnClaudeTurns(store, projectId);
-      if (drained.refused)
-        throw Object.assign(
-          new Error(
-            drained.refused.code === "claude_handover_send_unconfirmed"
-              ? "Claude private-chat send unconfirmed"
-              : "Claude private-chat drain unconfirmed",
-          ),
-          drained.refused,
-        );
+      if (drained.refused) throw drainRefusal(drained.refused);
+      // Audited again, read-only: the settlement left nothing to settle and
+      // nothing unknown.
+      const again = settleWithdrawnClaudeTurns(store, projectId, { write: false });
+      if (again.refused || again.settled.length)
+        throw drainUnconfirmed("Claude private-chat settlement unconfirmed after writing");
       await retire(binding);
       assertLedgerFile();
       return { abandoned: drained.settled.length };
     },
+    // The ledger this route opened is still the file at its path and Core's
+    // record still names it: what the withdrawal's record change re-checks
+    // inside its own transaction.
+    assertLedger: assertLedgerFile,
     close() {
       if (closing) return closing;
       closed = true;
@@ -832,11 +936,22 @@ export async function startManagedClaudeRouting(options) {
 
 // Residual guard after the selection loses a project or the plugin restarts
 // without one: previously claimed sources stay denied to the ordinary path.
-export function openManagedClaudeClaims({ file }) {
+// What it may trust comes from Core: the file Core fixed is read read-only
+// (no schema creation, no migration, not a byte written); a registered path
+// holding anything else leaves no reader at all — the fence stands on the
+// record alone. A site Core knows no ledger at reads as before.
+export function openManagedClaudeClaims({ file, core }) {
   if (typeof file !== "string" || !isAbsolute(file) || !existsSync(file))
     return null;
-  const store = new ConversationStore(file, { claudeRouting: true });
+  const trust = core
+    ? claudeLedgerTrust(core.snapshot(), file)
+    : { phase: "unregistered", fileId: null, code: null };
+  if (trust.code) return null;
+  const store = trust.fileId
+    ? new ConversationStore(file, { claudeRouting: true, readOnly: true })
+    : new ConversationStore(file, { claudeRouting: true });
   return Object.freeze({
+    trust: Object.freeze({ phase: trust.phase, fileId: trust.fileId }),
     claims(projectId, chatId, messageId) {
       return store.hasClaudeSource(projectId, messageId);
     },
@@ -859,9 +974,36 @@ export function openManagedClaudeClaims({ file }) {
     // ... and the same settlement a composed route makes once its sessions
     // stopped, from the readable original ledger alone: nothing is in flight
     // here, so a launch not stopped or a turn still holding its writer is a
-    // refusal, never something this reader could stop.
-    settle(projectId) {
-      return settleWithdrawnClaudeTurns(store, projectId);
+    // refusal, never something this reader could stop. The audit is read-only
+    // (write false: what would be settled, nothing written). The settlement
+    // itself writes only when the audit found rows to settle, only into the
+    // file Core fixed — opened for writing only then, one transaction — and
+    // is verified by a second read-only audit on the same file afterwards.
+    // A ledger Core never fixed is never written: an unregistered path is
+    // refused as untrusted.
+    settle(projectId, { write = true } = {}) {
+      const audit = settleWithdrawnClaudeTurns(store, projectId, { write: false });
+      if (!write || audit.refused || !audit.settled.length) return audit;
+      if (!trust.fileId) throw claudeLedgerUntrusted({ phase: trust.phase });
+      store.assertLedgerFile();
+      const writer = new ConversationStore(file, { claudeRouting: true });
+      let written;
+      try {
+        if (writer.ledgerFileId !== trust.fileId)
+          throw Object.assign(new Error("The Claude ledger opened for settlement is not the file Core fixed"), {
+            code: "claude_handover_ledger_replaced",
+            detail: { fileId: trust.fileId },
+          });
+        written = settleWithdrawnClaudeTurns(writer, projectId);
+        writer.assertLedgerFile();
+      } finally {
+        writer.close();
+      }
+      if (written.refused) return written;
+      const again = settleWithdrawnClaudeTurns(store, projectId, { write: false });
+      if (again.refused || again.settled.length)
+        throw drainUnconfirmed("Claude private-chat settlement unconfirmed after writing");
+      return written;
     },
     receive() {
       return Promise.resolve({ status: "ignored" });

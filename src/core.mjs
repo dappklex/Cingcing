@@ -10,6 +10,7 @@ import { types, isDeepStrictEqual } from "node:util";
 import { legacySuccessorId, scopedRenewalId, renewalScopeFromOperation, independentApproval, independentLoginRenewal, ownerDepth, ownerFollowup, ownerOperations, ownerApprovals, ownerPilotApprovalId, ownerApproval, closedOwnerPredecessor, matchesPilotChannel, ownerPilotClaimsSource } from "./managed-owner-pilot-contract.mjs";
 import { managedAuthorityChanges } from "./authority-tracker.mjs";
 import { ownerPilotHandoverInEffect, validateOwnerPilotHandover } from "./managed-owner-pilot-handover.mjs";
+import { validateClaudeLedgerIdentity } from "./managed-claude-ledger-identity.mjs";
 const intrinsicThen = Promise.prototype.then;
 const storeHooks = new WeakMap(),
   hookStores = new WeakMap();
@@ -871,6 +872,7 @@ function validate(state, before) {
   validateFence(state);
   validateManagedRuntimeRoutes(state);
   validateOwnerPilotHandover(state, before);
+  validateClaudeLedgerIdentity(state, before);
   if (state.version !== 1) throw new TypeError("Unsupported store version");
   for (const key of [
     "projects",

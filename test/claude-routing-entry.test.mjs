@@ -5,7 +5,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -55,6 +56,93 @@ const profile = (executable, endpoint) => ({
   contract,
   endpoint,
 });
+
+// The anchor project's pilot, formally closed, and the trusted decision in
+// effect: the shape test/claude-handover-window.test.mjs seeds, written as
+// a freshly loaded Core file accepts it.
+const handoverShape = (workspacePath) => {
+  const pilotAnchor = {
+    approvalId: ownerPilotApprovalId,
+    projectId: "p",
+    chatId: "oc_dm",
+    appId: "cli_fixture",
+    ownerId: "ou_owner",
+    bindingRevision: 0,
+    ledgerFileId: "a".repeat(64),
+  };
+  const activation = {
+    activationId: "op_1",
+    approvalId: ownerPilotApprovalId,
+    approvalRevision: 1,
+    scope: { projectId: "p", channelId: ownerPilotChannelId, agentId: "owner" },
+    sourceAudience: { externalChatId: "oc_dm", chatType: "p2p" },
+    actorId: "ou_owner",
+    endpoint: { endpointId: "cli_fixture", appId: "cli_fixture", brand: "feishu", ownerId: "ou_owner" },
+    targetId: "owner",
+    bindingRevision: 0,
+    workspaceRealpath: workspacePath,
+    profileId: "prof",
+    profileRevision: 1,
+    contractVersion: "cv",
+    costApprovalId: "cost",
+    state: "blocked",
+    code: "closed",
+    enrollmentId: "enr_1",
+    sources: [{
+      sourceKey: "om_decision_1",
+      eventId: "evt_1",
+      inputDigest: "d".repeat(64),
+      route: "managed",
+      state: "admitted",
+      code: "managed_admitted",
+      dispatchId: "dsp_1",
+    }],
+  };
+  return {
+    pilotAnchor,
+    activation,
+    handoff: {
+      version: 1,
+      anchorDigest: handoverDigest(pilotAnchor),
+      activationsDigest: handoverDigest([activation]),
+    },
+  };
+};
+// The decision as the next activation reads it from the Core file.
+const seedHandover = async (stateFile, workspacePath) => {
+  const { pilotAnchor, activation, handoff } = handoverShape(workspacePath);
+  const decidedAt = Date.now();
+  await writeFile(
+    stateFile,
+    JSON.stringify({
+      ...JSON.parse(await readFile(stateFile, "utf8")),
+      ownerPilotLedger: pilotAnchor,
+      managedRuntimeRoutes: { version: 1, activations: [activation] },
+      ownerPilotClaudeHandover: {
+        version: 1,
+        projectId: "p",
+        handovers: [{
+          decidedAt,
+          notBefore: decidedAt,
+          anchorDigest: handoff.anchorDigest,
+          activationsDigest: handoff.activationsDigest,
+        }],
+      },
+    }),
+    { mode: 0o600 },
+  );
+  return handoff;
+};
+// What a file is, physically and byte for byte.
+const fileShape = async (file) => {
+  const shape = await stat(file, { bigint: true });
+  return {
+    sha: createHash("sha256").update(await readFile(file)).digest("hex"),
+    ino: String(shape.ino),
+    size: Number(shape.size),
+    mtime: String(shape.mtimeNs),
+  };
+};
 
 async function harness(t, { file = false, reply, turnTimeoutMs, handover = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "cingcing-claude-entry-"));
@@ -115,74 +203,7 @@ async function harness(t, { file = false, reply, turnTimeoutMs, handover = false
     );
   });
   let handoff;
-  if (handover) {
-    // The anchor project's pilot, formally closed, and the trusted decision in
-    // effect: the shape test/claude-handover-window.test.mjs seeds, written as
-    // a freshly loaded Core file accepts it.
-    const pilotAnchor = {
-      approvalId: ownerPilotApprovalId,
-      projectId: "p",
-      chatId: "oc_dm",
-      appId: "cli_fixture",
-      ownerId: "ou_owner",
-      bindingRevision: 0,
-      ledgerFileId: "a".repeat(64),
-    };
-    const activation = {
-      activationId: "op_1",
-      approvalId: ownerPilotApprovalId,
-      approvalRevision: 1,
-      scope: { projectId: "p", channelId: ownerPilotChannelId, agentId: "owner" },
-      sourceAudience: { externalChatId: "oc_dm", chatType: "p2p" },
-      actorId: "ou_owner",
-      endpoint: { endpointId: "cli_fixture", appId: "cli_fixture", brand: "feishu", ownerId: "ou_owner" },
-      targetId: "owner",
-      bindingRevision: 0,
-      workspaceRealpath: workspace,
-      profileId: "prof",
-      profileRevision: 1,
-      contractVersion: "cv",
-      costApprovalId: "cost",
-      state: "blocked",
-      code: "closed",
-      enrollmentId: "enr_1",
-      sources: [{
-        sourceKey: "om_decision_1",
-        eventId: "evt_1",
-        inputDigest: "d".repeat(64),
-        route: "managed",
-        state: "admitted",
-        code: "managed_admitted",
-        dispatchId: "dsp_1",
-      }],
-    };
-    handoff = {
-      version: 1,
-      anchorDigest: handoverDigest(pilotAnchor),
-      activationsDigest: handoverDigest([activation]),
-    };
-    const decidedAt = Date.now();
-    const stateFile = join(dir, "state.json");
-    await writeFile(
-      stateFile,
-      JSON.stringify({
-        ...JSON.parse(await readFile(stateFile, "utf8")),
-        ownerPilotLedger: pilotAnchor,
-        managedRuntimeRoutes: { version: 1, activations: [activation] },
-        ownerPilotClaudeHandover: {
-          version: 1,
-          projectId: "p",
-          handovers: [{
-            decidedAt,
-            notBefore: decidedAt,
-            anchorDigest: handoff.anchorDigest,
-            activationsDigest: handoff.activationsDigest,
-          }],
-        },
-      }),
-      { mode: 0o600 },
-    );
-  }
+  if (handover) handoff = await seedHandover(join(dir, "state.json"), workspace);
   const selection = {
     projects: [{ projectId: "p", ownerId: "ou_owner", appId: "cli_fixture", ...(handover ? { handoff } : {}) }],
     profile: profile(claudeExecutable, model.endpoint),
@@ -346,6 +367,34 @@ async function harness(t, { file = false, reply, turnTimeoutMs, handover = false
     model,
     store,
     outbound,
+    file: join(dir, "managed-claude.sqlite"),
+    fileShape: () => fileShape(join(dir, "managed-claude.sqlite")),
+    // Everything else in the state directory beside what the harness and the
+    // product keep there: a temporary ledger would show up here.
+    strangers: async () =>
+      (await readdir(dir)).filter(
+        (name) => !["state.json", "claude-routing.json", "managed-claude.sqlite", "private", "other", "worker.lock"].includes(name),
+      ),
+    // The decision in effect, written as the next activation reads it, with
+    // the selection file carrying the matching handoff.
+    addHandover: async () => {
+      const handoff = await seedHandover(join(dir, "state.json"), workspace);
+      await writeFile(
+        join(dir, "claude-routing.json"),
+        JSON.stringify({ ...selection, projects: [{ ...selection.projects[0], handoff }] }),
+        { mode: 0o600 },
+      );
+    },
+    // The decision withdrawn from the Core file (no record in effect).
+    dropHandoverRecord: async () => {
+      const stateFile = join(dir, "state.json");
+      const state = JSON.parse(await readFile(stateFile, "utf8"));
+      delete state.ownerPilotClaudeHandover;
+      await writeFile(stateFile, JSON.stringify(state), { mode: 0o600 });
+    },
+    // Core's own ledger record, as the next activation reads it.
+    coreRecord: async () =>
+      JSON.parse(await readFile(join(dir, "state.json"), "utf8")).claudeLedger ?? null,
     privateInputs,
     events,
     secretAsks,
@@ -924,5 +973,198 @@ test(
     assert.equal(usage.length, 2);
     assert.ok(usage.every((u) => Number.isSafeInteger(u.input) && Number.isSafeInteger(u.output)));
     await h.close();
+  },
+);
+
+// The entry's own diagnostics (console.error) while a test runs: the line
+// each call leads with.
+const captureDiagnostics = (t) => {
+  const lines = [];
+  const original = console.error;
+  console.error = (...args) => lines.push(String(args[0]));
+  t.after(() => {
+    console.error = original;
+  });
+  return lines;
+};
+
+// Gate D (a release gate): Core holds a fixed ledger identity and the path
+// holds another file — a byte-identical copy is another file too. The ordinary
+// entry (the selection gone, no decision in effect) opens nothing: the file
+// stays byte-for-byte as it was, no temporary ledger appears, and one
+// diagnostic names Core's own code. The copy's claims deny nothing meanwhile
+// (the same line says so): the old source takes the ordinary path. The other
+// project serves and Core keeps writing as before.
+test(
+  "D1, a registered path holding a copy of the fixed ledger: the ordinary entry opens nothing — the file byte-for-byte as it was, no temporary ledger, one diagnostic naming Core's code — the copy's claims deny nothing (the old source takes the ordinary path), and the other project serves while Core keeps writing",
+  { timeout: 180000, skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed" },
+  async (t) => {
+    const h = await harness(t, { file: true, handover: true });
+    assert.equal(
+      (await h.receive("om_d1", "Remember WORD-d1. Reply OK.", { createdAt: Date.now() })).status,
+      "received",
+    );
+    assert.deepEqual(h.outboundText(), ["stored WORD-d1"]);
+    await h.close();
+    const record = await h.coreRecord();
+    // Core's fixed record: the generation and the file it fixed, no intent.
+    assert.match(record.generation, /^[0-9a-f]{64}$/);
+    assert.match(record.fileId, /^[0-9a-f]{64}$/);
+    assert.equal(record.intent, undefined);
+    const fixed = await h.fileShape();
+    // The copy: the same bytes as another file.
+    await rename(h.file, join(h.dir, "fixed.sqlite.kept"));
+    await copyFile(join(h.dir, "fixed.sqlite.kept"), h.file);
+    const copy = await h.fileShape();
+    assert.equal(copy.sha, fixed.sha);
+    assert.notEqual(copy.ino, fixed.ino);
+    await rm(join(h.dir, "claude-routing.json"));
+    await h.dropHandoverRecord();
+    const lines = captureDiagnostics(t);
+    await h.reopen();
+    assert.deepEqual(await h.fileShape(), copy);
+    assert.deepEqual(await h.strangers(), ["fixed.sqlite.kept"]);
+    assert.equal((await h.snapshot()).ownerPilotClaudeRouting, undefined);
+    assert.deepEqual(
+      lines.filter((line) => /^\[Cingcing\] Claude 私聊(路由未装配|账本未被打开)/.test(line)),
+      [
+        "[Cingcing] Claude 私聊账本未被打开（claude_handover_ledger_replaced）：账本身份以 Core 记录为准，路径上的文件未被修改；旧 claim 暂无法拒绝普通路径，其他项目照常。",
+      ],
+    );
+    // The copy's claims deny nothing: the old source is an ordinary source here.
+    assert.equal(
+      (await h.receive("om_d1", "Remember WORD-d1. Reply OK.", { createdAt: Date.now(), eventId: "evt_again" }))
+        .status,
+      "received",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.deepEqual(
+      h.privateInputs.map((i) => i.terminal),
+      ["dm-terminal"],
+    );
+    assert.equal(h.model.requests.length, 1);
+    // Another project serves, and Core keeps writing.
+    await h.receive("om_d2", "other project under a replaced ledger", {
+      app: "cli_other",
+      actor: "ou_other",
+      chat: "oc_q",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.deepEqual(
+      h.privateInputs.map((i) => i.terminal),
+      ["dm-terminal", "other-terminal"],
+    );
+    await h.setProjectStatus("q", "paused");
+    const state = JSON.parse(await readFile(join(h.dir, "state.json"), "utf8"));
+    assert.equal(state.projects.find((p) => p.id === "q").status, "paused");
+    assert.deepEqual(state.claudeLedger, record);
+    assert.deepEqual(await h.fileShape(), copy);
+    assert.deepEqual(await h.strangers(), ["fixed.sqlite.kept"]);
+    assert.equal(h.model.requests.length, 1);
+    assert.equal(h.outbound.length, 1);
+  },
+);
+
+// Gate D, the site that ran the route before Core kept identities (an MX6
+// site): a ledger Core never verified is at the path when the decision comes
+// into effect. The composition refuses with claude_handover_ledger_untrusted
+// and records the path blocked — the file byte-for-byte as it was, nothing
+// created, the route suspended for the named project alone with one diagnostic,
+// the anchor chat fenced by the record, the other project serving and Core
+// writing. The ordinary entry does not open the blocked path either. The
+// block never lifts by itself: with the file moved away, the next composition
+// refuses with claude_handover_ledger_blocked and nothing is created there.
+test(
+  "D2, a ledger Core never verified at the path when the decision comes into effect: the composition refuses with claude_handover_ledger_untrusted and records the path blocked (the file untouched, nothing created, the project suspended alone, the other project serving and Core writing), the ordinary entry opens nothing of it, and once the file is moved away the composition refuses with claude_handover_ledger_blocked, nothing created in its place",
+  { timeout: 180000, skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed" },
+  async (t) => {
+    // The site ran the route without a decision: a ledger with a claim, and
+    // no identity in Core.
+    const h = await harness(t, { file: true });
+    assert.equal((await h.receive("om_m1", "Remember WORD-mx6. Reply OK.")).status, "received");
+    assert.equal(await h.coreRecord(), null);
+    await h.close();
+    const legacy = await h.fileShape();
+    // The decision comes into effect: the proposal carries the handoff.
+    await h.addHandover();
+    const lines = captureDiagnostics(t);
+    await h.reopen();
+    const record = await h.coreRecord();
+    // Core's blocked record: the observations alone, no file fixed, no intent.
+    assert.equal(record.fileId, undefined);
+    assert.equal(record.intent, undefined);
+    const observation = record.history.at(-1);
+    assert.equal(observation.kind, "blocked");
+    assert.match(observation.fileId, /^[0-9a-f]{64}$/);
+    assert.deepEqual(await h.fileShape(), legacy);
+    assert.deepEqual(await h.strangers(), []);
+    assert.deepEqual((await h.snapshot()).ownerPilotClaudeRouting, {
+      projectId: "p", status: "suspended", code: "claude_handover_ledger_untrusted", fenced: true,
+    });
+    // The anchor chat is fenced by the record — never the ordinary path, no
+    // model — with the owner's one notice.
+    assert.equal((await h.receive("om_m2", "under an unverified ledger", { createdAt: Date.now() })).status, "ignored");
+    assert.equal(h.privateInputs.length, 0);
+    assert.equal(h.model.requests.length, 1);
+    assert.equal(h.outbound.length, 2);
+    assert.equal(
+      JSON.parse(h.outbound[1].data.content).text,
+      "Claude 私聊路由已暂停（claude_handover_ledger_untrusted）：本项目的私聊消息暂不处理，已交接的旧来源与试运行指令不受影响。",
+    );
+    // Another project serves, and Core keeps writing.
+    await h.receive("om_m3", "other project under an unverified ledger", {
+      app: "cli_other",
+      actor: "ou_other",
+      chat: "oc_q",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.deepEqual(
+      h.privateInputs.map((i) => i.terminal),
+      ["other-terminal"],
+    );
+    await h.setProjectStatus("q", "paused");
+    assert.equal(
+      JSON.parse(await readFile(join(h.dir, "state.json"), "utf8")).projects.find((p) => p.id === "q").status,
+      "paused",
+    );
+    assert.deepEqual(await h.fileShape(), legacy);
+    // The ordinary entry (the selection gone, no decision in effect) opens
+    // nothing of the blocked path. The Core file is edited only while no
+    // instance holds it.
+    await h.close();
+    await rm(join(h.dir, "claude-routing.json"));
+    await h.dropHandoverRecord();
+    await h.reopen();
+    assert.equal((await h.snapshot()).ownerPilotClaudeRouting, undefined);
+    assert.deepEqual(await h.fileShape(), legacy);
+    assert.deepEqual(await h.strangers(), []);
+    // The file moved away, the decision in effect again: blocked, and nothing
+    // is created in its place.
+    await h.close();
+    await h.addHandover();
+    await rename(h.file, join(h.dir, "legacy.sqlite.moved"));
+    await h.reopen();
+    await assert.rejects(stat(h.file));
+    assert.deepEqual(await h.strangers(), ["legacy.sqlite.moved"]);
+    assert.deepEqual((await h.snapshot()).ownerPilotClaudeRouting, {
+      projectId: "p", status: "suspended", code: "claude_handover_ledger_blocked", fenced: true,
+    });
+    assert.deepEqual((await h.coreRecord()).history.map((e) => e.kind), ["blocked"]);
+    assert.equal((await h.receive("om_m4", "under a blocked path", { createdAt: Date.now() })).status, "ignored");
+    assert.equal(h.privateInputs.length, 1);
+    assert.equal(h.model.requests.length, 1);
+    assert.equal(h.outbound.length, 3);
+    assert.equal(
+      JSON.parse(h.outbound[2].data.content).text,
+      "Claude 私聊路由已暂停（claude_handover_ledger_blocked）：本项目的私聊消息暂不处理，已交接的旧来源与试运行指令不受影响。",
+    );
+    assert.deepEqual(
+      lines.filter((line) => /^\[Cingcing\] Claude 私聊(路由未装配|账本未被打开)/.test(line)),
+      [
+        "[Cingcing] Claude 私聊路由未装配（claude_handover_ledger_untrusted），仅隔离提案中归属可验证的项目 p；账本身份以 Core 记录为准，路径上的文件未被修改；其他项目不受影响。",
+        "[Cingcing] Claude 私聊账本未被打开（claude_handover_ledger_blocked）：账本身份以 Core 记录为准，路径上的文件未被修改；旧 claim 暂无法拒绝普通路径，其他项目照常。",
+        "[Cingcing] Claude 私聊路由未装配（claude_handover_ledger_blocked），仅隔离提案中归属可验证的项目 p；账本身份以 Core 记录为准，路径上的文件未被修改；其他项目不受影响。",
+      ],
+    );
   },
 );
