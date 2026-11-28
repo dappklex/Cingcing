@@ -1,4 +1,4 @@
-import { inspectIndependentStartupFailure, inspectPredecessor } from "./owner-pilot-successor-ledger.mjs";
+import { inspectIndependentStartupFailure, inspectPredecessor, inspectRetiredTail } from "./owner-pilot-successor-ledger.mjs";
 import {
   ManagedOutboundStore,
   migrateManagedOutbound,
@@ -206,6 +206,22 @@ export class ConversationStore {
       if (expected.length !== enrolled.length || !expected.every(id=>enrolled.includes(id)))
         throw Error("Incomplete owner enrollment history");
       return {...inspectPredecessor(this.#db, projectId, nextApproval), nextApproval};
+    } finally {
+      this.#db.exec("ROLLBACK");
+    }
+  }
+  // Retired owner-pilot tail close: one read-only snapshot of the whole
+  // six-row chain's physical evidence, only under the caller's ledger identity.
+  inspectRetiredOwnerPilot({ ledgerFileId, projectId }) {
+    if (
+      !ledgerFileId ||
+      this.#ledgerFileId !== ledgerFileId ||
+      fileIdentity(lstatSync(this.#file, { bigint: true })) !== ledgerFileId
+    )
+      throw new Error("Original ledger unavailable");
+    this.#db.exec("BEGIN");
+    try {
+      return inspectRetiredTail(this.#db, projectId);
     } finally {
       this.#db.exec("ROLLBACK");
     }
