@@ -25,6 +25,7 @@ import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import {
+  chmod,
   mkdir,
   mkdtemp,
   readFile,
@@ -329,6 +330,9 @@ async function open(t, { periodic } = {}) {
               (error) => {
                 arrival.settledAt = Date.now();
                 arrival.error = error?.code ?? String(error?.message);
+                // A typed refusal carries what caused it (the ledger's own
+                // error, for one): kept with the source, for the tests.
+                arrival.cause = error?.cause?.message;
               },
             );
             return settled;
@@ -1295,6 +1299,174 @@ test(
       // harness's own cleanup.
       queue?.release();
       await Promise.allSettled([deciding, closing ?? a.plugin.close()]);
+      await h.close();
+    }
+  },
+);
+
+// WS3 (a system-test case): the route's ledger cannot be written while the
+// copy waits at the decision's boundary, and its transport terminated. The
+// data directory is made read-only after the decision composed over the
+// ledger it opened: every ledger write then fails (SQLite cannot create its
+// rollback journal — "attempt to write a readonly database") while reads still
+// work. The copy's re-entry is parked until then. With the route unable to
+// record the copy as unserved, nothing may pretend it was received: the copy
+// settles by the explicit refusal, nothing of it reaches a model request or a
+// send, and nothing is recorded — the evidence limitation: the ledger and the
+// panel show nothing of the loss. The directory writable again, the periodic
+// check replaces the connection and the redelivered copy is the one service.
+test(
+  "WS3, a ledger that cannot be written and a transport disconnect during the decision's hold: the decision composes; the held copy, resuming once the data directory is read-only, is refused explicitly with claude_handover_source_unconfirmed (the route's record of it as unserved fails to write) — never received, no model request, no send, no acknowledgement, and nothing recorded in the ledger or the panel (the evidence limitation, kept); the directory writable again, the periodic check replaces the connection, another project is served end to end, and the redelivered copy is served exactly once (a further redelivery is a duplicate)",
+  { timeout: 240000, skip },
+  async (t) => {
+    let periodicCheck;
+    const h = await open(t, { periodic: (fn) => (periodicCheck = fn) });
+    const root = h.f.domain.actualRoot;
+    const m1 = source("om_t3", "Remember WORD-t3. Reply OK.", { createdAt: fresh() });
+    const a = await h.activate({
+      p: [m1, null],
+      q: [other("om_qt3", "ordinary private request om_qt3")],
+      scenario: "post-ready-terminal",
+    });
+    const recovered = h.plan([m1, m1]);
+    const recover = async () => {
+      periodicCheck();
+      await eventually(
+        () => h.f.counts.workers === 3 && status("p")(a) === "connected",
+        "the recovered connection",
+      );
+    };
+    // The copy's re-entry is parked once the decision attached its route: the
+    // directory is made read-only while the copy waits there.
+    const entry = deferred();
+    let reentered;
+    const parked = new Promise((resolve) => (reentered = resolve));
+    const original = a.runtime.claudeTargetReady.bind(a.runtime);
+    a.runtime.claudeTargetReady = async (projectId) => {
+      await original(projectId);
+      if (projectId !== "p") return;
+      reentered();
+      await entry.promise;
+    };
+    let readOnly = false;
+    const writable = async () => {
+      if (!readOnly) return;
+      readOnly = false;
+      await chmod(root, 0o755);
+    };
+    const queue = holdQueue(a.instance);
+    let guard, deciding;
+    try {
+      deciding = a.decide();
+      h.release(a.p);
+      await eventually(() => h.arrivals.length === 1, "the held source at the descriptor");
+      const [t3] = h.arrivals;
+      assert.deepEqual([t3.projectId, t3.messageId, t3.held], ["p", "om_t3", true]);
+      // The stand-in's terminal fault.
+      Atomics.store(a.p, 8, 1);
+      h.release(a.p);
+      await eventually(() => status("p")(a) === "error", "the terminal fault");
+      await new Promise((r) => setTimeout(r, 200));
+      assert.equal(Atomics.load(a.p, 4), 0);
+      assert.equal(t3.settledAt, undefined);
+      assert.equal(h.requests, 0);
+      // Release: the decision completes and composes over the ledger it
+      // opened while the directory was writable; the copy is parked at its
+      // re-entry.
+      queue.release();
+      const decided = await deciding;
+      assert.deepEqual(decided.routing, { status: "composed" });
+      await parked;
+      assert.equal(t3.settledAt, undefined);
+      await new Promise((r) => setTimeout(r, 300));
+      // The ledger cannot be written: the data directory is read-only, so
+      // SQLite cannot create the ledger's rollback journal and refuses every
+      // write ("attempt to write a readonly database"); reads still work. For
+      // the window, Core's own writes are held by the test's queue hold, so
+      // the ledger is the only thing that fails.
+      guard = holdQueue(a.instance);
+      await chmod(root, 0o555);
+      readOnly = true;
+      const resumedAt = Date.now();
+      entry.resolve();
+      await eventually(() => t3.settledAt !== undefined, "the held copy settles", 10_000);
+      await writable();
+      guard.release();
+      t.diagnostic("the held copy settled " + (t3.settledAt - resumedAt) + " ms after its re-entry");
+      // The copy: refused explicitly, acknowledged by nobody (its worker is
+      // gone), never a claim, a turn, a model request or a send — and never
+      // the ordinary path.
+      assert.equal(t3.error, "claude_handover_source_unconfirmed");
+      assert.equal(t3.status, undefined);
+      // The refusal carries the ledger's own error: the record of the copy as
+      // unserved is what failed to write.
+      assert.equal(t3.cause, "attempt to write a readonly database");
+      assert.equal(Atomics.load(a.p, 4), 0);
+      assert.equal(h.requests, 0);
+      assert.equal(h.sends.length, 0);
+      assert.equal(h.applied.length, 0);
+      assert.equal(h.legacy.length, 0);
+      // The evidence limitation, kept: nothing could be recorded and nothing
+      // is — no claim, no turn, no fence, no unserved row — and the panel
+      // shows the composed route with nothing owed.
+      assert.deepEqual(await h.ledger(), {
+        claims: [], sessions: 0, turns: [], launches: [], receipts: [], fenced: [], unserved: [],
+      });
+      assert.equal(a.runtime.claudeTargetHeld("p"), false);
+      assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
+      // Recovery: the periodic check replaces the terminated connection;
+      // nothing is resent (no send was ever attempted).
+      await recover();
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal(h.sends.length, 0);
+      assert.equal(h.requests, 0);
+      assert.equal(h.f.hosts[0].getDisposalEvidence().grade, "isolated_worker_terminated");
+      // Another project, on its own connection, is served end to end.
+      h.release(a.q);
+      await h.acked(a.q, 1);
+      await eventually(() => h.applied.length === 1, "the other project's source on the ordinary path");
+      const [q3] = h.arrivals.filter((x) => x.projectId === "q");
+      assert.deepEqual([q3.messageId, q3.held, q3.status], ["om_qt3", false, "received"]);
+      assert.equal(h.applied[0].terminal, "tq");
+      // The redelivery on the recovered connection is the one service; a
+      // further redelivery is a duplicate.
+      h.release(recovered.gate);
+      await h.acked(recovered.gate, 1);
+      await eventually(() => h.sends.length === 1, "the redelivered copy's send");
+      await new Promise((r) => setTimeout(r, 300));
+      h.release(recovered.gate);
+      await h.acked(recovered.gate, 2);
+      assert.deepEqual(
+        h.arrivals.map((x) => [x.projectId, x.messageId, x.held, x.status ?? x.error]),
+        [
+          ["p", "om_t3", true, "claude_handover_source_unconfirmed"],
+          ["q", "om_qt3", false, "received"],
+          ["p", "om_t3", false, "received"],
+          ["p", "om_t3", false, "duplicate"],
+        ],
+      );
+      assert.equal(h.requests, 1);
+      assert.equal(h.sends.length, 1);
+      assert.equal(h.applied.length, 1);
+      assert.equal(JSON.parse(h.sends[0].request.data.content).text, "stored WORD-t3");
+      const after = await h.ledger();
+      assert.deepEqual(after.claims.map((x) => x.messageId), ["om_t3"]);
+      assert.deepEqual(after.turns.map((x) => x.status), ["completed"]);
+      assert.deepEqual(after.receipts.map((r) => [r.state, r.externalId]), [["sent", "om_out1"]]);
+      assert.deepEqual(after.fenced, []);
+      assert.deepEqual(after.unserved, []);
+      assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
+    } finally {
+      // Also on a failure: the directory is writable again first, then the
+      // held writes are released (as in K1), the decision is settled here,
+      // and the instance closes before the harness's own cleanup.
+      entry.resolve();
+      await writable();
+      guard?.release();
+      queue.release();
+      h.openRest();
+      await Promise.allSettled([deciding]);
+      await a.plugin.close();
       await h.close();
     }
   },
