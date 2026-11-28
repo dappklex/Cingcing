@@ -451,12 +451,20 @@ async function open(t, { periodic } = {}) {
        FROM managed_deliveries y JOIN managed_outbox o ON y.outbox_id=o.id ORDER BY o.seq`,
     );
   // An unreadable ledger (a directory or a foreign file at its path) has no
-  // rows to read: these readers are no probe of it.
+  // rows to read: these readers are no probe of it. Neither has a file that
+  // opens as an empty database (a ledger emptied in place): it has no tables.
   const openLedger = () => {
     if (!existsSync(ledgerFile)) return null;
     try {
       const db = new DatabaseSync(ledgerFile, { readOnly: true });
       db.prepare("SELECT 1").get();
+      const ledger = db
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_deliveries'")
+        .get();
+      if (!ledger) {
+        db.close();
+        return null;
+      }
       return db;
     } catch {
       return null;
@@ -1772,6 +1780,133 @@ test(
     assert.ok(withdrawn.withdrawnAt >= decided.decidedAt);
     assert.equal((await h.persisted()).handovers[0].withdrawnAt, withdrawn.withdrawnAt);
     assert.deepEqual((await h.ledger()).launches, ["stopped"]);
+    assert.deepEqual(await h.coreRecord(), record);
+    const after = await b.snapshot();
+    assert.deepEqual(after.ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
+    assert.equal(after.ownerPilotClaudeHandover, undefined);
+    assert.equal(after.ownerPilotStartAvailable, true);
+  },
+);
+
+test(
+  "W4, a route that served a turn and the fixed ledger emptied in place (the same file, zero bytes) before the restart: the activation refuses with claude_handover_ledger_damaged (the route suspended and fenced for the record in effect, the file never initialized as a fresh ledger, Core's record unchanged), the answered source's redelivery is ignored (no claim, turn or model request; the owner told once) while the other project serves, the withdrawal refuses with the same code before touching the record; once the original content is back in the same file the resumed decision composes, the redelivery is a duplicate and the withdrawal resolves",
+  { timeout: 240000, skip },
+  async (t) => {
+    const h = await open(t);
+    const ledgerFile = join(h.f.domain.actualRoot, "managed-claude.sqlite");
+    const s1 = source("om_w4x", "Remember WORD-w4x. Reply OK.", { createdAt: fresh() });
+    const a = await h.activate({ p: [s1] });
+    const decided = await a.decide();
+    assert.deepEqual(decided.routing, { status: "composed" });
+    h.release(a.p);
+    await h.acked(a.p, 1);
+    await eventually(() => h.sends.length === 1, "the served turn's send");
+    await new Promise((r) => setTimeout(r, 300));
+    // Shutdown confirms the session stopped: the launch row says so.
+    await a.plugin.close();
+    assert.deepEqual((await h.ledger()).launches, ["stopped"]);
+    // Core's record, fixed by the decision's composition, names the ledger.
+    const record = await h.coreRecord();
+    assert.equal(record.version, 1);
+    assert.match(record.fileId, /^[a-f0-9]{64}$/);
+    assert.equal(record.intent, undefined);
+    const original = await readFile(ledgerFile);
+    const fixed = fileShape(await stat(ledgerFile));
+    // The same file emptied in place: the identity Core fixed survives it, the
+    // ledger does not — and a read-write constructor over it would build a
+    // fresh ledger under the fixed identity, with no claim left to deny.
+    await writeFile(ledgerFile, "");
+    const emptied = fileShape(await stat(ledgerFile));
+    assert.equal(emptied.ino, fixed.ino);
+    assert.equal(emptied.size, 0);
+    const again = source("om_w4x", "Remember WORD-w4x. Reply OK.", { createdAt: fresh() });
+    const third = source("om_w4x", "Remember WORD-w4x. Reply OK.", { createdAt: fresh() });
+    const b = await h.activate({
+      p: [again, third],
+      q: [other("om_w4q", "ordinary private request om_w4q")],
+    });
+    t.after(async () => {
+      await b.plugin.close();
+      await h.close();
+    });
+    const suspended = await b.snapshot();
+    assert.deepEqual(suspended.ownerPilotClaudeRouting, {
+      projectId: "p", status: "suspended", code: "claude_handover_ledger_damaged", fenced: true,
+    });
+    assert.deepEqual(suspended.ownerPilotClaudeHandover, {
+      projectId: "p", decidedAt: decided.decidedAt, notBefore: decided.notBefore,
+    });
+    assert.equal(suspended.ownerPilotStartAvailable, false);
+    assert.deepEqual(
+      h.diagnostics.filter((d) => /claude_handover_ledger_damaged/.test(d)),
+      [
+        "[Cingcing] Claude 私聊路由未装配（claude_handover_ledger_damaged），仅挂起提案中归属可验证的项目 p；其他项目不受影响。 The file Core fixed at the Claude ledger path no longer holds an intact ledger of this product's schema (empty); put the original content back",
+      ],
+    );
+    // Never initialized: the same empty file, and Core's record is not reshaped
+    // by the refusal — nothing blocked, nothing pending, the same fixed file.
+    assert.deepEqual(fileShape(await stat(ledgerFile)), emptied);
+    assert.deepEqual(await h.coreRecord(), record);
+    // The withdrawal names the ledger's own refusal before touching the record.
+    await assert.rejects(b.withdraw(), { code: "claude_handover_ledger_damaged", detail: { phase: "fixed" } });
+    const kept = await h.persisted();
+    assert.equal(kept.handovers.length, 1);
+    assert.equal(kept.handovers[0].withdrawnAt, undefined);
+    assert.equal(b.runtime.claudeTargetHeld("p"), false);
+    // The answered source's redelivery: fenced by the record alone — ignored,
+    // never the ordinary path, no claim, turn, request or send — while the
+    // other project serves through its terminal.
+    h.release(b.p);
+    h.release(b.q);
+    await h.acked(b.p, 1);
+    await h.acked(b.q, 1);
+    await eventually(() => h.applied.length === 1, "the other project's terminal input");
+    await new Promise((r) => setTimeout(r, 300));
+    const redelivery = h.arrivals.filter((x) => x.projectId === "p").at(-1);
+    assert.deepEqual(
+      [redelivery.messageId, redelivery.held, redelivery.status ?? redelivery.error],
+      ["om_w4x", false, "ignored"],
+    );
+    assert.equal(h.requests, 1);
+    // Two transport sends in all: the served turn's reply, and the owner's one
+    // notice of the suspension — nothing for the redelivery itself.
+    assert.deepEqual(
+      h.sends.map((s) => JSON.parse(s.request.data.content).text),
+      [
+        "stored WORD-w4x",
+        "Claude 私聊路由已暂停（claude_handover_ledger_damaged）：本项目的私聊消息暂不处理，已交接的旧来源与试运行指令不受影响。",
+      ],
+    );
+    assert.equal(h.applied[0].terminal, "tq");
+    assert.match(h.applied[0].text, /"text":"ordinary private request om_w4q"/);
+    assert.deepEqual(fileShape(await stat(ledgerFile)), emptied);
+    assert.deepEqual(await h.coreRecord(), record);
+    // The original content back in the same file: the resumed decision composes
+    // the route over it (the composition checks the file read only first), the
+    // redelivery is a duplicate — nothing runs again — and the withdrawal
+    // drains through that route.
+    await writeFile(ledgerFile, original);
+    assert.equal(fileShape(await stat(ledgerFile)).ino, fixed.ino);
+    assert.deepEqual((await b.decide()).routing, { status: "composed" });
+    h.release(b.p);
+    await h.acked(b.p, 2);
+    await new Promise((r) => setTimeout(r, 300));
+    const duplicate = h.arrivals.filter((x) => x.projectId === "p").at(-1);
+    assert.deepEqual(
+      [duplicate.messageId, duplicate.held, duplicate.status ?? duplicate.error],
+      ["om_w4x", false, "duplicate"],
+    );
+    assert.equal(h.requests, 1);
+    assert.equal(h.sends.length, 2);
+    assert.equal(h.applied.length, 1);
+    const withdrawn = await b.withdraw();
+    assert.ok(withdrawn.withdrawnAt >= decided.decidedAt);
+    assert.equal((await h.persisted()).handovers[0].withdrawnAt, withdrawn.withdrawnAt);
+    const live = await h.ledger();
+    assert.deepEqual(live.launches, ["stopped"]);
+    assert.deepEqual(live.claims.map((x) => x.messageId), ["om_w4x"]);
+    assert.deepEqual(live.turns.map((x) => x.status), ["completed"]);
+    assert.deepEqual(live.receipts.map((r) => [r.state, r.externalId]), [["sent", "om_out1"]]);
     assert.deepEqual(await h.coreRecord(), record);
     const after = await b.snapshot();
     assert.deepEqual(after.ownerPilotClaudeRouting, { projectId: "p", status: "composed" });

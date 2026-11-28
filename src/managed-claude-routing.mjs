@@ -6,6 +6,7 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { ConversationStore } from "./conversation-store.mjs";
 import {
+  claudeLedgerStructure,
   claudeLedgerTrust,
   claudeLedgerUntrusted,
   ensureClaudeLedger,
@@ -956,9 +957,11 @@ export async function startManagedClaudeRouting(options) {
 
 // Residual guard after the selection loses a project or the plugin restarts
 // without one: previously claimed sources stay denied to the ordinary path.
-// What it may trust comes from Core: the file Core fixed is read read-only
-// (no schema creation, no migration, not a byte written); a registered path
-// holding anything else opens no reader — the claims it may hold cannot be
+// What it may trust comes from Core: the file Core fixed — checked read only
+// to still hold a ledger — is read read-only (no schema creation, no
+// migration, not a byte written); a registered path holding anything else,
+// or the fixed file no longer holding a ledger, opens no reader — the claims
+// it may hold cannot be
 // read, so they cannot be told apart from a source never claimed: the
 // bindings Core's record names keep every private source of theirs off the
 // ordinary path on the record alone (said once, with Core's code), and every
@@ -971,9 +974,23 @@ export function openManagedClaudeClaims({ file, core }) {
     ? claudeLedgerTrust(core.snapshot(), file)
     : { phase: "unregistered", fileId: null, code: null };
   if (trust.code) return recordOnlyResidual(core, trust.code);
-  const store = trust.fileId
-    ? new ConversationStore(file, { claudeRouting: true, readOnly: true })
-    : new ConversationStore(file, { claudeRouting: true });
+  // The file Core fixed, read only, must still hold a ledger before any
+  // reader opens it (`claudeLedgerStructure`): the same file emptied or
+  // overwritten in place keeps its identity and nothing else, and a reader
+  // over it would find no claim to deny — so nothing opens, and the record
+  // alone fences the bindings Core names. A read-only open that fails anyway
+  // (the file changed under the check) is the same refusal, never a failed
+  // activation of everything else.
+  let store;
+  try {
+    if (trust.fileId) claudeLedgerStructure(file);
+    store = trust.fileId
+      ? new ConversationStore(file, { claudeRouting: true, readOnly: true })
+      : new ConversationStore(file, { claudeRouting: true });
+  } catch (error) {
+    if (!trust.fileId) throw error;
+    return recordOnlyResidual(core, error?.code ?? "claude_handover_ledger_damaged");
+  }
   return Object.freeze({
     trust: Object.freeze({ phase: trust.phase, fileId: trust.fileId }),
     claims(projectId, chatId, messageId) {
@@ -1010,6 +1027,11 @@ export function openManagedClaudeClaims({ file, core }) {
       if (!write || audit.refused || !audit.settled.length) return audit;
       if (!trust.fileId) throw claudeLedgerUntrusted({ phase: trust.phase });
       store.assertLedgerFile();
+      // The writer opens only a file that still holds a ledger, checked read
+      // only first: the read-write constructor would initialize an emptied
+      // file in place. The refusal is the ledger's own (typed), so the
+      // withdrawal names it and touches no record.
+      claudeLedgerStructure(file);
       const writer = new ConversationStore(file, { claudeRouting: true });
       let written;
       try {

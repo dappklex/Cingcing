@@ -20,6 +20,7 @@ import {
   linkSync,
   lstatSync,
   openSync,
+  readSync,
   unlinkSync,
 } from "node:fs";
 import { readFile } from "node:fs/promises";
@@ -46,11 +47,100 @@ export const claudeLedgerRefusals = Object.freeze([
   "claude_handover_ledger_pending",
   "claude_handover_ledger_unconfirmed",
   "claude_handover_ledger_replaced",
+  "claude_handover_ledger_damaged",
 ]);
 export const isClaudeLedgerRefusal = (error) =>
   claudeLedgerRefusals.includes(error?.code);
 const refusal = (code, message, detail) =>
   Object.assign(new Error(message), { code, ...(detail ? { detail } : {}) });
+
+// What the file Core fixed must still hold before anything opens it for
+// writing: this build's ledger — a non-empty SQLite database carrying the
+// schema this build's constructor builds, intact. Core's record says which
+// file; this says whether that file still holds a ledger. A read-only
+// connection checks it (no chmod, no schema creation, no migration, not a
+// byte written), so a file that fails any of it is refused as damaged before
+// the read-write constructor is reached: that constructor initializes an
+// empty file in place, and every claimed source would run again. What this
+// cannot see is a file rewritten in place with a valid structure — the
+// boundary the release notes keep.
+const claudeLedgerTables = Object.freeze([
+  "agents", "channels", "conversations", "messages", "tasks",
+  "owned_sessions", "managed_turns", "managed_receipts", "managed_results", "managed_outbox",
+  "managed_enrollments", "managed_launches", "managed_workspace_reservations",
+  "managed_processes", "managed_dispatches", "managed_dispatch_targets",
+  "managed_enrollment_lifecycle", "managed_send_targets", "managed_deliveries",
+  "managed_delivery_capacity", "managed_restricted_logins",
+  "claude_dm_sources", "claude_fenced_sources", "claude_withdrawn_turns",
+]);
+// The schema version this build's constructor leaves: its last migration's.
+const claudeLedgerSchemaVersion = 6;
+const sqliteHeader = Buffer.from("SQLite format 3\0", "latin1");
+const sqliteReasons = Object.freeze({ 11: "integrity", 14: "unreadable", 26: "not_a_database" });
+
+/**
+ * Checks the file at the path read only: it must be the file Core fixed (the
+ * caller's identity check, repeated here against nothing else), non-empty, an
+ * SQLite database, of this build's schema (its version and every table the
+ * constructor builds) and intact. Throws the typed refusal
+ * `claude_handover_ledger_damaged` (detail.reason says which check failed)
+ * otherwise; a path that holds nothing is Core's `replaced`.
+ */
+export function claudeLedgerStructure(file) {
+  const damaged = (reason, detail) =>
+    refusal(
+      "claude_handover_ledger_damaged",
+      `The file Core fixed at the Claude ledger path no longer holds an intact ledger of this product's schema (${reason}); put the original content back`,
+      { reason, ...detail },
+    );
+  let size;
+  try {
+    size = lstatSync(file, { bigint: true }).size;
+  } catch (error) {
+    if (error.code === "ENOENT")
+      throw refusal(
+        "claude_handover_ledger_replaced",
+        "The Claude ledger at the path is not the file Core fixed; put the original back",
+      );
+    throw error;
+  }
+  if (size === 0n) throw damaged("empty");
+  let fd;
+  try {
+    fd = openSync(file, "r");
+    const header = Buffer.alloc(16);
+    if (readSync(fd, header, 0, 16, 0) !== 16 || !header.equals(sqliteHeader))
+      throw damaged("not_a_database");
+  } catch (error) {
+    if (error?.code === "claude_handover_ledger_damaged") throw error;
+    throw damaged("unreadable", { error: error.message });
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+  let db;
+  try {
+    db = new DatabaseSync(file, { readOnly: true });
+    const { user_version } = db.prepare("PRAGMA user_version").get();
+    if (user_version !== claudeLedgerSchemaVersion)
+      throw damaged("schema", { version: user_version });
+    const present = new Set(
+      db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((row) => row.name),
+    );
+    const missing = claudeLedgerTables.filter((name) => !present.has(name));
+    if (missing.length) throw damaged("schema", { missing });
+    const findings = db
+      .prepare("PRAGMA integrity_check")
+      .all()
+      .map((row) => Object.values(row)[0]);
+    if (findings.length !== 1 || findings[0] !== "ok")
+      throw damaged("integrity", { findings: findings.slice(0, 5) });
+  } catch (error) {
+    if (error?.code === "claude_handover_ledger_damaged") throw error;
+    throw damaged(sqliteReasons[error?.errcode] ?? "unreadable", { error: error.message });
+  } finally {
+    db?.close();
+  }
+}
 
 // The physical identity of the regular file at a path, or null: absent, or
 // not a regular file (a directory, a symlink, a device).
@@ -226,7 +316,10 @@ async function createTempAndFix({ file, dir, core, crash }) {
 
 /**
  * Brings the ledger path to the one state a route may open: Core's fixed
- * identity, and that very file at the path. `handover` is the anchor project
+ * identity, and that very file at the path — still holding an intact ledger
+ * of this build's schema, checked read only (`claudeLedgerStructure`); the
+ * same file emptied or overwritten in place is refused as damaged, and no
+ * read-write constructor ever opens it. `handover` is the anchor project
  * of a handover decision in effect — only that composition may create the
  * ledger, or record what it found unverified; every other composition
  * verifies against the record and never creates or adopts anything once Core
@@ -289,10 +382,13 @@ export async function ensureClaudeLedger({ file, core, handover = null, crash })
     const temp = temps.at(-1) ?? null;
     const present = claudeLedgerPathIdentity(file);
     if (present) {
-      if (temp && present === temp.fileId)
+      if (temp && present === temp.fileId) {
         // The publish happened and the fix did not: the path holds the
-        // recorded file, so the fix is all that remains.
+        // recorded file, so the fix is all that remains — once that file
+        // still holds the ledger it was built as (read only, nothing written).
+        claudeLedgerStructure(file);
         return publishAndFix({ file, dir, core, temp, crash, installed: true });
+      }
       throw refusal(
         temp ? "claude_handover_ledger_replaced" : "claude_handover_ledger_unconfirmed",
         "A file Core never recorded is at the Claude ledger path",
@@ -320,6 +416,10 @@ export async function ensureClaudeLedger({ file, core, handover = null, crash })
       "The Claude ledger at the path is not the file Core fixed; put the original back",
       { fileId },
     );
+  // The same file, read only, must still hold the ledger it was fixed as:
+  // the same file emptied or overwritten in place keeps its identity and
+  // nothing else — refused as damaged, before any read-write open.
+  claudeLedgerStructure(file);
   return { phase: "fixed", fileId };
 }
 
