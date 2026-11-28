@@ -1142,6 +1142,20 @@ node --test test/claude-paired-fallback-entry.test.mjs     # tests 8 / pass 7 / 
       11/11（含真实在位写者的只读 CLI 拒绝、r13 动作对异乡写者家目录的零写拒绝），相邻发布层套件全绿。当时观察不变：
       第三份副本上的真实 prepare 在 worker.lock ENOENT 即拒（零写、stage 目录未创建、提案从未被读）。
       **真实结清站点上的 P2 实跑仍待切换当天**。
+    - **新动作的 CLI 级正向绿灯离线不可行（有界尝试，task_fc12167e16f2 后续；守卫指名）**：链条「真实 stage P1（带 pin）→
+      机械落真实 reconcile 产物 → 真实 loader 引导候选 → 真实 CLI record-candidate → 真实 CLI
+      prepare-after-settlement」断在 **prepare 的 hostQuery 活性门**（`scripts/stage-owner-pilot.mjs:719-723`）：真实
+      `orca status --environment local` 按 PROFILE 应答（HOME + ORCA_USER_DATA_PATH 指向副本即查副本，实测
+      `ok:true` 但 `app.running:false`、`runtime.state:"not_running"`），而 prepare 要求
+      `host.app.pid === hostPid`（在位写者链的宿主）→ "Unexpected running publish host"；该门在
+      `mkdirSync(stage)`（:759）之前，拒绝零写。同族守卫贯穿后续每一步：verify/seal/record-candidate/switch 都以
+      `hostQuery`（status / plugin list / plugin dev request snapshot）观察站点实时宿主——候选必须被**运行中的真实
+      app 加载**才有回执（"Original host receipt unavailable"）；record-candidate 的
+      `assertReleaseConnections` 另要求所需项目 `connected`（离线副本全部 error，先前预演实测 0/9）。离线满足这些门的
+      唯一路径是在副本 profile 上起**第二个真实 app 实例**——那会用站点身份发起真实 WS/飞书连接，越过「无飞书调用、
+      生产不动」边界；伪造 host 回执即违裁定。这与 offline close 必拒 `pilot_feishu_unavailable` 同构：在位写者机器
+      （worker.lock / ps / writableHolders / candidateGeneration）副本可证（先前预演已证），宿主注册表观察不可。
+      切换当天在真实站点上按 §4 顺序实跑即是补这一环。
     - **再锚定声明（预演专用）**：仅 `ownerPilotLedger.ledgerFileId` 由 `f6ffa6ef…` 改写为副本库自身身份
       `dd62131c…`（副本 (dev, ino, birthtimeNs)），其余逐字段未动；**绝不用于生产**。
     - **生产文件时点身份**（裁定：切换当天须重读）：readAt 2026-11-28T16:38:40.698Z、dev 16777234、ino 20003217、
