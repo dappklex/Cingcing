@@ -211,8 +211,9 @@ export function assertHost(spec) {
   );
 }
 export function hostQuery(spec, args) {
-  const data = JSON.parse(
-    execFileSync(cli, [...args, "--environment", "local", "--json"], {
+  let stdout;
+  try {
+    stdout = execFileSync(cli, [...args, "--environment", "local", "--json"], {
       cwd: dirname(spec.stateDir),
       timeout: 15000,
       maxBuffer: 4194304,
@@ -224,8 +225,32 @@ export function hostQuery(spec, args) {
       },
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
-    }),
-  );
+    });
+  } catch (error) {
+    // A nonzero child exit used to surface as a bare execFileSync throw whose
+    // first line carried no refusal code. Parse the receipt out of the child's
+    // stdout: raise the code and exit status in the first line, keep the
+    // receipt verbatim in the message (no forensic loss), and the original
+    // error as cause. Stdout that parses to no receipt object is not ours to
+    // interpret — rethrow untouched.
+    const raw = String(error.stdout ?? "");
+    let receipt;
+    try {
+      receipt = JSON.parse(raw);
+    } catch {}
+    if (receipt && typeof receipt === "object")
+      throw Error(
+        "Original host receipt unavailable: " +
+          (receipt.requestCode ?? receipt.error?.code ?? "unknown") +
+          " (exit " +
+          error.status +
+          ")\n" +
+          raw,
+        { cause: error },
+      );
+    throw error;
+  }
+  const data = JSON.parse(stdout);
   need(data.ok === true,
     "Original host receipt unavailable" + (data.requestCode ? ": " + data.requestCode : ""));
   return data.result;

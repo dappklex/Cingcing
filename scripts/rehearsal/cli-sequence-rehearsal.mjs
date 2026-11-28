@@ -979,13 +979,14 @@ async function main() {
     // ================= P2 switch — the trusted-writer boundary =================
     const p2Switch = stage("switch-claude-handover", p2Stage);
     assert.notEqual(p2Switch.status, 0, "switch must stop at the product boundary");
-    // hostQuery has no catch: the shim's nonzero exit surfaces as a raw
-    // execFileSync failure whose dumped stdout carries the boundary receipt
-    // verbatim (the "Original host receipt unavailable" wrapper only covers
-    // exit-0-with-ok-false receipts).
+    // hostQuery's receipt wrapper (owner-pilot-site.mjs): the shim's nonzero
+    // exit is caught, its stdout receipt parsed, and the refusal surfaces as
+    // "Original host receipt unavailable: <code> (exit N)" with the receipt
+    // verbatim beneath — the same wrapper now covers nonzero exits, not just
+    // exit-0-with-ok-false receipts.
     assert.match(
       p2Switch.stderr,
-      /Command failed: .*orca-shim\.mjs plugin dev request .*decide-owner-pilot-claude-handover/,
+      /Original host receipt unavailable: rehearsal_product_transaction_boundary \(exit \d+\)/,
       "switch reached the decide call",
     );
     assert.match(p2Switch.stderr, /rehearsal_product_transaction_boundary/, "boundary code surfaced verbatim");
@@ -999,7 +1000,8 @@ async function main() {
     record("p2-switch-boundary", {
       boundary: "trusted-writer-decision",
       code: "rehearsal_product_transaction_boundary",
-      surface: "hostQuery execFileSync throw on the shim's exit-5 receipt (receipt verbatim in the dump)",
+      surface:
+        "hostQuery receipt wrapper on the shim's exit-5 receipt (code + exit in the first line, receipt verbatim beneath, cause preserved)",
       intentWritten: true,
       switchedAbsent: true,
       coreUntouched: true,
