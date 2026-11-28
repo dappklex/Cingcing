@@ -896,6 +896,44 @@ ELECTRON_RUN_AS_NODE=1 "/Applications/Orca.app/Contents/Frameworks/Orca Helper.a
 #   未测（照实）：真实 close 越过连接门后的持久化；已结清真实站点上的 P2；第二次结清幂等在真实 handler 上
 #   未测（离线连接门不可越，由 Opus 28/28 ×3 合成站点真句柄套件覆盖）；生产未动，未启新试点。
 
+# 1j) CLI 级整序预演（协调线 msg_658922598d08 第三轮；驱动提交 a147706）：scripts/rehearsal/cli-sequence-rehearsal.mjs
+#   （真 stage-owner-pilot.mjs、真实参形状、真顺序）+ scripts/rehearsal/orca-shim.mjs（合成宿主观测）+
+#   test/claude-release-cli-sequence-rehearsal.test.mjs（2/2，--test-concurrency=1，每个测试各自克隆钉死树并
+#   断言整份报告）。运行：
+node --test --test-concurrency=1 test/claude-release-cli-sequence-rehearsal.test.mjs
+#   站点：生产 state 目录四文件（state.json、conversations.sqlite、conversations.sqlite.owner.sqlite、
+#   credential-intents.json）的 0700 私有副本（worker.lock 与热旁件永不拷贝；拷贝后断言 conversations.sqlite
+#   无 -wal/-shm/-journal），仅 ownerPilotLedger.ledgerFileId 再锚定到副本库自身身份（预演专用）；site.activeProjects
+#   必须是完整 9 项目名册（checkProjectRecovery 要求 active.length === enabled.size）。宿主观测 = shim：只经
+#   抛弃式克隆里的披露 overlay 提交到达（真实 orca CLI 从不被替换、真实宿主从不被问），只应答四个真实观测面
+#   （status / plugin list / plugin dev load·unload / plugin dev request snapshot）；三个包都走真实批准流
+#   （退出码 3 approval_required + 指纹 → 操作者形 --approve）；decide-owner-pilot-claude-handover 拒为
+#   rehearsal_product_transaction_boundary（exit 5，请求已记录）。
+#   绿序（HEAD 克隆，报告恰 20 步）：P1 = ordinary 包真实批准流加载 + 旧写者引导 → r13 结构性 pin 探针（逐字
+#   "r13-diagnostics-280 physical ledger changed"，零写；该门对任何副本必拒——prepare 的 pin 推导在其之前照常
+#   运行，故 P1 装配是机械的，正向 P1 prepare 只存在于真实站点）→ 机械装配（全名册、scopeDigest、prepared.json、
+#   真实 build + 成对 bundle）→ verify 真绿（连接=活跃全 9）→ 停止旧写者、归档改名 retired-prepilot-root →
+#   seal 真绿（49163c2 retained-arg 修复后）→ candidate 真实批准流加载/引导 → record-candidate 真 → 归档后
+#   r13 探针（prepare oldRoot realpath lstat ENOENT，零写）→ 机械结清 = 真 reconcileRetiredOwnerTail 在副本
+#   六行链上（授权 = 站点钉定的已验证消息；inspectRetiredTail 六行 + 链尾 auth_grant_deadline 零提交先证），
+#   两个写者进程自结清起 SIGSTOP 冻结到 P2 verify（披露：离线 worker 的 WS 抖动会把内存态整文件重写、抹掉
+#   结清——同一事实的 shim 域记录是 5 次连接修复），P2 前再断言 pilotSettlement settled → 结清后 pin 探针
+#   （逐字 "prepare-after-settlement derives no settlement pin"，零写）→ P2 = 真 prepare-after-settlement
+#   （pin 自 P1 site.json 原样携带 deep-equal、前任 = 已结清 P1 候选、retiredRoot = <p1-stage>/retired-pilot-root、
+#   activationsDigest 与实时状态一致）→ verify 真绿 → 归档 retired-pilot-root → seal 真绿 → candidate 加载/
+#   引导 → record-candidate 真 → switch 恰在受信写者边界停住：shim 记录恰一次 decide 请求（input 恰 {projectId}）、
+#   intent 已写、无 switched 回执、Core 未动。红对照（同驱动、4525e8a 克隆、--p1-only）：verify 在旧树仍绿
+#   （retained 列表已含 ordinaryR13）→ seal 恰以 "Existing reservation requires reconciliation" 拒、零写——
+#   缺陷是 seal 特有，两树唯一差异是代码。
+#   新事实（照实）：verify 在线集合 ⊄ 已核集合时向 stage 目录追加 prestop-connections.jsonl（§4.2「只读」的
+#   唯一 stage 侧写面）；switch 的 decide 失败以裸 exec 抛出浮出（hostQuery 对非零子进程退出无回执包装——回执
+#   原文落在转储 stdout）；生产此刻无 managed-claude.sqlite、无 claude-routing.json（P2 site 记录如实缺省：
+#   claudeLedgerId null、无 claudeRoutingSelection）；生产活跃名册 9 个项目。
+#   未测（照实）：宿主观测是合成的（真实 app 的注册表观察本预演不覆盖，切换当天真实站点按 §4 实跑覆盖）；
+#   close 与 switch 决定是产品事务，刻意不由 shim 模拟（真句柄套件覆盖：Opus 28/28 ×3 + site-pin C1/C2，
+#   首次真实运行在切换当天）；record-candidate 的 connected 名册是 shim 事实；面板 close 在 CLI 层从未模拟
+#   （结清是机械克隆内产物）；生产未动，无飞书调用，无模型调用，无第二个 app。
+
 # 2) 全套（默认并发；机器上同时有 A、B 两线的测试在跑）
 node --test test/*.test.mjs
 # c09668c：tests 3564 / pass 3545 / fail 14 / skipped 5 / todo 0，745 s
@@ -1166,3 +1204,15 @@ node --test test/claude-paired-fallback-entry.test.mjs     # tests 8 / pass 7 / 
       非回环远端 0 条）。
     - **生产锚项目连接在抖**（协调线 00:41 只读 connected；本轮两份副本一份 connected、一份 reconnecting）——切换
       按 §4.3 / §5 等连接窗；P1 的 close 与 P2 的 switch 受同一类连接门约束。
+18. **CLI 级整序预演的余项**（§10.2 1j，协调线 msg_658922598d08 第三轮；驱动提交 `a147706`）：真 stage 工具、
+    真实参形状、真两包顺序在合成站点上全序跑通（绿 20 步：P1 真 verify/seal/record-candidate + 三个零写拒绝
+    探针逐字码 + 机械结清 + P2 真 prepare-after-settlement（pin 原样携带）/verify/seal/record-candidate +
+    switch 恰停在受信写者边界；红对照 4525e8a --p1-only：同树 verify 绿、seal 恰以
+    "Existing reservation requires reconciliation" 拒零写）。**本预演不证**：宿主观测（shim 合成——真实 app 的
+    status/plugin 注册表/snapshot 观察面未覆盖，切换当天真实站点按 §4 实跑）；close 与 switch 决定两个产品事务
+    （真句柄套件覆盖：Opus 28/28 ×3 + site-pin C1/C2；首次真实运行 = 切换当天）；record-candidate 的 connected
+    名册是 shim 事实；面板 close 在 CLI 层从未模拟（结清为机械克隆内产物）；正向 P1 prepare 对任何副本必拒
+    （r13 结构性 pin），其正向绿灯只存在于真实站点。期间新事实：verify 会向 stage 目录追加
+    prestop-connections.jsonl（§4.2 已声明该写面）；switch 的 decide 失败以裸 exec 抛出浮出（hostQuery 对非零
+    子进程退出无回执包装）；生产名册 9 个活跃项目；生产 state 目录此刻无 managed-claude.sqlite 与
+    claude-routing.json（site 记录如实缺省）。
