@@ -305,6 +305,10 @@ test("C3 [P2 re-close, real handler] the P2-shaped site — the P1 pin and the m
   assert.equal(r.result.settled.status, "settled");
   assert.deepEqual(r.result.settled.settlement, r.presetSettlement);
   assert.equal(r.coreUnchangedAfterMain, true);
+  // Zero-write here means: changedPaths [] comes from Core state.json BYTE
+  // equality (the deep diff is only computed when the bytes differ), and the
+  // ledger check is a whole-ledger CONTENT digest — sha256 over every row of
+  // every table via a read-only open — not file bytes or mtime.
   assert.deepEqual(r.changedPaths, []);
   assert.deepEqual(
     r.activations,
@@ -317,7 +321,11 @@ test("C3 [P2 re-close, real handler] the P2-shaped site — the P1 pin and the m
   assert.equal(r.coreUnchangedAfterRepeat, true);
   assert.deepEqual(r.otherId, { refused: "pilot_settlement_mismatch" });
   assert.equal(r.coreUnchangedAfterOtherId, true);
-  assert.equal(r.ledgerUnchangedAfterRepeats, true, "the ledger is never touched");
+  assert.equal(
+    r.ledgerUnchangedAfterRepeats,
+    true,
+    "the ledger's logical content (all tables, all rows) is never touched",
+  );
   // The preserved repeat and the expected refusal never poison the write gate.
   assert.deepEqual(
     { lateWrite: r.lateWrite, close: r.close },

@@ -390,6 +390,11 @@ async function run({ base, scenario = "main", redNoPin = false }) {
     await new Promise((resolve) => setTimeout(resolve, 500));
     const coreBefore = await readBytes();
     const ledgerBefore = ledgerDigest(ledgerFile);
+    // Naming the two zero-write measures precisely: coreUnchanged* is Core
+    // state.json BYTE equality (readBytes; the deep diff behind changedPaths
+    // is only computed when the bytes differ), and ledgerUnchanged* is a
+    // whole-ledger CONTENT digest — sha256 over every row of every table via
+    // a read-only open (ledgerDigest) — not file bytes or mtime.
     // Pre-check refusals that precede the entry's Core transaction. The last
     // four try to carry the trust fields themselves: a pin field, a whole pin
     // object (naming the old message), an accessor in place of the message id,
