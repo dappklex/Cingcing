@@ -51,7 +51,7 @@ e534929 自己的成对回退入口套件（`test/claude-paired-fallback-entry.t
 
 ## 发布层 B
 
-b69d47a / a95fa1a（窄修之前）：run2 各 4/5，第五例败在夹具自己的还原比对（拿合格运行之前的字节比，而合格运行会合法加行）；修正比对基准后单跑 1/1（`layerB-b69d47a-run{2,4}.txt`、`layerB-a95fa1a-run2.txt`）。
+b69d47a / a95fa1a（窄修之前）：run2 各 4/5，第五例败在夹具自己的还原比对（拿合格运行之前的字节比，而合格运行会合法加行）；修正比对基准后单跑 1/1（`layerB-b69d47a-run{2,4}.txt`、`layerB-a95fa1a-run2.txt`）。前两份 b69d47a 日志的用例名还带着当时的默认标签 “B (a95fa1a)”；树以日志栈里的路径 `/private/tmp/r280rr/b69d47a/test/` 为准。
 
 - R1，选择文件只点名目标 / 无选择文件：目标不被重新组装，锚私聊按记录围栏（handover 在效，一次 owner 通知 `claude_handover_without_route`），两项目旧 claim 全拒，锚项目的另一私聊与另一项目走普通路径，0 次 Claude 回合，账本行保持。
 - R2，选择文件点名目标与另一项目 q 的自有路由（prepare 时归属）：只有 q 的路由组装（q 的新来源跑 1 个 Claude 回合），q 的旧 claim 仍拒，候选回执保持 sent / uncertain / sent，账本只增行。目标的 fresh 来源走了普通路径：锚私聊发到终端、另一私聊也发了、notices []。这是 G1 的反例：R1 之下锚私聊被围栏，多点名一个项目之后反而不围栏。
