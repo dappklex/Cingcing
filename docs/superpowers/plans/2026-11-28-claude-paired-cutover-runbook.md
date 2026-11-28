@@ -182,6 +182,7 @@ CINGCING_OLD_ORDINARY_ROOT=/tmp/cingcing-772e40f \
 |---|---|---|
 | 候选无法启动 | 入口任一守卫拒绝；`candidate-attempt.json` 已存在 | 卸载候选；候选未写入前恢复 r13，已写入后用 `<stage>/rollback` |
 | 原账本身份不符 | `Original Core/Context directory changed`、`Original ledger or restricted executable unavailable`、备份哈希不符 | 停，不启动任何包；报告 |
+| Claude 账本异常 | 回退加载前 `managed-claude.sqlite` 缺失 / 不可读 / 非库 / 身份或大小与停机记录不符（§6 R3） | 不加载回退入口；停，报告 |
 | 写者未退出 | `Original Main/Context exit unconfirmed`、锁仍在、lsof 有持有者 | 停；查清持有者，不强删锁 |
 | 非目标项目收发失败 | 切换后任一活跃项目无同代连接或不能收发 | 进入回退 |
 | 切换回执缺失 | 写者报已生效、stage 无回执 | 不重跑决定；只对账补发回执 |
@@ -205,9 +206,25 @@ CINGCING_OLD_ORDINARY_ROOT=/tmp/cingcing-772e40f \
 - R2 “无其它 Claude 路由误停”：整份禁用选择文件会连带停掉另一项目的独立路由。需按 Core 记录点名的
   切换目标过滤选择文件（只去掉本次切换的项目）；产品入口已证该形态可行（`test/claude-paired-rollback.test.mjs`
   「rollback scope …」）。验收：两条 `todo` 的 acceptance 用例转绿后去掉 `todo`。
+  B 线复核（33bbd2e，进程内替身层，`msg_bf34924bc283`）：残留选择文件同时点名目标 p 与独立项目 q 时，
+  形态①（现正式回退入口）两条路由都被重组（q 未被误停，但 p 被重组即 R1）；形态②（整份不读选择文件）
+  q 的路由不再组装、q 的新来源落到普通路径（q 的 Claude 路由被整份停掉），q 的旧 claim 仍被拒。
+  所以 R1 的最窄修复单独上线不满足“无其它 Claude 路由误停”，R1 与 R2 必须一起验收。
 - R3 回退守卫不覆盖 `managed-claude.sqlite`：停机备份与 `assertBackup` 只含 Core 三文件；账本缺失时回退入口
   照常打开并把已认领来源当普通消息。建议回退入口在 Core 记录点名 Claude 账本而路径上的文件缺失或身份不符时拒绝
-  （或至少沿 record-only 围栏点名项目）。有 Core 记录的站点由 B 线补证。
+  （或至少沿 record-only 围栏点名项目）。
+  B 线补证（33bbd2e，进程内替身层，站点带 `claudeLedger` + `ownerPilotClaudeHandover` 记录）：
+  - 记录在、账本缺失 / 同字节副本 / 路径上是目录 → 形态① 拒绝 `claude_handover_ledger_replaced` 且只围栏
+    记录点名的项目（路径不被新建，副本字节与 inode 不变）；形态② `claude_handover_without_route`，
+    只围栏 p 的锚会话。p 的私有来源全部忽略，q 走普通。不是整站拒绝。
+  - 形态① 另有三处缺口：不可读（mode 000）→ 整站激活失败 “unable to open database file”；非库垃圾 →
+    “file is not a database”；原 inode 原地截断为 0 字节 → 被静默采用并写出新库（331776 字节），
+    已答复的旧来源重跑（模型请求 1→3）。形态② 三种情况都只围栏 p 的锚会话。
+  - 交叉边界（待协调线裁定）：账本缺失 / 被替换且残留选择文件点名非 handover 项目 q 时，p 由记录围栏，
+    但 q 已答复的旧来源 `om_q1` 在普通路径被重跑。原因：`openManagedClaudeClaims` 在文件缺失时先返回
+    null、不查 Core 记录（`src/managed-claude-routing.mjs:968-969`），record-only 围栏只覆盖记录点名的
+    项目（`src/main.mjs:689-690`）。生产站点若只有 handover 项目则不触发。
+  B 线的打包回退入口进程层与真实 loader 层仍在进行，另行回报。
 - R4 切换回执无对账补发入口：回执丢失后发布器只会拒绝重跑，没有只读的补发动作。
   `test/claude-handover-switch-receipt.test.mjs` 已证对账补发可行（`claudeHandoverSwitchReceiptRefusal` 接受
   Core 记录与写者视图一致的重发回执）。建议增加只读的 `reconcile-switch-receipt`。
@@ -225,7 +242,8 @@ CINGCING_OLD_ORDINARY_ROOT=/tmp/cingcing-772e40f \
 - [ ] `CINGCING_OLD_ORDINARY_ROOT=… node --test test/claude-paired-fallback-entry.test.mjs`
       （7：5 通过 + 2 todo；R1/R2 修复后 7 通过）。
 - [ ] A 线：真实 loader / 批准 / 1.4.280 宿主观测回执（本手册未覆盖）。
-- [ ] B 线：同库回退与旧回执独立复验（含“Core 记录在、账本缺失/被替换”一例）。
+- [ ] B 线：同库回退与旧回执独立复验（“Core 记录在、账本缺失/被替换”一例进程内替身层已有，见 §6 R3；
+      打包回退入口进程层与真实 loader 层待回报）。
 - [ ] 修复项定向用例：账本失配保护、排队消息（33bbd2e）各自的用例，由对应修复线给出。
 - [ ] 一次完整预演：§4 的 0 → 12，在同一 SHA、同一隔离站点上连续执行，归档每步回执。
 - [ ] 归档：候选与回退包摘要、宿主回执、账本对照（`reconcile` 输出）、本手册 §1 的测试输出。
@@ -239,6 +257,11 @@ CINGCING_OLD_ORDINARY_ROOT=/tmp/cingcing-772e40f \
 - [ ] 其它项目维持服务：保护集合全部恢复；启动前已离线项目单列可见。
 - [ ] 回退可实际执行：`<stage>/rollback` 启动、普通写入、重启后旧去重仍在；r13 不作回退目标。
 - [ ] R1、R2 的两条 acceptance 用例转绿；R3 有结论（拒绝或围栏）。
+- [ ] Claude 账本守卫先于入口：回退加载前发布器核对 `managed-claude.sqlite` 存在、可读、是库，文件身份
+      （dev/ino/birthtime）与大小同停机时记录一致；§6 R3 的三处形态①缺口（不可读 / 非库 / 原地截断）
+      必须在入口加载前被拒绝并给出停止信号，而不是由入口静默采用或整站崩溃。
+- [ ] 回退站点除切换目标外无其它 Claude 路由（prepare 时以选择文件与 Core 记录核对并写入 `site.json`）；
+      若有，缺失 / 被替换账本下该项目的已答复来源不得在普通路径重跑（§6 R3 交叉边界，待裁定）。
 
 ## 9. 仍缺真实宿主证据的步骤
 
