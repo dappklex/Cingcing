@@ -21,6 +21,8 @@ import { DatabaseSync } from "node:sqlite";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createAtomicPlugin } from "../src/main.mjs";
+import { parseFeishuInbound } from "../src/feishu-inbound.mjs";
+import { startManagedClaudeRouting } from "../src/managed-claude-routing.mjs";
 import { ConversationStore } from "../src/conversation-store.mjs";
 import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../src/codex-restricted-app-server-profile.mjs";
 import { localModel } from "../scripts/claude-validation/model.mjs";
@@ -323,6 +325,142 @@ async function harness() {
   return site;
 }
 
+// A direct route composition for the withdrawal and queueing semantics: the
+// real route, ledger, executor and Claude Code CLI against the loopback
+// model, the Core snapshot a stand-in — nothing reaches Feishu, a host or a
+// live gateway. The model mode switches at run time: "normal" answers at
+// once, "held" holds every request until release(), "hung" never answers.
+async function routeHarness({ turnTimeoutMs } = {}) {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "ws-long-turn-route-")));
+  const workspace = join(dir, "private");
+  await mkdir(workspace, { recursive: true });
+  const file = join(dir, "managed-claude.sqlite");
+  const mode = { model: "normal" };
+  const outbound = [];
+  let modelRequests = 0;
+  const model = await localModel((body) => {
+    const word = [...JSON.stringify(body.messages).matchAll(/WORD-[0-9a-z]+/gi)].at(-1)?.[0] ?? "none";
+    modelRequests++;
+    if (mode.model === "hung") return new Promise(() => {});
+    return Promise.resolve({ type: "text", text: "stored " + word });
+  });
+  const snapshot = {
+    projects: [
+      {
+        id: "p",
+        status: "active",
+        ownerId: "FAKE-OWNER",
+        appId: "FAKE-APP",
+        brand: "feishu",
+        workspacePath: workspace,
+      },
+    ],
+  };
+  const core = {
+    snapshot: () => snapshot,
+    subscribeCommitted: () => () => {},
+  };
+  const services = [];
+  const transport = {
+    appId: "FAKE-APP",
+    check() {},
+    async sendText(input) {
+      outbound.push({ text: input.text, at: Date.now() });
+      return { messageId: "om_out" + outbound.length };
+    },
+  };
+  const event = (messageId, text) =>
+    parseFeishuInbound(
+      {
+        event_id: "evt_" + messageId,
+        app_id: "FAKE-APP",
+        sender: { sender_type: "user", sender_id: { open_id: "FAKE-OWNER" } },
+        message: {
+          message_id: messageId,
+          chat_id: "oc_dm",
+          chat_type: "p2p",
+          message_type: "text",
+          content: JSON.stringify({ text }),
+        },
+      },
+      "FAKE-BOT",
+    );
+  const eventually = async (probe, what, timeout = 30000) => {
+    const until = Date.now() + timeout;
+    for (;;) {
+      const value = await probe();
+      if (value) return value;
+      assert.ok(Date.now() < until, "waiting for " + what);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  };
+  const rows = (sql) => {
+    if (!existsSync(file)) return [];
+    const db = new DatabaseSync(file, { readOnly: true, timeout: 10000 });
+    try {
+      return db.prepare(sql).all().map((r) => ({ ...r }));
+    } finally {
+      db.close();
+    }
+  };
+  const services_ = {
+    dir,
+    file,
+    mode,
+    outbound,
+    transport,
+    event,
+    eventually,
+    start: async () => {
+      const service = await startManagedClaudeRouting({
+        file,
+        core,
+        projects: [{ projectId: "p", ownerId: "FAKE-OWNER", appId: "FAKE-APP" }],
+        profile: {
+          id: "claude-loopback",
+          provider: "claude",
+          mode: "fixture",
+          executable,
+          model: "claude-sonnet-4-6",
+          contractVersion: "claude-dm-v1",
+          contract,
+          endpoint: model.endpoint,
+        },
+        ...(turnTimeoutMs !== undefined ? { turnTimeoutMs } : {}),
+      });
+      services.push(service);
+      return service;
+    },
+    receive: (service, messageId, text) => service.receive("p", event(messageId, text), transport),
+    outboundText: () => outbound.map((o) => o.text).join("\n"),
+    dispatch: (messageId) =>
+      rows("SELECT source_key, code, launch, session FROM managed_dispatches WHERE source_key = '" + messageId + "'").at(0),
+    fencedRows: () => rows("SELECT message_id, reason FROM claude_fenced_sources ORDER BY fenced_at"),
+    dispatches: () => rows("SELECT source_key, code, launch, session FROM managed_dispatches ORDER BY rowid"),
+    turns: () =>
+      rows(
+        "SELECT d.source_key, t.status, t.uncertain_reason FROM managed_turns t LEFT JOIN managed_dispatches d ON d.task=t.task AND d.message=t.message ORDER BY t.id",
+      ),
+    closeAll: async () => {
+      let failure;
+      for (const service of services.splice(0)) {
+        try {
+          await service.close();
+        } catch (error) {
+          failure ??= error;
+        }
+      }
+      await model.close();
+      await rm(dir, { recursive: true, force: true });
+      if (failure) throw failure;
+    },
+    get modelRequests() {
+      return modelRequests;
+    },
+  };
+  return services_;
+}
+
 test("the ingress callback settles on the durable receipt while the model turn is still running, the turn completes in the background, and the next source is served on the same transport", { timeout: 300000 }, async (t) => {
   if (skip) return t.skip(skip);
   const h = await harness();
@@ -510,5 +648,57 @@ test("two orphaned receipts resume in claim order, one receipt each, and a later
     assert.equal(h.outbound.length, stable.outbound, "no reply on the second connect");
   } finally {
     await b.plugin.close();
+  }
+});
+
+// A withdrawal whose drain will not confirm is refused — but its stop has
+// already run: the in-flight turn is cut off (its reply lost, uncertain in
+// the ledger) and the source queued right behind it was refused by the
+// session the cut left blocked, before any launch. The refusal and the
+// route's own status must name what was lost: the cut turns, and what
+// became of the sources — refused before start, withdrawal-marked never
+// served, or served through anyway — so the operator reconciles from facts,
+// not from absence.
+test("a withdrawal refused after both bounds carries the stop's dispositions — the cut turn, the source refused by the blocked session, nothing marked, nothing drained — and status names the same while the route serves on", { timeout: 300000 }, async (t) => {
+  if (skip) return t.skip(skip);
+  const h = await routeHarness();
+  try {
+    h.mode.model = "hung"; // every turn hangs: only the stop can end one
+    const service = await h.start();
+    assert.deepEqual(await h.receive(service, "om_r1", "Remember WORD-r1. Reply OK."), {
+      status: "received",
+    });
+    await h.eventually(() => h.modelRequests >= 1, "the first turn hung on the model", 30000);
+    // Three more sources queue behind the hung turn: the first is refused by
+    // the session the stop leaves blocked, the second opens a new hung turn
+    // that keeps the chain busy past the bound, the third stays queued.
+    for (const id of ["om_r2", "om_r3", "om_r4"])
+      assert.deepEqual(
+        await h.receive(service, id, "Remember WORD-" + id.slice(3) + ". Reply OK."),
+        { status: "received" },
+      );
+    const refusal = await service.withdraw("p").then(
+      () => null,
+      (error) => error,
+    );
+    assert.equal(refusal?.code, "claude_handover_turn_in_flight");
+    assert.equal(refusal.interrupted, 1, "the hung turn the stop cut off");
+    assert.equal(refusal.refused, 1, "the source the blocked session refused before any launch");
+    assert.equal(refusal.neverServed, 0, "a refused withdrawal marks nothing");
+    assert.equal(refusal.drained, 0, "nothing was served through: the model hung");
+    const during = service.status("p");
+    assert.equal(during.status, "active", "a refused withdrawal leaves the route serving");
+    assert.equal(during.interrupted, 1);
+    assert.equal(during.refused, 1);
+    assert.equal(during.neverServed, 0);
+    assert.equal(during.drained, 0);
+    // The ledger agrees with the counts, claim by claim.
+    assert.equal(h.turns().filter((x) => x.status === "uncertain").length, 1, "one cut turn");
+    assert.deepEqual(
+      h.dispatches().filter((d) => d.code === "session_conflict").map((d) => d.source_key),
+      ["om_r2"],
+    );
+  } finally {
+    await h.closeAll();
   }
 });
