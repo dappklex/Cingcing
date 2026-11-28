@@ -1,7 +1,8 @@
 // Owned Claude Code stream-json session for the managed private-chat route.
 // One fresh CLI process per enrollment; the session id is selected here and
 // every event must echo it. Only the isolated loopback model fixture is
-// accepted; a live endpoint stays unqualified (waiting_credentials).
+// accepted without a credential; the one reviewed live gateway additionally
+// requires a project-bound credential (waiting_credentials otherwise).
 import { spawn, execFile } from "node:child_process";
 import { createInterface } from "node:readline";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
@@ -35,6 +36,32 @@ const only = (o, keys) =>
   Reflect.ownKeys(o).every((k) => keys.includes(k));
 const loopback = /^http:\/\/127\.0\.0\.1:\d+$/;
 
+// The only live model boundary qualified for an owned session: one reviewed
+// gateway, matched as the exact URL (any variant, userinfo, query or fragment
+// is a different, unqualified endpoint), its reviewed models, and the env name
+// the CLI reads the credential from. The value itself is never held here.
+export const claudeLiveGateway = Object.freeze({
+  endpoint: "https://open.bigmodel.cn/api/anthropic",
+  models: Object.freeze(["glm-5.4"]),
+  authEnv: "ANTHROPIC_AUTH_TOKEN",
+});
+const live = (endpoint) => endpoint === claudeLiveGateway.endpoint;
+export const claudeQualifiedEndpoint = (endpoint) =>
+  typeof endpoint === "string" && (loopback.test(endpoint) || live(endpoint));
+// A credential key is bound to one verified project and one profile; the
+// reference is all that config, receipts and diagnostics ever record.
+const keyPart = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
+export const claudeCredentialRef = (projectId, profileId) => {
+  if (
+    typeof projectId !== "string" ||
+    typeof profileId !== "string" ||
+    !keyPart.test(projectId) ||
+    !keyPart.test(profileId)
+  )
+    return null;
+  return `claude:${projectId}:${profileId}`;
+};
+
 export function assertClaudeStreamCapabilities(capabilities, ownership) {
   if (
     !only(capabilities, ["provider", "providerVersion", "capabilityVersion", "ownedThread", "tools", "images", "resume"]) ||
@@ -62,18 +89,29 @@ export function assertClaudeStreamCapabilities(capabilities, ownership) {
 
 /**
  * Open one owned session. `endpoint` is the isolated Anthropic Messages fixture
- * (ANTHROPIC_BASE_URL); `contextMcp` is the local Cingcing context service.
- * `observe` receives non-secret structured records (ids, sizes, usage) only.
+ * (ANTHROPIC_BASE_URL) or the reviewed live gateway; `contextMcp` is the local
+ * Cingcing context service. A live gateway requires `credential`
+ * ({ projectId, profileId, get(key) }): the fixed key is derived here from the
+ * two verified ids, `get` is the trusted secrets reader, and the value reaches
+ * the CLI child's environment alone. Nothing is read from user settings and
+ * there is no fallback credential. `observe` receives non-secret structured
+ * records (ids, sizes, usage, the credential reference) only.
  */
 export async function openClaudeSession(options) {
   if (
     !only(options, [
       "executable", "cwd", "model", "contract", "contextMcp",
-      "processRegistry", "endpoint", "turnTimeoutMs", "observe",
+      "processRegistry", "endpoint", "turnTimeoutMs", "observe", "credential",
     ])
   )
     fail("invalid_options");
-  const { executable, cwd, model, contract, contextMcp, processRegistry, endpoint, observe } = options;
+  const { executable, cwd, model, contract, contextMcp, processRegistry, endpoint, observe, credential } = options;
+  const credentialRef =
+    credential === undefined
+      ? null
+      : only(credential, ["projectId", "profileId", "get"]) &&
+        typeof credential.get === "function" &&
+        claudeCredentialRef(credential.projectId, credential.profileId);
   if (
     !string(executable, 4096) || !isAbsolute(executable) ||
     !string(cwd, 4096) || !isAbsolute(cwd) ||
@@ -82,7 +120,11 @@ export async function openClaudeSession(options) {
     !/^http:\/\/127\.0\.0\.1:\d+\/mcp$/.test(contextMcp.endpoint) ||
     !string(contextMcp.token, 4096) ||
     typeof endpoint !== "string" ||
-    !loopback.test(endpoint) ||
+    !claudeQualifiedEndpoint(endpoint) ||
+    // The fixture runs without any credential; the live gateway only with a
+    // reviewed model and a project-bound credential.
+    (live(endpoint) && (!claudeLiveGateway.models.includes(model) || !credentialRef)) ||
+    (!live(endpoint) && credential !== undefined) ||
     (options.turnTimeoutMs !== undefined &&
       (!Number.isSafeInteger(options.turnTimeoutMs) || options.turnTimeoutMs < 1000 || options.turnTimeoutMs > 900000)) ||
     (observe !== undefined && typeof observe !== "function") ||
@@ -110,6 +152,20 @@ export async function openClaudeSession(options) {
   }
   if (!version.trim().startsWith(claudeStreamContract.providerVersion + " "))
     fail("unsupported_version");
+  // The credential is read once, here, after the build is qualified and before
+  // anything is created or launched. Only a present, well-formed value is a
+  // launch condition; a missing or unreadable one is visible and refuses.
+  let secret = null;
+  if (credentialRef) {
+    let value = null;
+    try {
+      value = await credential.get(credentialRef);
+    } catch {
+      value = null;
+    }
+    if (!string(value, 4096)) fail("waiting_credentials");
+    secret = value;
+  }
 
   const home = await mkdtemp(join(tmpdir(), "cingcing-claude-owned-"));
   const sessionId = randomUUID();
@@ -155,7 +211,9 @@ export async function openClaudeSession(options) {
         HOME: home,
         CLAUDE_CONFIG_DIR: home,
         ANTHROPIC_BASE_URL: endpoint,
-        ANTHROPIC_API_KEY: "local-fixture-only",
+        // The live credential reaches the child alone, under the reviewed env
+        // name; the fixture keeps its fixed non-secret marker.
+        ...(secret !== null ? { [claudeLiveGateway.authEnv]: secret } : { ANTHROPIC_API_KEY: "local-fixture-only" }),
         CINGCING_MCP_TOKEN: contextMcp.token,
         CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS: "1",
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
@@ -164,6 +222,9 @@ export async function openClaudeSession(options) {
       },
     },
   );
+  // The value is handed to the child's environment and dropped here; the
+  // adapter keeps only the non-sensitive reference.
+  secret = null;
   const closed = once(child, "close");
   closed.catch(() => {});
   child.stderr.resume();
@@ -175,7 +236,7 @@ export async function openClaudeSession(options) {
     await rm(home, { recursive: true, force: true }).catch(() => {});
     throw error;
   }
-  report({ kind: "open", pid: child.pid ?? null, version: version.trim() });
+  report({ kind: "open", pid: child.pid ?? null, version: version.trim(), credentialRef });
 
   const listeners = new Set();
   let state = { status: "ready", threadId: sessionId },

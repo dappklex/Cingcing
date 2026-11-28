@@ -60,3 +60,18 @@ node --test test/{feishu-inbound,owned-session-ledger,managed-outbound-store,con
 ## 正常打包入口的系统测试（Tier A，2026-11-28）
 
 [ST 运行记录](st-tier-a-4886ef0.json) 由 `node scripts/claude-st/run.mjs --evidence <file>` 生成（基线 `4886ef0`，15/15 场景通过，退出码 0）：正常打包的 `main.mjs` 在独立 HOME/profile/账本中经 `claude-routing.json` 组合 Claude 私聊路由，同一 Claude Code 2.1.81 会话对两条合成消息各回复一次（本地回环模型），并覆盖去重、发送不确定、CLI 断连、优雅重启、硬崩溃与生产零影响。工具、场景与证明范围见 [scripts/claude-st/README.md](../../../scripts/claude-st/README.md)。记录只含非敏感事实（路径、pid、字节数、合成消息 id），不含任何凭证。
+
+## 受管凭证通路的离线核对（Tier B 准备，2026-11-28）
+
+**结论**：Claude Code 2.1.81 在只设置 `ANTHROPIC_AUTH_TOKEN` 时仅以 `Authorization: Bearer` 携带凭证；配置端点若以 307 重定向到另一个 origin（本机另一端口），CLI 会跟随重定向，但 `Authorization` 按 Fetch 规范在跨 origin 时被移除，落点服务收不到任何凭证头。若以 `ANTHROPIC_API_KEY`（`x-api-key`）或同时设置二者，`x-api-key` 会原样跨 origin 转发。因此受管适配器（`src/claude-managed.mjs`）固定经 `ANTHROPIC_AUTH_TOKEN` 注入且不设置 `ANTHROPIC_API_KEY`，网关地址按确切 URL 匹配，首个请求只会发往经审阅的网关。
+
+[探针脚本](../../../scripts/claude-validation/redirect-probe.mjs) 直接运行已安装 CLI（隔离临时 HOME，`--setting-sources ""`，合成 token），只使用两个本机回环服务：重定向端记录请求头名称并对 `/v1/messages` 回 307，落点端记录后回一帧合成 SSE。输出只含头名称与分类（absent / empty / synthetic / placeholder / other），不含值：[记录](redirect-probe.json)。四个变体均退出码 0、result success，即 CLI 确实跟随了重定向并用落点的回复完成了回合：
+
+| 子进程环境 | 重定向端收到 | 落点端收到 |
+|---|---|---|
+| `ANTHROPIC_AUTH_TOKEN` | authorization=synthetic，x-api-key 缺失 | 两者均缺失 |
+| `ANTHROPIC_API_KEY` | x-api-key=synthetic | **x-api-key=synthetic** |
+| 二者相同 | authorization + x-api-key=synthetic | authorization 缺失，**x-api-key=synthetic** |
+| AUTH_TOKEN + 占位 API_KEY | authorization=synthetic，x-api-key=placeholder | authorization 缺失，x-api-key=placeholder |
+
+本次为离线核对（真实 CLI、合成凭证、本机回环），未向任何真实模型端点发送请求，也未验证真实网关是否会对 `/api/anthropic` 重定向。复跑：`node scripts/claude-validation/redirect-probe.mjs`（需要 PATH 上的 Claude Code 2.1.81；退出码 0 表示探针完成）。
