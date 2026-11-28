@@ -743,13 +743,14 @@ test(
     assert.equal(middle.tables.managed_delivery_capacity.length, 2, "both slots held");
     assert.equal(h.outbound.length, outboundBefore + 1);
     // The independent route's next reply never leaves: the turn runs (one
-    // more model request), the send is refused by the ledger. The refusal
-    // also surfaces a second time as an unhandled rejection in the owning
-    // process: receive() re-throws the failed turn's error out of
-    // operation (managed-claude-routing.mjs) and detaches the cleanup
-    // through `void operation.finally(...)`, whose promise nobody handles.
-    // The test runner counts that as a failure; this test records it as
-    // the product fact it is and restores the runner's listener.
+    // more model request), the send is refused by the ledger. At 4886ef0 the
+    // refusal also surfaced a second time as an unhandled rejection in the
+    // owning process: receive() re-throws the failed turn's error out of
+    // operation (managed-claude-routing.mjs) and detached the cleanup through
+    // `void operation.finally(...)`, whose promise nobody handled. From
+    // b9c681d on the cleanup is `operation.finally(...).catch(() => {})`, so
+    // the refusal reaches the caller once. The runner's listener is still set
+    // aside so that a regression shows here as a diff, not as a crash.
     const unhandled = [],
       runner = process.listeners("unhandledRejection"),
       record = (reason) => unhandled.push(reason);
@@ -779,7 +780,7 @@ test(
     }
     t.diagnostic("close with both slots held and one reply pending: " + (closed?.code ?? closed));
     assert.equal(closed, "closed", "close is not blocked by the refused reply");
-    assert.deepEqual(unhandled.map((reason) => reason?.code), ["capacity_exhausted"]);
+    assert.deepEqual(unhandled, [], "the refused reply's error is handled: no unhandled rejection");
     const after = await h.ledger();
     t.diagnostic("capacity ledger delta: " + JSON.stringify(changedTables(middle, after)));
     assert.equal(h.requests, requestsBefore + 2, "both turns ran");
