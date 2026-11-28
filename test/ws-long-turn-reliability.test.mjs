@@ -741,12 +741,15 @@ test("the source behind a timed-out turn is refused by the blocked session and f
     const during = service.status("p");
     assert.equal(during.resumable, 0, "a dispatch-refused source is never resumable");
     // No withdrawal has ever run on this route: the stop-scoped dispositions
-    // read zero — the timeout's cut and the refusal belong to no stop.
+    // read zero — the timeout's cut and the refusal belong to no stop. The
+    // refusal itself stays visible for its lifetime: refusedBeforeStart is
+    // the ledger's count, so it survives this route and every restart.
     assert.deepEqual(
       { interrupted: during.interrupted, refused: during.refused, neverServed: during.neverServed, drained: during.drained },
       { interrupted: 0, refused: 0, neverServed: 0, drained: 0 },
       "without a withdrawal the four dispositions are zero",
     );
+    assert.equal(during.refusedBeforeStart, 1, "the fenced refusal stays visible as the lifetime count");
     assert.deepEqual(
       h.fencedRows(),
       [{ message_id: "om_s2", reason: "session_conflict" }],
@@ -822,6 +825,156 @@ test("a refused withdrawal's dispositions narrow to its own stop: an earlier tim
       { interrupted: 1, refused: 1, neverServed: 0, drained: 0 },
       "status names the same",
     );
+  } finally {
+    await h.closeAll();
+  }
+});
+
+// A source refused behind a refused withdrawal — the withdrawing lane keeps
+// the ordinary session_conflict fence out — survives the route's restart as
+// an unmarked, unfenced claim with a session_conflict dispatch, and after
+// the stop-scoped narrowing it belongs to no field of a fresh binding's
+// four. refusedBeforeStart is the ruled lifetime read-only field: the
+// ledger's count of sources refused before any launch by either lane, so it
+// names the refusal where the stop-scoped fields read zero, across the
+// restart, while resume serves nothing and nothing is fenced.
+test("the source refused behind a refused withdrawal is still visible after the route's restart — refusedBeforeStart, the ledger's lifetime count, names it where the four stop-scoped fields read zero", { timeout: 300000 }, async (t) => {
+  if (skip) return t.skip(skip);
+  const h = await routeHarness();
+  try {
+    h.mode.model = "hung";
+    const first = await h.start();
+    await h.receive(first, "om_v1", "Remember WORD-v1. Reply OK.");
+    await h.eventually(() => h.modelRequests >= 1, "v1's turn hung on the model", 30000);
+    await h.receive(first, "om_v2", "Remember WORD-v2. Reply OK.");
+    await h.receive(first, "om_v3", "Remember WORD-v3. Reply OK.");
+    const refusal = await first.withdraw("p").then(() => null, (error) => error);
+    assert.equal(refusal?.code, "claude_handover_turn_in_flight");
+    assert.deepEqual(
+      { interrupted: refusal.interrupted, refused: refusal.refused, neverServed: refusal.neverServed, drained: refusal.drained },
+      { interrupted: 1, refused: 1, neverServed: 0, drained: 0 },
+    );
+    const during = first.status("p");
+    assert.equal(during.refusedBeforeStart, 1, "the lane's refusal is visible while the binding lives");
+    assert.deepEqual(
+      { interrupted: during.interrupted, refused: during.refused, neverServed: during.neverServed, drained: during.drained },
+      { interrupted: 1, refused: 1, neverServed: 0, drained: 0 },
+    );
+    await first.close();
+    // A fresh binding over the same ledger: the four stop-scoped fields have
+    // no stop of their own to name, and refusedBeforeStart is what still
+    // names the refused source.
+    const service = await h.start();
+    const reopened = service.status("p");
+    assert.equal(reopened.refusedBeforeStart, 1, "the refusal stays visible across the restart");
+    assert.deepEqual(
+      { interrupted: reopened.interrupted, refused: reopened.refused, neverServed: reopened.neverServed, drained: reopened.drained },
+      { interrupted: 0, refused: 0, neverServed: 0, drained: 0 },
+      "the fresh binding has no stop of its own",
+    );
+    assert.equal(reopened.fenced, 0, "the withdrawing lane fenced nothing");
+    assert.equal(reopened.resumable, 0);
+    assert.equal(reopened.stranded, 0);
+    // Resume serves nothing: the dispatch refusal is the settled answer.
+    service.resume("p", h.transport);
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    assert.equal(h.modelRequests, 1, "no model request ever went to the refused source");
+    assert.deepEqual(h.outboundText(), "", "no reply, and no notice replaces it");
+    assert.deepEqual(
+      h.dispatches().filter((d) => d.source_key === "om_v2").map((d) => [d.code, d.launch, d.session]),
+      [["session_conflict", null, null]],
+      "the ledger still holds the refusal",
+    );
+  } finally {
+    await h.closeAll();
+  }
+});
+
+// refusedBeforeStart counts both refusal lanes for their lifetime, and the
+// two lanes leave it differently: the timeout lane's fenced session_conflict
+// rows stay counted through a successful withdrawal (the withdrawal's
+// never-started read runs unfenced claims only, so a fence is never
+// re-marked), while the withdrawing lane's still-unmarked claim is marked
+// withdrawn_before_turn by that withdrawal — neverServed taking it over and
+// the count following it down.
+test("refusedBeforeStart counts both refusal lanes: the timeout lane's fences stay through a successful withdrawal while its lane's source moves to neverServed", { timeout: 300000 }, async (t) => {
+  if (skip) return t.skip(skip);
+  const h = await routeHarness({ turnTimeoutMs: 3000 });
+  try {
+    // The timeout lane: two timed-out turns, each leaving the next source
+    // refused and fenced session_conflict, the one after the next served.
+    h.mode.model = "hung";
+    const first = await h.start();
+    await h.receive(first, "om_b1", "Remember WORD-b1. Reply OK.");
+    await h.eventually(() => Boolean(h.dispatch("om_b1")?.code), "b1 timed out", 60000);
+    h.mode.model = "normal";
+    await h.receive(first, "om_b2", "Remember WORD-b2. Reply OK.");
+    await h.eventually(() => h.dispatch("om_b2")?.code === "session_conflict", "b2 refused", 60000);
+    await h.receive(first, "om_b3", "Remember WORD-b3. Reply OK.");
+    await h.eventually(() => h.outboundText().includes("stored WORD-b3"), "b3 served", 60000);
+    h.mode.model = "hung";
+    await h.receive(first, "om_b4", "Remember WORD-b4. Reply OK.");
+    await h.eventually(() => Boolean(h.dispatch("om_b4")?.code), "b4 timed out", 60000);
+    h.mode.model = "normal";
+    await h.receive(first, "om_b5", "Remember WORD-b5. Reply OK.");
+    await h.eventually(() => h.dispatch("om_b5")?.code === "session_conflict", "b5 refused", 60000);
+    await h.receive(first, "om_b6", "Remember WORD-b6. Reply OK.");
+    await h.eventually(() => h.outboundText().includes("stored WORD-b6"), "b6 served", 60000);
+    const lane = first.status("p");
+    assert.equal(lane.refusedBeforeStart, 2, "the timeout lane's two fenced refusals, counted for their lifetime");
+    assert.deepEqual(
+      { interrupted: lane.interrupted, refused: lane.refused, neverServed: lane.neverServed, drained: lane.drained },
+      { interrupted: 0, refused: 0, neverServed: 0, drained: 0 },
+      "no withdrawal has ever run: the four stop-scoped fields read zero",
+    );
+    assert.deepEqual(h.fencedRows(), [
+      { message_id: "om_b2", reason: "session_conflict" },
+      { message_id: "om_b5", reason: "session_conflict" },
+    ]);
+    await first.close();
+    // The withdrawing lane: a hung turn for the stop to cut, a source queued
+    // behind it refused unfenced (the withdrawing lane keeps the ordinary
+    // fence out), a third opening a fresh hung turn past the bound.
+    h.mode.model = "hung";
+    const second = await h.start({ turnTimeoutMs: null });
+    await h.receive(second, "om_w1", "Remember WORD-w1. Reply OK.");
+    await h.eventually(() => h.modelRequests >= 5, "w1's turn hung on the model", 30000);
+    await h.receive(second, "om_w2", "Remember WORD-w2. Reply OK.");
+    await h.receive(second, "om_w3", "Remember WORD-w3. Reply OK.");
+    const refusal = await second.withdraw("p").then(() => null, (error) => error);
+    assert.equal(refusal?.code, "claude_handover_turn_in_flight");
+    await h.eventually(() => h.modelRequests >= 6, "w3 opened a fresh hung turn during the grace", 30000);
+    assert.deepEqual(
+      { interrupted: refusal.interrupted, refused: refusal.refused, neverServed: refusal.neverServed, drained: refusal.drained },
+      { interrupted: 1, refused: 1, neverServed: 0, drained: 0 },
+      "the refusal names only this stop's cut and refusal",
+    );
+    const during = second.status("p");
+    assert.equal(during.refusedBeforeStart, 3, "both lanes now: two fences plus the unfenced claim behind the stop");
+    assert.deepEqual(
+      { interrupted: during.interrupted, refused: during.refused, neverServed: during.neverServed, drained: during.drained },
+      { interrupted: 1, refused: 1, neverServed: 0, drained: 0 },
+    );
+    assert.equal(h.fencedRows().length, 2, "the withdrawing lane fenced nothing");
+    await second.close();
+    // A successful withdrawal on a fresh binding: the lane's claim is marked
+    // withdrawn_before_turn (neverServed takes it over), the timeout lane's
+    // fences are never re-marked. The settlement accounts every turn no
+    // withdrawal had settled — both timed-out turns and both cuts.
+    const third = await h.start({ turnTimeoutMs: null });
+    const result = await third.withdraw("p");
+    assert.deepEqual(result, { abandoned: 4, neverServed: 1 });
+    const after = third.status("p");
+    assert.equal(after.refusedBeforeStart, 2, "the marked claim left the count; the two fences stay");
+    assert.deepEqual(
+      { interrupted: after.interrupted, refused: after.refused, neverServed: after.neverServed, drained: after.drained },
+      { interrupted: 0, refused: 0, neverServed: 1, drained: 0 },
+    );
+    assert.deepEqual(h.fencedRows(), [
+      { message_id: "om_b2", reason: "session_conflict" },
+      { message_id: "om_b5", reason: "session_conflict" },
+      { message_id: "om_w2", reason: "withdrawn_before_turn" },
+    ]);
   } finally {
     await h.closeAll();
   }

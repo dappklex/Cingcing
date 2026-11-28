@@ -2486,10 +2486,11 @@ test(
     assert.ok(refusedLine, "the refusal reached the operator log");
     assert.match(refusedLine, /路由与交接记录未变/);
     assert.match(refusedLine, /本次停止：切断 1 回合，其后拒答 1 来源，标为未服务 0，经排空送达 0/);
-    // The panel names the same, beside the route's status.
+    // The panel names the same, beside the route's status — and the lane's
+    // refusal stays visible for its lifetime as refusedBeforeStart.
     const snapshot = await a.snapshot();
     assert.deepEqual(snapshot.ownerPilotClaudeRouting, {
-      projectId: "p", status: "composed", interrupted: 1, refused: 1,
+      projectId: "p", status: "composed", interrupted: 1, refused: 1, refusedBeforeStart: 1,
     });
     // The route serves on: the third source's turn answers once the gate
     // opens; the cut and refused sources stay answered by nobody.
