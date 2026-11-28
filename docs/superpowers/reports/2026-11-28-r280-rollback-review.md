@@ -118,8 +118,9 @@ ca90e31 与 2909659：各 18/23（`layerA-ca90e31-run2.txt`、`layerA-2909659-ru
 
 - 真实 loader 预演的 prepare 记录 `loader-rehearsal-280/site.json`（2026-11-28 17:20:11；source 276d038 / base f1b361d；stateDir `/Users/shuli/.local/share/cingcing`；sqliteId 16777234/20003217/…；projectId e8bb718d-…；activeProjects 9、connectedAtPrepare 7；audit 18/18）：`claudeLedgerId` = null；记录里没有 claudeRoutingSelection 字段。
 - 生产 stateDir 的 `ls` 与 `state.json` 解析（2026-11-28 19:37:05 CST；state.json 9242998 字节）：没有 claude-routing.json、managed-claude.sqlite、fallback-established.json；state.json 顶层没有任何含 claude 的键（claudeLedger 无、ownerPilotClaudeHandover 无）；managedRuntimeRoutes v1 共 6 条 activation，targetId 全是 owner，channelId 全是 owner-pilot（5 条 closed/blocked，1 条 enabled/enabled）；projects 9、messages 942。
+- 这 6 条的 activationId 里 5 条带创建时间：11-26 08:06:35、11-26 18:00:50、11-27 10:06:41、11-27 10:58:24、11-27 23:10:40 CST，全部早于 17:20 的预演；首条（52cd5240-…）不带时间。它们都是 owner pilot 的 Codex 路由（contractVersion owner-readonly-v1、profileId owner-current-subscription、projectId e8bb718d-…）：approval e9b86a3d-… 的 4 条与其后继 / 续办都 blocked/closed；approval 20b76786-… 的首条 blocked/closed，其 login-renewal-1（successor.1795792240634.…，enrollmentId 6b65bc90-…）是 enabled/enabled，创建于 11-27 23:10:40。预演那条线早期记的是“一条已 blocked/closed”，归档的 prepared.json / site.json 不带 activation 计数，以这次的完整列表为准。
 
-含义：截至这两次读取，首站没有任何 Claude 绑定——无账本、无选择文件、无 handover 记录、无非 owner-pilot 的路由 activation——即不存在 q，R3 跨项目红例在首站没有对象。这是时间点读取，不是发布时 prepare/verify 的证明。
+含义：截至这两次读取，首站没有任何 Claude 绑定——无账本、无选择文件、无 handover 记录、无非 owner-pilot 的路由 activation——即不存在 q，R3 跨项目红例在首站没有对象。这是时间点读取，不是发布时 prepare/verify 的证明；首站 R3 证据须在候选窗口重取。“无 Claude 绑定”也不等于旧 Codex 交接已结清：enabled/enabled 那条的写者、回执与正式结清要求本复审没有核，留给发布线按实际 schema 核对；若正式切换需要操作，那是切换前置，本复审未在生产关闭或迁移任何记录。
 
 适用范围：首站继续预演的前提是发布时的 prepare/verify 再证同一组事实——`claudeLedgerId` 为 null 或等于 Core 记录的固定身份；claudeRoutingSelection 不存在或只点名目标；除目标外没有任何项目带 Claude 路由的 activation / enrollment / claim（含历史的）；且正式 fallback 对缺失 / 失配先拒绝，后者在 2909659 的 B R3（十拒绝）与 C 成对（四拒绝）上都量到，拒绝点在 activatePlugin 之前。若某站点存在无可证保护的 q，拒该站点发布。四条 R3 红例保留为普通入口（A′）的产品证据，不是对 q 红证的关闭，也不是对其他项目的全局限制。宿主 pin 以本机已安装的 1.4.280 为准，Orca 升级则 assertHost 的 pin 要重取。
 
