@@ -395,7 +395,8 @@ async function runSite(reanchored) {
     const rowsBefore = tableCounts(copyDb);
     const ownerRowsBefore = tableCounts(join(stateDir, "conversations.sqlite.owner.sqlite"));
 
-    // Boot the candidate through the real installed loader, seatbelted.
+    // Boot the candidate through the real installed loader, stripped
+    // credentials (no seatbelt — see the header: /bin/ps is setuid).
     const dir = realpathSync(mkdtempSync(join(tmpdir(), "cingcing-settlement-loader-")));
     let worker;
     try {

@@ -76,8 +76,9 @@ CINGCING_OLD_ORDINARY_ROOT=/tmp/cingcing-772e40f \
 
 ### 包顺序：P1（只结清）→ P2（Claude 交接）（裁定 `msg_35f4acb9d670`，Opus 接线复核无阻断）
 
-事实：站点钉定 pin 与 Claude handover 候选在任何 Core 状态下互斥——pin 的 activationId 只在链尾（续期尾）仍
-enabled 时可推导，而交接提案（`claudeHandoverProposal`）要求全链 formally closed 且物理已结清。所以一个包不能
+事实：站点钉定 pin 与 Claude handover 候选的**可推导窗口不重叠**——pin 的 activationId 只在链尾（续期尾）仍
+enabled 时可推导（close 把链尾写成 blocked/closed 之后永不可再推导），而交接提案（`claudeHandoverProposal`）
+只在全链 formally closed 且物理已结清之后才可推导。两窗一前一后、无任何共同状态，所以一个包不能
 「load → 结清 → switch」：P1 的 stage 里没有交接提案，switch 会以 "Stage carries no Claude handover candidate" 拒。
 可运行顺序是**两个包、两次 prepare**（下方 §4.0–§4.11 是单包内的步骤细节，两段命令在这里逐条给出）：
 
@@ -90,8 +91,8 @@ node scripts/stage-owner-pilot.mjs prepare-after-r13-diagnostics \
   --owner-settlement-message-id <现场验证过的 Core 消息 id>     # 七字段 pin 只读推导（§10.2 1h）
 node scripts/stage-owner-pilot.mjs verify <p1-stage>                          # §4.2
 orca plugin dev unload <r13-diagnostics-280/ordinary> --json                  # §4.4（操作者，需批准）
-# §4.6 归档原插件目录：<r13 路径> 改名为 <p1-stage>/retired-prepilot-root，原路径只留 cli.mjs 桥
-node scripts/stage-owner-pilot.mjs seal <p1-stage> --stable-administrator-inputs --no-independent-config-server   # §4.5（seal 的 assertRetired 要求归档改名已发生，故归档在 seal 之前）
+# §4.5 归档原插件目录：<r13 路径> 改名为 <p1-stage>/retired-prepilot-root，原路径只留 cli.mjs 桥
+node scripts/stage-owner-pilot.mjs seal <p1-stage> --stable-administrator-inputs --no-independent-config-server   # §4.6（seal 的 assertRetired 要求归档改名已发生，故归档在 seal 之前）
 orca plugin dev load <p1-stage>/candidate --json                              # §4.7 → 退出码 3 → 操作者 --approve <候选指纹>
 node scripts/stage-owner-pilot.mjs record-candidate <p1-stage>                # §4.8
 # 结清：运行中候选的**面板动作** close-owner-pilot（stage 脚本没有此步；候选的 main.mjs 才有该入口）。
@@ -122,7 +123,7 @@ node scripts/stage-owner-pilot.mjs prepare-after-settlement \
   --managed-claude-proposal <claude-proposal.json 绝对路径>
 node scripts/stage-owner-pilot.mjs verify <p2-stage>
 orca plugin dev unload <p1-stage>/candidate --json            # 卸载已结清的 P1 候选（§4.11 第 1 步同形）
-# 归档 P1 候选目录（§4.6 同形：<p1-stage>/candidate 改名为 <p1-stage>/retired-pilot-root，原路径只留 cli.mjs 桥；
+# 归档 P1 候选目录（§4.5 同形：<p1-stage>/candidate 改名为 <p1-stage>/retired-pilot-root，原路径只留 cli.mjs 桥；
 #   P2 site 记录的 retiredRoot 即此路径，seal 的 assertRetired 要求改名已发生 → 归档在 seal 之前）
 node scripts/stage-owner-pilot.mjs seal <p2-stage> --stable-administrator-inputs --no-independent-config-server
 orca plugin dev load <p2-stage>/candidate --json              # → --approve <候选指纹>
@@ -138,7 +139,10 @@ node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9�
   `ownerPilotSettlement` 与 P1 pin 逐字段相符（activationId / authorizationMessageId / ledgerFileId / 锚
   projectId·ownerId·chatId·ledgerFileId / 授权消息 `source.messageId`）；物理账本身份 = pin.ledgerFileId；
   `pilotSettlement` 实判 settled；链尾 activation = pin.activationId 且 blocked/closed。宿主按 1.4.280 校验；
-  pin 随 P1 的 site.json 传递进 P2 的 site 记录（close 之后 pin 不可再推导——尾已 closed）；不带 settlement flag，
+  P2 的 site 记录**惰性携带两把钥匙**，各自只在其可推导窗口内取得、之后照记录传递：pin 自 P1 的 site.json 原样
+  誊入（close 之后 pin 不可再推导——尾已 closed，P2 的 prepare 从不重新推导）；`managedClaudeRouting` 在 P2 的
+  prepare 时由 `--managed-claude-proposal` 提案推导（提案只在已结清后可推导，§4.1 通过条件）。两把钥匙都
+  随 site 记录进入候选包 config。不带 settlement flag，
   带 `--owner-settlement-message-id` 即拒（任何读取之前），拒绝理由原样透出。红对照钉死：`prepare-after-r13-diagnostics`
   的 oldRoot 仍从 r13 回执档案推导、Context 子进程按 `<r13 路径>/context-worker.mjs` 匹配、逐一 sha r13 包文件——
   P1 归档后机械拒绝；在位写者不是候选包（真实在位写者只读 CLI 拒绝）、未结清、结清记录与 pin 任一字段不符、
@@ -203,6 +207,9 @@ node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9�
 
 - 命令：`node scripts/stage-owner-pilot.mjs verify <stage 目录>`。
 - 通过条件：清单摘要一致、宿主身份未变、前任写者仍是记录的那一个、提案的试点启动可用。
+- 写面（照实）：「只读」指不动现网与 Core；当在线连接集合 ⊄ 已核集合时，verify 会向 **stage 目录**追加
+  `prestop-connections.jsonl`（停机前连接观测，`stage-owner-pilot.mjs:919`）——这是 verify 唯一的写面，
+  落在 stage 侧、永不触现网。
 
 ### 3. 停机前健康检查
 
@@ -225,11 +232,21 @@ node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9�
 - 停：旧写者未退出、锁仍在（`Legacy writer lock still present`、`A previous SQLite writer is still open`）。
 - 回退点：重新 `orca plugin dev load <r13 ordinary> --approve <指纹>`，同内容身份（r13 回执记录的做法）。
 
-### 5. seal（停机后、加载候选前）
+### 5. 归档原插件目录（手工，与 A 线核对；在 seal 之前——seal 的通过条件要求归档已完成）
+
+- 把原插件目录改名为 `<stage>/retired-prepilot-root`，原路径只留 `cli.mjs` 桥（`retiredPluginRoot`：
+  原路径不得再含 `orca-plugin.json` / `main.mjs`，`cli.mjs` 哈希须与 `site.json` 的 `cliHash` 一致）。
+- 两个归档变体照写：P1 归档 r13 普通包目录为 `<p1-stage>/retired-prepilot-root`；P2 归档已结清的 P1 候选目录为
+  `<p1-stage>/retired-pilot-root`（P2 site 记录的 `retiredRoot` 即此路径，P2 的 seal 同样要求改名已发生）。
+- **归档目标名不得已存在（操作要点）**：`/bin/mv <候选> <已存在的目录>` 不报错（退出码 0）而是把候选**嵌套**
+  进那个目录；随后的 seal 以 `Wrong archived plugin directory` 拒。若目标已存在，先移走/删除目标目录再 mv。
+- 停：`Original approved path can still be a plugin`、`Original Core/Context directory changed`。
+
+### 6. seal（停机后、加载候选前）
 
 - 命令：`node scripts/stage-owner-pilot.mjs seal <stage 目录> --stable-administrator-inputs --no-independent-config-server`。
 - 输出：`<stage>/stopped-backup/{state.json,conversations.sqlite,credential-intents.json,handoff.json}`。
-- 通过条件：`checkQuiescentHost` 全过（插件未注册、前任已退出、原目录已归档、无 SQLite 写者、无锁）；
+- 通过条件：`checkQuiescentHost` 全过（插件未注册、前任已退出、**原目录已归档（§4.5）**、无 SQLite 写者、无锁）；
   审计平衡；受限可执行文件 pin 一致；schema 与批准范围未变；备份期间状态未变。
 - 停：`Old plugin root is still registered`、`Original Main/Context exit unconfirmed`、`State changed during backup`。
 - 已知缺口 R3（冻结前必须通过，裁定 `msg_dd916876144b`）：`managed-claude.sqlite` 不在备份内（现网此刻本就没有它；
@@ -247,12 +264,6 @@ node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9�
   不建备份目录。通过后把 Claude 账本成对拷到 `stopped-backup/managed-claude.sqlite`（`COPYFILE_EXCL`，不覆盖），
   在 `handoff.json` 里单列 `claudeLedger: {file, identity, fileId, sha256}`——identity 记的是**现网文件**的
   dev/ino/birthtimeNs，副本自己的 inode 不算身份；Core 的 `files` 契约不变。没有账本时记 `claudeLedger: null`。
-
-### 6. 归档原插件目录（手工，与 A 线核对）
-
-- 把原插件目录改名为 `<stage>/retired-prepilot-root`，原路径只留 `cli.mjs` 桥（`retiredPluginRoot`：
-  原路径不得再含 `orca-plugin.json` / `main.mjs`，`cli.mjs` 哈希须与 `site.json` 的 `cliHash` 一致）。
-- 停：`Original approved path can still be a plugin`、`Original Core/Context directory changed`。
 
 ### 7. 加载候选并批准（操作者动作，需批准）
 
@@ -548,7 +559,7 @@ node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9�
 - [ ] seal 与 seal-rollback 核对两库的实际身份、只读完整性/结构与保留证据，不只看文件大小。
       状态（整合 `ca90e31`）：seal 不核 Claude 账本；seal-rollback 只核实际身份与 Core 固定的 fileId；两处都不做只读
       完整性 / 结构核对与成对备份（postpilot-backup 只有 Core 三文件）；reconcile 只对照 Core，不核 `claudeLedger` /
-      `ownerPilotClaudeHandover` 记录键与 Claude 账本行。**发布器补丁 `82014e8` 已补齐**（§4.5、§4.11、§10.2 1b：隔离
+      `ownerPilotClaudeHandover` 记录键与 Claude 账本行。**发布器补丁 `82014e8` 已补齐**（§4.6、§4.11、§10.2 1b：隔离
       样本 9 + 发布器接线按位置）；勾选仍等真实宿主 / 真实文件上的一次实跑（§10.5 第 4、11 项）。
 - [ ] q 红例保留（`om_q1`，R3 交叉例，排在进程层用例最后）：只有 A 的目标过滤能保护可信独立路由时，
       才让它通过该反例。
@@ -1089,7 +1100,7 @@ node --test test/claude-paired-fallback-entry.test.mjs     # tests 8 / pass 7 / 
     缺真实宿主上的一次实跑回执。修订前封存的 stage 没有授权文件、回执无 `generation`，须重新 prepare（§9）。
 11. **双库封存与对照**（§6 R3、§8.1）：发布器补丁已交付 `82014e8`——seal 按 prepare 的 `claudeLedgerId` 核对并做
     只读完整性 / 结构核对、成对备份（`handoff.json` 单列 `claudeLedger`，记现网文件身份）；seal-rollback 同样核对并成对
-    备份；reconcile 对照 `claudeLedger` / `ownerPilotClaudeHandover` 记录与 Claude 账本行（§4.5、§4.11）。B 线复审
+    备份；reconcile 对照 `claudeLedger` / `ownerPilotClaudeHandover` 记录与 Claude 账本行（§4.6、§4.11）。B 线复审
     （`msg_c3e91e1ecd4d`）量到旧对照的缺口（整表计数、按主键取列、NULL→值不比较）；本轮 (a) 改为 20 张表按真实主键整行
     含 NULL、只认产品自己的 forward transition，隔离样本 `test/claude-ledger-retention.test.mjs` 15 条（§10.2 1d）。
     B 线另核到成对入口在真实 loader 下 7/7 如期（`msg_a2e551464957`），并更正了自己早先的取样说法（以该条为准）。
@@ -1204,6 +1215,15 @@ node --test test/claude-paired-fallback-entry.test.mjs     # tests 8 / pass 7 / 
       非回环远端 0 条）。
     - **生产锚项目连接在抖**（协调线 00:41 只读 connected；本轮两份副本一份 connected、一份 reconnecting）——切换
       按 §4.3 / §5 等连接窗；P1 的 close 与 P2 的 switch 受同一类连接门约束。
+    - **观测面照实余项（写面普查不完整）**：lsof 每秒采样只覆盖其运行窗口——三个拒绝 close 探针与回滚引导
+      （rollback boot）期间**未采样**，这些窗口的连接/写活动无观测；写面清单也未穷尽：两库的内容级摘要（探针间只
+      对照了 state 摘要与行数，未做字节级连续对照）、`credential-intents.json` 的内容、副本 home 之外的 state
+      目录、hostProfile、stage 目录（verify 的 prestop-connections.jsonl 之外）、TMPDIR 都未纳入写观测。orca 之被
+      排除只经由 PATH（副本环境把真实 CLI 挪出 PATH）——绝对路径调用仍可达，是结构性弱点而非已证不可能。
+    - **复制时点的 owner journal（照实）**：1i 复制生产库时，生产侧存在一个未消落的
+      `conversations.sqlite.owner.sqlite-journal`（1i 的边界记录「owner 对 + journal」即含它），副本因此带着该
+      journal 落地。切换当天以 stage 工具的停机后 `stopped-backup` 为准（§4.6：停机后无写者，seal 的通过条件本就
+      要求无 `-journal` 旁件）；副本上的旧 journal 不参与任何判定。
 18. **CLI 级整序预演的余项**（§10.2 1j，协调线 msg_658922598d08 第三轮；驱动提交 `a147706`）：真 stage 工具、
     真实参形状、真两包顺序在合成站点上全序跑通（绿 20 步：P1 真 verify/seal/record-candidate + 三个零写拒绝
     探针逐字码 + 机械结清 + P2 真 prepare-after-settlement（pin 原样携带）/verify/seal/record-candidate +
