@@ -652,7 +652,7 @@ async function composePlugin(host, options, atomic) {
     // or a deleted ledger.
     const claudeWithdrawalRefusalDetail = (error) => (
       (Number.isFinite(error?.interrupted)
-        ? `；本次停止：切断 ${error.interrupted} 回合，其后拒答 ${error.refused} 来源，标为未服务 ${error.neverServed}，经排空送达 ${error.drained}`
+        ? `；本次停止：切断 ${error.interrupted} 回合，其后拒答 ${error.refused} 来源，经排空送达 ${error.drained}；累计标为未服务 ${error.neverServed} 来源（含此前撤回）`
         : "") +
       (Array.isArray(error?.unconfirmed) && error.unconfirmed.length
         ? `；未知投递 ${error.unconfirmed.length}：${error.unconfirmed
