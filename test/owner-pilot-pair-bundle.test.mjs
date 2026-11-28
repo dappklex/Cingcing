@@ -256,16 +256,25 @@ test("the published candidate's trusted decision handler persists first and comp
     // The ordinary entry opens the path only as the module's reader trusts it,
     // and says once, with Core's own code and the projects its record names,
     // when it opened nothing (their private sources then stay off the
-    // ordinary path on the record alone).
+    // ordinary path on the record alone). The reader is asked whenever there
+    // is a file at the path or Core's record of one — never on path existence
+    // alone: a registered path left empty is fenced on the record, not read
+    // as a site that never had a ledger.
     assert.match(
       bundle.slice(ordinary, ordinary + 3500),
-      /else if \(existsSync\(claudeLedger\)\) \{\s*(?:\/\/[^\n]*\n\s*)*const claudeModule = new URL\("\.\/managed-claude-routing\.mjs", import\.meta\.url\);\s*const claude\d* = await import\(claudeModule\.href\);\s*claudeRouting = claude\d*\.openManagedClaudeClaims\(\{ file: claudeLedger, core: store \}\);\s*if \(claudeRouting\?\.trust\.phase === "record-only"\)\s*console\.error\(\s*`\[Cingcing\] Claude [^`]*\$\{claudeRouting\.trust\.code\}[^`]*\$\{claudeRouting\.projects\(\)\.join\(", "\)\}[^`]*`,?\s*\);\s*\}/,
+      /else if \(claudeLedgerGuarded\(\)\) \{\s*(?:\/\/[^\n]*\n\s*)*const claudeModule = new URL\("\.\/managed-claude-routing\.mjs", import\.meta\.url\);\s*const claude\d* = await import\(claudeModule\.href\);\s*claudeRouting = claude\d*\.openManagedClaudeClaims\(\{ file: claudeLedger, core: store \}\);\s*if \(claudeRouting\?\.trust\.phase === "record-only"\)\s*console\.error\(\s*`\[Cingcing\] Claude [^`]*\$\{claudeRouting\.trust\.code\}[^`]*\$\{claudeRouting\.projects\(\)\.join\(", "\)\}[^`]*`,?\s*\);\s*\}/,
     );
+    assert.match(bundle, /const claudeLedgerGuarded = \(\) =>\s*existsSync\(claudeLedger\) \|\| claudeLedgerPhase\(store\.snapshot\(\)\) !== "unregistered";/);
+    assert.equal(positions(bundle, "else if (claudeLedgerGuarded()) {").length, 2);
+    assert.doesNotMatch(bundle, /existsSync\(claudeLedger\)\) \{/);
     // A ledger that cannot be opened or read never fails the route: the
     // residue is absent (logged) and the fence stands on the record — the
     // occupation is asked of the durable facts on every claim, receive and
-    // status, never fixed at composition.
-    assert.match(bundle, /let residual = null;\s*if \(existsSync\(claudeLedger\)\)\s*try \{\s*residual = claude\.openManagedClaudeClaims\(\{ file: claudeLedger, core: store \}\);\s*\} catch \(error\d*\) \{\s*console\.error\([^;]*\);\s*\}\s*const occupied = \(projectId\) => \{/);
+    // status, never fixed at composition. The suspended route asks the reader
+    // whatever is at the path: the module's reader decides on Core's record
+    // first (an absent path under a record is a record-only residual), and
+    // nothing at an unregistered site is null.
+    assert.match(bundle, /let residual = null;\s*try \{\s*residual = claude\.openManagedClaudeClaims\(\{ file: claudeLedger, core: store \}\);\s*\} catch \(error\d*\) \{\s*console\.error\([^;]*\);\s*\}\s*const occupied = \(projectId\) => \{/);
     // The fallback's residual entry: the same reader, the same diagnostic.
     assert.match(bundle, /const claude\d* = await import\(claudeModule\.href\);\s*claudeRouting = claude\d*\.openManagedClaudeClaims\(\{ file: claudeLedger, core: store \}\);\s*if \(claudeRouting\?\.trust\.phase === "record-only"\)\s*console\.error\(\s*`\[Cingcing\] Claude [^`]*\$\{claudeRouting\.trust\.code\}[^`]*\$\{claudeRouting\.projects\(\)\.join\(", "\)\}[^`]*`,?\s*\);\s*\}\s*if \(atomic\) atomic\.attachClaudeRouting\(claudeRouting\);/);
     assert.match(bundle, /let retained\w* = false;\s*try \{\s*retained\w* = residual\?\.retained\(projectId\) === true;\s*\} catch \(error\d*\) \{\s*console\.error\([^;]*\);\s*\}\s*return retained\w* \|\| Boolean\(ownerPilotHandoverInEffect\(store\.snapshot\(\), projectId\)\);/);

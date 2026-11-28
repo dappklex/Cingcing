@@ -769,7 +769,7 @@ test("a reply whose transport send is still in flight past both bounds: the with
   assert.equal(h.outbound.length, 1);
 });
 
-test("a source claimed while a turn the withdrawal cuts off was in flight, and provably never started: marked never served in the ledger (visible, with the dispatch's refusal), the withdrawal resolving with it counted — its claim stands (a redelivery stays out, never a replay, never the ordinary path; no model request, no reply), across a restart of the route, the receipt never saying it ran, and another project's sources untouched", { timeout: 180000 }, async (t) => {
+test("a source that reached the route behind a turn the withdrawal cuts off — claimed only when its own turn began after the cut — and provably never started: marked never served in the ledger (visible, with the dispatch's refusal), the withdrawal resolving with it counted — its claim stands (a redelivery stays out, never a replay, never the ordinary path; no model request, no reply), across a restart of the route, the receipt never saying it ran, and another project's sources untouched", { timeout: 180000 }, async (t) => {
   const h = await harness(t, (workspace) => formallyClosedVariant(workspace));
   h.decide();
   const service = await h.start(h.record());

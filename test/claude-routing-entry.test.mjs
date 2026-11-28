@@ -1402,3 +1402,197 @@ test(
     assert.deepEqual(await h.coreRecord(), record);
   },
 );
+
+// Gate D, the fixed ledger deleted: the path holds nothing at all when the
+// ordinary entry runs (the selection gone, no decision in effect). Core's
+// record decides before the path's existence does — a site Core fixed a ledger
+// for is not a site that never had one, and an absent path is no evidence that
+// no source was ever claimed. Nothing is created in its place, no temporary
+// ledger appears, and one diagnostic names Core's own code and the project its
+// record names; every private source of that project is kept off the ordinary
+// path on the record alone, while the other project serves and Core keeps
+// writing. The original file back at the path (the same physical file): the
+// entry reads its claims again — the answered source's redelivery stays denied,
+// a fresh source is served.
+test(
+  "D5, the fixed ledger deleted before the ordinary entry: Core's record fences before the path's existence — nothing created at the path, no temporary ledger, one diagnostic naming claude_handover_ledger_replaced, the answered source never takes the ordinary path (ignored, no model request), the other project serves while Core keeps writing; the original file back at the path, the redelivery stays denied and a fresh source is served",
+  { timeout: 180000, skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed" },
+  async (t) => {
+    const h = await harness(t, { file: true, handover: true });
+    assert.equal(
+      (await h.receive("om_d5", "Remember WORD-d5. Reply OK.", { createdAt: Date.now() })).status,
+      "received",
+    );
+    assert.deepEqual(h.outboundText(), ["stored WORD-d5"]);
+    await h.close();
+    const record = await h.coreRecord();
+    assert.match(record.fileId, /^[0-9a-f]{64}$/);
+    assert.deepEqual(
+      record.history.map((entry) => entry.handover),
+      ["p"],
+    );
+    const fixed = await h.fileShape();
+    // Deleted: the path holds nothing (the original moved aside, kept for the
+    // restore below).
+    await rename(h.file, join(h.dir, "fixed.sqlite.kept"));
+    await assert.rejects(stat(h.file));
+    await rm(join(h.dir, "claude-routing.json"));
+    await h.dropHandoverRecord();
+    const lines = captureDiagnostics(t);
+    await h.reopen();
+    // Nothing created in its place, no temporary ledger, Core's record not
+    // reshaped — and one diagnostic, with Core's own code.
+    await assert.rejects(stat(h.file));
+    assert.deepEqual(await h.strangers(), ["fixed.sqlite.kept"]);
+    assert.equal((await h.snapshot()).ownerPilotClaudeRouting, undefined);
+    assert.deepEqual(await h.coreRecord(), record);
+    // The answered source again (a redelivery under another event id, and a
+    // fresh one of the same project): kept off the ordinary path — the empty
+    // path is read as no ledger only where Core has no record. Ignored, no
+    // terminal input, no model request, no reply, nothing written anywhere.
+    assert.equal(
+      (await h.receive("om_d5", "Remember WORD-d5. Reply OK.", { createdAt: Date.now(), eventId: "evt_again" }))
+        .status,
+      "ignored",
+    );
+    assert.equal(
+      (await h.receive("om_d5x", "a fresh source of the same project", { createdAt: Date.now() })).status,
+      "ignored",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.deepEqual(h.privateInputs, []);
+    assert.equal(h.model.requests.length, 1);
+    assert.equal(h.outbound.length, 1);
+    await assert.rejects(stat(h.file));
+    assert.deepEqual(await h.strangers(), ["fixed.sqlite.kept"]);
+    assert.deepEqual(
+      lines.filter((line) => /^\[Cingcing\] Claude 私聊(路由未装配|账本未被打开)/.test(line)),
+      [
+        "[Cingcing] Claude 私聊账本未被打开（claude_handover_ledger_replaced）：账本身份以 Core 记录为准，路径上的文件未被修改；Core 记录点名的项目（p）的私聊暂不走普通路径，其他项目照常。",
+      ],
+    );
+    // Another project serves, and Core keeps writing.
+    await h.receive("om_d5q", "other project under a deleted ledger", {
+      app: "cli_other",
+      actor: "ou_other",
+      chat: "oc_q",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.deepEqual(
+      h.privateInputs.map((i) => i.terminal),
+      ["other-terminal"],
+    );
+    await h.setProjectStatus("q", "paused");
+    const state = JSON.parse(await readFile(join(h.dir, "state.json"), "utf8"));
+    assert.equal(state.projects.find((p) => p.id === "q").status, "paused");
+    assert.deepEqual(state.claudeLedger, record);
+    await assert.rejects(stat(h.file));
+    assert.deepEqual(await h.strangers(), ["fixed.sqlite.kept"]);
+    // The original file back at the path (moved within the same directory:
+    // the same physical file): the entry reads its claims again — the answered
+    // source's redelivery stays denied, and a fresh source is served.
+    await h.close();
+    await rename(join(h.dir, "fixed.sqlite.kept"), h.file);
+    assert.equal((await h.fileShape()).ino, fixed.ino);
+    await h.reopen();
+    assert.equal((await h.snapshot()).ownerPilotClaudeRouting, undefined);
+    assert.equal(
+      (await h.receive("om_d5", "Remember WORD-d5. Reply OK.", { createdAt: Date.now(), eventId: "evt_third" }))
+        .status,
+      "ignored",
+    );
+    assert.equal(
+      (await h.receive("om_d5z", "Remember WORD-d5z. Reply OK.", { createdAt: Date.now() + 1000 })).status,
+      "received",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.deepEqual(
+      h.privateInputs.map((i) => i.terminal),
+      ["other-terminal", "dm-terminal"],
+    );
+    assert.ok(h.privateInputs[1].text.includes("Remember WORD-d5z. Reply OK."));
+    assert.ok(!h.privateInputs.some((i) => i.text.includes("WORD-d5.")));
+    assert.equal(h.outbound.length, 1);
+    assert.equal(h.model.requests.length, 1);
+    assert.deepEqual(await h.strangers(), []);
+  },
+);
+
+// Gate D, the blocked file moved away before the rollback entry's shape (the
+// selection file still there, disabled by the audited switch; no decision in
+// effect): Core's record of the block decides before the path's existence
+// does. The entry opens nothing and creates nothing in the empty path, one
+// diagnostic names Core's own code, and the record-named project's private
+// sources stay off the ordinary path on the record alone; the other project
+// serves and Core keeps writing. The block is never lifted by the empty path.
+test(
+  "D6, the blocked file moved away before the rollback entry (a selection file still there, disabled by the switch; no decision in effect): Core's blocked record fences before the path's existence — nothing created at the path, one diagnostic naming claude_handover_ledger_blocked, the record-named project's private sources never take the ordinary path (ignored, no model request), the other project serves while Core keeps writing",
+  { timeout: 180000, skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed" },
+  async (t) => {
+    // The site ran the route without a decision: a ledger with a claim, and
+    // no identity in Core (as D2), then the decision blocked the path.
+    const h = await harness(t, { file: true });
+    assert.equal((await h.receive("om_m7", "Remember WORD-d6. Reply OK.")).status, "received");
+    assert.equal(await h.coreRecord(), null);
+    await h.close();
+    const legacy = await h.fileShape();
+    await h.addHandover();
+    const lines = captureDiagnostics(t);
+    await h.reopen();
+    const record = await h.coreRecord();
+    assert.deepEqual(record.history.map((e) => e.kind), ["blocked"]);
+    assert.deepEqual(await h.fileShape(), legacy);
+    await h.close();
+    // The rollback entry's shape — the selection file still there (carrying
+    // its handoff), read as disabled by the audited switch — no decision in
+    // effect, and the blocked file moved away: the entry over an empty path.
+    await h.dropHandoverRecord();
+    await rename(h.file, join(h.dir, "legacy.sqlite.moved"));
+    await assert.rejects(stat(h.file));
+    await h.reopen({ claudeSelectionFile: false });
+    await assert.rejects(stat(h.file));
+    assert.deepEqual(await h.strangers(), ["legacy.sqlite.moved"]);
+    assert.equal((await h.snapshot()).ownerPilotClaudeRouting, undefined);
+    assert.deepEqual(await h.coreRecord(), record);
+    // The record-named project's private sources (the answered one again, and
+    // a fresh one): kept off the ordinary path on the record alone. Ignored,
+    // no terminal input, no model request, no reply.
+    assert.equal(
+      (await h.receive("om_m7", "Remember WORD-d6. Reply OK.", { eventId: "evt_again" })).status,
+      "ignored",
+    );
+    assert.equal((await h.receive("om_m8", "under a blocked path left empty", { createdAt: Date.now() })).status, "ignored");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.deepEqual(h.privateInputs, []);
+    assert.equal(h.model.requests.length, 1);
+    // Only the first turn's reply: no notice either (the ordinary entry's
+    // residual notifies nobody — its one diagnostic above is the whole trace).
+    assert.equal(h.outbound.length, 1);
+    assert.deepEqual(
+      lines.filter((line) => /^\[Cingcing\] Claude 私聊(路由未装配|账本未被打开)/.test(line)),
+      [
+        "[Cingcing] Claude 私聊路由未装配（claude_handover_ledger_untrusted），仅隔离提案中归属可验证的项目 p；账本身份以 Core 记录为准，路径上的文件未被修改；其他项目不受影响。",
+        "[Cingcing] Claude 私聊账本未被打开（claude_handover_ledger_blocked）：账本身份以 Core 记录为准，路径上的文件未被修改；Core 记录点名的项目（p）的私聊暂不走普通路径，其他项目照常。",
+      ],
+    );
+    // Another project serves, and Core keeps writing; the path stays empty.
+    await h.receive("om_m9", "other project under a blocked path left empty", {
+      app: "cli_other",
+      actor: "ou_other",
+      chat: "oc_q",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.deepEqual(
+      h.privateInputs.map((i) => i.terminal),
+      ["other-terminal"],
+    );
+    await h.setProjectStatus("q", "paused");
+    assert.equal(
+      JSON.parse(await readFile(join(h.dir, "state.json"), "utf8")).projects.find((p) => p.id === "q").status,
+      "paused",
+    );
+    assert.deepEqual(await h.coreRecord(), record);
+    await assert.rejects(stat(h.file));
+    assert.deepEqual(await h.strangers(), ["legacy.sqlite.moved"]);
+  },
+);

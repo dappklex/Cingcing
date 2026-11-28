@@ -478,6 +478,7 @@ async function open(t, { periodic } = {}) {
     receipts: [],
     fenced: [],
     unserved: [],
+    dispatches: [],
   };
   receiptsNow = () => {
     const db = openLedger();
@@ -516,6 +517,12 @@ async function open(t, { periodic } = {}) {
              AND NOT EXISTS (SELECT 1 FROM claude_dm_sources s
                              WHERE s.project=f.project AND s.message_id=f.message_id)`,
         ).map((r) => r.messageId),
+        // Every dispatch of the route's sources: whether it launched, and the
+        // code it was refused with (a source queued behind a cut-off turn is
+        // refused before any launch).
+        dispatches: rows(
+          "SELECT source_key AS sourceKey, launch, session, code FROM managed_dispatches ORDER BY source_key",
+        ),
       };
     } finally {
       db.close();
@@ -1419,6 +1426,7 @@ test(
       // shows the composed route with nothing owed.
       assert.deepEqual(await h.ledger(), {
         claims: [], sessions: 0, turns: [], launches: [], receipts: [], fenced: [], unserved: [],
+        dispatches: [],
       });
       assert.equal(a.runtime.claudeTargetHeld("p"), false);
       assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
@@ -1614,6 +1622,7 @@ for (const [shape, plant, untouched] of [
       assert.deepEqual(await h.coreRecord(), record);
       assert.deepEqual(await h.ledger(), {
         claims: [], sessions: 0, turns: [], launches: [], receipts: [], fenced: [], unserved: [],
+        dispatches: [],
       });
       // The path is blocked in Core: no composed route can vouch for a drain
       // and nothing is read there, so the withdrawal refuses before touching
@@ -2230,6 +2239,108 @@ test(
   },
 );
 
+// What "received" says at the entry, and what tells a source that never ran
+// apart. A turn in flight is cut by the withdrawal: its acknowledgement is
+// received — the strict shape, unchanged — while the ledger and the snapshot
+// say it never completed (the turn uncertain, the settlement interrupted,
+// abandoned 1). A second source arriving while the turn is in flight does not
+// reach the route through the real ingress: the transport host delivers one
+// parent callback at a time (the frame leaves the stand-in, the callback waits
+// for the turn's callback — the fact behind the host's fixed callback
+// deadline), so after the withdrawal it takes the ordinary path — received,
+// and executed; nothing of it is queued inside the route, nothing is marked
+// never served there (that mark is the route's own case, claude-pilot-handoff,
+// and the snapshot carries its count the same way: neverServed).
+test(
+  "W8, a turn in flight cut by the withdrawal with a second source arriving meanwhile: the cut turn's acknowledgement is received (the strict shape unchanged) while the ledger and the snapshot say it never completed (turn uncertain, settlement interrupted, abandoned 1); the second source waits at the transport host (its frame sent, its callback not entered — one parent callback at a time), never reaches the route, and after the withdrawal takes the ordinary path (received and executed); nothing is queued inside the route or marked never served, and the cut source's redelivery is ignored",
+  { timeout: 240000, skip },
+  async (t) => {
+    const h = await open(t);
+    const s1 = source("om_w8x", "Remember WORD-w8x. Reply OK.", { createdAt: fresh() });
+    const s2 = source("om_w8y", "Remember WORD-w8y. Reply OK.", { createdAt: fresh() + 5000 });
+    const a = await h.activate({ p: [s1, s2, s1] });
+    t.after(async () => {
+      await a.plugin.close();
+      await h.close();
+    });
+    const decided = await a.decide();
+    assert.deepEqual(decided.routing, { status: "composed" });
+    h.gateModel();
+    h.release(a.p);
+    await eventually(() => h.requests === 1, "the gated model request", 120000);
+    // The second source while the turn is in flight: its frame leaves the
+    // stand-in, and its callback does not enter — the first source's callback
+    // spans its whole turn, and the host delivers one at a time.
+    h.release(a.p);
+    await h.sent(a.p, 2);
+    await new Promise((r) => setTimeout(r, 1500));
+    assert.equal(h.arrivals.length, 1);
+    const [x] = h.arrivals;
+    assert.deepEqual([x.messageId, x.held, x.settledAt, x.status], ["om_w8x", false, undefined, undefined]);
+    assert.equal(h.requests, 1);
+    assert.equal(h.sends.length, 0);
+    const queued = await h.ledger();
+    assert.deepEqual(queued.claims.map((c) => c.messageId), ["om_w8x"]);
+    assert.deepEqual(queued.dispatches.map((d) => d.sourceKey), ["om_w8x"]);
+    // The withdrawal gives the turn its bound, then stops it.
+    const startedAt = Date.now();
+    const withdrawing = a.withdraw();
+    assert.equal(a.runtime.claudeTargetHeld("p"), true);
+    const withdrawn = await withdrawing;
+    const elapsed = Date.now() - startedAt;
+    t.diagnostic("a withdrawal with an in-flight turn and a source waiting at the host resolved in " + elapsed + " ms");
+    assert.ok(elapsed >= 29_000, "the turn got its bound: " + elapsed);
+    assert.ok(elapsed < 60_000, "bounded: " + elapsed);
+    assert.ok(withdrawn.withdrawnAt >= decided.decidedAt);
+    // The cut turn's callback settles as received — and only that: the model
+    // saw the source once, no reply exists, none was sent; the ledger and the
+    // snapshot say it never completed.
+    await h.acked(a.p, 1);
+    assert.equal(x.status, "received");
+    assert.equal(h.requests, 1);
+    assert.equal(h.sends.length, 0);
+    // The host delivers the second source now: the route the withdrawal left
+    // is retired, so it takes the ordinary path — received, and executed.
+    await h.acked(a.p, 2);
+    await eventually(() => h.applied.length === 1, "the second source on the ordinary path");
+    assert.deepEqual(
+      h.arrivals.map((a) => [a.messageId, a.status ?? a.error]),
+      [["om_w8x", "received"], ["om_w8y", "received"]],
+    );
+    assert.equal(h.applied[0].terminal, "t");
+    assert.match(h.applied[0].text, /"text":"Remember WORD-w8y\. Reply OK\."/);
+    const live = await h.ledger();
+    assert.deepEqual(live.claims.map((c) => c.messageId), ["om_w8x"]);
+    assert.deepEqual(live.turns.map((x) => x.status), ["uncertain"]);
+    assert.deepEqual(live.launches, ["stopped"]);
+    assert.deepEqual(live.receipts, []);
+    // Nothing was queued inside the route: the second source has no claim,
+    // no dispatch and no never-served mark; the cut turn alone is settled.
+    assert.deepEqual(live.fenced, []);
+    assert.deepEqual(live.dispatches.map((d) => d.sourceKey), ["om_w8x"]);
+    assert.deepEqual(await h.settled(), [
+      { kind: "interrupted", sourceKey: "om_w8x", turnStatus: "uncertain", reason: "physical_stop_unreconciled" },
+    ]);
+    const snapshot = await a.snapshot();
+    assert.deepEqual(snapshot.ownerPilotClaudeRouting, { projectId: "p", status: "composed", abandoned: 1 });
+    assert.equal(snapshot.ownerPilotClaudeHandover, undefined);
+    assert.equal(snapshot.ownerPilotStartAvailable, true);
+    assert.deepEqual(withdrawalDiagnostics(h), [
+      "[Cingcing] Claude 私聊撤回：项目 p 有 1 个轮次结清为未回答（已中断或未尝试发送），来源见账本 claude_withdrawn_turns；其余回复均已送达。",
+    ]);
+    // The cut source's redelivery stays out (its claim stands: ignored, never
+    // a replay, never the ordinary path); nothing ran again.
+    h.release(a.p);
+    await h.acked(a.p, 3);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(h.arrivals[2].status, "ignored");
+    assert.equal(h.requests, 1);
+    assert.equal(h.sends.length, 0);
+    assert.equal(h.applied.length, 1);
+    assert.equal(withdrawalDiagnostics(h).length, 1);
+  },
+);
+
 // The pre-check's two moments against a turn in flight. A withdrawal that
 // refuses before anything is stopped must not cut the turn off (the refused
 // withdrawal of a route whose reply ended unknown used to stop the session
@@ -2465,6 +2576,7 @@ test(
       assert.equal(await h.persisted(), undefined);
       assert.deepEqual(await h.ledger(), {
         claims: [], sessions: 0, turns: [], launches: [], receipts: [], fenced: [], unserved: [],
+        dispatches: [],
       });
       // The next activation finds the site exactly as the first one did: the
       // same route state, no handover, the decision available.

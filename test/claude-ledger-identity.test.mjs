@@ -349,7 +349,20 @@ test("a fixed identity: the original back in place composes; missing, a byte-ide
   assert.equal(existsSync(f.file), false);
   assert.deepEqual(f.state(), record);
   assert.equal(claudeLedgerTrust(f.core.snapshot(), f.file).code, "claude_handover_ledger_replaced");
-  assert.equal(openManagedClaudeClaims({ file: f.file, core: f.core }), null);
+  // No reader trusts the empty path either: Core's record decides before the
+  // path's existence does — a residual on the record alone (the fixed file is
+  // `replaced` by its absence), the record-named project's sources stay off
+  // the ordinary path, any other project is not its business, and nothing is
+  // created at the path.
+  const missingReader = openManagedClaudeClaims({ file: f.file, core: f.core });
+  assert.deepEqual(missingReader.trust, { phase: "record-only", fileId: null, code: "claude_handover_ledger_replaced" });
+  assert.deepEqual(missingReader.projects(), ["p"]);
+  assert.equal(missingReader.claims("p", "oc_dm", "om_any"), true);
+  assert.equal(missingReader.retained("p"), true);
+  assert.equal(missingReader.claims("q", "oc_q", "om_any"), false);
+  assert.equal(missingReader.retained("q"), false);
+  missingReader.close();
+  assert.equal(existsSync(f.file), false);
   // The original back in place (same inode): the same fixed identity composes.
   await rename(original, f.file);
   assert.deepEqual(await f.ensure("p"), { phase: "fixed", fileId });
@@ -434,6 +447,15 @@ test("a block is never lifted: moving the old ledger away and restarting, swappi
   assert.equal(existsSync(f.file), false);
   assert.deepEqual(r.state(), first);
   assert.deepEqual(tempsIn(f.dir), []);
+  // The reader stands on the record alone over the empty path too: the block
+  // names the project its observation was recorded for, and nothing is read.
+  const movedReader = openManagedClaudeClaims({ file: f.file, core: r.core });
+  assert.deepEqual(movedReader.trust, { phase: "record-only", fileId: null, code: "claude_handover_ledger_blocked" });
+  assert.deepEqual(movedReader.projects(), ["p"]);
+  assert.equal(movedReader.claims("p", "oc_dm", "om_any"), true);
+  assert.equal(movedReader.claims("q", "oc_q", "om_any"), false);
+  movedReader.close();
+  assert.equal(existsSync(f.file), false);
   // Back in place: the same observation adds nothing.
   await rename(join(f.dir, "legacy.kept"), f.file);
   await assert.rejects(r.ensure("p"), refusal("claude_handover_ledger_blocked"));
@@ -508,9 +530,22 @@ test("the strict rule for the ordinary entry: an unregistered site behaves as be
   assert.deepEqual(await f.ensure(null), { phase: "unregistered", fileId: null });
   assert.equal(existsSync(f.file), false);
   assert.equal(f.state(), undefined);
+  // Nothing to guard for the reader either: an unregistered site without a
+  // file has no residual at all.
+  assert.equal(openManagedClaudeClaims({ file: f.file, core: f.core }), null);
   // An intent the handover has not continued: the ordinary entry waits.
   await assert.rejects(f.ensure("p", (p) => { if (p === "intent") throw CRASH; }), (e) => e === CRASH);
   await assert.rejects(f.ensure(null), refusal("claude_handover_ledger_pending"));
+  assert.equal(existsSync(f.file), false);
+  // The reader over the empty path under the intent: on the record alone
+  // (pending) — the intent's handover project fenced, nothing read, nothing
+  // created.
+  const pendingReader = openManagedClaudeClaims({ file: f.file, core: f.core });
+  assert.deepEqual(pendingReader.trust, { phase: "record-only", fileId: null, code: "claude_handover_ledger_pending" });
+  assert.deepEqual(pendingReader.projects(), ["p"]);
+  assert.equal(pendingReader.claims("p", "oc_dm", "om_any"), true);
+  assert.equal(pendingReader.claims("q", "oc_q", "om_any"), false);
+  pendingReader.close();
   assert.equal(existsSync(f.file), false);
   // Other projects' Core writes commit while the intent is pending; the record
   // is carried unchanged.

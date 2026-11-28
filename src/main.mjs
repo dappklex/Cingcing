@@ -123,6 +123,7 @@ import {
   assertAuthorityTrackerHealthy,
 } from "./authority-tracker.mjs";
 import { attachLifecycleOwnership } from "./lifecycle.mjs";
+import { claudeLedgerPhase } from "./managed-claude-ledger-identity.mjs";
 const CapturedPromise = Promise,
   capturedThen = Promise.prototype.then,
   capturedApply = Reflect.apply;
@@ -664,8 +665,10 @@ async function composePlugin(host, options, atomic) {
     };
     // `claude` is the route module: its residual reader and its ledger-trust
     // reader. The residual is what Core lets a reader trust — the file Core
-    // fixed, read-only — so a registered path holding anything else leaves
-    // none of it readable, exactly like a ledger that cannot be opened.
+    // fixed, read-only — so a registered path holding anything else, or
+    // holding nothing at all (Core's record decides before the path's
+    // existence does), leaves none of it readable, exactly like a ledger that
+    // cannot be opened.
     const suspendedClaudeRouting = (named, code, claude) => {
       const listed = new Set(named);
       // The route's durable residue: old claims and fenced sources. A ledger
@@ -673,15 +676,14 @@ async function composePlugin(host, options, atomic) {
       // below then stands on the record alone (logged, never a failed
       // composition; the decision's record is already durable at that point).
       let residual = null;
-      if (existsSync(claudeLedger))
-        try {
-          residual = claude.openManagedClaudeClaims({ file: claudeLedger, core: store });
-        } catch (error) {
-          console.error(
-            "[Cingcing] Claude 私聊账本无法打开，挂起的路由只以交接记录围栏；账本不可读期间旧 claim 无法拒绝普通路径。",
-            error?.message ?? error,
-          );
-        }
+      try {
+        residual = claude.openManagedClaudeClaims({ file: claudeLedger, core: store });
+      } catch (error) {
+        console.error(
+          "[Cingcing] Claude 私聊账本无法打开，挂起的路由只以交接记录围栏；账本不可读期间旧 claim 无法拒绝普通路径。",
+          error?.message ?? error,
+        );
+      }
       // Occupation is read from the durable facts whenever asked — the route's
       // own residue, or a decision in effect — never once at composition: a
       // decision that comes into effect (or ends) after this route was built
@@ -857,6 +859,13 @@ async function composePlugin(host, options, atomic) {
     // reads the project-bound credential through it once per launch (never at
     // composition); a fixture profile never asks.
     const claudeCredentials = { get: (key) => secrets.get(key) };
+    // Whether anything at the ledger path is to be guarded at all: a file, or
+    // Core's record of one. Core's record decides before the path's existence
+    // does — a registered path left empty is fenced on the record alone, never
+    // read as a site that never had a ledger — so the route module is loaded
+    // for either; an unregistered site without a file keeps it unloaded.
+    const claudeLedgerGuarded = () =>
+      existsSync(claudeLedger) || claudeLedgerPhase(store.snapshot()) !== "unregistered";
     if (!atomic) {
       // An audited caller may disable the selection file explicitly (the
       // rollback entry does): a residual claude-routing.json then never
@@ -911,11 +920,12 @@ async function composePlugin(host, options, atomic) {
           claude,
         );
         claudeRoutingStatus = { status: "suspended", code: "claude_handover_without_route" };
-      } else if (existsSync(claudeLedger)) {
+      } else if (claudeLedgerGuarded()) {
         // Residual claims: sources claimed earlier stay denied to the ordinary
         // path after the selection lost a project or disappeared. A path Core
-        // registered but does not let a reader trust (blocked, pending, or a
-        // file that is not the one Core fixed) is not opened at all: the
+        // registered but does not let a reader trust (blocked, pending, a
+        // file that is not the one Core fixed — or no file at all: the record
+        // decides before the path's existence does) is not opened: the
         // bindings Core's record names keep every private source of theirs
         // off the ordinary path on the record alone — said once, with Core's
         // own code; every other project serves as before.
@@ -958,11 +968,12 @@ async function composePlugin(host, options, atomic) {
           error?.message ?? error,
         );
       }
-    } else if (existsSync(claudeLedger)) {
+    } else if (claudeLedgerGuarded()) {
       // Same ledger without a Claude proposal: residual claims only, under the
       // same trust decision (a registered path Core does not let a reader
-      // trust is not opened; its record-named bindings keep their private
-      // sources off the ordinary path — said once, with Core's own code).
+      // trust — or that holds no file at all — is not opened; its
+      // record-named bindings keep their private sources off the ordinary
+      // path — said once, with Core's own code).
       const claudeModule = new URL("./managed-claude-routing.mjs", import.meta.url);
       const claude = await import(claudeModule.href);
       claudeRouting = claude.openManagedClaudeClaims({ file: claudeLedger, core: store });

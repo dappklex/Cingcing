@@ -46,10 +46,10 @@
 | `claude_handover_ledger_blocked` | 路径被 Core 记录阻塞。 | **永久，产品内无出口**；把原文件放回或清空路径都不解除。需要授权的恢复流程（本次未实现）。记录点名的项目的私聊来源不走普通路径（第 6 节）；其他项目照常。 |
 | `claude_handover_ledger_pending` | Core 持有创建意图，只有交接组合能继续；或记录身份的 Core 事务未提交。 | 重启后由交接组合继续；普通入口不动它。 |
 | `claude_handover_ledger_unconfirmed` | 记录的临时账本不在它的名字下（保留为证据），或路径上出现未记录的文件。 | 产品内无出口；不删除任何文件。 |
-| `claude_handover_ledger_replaced` | 已固定的身份与路径上的文件不一致。 | **出口：把原文件放回原路径**——必须是同一个物理文件（同一文件系统内移动保留 inode 与 birthtime）；字节相同的副本、备份恢复件都不算。原文件已删除则产品内无出口。 |
+| `claude_handover_ledger_replaced` | 已固定的身份与路径上的文件不一致（路径为空也算：同一个文件不在原位）。 | **出口：把原文件放回原路径**——必须是同一个物理文件（同一文件系统内移动保留 inode 与 birthtime）；字节相同的副本、备份恢复件都不算。原文件已删除则产品内无出口。路径为空期间点名项目的私聊同样按记录围栏（第 6 节）。 |
 | `claude_handover_ledger_damaged` | 身份一致（同一个文件），但只读结构校验失败：`empty`（零字节）、`not_a_database`（不是 SQLite 文件）、`unreadable`（打不开，如权限 000）、`schema`（`user_version` 不是 6，或缺表）、`integrity`（`integrity_check` 不通过）。 | **出口：把原内容写回同一个文件**（同 inode；身份校验先过，结构校验过了即恢复，重投递仍是 `duplicate`、不会重跑），或恢复文件的可读权限。出口之前：路由只隔离 Core 点名的项目（装配被拒、路由挂起、撤回以同一码拒绝），其他项目照常；路径上的文件一个字节不改，也不在原地初始化为新账本（新账本没有旧认领，已答来源会重跑——这正是本码要挡住的）。 |
 
-被拒的组合只隔离该路由：其他项目的收发与 Core 写入照常（`test/claude-routing-entry.test.mjs` D1/D2/D4）。
+被拒的组合只隔离该路由：其他项目的收发与 Core 写入照常（`test/claude-routing-entry.test.mjs` D1/D2/D4；没有组合、只有记录时 D3/D5/D6）。
 
 ## 4. 未知投递：人工对账路径
 
@@ -83,7 +83,7 @@
 ## 6. 普通入口与 Core 记录
 
 - Core **无记录**的站点：普通入口行为不变。
-- Core **有记录**（任一阶段）且没有读者能打开路径（`replaced` / `blocked` / `pending` / `damaged`）：普通入口不打开、不创建、不采纳；Core 记录点名的项目（`history[].handover`、`intent.handover`，及交接在效的项目）的**全部私聊来源**不走普通路径——`ignored`，不重放、不写文件；其他项目照常；一行诊断带拒绝码与点名项目：
+- Core **有记录**（任一阶段）且没有读者能打开路径（`replaced` / `blocked` / `pending` / `damaged`）：普通入口不打开、不创建、不采纳；Core 记录点名的项目（`history[].handover`、`intent.handover`，及交接在效的项目）的**全部私聊来源**不走普通路径——`ignored`，不重放、不写文件；其他项目照常；一行诊断带拒绝码与点名项目。**Core 记录先于文件存在性决定**：路径为空（固定库被删、blocked 文件被移走、意图下尚无文件）不是「从未有账本」的证据——一个运行过、关机、又删了账本的站点与从未有过账本的站点看起来一模一样——所以同样的 record-only 围栏照常生效，原处不建库、不写一字节（`test/claude-routing-entry.test.mjs` D5 固定库被删、D6 blocked 文件被移走且为回退入口形状；原文件放回原路径后，重投递仍 `ignored`、新来源照常）。这一判定在读者工厂 `openManagedClaudeClaims` 内，普通、atomic、回退与挂起路由全部复用；两个入口的门只问「路径上有文件或 Core 有记录」，挂起路由不再以文件存在性判定。未登记且无文件的站点照旧（没有残余，不加载路由模块）：
 
 ```
 [Cingcing] Claude 私聊账本未被打开（<code>）：账本身份以 Core 记录为准，路径上的文件未被修改；Core 记录点名的项目（<p>）的私聊暂不走普通路径，其他项目照常。
@@ -97,7 +97,7 @@
 | 计数 | 来源 | 含义 |
 |---|---|---|
 | `abandoned` | `claude_withdrawn_turns` 行数 | 撤回结清为「未回答」的轮次：被停止切断的，或回复可证从未尝试发送的。**按项目累计，跨撤回周期不重置**；只数轮次。 |
-| `neverServed` | `claude_fenced_sources` 中 `reason = 'withdrawn_before_turn'` | 已认领、且账本正向证明从未启动的来源：没有派发行，或派发行无 launch、无 session、带拒绝码，且没有轮次行。有 launch 的不算。**原认领保持**：重投递在绑定存活时 `duplicate`、退役后 `ignored`，从不重放；没有恢复同一 ID 的路径。 |
+| `neverServed` | `claude_fenced_sources` 中 `reason = 'withdrawn_before_turn'` | 已认领、且账本正向证明从未启动的来源：没有派发行，或派发行无 launch、无 session、带拒绝码，且没有轮次行。有 launch 的不算。这种来源是在一个被撤回切断的轮次之后到达路由的：入队时尚未认领（认领在其自身轮次开始时写入，即切断之后的宽限期内），派发在任何 launch 之前被拒。**原认领保持**：重投递在绑定存活时 `duplicate`、退役后 `ignored`，从不重放；没有恢复同一 ID 的路径。入口对它的回执只是 `received`（严格 ACK 形状不变，`received` 只表示收到）；「从未执行」由账本（标记行、无轮次）与面板的 `neverServed` 计数辨出，与 `abandoned`（被切断的轮次）分列（`test/claude-pilot-handoff.test.mjs`）。经真实 ingress，轮次进行中到达的第二个来源在传输宿主排队（宿主一次只投递一个父回调），不进入路由，撤回后走普通路径并执行——此时没有 `neverServed`，只有被切断轮次的 `abandoned`（`test/claude-handover-window.test.mjs` W8）。 |
 | `unserved` | `claude_fenced_sources` 中 `reason = 'transport_terminated'` 且未认领 | 被终止的传输从未服务过的来源。 |
 | `fenced` | `claude_fenced_sources` 全部 | 被挡在轮次之外的来源。 |
 | `unconfirmed` | `managed_deliveries` 中 `sending` / `uncertain` 的回复 | 让撤回拒绝的未知投递（第 4 节）。 |
@@ -108,7 +108,7 @@
 
 ## 8. 测试环境
 
-macOS 27.0（Darwin 27.0.0）、Node v25.2.1（`node:sqlite`）；各套件串行运行（`node --test --test-concurrency=1 test/<suite>.test.mjs`），全部使用隔离的临时目录与临时账本、回环模型，不调用真实飞书或 GLM。固定账本结构校验之后的数字：claude-pilot-handoff 13/13、claude-routing-entry 12/12（D1–D4）、claude-handover-window 20/20（含 W4）、claude-ledger-identity 15/15、conversation-store 13/13、claude-managed 15/15、claude-handover-switch 4/4、owner-pilot-claude-handover-entry 3/3、owner-pilot-claude-handover 3/3、claude-atomic-host 5/5、claude-atomic-suspend 3/3、claude-handover-boundary 2/2、claude-handover-proposal 2/2、owner-pilot-pair-bundle 2/2、claude-live-credential 8/8、plugin-owner-integration 54/54、runtime-ws-attempt 47/47；`npm run check` 通过。没有在真实飞书或生产数据上运行。
+macOS 27.0（Darwin 27.0.0）、Node v25.2.1（`node:sqlite`）；各套件串行运行（`node --test --test-concurrency=1 test/<suite>.test.mjs`），全部使用隔离的临时目录与临时账本、回环模型，不调用真实飞书或 GLM。D1 窄修（Core 记录先于文件存在性，第 6 节）之后的数字：claude-pilot-handoff 13/13、claude-routing-entry 14/14（D1–D6）、claude-handover-window 21/21（含 W4/W8）、claude-ledger-identity 15/15、conversation-store 13/13、claude-managed 15/15、claude-handover-switch 4/4、claude-handover-boundary 2/2、claude-handover-proposal 2/2、owner-pilot-claude-handover-entry 3/3、owner-pilot-claude-handover 3/3、claude-atomic-host 5/5、claude-atomic-suspend 3/3、owner-pilot-pair-bundle 2/2、claude-live-credential 8/8、plugin-owner-integration 54/54、runtime-ws-attempt 47/47；`npm run check` 通过。没有在真实飞书或生产数据上运行。
 
 ## 9. 升级、备份与回退
 
@@ -125,3 +125,4 @@ macOS 27.0（Darwin 27.0.0）、Node v25.2.1（`node:sqlite`）；各套件串�
 5. `abandoned` 按项目累计，不区分撤回周期。
 6. 被标为未服务的排队来源没有恢复同一 ID 的路径（按裁定不扩）。
 7. K1/K2（停机围栏）没有独立用例。
+8. 经真实 ingress，传输宿主一次只投递一个父回调：轮次进行中到达的第二个来源在宿主排队，不进入路由，撤回后走普通路径（W8）。宿主的父回调截止固定为 60 s，而路由的入口回调跨越整个轮次——轮次超过 60 s 会以 `callback_timeout` 围栏宿主；周期传输检查不替换这道围栏（单列发现，本次不改）。
