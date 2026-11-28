@@ -94,18 +94,29 @@ const receipts = {
     data: { request: "probe" },
   },
   "ok-false-exit0": { id: "local", ok: false, requestCode: "REQ_CODE_X" },
+  "both-codes-exit6": {
+    id: "local",
+    ok: false,
+    requestCode: "REQ_1",
+    error: { code: "ERR_2", message: "secondary code present" },
+  },
+};
+// stdout values that parse to a JSON NON-receipt value — or to nothing at
+// all. The wrapper must treat all of these as "no receipt object".
+const nonReceipt = {
+  "null-exit5": "null",
+  "number-exit5": "42",
+  "jsonstring-exit5": JSON.stringify("plain string"),
+  "empty-exit5": "",
+  "array-exit5": "[1,2]",
 };
 if (testCase === "ok")
   process.stdout.write(JSON.stringify({ id: "local", ok: true, result: { probe: "fine" } }));
 else if (testCase === "garbage-exit7") process.stdout.write("not json at all");
+else if (nonReceipt[testCase] !== undefined) process.stdout.write(nonReceipt[testCase]);
 else if (receipts[testCase]) process.stdout.write(JSON.stringify(receipts[testCase]));
-process.exit(
-  testCase === "ok" || testCase === "ok-false-exit0"
-    ? 0
-    : testCase === "garbage-exit7"
-      ? 7
-      : 5,
-);
+const exits = { ok: 0, "ok-false-exit0": 0, "garbage-exit7": 7, "both-codes-exit6": 6 };
+process.exit(exits[testCase] ?? 5);
 `,
   );
   chmodSync(fakeCli, 0o755);
@@ -151,6 +162,51 @@ test("hostQuery raises a nonzero child's receipt code in the first line with the
       error.message.startsWith("Command failed:") &&
       !error.message.includes("Original host receipt unavailable"),
     "no receipt object in stdout → raw rethrow",
+  );
+
+  // A receipt carrying BOTH codes: the first line takes requestCode (wrapper
+  // order requestCode ?? error?.code), the receipt stays verbatim beneath,
+  // and cause keeps the exact child stdout and exit status.
+  const bothReceipt = JSON.stringify({
+    id: "local",
+    ok: false,
+    requestCode: "REQ_1",
+    error: { code: "ERR_2", message: "secondary code present" },
+  });
+  assert.throws(
+    () => hostQuery(spec, ["both-codes-exit6"]),
+    (error) =>
+      error.message.startsWith("Original host receipt unavailable: REQ_1 (exit 6)") &&
+      error.message.endsWith(bothReceipt) &&
+      error.cause instanceof Error &&
+      error.cause.stdout === bothReceipt &&
+      error.cause.status === 6,
+    "requestCode outranks error.code; receipt verbatim; cause keeps the child stdout",
+  );
+
+  // stdout that parses to a JSON NON-object — null, a number, a JSON string,
+  // or nothing at all — is no receipt object either: the original
+  // execFileSync error surfaces untouched.
+  for (const name of ["null-exit5", "number-exit5", "jsonstring-exit5", "empty-exit5"]) {
+    assert.throws(
+      () => hostQuery(spec, [name]),
+      (error) =>
+        error.message.startsWith("Command failed:") &&
+        !error.message.includes("Original host receipt unavailable"),
+      `non-object stdout (${name}) → raw rethrow`,
+    );
+  }
+
+  // Recorded divergence, pinned as current behaviour: a JSON ARRAY is
+  // typeof "object", so the wrapper's receipt guard wraps it with the
+  // fallback code "unknown" — the module comment's "no receipt object" does
+  // not cover arrays. If a later change makes arrays rethrow, this assertion
+  // fails on purpose and this comment gets revisited with it.
+  assert.throws(
+    () => hostQuery(spec, ["array-exit5"]),
+    (error) =>
+      error.message.startsWith("Original host receipt unavailable: unknown (exit 5)"),
+    "JSON array (typeof object) currently takes the wrap path with the fallback code",
   );
 
   // The pre-existing exit-0-with-ok-false path keeps its exact message.
