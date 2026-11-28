@@ -42,6 +42,19 @@ import { fixture } from "./fixtures/plugin-atomic-fixture.mjs";
 // compares the path's identity with the one the running instance observed at
 // open. The cases the two designs settle differently branch on this.
 const CERT = typeof ConversationStore.prototype.certifyClaudeLedgerIdentity === "function";
+// 6427ce5: a retired handover binding stops its sessions and keeps the
+// enrollment (controller.stop(…, true)); until then the stop was durable and
+// final. S4R branches on this.
+const RETAIN = /controller\.stop\(\{ enrollmentId, reason: "revoked" \}, true\)/.test(
+  readFileSync(new URL("../src/managed-claude-routing.mjs", import.meta.url), "utf8"),
+);
+// aa9b110: the trusted withdrawal waits (bounded) for an in-flight turn, stops
+// the sessions keeping the enrollment, settles from the ledger what never
+// completed or was provably never sent, and refuses — changing nothing — when a
+// reply's send ended unknown. WX1–WX3 branch on this.
+const SETTLE = /export function settleWithdrawnClaudeTurns/.test(
+  readFileSync(new URL("../src/managed-claude-routing.mjs", import.meta.url), "utf8"),
+);
 
 const claudeExecutable = await (async () => {
   for (const candidate of [
@@ -222,6 +235,28 @@ function enrollmentRows(file) {
       dispatches: rows("SELECT source_key AS sourceKey FROM managed_dispatches ORDER BY id").map(
         (r) => r.sourceKey,
       ),
+    };
+  } finally {
+    db.close();
+  }
+}
+
+// Read-only view of the ledger's reply deliveries and of what a withdrawal
+// settled as never answered (aa9b110's claude_withdrawn_turns; null on a tree
+// without the table).
+function settlementRows(file) {
+  const db = new DatabaseSync(file, { readOnly: true });
+  const rows = (sql) => db.prepare(sql).all().map((r) => ({ ...r }));
+  try {
+    return {
+      deliveries: rows("SELECT state, attempt_id AS attemptId FROM managed_deliveries ORDER BY rowid").map(
+        (r) => ({ state: r.state, attemptId: r.attemptId ?? null }),
+      ),
+      withdrawn: rows("SELECT 1 FROM sqlite_schema WHERE name='claude_withdrawn_turns'").length
+        ? rows(
+            "SELECT turn_id AS turnId, kind, source_key AS sourceKey FROM claude_withdrawn_turns ORDER BY turn_id",
+          )
+        : null,
     };
   } finally {
     db.close();
@@ -1118,7 +1153,7 @@ test(
 // Managed entry: createAtomicPlugin with the atomic Claude key and the pilot
 // configured (the composition that registers the trusted entries).
 // ---------------------------------------------------------------------------
-async function managed(t) {
+async function managed(t, { reply: replyFn = reply, receipts = "fixed" } = {}) {
   const base = await realpath(await mkdtemp(join(tmpdir(), "claude-handover-managed-")));
   const legacy = [],
     gates = [],
@@ -1127,7 +1162,13 @@ async function managed(t) {
   const site = { stale: false };
   const sends = { refused: 0 };
   const restSends = [];
-  const model = await localModel(reply);
+  // The stand-in answers every send with one fixed receipt, so the second
+  // reply of a ledger is a receipt conflict: its delivery ends `uncertain`
+  // with an attempt. Real Feishu answers each message with its own id;
+  // `receipts: "unique"` stands in for that (aa9b110 refuses a withdrawal
+  // over an uncertain delivery, so a fact about clean withdrawals needs it).
+  let receipt = 0;
+  const model = await localModel(replyFn);
   const f = await fixture(t, {
     base,
     wsFixture(n) {
@@ -1137,13 +1178,16 @@ async function managed(t) {
       // The isolated REST recorder. A refused send stands for Feishu not
       // accepting the suspension notice.
       const create = client.im.message.create;
-      client.im.message.create = (request) => {
+      client.im.message.create = async (request) => {
         if (sends.refused > 0) {
           sends.refused--;
-          return Promise.reject(new Error("Feishu stand-in refused the send"));
+          throw new Error("Feishu stand-in refused the send");
         }
         restSends.push(request);
-        return create(request);
+        const response = await create(request);
+        return receipts === "unique"
+          ? { ...response, data: { message_id: "om_out" + ++receipt } }
+          : response;
       };
     },
   });
@@ -1259,6 +1303,7 @@ async function managed(t) {
     decide: () => f.handlers.get("decide-owner-pilot-claude-handover")({ projectId: "p" }),
     withdraw: () => f.handlers.get("withdraw-owner-pilot-claude-handover")({ projectId: "p" }),
     proof: (active) => ownerPilotHandoverProof(active.store.snapshot(), "p"),
+    settlement: () => settlementRows(join(f.domain.actualRoot, "managed-claude.sqlite")),
   };
 }
 // A raw Feishu event as the isolated connection stand-in delivers it.
@@ -2131,27 +2176,36 @@ test(
   },
 );
 
-// S4R (6f68d71 and d2ecae2 alike — the withdrawal designs differ, this does
-// not): what a later decision meets after a composed route's trusted
-// withdrawal. The withdrawal retires the binding with reason "revoked", and
-// the stop is written to the ledger's enrollment lifecycle, where a revoked
-// state is final (the upsert never leaves it). A later composition — in the
-// same instance or, as here, in a new one — looks the enrollment up for the
-// same conversation and approval and its enroll refuses with
-// authorization_revoked. The claim was written first: every timely source of
-// the anchor chat is claimed durably, then dropped as { status: "ignored" } —
-// no turn, no reply, no notice, no diagnostic; the ordinary path denies the
-// claimed source and a redelivery is a duplicate. The panel shows the route
-// composed. (A close without a withdrawal keeps the enrollment — the shutdown
-// stop is retain-only — and the next instance's composition turns: the M4 and
-// E3b restart cases. Removing the ledger is the only exit short of the
+// S4R: what a later decision meets after a composed route's trusted
+// withdrawal. Until 6427ce5 (6f68d71 and d2ecae2 alike — the withdrawal designs
+// differ, this did not) the withdrawal retired the binding with reason
+// "revoked", and the stop was written to the ledger's enrollment lifecycle,
+// where a revoked state is final (the upsert never leaves it). A later
+// composition — in the same instance or, as here, in a new one — looked the
+// enrollment up for the same conversation and approval and its enroll refused
+// with authorization_revoked. The claim was written first: every timely source
+// of the anchor chat was claimed durably, then dropped as { status: "ignored" }
+// — no turn, no reply, no notice, no diagnostic; the ordinary path denied the
+// claimed source and a redelivery was a duplicate. The panel showed the route
+// composed. (A close without a withdrawal kept the enrollment — the shutdown
+// stop is retain-only — and the next instance's composition turned: the M4 and
+// E3b restart cases. Removing the ledger was the only exit short of the
 // design's own: see the identity suite.)
+// 6427ce5: the retire stops the session and keeps the enrollment — no
+// lifecycle row, no local disable — and the retired binding stays fenced by
+// its own state; the later decision's composition binds the same conversation
+// and every timely source turns once, a redelivery a duplicate. After that
+// route's own withdrawal the next source is the ordinary path's and nothing
+// new is claimed: the kept enrollment does not let a retired binding run.
 test(
-  "REVIEW-FACT S4R managed entry, a decision after a composed withdrawal (6f68d71 and d2ecae2 alike): the later decision — in a new instance — composes and claims the anchor chat's timely sources durably but never dispatches them; no turn, no reply, no notice, no diagnostic, the ordinary path denies them and a redelivery is a duplicate; the panel shows composed; the withdrawal of that silent route resolves",
+  `REVIEW-FACT S4R managed entry, a decision after a composed withdrawal (${RETAIN ? "6427ce5" : "6f68d71 and d2ecae2 alike"}): ${RETAIN ? "in a new instance the later decision composes and serves the anchor chat's timely sources — each once, a redelivery a duplicate — through the enrollment the withdrawal kept (one enrollment, never revoked, three dispatches); its own withdrawal resolves, after which the next source is the ordinary path's and nothing new is claimed" : "the later decision — in a new instance — composes and claims the anchor chat's timely sources durably but never dispatches them; no turn, no reply, no notice, no diagnostic, the ordinary path denies them and a redelivery is a duplicate; the panel shows composed; the withdrawal of that silent route resolves"}`,
   { timeout: 420000 },
   async (t) => {
     if (!requiresCli(t)) return;
-    const h = await managed(t);
+    // aa9b110 refuses a withdrawal over an uncertain delivery (WX1); this
+    // fact is about a clean one across three replies, so the stand-in answers
+    // each send with its own receipt, as Feishu does.
+    const h = await managed(t, SETTLE ? { receipts: "unique" } : {});
     const first = await h.activate(null);
     const proof = h.proof(first);
     await h.close(first);
@@ -2175,12 +2229,83 @@ test(
         rawEvent("om_s3", "Remember WORD-after. Reply OK.", { createdAt: future }),
         rawEvent("om_s3", "Remember WORD-after. Reply OK.", { createdAt: future, eventId: "evt_om_s3_again" }),
         rawEvent("om_s3b", "Remember WORD-after2. Reply OK.", { createdAt: future }),
+        rawEvent("om_s3c", "Remember WORD-after3. Reply OK.", { createdAt: future }),
       ],
     });
     assert.equal((await h.snapshot()).ownerPilotClaudeHandover, undefined);
     assert.equal((await h.decide()).routing.status, "composed");
     assert.equal(runtimeHeld(third), false);
     assert.deepEqual((await h.snapshot()).ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
+    if (RETAIN) {
+      // The enrollment the withdrawal kept is the one this composition
+      // binds: each source is served once and a redelivery is a duplicate.
+      const diagnostics = third.claudeDiagnostics().length;
+      await third.emit("the next timely source");
+      await managedChecks(h, third, { model: 2, sends: 2 });
+      await third.emit("its redelivery");
+      await managedChecks(h, third, { model: 2, sends: 2 });
+      await third.emit("the source after it");
+      await managedChecks(h, third, { model: 3, sends: 3 });
+      assert.equal(h.legacy.length, 0, "served by the route, never the ordinary path");
+      assert.equal(third.claudeDiagnostics().length, diagnostics, "no diagnostic");
+      assert.deepEqual(h.ledger().claims, ["om_s2", "om_s3", "om_s3b"]);
+      assert.deepEqual(h.ledger().turns, ["completed", "completed", "completed"]);
+      // Three replies delivered: nothing unconfirmed (the panel says so only
+      // when something is), so this route's withdrawal is not WX1's.
+      assert.deepEqual((await h.snapshot()).ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
+      if (SETTLE) {
+        assert.deepEqual(
+          h.settlement().deliveries.map((d) => d.state),
+          ["sent", "sent", "sent"],
+          "three replies delivered, none unconfirmed",
+        );
+        assert.deepEqual(h.settlement().withdrawn, []);
+      }
+      // One enrollment, never revoked, three dispatches (ids do not sort by
+      // arrival).
+      const rows = () => {
+        const r = enrollmentRows(join(h.f.domain.actualRoot, "managed-claude.sqlite"));
+        r.dispatches.sort();
+        return r;
+      };
+      assert.deepEqual(rows(), {
+        enrollments: 1,
+        lifecycle: [],
+        dispatches: ["om_s2", "om_s3", "om_s3b"],
+      });
+      // Its own withdrawal resolves and the next source is no longer the
+      // route's: the ordinary path records it (the pilot's terminal lane takes
+      // it from there) and nothing new is claimed — the kept enrollment does
+      // not let a retired binding run.
+      const logged = third.claudeDiagnostics().length;
+      await h.capture(() => h.withdraw());
+      assert.equal(third.claudeDiagnostics().length, logged, "a clean withdrawal logs nothing");
+      assert.equal((await h.snapshot()).ownerPilotStartAvailable, true);
+      assert.equal((await h.snapshot()).ownerPilotClaudeHandover, undefined);
+      await third.emit("after the second withdrawal");
+      await managedChecks(h, third, { model: 3, sends: 3 });
+      const ordinary = third.store.snapshot();
+      assert.ok(ordinary.events.some((e) => e.id === "p:message:om_s3c"), "the ordinary path's record");
+      assert.ok(
+        ordinary.messages.some(
+          (m) => m.projectId === "p" && m.direction === "inbound" && /WORD-after3/.test(m.text),
+        ),
+      );
+      assert.deepEqual(h.ledger().claims, ["om_s2", "om_s3", "om_s3b"]);
+      assert.deepEqual(rows(), {
+        enrollments: 1,
+        lifecycle: [],
+        dispatches: ["om_s2", "om_s3", "om_s3b"],
+      });
+      await h.close(third);
+      assert.deepEqual(h.ledger().launches, ["stopped", "stopped"]);
+      // No fourth cycle here (before aa9b110): the stand-in's fixed receipt
+      // makes the second and third replies `receipt_conflict` (deliveries
+      // `uncertain`), and two uncertain deliveries hold both capacity slots — a
+      // fourth reply fails `capacity_exhausted` before the send, which rejects
+      // the ingress callback instead of settling it (registered in the report).
+      return;
+    }
     const diagnostics = third.claudeDiagnostics().length;
     // The next timely source, its redelivery and the one after it: claimed,
     // never dispatched — nothing sent, nothing logged, nothing ordinary.
@@ -2413,21 +2538,27 @@ for (const [shape, plant, untouched] of [
       // stay those of the resumed decision's failed composition — on d2ecae2
       // followed by the replacement route's absent-residue line (its handler
       // rebuilds the suspended route; the Claude lineage's keeps the one it
-      // had, so nothing is logged for the refusal at all).
+      // had, so nothing is logged for the refusal at all). aa9b110: the
+      // withdrawal handler logs every refusal with one line of its own.
       const refusedWithdrawal = second.claudeDiagnostics().length;
       await assert.rejects(h.capture(() => h.withdraw()), { code: "claude_handover_drain_unconfirmed" });
+      const logged = second.claudeDiagnostics().slice(refusedWithdrawal);
       assert.equal(
-        second.claudeDiagnostics().length - refusedWithdrawal,
-        CERT ? 1 : 0,
-        "the refusal itself is logged by neither handler",
+        logged.length,
+        SETTLE || CERT ? 1 : 0,
+        "the refusal itself is logged by neither handler before aa9b110, once by the withdrawal handler since",
       );
+      if (SETTLE)
+        assert.deepEqual(logged, [
+          "[Cingcing] Claude 私聊撤回被拒（claude_handover_drain_unconfirmed）：项目 p 的路由与交接记录未变，被持有的私聊来源按原路径处理。",
+        ]);
       assert.equal(runtimeHeld(second), false);
       assert.equal(
         second.store.snapshot().ownerPilotClaudeHandover.handovers.length,
         1,
         "the record stays",
       );
-      const tail = second.claudeDiagnostics().slice(CERT ? -2 : -1);
+      const tail = second.claudeDiagnostics().slice(0, refusedWithdrawal).slice(CERT ? -2 : -1);
       assert.match(
         tail[0],
         new RegExp(`交接决定后未装配（${code}），目标保持围栏直至同一决定恢复装配`),
@@ -2500,3 +2631,415 @@ for (const [shape, plant, untouched] of [
       await h.close(third);
     },
   );
+
+// aa9b110 (plan item ②): the trusted withdrawal stops the sessions keeping the
+// enrollment, settles from the ledger what never completed or was provably
+// never sent, and refuses — changing nothing — when a reply's send ended
+// unknown or a turn cannot be proved stopped. The stand-in's fixed receipt
+// makes the second reply of one ledger a receipt conflict: its delivery is
+// `uncertain` with an attempt, the shape a send that ended unknown leaves.
+test(
+  "REVIEW-FACT WX1 (aa9b110) managed entry, a refused withdrawal: with a reply whose send ended unknown (the second reply's fixed receipt is a conflict → delivery uncertain with an attempt) the trusted withdrawal refuses with claude_handover_send_unconfirmed before anything changes — one diagnostic line, the record in effect, the route composed and serving on (a new source turns and is answered through a new session of the kept enrollment), nothing resent, no settlement row, the boundary released; the second withdrawal refuses the same way",
+  { timeout: 420000, skip: SETTLE ? false : "aa9b110: withdrawal settlement" },
+  async (t) => {
+    if (!requiresCli(t)) return;
+    const h = await managed(t);
+    const first = await h.activate(null);
+    const proof = h.proof(first);
+    await h.close(first);
+    const future = Date.now() + 3_600_000;
+    const second = await h.activate(h.proposal(proof), {
+      p: [
+        rawEvent("om_wx1", "Remember WORD-wx1. Reply OK.", { createdAt: future }),
+        rawEvent("om_wx1b", "Remember WORD-wx1b. Reply OK.", { createdAt: future }),
+        rawEvent("om_wx1c", "Remember WORD-wx1c. Reply OK.", { createdAt: future }),
+        rawEvent("om_wx1b", "Remember WORD-wx1b. Reply OK.", { createdAt: future, eventId: "evt_wx1b_again" }),
+      ],
+    });
+    assert.equal((await h.decide()).routing.status, "composed");
+    await second.emit("the first source");
+    await managedChecks(h, second, { model: 1, sends: 1 });
+    await second.emit("the second source");
+    await managedChecks(h, second, { model: 2, sends: 2 });
+    assert.deepEqual(h.ledger().claims, ["om_wx1", "om_wx1b"]);
+    assert.deepEqual(h.ledger().turns, ["completed", "completed"]);
+    assert.deepEqual(
+      h.settlement().deliveries.map((d) => d.state),
+      ["sent", "uncertain"],
+    );
+    assert.equal(typeof h.settlement().deliveries[1].attemptId, "string", "the send was attempted");
+    assert.equal(runtimeHeld(second), false);
+    const before = { sends: h.f.counts.sends, rest: h.sendRequests().length, model: h.model.requests.length };
+    const refused = await h.capture(() => outcome(h.withdraw()));
+    assert.equal(refused, "claude_handover_send_unconfirmed");
+    assert.deepEqual(
+      second.claudeDiagnostics().filter((d) => /私聊撤回/.test(d)),
+      [
+        "[Cingcing] Claude 私聊撤回被拒（claude_handover_send_unconfirmed）：项目 p 的路由与交接记录未变，被持有的私聊来源按原路径处理。",
+      ],
+    );
+    const snapshot = await h.snapshot();
+    assert.equal(snapshot.ownerPilotStartAvailable, false, "the record is in effect");
+    assert.equal(snapshot.ownerPilotClaudeHandover.projectId, "p");
+    assert.equal(second.store.snapshot().ownerPilotClaudeHandover.handovers.length, 1);
+    assert.deepEqual(snapshot.ownerPilotClaudeRouting, {
+      projectId: "p",
+      status: "composed",
+      unconfirmed: 1,
+    });
+    assert.equal(runtimeHeld(second), false, "the boundary is released");
+    await sleep(500);
+    assert.equal(h.f.counts.sends, before.sends, "nothing resent");
+    assert.equal(h.sendRequests().length, before.rest);
+    assert.equal(h.model.requests.length, before.model);
+    assert.deepEqual(h.settlement().withdrawn, [], "a refusal settles nothing");
+    assert.deepEqual(h.ledger().claims, ["om_wx1", "om_wx1b"]);
+    // The binding serves on: the refused withdrawal's stop ended the first
+    // session, and the next source opens a new one through the kept enrollment.
+    await second.emit("the third source");
+    await managedChecks(h, second, { model: 3, sends: 3 });
+    assert.equal(h.legacy.length, 0, "served by the route");
+    assert.deepEqual(h.ledger().claims, ["om_wx1", "om_wx1b", "om_wx1c"]);
+    assert.deepEqual(h.ledger().turns, ["completed", "completed", "completed"]);
+    t.diagnostic("launches after the refused withdrawal and a new turn: " + JSON.stringify(h.ledger().launches));
+    // One launch stopped by the refusal's own stop, one active for the new
+    // turn (launch ids are random, so the order is not a fact).
+    assert.deepEqual([...h.ledger().launches].sort(), ["active", "stopped"]);
+    // A redelivery of the uncertain reply's source: no second turn, no resend.
+    await second.emit("the redelivery");
+    await managedChecks(h, second, { model: 3, sends: 3 });
+    assert.deepEqual(
+      h.settlement().deliveries.map((d) => d.state),
+      ["sent", "uncertain", "uncertain"],
+    );
+    // The second withdrawal refuses the same way; the route and the record
+    // are as they were, and the enrollment was never revoked.
+    assert.equal(await h.capture(() => outcome(h.withdraw())), "claude_handover_send_unconfirmed");
+    assert.equal(second.claudeDiagnostics().filter((d) => /私聊撤回被拒/.test(d)).length, 2);
+    assert.equal(runtimeHeld(second), false);
+    const again = await h.snapshot();
+    assert.equal(again.ownerPilotStartAvailable, false);
+    assert.equal(again.ownerPilotClaudeHandover.projectId, "p");
+    t.diagnostic("the panel after the second refusal: " + JSON.stringify(again.ownerPilotClaudeRouting));
+    assert.equal(again.ownerPilotClaudeRouting.status, "composed");
+    assert.equal(again.ownerPilotClaudeRouting.unconfirmed, 2);
+    assert.equal("abandoned" in again.ownerPilotClaudeRouting, false);
+    assert.equal(second.store.snapshot().ownerPilotClaudeHandover.handovers.length, 1);
+    assert.deepEqual(h.settlement().withdrawn, []);
+    // One enrollment, never revoked; the refused withdrawals' stops ended
+    // sessions, not the enrollment (dispatch ids do not sort by arrival).
+    const rows = () => {
+      const r = enrollmentRows(join(h.f.domain.actualRoot, "managed-claude.sqlite"));
+      r.dispatches.sort();
+      return r;
+    };
+    assert.deepEqual(rows(), { enrollments: 1, lifecycle: [], dispatches: ["om_wx1", "om_wx1b", "om_wx1c"] });
+    await h.close(second);
+  },
+);
+
+test(
+  "REVIEW-FACT WX2 (aa9b110) managed entry, a turn in flight at the withdrawal that completes within the bound: the withdrawal takes the boundary and waits for the turn instead of settling — the owner's reply is delivered — then resolves with nothing settled as never answered (no settlement row, no count, no diagnostic): the record is gone, the pilot start is available, the next source is the ordinary path's",
+  { timeout: 420000, skip: SETTLE ? false : "aa9b110: withdrawal settlement" },
+  async (t) => {
+    if (!requiresCli(t)) return;
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const h = await managed(t, {
+      reply: async (body) => {
+        await gate;
+        return reply(body);
+      },
+    });
+    const first = await h.activate(null);
+    const proof = h.proof(first);
+    await h.close(first);
+    const future = Date.now() + 3_600_000;
+    const second = await h.activate(h.proposal(proof), {
+      p: [
+        rawEvent("om_wx2", "Remember WORD-wx2. Reply OK.", { createdAt: future }),
+        rawEvent("om_wx2b", "ordinary after the withdrawal", { createdAt: future }),
+      ],
+    });
+    assert.equal((await h.decide()).routing.status, "composed");
+    try {
+      const turn = second.emit("the held source");
+      await eventually(() => h.model.requests.length === 1, "the model call");
+      let settled = false;
+      // The capture window: the handler's own diagnostic, if any, is logged
+      // inside the withdrawal call.
+      const withdrawing = h.capture(() => h.withdraw()).then(
+        (value) => ((settled = true), value),
+        (error) => ((settled = true), error),
+      );
+      await sleep(1500);
+      assert.equal(settled, false, "the withdrawal waits for the in-flight turn");
+      assert.equal(runtimeHeld(second), true, "the boundary is held meanwhile");
+      assert.equal((await h.snapshot()).ownerPilotClaudeHandover.projectId, "p", "the record is in effect meanwhile");
+      assert.equal(h.f.counts.sends, 0, "no reply yet");
+      const startedAt = Date.now();
+      release();
+      const withdrawn = await withdrawing;
+      t.diagnostic(
+        "the withdrawal answered " +
+          JSON.stringify(withdrawn instanceof Error ? { error: withdrawn.code ?? withdrawn.message } : withdrawn) +
+          " " +
+          (Date.now() - startedAt) +
+          " ms after the model was released",
+      );
+      assert.ok(!(withdrawn instanceof Error), String(withdrawn));
+      assert.ok(Number.isSafeInteger(withdrawn.withdrawnAt), "the record's answer");
+      await turn;
+      const after = await h.snapshot();
+      assert.equal(after.ownerPilotStartAvailable, true);
+      assert.equal(after.ownerPilotClaudeHandover, undefined);
+      assert.deepEqual(after.ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
+      assert.equal(runtimeHeld(second), false);
+      await managedChecks(h, second, { model: 1, sends: 1 });
+      assert.equal(h.sendRequests().length, 1, "the reply only: no notice");
+      assert.equal(JSON.parse(h.sendRequests()[0].data.content).text, "stored WORD-wx2");
+      assert.deepEqual(h.ledger().claims, ["om_wx2"]);
+      assert.deepEqual(h.ledger().turns, ["completed"]);
+      assert.deepEqual(h.ledger().launches, ["stopped"]);
+      assert.deepEqual(
+        h.settlement().deliveries.map((d) => d.state),
+        ["sent"],
+      );
+      assert.deepEqual(h.settlement().withdrawn, []);
+      assert.equal(second.claudeDiagnostics().filter((d) => /私聊撤回/.test(d)).length, 0);
+      // The next source is the ordinary path's (the pilot's terminal lane takes
+      // it from there), and nothing new is claimed.
+      await second.emit("after the withdrawal");
+      await managedChecks(h, second, { model: 1, sends: 1 });
+      const ordinary = second.store.snapshot();
+      assert.ok(ordinary.events.some((e) => e.id === "p:message:om_wx2b"), "the ordinary path's record");
+      assert.ok(
+        ordinary.messages.some(
+          (m) => m.projectId === "p" && m.direction === "inbound" && /ordinary after the withdrawal/.test(m.text),
+        ),
+      );
+      assert.deepEqual(h.ledger().claims, ["om_wx2"]);
+      await h.close(second);
+    } finally {
+      release();
+    }
+  },
+);
+
+test(
+  "REVIEW-FACT WX3 (aa9b110) managed entry, a turn in flight that never finishes: the withdrawal waits for its bound (30 s), then stops the session, settles the turn as never answered in the ledger (settlement row interrupted; the turn row itself is left uncertain) and resolves — the record is gone, the pilot start is available — with one diagnostic line naming the count and the panel showing it; the stopped source's ingress is answered received, no reply and no notice reach the owner, the source stays claimed and its redelivery never turns, the next source is the ordinary path's, the enrollment kept",
+  { timeout: 420000, skip: SETTLE ? false : "aa9b110: withdrawal settlement" },
+  async (t) => {
+    if (!requiresCli(t)) return;
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const h = await managed(t, {
+      reply: async (body) => {
+        await gate;
+        return reply(body);
+      },
+    });
+    const first = await h.activate(null);
+    const proof = h.proof(first);
+    await h.close(first);
+    const future = Date.now() + 3_600_000;
+    const second = await h.activate(h.proposal(proof), {
+      p: [
+        rawEvent("om_wx3", "Remember WORD-wx3. Reply OK.", { createdAt: future }),
+        rawEvent("om_wx3", "Remember WORD-wx3. Reply OK.", { createdAt: future, eventId: "evt_wx3_again" }),
+        rawEvent("om_wx3b", "ordinary after the withdrawal", { createdAt: future }),
+      ],
+    });
+    assert.equal((await h.decide()).routing.status, "composed");
+    try {
+      const turn = second.emit("the held source").then(
+        () => "acked",
+        (error) => "not acknowledged: " + error.message,
+      );
+      await eventually(() => h.model.requests.length === 1, "the model call");
+      const startedAt = Date.now();
+      let withdrawn;
+      // Captured: the handler's diagnostic is logged inside the call.
+      try {
+        withdrawn = await h.capture(() => h.withdraw());
+      } finally {
+        release();
+      }
+      const elapsed = Date.now() - startedAt;
+      t.diagnostic("the withdrawal of a turn that never finished resolved in " + elapsed + " ms");
+      assert.ok(elapsed >= 29_000, "the withdrawal waited for its bound: " + elapsed);
+      assert.ok(elapsed < 90_000, "and not for the turn's own timeout: " + elapsed);
+      t.diagnostic("the stopped source's ingress: " + (await turn));
+      assert.equal(await turn, "acked");
+      const after = await h.snapshot();
+      assert.equal(after.ownerPilotStartAvailable, true);
+      assert.equal(after.ownerPilotClaudeHandover, undefined);
+      t.diagnostic("the panel after the withdrawal: " + JSON.stringify(after.ownerPilotClaudeRouting));
+      assert.deepEqual(after.ownerPilotClaudeRouting, { projectId: "p", status: "composed", abandoned: 1 });
+      assert.equal(runtimeHeld(second), false);
+      assert.deepEqual(
+        second.claudeDiagnostics().filter((d) => /私聊撤回/.test(d)),
+        [
+          "[Cingcing] Claude 私聊撤回：项目 p 有 1 个轮次结清为未回答（已中断或未尝试发送），来源见账本 claude_withdrawn_turns；其余回复均已送达。",
+        ],
+      );
+      await managedChecks(h, second, { model: 1, sends: 0 });
+      assert.equal(h.sendRequests().length, 0, "no reply, no notice");
+      assert.equal(h.legacy.length, 0);
+      // The ledger: the stopped turn, its settlement row under its source, the
+      // stopped launch, the kept enrollment.
+      const settlement = h.settlement();
+      t.diagnostic(
+        "turns " + JSON.stringify(h.ledger().turns) + " deliveries " + JSON.stringify(settlement.deliveries) +
+          " withdrawn " + JSON.stringify(settlement.withdrawn),
+      );
+      assert.deepEqual(h.ledger().claims, ["om_wx3"]);
+      // The stop leaves the turn row `uncertain` (physical_stop_unreconciled);
+      // the settlement row's kind is `interrupted` (H5b).
+      assert.deepEqual(h.ledger().turns, ["uncertain"]);
+      assert.deepEqual(h.ledger().launches, ["stopped"]);
+      assert.deepEqual(settlement.deliveries, []);
+      assert.equal(settlement.withdrawn.length, 1);
+      assert.equal(settlement.withdrawn[0].kind, "interrupted");
+      assert.equal(settlement.withdrawn[0].sourceKey, "om_wx3");
+      // The redelivery of the settled source never turns and is never resent.
+      await second.emit("the redelivery");
+      await managedChecks(h, second, { model: 1, sends: 0 });
+      assert.deepEqual(h.ledger().claims, ["om_wx3"]);
+      assert.equal(h.settlement().withdrawn.length, 1);
+      assert.equal(h.sendRequests().length, 0);
+      // The next source is the ordinary path's.
+      await second.emit("after the withdrawal");
+      await managedChecks(h, second, { model: 1, sends: 0 });
+      const ordinary = second.store.snapshot();
+      assert.ok(ordinary.events.some((e) => e.id === "p:message:om_wx3b"), "the ordinary path's record");
+      assert.deepEqual(h.ledger().claims, ["om_wx3"]);
+      // The enrollment is kept: never revoked, the launch stopped (dispatch ids
+      // do not sort by arrival).
+      const rows = () => {
+        const r = enrollmentRows(join(h.f.domain.actualRoot, "managed-claude.sqlite"));
+        r.dispatches.sort();
+        return r;
+      };
+      assert.deepEqual(rows(), { enrollments: 1, lifecycle: [], dispatches: ["om_wx3"] });
+      await h.close(second);
+    } finally {
+      release();
+    }
+  },
+);
+
+// The order of aa9b110's withdrawal — stop first, settle (and possibly refuse)
+// after — has a consequence for a refused withdrawal: it cuts a turn that did
+// not finish within the bound, and a refusal settles nothing. Pinned as the
+// fact it is (an observation for the report, not a desired behaviour).
+test(
+  "REVIEW-FACT WX4 (aa9b110) managed entry, a refused withdrawal with a turn that never finishes: with an earlier unknown send (WX1's shape) and a turn in flight, the withdrawal waits its bound, stops the session — cutting the turn — and then refuses on the unknown send: one refusal line, the record in effect, the binding serving on, nothing resent; the cut turn is left uncertain with no settlement row and is not counted — a later refused withdrawal leaves it so",
+  { timeout: 420000, skip: SETTLE ? false : "aa9b110: withdrawal settlement" },
+  async (t) => {
+    if (!requiresCli(t)) return;
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    // Only the third model call waits (the first two sources answer normally).
+    let calls = 0;
+    const h = await managed(t, {
+      reply: async (body) => {
+        if (++calls >= 3) await gate;
+        return reply(body);
+      },
+    });
+    const first = await h.activate(null);
+    const proof = h.proof(first);
+    await h.close(first);
+    const future = Date.now() + 3_600_000;
+    const second = await h.activate(h.proposal(proof), {
+      p: [
+        rawEvent("om_wx4", "Remember WORD-wx4. Reply OK.", { createdAt: future }),
+        rawEvent("om_wx4b", "Remember WORD-wx4b. Reply OK.", { createdAt: future }),
+        rawEvent("om_wx4c", "Remember WORD-wx4c. Reply OK.", { createdAt: future }),
+        rawEvent("om_wx4c", "Remember WORD-wx4c. Reply OK.", { createdAt: future, eventId: "evt_wx4c_again" }),
+        rawEvent("om_wx4d", "Remember WORD-wx4d. Reply OK.", { createdAt: future }),
+      ],
+    });
+    assert.equal((await h.decide()).routing.status, "composed");
+    try {
+      await second.emit("the first source");
+      await managedChecks(h, second, { model: 1, sends: 1 });
+      await second.emit("the second source");
+      await managedChecks(h, second, { model: 2, sends: 2 });
+      assert.deepEqual(
+        h.settlement().deliveries.map((d) => d.state),
+        ["sent", "uncertain"],
+      );
+      // The third turn never finishes on its own.
+      const turn = second.emit("the held source").then(
+        () => "acked",
+        (error) => "not acknowledged: " + error.message,
+      );
+      await eventually(() => h.model.requests.length === 3, "the model call");
+      const before = { sends: h.f.counts.sends, rest: h.sendRequests().length };
+      const startedAt = Date.now();
+      const refused = await h.capture(() => outcome(h.withdraw()));
+      const elapsed = Date.now() - startedAt;
+      t.diagnostic("the refused withdrawal of a route with a turn that never finished answered " + refused + " in " + elapsed + " ms");
+      assert.equal(refused, "claude_handover_send_unconfirmed");
+      assert.ok(elapsed >= 29_000, "it waited its bound before stopping the turn: " + elapsed);
+      t.diagnostic("the cut source's ingress: " + (await turn));
+      assert.equal(await turn, "acked");
+      assert.deepEqual(
+        second.claudeDiagnostics().filter((d) => /私聊撤回/.test(d)),
+        [
+          "[Cingcing] Claude 私聊撤回被拒（claude_handover_send_unconfirmed）：项目 p 的路由与交接记录未变，被持有的私聊来源按原路径处理。",
+        ],
+        "the refusal is logged; nothing is reported as settled",
+      );
+      const panel = await h.snapshot();
+      t.diagnostic("the panel after the refused withdrawal: " + JSON.stringify(panel.ownerPilotClaudeRouting));
+      assert.deepEqual(panel.ownerPilotClaudeRouting, { projectId: "p", status: "composed", unconfirmed: 1 });
+      assert.equal(panel.ownerPilotStartAvailable, false);
+      assert.equal(runtimeHeld(second), false);
+      assert.equal(h.f.counts.sends, before.sends, "no reply, no notice for the cut turn");
+      assert.equal(h.sendRequests().length, before.rest);
+      // The ledger: the cut turn is uncertain and unsettled; its launch stopped.
+      t.diagnostic(
+        "turns " + JSON.stringify(h.ledger().turns) + " launches " + JSON.stringify(h.ledger().launches) +
+          " withdrawn " + JSON.stringify(h.settlement().withdrawn),
+      );
+      assert.deepEqual(h.ledger().turns, ["completed", "completed", "uncertain"]);
+      assert.deepEqual(h.settlement().withdrawn, []);
+      assert.ok(h.ledger().launches.every((state) => state === "stopped"), "every session stopped");
+      // Its redelivery is a duplicate: never a second turn.
+      await second.emit("the redelivery");
+      await managedChecks(h, second, { model: 3, sends: 2 });
+      // The binding serves on: once the model answers, the next source turns.
+      release();
+      await second.emit("after the refusal");
+      await managedChecks(h, second, { model: 4, sends: 3 });
+      assert.deepEqual(h.ledger().claims, ["om_wx4", "om_wx4b", "om_wx4c", "om_wx4d"]);
+      assert.deepEqual(h.ledger().turns, ["completed", "completed", "uncertain", "completed"]);
+      // A second refused withdrawal still settles nothing.
+      assert.equal(await h.capture(() => outcome(h.withdraw())), "claude_handover_send_unconfirmed");
+      assert.deepEqual(h.settlement().withdrawn, []);
+      assert.deepEqual(h.ledger().turns, ["completed", "completed", "uncertain", "completed"]);
+      const rows = () => {
+        const r = enrollmentRows(join(h.f.domain.actualRoot, "managed-claude.sqlite"));
+        r.dispatches.sort();
+        return r;
+      };
+      assert.deepEqual(rows(), {
+        enrollments: 1,
+        lifecycle: [],
+        dispatches: ["om_wx4", "om_wx4b", "om_wx4c", "om_wx4d"],
+      });
+      await h.close(second);
+    } finally {
+      release();
+    }
+  },
+);

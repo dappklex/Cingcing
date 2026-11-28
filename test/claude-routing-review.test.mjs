@@ -46,7 +46,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -89,6 +89,13 @@ const needsClaude = claudeExecutable ? false : "Claude Code 2.1.81 is not instal
 // wraps the ordinary entry's composition in a try/catch; the Claude lineage
 // (… 86f615a, 6f68d71) has neither.
 const CERT = typeof ConversationStore.prototype.certifyClaudeLedgerIdentity === "function";
+// 6427ce5: the stop a retired binding runs keeps the enrollment (no lifecycle
+// row, no local disable). Until then — 855a67a … 6f68d71, d2ecae2 alike — a
+// pause (or a handover's withdrawal) revoked it and every later source of the
+// project was claimed and ignored. S1, S1b, S4 and S6 branch on this.
+const RETAIN = /controller\.stop\(\{ enrollmentId, reason: "revoked" \}, true\)/.test(
+  readFileSync(new URL("../src/managed-claude-routing.mjs", import.meta.url), "utf8"),
+);
 const contract =
   "You answer the project owner's current Feishu message using only this conversation.";
 // An Anthropic Messages SSE text peer whose reply the test may hold: the HTTP
@@ -492,7 +499,7 @@ const blocked = (result) =>
   });
 
 test(
-  "REVIEW-FACT S1: pausing while the session open is pending blocks the owner's text with session_conflict and orphans the launch without process evidence; the workspace stays reserved until the next shutdown settles it",
+  `REVIEW-FACT S1: pausing while the session open is pending blocks the owner's text with session_conflict and orphans the launch without process evidence; the workspace stays reserved until the next shutdown settles it${RETAIN ? " (6427ce5) — the enrollment stays, and once that shutdown released the workspace the owner's new sources are served, again after another reload" : " (855a67a … 6f68d71); the enrollment revoked by the pause stays revoked and every later source is claimed and ignored"}`,
   { timeout: 180000, skip: needsClaude },
   async (t) => {
     const h = await harness(t, { openDelaySeconds: 6 });
@@ -528,21 +535,51 @@ test(
     assert.deepEqual(paused.processes, []);
     assert.deepEqual(paused.turns, []);
     assert.deepEqual(paused.sessions, []);
-    assert.deepEqual(paused.lifecycle.map((r) => [r.state, r.reason]), [["revoked", "revoked"]]);
+    assert.deepEqual(
+      paused.lifecycle.map((r) => [r.state, r.reason]),
+      RETAIN ? [] : [["revoked", "revoked"]],
+    );
     assert.equal(paused.reservations.length, 1);
     assert.equal(paused.reservations[0].workspace, await realpath(join(h.dir, "private")));
     // The worker reports healthy the whole time: nothing surfaces the stall.
     assert.equal(h.instance.store.snapshot().worker.status, "ready");
     // Re-enable and reload. The orphaned launch is only settled by that
     // shutdown, once the late open has settled: the workspace is released
-    // then, but the enrollment revoked by the pause stays revoked.
+    // then.
     await h.setProjectStatus("p", "active");
     await h.reopen();
     assert.equal((await h.receive(id(1), "Remember WORD-s1. Reply OK.", { eventId: "evt_after" })).status, "duplicate");
+    const later = await h.receive(id(2), "new source after the pending-open pause");
+    if (RETAIN) {
+      // 6427ce5: the enrollment the pause kept is the one the reload binds;
+      // with the workspace released the new source turns and is answered.
+      assert.equal(later.delivery, "sent", JSON.stringify(later));
+      const after = await h.ledger();
+      console.log("S1 ledger after re-enable and reload:", JSON.stringify(after));
+      assert.equal(h.privateInputs.length, 0);
+      assert.equal(h.outbound.length, 1);
+      // The orphaned launch is settled as stopped (still without process
+      // evidence), the reload's own launch is active and holds the workspace
+      // it released.
+      assert.deepEqual(after.launches, [
+        { state: "stopped", code: "close_unconfirmed" },
+        { state: "active", code: null },
+      ]);
+      assert.equal(after.reservations.length, 1);
+      assert.equal(after.reservations[0].launch, after.dispatches[1].launch);
+      assert.deepEqual(after.dispatches.map((r) => r.code), ["session_conflict", null]);
+      assert.deepEqual(after.claims.map((r) => r.messageId), [id(1), id(2)]);
+      assert.deepEqual(after.lifecycle, []);
+      assert.equal(h.instance.store.snapshot().worker.status, "ready");
+      await h.reopen();
+      assert.equal((await h.receive(id(3), "served after another reload")).delivery, "sent");
+      assert.equal(h.privateInputs.length, 0);
+      assert.equal(h.outbound.length, 2);
+      return;
+    }
     // The new source is claimed, then the revoked enrollment (one per project
     // conversation, deterministic approval) refuses it. The owner's text is
     // ignored: no reply, no ordinary path, no feedback (see S4).
-    const later = await h.receive(id(2), "new source after the pending-open pause");
     assert.deepEqual(later, { status: "ignored" });
     const after = await h.ledger();
     console.log("S1 ledger after re-enable and reload:", JSON.stringify(after));
@@ -562,7 +599,7 @@ test(
 );
 
 test(
-  "REVIEW-FACT S1b: a reload while the open is still pending reports an unconfirmed shutdown and keeps the orphaned reservation across activations",
+  `REVIEW-FACT S1b: a reload while the open is still pending reports an unconfirmed shutdown and keeps the orphaned reservation across activations${RETAIN ? "; the owner's next source is admitted by the kept enrollment and blocked with workspace_busy — no reply, no ordinary path, no feedback" : "; the owner's next source is ignored by the revoked enrollment, as in S4"}`,
   { timeout: 180000, skip: needsClaude },
   async (t) => {
     const h = await harness(t, { openDelaySeconds: 6 });
@@ -582,17 +619,24 @@ test(
     assert.deepEqual(ledger.launches, [{ state: "orphaned", code: "close_unconfirmed" }], JSON.stringify(ledger));
     assert.deepEqual(ledger.processes, [], JSON.stringify(ledger));
     assert.equal(ledger.reservations.length, 1, JSON.stringify(ledger));
-    // The redelivered source stays a duplicate; the new one is claimed and
-    // ignored by the revoked enrollment, as in S4.
+    // The redelivered source stays a duplicate.
     assert.equal((await h.receive(id(1), "Remember WORD-s1b. Reply OK.", { eventId: "evt_again" })).status, "duplicate");
-    assert.deepEqual(await h.receive(id(2), "new source after the reload"), { status: "ignored" });
+    const later = await h.receive(id(2), "new source after the reload");
+    if (RETAIN) {
+      // 6427ce5: admitted by the kept enrollment, then blocked by the
+      // orphaned reservation (the S2 shape).
+      blocked(later);
+      assert.equal(later.code, "workspace_busy", JSON.stringify(later));
+    } else {
+      assert.deepEqual(later, { status: "ignored" });
+    }
     assert.equal(h.privateInputs.length, 0);
     assert.equal(h.outbound.length, 0);
   },
 );
 
 test(
-  "REVIEW-FACT S4: after an ordinary pause, re-enabling and reloading routes the owner's new sources to the revoked enrollment: claimed and ignored on every activation",
+  `REVIEW-FACT S4: after an ordinary pause, re-enabling and reloading ${RETAIN ? "(6427ce5) serves the owner's new sources through the enrollment the pause kept — never revoked, no lifecycle row — and again after another reload" : "routes the owner's new sources to the revoked enrollment: claimed and ignored on every activation"}`,
   { timeout: 180000, skip: needsClaude },
   async (t) => {
     const h = await harness(t);
@@ -612,26 +656,36 @@ test(
     await h.reopen();
     assert.equal(h.instance.store.snapshot().projects.find((p) => p.id === "p").status, "active");
     const later = await h.receive(id(2), "Remember WORD-s4b. Reply OK.");
-    assert.deepEqual(later, { status: "ignored" });
-    assert.equal(h.outbound.length, 1);
-    assert.equal(h.privateInputs.length, 0);
     const ledger = await h.ledger();
     console.log("S4 ledger after re-enable and reload:", JSON.stringify(ledger));
     assert.deepEqual(ledger.claims.map((r) => r.messageId), [id(1), id(2)]);
-    assert.deepEqual(ledger.lifecycle.map((r) => [r.state, r.reason]), [["revoked", "revoked"]]);
-    assert.equal(ledger.reservations.length, 0);
+    assert.deepEqual(
+      ledger.lifecycle.map((r) => [r.state, r.reason]),
+      RETAIN ? [] : [["revoked", "revoked"]],
+    );
+    // 6427ce5: the launch that served the new source holds the workspace;
+    // before, nothing ran and the workspace stayed free.
+    assert.equal(ledger.reservations.length, RETAIN ? 1 : 0);
     assert.equal(h.instance.store.snapshot().worker.status, "ready");
     await h.reopen();
-    assert.deepEqual(await h.receive(id(3), "still ignored after another reload"), { status: "ignored" });
+    const again = await h.receive(id(3), "Remember WORD-s4c. Reply OK.");
     assert.deepEqual((await h.ledger()).claims.map((r) => r.messageId), [id(1), id(2), id(3)]);
     assert.equal(h.privateInputs.length, 0);
+    if (RETAIN) {
+      assert.equal(later.delivery, "sent", JSON.stringify(later));
+      assert.equal(again.delivery, "sent", JSON.stringify(again));
+      assert.equal(h.outbound.length, 3);
+      return;
+    }
+    assert.deepEqual(later, { status: "ignored" });
+    assert.deepEqual(again, { status: "ignored" });
     assert.equal(h.outbound.length, 1);
   },
 );
 
 test(
   "REVIEW S4 desired: after re-enabling, the owner's new sources are served by the route or handed to the ordinary path",
-  { timeout: 180000, skip: needsClaude, todo: "855a67a: retire() revokes the only enrollment of the project conversation; #enroll refuses it forever (authorization_revoked) while the durable claim keeps the source off the ordinary path" },
+  { timeout: 180000, skip: needsClaude, todo: RETAIN ? undefined : "855a67a: retire() revokes the only enrollment of the project conversation; #enroll refuses it forever (authorization_revoked) while the durable claim keeps the source off the ordinary path" },
   async (t) => {
     const h = await harness(t);
     const id = messageIds();
@@ -1089,7 +1143,7 @@ test(
 );
 
 test(
-  "REVIEW-FACT S6: pausing with a turn in flight records the turn uncertain and the queued source blocked, stops the launch with a confirmed exit receipt and releases the workspace; new sources are not claimed, and after re-enabling without a reload the ordinary path serves them",
+  `REVIEW-FACT S6: pausing with a turn in flight records the turn uncertain and the queued source blocked, stops the launch with a confirmed exit receipt and releases the workspace${RETAIN ? " (6427ce5: the enrollment stays, no lifecycle row)" : " and revokes the enrollment"}; new sources are not claimed, and after re-enabling without a reload the ordinary path serves them`,
   { timeout: 180000, skip: needsClaude },
   async (t) => {
     let release;
@@ -1137,7 +1191,7 @@ test(
     assert.deepEqual(ledger.turns.map((r) => [r.seq, r.status]), [[1, "uncertain"]]);
     assert.deepEqual(ledger.dispatches.map((r) => r.code), ["provider_unavailable", ...(queuedClaimed ? ["enrollment_disabled"] : [])]);
     assert.deepEqual(ledger.sessions.map((r) => r.state), ["released"]);
-    assert.deepEqual(ledger.lifecycle.map((r) => r.state), ["revoked"]);
+    assert.deepEqual(ledger.lifecycle.map((r) => r.state), RETAIN ? [] : ["revoked"]);
     assert.deepEqual(ledger.claims.map((r) => r.messageId), claimed);
     // While paused a new source is neither claimed nor served, as for any
     // paused project (see the control).

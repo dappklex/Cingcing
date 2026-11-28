@@ -21,7 +21,7 @@ import {
   rename,
   rm,
 } from "node:fs/promises";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -433,6 +433,13 @@ const notices = (h) =>
 // ---------------------------------------------------------------------------
 const CERT = typeof ConversationStore.prototype.certifyClaudeLedgerIdentity === "function";
 const DESIGN = CERT ? "certificate-in-ledger" : "identity-at-open";
+// aa9b110 (plan item ②): the withdrawal stops the sessions of the binding,
+// then settles from the ledger — and refuses while a launch of the ledger is
+// not stopped or a reply's send ended unknown. The file's identity is still
+// whatever is at the path when the instance opened it (③).
+const SETTLE = /export function settleWithdrawnClaudeTurns/.test(
+  readFileSync(new URL("../src/managed-claude-routing.mjs", import.meta.url), "utf8"),
+);
 const outcome = async (fn) => {
   try {
     return { ok: await fn() };
@@ -780,6 +787,15 @@ test(
     if (CERT) {
       assert.equal(withdrawn.refused, "claude_handover_drain_unconfirmed", "the drain audit counts the launch");
       assert.equal(after.startAvailable, false);
+    } else if (SETTLE) {
+      // aa9b110: the composed route stops the sessions it owns, then reads
+      // the ledger — the launch the crash shape re-activated is not stopped
+      // and no controller of this instance owns it: the withdrawal refuses
+      // before the record changes; the route and the row stay as they were.
+      assert.equal(withdrawn.refused, "claude_handover_drain_unconfirmed", "the launches-not-stopped gate refuses");
+      assert.equal(after.startAvailable, false);
+      assert.equal(routing.status, "composed", "the route is not retired by a refusal");
+      assert.deepEqual(launchFacts(h.ledgerFile).notStopped.map((l) => l.state), ["active"], "the row is not rewritten");
     } else {
       // The composed route stops the live session itself and resolves; its
       // withdrawal never consults the launches-not-stopped gate.
@@ -814,7 +830,9 @@ test(
       assert.equal(after.startAvailable, false);
     } else {
       // The unstopped launch lived in the original, which is no longer at the
-      // path: the replacement has none, so the withdrawal resolves.
+      // path: the replacement has none, so the withdrawal resolves — unchanged
+      // by aa9b110, whose gate reads the replacement (left to ③: the file's
+      // identity at open).
       assert.ok(withdrawn.ok, "the replacement hides the unstopped launch");
       assert.equal(after.startAvailable, true);
     }
@@ -854,8 +872,9 @@ test(
       assert.equal(exitRouting.status, "composed");
       assert.ok(exit.ok, "the recomposed route drains the original ledger");
     } else {
-      // The suspended route's withdrawal resolves on the readable ledger
-      // although the served turn's launch row is still 'active'.
+      // The suspended route's withdrawal resolves on the readable ledger: the
+      // served turn completed and its launch was stopped before the file was
+      // moved aside, so aa9b110's settlement finds nothing to settle or refuse.
       assert.ok(whileSuspended.ok, "the suspended route confirms the drain on the readable ledger");
       assert.equal(held.startAvailable, true);
       assert.equal(exit.refused, "owner_pilot_handover_not_in_effect");

@@ -15,7 +15,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -41,6 +41,13 @@ import { ConversationStore } from "../src/conversation-store.mjs";
 // ledger and takes the createLedger option; the Claude lineage (… 86f615a,
 // 6f68d71) has neither.
 const CERT = typeof ConversationStore.prototype.certifyClaudeLedgerIdentity === "function";
+// aa9b110: the trusted withdrawal waits (bounded) for an in-flight turn, stops
+// the sessions keeping the enrollment, settles from the ledger what never
+// completed or was provably never sent, and refuses before anything changes
+// when a reply's send ended unknown. H3's answer and H5 branch on this.
+const SETTLE = /export function settleWithdrawnClaudeTurns/.test(
+  readFileSync(new URL("../src/managed-claude-routing.mjs", import.meta.url), "utf8"),
+);
 const claudeExecutable = await (async () => {
   for (const candidate of [
     process.env.CLAUDE_CODE_EXECUTABLE,
@@ -307,6 +314,20 @@ async function harness(t, build, extra = {}, { reply = textOf } = {}) {
         reason: r.reason,
       })),
     turns: () => rows("SELECT status FROM managed_turns ORDER BY input_seq").map((r) => r.status),
+    turnIds: () => rows("SELECT id FROM managed_turns ORDER BY input_seq").map((r) => r.id),
+    // aa9b110: what a withdrawal settled as never answered (null on a tree
+    // without the table), and the reply deliveries' durable states.
+    withdrawn: () =>
+      rows("SELECT 1 FROM sqlite_schema WHERE name='claude_withdrawn_turns'").length
+        ? rows(
+            "SELECT turn_id AS turnId, kind, source_key AS sourceKey FROM claude_withdrawn_turns ORDER BY turn_id",
+          )
+        : null,
+    deliveries: () =>
+      rows("SELECT state, attempt_id AS attemptId FROM managed_deliveries ORDER BY rowid").map((r) => ({
+        state: r.state,
+        attemptId: r.attemptId ?? null,
+      })),
   };
 }
 
@@ -470,8 +491,10 @@ test(
     h.decide();
     const service = await h.start(h.record());
     assert.deepEqual(await h.receive(service, "om_new1", "Remember WORD-review4. Reply OK."), { status: "received" });
-    assert.equal(await service.withdraw("p"), true);
+    // aa9b110 answers with what it settled as never answered: nothing here.
+    assert.deepEqual(await service.withdraw("p"), SETTLE ? { abandoned: 0 } : true);
     assert.equal(service.status("p").status, "retired");
+    assert.equal(service.status("p").abandoned, SETTLE ? 0 : undefined);
     assert.equal(h.claims(service, "om_new2", "hello"), false);
     assert.equal(h.claims(service, "om_new1", "hello"), true);
     assert.deepEqual(await h.receive(service, "om_new2", "hello"), { status: "ignored" });
@@ -512,7 +535,7 @@ test(
 );
 
 test(
-  `REVIEW-FACT H5 withdrawal with a turn in flight (${CERT ? "d2ecae2" : "3a4777a..6f68d71"}): the trusted withdrawal does not wait for the owner's reply — it seals the in-flight session (the model call is abandoned, the turn is recorded 'uncertain'), the ingress had already answered 'received', no reply and no notice reach the owner, the source is never returned to the ordinary path, and withdraw() ${CERT ? "refuses on the uncertain turn" : "reports true on the uncertain turn"} — across a recomposition`,
+  `REVIEW-FACT H5 withdrawal with a turn in flight (${SETTLE ? "aa9b110: the withdrawal waits for the in-flight turn, bounded; the owner's reply lands and is delivered before the withdrawal resolves with nothing settled as never answered — and again across a recomposition" : CERT ? "d2ecae2" : "3a4777a..6f68d71"}${SETTLE ? "" : ": the trusted withdrawal does not wait for the owner's reply — it seals the in-flight session (the model call is abandoned, the turn is recorded 'uncertain'), the ingress had already answered 'received', no reply and no notice reach the owner, the source is never returned to the ordinary path, and withdraw() " + (CERT ? "refuses on the uncertain turn" : "reports true on the uncertain turn") + " — across a recomposition"}`,
   { timeout: 180000 },
   async (t) => {
     if (!requiresCli(t)) return;
@@ -541,6 +564,36 @@ test(
         return error.message;
       },
     );
+    if (SETTLE) {
+      // aa9b110: the model has not answered and the withdrawal keeps waiting
+      // for the turn instead of settling.
+      await sleep(1500);
+      assert.equal(settled, false, "the withdrawal waits for the in-flight turn");
+      assert.equal(service.status("p").status, "active", "nothing retired yet");
+      release();
+      assert.deepEqual(await withdrawal, { abandoned: 0 }, "nothing settled as never answered");
+      assert.deepEqual(await turn, { status: "received" });
+      assert.equal(service.status("p").status, "retired");
+      assert.equal(service.status("p").abandoned, 0);
+      assert.equal(service.status("p").unconfirmed, 0);
+      await eventually(() => h.outbound.length === 1, "the owner's reply");
+      assert.match(h.outbound[0].text, /stored WORD-inflight/);
+      assert.deepEqual(h.turns(), ["completed"]);
+      assert.equal(h.deliveries().length, 1);
+      assert.equal(h.deliveries()[0].state, "sent");
+      assert.equal(typeof h.deliveries()[0].attemptId, "string");
+      assert.deepEqual(h.withdrawn(), []);
+      assert.equal(h.claims(service, "om_new2", "hello"), false);
+      assert.equal(h.claims(service, "om_new1", "hello"), true);
+      assert.deepEqual(h.ledgerClaims(), ["om_new1"]);
+      // Across a recomposition the completed turn is neither counted nor refused.
+      const again = await h.start(h.record());
+      assert.deepEqual(await again.withdraw("p"), { abandoned: 0 });
+      assert.equal(again.status("p").abandoned, 0);
+      assert.deepEqual(h.turns(), ["completed"]);
+      assert.equal(h.outbound.length, 1, "no resend");
+      return;
+    }
     // The model has not answered: the withdrawal settles anyway.
     await sleep(1500);
     assert.equal(settled, true, "the withdrawal settled before the model replied");
@@ -578,7 +631,9 @@ test(
   "REVIEW H5 desired: a withdrawal with a turn in flight lets the owner's reply land (the withdrawal waits for the in-flight turn, bounded by the turn timeout) or tells the owner — a claimed source is never dropped silently",
   {
     timeout: 180000,
-    todo: `19eef41: withdraw() retires the binding and the executor's stop seals the in-flight session (turn 'uncertain'); the model call is abandoned and nothing reaches the owner — on d2ecae2 the drain audit then refuses the withdrawal, on the Claude lineage through 6f68d71 it reports true`,
+    todo: SETTLE
+      ? undefined
+      : `19eef41: withdraw() retires the binding and the executor's stop seals the in-flight session (turn 'uncertain'); the model call is abandoned and nothing reaches the owner — on d2ecae2 the drain audit then refuses the withdrawal, on the Claude lineage through 6f68d71 it reports true`,
   },
   async (t) => {
     if (!requiresCli(t)) return;
@@ -603,5 +658,80 @@ test(
     await withdrawal;
     await eventually(() => h.outbound.length === 1, "the owner's reply");
     assert.match(h.outbound[0].text, /stored WORD-inflight/);
+  },
+);
+
+test(
+  "REVIEW-FACT H5b (aa9b110) a turn in flight that never finishes: the withdrawal waits for its bound (30 s), then stops the session and settles the turn as never answered in the ledger (the turn row left uncertain, the settlement row interrupted), resolves with the count and retires; no reply and no notice reach the owner, the source stays claimed and is never returned, and a recomposition's withdrawal does not count it again",
+  { timeout: 240000, skip: SETTLE ? false : "aa9b110: withdrawal settlement" },
+  async (t) => {
+    if (!requiresCli(t)) return;
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const h = await harness(t, formallyClosed, {}, {
+      reply: async (body) => {
+        await gate;
+        return textOf(body);
+      },
+    });
+    h.decide();
+    const service = await h.start(h.record());
+    const turn = h.receive(service, "om_new1", "Remember WORD-never. Reply OK.").then(
+      (value) => value,
+      (error) => ({ status: "rejected", message: error.message }),
+    );
+    await eventually(() => h.model.requests.length === 1, "the model call");
+    const startedAt = Date.now();
+    let withdrawn;
+    try {
+      withdrawn = await service.withdraw("p");
+    } finally {
+      release();
+    }
+    const elapsed = Date.now() - startedAt;
+    t.diagnostic("the withdrawal of a turn that never finished resolved in " + elapsed + " ms");
+    assert.ok(elapsed >= 29_000, "the withdrawal waited for its bound: " + elapsed);
+    assert.deepEqual(withdrawn, { abandoned: 1 });
+    assert.equal(service.status("p").status, "retired");
+    assert.equal(service.status("p").abandoned, 1);
+    assert.equal(service.status("p").unconfirmed, 0);
+    // What the ingress answered for the stopped turn.
+    t.diagnostic("the ingress answered " + JSON.stringify(await turn));
+    assert.equal((await turn).status, "received");
+    await sleep(300);
+    assert.deepEqual(h.outbound, [], "no reply, no notice");
+    // The turn's own row and the settlement row. Two vocabularies for one
+    // event: the physical stop releases the writer and leaves an accepted turn
+    // `uncertain` (reason physical_stop_unreconciled; only a turn never
+    // submitted becomes `interrupted`), while the settlement row's kind — what
+    // the withdrawal counts — is `interrupted`: the turn never completed, so
+    // no reply of it was ever created (the outbox row is written together with
+    // the `completed` status).
+    t.diagnostic("turns " + JSON.stringify(h.turns()) + " settled " + JSON.stringify(h.withdrawn()));
+    assert.deepEqual(h.turns(), ["uncertain"]);
+    assert.equal(h.withdrawn().length, 1);
+    assert.equal(h.withdrawn()[0].kind, "interrupted");
+    assert.equal(h.withdrawn()[0].sourceKey, "om_new1");
+    assert.equal(
+      h.withdrawn()[0].turnId,
+      h.turnIds()[0],
+    );
+    assert.equal(h.claims(service, "om_new2", "hello"), false);
+    assert.equal(h.claims(service, "om_new1", "hello"), true);
+    assert.deepEqual(h.ledgerClaims(), ["om_new1"]);
+    // A redelivery of the settled source: no second turn, no send.
+    const redelivered = await h.receive(service, "om_new1", "Remember WORD-never. Reply OK.");
+    t.diagnostic("the redelivery answered " + JSON.stringify(redelivered));
+    assert.notEqual(redelivered.status, "received");
+    assert.equal(h.model.requests.length, 1);
+    assert.deepEqual(h.outbound, []);
+    // Across a recomposition the settled turn is neither counted again nor refused.
+    const again = await h.start(h.record());
+    assert.deepEqual(await again.withdraw("p"), { abandoned: 0 });
+    assert.equal(again.status("p").abandoned, 1);
+    assert.equal(h.withdrawn().length, 1);
+    assert.deepEqual(h.turns(), ["uncertain"]);
   },
 );
