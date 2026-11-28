@@ -702,3 +702,55 @@ test("a withdrawal refused after both bounds carries the stop's dispositions —
     await h.closeAll();
   }
 });
+
+// The source arriving right behind a timed-out turn is refused by the session
+// the timeout left blocked — before any launch, never started, and, because
+// the durable claim plus the executor's dedup make every later attempt a
+// duplicate, never servable again on this binding. It must not be counted
+// resumable (resume() is a no-op for it): the route fences it with the
+// refusal's own code at its turn's own settlement — durable, visible,
+// never replayed — and serves on with the source after the next.
+test("the source behind a timed-out turn is refused by the blocked session and fenced with that refusal — not resumable, resume a no-op — and the route serves on with the source after it", { timeout: 180000 }, async (t) => {
+  if (skip) return t.skip(skip);
+  const h = await routeHarness({ turnTimeoutMs: 3000 });
+  try {
+    h.mode.model = "hung";
+    const service = await h.start();
+    assert.deepEqual(await h.receive(service, "om_s1", "Remember WORD-s1. Reply OK."), {
+      status: "received",
+    });
+    await h.eventually(
+      () => Boolean(h.dispatch("om_s1")?.code),
+      "the timed-out turn's dispatch", 60000);
+    h.mode.model = "normal"; // the model is back
+    assert.deepEqual(await h.receive(service, "om_s2", "Remember WORD-s2. Reply OK."), {
+      status: "received",
+    });
+    await h.eventually(
+      () => h.dispatch("om_s2")?.code === "session_conflict",
+      "the source behind the timed-out turn is refused before any launch", 60000);
+    assert.equal(h.dispatch("om_s2")?.launch, null);
+    const during = service.status("p");
+    assert.equal(during.resumable, 0, "a dispatch-refused source is never resumable");
+    assert.deepEqual(
+      h.fencedRows(),
+      [{ message_id: "om_s2", reason: "session_conflict" }],
+      "fenced with the refusal's own code",
+    );
+    // A resume on a live transport is a no-op for it: the dedup stands.
+    service.resume("p", h.transport);
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    assert.equal(h.modelRequests, 1, "no model request ever went to the refused source");
+    assert.deepEqual(h.outboundText(), "", "no reply, and no notice replaces it");
+    // The route serves on: the source after the next opens a fresh session.
+    assert.deepEqual(await h.receive(service, "om_s3", "Remember WORD-s3. Reply OK."), {
+      status: "received",
+    });
+    await h.eventually(
+      () => h.outboundText().includes("stored WORD-s3"),
+      "the route serves on with the source after it", 60000);
+    assert.equal(h.modelRequests, 2, "one request for the timed-out turn, one for the served one");
+  } finally {
+    await h.closeAll();
+  }
+});
