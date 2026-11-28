@@ -56,6 +56,7 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { DatabaseSync } from "node:sqlite";
 import { Store, createProject } from "../src/core.mjs";
+import { ConversationStore } from "../src/conversation-store.mjs";
 import { FeishuConnection } from "../src/feishu.mjs";
 
 const { activatePlugin } = await import(
@@ -83,6 +84,11 @@ const claudeExecutable = await (async () => {
   return null;
 })();
 const needsClaude = claudeExecutable ? false : "Claude Code 2.1.81 is not installed";
+// The tree under test: d2ecae2 (DeepSeek's variant, kept apart from the
+// implementer's lineage) certifies the ledger's identity inside the ledger and
+// wraps the ordinary entry's composition in a try/catch; the Claude lineage
+// (… 86f615a, 6f68d71) has neither.
+const CERT = typeof ConversationStore.prototype.certifyClaudeLedgerIdentity === "function";
 const contract =
   "You answer the project owner's current Feishu message using only this conversation.";
 // An Anthropic Messages SSE text peer whose reply the test may hold: the HTTP
@@ -828,7 +834,7 @@ test(
 );
 
 test(
-  "REVIEW-FACT (d2ecae2): one wrong binding no longer fails the plugin activation — the route is dropped for the whole selection, both applications connect, the named projects' private chats take their ordinary paths and no ledger is created; malformed JSON still refuses; a clean activation composes nothing on its own",
+  `REVIEW-FACT (${CERT ? "d2ecae2" : "3a4777a..6f68d71"}): one wrong binding ${CERT ? "no longer fails the plugin activation — the route is dropped for the whole selection, both applications connect, the named projects' private chats take their ordinary paths and no ledger is created" : "fails the plugin activation with its own refusal — nothing connects, no ledger is created and the worker lock is released, so every project loses the route until the file is fixed"}; malformed JSON still refuses; a clean activation composes nothing on its own`,
   { timeout: 180000, skip: needsClaude },
   async (t) => {
     const dir = await mkdtemp(join(tmpdir(), "cingcing-claude-review-bad-"));
@@ -898,18 +904,27 @@ test(
       return observed.get(app);
     };
     const attempts = [
-      ["wrong owner", { projects: [{ ...binding, ownerId: "ou_imposter" }], profile: profile(claudeExecutable, model.endpoint) }],
-      ["second binding mismatched", { projects: [{ ...binding }, { projectId: "q", ownerId: "ou_other", appId: "cli_fixture" }], profile: profile(claudeExecutable, model.endpoint) }],
-      ["duplicate project", { projects: [{ ...binding }, { ...binding }], profile: profile(claudeExecutable, model.endpoint) }],
-      ["profile shape", { projects: [{ ...binding }], profile: { ...profile(claudeExecutable, model.endpoint), extra: 1 } }],
+      ["wrong owner", { projects: [{ ...binding, ownerId: "ou_imposter" }], profile: profile(claudeExecutable, model.endpoint) }, /Claude private-chat binding does not match the project/],
+      ["second binding mismatched", { projects: [{ ...binding }, { projectId: "q", ownerId: "ou_other", appId: "cli_fixture" }], profile: profile(claudeExecutable, model.endpoint) }, /Claude private-chat binding does not match the project/],
+      ["duplicate project", { projects: [{ ...binding }, { ...binding }], profile: profile(claudeExecutable, model.endpoint) }, /Invalid Claude private-chat binding/],
+      ["profile shape", { projects: [{ ...binding }], profile: { ...profile(claudeExecutable, model.endpoint), extra: 1 } }, /A Claude provider profile is required/],
     ];
-    // 855a67a/3a4777a: every one of these failed the activation (the FACT this
-    // case pinned). d2ecae2 wraps the ordinary entry's composition in a
-    // try/catch: the activation succeeds, the route is dropped for the whole
+    // 855a67a/3a4777a (and the Claude lineage through 6f68d71): every one of
+    // these fails the activation with the binding's own refusal before any
+    // connection or ledger. d2ecae2 wraps the ordinary entry's composition in
+    // a try/catch: the activation succeeds, the route is dropped for the whole
     // selection and the bound project's private chat is back on its ordinary
     // path — silently for the owner (one console line).
-    for (const [what, selection] of attempts) {
+    for (const [what, selection, refusal] of attempts) {
       const before = connections;
+      if (!CERT) {
+        instance = null;
+        await assert.rejects(activatePlugin(host, { ...base, claudeRouting: selection }), refusal);
+        assert.equal(connections, before, "nothing connected after " + what);
+        assert.equal(existsSync(join(dir, "managed-claude.sqlite")), false, "no ledger after " + what);
+        assert.equal(existsSync(join(dir, "worker.lock")), false, "lock released after " + what);
+        continue;
+      }
       instance = await activatePlugin(host, { ...base, claudeRouting: selection });
       await instance.recovery;
       assert.equal(connections, before + 2, "both applications connected after " + what);

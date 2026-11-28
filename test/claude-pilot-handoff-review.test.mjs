@@ -35,7 +35,12 @@ import {
   withdrawOwnerPilotHandover,
 } from "../src/managed-owner-pilot-handover.mjs";
 import { startManagedClaudeRouting } from "../src/managed-claude-routing.mjs";
+import { ConversationStore } from "../src/conversation-store.mjs";
 
+// The tree under test: d2ecae2 certifies the ledger's identity inside the
+// ledger and takes the createLedger option; the Claude lineage (… 86f615a,
+// 6f68d71) has neither.
+const CERT = typeof ConversationStore.prototype.certifyClaudeLedgerIdentity === "function";
 const claudeExecutable = await (async () => {
   for (const candidate of [
     process.env.CLAUDE_CODE_EXECUTABLE,
@@ -211,7 +216,8 @@ async function harness(t, build, extra = {}, { reply = textOf } = {}) {
       projects: [{ projectId: "p", ownerId: "ou_owner", appId: "cli_fixture", ...binding, ...(handoff ? { handoff } : {}) }],
       profile,
       // d2ecae2: a handover ledger may only be created by the first decision.
-      createLedger: !existsSync(file),
+      // The Claude lineage (… 6f68d71) refuses the option itself.
+      ...(CERT ? { createLedger: !existsSync(file) } : {}),
     });
     services.push(service);
     return service;
@@ -506,7 +512,7 @@ test(
 );
 
 test(
-  "REVIEW-FACT H5 withdrawal with a turn in flight: the trusted withdrawal does not wait for the owner's reply — it seals the in-flight session (the model call is abandoned, the turn is recorded 'uncertain'), the ingress had already answered 'received', no reply and no notice reach the owner, the source is never returned to the ordinary path, and withdraw() refuses on the uncertain turn — across a recomposition",
+  `REVIEW-FACT H5 withdrawal with a turn in flight (${CERT ? "d2ecae2" : "3a4777a..6f68d71"}): the trusted withdrawal does not wait for the owner's reply — it seals the in-flight session (the model call is abandoned, the turn is recorded 'uncertain'), the ingress had already answered 'received', no reply and no notice reach the owner, the source is never returned to the ordinary path, and withdraw() ${CERT ? "refuses on the uncertain turn" : "reports true on the uncertain turn"} — across a recomposition`,
   { timeout: 180000 },
   async (t) => {
     if (!requiresCli(t)) return;
@@ -542,8 +548,9 @@ test(
     assert.deepEqual(await turn, { status: "received" });
     // d2ecae2: the stop sealed the session and recorded the turn 'uncertain';
     // that row counts as unsettled, so the drain audit refuses the withdrawal
-    // (19eef41 reported true here).
-    assert.equal(await withdrawal, "Claude handover drain unconfirmed");
+    // (19eef41 reported true here). The Claude lineage has no turn audit: the
+    // withdrawal reports true on the same uncertain turn.
+    assert.equal(await withdrawal, CERT ? "Claude handover drain unconfirmed" : true);
     assert.equal(service.status("p").status, "retired");
     await sleep(300);
     assert.deepEqual(h.outbound, [], "no reply, no notice");
@@ -551,11 +558,19 @@ test(
     assert.equal(h.claims(service, "om_new2", "hello"), false);
     assert.equal(h.claims(service, "om_new1", "hello"), true);
     assert.deepEqual(h.ledgerClaims(), ["om_new1"]);
-    // The uncertain turn is durable: a recomposition on the same certified
-    // file is refused the same way — nothing in the product settles it.
-    await assert.rejects(service.withdraw("p"), { code: "claude_handover_drain_unconfirmed" });
-    const again = await h.start(h.record());
-    await assert.rejects(again.withdraw("p"), { code: "claude_handover_drain_unconfirmed" });
+    if (CERT) {
+      // The uncertain turn is durable: a recomposition on the same certified
+      // file is refused the same way — nothing in the product settles it.
+      await assert.rejects(service.withdraw("p"), { code: "claude_handover_drain_unconfirmed" });
+      const again = await h.start(h.record());
+      await assert.rejects(again.withdraw("p"), { code: "claude_handover_drain_unconfirmed" });
+    } else {
+      // The uncertain turn is durable and nothing settles it, but no audit
+      // counts it: the withdrawal reports true again, across a recomposition.
+      assert.equal(await service.withdraw("p"), true);
+      const again = await h.start(h.record());
+      assert.equal(await again.withdraw("p"), true);
+    }
     assert.deepEqual(h.turns(), ["uncertain"]);
   },
 );
@@ -563,7 +578,7 @@ test(
   "REVIEW H5 desired: a withdrawal with a turn in flight lets the owner's reply land (the withdrawal waits for the in-flight turn, bounded by the turn timeout) or tells the owner — a claimed source is never dropped silently",
   {
     timeout: 180000,
-    todo: "19eef41: withdraw() retires the binding and the executor's stop seals the in-flight session (turn 'uncertain'); the model call is abandoned, nothing reaches the owner, and withdraw() reports true",
+    todo: `19eef41: withdraw() retires the binding and the executor's stop seals the in-flight session (turn 'uncertain'); the model call is abandoned and nothing reaches the owner — on d2ecae2 the drain audit then refuses the withdrawal, on the Claude lineage through 6f68d71 it reports true`,
   },
   async (t) => {
     if (!requiresCli(t)) return;

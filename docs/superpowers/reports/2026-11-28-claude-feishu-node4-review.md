@@ -313,7 +313,7 @@ d2ecae2 事实（读码 + 运行）：
 - 纯逻辑：P1 只有 `createLedger:true` 建库；P2 首次建库失败（路径是目录）不留任何东西；P3 曾运行后删除 → 拒绝、不建库、残余 null；P4 自身副本替换 → 拒绝且副本不动，原文件改名回位 → 接受；P5 **反例**——副本 `DELETE FROM claude_ledger_identity` 后重新盖章即被接受，空的白板盖章库也被接受并判定已排空；P6 无凭证的旧库对交接只读拒绝，但任一非交接组合（项目 q）给它盖了章，此后交接信任它；P7 合法排空：空 → true，有 active 行 → 拒绝且 binding 已 retired，结清 → 重组 → true；P8 `-journal` 旁车 → 未确认，旁车消失才恢复。
 - 入口：E1 首次建库失败 → 修复路径 → 恢复的决定不建库、撤回被拒、记录不动、跨重启（**锁死**）；E2 曾运行 → 删除 → 重启挂起（drain_unconfirmed，围栏），重投 claim 被围栏 + 一条通知，新锚来源被围栏无第二条通知，`oc_other` 普通，pilot 指令被拒，恢复决定与撤回都拒，无库；E3 副本 → 拒绝，重投 claim 被围栏无通知、下一条锚来源带通知，撤回被拒，凭证行 1、inspect null，原文件回位 → 组合、撤回解析、旧 claim 从不普通；E4 **反例**：重新盖章的副本 → 重启组合、撤回解析；E5 无凭证旧库：激活挂起不围栏（`managed_claude_unavailable`，尚无记录），残余读者迁移 schema（建空身份表、文件字节变），决定在账本处被拒（记录已持久、无凭证行），撤回被拒；E6 组合路由上的被拒撤回 → 挂起 + 一条通知，恢复决定重组但 enrollment 已撤销 → 新来源被 claim 并忽略（无回合，lifecycle 有 `revoked`），二次撤回被拒 → 再次挂起，结清后排空状态全 0 → 恢复决定重组 → 撤回解析；E7 合法排空：同实例撤回解析、StartAvailable true、routing composed、旧 claim 被拒、另一私聊普通、无通知。
 
-我的其余套件串行：入口 `claude-pilot-handover-entry-review` 17（9/8，33.5 s）——八处是到 d2ecae2 的行为翻转，对照 SHA 前不改钉：E1 第 568 行 `h.ledger()` 为 null（普通入口的选择 + 交接绑定 + 无库：d2ecae2 不再由普通入口建库，路由被丢弃）、E2 第 654 行 "Missing expected rejection: no proof"（try/catch 吞掉）、E3 第 815 行 'received' vs 'ignored' 与 E3b 第 855 行 'ignored' vs 'received'（锚收窄后另一私聊普通）、M3（撤回 `claude_handover_drain_unconfirmed`）、SW3 第 1784 行 1≠0、SW5×2 第 1969 行 code；`claude-routing-review` 20（14/0/6 todo，51.5 s；回退入口 FACT 改钉为上述 try/catch 行为）；`claude-pilot-handoff-review` 7（6/0/1 todo，7.7 s；harness 改传 `createLedger: !existsSync(file)`，H5 FACT 翻转见下）；`claude-atomic-suspend-review` 9/9（9.1 s）、`claude-handover-switch-review` 5（4/0/1 todo）、`pilot-settlement-review` 7（5/0/2 todo），与 3a4777a 一致。
+我的其余套件串行：入口 `claude-pilot-handover-entry-review` 17（9/8，33.5 s）——八处是到 d2ecae2 的行为翻转（对照后已按设计条件改钉，见「两版比较」）：E1 第 568 行 `h.ledger()` 为 null（普通入口的选择 + 交接绑定 + 无库：d2ecae2 不再由普通入口建库，路由被丢弃）、E2 第 654 行 "Missing expected rejection: no proof"（try/catch 吞掉）、E3 第 815 行 'received' vs 'ignored' 与 E3b 第 855 行 'ignored' vs 'received'（锚收窄后另一私聊普通）、M3（撤回 `claude_handover_drain_unconfirmed`）、SW3 第 1784 行 1≠0、SW5×2 第 1969 行 code；`claude-routing-review` 20（14/0/6 todo，51.5 s；回退入口 FACT 改钉为上述 try/catch 行为）；`claude-pilot-handoff-review` 7（6/0/1 todo，7.7 s；harness 改传 `createLedger: !existsSync(file)`，H5 FACT 翻转见下）；`claude-atomic-suspend-review` 9/9（9.1 s）、`claude-handover-switch-review` 5（4/0/1 todo）、`pilot-settlement-review` 7（5/0/2 todo），与 3a4777a 一致。
 
 最小反例（协调者点名的情形）：
 
@@ -331,6 +331,57 @@ d2ecae2 事实（读码 + 运行）：
 
 最窄可采纳范围（d2ecae2 作为设计）：锚收窄（I）、拒绝不改记录（K）、首次建库由首次决定独占（P1/P2）可取；凭证（B/C）、锁死（A）、撤回顺序（D/L）与残余写库（E）修好之前不可合并。
 
+## 两版比较：d2ecae2（凭证在库内）对照 86f615a/6f68d71（打开时核身份）
+
+协调者 `msg_6bd18bf84a55`：对照 SHA 86f615a 到达后用同一隔离矩阵比较两版——真实原库服务一轮并停机 → 换成另一份通过 schema/完整性检查的有效 SQLite（另测字节相同副本）→ 重启后尝试撤回；对照原库回位正常撤回、首次无库、旧库无证据、原项目之外不应被拦；只校验本进程打开时看到的 inode 不能证明停机前账本；写出各版独立反例、最窄可采纳范围、实际通过/未跑项。未经共同验证不合并，不动生产。
+
+谱系：对照版本是实现者分支的 86f615a（挂起路由的撤回只从可读的原库确认排空，缺席也拒绝；组合路由的撤回在排空前后各核一次物理身份）与其后的 6f68d71（挂起路由只围锚私聊——M3 收窄）。两者都基于 3a4777a，不包含 d2ecae2；d2ecae2 也不包含它们——比较的是两种设计，不是同一修订的前后。方法：同一组审查文件复制到两棵 `git archive` 导出树（d2ecae2、6f68d71），套件按设计条件钉——`CERT`（`ConversationStore.prototype.certifyClaudeLedgerIdentity` 存在即 d2ecae2）、`ANCHOR_ONLY`（`main.mjs` 含 `chatId === anchorChat(projectId)` 即 6f68d71）——每条 FACT 对两版各断言各自已验证的行为，上节"对照 SHA 前不改钉"的八处翻转（E1/E2/E3/E3b/M3/SW3/SW5×2）与 H5 翻转都已改钉；node v25.2.1，`--test-concurrency=1 --test-isolation=none --test-reporter=tap`，回环模型 + 隔离飞书替身，WS 级用真实 CLI 2.1.81，临时导出树，生产不动、无真实消息。新增套件 `test/claude-ledger-identity-matrix-review.test.mjs`（MX1–MX8，9 例）用同一文件跑两版。
+
+两版机制（读码）：
+
+- 86f615a/6f68d71：身份只在打开时核（`assertLedgerFile()` 比对打开时看到的 stat/inode），库内无凭证，Core 记录无身份（`activationsDigest, anchorDigest, decidedAt, notBefore`，与 d2ecae2 相同）。挂起路由 `withdraw()`：无残余 → unconfirmed；`residual.assertLedgerFile()`；`residual.notStopped(projectId)`。组合路由的撤回 = `assertLedgerFile(); retire; await drain; assertLedgerFile(); 有 unconfirmed 即抛`——**没有** launch/turn/outbox 审计。处理器 catch 只释放边界并重抛，不记日志（被拒的撤回在 stderr 上不留一行，SW5 FACT）。非法选择使整次激活失败（无连接、无库、锁释放；3a4777a 以前的行为，不是回归）。6f68d71：挂起路由 `claims()` = 残余 claim ‖（`occupied(projectId) && chatId === anchorChat(projectId)` 且不是 pilot 指令），`anchorChat` 读 Core 的 `ownerPilotLedger`——没有锚即 undefined，什么都不围、不通知，面板也没有 `ownerPilotClaudeRouting`（该键只在 `ownerPilotConfigured && managedClaudeRouting && ownerPilotLedger` 时出现）。
+- d2ecae2：见上节。本次补确认：**普通入口对交接永远组合不出路由**——它不传 `createLedger`，`requireManagedClaudeLedger` 对不存在的库抛 unconfirmed，所以在新的状态目录上普通入口（选择 + 交接绑定）一律挂起 `claude_handover_drain_unconfirmed`、围锚私聊、一条通知、永不回合（E1 CERT 分支）；只有受管入口的首次决定建过库之后，普通入口才能续用。
+
+协调者点名的矩阵（9 例，两树各 9/9；每例先经 WS 级真实 CLI 服务一轮或由首次决定建库，再停机替换/删除）：
+
+| 情形 | d2ecae2 | 86f615a/6f68d71 |
+|---|---|---|
+| MX1 原库 → 另一份通过 schema/完整性检查的有效 SQLite → 重启撤回 | 挂起 drain_unconfirmed；撤回拒绝；记录保留；StartAvailable false（锁死） | 组合；撤回**在替换库上解析**；StartAvailable true |
+| MX2 原库 → 字节相同的副本 | 拒绝（同 MX1） | **在副本上解析** |
+| MX3 原库移开再回位（对照） | 解析 | 解析；锚私聊恢复普通 |
+| MX4 首次决定、从未有库（可执行文件缺席） | 缺席时拒绝；换真实可执行文件后**仍拒绝**（锁死） | 缺席时拒绝；换真实可执行文件 → 组合 → 解析 |
+| MX5 曾服务 → 删除 → 重启（真实可执行文件） | 不建库；拒绝；锚被围栏 | 重启**新建空库**；撤回解析；锚普通 |
+| MX6 旧库（只有项目 q 的行）、无本交接证据 | 无凭证；决定挂起 drain_unconfirmed；撤回拒绝（锁死） | 决定**组合**；撤回解析 |
+| MX7a 未排空（active launch + 活会话），原库在位 | 拒绝（审计计入 launch） | **解析**（无 launch 审计） |
+| MX7b 未排空，换成另一份空库 | 拒绝 | **解析**（替换掩盖了未停止的 launch） |
+| MX8 曾服务、重启时可执行文件缺席 | 挂起；拒绝；换真实可执行文件 → 组合 → 解析 | 挂起；撤回在可读的已排空库上解析 |
+
+原项目之外：两版的挂起都只围锚私聊，另一私聊走普通路径（E3/E1 与 A2 FACT 两树通过——d2ecae2 的锚收窄与 6f68d71 的 M3 收窄在这一点上一致）；矩阵各例没有单独断言其他项目（未跑项）。陌生人的 p2p 来源在两版都由授权（`incomingAuthorized`：发送者须为 owner）在到达任何路由之前丢弃——既不服务也不围栏，不是任何一版的围栏成果（旧 M3 标题的"陌生人被静默围栏"是误归因，已改）。
+
+各版独立反例（都有钉住的用例）：
+
+- d2ecae2：**A** 五类锁死无产品内出口（MX1/MX4/MX5/MX6/MX7a；H5 在途轮次遇撤回后每次撤回都拒）；**B** 凭证自指（P5/E4：重新盖章的副本、空的白板盖章库都通过并"已排空"）；**C** 惰性盖章（P6）；**D** 被拒撤回退役路由（E6）；**E** 残余读者写库；**F** 普通入口：非法选择不再使激活失败（E2 CERT 分支——激活成功、选择被丢弃、路由挂起、stderr 一行；另一私聊普通、pilot 指令被拒），交接在效时普通入口永不服务（E1/E3b CERT 分支）；**G** 回复投递不确定时撤回也拒绝——替身固定回执 `FAKE-RECEIPT` 让同库的第二条回复 `receipt_conflict`、投递 `uncertain`，带记录重启后的撤回因 pendingOutbox 审计拒绝（触发条件是替身回执，不是产品缺陷；但审计把"投递不确定"当成"未排空"是真实后果）。
+- 86f615a/6f68d71：**a** 停机期间的任何替换都被接受（MX1、MX2、MX7b）——打开时核 inode 只能证明"本进程打开时看到的是它"，对停机前的账本没有任何证明，正是协调者指出的缺口；**b** 删除 + 重启在新空库上解析（MX5），旧 claim 的拒绝随之消失；**c** 组合路由的撤回没有 launch/turn/outbox 审计（MX7a；H5：在途轮次被停止记 `uncertain`、回复丢失、撤回却报 true，跨重组）；**d** M3 收窄的回归（6f68d71）：没有 owner-pilot 锚的被占用目标挂起不可见——不围栏、无通知、面板无目标、owner 的新私聊直达终端（A2 occupied FACT；DESIRED A2 在 6f68d71 上 todo 失败，在 d2ecae2 上"已满足"跳过）；实现者自己的 `claude-atomic-host` 第 2/3 例与 `claude-atomic-suspend` 第 3 例因此在 6f68d71 上失败（3/2、2/1：被点名项目的新私聊到达旧终端），在 86f615a 上通过；**e** 非法选择使整次激活失败，爆炸半径是整个 worker（既有行为）。
+- 共有：**S4R 黑洞**（entry-review FACT，两树通过）。组合路由的受信撤回先 `retire(binding)` → 会话 enrollment 持久撤销（`managed_enrollment_lifecycle` revoked，终态）→ 此后同一 chat 的任何组合都对新的锚来源持久 claim（`store.claimClaudeSource` 先于 `controller.enroll`）却从不派发（`authorization_revoked` 被当作 `ignored` 吞掉）：无回合、无回复、无通知、无诊断，普通路径拒绝，重投 duplicate，面板 composed；不撤回直接关闭不触发；删除账本是唯一出口。
+
+最窄可采纳范围（两版各取成立的部分，缺一不可）：
+
+1. Core 交接记录在首次建库成功时持久化账本身份（fileId：dev/ino/birthtimeNs 或等价），组合与撤回都对照 Core 而不是库内自述——同时消除 d2ecae2 的 B/C 与 6f68d71 的 a。
+2. 记录带 fileId 而库缺失/身份不符 = 证明被破坏，拒绝；记录无 fileId 且无库 = 证明什么都没跑，允许撤回——d2ecae2 的 A 类锁死（MX4 首次建库失败、MX5 从未建成）由此有了出口，而 MX1/MX2/MX6/MX7b 仍拒绝。
+3. 校验先于 `retire`，且交接撤回不持久撤销会话 enrollment（或新决定时重新启用）——消除 D 与 S4R。
+4. 组合路由的撤回保留排空审计（launch/turn/outbox），并给 `uncertain` 轮次与不确定投递一条结清路径——6f68d71 的 c、d2ecae2 的 G。
+5. 非交接组合不写凭证；残余读者只读、不迁移 schema。
+6. M3 收窄须保留无锚目标的可见挂起（至少面板 + 一条通知）；实现者三例在 6f68d71 上的失败要先定取舍（改实现还是改期望）。
+7. 普通入口对交接的建库规则要定取舍并写进发布说明：d2ecae2 的"只有首次决定建库"让普通入口永不服务交接（E1/E3b 在该设计下不可达）；6f68d71 让普通入口建库并服务。
+8. 发布说明标注普通入口非法选择的行为差异（d2ecae2 丢弃选择继续激活 vs 6f68d71 整次激活失败）。
+
+实际通过/未跑项：
+
+- 同一组文件、两棵树串行终跑。d2ecae2：`claude-pilot-handover-entry-review` 18/18（E1/E2/E3b/M3/SW5×2 的 CERT 分支在内）、`claude-ledger-identity-matrix-review` 9/9、`claude-routing-review` 14/0/6 todo、`claude-atomic-suspend-review` 9/0/1 skip（DESIRED A2 已满足）、`claude-pilot-handoff-review` 6/0/1 todo（H5 desired）。6f68d71：同序 18/18、9/9、14/0/6 todo、9/0/1 todo（DESIRED A2 occupied 失败）、6/0/1 todo。
+- 实现者套件（复跑，各自的导出树）：86f615a 上 `claude-atomic-host` 5/5、`claude-atomic-suspend` 3/3、`claude-routing-entry` 8/8；6f68d71 上 `claude-atomic-host` 3/2、`claude-atomic-suspend` 2/1（都是 M3 收窄所致）、`claude-routing-entry` 8/8（此前一次 7/1 "unknown first-turn result" 复跑未复现，时序敏感）。
+- 未跑：86f615a/6f68d71 的 `npm run check` 与打包入口全套（实现者自报，未复跑）；`claude-handover-identity-review`（d2ecae2 专用）在 Claude 谱系上不适用；矩阵未单独断言其他项目；d2ecae2 的 WS 级套件以上节记录为准，本次未重跑；真实模型、真实飞书、生产写入一律未跑。
+- 结论：两版都不满足合并前提。d2ecae2 不可合并（上节）；86f615a/6f68d71 的撤回边界对停机期间的替换与删除没有证明（MX1/MX2/MX5/MX7b），M3 收窄有无锚回归并打破实现者自己的三例；S4R 两版共有。不动生产。
+
 ## 部署与回退影响范围
 
 - 912b94f 起到 1d90e4c（含 19eef41、59f8603）：E4 未修前，真实形状的飞书消息在两个入口的普通路径上都被 `ignored`——上线即全部项目私聊无服务，与是否交接、是否组合 Claude 路由无关；可见挂起、时间围栏与 D3 闭环只能在无时间戳的替身事件下观察到。交接记录追加在 Core（`ownerPilotClaudeHandover`），回退到同代 fallback 仍认识该字段；退回更旧的已安装版本前是否需要先撤回记录未核对。挂起中的目标在受信撤回后要重载才恢复普通路径（M3）；在途轮次遇撤回静默丢失（H5）。
@@ -340,7 +391,8 @@ d2ecae2 事实（读码 + 运行）：
 - 730c8d8 起：回退入口显式不读残留的 `claude-routing.json`，回退不组合路由；交接记录生效期间回退，锚私聊至 58700ed 由普通路径静默服务（记录本身不保护目标），回退前已 claim 的来源仍被账本拒绝、不结清；3a4777a 起由记录围栏（E3b，见下）。
 - 58700ed 起：决定持有期间到达的 p2p 来源，若其传输已终止（周期检查的判定）或已被替换，不再回到该传输——已组合路由把它记为 unserved（`claude_fenced_sources` 的 `transport_terminated` 行，不是 claim），恢复后的重投恰一次被服务、再重投 duplicate；无路由可记录时显式拒绝 `claude_handover_source_unconfirmed`（无记录，依赖重投）。被持有项目的普通 p2p 来源同样如此。快照 `ownerPilotClaudeRouting` 仅在 >0 时带 `unserved`；`fenced` 计数从此含已服务的 unserved 痕迹；已死未标记的传输仍可能被恢复（既有 uncertain 行）。
 - 3a4777a 起：账本打不开/读不出不再使决定或撤回拒绝——挂起路由的残余可选（一行诊断），围栏按持久事实在每次 claims/receive/status 求值，不再在组合时算死；记录在效而路由不在（回退开关、从未组合、组合失败）时普通入口也以记录围栏锚项目（全部私聊来源，按项目）并告知 owner 一次，面板仅在 suspended 时多出 `ownerPilotClaudeRouting`。代价：账本不可读期间旧 claim 无法被普通路径拒绝、挂起围栏不落记录（只有通知 + 快照）；通知由占用项目的第一条被围栏投递带出，旧 claim 重投也算。
-- d2ecae2 起（DeepSeek 版，不在实现者分支谱系里，未合并）：账本只能由首次受信决定创建；带凭证且通过完整性检查的原库才被接受，撤回以排空证据门控；凭证只是库对自己的声明（整体替换的库同样通过）；首次建库失败、曾运行后删除/替换、旧库无凭证、在途轮次遇撤回（`uncertain` 算未结清）都没有产品内出口——锚私聊一直挂起、撤回一直拒绝，直到重载；被拒的撤回让组合路由退役（锚私聊挂起到恢复的决定，恢复后新来源被 claim 并忽略）；挂起路由的残余读者会迁移旧库 schema；普通入口对非法选择由"整次激活失败"改为"整个选择丢弃、私聊走普通路径"。锚收窄（另一私聊普通）与"拒绝不改 Core 记录、不隐式建库"成立。
+- d2ecae2 起（DeepSeek 版，不在实现者分支谱系里，未合并）：账本只能由首次受信决定创建；带凭证且通过完整性检查的原库才被接受，撤回以排空证据门控；凭证只是库对自己的声明（整体替换的库同样通过）；首次建库失败、曾运行后删除/替换、旧库无凭证、在途轮次遇撤回（`uncertain` 算未结清）都没有产品内出口——锚私聊一直挂起、撤回一直拒绝，直到重载；被拒的撤回让组合路由退役（锚私聊挂起到恢复的决定，恢复后新来源被 claim 并忽略）；挂起路由的残余读者会迁移旧库 schema；普通入口对非法选择由"整次激活失败"改为"整个选择丢弃、私聊走普通路径"；普通入口对交接永远组合不出路由（只有首次受信决定能建库）——新状态目录上普通入口一律挂起 drain_unconfirmed、围锚私聊、永不回合。锚收窄（另一私聊普通）与"拒绝不改 Core 记录、不隐式建库"成立。
+- 86f615a/6f68d71 起（实现者分支，未合并）：撤回只从可读的原库确认排空——打开时核 inode 对停机期间的替换/删除没有证明（替换库、字节相同副本、删除后新建的空库上撤回都解析；未停止的 launch 被替换掩盖）；组合路由的撤回没有 launch/turn/outbox 审计（在途轮次遇撤回记 `uncertain`、回复丢失、撤回报 true）；被拒的撤回不记日志；M3 收窄后没有 owner-pilot 锚的被占用目标挂起不可见（不围栏、无通知、面板无目标），实现者自己的三例因此在 6f68d71 上失败。S4R（撤回后同一 chat 的新来源被 claim 后忽略）两版共有。
 - 15fcc46 起：E4 消除——真实形状的飞书消息在普通入口与受管 pilot 入口都重新入账并投递（此前 912b94f..1d90e4c 全站 `ignored`）；盘上 `messages[].source.createdAt` 开始出现（旧记录没有），Claude 路由从不经该门，交接围栏不受影响。携带非法时间的消息被整条拒绝（而非去掉时间继续），与规范事件校验一致。
 - 选择在激活时读取，`claudeRouting` 选项只在内存：启用、停用、重新启用都要重载 worker，“opt-in”不等于无重载。停用后不重载直接重新启用，路由保持 retired，owner 新消息改由普通路径（owner-pilot 终端）服务直到重载，重载后命中 S4；两种结果都不通知 owner。
 - 现网 atomic 组合不组合路由，上线 855a67a 本身不需要也不获得重载；节点 5 接通后才存在影响。
@@ -353,4 +405,4 @@ d2ecae2 事实（读码 + 运行）：
 
 ## 修订验收
 
-修复提交后用同一组 A/B 复验：新代新输入得到回执；旧代旧输入仍判 `duplicate`；错误配置下未选项目正常回复；异常退出仅在确认原写者退出后释放，旧 claim 与未知 turn 保留；发送器换代后回复不搁浅、同会话继续；S5/S6 的已验证行为不回退。节点 3 增量已复核（见上），其后的修复提交再按同一套件跑源码与打包入口。501db7c 的 atomic 挂起边界修复后，`test/claude-atomic-suspend-review.test.mjs` 的 A1 desired 去掉 todo 必须通过，A1/A2 FACT 改写为新的已验证行为（8bbf2c6 已完成 A1 部分）；A3（profile 可打开性）、A4（pilot 项目）与 A2 的静默挂起修复后，对应 desired 去掉 todo 必须通过；发布入口接通后 B1 desired 去掉 todo 必须通过，且 atomic 用例须经 `owner-pilot-entry.mjs` 与真实 `bundleOwnerPair` 产物跑。pilot 交接按协调者定的顺序验收（`msg_533dab782c34`）：先隔离（未授权/配置错误不认领 pilot；末条 Core 仍 `enabled` 即使 SQLite 已撤销也拒绝），再正向（全部正式 closed 且退出齐全 → 持久交接互斥旧 pilot 重启，新私聊只执行一次，旧 source/event 与控制指令不执行），写入与撤回只走受信入口，撤回先排空、未知永久保留；独立复验沿用原互斥与受众反例（A4 FACT 改为 desired）。326ffb9 上隔离与路由级正向已通过（见上节）；19eef41 上 H2 受众、I6 正向互斥（Core 拒绝新 activation）、持久记录与受信撤回入口、A1/A3/A4 与 A2 静默挂起均已通过对应 FACT。E3 desired 与 E3b desired（记录生效期间锚私聊不被普通路径静默服务，含 730c8d8 的回退形状）已在 3a4777a 验收通过（FACT 改写，红绿成对）。仍待：H5 desired（撤回等待在途轮次或告知 owner）。M3 desired（撤回后不重载即恢复、宿主可读到挂起）已在 94d44a9 验收通过（M3 FACT 改写，SW3 复证）。E4 已在 15fcc46 验收通过（E4 FACT 改写为修复后行为，E4 desired 去掉 todo 通过；实现者两条入口级用例含 13 位 `create_time`）。59f8603 上 R2 desired（判定不在账本旁创建任何文件）与 R4 desired（原地替换的账本被拒）按实现者取舍；predecessor/seal 共用判定后 `owner-pilot-atomic-predecessor` 与 `pilot-settlement` 必须继续通过。入口套件 `claude-routing-entry`、`group-routing-entry` 以串行结果为准。1d90e4c：S2 desired（verify-only 分支也复验结清）按实现者取舍；S1 的回执丢失恢复路径须写明（重新 prepare 或受信撤回）或让 switch 动作识别已写入的交接；流程序已按“先组合再追加”落地（94d44a9），正式入口每阶段一次激活不变。94d44a9：SW2 去掉 todo 通过、SW3/SW4 FACT 通过，协调者矩阵 (1)(2)(5)(6) 通过、(3) 处理器级通过、(4) 待 S2；SW5 边角须取舍——恢复分支应区分激活期的挂起路由与决定的挂起路由（重试不得回执 suspended 而不围栏），撤回处理器应在提交前打开残余账本或容忍其失败（不得删记录后拒绝）；S1、S2 与发布说明前提撰写时仍未提交。E3b desired（回退形状下锚私聊静默普通）由协调者定取舍；B1 FACT 已改写为当前形状并通过。58700ed：C1/C2 按预登记翻转通过、C3 新增通过、b46eb9b 基线上缺陷独立复现；SW4/M6/busy 与决定/撤回窗口两例不变，六套审查套件与 730c8d8 结果一致。3a4777a：SW5 两种形状按预登记四条通过（记录与围栏一致、跨重试恰一条通知、重试不回执 suspended 而不围栏、撤回不删记录后拒绝），E3/E3b FACT 通过，bundle guard 新形状通过，同组四例在 58700ed 上红、3a4777a 上绿；SW4/M6/busy、C1/C2/C3 不变。d2ecae2（DeepSeek 版）：新套件 `claude-handover-identity-review` 15/15 钉住凭证、排空门控与五类锁死；入口套件八处翻转（E1/E2/E3/E3b/M3/SW3/SW5×2）与 H5 翻转在对照 SHA 前不改钉；三套入口级失败是实现者侧期望与其自身行为不符（未跑过入口级）。合并前须：Core 记录持久化账本身份、身份不放在账本内或与 Core 比对、非交接组合不盖章、校验先于 `retire`、`uncertain` 轮次有结清路径、残余读者只读。待：发现 5 的收窄取舍（锚 chatId 来自密封提案，收窄只需把提案 chatId 传入挂起路由，不需持久化到决定记录）、S1、S2、H5；730c8d8 的回退形状仍是独立待决。
+修复提交后用同一组 A/B 复验：新代新输入得到回执；旧代旧输入仍判 `duplicate`；错误配置下未选项目正常回复；异常退出仅在确认原写者退出后释放，旧 claim 与未知 turn 保留；发送器换代后回复不搁浅、同会话继续；S5/S6 的已验证行为不回退。节点 3 增量已复核（见上），其后的修复提交再按同一套件跑源码与打包入口。501db7c 的 atomic 挂起边界修复后，`test/claude-atomic-suspend-review.test.mjs` 的 A1 desired 去掉 todo 必须通过，A1/A2 FACT 改写为新的已验证行为（8bbf2c6 已完成 A1 部分）；A3（profile 可打开性）、A4（pilot 项目）与 A2 的静默挂起修复后，对应 desired 去掉 todo 必须通过；发布入口接通后 B1 desired 去掉 todo 必须通过，且 atomic 用例须经 `owner-pilot-entry.mjs` 与真实 `bundleOwnerPair` 产物跑。pilot 交接按协调者定的顺序验收（`msg_533dab782c34`）：先隔离（未授权/配置错误不认领 pilot；末条 Core 仍 `enabled` 即使 SQLite 已撤销也拒绝），再正向（全部正式 closed 且退出齐全 → 持久交接互斥旧 pilot 重启，新私聊只执行一次，旧 source/event 与控制指令不执行），写入与撤回只走受信入口，撤回先排空、未知永久保留；独立复验沿用原互斥与受众反例（A4 FACT 改为 desired）。326ffb9 上隔离与路由级正向已通过（见上节）；19eef41 上 H2 受众、I6 正向互斥（Core 拒绝新 activation）、持久记录与受信撤回入口、A1/A3/A4 与 A2 静默挂起均已通过对应 FACT。E3 desired 与 E3b desired（记录生效期间锚私聊不被普通路径静默服务，含 730c8d8 的回退形状）已在 3a4777a 验收通过（FACT 改写，红绿成对）。仍待：H5 desired（撤回等待在途轮次或告知 owner）。M3 desired（撤回后不重载即恢复、宿主可读到挂起）已在 94d44a9 验收通过（M3 FACT 改写，SW3 复证）。E4 已在 15fcc46 验收通过（E4 FACT 改写为修复后行为，E4 desired 去掉 todo 通过；实现者两条入口级用例含 13 位 `create_time`）。59f8603 上 R2 desired（判定不在账本旁创建任何文件）与 R4 desired（原地替换的账本被拒）按实现者取舍；predecessor/seal 共用判定后 `owner-pilot-atomic-predecessor` 与 `pilot-settlement` 必须继续通过。入口套件 `claude-routing-entry`、`group-routing-entry` 以串行结果为准。1d90e4c：S2 desired（verify-only 分支也复验结清）按实现者取舍；S1 的回执丢失恢复路径须写明（重新 prepare 或受信撤回）或让 switch 动作识别已写入的交接；流程序已按“先组合再追加”落地（94d44a9），正式入口每阶段一次激活不变。94d44a9：SW2 去掉 todo 通过、SW3/SW4 FACT 通过，协调者矩阵 (1)(2)(5)(6) 通过、(3) 处理器级通过、(4) 待 S2；SW5 边角须取舍——恢复分支应区分激活期的挂起路由与决定的挂起路由（重试不得回执 suspended 而不围栏），撤回处理器应在提交前打开残余账本或容忍其失败（不得删记录后拒绝）；S1、S2 与发布说明前提撰写时仍未提交。E3b desired（回退形状下锚私聊静默普通）由协调者定取舍；B1 FACT 已改写为当前形状并通过。58700ed：C1/C2 按预登记翻转通过、C3 新增通过、b46eb9b 基线上缺陷独立复现；SW4/M6/busy 与决定/撤回窗口两例不变，六套审查套件与 730c8d8 结果一致。3a4777a：SW5 两种形状按预登记四条通过（记录与围栏一致、跨重试恰一条通知、重试不回执 suspended 而不围栏、撤回不删记录后拒绝），E3/E3b FACT 通过，bundle guard 新形状通过，同组四例在 58700ed 上红、3a4777a 上绿；SW4/M6/busy、C1/C2/C3 不变。d2ecae2（DeepSeek 版）：新套件 `claude-handover-identity-review` 15/15 钉住凭证、排空门控与五类锁死；入口套件八处翻转（E1/E2/E3/E3b/M3/SW3/SW5×2）与 H5 翻转在对照 SHA 前不改钉；三套入口级失败是实现者侧期望与其自身行为不符（未跑过入口级）。合并前须：Core 记录持久化账本身份、身份不放在账本内或与 Core 比对、非交接组合不盖章、校验先于 `retire`、`uncertain` 轮次有结清路径、残余读者只读。待：发现 5 的收窄取舍（锚 chatId 来自密封提案，收窄只需把提案 chatId 传入挂起路由，不需持久化到决定记录）、S1、S2、H5；730c8d8 的回退形状仍是独立待决。86f615a/6f68d71（对照）：同一组套件按设计条件（`CERT`/`ANCHOR_ONLY`）改钉后在两版上串行全绿（入口 18/18、矩阵 9/9、路由 14/0/6 todo、挂起 9/0/1、handoff 6/0/1 todo）；DESIRED A2 occupied（无锚目标的可见挂起）在 6f68d71 上 todo 失败，实现者 `claude-atomic-host` 第 2/3 例与 `claude-atomic-suspend` 第 3 例在 6f68d71 上失败（86f615a 上通过）——M3 收窄先定取舍；撤回边界须按「两版比较」的最窄范围补 Core 持久化账本身份与停机期替换/删除的拒绝，S4R 须消除（交接撤回不持久撤销 enrollment）。未经共同验证不合并。

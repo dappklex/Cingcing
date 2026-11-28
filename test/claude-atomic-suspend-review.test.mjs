@@ -17,7 +17,7 @@
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, realpath } from "node:fs/promises";
-import { existsSync, mkdtempSync, realpathSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -77,6 +77,12 @@ const privateEventFor = (messageId, text, { chat = "oc_dm", actor = target.owner
   },
 });
 const suspensionNotice = /^Claude 私聊路由已暂停（[^（）]+）：本项目的私聊消息暂不处理，已交接的旧来源与试运行指令不受影响。$/;
+// 6f68d71 (the Claude lineage's M3 narrowing) fences a suspended route's
+// target only in its owner-pilot anchor chat. d2ecae2 and every revision up to
+// 86f615a fence an occupied target in every private chat it has.
+const ANCHOR_ONLY = /chatId === anchorChat\(projectId\)/.test(
+  readFileSync(new URL("../src/main.mjs", import.meta.url), "utf8"),
+);
 
 async function harness(t) {
   const base = await realpath(await mkdtemp(join(tmpdir(), "claude-atomic-suspend-")));
@@ -226,6 +232,9 @@ async function harness(t) {
         plugin,
         instance,
         claudeDiagnostic: () => diagnostics.filter((d) => /Claude 私聊/.test(d)).at(-1) ?? null,
+        // The host's panel view (the registered handler runs under the atomic
+        // gate, so it settles asynchronously).
+        snapshot: () => f.handlers.get("snapshot")(),
         // The fixture closes f.handle after the test; a close the test already
         // ran (and whose rejection it asserted) must not run a second time.
         forget() {
@@ -356,7 +365,7 @@ test(
 );
 
 test(
-  "REVIEW-FACT A2 occupied (19eef41): a refused proposal naming a target the route occupied before (ledger rows) suspends it visibly — new private sources are fenced with no terminal input, the owner is told once in the owner's own private chat only, a stranger's private source is fenced silently, pilot commands are never claimed, the unrelated project is served; after a reload without the proposal the target is back on the ordinary path and the old claim stays denied",
+  `REVIEW-FACT A2 occupied (19eef41; 6f68d71 narrowed by M3): a refused proposal naming a target the route occupied before (ledger rows) ${ANCHOR_ONLY ? "without an owner-pilot anchor fences nothing — the owner's two new private sources and even the pilot command reach the terminal through the ordinary path, no notice is sent, only the old claim stays denied, and the panel names no target — the suspension is a stderr line only" : "suspends it visibly — the owner's new private sources are fenced with no terminal input, the owner is told once in the owner's own private chat only, a stranger's private source never reaches a terminal (dropped as not the owner's, on every revision), pilot commands are never claimed, the unrelated project is served"}; after a reload without the proposal the target is back on the ordinary path and the old claim stays denied`,
   { timeout: 240000 },
   async (t) => {
     const h = await harness(t);
@@ -374,6 +383,31 @@ test(
     if (a.unsupported) return t.skip("createAtomicPlugin admits no Claude proposal on this commit");
     try {
       await a.emit("p", 1);
+      if (ANCHOR_ONLY) {
+        // Nothing is fenced by the suspension: the owner's two new private
+        // sources and the pilot command take the ordinary path (the stranger's
+        // source is not the owner's — incomingAuthorized drops it on every
+        // revision, fenced or not); no notice is ever sent.
+        await a.emit("p", 2);
+        await a.emit("p", 3);
+        await a.emit("p", 4);
+        await a.emit("q", 1);
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        assert.deepEqual(h.outbound, [], "no notice");
+        assert.deepEqual(h.legacy.map((l) => l.terminal), ["t", "t", "t", "tq"]);
+        assert.match(h.legacy[0].text, /target private request/);
+        assert.match(h.legacy[1].text, /second private request/);
+        assert.match(h.legacy[2].text, /cingcing-pilot start/);
+        assert.match(h.legacy[3].text, /"text":"unrelated private request"/);
+        assert.match(a.claudeDiagnostic() ?? "", /Claude executable unavailable/);
+        assert.deepEqual(h.ledger().claims.map((c) => c.messageId), ["om_old_claim"]);
+        assert.deepEqual(h.ledger().fenced, []);
+        assert.equal(a.instance.store.snapshot().worker.status, "ready");
+        // The panel names no target without an owner-pilot anchor on either
+        // lineage: the suspension is visible nowhere but the stderr line.
+        assert.equal((await a.snapshot()).ownerPilotClaudeRouting, undefined);
+        return;
+      }
       // The first fenced owner source carries the notice: to the owner's own
       // chat, as a chat_id message, and nothing else happens.
       await eventually(() => h.outbound.length === 1, "the suspension notice");
@@ -397,6 +431,7 @@ test(
       assert.deepEqual(h.ledger().claims.map((c) => c.messageId), ["om_old_claim"]);
       assert.deepEqual(h.ledger().fenced, []);
       assert.equal(a.instance.store.snapshot().worker.status, "ready");
+      assert.equal((await a.snapshot()).ownerPilotClaudeRouting, undefined);
     } finally {
       await a.plugin.close().catch(() => {});
       a.forget();
@@ -417,6 +452,34 @@ test(
     assert.equal(reloaded.instance.store.snapshot().worker.status, "ready");
     await reloaded.plugin.close();
     reloaded.forget();
+  },
+);
+
+test(
+  "REVIEW-DESIRED A2 occupied: an occupied target without an owner-pilot anchor is suspended visibly — its owner's new private sources are fenced and the owner told once, as a target with an anchor is",
+  { timeout: 240000, todo: ANCHOR_ONLY },
+  async (t) => {
+    // On d2ecae2 and every revision through 86f615a this is the FACT above.
+    if (!ANCHOR_ONLY) return t.skip("met: the suspended route fences every private chat of an occupied target");
+    const h = await harness(t);
+    await h.seedClaim("p", "om_old_claim");
+    const a = await h.activate({ projects: [target], profile }, {
+      p: [
+        privateEventFor("om_d_new1", "target private request"),
+        privateEventFor("om_d_new2", "second private request"),
+      ],
+    });
+    if (a.unsupported) return t.skip("createAtomicPlugin admits no Claude proposal on this commit");
+    try {
+      await a.emit("p", 1);
+      await a.emit("p", 2);
+      assert.equal(h.outbound.length, 1, "the suspension notice");
+      assert.equal(h.legacy.length, 0, "the occupied target's private sources are fenced");
+      assert.equal(h.ledger().fenced.length, 2);
+    } finally {
+      await a.plugin.close().catch(() => {});
+      a.forget();
+    }
   },
 );
 

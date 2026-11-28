@@ -28,12 +28,20 @@ import { FeishuConnection } from "../src/feishu.mjs";
 import { parseFeishuInbound } from "../src/feishu-inbound.mjs";
 import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../src/codex-restricted-app-server-profile.mjs";
 import { localModel } from "../scripts/claude-validation/model.mjs";
+import { ConversationStore } from "../src/conversation-store.mjs";
 import { ownerPilotApprovalId, ownerSuccessorApprovalId } from "../src/managed-owner-pilot-contract.mjs";
 import {
   decideOwnerPilotHandover,
   ownerPilotHandoverProof,
 } from "../src/managed-owner-pilot-handover.mjs";
 import { fixture } from "./fixtures/plugin-atomic-fixture.mjs";
+
+// The withdrawal-protection design of the tree under test. d2ecae2 (DeepSeek's
+// variant, kept apart from the implementer's lineage) certifies the ledger
+// file's identity inside the ledger; the Claude lineage (… 86f615a, 6f68d71)
+// compares the path's identity with the one the running instance observed at
+// open. The cases the two designs settle differently branch on this.
+const CERT = typeof ConversationStore.prototype.certifyClaudeLedgerIdentity === "function";
 
 const claudeExecutable = await (async () => {
   for (const candidate of [
@@ -194,6 +202,25 @@ function ledgerAt(file) {
       launches: rows("SELECT state FROM managed_launches ORDER BY id").map((r) => r.state),
       fenced: rows(
         "SELECT message_id AS messageId, reason FROM claude_fenced_sources ORDER BY message_id",
+      ),
+    };
+  } finally {
+    db.close();
+  }
+}
+// Read-only view of the ledger's enrollments: how many, their lifecycle
+// states, and which source keys were dispatched.
+function enrollmentRows(file) {
+  const db = new DatabaseSync(file, { readOnly: true });
+  const rows = (sql) => db.prepare(sql).all().map((r) => ({ ...r }));
+  try {
+    return {
+      enrollments: rows("SELECT id FROM managed_enrollments").length,
+      lifecycle: rows("SELECT state, reason FROM managed_enrollment_lifecycle ORDER BY enrollment").map(
+        (r) => ({ state: r.state, reason: r.reason }),
+      ),
+      dispatches: rows("SELECT source_key AS sourceKey FROM managed_dispatches ORDER BY id").map(
+        (r) => r.sourceKey,
       ),
     };
   } finally {
@@ -506,7 +533,7 @@ async function ordinary(t, { decide = true, pilot = true } = {}) {
 }
 
 test(
-  "REVIEW-FACT E1 ordinary entry: with the persistent handover in effect and a sealed selection file, only a timely unsealed source of the anchor chat turns; another private chat (real-shaped since 15fcc46, or timeless) is served by the ordinary path, while old or timeless anchor sources, sealed pilot sources and pilot commands never reach the model or the reply transport",
+  `REVIEW-FACT E1 ordinary entry (${CERT ? "d2ecae2" : "3a4777a..6f68d71"}): with the persistent handover in effect and a sealed selection file, ${CERT ? "the ordinary entry composes nothing — only the first trusted decision may create the ledger, so without one the route is suspended (drain unconfirmed): the anchor chat is fenced with one owner notice and no source of it ever turns, another private chat stays ordinary and pilot commands stay refused" : "only a timely unsealed source of the anchor chat turns; another private chat (real-shaped since 15fcc46, or timeless) is served by the ordinary path, while old or timeless anchor sources, sealed pilot sources and pilot commands never reach the model or the reply transport"}`,
   { timeout: 300000 },
   async (t) => {
     if (!requiresCli(t)) return;
@@ -515,6 +542,46 @@ test(
       projects: [{ projectId: "p", ownerId: "ou_owner", appId: "cli_fixture", handoff: h.proof }],
       profile: h.profile,
     });
+    if (CERT) {
+      // d2ecae2: the ordinary entry never creates the ledger (only the first
+      // trusted decision may) and a handover binding without a certified
+      // ledger composes nothing — the route is suspended, the anchor chat
+      // fenced with one notice, no turn ever. Another private chat stays
+      // ordinary and pilot commands stay refused (the ordinary path's rule).
+      assert.deepEqual((await h.snapshot()).ownerPilotClaudeRouting, {
+        projectId: "p",
+        status: "suspended",
+        code: "claude_handover_drain_unconfirmed",
+        fenced: true,
+      });
+      assert.equal(h.ledger(), null, "no ledger");
+      assert.equal(
+        (await h.receive("om_dm", "Remember WORD-entry1. Reply OK.", { createdAt: Date.now() })).status,
+        "ignored",
+      );
+      await eventually(() => h.outbound.length === 1, "the notice");
+      assert.equal(h.outbound[0].data.receive_id, "oc_dm");
+      assert.match(
+        JSON.parse(h.outbound[0].data.content).text,
+        /^Claude 私聊路由已暂停（claude_handover_drain_unconfirmed）：/,
+      );
+      assert.equal(
+        (await h.receive("om_dm2", "Remember WORD-entry2. Reply OK.", { createdAt: Date.now() })).status,
+        "ignored",
+      );
+      assert.equal((await h.receive("om_cmd", pilotCommand)).status, "ignored");
+      assert.deepEqual(
+        await h.receive("om_other", "Remember WORD-other. Reply OK.", { chat: "oc_other" }),
+        { status: "received" },
+      );
+      await sleep(600);
+      assert.equal(h.outbound.length, 1, "no second notice");
+      assert.equal(h.model.requests.length, 0, "no turn ever");
+      assert.equal(h.privateInputs.length, 1, "only the other private chat");
+      assert.match(h.privateInputs[0].text, /WORD-other\./);
+      assert.equal(h.ledger(), null, "still no ledger");
+      return;
+    }
     const noClaude = async (label) => {
       await sleep(300);
       assert.deepEqual(h.model.requests, [], label + ": model requests");
@@ -639,13 +706,112 @@ test(
 );
 
 test(
-  "REVIEW-FACT E2 ordinary entry: a selection without a proof, with a proof but no trusted decision, or naming another chat or owner is refused before any ledger opens and leaves the pilot state untouched; the next valid selection activates",
+  `REVIEW-FACT E2 ordinary entry (${CERT ? "d2ecae2" : "3a4777a..6f68d71"}): a selection without a proof, with a proof but no trusted decision, or naming another chat or owner is ${CERT ? "not refused: the activation succeeds with the selection dropped and the route suspended (a stderr diagnostic names the reason), no ledger opens and the pilot state is untouched; with the handover in effect the anchor chat is fenced with one owner notice per activation, without a decision nothing is fenced; the next valid selection suspends the target as well (E1)" : "refused before any ledger opens and leaves the pilot state untouched; the next valid selection activates and turns"}`,
   { timeout: 240000 },
   async (t) => {
     if (!requiresCli(t)) return;
     const h = await ordinary(t);
     const before = await h.pilotState();
     const entry = { projectId: "p", ownerId: "ou_owner", appId: "cli_fixture" };
+    if (CERT) {
+      // d2ecae2 wraps the selection's composition in try/catch: a refused
+      // selection no longer fails the activation — the route is suspended
+      // with a diagnostic, nothing opens a ledger and the pilot state is
+      // untouched. The anchor chat is fenced while the handover is in effect
+      // (one notice per activation); without a decision nothing is fenced.
+      const lines = [];
+      const original = console.error;
+      console.error = (...a) => lines.push(a.map(String).join(" "));
+      const diagnostic = () => lines.find((l) => /Claude 私聊路由未装配/.test(l)) ?? "";
+      try {
+        for (const [label, projects, reason] of [
+          ["no proof", [entry], /requires an explicit Claude handoff record/],
+          [
+            "another chat",
+            [{ ...entry, chatId: "oc_other", handoff: h.proof }],
+            /differs from the owner pilot anchor/,
+          ],
+          [
+            "another owner",
+            [{ ...entry, ownerId: "ou_other", handoff: h.proof }],
+            /does not match the project/,
+          ],
+        ]) {
+          lines.length = 0;
+          const instance = await h.start({ projects, profile: h.profile });
+          assert.match(diagnostic(), /未装配（managed_claude_unavailable）/, label);
+          assert.match(diagnostic(), reason, label);
+          assert.equal(existsSync(join(h.dir, "managed-claude.sqlite")), false, label);
+          assert.deepEqual(await h.pilotState(), before, label);
+          assert.deepEqual((await h.snapshot()).ownerPilotClaudeRouting, {
+            projectId: "p",
+            status: "suspended",
+            code: "managed_claude_unavailable",
+            fenced: true,
+          });
+          assert.equal(
+            (await h.receive("om_" + label, "Remember WORD-" + label + ". Reply OK.", { createdAt: Date.now() })).status,
+            "ignored",
+            label,
+          );
+          await sleep(300);
+          assert.equal(h.privateInputs.length, 0, label + ": never the ordinary path");
+          assert.equal(h.model.requests.length, 0, label);
+          await instance.close();
+        }
+        assert.deepEqual(
+          h.outbound.map((o) => o.data.receive_id),
+          ["oc_dm", "oc_dm", "oc_dm"],
+          "one notice per activation, to the anchor chat",
+        );
+        // A proof of another shape is refused the same way.
+        const otherProject = await ordinary(t);
+        lines.length = 0;
+        const other = await otherProject.start({
+          projects: [
+            { projectId: "p", ownerId: "ou_owner", appId: "cli_fixture", handoff: { ...h.proof, version: 2 } },
+          ],
+          profile: otherProject.profile,
+        });
+        assert.match(diagnostic(), /requires an explicit Claude handoff record/);
+        assert.equal(existsSync(join(otherProject.dir, "managed-claude.sqlite")), false);
+        await other.close();
+        // No trusted decision: the proof alone composes nothing — and fences
+        // nothing.
+        const undecided = await ordinary(t, { decide: false });
+        lines.length = 0;
+        const undecidedInstance = await undecided.start({
+          projects: [{ ...entry, handoff: undecided.proof }],
+          profile: undecided.profile,
+        });
+        assert.match(diagnostic(), /Owner pilot Claude handover is not in effect/);
+        assert.equal(existsSync(join(undecided.dir, "managed-claude.sqlite")), false);
+        assert.equal((await undecided.pilotState()).handover, undefined);
+        assert.deepEqual((await undecided.snapshot()).ownerPilotClaudeRouting, {
+          projectId: "p",
+          status: "suspended",
+          code: "managed_claude_unavailable",
+          fenced: false,
+        });
+        await undecidedInstance.close();
+        // The refusals broke nothing durable — but on this lineage the valid
+        // selection composes nothing either (E1): no ledger, no turn.
+        lines.length = 0;
+        await h.start({ projects: [{ ...entry, handoff: h.proof }], profile: h.profile });
+        assert.match(diagnostic(), /未装配（claude_handover_drain_unconfirmed）/);
+        assert.deepEqual((await h.snapshot()).ownerPilotClaudeRouting, {
+          projectId: "p",
+          status: "suspended",
+          code: "claude_handover_drain_unconfirmed",
+          fenced: true,
+        });
+        assert.equal(existsSync(join(h.dir, "managed-claude.sqlite")), false);
+        assert.equal(h.model.requests.length, 0);
+      } finally {
+        console.error = original;
+      }
+      return;
+    }
     const refused = async (label, projects, pattern) => {
       await assert.rejects(h.start({ projects, profile: h.profile }), pattern, label);
       assert.equal(existsSync(join(h.dir, "managed-claude.sqlite")), false, label);
@@ -788,12 +954,16 @@ test(
 // E3 (3a4777a): with the handover decided and no Claude selection sealed, the
 // ordinary entry composes no route — but the record alone now fences the
 // anchor project's private chat through the suspended route
-// (claude_handover_without_route): the owner is told once, neither private
-// chat reaches a terminal or a model, pilot commands stay refused, no ledger
-// is created, the record is untouched, and the panel shows the fenced state.
-// (19eef41..730c8d8: the ordinary path served both private chats silently.)
+// (claude_handover_without_route): the owner is told once, the anchor chat
+// reaches no terminal and no model, pilot commands stay refused, no ledger is
+// created, the record is untouched, and the panel shows the fenced state.
+// (19eef41..730c8d8: the ordinary path served both private chats silently;
+// 3a4777a..f236424 fenced the whole project.) Since 6f68d71 (M3 narrowed;
+// d2ecae2's lineage narrows the same way in suspendedClaudeDisposition) the
+// suspension fences the anchor chat alone: another private chat of the project
+// is served by the ordinary path — the terminal, never the model, no notice.
 test(
-  "REVIEW-FACT E3 ordinary entry (3a4777a): with the handover decided and no Claude selection sealed, the record alone fences the anchor project — the anchor chat's source is ignored with one owner notice, another private chat silently, pilot commands refused; nothing reaches a terminal or a model, no ledger is created, the record is untouched and the panel shows the fenced suspension",
+  "REVIEW-FACT E3 ordinary entry (3a4777a, narrowed by 6f68d71): with the handover decided and no Claude selection sealed, the record alone fences the anchor chat — the anchor chat's source is ignored with one owner notice, another private chat of the project is served by the ordinary path, pilot commands refused; nothing reaches a model, no ledger is created, the record is untouched and the panel shows the fenced suspension",
   { timeout: 120000 },
   async (t) => {
     if (!requiresCli(t)) return;
@@ -810,16 +980,21 @@ test(
     );
     assert.equal(h.outbound[0].data.receive_id, "oc_dm");
     assert.equal(h.outbound[0].params.receive_id_type, "chat_id");
-    // The suspension's scope is the whole target (M3): the other private chat
-    // is fenced too, silently.
-    assert.equal(
-      (await h.receive("om_other", "Remember WORD-other. Reply OK.", { chat: "oc_other" })).status,
-      "ignored",
+    // The suspension fences the anchor chat alone: the other private chat of
+    // the project keeps the ordinary path — the terminal, never the model —
+    // and gets no notice.
+    assert.deepEqual(
+      await h.receive("om_other", "Remember WORD-other. Reply OK.", { chat: "oc_other" }),
+      { status: "received" },
     );
     assert.equal((await h.receive("om_cmd", pilotCommand)).status, "ignored");
     await sleep(300);
     assert.equal(h.outbound.length, 1, "no second notice");
-    assert.deepEqual(h.privateInputs, []);
+    assert.deepEqual(
+      h.privateInputs.map((i) => [i.terminal, /WORD-[a-z]+\./.exec(i.text)?.[0]]),
+      [["dm-terminal", "WORD-other."]],
+      "the other chat's input alone reached a terminal",
+    );
     assert.deepEqual(h.model.requests, []);
     assert.equal(existsSync(join(h.dir, "managed-claude.sqlite")), false);
     assert.deepEqual((await h.pilotState()).handover.handovers.length, 1);
@@ -843,7 +1018,7 @@ test(
 // is untouched, and the panel shows the state. (730c8d8: the anchor chat was
 // served by the ordinary path again, silently.)
 test(
-  "REVIEW-FACT E3b ordinary entry, the rollback switch (3a4777a): after a reload with claudeSelectionFile false, the selection file still in place and the handover in effect, the anchor chat's new sources are fenced by the record with one owner notice — never the ordinary path, no model — the old claim stays denied, the record is untouched and the panel shows the fenced suspension",
+  `REVIEW-FACT E3b ordinary entry, the rollback switch (${CERT ? "d2ecae2" : "3a4777a"}): after a reload with claudeSelectionFile false, the selection file still in place and the handover in effect, ${CERT ? "the record alone fences the anchor chat with one owner notice — never the ordinary path, no model, no ledger (nothing was composed before the rollback either, so there is no old claim to keep denied)" : "the anchor chat's new sources are fenced by the record with one owner notice — never the ordinary path, no model — the old claim stays denied, the record is untouched and the panel shows the fenced suspension"}`,
   { timeout: 180000 },
   async (t) => {
     if (!requiresCli(t)) return;
@@ -852,6 +1027,50 @@ test(
       projects: [{ projectId: "p", ownerId: "ou_owner", appId: "cli_fixture", handoff: h.proof }],
       profile: h.profile,
     });
+    if (CERT) {
+      // d2ecae2: the ordinary entry composes nothing before the rollback
+      // either (E1) — there is no claim to keep denied. The switch itself
+      // behaves the same: the residual selection file composes no route and
+      // the record alone fences the anchor chat, telling the owner once.
+      assert.deepEqual((await h.snapshot()).ownerPilotClaudeRouting, {
+        projectId: "p",
+        status: "suspended",
+        code: "claude_handover_drain_unconfirmed",
+        fenced: true,
+      });
+      await h.reopen({ claudeSelectionFile: false });
+      assert.ok(existsSync(join(h.dir, "claude-routing.json")));
+      assert.deepEqual((await h.snapshot()).ownerPilotClaudeRouting, {
+        projectId: "p",
+        status: "suspended",
+        code: "claude_handover_without_route",
+        fenced: true,
+      });
+      assert.equal(
+        (await h.receive("om_dm", "Remember WORD-rollback. Reply OK.", { createdAt: Date.now() })).status,
+        "ignored",
+      );
+      await eventually(() => h.outbound.length === 1, "the owner's notice");
+      assert.match(
+        JSON.parse(h.outbound[0].data.content).text,
+        /^Claude 私聊路由已暂停（claude_handover_without_route）：/,
+      );
+      assert.equal(
+        (await h.receive("om_new", "Remember WORD-after-rollback. Reply OK.", { createdAt: Date.now() })).status,
+        "ignored",
+      );
+      assert.deepEqual(
+        await h.receive("om_other", "Remember WORD-other. Reply OK.", { chat: "oc_other" }),
+        { status: "received" },
+      );
+      await sleep(300);
+      assert.equal(h.outbound.length, 1, "no second notice");
+      assert.deepEqual(h.privateInputs.map((i) => i.terminal), ["dm-terminal"]);
+      assert.equal(h.model.requests.length, 0);
+      assert.equal(h.ledger(), null, "no ledger");
+      assert.equal((await h.pilotState()).handover.handovers.length, 1);
+      return;
+    }
     assert.equal((await h.receive("om_dm", "Remember WORD-rollback. Reply OK.", { createdAt: Date.now() })).status, "received");
     await eventually(() => h.outbound.length === 1 && h.model.requests.length === 1, "the turn");
     await h.reopen({ claudeSelectionFile: false });
@@ -1377,7 +1596,7 @@ test(
 // with the trusted withdrawal in the same instance (19eef41..4886ef0 kept the
 // target fenced until a reload — the former "M3 desired").
 test(
-  "REVIEW-FACT M3 managed entry: an atomic proposal naming another chat is refused at composition without a ledger row; because the handover is in effect the named anchor project is suspended visibly — the owner is told once, in the anchor chat only, new private sources are fenced (no terminal input, no turn), a stranger's private source is fenced silently, pilot commands are never claimed, an undelivered notice is retried by the next fenced source, the panel shows the suspension; the trusted withdrawal releases the target in the same instance (94d44a9) and new sources take the ordinary path without a reload",
+  `REVIEW-FACT M3 managed entry (${CERT ? "d2ecae2" : "3a4777a..6f68d71"}): an atomic proposal naming another chat is refused at composition without a ledger row; because the handover is in effect the named anchor project is suspended visibly — the owner is told once, in the anchor chat only, new private sources are fenced (no terminal input, no turn), a stranger's private source is dropped by authorisation before any route sees it, pilot commands are never claimed, an undelivered notice is retried by the next fenced source, the panel shows the suspension; ${CERT ? "the trusted withdrawal refuses (drain unconfirmed) and the record, the fence and the suspended panel stay — across the refusal and a reload" : "the trusted withdrawal releases the target in the same instance (94d44a9) and new sources take the ordinary path without a reload"}`,
   { timeout: 300000 },
   async (t) => {
     if (!requiresCli(t)) return;
@@ -1423,7 +1642,9 @@ test(
     assert.equal(notice.data.receive_id, "oc_dm", "the notice goes to the anchor chat only");
     assert.match(JSON.parse(notice.data.content).text, suspensionNotice);
     assert.equal(h.legacy.length, 0);
-    // No second notice; a stranger's private source is fenced without one.
+    // No second notice. A stranger's private source is not the route's doing:
+    // authorisation (sender = owner) drops it before any route sees it, on
+    // every revision — it is neither served nor fenced.
     await second.emit("third owner source: no second notice");
     await managedChecks(h, second, { model: 0, sends: 1 });
     await second.emit("stranger's private source");
@@ -1454,6 +1675,47 @@ test(
     await managedChecks(h, second, { model: 0, sends: 1 });
     assert.equal(h.legacy.length, 0);
     assert.deepEqual(h.ledger(), empty, "the suspension fences without writing rows");
+    if (CERT) {
+      // d2ecae2: the suspended route has no withdrawal that could confirm a
+      // drain — the trusted withdrawal refuses before the record changes, the
+      // handler replaces the route with an anchor-only suspension of its own
+      // code, and nothing in the product ends it: the record, the fence and
+      // the suspended panel stay across the refused withdrawal and a reload.
+      await assert.rejects(h.capture(() => h.withdraw()), {
+        code: "claude_handover_drain_unconfirmed",
+      });
+      const held = await h.snapshot();
+      assert.equal(held.ownerPilotStartAvailable, false);
+      assert.deepEqual(held.ownerPilotClaudeHandover, panel.ownerPilotClaudeHandover, "the record stays");
+      assert.deepEqual(held.ownerPilotClaudeRouting, {
+        projectId: "p",
+        status: "suspended",
+        code: "claude_handover_drain_unconfirmed",
+        fenced: true,
+      });
+      assert.equal(runtimeHeld(second), false);
+      await second.emit("new source after the refused withdrawal");
+      await managedChecks(h, second, { model: 0, sends: 1 });
+      assert.equal(h.legacy.length, 0, "still fenced");
+      assert.equal(h.sendRequests().length, 1, "no second notice");
+      assert.deepEqual(h.ledger(), empty);
+      await h.close(second);
+      const locked = await h.activate(h.proposal(proof, { chatId: "oc_other" }), {
+        p: [rawEvent("om_reload", "ordinary after the reload")],
+      });
+      assert.match(locked.claudeDiagnostic(), /differs from the owner pilot anchor/);
+      assert.deepEqual((await h.snapshot()).ownerPilotClaudeRouting, {
+        projectId: "p",
+        status: "suspended",
+        code: "managed_claude_unavailable",
+        fenced: true,
+      });
+      await locked.emit("new source after the reload");
+      await managedChecks(h, second, { model: 0, sends: 2 });
+      assert.equal(h.legacy.length, 0, "fenced after the reload too");
+      await h.close(locked);
+      return;
+    }
     // The trusted withdrawal ends the record and — 94d44a9 — releases the
     // target in this same instance: the anchor chat is ordinary again at once,
     // no second notice, no row ever written. (19eef41..4886ef0 kept it
@@ -1717,11 +1979,18 @@ test(
 // told once, nothing turns, the panel shows it, no ledger is written. The same
 // decision resumed while the cause persists keeps that route (no second
 // record, no second notice); once the cause is gone it composes — still no
-// second record, nothing re-sent — and the next timely source turns once. The
-// trusted withdrawal releases a suspended target in the same instance too,
-// and the owner's text is ordinary again before any reload.
+// second record, nothing re-sent — and the next timely source turns once.
+// Since 6f68d71 the suspension fences the anchor chat alone: the project's
+// other private chat keeps the ordinary path while the anchor chat is fenced
+// (3a4777a..f236424 fenced both). The trusted withdrawal of that suspended
+// route: since 86f615a (and on d2ecae2) no ledger was ever opened for it, so
+// no drain can be confirmed — it refuses and the record stays (94d44a9..
+// a0b5477 resolved and released the target in the same instance). The exit is
+// by design: the Claude lineage's resumed decision composes on a fresh ledger
+// and its composed withdrawal resolves; d2ecae2 may not create the ledger for
+// a resumed decision and keeps refusing.
 test(
-  "REVIEW-FACT SW3 managed entry, failed composition after the decision (94d44a9): the record is durable and the route suspended — the target fenced (the other private chat too, silently), the owner told once, the panel shows it, no ledger; a resumed decision that fails again keeps that route; the trusted withdrawal releases the target in the same instance; a later decision that fails once and then resumes composes once — no second notice, the next source turns once, one record per decision",
+  `REVIEW-FACT SW3 managed entry, failed composition after the decision (94d44a9; scope narrowed by 6f68d71, withdrawal since 86f615a): the record is durable and the route suspended — the anchor chat fenced, the owner told once, the panel shows it, no ledger, the project's other private chat ordinary with no notice; a resumed decision that fails again keeps that route; the trusted withdrawal refuses (drain unconfirmed) and the record, the fence and the panel stay; ${CERT ? "a resumed decision may not create the ledger: still suspended, still fenced, the withdrawal refuses again" : "once the cause is gone the same decision composes and the next source turns once; its composed withdrawal resolves and the owner's text is ordinary again"}`,
   { timeout: 420000 },
   async (t) => {
     if (!requiresCli(t)) return;
@@ -1775,66 +2044,167 @@ test(
     await managedChecks(h, second, { model: 0, sends: 1 });
     assert.equal(h.sendRequests().length, 1);
     assert.equal(h.legacy.length, 0);
-    // The suspension claims every private source of the occupied project: the
-    // other private chat is fenced too, silently (a composed route would
-    // claim the anchor chat only).
+    // The suspension claims the anchor chat only: the project's other private
+    // chat keeps the ordinary path, with no notice and no turn.
     await second.emit("other chat while suspended");
     await managedChecks(h, second, { model: 0, sends: 1 });
     assert.equal(h.sendRequests().length, 1, "no notice for the other chat");
-    assert.equal(h.legacy.length, 0);
+    assert.equal(h.legacy.length, 1, "the other chat took the ordinary path");
+    assert.match(h.legacy[0].text, /WORD-other-suspended\./);
     // Resumed while the cause persists: the same suspended route, nothing new.
     assert.deepEqual(await h.decide(), failed);
     assert.deepEqual((await h.snapshot()).ownerPilotClaudeRouting, suspended);
     assert.deepEqual(second.store.snapshot().ownerPilotClaudeHandover.handovers, [entry]);
     assert.equal(h.sendRequests().length, 1);
     assert.equal(h.ledger(), null);
-    // The trusted withdrawal releases the target in this instance.
+    // The trusted withdrawal cannot confirm the drain — no ledger was ever
+    // opened for this route, so there is nothing to confirm — and refuses
+    // before the record is touched: the record stays, the anchor chat stays
+    // fenced, the pilot start stays unavailable, a second attempt refuses the
+    // same way and no notice is sent again. (94d44a9..a0b5477: the withdrawal
+    // resolved and released the target in the same instance.)
+    await assert.rejects(h.capture(() => h.withdraw()), { code: "claude_handover_drain_unconfirmed" });
+    assert.equal(runtimeHeld(second), false);
+    await assert.rejects(h.capture(() => h.withdraw()), { code: "claude_handover_drain_unconfirmed" });
+    assert.equal((await h.snapshot()).ownerPilotStartAvailable, false);
+    assert.equal(second.store.snapshot().ownerPilotClaudeHandover.handovers.length, 1, "the record stays");
+    if (CERT)
+      // d2ecae2 retires the suspended route before its audit: the panel then
+      // carries the audit's code instead of the composition's.
+      assert.deepEqual((await h.snapshot()).ownerPilotClaudeRouting, {
+        ...suspended,
+        code: "claude_handover_drain_unconfirmed",
+      });
+    else assert.deepEqual((await h.snapshot()).ownerPilotClaudeRouting, suspended);
+    await second.emit("ordinary after the refused withdrawal");
+    await managedChecks(h, second, { model: 0, sends: 1 });
+    assert.equal(h.legacy.length, 1, "the owner's text is still fenced");
+    assert.equal(h.sendRequests().length, 1, "no notice on the refusal");
+    assert.equal(h.ledger(), null);
+    // The cause is gone: the same decision resumes.
+    await mkdir(workspace);
+    if (CERT) {
+      // The resumed decision may not create the ledger: it composes nothing
+      // again — still one record, no new notice — the anchor chat stays
+      // fenced and the withdrawal keeps refusing. No exit short of a ledger
+      // the design accepts (see the identity suite).
+      const { routing: again } = await h.decide();
+      assert.deepEqual(again, { status: "suspended", code: "claude_handover_drain_unconfirmed" });
+      assert.equal(h.ledger(), null);
+      assert.equal(second.store.snapshot().ownerPilotClaudeHandover.handovers.length, 1);
+      await second.emit("resumed: still fenced");
+      await managedChecks(h, second, { model: 0, sends: 1 });
+      assert.equal(h.legacy.length, 1, "the anchor chat stays fenced");
+      await assert.rejects(h.capture(() => h.withdraw()), { code: "claude_handover_drain_unconfirmed" });
+      assert.equal((await h.snapshot()).ownerPilotStartAvailable, false);
+      await h.close(second);
+      return;
+    }
+    assert.deepEqual(await h.decide(), { ...entry, routing: { status: "composed" } });
+    assert.equal(runtimeHeld(second), false);
+    assert.deepEqual((await h.snapshot()).ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
+    assert.equal(second.store.snapshot().ownerPilotClaudeHandover.handovers.length, 1, "no second record");
+    assert.equal(h.sendRequests().length, 1, "no notice on the resume");
+    assert.deepEqual(h.ledger(), { claims: [], turns: [], launches: [], fenced: [] });
+    await second.emit("resumed: the next timely source turns once");
+    await managedChecks(h, second, { model: 1, sends: 2 });
+    assert.deepEqual(h.ledger().claims, ["om_s2"]);
+    assert.deepEqual(h.ledger().turns, ["completed"]);
+    // The composed route's withdrawal drains that ledger and resolves: the
+    // record is gone, the pilot start is available, the owner's text is
+    // ordinary again.
     await h.withdraw();
     assert.equal((await h.snapshot()).ownerPilotStartAvailable, true);
     assert.equal((await h.snapshot()).ownerPilotClaudeHandover, undefined);
-    assert.deepEqual((await h.snapshot()).ownerPilotClaudeRouting, { projectId: "p", status: "unavailable" });
-    assert.equal(runtimeHeld(second), false);
-    await second.emit("ordinary after the release");
-    await managedChecks(h, second, { model: 0, sends: 1 });
-    assert.equal(h.legacy.length, 1);
-    assert.match(h.legacy[0].text, /ordinary after the release/);
-    assert.equal(h.sendRequests().length, 1, "no notice on the release");
-    assert.equal(h.ledger(), null);
-    // A new decision fails once (the workspace is still gone): a second
-    // record, a new suspension with its own single notice.
-    const failedAgain = await h.decide();
-    const { routing: routing2, ...entry2 } = failedAgain;
-    assert.deepEqual(routing2, { status: "suspended", code: "managed_claude_unavailable" });
-    assert.ok(entry2.notBefore >= entry.notBefore);
-    assert.deepEqual((await h.snapshot()).ownerPilotClaudeRouting, suspended);
-    await second.emit("fenced again: the new suspension's notice");
-    await managedChecks(h, second, { model: 0, sends: 2 });
-    assert.equal(h.sendRequests().length, 2);
-    assert.equal(h.sendRequests()[1].data.receive_id, "oc_dm");
-    assert.equal(h.legacy.length, 1);
-    // The cause is gone: the same decision resumes and composes.
-    await mkdir(workspace);
-    assert.deepEqual(await h.decide(), { ...entry2, routing: { status: "composed" } });
-    assert.equal(runtimeHeld(second), false);
     assert.deepEqual((await h.snapshot()).ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
-    const handovers = second.store.snapshot().ownerPilotClaudeHandover.handovers;
-    assert.equal(handovers.length, 2, "one record per decision: the withdrawn one and this one");
-    assert.equal(handovers[0].decidedAt, entry.decidedAt);
-    assert.ok(handovers[0].withdrawnAt >= entry.decidedAt);
-    assert.deepEqual(handovers[1], entry2);
-    assert.equal(h.sendRequests().length, 2, "no notice on the resume");
-    assert.deepEqual(h.ledger(), { claims: [], turns: [], launches: [], fenced: [] });
-    await second.emit("resumed: the next timely source turns once");
-    await managedChecks(h, second, { model: 1, sends: 3 });
-    assert.deepEqual(h.ledger().claims, ["om_resumed"]);
-    assert.deepEqual(h.ledger().turns, ["completed"]);
-    assert.equal(h.legacy.length, 1);
-    assert.deepEqual(
-      h.sendRequests().map((r) => [r.data.receive_id, JSON.parse(r.data.content).text.slice(0, 7)]),
-      [["oc_dm", "Claude "], ["oc_dm", "Claude "], ["oc_dm", "stored "]],
-    );
+    assert.equal(runtimeHeld(second), false);
+    // Even a timely source of the anchor chat is ordinary again — no turn.
+    await second.emit("timely anchor source after the release");
+    await managedChecks(h, second, { model: 1, sends: 2 });
+    assert.equal(h.legacy.length, 2);
+    assert.match(h.legacy[1].text, /WORD-resumed\./);
+    assert.equal(h.sendRequests().length, 2, "no notice on the release");
     await h.close(second);
     assert.deepEqual(h.ledger().launches, ["stopped"]);
+    // No later decision is composed after this withdrawal: the next composition
+    // for this chat claims sources and never dispatches them (S4R below).
+  },
+);
+
+// S4R (6f68d71 and d2ecae2 alike — the withdrawal designs differ, this does
+// not): what a later decision meets after a composed route's trusted
+// withdrawal. The withdrawal retires the binding with reason "revoked", and
+// the stop is written to the ledger's enrollment lifecycle, where a revoked
+// state is final (the upsert never leaves it). A later composition — in the
+// same instance or, as here, in a new one — looks the enrollment up for the
+// same conversation and approval and its enroll refuses with
+// authorization_revoked. The claim was written first: every timely source of
+// the anchor chat is claimed durably, then dropped as { status: "ignored" } —
+// no turn, no reply, no notice, no diagnostic; the ordinary path denies the
+// claimed source and a redelivery is a duplicate. The panel shows the route
+// composed. (A close without a withdrawal keeps the enrollment — the shutdown
+// stop is retain-only — and the next instance's composition turns: the M4 and
+// E3b restart cases. Removing the ledger is the only exit short of the
+// design's own: see the identity suite.)
+test(
+  "REVIEW-FACT S4R managed entry, a decision after a composed withdrawal (6f68d71 and d2ecae2 alike): the later decision — in a new instance — composes and claims the anchor chat's timely sources durably but never dispatches them; no turn, no reply, no notice, no diagnostic, the ordinary path denies them and a redelivery is a duplicate; the panel shows composed; the withdrawal of that silent route resolves",
+  { timeout: 420000 },
+  async (t) => {
+    if (!requiresCli(t)) return;
+    const h = await managed(t);
+    const first = await h.activate(null);
+    const proof = h.proof(first);
+    await h.close(first);
+    const future = Date.now() + 3_600_000;
+    // A composed route that served one turn, then withdrawn cleanly.
+    const second = await h.activate(h.proposal(proof), {
+      p: [rawEvent("om_s2", "Remember WORD-served. Reply OK.", { createdAt: future })],
+    });
+    assert.equal((await h.decide()).routing.status, "composed");
+    await second.emit("served before the withdrawal");
+    await managedChecks(h, second, { model: 1, sends: 1 });
+    assert.deepEqual(h.ledger().claims, ["om_s2"]);
+    await h.withdraw();
+    assert.equal((await h.snapshot()).ownerPilotStartAvailable, true);
+    assert.equal((await h.snapshot()).ownerPilotClaudeHandover, undefined);
+    await h.close(second);
+    assert.deepEqual(h.ledger().launches, ["stopped"]);
+    // A new instance, a new decision on the same chat.
+    const third = await h.activate(h.proposal(proof), {
+      p: [
+        rawEvent("om_s3", "Remember WORD-after. Reply OK.", { createdAt: future }),
+        rawEvent("om_s3", "Remember WORD-after. Reply OK.", { createdAt: future, eventId: "evt_om_s3_again" }),
+        rawEvent("om_s3b", "Remember WORD-after2. Reply OK.", { createdAt: future }),
+      ],
+    });
+    assert.equal((await h.snapshot()).ownerPilotClaudeHandover, undefined);
+    assert.equal((await h.decide()).routing.status, "composed");
+    assert.equal(runtimeHeld(third), false);
+    assert.deepEqual((await h.snapshot()).ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
+    const diagnostics = third.claudeDiagnostics().length;
+    // The next timely source, its redelivery and the one after it: claimed,
+    // never dispatched — nothing sent, nothing logged, nothing ordinary.
+    await third.emit("the next timely source");
+    await third.emit("its redelivery");
+    await third.emit("the source after it");
+    await managedChecks(h, third, { model: 1, sends: 1 });
+    assert.equal(h.legacy.length, 0, "the ordinary path denies the claimed sources");
+    assert.equal(third.claudeDiagnostics().length, diagnostics, "no diagnostic for the dropped sources");
+    assert.deepEqual(h.ledger().claims, ["om_s2", "om_s3", "om_s3b"]);
+    assert.deepEqual(h.ledger().turns, ["completed"], "only the withdrawn route's turn");
+    assert.deepEqual((await h.snapshot()).ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
+    // The cause in the ledger: the withdrawn route's revoked enrollment is the
+    // only one, and the new composition produced no dispatch.
+    assert.deepEqual(enrollmentRows(join(h.f.domain.actualRoot, "managed-claude.sqlite")), {
+      enrollments: 1,
+      lifecycle: [{ state: "revoked", reason: "revoked" }],
+      dispatches: ["om_s2"],
+    });
+    // The withdrawal of the silent route resolves: nothing of it ever ran.
+    await h.withdraw();
+    assert.equal((await h.snapshot()).ownerPilotStartAvailable, true);
+    assert.equal((await h.snapshot()).ownerPilotClaudeHandover, undefined);
+    await h.close(third);
   },
 );
 
@@ -1913,14 +2283,25 @@ test(
 // effect — a directory, or a file that is not the ledger. The decision
 // persists the record first and then composes nothing; the suspension's own
 // residue is absent (logged, never a failed composition) and the fence stands
-// on the record alone: the decision resolves suspended with the actual error
-// code, the boundary is released, the anchor chat's sources are fenced with
-// one notice across a resumed decision, pilot commands stay refused, the
-// panel shows the fenced state, the ledger path is untouched, and the
-// withdrawal resolves with the record withdrawn — the anchor chat ordinary
-// again. (94d44a9: the decision rejected after its record, the retry
-// answered "suspended" while fencing nothing, the withdrawal rejected after
-// deleting the record.)
+// on the record alone: the decision resolves suspended, the boundary is
+// released, the anchor chat's sources are fenced with one notice across a
+// resumed decision, pilot commands stay refused, the panel shows the fenced
+// state and the ledger path is untouched. (94d44a9: the decision rejected
+// after its record, the retry answered "suspended" while fencing nothing.)
+//
+// The code differs by design: the Claude lineage resolves with the ledger's
+// own error (ERR_SQLITE_ERROR); d2ecae2's certificate design reports its drain
+// audit's refusal instead (claude_handover_drain_unconfirmed).
+//
+// The withdrawal: since 86f615a (and on d2ecae2) nothing readable at the path
+// means no confirmed drain — the withdrawal refuses before the record is
+// touched; the record, the fence and the suspended panel stay, the pilot
+// start stays unavailable and a second attempt refuses the same way.
+// (3a4777a..a0b5477: the withdrawal resolved and released the target.) The
+// exit differs by design as well: once the path is freed, the Claude lineage's
+// restart composes on a fresh ledger and its composed withdrawal resolves;
+// d2ecae2 may not create the ledger for a resumed decision, stays suspended
+// with a notice of its own and keeps refusing.
 for (const [shape, plant, untouched] of [
   [
     "a directory",
@@ -1934,11 +2315,12 @@ for (const [shape, plant, untouched] of [
   ],
 ])
   test(
-    `REVIEW-FACT SW5 managed entry, the ledger path holding ${shape} (3a4777a): the decision resolves suspended and fenced with its record durable and the boundary released; the anchor chat's sources are fenced with one owner notice across a resumed decision, pilot commands stay refused, the panel shows the fenced state; the withdrawal resolves with the record withdrawn and the anchor chat ordinary again`,
+    `REVIEW-FACT SW5 managed entry, the ledger path holding ${shape} (3a4777a; withdrawal since 86f615a): the decision resolves suspended and fenced with its record durable and the boundary released; the anchor chat's sources are fenced with one owner notice across a resumed decision, pilot commands stay refused, the panel shows the fenced state, the ledger path is untouched; the withdrawal refuses (claude_handover_drain_unconfirmed) and leaves the record, the fence and the suspended panel in place — the anchor chat's next source is fenced without a second notice; ${CERT ? "a restart with the path freed creates no ledger: still suspended with one notice of its own, the withdrawal refuses again and the anchor chat stays fenced" : "a restart with the path freed composes on a fresh ledger and its composed withdrawal resolves — the record gone, the pilot start available, the anchor chat ordinary again"}`,
     { timeout: 300000 },
     async (t) => {
       if (!requiresCli(t)) return;
       const h = await managed(t);
+      const code = CERT ? "claude_handover_drain_unconfirmed" : "ERR_SQLITE_ERROR";
       const first = await h.activate(null);
       const proof = h.proof(first);
       await h.close(first);
@@ -1948,8 +2330,8 @@ for (const [shape, plant, untouched] of [
           rawEvent("om_edge", "Remember WORD-edge. Reply OK.", { createdAt: future }),
           rawEvent("om_cmd", pilotCommand),
           rawEvent("om_edge2", "Remember WORD-edge2. Reply OK.", { createdAt: future }),
-          // After the trusted withdrawal.
-          rawEvent("om_after", "ordinary after the withdrawal"),
+          // After the refused withdrawal.
+          rawEvent("om_edge3", "Remember WORD-edge3. Reply OK.", { createdAt: future }),
         ],
       });
       // The activation-time route (a carried proposal, no decision in effect)
@@ -1966,19 +2348,25 @@ for (const [shape, plant, untouched] of [
       // the route this instance holds for it.
       const decided = await h.capture(() => h.decide());
       const { routing, ...entry } = decided;
-      assert.deepEqual(routing, { status: "suspended", code: "ERR_SQLITE_ERROR" });
+      assert.deepEqual(routing, { status: "suspended", code });
       assert.equal(runtimeHeld(second), false);
       const handovers = second.store.snapshot().ownerPilotClaudeHandover.handovers;
       assert.equal(handovers.length, 1);
       assert.deepEqual(handovers[0], entry);
-      // The decide logs the failed composition, then the route its absent
+      // The decide logs the failed composition, then the route's absent
       // residue: two lines, in that order.
       const lines = second.claudeDiagnostics().slice(-2);
       assert.match(
         lines[0],
-        /交接决定后未装配（ERR_SQLITE_ERROR），目标保持围栏直至同一决定恢复装配/,
+        new RegExp(`交接决定后未装配（${code}），目标保持围栏直至同一决定恢复装配`),
         "the diagnostic now describes a fence that is there",
       );
+      if (!CERT)
+        assert.match(
+          lines[0],
+          / (unable to open database file|file is not a database)$/,
+          "the ledger's own error is the cause",
+        );
       assert.match(
         lines[1],
         /Claude 私聊账本无法打开，挂起的路由只以交接记录围栏；账本不可读期间旧 claim 无法拒绝普通路径。 (unable to open database file|file is not a database)$/,
@@ -1992,7 +2380,7 @@ for (const [shape, plant, untouched] of [
       assert.equal(h.sendRequests().length, 1, "exactly one notice");
       assert.match(
         JSON.parse(h.sendRequests()[0].data.content).text,
-        /^Claude 私聊路由已暂停（ERR_SQLITE_ERROR）：/,
+        new RegExp(`^Claude 私聊路由已暂停（${code}）：`),
       );
       assert.equal(h.sendRequests()[0].data.receive_id, "oc_dm");
       // Pilot commands are never claimed (the notice above is the one send).
@@ -2003,7 +2391,7 @@ for (const [shape, plant, untouched] of [
       assert.deepEqual(panel.ownerPilotClaudeRouting, {
         projectId: "p",
         status: "suspended",
-        code: "ERR_SQLITE_ERROR",
+        code,
         fenced: true,
       });
       assert.equal(panel.ownerPilotStartAvailable, false);
@@ -2018,29 +2406,97 @@ for (const [shape, plant, untouched] of [
       assert.equal(h.sendRequests().length, 1, "no second notice");
       // The ledger path is untouched.
       untouched(ledgerFile);
-      // The withdrawal resolves: the record is withdrawn, the fence gone with
-      // it, the pilot start available again, the next source ordinary.
-      const withdrawn = await h.capture(() => h.withdraw());
-      assert.ok(withdrawn.withdrawnAt >= entry.decidedAt);
-      assert.equal(runtimeHeld(second), false);
-      // The residue still cannot be opened after the record is gone: logged,
-      // the withdrawal resolved regardless.
-      assert.match(
-        second.claudeDiagnostic(),
-        /Claude 私聊账本无法打开，撤回后旧 claim 无法拒绝普通路径。 (unable to open database file|file is not a database)$/,
+      // The withdrawal cannot confirm the drain — nothing at the path is
+      // readable — and refuses before the record is touched: the record, the
+      // fence and the suspended panel stay and the pilot start stays
+      // unavailable. Neither handler logs the refusal itself: the last lines
+      // stay those of the resumed decision's failed composition — on d2ecae2
+      // followed by the replacement route's absent-residue line (its handler
+      // rebuilds the suspended route; the Claude lineage's keeps the one it
+      // had, so nothing is logged for the refusal at all).
+      const refusedWithdrawal = second.claudeDiagnostics().length;
+      await assert.rejects(h.capture(() => h.withdraw()), { code: "claude_handover_drain_unconfirmed" });
+      assert.equal(
+        second.claudeDiagnostics().length - refusedWithdrawal,
+        CERT ? 1 : 0,
+        "the refusal itself is logged by neither handler",
       );
-      await assert.rejects(h.capture(() => h.withdraw()), {
-        code: "owner_pilot_handover_not_in_effect",
+      assert.equal(runtimeHeld(second), false);
+      assert.equal(
+        second.store.snapshot().ownerPilotClaudeHandover.handovers.length,
+        1,
+        "the record stays",
+      );
+      const tail = second.claudeDiagnostics().slice(CERT ? -2 : -1);
+      assert.match(
+        tail[0],
+        new RegExp(`交接决定后未装配（${code}），目标保持围栏直至同一决定恢复装配`),
+      );
+      if (CERT)
+        assert.match(
+          tail[1],
+          /Claude 私聊账本无法打开，挂起的路由只以交接记录围栏；账本不可读期间旧 claim 无法拒绝普通路径。 /,
+        );
+      untouched(ledgerFile);
+      const held = await h.snapshot();
+      assert.deepEqual(held.ownerPilotClaudeRouting, {
+        projectId: "p",
+        status: "suspended",
+        code,
+        fenced: true,
       });
-      const after = await h.snapshot();
-      assert.deepEqual(after.ownerPilotClaudeRouting, { projectId: "p", status: "unavailable" });
-      assert.equal(after.ownerPilotClaudeHandover, undefined);
-      assert.equal(after.ownerPilotStartAvailable, true);
-      await second.emit("ordinary after the withdrawal");
+      assert.equal(held.ownerPilotStartAvailable, false);
+      // The fence stands: the next anchor source is ignored, no second notice.
+      await second.emit("anchor source after the refused withdrawal");
       await managedChecks(h, second, { model: 0, sends: 1 });
-      assert.equal(h.legacy.length, 1);
-      assert.match(h.legacy[0].text, /ordinary after the withdrawal/);
-      assert.equal(h.sendRequests().length, 1, "no further notice");
+      assert.equal(h.legacy.length, 0, "still fenced");
+      // A second attempt refuses the same way: the record is still in effect.
+      await assert.rejects(h.capture(() => h.withdraw()), { code: "claude_handover_drain_unconfirmed" });
+      assert.equal((await h.snapshot()).ownerPilotStartAvailable, false);
+      // The instance stops cleanly with the record in effect.
       await h.close(second);
+      // The exit, by design.
+      await rm(ledgerFile, { recursive: true, force: true });
+      const third = await h.activate(h.proposal(proof), {
+        p: [rawEvent("om_after", "ordinary after the exit")],
+      });
+      if (CERT) {
+        // The resumed decision may not create the ledger: still suspended,
+        // a notice of its own, the withdrawal refuses again and the anchor
+        // chat stays fenced.
+        assert.equal(existsSync(ledgerFile), false, "nothing is created");
+        assert.deepEqual((await h.snapshot()).ownerPilotClaudeRouting, {
+          projectId: "p",
+          status: "suspended",
+          code,
+          fenced: true,
+        });
+        await third.emit("anchor source after the restart");
+        await managedChecks(h, third, { model: 0, sends: 2 });
+        assert.equal(h.legacy.length, 0, "the anchor chat stays fenced");
+        assert.match(
+          JSON.parse(h.sendRequests()[1].data.content).text,
+          new RegExp(`^Claude 私聊路由已暂停（${code}）：`),
+        );
+        await assert.rejects(h.capture(() => h.withdraw()), { code: "claude_handover_drain_unconfirmed" });
+        assert.equal((await h.snapshot()).ownerPilotStartAvailable, false);
+        assert.equal(third.store.snapshot().ownerPilotClaudeHandover.handovers.length, 1);
+      } else {
+        // The restart composes on a fresh ledger; its composed withdrawal
+        // drains that ledger and resolves — the record gone, the pilot start
+        // available, the next source ordinary, no notice.
+        assert.equal(existsSync(ledgerFile), true, "the restart creates the ledger");
+        assert.deepEqual((await h.snapshot()).ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
+        await h.withdraw();
+        const after = await h.snapshot();
+        assert.deepEqual(after.ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
+        assert.equal(after.ownerPilotClaudeHandover, undefined);
+        assert.equal(after.ownerPilotStartAvailable, true);
+        await third.emit("ordinary after the exit");
+        await managedChecks(h, third, { model: 0, sends: 1 });
+        assert.equal(h.legacy.length, 1);
+        assert.match(h.legacy[0].text, /ordinary after the exit/);
+      }
+      await h.close(third);
     },
   );
