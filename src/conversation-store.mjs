@@ -535,10 +535,11 @@ export class ConversationStore {
   // Turns a stop cut off that no withdrawal has settled yet: not completed,
   // their dispatch ran on a launch the stop marked stopped, their writer
   // released, and no claude_withdrawn_turns row accounts them. A turn still
-  // in flight runs on an active launch and is never listed; a turn cut by a
-  // mere timeout keeps its launch and is never listed either — this is the
-  // stop's own work, and a later withdrawal's settlement reads the same
-  // turns and moves them to abandoned.
+  // in flight runs on an active launch and is never listed; a turn the
+  // route's own timeout cut IS listed — the same cleanup stopped its launch
+  // — because the launch's stop is what names the cut, whatever ended the
+  // turn. A later withdrawal's settlement reads the same turns and moves
+  // them to abandoned.
   claudeInterruptedTurns(projectId) {
     return this.#db
       .prepare(

@@ -656,10 +656,11 @@ test("two orphaned receipts resume in claim order, one receipt each, and a later
 // already run: the in-flight turn is cut off (its reply lost, uncertain in
 // the ledger) and the source queued right behind it was refused by the
 // session the cut left blocked, before any launch. The refusal and the
-// route's own status must name what was lost: the cut turns, and what
-// became of the sources — refused before start, withdrawal-marked never
-// served, or served through anyway — so the operator reconciles from facts,
-// not from absence.
+// route's own status must name what THIS stop lost — its own cut turns and
+// what became of the sources after it (refused before start, withdrawal-
+// marked never served, or served through anyway), never an earlier stop's
+// or timeout's accounting — so the operator reconciles from facts, not from
+// absence.
 test("a withdrawal refused after both bounds carries the stop's dispositions — the cut turn, the source refused by the blocked session, nothing marked, nothing drained — and status names the same while the route serves on", { timeout: 300000 }, async (t) => {
   if (skip) return t.skip(skip);
   const h = await routeHarness();

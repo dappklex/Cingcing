@@ -757,11 +757,11 @@ export async function startManagedClaudeRouting(options) {
       });
     assertLedgerFile();
     // A source the route claimed that provably never started — one that
-    // reached the route behind a turn the stop cut off: its own turn began
-    // only after the cut (a claim is written when a turn begins, not when a
-    // source is queued), and its dispatch was refused before any launch (or
-    // never made): no model request, no reply, no turn. Marked as never
-    // served, durably and visibly, before the settlement reads the ledger.
+    // reached the route behind a turn the stop cut off: its claim was
+    // written at receipt (a source queues with its claim, never at turn
+    // start), and its dispatch was refused before any launch (or never
+    // made): no model request, no reply, no turn. Marked as never served,
+    // durably and visibly, before the settlement reads the ledger.
     // Its claim stands: the source stays deduped (a redelivery is a
     // duplicate, never a replay), and stays off the ordinary path.
     const neverStarted = store.claudeClaimedNeverStarted(projectId);
