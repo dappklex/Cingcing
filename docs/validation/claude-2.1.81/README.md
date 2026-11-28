@@ -75,3 +75,13 @@ node --test test/{feishu-inbound,owned-session-ledger,managed-outbound-store,con
 | AUTH_TOKEN + 占位 API_KEY | authorization=synthetic，x-api-key=placeholder | authorization 缺失，x-api-key=placeholder |
 
 本次为离线核对（真实 CLI、合成凭证、本机回环），未向任何真实模型端点发送请求，也未验证真实网关是否会对 `/api/anthropic` 重定向。复跑：`node scripts/claude-validation/redirect-probe.mjs`（需要 PATH 上的 Claude Code 2.1.81；退出码 0 表示探针完成）。
+
+## live profile 在普通入口的系统测试（Tier B，2026-11-28）
+
+同一 ST 工具（`scripts/claude-st/`，`toolSha256` 相同）叠放在产品谱系 `shuli/claude-feishu-product` 的临时工作树上运行，live 场景全部使用从不联网的替身可执行文件 `test/fixtures/claude-env-probe.mjs` 与 ST 自己的合成凭证（宿主桩按 IPC 开关返回）：
+
+- [红证 `f236424`](st-live-f236424-red.json)（仅接线、无收口）：17/21，退出码 1。缺凭证 → `waiting_credentials` 但 launch `orphaned/close_unconfirmed`、live 工作区预约不释放；后续来源 `session_conflict`；恢复凭证后新来源仍 `session_conflict`；关闭留下“后台关闭未全部完成”；重启后新来源 `workspace_busy`。
+- [绿证 `e8fcca4`](st-live-e8fcca4.json)（启动前收口）：21/21，退出码 0。缺凭证 → `waiting_credentials`、无 turn/子进程/模型请求/外发、launch `stopped`（never-started 回执）、无预约；后续来源各是一次新的结清 launch 与一次读取；路由正常关闭；恢复凭证后旧来源 `duplicate`、新来源在新 owned 会话上 `sent`，凭证值只出现在子进程环境（字节数/sha256 与合成值一致、`ANTHROPIC_API_KEY` 缺席）。
+- [绿证 `a0b5477`](st-live-a0b5477.json)（收口 + 组合期凭证引用检查，拣选终点）：21/21，退出码 0。
+
+三份记录中回环模型请求数均为 7（全部来自 fixture 场景），live 场景 0 次模型请求、0 次网络连接，合成凭证值不出现在任何记录中。场景与证明范围见 [scripts/claude-st/README.md](../../../scripts/claude-st/README.md)。

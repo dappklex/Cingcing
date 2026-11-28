@@ -39,6 +39,7 @@ export const ids = Object.freeze({
   otherOwner: "st_other_owner",
   otherApp: "st_other_app",
   otherChat: "oc_st_other",
+  live: "st-live",
 });
 
 const observed = new Map(),
@@ -102,14 +103,23 @@ const sdk = {
   },
 };
 const dispose = () => ({ dispose() {} });
+// The stub answers the two synthetic Feishu app secrets and, only while the
+// supervisor has restored it, one synthetic live credential under its exact
+// project-bound reference. Every key the product asks for is remembered by
+// name; a value is never reported back.
+const secretAsks = [];
+let liveCredential = null;
 const host = {
   host: {
     has: () => true,
-    call: async (name, input) =>
-      name === "secrets.get" &&
-      ["app:" + ids.project, "app:" + ids.other].includes(input.key)
-        ? { value: "st-synthetic-only" }
-        : {},
+    call: async (name, input) => {
+      if (name !== "secrets.get" || typeof input?.key !== "string") return {};
+      secretAsks.push(input.key);
+      if (["app:" + ids.project, "app:" + ids.other, "app:" + ids.live].includes(input.key))
+        return { value: "st-synthetic-only" };
+      if (liveCredential && input.key === liveCredential.ref) return { value: liveCredential.value };
+      return {};
+    },
   },
   panels: { handle: dispose, post() {} },
   commands: { register: dispose },
@@ -188,6 +198,20 @@ const methods = {
       at,
     })),
   terminal: () => terminal.map((t) => ({ ...t })),
+  // Key names the product asked the host for so far (never a value).
+  secretAsks: () => [...secretAsks],
+  // The supervisor restores or withdraws the synthetic live credential. The
+  // value stays in this process's memory and is never echoed back.
+  restoreCredential({ ref, value }) {
+    if (typeof ref !== "string" || !/^claude:[^:]+:[^:]+$/.test(ref) || typeof value !== "string" || !value)
+      throw new Error("restoreCredential needs a claude:<project>:<profile> reference and a synthetic value");
+    liveCredential = { ref, value };
+    return { ref };
+  },
+  withdrawCredential() {
+    liveCredential = null;
+    return true;
+  },
   armSendFailure({ count = 1 }) {
     failSends += count;
     return failSends;
