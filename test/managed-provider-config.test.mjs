@@ -15,6 +15,7 @@ import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { createManagedProviderConfig } from "../src/managed-provider-config.mjs";
+import { claudeLiveGateway } from "../src/claude-managed.mjs";
 
 // Prefer the integration checkout's actual adapter. This isolated branch has
 // no adapter files: its fallback reads the reviewed baseline git objects into
@@ -63,6 +64,11 @@ const error = (code) => (e) => {
   assert.equal(e.cause, undefined);
   return true;
 };
+// Capability checks on the Claude path are raised by the CLI adapter's own
+// contract assertion (message prefix "Claude session:"), so only the typed
+// code and outcome are asserted here.
+const refusal = (code) => (e) =>
+  e instanceof Error && e.code === code && e.outcome === "not_submitted" && e.cause === undefined;
 function fixture(t, overrides = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "managed-config-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -498,4 +504,276 @@ test("actual adapter wire budget accepts 192KiB exactly and refuses one extra by
     () => config.buildInput(snapshot(body + "x")),
     error("input_budget"),
   );
+});
+
+// Live Claude qualification: one reviewed gateway matched as the exact URL and
+// one of its reviewed models. The credential is never a profile field or a
+// resolved field; the CLI adapter reads it at open time from the trusted
+// secrets reader by the project-bound reference.
+const gateway = claudeLiveGateway.endpoint;
+const gatewayVariants = [
+  gateway + "/",
+  gateway + "?",
+  gateway + "?x=1",
+  gateway + "#f",
+  gateway + "/v1",
+  gateway.slice(0, -"/anthropic".length),
+  "https://open.bigmodel.cn",
+  "https://user@" + gateway.slice("https://".length),
+  "https://user:pw@" + gateway.slice("https://".length),
+  "https://open.bigmodel.cn:443/api/anthropic",
+  "http://open.bigmodel.cn/api/anthropic",
+  "https://OPEN.bigmodel.cn/api/anthropic",
+  "https://open.bigmodel.cn.example.org/api/anthropic",
+  "https://open.bigmodel.cn@evil.example/api/anthropic",
+  "https://open.bigmodel.cn/api/anthropic ",
+  " " + gateway,
+  gateway + "\n",
+  "https://open.bigmodel.cn//api/anthropic",
+  "https://open.bigmodel.cn/api/Anthropic",
+  "",
+];
+const claudeProfile = (root, overrides = {}) => ({
+  id: "claude",
+  provider: "claude",
+  mode: "live",
+  executable: join(root, "fake-claude"),
+  model: claudeLiveGateway.models[0],
+  contractVersion: "v1",
+  contract: "Trusted short contract.",
+  endpoint: gateway,
+  ...overrides,
+});
+const claudeCapabilities = () => ({
+  provider: "claude",
+  providerVersion: "2.1.81",
+  capabilityVersion: "claude-2.1.81-stream-json-v1",
+  ownedThread: true,
+  tools: true,
+  images: false,
+  resume: false,
+});
+
+test("a live Claude profile must name the reviewed gateway exactly and one of its reviewed models", (t) => {
+  const f = fixture(t);
+  const live = (profile) =>
+    createManagedProviderConfig({ ...f.options, mode: "live", profiles: [profile] });
+  assert.doesNotThrow(() => live(claudeProfile(f.root)));
+  for (const endpoint of [...gatewayVariants, undefined, null, 1, "http://127.0.0.1:1234"])
+    assert.throws(
+      () => live(claudeProfile(f.root, { endpoint })),
+      error("invalid_options"),
+    );
+  for (const model of [
+    "glm-5.3-flash",
+    "glm-5.2",
+    "GLM-5.4",
+    "glm-5.4 ",
+    " glm-5.4",
+    "glm-5.4\n",
+    undefined,
+    null,
+    54,
+  ])
+    assert.throws(
+      () => live(claudeProfile(f.root, { model })),
+      error("invalid_options"),
+    );
+  // No profile can carry credential material or name the auth mechanism.
+  for (const extra of [
+    { token: "synthetic-secret" },
+    { credential: { projectId: "p", profileId: "f" } },
+    { auth: "ready" },
+    { authEnv: "ANTHROPIC_API_KEY" },
+    { projectId: "p" },
+    { profileId: "f" },
+    { env: {} },
+  ])
+    assert.throws(
+      () => live(claudeProfile(f.root, extra)),
+      error("invalid_options"),
+    );
+  for (const provider of ["Claude", "claude ", "anthropic", "", 1])
+    assert.throws(
+      () => live(claudeProfile(f.root, { provider })),
+      error("invalid_options"),
+    );
+});
+
+test("a qualified live Claude profile resolves only under a live service and without any secret field", (t) => {
+  const f = fixture(t);
+  const config = createManagedProviderConfig({
+    ...f.options,
+    mode: "live",
+    profiles: [claudeProfile(f.root)],
+  });
+  const request = { providerProfileId: "claude", workspacePath: f.workspace };
+  const resolved = config.resolve(request);
+  assert.deepEqual(resolved, {
+    mode: "live",
+    executable: join(f.root, "fake-claude"),
+    model: "glm-5.4",
+    contractVersion: "v1",
+    contract: "Trusted short contract.",
+    provider: "claude",
+    endpoint: gateway,
+    cwd: f.workspace,
+    auth: "credential",
+  });
+  assert.equal(Object.isFrozen(resolved), true);
+  assert.deepEqual(config.sessionIdentity(resolved, undefined), {
+    provider: "claude",
+    capabilityVersion: "claude-2.1.81-stream-json-v1",
+  });
+  assert.deepEqual(config.buildInput(snapshot("hi"), resolved), [
+    { type: "text", text: "hi" },
+  ]);
+  // The request cannot choose auth, endpoint or credential.
+  for (const extra of [
+    { auth: "fixture" },
+    { auth: "ready" },
+    { endpoint: "http://127.0.0.1:1" },
+    { credential: {} },
+    { mode: "fixture" },
+  ])
+    assert.throws(
+      () => config.resolve({ ...request, ...extra }),
+      error("invalid_options"),
+    );
+  // A fixture service never resolves a live profile, even a qualified one.
+  const test = createManagedProviderConfig({
+    ...f.options,
+    mode: "fixture",
+    profiles: [claudeProfile(f.root)],
+  });
+  assert.throws(() => test.resolve(request), error("waiting_credentials"));
+});
+
+test("the reviewed gateway grants nothing to Codex or to an unqualified provider", (t) => {
+  const f = fixture(t);
+  const codex = createManagedProviderConfig({
+    ...f.options,
+    mode: "live",
+    profiles: [{ ...f.profiles[0], id: "codex", mode: "live", endpoint: gateway }],
+  });
+  assert.throws(
+    () => codex.resolve({ ...f.request, providerProfileId: "codex" }),
+    error("waiting_credentials"),
+  );
+  // An absent provider is Codex, never Claude.
+  const { provider: unused, ...unqualified } = claudeProfile(f.root);
+  const inherited = createManagedProviderConfig({
+    ...f.options,
+    mode: "live",
+    profiles: [{ ...unqualified, id: "inherited" }],
+  });
+  assert.throws(
+    () => inherited.resolve({ ...f.request, providerProfileId: "inherited" }),
+    error("waiting_credentials"),
+  );
+  // And a request cannot relabel it as Claude.
+  assert.throws(
+    () =>
+      inherited.resolve({ ...f.request, providerProfileId: "inherited", provider: "claude" }),
+    error("invalid_options"),
+  );
+});
+
+test("a fixture Claude profile stays confined to the loopback model and to a fixture service", (t) => {
+  const f = fixture(t);
+  for (const endpoint of [
+    ...gatewayVariants,
+    "http://127.0.0.1:1234/",
+    "http://127.0.0.1:1234/x",
+    "http://localhost:1234",
+    "http://127.0.0.1",
+    undefined,
+  ])
+    assert.throws(
+      () =>
+        createManagedProviderConfig({
+          ...f.options,
+          profiles: [
+            claudeProfile(f.root, { mode: "fixture", endpoint, model: "fixture-model" }),
+          ],
+        }),
+      error("invalid_options"),
+    );
+  const fixtureProfile = claudeProfile(f.root, {
+    mode: "fixture",
+    endpoint: "http://127.0.0.1:1234",
+    model: "fixture-model",
+  });
+  const service = createManagedProviderConfig({
+    ...f.options,
+    profiles: [fixtureProfile],
+  });
+  assert.deepEqual(service.resolve({ ...f.request, providerProfileId: "claude" }), {
+    mode: "fixture",
+    executable: join(f.root, "fake-claude"),
+    model: "fixture-model",
+    contractVersion: "v1",
+    contract: "Trusted short contract.",
+    provider: "claude",
+    endpoint: "http://127.0.0.1:1234",
+    cwd: f.workspace,
+    auth: "fixture",
+  });
+  assert.throws(
+    () =>
+      createManagedProviderConfig({
+        ...f.options,
+        mode: "live",
+        profiles: [fixtureProfile],
+      }).resolve({ ...f.request, providerProfileId: "claude" }),
+    error("capability_unavailable"),
+  );
+});
+
+test("Claude capabilities accept only the loopback fixture or the exact reviewed gateway", (t) => {
+  const { config } = fixture(t);
+  const check = (endpoint, capabilities = claudeCapabilities(), request = identity()) =>
+    config.assertCapabilities(capabilities, request, undefined, {
+      provider: "claude",
+      endpoint,
+    });
+  assert.equal(check("http://127.0.0.1:1234"), undefined);
+  assert.equal(check(gateway), undefined);
+  assert.equal(check(null), undefined);
+  for (const endpoint of [
+    ...gatewayVariants,
+    "http://127.0.0.1:1234/",
+    "http://localhost:1234",
+    "https://example.invalid",
+    1,
+  ])
+    assert.throws(() => check(endpoint), refusal("capability_unavailable"));
+  for (const request of [
+    undefined,
+    { origin: "legacy", accessMode: "read-only" },
+    { origin: "new-owned", accessMode: "write" },
+    { ...identity(), images: true },
+    { ...identity(), resume: true },
+  ])
+    assert.throws(
+      () =>
+        config.assertCapabilities(claudeCapabilities(), request, undefined, {
+          provider: "claude",
+          endpoint: gateway,
+        }),
+      refusal("capability_unavailable"),
+    );
+  for (const patch of [
+    { provider: "codex" },
+    { providerVersion: "2.1.80" },
+    { capabilityVersion: "claude-2.1.81-stream-json-v2" },
+    { tools: false },
+    { images: true },
+    { resume: true },
+    { ownedThread: false },
+  ])
+    assert.throws(
+      () => check(gateway, { ...claudeCapabilities(), ...patch }),
+      refusal("capability_unavailable"),
+    );
 });
