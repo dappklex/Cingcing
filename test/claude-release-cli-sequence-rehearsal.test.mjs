@@ -52,7 +52,7 @@ const skip =
 function cloneFor(t, rev) {
   const dst = realpathSync(mkdtempSync(join(tmpdir(), "cingcing-cli-seq-clone-")));
   t.after(() => rmSync(dst, { recursive: true, force: true }));
-  execFileSync("git", ["clone", "--quiet", root, dst], { stdio: "pipe", timeout: 300000 });
+  execFileSync("git", ["clone", "--quiet", root, dst], { cwd: root, stdio: "pipe", timeout: 300000 });
   execFileSync("git", ["checkout", "--quiet", rev], { cwd: dst, stdio: "pipe" });
   // node_modules is left to the driver: it copies a REAL directory (build.mjs's
   // dependency-boundary gate rejects a symlinked resolution path).
@@ -184,7 +184,12 @@ test(
   "CLI sequence rehearsal RED control (4525e8a, --p1-only): P1 verify passes, P1 seal refuses exactly 'Existing reservation requires reconciliation', zero-write",
   { skip, timeout: 2400000 },
   (t) => {
-    execFileSync("git", ["cat-file", "-e", RED_REV + "^{commit}"], { stdio: "pipe" });
+    // Repo-rooted, not cwd-rooted: this gate must find RED_REV in THIS tree's
+    // repository even when the suite is started from an unrelated directory.
+    execFileSync("git", ["cat-file", "-e", RED_REV + "^{commit}"], {
+      cwd: root,
+      stdio: "pipe",
+    });
     const { r, reportPath } = runDriver(t, RED_REV, ["--p1-only"]);
     assert.equal(
       r.status,
