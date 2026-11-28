@@ -671,8 +671,51 @@ async function composePlugin(host, options, atomic) {
       const notified = new Set();
       return Object.freeze({
         claims(projectId, chatId, messageId, text) {
-          if (residual?.claims(projectId, chatId, messageId) === true) return true;
+          let claimed = false;
+          try {
+            claimed = residual?.claims(projectId, chatId, messageId) === true;
+          } catch (error) {
+            console.error(
+              "[Cingcing] Claude 私聊账本无法读取，挂起的路由只以交接记录围栏。",
+              error?.message ?? error,
+            );
+          }
+          if (claimed) return true;
           return occupied(projectId) && !ownerPilotCommand(text);
+        },
+        // A withdrawal of this route has no composed route to drain: the drain
+        // is confirmed from the readable original ledger before the record is
+        // touched — the residual's ledger is still the file at its path, and no
+        // launch of the project's conversations is left unstopped. Without a
+        // residual nothing can be confirmed, whether the path holds a ledger
+        // this route could not open or holds nothing at all: an absent path is
+        // no evidence (a run, a shutdown and a deleted ledger look exactly like
+        // a path that never held one). The record and its fence stay until a
+        // resumed decision composes and the composed route's withdrawal drains.
+        withdraw(projectId) {
+          const unconfirmed = (cause) =>
+            Object.assign(
+              new Error("Claude private-chat drain unconfirmed", cause ? { cause } : undefined),
+              { code: "claude_handover_drain_unconfirmed" },
+            );
+          if (!residual) throw unconfirmed();
+          let unstopped;
+          try {
+            residual.assertLedgerFile();
+            unstopped = residual.notStopped(projectId);
+          } catch (error) {
+            throw unconfirmed(error);
+          }
+          if (unstopped.length > 0) throw unconfirmed();
+          return true;
+        },
+        // Hands the residual to the withdrawal's swap — the route it leaves is
+        // the one whose ledger was just confirmed — so that this route keeps
+        // nothing to close afterwards.
+        takeResidual() {
+          const kept = residual;
+          residual = null;
+          return kept;
         },
         // One visible notice per occupied target, sent only to the project
         // owner's own private chat; the fenced source itself is never executed.
@@ -1209,26 +1252,19 @@ async function composePlugin(host, options, atomic) {
             );
             // A suspended route fenced the target when it was built and keeps
             // that fence for its lifetime: the same instance releases it with the
-            // record, keeping only the sources the route claimed (they stay
-            // denied to the ordinary path) — otherwise only a rollback would.
-            // A ledger that cannot be opened (what kept the route suspended)
-            // leaves no handle to keep: the withdrawal still resolves — the
-            // record is what ended the handover.
+            // record. Its withdrawal (above) confirmed the drain from the
+            // readable original ledger, or refused before the record changed;
+            // the residual it confirmed is the route the withdrawal leaves —
+            // keeping only the sources the route claimed (they stay denied to
+            // the ordinary path) — and nothing is reopened between the proof
+            // and the swap. A route without a residual refused above: there
+            // is nothing it could confirm a drain from.
             if (claudeRoutingStatus.status === "suspended") {
-              const claude = await import(new URL("./managed-claude-routing.mjs", import.meta.url).href);
               const previous = claudeRouting;
-              claudeRouting = null;
-              try {
-                claudeRouting = claude.openManagedClaudeClaims({ file: claudeLedger });
-              } catch (error) {
-                console.error(
-                  "[Cingcing] Claude 私聊账本无法打开，撤回后旧 claim 无法拒绝普通路径。",
-                  error?.message ?? error,
-                );
-              }
+              claudeRouting = previous.takeResidual();
               claudeRoutingStatus = { status: "unavailable" };
               atomic.attachClaudeRouting(claudeRouting);
-              await previous?.close?.();
+              await previous.close();
             }
           } catch (error) {
             // Nothing changed durable: the held sources take the path they had.

@@ -150,6 +150,16 @@ export class ConversationStore {
       throw error;
     }
   }
+  // The physical identity of the ledger this store opened, checked against the
+  // path now: a replaced, removed or non-file path is not this store's ledger.
+  assertLedgerFile() {
+    if (
+      !this.#ledgerFileId ||
+      fileIdentity(lstatSync(this.#file, { bigint: true })) !== this.#ledgerFileId
+    )
+      throw new Error("Original Context ledger changed");
+    return this.#ledgerFileId;
+  }
   // Only the trusted service controller holds this handle; read services expose
   // read/message explicitly and must not forward arbitrary method names here.
   ownedSessions(identity) {
@@ -160,8 +170,7 @@ export class ConversationStore {
       append: (scope, input) => this.#append(scope, input, true),
       conversation: (scope) => this.conversation(scope),
       assertPhysicalLedger: () => {
-        if (!this.#ledgerFileId || fileIdentity(lstatSync(this.#file,{bigint:true})) !== this.#ledgerFileId)
-          throw new Error("Original Context ledger changed");
+        this.assertLedgerFile();
       },
     });
   }
@@ -379,6 +388,18 @@ export class ConversationStore {
       .prepare("SELECT DISTINCT project FROM claude_dm_sources")
       .all()
       .map((row) => row.project);
+  }
+  // Launches of the project's conversations that are not stopped (active or
+  // orphaned): what a withdrawal that has no composed route to drain must find
+  // empty before the record changes.
+  claudeLaunchesNotStopped(projectId) {
+    return this.#db.prepare(
+      `SELECT l.id, l.state FROM managed_launches l
+       JOIN managed_enrollments e ON e.id = l.enrollment
+       JOIN conversations c ON c.id = e.conversation
+       WHERE c.project = ? AND l.state != 'stopped'
+       ORDER BY l.id`,
+    ).all(id(projectId));
   }
   bindGroupTenant({ projectId, channelId, chatId, tenantKey, endpointIds }) {
     const scope = [id(projectId), id(channelId)];

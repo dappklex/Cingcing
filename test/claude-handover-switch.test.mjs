@@ -45,6 +45,18 @@ const profile = {
   contract: "c",
   endpoint: "http://127.0.0.1:9",
 };
+// The Claude private-chat ledger the atomic entry keeps beside its Core file
+// (the pilot ledger above is another file), and the launch states it records,
+// in id order (read-only, a fresh connection each time: the route holds its own).
+const claudeLedgerPath = (s) => join(s.root, "managed-claude.sqlite");
+const claudeLaunches = (file) => {
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    return db.prepare("SELECT state FROM managed_launches ORDER BY id").all().map((r) => r.state);
+  } finally {
+    db.close();
+  }
+};
 
 // A temporary site as the switch step finds it: the settled v6 ledger beside a
 // Core file with the anchor, the formally closed route and the owner's private
@@ -354,19 +366,20 @@ test("a candidate that carries no handoff refuses the decision before any write;
   }
 });
 
-test("a composition that fails after the decision keeps the decision, fences the target visibly, resumes without a second decision and is released by the trusted withdrawal in the same instance", { timeout: 180000 }, async (t) => {
+test("a composition that fails after the decision keeps the decision, fences the target visibly, resumes without a second decision, refuses its withdrawal (no ledger to confirm a drain from: an absent path is no evidence) and is released by the trusted withdrawal once the cause is repaired and the site composes again", { timeout: 180000 }, async (t) => {
   const s = await site(t);
   const derived = await s.derive();
+  let entry;
   // The executable the staging verified is gone by the time the decision
   // composes (the read-only pre-check only narrows the window).
-  const a = await s.activate({
+  let a = await s.activate({
     projects: derived.proposal.projects,
     profile: { ...profile, executable: join(s.f.base, "absent-claude") },
   });
   try {
     const { handover } = derived;
     assert.equal(await s.check(a, handover), null);
-    const entry = await a.decide();
+    entry = await a.decide();
     assert.equal(entry.anchorDigest, handover.anchorDigest);
     assert.deepEqual(entry.routing, { status: "suspended", code: "managed_claude_unavailable" });
     const suspended = { projectId: "p", status: "suspended", code: "managed_claude_unavailable", fenced: true };
@@ -383,23 +396,52 @@ test("a composition that fails after the decision keeps the decision, fences the
     assert.deepEqual(resumed, entry);
     assert.deepEqual((await s.disk()).ownerPilotClaudeHandover, { version: 1, projectId: "p", handovers: [persisted] });
     assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, suspended);
-    // The trusted withdrawal releases the fence in the same instance: the old
-    // path is back exactly as before the decision (no rollback needed).
+    // The composition failed before any ledger opened: there is nothing a
+    // withdrawal could confirm a drain from — not even an absent path, which
+    // looks exactly like a run, a shutdown and a deleted ledger. The trusted
+    // withdrawal refuses before the record: the decision and its fence stay,
+    // the old entries still refuse by the handover, and the boundary is
+    // released (a crossing resumption is admitted).
+    assert.equal(existsSync(claudeLedgerPath(s)), false);
+    await assert.rejects(a.withdraw(), { code: "claude_handover_drain_unconfirmed" });
+    assert.deepEqual((await s.disk()).ownerPilotClaudeHandover, { version: 1, projectId: "p", handovers: [persisted] });
+    assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, suspended);
+    assert.equal((await a.snapshot()).ownerPilotStartAvailable, false);
+    for (const [name, run] of a.oldEntries())
+      await assert.rejects(run, { code: "owner_pilot_handed_over" }, name);
+    assert.deepEqual(await a.decide(), entry);
+    assert.deepEqual((await s.disk()).ownerPilotClaudeHandover, { version: 1, projectId: "p", handovers: [persisted] });
+  } finally {
+    await a.close();
+  }
+  // The cause repaired (the candidate re-staged with the executable back):
+  // the activation composes the route for the record in effect — no second
+  // decision, nothing launched without a source — and the trusted withdrawal
+  // drains through it and releases the fence: the old path is back exactly
+  // as before the decision (no rollback needed).
+  a = await s.activate({ projects: derived.proposal.projects, profile });
+  try {
+    assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
+    assert.equal(existsSync(claudeLedgerPath(s)), true);
+    assert.deepEqual(claudeLaunches(claudeLedgerPath(s)), []);
     const withdrawn = await a.withdraw();
     assert.equal(withdrawn.decidedAt, entry.decidedAt);
     assert.ok(withdrawn.withdrawnAt >= entry.decidedAt);
-    assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, { projectId: "p", status: "unavailable" });
+    assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
     assert.equal((await a.snapshot()).ownerPilotStartAvailable, true);
     for (const [name, run] of a.oldEntries())
       await assert.rejects(run, { code: "atomic_managed_unavailable" }, name);
     const after = await s.disk();
     assert.equal(after.ownerPilotClaudeHandover.handovers.length, 1);
     assert.equal(after.ownerPilotClaudeHandover.handovers[0].withdrawnAt, withdrawn.withdrawnAt);
-    // A new decision after the withdrawal is a new entry (the proof is checked again).
+    // A new decision after the withdrawal is a new entry (the proof is checked
+    // again); the route is composed now.
     const fresh = await a.decide();
     assert.equal(fresh.decidedAt >= withdrawn.withdrawnAt, true);
+    assert.deepEqual(fresh.routing, { status: "composed" });
     assert.equal((await s.disk()).ownerPilotClaudeHandover.handovers.length, 2);
-    assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, suspended);
+    assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
+    assert.deepEqual(claudeLaunches(claudeLedgerPath(s)), []);
   } finally {
     await a.close();
   }

@@ -23,6 +23,7 @@ import {
   mkdtemp,
   readFile,
   realpath,
+  rename,
   rm,
   stat,
   symlink,
@@ -1076,11 +1077,13 @@ test(
 // record first and then composes nothing. The target must still be fenced
 // precisely: the owner is told once across the resumed decision, nothing takes
 // the ordinary path or reaches a model; the state is visible with its code; the
-// crossing receipts are ordinary; and the withdrawal resolves — the record is
-// what says the handover is over. (Before the fix the decision rejected after
-// its durable record, the resumed decision returned the activation-time route
-// that fenced nothing — the anchor chat was ordinary — and the withdrawal
-// rejected after deleting the record.)
+// crossing receipts are ordinary; and the withdrawal — with no composed route to
+// vouch for a drain, over a ledger that cannot be read — refuses before the
+// record and leaves the record and its fence; once the ledger is readable again
+// the resumed decision composes and the withdrawal resolves. (Before the fix
+// the decision rejected after its durable record, the resumed decision returned
+// the activation-time route that fenced nothing — the anchor chat was ordinary
+// — and the withdrawal deleted the record over an unreadable ledger.)
 for (const [shape, plant, untouched] of [
   [
     "a directory",
@@ -1094,7 +1097,7 @@ for (const [shape, plant, untouched] of [
   ],
 ])
   test(
-    `SW5, the ledger path holding ${shape}: the decision resolves suspended and fenced with its record durable and the boundary released, the anchor chat's sources are fenced with one owner notice across a resumed decision and never the ordinary path, a crossing decision is busy and a crossing withdrawal refused, the panel shows the suspended fenced state, and the withdrawal resolves with the record withdrawn and the anchor chat ordinary again`,
+    `SW5, the ledger path holding ${shape}: the decision resolves suspended and fenced with its record durable and the boundary released, the anchor chat's sources are fenced with one owner notice across a resumed decision and never the ordinary path, a crossing decision is busy and a crossing withdrawal refused, the panel shows the suspended fenced state, the withdrawal refuses while the ledger cannot be read (the record and its fence stay), and once the path is the ledger's again the resumed decision composes and the withdrawal resolves with the anchor chat ordinary again`,
     { timeout: 240000, skip },
     async (t) => {
       const h = await open(t);
@@ -1179,15 +1182,34 @@ for (const [shape, plant, untouched] of [
       assert.deepEqual(await h.ledger(), {
         claims: [], sessions: 0, turns: [], launches: [], receipts: [], fenced: [], unserved: [],
       });
-      // The withdrawal resolves: the record is withdrawn, the fence gone with
-      // it, the pilot start available again, the next source ordinary.
+      // The ledger still cannot be opened: no composed route can vouch for a
+      // drain, and the ledger itself cannot be read, so the withdrawal refuses
+      // before touching the record — the record and its fence are what the
+      // target has, and they stay.
+      await assert.rejects(a.withdraw(), { code: "claude_handover_drain_unconfirmed" });
+      const kept = await h.persisted();
+      assert.equal(kept.handovers.length, 1);
+      assert.equal(kept.handovers[0].withdrawnAt, undefined);
+      assert.equal(a.runtime.claudeTargetHeld("p"), false);
+      assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, {
+        projectId: "p", status: "suspended", code: "ERR_SQLITE_ERROR", fenced: true,
+      });
+      assert.equal((await a.snapshot()).ownerPilotStartAvailable, false);
+      assert.equal(h.sends.length, 1);
+      // Repaired: the path is the ledger's again (nothing of it was ever
+      // written). The resumed decision composes — a fresh ledger — and the
+      // withdrawal then drains through that route: the record is withdrawn,
+      // the fence gone with it, the pilot start available again, the next
+      // source ordinary.
+      await rm(ledgerFile, { recursive: true, force: true });
+      assert.deepEqual((await a.decide()).routing, { status: "composed" });
       const withdrawn = await a.withdraw();
       assert.ok(withdrawn.withdrawnAt >= entry.decidedAt);
       assert.equal((await h.persisted()).handovers.length, 1);
       assert.equal(a.runtime.claudeTargetHeld("p"), false);
       await assert.rejects(a.withdraw(), { code: "owner_pilot_handover_not_in_effect" });
       const after = await a.snapshot();
-      assert.deepEqual(after.ownerPilotClaudeRouting, { projectId: "p", status: "unavailable" });
+      assert.deepEqual(after.ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
       assert.equal(after.ownerPilotClaudeHandover, undefined);
       assert.equal(after.ownerPilotStartAvailable, true);
       h.release(a.p);
@@ -1199,5 +1221,197 @@ for (const [shape, plant, untouched] of [
       assert.equal(h.arrivals[2].status, "received");
       assert.equal(h.sends.length, 1);
       assert.equal(h.requests, 0);
+      assert.deepEqual((await h.ledger()).launches, []);
     },
   );
+
+test(
+  "W1, a ledger replaced after the composed route served a turn: the withdrawal refuses before touching the record — the drain is confirmed against the file the route opened, not against whatever is at its path — and the original file back lets the withdrawal resolve",
+  { timeout: 240000, skip },
+  async (t) => {
+    const h = await open(t);
+    const ledgerFile = join(h.f.domain.actualRoot, "managed-claude.sqlite");
+    const original = ledgerFile + ".original";
+    const s1 = source("om_w1x", "Remember WORD-w1x. Reply OK.", { createdAt: fresh() });
+    const a = await h.activate({ p: [s1] });
+    t.after(async () => {
+      await a.plugin.close();
+      await h.close();
+    });
+    const decided = await a.decide();
+    assert.deepEqual(decided.routing, { status: "composed" });
+    h.release(a.p);
+    await h.acked(a.p, 1);
+    await eventually(() => h.sends.length === 1, "the served turn's send");
+    await new Promise((r) => setTimeout(r, 300));
+    const served = await h.ledger();
+    assert.deepEqual(served.claims.map((x) => x.messageId), ["om_w1x"]);
+    assert.deepEqual(served.turns.map((x) => x.status), ["completed"]);
+    assert.deepEqual(served.launches, ["active"]);
+    // Another file takes the ledger's place: a readable, empty SQLite ledger
+    // (nothing of the route's), a different inode.
+    await rename(ledgerFile, original);
+    const stranger = new DatabaseSync(ledgerFile);
+    stranger.exec("PRAGMA user_version=1");
+    stranger.close();
+    await assert.rejects(a.withdraw(), { code: "claude_handover_drain_unconfirmed" });
+    const kept = await h.persisted();
+    assert.equal(kept.handovers.length, 1);
+    assert.equal(kept.handovers[0].withdrawnAt, undefined);
+    assert.equal(a.runtime.claudeTargetHeld("p"), false);
+    assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, {
+      projectId: "p", status: "composed",
+    });
+    assert.equal((await a.snapshot()).ownerPilotStartAvailable, false);
+    // The original file back: the withdrawal resolves through the route.
+    await rm(ledgerFile);
+    await rename(original, ledgerFile);
+    const withdrawn = await a.withdraw();
+    assert.ok(withdrawn.withdrawnAt >= decided.decidedAt);
+    assert.equal((await h.persisted()).handovers[0].withdrawnAt, withdrawn.withdrawnAt);
+    assert.deepEqual((await h.ledger()).launches, ["stopped"]);
+    const after = await a.snapshot();
+    assert.deepEqual(after.ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
+    assert.equal(after.ownerPilotClaudeHandover, undefined);
+    assert.equal(after.ownerPilotStartAvailable, true);
+  },
+);
+
+test(
+  "W2, a route that served a turn and a ledger that became unreadable before the restart: the activation holds a suspended fenced route for the record in effect, the withdrawal refuses before touching the record (no drain can be confirmed from a ledger that cannot be read), and once the ledger is back the resumed decision composes and the withdrawal resolves",
+  { timeout: 240000, skip },
+  async (t) => {
+    const h = await open(t);
+    const ledgerFile = join(h.f.domain.actualRoot, "managed-claude.sqlite");
+    const keptFile = ledgerFile + ".kept";
+    const s1 = source("om_w2x", "Remember WORD-w2x. Reply OK.", { createdAt: fresh() });
+    const a = await h.activate({ p: [s1] });
+    const decided = await a.decide();
+    assert.deepEqual(decided.routing, { status: "composed" });
+    h.release(a.p);
+    await h.acked(a.p, 1);
+    await eventually(() => h.sends.length === 1, "the served turn's send");
+    await new Promise((r) => setTimeout(r, 300));
+    // Shutdown confirms the session stopped: the launch row says so.
+    await a.plugin.close();
+    assert.deepEqual((await h.ledger()).launches, ["stopped"]);
+    // The ledger becomes unreadable on disk; the next activation finds it so.
+    await rename(ledgerFile, keptFile);
+    await writeFile(ledgerFile, "not a database\n");
+    const b = await h.activate({ p: [] });
+    t.after(async () => {
+      await b.plugin.close();
+      await h.close();
+    });
+    const suspended = await b.snapshot();
+    assert.deepEqual(suspended.ownerPilotClaudeRouting, {
+      projectId: "p", status: "suspended", code: "ERR_SQLITE_ERROR", fenced: true,
+    });
+    assert.deepEqual(suspended.ownerPilotClaudeHandover, {
+      projectId: "p", decidedAt: decided.decidedAt, notBefore: decided.notBefore,
+    });
+    assert.equal(suspended.ownerPilotStartAvailable, false);
+    await assert.rejects(b.withdraw(), { code: "claude_handover_drain_unconfirmed" });
+    const kept = await h.persisted();
+    assert.equal(kept.handovers.length, 1);
+    assert.equal(kept.handovers[0].withdrawnAt, undefined);
+    assert.equal(b.runtime.claudeTargetHeld("p"), false);
+    assert.equal(await readFile(ledgerFile, "utf8"), "not a database\n");
+    // The ledger back: the resumed decision composes, and the withdrawal
+    // drains through that route.
+    await rm(ledgerFile);
+    await rename(keptFile, ledgerFile);
+    assert.deepEqual((await b.decide()).routing, { status: "composed" });
+    const withdrawn = await b.withdraw();
+    assert.ok(withdrawn.withdrawnAt >= decided.decidedAt);
+    assert.equal((await h.persisted()).handovers[0].withdrawnAt, withdrawn.withdrawnAt);
+    assert.deepEqual((await h.ledger()).launches, ["stopped"]);
+    const after = await b.snapshot();
+    assert.deepEqual(after.ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
+    assert.equal(after.ownerPilotClaudeHandover, undefined);
+    assert.equal(after.ownerPilotStartAvailable, true);
+  },
+);
+
+test(
+  "W3, a suspended route over a readable ledger whose launch is not stopped: the activation holds the suspended fenced route for the record in effect, and the withdrawal refuses before touching the record (the ledger itself says a launch of the target's conversation is in flight, and no composed route can vouch for a drain); the launch settled in the ledger, the withdrawal resolves through the residual that confirmed it, and the next source is ordinary",
+  { timeout: 240000, skip },
+  async (t) => {
+    const h = await open(t);
+    const ledgerFile = join(h.f.domain.actualRoot, "managed-claude.sqlite");
+    const s1 = source("om_w3x", "Remember WORD-w3x. Reply OK.", { createdAt: fresh() });
+    const s2 = source("om_w3y", "Remember WORD-w3y. Reply OK.", { createdAt: fresh() });
+    const a = await h.activate({ p: [s1, s2] });
+    const decided = await a.decide();
+    assert.deepEqual(decided.routing, { status: "composed" });
+    h.release(a.p);
+    await h.acked(a.p, 1);
+    await eventually(() => h.sends.length === 1, "the served turn's send");
+    await new Promise((r) => setTimeout(r, 300));
+    // Shutdown confirms the session stopped: the launch row says so.
+    await a.plugin.close();
+    assert.deepEqual((await h.ledger()).launches, ["stopped"]);
+    const requests = h.requests;
+    // A restart whose proposal cannot compose (its executable is gone): the
+    // record in effect holds a suspended route, over the readable ledger this
+    // time — its residual reads the route's own rows.
+    const b = await h.activate({
+      executable: join(h.f.domain.actualRoot, "claude-executable"),
+      p: [s2],
+    });
+    t.after(async () => {
+      await b.plugin.close();
+      await h.close();
+    });
+    const suspended = await b.snapshot();
+    assert.deepEqual(suspended.ownerPilotClaudeRouting, {
+      projectId: "p", status: "suspended", code: "managed_claude_unavailable", fenced: true,
+    });
+    assert.deepEqual(suspended.ownerPilotClaudeHandover, {
+      projectId: "p", decidedAt: decided.decidedAt, notBefore: decided.notBefore,
+    });
+    assert.equal(suspended.ownerPilotStartAvailable, false);
+    // The ledger comes to say the launch never stopped — what a route that
+    // lost its shutdown confirmation leaves behind.
+    const say = (state) => {
+      const db = new DatabaseSync(ledgerFile);
+      try {
+        db.exec(`UPDATE managed_launches SET state='${state}'`);
+      } finally {
+        db.close();
+      }
+    };
+    await say("active");
+    await assert.rejects(b.withdraw(), { code: "claude_handover_drain_unconfirmed" });
+    const kept = await h.persisted();
+    assert.equal(kept.handovers.length, 1);
+    assert.equal(kept.handovers[0].withdrawnAt, undefined);
+    assert.equal(b.runtime.claudeTargetHeld("p"), false);
+    assert.deepEqual((await b.snapshot()).ownerPilotClaudeRouting, {
+      projectId: "p", status: "suspended", code: "managed_claude_unavailable", fenced: true,
+    });
+    assert.equal((await b.snapshot()).ownerPilotStartAvailable, false);
+    assert.equal(h.sends.length, 1);
+    // The launch settled in the ledger: the withdrawal resolves through the
+    // residual that confirmed it — the record withdrawn, the fence gone with
+    // it, no route composed, the next source ordinary.
+    say("stopped");
+    const withdrawn = await b.withdraw();
+    assert.ok(withdrawn.withdrawnAt >= decided.decidedAt);
+    assert.equal((await h.persisted()).handovers[0].withdrawnAt, withdrawn.withdrawnAt);
+    const after = await b.snapshot();
+    assert.deepEqual(after.ownerPilotClaudeRouting, { projectId: "p", status: "unavailable" });
+    assert.equal(after.ownerPilotClaudeHandover, undefined);
+    assert.equal(after.ownerPilotStartAvailable, true);
+    await assert.rejects(b.withdraw(), { code: "owner_pilot_handover_not_in_effect" });
+    h.release(b.p);
+    await h.acked(b.p, 1);
+    await eventually(() => h.applied.length === 1, "the ordinary path after the withdrawal");
+    assert.equal(h.applied[0].terminal, "t");
+    assert.match(h.applied[0].text, /"text":"Remember WORD-w3y. Reply OK."/);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(h.sends.length, 1);
+    assert.equal(h.requests, requests);
+    assert.deepEqual((await h.ledger()).launches, ["stopped"]);
+  },
+);

@@ -31,6 +31,10 @@ const denied = () =>
   Object.assign(new Error("Claude private-chat authorization unavailable"), {
     code: "authorization_revoked",
   });
+// A withdrawal that cannot confirm the drain refuses with this code: the
+// record is untouched and the held sources take the path they had.
+const drainUnconfirmed = (message = "Claude private-chat drain unconfirmed") =>
+  Object.assign(new Error(message), { code: "claude_handover_drain_unconfirmed" });
 const profileKeys = [
   "id", "provider", "mode", "executable", "model",
   "contractVersion", "contract", "endpoint",
@@ -252,6 +256,13 @@ export async function startManagedClaudeRouting(options) {
     buildCodexInput,
   });
   const store = new ConversationStore(file, { claudeRouting: true });
+  const assertLedgerFile = () => {
+    try {
+      store.assertLedgerFile();
+    } catch {
+      throw drainUnconfirmed("Claude private-chat ledger replaced");
+    }
+  };
   let contextService, controller;
   try {
     for (const binding of byProject.values()) {
@@ -675,13 +686,18 @@ export async function startManagedClaudeRouting(options) {
       };
     },
     // Trusted withdrawal: the project's sessions stop first and every stop
-    // must be confirmed before the persistent handover may be withdrawn.
+    // must be confirmed before the persistent handover may be withdrawn. The
+    // drain is confirmed against the file this route opened — before and after
+    // it: a ledger replaced or removed under the route is not the one its
+    // launches were recorded in.
     async withdraw(projectId) {
       const binding = byProject.get(projectId);
       if (closed || !binding) throw new Error("Claude private-chat binding unavailable");
+      assertLedgerFile();
       retire(binding);
       await Promise.allSettled([binding.draining, ...operations]);
-      if (binding.unconfirmed) throw new Error("Claude private-chat drain unconfirmed");
+      assertLedgerFile();
+      if (binding.unconfirmed) throw drainUnconfirmed();
       return true;
     },
     close() {
@@ -730,6 +746,15 @@ export function openManagedClaudeClaims({ file }) {
         store.claudeSourceProjects().includes(projectId) ||
         store.claudeFencedSources(projectId).length > 0
       );
+    },
+    // What a withdrawal without a composed route confirms its drain from: that
+    // the ledger this residual opened is still the file at its path, and that
+    // no launch of the project's conversations is left unstopped.
+    assertLedgerFile() {
+      store.assertLedgerFile();
+    },
+    notStopped(projectId) {
+      return store.claudeLaunchesNotStopped(projectId);
     },
     receive() {
       return Promise.resolve({ status: "ignored" });

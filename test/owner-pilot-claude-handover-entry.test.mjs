@@ -1,15 +1,18 @@
 // The owner-pilot → Claude handover closed loop through the real atomic
 // plugin's handlers, on a temporary Core file: a pilot route the retained
 // history shows formally settled → the trusted decision appends the persistent
-// record → every old pilot entry refuses with one code, across a restart → an
-// operator the site does not vouch for writes nothing → the trusted withdrawal
-// appends and the old entries are refused no longer. The candidate carries the
-// proposal as the publisher composes it, with an executable that is absent:
-// the decision's route stays suspended (the record alone is the exclusion), so
-// no model, CLI, Feishu or host is reached; the handlers and helpers are the
-// normal Main's.
+// record → every old pilot entry refuses with one code, across a restart → a
+// withdrawal with no ledger to confirm a drain from refuses and changes
+// nothing → once the site composes again, the trusted withdrawal appends and
+// the old entries are refused no longer → an operator the site does not vouch
+// for writes nothing. The candidate carries the proposal as the publisher
+// composes it, with an executable that is absent: the decision's route stays
+// suspended (the record alone is the exclusion), so no model, CLI, Feishu or
+// host is reached; the handlers and helpers are the normal Main's.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
+import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createAtomicPlugin } from "../src/main.mjs";
@@ -73,6 +76,18 @@ const oldEntries = [
   "prepare-owner-pilot-successor",
   "prepare-independent-owner-pilot",
 ];
+const outcome = (promise) => promise.then(() => "ok", (error) => error.code ?? error.message);
+const claudeLedgerPath = (f) => join(f.domain.actualRoot, "managed-claude.sqlite");
+// The launch states the Claude ledger records, in id order (read-only, a
+// fresh connection each time: the route holds its own).
+const launchStates = (file) => {
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    return db.prepare("SELECT state FROM managed_launches ORDER BY id").all().map((r) => r.state);
+  } finally {
+    db.close();
+  }
+};
 
 async function harness(t) {
   const f = await fixture(t);
@@ -90,7 +105,7 @@ async function harness(t) {
     }),
     { mode: 0o600 },
   );
-  const activate = async () => {
+  const activate = async ({ executable = join(f.base, "absent-claude") } = {}) => {
     // The site check answers only while the composition is current; the
     // test flips it once the plugin is up.
     const site = { current: true };
@@ -111,7 +126,8 @@ async function harness(t) {
         },
         // The proposal the candidate carries, as the publisher composes it
         // from the site's staging: the sealed handoff and a profile whose
-        // executable is absent on this machine.
+        // executable is absent on this machine (a restart may name one that
+        // exists: nothing is launched without a source).
         managedClaudeRouting: {
           projects: [
             {
@@ -130,7 +146,7 @@ async function harness(t) {
             id: "claude-fixture",
             provider: "claude",
             mode: "fixture",
-            executable: join(f.base, "absent-claude"),
+            executable,
             model: "m",
             contractVersion: "claude-dm-v1",
             contract: "c",
@@ -172,12 +188,13 @@ async function harness(t) {
     file,
     history,
     activate,
+    claudeLedger: claudeLedgerPath(f),
     persisted: async () =>
       JSON.parse(await readFile(file, "utf8")).ownerPilotClaudeHandover,
   };
 }
 
-test("a settled pilot: the trusted decision persists the handover, every old pilot entry refuses with one code across a restart, and the trusted withdrawal ends the refusal without rewriting the decision", { timeout: 180000 }, async (t) => {
+test("a settled pilot: the trusted decision persists the handover, every old pilot entry refuses with one code across a restart, a withdrawal without a readable ledger refuses (an absent path is no evidence of a drain) and keeps the record and its fence, and once the site composes again the trusted withdrawal ends the refusal without rewriting the decision", { timeout: 180000 }, async (t) => {
   const h = await harness(t);
   let a = await h.activate();
   let entry, persisted;
@@ -246,9 +263,44 @@ test("a settled pilot: the trusted decision persists the handover, every old pil
     assert.equal((await a.snapshot()).ownerPilotStartAvailable, false);
     for (const [name, call] of a.oldEntries())
       await assert.rejects(call(), { code: "owner_pilot_handed_over", projectId: "p" }, name);
-    // The trusted withdrawal appends the withdrawal to the same entry,
-    // releases the suspended route's fence in the same instance, and the
-    // start is available again.
+    // No Claude ledger was ever written on this site (the composition failed
+    // before any open). The withdrawal has nothing it can confirm a drain
+    // from — path existence is not evidence either way — and refuses before
+    // the record: the decision and its fence stay, the boundary is released,
+    // and the old entries still refuse by the handover.
+    assert.equal(existsSync(h.claudeLedger), false);
+    await assert.rejects(a.withdraw(), { code: "claude_handover_drain_unconfirmed" });
+    assert.deepEqual(await h.persisted(), { version: 1, projectId: "p", handovers: [persisted] });
+    const fenced = await a.snapshot();
+    assert.equal(fenced.ownerPilotStartAvailable, false);
+    assert.deepEqual(fenced.ownerPilotClaudeHandover, {
+      projectId: "p",
+      decidedAt: entry.decidedAt,
+      notBefore: entry.notBefore,
+    });
+    assert.deepEqual(fenced.ownerPilotClaudeRouting, {
+      projectId: "p",
+      status: "suspended",
+      code: "managed_claude_unavailable",
+      fenced: true,
+    });
+    for (const [name, call] of a.oldEntries())
+      await assert.rejects(call(), { code: "owner_pilot_handed_over", projectId: "p" }, name);
+    // The plugin keeps writing: a crossing decision is still the one refused
+    // as busy after the refused withdrawal released the boundary.
+    assert.equal(await outcome(a.decide()), "ok");
+    assert.deepEqual(await h.persisted(), { version: 1, projectId: "p", handovers: [persisted] });
+  } finally {
+    await a.close();
+  }
+  // The cause repaired: the site now carries an executable that exists, so
+  // the activation composes the route for the record in effect (no second
+  // decision, nothing launched without a source). The trusted withdrawal
+  // drains through that composed route, appends the withdrawal to the same
+  // entry, and the start is available again.
+  a = await h.activate({ executable: process.execPath });
+  try {
+    assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
     const withdrawn = await a.withdraw();
     assert.equal(withdrawn.withdrawnAt >= entry.decidedAt, true);
     const { withdrawnAt, ...decision } = withdrawn;
@@ -261,9 +313,12 @@ test("a settled pilot: the trusted decision persists the handover, every old pil
     const snapshot = await a.snapshot();
     assert.equal(snapshot.ownerPilotStartAvailable, true);
     assert.equal(snapshot.ownerPilotClaudeHandover, undefined);
+    // The composed route stays attached with the project's binding retired:
+    // the site still carries the proposal, so the panel shows the route
+    // composed, no longer in service of a handover.
     assert.deepEqual(snapshot.ownerPilotClaudeRouting, {
       projectId: "p",
-      status: "unavailable",
+      status: "composed",
     });
     // The old entries are refused no longer by the handover: without a
     // context service they fail for that reason, identically.
@@ -273,13 +328,10 @@ test("a settled pilot: the trusted decision persists the handover, every old pil
     await assert.rejects(a.withdraw(), { code: "owner_pilot_handover_not_in_effect" });
     assert.deepEqual(await h.persisted(), { version: 1, projectId: "p", handovers: [withdrawn] });
     // A new decision after the withdrawal is a second entry; the first keeps
-    // its withdrawal.
+    // its withdrawal. The executable exists now, so the route composes.
     const { routing: againRouting, ...again } = await a.decide();
     assert.ok(again.decidedAt >= withdrawn.withdrawnAt);
-    assert.deepEqual(againRouting, {
-      status: "suspended",
-      code: "managed_claude_unavailable",
-    });
+    assert.deepEqual(againRouting, { status: "composed" });
     assert.equal((await a.snapshot()).ownerPilotStartAvailable, false);
     assert.deepEqual(await h.persisted(), {
       version: 1,
@@ -323,15 +375,15 @@ test("an operator the site does not vouch for can neither decide nor withdraw: n
 // withdrawal never crosses a decision of the same project. Each write still
 // re-checks its own draft in the store's write queue. Nothing becomes a failed
 // write.
-const outcome = (promise) => promise.then(() => "ok", (error) => error.code ?? error.message);
 
-test("concurrent clicks: a double decision appends once, a withdrawal and a decision of the same project never cross, the others refused as busy, and the plugin keeps writing", { timeout: 120000 }, async (t) => {
+test("concurrent clicks: a double decision appends once, a withdrawal and a decision of the same project never cross (refused as unconfirmed while there is no ledger to confirm a drain from, committing once the site composes), the others refused as busy, and the plugin keeps writing", { timeout: 120000 }, async (t) => {
   const h = await harness(t);
-  const a = await h.activate();
+  // Phase A — the executable absent: the decision's route is suspended and no
+  // Claude ledger exists, so a withdrawal has nothing to confirm a drain from.
+  let a = await h.activate();
   try {
     const decisions = await Promise.all([a.decide(), a.decide(), a.decide()].map(outcome));
-    const decided = decisions.filter((r) => r === "ok").length;
-    assert.equal(decided, 1);
+    assert.equal(decisions.filter((r) => r === "ok").length, 1);
     assert.deepEqual(
       decisions.filter((r) => r !== "ok"),
       ["claude_handover_busy", "claude_handover_busy"],
@@ -339,42 +391,73 @@ test("concurrent clicks: a double decision appends once, a withdrawal and a deci
     const record = await h.persisted();
     assert.equal(record.handovers.length, 1);
     assert.equal((await a.snapshot()).ownerPilotStartAvailable, false);
+    assert.equal(existsSync(h.claudeLedger), false);
     // A withdrawal crossed with a resumption of the decision: the withdrawal
-    // holds the boundary, the resumption is refused as busy and composes
-    // nothing; the withdrawal commits alone.
+    // cannot confirm its drain and refuses synchronously — it held nothing
+    // the crossing decision could meet — so the resumption is admitted and
+    // composes nothing; the record stays exactly as the first decision wrote
+    // it. (The crossing that does meet the boundary is phase B's.)
     assert.deepEqual(await Promise.all([a.withdraw(), a.decide()].map(outcome)), [
+      "claude_handover_drain_unconfirmed",
       "ok",
-      "claude_handover_busy",
     ]);
+    assert.deepEqual(await h.persisted(), record);
+    assert.equal((await a.snapshot()).ownerPilotStartAvailable, false);
+    assert.equal(existsSync(h.claudeLedger), false);
+  } finally {
+    await a.close();
+  }
+  // Phase B — the cause repaired: the record-in-effect activation composes,
+  // opens the Claude ledger and launches nothing (no source ever arrives);
+  // the withdrawals below drain through that composed route.
+  a = await h.activate({ executable: process.execPath });
+  try {
+    assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
+    assert.equal(existsSync(h.claudeLedger), true);
+    assert.deepEqual(launchStates(h.claudeLedger), []);
+    const record = await h.persisted();
+    // The withdrawal holds the boundary while its composed route drains; a
+    // resumption of a decision whose route is already composed returns before
+    // the boundary (it has nothing to compose), so the two do not meet and
+    // the withdrawal commits alone. The boundary a crossing click does meet
+    // is the double withdrawal's below, and the new decision's after it.
+    assert.deepEqual(await Promise.all([a.withdraw(), a.decide()].map(outcome)), ["ok", "ok"]);
     const withdrawn = await h.persisted();
     assert.equal(withdrawn.handovers.length, 1);
+    assert.deepEqual(withdrawn.handovers[0].decidedAt, record.handovers[0].decidedAt);
     assert.ok(withdrawn.handovers[0].withdrawnAt >= record.handovers[0].decidedAt);
     assert.equal((await a.snapshot()).ownerPilotStartAvailable, true);
-    // A new decision commits as a second entry; crossed with a resumption of
-    // itself, the withdrawal is the one refused as busy.
+    // A new decision commits as a second entry. Crossed with a withdrawal, the
+    // resumption of a composed decision returns before the boundary (nothing
+    // to compose), so the withdrawal meets no holder and commits the second
+    // entry too; the holder a second withdrawal does meet is the first one's
+    // (below).
     assert.equal(await outcome(a.decide()), "ok");
-    assert.deepEqual(await Promise.all([a.decide(), a.withdraw()].map(outcome)), [
-      "ok",
-      "claude_handover_busy",
-    ]);
+    assert.deepEqual(await Promise.all([a.decide(), a.withdraw()].map(outcome)), ["ok", "ok"]);
     const second = await h.persisted();
     assert.equal(second.handovers.length, 2);
     assert.deepEqual(second.handovers[0], withdrawn.handovers[0]);
-    assert.equal(second.handovers[1].withdrawnAt, undefined);
-    assert.equal((await a.snapshot()).ownerPilotStartAvailable, false);
-    // A double withdrawal commits once; with nothing in effect, a withdrawal
-    // is an ordinary refusal that writes nothing.
+    assert.ok(second.handovers[1].withdrawnAt >= second.handovers[1].decidedAt);
+    assert.equal((await a.snapshot()).ownerPilotStartAvailable, true);
+    // A new decision commits as a third entry. A double withdrawal of it
+    // commits once — the boundary is held while the composed route drains, and
+    // the second click is refused as busy — and with nothing in effect, a
+    // withdrawal is an ordinary refusal that writes nothing.
+    assert.equal(await outcome(a.decide()), "ok");
     assert.deepEqual(await Promise.all([a.withdraw(), a.withdraw()].map(outcome)), [
       "ok",
       "claude_handover_busy",
     ]);
     await assert.rejects(a.withdraw(), { code: "owner_pilot_handover_not_in_effect" });
     const twice = await h.persisted();
-    assert.equal(twice.handovers.length, 2);
-    assert.ok(twice.handovers[1].withdrawnAt >= second.handovers[1].decidedAt);
-    // The write gate is intact: the next decision commits as a third entry.
+    assert.equal(twice.handovers.length, 3);
+    assert.ok(twice.handovers[2].withdrawnAt >= twice.handovers[2].decidedAt);
+    assert.deepEqual(twice.handovers.slice(0, 2), second.handovers);
+    // The write gate is intact: the next decision commits as a fourth entry.
     assert.equal(await outcome(a.decide()), "ok");
-    assert.equal((await h.persisted()).handovers.length, 3);
+    assert.equal((await h.persisted()).handovers.length, 4);
+    // Nothing was launched throughout: the ledger's launches are empty.
+    assert.deepEqual(launchStates(h.claudeLedger), []);
   } finally {
     await a.close();
   }

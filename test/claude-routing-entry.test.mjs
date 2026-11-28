@@ -693,13 +693,21 @@ test(
     assert.equal((await h.snapshot()).ownerPilotClaudeRouting, undefined);
     await h.reopen({ claudeSelectionFile: false });
     assert.ok((await stat(join(h.dir, "claude-routing.json"))).isFile());
-    // The claim made before the rollback stays denied; it is never a turn.
+    // The claim made before the rollback stays denied; it is never a turn and
+    // never the ordinary path. It is this instance's first fenced source, so it
+    // carries the owner's one notice (the counts: that notice, no ordinary
+    // path, no model beyond the served turn); a new source after it adds none.
     assert.equal(
       (await h.receive("om_rb1", "Remember WORD-rollback. Reply OK.", { createdAt: Date.now(), eventId: "evt_again" })).status,
       "ignored",
     );
-    // A new anchor-chat source: fenced by the record, one notice to the owner,
-    // never the ordinary path.
+    assert.deepEqual(
+      [h.outbound.length, h.privateInputs.length, h.model.requests.length],
+      [2, 0, 1],
+    );
+    // A new anchor-chat source: fenced by the record, never the ordinary path,
+    // no second notice — the owner's notice (sent at the old claim above) is
+    // the suspended route's, to the owner's chat alone.
     assert.equal((await h.receive("om_rb2", "ordinary under rollback", { createdAt: Date.now() })).status, "ignored");
     assert.equal(h.privateInputs.length, 0);
     assert.equal(h.outbound.length, 2);
