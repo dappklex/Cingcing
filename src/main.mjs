@@ -3727,10 +3727,11 @@ export function createAtomicPlugin(host, config, options = {}) {
     };
   }
   // Trusted close of the retired owner-pilot tail: no new activation, no
-  // restart. The owner's unique authorization message, the anchor's physical
+  // restart. The owner's pinned authorization message, the anchor's physical
   // ledger identity, the whole six-row chain's physical evidence and the
   // enabled tail itself are all checked; the write is one Core transaction
-  // whose refusal paths leave the draft untouched.
+  // whose refusals are decided by value and raised outside the write, so an
+  // expected refusal never seals the composition's write gate.
   async function closeRetiredOwnerPilot(input, facade) {
     if (
       !ownerStartup ||
@@ -3744,6 +3745,22 @@ export function createAtomicPlugin(host, config, options = {}) {
     const service = managedServiceFacades.get(facade);
     if (!service) throw managedCompositionError();
     const raw = rawStore.snapshot();
+    // Already settled: the repeat is the retained record, bound to the same
+    // tail, the same authorized message and the anchor's physical ledger. A
+    // different message id cannot substitute the authorization that settled.
+    const settled = raw.ownerPilotSettlement;
+    if (settled) {
+      const ledgerFileId = claimContextAuthorityService(service.raw).ledgerFileId;
+      if (
+        settled.activationId === input.activationId &&
+        settled.authorizationMessageId === input.authorizationMessageId &&
+        settled.ledgerFileId === ledgerFileId &&
+        raw.ownerPilotLedger?.projectId === projectId &&
+        raw.ownerPilotLedger?.ledgerFileId === ledgerFileId
+      )
+        return { status: "settled", settlement: settled };
+      throw preparationError("pilot_settlement_mismatch");
+    }
     const route = retiredOwnerTailRoute(raw, input.activationId);
     if (!route || route.scope.projectId !== projectId)
       throw preparationError("pilot_predecessor_unconfirmed");
@@ -3765,26 +3782,56 @@ export function createAtomicPlugin(host, config, options = {}) {
     } catch {
       throw preparationError("pilot_predecessor_unconfirmed");
     }
+    // One Core transaction. The pre-transaction snapshot and the transaction's
+    // draft are two structuredClone results, so the trusted facts — tail id
+    // and state generation, authorization message, anchor's ledger identity —
+    // are re-verified BY VALUE, never by object identity. Every refusal inside
+    // the transaction is returned as an outcome and raised after the commit of
+    // the untouched draft: the entry writes Core through a write gate that
+    // seals the composition on any rejected write, so a conflict, a stale
+    // site or a refusal of the reconciliation itself must surface as a normal
+    // retryable error with nothing written, never as a rejected gate write.
+    let outcome;
     await storeFacade.transact((state) => {
-      assertSiteCurrent();
-      if (
-        managedAssembly ||
-        observingOwner ||
-        state.ownerPilotLedger?.projectId !== projectId ||
-        state.ownerPilotLedger.ledgerFileId !== ledgerFileId
-      )
-        throw managedCompositionError();
-      if (
-        ownerSettlementAuthorization(state, projectId, input.authorizationMessageId) !==
-          authorization ||
-        retiredOwnerTailRoute(state, input.activationId) !== route
-      )
-        throw managedCompositionError();
-      // The input is exactly the three protocol fields; the identity the
-      // close verified is bound here, or the reconciliation refuses it.
-      reconcileRetiredOwnerTail(state, tail.history, { ...input, ledgerFileId });
+      try {
+        assertSiteCurrent();
+        if (managedAssembly || observingOwner) throw managedCompositionError();
+        if (
+          state.ownerPilotLedger?.projectId !== projectId ||
+          state.ownerPilotLedger.ledgerFileId !== ledgerFileId ||
+          !isDeepStrictEqual(
+            ownerSettlementAuthorization(state, projectId, input.authorizationMessageId),
+            authorization,
+          ) ||
+          !isDeepStrictEqual(retiredOwnerTailRoute(state, input.activationId), route)
+        ) {
+          // Settled by another writer inside this window with the same three
+          // facts: the idempotent answer is the retained record. Any other
+          // mid-flight change is a retryable conflict. Either way the draft
+          // is left untouched and nothing is written.
+          const midflight = state.ownerPilotSettlement;
+          outcome =
+            midflight &&
+            midflight.activationId === input.activationId &&
+            midflight.authorizationMessageId === input.authorizationMessageId &&
+            midflight.ledgerFileId === ledgerFileId
+              ? { settlement: midflight }
+              : { conflict: true };
+          return;
+        }
+        outcome = {
+          settlement: reconcileRetiredOwnerTail(state, tail.history, {
+            ...input,
+            ledgerFileId,
+          }),
+        };
+      } catch (error) {
+        outcome = { error };
+      }
     });
-    return { status: "settled", settlement: rawStore.snapshot().ownerPilotSettlement };
+    if (outcome.conflict) throw preparationError("pilot_settlement_conflict");
+    if (outcome.error) throw outcome.error;
+    return { status: "settled", settlement: outcome.settlement };
   }
   async function receiveSuccessor(event, group, forward) {
     const challenge = successorChallenge;

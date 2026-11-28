@@ -218,18 +218,20 @@ export function retiredOwnerTailRoute(state, operationId) {
     return;
   return route;
 }
-// The owner's authorization is one unique inbound Feishu chat message on the
-// anchor ledger's own chat; Core owns the fact and nothing else rewrites it.
+// The owner's authorization is the one pinned message id, verified whole:
+// the exact settlement text, inbound and received through the live Feishu
+// intake (a recovered backlog copy is not the fact), p2p, from the anchor
+// ledger's own owner on its own chat. The caller pins the id verified on
+// site; other messages that repeat the same words neither invalidate the
+// pinned fact nor can be substituted for it — the settlement record binds
+// this exact id, and text alone never authorizes anything.
 export function ownerSettlementAuthorization(state, projectId, messageId) {
   const ledger = state.ownerPilotLedger;
   if (!ledger || ledger.projectId !== projectId || typeof messageId !== "string")
     return;
-  const matches = state.messages.filter(
-    (m) => m.text === ownerSettlementAuthorizationText,
-  );
-  if (matches.length !== 1) return;
-  const m = matches[0];
-  return m.id === messageId &&
+  const m = state.messages.find((m) => m.id === messageId);
+  return m &&
+    m.text === ownerSettlementAuthorizationText &&
     m.projectId === projectId &&
     m.direction === "inbound" &&
     m.status === "received" &&
