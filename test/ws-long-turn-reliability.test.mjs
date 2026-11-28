@@ -878,7 +878,11 @@ test("the source refused behind a refused withdrawal is still visible after the 
     // Resume serves nothing: the dispatch refusal is the settled answer.
     service.resume("p", h.transport);
     await new Promise((resolve) => setTimeout(resolve, 2000));
-    assert.equal(h.modelRequests, 1, "no model request ever went to the refused source");
+    assert.equal(
+      h.modelRequests,
+      2,
+      "one request for the cut turn, one for the fresh hung turn the grace opened — none ever for the refused source",
+    );
     assert.deepEqual(h.outboundText(), "", "no reply, and no notice replaces it");
     assert.deepEqual(
       h.dispatches().filter((d) => d.source_key === "om_v2").map((d) => [d.code, d.launch, d.session]),
