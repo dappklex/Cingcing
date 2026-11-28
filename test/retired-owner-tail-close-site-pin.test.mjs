@@ -1,0 +1,283 @@
+// The site pin (A4): the trusted close's authorization is the one Core message
+// id the site pinned — with its original Feishu message id, the anchor project,
+// the owner and chat it was received on, the exact tail activation and the
+// anchor's physical ledger. The entry names a project/tail/message only to
+// compare; it can no more select an old same-text whole-valid copy of the words
+// than a foreign one, a pin-less site cannot settle at all, and an expected
+// refusal never poisons the write gate. Nothing here reaches Feishu, a model or
+// production: temporary Core files, the real SQLite ledger, and the fixture
+// composition with the normal Main's handlers (the real-handler cases run in a
+// peer child).
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fork } from "node:child_process";
+import { createAtomicPlugin } from "../src/main.mjs";
+import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../src/codex-restricted-app-server-profile.mjs";
+import { independentLoginRenewal } from "../src/managed-owner-pilot-contract.mjs";
+
+// =====================================================================
+// A. The binding lives in the entry, compare-only, config-only
+// =====================================================================
+
+const readSource = () => readFile(new URL("../src/main.mjs", import.meta.url), "utf8");
+
+test("A1 the site pin is a trusted composition input, and the entry compares against it before anything is read", async () => {
+  const source = await readSource();
+  // The pin arrives only through the trusted JS composition's config, shaped
+  // and copied there; production values are wired at the site, never in source.
+  assert.match(source, /"ownerPilotSettlementSite"/);
+  assert.match(source, /const settlementSite = config\.ownerPilotSettlementSite === undefined \? undefined :/);
+  // The entry names the three facts only to compare them against the pin.
+  const uses = source
+    .split("\n")
+    .filter((line) => line.includes("input.authorizationMessageId"));
+  assert.ok(uses.length > 0);
+  for (const line of uses)
+    assert.match(
+      line,
+      /(input\.authorizationMessageId\s*[=!]==?|[=!]==?\s*input\.authorizationMessageId)/,
+      `the entry may only compare the entry's message id: ${line.trim()}`,
+    );
+  assert.match(source, /input\.projectId !== site\.projectId/);
+  assert.match(source, /input\.activationId !== site\.activationId/);
+  assert.match(source, /input\.authorizationMessageId !== site\.messageId/);
+  assert.match(source, /throw preparationError\("pilot_settlement_unpinned"\)/);
+  assert.match(source, /throw preparationError\("pilot_settlement_mismatch"\)/);
+});
+
+test("A2 the authorization and the settlement are built from the pin, never from the entry", async () => {
+  const source = await readSource();
+  assert.match(
+    source,
+    /ownerSettlementAuthorization\(\s*raw,\s*site\.projectId,\s*site\.messageId,?\s*\)/,
+  );
+  // The original Feishu message id the site pinned is part of the verification.
+  assert.match(source, /authorization\.source\?\.messageId !== site\.feishuMessageId/);
+  assert.match(source, /raw\.ownerPilotLedger\?\.ownerId !== site\.ownerId/);
+  assert.match(source, /raw\.ownerPilotLedger\?\.chatId !== site\.chatId/);
+  assert.match(source, /ledgerFileId !== site\.ledgerFileId/);
+  // The draft re-checks the pinned facts by value, and the settlement record
+  // binds the pinned id.
+  assert.match(source, /ownerSettlementAuthorization\(state, site\.projectId, site\.messageId\)/);
+  assert.match(source, /retiredOwnerTailRoute\(state, site\.activationId\)/);
+  assert.match(source, /state\.ownerPilotLedger\.ownerId !== site\.ownerId/);
+  assert.match(source, /state\.ownerPilotLedger\.chatId !== site\.chatId/);
+  assert.match(source, /authorizationMessageId: site\.messageId/);
+  assert.match(source, /midflight\.authorizationMessageId === site\.messageId/);
+});
+
+// =====================================================================
+// B. The pin's shape is validated at composition construction
+// =====================================================================
+
+const minimalConfig = () => ({
+  domain: "d",
+  qualification: "q",
+  bootstrapIssuer: "b",
+  issueBootstrapProof: async () => ({}),
+  connectionFactory: async () => ({}),
+  ownerPilotStartupInputs: {
+    sourceCommit: launch.buildSourceCommit,
+    stableAdministratorInputs: true,
+    independentConfigServer: "absent",
+  },
+});
+
+const pin = () => ({
+  projectId: "p",
+  activationId: "op",
+  ledgerFileId: "a".repeat(64),
+  ownerId: "owner",
+  chatId: "oc_dm",
+  messageId: "m-1",
+  feishuMessageId: "om_auth",
+});
+
+test("B1 a malformed pin makes the composition unavailable: missing key, extra key, non-string, empty, padded, proxy, or a pin without the owner startup inputs", () => {
+  const malformed = [
+    ["missing key", { ...pin(), messageId: undefined }],
+    ["extra key", { ...pin(), extra: 1 }],
+    ["non-string value", { ...pin(), activationId: 123 }],
+    ["empty value", { ...pin(), ownerId: "" }],
+    ["padded value", { ...pin(), chatId: " oc_dm " }],
+    ["control character", { ...pin(), messageId: "m\n1" }],
+    ["array value", { ...pin(), feishuMessageId: ["om_auth"] }],
+  ];
+  for (const [name, site] of malformed)
+    assert.throws(
+      () => createAtomicPlugin({}, { ...minimalConfig(), ownerPilotSettlementSite: site }),
+      { code: "atomic_managed_unavailable" },
+      name,
+    );
+  // A pin is meaningless without the owner pilot startup inputs.
+  const { ownerPilotStartupInputs, ...withoutStartup } = minimalConfig();
+  void ownerPilotStartupInputs;
+  assert.throws(
+    () => createAtomicPlugin({}, { ...withoutStartup, ownerPilotSettlementSite: pin() }),
+    { code: "atomic_managed_unavailable" },
+  );
+  // A proxy is not a pin.
+  assert.throws(
+    () =>
+      createAtomicPlugin(
+        {},
+        {
+          ...minimalConfig(),
+          ownerPilotSettlementSite: new Proxy({ ...pin() }, {}),
+        },
+      ),
+    { code: "atomic_managed_unavailable" },
+  );
+});
+
+// =====================================================================
+// C. Real-handler evidence (fixture Main, real Context worker over the seeded
+//    six-row ledger), in a peer child per case
+// =====================================================================
+
+async function closePeer(t, mode) {
+  const base = await mkdtemp(join(tmpdir(), "retired-tail-pin-peer-"));
+  const p = fork(
+    new URL("./fixtures/retired-tail-close-peer.mjs", import.meta.url),
+    [],
+    { env: {}, stdio: ["ignore", "ignore", "pipe", "ipc"] },
+  );
+  let stderr = "",
+    done = false;
+  p.stderr.on("data", (b) => {
+    stderr = (stderr + b.toString()).slice(-4096);
+  });
+  // The SQLite experimental warning is not evidence.
+  const reportable = () =>
+    stderr
+      .split("\n")
+      .filter((line) => !/ExperimentalWarning|trace-warnings/.test(line))
+      .join("\n")
+      .trim();
+  let resolve, reject;
+  const reported = new Promise((a, b) => {
+    resolve = a;
+    reject = b;
+  });
+  void reported.catch(() => {});
+  const closed = new Promise((r) => p.once("close", r));
+  const stderrClosed = new Promise((r) => p.stderr.once("close", r));
+  const exited = new Promise((r) =>
+    p.once("exit", (code, signal) => {
+      done = true;
+      reject(Error("peer exited before evidence"));
+      r({ code, signal });
+    }),
+  );
+  p.once("error", reject);
+  p.once("message", resolve);
+  const bounded = async (value) => {
+    let timer;
+    try {
+      return await Promise.race([
+        value,
+        new Promise((_, no) => {
+          timer = setTimeout(() => no(Error("peer deadline")), 90000);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  async function stop() {
+    if (!done) p.kill("SIGKILL");
+    await bounded(Promise.all([exited, closed, stderrClosed]));
+    await rm(base, { recursive: true, force: true });
+  }
+  t.after(stop);
+  p.send({ base, mode });
+  return {
+    async next() {
+      try {
+        return await bounded(reported);
+      } catch (error) {
+        throw new Error(`${error.message}\n${stderr}`, { cause: error });
+      }
+    },
+    stderr: () => stderr,
+    reportable,
+  };
+}
+
+test("C1 [A4, real handler] an old same-text whole-valid copy cannot self-select the authorization: only the site's pinned message settles, the record binds exactly it, and the decoy stays as it was", { timeout: 180000 }, async (t) => {
+  const child = await closePeer(t, "pin");
+  const r = await child.next();
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.handlerRegistered, true, "registered with the startup inputs and the pin");
+  assert.equal(r.historyRows, 6);
+  assert.equal(r.identityKept, true);
+  assert.equal(r.pin.messageId, r.messageId);
+  // The counterexample fact: the redelivered copy — same account, same private
+  // chat, same words, received status — verifies whole on its own. Only the pin
+  // stands between it and the immutable record.
+  assert.equal(r.decoyVerifiesWhole, true);
+  // The entry cannot self-select it, nor an unknown id, nor another tail,
+  // nor another project: each is a mismatch, each writes nothing.
+  assert.deepEqual(
+    {
+      selfSelect: r.selfSelect.refused,
+      unknownSelfSelect: r.unknownSelfSelect.refused,
+      staleTail: r.staleTail.refused,
+      foreignProject: r.foreignProject.refused,
+    },
+    {
+      selfSelect: "pilot_settlement_mismatch",
+      unknownSelfSelect: "pilot_settlement_mismatch",
+      staleTail: "pilot_settlement_mismatch",
+      foreignProject: "pilot_settlement_mismatch",
+    },
+  );
+  assert.equal(r.coreUnchangedAfterSelfSelect, true);
+  assert.equal(r.ledgerUnchangedAfterSelfSelect, true);
+  // The acceptance: the pinned id settles, the record binds exactly it — the
+  // newer copy of the same words neither replaced it nor was consumed.
+  assert.equal(
+    r.result.refused,
+    undefined,
+    `the pinned close must settle; it refused with ${JSON.stringify(r.result.refused)}; stderr: ${child.reportable()}`,
+  );
+  assert.equal(r.result.settled.status, "settled");
+  assert.deepEqual(r.result.settled.settlement, r.settlement);
+  assert.equal(r.settlement.approvalId, independentLoginRenewal);
+  assert.equal(r.pinnedBinding, true, "the settlement names the pinned message id");
+  assert.equal(r.decoyUntouched, true, "the decoy copy stays received and whole");
+  assert.deepEqual(
+    r.activations,
+    Array.from({ length: 6 }, () => ["blocked", "closed"]),
+  );
+  assert.equal(r.coreUnchangedAfterMain, false);
+  assert.equal(r.ledgerUnchangedAfterMain, true, "the close writes Core only");
+  // After the close: the pinned repeat re-settles the retained record, the
+  // substituted id is refused, and the expected refusals never poison the
+  // write gate.
+  assert.equal(r.repeat.settled.status, "settled");
+  assert.deepEqual(r.repeat.settled.settlement, r.settlement);
+  assert.equal(r.substituteAfter.refused, "pilot_settlement_mismatch");
+  assert.deepEqual(
+    { lateWrite: r.lateWrite, close: r.close },
+    { lateWrite: "committed", close: "released" },
+    `after the pinned close: an unrelated Core write → ${r.lateWrite}, close() → ${JSON.stringify(r.close)}; stderr: ${child.reportable()}`,
+  );
+  assert.notEqual(r.substituteAfter.refused, "writer_cleanup_unconfirmed");
+});
+
+test("C2 [real handler] a site without a pin cannot settle at all: the entry refuses unpinned with nothing written and the composition still releases", { timeout: 180000 }, async (t) => {
+  const child = await closePeer(t, "unpinned");
+  const r = await child.next();
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.pin, null);
+  assert.equal(r.handlerRegistered, true);
+  assert.equal(r.historyRows, 6);
+  assert.equal(r.unpinned.refused, "pilot_settlement_unpinned");
+  assert.equal(r.coreUnchangedAfterUnpinned, true);
+  assert.equal(r.ledgerUnchangedAfterUnpinned, true);
+  assert.equal(r.close, "released");
+});

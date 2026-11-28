@@ -79,7 +79,7 @@ import {
 } from "./managed-owner-pilot-handover.mjs";
 import { inspectOwnerPilotProject, resolveOwnerPilotApproval } from "./managed-owner-pilot-preflight.mjs";
 import { createManagedPilotAuthority } from "./managed-pilot-authority.mjs";
-import { pilotShape, copyPilotData, isManagedCodexRestricted170Registry, createManagedCodexRestricted170PilotProfiles } from "./managed-pilot-profile.mjs";
+import { pilotId, pilotShape, copyPilotData, isManagedCodexRestricted170Registry, createManagedCodexRestricted170PilotProfiles } from "./managed-pilot-profile.mjs";
 import {
   createManagedRuntimeRoute,
   managedRuntimeSourceDigest,
@@ -2101,7 +2101,7 @@ export function createAtomicPlugin(host, config, options = {}) {
     ) ||
     Reflect.ownKeys(config).some(
       (k) =>
-        ![...required, "projectBaseDirectory", "ownerPilotStartupInputs", "assertOwnerPilotSiteCurrent", "recoveredOwnerOperationId", "managedGroupRouting", "managedClaudeRouting"].includes(k) ||
+        ![...required, "projectBaseDirectory", "ownerPilotStartupInputs", "assertOwnerPilotSiteCurrent", "recoveredOwnerOperationId", "managedGroupRouting", "managedClaudeRouting", "ownerPilotSettlementSite"].includes(k) ||
         !Object.hasOwn(Object.getOwnPropertyDescriptor(config, k), "value"),
     ) ||
     (config.assertOwnerPilotSiteCurrent !== undefined && (types.isProxy(config.assertOwnerPilotSiteCurrent) || typeof config.assertOwnerPilotSiteCurrent !== "function")) ||
@@ -2131,6 +2131,28 @@ export function createAtomicPlugin(host, config, options = {}) {
   if (config.recoveredOwnerOperationId !== undefined && (!ownerStartup ||
       typeof config.assertOwnerPilotSiteCurrent !== "function" || typeof config.recoveredOwnerOperationId !== "string" ||
       !(legacySuccessorId(config.recoveredOwnerOperationId) || scopedRenewalId(config.recoveredOwnerOperationId)))) throw managedCompositionError();
+  // The retired tail's settlement authorization is the site's pinned fact, never
+  // the caller's selection: the trusted composition pins the one Core message id
+  // verified on site (with its original Feishu message id), the anchor project,
+  // the owner and chat it was received on, the exact tail activation and the
+  // anchor's physical ledger. The close entry only ever compares against this
+  // pin; the same words in any other message neither invalidate it nor can be
+  // substituted for it, and a site without a pin cannot settle at all.
+  const settlementSite = config.ownerPilotSettlementSite === undefined ? undefined :
+    Object.freeze({ ...config.ownerPilotSettlementSite });
+  if (settlementSite && (!ownerStartup ||
+      types.isProxy(config.ownerPilotSettlementSite) ||
+      !pilotShape(settlementSite, [
+        "projectId",
+        "activationId",
+        "ledgerFileId",
+        "ownerId",
+        "chatId",
+        "messageId",
+        "feishuMessageId",
+      ]) ||
+      !Object.values(settlementSite).every((value) => pilotId(value))))
+    throw managedCompositionError();
   const managedGroupRouting = config.managedGroupRouting === undefined ? undefined :
     copyPilotData(config.managedGroupRouting, "managed_group_unavailable");
   if (managedGroupRouting && (
@@ -3770,6 +3792,19 @@ export function createAtomicPlugin(host, config, options = {}) {
     const { projectId } = input;
     const service = managedServiceFacades.get(facade);
     if (!service) throw managedCompositionError();
+    // The site pins the one verified authorization; the entry names a project,
+    // tail and message only to compare against that pin. A pin-less site cannot
+    // settle at all, and any other id the entry might name — however whole and
+    // valid it looks, however identical its words — is refused before anything
+    // is read: an old same-text message can no more settle than a foreign one.
+    const site = settlementSite;
+    if (!site) throw preparationError("pilot_settlement_unpinned");
+    if (
+      input.projectId !== site.projectId ||
+      input.activationId !== site.activationId ||
+      input.authorizationMessageId !== site.messageId
+    )
+      throw preparationError("pilot_settlement_mismatch");
     const raw = rawStore.snapshot();
     // Already settled: the repeat is the retained record, bound to the same
     // tail, the same authorized message and the anchor's physical ledger. A
@@ -3787,17 +3822,29 @@ export function createAtomicPlugin(host, config, options = {}) {
         return { status: "settled", settlement: settled };
       throw preparationError("pilot_settlement_mismatch");
     }
-    const route = retiredOwnerTailRoute(raw, input.activationId);
+    const route = retiredOwnerTailRoute(raw, site.activationId);
     if (!route || route.scope.projectId !== projectId)
       throw preparationError("pilot_predecessor_unconfirmed");
+    // The authorization is the pinned message, verified whole — including the
+    // original Feishu message id the site pinned — on the anchor's own owner
+    // and chat.
     const authorization = ownerSettlementAuthorization(
       raw,
-      projectId,
-      input.authorizationMessageId,
+      site.projectId,
+      site.messageId,
     );
-    if (!authorization) throw preparationError("pilot_approval_unconfirmed");
+    if (
+      !authorization ||
+      authorization.source?.messageId !== site.feishuMessageId ||
+      raw.ownerPilotLedger?.ownerId !== site.ownerId ||
+      raw.ownerPilotLedger?.chatId !== site.chatId
+    )
+      throw preparationError("pilot_approval_unconfirmed");
     const ledgerFileId = claimContextAuthorityService(service.raw).ledgerFileId;
-    if (ledgerFileId !== raw.ownerPilotLedger?.ledgerFileId)
+    if (
+      ledgerFileId !== raw.ownerPilotLedger?.ledgerFileId ||
+      ledgerFileId !== site.ledgerFileId
+    )
       throw managedCompositionError();
     let tail;
     try {
@@ -3825,11 +3872,13 @@ export function createAtomicPlugin(host, config, options = {}) {
         if (
           state.ownerPilotLedger?.projectId !== projectId ||
           state.ownerPilotLedger.ledgerFileId !== ledgerFileId ||
+          state.ownerPilotLedger.ownerId !== site.ownerId ||
+          state.ownerPilotLedger.chatId !== site.chatId ||
           !isDeepStrictEqual(
-            ownerSettlementAuthorization(state, projectId, input.authorizationMessageId),
+            ownerSettlementAuthorization(state, site.projectId, site.messageId),
             authorization,
           ) ||
-          !isDeepStrictEqual(retiredOwnerTailRoute(state, input.activationId), route)
+          !isDeepStrictEqual(retiredOwnerTailRoute(state, site.activationId), route)
         ) {
           // Settled by another writer inside this window with the same three
           // facts: the idempotent answer is the retained record. Any other
@@ -3838,8 +3887,8 @@ export function createAtomicPlugin(host, config, options = {}) {
           const midflight = state.ownerPilotSettlement;
           outcome =
             midflight &&
-            midflight.activationId === input.activationId &&
-            midflight.authorizationMessageId === input.authorizationMessageId &&
+            midflight.activationId === site.activationId &&
+            midflight.authorizationMessageId === site.messageId &&
             midflight.ledgerFileId === ledgerFileId
               ? { settlement: midflight }
               : { conflict: true };
@@ -3847,7 +3896,7 @@ export function createAtomicPlugin(host, config, options = {}) {
         }
         outcome = {
           settlement: reconcileRetiredOwnerTail(state, tail.history, {
-            ...input,
+            authorizationMessageId: site.messageId,
             ledgerFileId,
           }),
         };

@@ -222,11 +222,14 @@ test("A3 [blocking] the real close-owner-pilot handler (fixture Main, real Conte
   assert.equal(r.handlerRegistered, true, "registered only with ownerPilotStartupInputs");
   assert.equal(r.historyRows, 6);
   assert.equal(r.identityKept, true, "the Context worker's open keeps the anchor's physical identity");
-  // Pre-check refusals, each before any Core transaction.
+  // Pre-check refusals, each before any Core transaction. The site pins the
+  // one verified authorization, so the entry naming any other project, tail
+  // or message id — however whole and valid — is a mismatch before anything
+  // is read (the A4 pin; the peer configures the pin the acceptance expects).
   assert.deepEqual(r.pre, {
-    otherProject: "pilot_predecessor_unconfirmed",
-    staleActivation: "pilot_predecessor_unconfirmed",
-    unknownMessage: "pilot_approval_unconfirmed",
+    otherProject: "pilot_settlement_mismatch",
+    staleActivation: "pilot_settlement_mismatch",
+    unknownMessage: "pilot_settlement_mismatch",
     extraKey: "atomic_managed_unavailable",
     siteStale: "OWNER_PILOT_SITE_STALE",
   });
