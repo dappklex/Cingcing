@@ -90,8 +90,8 @@ node scripts/stage-owner-pilot.mjs prepare-after-r13-diagnostics \
   --owner-settlement-message-id <现场验证过的 Core 消息 id>     # 七字段 pin 只读推导（§10.2 1h）
 node scripts/stage-owner-pilot.mjs verify <p1-stage>                          # §4.2
 orca plugin dev unload <r13-diagnostics-280/ordinary> --json                  # §4.4（操作者，需批准）
-node scripts/stage-owner-pilot.mjs seal <p1-stage> --stable-administrator-inputs --no-independent-config-server   # §4.5
 # §4.6 归档原插件目录：<r13 路径> 改名为 <p1-stage>/retired-prepilot-root，原路径只留 cli.mjs 桥
+node scripts/stage-owner-pilot.mjs seal <p1-stage> --stable-administrator-inputs --no-independent-config-server   # §4.5（seal 的 assertRetired 要求归档改名已发生，故归档在 seal 之前）
 orca plugin dev load <p1-stage>/candidate --json                              # §4.7 → 退出码 3 → 操作者 --approve <候选指纹>
 node scripts/stage-owner-pilot.mjs record-candidate <p1-stage>                # §4.8
 # 结清：运行中候选的**面板动作** close-owner-pilot（stage 脚本没有此步；候选的 main.mjs 才有该入口）。
@@ -114,30 +114,46 @@ node scripts/stage-owner-pilot.mjs record-candidate <p1-stage>                # 
   `f6ffa6ef…` 改写为副本库自身的 `dd62131c…`（副本 (dev, ino, birthtimeNs)），其余逐字段未动；**仅限预演，绝不用于
   生产**（生产锚必须始终指向那一个真实账本文件）。生产文件的时点身份证据已留档（§10.5 第 17 条），切换当天须重读。
 
-**P2 —— 交接包：不带 settlement flag，带 `--managed-claude-proposal`**
+**P2 —— 交接包：`prepare-after-settlement`（前任 = 已结清的 P1 候选），不带 settlement flag，带 `--managed-claude-proposal`**
 
 ```sh
-node scripts/stage-owner-pilot.mjs prepare-after-r13-diagnostics \
+node scripts/stage-owner-pilot.mjs prepare-after-settlement \
   <repo>/.superpowers/releases/<p2-stage> \
   --managed-claude-proposal <claude-proposal.json 绝对路径>
 node scripts/stage-owner-pilot.mjs verify <p2-stage>
 orca plugin dev unload <p1-stage>/candidate --json            # 卸载已结清的 P1 候选（§4.11 第 1 步同形）
+# 归档 P1 候选目录（§4.6 同形：<p1-stage>/candidate 改名为 <p1-stage>/retired-pilot-root，原路径只留 cli.mjs 桥；
+#   P2 site 记录的 retiredRoot 即此路径，seal 的 assertRetired 要求改名已发生 → 归档在 seal 之前）
 node scripts/stage-owner-pilot.mjs seal <p2-stage> --stable-administrator-inputs --no-independent-config-server
-# 归档 P1 候选目录（§4.6 同形：改名为 <p2-stage>/retired-pilot-root，原路径只留 cli.mjs 桥）
 orca plugin dev load <p2-stage>/candidate --json              # → --approve <候选指纹>
 node scripts/stage-owner-pilot.mjs record-candidate <p2-stage>
 node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9（受信写者决定，一次性）
 ```
 
-- **工具缺口（照实，切换当天前须解决）**：P2 的 prepare 动作把前任绑定到 r13 普通包——oldRoot 从 r13 回执档案
-  推导（`scripts/stage-owner-pilot.mjs:519`），Context 子进程按 `<r13 路径>/context-worker.mjs` 匹配（:547），
-  ordinaryR13 分支逐一 sha r13 包文件（:406-407）。P1 结清并归档后，r13 目录已改名进 P1 的 stage、在位写者是
-  P1 候选——今天的 `prepare-after-r13-diagnostics` 会在 Context 子进程核对处拒（"Cannot identify a unique live
-  Context child"）或 r13 文件读取处拒。需要一个新的「前任 = 已结清 P1 候选」prepare 动作（同样只读；P2 不带
-  settlement flag，不推导 pin）。P2 提案派生本身要求已结清（`CLAUDE_HANDOVER_UNSETTLED`），所以 P2 的 prepare
-  只能发生在 P1 的 close 之后——上面的先后顺序不可交换。
+- **P2 的 prepare 动作已交付（本整合线，前任 = 已结清的 P1 候选，证据绑定而非路径绑定）**：`prepare-after-settlement`
+  不再看 r13 档案——在位写者（worker.lock 持有者的唯一 Context 子进程）必须**就是**某个 staged `candidate` 包，其
+  stage 的 `site.json` 指认它且带七字段 `ownerPilotSettlementSite` pin；随后逐项证据核对（全部只读，任何拒绝零写：
+  stage 目录不建、state.json 不动）：P1 包文件按 P1 自己的 `artifacts.json.candidate` 清单逐一 sha；记录的
+  `candidateGeneration`（P1 record-candidate 的 `candidate-complete.json`）必须正是当前进程对；Core 的
+  `ownerPilotSettlement` 与 P1 pin 逐字段相符（activationId / authorizationMessageId / ledgerFileId / 锚
+  projectId·ownerId·chatId·ledgerFileId / 授权消息 `source.messageId`）；物理账本身份 = pin.ledgerFileId；
+  `pilotSettlement` 实判 settled；链尾 activation = pin.activationId 且 blocked/closed。宿主按 1.4.280 校验；
+  pin 随 P1 的 site.json 传递进 P2 的 site 记录（close 之后 pin 不可再推导——尾已 closed）；不带 settlement flag，
+  带 `--owner-settlement-message-id` 即拒（任何读取之前），拒绝理由原样透出。红对照钉死：`prepare-after-r13-diagnostics`
+  的 oldRoot 仍从 r13 回执档案推导、Context 子进程按 `<r13 路径>/context-worker.mjs` 匹配、逐一 sha r13 包文件——
+  P1 归档后机械拒绝；在位写者不是候选包（真实在位写者只读 CLI 拒绝）、未结清、结清记录与 pin 任一字段不符、
+  物理账本被替换、P1 清单漂移、记录代次漂移——各自拒绝且零写。测试 `test/claude-release-prepare-after-settlement.test.mjs`
+  11/11（源接线 S1、模块绿 S2、证据红 S3a–S3e、CLI 红 S4a–S4d，`--test-concurrency=1`）；相邻发布层套件全绿
+  （settlement-site/pilot-settlement/retired-tail-close/site-pin 32、handover-proposal/ledger-retention/handover-switch 24、
+  atomic-predecessor/recovery/pair-bundle/v6-fallback 19）。P2 提案派生不放宽（仍要求已结清，`CLAUDE_HANDOVER_UNSETTLED`），
+  所以 P2 的 prepare 只能发生在 P1 的 close 之后——先后顺序不可交换。
 - 离线预演未覆盖（裁定 二(d)，§10.5 第 17 条）：真实 close 越过连接门之后的持久化（首次真实 close 就是生产步骤
-  本身，需用户同意）；已结清真实站点上的 P2。
+  本身，需用户同意）；已结清**真实**站点上的 P2（新动作的合成站点证据与 CLI 级红已交付，真实站点实跑待切换当天）。
+- **回退/回滚包的事实（照实，不在本轮扩大改动）**：回退包与候选包出自**同一次 prepare**（成对包由同一 stage 的
+  `site.json` / `artifacts.json` 记录，回退入口与 seal-rollback 读的都是 P2 自己 site 记录里的前任证据），所以不存在
+  也不需要「回退包单独在 P1 之后 prepare」的第二个动作——P2 用 `prepare-after-settlement` 一次成对备齐；
+  P1 的回退包同理随 P1 的 prepare 备齐（前任 = r13 普通包）。若未来回退包要在 P1 之后**单独**重做 prepare，
+  同一前任证据问题照样适用，届时另行交付。
 
 ### 0. 前置核对（只读）
 
@@ -161,7 +177,9 @@ node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9�
 - 命令：P1（只结清）`node scripts/stage-owner-pilot.mjs <prepare 动作> <新 stage 目录> --owner-settlement-message-id <已验证消息 id>`；
   P2（交接）`node scripts/stage-owner-pilot.mjs <prepare 动作> <新 stage 目录> --managed-claude-proposal <claude-proposal.json 绝对路径>`。
   两包的先后顺序与 close-owner-pilot 步骤见本章开头「包顺序」小节；两次 prepare 的 flag 互斥，不得同包。
-  `<prepare 动作>`：33bbd2e 的现有动作都拒绝现网前任；A 线 `a95fa1a` 已补面向普通前任 r13 的动作并修了 P1/P2，
+  `<prepare 动作>`：P1 用 `prepare-after-r13-diagnostics`（前任 = r13 普通包），P2 用 `prepare-after-settlement`
+  （前任 = 已结清的 P1 候选，逐字段证据核对，见本章开头「包顺序」）。历史对照：33bbd2e 的现有动作都拒绝现网前任；
+  A 线 `a95fa1a` 补了面向普通前任 r13 的动作，本整合线补了 P2 动作，
   真实宿主上的只读回执是 `loader-rehearsal-280/{site.json,prepared.json}`（基线 f1b361df…、来源 276d038…、
   9 个活跃项目、prepare 时 7 个已连接，§10.5）。本线的隔离运行用的是 A 线同一工具，见 §10.2。
 - 前置：工作树干净；stage 位于 `<repo>/.superpowers/releases` 之下；旧写者唯一。
@@ -1116,9 +1134,14 @@ node --test test/claude-paired-fallback-entry.test.mjs     # tests 8 / pass 7 / 
       门上；写入路径由 Opus 28/28 ×3 真实 handler 套件（合成站点）+ tail-close 15/15 + pilot-settlement 7/7 覆盖；
       真实账本上的首次真实 close 就是生产步骤本身，需用户同意。同一实例三连同参拒 = 被拒不毒化实例（零写、可重试，
       处置是等连接稳定后同一实例重试，不必重新 stage）。
-    - **已结清真实站点上的 P2 未跑**：P2 prepare 的前任绑定（r13 包路径 + Context 子进程路径 + r13 文件 sha）在 P1
-      结清并归档后机械不成立（§4「包顺序」工具缺口，需要 A 线的「前任 = 已结清 P1 候选」prepare 动作）；第三份副本
-      上的真实 prepare 在 worker.lock ENOENT 即拒（零写、stage 目录未创建、提案从未被读）。
+    - **已结清真实站点上的 P2**：代码级缺口**已交付**（task_fc12167e16f2，本手册同轮更新）——§4「包顺序」的 P2 命令
+      已是 `prepare-after-settlement`：前任由证据绑定（在位写者 = staged P1 candidate 包 + P1 site.json 七字段 pin +
+      P1 清单/record-candidate 代次回执 + Core 结清逐字段相符 + 物理账本身份 + `pilotSettlement` 实判 + 链尾
+      blocked/closed），不带 settlement flag（带即拒，读取之前），全部拒绝零写；宿主按 1.4.280 校验。红对照钉死：
+      r13 动作的档案路径绑定原样保留（P1 归档后机械拒绝）；测试 `test/claude-release-prepare-after-settlement.test.mjs`
+      11/11（含真实在位写者的只读 CLI 拒绝、r13 动作对异乡写者家目录的零写拒绝），相邻发布层套件全绿。当时观察不变：
+      第三份副本上的真实 prepare 在 worker.lock ENOENT 即拒（零写、stage 目录未创建、提案从未被读）。
+      **真实结清站点上的 P2 实跑仍待切换当天**。
     - **再锚定声明（预演专用）**：仅 `ownerPilotLedger.ledgerFileId` 由 `f6ffa6ef…` 改写为副本库自身身份
       `dd62131c…`（副本 (dev, ino, birthtimeNs)），其余逐字段未动；**绝不用于生产**。
     - **生产文件时点身份**（裁定：切换当天须重读）：readAt 2026-11-28T16:38:40.698Z、dev 16777234、ino 20003217、
