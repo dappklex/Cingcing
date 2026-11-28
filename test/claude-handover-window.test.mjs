@@ -1,0 +1,959 @@
+// The handover's wait window at the WS level: the packaged atomic entry
+// (createAtomicPlugin from a bundle built like the release pair), the real
+// Claude Code 2.1.81 CLI against the isolated loopback model and the isolated
+// Feishu stand-in (a Worker per connection, real ingress descriptor, real
+// callback acknowledgement path). While a trusted decision holds the target's
+// boundary, the owner's sources arriving over the transport wait there — the
+// first at the boundary, the further ones behind it in the transport's single
+// event lane per connection — with no acknowledgement, claim, turn or send,
+// never the ordinary path, and resume exactly once through whichever route
+// results. A transport disconnect during the hold resolves boundedly. The
+// decision's own window is pinned by a queue hold the
+// test owns (the Core write queue), released once the held sources are
+// observed; the withdrawal's window needs no such hold (its drain waits for
+// the route's own operation, here a gated send).
+import test, { after } from "node:test";
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
+import { DatabaseSync } from "node:sqlite";
+import { build } from "esbuild";
+import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../src/codex-restricted-app-server-profile.mjs";
+import { createProject } from "../src/core.mjs";
+import { localModel } from "../scripts/claude-validation/model.mjs";
+import {
+  ownerPilotApprovalId,
+  ownerPilotChannelId,
+} from "../src/managed-owner-pilot-contract.mjs";
+import { handoverDigest } from "../src/managed-owner-pilot-handover.mjs";
+import { fixture } from "./fixtures/plugin-atomic-fixture.mjs";
+
+const root = fileURLToPath(new URL("../", import.meta.url));
+const release = {
+  absWorkingDir: root,
+  bundle: true,
+  platform: "node",
+  target: "node22",
+  format: "esm",
+  banner: {
+    js: "import { createRequire as _require } from 'node:module';import {fileURLToPath as _path} from 'node:url';import {dirname as _dir} from 'node:path';const require=_require(import.meta.url),__filename=_path(import.meta.url),__dirname=_dir(__filename);",
+  },
+};
+const claudeExecutable = await (async () => {
+  for (const candidate of [
+    process.env.CLAUDE_CODE_EXECUTABLE,
+    "/opt/homebrew/bin/claude",
+    "/usr/local/bin/claude",
+  ].filter(Boolean)) {
+    try {
+      const binary = await realpath(candidate);
+      const { stdout } = await promisify(execFile)(binary, ["--version"], {
+        env: { PATH: process.env.PATH },
+        timeout: 20000,
+      });
+      if (stdout.trim().startsWith("2.1.81 ")) return binary;
+    } catch {}
+  }
+  return null;
+})();
+const skip = claudeExecutable ? false : "Claude Code 2.1.81 is not installed";
+const contract =
+  "You answer the project owner's current Feishu message using only this conversation.";
+
+// The release pair's own bundling (scripts/release/bundle-owner-pair.mjs):
+// the route and its Context worker stay runtime imports beside main.mjs.
+let packageDir;
+const packaged = (async () => {
+  packageDir = await realpath(
+    await mkdtemp(join(tmpdir(), "claude-handover-window-package-")),
+  );
+  for (const [name, entryPoint] of [
+    ["managed-claude-routing.mjs", "src/managed-claude-routing.mjs"],
+    ["context-worker.mjs", "src/context-worker.mjs"],
+  ])
+    await build({
+      ...release,
+      target: "node24",
+      entryPoints: [entryPoint],
+      outfile: join(packageDir, name),
+    });
+  const entry = join(packageDir, "main.mjs");
+  await build({
+    ...release,
+    outfile: entry,
+    stdin: {
+      resolveDir: root,
+      contents: `
+      export { activatePlugin, createAtomicPlugin, createIsolatedFeishuAdapter } from "./src/main.mjs";
+      export { createOwnerDomainResolver } from "./src/plugin-owner-domain.mjs";
+      export { createCredentialBootstrapIssuer } from "./src/credential-bootstrap.mjs";
+    `,
+    },
+  });
+  const text = await readFile(entry, "utf8");
+  assert.match(text, /runtime\.holdClaudeTarget\(projectId\)/);
+  assert.doesNotMatch(text, /Claude private-chat bindings required/);
+  return pathToFileURL(entry).href;
+})();
+after(async () => {
+  if (packageDir) await rm(packageDir, { recursive: true, force: true });
+});
+
+async function eventually(fn, label, timeout = 8000) {
+  const end = Date.now() + timeout;
+  for (;;) {
+    const result = await fn();
+    if (result) return result;
+    assert.ok(Date.now() < end, "waiting for " + label);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+const deferred = () => {
+  let resolve;
+  const promise = new Promise((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+};
+const outcome = (promise) =>
+  promise.then(
+    () => "ok",
+    (error) => error?.code ?? error?.message,
+  );
+
+// The immutable pilot anchor of the fixture project and the activation a
+// formally closed pilot leaves in Core, exactly as in
+// test/owner-pilot-claude-handover-entry.test.mjs.
+const anchor = Object.freeze({
+  approvalId: ownerPilotApprovalId,
+  projectId: "p",
+  chatId: "oc_dm",
+  appId: "FAKE-APP",
+  ownerId: "FAKE-OWNER",
+  bindingRevision: 0,
+  ledgerFileId: "a".repeat(64),
+});
+const settledPilot = (workspace) => ({
+  activationId: "op_1",
+  approvalId: ownerPilotApprovalId,
+  approvalRevision: 1,
+  scope: { projectId: "p", channelId: ownerPilotChannelId, agentId: "owner" },
+  sourceAudience: { externalChatId: "oc_dm", chatType: "p2p" },
+  actorId: "FAKE-OWNER",
+  endpoint: {
+    endpointId: "FAKE-APP",
+    appId: "FAKE-APP",
+    brand: "feishu",
+    ownerId: "FAKE-OWNER",
+  },
+  targetId: "owner",
+  bindingRevision: 0,
+  workspaceRealpath: workspace,
+  profileId: "prof",
+  profileRevision: 1,
+  contractVersion: "cv",
+  costApprovalId: "cost",
+  state: "blocked",
+  code: "closed",
+  enrollmentId: "enr_1",
+  sources: [
+    {
+      sourceKey: "om_decision_1",
+      eventId: "evt_1",
+      inputDigest: "d".repeat(64),
+      route: "managed",
+      state: "admitted",
+      code: "managed_admitted",
+      dispatchId: "dsp_1",
+    },
+  ],
+});
+const proposal = (executable, endpoint) => ({
+  projects: [
+    {
+      projectId: "p",
+      ownerId: "FAKE-OWNER",
+      appId: "FAKE-APP",
+      chatId: "oc_dm",
+      handoff: {
+        version: 1,
+        anchorDigest: handoverDigest(anchor),
+        activationsDigest: handoverDigest([history]),
+      },
+    },
+  ],
+  profile: {
+    id: "claude-loopback",
+    provider: "claude",
+    mode: "fixture",
+    executable,
+    model: "claude-sonnet-4-6",
+    contractVersion: "claude-dm-v1",
+    contract,
+    endpoint,
+  },
+});
+let history;
+
+// Feishu frames. A redelivery is the same frame again (same message_id). The
+// route serves a handoff binding's source only when its creation time is at
+// or after the decision (notBefore), keeps a sealed-time or undated source
+// out for good; the stand-in declares every step before the decision exists,
+// so a fresh source carries a creation time ahead of it.
+const source = (messageId, text, { createdAt } = {}) => ({
+  event_id: "evt_" + messageId,
+  sender: {
+    sender_type: "user",
+    sender_id: { open_id: "FAKE-OWNER" },
+  },
+  message: {
+    message_id: messageId,
+    chat_id: "oc_dm",
+    chat_type: "p2p",
+    message_type: "text",
+    content: JSON.stringify({ text }),
+    ...(createdAt !== undefined && { create_time: String(createdAt) }),
+  },
+});
+const fresh = () => Date.now() + 60_000;
+const other = (messageId, text) => ({
+  event_id: "evt_" + messageId,
+  sender: {
+    sender_type: "user",
+    sender_id: { open_id: "FAKE-OWNER-Q" },
+  },
+  message: {
+    message_id: messageId,
+    chat_id: "oc_other",
+    chat_type: "p2p",
+    message_type: "text",
+    content: JSON.stringify({ text }),
+  },
+});
+
+async function open(t, { periodic } = {}) {
+  const entry = await packaged;
+  const real = await import(entry);
+  const base = await realpath(
+    await mkdtemp(join(tmpdir(), "claude-handover-window-")),
+  );
+  const modelAt = [];
+  const model = await localModel((body) => {
+    modelAt.push(Date.now());
+    const wire = JSON.stringify(body.messages);
+    return {
+      type: "text",
+      text:
+        (wire.includes("Return the remembered word") ? "recalled " : "stored ") +
+        (/WORD-[0-9a-z]+/i.exec(wire)?.[0] ?? "none"),
+    };
+  });
+  const outbound = [],
+    legacy = [],
+    arrivals = [],
+    plans = [],
+    sends = [];
+  let live = null,
+    restGate = null,
+    modelClosed = false,
+    // The delivery rows read synchronously when a callback settles (set once
+    // the ledger's location is known).
+    receiptsNow = () => [];
+  const closeModel = async () => {
+    if (modelClosed) return;
+    modelClosed = true;
+    await model.close();
+  };
+  // The ingress descriptor is observed as each source reaches it: the
+  // boundary's state at that moment is recorded with the source, and the
+  // delivery rows are read when its callback settles.
+  const composition = {
+    ...real,
+    createIsolatedFeishuAdapter(config) {
+      const original = config.callbacks.onMessage;
+      return real.createIsolatedFeishuAdapter({
+        ...config,
+        callbacks: {
+          onMessage(event) {
+            const runtime = live?.runtime;
+            const projectId = config.appId === "FAKE-APP" ? "p" : "q";
+            const arrival = {
+              projectId,
+              messageId: event.messageId,
+              at: Date.now(),
+              held: runtime?.claudeTargetHeld(projectId) ?? null,
+            };
+            arrivals.push(arrival);
+            const settled = original(event);
+            Promise.resolve(settled).then(
+              (result) => {
+                arrival.settledAt = Date.now();
+                arrival.status = result?.status;
+                arrival.receipts = receiptsNow();
+                arrival.legacy = legacy.length;
+                arrival.requests = modelAt.length;
+              },
+              (error) => {
+                arrival.settledAt = Date.now();
+                arrival.error = error?.code ?? String(error?.message);
+              },
+            );
+            return settled;
+          },
+          onHealth: config.callbacks.onHealth,
+          onError: config.callbacks.onError,
+        },
+      });
+    },
+  };
+  if (periodic) {
+    // The runtime's periodic transport check (30 s) is the recovery path
+    // after a terminal fault; the test invokes it when it chooses.
+    const setInterval = globalThis.setInterval;
+    t.mock.method(globalThis, "setInterval", (fn, delay, ...args) => {
+      if (delay === 30_000) periodic(fn);
+      return setInterval(fn, delay, ...args);
+    });
+  }
+  const f = await fixture(t, {
+    base,
+    composition,
+    wsFixture(index) {
+      const plan = plans[index - 1];
+      assert.ok(plan, "connection plan " + index);
+      return {
+        gate: plan.gate.buffer,
+        rawSteps: plan.steps,
+        scenario: plan.scenario ?? "normal",
+      };
+    },
+    onRestClient(client) {
+      client.im.message.create = async (request) => {
+        const send = { at: Date.now(), request };
+        sends.push(send);
+        // A gated send keeps the route's operation in flight.
+        if (restGate) await restGate.promise;
+        send.done = Date.now();
+        return { code: 0, data: { message_id: "om_out" + sends.length } };
+      };
+    },
+  });
+  t.after(closeModel);
+  // Every path here must settle its own rejections (a detached finally would
+  // surface as an unhandled one); each test closes with none recorded.
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on("unhandledRejection", onUnhandled);
+  t.after(() => {
+    process.off("unhandledRejection", onUnhandled);
+    assert.deepEqual(unhandled.map(String), [], "unhandled rejections");
+  });
+  const seed = await f.seed();
+  const otherWorkspace = join(base, "workspace-q");
+  await mkdir(otherWorkspace);
+  await seed.transact((s) => {
+    s.projects.push(
+      createProject({
+        id: "q",
+        name: "Other",
+        workspacePath: otherWorkspace,
+        worktreeId: "wq",
+        terminalHandle: "tq",
+        appId: "FAKE-APP-Q",
+        ownerId: "FAKE-OWNER-Q",
+        bootstrapStatus: "delivered",
+        introductionEstablished: true,
+      }),
+    );
+  });
+  f.values.set("app:q", "FAKE-APP-Q-SECRET");
+  f.values.set("token:q", "c".repeat(64));
+  history = settledPilot(join(base, "workspace"));
+  const file = join(f.domain.actualRoot, "state.json");
+  await writeFile(
+    file,
+    JSON.stringify({
+      ...JSON.parse(await readFile(file, "utf8")),
+      ownerPilotLedger: anchor,
+      managedRuntimeRoutes: { version: 1, activations: [history] },
+    }),
+    { mode: 0o600 },
+  );
+  const plan = (steps, scenario) => {
+    const p = {
+      gate: new Int32Array(new SharedArrayBuffer(64)),
+      steps,
+      scenario,
+    };
+    plans.push(p);
+    return p;
+  };
+  const ledgerFile = join(f.domain.actualRoot, "managed-claude.sqlite");
+  const receiptRows = (rows) =>
+    rows(
+      `SELECT o.seq, y.state, y.attempted_at AS attemptedAt, y.external_message_id AS externalId, y.attempt_id AS attemptId
+       FROM managed_deliveries y JOIN managed_outbox o ON y.outbox_id=o.id ORDER BY o.seq`,
+    );
+  receiptsNow = () => {
+    if (!existsSync(ledgerFile)) return [];
+    const db = new DatabaseSync(ledgerFile, { readOnly: true });
+    try {
+      return receiptRows((sql) => db.prepare(sql).all().map((r) => ({ ...r })));
+    } finally {
+      db.close();
+    }
+  };
+  const ledger = async () => {
+    if (!existsSync(ledgerFile))
+      return { claims: [], sessions: 0, turns: [], launches: [], receipts: [], fenced: [] };
+    const db = new DatabaseSync(ledgerFile, { readOnly: true });
+    const rows = (sql) => db.prepare(sql).all().map((r) => ({ ...r }));
+    try {
+      return {
+        claims: rows(
+          "SELECT message_id AS messageId, claimed_at AS claimedAt FROM claude_dm_sources ORDER BY claimed_at",
+        ),
+        sessions: rows("SELECT count(*) AS n FROM owned_sessions")[0].n,
+        turns: rows(
+          "SELECT status, input_seq AS seq FROM managed_turns ORDER BY input_seq",
+        ),
+        launches: rows("SELECT state FROM managed_launches ORDER BY id").map(
+          (r) => r.state,
+        ),
+        receipts: receiptRows(rows),
+        fenced: rows(
+          "SELECT message_id AS messageId, reason FROM claude_fenced_sources ORDER BY fenced_at, message_id",
+        ),
+      };
+    } finally {
+      db.close();
+    }
+  };
+  const h = {
+    f,
+    arrivals,
+    sends,
+    outbound,
+    legacy,
+    modelAt,
+    get applied() {
+      return legacy.filter((l) => /"text":"/.test(l.text));
+    },
+    get requests() {
+      return model.requests.length;
+    },
+    plan,
+    ledger,
+    gateRest() {
+      restGate = deferred();
+      return restGate;
+    },
+    openRest() {
+      restGate?.resolve();
+    },
+    release(gate) {
+      Atomics.add(gate, 0, 1);
+      Atomics.notify(gate, 0);
+    },
+    acked: (gate, n, timeout = 120000) =>
+      eventually(
+        () => Atomics.load(gate, 4) >= n,
+        n + " acknowledgement(s)",
+        timeout,
+      ),
+    sent: (gate, n) =>
+      eventually(() => Atomics.load(gate, 6) >= n, n + " frame(s) sent"),
+    persisted: async () =>
+      JSON.parse(await readFile(file, "utf8")).ownerPilotClaudeHandover,
+    async activate({
+      executable = claudeExecutable,
+      p = [],
+      q = [],
+      scenario,
+    } = {}) {
+      const pp = plan(p, scenario),
+        qq = plan(q);
+      const before = f.callbacks.length;
+      const plugin = composition.createAtomicPlugin(
+        f.host,
+        {
+          ...f.config,
+          assertOwnerPilotSiteCurrent() {},
+          ownerPilotStartupInputs: {
+            sourceCommit: launch.buildSourceCommit,
+            stableAdministratorInputs: true,
+            independentConfigServer: "absent",
+          },
+          managedClaudeRouting: proposal(executable, model.endpoint),
+        },
+        {
+          native: null,
+          orca: {
+            async workspaces() {
+              return [];
+            },
+            async send(project, text) {
+              legacy.push({ terminal: project.terminalHandle, text });
+              return { status: "input_accepted" };
+            },
+          },
+        },
+      );
+      f.handle = plugin;
+      const instance = await plugin.ready;
+      await instance.recovery;
+      live = instance;
+      await eventually(() => f.callbacks.length >= before + 2, "both connections");
+      assert.equal(f.callbacks[before].appId, "FAKE-APP");
+      assert.equal(f.callbacks[before + 1].appId, "FAKE-APP-Q");
+      const call = (name, input = { projectId: "p" }) =>
+        f.handlers.get(name)(input);
+      return {
+        plugin,
+        instance,
+        runtime: instance.runtime,
+        p: pp.gate,
+        q: qq.gate,
+        decide: (input) => call("decide-owner-pilot-claude-handover", input),
+        withdraw: (input) => call("withdraw-owner-pilot-claude-handover", input),
+        snapshot: () => call("snapshot"),
+      };
+    },
+    async close() {
+      await f.handle?.close();
+      await closeModel();
+    },
+  };
+  return h;
+}
+
+// Pins the decision at its persistent write: the test's own transaction holds
+// the store's write queue (it changes nothing) until released. The boundary
+// is already held when the decision's synchronous prefix returns; only the
+// target's sources wait on the boundary itself.
+const holdQueue = (instance) => {
+  const gate = deferred();
+  const blocking = instance.store.transact(async (draft) => {
+    await gate.promise;
+    return draft;
+  });
+  const held = { blocking, released: false };
+  held.release = () => {
+    if (held.released) return;
+    held.released = true;
+    gate.resolve();
+  };
+  return held;
+};
+
+const status = (projectId) => (a) =>
+  a.runtime.project(projectId).connectionStatus;
+
+test(
+  "the decision's wait window: sources arriving while the target is held get no acknowledgement, claim, turn or send and never the ordinary path; released, each resumes exactly once through the composed route (a duplicate stays a duplicate, a sealed-time source stays out); another project is admitted meanwhile; a crossing decision is busy and a withdrawal is refused",
+  { timeout: 240000, skip },
+  async (t) => {
+    const h = await open(t);
+    const m1 = source("om_w1", "Remember WORD-w1. Reply OK.", { createdAt: fresh() });
+    const m2 = source("om_w2", "Return the remembered word", { createdAt: fresh() });
+    const sealedTime = source("om_old", "Remember WORD-old. Reply OK.", {
+      createdAt: Date.now() - 60_000,
+    });
+    const undated = source("om_undated", "Remember WORD-undated. Reply OK.");
+    const a = await h.activate({
+      p: [m1, m2, m1, sealedTime, undated],
+      q: [other("om_other1", "ordinary private request om_other1")],
+    });
+    let queue;
+    try {
+      queue = holdQueue(a.instance);
+      const deciding = a.decide();
+      // Synchronously: the boundary is held and nothing is persisted yet.
+      assert.equal(a.runtime.claudeTargetHeld("p"), true);
+      assert.equal(a.runtime.claudeTargetHeld("q"), false);
+      assert.equal(await h.persisted(), undefined);
+      // The stand-in consumes one step per release (it dispatches the latest
+      // counter value only), so each step is released once the worker has sent
+      // the previous one. The transport host has a single event lane per
+      // connection: the first source is entered and parks at the boundary; the
+      // other four are sent by the worker and queue behind it in the host,
+      // unacknowledged, until the first settles. (Another project has its own
+      // connection and lane.)
+      for (let step = 0; step < 5; step++) {
+        h.release(a.p);
+        await h.sent(a.p, step + 1);
+      }
+      h.release(a.q);
+      await eventually(() => h.arrivals.length >= 2, "the first source and the other project's at the ingress descriptor");
+      const [w1, other1] = h.arrivals;
+      assert.deepEqual([w1.projectId, w1.messageId, w1.held], ["p", "om_w1", true]);
+      assert.deepEqual([other1.projectId, other1.held], ["q", false]);
+      // Held: nothing settles for the target (no early acknowledgement), and
+      // nothing of it reaches a claim, a turn, a send or the ordinary path.
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal(Atomics.load(a.p, 6), 5);
+      assert.equal(Atomics.load(a.p, 4), 0);
+      assert.equal(h.arrivals.length, 2);
+      assert.equal(h.arrivals.every((x) => x.settledAt === undefined), true);
+      assert.deepEqual(h.applied, []);
+      assert.equal(h.requests, 0);
+      assert.equal(h.sends.length, 0);
+      assert.deepEqual((await h.ledger()).claims, []);
+      // Crossings: a second decision is refused as busy; the withdrawal is an
+      // ordinary refusal (nothing in effect yet); the record stays unwritten.
+      await assert.rejects(a.decide(), { code: "claude_handover_busy" });
+      await assert.rejects(a.withdraw(), { code: "owner_pilot_handover_not_in_effect" });
+      assert.equal(await h.persisted(), undefined);
+      // Release: the record persists, the route composes in this instance,
+      // and the sources resume through it one by one as the lane frees.
+      queue.release();
+      const entry = await deciding;
+      const { routing, ...decision } = entry;
+      assert.deepEqual(routing, { status: "composed" });
+      assert.equal(await h.persisted().then((r) => r.handovers.length), 1);
+      await h.acked(a.p, 5);
+      await h.acked(a.q, 1);
+      const pArrivals = h.arrivals.filter((x) => x.projectId === "p");
+      assert.deepEqual(
+        pArrivals.map((x) => [x.messageId, x.held, x.status ?? x.error]),
+        [
+          ["om_w1", true, "received"],
+          ["om_w2", false, "received"],
+          ["om_w1", false, "duplicate"],
+          ["om_old", false, "ignored"],
+          ["om_undated", false, "ignored"],
+        ],
+      );
+      assert.deepEqual([other1.projectId, other1.status ?? other1.error], ["q", "received"]);
+      // Exactly two turns, two receipts, two sends; one claim per source.
+      const live = await h.ledger();
+      assert.deepEqual(live.claims.map((x) => x.messageId), ["om_w1", "om_w2"]);
+      assert.deepEqual(live.turns.map((x) => x.status), ["completed", "completed"]);
+      assert.deepEqual(live.receipts.map((r) => [r.seq, r.state, r.externalId]), [
+        [1, "sent", "om_out1"],
+        [2, "sent", "om_out2"],
+      ]);
+      assert.deepEqual(live.receipts.map((r) => r.attemptId), h.sends.map((s) => s.request.data.uuid));
+      assert.deepEqual(live.fenced.map((x) => [x.messageId, x.reason]), [
+        ["om_old", "before_handover"],
+        ["om_undated", "missing_time"],
+      ]);
+      assert.equal(h.requests, 2);
+      assert.equal(h.sends.length, 2);
+      assert.equal(JSON.parse(h.sends[0].request.data.content).text, "stored WORD-w1");
+      assert.equal(JSON.parse(h.sends[1].request.data.content).text, "recalled WORD-w1");
+      // The other project was served by the ordinary path with its terminal.
+      assert.equal(h.applied.length, 1);
+      assert.equal(h.applied[0].terminal, "tq");
+      assert.match(h.applied[0].text, /"text":"ordinary private request om_other1"/);
+      // The order of the first turn's observables: the durable claim, the
+      // model request, the transport send (entered, returned), the delivery
+      // row's receipt, then the settlement of the transport callback — the
+      // acknowledgement is what follows it.
+      const [claim] = live.claims;
+      const [send] = h.sends;
+      assert.ok(claim.claimedAt <= h.modelAt[0], [claim, h.modelAt]);
+      assert.ok(h.modelAt[0] <= send.at && send.at <= send.done, [h.modelAt, send]);
+      assert.deepEqual(w1.receipts.map((r) => [r.seq, r.state, r.externalId]), [[1, "sent", "om_out1"]]);
+      assert.ok(send.done <= w1.settledAt, [send, w1.settledAt]);
+      // The lane: the next source enters the descriptor only once the first
+      // callback settled; each later one after its predecessor.
+      const [, w2, again, sealed, untimed] = pArrivals;
+      assert.ok(w1.settledAt <= w2.at, [w1.settledAt, w2.at]);
+      for (const [before, after] of [
+        [w2, again],
+        [again, sealed],
+        [sealed, untimed],
+      ])
+        assert.ok(before.settledAt <= after.at, [before.messageId, after.messageId]);
+      // The duplicate and the kept-out sources settled with no further turn,
+      // request, send or receipt.
+      assert.equal(w2.receipts.length, 2);
+      for (const arrival of [again, sealed, untimed])
+        assert.deepEqual(arrival.receipts.map((r) => [r.seq, r.state]), [
+          [1, "sent"],
+          [2, "sent"],
+        ], arrival.messageId);
+      const snapshot = await a.snapshot();
+      assert.deepEqual(snapshot.ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
+      assert.equal(snapshot.ownerPilotStartAvailable, false);
+    } finally {
+      // Also on a failure: the decision's write must not stay pinned, or the
+      // plugin's close would drain it forever.
+      queue.release();
+      await a.plugin.close();
+      await h.close();
+    }
+  },
+);
+
+test(
+  "the withdrawal's wait window: while the route drains a send in flight the target's new source waits and another project is served end to end; the held source then resumes on the path the withdrawal left, once; a decision crossing the withdrawal is its idempotent receipt",
+  { timeout: 240000, skip },
+  async (t) => {
+    const h = await open(t);
+    const m1 = source("om_b1", "Remember WORD-b1. Reply OK.", { createdAt: fresh() });
+    const m2 = source("om_b2", "Remember WORD-b2. Reply OK.", { createdAt: fresh() });
+    const a = await h.activate({
+      p: [m1, m2],
+      q: [other("om_q1", "ordinary private request om_q1"), other("om_q2", "ordinary private request om_q2")],
+    });
+    try {
+      const decided = await a.decide();
+      const { routing, ...entry } = decided;
+      assert.deepEqual(routing, { status: "composed" });
+      // The first turn's receipt is held at the transport send.
+      const restGate = h.gateRest();
+      h.release(a.p);
+      await eventually(() => h.sends.length === 1, "the gated send", 120000);
+      const withdrawing = a.withdraw();
+      assert.equal(a.runtime.claudeTargetHeld("p"), true);
+      // Another project, admitted and served end to end while p is held.
+      h.release(a.q);
+      await h.acked(a.q, 1);
+      assert.equal(h.applied.length, 1);
+      assert.equal(h.applied[0].terminal, "tq");
+      const [b1, q1] = h.arrivals;
+      assert.deepEqual([q1.projectId, q1.held, q1.status], ["q", false, "received"]);
+      // The target's new source is sent by the worker and gets no
+      // acknowledgement: the first turn's callback still occupies the
+      // connection's event lane (its send is in flight), and the withdrawal
+      // holds the boundary behind it.
+      h.release(a.p);
+      await h.sent(a.p, 2);
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal(Atomics.load(a.p, 4), 0);
+      assert.equal(h.arrivals.length, 2);
+      assert.equal(b1.settledAt, undefined);
+      assert.equal(h.applied.length, 1);
+      assert.equal((await h.ledger()).claims.map((x) => x.messageId).join(), "om_b1");
+      // A decision crossing the withdrawal is the idempotent receipt of the
+      // decision already in effect (its route is still composed): no boundary,
+      // no record change.
+      assert.deepEqual(await a.decide(), { ...entry, routing: { status: "composed" } });
+      const record = (await h.persisted()).handovers;
+      assert.equal(record.length, 1);
+      assert.equal(record[0].decidedAt, entry.decidedAt);
+      assert.equal(record[0].withdrawnAt, undefined);
+      // The send completes: its receipt, the first callback settles and is
+      // acknowledged; the new source then enters the descriptor while the
+      // withdrawal still holds the boundary, and waits there.
+      restGate.resolve();
+      await h.acked(a.p, 1);
+      await eventually(() => h.arrivals.length === 3, "the new source at the descriptor");
+      const b2 = h.arrivals[2];
+      t.diagnostic("new source entered held: " + b2.held);
+      assert.deepEqual([b2.projectId, b2.messageId], ["p", "om_b2"]);
+      assert.equal(b2.settledAt, undefined);
+      assert.equal(h.applied.length, 1);
+      // The withdrawal commits and the held source resumes on the ordinary
+      // path the withdrawal left, once.
+      const withdrawn = await withdrawing;
+      await h.acked(a.p, 2);
+      assert.ok(withdrawn.withdrawnAt >= withdrawn.decidedAt);
+      assert.equal(b2.status, "received");
+      assert.equal(h.applied.length, 2);
+      assert.equal(h.applied[1].terminal, "t");
+      assert.match(h.applied[1].text, /"text":"Remember WORD-b2. Reply OK."/);
+      const live = await h.ledger();
+      assert.deepEqual(live.claims.map((x) => x.messageId), ["om_b1"]);
+      assert.deepEqual(live.turns.map((x) => x.status), ["completed"]);
+      assert.deepEqual(live.receipts.map((r) => [r.state, r.externalId]), [["sent", "om_out1"]]);
+      assert.equal(h.requests, 1);
+      assert.equal(h.sends.length, 1);
+      // The route object stays composed with its binding retired (only a
+      // suspended route is replaced on withdrawal); the record is what says
+      // the handover is over.
+      const snapshot = await a.snapshot();
+      assert.deepEqual(snapshot.ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
+      assert.equal(snapshot.ownerPilotClaudeHandover, undefined);
+      assert.equal(snapshot.ownerPilotStartAvailable, true);
+    } finally {
+      // Also on a failure: a gated send must return, or the route's drain —
+      // and with it the plugin's close — waits forever.
+      h.openRest();
+      await a.plugin.close();
+      await h.close();
+    }
+  },
+);
+
+// A transport disconnect while the decision holds the target. The stand-in's
+// terminal fault is the SDK's reconnect exhaustion (fault code sdk_failed, the
+// one the periodic check replaces). The host fences on it: every record of that
+// connection is finished without an acknowledgement, whatever its callback
+// returns later, and the worker is disposed — so neither "ignored" nor
+// "received" can acknowledge anything, and the stand-in's redelivery below is a
+// frame the test releases by hand, not a proof that Feishu redelivers. What the
+// adapter can prove is what the held copy does once the decision completes:
+//   decision first  — the copy re-enters while its connection is still the
+//                     project's current one (current() only changes when the
+//                     periodic check replaces the connection);
+//   recovered first — the copy re-enters after the replacement. The replacement
+//                     writes Core itself, so it cannot overtake a decision
+//                     pinned on the Core write queue; the test pins the copy's
+//                     re-entry instead (the runtime's claudeTargetReady, after
+//                     the real one resolved) and lets the decision complete.
+async function disconnectDuringHold(t, { recoveredFirst }) {
+  let periodicCheck;
+  const h = await open(t, { periodic: (fn) => (periodicCheck = fn) });
+  const m1 = source("om_d1", "Remember WORD-d1. Reply OK.", { createdAt: fresh() });
+  const a = await h.activate({
+    p: [m1, null],
+    scenario: "post-ready-terminal",
+  });
+  const recovered = h.plan([m1, m1]);
+  const recover = async () => {
+    periodicCheck();
+    await eventually(
+      () => h.f.counts.workers === 3 && status("p")(a) === "connected",
+      "the recovered connection",
+    );
+  };
+  // The re-entry gate of the recovered-first ordering.
+  const entry = deferred();
+  let reentered;
+  const parked = new Promise((resolve) => (reentered = resolve));
+  if (recoveredFirst) {
+    const original = a.runtime.claudeTargetReady.bind(a.runtime);
+    a.runtime.claudeTargetReady = async (projectId) => {
+      await original(projectId);
+      if (projectId !== "p") return;
+      reentered();
+      await entry.promise;
+    };
+  }
+  const queue = holdQueue(a.instance);
+  t.after(async () => {
+    entry.resolve();
+    queue.release();
+    h.openRest();
+    await a.plugin.close();
+    await h.close();
+  });
+  const deciding = a.decide();
+  h.release(a.p);
+  await eventually(() => h.arrivals.length === 1, "the held source at the descriptor");
+  const [d1] = h.arrivals;
+  assert.deepEqual([d1.projectId, d1.held], ["p", true]);
+  // The stand-in's terminal fault.
+  Atomics.store(a.p, 8, 1);
+  h.release(a.p);
+  await eventually(() => status("p")(a) === "error", "the terminal fault");
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(Atomics.load(a.p, 4), 0);
+  assert.equal(d1.settledAt, undefined);
+  assert.deepEqual((await h.ledger()).claims, []);
+  assert.equal(h.requests, 0);
+  // Release: the decision completes...
+  queue.release();
+  assert.deepEqual((await deciding).routing, { status: "composed" });
+  if (recoveredFirst) {
+    // ...its copy is parked at its re-entry, the connection is replaced, then
+    // the copy re-enters.
+    await parked;
+    assert.equal(d1.settledAt, undefined);
+    await recover();
+    entry.resolve();
+  }
+  await eventually(() => d1.settledAt !== undefined, "the old copy settles", 120000);
+  // Its worker is gone: nothing acknowledges it, whichever way it settled.
+  assert.equal(Atomics.load(a.p, 4), 0);
+  return { h, a, d1, recover, recovered };
+}
+
+test(
+  "a transport disconnect during the decision's hold, the decision completing before the connection is replaced (reproduces the defect): the held copy re-enters on the terminated connection, the turn runs, the reply is never sent and the redeliveries are duplicates",
+  { timeout: 240000, skip },
+  async (t) => {
+    const { h, d1, recover, recovered } = await disconnectDuringHold(t, {
+      recoveredFirst: false,
+    });
+    const live = await h.ledger();
+    // The old copy ran a turn on the dead connection: a claim and a model
+    // request; the send never executed (its transport check refused), so the
+    // delivery row stops at uncertain (attempted, no external id).
+    assert.equal(d1.status, "received");
+    assert.equal(d1.requests, 1);
+    assert.deepEqual(d1.receipts.map((r) => [r.seq, r.state]), [[1, "uncertain"]]);
+    assert.equal(d1.legacy, 0);
+    assert.equal(h.sends.length, 0);
+    assert.equal(h.applied.length, 0);
+    assert.deepEqual(live.claims.map((x) => x.messageId), ["om_d1"]);
+    assert.deepEqual(live.turns.map((x) => x.status), ["completed"]);
+    assert.deepEqual(live.fenced, []);
+    // Nothing resends an unknown send: not on recovery...
+    await recover();
+    await new Promise((r) => setTimeout(r, 1500));
+    assert.equal(h.sends.length, 0);
+    assert.deepEqual((await h.ledger()).receipts.map((r) => r.state), ["uncertain"]);
+    // ...and the redeliveries on the recovered connection are duplicates.
+    h.release(recovered.gate);
+    await h.acked(recovered.gate, 1);
+    h.release(recovered.gate);
+    await h.acked(recovered.gate, 2);
+    assert.deepEqual(
+      h.arrivals.map((x) => [x.messageId, x.held, x.status ?? x.error]),
+      [["om_d1", true, "received"], ["om_d1", false, "duplicate"], ["om_d1", false, "duplicate"]],
+    );
+    assert.equal(h.requests, 1);
+    assert.equal(h.sends.length, 0);
+    assert.equal(h.applied.length, 0);
+    const after = await h.ledger();
+    assert.deepEqual(after.claims.map((x) => x.messageId), ["om_d1"]);
+    assert.deepEqual(after.receipts.map((r) => [r.state, r.externalId]), [["uncertain", null]]);
+    assert.equal(h.requests, 1);
+  },
+);
+
+test(
+  "a transport disconnect during the decision's hold, the connection replaced before the held copy re-enters: the copy's callback is refused by its retired transport's own check (no claim, no turn, no acknowledgement, and no durable trace of the unserved copy); the redelivered copy on the recovered connection is served exactly once through the composed route (a further redelivery is a duplicate)",
+  { timeout: 240000, skip },
+  async (t) => {
+    const { h, d1, recovered } = await disconnectDuringHold(t, {
+      recoveredFirst: true,
+    });
+    // The re-entry runs the original callback check first: the replaced
+    // connection's admission is gone, so the copy settles by rejection before
+    // the route sees it.
+    assert.equal(d1.status, undefined);
+    assert.equal(d1.error, "atomic_cleanup_unconfirmed");
+    assert.equal(h.requests, 0);
+    assert.equal(h.sends.length, 0);
+    const before = await h.ledger();
+    assert.deepEqual(before.claims, []);
+    assert.deepEqual(before.receipts, []);
+    assert.deepEqual(before.fenced, []);
+    h.release(recovered.gate);
+    await h.acked(recovered.gate, 1);
+    const redelivered = h.arrivals.at(-1);
+    assert.deepEqual(
+      [redelivered.projectId, redelivered.messageId, redelivered.held, redelivered.status],
+      ["p", "om_d1", false, "received"],
+    );
+    assert.equal(h.requests, 1);
+    assert.equal(h.sends.length, 1);
+    const live = await h.ledger();
+    assert.deepEqual(live.claims.map((x) => x.messageId), ["om_d1"]);
+    assert.deepEqual(live.turns.map((x) => x.status), ["completed"]);
+    assert.deepEqual(live.receipts.map((r) => [r.state, r.externalId]), [["sent", "om_out1"]]);
+    h.release(recovered.gate);
+    await h.acked(recovered.gate, 2);
+    assert.equal(h.arrivals.at(-1).status, "duplicate");
+    assert.equal(h.requests, 1);
+    assert.equal(h.sends.length, 1);
+    assert.equal(h.applied.length, 0);
+  },
+);
