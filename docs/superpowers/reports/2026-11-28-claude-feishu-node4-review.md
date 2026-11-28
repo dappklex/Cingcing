@@ -403,7 +403,7 @@ d2ecae2 事实（读码 + 运行）：
 
 - `claude-pilot-handover-entry-review` 18/18，其中 M3 FACT（无锚被占用目标：组合期拒绝、无账本行；记录在效 → 目标可见挂起，owner 被告知一次、新私聊围栏、无终端输入无回合；受信撤回同实例释放，新来源普通路径）在 2905fe5 上直接通过——6f68d71 上失败的 desired 形状。M3 重新登记为已验证行为。
 - `claude-atomic-suspend-review` 9/0/1 skip：DESIRED A2 occupied 被套件按设计条件标为「已满足」跳过（0.17 ms），不是我的用例真实通过；事实由上面的 M3 与实现者 `claude-atomic-suspend` 第 3 例承载。
-- 实现者第 3 例的期望随行为改了（该提交改了 `test/claude-atomic-suspend.test.mjs` 与 `test/owner-pilot-pair-bundle.test.mjs` 的断言：新增一条诊断行、面板键仍缺席）——对「实现者三例在 6f68d71 上失败」的取舍是改实现（恢复围栏与通知）并相应改期望；新行为由 M3 独立验证，取舍可接受。
+- 实现者第 3 例（`claude-atomic-suspend`）随行为改写：用例改题，原有行为期望（围栏、告知一次、旧 claim 仍拒、无关项目服务）不变并回绿，新增断言（诊断恰一行、组合诊断未被围栏行替代、快照无 `ownerPilotClaudeRouting` 键），bundle guard 按新的 `claims()` 形状重钉（`git show 2905fe5` 的删除行只有旧 guard、旧注释与旧的 console.error 捕获）。对「实现者三例在 6f68d71 上失败」的取舍是改实现（恢复围栏与通知）而不是放宽期望；新行为由 M3 独立验证，取舍可接受。
 - 其余（我的）：矩阵 9/9、路由 15/0/5 todo、handoff 6/0/1 todo（H5 desired）、switch 4/0/1 todo、settlement 5/0/2 todo。实现者套件：window 12/12、routing-entry 8/8、switch 4/4、handover-entry 3/3、pair-bundle 2/2、atomic-host 5/5、atomic-suspend 3/3、pilot-handoff 10/10、executor 100/100、context-control 7/7、claude-managed 15/15、handover-boundary 2/2、owner-pilot-claude-handover 3/3；`conversation-store` 10/3 是我的运行参数造成的：`--test-isolation=none` 下该套件 fork 的 SQLite 对端进程以码 1 退出（`SQLite peer … closed 1/null`），默认进程隔离下 13/13（2905fe5 与 aa9b110 两树同法复核），不是回归。
 
 ## aa9b110 独立复验（②：撤回先证明再改路由；被拒不退役；仅正向证明结清）
@@ -438,6 +438,8 @@ d2ecae2 事实（读码 + 运行）：
 数字（aa9b110 导出树，串行）：`claude-pilot-handover-entry-review` 22/22（18 + WX1–WX4；S4R、SW5×2 改钉）、`claude-pilot-handoff-review` 8/0/0 todo（H3 返回形状改钉、H5 FACT 改钉、H5 desired 真实通过、H5b 新增）、`claude-ledger-identity-matrix-review` 9/9（MX7a 改钉）、`claude-routing-review` 15/0/5 todo、`claude-atomic-suspend-review` 9/0/1 skip、`claude-handover-switch-review` 4/0/1 todo、`pilot-settlement-review` 5/0/2 todo。实现者套件：window 15/15、routing-entry 8/8、switch 4/4、handover-entry 3/3、pair-bundle 2/2、atomic-host 5/5、atomic-suspend 3/3、pilot-handoff 10/10、executor 100/100、context-control 7/7、claude-managed 15/15、handover-boundary 2/2、owner-pilot-claude-handover 3/3（与自报一致）；`conversation-store` 10/3 同上为隔离参数产物，默认隔离 13/13。改钉后的同一组文件在 2905fe5 导出树上串行复跑：entry 18/0/4 skip（WX 按条件跳过）、矩阵 9/9、handoff 6/0/1 skip/1 todo；6427ce5 导出树上 S4R + SW5×2 3/3——aa9b110 之前的钉未变。
 
 取舍与合并前提：协调者四条合并前提中，「撤回先验证并结清再改路由」「被拒不退役」在 aa9b110 上成立并有钉；「新决定不复用已撤销的 enrollment」自 6427ce5 成立并有钉；「账本不自证」仍是 ③——MX1/MX2/MX5/MX6/MX7b 在 aa9b110 上仍解析。③ 开工前须定的两点：不确定投递的对账路径（否则一次未知发送就让交接永久撤不回），以及被拒撤回切断在途轮次时至少计数或告知。未经共同验证不合并；不动生产；真实 ST 仍固定 a0b5477。
+
+③ 二轮设计（邮箱旁听，非派给我）：实现者 `msg_f0caeb9d6cd1` 提出 Core 持久创建意图 → 排他创建 → 身份固定 → 之后才处理来源，协调员 `msg_e9137b365bec` 批准 ①②⑥⑦ 最小范围、否决无 fileId 时凭 stamp 认领、接管命令本轮不做，再经 `msg_575011e78dba` / `msg_b306b7b2f8d8` 收紧为「持久阻塞一经写入不自动解除」；实现者 `msg_5389dbece5f7` 据此实现中（实现者工作区已有未提交改动）。对照上面的两点：④ 不做接管后，固定身份账本上的一次不确定投递在 ③ 下仍无任何出口（原库回位不能解决——原库从未离开；移走反而落入「缺失/不符 → 拒绝」）；设计的崩溃窗口表没有「投递结果未知」一行；WX4 的计数/告知也不在设计内。身份是物理身份（dev/ino/birthtimeNs），对已固定账本的原地改写不作证明——应写入验收说明。③ 落地后须按 MX 矩阵逐例复验，并补钉：不确定投递的出口、被拒撤回切断在途轮次的处置、Core 有记录后普通入口的行为（⑤ 严格变体）。
 
 ## 部署与回退影响范围
 
