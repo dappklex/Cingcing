@@ -692,6 +692,12 @@ test("a withdrawal refused after both bounds carries the stop's dispositions —
     assert.equal(during.refused, 1);
     assert.equal(during.neverServed, 0);
     assert.equal(during.drained, 0);
+    // Of the claimed-never-started, only the still-queued source (om_r4, no
+    // dispatch row yet) is resumable. om_r2 was refused session_conflict by
+    // the blocked session before any launch — in the withdrawal's own lane —
+    // and is never resumable: a dispatch refusal is a settled answer, in this
+    // lane too, whatever the fence scoping.
+    assert.deepEqual(during.resumable, 1, "only the queued source is resumable; the session_conflict-refused one is not");
     // The ledger agrees with the counts, claim by claim.
     assert.equal(h.turns().filter((x) => x.status === "uncertain").length, 1, "one cut turn");
     assert.deepEqual(
