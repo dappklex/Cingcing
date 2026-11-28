@@ -397,14 +397,17 @@ const authorizationMessage = (overrides = {}) => ({
   ...overrides,
 });
 
-test("ownerSettlementAuthorization accepts exactly the owner's unique chat text", () => {
+test("ownerSettlementAuthorization verifies the pinned message id whole, not the words", () => {
   const state = coreState();
   const message = authorizationMessage();
   state.messages.push(message);
   assert.equal(ownerSettlementAuthorization(state, PROJECT, message.id), message);
-  // A second identical text anywhere in the store removes uniqueness.
+  // The same words elsewhere — another project, a redelivery — neither
+  // invalidate the pinned fact nor can be claimed by text alone: a wrong or
+  // unknown id finds no authorization even with identical text in the store.
   state.messages.push(authorizationMessage({ id: randomUUID() }));
-  assert.equal(ownerSettlementAuthorization(state, PROJECT, message.id), undefined);
+  assert.equal(ownerSettlementAuthorization(state, PROJECT, message.id), message);
+  assert.equal(ownerSettlementAuthorization(state, PROJECT, randomUUID()), undefined);
 });
 
 test("ownerSettlementAuthorization refuses wrong id, project, actor, chat or text", () => {
