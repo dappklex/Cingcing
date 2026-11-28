@@ -29,6 +29,14 @@ const refusal = (code, outcome = "not_submitted") =>
 const fail = (code, outcome) => {
   throw refusal(code, outcome);
 };
+// A refusal before anything is created or launched: the executable, the
+// build, the credential — all before the temporary HOME, the child and the
+// registry. It is the executor's evidence that no writer or model was ever
+// started for the launch (the registry must also have tracked no child).
+// Nothing after the spawn carries it.
+const neverStarted = (code) => {
+  throw Object.assign(refusal(code), { neverStarted: true });
+};
 const string = (v, max) =>
   typeof v === "string" && !!v.trim() && !v.includes("\0") && v.isWellFormed() && Buffer.byteLength(v) <= max;
 const only = (o, keys) =>
@@ -137,7 +145,7 @@ export async function openClaudeSession(options) {
     binary = await realpath(executable);
     if (!(await realpath(cwd))) throw Error();
   } catch {
-    fail("invalid_options");
+    neverStarted("invalid_options");
   }
   // The exact CLI build is the qualified protocol boundary.
   let version;
@@ -148,10 +156,10 @@ export async function openClaudeSession(options) {
       timeout: 20000,
     }));
   } catch {
-    fail("unsupported_version");
+    neverStarted("unsupported_version");
   }
   if (!version.trim().startsWith(claudeStreamContract.providerVersion + " "))
-    fail("unsupported_version");
+    neverStarted("unsupported_version");
   // The credential is read once, here, after the build is qualified and before
   // anything is created or launched. Only a present, well-formed value is a
   // launch condition; a missing or unreadable one is visible and refuses.
@@ -163,7 +171,7 @@ export async function openClaudeSession(options) {
     } catch {
       value = null;
     }
-    if (!string(value, 4096)) fail("waiting_credentials");
+    if (!string(value, 4096)) neverStarted("waiting_credentials");
     secret = value;
   }
 

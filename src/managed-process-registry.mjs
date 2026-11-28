@@ -119,5 +119,25 @@ export function createManagedProcessRegistry(options) {
       });
       return { ...receipt };
     },
+    // The proof that this launch never started a process: the registry is the
+    // sole reservation owner of a launch it reserved itself, and it tracked no
+    // child at all. Anything else — a tracked child, a receipt of another
+    // kind, a persistence failure — is not that proof.
+    assertNeverStarted(...args) {
+      if (args.length) fail("invalid_registry_arguments");
+      if (
+        children.size ||
+        persistenceFailed ||
+        (receipt && receipt.kind !== "never-started")
+      ) {
+        orphan();
+        fail("close_unconfirmed");
+      }
+      receipt ??= Object.freeze({
+        receiptId: randomUUID(),
+        kind: "never-started",
+      });
+      return { ...receipt };
+    },
   });
 }

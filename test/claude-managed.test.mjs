@@ -215,7 +215,9 @@ test("only one frame is in flight per session", async (t) => {
 });
 
 test("an unqualified CLI build or a non-loopback model is refused before launch", async (t) => {
-  await assert.rejects(open(t, { mode: "bad-version" }), { code: "unsupported_version" });
+  // The build refusal is marked as never having started anything; the
+  // malformed options refusal is not (the executor never issues one).
+  await assert.rejects(open(t, { mode: "bad-version" }), (error) => error.code === "unsupported_version" && error.neverStarted === true);
   const cwd = await workspace(t);
   const mcp = await loopback();
   t.after(() => mcp.close());
@@ -429,6 +431,8 @@ test("a missing or unreadable credential is visible as waiting_credentials after
     assert.equal(result.error?.code, "waiting_credentials");
     assert.equal(result.error?.outcome, "not_submitted");
     assert.equal(result.error?.message, "Claude session: waiting_credentials");
+    // The refusal carries the executor's evidence that nothing was started.
+    assert.equal(result.error?.neverStarted, true);
     assert.equal(result.error?.cause, undefined);
   }
   // A reader that throws is the same visible refusal, with the error dropped.
@@ -441,6 +445,7 @@ test("a missing or unreadable credential is visible as waiting_credentials after
     ),
   );
   assert.equal(thrown.error?.code, "waiting_credentials");
+  assert.equal(thrown.error?.neverStarted, true);
   assert.equal(String(thrown.error?.stack).includes("synthetic-secret"), false);
   assert.deepEqual(keys, Array(12).fill("claude:project-1:profile-1"));
   assert.deepEqual(await ownedHomes(), homes);

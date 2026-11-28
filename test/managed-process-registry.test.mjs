@@ -115,6 +115,54 @@ test("restart without original handles cannot replace a reserved launch", (t) =>
   );
 });
 
+test("a registry that tracked no child proves the launch never started: the proof releases the launch and its reservation, refuses a late child, and takes no argument", (t) => {
+  const f = fixture(t);
+  const receipt = f.registry.assertNeverStarted();
+  assert.equal(receipt.kind, "never-started");
+  assert.match(receipt.receiptId, /^[0-9a-f-]{36}$/);
+  assert.deepEqual(f.registry.assertNeverStarted(), receipt);
+  assert.throws(() => f.registry.assertNeverStarted({ receiptId: "forged" }));
+  // The empty registry is still no proof of a stop.
+  assert.throws(() => f.registry.assertStopped(), failure("close_unconfirmed"));
+  f.ctl.releaseLaunch({ launchId: "launch", receiptId: receipt.receiptId });
+  assert.equal(
+    f.sql.prepare("SELECT state FROM managed_launches").get().state,
+    "stopped",
+  );
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_workspace_reservations").get()
+      .n,
+    0,
+  );
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_processes").get().n,
+    0,
+  );
+  // A child appearing after the proof is refused like one after a stop.
+  const late = child(12347);
+  assert.throws(() => f.registry.track({ role: "app-server", child: late }));
+  assert.deepEqual(late.kills, ["SIGTERM"]);
+});
+
+test("a registry that tracked a child never proves a never-started launch, even after the child's close", (t) => {
+  const f = fixture(t),
+    c = child();
+  f.registry.track({ role: "app-server", child: c });
+  assert.throws(() => f.registry.assertNeverStarted(), failure("close_unconfirmed"));
+  assert.equal(
+    f.sql.prepare("SELECT state FROM managed_launches").get().state,
+    "orphaned",
+  );
+  assert.equal(
+    f.sql.prepare("SELECT count(*) n FROM managed_workspace_reservations").get()
+      .n,
+    1,
+  );
+  close(c);
+  assert.throws(() => f.registry.assertNeverStarted(), failure("close_unconfirmed"));
+  assert.equal(f.registry.assertStopped().kind, "physical-process-stopped");
+});
+
 test("recordProcess failure marks orphan and kills but still requires real close", (t) => {
   const f = fixture(t),
     c = child();

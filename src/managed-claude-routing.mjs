@@ -282,9 +282,12 @@ export async function startManagedClaudeRouting(options) {
         const binding = [...byProject.values()].find(
           (b) => b.workspacePath === options.cwd,
         );
+        // Refused before the adapter is asked: nothing was started (the
+        // executor releases such a launch only with the registry's proof too).
         if (!binding)
           throw Object.assign(new Error("Claude live launch outside its binding"), {
             code: "waiting_credentials",
+            neverStarted: true,
           });
         return openClaudeSession({
           ...options,

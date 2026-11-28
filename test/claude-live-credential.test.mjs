@@ -2,7 +2,9 @@
 // mode follows the profile, the project-bound credential is read by the CLI
 // adapter through the trusted reader — once per launch, never at composition —
 // a missing value fails the launch visibly with nothing sent and nothing on the
-// ordinary path, a fixture profile never asks, and nothing live composes
+// ordinary path, and the launch that never started a process is released (the
+// dispatch code and the source's claim stay; a later source is one more launch;
+// the close completes), a fixture profile never asks, and nothing live composes
 // without a reader. The executable is the test-local environment probe over the
 // scripted stream stand-in: it records non-secret facts only and never opens a
 // network connection, so nothing here reaches the live gateway.
@@ -218,63 +220,117 @@ for (const [shape, reader] of [
   ["empty", async () => ""],
   ["unreadable", async () => { throw new Error("secrets unavailable"); }],
 ])
-  test(`a live profile with a ${shape} credential: the reader is asked for the fixed project-bound reference once per launch, after the build is qualified; the launch fails with nothing sent, no child, and nothing on the ordinary path`, { timeout: 120000 }, async (t) => {
+  test(`a live profile with a ${shape} credential: the reader is asked for the fixed project-bound reference once per launch, after the build is qualified; the launch fails with nothing sent, no child, and nothing on the ordinary path, and the never-started launch is released — no process, no model, no active occupation, so the close completes; a redelivered source is a duplicate and a later source one more launch and one more read; once the credential is present a new source is served`, { timeout: 120000 }, async (t) => {
     const h = await harness(t);
     h.setReader(reader);
     const service = await h.start(live());
     assert.equal((await h.receive(service, "om_lv1", "Remember WORD-lv1. Reply OK.")).status, "received");
     await eventually(() => h.settled("om_lv1"), "the launch to settle");
-    const settled = h.settled("om_lv1");
-    assert.notEqual(settled.delivery, "sent");
+    assert.deepEqual(h.settled("om_lv1"), {
+      kind: "settled",
+      projectId: "p",
+      messageId: "om_lv1",
+      status: "received",
+      delivery: "none",
+      state: "blocked",
+      code: "waiting_credentials",
+      dispatchId: h.settled("om_lv1").dispatchId,
+    });
     assert.deepEqual(h.asks, ["claude:p:claude-live"]);
     // The build probe ran in the launch workspace; no session child did.
     assert.equal((await h.probeRecord("version")).baseUrl, null);
     assert.equal(await readFile(join(h.workspace, ".claude-env-probe-session.json"), "utf8").then(() => true, () => false), false);
     assert.equal(h.opened().length, 0);
     assert.deepEqual(h.outbound, []);
-    // The durable facts of a launch that never opened: the dispatch is blocked
-    // with the adapter's visible code, the launch row ends orphaned (the
-    // executor's existing disposition for an open failure: no session proof
-    // to confirm a stop against) with no process ever registered.
+    // The durable facts of a launch that never started: the dispatch keeps the
+    // adapter's visible code and the source keeps its claim (never the
+    // ordinary path, never a replay), while the launch is released — stopped,
+    // its workspace reservation gone, no process row — because the adapter's
+    // pre-spawn refusal and the registry's never having tracked a child prove
+    // that no writer or model was started for it.
     assert.deepEqual(h.rows("SELECT code FROM managed_dispatches"), [
       { code: "waiting_credentials" },
     ]);
     assert.deepEqual(h.rows("SELECT state, code FROM managed_launches"), [
-      { state: "orphaned", code: "close_unconfirmed" },
-    ]);
-    // A second source is not a second launch: the orphaned launch keeps the
-    // enrollment's launch slot, so the source settles blocked
-    // (session_conflict) — again nothing sent and nothing on the ordinary
-    // path, and the credential is not read again. A route that met a missing
-    // credential does not recover by itself; a recomposition does.
-    const second = await h.receive(service, "om_lv2", "Remember WORD-lv2. Reply OK.");
-    assert.equal(second.status, "received");
-    await eventually(() => h.settled("om_lv2"), "the second source to settle");
-    assert.deepEqual(h.settled("om_lv2"), {
-      kind: "settled",
-      projectId: "p",
-      messageId: "om_lv2",
-      status: "received",
-      delivery: "none",
-      state: "blocked",
-      code: "session_conflict",
-      dispatchId: h.settled("om_lv2").dispatchId,
-    });
-    assert.deepEqual(h.asks, ["claude:p:claude-live"]);
-    assert.deepEqual(h.outbound, []);
-    assert.deepEqual(h.rows("SELECT code FROM managed_dispatches"), [
-      { code: "waiting_credentials" },
-      { code: "session_conflict" },
-    ]);
-    assert.deepEqual(h.rows("SELECT state, code FROM managed_launches"), [
-      { state: "orphaned", code: "close_unconfirmed" },
+      { state: "stopped", code: null },
     ]);
     assert.deepEqual(h.rows("SELECT role FROM managed_processes"), []);
-    // The orphaned launch is what the route's own shutdown sees: closing it
-    // is refused as unconfirmed (the executor's existing disposition for an
-    // open failure; the ledger keeps the orphan row for recovery to settle).
-    await assert.rejects(h.close(service), /shutdown unconfirmed/);
+    assert.deepEqual(h.rows("SELECT launch FROM managed_workspace_reservations"), []);
+    // A redelivered copy of the claimed source is a duplicate: no second turn,
+    // no ordinary path, no replay, no read.
+    assert.deepEqual(await h.receive(service, "om_lv1", "Remember WORD-lv1. Reply OK."), { status: "duplicate" });
+    assert.deepEqual(h.asks, ["claude:p:claude-live"]);
+    assert.deepEqual(h.rows("SELECT code FROM managed_dispatches"), [
+      { code: "waiting_credentials" },
+    ]);
+    assert.deepEqual(h.outbound, []);
+    // A later source is a new launch (the enrollment's launch slot is free)
+    // and one more read: still nothing sent while the credential is missing,
+    // and again nothing left active.
+    assert.equal((await h.receive(service, "om_lv2", "Remember WORD-lv2. Reply OK.")).status, "received");
+    await eventually(() => h.settled("om_lv2"), "the second source to settle");
+    assert.equal(h.settled("om_lv2").code, "waiting_credentials");
+    assert.deepEqual(h.asks, ["claude:p:claude-live", "claude:p:claude-live"]);
+    assert.deepEqual(h.rows("SELECT code FROM managed_dispatches"), [
+      { code: "waiting_credentials" },
+      { code: "waiting_credentials" },
+    ]);
+    assert.deepEqual(h.rows("SELECT state FROM managed_launches"), [
+      { state: "stopped" },
+      { state: "stopped" },
+    ]);
+    assert.deepEqual(h.rows("SELECT role FROM managed_processes"), []);
+    assert.deepEqual(h.rows("SELECT launch FROM managed_workspace_reservations"), []);
+    assert.equal(h.opened().length, 0);
+    assert.deepEqual(h.outbound, []);
+    // Once the credential is present, a new source is served on a new launch;
+    // the old sources are not repeated.
+    h.setReader(async () => "test-value-not-a-secret");
+    assert.equal((await h.receive(service, "om_lv3", "Remember WORD-lv3. Reply OK.")).status, "received");
+    await eventually(() => h.settled("om_lv3"), "the live turn to settle");
+    assert.equal(h.settled("om_lv3").delivery, "sent");
+    assert.deepEqual(h.asks, ["claude:p:claude-live", "claude:p:claude-live", "claude:p:claude-live"]);
+    assert.equal(h.opened().length, 1);
+    assert.equal(h.opened()[0].credentialRef, "claude:p:claude-live");
+    assert.equal(h.outbound.length, 1);
+    assert.deepEqual(await h.receive(service, "om_lv1", "Remember WORD-lv1. Reply OK."), { status: "duplicate" });
+    assert.deepEqual(await h.receive(service, "om_lv2", "Remember WORD-lv2. Reply OK."), { status: "duplicate" });
+    assert.equal(h.outbound.length, 1);
+    assert.deepEqual(h.rows("SELECT state FROM managed_launches"), [
+      { state: "stopped" },
+      { state: "stopped" },
+      { state: "active" },
+    ]);
+    // The close completes: nothing of this route is unconfirmed, and the
+    // served launch stops like any other.
+    await h.close(service);
+    assert.deepEqual(h.rows("SELECT state FROM managed_launches"), [
+      { state: "stopped" },
+      { state: "stopped" },
+      { state: "stopped" },
+    ]);
+    assert.deepEqual(h.rows("SELECT launch FROM managed_workspace_reservations"), []);
   });
+
+test("a profile whose build is not the qualified one: the version probe refuses before anything is launched and the never-started launch is released the same way — no read, no child, nothing sent, and the close completes", { timeout: 120000 }, async (t) => {
+  const h = await harness(t);
+  // Node answers --version with its own build, not the qualified CLI's.
+  const service = await h.start({ ...profileOf("fixture", h.model.endpoint, "claude-sonnet-4-6"), executable: process.execPath });
+  assert.equal((await h.receive(service, "om_uv1", "Remember WORD-uv1. Reply OK.")).status, "received");
+  await eventually(() => h.settled("om_uv1"), "the launch to settle");
+  // The dispatch records the executor's own mapping: the adapter's
+  // unsupported_version is not one of the executor's codes, so the visible
+  // code is its generic store_unavailable (a pre-existing fact, pinned as is).
+  assert.equal(h.settled("om_uv1").code, "store_unavailable");
+  assert.deepEqual(h.asks, []);
+  assert.deepEqual(h.rows("SELECT code FROM managed_dispatches"), [{ code: "store_unavailable" }]);
+  assert.deepEqual(h.rows("SELECT state FROM managed_launches"), [{ state: "stopped" }]);
+  assert.deepEqual(h.rows("SELECT role FROM managed_processes"), []);
+  assert.deepEqual(h.rows("SELECT launch FROM managed_workspace_reservations"), []);
+  assert.deepEqual(h.outbound, []);
+  await h.close(service);
+  assert.deepEqual(h.rows("SELECT state FROM managed_launches"), [{ state: "stopped" }]);
+});
 
 test("a live profile with a present credential: the value reaches the child's environment alone under the reviewed name, is asked once per launch (a second turn keeps the session), and no record carries it", { timeout: 120000 }, async (t) => {
   const h = await harness(t);

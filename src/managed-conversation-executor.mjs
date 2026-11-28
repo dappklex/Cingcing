@@ -412,7 +412,13 @@ export function createManagedConversationExecutor(options) {
       if (pendingOpen) failure ??= "close_unconfirmed";
       else {
         try {
-          receipt = s.registry.assertStopped();
+          // A launch whose provider refused before starting anything is released
+          // on two proofs together: the provider's own neverStarted mark and the
+          // registry's having tracked no child at all. Either missing keeps the
+          // orphan path: a failure after a real spawn is never releasable.
+          receipt = s.neverStarted
+            ? s.registry.assertNeverStarted()
+            : s.registry.assertStopped();
         } catch {
           failure ??= "close_unconfirmed";
         }
@@ -719,6 +725,10 @@ export function createManagedConversationExecutor(options) {
             },
             (failure) => {
               s.openSettled = true;
+              // The provider's own refusal before it started anything (its
+              // mark is set before any spawn, never after): remembered for the
+              // release in cleanup, which still needs the registry's proof.
+              if (failure?.neverStarted === true) s.neverStarted = true;
               throw failure;
             },
           );
