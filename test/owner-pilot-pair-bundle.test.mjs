@@ -156,36 +156,41 @@ test("the published candidate's trusted decision handler persists first and comp
   // touches the route or the record (a withdrawal and a decision of one
   // project never cross), and releases a suspended route's fence in the same
   // instance: residual claims only, visible as unavailable; the held sources
-  // resume through the route the withdrawal left. A suspended route confirms
-  // the drain from the readable original ledger before the record is touched
-  // — only the residual it opened, of the same ledger, with no launch in
-  // flight; without a residual (a ledger it could not open, or no ledger at
-  // all: an absent path is no evidence) it refuses — and refuses otherwise;
-  // the residual it confirmed is the route left for the swap (nothing is
-  // reopened between the proof and the swap).
+  // resume through the route the withdrawal left. A suspended route settles
+  // its drain from the readable original ledger before the record is touched
+  // — only the residual it opened, of the same ledger, with nothing in
+  // flight and every reply sent or provably never attempted; without a
+  // residual (a ledger it could not open, or no ledger at all: an absent
+  // path is no evidence) it refuses — and refuses otherwise; the residual it
+  // confirmed is the route left for the swap (nothing is reopened between
+  // the proof and the swap). The handler keeps the route's answer: a
+  // settlement is one diagnostic line, a refusal one line and the boundary
+  // released with the route and the record as they were.
   const release = candidate.slice(withdraw, end);
-  assert.match(release, /runtime\.holdClaudeTarget\(projectId\);\s*let withdrawn;\s*try \{\s*await claudeRouting\?\.withdraw\?\.\(projectId\);/);
+  assert.match(release, /runtime\.holdClaudeTarget\(projectId\);\s*let withdrawn, drained\d*;\s*try \{\s*drained\d* = await claudeRouting\?\.withdraw\?\.\(projectId\);/);
   assert.equal(positions(candidate, "runtime.holdClaudeTarget(").length, 2);
   assert.match(release, /if \(claudeRoutingStatus\.status === "suspended"\) \{/);
   assert.match(release, /const previous\w* = claudeRouting;\s*claudeRouting = previous\w*\.takeResidual\(\);\s*claudeRoutingStatus = \{ status: "unavailable" \};\s*atomic\.attachClaudeRouting\(claudeRouting\);\s*await previous\w*\.close\(\);/);
   assert.doesNotMatch(release, /openManagedClaudeClaims\(/);
-  // The suspended route's own withdrawal proves the drain before the record:
-  // without a residual (an unopenable or an absent ledger), a ledger that was
-  // replaced, or one with a launch in flight, refuses. An absent path is
-  // pinned as a refusal explicitly: nothing may reintroduce a release on
-  // path existence alone.
+  assert.match(release, /if \(drained\d*\?\.abandoned\)\s*console\.error\(\s*`\[Cingcing\] Claude [^`]*\$\{projectId\}[^`]*\$\{drained\d*\.abandoned\}[^`]*claude_withdrawn_turns[^`]*`\s*\);/);
+  // The suspended route's own withdrawal settles before the record: without
+  // a residual (an unopenable or an absent ledger), a ledger that was
+  // replaced, a launch in flight, a turn holding its writer, or a reply whose
+  // send ended unknown, refuses. An absent path is pinned as a refusal
+  // explicitly: nothing may reintroduce a release on path existence alone,
+  // and nothing may read a launch count in place of the settlement.
   const suspendedWithdraw = candidate.indexOf("withdraw(projectId) {", candidate.indexOf("const suspendedClaudeRouting = ("));
   assert.ok(suspendedWithdraw > 0);
   assert.match(
-    candidate.slice(suspendedWithdraw, suspendedWithdraw + 1400),
-    /withdraw\(projectId\) \{\s*const unconfirmed = \(cause\) =>\s*Object\.assign\(\s*new Error\("Claude private-chat drain unconfirmed", cause \? \{ cause \} : (?:undefined|void 0)\),\s*\{ code: "claude_handover_drain_unconfirmed" \},?\s*\);\s*if \(!residual\) throw unconfirmed\(\);\s*let unstopped;\s*try \{\s*residual\.assertLedgerFile\(\);\s*unstopped = residual\.notStopped\(projectId\);\s*\} catch \(error\d*\) \{\s*throw unconfirmed\(error\d*\);\s*\}\s*if \(unstopped\.length > 0\) throw unconfirmed\(\);\s*return true;\s*\},/,
+    candidate.slice(suspendedWithdraw, suspendedWithdraw + 1600),
+    /withdraw\(projectId\) \{\s*const unconfirmed = \(cause\) =>\s*Object\.assign\(\s*new Error\("Claude private-chat drain unconfirmed", cause \? \{ cause \} : (?:undefined|void 0)\),\s*\{ code: "claude_handover_drain_unconfirmed" \},?\s*\);\s*if \(!residual\) throw unconfirmed\(\);\s*let drained\d*;\s*try \{\s*residual\.assertLedgerFile\(\);\s*drained\d* = residual\.settle\(projectId\);\s*\} catch \(error\d*\) \{\s*throw unconfirmed\(error\d*\);\s*\}\s*if \(drained\d*\.refused\)\s*throw Object\.assign\(\s*new Error\(\s*drained\d*\.refused\.code === "claude_handover_send_unconfirmed"\s*\? "Claude private-chat send unconfirmed"\s*: "Claude private-chat drain unconfirmed",?\s*\),\s*drained\d*\.refused,?\s*\);\s*return \{ abandoned: drained\d*\.settled\.length \};\s*\},/,
   );
-  assert.doesNotMatch(candidate.slice(suspendedWithdraw, suspendedWithdraw + 1400), /existsSync\(/);
+  assert.doesNotMatch(candidate.slice(suspendedWithdraw, suspendedWithdraw + 1600), /existsSync\(|notStopped\(/);
   assert.match(
-    candidate.slice(suspendedWithdraw, suspendedWithdraw + 2400),
+    candidate.slice(suspendedWithdraw, suspendedWithdraw + 2600),
     /takeResidual\(\) \{\s*const kept = residual;\s*residual = null;\s*return kept;\s*\},/,
   );
-  assert.match(release, /catch \(error\d*\) \{\s*runtime\.releaseClaudeTarget\(projectId, null\);\s*throw error\d*;\s*\}\s*runtime\.attachClaudeRouting\(claudeRouting\);\s*runtime\.releaseClaudeTarget\(projectId\);\s*return withdrawn;/);
+  assert.match(release, /catch \(error\d*\) \{\s*console\.error\(\s*drained\d*\s*\?\s*`\[Cingcing\] Claude [^`]*\$\{projectId\}[^`]*\$\{error\d*\?\.code \?\? error\d*\?\.message \?\? "unknown"\}[^`]*`\s*:\s*`\[Cingcing\] Claude [^`]*\$\{error\d*\?\.code \?\? error\d*\?\.message \?\? "unknown"\}[^`]*\$\{projectId\}[^`]*`\s*\);\s*runtime\.releaseClaudeTarget\(projectId, null\);\s*throw error\d*;\s*\}\s*runtime\.attachClaudeRouting\(claudeRouting\);\s*runtime\.releaseClaudeTarget\(projectId\);\s*return withdrawn;/);
   // The fallback (ordinary entry) carries the handler source but registers it
   // under `if (atomic)` only; it never carries the site's proposal, and its
   // activation disables the state-directory selection file explicitly.

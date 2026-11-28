@@ -633,8 +633,11 @@ test("trusted withdrawal: the route drains the project first; the record is with
   h.decide();
   const service = await h.start(h.record());
   await h.receive(service, "om_new1", "Remember WORD-handoff6. Reply OK.");
-  assert.equal(await service.withdraw("p"), true);
+  // The served turn's reply was sent: nothing is settled as never answered.
+  assert.deepEqual(await service.withdraw("p"), { abandoned: 0 });
   assert.equal(service.status("p").status, "retired");
+  assert.equal(service.status("p").abandoned, 0);
+  assert.equal(service.status("p").unconfirmed, 0);
   assert.equal(h.claims(service, "om_new2", "hello"), false);
   assert.equal(h.claims(service, "om_new1", "hello"), true);
   h.withdrawRecord();

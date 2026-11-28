@@ -35,6 +35,62 @@ const denied = () =>
 // record is untouched and the held sources take the path they had.
 const drainUnconfirmed = (message = "Claude private-chat drain unconfirmed") =>
   Object.assign(new Error(message), { code: "claude_handover_drain_unconfirmed" });
+// The bound a withdrawal gives an in-flight turn to finish on its own: a reply
+// the model is still writing is worth waiting for, but not past the callback
+// deadline the transport keeps for the sources held behind the boundary.
+const WITHDRAW_GRACE_MS = 30_000;
+const within = (promise, ms) =>
+  Promise.race([
+    promise.then(
+      () => true,
+      () => true,
+    ),
+    new Promise((resolve) => {
+      setTimeout(() => resolve(false), ms).unref?.();
+    }),
+  ]);
+// What a withdrawal settles, and what it refuses, from the ledger alone, once
+// the project's sessions are stopped:
+//  - every launch of the project's conversations stopped and every turn's
+//    writer released: otherwise nothing is settled (the drain is unconfirmed);
+//  - a turn that never completed — interrupted or cut off by the stop, or
+//    ended before it — has no reply to send (only a completion creates one):
+//    settled as never answered. A turn that completed is judged by its reply;
+//  - a reply is either sent, or provably never attempted — its delivery is
+//    pending with no attempt, the attempt being written in the very transition
+//    that leaves pending. The latter is settled as unsent. A reply whose send
+//    began and ended unknown (sending, uncertain) is a refusal for the operator
+//    to reconcile: never a settlement, never a resend.
+// A turn an earlier withdrawal settled is neither counted again nor refused.
+export function settleWithdrawnClaudeTurns(store, projectId) {
+  const turns = store.claudeTurns(projectId),
+    launches = store.claudeLaunchesNotStopped(projectId),
+    writer = turns.filter((turn) => turn.writerHeld),
+    known = new Set(store.claudeWithdrawnTurns(projectId).map((t) => t.turnId)),
+    settled = [];
+  let unknown = 0;
+  for (const turn of turns) {
+    if (turn.status === "completed" || known.has(turn.id)) continue;
+    settled.push({ turnId: turn.id, kind: "interrupted", sourceKey: turn.sourceKey });
+  }
+  for (const reply of store.claudeReplyDeliveries(projectId)) {
+    if (reply.state === "sent" || known.has(reply.turnId)) continue;
+    if (reply.state === "pending" && reply.attemptId === null) {
+      settled.push({ turnId: reply.turnId, kind: "unsent", sourceKey: reply.sourceKey });
+      continue;
+    }
+    unknown++;
+  }
+  if (launches.length || writer.length)
+    return {
+      settled: [],
+      refused: { code: "claude_handover_drain_unconfirmed", launches: launches.length, writer: writer.length, unknown },
+    };
+  if (unknown)
+    return { settled: [], refused: { code: "claude_handover_send_unconfirmed", unknown } };
+  store.settleClaudeWithdrawnTurns(projectId, settled, Date.now());
+  return { settled, refused: null };
+}
 const profileKeys = [
   "id", "provider", "mode", "executable", "model",
   "contractVersion", "contract", "endpoint",
@@ -384,30 +440,46 @@ export async function startManagedClaudeRouting(options) {
     if (closed || binding.retired || !allowed(binding, core.snapshot()))
       throw denied();
   };
-  // Stop new managed inbound, then drain or seal every in-flight session. Only
-  // after that may a new source take the ordinary path; old claimed sources
-  // never do. The session stops; its enrollment stays: a later decision of the
-  // same project binds the same conversation, and an enrollment revoked here
-  // would make that route claim every new source and then refuse it. The
-  // retired binding itself is fenced by its own state and the policy check.
-  const retire = (binding) => {
-    if (binding.retired) return;
-    binding.retired = true;
-    contextService.revokeChannel(binding);
-    const draining = Promise.allSettled(
+  // Stop the binding's sessions, keeping the enrollment: a later decision of
+  // the same project binds the same conversation, and an enrollment revoked
+  // here would make that route claim every new source and then refuse it.
+  // One stop in flight at a time; a settled stop stops nothing that opened
+  // since (a session of a binding whose withdrawal refused serves on), so
+  // each call stops what runs then. Nothing else of the binding changes here
+  // — whether it still serves is its retired flag alone. A stop the
+  // controller cannot confirm is remembered, so a withdrawal that asked for
+  // it refuses.
+  const stopBinding = (binding) => {
+    if (binding.stopping) return binding.stopping;
+    const stopping = Promise.allSettled(
       [...binding.enrollments].map((enrollmentId) =>
         controller.stop({ enrollmentId, reason: "revoked" }, true),
       ),
     ).then((results) => {
-      binding.unconfirmed = results.some(
-        (r) => r.status === "rejected" || r.value?.state === "orphaned",
-      );
-      binding.drained = true;
-      drainings.delete(draining);
+      if (
+        results.some((r) => r.status === "rejected" || r.value?.state === "orphaned")
+      )
+        binding.unconfirmed = true;
+      drainings.delete(stopping);
+      binding.stopping = null;
     });
-    binding.draining = draining;
-    drainings.add(draining);
-    void draining.catch(() => {});
+    binding.stopping = stopping;
+    drainings.add(stopping);
+    void stopping.catch(() => {});
+    return stopping;
+  };
+  // Stop new managed inbound, then drain or seal every in-flight session. Only
+  // after that may a new source take the ordinary path; old claimed sources
+  // never do. The retired binding itself is fenced by its own state and the
+  // policy check; the enrollment stays (see stopBinding).
+  const retire = (binding) => {
+    if (binding.retired) return binding.draining ?? Promise.resolve();
+    binding.retired = true;
+    contextService.revokeChannel(binding);
+    binding.draining = stopBinding(binding).then(() => {
+      binding.drained = true;
+    });
+    return binding.draining;
   };
   const unsubscribe = core.subscribeCommitted(() => {
     const snapshot = core.snapshot();
@@ -686,22 +758,51 @@ export async function startManagedClaudeRouting(options) {
         fenced: store.claudeFencedSources(projectId).length,
         // Of those, the ones no healthy transport has served yet.
         unserved: store.claudeUnservedSources(projectId).length,
+        // Turns a withdrawal settled as never answered (never completed, or a
+        // reply it provably never tried to send).
+        abandoned: store.claudeWithdrawnTurns(projectId).length,
+        // Replies whose send began and ended unknown: what makes a withdrawal
+        // refuse, visible until the operator reconciles it.
+        unconfirmed: store
+          .claudeReplyDeliveries(projectId)
+          .filter((r) => r.state === "sending" || r.state === "uncertain").length,
       };
     },
-    // Trusted withdrawal: the project's sessions stop first and every stop
-    // must be confirmed before the persistent handover may be withdrawn. The
-    // drain is confirmed against the file this route opened — before and after
-    // it: a ledger replaced or removed under the route is not the one its
-    // launches were recorded in.
+    // Trusted withdrawal, in this order: the ledger this route opened is still
+    // the file at its path; the binding's in-flight turns get a bound to finish
+    // on their own; the sessions stop, the enrollment staying; the turns that
+    // never completed and every reply are settled or refused from the ledger
+    // (settleWithdrawnClaudeTurns); and only then is the binding retired, so
+    // the record may change after it. A refusal anywhere leaves the binding
+    // serving as it was and the record untouched.
     async withdraw(projectId) {
       const binding = byProject.get(projectId);
       if (closed || !binding) throw new Error("Claude private-chat binding unavailable");
       assertLedgerFile();
-      retire(binding);
-      await Promise.allSettled([binding.draining, ...operations]);
+      await within(binding.chain, WITHDRAW_GRACE_MS);
+      await stopBinding(binding);
+      // The stop settles the turns it cut off; a source already queued behind
+      // them runs on (a new session of the kept enrollment) within the same
+      // bound, and a send in flight ends on its own, within its own timeout.
+      if (!(await within(binding.chain, WITHDRAW_GRACE_MS)))
+        throw Object.assign(new Error("Claude private-chat turn still in flight"), {
+          code: "claude_handover_turn_in_flight",
+        });
       assertLedgerFile();
       if (binding.unconfirmed) throw drainUnconfirmed();
-      return true;
+      const drained = settleWithdrawnClaudeTurns(store, projectId);
+      if (drained.refused)
+        throw Object.assign(
+          new Error(
+            drained.refused.code === "claude_handover_send_unconfirmed"
+              ? "Claude private-chat send unconfirmed"
+              : "Claude private-chat drain unconfirmed",
+          ),
+          drained.refused,
+        );
+      await retire(binding);
+      assertLedgerFile();
+      return { abandoned: drained.settled.length };
     },
     close() {
       if (closing) return closing;
@@ -751,13 +852,16 @@ export function openManagedClaudeClaims({ file }) {
       );
     },
     // What a withdrawal without a composed route confirms its drain from: that
-    // the ledger this residual opened is still the file at its path, and that
-    // no launch of the project's conversations is left unstopped.
+    // the ledger this residual opened is still the file at its path ...
     assertLedgerFile() {
       store.assertLedgerFile();
     },
-    notStopped(projectId) {
-      return store.claudeLaunchesNotStopped(projectId);
+    // ... and the same settlement a composed route makes once its sessions
+    // stopped, from the readable original ledger alone: nothing is in flight
+    // here, so a launch not stopped or a turn still holding its writer is a
+    // refusal, never something this reader could stop.
+    settle(projectId) {
+      return settleWithdrawnClaudeTurns(store, projectId);
     },
     receive() {
       return Promise.resolve({ status: "ignored" });

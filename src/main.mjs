@@ -711,15 +711,18 @@ async function composePlugin(host, options, atomic) {
             !ownerPilotCommand(text)
           );
         },
-        // A withdrawal of this route has no composed route to drain: the drain
-        // is confirmed from the readable original ledger before the record is
-        // touched — the residual's ledger is still the file at its path, and no
-        // launch of the project's conversations is left unstopped. Without a
-        // residual nothing can be confirmed, whether the path holds a ledger
-        // this route could not open or holds nothing at all: an absent path is
-        // no evidence (a run, a shutdown and a deleted ledger look exactly like
-        // a path that never held one). The record and its fence stay until a
-        // resumed decision composes and the composed route's withdrawal drains.
+        // A withdrawal of this route has no composed route to drain: nothing
+        // is in flight here, so its drain is the settlement the readable
+        // original ledger alone allows (settleWithdrawnClaudeTurns), written
+        // before the record is touched — the residual's ledger is still the
+        // file at its path, no launch of the project's conversations is left
+        // unstopped and no turn holds its writer, and every reply is either
+        // sent or provably never attempted. Without a residual nothing can be
+        // confirmed, whether the path holds a ledger this route could not
+        // open or holds nothing at all: an absent path is no evidence (a run,
+        // a shutdown and a deleted ledger look exactly like a path that never
+        // held one). The record and its fence stay until a resumed decision
+        // composes and the composed route's withdrawal drains.
         withdraw(projectId) {
           const unconfirmed = (cause) =>
             Object.assign(
@@ -727,15 +730,23 @@ async function composePlugin(host, options, atomic) {
               { code: "claude_handover_drain_unconfirmed" },
             );
           if (!residual) throw unconfirmed();
-          let unstopped;
+          let drained;
           try {
             residual.assertLedgerFile();
-            unstopped = residual.notStopped(projectId);
+            drained = residual.settle(projectId);
           } catch (error) {
             throw unconfirmed(error);
           }
-          if (unstopped.length > 0) throw unconfirmed();
-          return true;
+          if (drained.refused)
+            throw Object.assign(
+              new Error(
+                drained.refused.code === "claude_handover_send_unconfirmed"
+                  ? "Claude private-chat send unconfirmed"
+                  : "Claude private-chat drain unconfirmed",
+              ),
+              drained.refused,
+            );
+          return { abandoned: drained.settled.length };
         },
         // Hands the residual to the withdrawal's swap — the route it leaves is
         // the one whose ledger was just confirmed — so that this route keeps
@@ -1058,7 +1069,8 @@ async function composePlugin(host, options, atomic) {
         : null;
       // Sources a terminated transport left unserved while the decision held
       // the target, which no healthy transport has served since.
-      const unserved = claudeRouting?.status?.(state.ownerPilotLedger?.projectId)?.unserved;
+      const route = claudeRouting?.status?.(state.ownerPilotLedger?.projectId);
+      const unserved = route?.unserved;
       if (!atomic)
         // The ordinary entry composes no route for a decision in effect (the
         // rollback entry's switch): the record fences the target, and that is
@@ -1080,6 +1092,8 @@ async function composePlugin(host, options, atomic) {
         // Target-level visible state of the route this instance holds for the
         // anchor project: composed; or suspended with its code and whether it
         // fences the target (a decision is in effect but its route is not).
+        // What a withdrawal settled as never answered, and the replies that
+        // make it refuse, show only when there are any.
         ...(atomic.ownerPilotConfigured && atomic.managedClaudeRouting && state.ownerPilotLedger
           ? { ownerPilotClaudeRouting: {
               projectId: state.ownerPilotLedger.projectId,
@@ -1088,6 +1102,8 @@ async function composePlugin(host, options, atomic) {
                 ? { fenced: claudeRouting?.status?.(state.ownerPilotLedger.projectId)?.fenced === true }
                 : {}),
               ...(unserved ? { unserved } : {}),
+              ...(route?.abandoned ? { abandoned: route.abandoned } : {}),
+              ...(route?.unconfirmed ? { unconfirmed: route.unconfirmed } : {}),
             } }
           : {}),
         ...(atomic.ownerPilotConfigured && state.ownerIndependentTrial && !state.ownerIndependentLoginRenewal &&
@@ -1286,9 +1302,9 @@ async function composePlugin(host, options, atomic) {
           // decision of one project never cross, and the target's private-chat
           // sources wait while its record and its route change together.
           runtime.holdClaudeTarget(projectId);
-          let withdrawn;
+          let withdrawn, drained;
           try {
-            await claudeRouting?.withdraw?.(projectId);
+            drained = await claudeRouting?.withdraw?.(projectId);
             withdrawn = await conflictOf(
               ownerPilotHandoverWithdrawalRefusal,
               input,
@@ -1296,7 +1312,7 @@ async function composePlugin(host, options, atomic) {
             );
             // A suspended route fenced the target when it was built and keeps
             // that fence for its lifetime: the same instance releases it with the
-            // record. Its withdrawal (above) confirmed the drain from the
+            // record. Its withdrawal (above) settled the drain from the
             // readable original ledger, or refused before the record changed;
             // the residual it confirmed is the route the withdrawal leaves —
             // keeping only the sources the route claimed (they stay denied to
@@ -1310,8 +1326,22 @@ async function composePlugin(host, options, atomic) {
               atomic.attachClaudeRouting(claudeRouting);
               await previous.close();
             }
+            // Turns the withdrawal settled as never answered (interrupted by
+            // its stop, or a reply it provably never tried to send) are in the
+            // ledger under their sources; the record stays the handler's answer.
+            if (drained?.abandoned)
+              console.error(
+                `[Cingcing] Claude 私聊撤回：项目 ${projectId} 有 ${drained.abandoned} 个轮次结清为未回答（已中断或未尝试发送），来源见账本 claude_withdrawn_turns；其余回复均已送达。`,
+              );
           } catch (error) {
-            // Nothing changed durable: the held sources take the path they had.
+            // A route's refusal changed nothing: the held sources take the path
+            // they had, the binding stays as it was. Only a failed record change
+            // comes after a drained route; the record and its fence stay.
+            console.error(
+              drained
+                ? `[Cingcing] Claude 私聊撤回：项目 ${projectId} 的路由已排空，但交接记录撤回失败（${error?.code ?? error?.message ?? "unknown"}）；记录与其围栏保持。`
+                : `[Cingcing] Claude 私聊撤回被拒（${error?.code ?? error?.message ?? "unknown"}）：项目 ${projectId} 的路由与交接记录未变，被持有的私聊来源按原路径处理。`,
+            );
             runtime.releaseClaudeTarget(projectId, null);
             throw error;
           }

@@ -135,6 +135,11 @@ export class ConversationStore {
           project TEXT NOT NULL, channel TEXT NOT NULL, message_id TEXT NOT NULL,
           event_id TEXT NOT NULL, reason TEXT NOT NULL, fenced_at INTEGER NOT NULL,
           PRIMARY KEY(project,message_id));
+        CREATE TABLE IF NOT EXISTS claude_withdrawn_turns (
+          project TEXT NOT NULL, turn_id TEXT NOT NULL,
+          kind TEXT NOT NULL CHECK(kind IN ('interrupted','unsent')),
+          source_key TEXT, settled_at INTEGER NOT NULL,
+          PRIMARY KEY(project,turn_id));
       `);
       migrateOwnedLedger(this.#db);
       migrateManagedExecutor(this.#db);
@@ -400,6 +405,89 @@ export class ConversationStore {
        WHERE c.project = ? AND l.state != 'stopped'
        ORDER BY l.id`,
     ).all(id(projectId));
+  }
+  // Turns of the project's conversations with the writer flag the ledger
+  // keeps for each: what a withdrawal reads before and after the sessions
+  // stop (a turn still holding its writer is not settled).
+  claudeTurns(projectId) {
+    return this.#db
+      .prepare(
+        `SELECT t.id, t.status, t.writer_held, d.source_key FROM managed_turns t
+         JOIN owned_sessions s ON s.id = t.session
+         JOIN conversations c ON c.id = s.conversation
+         LEFT JOIN managed_dispatches d ON d.task = t.task AND d.message = t.message
+         WHERE c.project = ? ORDER BY t.id`,
+      )
+      .all(id(projectId))
+      .map((r) => ({
+        id: r.id,
+        status: r.status,
+        writerHeld: r.writer_held === 1,
+        sourceKey: r.source_key ?? null,
+      }));
+  }
+  // Completed replies of the project's conversations by their delivery's own
+  // durable state. An attempt exists from the moment the state left pending
+  // (the attempt is written in that very transition), so "pending with no
+  // attempt" is the ledger's positive proof that no send was ever tried —
+  // never a conclusion drawn from a missing row.
+  claudeReplyDeliveries(projectId) {
+    return this.#db
+      .prepare(
+        `SELECT y.outbox_id, o.turn_id, d.source_key, y.state, y.attempt_id, y.blocked_code
+         FROM managed_deliveries y
+         JOIN managed_outbox o ON o.id = y.outbox_id
+         JOIN managed_turns t ON t.id = o.turn_id
+         JOIN owned_sessions s ON s.id = t.session
+         JOIN conversations c ON c.id = s.conversation
+         LEFT JOIN managed_dispatches d ON d.task = t.task AND d.message = t.message
+         WHERE c.project = ? ORDER BY y.outbox_id`,
+      )
+      .all(id(projectId))
+      .map((r) => ({
+        outboxId: r.outbox_id,
+        turnId: r.turn_id,
+        sourceKey: r.source_key ?? null,
+        state: r.state,
+        attemptId: r.attempt_id ?? null,
+        blockedCode: r.blocked_code ?? null,
+      }));
+  }
+  // Turns a withdrawal settled as never answered: never completed (interrupted
+  // or cut off by the stop, or ended before it), or completed with a reply it
+  // provably never tried to send. One row per turn, whoever settles it again
+  // later reads it as settled.
+  claudeWithdrawnTurns(projectId) {
+    return this.#db
+      .prepare(
+        "SELECT turn_id, kind, source_key, settled_at FROM claude_withdrawn_turns WHERE project=? ORDER BY settled_at, turn_id",
+      )
+      .all(id(projectId))
+      .map((r) => ({
+        turnId: r.turn_id,
+        kind: r.kind,
+        sourceKey: r.source_key ?? null,
+        settledAt: r.settled_at,
+      }));
+  }
+  settleClaudeWithdrawnTurns(projectId, turns, settledAt) {
+    if (!Number.isSafeInteger(settledAt) || settledAt < 0)
+      throw new TypeError("Invalid settlement time");
+    return this.#transaction(() => {
+      for (const turn of turns)
+        this.#db
+          .prepare(
+            `INSERT OR IGNORE INTO claude_withdrawn_turns(project,turn_id,kind,source_key,settled_at)
+             VALUES(?,?,?,?,?)`,
+          )
+          .run(
+            id(projectId),
+            id(turn.turnId),
+            turn.kind,
+            turn.sourceKey === null ? null : id(turn.sourceKey),
+            settledAt,
+          );
+    });
   }
   bindGroupTenant({ projectId, channelId, chatId, tenantKey, endpointIds }) {
     const scope = [id(projectId), id(channelId)];

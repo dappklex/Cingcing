@@ -264,8 +264,12 @@ async function open(t, { periodic } = {}) {
     await mkdtemp(join(tmpdir(), "claude-handover-window-")),
   );
   const modelAt = [];
-  const model = await localModel((body) => {
+  // A gated model keeps a turn in flight: the request arrived, no reply
+  // leaves until the test opens the gate.
+  let modelGate = null;
+  const model = await localModel(async (body) => {
     modelAt.push(Date.now());
+    if (modelGate) await modelGate.promise;
     const wire = JSON.stringify(body.messages);
     return {
       type: "text",
@@ -278,9 +282,11 @@ async function open(t, { periodic } = {}) {
     legacy = [],
     arrivals = [],
     plans = [],
-    sends = [];
+    sends = [],
+    diagnostics = [];
   let live = null,
     restGate = null,
+    restFailures = 0,
     modelClosed = false,
     // The delivery rows read synchronously when a callback settles (set once
     // the ledger's location is known).
@@ -357,6 +363,15 @@ async function open(t, { periodic } = {}) {
       client.im.message.create = async (request) => {
         const send = { at: Date.now(), request };
         sends.push(send);
+        // A failed send is a transport error after the request left: the
+        // route cannot know whether Feishu got it.
+        if (restFailures > 0) {
+          restFailures--;
+          send.failed = Date.now();
+          throw Object.assign(new Error("FEISHU_SEND_FAILED"), {
+            code: "TRANSPORT_ERROR",
+          });
+        }
         // A gated send keeps the route's operation in flight.
         if (restGate) await restGate.promise;
         send.done = Date.now();
@@ -365,6 +380,16 @@ async function open(t, { periodic } = {}) {
     },
   });
   t.after(closeModel);
+  // The handlers' own diagnostics (a withdrawal's settlement or refusal) are
+  // captured from the harness on; the original console.error returns with the
+  // test.
+  const originalError = console.error;
+  console.error = (...args) => {
+    diagnostics.push(args.map(String).join(" "));
+  };
+  t.after(() => {
+    console.error = originalError;
+  });
   // Every path here must settle its own rejections (a detached finally would
   // surface as an unhandled one); each test closes with none recorded.
   const unhandled = [];
@@ -505,6 +530,36 @@ async function open(t, { periodic } = {}) {
     openRest() {
       restGate?.resolve();
     },
+    // The next n transport sends fail after the request left.
+    failRest(n = 1) {
+      restFailures += n;
+    },
+    gateModel() {
+      modelGate = deferred();
+      return modelGate;
+    },
+    openModel() {
+      modelGate?.resolve();
+    },
+    // What a withdrawal settled as never answered, beside the turn's own
+    // status: the physical form of the snapshot's abandoned count.
+    settled: async () => {
+      const db = openLedger();
+      if (!db) return [];
+      try {
+        return db
+          .prepare(
+            `SELECT w.kind, w.source_key AS sourceKey, t.status AS turnStatus, t.uncertain_reason AS reason
+             FROM claude_withdrawn_turns w LEFT JOIN managed_turns t ON t.id=w.turn_id
+             ORDER BY w.settled_at, w.source_key`,
+          )
+          .all()
+          .map((r) => ({ ...r }));
+      } finally {
+        db.close();
+      }
+    },
+    diagnostics,
     release(gate) {
       Atomics.add(gate, 0, 1);
       Atomics.notify(gate, 0);
@@ -574,6 +629,9 @@ async function open(t, { periodic } = {}) {
       };
     },
     async close() {
+      // Also on a failure: a gated model must answer, or the route's drain —
+      // and with it the plugin's close — waits for the turn's own timeout.
+      modelGate?.resolve();
       await f.handle?.close();
       await closeModel();
     },
@@ -1419,6 +1477,207 @@ test(
     assert.equal(h.sends.length, 1);
     assert.equal(h.requests, requests);
     assert.deepEqual((await h.ledger()).launches, ["stopped"]);
+  },
+);
+
+// The withdrawal's own turn window. A withdrawal gives the binding's in-flight
+// turn a bound to finish on its own; past it, the session stops and the ledger
+// settles what the stop left, from its rows alone: a turn that never completed
+// is never answered (no reply exists to send), a reply whose delivery is
+// pending with no attempt provably never left, and a reply whose send began
+// and ended unknown is a refusal for the operator — never a settlement, never
+// a resend. A refusal changes neither the binding nor the record.
+const withdrawalDiagnostics = (h) => h.diagnostics.filter((d) => /Claude 私聊撤回/.test(d));
+
+test(
+  "W5, a turn in flight at the withdrawal that never completes on its own: the withdrawal gives it its bound, then stops its session and settles the turn as never answered — no reply is sent, the record is withdrawn, the settlement is in the ledger under its source with one diagnostic and the snapshot's abandoned count; the interrupted source stays a claim (its redelivery kept out, nothing resent), and the next source is ordinary",
+  { timeout: 240000, skip },
+  async (t) => {
+    const h = await open(t);
+    const s1 = source("om_w5x", "Remember WORD-w5x. Reply OK.", { createdAt: fresh() });
+    const s2 = source("om_w5y", "Remember WORD-w5y. Reply OK.", { createdAt: fresh() + 5000 });
+    const a = await h.activate({ p: [s1, s1, s2] });
+    t.after(async () => {
+      await a.plugin.close();
+      await h.close();
+    });
+    const decided = await a.decide();
+    assert.deepEqual(decided.routing, { status: "composed" });
+    h.gateModel();
+    h.release(a.p);
+    await eventually(() => h.requests === 1, "the gated model request", 120000);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(h.sends.length, 0);
+    const [x] = h.arrivals;
+    assert.deepEqual([x.messageId, x.held], ["om_w5x", false]);
+    assert.equal(x.settledAt, undefined);
+    // The withdrawal waits for the turn up to its bound, then stops it.
+    const startedAt = Date.now();
+    const withdrawing = a.withdraw();
+    assert.equal(a.runtime.claudeTargetHeld("p"), true);
+    const withdrawn = await withdrawing;
+    const elapsed = Date.now() - startedAt;
+    t.diagnostic("a withdrawal with an in-flight turn resolved in " + elapsed + " ms");
+    assert.ok(elapsed >= 29_000, "the turn got its bound: " + elapsed);
+    assert.ok(elapsed < 60_000, "bounded: " + elapsed);
+    assert.ok(withdrawn.withdrawnAt >= decided.decidedAt);
+    assert.equal((await h.persisted()).handovers[0].withdrawnAt, withdrawn.withdrawnAt);
+    await h.acked(a.p, 1);
+    // The turn never completed: no reply exists, none was sent, and the model
+    // saw the source once. Its stop is confirmed (the launch stopped, the
+    // writer released) and the settlement names its source.
+    assert.equal(h.requests, 1);
+    assert.equal(h.sends.length, 0);
+    const live = await h.ledger();
+    assert.deepEqual(live.claims.map((c) => c.messageId), ["om_w5x"]);
+    assert.deepEqual(live.turns.map((x) => x.status), ["uncertain"]);
+    assert.deepEqual(live.receipts, []);
+    assert.deepEqual(live.launches, ["stopped"]);
+    assert.deepEqual(await h.settled(), [
+      { kind: "interrupted", sourceKey: "om_w5x", turnStatus: "uncertain", reason: "physical_stop_unreconciled" },
+    ]);
+    const snapshot = await a.snapshot();
+    assert.deepEqual(snapshot.ownerPilotClaudeRouting, { projectId: "p", status: "composed", abandoned: 1 });
+    assert.equal(snapshot.ownerPilotClaudeHandover, undefined);
+    assert.equal(snapshot.ownerPilotStartAvailable, true);
+    assert.deepEqual(withdrawalDiagnostics(h), [
+      "[Cingcing] Claude 私聊撤回：项目 p 有 1 个轮次结清为未回答（已中断或未尝试发送），来源见账本 claude_withdrawn_turns；其余回复均已送达。",
+    ]);
+    // The interrupted source is never served again: its redelivery stays a
+    // claim the retired binding keeps out (ignored, never the ordinary path,
+    // never a new turn); the next source takes the ordinary path.
+    h.release(a.p);
+    await h.acked(a.p, 2);
+    h.release(a.p);
+    await h.acked(a.p, 3);
+    await eventually(() => h.applied.length === 1, "the next source on the ordinary path");
+    assert.deepEqual(
+      h.arrivals.map((x) => [x.messageId, x.status ?? x.error]).slice(1),
+      [["om_w5x", "ignored"], ["om_w5y", "received"]],
+    );
+    assert.equal(h.applied[0].terminal, "t");
+    assert.match(h.applied[0].text, /"text":"Remember WORD-w5y. Reply OK."/);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(h.requests, 1);
+    assert.equal(h.sends.length, 0);
+    assert.equal(withdrawalDiagnostics(h).length, 1);
+  },
+);
+
+test(
+  "W6, a turn in flight at the withdrawal that completes within the bound: the withdrawal waits for it, its reply is sent and receipted, the session stops, nothing is settled as never answered (no settlement row, no count, no diagnostic), and the record is withdrawn",
+  { timeout: 240000, skip },
+  async (t) => {
+    const h = await open(t);
+    const s1 = source("om_w6x", "Remember WORD-w6x. Reply OK.", { createdAt: fresh() });
+    const a = await h.activate({ p: [s1] });
+    t.after(async () => {
+      await a.plugin.close();
+      await h.close();
+    });
+    const decided = await a.decide();
+    assert.deepEqual(decided.routing, { status: "composed" });
+    h.gateModel();
+    h.release(a.p);
+    await eventually(() => h.requests === 1, "the gated model request", 120000);
+    const startedAt = Date.now();
+    const withdrawing = a.withdraw();
+    assert.equal(a.runtime.claudeTargetHeld("p"), true);
+    await new Promise((r) => setTimeout(r, 1000));
+    assert.equal(h.sends.length, 0);
+    assert.equal((await h.persisted()).handovers[0].withdrawnAt, undefined);
+    h.openModel();
+    const withdrawn = await withdrawing;
+    const elapsed = Date.now() - startedAt;
+    t.diagnostic("a withdrawal for a completing turn resolved in " + elapsed + " ms");
+    assert.ok(elapsed < 29_000, "the turn finished within its bound: " + elapsed);
+    assert.ok(withdrawn.withdrawnAt >= decided.decidedAt);
+    assert.equal((await h.persisted()).handovers[0].withdrawnAt, withdrawn.withdrawnAt);
+    await h.acked(a.p, 1);
+    await eventually(() => h.sends.length === 1, "the reply's send");
+    const live = await h.ledger();
+    assert.deepEqual(live.claims.map((c) => c.messageId), ["om_w6x"]);
+    assert.deepEqual(live.turns.map((x) => x.status), ["completed"]);
+    assert.deepEqual(live.receipts.map((r) => [r.state, r.externalId]), [["sent", "om_out1"]]);
+    assert.deepEqual(live.launches, ["stopped"]);
+    assert.deepEqual(await h.settled(), []);
+    assert.equal(h.requests, 1);
+    assert.equal(JSON.parse(h.sends[0].request.data.content).text, "stored WORD-w6x");
+    const snapshot = await a.snapshot();
+    assert.deepEqual(snapshot.ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
+    assert.equal(snapshot.ownerPilotClaudeHandover, undefined);
+    assert.equal(snapshot.ownerPilotStartAvailable, true);
+    assert.deepEqual(withdrawalDiagnostics(h), []);
+  },
+);
+
+test(
+  "W7, a reply whose transport send ended unknown before the withdrawal: the withdrawal refuses with claude_handover_send_unconfirmed before the record changes (the ledger cannot prove the reply unsent, and nothing is resent), the refusal is one diagnostic and the snapshot's unconfirmed count, the binding still serves the target's next source end to end, and a second withdrawal refuses the same way",
+  { timeout: 240000, skip },
+  async (t) => {
+    const h = await open(t);
+    const s1 = source("om_w7x", "Remember WORD-w7x. Reply OK.", { createdAt: fresh() });
+    const s2 = source("om_w7y", "Remember WORD-w7y. Reply OK.", { createdAt: fresh() + 5000 });
+    const a = await h.activate({ p: [s1, s2] });
+    t.after(async () => {
+      await a.plugin.close();
+      await h.close();
+    });
+    const decided = await a.decide();
+    assert.deepEqual(decided.routing, { status: "composed" });
+    h.failRest();
+    h.release(a.p);
+    await h.acked(a.p, 1);
+    await eventually(() => h.sends.length === 1 && h.sends[0].failed, "the failed send", 120000);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(h.requests, 1);
+    const failed = await h.ledger();
+    assert.deepEqual(failed.turns.map((x) => x.status), ["completed"]);
+    assert.deepEqual(failed.receipts.map((r) => [r.state, r.attemptId]), [
+      ["uncertain", h.sends[0].request.data.uuid],
+    ]);
+    // The withdrawal refuses: the reply's send began and ended unknown. The
+    // record, the route and the fence stay; nothing is resent.
+    await assert.rejects(a.withdraw(), { code: "claude_handover_send_unconfirmed", unknown: 1 });
+    assert.equal((await h.persisted()).handovers[0].withdrawnAt, undefined);
+    assert.equal(a.runtime.claudeTargetHeld("p"), false);
+    assert.equal(h.sends.length, 1);
+    assert.equal(h.requests, 1);
+    assert.deepEqual(withdrawalDiagnostics(h), [
+      "[Cingcing] Claude 私聊撤回被拒（claude_handover_send_unconfirmed）：项目 p 的路由与交接记录未变，被持有的私聊来源按原路径处理。",
+    ]);
+    const refused = await a.snapshot();
+    assert.deepEqual(refused.ownerPilotClaudeRouting, { projectId: "p", status: "composed", unconfirmed: 1 });
+    assert.equal(refused.ownerPilotClaudeHandover.projectId, "p");
+    assert.equal(refused.ownerPilotStartAvailable, false);
+    // The binding still serves the handover: the next source is a new turn of
+    // the same conversation, answered and sent.
+    h.release(a.p);
+    await h.acked(a.p, 2);
+    await eventually(() => h.sends.length === 2, "the next source's reply", 120000);
+    assert.deepEqual(
+      h.arrivals.map((x) => [x.messageId, x.status ?? x.error]).slice(1),
+      [["om_w7y", "received"]],
+    );
+    assert.equal(JSON.parse(h.sends[1].request.data.content).text, "stored WORD-w7y");
+    assert.equal(h.requests, 2);
+    const live = await h.ledger();
+    assert.deepEqual(live.claims.map((c) => c.messageId), ["om_w7x", "om_w7y"]);
+    assert.deepEqual(live.turns.map((x) => x.status), ["completed", "completed"]);
+    assert.deepEqual(live.receipts.map((r) => r.state), ["uncertain", "sent"]);
+    assert.deepEqual(await h.settled(), []);
+    // A second withdrawal stops the session the refused one left serving, and
+    // refuses the same way; the unknown reply stays so.
+    await assert.rejects(a.withdraw(), { code: "claude_handover_send_unconfirmed", unknown: 1 });
+    assert.equal((await h.persisted()).handovers[0].withdrawnAt, undefined);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(h.sends.length, 2);
+    assert.equal(h.requests, 2);
+    assert.deepEqual((await h.ledger()).launches, ["stopped", "stopped"]);
+    assert.equal(
+      withdrawalDiagnostics(h).filter((d) => /被拒（claude_handover_send_unconfirmed）/.test(d)).length,
+      2,
+    );
   },
 );
 
