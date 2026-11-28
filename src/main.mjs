@@ -911,14 +911,16 @@ async function composePlugin(host, options, atomic) {
         // Residual claims: sources claimed earlier stay denied to the ordinary
         // path after the selection lost a project or disappeared. A path Core
         // registered but does not let a reader trust (blocked, pending, or a
-        // file that is not the one Core fixed) is not opened at all: its claims
-        // deny nothing meanwhile — said once, with Core's own code.
+        // file that is not the one Core fixed) is not opened at all: the
+        // bindings Core's record names keep every private source of theirs
+        // off the ordinary path on the record alone — said once, with Core's
+        // own code; every other project serves as before.
         const claudeModule = new URL("./managed-claude-routing.mjs", import.meta.url);
         const claude = await import(claudeModule.href);
         claudeRouting = claude.openManagedClaudeClaims({ file: claudeLedger, core: store });
-        if (!claudeRouting)
+        if (claudeRouting?.trust.phase === "record-only")
           console.error(
-            `[Cingcing] Claude 私聊账本未被打开（${claude.claudeLedgerTrust(store.snapshot(), claudeLedger).code ?? "claude_handover_ledger_untrusted"}）：账本身份以 Core 记录为准，路径上的文件未被修改；旧 claim 暂无法拒绝普通路径，其他项目照常。`,
+            `[Cingcing] Claude 私聊账本未被打开（${claudeRouting.trust.code}）：账本身份以 Core 记录为准，路径上的文件未被修改；Core 记录点名的项目（${claudeRouting.projects().join(", ")}）的私聊暂不走普通路径，其他项目照常。`,
           );
       }
     } else if (atomic.managedClaudeRouting) {
@@ -955,13 +957,14 @@ async function composePlugin(host, options, atomic) {
     } else if (existsSync(claudeLedger)) {
       // Same ledger without a Claude proposal: residual claims only, under the
       // same trust decision (a registered path Core does not let a reader
-      // trust is not opened; said once, with Core's own code).
+      // trust is not opened; its record-named bindings keep their private
+      // sources off the ordinary path — said once, with Core's own code).
       const claudeModule = new URL("./managed-claude-routing.mjs", import.meta.url);
       const claude = await import(claudeModule.href);
       claudeRouting = claude.openManagedClaudeClaims({ file: claudeLedger, core: store });
-      if (!claudeRouting)
+      if (claudeRouting?.trust.phase === "record-only")
         console.error(
-          `[Cingcing] Claude 私聊账本未被打开（${claude.claudeLedgerTrust(store.snapshot(), claudeLedger).code ?? "claude_handover_ledger_untrusted"}）：账本身份以 Core 记录为准，路径上的文件未被修改；旧 claim 暂无法拒绝普通路径，其他项目照常。`,
+          `[Cingcing] Claude 私聊账本未被打开（${claudeRouting.trust.code}）：账本身份以 Core 记录为准，路径上的文件未被修改；Core 记录点名的项目（${claudeRouting.projects().join(", ")}）的私聊暂不走普通路径，其他项目照常。`,
         );
     }
     if (atomic) atomic.attachClaudeRouting(claudeRouting);

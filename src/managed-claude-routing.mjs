@@ -13,6 +13,7 @@ import {
 // The ledger identity's typed refusals and its trust reader, for the host
 // that isolates this route alone when it meets one.
 export { isClaudeLedgerRefusal, claudeLedgerTrust } from "./managed-claude-ledger.mjs";
+import { claudeLedgerHandoverProjects } from "./managed-claude-ledger-identity.mjs";
 import { createContextService } from "./context-service.mjs";
 import { isCanonicalFeishuInbound } from "./feishu-inbound.mjs";
 import { createManagedConversationExecutor } from "./managed-conversation-executor.mjs";
@@ -938,15 +939,19 @@ export async function startManagedClaudeRouting(options) {
 // without one: previously claimed sources stay denied to the ordinary path.
 // What it may trust comes from Core: the file Core fixed is read read-only
 // (no schema creation, no migration, not a byte written); a registered path
-// holding anything else leaves no reader at all — the fence stands on the
-// record alone. A site Core knows no ledger at reads as before.
+// holding anything else opens no reader — the claims it may hold cannot be
+// read, so they cannot be told apart from a source never claimed: the
+// bindings Core's record names keep every private source of theirs off the
+// ordinary path on the record alone (said once, with Core's code), and every
+// other project reads as before. A site Core knows no ledger at reads as
+// before.
 export function openManagedClaudeClaims({ file, core }) {
   if (typeof file !== "string" || !isAbsolute(file) || !existsSync(file))
     return null;
   const trust = core
     ? claudeLedgerTrust(core.snapshot(), file)
     : { phase: "unregistered", fileId: null, code: null };
-  if (trust.code) return null;
+  if (trust.code) return recordOnlyResidual(core, trust.code);
   const store = trust.fileId
     ? new ConversationStore(file, { claudeRouting: true, readOnly: true })
     : new ConversationStore(file, { claudeRouting: true });
@@ -1014,5 +1019,64 @@ export function openManagedClaudeClaims({ file, core }) {
     close() {
       store.close();
     },
+  });
+}
+
+// The residual of a registered path no reader may open (blocked, pending, or
+// not the file Core fixed): nothing is read, so nothing is known claim by
+// claim — and a source that may have been claimed is not let to the ordinary
+// path as if it never was. The bindings Core's record names (the handover
+// projects of its entries, and any project whose handover decision is in
+// effect) keep every private source of theirs off the ordinary path, on the
+// record alone; every other project reads as before. No receive: the gate
+// answers ignored, and nothing is claimed, replayed or fenced here. The
+// record's code is what the host says, once.
+function recordOnlyResidual(core, code) {
+  const named = (projectId) => {
+    if (!core) return false;
+    const state = core.snapshot();
+    return (
+      claudeLedgerHandoverProjects(state).includes(projectId) ||
+      Boolean(ownerPilotHandoverInEffect(state, projectId))
+    );
+  };
+  return Object.freeze({
+    trust: Object.freeze({ phase: "record-only", fileId: null, code }),
+    // Read on the record alone: nothing distinguishes a claimed source from
+    // one never claimed, so every private source of a named project is
+    // kept from the ordinary path.
+    claims(projectId, chatId, messageId) {
+      return named(projectId);
+    },
+    projects() {
+      return core ? claudeLedgerHandoverProjects(core.snapshot()) : [];
+    },
+    retained(projectId) {
+      return named(projectId);
+    },
+    // Nothing to assert a drain from, and nothing to settle: a withdrawal
+    // over this residual is refused on the record's code.
+    assertLedgerFile() {
+      throw claudeLedgerUntrusted({ phase: "record-only", code });
+    },
+    settle(projectId, { write = true } = {}) {
+      return {
+        settled: [],
+        refused: {
+          code: "claude_handover_ledger_untrusted",
+          unknown: 0,
+          unconfirmed: [],
+          unsettled: [],
+          ledger: code,
+        },
+      };
+    },
+    receive() {
+      return Promise.resolve({ status: "ignored" });
+    },
+    status() {
+      return { status: "record-only", code };
+    },
+    close() {},
   });
 }

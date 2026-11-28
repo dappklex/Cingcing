@@ -54,6 +54,22 @@ export const claudeLedgerFileId = (state) => state?.[claudeLedgerKey]?.fileId ??
 // The last observation of a blocked path, or null while nothing is blocked.
 export const claudeLedgerBlocked = (state) =>
   claudeLedgerPhase(state) === "blocked" ? state[claudeLedgerKey].history.at(-1) : null;
+// The handover projects Core's record names: every entry's handover (a
+// blocked observation, a fix) and the pending intent's. These are the
+// bindings the ledger at the path was ever composed for, by Core's own word —
+// what a reader that cannot open the path fences, and nothing else.
+export const claudeLedgerHandoverProjects = (state) => {
+  const record = state?.[claudeLedgerKey];
+  if (!record || claudeLedgerPhase(state) === "unregistered") return [];
+  const named = new Set(
+    (Array.isArray(record.history) ? record.history : [])
+      .map((entry) => entry?.handover)
+      .filter((v) => typeof v === "string" && v),
+  );
+  if (record.intent && typeof record.intent.handover === "string")
+    named.add(record.intent.handover);
+  return [...named];
+};
 
 function validateHistory(record) {
   if (!Array.isArray(record.history) || record.history.length > claudeLedgerHistoryCap)

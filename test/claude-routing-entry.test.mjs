@@ -992,11 +992,13 @@ const captureDiagnostics = (t) => {
 // holds another file — a byte-identical copy is another file too. The ordinary
 // entry (the selection gone, no decision in effect) opens nothing: the file
 // stays byte-for-byte as it was, no temporary ledger appears, and one
-// diagnostic names Core's own code. The copy's claims deny nothing meanwhile
-// (the same line says so): the old source takes the ordinary path. The other
-// project serves and Core keeps writing as before.
+// diagnostic names Core's own code and the project its record names. Nothing
+// is read, so nothing tells a source the route claimed from one it never saw:
+// the old source of the record-named project is kept off the ordinary path on
+// the record alone (ignored, no terminal input, no model request, nothing
+// replayed), while the other project serves and Core keeps writing as before.
 test(
-  "D1, a registered path holding a copy of the fixed ledger: the ordinary entry opens nothing — the file byte-for-byte as it was, no temporary ledger, one diagnostic naming Core's code — the copy's claims deny nothing (the old source takes the ordinary path), and the other project serves while Core keeps writing",
+  "D1, a registered path holding a copy of the fixed ledger: the ordinary entry opens nothing — the file byte-for-byte as it was, no temporary ledger, one diagnostic naming Core's code and the record-named project — the old source of that project never takes the ordinary path (ignored, nothing replayed), and the other project serves while Core keeps writing",
   { timeout: 180000, skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed" },
   async (t) => {
     const h = await harness(t, { file: true, handover: true });
@@ -1011,6 +1013,11 @@ test(
     assert.match(record.generation, /^[0-9a-f]{64}$/);
     assert.match(record.fileId, /^[0-9a-f]{64}$/);
     assert.equal(record.intent, undefined);
+    // The record names the project the ledger was fixed for.
+    assert.deepEqual(
+      record.history.map((entry) => entry.handover),
+      ["p"],
+    );
     const fixed = await h.fileShape();
     // The copy: the same bytes as another file.
     await rename(h.file, join(h.dir, "fixed.sqlite.kept"));
@@ -1028,21 +1035,29 @@ test(
     assert.deepEqual(
       lines.filter((line) => /^\[Cingcing\] Claude 私聊(路由未装配|账本未被打开)/.test(line)),
       [
-        "[Cingcing] Claude 私聊账本未被打开（claude_handover_ledger_replaced）：账本身份以 Core 记录为准，路径上的文件未被修改；旧 claim 暂无法拒绝普通路径，其他项目照常。",
+        "[Cingcing] Claude 私聊账本未被打开（claude_handover_ledger_replaced）：账本身份以 Core 记录为准，路径上的文件未被修改；Core 记录点名的项目（p）的私聊暂不走普通路径，其他项目照常。",
       ],
     );
-    // The copy's claims deny nothing: the old source is an ordinary source here.
+    // The old source (a redelivery under another event id, and a fresh one)
+    // of the record-named project: kept off the ordinary path — nothing is
+    // read that could tell it from a claimed source, so it is not served as
+    // if it never was. Ignored, no terminal input, no model request, no
+    // reply, and nothing written to the file.
     assert.equal(
       (await h.receive("om_d1", "Remember WORD-d1. Reply OK.", { createdAt: Date.now(), eventId: "evt_again" }))
         .status,
-      "received",
+      "ignored",
+    );
+    assert.equal(
+      (await h.receive("om_d3", "a fresh source of the same project", { createdAt: Date.now() })).status,
+      "ignored",
     );
     await new Promise((resolve) => setTimeout(resolve, 300));
-    assert.deepEqual(
-      h.privateInputs.map((i) => i.terminal),
-      ["dm-terminal"],
-    );
+    assert.deepEqual(h.privateInputs, []);
+    // Only the request of the first turn, before the replacement.
     assert.equal(h.model.requests.length, 1);
+    assert.equal(h.outbound.length, 1);
+    assert.deepEqual(await h.fileShape(), copy);
     // Another project serves, and Core keeps writing.
     await h.receive("om_d2", "other project under a replaced ledger", {
       app: "cli_other",
@@ -1052,7 +1067,7 @@ test(
     await new Promise((resolve) => setTimeout(resolve, 300));
     assert.deepEqual(
       h.privateInputs.map((i) => i.terminal),
-      ["dm-terminal", "other-terminal"],
+      ["other-terminal"],
     );
     await h.setProjectStatus("q", "paused");
     const state = JSON.parse(await readFile(join(h.dir, "state.json"), "utf8"));
@@ -1138,6 +1153,17 @@ test(
     assert.equal((await h.snapshot()).ownerPilotClaudeRouting, undefined);
     assert.deepEqual(await h.fileShape(), legacy);
     assert.deepEqual(await h.strangers(), []);
+    // The project the blocked record names: its private sources are kept off
+    // the ordinary path on the record alone (nothing is read of the file),
+    // and nothing is written to the file.
+    assert.equal(
+      (await h.receive("om_m5", "under a blocked path, ordinary entry", { createdAt: Date.now() })).status,
+      "ignored",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(h.privateInputs.length, 1);
+    assert.equal(h.model.requests.length, 1);
+    assert.deepEqual(await h.fileShape(), legacy);
     // The file moved away, the decision in effect again: blocked, and nothing
     // is created in its place.
     await h.close();
@@ -1162,7 +1188,7 @@ test(
       lines.filter((line) => /^\[Cingcing\] Claude 私聊(路由未装配|账本未被打开)/.test(line)),
       [
         "[Cingcing] Claude 私聊路由未装配（claude_handover_ledger_untrusted），仅隔离提案中归属可验证的项目 p；账本身份以 Core 记录为准，路径上的文件未被修改；其他项目不受影响。",
-        "[Cingcing] Claude 私聊账本未被打开（claude_handover_ledger_blocked）：账本身份以 Core 记录为准，路径上的文件未被修改；旧 claim 暂无法拒绝普通路径，其他项目照常。",
+        "[Cingcing] Claude 私聊账本未被打开（claude_handover_ledger_blocked）：账本身份以 Core 记录为准，路径上的文件未被修改；Core 记录点名的项目（p）的私聊暂不走普通路径，其他项目照常。",
         "[Cingcing] Claude 私聊路由未装配（claude_handover_ledger_blocked），仅隔离提案中归属可验证的项目 p；账本身份以 Core 记录为准，路径上的文件未被修改；其他项目不受影响。",
       ],
     );

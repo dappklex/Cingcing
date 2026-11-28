@@ -22,6 +22,7 @@ import { DatabaseSync } from "node:sqlite";
 import { Store } from "../src/core.mjs";
 import { ConversationStore } from "../src/conversation-store.mjs";
 import {
+  claudeLedgerHandoverProjects,
   claudeLedgerPhase,
   claudeLedgerTempName,
 } from "../src/managed-claude-ledger-identity.mjs";
@@ -363,8 +364,19 @@ test("a fixed identity: the original back in place composes; missing, a byte-ide
   assert.equal(await sha256(f.file), digest);
   assert.equal(mtime(f.file), mtimeBefore);
   assert.deepEqual(f.state(), record);
-  // No reader trusts it either.
-  assert.equal(openManagedClaudeClaims({ file: f.file, core: f.core }), null);
+  // No reader trusts it either: a residual on the record alone — nothing is
+  // read, the record-named project's sources stay off the ordinary path, and
+  // any other project is not its business.
+  const copyReader = openManagedClaudeClaims({ file: f.file, core: f.core });
+  assert.deepEqual(copyReader.trust, { phase: "record-only", fileId: null, code: "claude_handover_ledger_replaced" });
+  assert.deepEqual(copyReader.projects(), ["p"]);
+  assert.equal(copyReader.claims("p", "oc_dm", "om_any"), true);
+  assert.equal(copyReader.retained("p"), true);
+  assert.equal(copyReader.claims("q", "oc_q", "om_any"), false);
+  assert.equal(copyReader.retained("q"), false);
+  assert.equal(mtime(f.file), mtimeBefore);
+  assert.equal(await sha256(f.file), digest);
+  copyReader.close();
   assert.deepEqual(claudeLedgerTrust(f.core.snapshot(), f.file), { phase: "fixed", fileId: null, code: "claude_handover_ledger_replaced" });
   // The original back again: composes, to the same identity.
   await rm(f.file);
@@ -395,9 +407,14 @@ test("a file at the path Core never verified, under a handover: recorded as bloc
   assert.equal(await sha256(f.file), digest);
   assert.equal(mtime(f.file), mtimeBefore);
   assert.equal(tempsIn(f.dir).length, 0);
-  // The ordinary entry and readers isolate the path as well.
+  // The ordinary entry and readers isolate the path as well: no reader opens
+  // it, and the residual stands on the record alone (the handover it names).
   await assert.rejects(f.ensure(null), refusal("claude_handover_ledger_blocked"));
-  assert.equal(openManagedClaudeClaims({ file: f.file, core: f.core }), null);
+  const blockedReader = openManagedClaudeClaims({ file: f.file, core: f.core });
+  assert.deepEqual(blockedReader.trust, { phase: "record-only", fileId: null, code: "claude_handover_ledger_blocked" });
+  assert.equal(blockedReader.claims("p", "oc_dm", "om_any"), true);
+  assert.equal(blockedReader.claims("q", "oc_q", "om_any"), false);
+  assert.equal(mtime(f.file), mtimeBefore);
   assert.deepEqual(claudeLedgerTrust(f.core.snapshot(), f.file), { phase: "blocked", fileId: null, code: "claude_handover_ledger_blocked" });
   assert.deepEqual(f.state(), record);
 });
@@ -537,10 +554,16 @@ test("a residual reader trusts Core's fixed file alone, reads it read-only, and 
   assert.equal(await sha256(f.file), digest);
   assert.equal(mtime(f.file), mtimeBefore);
   assert.deepEqual(readdirSync(f.dir).filter((n) => n.startsWith("managed-claude.sqlite")), ["managed-claude.sqlite"]);
-  // After the file was swapped: no reader at all.
+  // After the file was swapped: no reader opens it; the residual stands on
+  // the record alone, for the project the record names.
   await rename(f.file, join(f.dir, "kept"));
   await cp(join(f.dir, "kept"), f.file);
-  assert.equal(openManagedClaudeClaims({ file: f.file, core: f.core }), null);
+  const swapped = openManagedClaudeClaims({ file: f.file, core: f.core });
+  assert.deepEqual(swapped.trust, { phase: "record-only", fileId: null, code: "claude_handover_ledger_replaced" });
+  assert.equal(swapped.claims("p", "dm:ou_owner", "om_none"), true);
+  assert.equal(swapped.claims("q", "dm:ou_owner", "om_none"), false);
+  // The copy is as it was made: not a byte of it changed by the reader.
+  assert.equal(await sha256(f.file), digest);
 });
 
 test("a Core transaction the shutdown fenced (no outcome) is no record: the procedure refuses instead of continuing without its record", async (t) => {
@@ -557,4 +580,33 @@ test("a Core transaction the shutdown fenced (no outcome) is no record: the proc
   );
   assert.equal(existsSync(f.file), false);
   assert.deepEqual(tempsIn(f.dir), []);
+});
+
+test("the handover projects Core's record names: none while unregistered, the observed handover once blocked, the intent's once begun, the fixed entry's once fixed — read from the record alone", async (t) => {
+  const f = await fixture(t);
+  assert.deepEqual(claudeLedgerHandoverProjects(f.core.snapshot()), []);
+  // Blocked: the observation names the handover it was made for.
+  await legacyLedger(f.file);
+  await assert.rejects(f.ensure("p"), refusal("claude_handover_ledger_untrusted"));
+  assert.deepEqual(claudeLedgerHandoverProjects(f.core.snapshot()), ["p"]);
+  // A second handover observing the very same file adds nothing: the trail
+  // records observations of the file, not per handover.
+  await assert.rejects(f.ensure("q"), refusal("claude_handover_ledger_blocked"));
+  assert.deepEqual(f.state().history.map((e) => e.handover), ["p"]);
+  assert.deepEqual(claudeLedgerHandoverProjects(f.core.snapshot()), ["p"]);
+  // Intent and fixed: the handover the intent was begun for.
+  const g = await fixture(t);
+  const halt = Object.assign(new Error("crash at intent"), { code: "CRASH" });
+  await assert.rejects(g.ensure("r", (step) => { if (step === "intent") throw halt; }), halt);
+  assert.equal(claudeLedgerPhase(g.core.snapshot()), "intent");
+  assert.deepEqual(claudeLedgerHandoverProjects(g.core.snapshot()), ["r"]);
+  const r = await g.restart();
+  await r.ensure("r");
+  assert.deepEqual(claudeLedgerHandoverProjects(r.core.snapshot()), ["r"]);
+  assert.deepEqual(r.state().history.map((e) => e.handover), ["r"]);
+  // A record that names nothing (no handover in any entry) names nothing.
+  const bare = { claudeLedger: { version: 1, history: [], generation: "a".repeat(64), fileId: "b".repeat(64) } };
+  assert.deepEqual(claudeLedgerHandoverProjects(bare), []);
+  assert.deepEqual(claudeLedgerHandoverProjects({}), []);
+  assert.deepEqual(claudeLedgerHandoverProjects(undefined), []);
 });

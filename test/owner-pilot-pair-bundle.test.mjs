@@ -237,10 +237,12 @@ test("the published candidate's trusted decision handler persists first and comp
       /else if \(anchorProject && ownerPilotHandoverInEffect\(store\.snapshot\(\), anchorProject\)\) \{\s*const claudeModule = new URL\("\.\/managed-claude-routing\.mjs", import\.meta\.url\);\s*const claude = await import\(claudeModule\.href\);\s*claudeRouting = suspendedClaudeRouting\(\s*\[anchorProject\],\s*"claude_handover_without_route",\s*claude,?\s*\);\s*claudeRoutingStatus = \{ status: "suspended", code: "claude_handover_without_route" \};/,
     );
     // The ordinary entry opens the path only as the module's reader trusts it,
-    // and says once, with Core's own code, when it opened nothing.
+    // and says once, with Core's own code and the projects its record names,
+    // when it opened nothing (their private sources then stay off the
+    // ordinary path on the record alone).
     assert.match(
       bundle.slice(ordinary, ordinary + 3500),
-      /else if \(existsSync\(claudeLedger\)\) \{\s*(?:\/\/[^\n]*\n\s*)*const claudeModule = new URL\("\.\/managed-claude-routing\.mjs", import\.meta\.url\);\s*const claude\d* = await import\(claudeModule\.href\);\s*claudeRouting = claude\d*\.openManagedClaudeClaims\(\{ file: claudeLedger, core: store \}\);\s*if \(!claudeRouting\)\s*console\.error\(\s*`\[Cingcing\] Claude [^`]*\$\{claude\d*\.claudeLedgerTrust\(store\.snapshot\(\), claudeLedger\)\.code \?\? "claude_handover_ledger_untrusted"\}[^`]*`,?\s*\);\s*\}/,
+      /else if \(existsSync\(claudeLedger\)\) \{\s*(?:\/\/[^\n]*\n\s*)*const claudeModule = new URL\("\.\/managed-claude-routing\.mjs", import\.meta\.url\);\s*const claude\d* = await import\(claudeModule\.href\);\s*claudeRouting = claude\d*\.openManagedClaudeClaims\(\{ file: claudeLedger, core: store \}\);\s*if \(claudeRouting\?\.trust\.phase === "record-only"\)\s*console\.error\(\s*`\[Cingcing\] Claude [^`]*\$\{claudeRouting\.trust\.code\}[^`]*\$\{claudeRouting\.projects\(\)\.join\(", "\)\}[^`]*`,?\s*\);\s*\}/,
     );
     // A ledger that cannot be opened or read never fails the route: the
     // residue is absent (logged) and the fence stands on the record — the
@@ -248,7 +250,7 @@ test("the published candidate's trusted decision handler persists first and comp
     // status, never fixed at composition.
     assert.match(bundle, /let residual = null;\s*if \(existsSync\(claudeLedger\)\)\s*try \{\s*residual = claude\.openManagedClaudeClaims\(\{ file: claudeLedger, core: store \}\);\s*\} catch \(error\d*\) \{\s*console\.error\([^;]*\);\s*\}\s*const occupied = \(projectId\) => \{/);
     // The fallback's residual entry: the same reader, the same diagnostic.
-    assert.match(bundle, /const claude\d* = await import\(claudeModule\.href\);\s*claudeRouting = claude\d*\.openManagedClaudeClaims\(\{ file: claudeLedger, core: store \}\);\s*if \(!claudeRouting\)\s*console\.error\(\s*`\[Cingcing\] Claude [^`]*\$\{claude\d*\.claudeLedgerTrust\(store\.snapshot\(\), claudeLedger\)\.code \?\? "claude_handover_ledger_untrusted"\}[^`]*`,?\s*\);\s*\}\s*if \(atomic\) atomic\.attachClaudeRouting\(claudeRouting\);/);
+    assert.match(bundle, /const claude\d* = await import\(claudeModule\.href\);\s*claudeRouting = claude\d*\.openManagedClaudeClaims\(\{ file: claudeLedger, core: store \}\);\s*if \(claudeRouting\?\.trust\.phase === "record-only"\)\s*console\.error\(\s*`\[Cingcing\] Claude [^`]*\$\{claudeRouting\.trust\.code\}[^`]*\$\{claudeRouting\.projects\(\)\.join\(", "\)\}[^`]*`,?\s*\);\s*\}\s*if \(atomic\) atomic\.attachClaudeRouting\(claudeRouting\);/);
     assert.match(bundle, /let retained\w* = false;\s*try \{\s*retained\w* = residual\?\.retained\(projectId\) === true;\s*\} catch \(error\d*\) \{\s*console\.error\([^;]*\);\s*\}\s*return retained\w* \|\| Boolean\(ownerPilotHandoverInEffect\(store\.snapshot\(\), projectId\)\);/);
     assert.match(bundle, /return listed\.has\(projectId\) \? \{ status: "suspended", code, fenced: occupied\(projectId\) \} : \{ status: "unavailable" \};/);
     // The suspension fences the anchor's own private chat alone where the
