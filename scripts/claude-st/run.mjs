@@ -726,10 +726,19 @@ async function main() {
       lockLeft: existsSync(join(site.stateDir, "worker.lock")),
     };
   };
-  await scenario("gate: a live profile waits for credentials (no live gateway reachable)", () =>
+  await scenario("gate: a live profile outside the reviewed gateway and model is invalid_options", () =>
     gate(
       "live-profile",
       selectionFor(profileFor(claude, undefined, { mode: "live" })),
+      { code: "invalid_options" },
+    ),
+  );
+  await scenario("gate: a live profile for the reviewed gateway still waits for credentials at this entry", () =>
+    gate(
+      "live-reviewed",
+      selectionFor(
+        profileFor(claude, "https://open.bigmodel.cn/api/anthropic", { mode: "live", model: "glm-5.4" }),
+      ),
       { code: "waiting_credentials" },
     ),
   );

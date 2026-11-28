@@ -29,6 +29,10 @@ node scripts/claude-st/run.mjs --evidence FILE        # 证据副本（默认 <s
 （基线 `4886ef0`，15/15 场景通过，退出码 0，`node scripts/claude-st/run.mjs --evidence <file>` 的原样输出；
 复跑命令 `node scripts/claude-st/run.mjs --evidence /tmp/claude-st-evidence/st-run.json`）。
 
+已归档的 Tier B 证据：`docs/validation/claude-2.1.81/st-tier-b-0c215df.json`（基线 `0c215df`，16/16 场景通过，
+退出码 0；新增第 4 项 gate：live profile 指向经审阅网关与模型时，当前 fixture 入口仍 `waiting_credentials`，
+激活被拒且不留下子进程）。两次 ST 都只用回环模型夹具与 Feishu 替身，未发出任何真实模型请求。
+
 ## 站点与隔离
 
 每次运行建立一个临时站点 `<TMPDIR>/cingcing-claude-st-XXXX/`：
@@ -43,15 +47,15 @@ node scripts/claude-st/run.mjs --evidence FILE        # 证据副本（默认 <s
   `activatePlugin` 走 `src/main.mjs:688` 的 `readClaudeRoutingSelection(directory)` 组合路由。
 - 工作进程环境仅 `PATH`（站点 bin + 系统目录）、`HOME`、`TMPDIR`、`LANG`、`ORCA_USER_DATA_PATH` 与
   `CINGCING_ST_*`；无任何生产凭证。CLI 子进程由产品自身以临时 HOME/`CLAUDE_CONFIG_DIR` 拉起
-  （`src/claude-managed.mjs:114–166`），密钥固定为 `local-fixture-only`。
+  （`src/claude-managed.mjs:177–216`），fixture 密钥固定为 `local-fixture-only`，不读取任何凭证。
 - 回环模型：`scripts/claude-validation/model.mjs`，`http://127.0.0.1:<port>`；记录每个请求的字节数与
   最后一条用户文本（证据 `model.*`）。`WORD-hold*` 请求会被挂起直到监督器放行，用于中断/崩溃演练。
 
-## 场景（Tier A，本地隔离，全部已通过）
+## 场景（Tier A + Tier B，本地隔离，全部已通过）
 
 | 场景 | 证明的事实 |
 |---|---|
-| gate ×3 | 正常入口的三项拒绝：live profile → `waiting_credentials`（`src/managed-provider-config.mjs:147`）；fixture + 非回环端点 → `invalid_options`；绑定 owner 与项目不符 → “binding does not match”。拒绝的激活不留下子进程。 |
+| gate ×4 | 正常入口的四项拒绝：live profile 未指向经审阅网关/模型 → `invalid_options`；live profile 指向经审阅网关 + `glm-5.4` 但当前入口硬编码 fixture → `waiting_credentials`；fixture + 非回环端点 → `invalid_options`；绑定 owner 与项目不符 → “binding does not match”。拒绝的激活不留下子进程。 |
 | activation | 打包入口组合路由：账本 `managed-claude.sqlite` 打开、项目 active、选择文件 0600。 |
 | two turns | **同一 Claude 会话两条消息、两份独立回复**：`["stored WORD-st1","recalled WORD-st1"]` 两条出站、恰好 2 次模型请求、第 2 次请求只带新问题、1 个 owned session（`claude` / `claude-2.1.81-stream-json-v1` / `private`）、turn `completed` seq 1,2、回执 `sent` 且 id 有序、1 个 launch active、恰好 1 个 CLI 子进程且父进程就是 worker。 |
 | duplicate | 重投递的来源只被认领一次，不再回答（账本/出站/模型均不变）。 |
@@ -98,22 +102,35 @@ node scripts/claude-st/run.mjs --evidence FILE        # 证据副本（默认 <s
 Claude Code 会话两条新消息各得一份独立回复；认领、去重、发送不确定性、CLI 断连、优雅重启、硬崩溃的
 持久化决定；对生产零影响。
 
-**不证明**（需 Tier B）：真实 Feishu 应用/私聊收发；在线 GLM-5.4 网关（当前入口只能到回环夹具）；真实
+**不证明**（需 Tier B）：真实 Feishu 应用/私聊收发；在线 GLM-5.4 网关（ST 只配置回环夹具；live 通路的
+离线单测与版本探测见 `docs/validation/claude-2.1.81/README.md`）；真实
 Orca 宿主（`secrets.get`、panels/commands/events、原生终端传输在 ST 中为替身）；`orca plugin install`
 之后的实际加载。
 
 ## Tier B 前置（协调者事项，ST 不自行创建任何应用/项目）
 
-**1. 入口改动（live GLM-5.4 不可达，三处，均在 src/，ST 不改）**
+**1. 入口改动（live GLM-5.4 不可达，均在 src/，ST 不改）**
 
-- `src/managed-claude-routing.mjs:230–235`：`createManagedProviderConfig({ mode: "fixture", ... })` 硬编码，
-  且 `startManagedClaudeRouting` 的允许键里没有凭证来源；live profile 只会 `waiting_credentials`
-  （`src/managed-provider-config.mjs:102–108,147`）。
-- `src/claude-managed.mjs:36`：端点正则仅 `^http://127\.0\.0\.1:\d+$`，`:77–91` 否则 `invalid_options`。
-- `src/claude-managed.mjs:157–158`：`ANTHROPIC_BASE_URL: endpoint`、`ANTHROPIC_API_KEY: "local-fixture-only"`；
-  需要一条从隔离 profile 的 secrets 到子进程环境的凭证通路（不得复用生产凭证）。
+已完成（可拣选，独立提交，均已含离线单测；详见 `docs/validation/claude-2.1.81/README.md` 的 Tier B 节）：
 
-ST 的 gate 场景已把这三条固化为可复跑拒绝证据；入口改动落地后，`--package` 指向新包即可回归。
+- `ab2f627`：`src/claude-managed.mjs` —— 端点按确切 URL 限定为回环夹具或经审阅网关
+  `https://open.bigmodel.cn/api/anthropic`（变体、userinfo、query、fragment 一律拒绝）；live 端点必须
+  同时给出经审阅模型 `glm-5.4` 与项目绑定凭证 `{ projectId, profileId, get }`；`get(ref)` 只在
+  `--version` 构建探测之后、建立临时 HOME/子进程之前调用一次，取不到 → `waiting_credentials`；
+  凭证只注入 Claude 子进程的 `ANTHROPIC_AUTH_TOKEN`，回执只含 `credentialRef`（`claude:<projectId>:<profileId>`）。
+- `0c215df`：`src/managed-provider-config.mjs` —— live Claude profile 按确切网关 URL + 经审阅模型登记，
+  仅在 live 服务模式下 `resolve()` 出 `auth: "credential"` 的配置（不含凭证值）；fixture Claude profile
+  仍只限回环夹具与 fixture 服务模式。
+
+仍待原实现者完成（路由 / 执行器 / main 调用点，ST 不改）：
+
+- `src/managed-claude-routing.mjs:219–227` 允许键增加 `"credentials"`；`:230–235` 服务模式随 profile
+  （`profile.mode === "live" && profile.provider === "claude"` → `"live"`，否则 `"fixture"`）；
+  `:258–264` providerFactory 对 live Claude profile 传入 `credential: { projectId: binding.projectId, profileId: profile.id, get: (key) => credentials.get(key) }`。
+- `src/managed-conversation-executor.mjs:604–608`：放行 `config.provider === "claude" && config.mode === "live" && config.auth === "credential"`。
+- `src/main.mjs:693–697` / `:709–713`：把 `credentials: { get: (key) => secrets.get(key) }` 传给路由。
+
+ST 的 gate 场景已把当前拒绝固化为可复跑证据；入口改动落地后，`--package` 指向新包即可回归。
 
 **2. 唯一最小外部前置：专用 Feishu 测试应用 + 私聊**
 
