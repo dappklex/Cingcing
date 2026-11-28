@@ -253,6 +253,39 @@ test("the published candidate's trusted decision handler persists first and comp
       bundle.slice(ordinary, ordinary + 2500),
       /else if \(anchorProject && ownerPilotHandoverInEffect\(store\.snapshot\(\), anchorProject\)\) \{\s*const claudeModule = new URL\("\.\/managed-claude-routing\.mjs", import\.meta\.url\);\s*const claude = await import\(claudeModule\.href\);\s*claudeRouting = suspendedClaudeRouting\(\s*\[anchorProject\],\s*"claude_handover_without_route",\s*claude,?\s*\);\s*claudeRoutingStatus = \{ status: "suspended", code: "claude_handover_without_route" \};/,
     );
+    // This round's fix, in the same ordinary chain: a selection that composed
+    // other routes without the anchor a handover still holds (the fallback's
+    // filtered selection) keeps the record's fence beside them, and a refused
+    // composition names the anchor with the projects it verified — the anchor
+    // never falls to the ordinary path for either reason.
+    assert.match(
+      bundle,
+      /if \(anchorProject && ownerPilotHandoverInEffect\(store\.snapshot\(\), anchorProject\) && !selection\.projects\.some\(\s*\(entry\) => entry\?\.projectId === anchorProject\s*\)\)\s*claudeRouting = fenceAnchorBeside\(\s*claudeRouting,\s*claude,\s*anchorProject\s*\);/,
+    );
+    assert.match(
+      bundle,
+      /if \(anchorProject && ownerPilotHandoverInEffect\(store\.snapshot\(\), anchorProject\) && !named\.has\(anchorProject\)\)\s*named\.add\(anchorProject\);/,
+    );
+    assert.match(
+      bundle,
+      /const fenceAnchorBeside = \(composed, claude, anchorProject\) => \{\s*const fence = suspendedClaudeRouting\(\s*\[anchorProject\],\s*"claude_handover_without_route",\s*claude\s*\);/,
+    );
+    // The wrapper asks the durable facts whenever asked: the composed route's
+    // own ledger keeps every old claim denied, the record alone fences the
+    // anchor chat (released at once when it ends — never suspended for good),
+    // and the composed routes' withdrawal still takes their residual.
+    assert.match(
+      bundle,
+      /const recordHolds = \(\) => Boolean\(ownerPilotHandoverInEffect\(store\.snapshot\(\), anchorProject\)\);/,
+    );
+    assert.match(
+      bundle,
+      /claims\(projectId, chatId, messageId\d*, text\d*\) \{\s*return composed\.claims\(projectId, chatId, messageId\d*, text\d*\) \|\| projectId === anchorProject && recordHolds\(\) && chatId === anchorChat\(\) && !ownerPilotCommand\(text\d*\);\s*\},/,
+    );
+    assert.match(
+      bundle,
+      /takeResidual\(\) \{\s*return composed\.takeResidual\?\.\(\) \?\? null;\s*\},/,
+    );
     // The ordinary entry opens the path only as the module's reader trusts it,
     // and says once, with Core's own code and the projects its record names,
     // when it opened nothing (their private sources then stay off the

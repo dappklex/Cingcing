@@ -811,6 +811,208 @@ test(
   },
 );
 
+// E3c (this round's defect): the rollback entry's filtered selection — the
+// independent selection a fallback composes — returns other authorized routes
+// without the target while its handover stays in effect. Composing them must
+// not release the target's anchor chat to the ordinary path beside them: the
+// record keeps its fence there (one owner notice, no model turn), the selected
+// route serves, another chat of the target and the ordinary path stay
+// writable, the old claim stays denied, pilot commands stay refused — and
+// once the record is withdrawn the anchor chat is ordinary again while the
+// old claim stays denied: never re-run, never suspended for good. (Before
+// the fix the absent anchor composed nothing for itself: its chat fell to
+// the ordinary path silently, model and all.)
+test(
+  "E3c, an independent selection composing another project's route without the anchor while its handover stays in effect: the anchor chat stays fenced beside the composed route — one owner notice, no model turn for it — the selected route serves, another chat and the record-withdrawn anchor return to the ordinary path, and the old claim stays denied throughout",
+  { timeout: 180000, skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed" },
+  async (t) => {
+    const h = await harness(t, { handover: true });
+    // Before the filtered selection: the route serves the anchor's own chat.
+    assert.equal(
+      (await h.receive("om_fs1", "Remember WORD-beside. Reply OK.", { createdAt: Date.now() })).status,
+      "received",
+    );
+    assert.deepEqual(h.outboundText(), ["stored WORD-beside"]);
+    // The rollback's shape: the selection keeps the other authorized route
+    // and drops the target — exactly what the fallback's filtered selection
+    // hands the entry.
+    const independent = () => ({
+      projects: [{ projectId: "q", ownerId: "ou_other", appId: "cli_other" }],
+      profile: profile(claudeExecutable, h.model.endpoint),
+      observe: (record) => h.events.push(record),
+    });
+    await h.reopen({ claudeRouting: independent() });
+    // The old claim stays denied; never a turn, never the ordinary path, and
+    // this instance's first fenced source carries the owner's one notice.
+    assert.equal(
+      (await h.receive("om_fs1", "Remember WORD-beside. Reply OK.", { createdAt: Date.now(), eventId: "evt_again" })).status,
+      "ignored",
+    );
+    assert.deepEqual(
+      [h.outbound.length, h.privateInputs.length, h.model.requests.length],
+      [2, 0, 1],
+    );
+    // A new anchor-chat source: fenced by the record, never the ordinary
+    // path, no second notice — the notice is the owner's alone, to the
+    // anchor chat alone.
+    assert.equal((await h.receive("om_fs2", "ordinary beside the fence", { createdAt: Date.now() })).status, "ignored");
+    assert.equal(h.privateInputs.length, 0);
+    assert.equal(JSON.parse(h.outbound[1].data.content).text, "Claude 私聊路由已暂停（claude_handover_without_route）：本项目的私聊消息暂不处理，已交接的旧来源与试运行指令不受影响。");
+    assert.equal(h.outbound[1].appId, "cli_fixture");
+    assert.equal(h.outbound[1].data.receive_id, "oc_dm");
+    assert.equal(h.outbound[1].params.receive_id_type, "chat_id");
+    // The selected project's route serves beside the fence.
+    assert.equal(
+      (await h.receive("om_fs3", "Remember WORD-served. Reply OK.", { app: "cli_other", actor: "ou_other", chat: "oc_q", createdAt: Date.now() })).status,
+      "received",
+    );
+    assert.equal(h.settled("om_fs3").delivery, "sent");
+    assert.equal(h.model.requests.length, 2);
+    assert.equal(h.outbound.length, 3);
+    assert.deepEqual(
+      [h.outbound[2].appId, h.outbound[2].data.receive_id, h.outbound[2].params.receive_id_type],
+      ["cli_other", "oc_q", "chat_id"],
+    );
+    assert.equal(JSON.parse(h.outbound[2].data.content).text, "stored WORD-served");
+    assert.equal(h.privateInputs.length, 0);
+    // Another private chat of the target keeps the ordinary path: the fence
+    // narrows to the anchor chat alone, never the whole project.
+    assert.equal(
+      (await h.receive("om_fs4", "other chat beside the fence", { chat: "oc_other", createdAt: Date.now() })).status,
+      "received",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.deepEqual(
+      h.privateInputs.map((i) => i.terminal),
+      ["dm-terminal"],
+    );
+    assert.match(h.privateInputs[0].text, /"text":"other chat beside the fence"/);
+    // Pilot commands stay refused on the anchor chat.
+    assert.equal((await h.receive("om_fs5", "/cingcing-pilot 恢复这次零提交试验", { createdAt: Date.now() })).status, "ignored");
+    assert.equal(h.privateInputs.length, 1);
+    assert.equal(h.outbound.length, 3);
+    assert.equal(h.model.requests.length, 2);
+    // A composed ordinary route has no panel key of its own (unchanged); the
+    // fence's visibility is the owner's notice.
+    assert.equal((await h.snapshot()).ownerPilotClaudeRouting, undefined);
+    // The record is untouched: one handover, in effect. The ledger keeps
+    // exactly the claims the served turns made — fenced sources add none.
+    const held = await h.pilotState();
+    assert.equal(held.handover.handovers.length, 1);
+    assert.equal(held.handover.handovers[0].withdrawnAt, undefined);
+    const fenced = await h.ledger();
+    assert.deepEqual(fenced.claims, [
+      { project: "p", messageId: "om_fs1" },
+      { project: "q", messageId: "om_fs3" },
+    ]);
+    // The record withdrawn (the trusted path's effect on Core's file): the
+    // same independent selection recomposes, and the anchor chat is ordinary
+    // again — the target is not suspended for good — while the old claim
+    // stays denied: never re-run, no notice for it.
+    // Close first: a live instance's closing flush would otherwise write its
+    // own in-memory record back over the withdrawal (the trusted path ends
+    // the record on a closed site).
+    await h.close();
+    await h.dropHandoverRecord();
+    await h.reopen({ claudeRouting: independent() });
+    const released = await h.receive("om_fs6", "a new source after the withdrawal");
+    assert.equal(released.status, "received");
+    assert.equal(h.privateInputs.length, 2);
+    assert.equal(h.privateInputs[1].terminal, "dm-terminal");
+    assert.match(h.privateInputs[1].text, /"text":"a new source after the withdrawal"/);
+    assert.equal(
+      (await h.receive("om_fs1", "Remember WORD-beside. Reply OK.", { createdAt: Date.now(), eventId: "evt_third" })).status,
+      "ignored",
+    );
+    assert.equal(h.privateInputs.length, 2);
+    assert.equal(h.outbound.length, 3);
+    assert.equal(h.model.requests.length, 2);
+    const settled = await h.ledger();
+    assert.deepEqual(settled.claims, [
+      { project: "p", messageId: "om_fs1" },
+      { project: "q", messageId: "om_fs3" },
+    ]);
+    assert.equal((await h.pilotState()).handover, undefined);
+  },
+);
+
+// E3d (the refusal side of the same defect): the independent selection
+// without the anchor meets a ledger the record refuses — the path holds
+// another file — so the composition itself is refused. The anchor a handover
+// still holds is fenced with the projects the refusal names, under the
+// refusal's own code: it must not be released to the ordinary path by the
+// refusal either. The other project keeps the ordinary path, the file is
+// untouched, and the panel carries the refusal's code for the target.
+test(
+  "E3d, an independent selection without the anchor refused by a replaced ledger: the anchor joins the refusal's named projects under the refusal's code — its chat fenced with one owner notice, no model, the file untouched — while the other project serves the ordinary path and the panel shows the refusal",
+  { timeout: 180000, skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed" },
+  async (t) => {
+    const h = await harness(t, { handover: true });
+    assert.equal(
+      (await h.receive("om_fr1", "Remember WORD-refused. Reply OK.", { createdAt: Date.now() })).status,
+      "received",
+    );
+    await h.close();
+    // The path now holds another file: a byte-identical copy is another file.
+    await rename(h.file, join(h.dir, "fixed.sqlite.kept"));
+    await copyFile(join(h.dir, "fixed.sqlite.kept"), h.file);
+    const replaced = await h.fileShape();
+    const lines = captureDiagnostics(t);
+    await h.reopen({
+      claudeRouting: {
+        projects: [{ projectId: "q", ownerId: "ou_other", appId: "cli_other" }],
+        profile: profile(claudeExecutable, h.model.endpoint),
+        observe: (record) => h.events.push(record),
+      },
+    });
+    // The refusal names the verifiable target of the proposal and — this
+    // round's fix — the anchor the handover still holds.
+    assert.deepEqual(
+      lines.filter((line) => line.startsWith("[Cingcing] Claude 私聊路由未装配")),
+      [
+        `[Cingcing] Claude 私聊路由未装配（claude_handover_ledger_replaced），仅隔离提案中归属可验证的项目 q, p；账本身份以 Core 记录为准，路径上的文件未被修改；其他项目不受影响。`,
+      ],
+    );
+    // The anchor chat: fenced with the refusal's own code, the owner's one
+    // notice, never the ordinary path and no model beyond the served turn.
+    assert.equal((await h.receive("om_fr2", "under a refused independent selection", { createdAt: Date.now() })).status, "ignored");
+    assert.equal(h.privateInputs.length, 0);
+    assert.equal(h.model.requests.length, 1);
+    assert.equal(h.outbound.length, 2);
+    assert.equal(JSON.parse(h.outbound[1].data.content).text, "Claude 私聊路由已暂停（claude_handover_ledger_replaced）：本项目的私聊消息暂不处理，已交接的旧来源与试运行指令不受影响。");
+    assert.equal(h.outbound[1].appId, "cli_fixture");
+    assert.equal(h.outbound[1].data.receive_id, "oc_dm");
+    // The old claim stays denied: a redelivery and a fresh source alike.
+    assert.equal(
+      (await h.receive("om_fr1", "Remember WORD-refused. Reply OK.", { createdAt: Date.now(), eventId: "evt_again" })).status,
+      "ignored",
+    );
+    assert.equal((await h.receive("om_fr3", "a fresh source under the refusal", { createdAt: Date.now() })).status, "ignored");
+    assert.equal(h.outbound.length, 2);
+    // The other project serves the ordinary path (the refusal composed
+    // nothing for it either), and the file is untouched throughout.
+    await h.receive("om_fr4", "other project under the refusal", {
+      app: "cli_other",
+      actor: "ou_other",
+      chat: "oc_q",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.deepEqual(
+      h.privateInputs.map((i) => i.terminal),
+      ["other-terminal"],
+    );
+    assert.deepEqual(await h.fileShape(), replaced);
+    // The record is untouched and the panel carries the refusal for the
+    // target.
+    const held = await h.pilotState();
+    assert.equal(held.handover.handovers.length, 1);
+    assert.equal(held.handover.handovers[0].withdrawnAt, undefined);
+    assert.deepEqual((await h.snapshot()).ownerPilotClaudeRouting, {
+      projectId: "p", status: "suspended", code: "claude_handover_ledger_replaced", fenced: true,
+    });
+  },
+);
+
 test(
   "a second source is dispatched only after the first turn's terminal state and send receipt",
   { timeout: 180000, skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed" },

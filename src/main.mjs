@@ -663,6 +663,75 @@ async function composePlugin(host, options, atomic) {
           : "")
       );
     };
+    // Beside the routes a selection composed, the anchor a handover still
+    // holds keeps the record's own fence. A selection that returns other
+    // authorized routes without the target (this round's rollback) must not
+    // leave the target's anchor chat to the ordinary path while they serve.
+    // The fence is asked of the durable facts whenever asked — the record
+    // decides occupation, the composed route's own ledger keeps old claimed
+    // sources denied — so a target whose handover ended (a normal withdrawal)
+    // is released at once, never suspended for good. The anchor's notice and
+    // withdrawal are the suspended route's own.
+    const fenceAnchorBeside = (composed, claude, anchorProject) => {
+      const fence = suspendedClaudeRouting(
+        [anchorProject],
+        "claude_handover_without_route",
+        claude,
+      );
+      const recordHolds = () =>
+        Boolean(ownerPilotHandoverInEffect(store.snapshot(), anchorProject));
+      const anchorChat = () => store.snapshot().ownerPilotLedger?.chatId;
+      return Object.freeze({
+        claims(projectId, chatId, messageId, text) {
+          return (
+            composed.claims(projectId, chatId, messageId, text) ||
+            (projectId === anchorProject &&
+              recordHolds() &&
+              chatId === anchorChat() &&
+              !ownerPilotCommand(text))
+          );
+        },
+        // The fence records nothing: a fenced source that waited on a dead
+        // transport keeps its receipt unconfirmed, exactly as the selection-
+        // less fence does.
+        unserved(projectId, event, reason) {
+          return projectId === anchorProject
+            ? null
+            : composed.unserved(projectId, event, reason);
+        },
+        receive(projectId, event, transport) {
+          return projectId === anchorProject
+            ? fence.receive(projectId, event, transport)
+            : composed.receive(projectId, event, transport);
+        },
+        status(projectId) {
+          return projectId === anchorProject && recordHolds()
+            ? { status: "suspended", code: "claude_handover_without_route", fenced: true }
+            : composed.status(projectId);
+        },
+        withdraw(projectId) {
+          return projectId === anchorProject
+            ? fence.withdraw(projectId)
+            : composed.withdraw(projectId);
+        },
+        // A withdrawal of the composed routes takes their residual, as
+        // before; the anchor's own withdrawal released its fence with the
+        // record, and its old claims stay denied by the composed route's
+        // ledger.
+        takeResidual() {
+          return composed.takeResidual?.() ?? null;
+        },
+        assertLedger() {
+          composed.assertLedger?.();
+          fence.assertLedger();
+        },
+        close() {
+          const closing = composed.close();
+          fence.close();
+          return closing;
+        },
+      });
+    };
     // `claude` is the route module: its residual reader and its ledger-trust
     // reader. The residual is what Core lets a reader trust — the file Core
     // fixed, read-only — so a registered path holding anything else, or
@@ -892,6 +961,22 @@ async function composePlugin(host, options, atomic) {
             core: store,
             credentials: claudeCredentials,
           });
+          // A selection that composed other routes without the anchor a
+          // handover still holds keeps the record's fence for it beside
+          // them: its anchor chat never falls to the ordinary path while
+          // they serve.
+          if (
+            anchorProject &&
+            ownerPilotHandoverInEffect(store.snapshot(), anchorProject) &&
+            !selection.projects.some(
+              (entry) => entry?.projectId === anchorProject,
+            )
+          )
+            claudeRouting = fenceAnchorBeside(
+              claudeRouting,
+              claude,
+              anchorProject,
+            );
         } catch (error) {
           // The ledger's identity refused this composition (Core holds a
           // ledger identity, a creation intent or a block at the path, and the
@@ -901,6 +986,14 @@ async function composePlugin(host, options, atomic) {
           // composition failure is the worker's, as before.
           if (!claude.isClaudeLedgerRefusal(error)) throw error;
           const named = claudeNamedProjects(claude.isClaudeIdentity, selection.projects);
+          // The anchor a handover still holds is fenced with them: a refused
+          // selection must not release it to the ordinary path either.
+          if (
+            anchorProject &&
+            ownerPilotHandoverInEffect(store.snapshot(), anchorProject) &&
+            !named.has(anchorProject)
+          )
+            named.add(anchorProject);
           claudeRouting = suspendedClaudeRouting(named, error.code, claude);
           claudeRoutingStatus = { status: "suspended", code: error.code };
           console.error(
