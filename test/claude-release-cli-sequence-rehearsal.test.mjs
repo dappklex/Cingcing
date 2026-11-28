@@ -16,8 +16,9 @@
 //   zero-write. The same driver, the same synthetic site, the same sequence —
 //   only the tree differs.
 //
-// Every refusal probe (structural r13 pin, post-archive r13, P2 pin
-// derivation) is asserted zero-write. Synthetic site only: production is
+// Every refusal probe (structural r13 pin, post-archive r13,
+// p2-prepare-flag-refusal: the settlement flag refused before any read or
+// stage mkdir) is asserted zero-write. Synthetic site only: production is
 // never touched; the three hash-pinned r13 archive files are copied read-only
 // into the clone, which the stage tool's own pins demand.
 import assert from "node:assert/strict";
