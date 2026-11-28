@@ -773,13 +773,13 @@ export class Runtime {
       s.projects.find((p) => p.id === id)?.status === "active" &&
       s.projects.find((p) => p.id === id)?.componentHealth?.transport
         ?.generation === generation;
-    // The periodic check's own predicate for a transport that will never carry
-    // another frame (the SDK's reconnect exhaustion); such a connection stays
-    // current until that check replaces it.
-    const terminated = () => {
-      const health = connection?.getHealthSnapshot?.();
-      return health?.state === "blocked" && health.faultCode === "sdk_failed";
-    };
+    // A transport that will carry no frame anymore: the SDK's reconnect
+    // exhaustion, which the periodic check replaces, or a host that fenced
+    // itself (its callback deadline, a failed callback) and disposed its
+    // worker — nothing acknowledges such a callback and no reply leaves
+    // through it. Either connection stays current until something replaces
+    // it; a held copy must never resume onto it.
+    const terminated = () => connection?.getHealthSnapshot?.()?.state === "blocked";
     try {
       try {
         await change((s) => {
@@ -927,9 +927,10 @@ export class Runtime {
             this.#ingressObservations.get(connection) === observation;
           // Held at the handover boundary: the same source resumes once the
           // decision attached its route, through the ordinary checks again.
-          // A copy whose transport terminated or was replaced while it waited
-          // never resumes: a turn would start on a dead transport and its reply
-          // could not leave. The attached route records it as unserved — never
+          // A copy whose transport terminated, fenced itself or was replaced
+          // while it waited never resumes: a turn would start on a dead
+          // transport and its reply could not leave. The attached route records
+          // it as unserved — never
           // a claim, so a redelivery on the recovered connection is the one
           // service — and it settles without acknowledgement. Without a route
           // able to record it, its receipt cannot be confirmed: an explicit

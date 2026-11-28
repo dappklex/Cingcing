@@ -1140,6 +1140,166 @@ test(
   },
 );
 
+// WS2 (a system-test case): the transport host's callback deadline — 60 s, the
+// isolated adapter's fixed value, not a test knob — expires while the copy
+// waits at the decision's boundary. The host fences itself (callback_timeout)
+// and disposes its worker: nothing acknowledges the copy from then on, and the
+// connection it arrived on can carry neither it nor a reply. The decision
+// still completes. What matters is that the copy never resumes onto the fenced
+// host — a turn there would claim the source, ask the model and leave its
+// reply uncertain for good (the withdrawal's claude_handover_send_unconfirmed)
+// — and that the composed route records it as unserved instead, so the
+// redelivery on the next activation's connection is its one service.
+test(
+  "WS2, the transport host's 60 s callback deadline during the decision's hold: the host fences itself (callback_timeout) and disposes its worker while the copy waits — nothing of the copy reaches a claim, a turn, a model request or a send, and nothing acknowledges it; the decision completes and composes; the held copy never re-enters the fenced host: the composed route records it as unserved (transport_terminated, visible in the snapshot), nothing is uncertain and it settles without acknowledgement; the shared periodic transport check replaces only the SDK's reconnect exhaustion (the fenced host stays until the next activation — the fact, recorded here); another project is served end to end; the next activation composes the route for the record in effect and the redelivered copy is served exactly once (a further redelivery is a duplicate)",
+  { timeout: 240000, skip },
+  async (t) => {
+    let periodicCheck;
+    const h = await open(t, { periodic: (fn) => (periodicCheck = fn) });
+    const m1 = source("om_t1", "Remember WORD-t1. Reply OK.", { createdAt: fresh() });
+    const a = await h.activate({
+      p: [m1],
+      q: [other("om_qt1", "ordinary private request om_qt1")],
+    });
+    let queue, deciding, closing;
+    try {
+      queue = holdQueue(a.instance);
+      deciding = a.decide();
+      h.release(a.p);
+      await eventually(() => h.arrivals.length === 1, "the held source at the descriptor");
+      const [t1] = h.arrivals;
+      assert.deepEqual([t1.projectId, t1.messageId, t1.held], ["p", "om_t1", true]);
+      assert.equal(a.runtime.claudeTargetHeld("p"), true);
+      // Intact until the deadline: the copy waits, nothing acknowledges it,
+      // its connection is up.
+      await new Promise((r) => setTimeout(r, 50_000));
+      assert.equal(status("p")(a), "connected");
+      assert.equal(t1.settledAt, undefined);
+      assert.equal(Atomics.load(a.p, 4), 0);
+      // The host's own deadline: it fences itself and disposes its worker.
+      await eventually(() => status("p")(a) === "error", "the host's callback deadline", 30_000);
+      const fencedAfter = Date.now() - t1.at;
+      t.diagnostic("the host fenced itself " + fencedAfter + " ms after the copy arrived");
+      assert.ok(fencedAfter >= 55_000, "by the deadline, not a fault before it: " + fencedAfter);
+      await eventually(
+        () => h.f.hosts[0].getDisposalEvidence().grade === "isolated_worker_terminated",
+        "the fenced host's worker disposed",
+      );
+      assert.equal(h.f.hosts[0].getHealthSnapshot().faultCode, "callback_timeout");
+      assert.equal(a.runtime.project("p").componentHealth.transport.state, "blocked");
+      // The copy waits on: no acknowledgement (its worker is gone), no claim,
+      // no turn, no model request, no send, nothing on the ordinary path.
+      assert.equal(t1.settledAt, undefined);
+      assert.equal(Atomics.load(a.p, 4), 0);
+      assert.equal(h.requests, 0);
+      assert.equal(h.sends.length, 0);
+      assert.equal(h.applied.length, 0);
+      assert.equal(h.legacy.length, 0);
+      assert.deepEqual((await h.ledger()).claims, []);
+      assert.equal(status("q")(a), "connected");
+      // The shared periodic transport check does not replace a host fenced by
+      // its own deadline (it replaces only the SDK's reconnect exhaustion): the
+      // fact, recorded here — recovery is the next activation, below.
+      periodicCheck();
+      await new Promise((r) => setTimeout(r, 1500));
+      assert.equal(h.f.counts.workers, 2);
+      assert.equal(status("p")(a), "error");
+      assert.equal(a.runtime.claudeTargetHeld("p"), true);
+      // Release: the decision completes and composes in this instance, and
+      // the copy never re-enters the fenced host: the composed route records
+      // it as unserved (a ledger row, never a claim) and it settles without
+      // acknowledgement, a reply, or anything uncertain.
+      const releasedAt = Date.now();
+      queue.release();
+      const decided = await deciding;
+      assert.deepEqual(decided.routing, { status: "composed" });
+      await eventually(() => t1.settledAt !== undefined, "the held copy settles", 10_000);
+      t.diagnostic("the held copy settled " + (t1.settledAt - releasedAt) + " ms after the release");
+      assert.equal(t1.status, "ignored");
+      assert.equal(t1.error, undefined);
+      assert.equal(t1.requests, 0);
+      assert.deepEqual(t1.receipts, []);
+      assert.equal(t1.legacy, 0);
+      assert.equal(Atomics.load(a.p, 4), 0);
+      assert.equal(h.requests, 0);
+      assert.equal(h.sends.length, 0);
+      assert.equal(h.applied.length, 0);
+      assert.equal(h.legacy.length, 0);
+      const live = await h.ledger();
+      assert.deepEqual(live.claims, []);
+      assert.deepEqual(live.turns, []);
+      assert.deepEqual(live.receipts, []);
+      assert.equal(live.sessions, 0);
+      assert.deepEqual(live.launches, []);
+      assert.deepEqual(live.fenced, [{ messageId: "om_t1", reason: "transport_terminated" }]);
+      assert.deepEqual(live.unserved, ["om_t1"]);
+      assert.equal(a.runtime.claudeTargetHeld("p"), false);
+      assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, {
+        projectId: "p", status: "composed", unserved: 1,
+      });
+      // The fault the fence reported reaches the state once the write queue
+      // drained: the project's ingress is in error, by name.
+      await eventually(
+        () => a.runtime.project("p").componentHealth.ingress?.fault?.code === "EVENT_ERROR",
+        "the ingress fault recorded",
+      );
+      assert.equal(status("p")(a), "error");
+      // Another project, on its own connection, is served end to end.
+      h.release(a.q);
+      await h.acked(a.q, 1);
+      await eventually(() => h.applied.length === 1, "the other project's source on the ordinary path");
+      const [q1] = h.arrivals.filter((x) => x.projectId === "q");
+      assert.deepEqual([q1.messageId, q1.held, q1.status], ["om_qt1", false, "received"]);
+      assert.equal(h.applied[0].terminal, "tq");
+      assert.equal(h.requests, 0);
+      assert.equal(h.sends.length, 0);
+      // The next activation composes the route for the record in effect: the
+      // unserved record is still readable, and the redelivered copy on the new
+      // connection is the one service; a further redelivery is a duplicate.
+      closing = a.plugin.close();
+      await closing;
+      const b = await h.activate({ p: [m1, m1] });
+      assert.deepEqual((await b.snapshot()).ownerPilotClaudeRouting, {
+        projectId: "p", status: "composed", unserved: 1,
+      });
+      h.release(b.p);
+      await h.acked(b.p, 1);
+      await eventually(() => h.sends.length === 1, "the redelivered copy's send");
+      await new Promise((r) => setTimeout(r, 300));
+      h.release(b.p);
+      await h.acked(b.p, 2);
+      assert.deepEqual(
+        h.arrivals.map((x) => [x.projectId, x.messageId, x.held, x.status ?? x.error]),
+        [
+          ["p", "om_t1", true, "ignored"],
+          ["q", "om_qt1", false, "received"],
+          ["p", "om_t1", false, "received"],
+          ["p", "om_t1", false, "duplicate"],
+        ],
+      );
+      assert.equal(h.requests, 1);
+      assert.equal(h.sends.length, 1);
+      assert.equal(h.applied.length, 1);
+      assert.equal(JSON.parse(h.sends[0].request.data.content).text, "stored WORD-t1");
+      const after = await h.ledger();
+      assert.deepEqual(after.claims.map((x) => x.messageId), ["om_t1"]);
+      assert.deepEqual(after.turns.map((x) => x.status), ["completed"]);
+      assert.deepEqual(after.receipts.map((r) => [r.state, r.externalId]), [["sent", "om_out1"]]);
+      // The record stays as the trace of the unserved copy; what is owed is not.
+      assert.deepEqual(after.fenced, [{ messageId: "om_t1", reason: "transport_terminated" }]);
+      assert.deepEqual(after.unserved, []);
+      assert.deepEqual((await b.snapshot()).ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
+    } finally {
+      // Also on a failure: the held write must not stay pinned (as in K1), the
+      // decision is settled here, and the instance closes before the
+      // harness's own cleanup.
+      queue?.release();
+      await Promise.allSettled([deciding, closing ?? a.plugin.close()]);
+      await h.close();
+    }
+  },
+);
+
 // SW5 (a release gate): the route's ledger cannot be opened once the decision
 // is in effect — its path holds a directory (SQLite cannot open it) or a file
 // that is not the original ledger (not a database). The decision persists the
