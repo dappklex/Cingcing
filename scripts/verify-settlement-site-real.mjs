@@ -109,6 +109,14 @@ const json = (file, value) =>
 // regular file's {relPath: sha256}, sorted, any ".orca" directory excluded) —
 // computed locally so the site's artifacts.json and the receipt's
 // artifactsSha256 below carry what a real record-candidate would hash.
+// Boundary vs the stage tool's find-based walk: byte-equivalent OUTPUT on
+// real r13 package layouts (nested directories, .orca/ directories, empty
+// directories, key order — deepEqual-checked on exactly such a layout), but
+// three edges diverge and none occurs in a real package: a regular FILE
+// named ".orca" (find keeps it, this walk skips the name outright);
+// symlinks (find omits them, this walk follows them as files); an empty
+// package or a folder under /.orca/ (find yields [""] → readFileSync throws,
+// this walk returns {}).
 const manifest = (folder) => {
   const rels = [];
   const walk = (dir) => {
