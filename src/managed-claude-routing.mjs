@@ -838,6 +838,22 @@ export async function startManagedClaudeRouting(options) {
         const delivery = await deliver(settled.outboxId, binding, event, send, check);
         return { status: "received", delivery, dispatchId: admission.dispatchId };
       }
+      // A dispatch the executor refused before any launch or turn — the
+      // session a timed-out or cut-off turn left blocked is this source's
+      // verdict. The durable claim plus the enrollment's dedup make every
+      // later attempt a duplicate for good, so this source will never be
+      // served on this binding and must never count resumable. Fenced with
+      // the refusal's own code: kept out without a turn, durable and
+      // visible, never replayed — the owner's resend is a new message.
+      if (settled.code === "session_conflict" && !settled.turnId && !settled.outboxId)
+        store.fenceClaudeSource({
+          projectId: binding.projectId,
+          channelId: binding.channelId,
+          messageId: sourceKey,
+          eventId: event.eventId,
+          reason: "session_conflict",
+          fencedAt: Date.now(),
+        });
       // No model reply to send: report the durable state, never invent text.
       return {
         status: "received",
