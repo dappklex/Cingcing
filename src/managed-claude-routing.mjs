@@ -692,18 +692,21 @@ export async function startManagedClaudeRouting(options) {
   // snapshots the ledger before its stop runs, and the counts are the
   // differences against that snapshot — an earlier stop or timeout keeps
   // what it cut, refused and served, and a later withdrawal re-snapshots.
-  // neverServed stays as the withdrawal record left it. A route that never
-  // withdrew has no stop to name: all four read zero. A refused withdrawal's
-  // stop has done its work before it refuses, so both its refusal and
-  // status() name the same facts until a later withdrawal settles them.
+  // neverServed is the withdrawal record's own count (the rows a withdrawal
+  // marked), standing whatever binding reads it, across restarts too. A
+  // route that never withdrew has no stop to name: interrupted, refused and
+  // drained read zero. A refused withdrawal's stop has done its work before
+  // it refuses, so both its refusal and status() name the same facts until
+  // a later withdrawal settles them.
   const dispositions = (binding, projectId) => {
+    const neverServed = store.claudeWithdrawnBeforeTurn(projectId).length;
     const pre = binding.preStop;
-    if (!pre) return { interrupted: 0, refused: 0, neverServed: 0, drained: 0 };
+    if (!pre) return { interrupted: 0, refused: 0, neverServed, drained: 0 };
     const live = lifetimeDispositions(projectId);
     return {
       interrupted: live.interrupted.filter((turn) => !pre.interruptedIds.has(turn.id)).length,
       refused: Math.max(0, live.refused - pre.refused),
-      neverServed: live.neverServed,
+      neverServed,
       drained: Math.max(0, live.drained - pre.drained),
     };
   };
