@@ -1094,8 +1094,8 @@ async function main() {
     // exit-0-with-ok-false receipts.
     assert.match(
       p2Switch.stderr,
-      /Original host receipt unavailable: rehearsal_product_transaction_boundary \(exit \d+\)/,
-      "switch reached the decide call",
+      /Original host receipt unavailable: rehearsal_product_transaction_boundary \(exit 5\)/,
+      "switch reached the decide call (the shim's boundary receipt exits 5)",
     );
     assert.match(p2Switch.stderr, /rehearsal_product_transaction_boundary/, "boundary code surfaced verbatim");
     const shimAfter = readShimState();
