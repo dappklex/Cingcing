@@ -210,6 +210,8 @@ async function harness(t, build, extra = {}, { reply = textOf } = {}) {
       core,
       projects: [{ projectId: "p", ownerId: "ou_owner", appId: "cli_fixture", ...binding, ...(handoff ? { handoff } : {}) }],
       profile,
+      // d2ecae2: a handover ledger may only be created by the first decision.
+      createLedger: !existsSync(file),
     });
     services.push(service);
     return service;
@@ -504,7 +506,7 @@ test(
 );
 
 test(
-  "REVIEW-FACT H5 withdrawal with a turn in flight: the trusted withdrawal does not wait for the owner's reply — it seals the in-flight session (the model call is abandoned, the turn is recorded 'uncertain'), the ingress had already answered 'received', no reply and no notice reach the owner, the source is never returned to the ordinary path, and withdraw() reports true",
+  "REVIEW-FACT H5 withdrawal with a turn in flight: the trusted withdrawal does not wait for the owner's reply — it seals the in-flight session (the model call is abandoned, the turn is recorded 'uncertain'), the ingress had already answered 'received', no reply and no notice reach the owner, the source is never returned to the ordinary path, and withdraw() refuses on the uncertain turn — across a recomposition",
   { timeout: 180000 },
   async (t) => {
     if (!requiresCli(t)) return;
@@ -538,7 +540,10 @@ test(
     assert.equal(settled, true, "the withdrawal settled before the model replied");
     release();
     assert.deepEqual(await turn, { status: "received" });
-    assert.equal(await withdrawal, true);
+    // d2ecae2: the stop sealed the session and recorded the turn 'uncertain';
+    // that row counts as unsettled, so the drain audit refuses the withdrawal
+    // (19eef41 reported true here).
+    assert.equal(await withdrawal, "Claude handover drain unconfirmed");
     assert.equal(service.status("p").status, "retired");
     await sleep(300);
     assert.deepEqual(h.outbound, [], "no reply, no notice");
@@ -546,6 +551,12 @@ test(
     assert.equal(h.claims(service, "om_new2", "hello"), false);
     assert.equal(h.claims(service, "om_new1", "hello"), true);
     assert.deepEqual(h.ledgerClaims(), ["om_new1"]);
+    // The uncertain turn is durable: a recomposition on the same certified
+    // file is refused the same way — nothing in the product settles it.
+    await assert.rejects(service.withdraw("p"), { code: "claude_handover_drain_unconfirmed" });
+    const again = await h.start(h.record());
+    await assert.rejects(again.withdraw("p"), { code: "claude_handover_drain_unconfirmed" });
+    assert.deepEqual(h.turns(), ["uncertain"]);
   },
 );
 test(

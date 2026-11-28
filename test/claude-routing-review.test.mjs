@@ -828,7 +828,7 @@ test(
 );
 
 test(
-  "REVIEW-FACT: one wrong binding or a malformed selection fails the whole plugin activation; a later clean activation recovers",
+  "REVIEW-FACT (d2ecae2): one wrong binding no longer fails the plugin activation — the route is dropped for the whole selection, both applications connect, the named projects' private chats take their ordinary paths and no ledger is created; malformed JSON still refuses; a clean activation composes nothing on its own",
   { timeout: 180000, skip: needsClaude },
   async (t) => {
     const dir = await mkdtemp(join(tmpdir(), "cingcing-claude-review-bad-"));
@@ -903,37 +903,40 @@ test(
       ["duplicate project", { projects: [{ ...binding }, { ...binding }], profile: profile(claudeExecutable, model.endpoint) }],
       ["profile shape", { projects: [{ ...binding }], profile: { ...profile(claudeExecutable, model.endpoint), extra: 1 } }],
     ];
-    const rejected = [];
+    // 855a67a/3a4777a: every one of these failed the activation (the FACT this
+    // case pinned). d2ecae2 wraps the ordinary entry's composition in a
+    // try/catch: the activation succeeds, the route is dropped for the whole
+    // selection and the bound project's private chat is back on its ordinary
+    // path — silently for the owner (one console line).
     for (const [what, selection] of attempts) {
-      await assert.rejects(
-        activatePlugin(host, { ...base, claudeRouting: selection }),
-        (error) => {
-          rejected.push([what, error.message]);
-          return typeof error.message === "string";
-        },
-        what,
-      );
-      // The selection is validated before the runtime exists: not only the
-      // bound project, but the unrelated project q has no connection either.
-      assert.equal(connections, 0, "no application connected after " + what);
+      const before = connections;
+      instance = await activatePlugin(host, { ...base, claudeRouting: selection });
+      await instance.recovery;
+      assert.equal(connections, before + 2, "both applications connected after " + what);
+      assert.equal(instance.store.snapshot().worker.status, "ready", "the worker after " + what);
+      assert.equal(existsSync(join(dir, "managed-claude.sqlite")), false, "no ledger after " + what);
+      privateInputs.length = 0;
+      const id = messageIds();
+      await receive(id(1), "p private after " + what, { app: "cli_fixture", actor: "ou_owner", chat: "oc_dm" });
+      await receive(id(2), "q private after " + what, { app: "cli_other", actor: "ou_other", chat: "oc_other" });
+      assert.deepEqual(privateInputs.map((i) => i.terminal), ["dm-terminal", "other-terminal"], "ordinary paths after " + what);
+      assert.equal(outbound.length, 0, "no reply after " + what);
+      await instance.close();
+      instance = null;
       assert.equal(existsSync(join(dir, "worker.lock")), false, "lock released after " + what);
     }
-    console.log("REVIEW rejections:", JSON.stringify(rejected));
     await writeFile(join(dir, "claude-routing.json"), "{not json", { mode: 0o600 });
     await assert.rejects(activatePlugin(host, base), /Claude 路由配置不是合法 JSON/);
-    assert.equal(connections, 0);
     assert.equal(existsSync(join(dir, "worker.lock")), false);
-    // Rejected selections never open the ledger, so no claim exists to protect
-    // a source that Feishu may have delivered while nothing was listening.
     assert.equal(existsSync(join(dir, "managed-claude.sqlite")), false, "rejected selections never open the ledger");
     // Removing the selection restores activation; both projects are back on
     // their ordinary paths.
     await rm(join(dir, "claude-routing.json"));
     instance = await activatePlugin(host, base);
     await instance.recovery;
-    assert.equal(connections, 2, "both applications connected after recovery");
     assert.equal(instance.store.snapshot().worker.status, "ready");
     assert.deepEqual(instance.store.snapshot().projects.map((p) => p.status), ["active", "active"]);
+    privateInputs.length = 0;
     const id = messageIds();
     await receive(id(1), "ordinary request on q", { app: "cli_other", actor: "ou_other", chat: "oc_other" });
     await receive(id(2), "ordinary request on p", { app: "cli_fixture", actor: "ou_owner", chat: "oc_dm" });
