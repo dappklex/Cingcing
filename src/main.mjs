@@ -3806,7 +3806,9 @@ export function createAtomicPlugin(host, config, options = {}) {
         retiredOwnerTailRoute(state, input.activationId) !== route
       )
         throw managedCompositionError();
-      reconcileRetiredOwnerTail(state, tail.history, input);
+      // The input is exactly the three protocol fields; the identity the
+      // close verified is bound here, or the reconciliation refuses it.
+      reconcileRetiredOwnerTail(state, tail.history, { ...input, ledgerFileId });
     });
     return { status: "settled", settlement: rawStore.snapshot().ownerPilotSettlement };
   }
