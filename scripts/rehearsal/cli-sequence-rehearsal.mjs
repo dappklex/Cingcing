@@ -28,8 +28,12 @@
 //       → reaches the trusted-writer boundary: the shim refuses the product
 //       transaction (intent written, no switched receipt, Core untouched).
 //
-// Boundaries: synthetic site under a private mktemp HOME; production is only
-// ever READ (three hash-pinned r13 archive files); no Feishu, no model, no
+// Boundaries: synthetic site under a private mktemp HOME; the production
+// read surface is the three hash-pinned r13 archive files PLUS byte copies
+// of four state files (state.json, conversations.sqlite,
+// conversations.sqlite.owner.sqlite, credential-intents.json) — the
+// -wal/-shm/-journal sidecars are never copied, and the copies' consistency
+// with the live production moment is NOT proven; no Feishu, no model, no
 // second Orca app instance (the loader runs as a forked child, the same
 // offline boot the settlement rehearsal proved); close/settle and the switch
 // decision are product transactions covered by the real-handler suites — the
@@ -63,7 +67,11 @@ const executable =
   "/Applications/Orca.app/Contents/Frameworks/Orca Helper.app/Contents/MacOS/Orca Helper";
 // Production is only ever read here: the three hash-pinned r13 archive files
 // (release-site.json, verified-baseline.json, ordinary/) the stage tool's own
-// pins demand. No production path is written, opened as SQLite, or renamed.
+// pins demand, plus byte copies of four state files (state.json,
+// conversations.sqlite, conversations.sqlite.owner.sqlite,
+// credential-intents.json) — the -wal/-shm/-journal sidecars are never
+// copied, and the copies' consistency with the live production moment is NOT
+// proven. No production path is written, opened as SQLite, or renamed.
 const prodR13 =
   "/Users/shuli/orca/projects/Cingcing/.superpowers/releases/r13-diagnostics-280";
 
