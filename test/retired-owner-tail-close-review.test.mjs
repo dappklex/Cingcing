@@ -1,10 +1,16 @@
-// Independent review of 7aedfad (vs 42b3392) and of 697ce02: the retired
-// owner-pilot tail close. Nothing here reaches Feishu, a model or production:
-// temporary Core files, a real SQLite ledger, and the fixture composition with
-// the normal Main's handlers (the real-handler case runs in a peer child).
+// Independent review of the retired owner-pilot tail close: 7aedfad (vs
+// 42b3392), 697ce02, the A1 fix acaa7da (7aedfad → 9ee3577 → acaa7da), and the
+// A4 fix 7a78578 (the site pin: the trusted composition's config names the one
+// verified message, the entry only compares).
+// Nothing here reaches Feishu, a model or production: temporary Core files, a
+// real SQLite ledger, and the fixture composition with the normal Main's
+// handlers (the real-handler cases run in a peer child).
 //
 // Every expectation below is the ACCEPTANCE expectation (what the entry must do),
-// so a failing case is a finding, not a test-side error.
+// so a failing case is a finding, not a test-side error. The red controls are
+// the same file on earlier commits: on 7aedfad A3/A3b/W1/W2 are red because the
+// in-transaction reference comparison poisons the write gate; on acaa7da the
+// pre-check codes differ and A4 is red (the old same-text id settles).
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
@@ -50,7 +56,7 @@ const isDeepStrictEqualValue = (a, b) => {
 // A. The entry (src/main.mjs closeRetiredOwnerPilot) against the acceptance
 // =====================================================================
 
-test("A1 [blocking] the entry's in-transaction re-check compares object identity across two Store clones: a fully valid close refuses with atomic_managed_unavailable and writes nothing", async (t) => {
+test("A1 [the 7aedfad mechanism, Store-level] an in-transaction re-check by object identity across two Store clones refuses a fully valid close with atomic_managed_unavailable and writes nothing; the same facts by value commit (acaa7da's re-check)", async (t) => {
   const id = identities();
   const { state, input } = authorized(id);
   const { store, file } = await storedState(t, state);
@@ -146,7 +152,7 @@ test("A2b the entry binds the ledger identity it verified into the reconciliatio
 // (fixtures/retired-tail-close-peer.mjs): a Core transaction that refuses inside
 // the atomic composition retains it, and a retained composition never releases
 // its workers on its own. The parent reads the evidence, then kills the peer.
-async function closePeer(t) {
+async function closePeer(t, scenario = "main") {
   const base = await mkdtemp(join(tmpdir(), "retired-tail-close-peer-"));
   const p = fork(
     new URL("./fixtures/retired-tail-close-peer.mjs", import.meta.url),
@@ -201,7 +207,7 @@ async function closePeer(t) {
     await rm(base, { recursive: true, force: true });
   }
   t.after(stop);
-  p.send({ base });
+  p.send({ base, scenario });
   return {
     async next() {
       try {
@@ -215,22 +221,34 @@ async function closePeer(t) {
   };
 }
 
-test("A3 [blocking] the real close-owner-pilot handler (fixture Main, real Context worker over the seeded six-row ledger): the trusted owner's close of the production-shaped tail must settle in place; every pre-check refusal writes nothing; no activation starts", { timeout: 180000 }, async (t) => {
-  const child = await closePeer(t);
+test("A3 [blocking on 7aedfad] the real close-owner-pilot handler (fixture Main, real Context worker over the seeded six-row ledger): the trusted owner's close of the production-shaped tail must settle in place with the same words present elsewhere; every pre-check refusal writes nothing; after the close exactly the tail route and the settlement differ; no activation starts", { timeout: 180000 }, async (t) => {
+  const child = await closePeer(t, "main");
   const r = await child.next();
   assert.equal(r.ok, true, JSON.stringify(r));
   assert.equal(r.handlerRegistered, true, "registered only with ownerPilotStartupInputs");
   assert.equal(r.historyRows, 6);
   assert.equal(r.identityKept, true, "the Context worker's open keeps the anchor's physical identity");
   // Pre-check refusals, each before any Core transaction. The site pins the
-  // one verified authorization, so the entry naming any other project, tail
-  // or message id — however whole and valid — is a mismatch before anything
-  // is read (the A4 pin; the peer configures the pin the acceptance expects).
+  // one verified authorization, so the entry naming any other project, tail or
+  // message id — however whole and valid, however identical its words (another
+  // chat, another actor, another project, a newer redelivery) — is a mismatch
+  // before anything is read. The entry cannot carry the trust fields itself: a
+  // pin field, a whole pin object naming an old message, an accessor in place
+  // of the message id and a prototype-borne owner are each refused by the
+  // input's shape.
   assert.deepEqual(r.pre, {
     otherProject: "pilot_settlement_mismatch",
     staleActivation: "pilot_settlement_mismatch",
     unknownMessage: "pilot_settlement_mismatch",
     extraKey: "atomic_managed_unavailable",
+    pinField: "atomic_managed_unavailable",
+    pinObject: "atomic_managed_unavailable",
+    getterId: "atomic_managed_unavailable",
+    protoInput: "atomic_managed_unavailable",
+    newer: "pilot_settlement_mismatch",
+    otherChat: "pilot_settlement_mismatch",
+    otherActor: "pilot_settlement_mismatch",
+    otherProjectWords: "pilot_settlement_mismatch",
     siteStale: "OWNER_PILOT_SITE_STALE",
   });
   assert.equal(r.coreUnchangedAfterPre, true);
@@ -240,17 +258,14 @@ test("A3 [blocking] the real close-owner-pilot handler (fixture Main, real Conte
   assert.equal(r.control, "pilot_predecessor_unconfirmed");
   assert.equal(r.ledgerHealed, true);
   assert.equal(r.coreUnchangedAfterControl, true);
-  assert.equal(r.draftComparison.found, true, "both facts are found on the transaction's draft");
-  assert.equal(r.coreUnchangedAfterDraftComparison, true);
   // The acceptance: the trusted close lands in place.
   assert.equal(
     r.result.refused,
     undefined,
     `the trusted close must settle; it refused with ${JSON.stringify(r.result.refused)} ` +
       `(control with broken physical evidence → ${r.control}, i.e. service, snapshot, ` +
-      `authorization, ledger identity and the Context read all passed; repeat → ${r.repeat}; ` +
-      `close() → ${JSON.stringify(r.close)}; snapshot vs transaction draft on this very composition: ` +
-      `${JSON.stringify(r.draftComparison)}; stderr: ${child.reportable()})`,
+      `authorization, ledger identity and the Context read all passed; repeat → ${JSON.stringify(r.repeat)}; ` +
+      `late Core write → ${r.lateWrite}; close() → ${JSON.stringify(r.close)}; stderr: ${child.reportable()})`,
   );
   assert.equal(r.result.settled.status, "settled");
   assert.deepEqual(r.result.settled.settlement, r.settlement);
@@ -262,36 +277,332 @@ test("A3 [blocking] the real close-owner-pilot handler (fixture Main, real Conte
     Array.from({ length: 6 }, () => ["blocked", "closed"]),
   );
   assert.equal(r.coreUnchangedAfterMain, false);
+  // After the success the old unknowns are as they were: the ONLY difference
+  // between the state before and after the close is the tail route's
+  // state/code and the added settlement — every other record (the five
+  // operations, the R9 uncertain trial record, the anchor, all pre-existing
+  // messages including the other same-text ones, deliveries, decisions) is
+  // untouched, and the physical ledger (R9 uncertain row included) keeps its
+  // digest.
+  assert.deepEqual(r.changedPaths, [
+    "/managedRuntimeRoutes/activations/5/code",
+    "/managedRuntimeRoutes/activations/5/state",
+    "/ownerPilotSettlement (added)",
+  ]);
   assert.equal(r.ledgerUnchangedAfterMain, true, "the close writes Core only");
   assert.equal(r.sends, 0);
   assert.equal(r.models, 0);
 });
 
-test("A3b [consequence of A1, real handler] after the close the composition is unharmed: the repeat re-settles the retained record, a substituted message id is refused, an unrelated Core write still commits and close() releases", { timeout: 180000 }, async (t) => {
-  const child = await closePeer(t);
+test("A3b [consequence of A1, real handler] after the close the composition is unharmed: the repeat returns the retained record without writing, a substituted (newer) same-text id, another generation and another project are refused as pilot_settlement_mismatch without writing, a later Core write still commits and close() releases", { timeout: 180000 }, async (t) => {
+  const child = await closePeer(t, "main");
   const r = await child.next();
   assert.equal(r.ok, true, JSON.stringify(r));
-  // The idempotent repeat: the same pinned id re-settles the retained record
-  // with nothing rewritten; the redelivered copy's id cannot substitute the
-  // authorization that settled.
-  assert.equal(
-    r.repeat.refused,
-    undefined,
-    `the repeat must re-settle; it refused with ${JSON.stringify(r.repeat)}; stderr: ${child.reportable()}`,
-  );
-  assert.equal(r.repeat.settled.status, "settled");
-  assert.deepEqual(r.repeat.settled.settlement, r.result.settled.settlement);
-  assert.equal(r.substitute.refused, "pilot_settlement_mismatch");
-  assert.equal(r.foreignProject.refused, "pilot_settlement_mismatch");
-  assert.deepEqual(r.settlement, r.result.settled.settlement);
-  // An expected refusal never poisons the write gate: an unrelated Core write
-  // still commits through the same composition, and close() releases it.
+  assert.equal(r.result.settled?.status, "settled", `the close must settle first: ${JSON.stringify(r.result)}; stderr: ${child.reportable()}`);
+  const shape = (v) =>
+    v?.refused !== undefined ? { refused: v.refused } : { status: v?.settled?.status };
   assert.deepEqual(
-    { lateWrite: r.lateWrite, close: r.close },
-    { lateWrite: "committed", close: "released" },
-    `after the close (${JSON.stringify(r.result)}): an unrelated Core write → ${r.lateWrite}, close() → ${JSON.stringify(r.close)}; stderr: ${child.reportable()}`,
+    {
+      repeat: shape(r.repeat),
+      substitute: shape(r.substitute),
+      otherGeneration: shape(r.otherGeneration),
+      foreignProject: shape(r.foreignProject),
+      coreUnchangedAfterRepeat: r.coreUnchangedAfterRepeat,
+      coreUnchangedAfterRepeats: r.coreUnchangedAfterRepeats,
+      ledgerUnchangedAfterRepeats: r.ledgerUnchangedAfterRepeats,
+      lateWrite: r.lateWrite,
+      close: r.close,
+    },
+    {
+      repeat: { status: "settled" },
+      substitute: { refused: "pilot_settlement_mismatch" },
+      otherGeneration: { refused: "pilot_settlement_mismatch" },
+      foreignProject: { refused: "pilot_settlement_mismatch" },
+      coreUnchangedAfterRepeat: true,
+      coreUnchangedAfterRepeats: true,
+      ledgerUnchangedAfterRepeats: true,
+      lateWrite: "committed",
+      close: "released",
+    },
+    `after the close (${JSON.stringify(r.result)}): repeat → ${JSON.stringify(r.repeat)}, an unrelated Core write → ${r.lateWrite}, close() → ${JSON.stringify(r.close)}; stderr: ${child.reportable()}`,
   );
-  assert.notEqual(r.substitute.refused, "writer_cleanup_unconfirmed");
+  // The repeat is the very record that was written once, not a second write.
+  assert.deepEqual(r.repeat.settled.settlement, r.settlement);
+  assert.notEqual(r.repeat, "writer_cleanup_unconfirmed");
+});
+
+test("A3c [red control anchor: the first review's composition, the verified message and nothing else; real handler] the trusted close settles, the repeat is the retained record, a later Core write commits and close() releases (7aedfad: writer_cleanup_unconfirmed, composition retained)", { timeout: 180000 }, async (t) => {
+  const child = await closePeer(t, "unique");
+  const r = await child.next();
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(r.pre, {
+    otherProject: "pilot_settlement_mismatch",
+    staleActivation: "pilot_settlement_mismatch",
+    unknownMessage: "pilot_settlement_mismatch",
+    extraKey: "atomic_managed_unavailable",
+    pinField: "atomic_managed_unavailable",
+    pinObject: "atomic_managed_unavailable",
+    getterId: "atomic_managed_unavailable",
+    protoInput: "atomic_managed_unavailable",
+    siteStale: "OWNER_PILOT_SITE_STALE",
+  });
+  assert.equal(r.control, "pilot_predecessor_unconfirmed", "service, snapshot, authorization, ledger identity and the Context read all pass");
+  assert.equal(
+    r.result.refused,
+    undefined,
+    `the trusted close must settle; it refused with ${JSON.stringify(r.result.refused)} ` +
+      `(control with broken physical evidence → ${r.control}; repeat → ${JSON.stringify(r.repeat)}; ` +
+      `late Core write → ${JSON.stringify(r.lateWrite)}; close() → ${JSON.stringify(r.close)}; stderr: ${child.reportable()})`,
+  );
+  assert.equal(r.result.settled.status, "settled");
+  assert.equal(r.settlement.authorizationMessageId, r.messageId);
+  assert.deepEqual(r.changedPaths, [
+    "/managedRuntimeRoutes/activations/5/code",
+    "/managedRuntimeRoutes/activations/5/state",
+    "/ownerPilotSettlement (added)",
+  ]);
+  assert.deepEqual(r.activations, Array.from({ length: 6 }, () => ["blocked", "closed"]));
+  assert.equal(r.ledgerUnchangedAfterMain, true);
+  assert.deepEqual(r.repeat.settled?.settlement, r.settlement);
+  assert.equal(r.coreUnchangedAfterRepeat, true);
+  assert.equal(r.lateWrite, "committed");
+  assert.equal(r.close, "released");
+});
+
+test("A4 [A4, real handler: the site pin 7a78578; red on acaa7da — there the old id settles] the oldid counterexample: an OLD whole-valid same-text message (the anchor owner, the anchor p2p chat, a week before the verified 19:47 one) is in Core and Core also carries a fake pin naming it — the old id is refused as a mismatch with nothing written; the verified id settles and the record binds exactly it; the repeat is idempotent; the old id afterwards is refused; the decoy and the fake pin stay as they were", { timeout: 180000 }, async (t) => {
+  const child = await closePeer(t, "oldid");
+  const r = await child.next();
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.statePinSeeded, true);
+  assert.equal(r.pre.unknownMessage, "pilot_settlement_mismatch");
+  assert.equal(r.pre.siteStale, "OWNER_PILOT_SITE_STALE");
+  assert.equal(r.coreUnchangedAfterPre, true);
+  assert.equal(r.control, "pilot_predecessor_unconfirmed", "the verified source, identity and Context read all pass on this composition");
+  // The counterexample fact stands: the old message verifies whole on its own;
+  // only the site's pin stands between it and the immutable record.
+  assert.equal(r.old.verifiesWhole, true);
+  assert.equal(r.old.createdAt < r.old.pinnedCreatedAt, true);
+  assert.deepEqual(
+    r.old.attempt,
+    { refused: "pilot_settlement_mismatch" },
+    `an OLD same-text message id (createdAt ${r.old.createdAt}, the verified one ${r.old.pinnedCreatedAt}) obtained the authorization: ` +
+      `${JSON.stringify(r.old.attempt)}; the settlement written binds authorizationMessageId=${r.settlement?.authorizationMessageId} (old id ${r.messageIds.old}); stderr: ${child.reportable()}`,
+  );
+  assert.equal(r.old.settlementAfterAttempt, null);
+  assert.deepEqual(r.old.tailAfterAttempt, ["enabled", "enabled"]);
+  assert.equal(r.coreUnchangedAfterOld, true);
+  assert.equal(r.ledgerUnchangedAfterOld, true);
+  // The verified id settles; everything else is as it was.
+  assert.equal(
+    r.result.refused,
+    undefined,
+    `the verified close must settle; it refused with ${JSON.stringify(r.result.refused)}; stderr: ${child.reportable()}`,
+  );
+  assert.equal(r.settlement.authorizationMessageId, r.messageId);
+  assert.equal(r.settlement.authorizationMessageId, r.pin.messageId);
+  assert.notEqual(r.settlement.authorizationMessageId, r.messageIds.old);
+  assert.deepEqual(r.changedPaths, [
+    "/managedRuntimeRoutes/activations/5/code",
+    "/managedRuntimeRoutes/activations/5/state",
+    "/ownerPilotSettlement (added)",
+  ]);
+  assert.deepEqual(r.activations, Array.from({ length: 6 }, () => ["blocked", "closed"]));
+  assert.deepEqual(r.repeat.settled?.settlement, r.settlement);
+  assert.equal(r.coreUnchangedAfterRepeat, true);
+  assert.deepEqual(r.thenOld, { refused: "pilot_settlement_mismatch" });
+  assert.equal(r.coreUnchangedAfterThenOld, true);
+  assert.equal(r.decoyUntouched, true, "the decoy copy stays as it was");
+  assert.equal(r.statePinUntouched, true, "the fake pin inside Core state is neither used nor removed");
+  assert.equal(r.ledgerUnchangedAfterRepeats, true);
+  assert.equal(r.lateWrite, "committed");
+  assert.equal(r.close, "released");
+});
+
+// =====================================================================
+// P. The site pin (7a78578): the trust fields arrive only through the
+//    trusted composition's config; the entry only compares
+// =====================================================================
+
+test("P1 [source] the pin is read from the composition config alone and copied at creation; the entry refuses an unpinned site, compares the caller's three facts against the pin before anything is read, and still accepts exactly the three production keys", async () => {
+  const source = await readFile(new URL("../src/main.mjs", import.meta.url), "utf8");
+  const reads = source.split("\n").filter((line) => line.includes("ownerPilotSettlementSite"));
+  assert.ok(reads.length >= 3, "the allowlist entry, the copy and the proxy check");
+  for (const line of reads)
+    assert.match(line, /config\.ownerPilotSettlementSite|"ownerPilotSettlementSite"/, `read from elsewhere: ${line.trim()}`);
+  assert.match(
+    source,
+    /const settlementSite = config\.ownerPilotSettlementSite === undefined \? undefined :\s*Object\.freeze\(\{ \.\.\.config\.ownerPilotSettlementSite \}\)/,
+  );
+  assert.match(source, /if \(!site\) throw preparationError\("pilot_settlement_unpinned"\)/);
+  assert.match(source, /input\.projectId !== site\.projectId/);
+  assert.match(source, /input\.activationId !== site\.activationId/);
+  assert.match(source, /input\.authorizationMessageId !== site\.messageId/);
+  // The caller's message id is only ever compared, never used to look anything up.
+  const uses = source.split("\n").filter((line) => line.includes("input.authorizationMessageId"));
+  assert.ok(uses.length > 0);
+  for (const line of uses)
+    assert.match(line, /[=!]==?\s*input\.authorizationMessageId|input\.authorizationMessageId\s*[=!]==?/, line.trim());
+  assert.match(source, /pilotShape\(input, \["projectId", "activationId", "authorizationMessageId"\]\)/);
+  // The authorization, the route and the settlement record are built from the pin.
+  assert.match(source, /ownerSettlementAuthorization\(\s*raw,\s*site\.projectId,\s*site\.messageId,?\s*\)/);
+  assert.match(source, /authorizationMessageId: site\.messageId/);
+});
+
+test("P2 [real handler] a site without a pin cannot settle at all: pilot_settlement_unpinned before anything is read (the trust fields are not inferred from Core), nothing written, the tail stays enabled, a later Core write commits and close() releases", { timeout: 180000 }, async (t) => {
+  const child = await closePeer(t, "unpinned");
+  const r = await child.next();
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.handlerRegistered, true);
+  assert.deepEqual(
+    {
+      refusal: r.refusal,
+      repeat: r.refusalRepeat,
+      pre: [r.pre.otherProject, r.pre.staleActivation, r.pre.unknownMessage, r.control],
+      core: r.coreUnchangedAfterRefusal,
+      ledger: r.ledgerUnchangedAfterRefusal,
+      settlement: r.settlement,
+      lateWrite: r.lateWrite,
+      close: r.close,
+      contextClosed: r.contextClosed,
+    },
+    {
+      refusal: { refused: "pilot_settlement_unpinned" },
+      repeat: { refused: "pilot_settlement_unpinned" },
+      pre: Array.from({ length: 4 }, () => "pilot_settlement_unpinned"),
+      core: true,
+      ledger: true,
+      settlement: null,
+      lateWrite: "committed",
+      close: "released",
+      contextClosed: true,
+    },
+    `unpinned → ${JSON.stringify(r.refusal)}; late Core write → ${r.lateWrite}; close() → ${JSON.stringify(r.close)}; stderr: ${child.reportable()}`,
+  );
+  assert.deepEqual(
+    r.activations,
+    [...Array.from({ length: 5 }, () => ["blocked", "closed"]), ["enabled", "enabled"]],
+  );
+});
+
+test("P3 [real handler] Core state cannot supply the trust fields: with a fake pin inside state.json naming the old same-text message and no composition pin, the entry still refuses unpinned, writes nothing, and leaves the fake key untouched", { timeout: 180000 }, async (t) => {
+  const child = await closePeer(t, "statepin");
+  const r = await child.next();
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.statePinSeeded, true);
+  assert.deepEqual(r.refusal, { refused: "pilot_settlement_unpinned" }, `stderr: ${child.reportable()}`);
+  assert.equal(r.coreUnchangedAfterRefusal, true);
+  assert.equal(r.ledgerUnchangedAfterRefusal, true);
+  assert.equal(r.settlement, null);
+  assert.equal(r.statePinRetained, true);
+  assert.deepEqual(
+    r.activations,
+    [...Array.from({ length: 5 }, () => ["blocked", "closed"]), ["enabled", "enabled"]],
+  );
+  assert.equal(r.lateWrite, "committed");
+  assert.equal(r.close, "released");
+});
+
+test("P4 [real handler] a pin naming another physical ledger than the one the trusted Context worker opened is refused before the Context read, writes nothing, and the composition stays usable", { timeout: 180000 }, async (t) => {
+  const child = await closePeer(t, "pinledger");
+  const r = await child.next();
+  assert.equal(r.ok, true, JSON.stringify(r));
+  // The Context worker opened the anchor's physical ledger; only the pin differs.
+  assert.equal(r.contextIdentity, r.ledgerFileId);
+  assert.equal(r.anchorIdentity, r.ledgerFileId);
+  assert.equal(r.control, "atomic_managed_unavailable", "refused before the Context read");
+  assert.deepEqual(r.refusal, { refused: "atomic_managed_unavailable" }, `stderr: ${child.reportable()}`);
+  assert.equal(r.coreUnchangedAfterRefusal, true);
+  assert.equal(r.ledgerUnchangedAfterRefusal, true);
+  assert.equal(r.settlement, null);
+  assert.equal(r.lateWrite, "committed");
+  assert.equal(r.close, "released");
+});
+
+test("P5 [real handler; red on acaa7da without a pin — there Core's re-pointed anchor alone settles] another physical ledger cannot substitute the pinned one: the ledger file was replaced by a copy before the Context worker opened it and Core's anchor was re-pointed to the replacement, the pin still names the original — refused, nothing written, the composition stays usable", { timeout: 180000 }, async (t) => {
+  const child = await closePeer(t, "otherledger");
+  const r = await child.next();
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.ledgerReplaced, true);
+  assert.equal(r.identityKept, true, "the Context worker opened the replacement");
+  assert.equal(r.contextIdentity, r.anchorIdentity, "Core's anchor agrees with the physical file");
+  assert.notEqual(r.contextIdentity, r.ledgerFileId, "…which is not the ledger the site pinned");
+  assert.equal(r.pin.ledgerFileId, r.ledgerFileId);
+  assert.deepEqual(r.refusal, { refused: "atomic_managed_unavailable" }, `another physical ledger settled the close; stderr: ${child.reportable()}`);
+  assert.deepEqual(r.oldOnForeignLedger, { refused: "pilot_settlement_mismatch" });
+  assert.equal(r.coreUnchangedAfterRefusal, true);
+  assert.equal(r.ledgerUnchangedAfterRefusal, true);
+  assert.equal(r.settlement, null);
+  assert.deepEqual(
+    r.activations,
+    [...Array.from({ length: 5 }, () => ["blocked", "closed"]), ["enabled", "enabled"]],
+  );
+  assert.equal(r.lateWrite, "committed");
+  assert.equal(r.close, "released");
+});
+
+test("P6 [real handler] the pin is the one taken at creation: the caller's pin object mutated after the composition was built (naming the old message, another owner) changes nothing — the old id is refused, the verified id settles and the record binds the original pinned id", { timeout: 180000 }, async (t) => {
+  const child = await closePeer(t, "mutate");
+  const r = await child.next();
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(r.pinMutatedAfterCreation, {
+    ...r.pin,
+    messageId: r.messageIds.old,
+    feishuMessageId: "om_old",
+    ownerId: "someone",
+  });
+  assert.equal(r.result.settled?.status, "settled", `the pinned close must settle: ${JSON.stringify(r.result)}; stderr: ${child.reportable()}`);
+  assert.equal(r.settlement.authorizationMessageId, r.pin.messageId);
+  assert.equal(r.settlement.authorizationMessageId, r.messageId);
+  assert.notEqual(r.settlement.authorizationMessageId, r.messageIds.old);
+  assert.deepEqual(r.changedPaths, [
+    "/managedRuntimeRoutes/activations/5/code",
+    "/managedRuntimeRoutes/activations/5/state",
+    "/ownerPilotSettlement (added)",
+  ]);
+  assert.deepEqual(r.repeat.settled?.settlement, r.settlement);
+  assert.deepEqual(r.thenOld, { refused: "pilot_settlement_mismatch" });
+  assert.equal(r.coreUnchangedAfterThenOld, true);
+  assert.equal(r.lateWrite, "committed");
+  assert.equal(r.close, "released");
+});
+
+test("P7 [real handler] the pinned Core message's original Feishu message id is part of the fact: with that id changed on disk (the Core message id unchanged) and the pin keeping the verified one, the close is refused with nothing written and the composition stays usable", { timeout: 180000 }, async (t) => {
+  const child = await closePeer(t, "feishudrift");
+  const r = await child.next();
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.pin.messageId, r.messageId, "the Core message id is still the pinned one");
+  assert.equal(r.pinnedFeishuId, "om_drifted");
+  assert.equal(r.pin.feishuMessageId, "om_auth");
+  assert.equal(r.control, "pilot_approval_unconfirmed");
+  assert.deepEqual(r.refusal, { refused: "pilot_approval_unconfirmed" }, `stderr: ${child.reportable()}`);
+  assert.equal(r.coreUnchangedAfterRefusal, true);
+  assert.equal(r.ledgerUnchangedAfterRefusal, true);
+  assert.equal(r.settlement, null);
+  assert.equal(r.lateWrite, "committed");
+  assert.equal(r.close, "released");
+});
+
+test("P8 [real handler, real concurrent write] another writer's settlement bound to the OLD same-text id lands in the window: the entry neither adopts nor overwrites it — pilot_settlement_conflict, nothing written by the entry, that record stands bound to the old id, the pinned id afterwards is a mismatch, a later Core write commits and close() releases", { timeout: 180000 }, async (t) => {
+  const child = await closePeer(t, "window-old");
+  const r = await child.next();
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.control, "pilot_predecessor_unconfirmed");
+  assert.equal(r.w1.snapshotAtCall, null, "the entry's evidence read saw no settlement");
+  assert.equal(r.w1.injection, "committed", "the concurrent Core write itself commits");
+  assert.deepEqual(
+    { result: r.w1.result, coreWrittenByEntry: r.w1.coreWrittenByEntry },
+    { result: { refused: "pilot_settlement_conflict" }, coreWrittenByEntry: false },
+    `an old-id settlement in the window → ${JSON.stringify(r.w1.result)}; stderr: ${child.reportable()}`,
+  );
+  // The other writer's record stands exactly as it wrote it.
+  assert.equal(r.w1.settlement.authorizationMessageId, r.messageIds.old);
+  assert.deepEqual(r.w1.activations, Array.from({ length: 6 }, () => ["blocked", "closed"]));
+  assert.equal(r.ledgerUnchangedAfterW1, true);
+  assert.deepEqual(r.repeatAfterConflict, { refused: "pilot_settlement_mismatch" });
+  assert.equal(r.coreUnchangedAfterRepeat, true);
+  assert.equal(r.lateWrite, "committed");
+  assert.equal(r.close, "released");
+  assert.equal(r.contextClosed, true);
 });
 
 // =====================================================================
@@ -337,7 +648,7 @@ test("B1 Core commits the close as one transaction: the tail turns blocked/close
 // C. The authorization fact
 // =====================================================================
 
-test("C1 an old authorization (sent long before the tail existed) still authorizes: nothing binds the message to this close in time or to this tail", async (t) => {
+test("C1 [pure form of A4] an old authorization (sent long before the tail existed) still authorizes: nothing binds the message to this close in time or to this tail", async (t) => {
   const id = identities();
   const { state, input } = authorized(id);
   const message = state.messages[0];
@@ -351,7 +662,7 @@ test("C1 an old authorization (sent long before the tail existed) still authoriz
   assert.equal(record.settledAt >= message.createdAt, true);
 });
 
-test("C2 the pinned message id is the authorization fact: the same words elsewhere neither invalidate it nor substitute it, a recovered copy and a text-only claim are not the fact", (t) => {
+test("C2 [pin semantics, coordinator requirement for acaa7da] the pinned message id is the authorization fact: the same words elsewhere (other project, other chat, other actor, a redelivery, a recovered copy) neither invalidate it nor are verified in their own right; text alone claims nothing", (t) => {
   const id = identities();
   const { state, input, message } = authorized(id);
   const close = (s, messageId = input.authorizationMessageId) =>
@@ -360,48 +671,45 @@ test("C2 the pinned message id is the authorization fact: the same words elsewhe
       authorizationMessageId: messageId,
       ledgerFileId: id.ledgerFileId,
     });
-  // Another project's owner says the same words: the pinned fact stands and
-  // the close binds exactly the pinned id.
+  const base = authorizationMessage(id).source;
+  // Another project's owner says the same words: the pinned fact stands and the
+  // close binds exactly the pinned id.
   const other = coreState(id);
   other.messages.push(
     message,
     {
       ...authorizationMessage(id),
-      id: randomUUID(),
       projectId: "other-project",
-      source: { ...authorizationMessage(id).source, chatId: "oc_else", actorId: "someone" },
+      source: { ...base, chatId: "oc_else", actorId: "someone", messageId: "om_else", eventId: "ev_else" },
     },
+    // The anchor owner in another chat; someone else in the anchor chat.
+    { ...authorizationMessage(id), source: { ...base, chatId: "oc_group", messageId: "om_group", eventId: "ev_group" } },
+    { ...authorizationMessage(id), source: { ...base, actorId: "someone", messageId: "om_someone", eventId: "ev_someone" } },
   );
+  const elsewhere = other.messages.slice(1);
+  for (const m of elsewhere)
+    assert.equal(ownerSettlementAuthorization(other, id.project, m.id), undefined, m.source.messageId);
   assert.equal(close(other).authorizationMessageId, message.id);
-  // The same words twice on the anchor chat (a redelivery recorded twice):
-  // each pinned id verifies itself, the settlement binds the pinned one, and
-  // the redelivered copy neither invalidates nor replaces it.
+  // The same words twice on the anchor chat (a redelivery recorded twice): each
+  // id verifies itself (pin), the close binds the id it is given, and the
+  // contract's repeat cannot be ridden by the other id.
   const twice = coreState(id);
-  const first = authorizationMessage(id);
-  const redelivered = { ...authorizationMessage(id), id: randomUUID() };
-  twice.messages.push(first, redelivered);
-  assert.equal(ownerSettlementAuthorization(twice, id.project, first.id), first);
+  twice.messages.push(message);
+  const redelivered = { ...authorizationMessage(id), createdAt: message.createdAt + 60_000 };
+  twice.messages.push(redelivered);
+  assert.equal(ownerSettlementAuthorization(twice, id.project, message.id), message);
   assert.equal(ownerSettlementAuthorization(twice, id.project, redelivered.id), redelivered);
-  assert.equal(close(twice, first.id).authorizationMessageId, first.id);
-  // After settlement a repeat naming the other copy cannot ride the retained
-  // record: the contract returns the record bound to the pinned id, and the
-  // entry refuses the substituted id outright (pinned on the real handler, A3b).
-  assert.equal(close(twice, redelivered.id).authorizationMessageId, first.id);
-  // A recovered (offline backlog) copy of the owner's message is not the fact:
-  // the live Feishu intake is part of the verification, text alone claims nothing.
+  assert.equal(close(twice, message.id).authorizationMessageId, message.id);
+  assert.equal(close(twice, redelivered.id).authorizationMessageId, message.id);
+  // A recovered (offline backlog) copy of the owner's message is not the fact.
   const recovered = coreState(id);
   const recoveredMessage = authorizationMessage(id, {
-    source: { ...authorizationMessage(id).source, source: "feishu-recovered" },
+    source: { ...base, source: "feishu-recovered" },
   });
   recovered.messages.push(recoveredMessage);
-  assert.equal(
-    ownerSettlementAuthorization(recovered, id.project, recoveredMessage.id),
-    undefined,
-  );
-  assert.throws(
-    () => close(recovered, recoveredMessage.id),
-    /Retired owner tail unavailable/,
-  );
+  assert.equal(ownerSettlementAuthorization(recovered, id.project, recoveredMessage.id), undefined);
+  assert.throws(() => close(recovered, recoveredMessage.id), /Retired owner tail unavailable/);
+  assert.equal(recovered.ownerPilotSettlement, undefined);
   // A wrong id cannot ride the pinned fact's words.
   assert.equal(ownerSettlementAuthorization(state, id.project, randomUUID()), undefined);
   assert.equal(state.ownerPilotSettlement, undefined);
@@ -499,15 +807,14 @@ test("D3 the tail's deadline must be the zero-submission shape: a submission, a 
 // E. The window between the evidence read and the Core transaction
 // =====================================================================
 
-test("E1 a Core change between the evidence read and the transaction is caught on the draft: a fact change refuses with nothing written, window noise does not disturb the pinned close", async (t) => {
+test("E1 [pin semantics] a Core change between the evidence read and the transaction is caught on the draft: a second identical message is window noise (the pinned close still binds its id), but the pinned message's own drift refuses with nothing written", async (t) => {
   const id = identities();
-  const { state, input, message } = authorized(id);
+  const { state, input } = authorized(id);
   const { store, file } = await storedState(t, state);
   const history = chainHistory(id);
   const close = { ...input, ledgerFileId: id.ledgerFileId };
   // Evidence read at T1 (snapshot), then the owner's second identical message
-  // lands at T2 before the transaction runs: the same words elsewhere are
-  // window noise — the pinned fact is untouched and the close still binds it.
+  // lands at T2 before the transaction runs: not a fact change.
   assert.ok(ownerSettlementAuthorization(store.snapshot(), id.project, input.authorizationMessageId));
   await store.transact((draft) => {
     draft.messages.push(authorizationMessage(id));
@@ -516,12 +823,10 @@ test("E1 a Core change between the evidence read and the transaction is caught o
     reconcileRetiredOwnerTail(draft, history, close),
   );
   assert.equal(settled.authorizationMessageId, input.authorizationMessageId);
-  // A fact change in the window is different: the pinned authorization itself
-  // no longer verifies (its status moved on after T1), so the close refuses
-  // with nothing written.
+  // The pinned message's own drift after T1 (its status moved on): the close
+  // refuses and nothing is written.
   const drifted = authorized(id);
   const driftedStore = await storedState(t, drifted.state);
-  const driftedClose = { ...drifted.input, ledgerFileId: id.ledgerFileId };
   assert.ok(
     ownerSettlementAuthorization(
       driftedStore.store.snapshot(),
@@ -536,7 +841,7 @@ test("E1 a Core change between the evidence read and the transaction is caught o
   await assert.rejects(
     () =>
       driftedStore.store.transact((draft) =>
-        reconcileRetiredOwnerTail(draft, history, driftedClose),
+        reconcileRetiredOwnerTail(draft, history, { ...drifted.input, ledgerFileId: id.ledgerFileId }),
       ),
     /Retired owner tail unavailable/,
   );
@@ -562,6 +867,107 @@ test("E1 a Core change between the evidence read and the transaction is caught o
   const again = await third.store.transact((draft) => reconcileRetiredOwnerTail(draft, history, ownClose));
   assert.deepEqual(again, first);
   assert.equal(await readFile(third.file, "utf8"), sealed);
+});
+
+// The real window, through the real handler: the entry's evidence read happens
+// synchronously in the handler call; the concurrent Core write is enqueued
+// through the composition's own Store in the same tick, so it commits before
+// the entry's transaction (which the Store only enqueues after the Context
+// reply). `pilot_settlement_conflict` is raised only by the in-transaction
+// branch, so the code itself proves the window was real (a pre-check refusal
+// would name the fact: pilot_approval_unconfirmed / pilot_settlement_mismatch).
+
+test("W1 [real handler, real concurrent write] the pinned message drifts between the evidence read and the transaction: pilot_settlement_conflict, nothing written by the entry, the tail stays enabled; the site going stale inside the window is an ordinary refusal too; the same composition then takes an ordinary Core write, meets another writer settling with ANOTHER same-text id in the window (conflict again, that writer's record stands), and still commits a later Core write and releases on close()", { timeout: 180000 }, async (t) => {
+  const child = await closePeer(t, "window");
+  const r = await child.next();
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.pre.siteStale, "OWNER_PILOT_SITE_STALE");
+  assert.equal(r.control, "pilot_predecessor_unconfirmed");
+  // W1: the drift lands in the window.
+  assert.equal(r.w1.snapshotAtCall, null, "the entry's evidence read saw no settlement");
+  assert.equal(r.w1.injection, "committed", "the concurrent Core write itself commits");
+  assert.deepEqual(
+    { result: r.w1.result, coreWrittenByEntry: r.w1.coreWrittenByEntry, settlement: r.w1.settlement },
+    { result: { refused: "pilot_settlement_conflict" }, coreWrittenByEntry: false, settlement: null },
+    `drift in the window → ${JSON.stringify(r.w1.result)}; stderr: ${child.reportable()}`,
+  );
+  assert.deepEqual(
+    r.w1.activations,
+    [...Array.from({ length: 5 }, () => ["blocked", "closed"]), ["enabled", "enabled"]],
+  );
+  assert.equal(r.ledgerUnchangedAfterW1, true);
+  // The site going stale inside the window is an ordinary refusal as well:
+  // nothing written, nothing sealed.
+  assert.deepEqual(r.siteStaleInWindow, {
+    result: { refused: "OWNER_PILOT_SITE_STALE" },
+    coreUnchanged: true,
+  });
+  // The composition recovers: an ordinary Core write commits, then another
+  // writer settles the tail in the window with the other same-text id.
+  assert.equal(r.restore, "committed");
+  assert.equal(r.w2.snapshotAtCall, null);
+  assert.equal(r.w2.injection, "committed");
+  assert.deepEqual(
+    { result: r.w2.result, coreWrittenByEntry: r.w2.coreWrittenByEntry },
+    { result: { refused: "pilot_settlement_conflict" }, coreWrittenByEntry: false },
+    `another writer's settlement with another id in the window → ${JSON.stringify(r.w2.result)}; stderr: ${child.reportable()}`,
+  );
+  // The other writer's record stands exactly as it wrote it.
+  assert.equal(r.w2.settlement.authorizationMessageId, r.messageIds.redelivered);
+  assert.deepEqual(r.w2.activations, Array.from({ length: 6 }, () => ["blocked", "closed"]));
+  assert.equal(r.ledgerUnchangedAfterW2, true);
+  // Afterwards: the verified id cannot ride that record, a later Core write
+  // commits and the composition releases.
+  assert.deepEqual(r.repeatAfterConflict, { refused: "pilot_settlement_mismatch" });
+  assert.equal(r.coreUnchangedAfterRepeat, true);
+  assert.equal(r.lateWrite, "committed");
+  assert.equal(r.close, "released");
+  assert.equal(r.contextClosed, true);
+});
+
+test("W2 [real handler, real concurrent write] another writer settles the SAME facts in the window: the entry returns that retained record, writes nothing, and the composition stays usable", { timeout: 180000 }, async (t) => {
+  const child = await closePeer(t, "window-same");
+  const r = await child.next();
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.control, "pilot_predecessor_unconfirmed");
+  assert.equal(r.w1.snapshotAtCall, null, "the entry's evidence read saw no settlement");
+  assert.equal(r.w1.injection, "committed");
+  assert.equal(r.w1.coreWrittenByEntry, false, "the entry wrote nothing");
+  assert.equal(r.w1.result.settled?.status, "settled", `the entry answers with the retained record: ${JSON.stringify(r.w1.result)}; stderr: ${child.reportable()}`);
+  // The record is the other writer's, bound to the same three facts.
+  assert.deepEqual(r.w1.result.settled.settlement, r.w1.settlement);
+  assert.equal(r.w1.settlement.authorizationMessageId, r.messageIds.pinned);
+  assert.equal(r.w1.settlement.ledgerFileId, r.ledgerFileId);
+  assert.deepEqual(r.w1.activations, Array.from({ length: 6 }, () => ["blocked", "closed"]));
+  assert.equal(r.ledgerUnchangedAfterW1, true);
+  assert.deepEqual(r.repeat.settled?.settlement, r.w1.settlement);
+  assert.equal(r.coreUnchangedAfterRepeat, true);
+  assert.deepEqual(r.substitute, { refused: "pilot_settlement_mismatch" });
+  assert.equal(r.coreUnchangedAfterRepeats, true);
+  assert.equal(r.lateWrite, "committed");
+  assert.equal(r.close, "released");
+  assert.equal(r.contextClosed, true);
+});
+
+test("W3 [real handler, real concurrent write] the same words arrive once more in the window: window noise — the pinned close still settles and binds the pinned id, the noise message is retained untouched", { timeout: 180000 }, async (t) => {
+  const child = await closePeer(t, "window-noise");
+  const r = await child.next();
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.control, "pilot_predecessor_unconfirmed");
+  assert.equal(r.w1.snapshotAtCall, null);
+  assert.equal(r.w1.injection, "committed");
+  assert.equal(r.w1.coreWrittenByEntry, true, "the entry's own settlement is its write");
+  assert.deepEqual(r.w1.changedPaths, [
+    "/managedRuntimeRoutes/activations/5/code",
+    "/managedRuntimeRoutes/activations/5/state",
+    "/ownerPilotSettlement (added)",
+  ], "the noise message is retained untouched: only the tail route and the settlement differ");
+  assert.equal(r.w1.result.settled?.status, "settled", `noise in the window → ${JSON.stringify(r.w1.result)}; stderr: ${child.reportable()}`);
+  assert.equal(r.w1.settlement.authorizationMessageId, r.messageIds.pinned);
+  assert.deepEqual(r.w1.activations, Array.from({ length: 6 }, () => ["blocked", "closed"]));
+  assert.equal(r.ledgerUnchangedAfterW1, true);
+  assert.equal(r.lateWrite, "committed");
+  assert.equal(r.close, "released");
 });
 
 test("E2 a ledger swapped under the path is refused by identity, and the swapped-in file is never read as the anchor's", (t) => {

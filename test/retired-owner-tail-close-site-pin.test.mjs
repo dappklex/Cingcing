@@ -193,7 +193,7 @@ async function closePeer(t, mode) {
     await rm(base, { recursive: true, force: true });
   }
   t.after(stop);
-  p.send({ base, mode });
+  p.send({ base, scenario: mode });
   return {
     async next() {
       try {
@@ -207,38 +207,31 @@ async function closePeer(t, mode) {
   };
 }
 
+// Adapted to the expanded review peer (the 28-case suite copied verbatim from
+// the parallel Opus review): the counterexample scenario is now `oldid`, which
+// adds Core's fake state pin to the old same-text fact; the newer-redelivery
+// self-select lives in `main` and in the review suite's own P-series.
 test("C1 [A4, real handler] an old same-text whole-valid copy cannot self-select the authorization: only the site's pinned message settles, the record binds exactly it, and the decoy stays as it was", { timeout: 180000 }, async (t) => {
-  const child = await closePeer(t, "pin");
+  const child = await closePeer(t, "oldid");
   const r = await child.next();
   assert.equal(r.ok, true, JSON.stringify(r));
   assert.equal(r.handlerRegistered, true, "registered with the startup inputs and the pin");
   assert.equal(r.historyRows, 6);
   assert.equal(r.identityKept, true);
   assert.equal(r.pin.messageId, r.messageId);
-  // The counterexample fact: the redelivered copy — same account, same private
-  // chat, same words, received status — verifies whole on its own. Only the pin
+  // The counterexample fact: the old copy — same account, same private chat,
+  // same words, received status — verifies whole on its own. Only the pin
   // stands between it and the immutable record.
-  assert.equal(r.decoyVerifiesWhole, true);
-  // The entry cannot self-select it, nor an unknown id, nor another tail,
-  // nor another project: each is a mismatch, each writes nothing.
-  assert.deepEqual(
-    {
-      selfSelect: r.selfSelect.refused,
-      unknownSelfSelect: r.unknownSelfSelect.refused,
-      staleTail: r.staleTail.refused,
-      foreignProject: r.foreignProject.refused,
-    },
-    {
-      selfSelect: "pilot_settlement_mismatch",
-      unknownSelfSelect: "pilot_settlement_mismatch",
-      staleTail: "pilot_settlement_mismatch",
-      foreignProject: "pilot_settlement_mismatch",
-    },
-  );
-  assert.equal(r.coreUnchangedAfterSelfSelect, true);
-  assert.equal(r.ledgerUnchangedAfterSelfSelect, true);
+  assert.equal(r.old.verifiesWhole, true);
+  assert.equal(r.old.createdAt < r.old.pinnedCreatedAt, true);
+  // The entry cannot self-select it: a mismatch, nothing written.
+  assert.deepEqual(r.old.attempt, { refused: "pilot_settlement_mismatch" });
+  assert.equal(r.old.settlementAfterAttempt, null);
+  assert.deepEqual(r.old.tailAfterAttempt, ["enabled", "enabled"]);
+  assert.equal(r.coreUnchangedAfterOld, true);
+  assert.equal(r.ledgerUnchangedAfterOld, true);
   // The acceptance: the pinned id settles, the record binds exactly it — the
-  // newer copy of the same words neither replaced it nor was consumed.
+  // decoy neither replaced it nor was consumed.
   assert.equal(
     r.result.refused,
     undefined,
@@ -247,8 +240,14 @@ test("C1 [A4, real handler] an old same-text whole-valid copy cannot self-select
   assert.equal(r.result.settled.status, "settled");
   assert.deepEqual(r.result.settled.settlement, r.settlement);
   assert.equal(r.settlement.approvalId, independentLoginRenewal);
-  assert.equal(r.pinnedBinding, true, "the settlement names the pinned message id");
-  assert.equal(r.decoyUntouched, true, "the decoy copy stays received and whole");
+  assert.equal(r.settlement.authorizationMessageId, r.messageId, "the settlement names the pinned message id");
+  assert.equal(r.settlement.authorizationMessageId, r.pin.messageId);
+  assert.notEqual(r.settlement.authorizationMessageId, r.messageIds.old);
+  assert.deepEqual(r.changedPaths, [
+    "/managedRuntimeRoutes/activations/5/code",
+    "/managedRuntimeRoutes/activations/5/state",
+    "/ownerPilotSettlement (added)",
+  ]);
   assert.deepEqual(
     r.activations,
     Array.from({ length: 6 }, () => ["blocked", "closed"]),
@@ -256,28 +255,34 @@ test("C1 [A4, real handler] an old same-text whole-valid copy cannot self-select
   assert.equal(r.coreUnchangedAfterMain, false);
   assert.equal(r.ledgerUnchangedAfterMain, true, "the close writes Core only");
   // After the close: the pinned repeat re-settles the retained record, the
-  // substituted id is refused, and the expected refusals never poison the
-  // write gate.
+  // old id is refused, and the expected refusals never poison the write gate.
   assert.equal(r.repeat.settled.status, "settled");
   assert.deepEqual(r.repeat.settled.settlement, r.settlement);
-  assert.equal(r.substituteAfter.refused, "pilot_settlement_mismatch");
+  assert.equal(r.coreUnchangedAfterRepeat, true);
+  assert.deepEqual(r.thenOld, { refused: "pilot_settlement_mismatch" });
+  assert.equal(r.coreUnchangedAfterThenOld, true);
+  assert.equal(r.decoyUntouched, true, "the decoy copy stays received and whole");
+  assert.equal(r.statePinUntouched, true, "the fake pin inside Core state is neither used nor removed");
+  assert.equal(r.ledgerUnchangedAfterRepeats, true);
   assert.deepEqual(
     { lateWrite: r.lateWrite, close: r.close },
     { lateWrite: "committed", close: "released" },
     `after the pinned close: an unrelated Core write → ${r.lateWrite}, close() → ${JSON.stringify(r.close)}; stderr: ${child.reportable()}`,
   );
-  assert.notEqual(r.substituteAfter.refused, "writer_cleanup_unconfirmed");
 });
 
 test("C2 [real handler] a site without a pin cannot settle at all: the entry refuses unpinned with nothing written and the composition still releases", { timeout: 180000 }, async (t) => {
   const child = await closePeer(t, "unpinned");
   const r = await child.next();
   assert.equal(r.ok, true, JSON.stringify(r));
-  assert.equal(r.pin, null);
   assert.equal(r.handlerRegistered, true);
   assert.equal(r.historyRows, 6);
-  assert.equal(r.unpinned.refused, "pilot_settlement_unpinned");
-  assert.equal(r.coreUnchangedAfterUnpinned, true);
-  assert.equal(r.ledgerUnchangedAfterUnpinned, true);
+  assert.deepEqual(r.refusal, { refused: "pilot_settlement_unpinned" });
+  assert.deepEqual(r.refusalRepeat, { refused: "pilot_settlement_unpinned" });
+  assert.equal(r.coreUnchangedAfterRefusal, true);
+  assert.equal(r.ledgerUnchangedAfterRefusal, true);
+  assert.equal(r.settlement, null);
+  assert.equal(r.lateWrite, "committed", "an expected refusal never poisons the write gate");
   assert.equal(r.close, "released");
+  assert.equal(r.contextClosed, true);
 });
