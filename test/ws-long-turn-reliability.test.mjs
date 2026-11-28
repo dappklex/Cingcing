@@ -411,7 +411,8 @@ async function routeHarness({ turnTimeoutMs } = {}) {
     transport,
     event,
     eventually,
-    start: async () => {
+    start: async (overrides = {}) => {
+      const timeout = overrides.turnTimeoutMs === undefined ? turnTimeoutMs : overrides.turnTimeoutMs;
       const service = await startManagedClaudeRouting({
         file,
         core,
@@ -426,7 +427,7 @@ async function routeHarness({ turnTimeoutMs } = {}) {
           contract,
           endpoint: model.endpoint,
         },
-        ...(turnTimeoutMs !== undefined ? { turnTimeoutMs } : {}),
+        ...(timeout ? { turnTimeoutMs: timeout } : {}),
       });
       services.push(service);
       return service;
@@ -738,6 +739,13 @@ test("the source behind a timed-out turn is refused by the blocked session and f
     assert.equal(h.dispatch("om_s2")?.launch, null);
     const during = service.status("p");
     assert.equal(during.resumable, 0, "a dispatch-refused source is never resumable");
+    // No withdrawal has ever run on this route: the stop-scoped dispositions
+    // read zero — the timeout's cut and the refusal belong to no stop.
+    assert.deepEqual(
+      { interrupted: during.interrupted, refused: during.refused, neverServed: during.neverServed, drained: during.drained },
+      { interrupted: 0, refused: 0, neverServed: 0, drained: 0 },
+      "without a withdrawal the four dispositions are zero",
+    );
     assert.deepEqual(
       h.fencedRows(),
       [{ message_id: "om_s2", reason: "session_conflict" }],
@@ -756,6 +764,63 @@ test("the source behind a timed-out turn is refused by the blocked session and f
       () => h.outboundText().includes("stored WORD-s3"),
       "the route serves on with the source after it", 60000);
     assert.equal(h.modelRequests, 2, "one request for the timed-out turn, one for the served one");
+  } finally {
+    await h.closeAll();
+  }
+});
+
+// The dispositions name THIS stop's own work, not the project's lifetime: a
+// turn an earlier route's own timeout cut, and a turn served through before
+// the withdrawal ever began, are not the stop's doing. Only the turn this
+// stop cut counts interrupted, only the sources refused after it count
+// refused, only the turns completed after it count drained — and a route
+// that never withdrew names zeros.
+test("a refused withdrawal's dispositions narrow to its own stop: an earlier timed-out turn and an earlier served turn are not its doing — the refusal and status name only the turn this stop cut", { timeout: 300000 }, async (t) => {
+  if (skip) return t.skip(skip);
+  const h = await routeHarness({ turnTimeoutMs: 3000 });
+  try {
+    h.mode.model = "hung";
+    const first = await h.start();
+    // A turn the route's own timeout cuts — never a withdrawal's stop. The
+    // source right behind it is refused by the blocked session (fenced with
+    // that code), and the one after the next is served through: all before
+    // any withdrawal began.
+    await h.receive(first, "om_d1", "Remember WORD-d1. Reply OK.");
+    await h.eventually(() => Boolean(h.dispatch("om_d1")?.code), "d1 timed out", 60000);
+    h.mode.model = "normal";
+    await h.receive(first, "om_d2", "Remember WORD-d2. Reply OK.");
+    await h.eventually(() => h.dispatch("om_d2")?.code === "session_conflict", "d2 refused by the blocked session", 60000);
+    await h.receive(first, "om_d3", "Remember WORD-d3. Reply OK.");
+    await h.eventually(
+      () => h.outboundText().includes("stored WORD-d3") &&
+        h.turns().find((x) => x.source_key === "om_d3")?.status === "completed",
+      "d3 served and settled", 60000);
+    await first.close();
+    // A fresh route over the same ledger, no turn timeout: d4's turn hangs
+    // for this withdrawal's stop to cut; d5 queues behind it (refused by the
+    // session the cut leaves blocked) and d6 opens a fresh hung turn that
+    // keeps the chain busy past the bound.
+    h.mode.model = "hung";
+    const service = await h.start({ turnTimeoutMs: null });
+    for (const id of ["om_d4", "om_d5", "om_d6"])
+      await h.receive(service, id, "Remember WORD-" + id.slice(3) + ". Reply OK.");
+    await h.eventually(() => h.modelRequests >= 3, "d4's turn hung on the model", 30000);
+    const refusal = await service.withdraw("p").then(
+      () => null,
+      (error) => error,
+    );
+    assert.equal(refusal?.code, "claude_handover_turn_in_flight");
+    assert.deepEqual(
+      { interrupted: refusal.interrupted, refused: refusal.refused, neverServed: refusal.neverServed, drained: refusal.drained },
+      { interrupted: 1, refused: 1, neverServed: 0, drained: 0 },
+      "the refusal names only this stop's cut and refusal, not the earlier timeout, fenced source or served turn",
+    );
+    const during = service.status("p");
+    assert.deepEqual(
+      { interrupted: during.interrupted, refused: during.refused, neverServed: during.neverServed, drained: during.drained },
+      { interrupted: 1, refused: 0, neverServed: 0, drained: 0 },
+      "status names the same",
+    );
   } finally {
     await h.closeAll();
   }
