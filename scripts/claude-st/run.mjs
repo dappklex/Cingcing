@@ -537,7 +537,9 @@ function liveClaudePids(stateDir) {
 }
 async function waitFor(predicate, what, timeoutMs = 60000) {
   const deadline = Date.now() + timeoutMs;
-  while (!(await predicate())) {
+  for (;;) {
+    const v = await predicate();
+    if (v) return v;
     assert.ok(Date.now() < deadline, "timed out waiting for " + what);
     await sleep(25);
   }
@@ -810,12 +812,26 @@ async function main() {
   await scenario("two turns: one owned session, only the new question on the wire, receipts in order", async () => {
     const first = await receive(g1, "om_st_1", "Remember WORD-st1. Reply OK.");
     assert.equal(first.status, "received");
-    const s1 = await settled(g1, "om_st_1");
+    // The receipt is durable before the turn runs; wait for the turn and its
+    // delivery instead of reading the ledger once.
+    const s1 = await waitFor(
+      async () => {
+        const s = await settled(g1, "om_st_1");
+        return s.turn === "completed" && s.delivery === "sent" ? s : null;
+      },
+      "om_st_1 completed and its receipt sent",
+    );
     assert.equal(s1.turn, "completed");
     assert.equal(s1.delivery, "sent");
     const second = await receive(g1, "om_st_2", "Return the remembered word.");
     assert.equal(second.status, "received");
-    const s2 = await settled(g1, "om_st_2");
+    const s2 = await waitFor(
+      async () => {
+        const s = await settled(g1, "om_st_2");
+        return s.turn === "completed" && s.delivery === "sent" ? s : null;
+      },
+      "om_st_2 completed and its receipt sent",
+    );
     assert.equal(s2.turn, "completed");
     assert.equal(s2.delivery, "sent");
     const out = await outbound(g1);
@@ -928,7 +944,13 @@ async function main() {
     await g1.call("armSendFailure", { count: 1 });
     const r = await receive(g1, "om_st_6", "Remember WORD-st6. Reply OK.");
     assert.equal(r.status, "received");
-    const s6 = await settled(g1, "om_st_6");
+    const s6 = await waitFor(
+      async () => {
+        const s = await settled(g1, "om_st_6");
+        return s.turn === "completed" && s.delivery === "uncertain" ? s : null;
+      },
+      "om_st_6 completed with an uncertain receipt",
+    );
     assert.equal(s6.turn, "completed");
     assert.equal(s6.delivery, "uncertain");
     assert.equal(s6.externalId, null);
@@ -936,7 +958,13 @@ async function main() {
     assert.equal(out.filter((o) => o.text === "stored WORD-st6").length, 1);
     const next = await receive(g1, "om_st_7", "Return the remembered word.");
     assert.equal(next.status, "received");
-    const s7 = await settled(g1, "om_st_7");
+    const s7 = await waitFor(
+      async () => {
+        const s = await settled(g1, "om_st_7");
+        return s.turn === "completed" && s.delivery === "sent" ? s : null;
+      },
+      "om_st_7 completed and its receipt sent",
+    );
     assert.equal(s7.turn, "completed");
     assert.equal(s7.delivery, "sent");
     const out2 = await outbound(g1);
@@ -969,7 +997,14 @@ async function main() {
       process.kill(pid, "SIGKILL");
       const r = await pending;
       assert.equal(r.status, "received");
-      const s8 = await settled(g1, "om_st_8");
+      // Wait for the killed turn's terminal settlement, not a single read.
+      const s8 = await waitFor(
+        async () => {
+          const s = await settled(g1, "om_st_8");
+          return ["failed", "interrupted", "uncertain"].includes(s.turn) && s.delivery === "none" ? s : null;
+        },
+        "om_st_8 settled to a terminal non-completed turn with no receipt",
+      );
       assert.notEqual(s8.turn, "completed");
       assert.equal(s8.delivery, "none");
       assert.equal((await outbound(g1)).length, before);
@@ -978,7 +1013,16 @@ async function main() {
       // longer trusted: no frame, no reply, never the ordinary path.
       const later = await receive(g1, "om_st_9", "Return the remembered word.");
       assert.equal(later.status, "received");
-      const s9 = await settled(g1, "om_st_9");
+      const s9 = await waitFor(
+        async () => {
+          const s = await settled(g1, "om_st_9");
+          return (s.code === "session_conflict" && s.turn === null) ||
+            ["failed", "interrupted", "uncertain"].includes(s.turn)
+            ? s
+            : null;
+        },
+        "om_st_9 settled: refused by the dead session or a terminal non-completed turn",
+      );
       const l = ledger();
       const facts = {
         disposition: r,
@@ -1027,6 +1071,13 @@ async function main() {
     const old1 = await receive(g2, "om_st_1", "Remember WORD-st1. Reply OK.", { eventId: "evt_after_restart" });
     const old8 = await receive(g2, "om_st_8", "Remember WORD-hold8. Reply OK.", { eventId: "evt_after_restart" });
     const fresh = await receive(g2, "om_st_10", "Remember WORD-st10. Reply OK.");
+    await waitFor(
+      async () => {
+        const s = await settled(g2, "om_st_10");
+        return s.turn === "completed" && s.delivery === "sent";
+      },
+      "om_st_10 completed and its receipt sent",
+    );
     const out = await outbound(g2);
     const l = ledger();
     const facts = {
@@ -1085,6 +1136,15 @@ async function main() {
     await g3.call("activate", {}, 60000);
     const again = await receive(g3, "om_st_11", "Remember WORD-hold11. Reply OK.", { eventId: "evt_after_crash" });
     const fresh = await receive(g3, "om_st_12", "Remember WORD-st12. Reply OK.");
+    // The refusal lands in the dispatch row after the durable receipt; wait
+    // for it instead of a single read.
+    await waitFor(
+      async () => {
+        const s = await settled(g3, "om_st_12");
+        return s.code === "workspace_busy" && s.turn === null;
+      },
+      "om_st_12 refused with workspace_busy and no turn",
+    );
     const out = await outbound(g3);
     const l = ledger();
     const crashed = l.turns.find((t) => t.messageId === "om_st_11");
@@ -1297,17 +1357,29 @@ async function main() {
     const requests = model.requests.length;
     const sessionsBefore = ledger().sessions.length;
     const first = await receiveLive(live1, "om_live_1", "Remember WORD-e1a1. Reply OK.");
-    await waitFor(async () => settled(live1, "om_live_1").code !== null, "the first source to settle");
+    const firstSettled = await waitFor(
+      async () => {
+        const s = await settled(live1, "om_live_1");
+        return s.code !== null && s.turn === null && s.delivery === "none" ? s : null;
+      },
+      "the first source to settle waiting_credentials",
+    );
     // The credential is still missing: the next source is refused on its own.
     const second = await receiveLive(live1, "om_live_2", "Remember WORD-e2a2. Reply OK.");
-    await waitFor(async () => settled(live1, "om_live_2").code !== null, "the second source to settle");
+    const secondSettled = await waitFor(
+      async () => {
+        const s = await settled(live1, "om_live_2");
+        return s.code !== null && s.turn === null && s.delivery === "none" ? s : null;
+      },
+      "the second source to settle waiting_credentials",
+    );
     const added = await addedLaunches(before, 2);
     const l = ledger();
     const facts = {
       first,
       second,
-      firstSettled: await settled(live1, "om_live_1"),
-      secondSettled: await settled(live1, "om_live_2"),
+      firstSettled,
+      secondSettled,
       credentialAsks: await claudeAsks(live1),
       dispatches: l.dispatches.filter((d) => d.messageId.startsWith("om_live_")),
       launches: added,
@@ -1379,10 +1451,22 @@ async function main() {
     const asksBefore = (await claudeAsks(live1)).length;
     const replay = await receiveLive(live1, "om_live_1", "Remember WORD-e1a1. Reply OK.", { eventId: "evt_live_replay" });
     const fresh = await receiveLive(live1, "om_live_3", "Remember WORD-e3b3. Reply OK.");
-    const s3 = await settled(live1, "om_live_3");
+    const s3 = await waitFor(
+      async () => {
+        const s = await settled(live1, "om_live_3");
+        return s.turn === "completed" && s.delivery === "sent" ? s : null;
+      },
+      "om_live_3 completed and its receipt sent",
+    );
     // A second turn keeps the owned session: no second launch, no second read.
     const again = await receiveLive(live1, "om_live_4", "Return the remembered word.");
-    const s4 = await settled(live1, "om_live_4");
+    const s4 = await waitFor(
+      async () => {
+        const s = await settled(live1, "om_live_4");
+        return s.turn === "completed" && s.delivery === "sent" && s.session === s3.session ? s : null;
+      },
+      "om_live_4 completed on the same owned session with its receipt sent",
+    );
     const added = await addedLaunches(before, 1, false);
     const l = ledger();
     const cli = liveClaudePids(site.stateDir);
@@ -1464,7 +1548,13 @@ async function main() {
     const refusedAgain = await receiveLive(live2, "om_live_1", "Remember WORD-e1a1. Reply OK.", { eventId: "evt_live_restart" });
     const servedAgain = await receiveLive(live2, "om_live_3", "Remember WORD-e3b3. Reply OK.", { eventId: "evt_live_restart" });
     const fresh = await receiveLive(live2, "om_live_5", "Remember WORD-e5c5. Reply OK.");
-    const s5 = await settled(live2, "om_live_5");
+    const s5 = await waitFor(
+      async () => {
+        const s = await settled(live2, "om_live_5");
+        return s.turn === "completed" && s.delivery === "sent" ? s : null;
+      },
+      "om_live_5 completed and its receipt sent",
+    );
     const added = await addedLaunches(before, 1, false);
     const out = (await outbound(live2)).map((o) => [o.receiveIdType, o.receiveId, o.text]);
     const asks = await claudeAsks(live2);
