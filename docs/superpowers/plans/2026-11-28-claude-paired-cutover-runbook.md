@@ -284,7 +284,10 @@ CINGCING_OLD_ORDINARY_ROOT=/tmp/cingcing-772e40f \
 - [ ] Claude 账本守卫先于入口：seal / seal-rollback 与回退加载前核对 `managed-claude.sqlite` 存在、可读、
       是库，实际身份（dev/ino/birthtime）与停机记录一致，只读完整性/结构检查通过，两库保留证据齐全
       （大小只是辅助，不单独作数）；§6 R3 的三处形态①缺口（不可读 / 非库 / 原地截断）在入口加载前被拒绝
-      并给出停止信号，而不是由入口静默采用或整站崩溃。
+      并给出停止信号，而不是由入口静默采用或整站崩溃。基线：Core 账本对 seal 备份与 seal-rollback 快照，
+      Claude 账本对 seal-rollback 停机快照（首站 seal 时生产尚无此库，存在即停，§4.0）；回退入口加载时
+      两库都须与 seal-rollback 快照逐行一致。计量（B 线口径）：身份 = dev/ino/birthtime；内容 = 整库 sha +
+      全表行逐行对照；只读完整性/结构检查只证结构合法，结构合法的原地改写另列为信任边界，不算内容证明。
 - [ ] `site.json` 记有 prepare 的 Claude 绑定证明：站点只有本轮目标的绑定；q 红例按 §8.1 处理。
 
 ## 9. 仍缺真实宿主证据的步骤
