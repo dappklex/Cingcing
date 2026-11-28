@@ -226,19 +226,39 @@ test(
   (t) => {
     // Red control (recorded, pre-fix e686a8e): the same injected in-window
     // failure left the two frozen writers as T-state orphans (the old finally
-    // only removed directories). The test's own cleanup killed them. With the
-    // fix the same injection must leave no process behind.
+    // only removed directories, and a kill loop placed AFTER the assertions
+    // never ran — the assertion threw first, so that red demo was cleaned up
+    // BY HAND). On this tree the automatic path is the t.after below,
+    // registered before any assertion: even when a red assertion throws, the
+    // test itself SIGCONTs and SIGKILLs every frozen pid. A manual red
+    // control on an unfixed tree still relies on human cleanup.
     const { r } = runDriver(t, "HEAD", ["--fault", "settle-window"]);
-    assert.notEqual(r.status, 0, "the injected fault fails the driver");
-    assert.match(r.stderr ?? "", /injected fault in the settle freeze window/);
     const pidLine = (r.stdout ?? "")
       .split("\n")
       .find((l) => l.startsWith("frozen-orphan-pids "));
-    assert.ok(pidLine, "the driver printed the frozen pids before failing");
     const pids = pidLine
-      .slice("frozen-orphan-pids ".length)
-      .split(",")
-      .map((s) => Number(s.trim()));
+      ? pidLine
+          .slice("frozen-orphan-pids ".length)
+          .split(",")
+          .map((s) => Number(s.trim()))
+      : [];
+    // Belt and braces for the machine, never a pass condition — and reachable
+    // on the red path too, because t.after callbacks run after a failed test.
+    t.after(() => {
+      for (const pid of pids) {
+        try {
+          process.kill(pid, "SIGCONT");
+        } catch {}
+      }
+      for (const pid of pids) {
+        try {
+          process.kill(pid, "SIGKILL");
+        } catch {}
+      }
+    });
+    assert.notEqual(r.status, 0, "the injected fault fails the driver");
+    assert.match(r.stderr ?? "", /injected fault in the settle freeze window/);
+    assert.ok(pidLine, "the driver printed the frozen pids before failing");
     assert.equal(pids.length, 2, "the P1 writer pair was frozen");
     // Zero residue: both resumed processes are stopped by the finally and
     // gone — poll ps until absent (bounded), then assert.
@@ -254,12 +274,5 @@ test(
     }
     const still = pids.filter((pid) => alive().includes(String(pid)));
     assert.deepEqual(still, [], "no frozen orphan survives the driver's finally");
-    // Belt and braces for the machine, never a pass condition: if anything
-    // did leak, kill it here so the test leaves nothing behind.
-    for (const pid of still) {
-      try {
-        process.kill(pid, "SIGKILL");
-      } catch {}
-    }
   },
 );
