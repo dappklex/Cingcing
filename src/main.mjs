@@ -760,16 +760,20 @@ async function composePlugin(host, options, atomic) {
               { code: "claude_handover_drain_unconfirmed" },
             );
           if (!residual || !residual.trust.fileId) {
-            // A registered path names its refusal; an unregistered site keeps
+            // A registered path names its refusal — the residual's own code
+            // when it opened nothing (the fixed file no longer holds a
+            // ledger), else Core's record read now; an unregistered site keeps
             // the one refusal it always had, unless a file Core never verified
             // sits at the path.
             const trust = claude.claudeLedgerTrust(store.snapshot(), claudeLedger);
             const code =
+              residual?.trust.code ??
               trust.code ??
               (residual ? "claude_handover_ledger_untrusted" : "claude_handover_drain_unconfirmed");
             throw Object.assign(new Error("Claude private-chat drain unconfirmed"), {
               code,
-              detail: trust.code ? { phase: trust.phase } : undefined,
+              // The record's phase, whichever of the two named the code.
+              detail: residual?.trust.code || trust.code ? { phase: trust.phase } : undefined,
             });
           }
           let drained;

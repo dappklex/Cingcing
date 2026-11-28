@@ -1194,3 +1194,211 @@ test(
     );
   },
 );
+
+// The fixed ledger emptied in place (a truncation to zero bytes: the same
+// file, so the identity Core fixed and nothing else). The ordinary entry (the
+// selection gone, no decision in effect) checks the file read only before any
+// reader — let alone the read-write constructor, which would initialize the
+// empty file as a fresh ledger and let every answered source run again.
+// Nothing opens: the file stays empty, no temporary ledger, one diagnostic
+// naming the damaged refusal and the record-named project; every private
+// source of that project is kept off the ordinary path on the record alone,
+// the other project serves and Core keeps writing. The original content back
+// in the same file: the entry reads its claims again — the answered source's
+// redelivery stays denied, a fresh source is served.
+test(
+  "D3, the fixed ledger emptied in place before the ordinary entry: nothing opens (the file stays empty — never initialized as a fresh ledger — no temporary ledger, one diagnostic naming claude_handover_ledger_damaged and the record-named project), the answered source never runs again (ignored, no model request, nothing replayed), the other project serves while Core keeps writing; the original content back in the same file, the redelivery stays denied and a fresh source is served",
+  { timeout: 180000, skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed" },
+  async (t) => {
+    const h = await harness(t, { file: true, handover: true });
+    assert.equal(
+      (await h.receive("om_d1x", "Remember WORD-d3. Reply OK.", { createdAt: Date.now() })).status,
+      "received",
+    );
+    assert.deepEqual(h.outboundText(), ["stored WORD-d3"]);
+    await h.close();
+    const record = await h.coreRecord();
+    assert.match(record.fileId, /^[0-9a-f]{64}$/);
+    assert.equal(record.intent, undefined);
+    const fixed = await h.fileShape();
+    const original = await readFile(h.file);
+    // Emptied in place: the same file (same inode), zero bytes.
+    await writeFile(h.file, "");
+    const emptied = await h.fileShape();
+    assert.equal(emptied.ino, fixed.ino);
+    assert.equal(emptied.size, 0);
+    assert.equal(emptied.sha, createHash("sha256").update("").digest("hex"));
+    await rm(join(h.dir, "claude-routing.json"));
+    await h.dropHandoverRecord();
+    const lines = captureDiagnostics(t);
+    await h.reopen();
+    // Never initialized: still the same empty file, no temporary ledger, and
+    // Core's record is not reshaped by the refusal.
+    assert.deepEqual(await h.fileShape(), emptied);
+    assert.deepEqual(await h.strangers(), []);
+    assert.equal((await h.snapshot()).ownerPilotClaudeRouting, undefined);
+    assert.deepEqual(await h.coreRecord(), record);
+    assert.deepEqual(
+      lines.filter((line) => /^\[Cingcing\] Claude 私聊(路由未装配|账本未被打开)/.test(line)),
+      [
+        "[Cingcing] Claude 私聊账本未被打开（claude_handover_ledger_damaged）：账本身份以 Core 记录为准，路径上的文件未被修改；Core 记录点名的项目（p）的私聊暂不走普通路径，其他项目照常。",
+      ],
+    );
+    // The answered source again (a redelivery under another event id, and a
+    // fresh one of the same project): kept off the ordinary path — nothing is
+    // read that could tell a claimed source from a fresh one, so nothing runs
+    // again. Ignored, no terminal input, no model request, no reply.
+    assert.equal(
+      (await h.receive("om_d1x", "Remember WORD-d3. Reply OK.", { createdAt: Date.now(), eventId: "evt_again" }))
+        .status,
+      "ignored",
+    );
+    assert.equal(
+      (await h.receive("om_d3x", "a fresh source of the same project", { createdAt: Date.now() })).status,
+      "ignored",
+    );
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.deepEqual(h.privateInputs, []);
+    assert.equal(h.model.requests.length, 1);
+    assert.equal(h.outbound.length, 1);
+    assert.deepEqual(await h.fileShape(), emptied);
+    // Another project serves, and Core keeps writing.
+    await h.receive("om_d2x", "other project under an emptied ledger", {
+      app: "cli_other",
+      actor: "ou_other",
+      chat: "oc_q",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.deepEqual(
+      h.privateInputs.map((i) => i.terminal),
+      ["other-terminal"],
+    );
+    await h.setProjectStatus("q", "paused");
+    const state = JSON.parse(await readFile(join(h.dir, "state.json"), "utf8"));
+    assert.equal(state.projects.find((p) => p.id === "q").status, "paused");
+    assert.deepEqual(state.claudeLedger, record);
+    assert.deepEqual(await h.fileShape(), emptied);
+    assert.deepEqual(await h.strangers(), []);
+    // The original content back in the same file: the entry reads its claims
+    // again — the answered source's redelivery stays denied, and a fresh
+    // source of the project is served as before.
+    await h.close();
+    await writeFile(h.file, original);
+    assert.equal((await h.fileShape()).ino, fixed.ino);
+    await h.reopen();
+    assert.equal((await h.snapshot()).ownerPilotClaudeRouting, undefined);
+    assert.equal(
+      (await h.receive("om_d1x", "Remember WORD-d3. Reply OK.", { createdAt: Date.now(), eventId: "evt_third" }))
+        .status,
+      "ignored",
+    );
+    assert.equal(
+      (await h.receive("om_d4x", "Remember WORD-d4. Reply OK.", { createdAt: Date.now() + 1000 })).status,
+      "received",
+    );
+    // The ordinary path serves the fresh source of the project, as before the
+    // route: the project's terminal takes it (the other project's input from
+    // above is the first), no model route, nothing of the answered source.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.deepEqual(
+      h.privateInputs.map((i) => i.terminal),
+      ["other-terminal", "dm-terminal"],
+    );
+    assert.ok(h.privateInputs[1].text.includes("Remember WORD-d4. Reply OK."));
+    assert.ok(!h.privateInputs.some((i) => i.text.includes("WORD-d3")));
+    assert.equal(h.outbound.length, 1);
+    assert.equal(h.model.requests.length, 1);
+  },
+);
+
+// The same emptied file with the decision in effect: the composition refuses
+// with claude_handover_ledger_damaged — the route suspended for the named
+// project alone, the owner told once, the file never initialized, Core's
+// record unchanged — and the original content back in the same file lets the
+// next activation compose; the answered source's redelivery is a duplicate.
+test(
+  "D4, the fixed ledger emptied in place with the decision in effect: the composition refuses with claude_handover_ledger_damaged (the file stays empty, Core's record unchanged, the project suspended alone with one notice, the answered source fenced, the other project serving); the original content back in the same file, the next activation composes and the answered source's redelivery is a duplicate",
+  { timeout: 180000, skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed" },
+  async (t) => {
+    const h = await harness(t, { file: true, handover: true });
+    assert.equal(
+      (await h.receive("om_d1y", "Remember WORD-d4y. Reply OK.", { createdAt: Date.now() })).status,
+      "received",
+    );
+    await h.close();
+    const record = await h.coreRecord();
+    assert.match(record.fileId, /^[0-9a-f]{64}$/);
+    const original = await readFile(h.file);
+    await writeFile(h.file, "");
+    const emptied = await h.fileShape();
+    assert.equal(emptied.size, 0);
+    const lines = captureDiagnostics(t);
+    await h.reopen();
+    assert.deepEqual((await h.snapshot()).ownerPilotClaudeRouting, {
+      projectId: "p", status: "suspended", code: "claude_handover_ledger_damaged", fenced: true,
+    });
+    assert.deepEqual(await h.fileShape(), emptied);
+    assert.deepEqual(await h.strangers(), []);
+    assert.deepEqual(await h.coreRecord(), record);
+    // The answered source comes again: fenced, never the ordinary path, no
+    // model — with the owner's one notice.
+    assert.equal(
+      (await h.receive("om_d1y", "Remember WORD-d4y. Reply OK.", { createdAt: Date.now(), eventId: "evt_again" }))
+        .status,
+      "ignored",
+    );
+    assert.equal(h.privateInputs.length, 0);
+    assert.equal(h.model.requests.length, 1);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(h.outbound.length, 2);
+    assert.equal(
+      JSON.parse(h.outbound[1].data.content).text,
+      "Claude 私聊路由已暂停（claude_handover_ledger_damaged）：本项目的私聊消息暂不处理，已交接的旧来源与试运行指令不受影响。",
+    );
+    // Another project serves, and Core keeps writing.
+    await h.receive("om_d2y", "other project under an emptied ledger", {
+      app: "cli_other",
+      actor: "ou_other",
+      chat: "oc_q",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.deepEqual(
+      h.privateInputs.map((i) => i.terminal),
+      ["other-terminal"],
+    );
+    await h.setProjectStatus("q", "paused");
+    assert.deepEqual(await h.fileShape(), emptied);
+    assert.deepEqual(await h.coreRecord(), record);
+    assert.deepEqual(
+      lines.filter((line) => /^\[Cingcing\] Claude 私聊(路由未装配|账本未被打开)/.test(line)),
+      [
+        "[Cingcing] Claude 私聊路由未装配（claude_handover_ledger_damaged），仅隔离提案中归属可验证的项目 p；账本身份以 Core 记录为准，路径上的文件未被修改；其他项目不受影响。",
+      ],
+    );
+    // The original content back in the same file: the next activation composes
+    // the route for the record in effect; the answered source's redelivery is
+    // a duplicate (nothing runs again), and a fresh source is served.
+    await h.close();
+    await writeFile(h.file, original);
+    await h.reopen();
+    // The ordinary entry shows a composed route by what it does, not on the
+    // panel: the answered source's redelivery is a duplicate (nothing runs
+    // again), and a fresh source is served.
+    assert.equal(
+      (await h.receive("om_d1y", "Remember WORD-d4y. Reply OK.", { createdAt: Date.now(), eventId: "evt_third" }))
+        .status,
+      "duplicate",
+    );
+    assert.equal(
+      (await h.receive("om_d3y", "Remember WORD-d4z. Reply OK.", { createdAt: Date.now() + 1000 })).status,
+      "received",
+    );
+    for (let i = 0; i < 100 && h.outbound.length < 3; i++) await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.deepEqual(h.outboundText(), ["stored WORD-d4y", "Claude 私聊路由已暂停（claude_handover_ledger_damaged）：本项目的私聊消息暂不处理，已交接的旧来源与试运行指令不受影响。", "stored WORD-d4z"]);
+    assert.equal(h.model.requests.length, 2);
+    // The other project's terminal input alone: nothing of the anchor's
+    // sources fell to the ordinary path.
+    assert.deepEqual(h.privateInputs.map((i) => i.terminal), ["other-terminal"]);
+    assert.deepEqual(await h.coreRecord(), record);
+  },
+);

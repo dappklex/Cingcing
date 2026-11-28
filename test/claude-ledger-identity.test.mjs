@@ -15,7 +15,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, cp, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -30,6 +30,7 @@ import {
   claudeLedgerPathIdentity,
   claudeLedgerTrust,
   ensureClaudeLedger,
+  isClaudeLedgerRefusal,
 } from "../src/managed-claude-ledger.mjs";
 import { openManagedClaudeClaims } from "../src/managed-claude-routing.mjs";
 
@@ -564,6 +565,125 @@ test("a residual reader trusts Core's fixed file alone, reads it read-only, and 
   assert.equal(swapped.claims("q", "dm:ou_owner", "om_none"), false);
   // The copy is as it was made: not a byte of it changed by the reader.
   assert.equal(await sha256(f.file), digest);
+});
+
+test("a fixed identity whose file no longer holds a ledger — the same file emptied, overwritten, truncated, made unreadable, or holding another schema in place: refused as damaged, read only, nothing modified, no reader opens it and no read-write constructor reaches it; the original content back in the same file composes, and its claims deny again", async (t) => {
+  const f = await fixture(t);
+  const { fileId } = await f.ensure("p");
+  // The fixed ledger holds a claim: a source that must never run again.
+  {
+    const store = new ConversationStore(f.file, { claudeRouting: true });
+    store.registerAgent({ projectId: "p", agentId: "claude" });
+    store.registerChannel({ projectId: "p", channelId: "dm:ou_owner", kind: "private", mainAgentId: "claude" });
+    store.claimClaudeSource({
+      projectId: "p", channelId: "dm:ou_owner", messageId: "om_old", eventId: "evt_old",
+      actorId: "ou_owner", claimedAt: 1,
+    });
+    store.close();
+  }
+  const record = f.state();
+  const original = await readFile(f.file);
+  const mode = () => lstatSync(f.file).mode & 0o777;
+  const shape = async () => [await sha256(f.file), mtime(f.file), mode()];
+  // `unreadable`: the file cannot be digested while it is refused, so its
+  // time and mode are what the refusals must leave alone (its digest is
+  // compared once it is readable again).
+  const refused = async (reason, detail, { unreadable = false } = {}) => {
+    const was = unreadable ? [mtime(f.file), mode()] : await shape();
+    const attempt = await f.ensure("p").then(() => null, (error) => error);
+    assert.ok(isClaudeLedgerRefusal(attempt), "a typed refusal of the ledger procedure");
+    assert.equal(attempt.code, "claude_handover_ledger_damaged");
+    assert.equal(attempt.detail.reason, reason);
+    if (detail) assert.deepEqual(attempt.detail[detail[0]], detail[1]);
+    // Core's identity is untouched by the damage: the record still names the
+    // file and the identity reader still finds it — the structure is what
+    // refuses, and the record is not reshaped by it.
+    assert.deepEqual(claudeLedgerTrust(f.core.snapshot(), f.file), { phase: "fixed", fileId, code: null });
+    assert.deepEqual(f.state(), record);
+    // A reader opens nothing: the residual stands on the record alone — every
+    // private source of the project the record names is kept from the
+    // ordinary path, claimed or not; another project is not its business; a
+    // withdrawal over it is refused on the record's code.
+    const residual = openManagedClaudeClaims({ file: f.file, core: f.core });
+    assert.deepEqual(residual.trust, { phase: "record-only", fileId: null, code: "claude_handover_ledger_damaged" });
+    assert.equal(residual.claims("p", "dm:ou_owner", "om_old"), true);
+    assert.equal(residual.claims("p", "dm:ou_owner", "om_never"), true);
+    assert.equal(residual.claims("q", "dm:ou_owner", "om_old"), false);
+    assert.deepEqual(residual.status(), { status: "record-only", code: "claude_handover_ledger_damaged" });
+    assert.equal(residual.settle("p").refused.ledger, "claude_handover_ledger_damaged");
+    residual.close();
+    // The refusals modified nothing: not a byte, not a time, not a mode (no
+    // chmod, no journal, no schema creation), and nothing appeared beside it.
+    assert.deepEqual(unreadable ? [mtime(f.file), mode()] : await shape(), was);
+    assert.deepEqual(readdirSync(f.dir).filter((n) => n.startsWith("managed-claude.sqlite")), ["managed-claude.sqlite"]);
+  };
+  const restored = async () => {
+    await writeFile(f.file, original);
+    assert.equal(claudeLedgerPathIdentity(f.file), fileId);
+    assert.deepEqual(await f.ensure("p"), { phase: "fixed", fileId });
+    assert.deepEqual(f.state(), record);
+    const residual = openManagedClaudeClaims({ file: f.file, core: f.core });
+    assert.deepEqual(residual.trust, { phase: "fixed", fileId });
+    assert.equal(residual.claims("p", "dm:ou_owner", "om_old"), true);
+    assert.equal(residual.claims("p", "dm:ou_owner", "om_never"), false);
+    residual.close();
+  };
+  // Emptied in place: the same inode, zero bytes — what a read-write
+  // constructor would silently initialize as a fresh ledger.
+  await writeFile(f.file, "");
+  await refused("empty");
+  await restored();
+  // Overwritten in place with other bytes.
+  await writeFile(f.file, "not a database\n");
+  await refused("not_a_database");
+  await restored();
+  // Truncated: the header page alone survives.
+  await writeFile(f.file, original.subarray(0, 4096));
+  await refused("integrity");
+  await restored();
+  // Another schema in the same file: a version this build's ledger never has.
+  {
+    const db = new DatabaseSync(f.file);
+    db.exec("PRAGMA user_version=1; CREATE TABLE x(a)");
+    db.close();
+  }
+  await refused("schema", ["version", 1]);
+  await restored();
+  // This build's version with one of the route's tables gone.
+  {
+    const db = new DatabaseSync(f.file);
+    db.exec("DROP TABLE claude_dm_sources");
+    db.close();
+  }
+  await refused("schema", ["missing", ["claude_dm_sources"]]);
+  await restored();
+  // Unreadable: the mode alone — the identity, the bytes and the times as
+  // they were; readable again, the same file composes.
+  const whole = await sha256(f.file);
+  await chmod(f.file, 0o000);
+  await refused("unreadable", null, { unreadable: true });
+  await chmod(f.file, 0o600);
+  assert.equal(await sha256(f.file), whole);
+  assert.deepEqual(await f.ensure("p"), { phase: "fixed", fileId });
+  assert.deepEqual(f.state(), record);
+});
+
+test("the recorded temporary ledger installed at the path but not yet fixed, emptied before the next process: refused as damaged before the fix and the record stays an intent; the content back lets the fix complete", async (t) => {
+  const f = await fixture(t);
+  await assert.rejects(f.ensure("p", (p) => { if (p === "installed") throw CRASH; }), (e) => e === CRASH);
+  const temp = f.state().intent.temps[0];
+  const original = await readFile(f.file);
+  await writeFile(f.file, "");
+  const r = await f.restart();
+  const attempt = await r.ensure("p").then(() => null, (error) => error);
+  assert.equal(attempt?.code, "claude_handover_ledger_damaged");
+  assert.equal(attempt.detail.reason, "empty");
+  assert.equal(claudeLedgerPhase(r.core.snapshot()), "intent");
+  assert.equal((await readFile(f.file)).length, 0);
+  assert.deepEqual(r.state().intent.temps, [temp]);
+  await writeFile(f.file, original);
+  assert.deepEqual(await r.ensure("p"), { phase: "fixed", fileId: temp.fileId });
+  assert.deepEqual(tempsIn(f.dir), []);
 });
 
 test("a Core transaction the shutdown fenced (no outcome) is no record: the procedure refuses instead of continuing without its record", async (t) => {

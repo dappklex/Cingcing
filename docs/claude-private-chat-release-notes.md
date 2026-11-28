@@ -28,10 +28,11 @@
 | 无记录（未登记站点） | 任意 | 普通入口行为不变；交接组合见第 3 节 `untrusted` / 创建。 |
 | `intent`，尚未记录临时账本 | 无 | 交接组合重新创建临时账本并继续。 |
 | `intent`，已记录临时账本 | 无，临时账本仍在它的名字下且身份一致 | 继续发布并固定。 |
-| `intent`，已记录临时账本 | 就是记录的文件 | 只补固定。 |
+| `intent`，已记录临时账本 | 就是记录的文件 | 只补固定（补固定前先只读校验结构；已损坏则为 `claude_handover_ledger_damaged`，记录保持意图）。 |
 | `intent`，已记录临时账本 | 其他文件 | `claude_handover_ledger_replaced`；无临时账本记录时为 `claude_handover_ledger_unconfirmed`。 |
 | `intent`，已记录临时账本 | 临时账本不在它的名字下 | `claude_handover_ledger_unconfirmed`：保留为证据，原地不创建任何东西。 |
-| `fixed` | 身份一致 | 可打开。 |
+| `fixed` | 身份一致，且文件仍是一份完好的本产品账本（只读校验：非空、SQLite 文件头、`user_version = 6`、构造器建的全部表、`integrity_check` 为 ok） | 可打开：装配组合先只读校验再以写方式打开；残余读者只读。 |
+| `fixed` | 身份一致，但文件不再是一份完好的账本（同一文件被清空为零字节、截断、写入垃圾、权限不可读、换成别的 schema） | `claude_handover_ledger_damaged`（`detail.reason`：`empty` / `not_a_database` / `unreadable` / `schema` / `integrity`）；**不调用会初始化/迁移的读写构造器**，不修改、不创建。 |
 | `fixed` | 缺失或不是记录的文件 | `claude_handover_ledger_replaced`；不采纳、不删除、不创建。 |
 | `blocked` | 任意（包括路径已空） | `claude_handover_ledger_blocked`；只追加新的不同观察（上限 64 条），永不解除。 |
 
@@ -46,8 +47,9 @@
 | `claude_handover_ledger_pending` | Core 持有创建意图，只有交接组合能继续；或记录身份的 Core 事务未提交。 | 重启后由交接组合继续；普通入口不动它。 |
 | `claude_handover_ledger_unconfirmed` | 记录的临时账本不在它的名字下（保留为证据），或路径上出现未记录的文件。 | 产品内无出口；不删除任何文件。 |
 | `claude_handover_ledger_replaced` | 已固定的身份与路径上的文件不一致。 | **出口：把原文件放回原路径**——必须是同一个物理文件（同一文件系统内移动保留 inode 与 birthtime）；字节相同的副本、备份恢复件都不算。原文件已删除则产品内无出口。 |
+| `claude_handover_ledger_damaged` | 身份一致（同一个文件），但只读结构校验失败：`empty`（零字节）、`not_a_database`（不是 SQLite 文件）、`unreadable`（打不开，如权限 000）、`schema`（`user_version` 不是 6，或缺表）、`integrity`（`integrity_check` 不通过）。 | **出口：把原内容写回同一个文件**（同 inode；身份校验先过，结构校验过了即恢复，重投递仍是 `duplicate`、不会重跑），或恢复文件的可读权限。出口之前：路由只隔离 Core 点名的项目（装配被拒、路由挂起、撤回以同一码拒绝），其他项目照常；路径上的文件一个字节不改，也不在原地初始化为新账本（新账本没有旧认领，已答来源会重跑——这正是本码要挡住的）。 |
 
-被拒的组合只隔离该路由：其他项目的收发与 Core 写入照常（`test/claude-routing-entry.test.mjs` D1/D2）。
+被拒的组合只隔离该路由：其他项目的收发与 Core 写入照常（`test/claude-routing-entry.test.mjs` D1/D2/D4）。
 
 ## 4. 未知投递：人工对账路径
 
@@ -72,7 +74,8 @@
 ## 5. 信任边界
 
 - 完整性检查只有三处，且都是**身份**检查，不是内容证明：`assertLedgerFile`（lstat 的 dev/ino/birthtimeNs 与打开时比对）、Core 记录的 `fileId` 比对、`blocked` 观察时的一次 sha256（只记录，之后不再校验）。
-- 因此**不防原地篡改**：有写权限的进程改写账本内容（inode 不变）不会被发现。账本与数据目录的文件权限是这条边界的前提。
+- 身份之上有一道**结构**检查（`claudeLedgerStructure`，只读）：Core 已固定且身份一致时，任何读者（更不用说读写构造器）打开之前，先只读打开同一个文件，要求它非空、是 SQLite 文件、`user_version = 6`、有构造器建的全部表、`integrity_check` 为 ok；任一失败即 `claude_handover_ledger_damaged`，**会初始化空文件、会迁移的读写构造器不会被调用**（零字节文件能以只读方式打开且 `integrity_check` 为 ok，所以大小、版本与表集合的检查不可省）。它运行在三处：装配组合（`ensureClaudeLedger` 的 `fixed` 阶段与补固定之前）、残余读者打开之前、撤回的写者打开之前。
+- 结构检查仍然**不是内容证明**，因此**不防原地篡改**：有写权限的进程以合法结构改写账本内容（inode 不变、schema 完整，例如删掉认领行）不会被发现。账本与数据目录的文件权限仍是这条边界的前提。两处已知口径：`user_version` 不是 6 的账本（更新的或更旧的 schema）被拒绝为 `damaged`（`schema`）而不是原地迁移——将来 schema 变更必须同步扩展这项校验；路由已打开账本之后文件再损坏，不在打开时校验之内。
 - 物理身份依赖文件系统：不提供 birthtime 的文件系统上无法固定身份（`claude_handover_ledger_pending`）。
 - 残余读者只读：`readOnly` 打开（不 chmod、不建表、不迁移、不写一字节）；只读审计前后 `user_version`、表集合、文件字节不变（`test/claude-pilot-handoff.test.mjs`、`test/claude-routing-entry.test.mjs`）。
 - 备份恢复件是另一个物理文件，Core 已有记录的站点不采纳（第 7 节）。
@@ -80,13 +83,14 @@
 ## 6. 普通入口与 Core 记录
 
 - Core **无记录**的站点：普通入口行为不变。
-- Core **有记录**（任一阶段）且没有读者能打开路径（`replaced` / `blocked` / `pending`）：普通入口不打开、不创建、不采纳；Core 记录点名的项目（`history[].handover`、`intent.handover`，及交接在效的项目）的**全部私聊来源**不走普通路径——`ignored`，不重放、不写文件；其他项目照常；一行诊断带拒绝码与点名项目：
+- Core **有记录**（任一阶段）且没有读者能打开路径（`replaced` / `blocked` / `pending` / `damaged`）：普通入口不打开、不创建、不采纳；Core 记录点名的项目（`history[].handover`、`intent.handover`，及交接在效的项目）的**全部私聊来源**不走普通路径——`ignored`，不重放、不写文件；其他项目照常；一行诊断带拒绝码与点名项目：
 
 ```
 [Cingcing] Claude 私聊账本未被打开（<code>）：账本身份以 Core 记录为准，路径上的文件未被修改；Core 记录点名的项目（<p>）的私聊暂不走普通路径，其他项目照常。
 ```
 
-- Core 已固定且身份一致：普通入口以只读方式读取旧认领，用于拒绝重投递。
+- Core 已固定、身份一致、结构完好：普通入口先只读校验结构，再以只读方式读取旧认领，用于拒绝重投递。身份一致但结构损坏（`damaged`）：同上一条——不打开（零字节文件不会被读写构造器原地初始化为新账本），点名项目的私聊来源不走普通路径，其他项目照常（`test/claude-routing-entry.test.mjs` D3）；原内容写回同一个文件后，重投递仍被拒绝、新来源照常服务。
+- 范围取舍（有意）：没有读者时围栏按**项目**而不是按会话——Core 记录点名的项目的全部私聊来源（不限于锚点会话）都不走普通路径，因为无法逐条分辨哪些来源曾被认领；代价是出口之前该项目的全部私聊都是 `ignored`。
 
 ## 7. 撤回：计数与口径
 
@@ -100,16 +104,16 @@
 
 词汇：`uncertain`（`managed_turns.status` / `managed_deliveries.state`，原因 `physical_stop_unreconciled`：物理停机后无法对账）与 `interrupted`（结算行 `kind`）指同一事件的两面——被停止切断的轮次在 `managed_turns` 里是 `interrupted`（从未提交）或 `uncertain`（已提交、结果不明），在结算表里都是 `interrupted`。
 
-其他拒绝码：`claude_handover_turn_in_flight`（停止后第二道 30 秒界内链仍未静：记录不改、不结清、不重发）；`claude_handover_drain_unconfirmed`（结算审计发现未停止的 launch、未释放的 writer，或写入后复审仍有剩余）。
+其他拒绝码：`claude_handover_turn_in_flight`（停止后第二道 30 秒界内链仍未静：记录不改、不结清、不重发）；`claude_handover_drain_unconfirmed`（结算审计发现未停止的 launch、未释放的 writer，或写入后复审仍有剩余）；`claude_handover_ledger_damaged`（固定账本结构损坏时的撤回：挂起的路由以账本自己的拒绝码拒绝，`detail.phase = fixed`，记录不改——原内容写回同一个文件后，恢复的决定重新装配，撤回即结清，`test/claude-handover-window.test.mjs` W4）。
 
 ## 8. 测试环境
 
-macOS 27.0（Darwin 27.0.0）、Node v25.2.1（`node:sqlite`）；各套件串行运行（`node --test --test-concurrency=1 test/<suite>.test.mjs`），全部使用隔离的临时目录与临时账本、回环模型，不调用真实飞书或 GLM。33bbd2e 上的数字：claude-pilot-handoff 13/13、claude-routing-entry 10/10、claude-handover-window 17/17、claude-ledger-identity 13/13、conversation-store 13/13、claude-managed 15/15、claude-handover-switch 4/4、owner-pilot-claude-handover-entry 3/3、claude-atomic-host 5/5、claude-atomic-suspend 3/3、claude-handover-boundary 2/2、claude-handover-proposal 2/2、owner-pilot-pair-bundle 2/2、claude-live-credential 8/8；`npm run check` 通过。没有在真实飞书或生产数据上运行。
+macOS 27.0（Darwin 27.0.0）、Node v25.2.1（`node:sqlite`）；各套件串行运行（`node --test --test-concurrency=1 test/<suite>.test.mjs`），全部使用隔离的临时目录与临时账本、回环模型，不调用真实飞书或 GLM。固定账本结构校验之后的数字：claude-pilot-handoff 13/13、claude-routing-entry 12/12（D1–D4）、claude-handover-window 20/20（含 W4）、claude-ledger-identity 15/15、conversation-store 13/13、claude-managed 15/15、claude-handover-switch 4/4、owner-pilot-claude-handover-entry 3/3、owner-pilot-claude-handover 3/3、claude-atomic-host 5/5、claude-atomic-suspend 3/3、claude-handover-boundary 2/2、claude-handover-proposal 2/2、owner-pilot-pair-bundle 2/2、claude-live-credential 8/8、plugin-owner-integration 54/54、runtime-ws-attempt 47/47；`npm run check` 通过。没有在真实飞书或生产数据上运行。
 
 ## 9. 升级、备份与回退
 
 - **升级**：没有既有表的 schema 变更；`claudeRouting` 块的表只在可写打开时创建（与此前一致）。Core 记录在该站点第一次交接组合时写入；未登记站点升级后行为不变。
-- **备份**：`state.json` 与 `managed-claude.sqlite` 必须成对备份。**从备份恢复的账本是另一个物理文件**（复制产生新的 inode 与 birthtime），Core 已有记录的站点不采纳它（`claude_handover_ledger_replaced`）——这是设计，不是故障。原文件仍在时，把原文件移回原路径即恢复。
+- **备份**：`state.json` 与 `managed-claude.sqlite` 必须成对备份。**从备份恢复的账本是另一个物理文件**（复制产生新的 inode 与 birthtime），Core 已有记录的站点不采纳它（`claude_handover_ledger_replaced`）——这是设计，不是故障。原文件仍在时，把原文件移回原路径即恢复。同一文件被原地清空或截断不是 `replaced` 而是 `damaged`：把原内容写回**同一个文件**即恢复（身份不变，结构校验过了即可打开）；从备份复制回来仍是另一个文件。
 - **回退**：按 [releasing.md](releasing.md) 的配对回退流程。回退到不认识 `claudeLedger` 的版本时，旧版本没有身份校验，按其原有行为打开路径上的账本——身份保护在回退期间不生效；旧版本是否原样携带未知的顶层键，须在回退包上验证（本次未验证）。
 
 ## 10. 已知限制（未关）
@@ -117,7 +121,7 @@ macOS 27.0（Darwin 27.0.0）、Node v25.2.1（`node:sqlite`）；各套件串�
 1. 未知投递没有产品内出口，只有第 4 节的人工对账路径。
 2. `blocked` 永久，产品内无出口；原文件放回也不解除。
 3. 原账本被删除后产品内无出口；备份副本不被采纳。
-4. 身份检查不防原地篡改（第 5 节）。
+4. 身份检查与结构检查都不防以合法结构原地篡改内容；`user_version` 不是 6 的账本被拒绝为 `damaged` 而不是迁移（第 5 节）。
 5. `abandoned` 按项目累计，不区分撤回周期。
 6. 被标为未服务的排队来源没有恢复同一 ID 的路径（按裁定不扩）。
 7. K1/K2（停机围栏）没有独立用例。
