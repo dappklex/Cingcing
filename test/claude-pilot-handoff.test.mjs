@@ -331,6 +331,8 @@ async function harness(t, build, { executable = claudeExecutable } = {}) {
     workspace,
     file,
     core,
+    // Read-only rows of the temporary ledger, for a pin's own observations.
+    rows,
     outbound,
     profile,
     start,
@@ -683,7 +685,7 @@ test("trusted withdrawal: the route drains the project first; the record is with
   const service = await h.start(h.record());
   await h.receive(service, "om_new1", "Remember WORD-handoff6. Reply OK.");
   // The served turn's reply was sent: nothing is settled as never answered.
-  assert.deepEqual(await service.withdraw("p"), { abandoned: 0 });
+  assert.deepEqual(await service.withdraw("p"), { abandoned: 0, neverServed: 0 });
   assert.equal(service.status("p").status, "retired");
   assert.equal(service.status("p").abandoned, 0);
   assert.equal(service.status("p").unconfirmed, 0);
@@ -707,7 +709,7 @@ test("a turn the model still holds at the withdrawal gets its bound, is then sto
   const first = h.receive(service, "om_new1", "Remember WORD-bound1. Reply OK.");
   await eventually(() => h.hold.requests === 1, "the held model request");
   const startedAt = Date.now();
-  assert.deepEqual(await service.withdraw("p"), { abandoned: 1 });
+  assert.deepEqual(await service.withdraw("p"), { abandoned: 1, neverServed: 0 });
   const elapsed = Date.now() - startedAt;
   t.diagnostic("a withdrawal over a turn the model held resolved in " + elapsed + " ms");
   assert.ok(elapsed >= 29_000 && elapsed < 59_000, "one bound given, not two: " + elapsed);
@@ -759,12 +761,78 @@ test("a reply whose transport send is still in flight past both bounds: the with
   assert.equal(h.outbound.length, 1);
   assert.equal(h.outbound[0].text, "stored WORD-bound2");
   assert.deepEqual(h.deliveries(), [{ state: "sent" }]);
-  assert.deepEqual(await service.withdraw("p"), { abandoned: 0 });
+  assert.deepEqual(await service.withdraw("p"), { abandoned: 0, neverServed: 0 });
   assert.equal(service.status("p").status, "retired");
   assert.equal(service.status("p").abandoned, 0);
   assert.equal(service.status("p").unconfirmed, 0);
   assert.deepEqual(h.settled(), []);
   assert.equal(h.outbound.length, 1);
+});
+
+test("a source claimed while a turn the withdrawal cuts off was in flight, and provably never started: marked never served in the ledger (visible, with the dispatch's refusal), the withdrawal resolving with it counted — its claim stands (a redelivery stays out, never a replay, never the ordinary path; no model request, no reply), across a restart of the route, the receipt never saying it ran, and another project's sources untouched", { timeout: 180000 }, async (t) => {
+  const h = await harness(t, (workspace) => formallyClosedVariant(workspace));
+  h.decide();
+  const service = await h.start(h.record());
+  h.hold.on = true;
+  const first = h.receive(service, "om_new1", "Remember WORD-q1. Reply OK.");
+  await eventually(() => h.hold.requests === 1, "the held model request");
+  // A second source reaches the route while the first turn is in flight: the
+  // real ingress chains it behind the turn (one callback per source).
+  const second = h.receive(service, "om_new2", "Remember WORD-q2. Reply OK.");
+  assert.deepEqual(await service.withdraw("p"), { abandoned: 1, neverServed: 1 });
+  // The cut turn is settled as never answered; the queued source never asked
+  // the model, and its dispatch was refused before any launch.
+  assert.deepEqual(await first, { status: "received" });
+  assert.deepEqual(await second, { status: "received" });
+  assert.equal(h.hold.requests, 1);
+  assert.equal(h.outbound.length, 0);
+  assert.deepEqual(h.ledgerTurns(), [
+    { source_key: "om_new1", status: "uncertain", uncertain_reason: "physical_stop_unreconciled" },
+  ]);
+  const queued = h.rows("SELECT code, launch, session FROM managed_dispatches WHERE source_key='om_new2'");
+  assert.equal(queued.length, 1);
+  assert.equal(queued[0].launch, null);
+  assert.equal(queued[0].session, null);
+  assert.ok(queued[0].code, "refused before any launch");
+  // Marked never served: durable, with the refusal it was refused with.
+  assert.deepEqual(h.fenced(), [
+    { message_id: "om_new2", reason: "withdrawn_before_turn" },
+  ]);
+  assert.deepEqual(h.settled(), [{ kind: "interrupted", source_key: "om_new1" }]);
+  assert.equal(service.status("p").status, "retired");
+  assert.equal(service.status("p").abandoned, 1);
+  assert.equal(service.status("p").neverServed, 1);
+  assert.equal(service.status("p").unconfirmed, 0);
+  // The claim stands: a redelivery of the queued source is kept out of the
+  // retired route (ignored — never a replay, never the ordinary path, and
+  // never a receipt saying it ran) and the ledger records no turn for it.
+  assert.deepEqual(await h.receive(service, "om_new2", "Remember WORD-q2. Reply OK."), { status: "ignored" });
+  assert.equal(service.claims("p", "oc_dm", "om_new2", "x"), true);
+  assert.equal(h.hold.requests, 1);
+  assert.deepEqual(h.ledgerClaims(), ["om_new1", "om_new2"]);
+  assert.deepEqual(h.ledgerTurns(), [
+    { source_key: "om_new1", status: "uncertain", uncertain_reason: "physical_stop_unreconciled" },
+  ]);
+  // Across a restart of the route on the same ledger (the record withdrawn,
+  // a new decision in effect): the mark, the claim and the settlement read
+  // the same, the claim still denies the ordinary path, and a redelivery of
+  // the never-served source stays out (ignored: it predates the new decision
+  // — never a replay); the mark keeps its reason.
+  await h.withdrawRecord();
+  await service.close();
+  h.decide(T0 + 120000);
+  const again = await h.start(h.record());
+  assert.deepEqual(again.status("p"), { status: "active", channelId: "dm:oc_dm", pending: 0, fenced: 1, unserved: 0, abandoned: 1, neverServed: 1, unconfirmed: 0 });
+  assert.equal(again.claims("p", "oc_dm", "om_new2", "x"), true);
+  assert.deepEqual(await h.receive(again, "om_new2", "Remember WORD-q2. Reply OK."), { status: "ignored" });
+  assert.equal(h.hold.requests, 1);
+  assert.deepEqual(h.fenced(), [
+    { message_id: "om_new2", reason: "withdrawn_before_turn" },
+  ]);
+  // Another project's sources are not this route's to mark.
+  assert.deepEqual(h.rows("SELECT project FROM claude_fenced_sources"), [{ project: "p" }]);
+  assert.deepEqual(h.rows("SELECT DISTINCT project FROM claude_dm_sources"), [{ project: "p" }]);
+  h.hold.open();
 });
 
 test("a profile whose executable cannot be opened is refused at composition, before any ledger opens", async (t) => {

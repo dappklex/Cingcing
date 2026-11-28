@@ -841,6 +841,9 @@ export async function startManagedClaudeRouting(options) {
         fenced: store.claudeFencedSources(projectId).length,
         // Of those, the ones no healthy transport has served yet.
         unserved: store.claudeUnservedSources(projectId).length,
+        // Sources the route claimed that provably never started, marked so at
+        // a withdrawal: never answered, still deduped, never replayed.
+        neverServed: store.claudeWithdrawnBeforeTurn(projectId).length,
         // Turns a withdrawal settled as never answered (never completed, or a
         // reply it provably never tried to send).
         abandoned: store.claudeWithdrawnTurns(projectId).length,
@@ -893,6 +896,22 @@ export async function startManagedClaudeRouting(options) {
           code: "claude_handover_turn_in_flight",
         });
       assertLedgerFile();
+      // A source the route claimed that provably never started — queued behind
+      // a turn the stop cut off, then refused before any launch (or never
+      // dispatched at all): no model request, no reply, no turn. Marked as
+      // never served, durably and visibly, before the settlement reads the
+      // ledger. Its claim stands: the source stays deduped (a redelivery is
+      // a duplicate, never a replay), and stays off the ordinary path.
+      const neverStarted = store.claudeClaimedNeverStarted(projectId);
+      for (const source of neverStarted)
+        store.fenceClaudeSource({
+          projectId,
+          channelId: binding.channelId,
+          messageId: source.message_id,
+          eventId: source.event_id,
+          reason: "withdrawn_before_turn",
+          fencedAt: Date.now(),
+        });
       if (binding.unconfirmed) throw drainUnconfirmed();
       const drained = settleWithdrawnClaudeTurns(store, projectId);
       if (drained.refused) throw drainRefusal(drained.refused);
@@ -903,7 +922,7 @@ export async function startManagedClaudeRouting(options) {
         throw drainUnconfirmed("Claude private-chat settlement unconfirmed after writing");
       await retire(binding);
       assertLedgerFile();
-      return { abandoned: drained.settled.length };
+      return { abandoned: drained.settled.length, neverServed: neverStarted.length };
     },
     // The ledger this route opened is still the file at its path and Core's
     // record still names it: what the withdrawal's record change re-checks

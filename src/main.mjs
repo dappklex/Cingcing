@@ -1186,6 +1186,9 @@ async function composePlugin(host, options, atomic) {
                 : {}),
               ...(unserved ? { unserved } : {}),
               ...(route?.abandoned ? { abandoned: route.abandoned } : {}),
+              // Sources claimed but provably never started, marked so at a
+              // withdrawal: deduped still, never replayed.
+              ...(route?.neverServed ? { neverServed: route.neverServed } : {}),
               ...(route?.unconfirmed ? { unconfirmed: route.unconfirmed } : {}),
             } }
           : {}),
@@ -1422,6 +1425,14 @@ async function composePlugin(host, options, atomic) {
             if (drained?.abandoned)
               console.error(
                 `[Cingcing] Claude 私聊撤回：项目 ${projectId} 有 ${drained.abandoned} 个轮次结清为未回答（已中断或未尝试发送），来源见账本 claude_withdrawn_turns；其余回复均已送达。`,
+              );
+            // Sources the route claimed that provably never started (queued
+            // behind a cut-off turn, then never dispatched or refused before
+            // any launch): marked never served in the ledger, still deduped,
+            // never replayed.
+            if (drained?.neverServed)
+              console.error(
+                `[Cingcing] Claude 私聊撤回：项目 ${projectId} 有 ${drained.neverServed} 个已认领但从未启动的来源标为未服务（claude_fenced_sources，原因 withdrawn_before_turn）；保持去重，不重放。`,
               );
           } catch (error) {
             // A route's refusal changed nothing: the held sources take the path

@@ -393,6 +393,42 @@ export class ConversationStore {
        ORDER BY f.fenced_at, f.message_id`,
     ).all(id(projectId));
   }
+  // Sources the route claimed that provably never started: no dispatch row
+  // was ever written for them, or their dispatch was refused before any
+  // launch or session existed (launch and session null, a refusal code) and
+  // no turn was ever created. No model request was made for such a source,
+  // so no reply exists and none can be pending — the ledger's positive
+  // proof, never a conclusion from a missing row alone. A dispatch with a
+  // launch is not listed: a launch may have run.
+  claudeClaimedNeverStarted(projectId) {
+    return this.#db
+      .prepare(
+        `SELECT s.message_id, s.event_id, s.actor_id, s.claimed_at, d.code
+         FROM claude_dm_sources s
+         LEFT JOIN managed_dispatches d
+           ON d.source_key=s.message_id
+          AND d.enrollment IN (SELECT e.id FROM managed_enrollments e
+                               JOIN conversations c ON c.id=e.conversation
+                               WHERE c.project=s.project)
+         WHERE s.project=?
+           AND NOT EXISTS (SELECT 1 FROM claude_fenced_sources f
+                           WHERE f.project=s.project AND f.message_id=s.message_id)
+           AND (
+             d.id IS NULL
+             OR (d.launch IS NULL AND d.session IS NULL AND d.code IS NOT NULL
+                 AND NOT EXISTS (SELECT 1 FROM managed_turns t WHERE t.task=d.task))
+           )
+         ORDER BY s.claimed_at, s.message_id`,
+      )
+      .all(id(projectId));
+  }
+  // Sources marked as never started at a withdrawal: the unserved record of
+  // a claim that provably never ran — deduped still, never replayed.
+  claudeWithdrawnBeforeTurn(projectId) {
+    return this.#db.prepare(
+      "SELECT message_id, event_id, reason, fenced_at FROM claude_fenced_sources WHERE project=? AND reason='withdrawn_before_turn' ORDER BY fenced_at, message_id",
+    ).all(id(projectId));
+  }
   // Projects holding at least one durable Claude claim in this ledger.
   claudeSourceProjects() {
     return this.#db
