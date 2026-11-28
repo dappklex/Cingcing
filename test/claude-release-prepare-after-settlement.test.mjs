@@ -485,8 +485,14 @@ function cleanWorktree(t) {
     .split("\n")[0]
     .slice("worktree ".length);
   // node_modules is gitignored, so a symlink keeps the worktree's git-clean
-  // gate true while the stage script's transitive src imports resolve.
-  symlinkSync(join(root(), "node_modules"), join(wt, "node_modules"), "dir");
+  // gate true while the stage script's transitive src imports resolve. A
+  // repo checkout whose own node_modules is a symlink sweeps that symlink
+  // through the temp commit — the trailing-slash ignore pattern only matches
+  // directories — so the detached worktree may already carry it (an absolute
+  // symlink back at this tree's node_modules, which is exactly what the
+  // stage script needs); link only when the checkout has none.
+  if (!existsSync(join(wt, "node_modules")))
+    symlinkSync(join(root(), "node_modules"), join(wt, "node_modules"), "dir");
   return {
     wt,
     hasR13: existsSync(
