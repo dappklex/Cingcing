@@ -2534,40 +2534,41 @@ for (const [shape, plant, untouched] of [
       // The withdrawal cannot confirm the drain — nothing at the path is
       // readable — and refuses before the record is touched: the record, the
       // fence and the suspended panel stay and the pilot start stays
-      // unavailable. Neither handler logs the refusal itself: the last lines
-      // stay those of the resumed decision's failed composition — on d2ecae2
-      // followed by the replacement route's absent-residue line (its handler
-      // rebuilds the suspended route; the Claude lineage's keeps the one it
-      // had, so nothing is logged for the refusal at all). aa9b110: the
+      // unavailable. What the refusal adds to the diagnostics differs by
+      // lineage: the Claude lineage before aa9b110 logs nothing for it (the
+      // last line stays the resumed decision's failed composition); d2ecae2's
+      // handler rebuilds the suspended route, so it adds the replacement
+      // route's absent-residue line and no refusal of its own; aa9b110's
       // withdrawal handler logs every refusal with one line of its own.
       const refusedWithdrawal = second.claudeDiagnostics().length;
+      assert.match(
+        second.claudeDiagnostics()[refusedWithdrawal - 1],
+        new RegExp(`交接决定后未装配（${code}），目标保持围栏直至同一决定恢复装配`),
+        "the last line before the refusal is the resumed decision's failed composition",
+      );
       await assert.rejects(h.capture(() => h.withdraw()), { code: "claude_handover_drain_unconfirmed" });
       const logged = second.claudeDiagnostics().slice(refusedWithdrawal);
       assert.equal(
         logged.length,
         SETTLE || CERT ? 1 : 0,
-        "the refusal itself is logged by neither handler before aa9b110, once by the withdrawal handler since",
+        "the refusal itself is logged by neither handler before aa9b110 (d2ecae2 adds only its rebuild's residue line), once by the withdrawal handler since",
       );
       if (SETTLE)
         assert.deepEqual(logged, [
           "[Cingcing] Claude 私聊撤回被拒（claude_handover_drain_unconfirmed）：项目 p 的路由与交接记录未变，被持有的私聊来源按原路径处理。",
         ]);
+      if (CERT)
+        assert.match(
+          logged[0],
+          /Claude 私聊账本无法打开，挂起的路由只以交接记录围栏；账本不可读期间旧 claim 无法拒绝普通路径。 /,
+          "d2ecae2: the only line the refused withdrawal adds is its rebuild's absent-residue line",
+        );
       assert.equal(runtimeHeld(second), false);
       assert.equal(
         second.store.snapshot().ownerPilotClaudeHandover.handovers.length,
         1,
         "the record stays",
       );
-      const tail = second.claudeDiagnostics().slice(0, refusedWithdrawal).slice(CERT ? -2 : -1);
-      assert.match(
-        tail[0],
-        new RegExp(`交接决定后未装配（${code}），目标保持围栏直至同一决定恢复装配`),
-      );
-      if (CERT)
-        assert.match(
-          tail[1],
-          /Claude 私聊账本无法打开，挂起的路由只以交接记录围栏；账本不可读期间旧 claim 无法拒绝普通路径。 /,
-        );
       untouched(ledgerFile);
       const held = await h.snapshot();
       assert.deepEqual(held.ownerPilotClaudeRouting, {
