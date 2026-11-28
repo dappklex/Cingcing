@@ -2,21 +2,30 @@
 // scripts/release/owner-pilot-fallback.mjs bundled with bundleOwnerPair's exact
 // options (scripts/release/bundle-owner-pair.mjs) and the site baked in, run in
 // a child process whose HOME is the site's, over the exact code path the
-// installed loader takes: activate(host) -> legacy(host) -> activatePlugin(host)
-// with no options at all. The site is produced by the real product code: a
-// separate child process runs the product entry with the Claude route composed
-// for one project (the route the paired candidate composes at activation), the
-// real Claude Code 2.1.81 CLI answers the isolated loopback model, the real
-// context worker creates Core's conversations.sqlite, and the child exits so
-// its writer generation is genuinely retired. Feishu is a stand-in, the Orca
-// CLI is a fixture over ORCA_CLI_COMMAND, nothing reaches a host, Feishu or a
-// production site.
+// installed loader takes: activate(host) -> the entry's own guards -> the
+// ledger evidence check -> activatePlugin(host, {claudeRouting}) with the scope
+// the staged record attributes: this round's target dropped, the other routes
+// prepare authorized kept, an empty remainder disabling the composition. The
+// site is the first site's shape, produced by the real product code: the
+// target's owner pilot formally closed and its private chat handed over to
+// the Claude route (Core's records), a separate child process runs the product
+// entry with the Claude route composed for the target through that handoff
+// (the composition the paired candidate performs at activation), the real
+// Claude Code 2.1.81 CLI answers the isolated loopback model, the real context
+// worker creates Core's conversations.sqlite, Core fixes the Claude ledger the
+// route created, and the child exits so its writer generation is genuinely
+// retired. Feishu is a stand-in, the Orca CLI is a fixture over
+// ORCA_CLI_COMMAND, nothing reaches a host, Feishu or a production site.
 //
 // What is stood in, and why (test/owner-pilot-v6-fallback.test.mjs does the
 // same): the test process is not the Orca host, so owner-pilot-site.mjs's
 // assertHost (host process, app.asar and loader hashes) and its loader path are
-// replaced; no R8/R9/R10 lineage is claimed. Every other guard of the entry is
-// the real one, and the refusals below are produced by it.
+// replaced; no R8/R9/R10 lineage is claimed. The publisher's own records are
+// mirrored under the conditions it asserts before writing them: prepare's
+// claudeLedgerId / claudeRoutingSelection / projectId / activeProjects
+// (stage-owner-pilot.mjs) and seal-rollback's unoverwritable
+// claude-ledger-evidence.json. Every other guard of the entry is the real one,
+// and the refusals below are produced by it.
 //
 // Layers kept apart on purpose: scripts/verify-claude-paired-rollback.mjs
 // proves the installed loader's expected refusal (nothing touched);
@@ -46,6 +55,9 @@ import { build } from "esbuild";
 import { createProject, Store } from "../src/core.mjs";
 import { localModel } from "../scripts/claude-validation/model.mjs";
 import { identity, sha } from "../scripts/release/owner-pilot-site.mjs";
+import { claudeLedgerFileId, claudeLedgerPhase } from "../src/managed-claude-ledger-identity.mjs";
+import { ownerPilotApprovalId, ownerPilotChannelId } from "../src/managed-owner-pilot-contract.mjs";
+import { handoverDigest } from "../src/managed-owner-pilot-handover.mjs";
 import { ledgerSnapshot } from "./fixtures/sqlite-ledger-dump.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -125,11 +137,14 @@ const profile = (executable, endpoint) => ({
   endpoint,
 });
 const selection = (proj, prof) => ({ projects: [proj], profile: prof });
+// Feishu's authenticated creation time: a source without a valid time is
+// fenced by a handoff binding for good (fencedReason "missing_time").
 const privateEventFor = (messageId, text, { chat = "oc_dm", actor = "FAKE-OWNER" } = {}) => ({
   event_id: "evt_" + messageId,
   sender: { sender_type: "user", sender_id: { open_id: actor } },
   message: {
     message_id: messageId,
+    create_time: String(Date.now()),
     chat_id: chat,
     chat_type: "p2p",
     message_type: "text",
@@ -211,6 +226,48 @@ async function harness() {
   ];
   const store = new Store(join(stateDir, "state.json"));
   await store.load();
+  // The first site's shape before the switch: the target's owner pilot is
+  // formally closed and the owner's private chat was handed over to the Claude
+  // route — Core's record as the trusted writer appends it, with the derived
+  // proof the selection carries (test/claude-r280-rollback-review.test.mjs
+  // seeds the same shape). Only that composition lets Core fix the ledger the
+  // route creates; without a handover the record stays unregistered and the
+  // publisher's seal-rollback refuses ("not the file Core fixed").
+  const pilotAnchor = {
+    approvalId: ownerPilotApprovalId,
+    projectId: "p",
+    chatId: "oc_dm",
+    appId: target.appId,
+    ownerId: target.ownerId,
+    bindingRevision: 0,
+    ledgerFileId: "a".repeat(64),
+  };
+  const activation = {
+    activationId: "op_1",
+    approvalId: ownerPilotApprovalId,
+    approvalRevision: 1,
+    scope: { projectId: "p", channelId: ownerPilotChannelId, agentId: "owner" },
+    sourceAudience: { externalChatId: "oc_dm", chatType: "p2p" },
+    actorId: target.ownerId,
+    endpoint: { endpointId: "cli_fixture", appId: target.appId, brand: "feishu", ownerId: target.ownerId },
+    targetId: "owner",
+    bindingRevision: 0,
+    workspaceRealpath: projects[0].workspace,
+    profileId: "prof",
+    profileRevision: 1,
+    contractVersion: "cv",
+    costApprovalId: "cost",
+    state: "blocked",
+    code: "closed",
+    enrollmentId: "enr_1",
+    sources: [{ sourceKey: "om_decision_1", eventId: "evt_1", inputDigest: "d".repeat(64), route: "managed", state: "admitted", code: "managed_admitted", dispatchId: "dsp_1" }],
+  };
+  const handoff = {
+    version: 1,
+    anchorDigest: handoverDigest(pilotAnchor),
+    activationsDigest: handoverDigest([activation]),
+  };
+  const decidedAt = Date.now();
   await store.transact((s) => {
     for (const p of projects) {
       mkdirSync(p.workspace);
@@ -218,6 +275,25 @@ async function harness() {
       s.projects.push(createProject({ ...rest, workspacePath: workspace, bootstrapStatus: "delivered", introductionEstablished: true }));
     }
   });
+  // Written into the stopped site's state file before any process loads it:
+  // Core admits a new activation only in its "activating" state inside a
+  // transaction (validateManagedRuntimeRoutes), so a closed history is read,
+  // not committed. Every later load validates the records as the product does.
+  const stateFile = join(stateDir, "state.json");
+  writeFileSync(
+    stateFile,
+    JSON.stringify({
+      ...JSON.parse(readFileSync(stateFile, "utf8")),
+      ownerPilotLedger: pilotAnchor,
+      managedRuntimeRoutes: { version: 1, activations: [activation] },
+      ownerPilotClaudeHandover: {
+        version: 1,
+        projectId: "p",
+        handovers: [{ decidedAt, notBefore: decidedAt, anchorDigest: handoff.anchorDigest, activationsDigest: handoff.activationsDigest }],
+      },
+    }),
+    { mode: 0o600 },
+  );
   // The host's secret store and audit trail, as the fixture host serves them.
   writeFileSync(join(stage, "host-secrets.json"), JSON.stringify(Object.fromEntries(projects.flatMap((p) => [["app:" + p.id, "FAKE-APP-SECRET-" + p.id], ["token:" + p.id, "c".repeat(64)]]))));
   // Fixture Orca CLI: logged; the projects' owner terminals answer; all else refused.
@@ -327,7 +403,8 @@ else if (args[0] === "terminal" && args[1] === "send") {
   // ledger. The first reply is delivered, the second send's outcome is unknown
   // (uncertain), the other project is ordinary. The process then exits.
   const c = launch(join(root, "src", "main.mjs"), "candidate");
-  await c.request("activate", { options: { claudeRouting: selection(target, profile(claudeExecutable, model.endpoint)) } }, "candidate activated");
+  const candidateSelection = selection({ ...target, handoff }, profile(claudeExecutable, model.endpoint));
+  await c.request("activate", { options: { claudeRouting: candidateSelection } }, "candidate activated");
   await c.wait((m) => m.type === "connected" && m.appId === "FAKE-APP", "target connection");
   await c.wait((m) => m.type === "connected" && m.appId === "FAKE-APP-Q", "other connection");
   const context = await c.request("context", { projectIds: ["p", "q"] });
@@ -354,6 +431,11 @@ else if (args[0] === "terminal" && args[1] === "send") {
   const journal = join(stateDir, "credential-intents.json");
   const writeJournal = (keys) => writeFileSync(journal, JSON.stringify({ version: 1, keys }));
   writeJournal({});
+  // The Claude scope prepare records (stage-owner-pilot.mjs): no Claude ledger
+  // existed before this release (recorded explicitly, so the ledger the
+  // candidate creates can qualify only through seal-rollback's receipt), the
+  // trusted selection file authorized both projects' routes (the other
+  // project's independent route is one this release staged), and the target.
   const spec = {
     stage, home, hostPid: process.pid, runtimeId: "fixture-claude-paired-fallback", initialSchema: 6,
     stateDir, stateDirId: identity(stateDir, true), sqliteId: identity(core),
@@ -361,6 +443,7 @@ else if (args[0] === "terminal" && args[1] === "send") {
     oldRoot, oldRootId: identity(oldRoot, true), retiredRoot,
     oldWorker: context.pid, oldContext: context.contextPid, hostProfile,
     cliHash: sha(readFileSync(join(root, "src", "cli.mjs"))),
+    claudeLedgerId: null, claudeRoutingSelection: ["p", "q"], projectId: "p", activeProjects: ["p", "q"],
   };
   // The pair, bundled exactly as the publisher does, with the site baked in.
   const define = { __CINGCING_OWNER_SITE__: JSON.stringify(spec) };
@@ -377,6 +460,19 @@ else if (args[0] === "terminal" && args[1] === "send") {
   writeFileSync(join(hostProfile, "plugins-data", "audit.log"), ["attempt", "ok"].map((outcome) => JSON.stringify({ actor: "plugin:local.cingcing", method: "secrets.set", summary: "fixture", outcome })).join("\n") + "\n");
   writeFileSync(join(stage, "candidate-attempt.json"), JSON.stringify({ pid: context.pid, hostPid: process.pid }));
   writeFileSync(join(stage, "candidate-writer.json"), JSON.stringify({ stage, sqliteId: spec.sqliteId, pid: context.pid, contextPid: context.contextPid }));
+  // seal-rollback's Claude ledger evidence, written under the conditions the
+  // publisher asserts before writing it: the candidate created the ledger, Core
+  // fixed that very file (its fileId is the file's physical identity), and the
+  // candidate's writers are retired. Unoverwritable, like the publisher's.
+  const coreState = JSON.parse(readFileSync(join(stateDir, "state.json"), "utf8"));
+  assert.equal(claudeLedgerPhase(coreState), "fixed", "the candidate era fixed Core's Claude ledger record");
+  assert.equal(claudeLedgerFileId(coreState), sha(identity(claudeLedger)), "Core's fileId names the ledger's physical identity");
+  const evidence = join(stage, "claude-ledger-evidence.json");
+  writeFileSync(evidence, JSON.stringify({
+    stage, stateDirId: spec.stateDirId, sqliteId: spec.sqliteId, runtimeId: spec.runtimeId,
+    ledgerFileId: sha(identity(claudeLedger)), writer: { pid: context.pid, contextPid: context.contextPid },
+    time: new Date().toISOString(),
+  }), { flag: "wx", mode: 0o600 });
   const files = {};
   for (const name of ["state.json", "conversations.sqlite", "credential-intents.json"]) {
     copyFileSync(join(stateDir, name), join(backup, name));
@@ -384,14 +480,15 @@ else if (args[0] === "terminal" && args[1] === "send") {
   }
   writeFileSync(join(backup, "handoff.json"), JSON.stringify({ stage, runtimeId: spec.runtimeId, files, attempted: true, schema: 6 }));
   site = Object.freeze({
-    base, stage, home, stateDir, claudeLedger, core, fallback, backup, journal, writeJournal, model, spec, applied, outbound, cliCalls, state, ledger,
+    base, stage, home, stateDir, claudeLedger, core, fallback, backup, journal, writeJournal, model, spec, evidence, applied, outbound, cliCalls, state, ledger,
     claudeBefore: await ledger(claudeLedger),
     coreBefore: await ledger(core),
     stateBefore: await state(),
     start: (options) => launch(join(fallback, "main.mjs"), "fallback", options),
     // Any other entry built the way a package is (the old ordinary below).
     launchEntry: (entry, options) => launch(entry, "fallback", options),
-    selection: selection(target, profile(claudeExecutable, model.endpoint)),
+    // The residual selection file as the switch leaves it (handoff included).
+    selection: candidateSelection,
   });
   return site;
 }
@@ -401,7 +498,7 @@ else if (args[0] === "terminal" && args[1] === "send") {
 async function refused(h, t, options, pattern) {
   const lock = join(h.stateDir, "worker.lock");
   const established = join(h.stage, "fallback-established.json");
-  const fingerprints = () => ({ claude: sha(readFileSync(h.claudeLedger)), core: sha(readFileSync(h.core)), state: sha(readFileSync(join(h.stateDir, "state.json"))), journal: sha(readFileSync(h.journal)), lock: existsSync(lock), established: existsSync(established) ? sha(readFileSync(established)) : null });
+  const fingerprints = () => ({ claude: existsSync(h.claudeLedger) ? sha(readFileSync(h.claudeLedger)) : null, evidence: existsSync(h.evidence) ? sha(readFileSync(h.evidence)) : null, core: sha(readFileSync(h.core)), state: sha(readFileSync(join(h.stateDir, "state.json"))), journal: sha(readFileSync(h.journal)), lock: existsSync(lock), established: existsSync(established) ? sha(readFileSync(established)) : null });
   const before = fingerprints();
   const calls = h.cliCalls().length, applied = h.applied().length;
   const f = h.start(options);
@@ -452,7 +549,7 @@ test(
 );
 
 test(
-  "the established formal fallback entry reopens the stopped two-ledger site: same two ledger files, every Claude row preserved, old claim denied, uncertain not re-sent, new sources ordinary through the Orca CLI, Core rows kept",
+  "the established formal fallback entry reopens the stopped two-ledger site: same two ledger files, every Claude row preserved, old claim denied, uncertain not re-sent, the rolled-back target's new sources fenced with one notice to the owner (its handover is still in effect), the other project's new source ordinary through the Orca CLI, Core rows kept",
   { timeout: 180000, skip },
   async (t) => {
     const h = await harness();
@@ -471,9 +568,13 @@ test(
     // acknowledgement proves only delivery to the SDK's registered handler.)
     await f.request("emit", { appId: "FAKE-APP", event: privateEventFor("om_rb1", "Remember WORD-rb1. Reply OK.") });
     await f.request("emit", { appId: "FAKE-APP", event: privateEventFor("om_rb2", "Return the remembered word") });
-    // A genuinely new source of the rolled-back target is ordinary.
+    // New sources of the rolled-back target in the owner's private chat: the
+    // route is gone, the handover record still fences that chat — the owner is
+    // told once per process, the sources are not executed and never ordinary.
+    const notices = () => h.outbound().slice(outboundBefore).filter((o) => /claude_handover_without_route/.test(JSON.stringify(o)));
     await f.request("emit", { appId: "FAKE-APP", event: privateEventFor("om_rb3", "ordinary after rollback") });
-    await eventually(() => h.applied().some((a) => a.handle === "tp" && /"text":"ordinary after rollback"/.test(a.text)), "the target's ordinary send", 30000);
+    await eventually(() => notices().length === 1, "the owner's one notice", 30000);
+    await f.request("emit", { appId: "FAKE-APP", event: privateEventFor("om_rb9", "still fenced") });
     await f.request("emit", { appId: "FAKE-APP-Q", event: otherEvent("om_other1") });
     await eventually(() => h.applied().some((a) => a.handle === "tq" && /"text":"ordinary private request om_other1"/.test(a.text)), "the other project's ordinary send", 30000);
     const coreLive = await h.ledger(h.core);
@@ -484,23 +585,29 @@ test(
     await f.request("deactivate", {}, "fallback stopped");
     await f.exited;
     assert.equal(existsSync(join(h.stateDir, "worker.lock")), false, "the lock is released on stop");
-    // Claude's independent ledger: same file, every row, only the header page.
+    // Claude's independent ledger: same file, byte for byte. With Core's record
+    // fixed, the residual claims reader opens it read-only — not even the
+    // header page is re-stamped (an unregistered path was opened for writing).
     const after = await h.ledger(h.claudeLedger);
     assert.equal(after.identity, h.claudeBefore.identity, "the Claude ledger is the same file");
     const pages = changedPages(claudeBytes, readFileSync(h.claudeLedger));
     t.diagnostic(`Claude ledger ${h.claudeBefore.sha.slice(0, 12)} -> ${after.sha.slice(0, 12)}: pages ${JSON.stringify(pages)}`);
-    assert.deepEqual(pages, [1], "only the header page differs (the open re-stamps user_version)");
+    assert.deepEqual(pages, [], "the Claude ledger is byte-identical after the fallback activation");
     assert.deepEqual(changedTables(h.claudeBefore, after), {}, "every Claude ledger row is preserved");
     assert.deepEqual(after.tables.managed_deliveries.map((d) => d.state).sort(), ["sent", "uncertain"]);
     assert.deepEqual(after.tables.claude_dm_sources.map((c) => c.message_id), ["om_rb1", "om_rb2"], "no new claim");
     assert.equal(h.model.requests.length, requestsBefore, "no Claude turn without the route");
-    assert.equal(h.outbound().length, outboundBefore, "the uncertain reply is not re-sent, nothing else is sent");
-    // The claimed sources never reached the ordinary path.
+    // The one outbound message is the notice; the uncertain reply is not re-sent.
+    const sent = h.outbound().slice(outboundBefore);
+    assert.equal(sent.length, 1, "exactly one notice to the owner, nothing else");
+    assert.match(JSON.parse(sent[0].data.content).text, /Claude 私聊路由已暂停（claude_handover_without_route）/);
+    assert.equal(sent[0].data.receive_id, "oc_dm", "to the owner's private chat the anchor names");
+    // The claimed sources and the fenced target never reached the ordinary path.
     const served = h.applied().slice(appliedBefore);
-    assert.deepEqual(served.map((a) => a.handle), ["tp", "tq"]);
+    assert.deepEqual(served.map((a) => a.handle), ["tq"]);
     const s = await h.state();
-    assert.deepEqual(s.deliveries.filter((d) => d[3] === "om_rb1" || d[3] === "om_rb2").map((d) => d[3]), [], "claimed sources have no Core record");
-    assert.deepEqual(s.events.filter((e) => e[1] === "om_rb1" || e[1] === "om_rb2"), []);
+    assert.deepEqual(s.deliveries.filter((d) => ["om_rb1", "om_rb2", "om_rb3", "om_rb9"].includes(d[3])).map((d) => d[3]), [], "claimed and fenced sources have no Core record");
+    assert.deepEqual(s.events.filter((e) => ["om_rb1", "om_rb2", "om_rb3", "om_rb9"].includes(e[1])), []);
     // Core: same file, every row kept, only rows added.
     const coreAfter = await h.ledger(h.core);
     assert.equal(coreAfter.identity, h.coreBefore.identity, "Core's ledger is the same file");
@@ -511,7 +618,7 @@ test(
       const before = h.stateBefore[name];
       assert.deepEqual((await h.state())[name].slice(0, before.length), before, name + " keep their disposition");
     }
-    assert.deepEqual((await h.state()).deliveries.slice(h.stateBefore.deliveries.length).map((d) => d[1]), ["p", "q"]);
+    assert.deepEqual((await h.state()).deliveries.slice(h.stateBefore.deliveries.length).map((d) => d[1]), ["q"], "only the other project's new source is recorded");
     // Every CLI call of this activation went to the fixture's owner terminals.
     assert.deepEqual([...new Set(h.cliCalls().slice(callsBefore).map((call) => call.slice(0, 2).join(" ")))].sort(), ["terminal list", "terminal read", "terminal send"]);
     assert.deepEqual(f.received.filter((m) => m.type === "unhandledRejection"), []);
@@ -519,7 +626,7 @@ test(
 );
 
 test(
-  "restart: after the fallback wrote ordinarily, the next start on the same two ledgers keeps every Claude row and Core's top-level claudeLedger record, still denies the once-claimed sources, and writes ordinarily again",
+  "restart: after the fallback wrote ordinarily, the next start on the same two ledgers keeps every Claude row and Core's top-level claudeLedger record, still denies the once-claimed sources, fences the target's new source with one notice again, and writes the other project ordinarily again",
   { timeout: 180000, skip },
   async (t) => {
     const h = await harness();
@@ -541,27 +648,31 @@ test(
     // The once-claimed sources, redelivered to the restarted fallback.
     await f.request("emit", { appId: "FAKE-APP", event: privateEventFor("om_rb1", "Remember WORD-rb1. Reply OK.") });
     await f.request("emit", { appId: "FAKE-APP", event: privateEventFor("om_rb2", "Return the remembered word") });
-    // New sources of both projects: ordinary writes.
+    // New sources: the target's is fenced (one notice per process), the other
+    // project's is an ordinary write.
+    const notices = () => h.outbound().slice(outboundBefore).filter((o) => /claude_handover_without_route/.test(JSON.stringify(o)));
     await f.request("emit", { appId: "FAKE-APP", event: privateEventFor("om_rb5", "ordinary after restart") });
-    await eventually(() => h.applied().some((a) => a.handle === "tp" && /"text":"ordinary after restart"/.test(a.text)), "the target's ordinary send", 30000);
+    await eventually(() => notices().length === 1, "the owner's one notice", 30000);
     await f.request("emit", { appId: "FAKE-APP-Q", event: otherEvent("om_other0") });
     await eventually(() => h.applied().some((a) => a.handle === "tq" && /om_other0/.test(a.text)), "the other project's ordinary send", 30000);
     await f.request("deactivate", {}, "fallback stopped");
     await f.exited;
     assert.equal(existsSync(join(h.stateDir, "worker.lock")), false, "the lock is released on stop");
-    // The Claude ledger: same file, every row, only the header page.
+    // The Claude ledger: same file, byte for byte (read-only residual).
     const after = await h.ledger(h.claudeLedger);
     assert.equal(after.identity, claudeBefore.identity, "the Claude ledger is the same file");
-    assert.deepEqual(changedPages(claudeBytes, readFileSync(h.claudeLedger)), [1], "only the header page differs");
+    assert.deepEqual(changedPages(claudeBytes, readFileSync(h.claudeLedger)), [], "byte-identical after the restart");
     assert.deepEqual(changedTables(claudeBefore, after), {}, "every Claude ledger row is preserved");
     assert.deepEqual(after.tables.claude_dm_sources.map((c) => c.message_id), ["om_rb1", "om_rb2"], "the old dedup (claims) is kept, no new claim");
     assert.deepEqual(after.tables.managed_deliveries.map((d) => d.state).sort(), ["sent", "uncertain"], "the uncertain reply stays uncertain");
     assert.deepEqual(stateRaw().claudeLedger ?? null, recordBefore, "Core's top-level claudeLedger record is kept");
     assert.equal(h.model.requests.length, requestsBefore, "no Claude turn");
-    assert.equal(h.outbound().length, outboundBefore, "the uncertain reply is not re-sent, nothing else is sent");
+    const sent = h.outbound().slice(outboundBefore);
+    assert.equal(sent.length, 1, "one notice to the owner; the uncertain reply is not re-sent, nothing else is sent");
+    assert.match(JSON.parse(sent[0].data.content).text, /claude_handover_without_route/);
     const served = h.applied().slice(appliedBefore);
-    assert.deepEqual(served.map((a) => a.handle).sort(), ["tp", "tq"], "only the two new sources were served");
-    assert.equal(served.some((a) => /WORD-rb[12]|remembered word/.test(a.text)), false, "the claimed sources never took the ordinary path");
+    assert.deepEqual(served.map((a) => a.handle), ["tq"], "only the other project's new source was served");
+    assert.equal(served.some((a) => /WORD-rb[12]|remembered word|ordinary after restart/.test(a.text)), false, "the claimed and fenced sources never took the ordinary path");
     // Core: same file, every row kept, earlier dispositions unchanged.
     const coreAfter = await h.ledger(h.core);
     assert.equal(coreAfter.identity, coreBefore.identity, "Core's ledger is the same file");
@@ -576,41 +687,89 @@ test(
 );
 
 
+// R3 at the entry. The former gap: the guards hashed only Core's files, so a
+// removed Claude ledger let the once-claimed source fall to the ordinary path.
+// The ledger is moved aside rather than deleted and copied back: Core's record
+// and the seal's evidence name the file by its physical identity.
 test(
-  "gap: the fallback's guards hash only Core's files, so with the Claude ledger removed the established fallback reopens and serves the previously claimed source as an ordinary message",
+  "gone ledger: with managed-claude.sqlite removed the formal fallback entry refuses before touching the site — with seal-rollback's evidence, without it, and with a residual selection naming another project — so no claimed or answered source falls to the ordinary path",
   { timeout: 120000, skip },
   async (t) => {
     const h = await harness();
-    const claudeCopy = join(h.stage, "claude-ledger-copy.sqlite");
-    copyFileSync(h.claudeLedger, claudeCopy);
-    rmSync(h.claudeLedger);
-    const appliedBefore = h.applied().length;
-    const f = h.start();
-    const outcome = await f.request("activate", {}, "fallback activated without the Claude ledger");
-    assert.equal(outcome.type, "activated", "no guard names managed-claude.sqlite: " + outcome.error);
-    await f.wait((m) => m.type === "connected" && m.appId === "FAKE-APP", "target connection");
-    await f.request("emit", { appId: "FAKE-APP", event: privateEventFor("om_rb1", "Remember WORD-rb1. Reply OK.") });
-    await eventually(() => h.applied().length > appliedBefore, "the once-claimed source is served ordinarily", 30000);
-    assert.equal(h.applied().at(-1).handle, "tp");
-    assert.match(h.applied().at(-1).text, /"text":"Remember WORD-rb1/);
-    await f.request("deactivate", {}, "fallback stopped");
-    await f.exited;
-    copyFileSync(claudeCopy, h.claudeLedger);
-    assert.equal(sha(readFileSync(h.claudeLedger)), sha(readFileSync(claudeCopy)), "the ledger is restored byte for byte");
-    t.diagnostic("with the Claude ledger absent the claimed source om_rb1 became an ordinary delivery");
+    const claudeSha = sha(readFileSync(h.claudeLedger)),
+      claudeId = identity(h.claudeLedger);
+    const aside = join(h.stage, "claude-ledger.aside"),
+      receiptAside = join(h.stage, "evidence.aside");
+    const file = join(h.stateDir, "claude-routing.json");
+    renameSync(h.claudeLedger, aside);
+    try {
+      const appliedBefore = h.applied().length,
+        outboundBefore = h.outbound().length,
+        requestsBefore = h.model.requests.length;
+      await refused(h, t, {}, /Claude ledger evidence names no file/);
+      // Without the receipt the refusal names Core's record instead.
+      renameSync(h.evidence, receiptAside);
+      await refused(h, t, {}, /Fallback Claude ledger is gone while Core still records it/);
+      renameSync(receiptAside, h.evidence);
+      // The cross boundary kept as a red case: the ledger is gone and a
+      // residual selection names the other project too. The ledger refusal
+      // comes first, so nothing is composed and that project's answered source
+      // om_q1 cannot run again on the ordinary path.
+      writeFileSync(
+        file,
+        JSON.stringify({
+          projects: [target, { projectId: "q", ownerId: "FAKE-OWNER-Q", appId: "FAKE-APP-Q" }],
+          profile: h.selection.profile,
+        }),
+        { mode: 0o600 },
+      );
+      await refused(h, t, {}, /Claude ledger evidence names no file/);
+      assert.equal(h.applied().length, appliedBefore, "nothing was served");
+      assert.equal(h.outbound().length, outboundBefore, "nothing was sent");
+      assert.equal(h.model.requests.length, requestsBefore, "no Claude turn");
+      t.diagnostic("gone ledger: refused three ways (with the seal's evidence, without it, with a residual selection naming p and q); nothing served, sent or composed");
+    } finally {
+      rmSync(file, { force: true });
+      if (existsSync(receiptAside)) renameSync(receiptAside, h.evidence);
+      if (existsSync(aside)) renameSync(aside, h.claudeLedger);
+    }
+    assert.equal(sha(readFileSync(h.claudeLedger)), claudeSha, "the ledger is back byte for byte");
+    assert.equal(identity(h.claudeLedger), claudeId, "and as the same file");
+  },
+);
+
+// The staged record decides the scope: a residual selection naming a project
+// prepare did not authorize refuses the whole activation instead of guessing
+// which routes to keep.
+test(
+  "scope: a residual selection naming a project the staged record did not authorize refuses the formal fallback entry before anything is composed, called or served",
+  { timeout: 120000, skip },
+  async (t) => {
+    const h = await harness();
+    const file = join(h.stateDir, "claude-routing.json");
+    writeFileSync(
+      file,
+      JSON.stringify({
+        projects: [target, { projectId: "r", ownerId: "FAKE-OWNER-R", appId: "FAKE-APP-R" }],
+        profile: h.selection.profile,
+      }),
+      { mode: 0o600 },
+    );
+    try {
+      await refused(h, t, {}, /Fallback Claude selection is not attributable to the staged scope/);
+    } finally {
+      rmSync(file, { force: true });
+    }
   },
 );
 
 // Acceptance for the rollback package (this round's ruling): the candidate
 // lineage's own fallback entry, with the switched Claude route explicitly
 // disabled and the read-only claim/record fence kept; another project's
-// independent route must not be stopped by mistake. Both stay `todo` until
-// line A's fix lands: today owner-pilot-fallback.mjs hands
-// {claudeSelectionFile:false} to main.mjs's default export activate(orca),
-// which calls activatePlugin(orca) and drops it, so the entry still reads a
-// residual claude-routing.json (the failing assertion says which way).
-const pendingA =
-  "pending A line: owner-pilot-fallback.mjs must actually disable the switched route (claudeSelectionFile:false is dropped by main.mjs's default export)";
+// independent route must not be stopped by mistake. Both are real tests since
+// the fallback entry hands the options-receiving activatePlugin the scope the
+// staged record attributes (it used to hand {claudeSelectionFile:false} to
+// main.mjs's default export, which dropped it).
 // Runs one fallback start against a residual selection file; stops the entry
 // and clears the file and the lock even when an assertion fails, so the next
 // scenario starts from a stopped site.
@@ -631,8 +790,8 @@ async function withResidualSelection(h, selection, run) {
 }
 
 test(
-  "acceptance: a residual claude-routing.json naming the rolled-back target does not re-compose the switched route on the formal fallback entry; the target's new source is ordinary and the old claims stay denied",
-  { timeout: 180000, skip, todo: pendingA },
+  "acceptance R1: a residual claude-routing.json naming only the rolled-back target does not re-compose the switched route on the formal fallback entry; with the target's handover still in effect its new source is fenced with one notice to the owner, the other project stays ordinary, and the old claims stay denied",
+  { timeout: 180000, skip },
   async (t) => {
     const h = await harness();
     const appliedBefore = h.applied().length,
@@ -644,11 +803,14 @@ test(
       await f.wait((m) => m.type === "connected" && m.appId === "FAKE-APP", "target connection");
       await f.wait((m) => m.type === "connected" && m.appId === "FAKE-APP-Q", "other connection");
       await f.request("emit", { appId: "FAKE-APP", event: privateEventFor("om_rb4", "Remember WORD-rb4. Reply OK.") });
-      await eventually(() => h.applied().slice(appliedBefore).find((a) => a.handle === "tp" && /"text":"Remember WORD-rb4/.test(a.text)), "the target's new source takes the ordinary path", 20000).catch(() => {
+      const notices = () => h.outbound().slice(outboundBefore).filter((o) => /claude_handover_without_route/.test(JSON.stringify(o)));
+      await eventually(() => notices().length === 1, "the owner's one notice for the fenced target", 20000).catch(() => {
         throw new Error(
-          `the residual selection re-composed the switched route: Claude replies ${h.outbound().length - outboundBefore}, model requests ${h.model.requests.length - requestsBefore}`,
+          `the residual selection re-composed the switched route: Claude replies ${h.outbound().length - outboundBefore}, model requests ${h.model.requests.length - requestsBefore}, ordinary sends ${JSON.stringify(h.applied().slice(appliedBefore).map((a) => a.handle))}`,
         );
       });
+      // The old claim, redelivered under the suspension: still denied.
+      await f.request("emit", { appId: "FAKE-APP", event: privateEventFor("om_rb1", "Remember WORD-rb1. Reply OK.") });
       await f.request("emit", { appId: "FAKE-APP-Q", event: otherEvent("om_other2") });
       await eventually(() => h.applied().some((a) => a.handle === "tq" && /om_other2/.test(a.text)), "the other project stays ordinary", 30000);
       await f.request("deactivate", {}, "fallback stopped");
@@ -657,17 +819,18 @@ test(
     });
     await new Promise((resolve) => setTimeout(resolve, 2000));
     assert.equal(h.model.requests.length, requestsBefore, "no Claude turn");
-    assert.equal(h.outbound().length, outboundBefore, "no Claude reply");
+    assert.equal(h.outbound().length, outboundBefore + 1, "one notice to the owner, no Claude reply");
+    assert.deepEqual(h.applied().slice(appliedBefore).map((a) => a.handle), ["tq"], "the target's new source is fenced, not ordinary; its old claim is not served");
     const after = await h.ledger(h.claudeLedger);
     assert.deepEqual(after.tables.claude_dm_sources.map((c) => c.message_id), ["om_rb1", "om_rb2"], "no new claim for the rolled-back target");
     assert.deepEqual(after.tables.managed_deliveries.map((d) => d.state).sort(), ["sent", "uncertain"], "the uncertain reply stays uncertain");
-    t.diagnostic("residual selection naming the target only: no Claude turn, target's new source ordinary, old claims kept");
+    t.diagnostic("residual selection naming the target only: no Claude turn, the target's new source fenced with one notice (handover in effect), other project ordinary, old claims kept");
   },
 );
 
 test(
-  "acceptance: with a residual selection naming the rolled-back target and another project's independent Claude route, the fallback keeps that route and does not re-assemble the switched target",
-  { timeout: 180000, skip, todo: pendingA },
+  "acceptance R2: with a residual selection naming the rolled-back target and another project's independent Claude route, the fallback keeps that route, does not re-assemble the switched target, and still denies the target's old claims",
+  { timeout: 180000, skip },
   async (t) => {
     const h = await harness();
     const appliedBefore = h.applied().length,
@@ -679,6 +842,15 @@ test(
       assert.equal(outcome.type, "activated", outcome.error);
       await f.wait((m) => m.type === "connected" && m.appId === "FAKE-APP", "target connection");
       await f.wait((m) => m.type === "connected" && m.appId === "FAKE-APP-Q", "other connection");
+      // The target's old claim, redelivered while only the other project's
+      // route is composed: the shared ledger must still deny it.
+      await f.request("emit", { appId: "FAKE-APP", event: privateEventFor("om_rb1", "Remember WORD-rb1. Reply OK.") });
+      // The target's new source while only the other project's route is
+      // composed. Measured on the integrated product (663aca2): it takes the
+      // ordinary path — main.mjs's `if (selection)` branch has no fence for a
+      // handover in effect, unlike the R1 branch — so the same rollback treats
+      // the target's owner differently with and without a kept independent
+      // route. Pinned here as the observation it is (reported for a ruling).
       await f.request("emit", { appId: "FAKE-APP", event: privateEventFor("om_rb6", "Remember WORD-rb6. Reply OK.") });
       await eventually(() => h.applied().slice(appliedBefore).find((a) => a.handle === "tp" && /"text":"Remember WORD-rb6/.test(a.text)), "the switched target's new source takes the ordinary path", 20000).catch(() => {
         throw new Error(
@@ -695,7 +867,16 @@ test(
       await f.request("deactivate", {}, "fallback stopped");
       await f.exited;
     });
-    t.diagnostic("residual selection naming the target and an independent route: independent route kept, switched target ordinary");
+    // The independent route's whole Claude turn has passed since the old
+    // claim arrived: an ordinary serve of it would long since have been written.
+    const targetSends = h.applied().slice(appliedBefore).filter((a) => a.handle === "tp");
+    assert.equal(targetSends.length, 1, "the target: only its new source, ordinarily; its old claim is not served");
+    assert.match(targetSends[0].text, /"text":"Remember WORD-rb6\. Reply OK\."/);
+    assert.doesNotMatch(targetSends[0].text, /WORD-rb1/, "the redelivered old claim is in no ordinary write");
+    assert.equal(h.outbound().length, outboundBefore + 1, "the independent route's reply alone: no notice, the suspended route is not built in this shape");
+    const after = await h.ledger(h.claudeLedger);
+    assert.deepEqual(after.tables.claude_dm_sources.map((c) => c.message_id).sort(), ["om_q_claude1", "om_rb1", "om_rb2"], "one new claim, the independent route's own; none for the rolled-back target");
+    t.diagnostic("residual selection naming the target and an independent route: independent route kept (one Claude turn), switched target's old claim denied, its new source ordinary (no fence, no notice — differs from R1)");
   },
 );
 
