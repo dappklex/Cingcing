@@ -90,12 +90,22 @@ export function assertSettledPredecessor({
     "Settled predecessor package drifted from its release manifest",
   );
   // The recorded candidate writer generation — P1's record-candidate output —
-  // is this very process pair, with P1's receipts and seal unchanged.
+  // is this very process pair, with P1's receipts and seal unchanged; and the
+  // manifest record is bound to what that run actually saw: a consistent
+  // package+manifest swap after P1 re-arms every path-bound check but not
+  // this receipt.
   const generation = deriveGeneration(p1Spec, workerPid, contextPid);
+  const complete = JSON.parse(
+    readFileSync(join(p1Stage, "candidate-complete.json"), "utf8"),
+  );
   assert.deepEqual(
     generation,
-    JSON.parse(readFileSync(join(p1Stage, "candidate-complete.json"), "utf8")).generation,
+    complete.generation,
     "Settled predecessor is not the recorded candidate writer",
+  );
+  need(
+    complete.artifactsSha256 === sha(readFileSync(inventory)),
+    "Settled predecessor inventory receipt changed",
   );
   // Core was settled by this P1: the settlement record, the anchor binding,
   // the received authorization source, and the closed tail all match the

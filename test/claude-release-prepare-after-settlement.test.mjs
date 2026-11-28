@@ -149,7 +149,9 @@ function settledWorld(t, { settle = true } = {}) {
     pid: 500, hostPid: 4242,
   }));
   writeFileSync(join(stage, "candidate-complete.json"), JSON.stringify({
-    generation, roster: [id.project], connected: [id.project], recordedAt: 1,
+    generation, roster: [id.project], connected: [id.project],
+    artifactsSha256: sha(readFileSync(join(stage, "artifacts.json"))),
+    recordedAt: 1,
   }));
   const psOutput = [
     "    1     0 /sbin/launchd",
@@ -231,6 +233,16 @@ test("S1 the stage script wires prepare-after-settlement with evidence-bound pre
   // The P1 seal must accept its own ordinaryR13 marker the same way — the
   // asymmetry with verify would refuse P1's own seal.
   assert.match(stage, /spec\.recoveredR8 \|\| spec\.ordinaryR13 \|\| spec\.ownerPilotSettledCandidate/);
+  // record-candidate writes the inventory receipt the P2 evidence check binds:
+  // a consistent package+manifest swap after P1 cannot re-arm it.
+  assert.match(
+    stage,
+    /artifactsSha256:\s*sha\(readFileSync\(join\(stage,\s*"artifacts\.json"\)\)\)/,
+  );
+  assert.match(
+    read("scripts/release/owner-pilot-settled-predecessor.mjs"),
+    /Settled predecessor inventory receipt changed/,
+  );
 });
 
 // =====================================================================
@@ -394,6 +406,30 @@ test("S3e the P1 package and the recorded writer generation must be current", t 
     () => evidenceOf(stale),
     /Settled predecessor is not the recorded candidate writer/,
   );
+});
+
+test("S3f a consistent swap of the package and its manifest after P1's record-candidate refuses, zero-write", t => {
+  // The trust face candidate-complete.json pins: it is what P1's REAL
+  // record-candidate wrote while the true package was live, and its recorded
+  // generation is checked against the live process pair. Swapping the package
+  // bytes and regenerating artifacts.json together re-arms every path- and
+  // manifest-bound check (the live writer still runs from the same path, the
+  // manifest matches the swapped inventory) — the recorded inventory receipt
+  // is what catches the swap.
+  const swapped = settledWorld(t);
+  writeFileSync(join(swapped.candidate, "main.mjs"), "swapped main\n");
+  writeFileSync(join(swapped.candidate, "context-worker.mjs"), "swapped context\n");
+  writeFileSync(join(swapped.candidate, "cli.mjs"), "swapped cli\n");
+  writeFileSync(
+    join(swapped.stage, "artifacts.json"),
+    JSON.stringify({ candidate: manifest(swapped.candidate), rollback: {} }),
+  );
+  const digestBefore = ledgerDigest(swapped.ledgerFile);
+  assert.throws(
+    () => evidenceOf(swapped),
+    /Settled predecessor inventory receipt changed/,
+  );
+  assert.equal(ledgerDigest(swapped.ledgerFile), digestBefore, "the refusal wrote nothing");
 });
 
 // =====================================================================

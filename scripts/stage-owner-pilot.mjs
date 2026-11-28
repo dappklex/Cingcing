@@ -1237,7 +1237,8 @@ if (action === "record-candidate" || action === "observe-before-rollback") {
     }
     const completeFile = join(stage,"candidate-complete.json");
     if (absent(completeFile))
-      jsonFile(completeFile,{generation,roster:spec.activeProjects,connected,recordedAt:Date.now()});
+      jsonFile(completeFile,{generation,roster:spec.activeProjects,connected,
+        artifactsSha256:sha(readFileSync(join(stage,"artifacts.json"))),recordedAt:Date.now()});
     else
       assert.deepEqual(JSON.parse(readFileSync(completeFile)).generation,generation,"Completed writer identity changed");
     console.log(JSON.stringify(receipt));
