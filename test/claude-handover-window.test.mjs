@@ -2485,7 +2485,7 @@ test(
     const refusedLine = withdrawalDiagnostics(h).find((l) => l.includes("claude_handover_turn_in_flight"));
     assert.ok(refusedLine, "the refusal reached the operator log");
     assert.match(refusedLine, /路由与交接记录未变/);
-    assert.match(refusedLine, /本次停止：切断 1 回合，其后拒答 1 来源，标为未服务 0，经排空送达 0/);
+    assert.match(refusedLine, /本次停止：切断 1 回合，其后拒答 1 来源，经排空送达 0；累计标为未服务 0 来源（含此前撤回）/);
     // The panel names the same, beside the route's status — and the lane's
     // refusal stays visible for its lifetime as refusedBeforeStart.
     const snapshot = await a.snapshot();
