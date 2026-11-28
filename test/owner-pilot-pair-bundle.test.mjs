@@ -214,12 +214,16 @@ test("the published candidate's trusted decision handler persists first and comp
     assert.match(bundle, /let residual = null;\s*if \(existsSync\(claudeLedger\)\)\s*try \{\s*residual = openManagedClaudeClaims\(\{ file: claudeLedger \}\);\s*\} catch \(error\d*\) \{\s*console\.error\([^;]*\);\s*\}\s*const occupied = \(projectId\) => \{/);
     assert.match(bundle, /let retained\w* = false;\s*try \{\s*retained\w* = residual\?\.retained\(projectId\) === true;\s*\} catch \(error\d*\) \{\s*console\.error\([^;]*\);\s*\}\s*return retained\w* \|\| Boolean\(ownerPilotHandoverInEffect\(store\.snapshot\(\), projectId\)\);/);
     assert.match(bundle, /return listed\.has\(projectId\) \? \{ status: "suspended", code, fenced: occupied\(projectId\) \} : \{ status: "unavailable" \};/);
-    // The suspension fences the anchor's own private chat alone: the anchor
-    // chat is read from the trusted anchor (never the proposal), and a source
-    // is claimed by the suspension only when it is in that chat. The published
-    // entries may not widen it back to the whole project.
+    // The suspension fences the anchor's own private chat alone where the
+    // project has the trusted anchor (read from the anchor, never the
+    // proposal), and the owner's private chat where it has none — an occupied
+    // target without an anchor stays fenced, with its once-per-target
+    // diagnostic beside the owner's notice. The published entries may not
+    // widen an anchored project back to the whole project, nor drop a target
+    // that has no anchor.
     assert.match(bundle, /const anchorChat = \(projectId\) => \{\s*const anchor = store\.snapshot\(\)\.ownerPilotLedger;\s*return anchor\?\.projectId === projectId \? anchor\.chatId : void 0;\s*\};/);
-    assert.match(bundle, /if \(claimed\) return true;\s*return occupied\(projectId\) && chatId === anchorChat\(projectId\) && !ownerPilotCommand\(text\d*\);/);
+    assert.match(bundle, /if \(claimed\) return true;\s*const anchor\d* = anchorChat\(projectId\);\s*return occupied\(projectId\) && \(anchor\d* === void 0 \|\| chatId === anchor\d*\) && !ownerPilotCommand\(text\d*\);/);
+    assert.match(bundle, /notified\.add\(projectId\);\s*console\.error\(\s*`\[Cingcing\] Claude [^`]*?\$\{code\}[^`]*?\$\{projectId\}[^`]*?anchorChat\(projectId\) === void 0[^`]*?`\s*\);/);
     assert.match(bundle, /if \(!atomic\)\s*return claudeRoutingStatus\.status === "suspended" && state\.ownerPilotLedger \? \{\s*\.\.\.snapshot\d*,\s*ownerPilotClaudeRouting: \{\s*projectId: state\.ownerPilotLedger\.projectId,\s*\.\.\.claudeRoutingStatus,\s*fenced: claudeRouting\?\.status\?\.\(state\.ownerPilotLedger\.projectId\)\?\.fenced === true\s*\}\s*\} : snapshot\d*;/);
   }
 });

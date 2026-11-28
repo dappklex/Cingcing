@@ -609,13 +609,17 @@ async function composePlugin(host, options, atomic) {
     // that names none is refused as a whole. For a named project, what the
     // Claude route left behind decides:
     //  - a target the route occupied before (a handover in effect, or ledger
-    //    rows the route wrote for it) is suspended visibly: its new sources in
-    //    the anchor's own private chat (the handover's audience, read from the
-    //    trusted anchor) are fenced, never executed and never returned to the
-    //    ordinary path — another private chat of the project keeps the
-    //    ordinary path; its old claimed sources stay denied, whatever chat
-    //    they are in; the owner is told once per worker lifetime and the host
-    //    can read the suspension;
+    //    rows the route wrote for it) is suspended visibly: its new private
+    //    sources are fenced, never executed and never returned to the
+    //    ordinary path — in the anchor's own private chat when the project
+    //    has the trusted anchor (the handover's audience, read from the
+    //    anchor; another private chat of that project keeps the ordinary
+    //    path), or in the owner's private chat when it has none (the sender
+    //    of a private source is the project's owner by the ingress rule, so
+    //    that chat is the owner's own; never a chat the proposal names); its
+    //    old claimed sources stay denied, whatever chat they are in; the
+    //    owner is told once per worker lifetime, the fence is diagnosed once
+    //    per target, and the host can read the suspension;
     //  - a target proven free of old occupation takes the ordinary path
     //    exactly as before the proposal.
     // Pilot commands are never claimed by a suspension: an unauthorized
@@ -673,8 +677,11 @@ async function composePlugin(host, options, atomic) {
       };
       // The anchor's own private chat, read from the trusted anchor whenever
       // asked (the same audience a handoff binding is pinned to: the anchor,
-      // never the proposal). The suspension fences that chat alone; another
-      // private chat of the project keeps the ordinary path.
+      // never the proposal). A project with the anchor is fenced in that chat
+      // alone; a project without one — its occupation is the route's own
+      // durable residue — is fenced in the owner's private chat, which is
+      // every private source of that project (the ingress admits only the
+      // owner's) and never a chat the proposal names.
       const anchorChat = (projectId) => {
         const anchor = store.snapshot().ownerPilotLedger;
         return anchor?.projectId === projectId ? anchor.chatId : undefined;
@@ -682,9 +689,10 @@ async function composePlugin(host, options, atomic) {
       const notified = new Set();
       return Object.freeze({
         // A source the route claimed earlier stays denied whatever chat it is
-        // in; the suspension itself fences the anchor chat only. Pilot commands
-        // are never claimed by a suspension: the pilot's own entries refuse
-        // them under the handover.
+        // in; the suspension itself fences the anchor chat alone, or the
+        // owner's chat for a target without an anchor. Pilot commands are
+        // never claimed by a suspension: the pilot's own entries refuse them
+        // under the handover.
         claims(projectId, chatId, messageId, text) {
           let claimed = false;
           try {
@@ -696,9 +704,10 @@ async function composePlugin(host, options, atomic) {
             );
           }
           if (claimed) return true;
+          const anchor = anchorChat(projectId);
           return (
             occupied(projectId) &&
-            chatId === anchorChat(projectId) &&
+            (anchor === undefined || chatId === anchor) &&
             !ownerPilotCommand(text)
           );
         },
@@ -745,6 +754,14 @@ async function composePlugin(host, options, atomic) {
           if (event?.actorId !== owner || typeof transport?.sendText !== "function")
             return { status: "ignored" };
           notified.add(projectId);
+          // Diagnosed once per target, like the notice: the fence is visible
+          // in the log even where the panel shows no route state (a target
+          // without an anchor).
+          console.error(
+            `[Cingcing] Claude 私聊路由挂起（${code}）：被占用目标 ${projectId} 的新私聊已围栏（${
+              anchorChat(projectId) === undefined ? "无锚：项目 owner 的私聊" : "锚私聊"
+            }），owner 已通知一次；其他项目不受影响。`,
+          );
           try {
             await transport.sendText(
               {

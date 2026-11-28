@@ -107,6 +107,17 @@ async function harness(t) {
   f.values.set("app:q", "FAKE-APP-Q-SECRET");
   f.values.set("token:q", "c".repeat(64));
   const ledgerPath = join(f.domain.actualRoot, "managed-claude.sqlite");
+  // Every diagnostic of an activated instance is captured from its
+  // composition on: the composition's own refusal and, per occupied target,
+  // the fence's line (written when the first fenced source arrives). The
+  // original console.error returns with the test.
+  const originalError = console.error;
+  const capture = (...args) => {
+    diagnostics.push(args.map(String).join(" "));
+  };
+  t.after(() => {
+    console.error = originalError;
+  });
   return {
     legacy,
     outbound,
@@ -164,22 +175,17 @@ async function harness(t) {
         },
       );
       f.handle = plugin;
-      const originalError = console.error;
-      console.error = (...args) => {
-        diagnostics.push(args.map(String).join(" "));
-      };
+      console.error = capture;
       let instance;
       try {
         instance = await plugin.ready;
       } catch (error) {
-        console.error = originalError;
         if (error?.code === "atomic_capability_unavailable") {
           await plugin.close().catch(() => {});
           return { unsupported: error.code };
         }
         throw error;
       }
-      console.error = originalError;
       await instance.recovery;
       await eventually(() => f.callbacks.length >= before + 2, "both connections");
       const pg = gates[gates.length - 2],
@@ -188,6 +194,10 @@ async function harness(t) {
         plugin,
         instance,
         claudeDiagnostic: () => diagnostics.filter((d) => /Claude 私聊/.test(d)).at(-1) ?? null,
+        // Every Claude diagnostic so far, in order: the composition's own line
+        // and, per occupied target, the fence's.
+        claudeDiagnostics: () => diagnostics.filter((d) => /Claude 私聊/.test(d)),
+        snapshot: () => f.handlers.get("snapshot")({}),
         forget() {
           f.handle = null;
         },
@@ -251,7 +261,7 @@ test("an unopenable profile is refused at composition and the owner's first text
   }
 });
 
-test("a target the route occupied before is suspended visibly: its new private source is fenced (no terminal input, no execution), the owner is told once in the same chat, the old claim stays denied, the unrelated project is served, and pilot commands are never claimed", { timeout: 180000 }, async (t) => {
+test("a target the route occupied before is suspended visibly even without an anchor: its new private source is fenced (no terminal input, no execution), the owner is told once in the same chat, the fence is diagnosed once, the old claim stays denied, the unrelated project is served, and pilot commands are never claimed", { timeout: 180000 }, async (t) => {
   const h = await harness(t);
   await h.seedClaim("p", "om_old_claim");
   const a = await h.activate({ projects: [target], profile }, {
@@ -282,9 +292,23 @@ test("a target the route occupied before is suspended visibly: its new private s
     assert.match(JSON.parse(h.outbound[0].data.content).text, /Claude 私聊路由已暂停/);
     await new Promise((resolve) => setTimeout(resolve, 300));
     assert.equal(h.outbound.length, 1);
-    // The refusal is still a composition diagnostic; the ledger keeps only
-    // the rows the earlier route wrote.
-    assert.match(a.claudeDiagnostic() ?? "", /Claude executable unavailable/);
+    // The refusal is still a composition diagnostic (logged once, not
+    // replaced by the fence's line); the ledger keeps only the rows the
+    // earlier route wrote.
+    const composition = a.claudeDiagnostics().filter((d) => /私聊路由未装配/.test(d));
+    assert.equal(composition.length, 1);
+    assert.match(composition[0], /Claude executable unavailable/);
+    // The target has no trusted anchor, so its whole private chat with the
+    // owner is fenced — both fenced sources, one diagnostic line, naming the
+    // once-told owner; the unrelated project is never diagnosed.
+    const fences = a.claudeDiagnostics().filter((d) => /私聊路由挂起/.test(d));
+    assert.deepEqual(fences, [
+      "[Cingcing] Claude 私聊路由挂起（managed_claude_unavailable）：被占用目标 p 的新私聊已围栏（无锚：项目 owner 的私聊），owner 已通知一次；其他项目不受影响。",
+    ]);
+    // The panel's single-project route key stays bound to the anchor: a
+    // target without one is visible through the notice and the diagnostic
+    // alone (the panel list is not extended).
+    assert.equal("ownerPilotClaudeRouting" in (await a.snapshot()), false);
     const db = new DatabaseSync(h.ledgerPath, { readOnly: true });
     try {
       assert.deepEqual(
