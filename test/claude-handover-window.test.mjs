@@ -761,16 +761,27 @@ test(
         ],
       );
       assert.deepEqual([other1.projectId, other1.status ?? other1.error], ["q", "received"]);
-      // Exactly two turns, two receipts, two sends; one claim per source.
+      // Exactly two turns, two receipts, two sends; one claim per source. The
+      // acknowledgements settled on the durable receipts — the turns they
+      // authorized run in the background, so the outcomes are awaited here.
       const live = await h.ledger();
       assert.deepEqual(live.claims.map((x) => x.messageId), ["om_w1", "om_w2"]);
-      assert.deepEqual(live.turns.map((x) => x.status), ["completed", "completed"]);
-      assert.deepEqual(live.receipts.map((r) => [r.seq, r.state, r.externalId]), [
+      await eventually(
+        async () => {
+          const done = (await h.ledger()).turns.filter((x) => x.status === "completed");
+          return done.length === 2 && h.requests === 2 && h.sends.length === 2;
+        },
+        "both background turns' model round trip and send",
+        120000,
+      );
+      const settledLedger = await h.ledger();
+      assert.deepEqual(settledLedger.turns.map((x) => x.status), ["completed", "completed"]);
+      assert.deepEqual(settledLedger.receipts.map((r) => [r.seq, r.state, r.externalId]), [
         [1, "sent", "om_out1"],
         [2, "sent", "om_out2"],
       ]);
-      assert.deepEqual(live.receipts.map((r) => r.attemptId), h.sends.map((s) => s.request.data.uuid));
-      assert.deepEqual(live.fenced.map((x) => [x.messageId, x.reason]), [
+      assert.deepEqual(settledLedger.receipts.map((r) => r.attemptId), h.sends.map((s) => s.request.data.uuid));
+      assert.deepEqual(settledLedger.fenced.map((x) => [x.messageId, x.reason]), [
         ["om_old", "before_handover"],
         ["om_undated", "missing_time"],
       ]);
@@ -782,16 +793,19 @@ test(
       assert.equal(h.applied.length, 1);
       assert.equal(h.applied[0].terminal, "tq");
       assert.match(h.applied[0].text, /"text":"ordinary private request om_other1"/);
-      // The order of the first turn's observables: the durable claim, the
-      // model request, the transport send (entered, returned), the delivery
-      // row's receipt, then the settlement of the transport callback — the
-      // acknowledgement is what follows it.
+      // The order of the first source's observables under the durable
+      // receipt: the claim, then the callback's settlement — the turn is a
+      // consequence, not a precondition — and only then the background
+      // turn's model request, transport send (entered, returned) and the
+      // delivery row's receipt.
       const [claim] = live.claims;
       const [send] = h.sends;
-      assert.ok(claim.claimedAt <= h.modelAt[0], [claim, h.modelAt]);
+      assert.ok(claim.claimedAt <= w1.settledAt, [claim, w1.settledAt]);
+      assert.ok(w1.settledAt <= h.modelAt[0], [w1.settledAt, h.modelAt]);
       assert.ok(h.modelAt[0] <= send.at && send.at <= send.done, [h.modelAt, send]);
-      assert.deepEqual(w1.receipts.map((r) => [r.seq, r.state, r.externalId]), [[1, "sent", "om_out1"]]);
-      assert.ok(send.done <= w1.settledAt, [send, w1.settledAt]);
+      // The settle-time snapshot predates the delivery rows by design: the
+      // callback settled while its turn was still in flight.
+      assert.deepEqual(w1.receipts, []);
       // The lane: the next source enters the descriptor only once the first
       // callback settled; each later one after its predecessor.
       const [, w2, again, sealed, untimed] = pArrivals;
@@ -802,14 +816,11 @@ test(
         [sealed, untimed],
       ])
         assert.ok(before.settledAt <= after.at, [before.messageId, after.messageId]);
-      // The duplicate and the kept-out sources settled with no further turn,
-      // request, send or receipt.
-      assert.equal(w2.receipts.length, 2);
-      for (const arrival of [again, sealed, untimed])
-        assert.deepEqual(arrival.receipts.map((r) => [r.seq, r.state]), [
-          [1, "sent"],
-          [2, "sent"],
-        ], arrival.messageId);
+      // Every settle-time receipt snapshot is empty for the same reason —
+      // no source's callback waits behind any turn's delivery rows. The
+      // ledger above carries the only two deliveries there are.
+      for (const arrival of [w2, again, sealed, untimed])
+        assert.deepEqual(arrival.receipts, [], arrival.messageId);
       const snapshot = await a.snapshot();
       assert.deepEqual(snapshot.ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
       assert.equal(snapshot.ownerPilotStartAvailable, false);
@@ -851,16 +862,19 @@ test(
       assert.equal(h.applied[0].terminal, "tq");
       const [b1, q1] = h.arrivals;
       assert.deepEqual([q1.projectId, q1.held, q1.status], ["q", false, "received"]);
-      // The target's new source is sent by the worker and gets no
-      // acknowledgement: the first turn's callback still occupies the
-      // connection's event lane (its send is in flight), and the withdrawal
-      // holds the boundary behind it.
+      // The target's new source is sent by the worker: the first callback's
+      // settlement — the durable receipt — already freed the connection's
+      // event lane, so the new source enters the descriptor at once, and the
+      // withdrawal holding the boundary behind it parks it there.
       h.release(a.p);
       await h.sent(a.p, 2);
-      await new Promise((r) => setTimeout(r, 300));
-      assert.equal(Atomics.load(a.p, 4), 0);
-      assert.equal(h.arrivals.length, 2);
-      assert.equal(b1.settledAt, undefined);
+      await eventually(() => h.arrivals.length === 3, "the new source at the descriptor");
+      const b2 = h.arrivals[2];
+      assert.deepEqual([b2.projectId, b2.messageId, b2.held], ["p", "om_b2", true]);
+      assert.equal(b2.settledAt, undefined);
+      // The first source's receipt is acknowledged; the parked copy is not.
+      assert.equal(Atomics.load(a.p, 4), 1);
+      assert.equal(b1.settledAt !== undefined, true);
       assert.equal(h.applied.length, 1);
       assert.equal((await h.ledger()).claims.map((x) => x.messageId).join(), "om_b1");
       // A decision crossing the withdrawal is the idempotent receipt of the
@@ -871,15 +885,11 @@ test(
       assert.equal(record.length, 1);
       assert.equal(record[0].decidedAt, entry.decidedAt);
       assert.equal(record[0].withdrawnAt, undefined);
-      // The send completes: its receipt, the first callback settles and is
-      // acknowledged; the new source then enters the descriptor while the
-      // withdrawal still holds the boundary, and waits there.
+      // The send completes: its receipt row lands. The first callback settled
+      // on the durable receipt long before, and the new source stays parked
+      // at the boundary the withdrawal holds.
       restGate.resolve();
       await h.acked(a.p, 1);
-      await eventually(() => h.arrivals.length === 3, "the new source at the descriptor");
-      const b2 = h.arrivals[2];
-      t.diagnostic("new source entered held: " + b2.held);
-      assert.deepEqual([b2.projectId, b2.messageId], ["p", "om_b2"]);
       assert.equal(b2.settledAt, undefined);
       assert.equal(h.applied.length, 1);
       // The withdrawal commits and the held source resumes on the ordinary
@@ -1056,8 +1066,18 @@ test(
       h.arrivals.map((x) => [x.messageId, x.held, x.status ?? x.error]),
       [["om_d1", true, "ignored"], ["om_d1", false, "received"], ["om_d1", false, "duplicate"]],
     );
-    assert.equal(h.requests, 1);
-    assert.equal(h.sends.length, 1);
+    // The service's acknowledgement settled on its durable receipt; its turn
+    // runs in the background — awaited here before the outcomes are read.
+    await eventually(
+      () => h.requests === 1 && h.sends.length === 1,
+      "the redelivered copy's background turn",
+      120000,
+    );
+    await eventually(
+      async () => (await h.ledger()).turns.every((x) => x.status === "completed"),
+      "the redelivered copy's turn completed",
+      120000,
+    );
     assert.equal(h.applied.length, 0);
     const after = await h.ledger();
     assert.deepEqual(after.claims.map((x) => x.messageId), ["om_d1"]);
@@ -1099,8 +1119,18 @@ test(
       [redelivered.projectId, redelivered.messageId, redelivered.held, redelivered.status],
       ["p", "om_d1", false, "received"],
     );
-    assert.equal(h.requests, 1);
-    assert.equal(h.sends.length, 1);
+    // The receipt settled the callback; the turn it authorized is awaited
+    // through its background completion.
+    await eventually(
+      () => h.requests === 1 && h.sends.length === 1,
+      "the redelivered copy's background turn",
+      120000,
+    );
+    await eventually(
+      async () => (await h.ledger()).turns.every((x) => x.status === "completed"),
+      "the redelivered copy's turn completed",
+      120000,
+    );
     const live = await h.ledger();
     assert.deepEqual(live.claims.map((x) => x.messageId), ["om_d1"]);
     assert.deepEqual(live.turns.map((x) => x.status), ["completed"]);
@@ -1168,9 +1198,13 @@ test(
 // host — a turn there would claim the source, ask the model and leave its
 // reply uncertain for good (the withdrawal's claude_handover_send_unconfirmed)
 // — and that the composed route records it as unserved instead, so the
-// redelivery on the next activation's connection is its one service.
+// redelivery is its one service. With Fix B that recovery is the shared
+// periodic transport check's own replacement of the fenced host — bounded,
+// same generation — instead of the next activation; the replacement's write
+// waits out the decision's pinned write, and the redelivered copy on the
+// replacement is served there, its copies on the next activation duplicates.
 test(
-  "WS2, the transport host's 60 s callback deadline during the decision's hold: the host fences itself (callback_timeout) and disposes its worker while the copy waits — nothing of the copy reaches a claim, a turn, a model request or a send, and nothing acknowledges it; the decision completes and composes; the held copy never re-enters the fenced host: the composed route records it as unserved (transport_terminated, visible in the snapshot), nothing is uncertain and it settles without acknowledgement; the shared periodic transport check replaces only the SDK's reconnect exhaustion (the fenced host stays until the next activation — the fact, recorded here); another project is served end to end; the next activation composes the route for the record in effect and the redelivered copy is served exactly once (a further redelivery is a duplicate)",
+  "WS2, the transport host's 60 s callback deadline during the decision's hold: the host fences itself (callback_timeout) and disposes its worker while the copy waits — nothing of the copy reaches a claim, a turn, a model request or a send, and nothing acknowledges it; the decision completes and composes; the held copy never re-enters the fenced host: the composed route records it as unserved (transport_terminated, visible in the snapshot), nothing is uncertain and it settles without acknowledgement; the shared periodic transport check replaces the deadline-fenced host in place (bounded, same generation — the replacement's own write waits out the decision's pinned write, so it lands once the record is in effect), recovery no longer waits for the next activation, and the redelivered copy on the replacement is the one service; another project is served end to end; the next activation composes the route for the record in effect and its redelivered copies are duplicates",
   { timeout: 240000, skip },
   async (t) => {
     let periodicCheck;
@@ -1216,14 +1250,6 @@ test(
       assert.equal(h.legacy.length, 0);
       assert.deepEqual((await h.ledger()).claims, []);
       assert.equal(status("q")(a), "connected");
-      // The shared periodic transport check does not replace a host fenced by
-      // its own deadline (it replaces only the SDK's reconnect exhaustion): the
-      // fact, recorded here — recovery is the next activation, below.
-      periodicCheck();
-      await new Promise((r) => setTimeout(r, 1500));
-      assert.equal(h.f.counts.workers, 2);
-      assert.equal(status("p")(a), "error");
-      assert.equal(a.runtime.claudeTargetHeld("p"), true);
       // Release: the decision completes and composes in this instance, and
       // the copy never re-enters the fenced host: the composed route records
       // it as unserved (a ledger row, never a claim) and it settles without
@@ -1257,7 +1283,9 @@ test(
         projectId: "p", status: "composed", unserved: 1,
       });
       // The fault the fence reported reaches the state once the write queue
-      // drained: the project's ingress is in error, by name.
+      // drained: the project's ingress is in error, by name. The fenced
+      // connection is still the project's transport until the replacement
+      // below.
       await eventually(
         () => a.runtime.project("p").componentHealth.ingress?.fault?.code === "EVENT_ERROR",
         "the ingress fault recorded",
@@ -1272,18 +1300,45 @@ test(
       assert.equal(h.applied[0].terminal, "tq");
       assert.equal(h.requests, 0);
       assert.equal(h.sends.length, 0);
+      // The shared periodic transport check replaces a host fenced by its own
+      // deadline, in place (bounded, same generation): recovery no longer
+      // waits for the next activation. The replacement's own write waited out
+      // the decision's pinned write above, so it lands here; the redelivered
+      // copy on the replacement is the one service.
+      const replacement = h.plan([m1]);
+      periodicCheck();
+      await eventually(
+        () => h.f.counts.workers === 3 && status("p")(a) === "connected",
+        "the periodic check replaced the fenced host",
+        15000,
+      );
+      h.release(replacement.gate);
+      await h.acked(replacement.gate, 1);
+      // The service's acknowledgement settled on its durable receipt; its
+      // turn runs in the background — awaited here before the outcomes (and
+      // this instance's close) are reached.
+      await eventually(
+        () => h.requests === 1 && h.sends.length === 1,
+        "the redelivered copy's background turn",
+        120000,
+      );
+      await eventually(
+        async () => (await h.ledger()).turns.every((x) => x.status === "completed"),
+        "the redelivered copy's turn completed",
+        120000,
+      );
+      assert.equal(JSON.parse(h.sends[0].request.data.content).text, "stored WORD-t1");
       // The next activation composes the route for the record in effect: the
-      // unserved record is still readable, and the redelivered copy on the new
-      // connection is the one service; a further redelivery is a duplicate.
+      // redelivery was already served on the replacement, so its copies are
+      // duplicates — no second service, no second claim, no second send.
       closing = a.plugin.close();
       await closing;
       const b = await h.activate({ p: [m1, m1] });
       assert.deepEqual((await b.snapshot()).ownerPilotClaudeRouting, {
-        projectId: "p", status: "composed", unserved: 1,
+        projectId: "p", status: "composed",
       });
       h.release(b.p);
       await h.acked(b.p, 1);
-      await eventually(() => h.sends.length === 1, "the redelivered copy's send");
       await new Promise((r) => setTimeout(r, 300));
       h.release(b.p);
       await h.acked(b.p, 2);
@@ -1293,6 +1348,7 @@ test(
           ["p", "om_t1", true, "ignored"],
           ["q", "om_qt1", false, "received"],
           ["p", "om_t1", false, "received"],
+          ["p", "om_t1", false, "duplicate"],
           ["p", "om_t1", false, "duplicate"],
         ],
       );
@@ -2041,8 +2097,9 @@ test(
     await new Promise((r) => setTimeout(r, 300));
     assert.equal(h.sends.length, 0);
     const [x] = h.arrivals;
-    assert.deepEqual([x.messageId, x.held], ["om_w5x", false]);
-    assert.equal(x.settledAt, undefined);
+    assert.deepEqual([x.messageId, x.held, x.status], ["om_w5x", false, "received"]);
+    // The acknowledgement settled on the durable receipt; the turn it
+    // authorized is the gated model request below, in flight.
     // The withdrawal waits for the turn up to its bound, then stops it.
     const startedAt = Date.now();
     const withdrawing = a.withdraw();
@@ -2217,6 +2274,17 @@ test(
     // answers with the first word it saw in that session — the second turn
     // ran in the same session, which nothing stopped.
     assert.equal(h.requests, 2);
+    await eventually(
+      async () => {
+        const l = await h.ledger();
+        return (
+          l.turns.map((x) => x.status).join() === "completed,completed" &&
+          l.receipts.map((r) => r.state).join() === "uncertain,sent"
+        );
+      },
+      "the next turn's completion and receipt",
+      120000,
+    );
     const live = await h.ledger();
     assert.deepEqual(live.claims.map((c) => c.messageId), ["om_w7x", "om_w7y"]);
     assert.deepEqual(live.turns.map((x) => x.status), ["completed", "completed"]);
@@ -2243,16 +2311,15 @@ test(
 // apart. A turn in flight is cut by the withdrawal: its acknowledgement is
 // received — the strict shape, unchanged — while the ledger and the snapshot
 // say it never completed (the turn uncertain, the settlement interrupted,
-// abandoned 1). A second source arriving while the turn is in flight does not
-// reach the route through the real ingress: the transport host delivers one
-// parent callback at a time (the frame leaves the stand-in, the callback waits
-// for the turn's callback — the fact behind the host's fixed callback
-// deadline), so after the withdrawal it takes the ordinary path — received,
-// and executed; nothing of it is queued inside the route, nothing is marked
-// never served there (that mark is the route's own case, claude-pilot-handoff,
-// and the snapshot carries its count the same way: neverServed).
+// abandoned 1). A second source arriving while the turn is in flight now
+// reaches the route: the first callback settled on its durable receipt, so
+// the transport host's one-parent-callback-at-a-time lane is free while the
+// turn itself still runs — the claim lands behind it in the binding's turn
+// order. The same withdrawal cuts it as never started (its only dispatch was
+// refused before any launch): fenced withdrawn_before_turn, the snapshot's
+// neverServed count, deduped and never replayed — never the ordinary path.
 test(
-  "W8, a turn in flight cut by the withdrawal with a second source arriving meanwhile: the cut turn's acknowledgement is received (the strict shape unchanged) while the ledger and the snapshot say it never completed (turn uncertain, settlement interrupted, abandoned 1); the second source waits at the transport host (its frame sent, its callback not entered — one parent callback at a time), never reaches the route, and after the withdrawal takes the ordinary path (received and executed); nothing is queued inside the route or marked never served, and the cut source's redelivery is ignored",
+  "W8, a turn in flight cut by the withdrawal with a second source claimed behind it: the cut turn's acknowledgement is received (the strict shape unchanged) while the ledger and the snapshot say it never completed (turn uncertain, settlement interrupted, abandoned 1); the second source, its callback entered once the first receipt freed the lane, is claimed behind the running turn and cut by the same withdrawal as never started (dispatch refused before any launch, fenced withdrawn_before_turn, the snapshot's neverServed 1) — never a turn of its own, never the ordinary path; the cut source's redelivery is ignored",
   { timeout: 240000, skip },
   async (t) => {
     const h = await open(t);
@@ -2268,19 +2335,21 @@ test(
     h.gateModel();
     h.release(a.p);
     await eventually(() => h.requests === 1, "the gated model request", 120000);
-    // The second source while the turn is in flight: its frame leaves the
-    // stand-in, and its callback does not enter — the first source's callback
-    // spans its whole turn, and the host delivers one at a time.
+    // The second source while the turn is in flight: the first callback
+    // settled on its durable receipt, so the connection's event lane is
+    // free — the frame leaves, the callback enters, and the route claims it
+    // behind the first source's still-running turn (the binding's turn
+    // order), with its own receipt settling at once.
     h.release(a.p);
     await h.sent(a.p, 2);
-    await new Promise((r) => setTimeout(r, 1500));
-    assert.equal(h.arrivals.length, 1);
-    const [x] = h.arrivals;
-    assert.deepEqual([x.messageId, x.held, x.settledAt, x.status], ["om_w8x", false, undefined, undefined]);
+    await eventually(() => h.arrivals.length === 2, "the second source at the descriptor");
+    const [x, y] = h.arrivals;
+    assert.deepEqual([x.messageId, x.held, x.status], ["om_w8x", false, "received"]);
+    assert.deepEqual([y.messageId, y.held, y.status], ["om_w8y", false, "received"]);
     assert.equal(h.requests, 1);
     assert.equal(h.sends.length, 0);
     const queued = await h.ledger();
-    assert.deepEqual(queued.claims.map((c) => c.messageId), ["om_w8x"]);
+    assert.deepEqual(queued.claims.map((c) => c.messageId), ["om_w8x", "om_w8y"]);
     assert.deepEqual(queued.dispatches.map((d) => d.sourceKey), ["om_w8x"]);
     // The withdrawal gives the turn its bound, then stops it.
     const startedAt = Date.now();
@@ -2288,45 +2357,44 @@ test(
     assert.equal(a.runtime.claudeTargetHeld("p"), true);
     const withdrawn = await withdrawing;
     const elapsed = Date.now() - startedAt;
-    t.diagnostic("a withdrawal with an in-flight turn and a source waiting at the host resolved in " + elapsed + " ms");
+    t.diagnostic("a withdrawal with an in-flight turn and a claimed second source resolved in " + elapsed + " ms");
     assert.ok(elapsed >= 29_000, "the turn got its bound: " + elapsed);
     assert.ok(elapsed < 60_000, "bounded: " + elapsed);
     assert.ok(withdrawn.withdrawnAt >= decided.decidedAt);
-    // The cut turn's callback settles as received — and only that: the model
-    // saw the source once, no reply exists, none was sent; the ledger and the
-    // snapshot say it never completed.
-    await h.acked(a.p, 1);
+    // The cut turn's callback settled as received at its durable receipt —
+    // and only that: the model saw the source once, no reply exists, none
+    // was sent; the ledger and the snapshot say it never completed.
     assert.equal(x.status, "received");
     assert.equal(h.requests, 1);
     assert.equal(h.sends.length, 0);
-    // The host delivers the second source now: the route the withdrawal left
-    // is retired, so it takes the ordinary path — received, and executed.
-    await h.acked(a.p, 2);
-    await eventually(() => h.applied.length === 1, "the second source on the ordinary path");
-    assert.deepEqual(
-      h.arrivals.map((a) => [a.messageId, a.status ?? a.error]),
-      [["om_w8x", "received"], ["om_w8y", "received"]],
-    );
-    assert.equal(h.applied[0].terminal, "t");
-    assert.match(h.applied[0].text, /"text":"Remember WORD-w8y\. Reply OK\."/);
+    // The claim queued behind the cut turn is cut with the same withdrawal:
+    // never started (its only dispatch was refused before any launch), kept
+    // out as never served — deduped, never replayed, never the ordinary path.
+    assert.equal(y.status, "received");
+    assert.equal(h.applied.length, 0);
     const live = await h.ledger();
-    assert.deepEqual(live.claims.map((c) => c.messageId), ["om_w8x"]);
+    assert.deepEqual(live.claims.map((c) => c.messageId), ["om_w8x", "om_w8y"]);
     assert.deepEqual(live.turns.map((x) => x.status), ["uncertain"]);
     assert.deepEqual(live.launches, ["stopped"]);
     assert.deepEqual(live.receipts, []);
-    // Nothing was queued inside the route: the second source has no claim,
-    // no dispatch and no never-served mark; the cut turn alone is settled.
-    assert.deepEqual(live.fenced, []);
-    assert.deepEqual(live.dispatches.map((d) => d.sourceKey), ["om_w8x"]);
+    assert.deepEqual(live.fenced, [{ messageId: "om_w8y", reason: "withdrawn_before_turn" }]);
+    assert.deepEqual(live.unserved, []);
+    assert.deepEqual(
+      live.dispatches.map((d) => [d.sourceKey, d.launch !== null, d.session !== null]),
+      [["om_w8x", true, true], ["om_w8y", false, false]],
+    );
     assert.deepEqual(await h.settled(), [
       { kind: "interrupted", sourceKey: "om_w8x", turnStatus: "uncertain", reason: "physical_stop_unreconciled" },
     ]);
     const snapshot = await a.snapshot();
-    assert.deepEqual(snapshot.ownerPilotClaudeRouting, { projectId: "p", status: "composed", abandoned: 1 });
+    assert.deepEqual(snapshot.ownerPilotClaudeRouting, {
+      projectId: "p", status: "composed", abandoned: 1, neverServed: 1,
+    });
     assert.equal(snapshot.ownerPilotClaudeHandover, undefined);
     assert.equal(snapshot.ownerPilotStartAvailable, true);
     assert.deepEqual(withdrawalDiagnostics(h), [
       "[Cingcing] Claude 私聊撤回：项目 p 有 1 个轮次结清为未回答（已中断或未尝试发送），来源见账本 claude_withdrawn_turns；其余回复均已送达。",
+      "[Cingcing] Claude 私聊撤回：项目 p 有 1 个已认领但从未启动的来源标为未服务（claude_fenced_sources，原因 withdrawn_before_turn）；保持去重，不重放。",
     ]);
     // The cut source's redelivery stays out (its claim stands: ignored, never
     // a replay, never the ordinary path); nothing ran again.
@@ -2336,8 +2404,8 @@ test(
     assert.equal(h.arrivals[2].status, "ignored");
     assert.equal(h.requests, 1);
     assert.equal(h.sends.length, 0);
-    assert.equal(h.applied.length, 1);
-    assert.equal(withdrawalDiagnostics(h).length, 1);
+    assert.equal(h.applied.length, 0);
+    assert.equal(withdrawalDiagnostics(h).length, 2);
   },
 );
 
@@ -2370,7 +2438,8 @@ test(
     await new Promise((r) => setTimeout(r, 300));
     assert.equal(h.requests, 1);
     // The second turn is in flight: the model holds its reply. Its
-    // acknowledgement follows its run, so it is awaited after the gate opens.
+    // acknowledgement settled on the durable receipt; the run is awaited
+    // through the gated model request below.
     h.gateModel();
     h.release(a.p);
     await eventually(() => h.requests === 2, "the gated model request", 120000);
@@ -2420,6 +2489,17 @@ test(
     assert.equal(h.sends[1].failed, undefined);
     // Same session, same memory: the fake model's first word again.
     assert.equal(JSON.parse(h.sends[1].request.data.content).text, "stored WORD-wx5x");
+    await eventually(
+      async () => {
+        const l = await h.ledger();
+        return (
+          l.turns.map((x) => x.status).join() === "completed,completed" &&
+          l.receipts.map((r) => r.state).join() === "uncertain,sent"
+        );
+      },
+      "the in-flight turn's completion and receipt",
+      120000,
+    );
     live = await h.ledger();
     assert.deepEqual(live.turns.map((x) => x.status), ["completed", "completed"]);
     assert.deepEqual(live.receipts.map((r) => r.state), ["uncertain", "sent"]);
@@ -2517,9 +2597,10 @@ test(
 
 // The bound's own refusal (claude_handover_turn_in_flight: a turn still running
 // after the stop) is pinned where a second source can be queued behind a
-// gated turn, in test/claude-pilot-handoff.test.mjs: this adapter acknowledges
-// each source only once its run settled, so no second source ever reaches the
-// route while a turn is in flight here.
+// gated turn, in test/claude-pilot-handoff.test.mjs. (This file's adapter
+// settles each acknowledgement on the durable receipt, so a second source
+// does reach the route while a turn is in flight here — W8 pins that; the
+// gated-turn queue behind an in-flight turn needs the other adapter.)
 
 // The shutdown's own window: the plugin closes while a trusted decision (K1)
 // or withdrawal (K2) holds the target's boundary with a source waiting there.

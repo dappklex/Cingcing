@@ -485,6 +485,12 @@ test("counterexample 2: formally closed and decided → only a timely, unsealed 
   );
   assert.deepEqual(result, { status: "received" });
   assert.deepEqual(h.ledgerClaims(), ["om_new1"]);
+  // The receipt route() wrote settles the callback; the turn it authorized is
+  // background work whose reply arrives afterwards.
+  await eventually(
+    () => h.outbound.length === 1 && /stored WORD-handoff1/.test(h.outbound[0].text),
+    "the background turn's reply",
+  );
   assert.equal(h.outbound.length, 1);
   assert.match(h.outbound[0].text, /stored WORD-handoff1/);
   assert.equal(h.outbound[0].receiveId, "oc_dm");
@@ -551,6 +557,10 @@ test("a source the boundary released onto a terminated transport is recorded as 
     await h.receive(service, "om_unserved1", "Remember WORD-unserved1. Reply OK."),
     { status: "received" },
   );
+  await eventually(
+    () => h.outbound.length === 1 && /stored WORD-unserved1/.test(h.outbound[0].text),
+    "the served copy's reply",
+  );
   assert.equal(h.outbound.length, 1);
   assert.match(h.outbound[0].text, /stored WORD-unserved1/);
   assert.deepEqual(h.ledgerClaims(), ["om_unserved1"]);
@@ -578,6 +588,10 @@ test("after a restart with the same ledger and the decision still in effect: old
     await h.receive(first, "om_new1", "Remember WORD-handoff2. Reply OK."),
     { status: "received" },
   );
+  // The callback settled on the durable receipt; the reply is the background
+  // turn's own observation, and close stops the launch — so it must be seen
+  // before the service closes.
+  await eventually(() => h.outbound.length >= 1, "the first service's reply");
   await h.receive(first, "om_late", "old input", { createTime: String(T0 - 1) });
   await first.close();
   // Restart: a new route over the same ledger, the same decision, a later
@@ -611,6 +625,10 @@ test("after a restart with the same ledger and the decision still in effect: old
     { status: "received" },
   );
   assert.deepEqual(h.ledgerClaims(), ["om_new1", "om_new2"]);
+  await eventually(
+    () => h.outbound.length === 2 && /stored WORD-handoff3/.test(h.outbound[1].text),
+    "the restart's reply",
+  );
   assert.equal(h.outbound.length, 2);
   assert.match(h.outbound[1].text, /stored WORD-handoff3/);
 });
@@ -656,6 +674,7 @@ test("the audience is the anchor's own private chat: the chat is derived from th
     await h.receive(service, "om_new1", "Remember WORD-handoff4. Reply OK."),
     { status: "received" },
   );
+  await eventually(() => h.outbound.length === 1, "the anchor chat's reply");
   assert.equal(h.outbound.length, 1);
   assert.equal(h.outbound[0].receiveId, "oc_dm");
 });
@@ -758,6 +777,12 @@ test("a reply whose transport send is still in flight past both bounds: the with
   // The send ends well: its receipt is recorded, nothing is resent.
   h.send.open();
   assert.deepEqual(await first, { status: "received" });
+  // The callback settled at the receipt; the send's own end and its recorded
+  // receipt are observations that land now.
+  await eventually(
+    () => h.outbound.length === 1 && h.deliveries()[0]?.state === "sent",
+    "the send's end and receipt",
+  );
   assert.equal(h.outbound.length, 1);
   assert.equal(h.outbound[0].text, "stored WORD-bound2");
   assert.deepEqual(h.deliveries(), [{ state: "sent" }]);
@@ -822,7 +847,7 @@ test("a source that reached the route behind a turn the withdrawal cuts off — 
   await service.close();
   h.decide(T0 + 120000);
   const again = await h.start(h.record());
-  assert.deepEqual(again.status("p"), { status: "active", channelId: "dm:oc_dm", pending: 0, fenced: 1, unserved: 0, abandoned: 1, neverServed: 1, unconfirmed: 0 });
+  assert.deepEqual(again.status("p"), { status: "active", channelId: "dm:oc_dm", pending: 0, fenced: 1, unserved: 0, abandoned: 1, neverServed: 1, unconfirmed: 0, resumable: 0, stranded: 0 });
   assert.equal(again.claims("p", "oc_dm", "om_new2", "x"), true);
   assert.deepEqual(await h.receive(again, "om_new2", "Remember WORD-q2. Reply OK."), { status: "ignored" });
   assert.equal(h.hold.requests, 1);
