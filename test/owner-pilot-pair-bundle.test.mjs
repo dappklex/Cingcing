@@ -214,6 +214,12 @@ test("the published candidate's trusted decision handler persists first and comp
     assert.match(bundle, /let residual = null;\s*if \(existsSync\(claudeLedger\)\)\s*try \{\s*residual = openManagedClaudeClaims\(\{ file: claudeLedger \}\);\s*\} catch \(error\d*\) \{\s*console\.error\([^;]*\);\s*\}\s*const occupied = \(projectId\) => \{/);
     assert.match(bundle, /let retained\w* = false;\s*try \{\s*retained\w* = residual\?\.retained\(projectId\) === true;\s*\} catch \(error\d*\) \{\s*console\.error\([^;]*\);\s*\}\s*return retained\w* \|\| Boolean\(ownerPilotHandoverInEffect\(store\.snapshot\(\), projectId\)\);/);
     assert.match(bundle, /return listed\.has\(projectId\) \? \{ status: "suspended", code, fenced: occupied\(projectId\) \} : \{ status: "unavailable" \};/);
+    // The suspension fences the anchor's own private chat alone: the anchor
+    // chat is read from the trusted anchor (never the proposal), and a source
+    // is claimed by the suspension only when it is in that chat. The published
+    // entries may not widen it back to the whole project.
+    assert.match(bundle, /const anchorChat = \(projectId\) => \{\s*const anchor = store\.snapshot\(\)\.ownerPilotLedger;\s*return anchor\?\.projectId === projectId \? anchor\.chatId : void 0;\s*\};/);
+    assert.match(bundle, /if \(claimed\) return true;\s*return occupied\(projectId\) && chatId === anchorChat\(projectId\) && !ownerPilotCommand\(text\d*\);/);
     assert.match(bundle, /if \(!atomic\)\s*return claudeRoutingStatus\.status === "suspended" && state\.ownerPilotLedger \? \{\s*\.\.\.snapshot\d*,\s*ownerPilotClaudeRouting: \{\s*projectId: state\.ownerPilotLedger\.projectId,\s*\.\.\.claudeRoutingStatus,\s*fenced: claudeRouting\?\.status\?\.\(state\.ownerPilotLedger\.projectId\)\?\.fenced === true\s*\}\s*\} : snapshot\d*;/);
   }
 });

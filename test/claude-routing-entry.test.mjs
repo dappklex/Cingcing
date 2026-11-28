@@ -719,21 +719,33 @@ test(
     assert.equal((await h.receive("om_rb4", "ordinary under rollback, timeless")).status, "ignored");
     assert.equal(h.outbound.length, 2);
     assert.equal(h.privateInputs.length, 0);
-    // Another private chat of the anchor project is fenced as well, silently —
-    // the suspension's own scope is the whole target (M3); no second notice.
+    // Another private chat of the anchor project keeps the ordinary path: the
+    // suspension fences the anchor's own chat alone (the handover's audience,
+    // read from the trusted anchor), never the whole project (M3, narrowed).
+    // The source reaches the project's terminal exactly as before the
+    // rollback, with no second notice, no model turn and no ledger claim.
     assert.equal(
       (await h.receive("om_rb5", "other chat under rollback", { chat: "oc_other", createdAt: Date.now() })).status,
-      "ignored",
+      "received",
     );
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.deepEqual(
+      h.privateInputs.map((i) => i.terminal),
+      ["dm-terminal"],
+    );
+    assert.match(h.privateInputs[0].text, /"text":"other chat under rollback"/);
     assert.equal(h.outbound.length, 2);
-    assert.equal(h.privateInputs.length, 0);
+    assert.equal(h.model.requests.length, 1);
     // Pilot commands stay refused on the anchor project.
     assert.equal((await h.receive("om_rb6", "/cingcing-pilot 恢复这次零提交试验", { createdAt: Date.now() })).status, "ignored");
-    assert.equal(h.privateInputs.length, 0);
+    assert.equal(h.privateInputs.length, 1);
     // Another project keeps the ordinary path untouched.
     await h.receive("om_rb7", "other project under rollback", { app: "cli_other", actor: "ou_other", chat: "oc_q" });
-    assert.deepEqual(h.privateInputs.map((i) => i.terminal), ["other-terminal"]);
-    assert.match(h.privateInputs[0].text, /"text":"other project under rollback"/);
+    assert.deepEqual(
+      h.privateInputs.map((i) => i.terminal),
+      ["dm-terminal", "other-terminal"],
+    );
+    assert.match(h.privateInputs[1].text, /"text":"other project under rollback"/);
     assert.equal(h.model.requests.length, 1);
     assert.equal(h.outbound.length, 2);
     const ledger = await h.ledger();

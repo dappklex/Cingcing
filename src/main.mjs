@@ -609,10 +609,13 @@ async function composePlugin(host, options, atomic) {
     // that names none is refused as a whole. For a named project, what the
     // Claude route left behind decides:
     //  - a target the route occupied before (a handover in effect, or ledger
-    //    rows the route wrote for it) is suspended visibly: its new private
-    //    sources are fenced, never executed and never returned to the
-    //    ordinary path; its old claimed sources stay denied; the owner is
-    //    told once per worker lifetime and the host can read the suspension;
+    //    rows the route wrote for it) is suspended visibly: its new sources in
+    //    the anchor's own private chat (the handover's audience, read from the
+    //    trusted anchor) are fenced, never executed and never returned to the
+    //    ordinary path — another private chat of the project keeps the
+    //    ordinary path; its old claimed sources stay denied, whatever chat
+    //    they are in; the owner is told once per worker lifetime and the host
+    //    can read the suspension;
     //  - a target proven free of old occupation takes the ordinary path
     //    exactly as before the proposal.
     // Pilot commands are never claimed by a suspension: an unauthorized
@@ -668,8 +671,20 @@ async function composePlugin(host, options, atomic) {
           retained || Boolean(ownerPilotHandoverInEffect(store.snapshot(), projectId))
         );
       };
+      // The anchor's own private chat, read from the trusted anchor whenever
+      // asked (the same audience a handoff binding is pinned to: the anchor,
+      // never the proposal). The suspension fences that chat alone; another
+      // private chat of the project keeps the ordinary path.
+      const anchorChat = (projectId) => {
+        const anchor = store.snapshot().ownerPilotLedger;
+        return anchor?.projectId === projectId ? anchor.chatId : undefined;
+      };
       const notified = new Set();
       return Object.freeze({
+        // A source the route claimed earlier stays denied whatever chat it is
+        // in; the suspension itself fences the anchor chat only. Pilot commands
+        // are never claimed by a suspension: the pilot's own entries refuse
+        // them under the handover.
         claims(projectId, chatId, messageId, text) {
           let claimed = false;
           try {
@@ -681,7 +696,11 @@ async function composePlugin(host, options, atomic) {
             );
           }
           if (claimed) return true;
-          return occupied(projectId) && !ownerPilotCommand(text);
+          return (
+            occupied(projectId) &&
+            chatId === anchorChat(projectId) &&
+            !ownerPilotCommand(text)
+          );
         },
         // A withdrawal of this route has no composed route to drain: the drain
         // is confirmed from the readable original ledger before the record is
