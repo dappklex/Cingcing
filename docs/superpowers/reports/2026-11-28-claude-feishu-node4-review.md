@@ -378,7 +378,7 @@ d2ecae2 事实（读码 + 运行）：
 实际通过/未跑项：
 
 - 同一组文件、两棵树串行终跑。d2ecae2：`claude-pilot-handover-entry-review` 18/18（E1/E2/E3b/M3/SW5×2 的 CERT 分支在内）、`claude-ledger-identity-matrix-review` 9/9、`claude-routing-review` 14/0/6 todo、`claude-atomic-suspend-review` 9/0/1 skip（DESIRED A2 已满足）、`claude-pilot-handoff-review` 6/0/1 todo（H5 desired）。6f68d71：同序 18/18、9/9、14/0/6 todo、9/0/1 todo（DESIRED A2 occupied 失败）、6/0/1 todo。
-- 实现者套件（复跑，各自的导出树）：86f615a 上 `claude-atomic-host` 5/5、`claude-atomic-suspend` 3/3、`claude-routing-entry` 8/8；6f68d71 上 `claude-atomic-host` 3/2、`claude-atomic-suspend` 2/1（都是 M3 收窄所致）、`claude-routing-entry` 8/8（此前一次 7/1 "unknown first-turn result" 复跑未复现，时序敏感）。
+- 实现者套件（复跑，各自的导出树）：86f615a 上 `claude-atomic-host` 5/5、`claude-atomic-suspend` 3/3、`claude-routing-entry` 8/8；6f68d71 上 `claude-atomic-host` 3/2、`claude-atomic-suspend` 2/1（都是 M3 收窄所致）、`claude-routing-entry` 8/8（此前一次 7/1 "unknown first-turn result" 复跑未复现，时序敏感）。6f68d71 同一导出树上另 11 套全部 exit 0：`claude-handover-window` 10/10、`owner-pilot-claude-handover-entry` 3/3、`claude-handover-switch` 4/4、`claude-handover-boundary` 2/2、`owner-pilot-claude-handover` 3/3、`owner-pilot-pair-bundle` 2/2、`owner-pilot-atomic-predecessor` 3/3、`owner-pilot-v6-fallback` 2/2、`pilot-settlement` 4/4、`claude-managed` 15/15、`claude-pilot-handoff` 10/10（与上面三套合计 14 套串行，那一轮的 `claude-routing-entry` 即上述 7/1；86f615a 上复跑的是上面三套）。
 - 未跑：86f615a/6f68d71 的 `npm run check` 与打包入口全套（实现者自报，未复跑）；`claude-handover-identity-review`（d2ecae2 专用）在 Claude 谱系上不适用；矩阵未单独断言其他项目；d2ecae2 的 WS 级套件以上节记录为准，本次未重跑；真实模型、真实飞书、生产写入一律未跑。
 - 结论：两版都不满足合并前提。d2ecae2 不可合并（上节）；86f615a/6f68d71 的撤回边界对停机期间的替换与删除没有证明（MX1/MX2/MX5/MX7b），M3 收窄有无锚回归并打破实现者自己的三例；S4R 两版共有。不动生产。
 
