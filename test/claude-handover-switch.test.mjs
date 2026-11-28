@@ -311,9 +311,11 @@ test("the switch refuses a replaced ledger, an unreleased writer and a changed p
     const againEntry = await a.decide();
     assert.deepEqual(againEntry, entry);
     assert.deepEqual((await s.disk()).ownerPilotClaudeHandover, { version: 1, projectId: "p", handovers: [persisted] });
-    // A second switch on the same candidate is refused before any write.
+    // Run again without a receipt: Core's record is exactly this candidate's
+    // decision and the writer reports it, so the step goes on to re-issue the
+    // receipt — it never decides again (test/claude-handover-switch-receipt).
     const again = await s.check(a, handover);
-    assert.equal(again.code, "owner_pilot_handover_in_effect");
+    assert.equal(again, null);
     assert.equal(
       claudeHandoverSwitchRefusal({
         handover,

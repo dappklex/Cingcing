@@ -1,10 +1,14 @@
 // The switch receipt (claude-handover-switched.json) is a derived record: the
 // decision lives in Core. Drill: the trusted writer decided and the receipt
-// never reached the stage. Re-running the switch then refuses before any write
-// (the handover is already in effect), record-candidate does not accept the
-// unavailable pilot start without the receipt, and the receipt is re-issued by
+// never reached the stage. Re-running the switch then goes on without the
+// writer — Core's record carries exactly this candidate's digests and the
+// writer's own view reports it — and the step records Core's entry with
+// `decided:false`/`reissued:true`; record-candidate does not accept the
+// unavailable pilot start without the receipt; the receipt is accepted by
 // reconciling Core's record with the writer's own view only — the same entry,
-// no second decision. No host, model or Feishu.
+// no second decision. A record of another decision, a writer that reports
+// something else, a receipt of another stage or one already present refuse. No
+// host, model or Feishu.
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -23,6 +27,7 @@ import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../src/codex-restricted-a
 import { pilotLedgerFileId, pilotSettlement } from "../scripts/release/pilot-settlement.mjs";
 import {
   claudeHandoverProposal,
+  claudeHandoverSwitchEntry,
   claudeHandoverSwitchReceiptRefusal,
   claudeHandoverSwitchRefusal,
   pilotStartCurrent,
@@ -171,38 +176,78 @@ test("a lost switch receipt is re-issued by reconciling Core's record with the w
   const { handover } = derived;
   const a = await s.activate({ projects: derived.proposal.projects, profile });
   try {
-    // The switch step as the publisher runs it, with the receipt present.
-    const check = async (switched) => {
+    // The switch step as the publisher runs it, with the receipt present or not.
+    const check = async (candidate = handover, switched = null) => {
       const state = await s.disk();
       return claudeHandoverSwitchRefusal({
-        handover,
+        handover: candidate,
         state,
         settlement: pilotSettlement({ ledgerFile: s.ledgerFile, state, projectId: "p" }),
         snapshot: await a.snapshot(),
         switched,
       });
     };
-    assert.equal(await check(null), null);
+    assert.equal(await check(), null);
     const entry = await a.decide();
     assert.deepEqual(entry.routing, { status: "composed" });
     const ledgerBefore = sha(readFileSync(s.ledgerFile));
     const record = (await s.disk()).ownerPilotClaudeHandover;
     const { routing, ...persisted } = entry;
     assert.deepEqual(record, { version: 1, projectId: "p", handovers: [persisted] });
-    // The receipt never reached the stage. Run again: refused before any write.
+    // The receipt never reached the stage. Run again: the same site, Core's
+    // record carrying exactly this candidate's digests and the writer's own
+    // view reporting it — the step may go on, to the receipt and nothing else.
     assert.equal(existsSync(join(stage, switchedFile)), false);
     assert.equal(readSwitched(stage), null);
-    const again = await check(readSwitched(stage));
-    assert.equal(again.code, "owner_pilot_handover_in_effect");
+    assert.equal(await check(), null);
     // record-candidate does not accept the unavailable start without the receipt.
     assert.equal(pilotStartCurrent(await a.snapshot(), { handover, switched: null }).code, "PILOT_START_UNAVAILABLE");
-    // Reconcile only: Core's record and the writer's view re-issue the receipt.
+    // The step's entry is Core's record; the writer is not asked to decide.
     const live = ownerPilotHandoverInEffect(await s.disk(), "p");
     assert.deepEqual(
       { projectId: "p", ...live },
       { projectId: "p", decidedAt: entry.decidedAt, notBefore: entry.notBefore, anchorDigest: handover.anchorDigest, activationsDigest: handover.activationsDigest },
     );
-    const reissued = { stage, runtimeId: "fixture", sqliteId: "fixture", entry: { projectId: "p", ...live }, decided: true };
+    let decisions = 0;
+    const step = claudeHandoverSwitchEntry({
+      handover,
+      live,
+      decide: () => {
+        decisions++;
+        return a.decide();
+      },
+    });
+    assert.deepEqual(step, { entry: { projectId: "p", ...live }, decided: false, reissued: true });
+    assert.equal(decisions, 0);
+    // A record of another decision is not this stage's: refused, nothing decided.
+    const decided = await s.disk();
+    const settlement = () => pilotSettlement({ ledgerFile: s.ledgerFile, state: decided, projectId: "p" });
+    const other = { ...decided, ownerPilotClaudeHandover: { version: 1, projectId: "p", handovers: [{ ...persisted, anchorDigest: "0".repeat(64) }] } };
+    assert.equal(
+      claudeHandoverSwitchRefusal({ handover, state: other, settlement: settlement(), snapshot: await a.snapshot(), switched: null }).code,
+      "CLAUDE_HANDOVER_BINDING",
+    );
+    // The writer not reporting Core's record; a site no longer settled.
+    const view = await a.snapshot();
+    assert.equal(
+      claudeHandoverSwitchRefusal({ handover, state: decided, settlement: settlement(), snapshot: { ...view, ownerPilotClaudeHandover: undefined }, switched: null }).code,
+      "CLAUDE_HANDOVER_WRITER_VIEW",
+    );
+    assert.equal(
+      claudeHandoverSwitchRefusal({ handover, state: decided, settlement: { settled: false, message: "Pilot ledger is missing" }, snapshot: view, switched: null }).code,
+      "CLAUDE_HANDOVER_UNSETTLED",
+    );
+    // A receipt of another stage, or one already present: never a second write.
+    assert.equal(
+      claudeHandoverSwitchRefusal({ handover, state: decided, settlement: settlement(), snapshot: view, switched: { stage: "other", entry: step.entry }, stage }).code,
+      "CLAUDE_HANDOVER_FOREIGN_RECEIPT",
+    );
+    assert.equal(
+      claudeHandoverSwitchRefusal({ handover, state: decided, settlement: settlement(), snapshot: view, switched: { stage, entry: step.entry }, stage }).code,
+      "CLAUDE_HANDOVER_ALREADY_SWITCHED",
+    );
+    // The re-issued receipt: Core's entry, verified against the writer's view.
+    const reissued = { stage, runtimeId: "fixture", sqliteId: "fixture", entry: step.entry, decided: step.decided, reissued: step.reissued };
     assert.equal(
       claudeHandoverSwitchReceiptRefusal({ handover, entry: reissued.entry, state: await s.disk(), snapshot: await a.snapshot() }),
       null,
@@ -215,11 +260,45 @@ test("a lost switch receipt is re-issued by reconciling Core's record with the w
     assert.equal(pilotStartCurrent(await a.snapshot(), { handover, switched: reissued }), null);
     // The decision was not repeated: the same record, the same entry when asked.
     assert.deepEqual((await s.disk()).ownerPilotClaudeHandover, record);
+    assert.equal(decisions, 0);
     assert.deepEqual(await a.decide(), entry);
     assert.deepEqual((await s.disk()).ownerPilotClaudeHandover, record);
     // The reconciliation read only: the ledger bytes are as the writer left them.
     assert.equal(sha(readFileSync(s.ledgerFile)), ledgerBefore);
+    // A candidate derived while the handover was already in effect is only
+    // verified: the same entry, neither decided nor re-issued.
+    const carried = { ...handover, inEffect: { decidedAt: entry.decidedAt, notBefore: entry.notBefore } };
+    assert.equal(await check(carried), null);
+    assert.deepEqual(claudeHandoverSwitchEntry({ handover: carried, live, decide: () => assert.fail("decided again") }), {
+      entry: { projectId: "p", ...live },
+      decided: false,
+      reissued: false,
+    });
   } finally {
     await a.close();
   }
+});
+
+// The step itself is host-bound (no test spawns it); its wiring is pinned by
+// position: the stage travels with the receipt, the entry comes from the helper
+// whose decide is the only place the writer is asked, and the receipt carries
+// what this run did.
+test("the switch step re-issues through claudeHandoverSwitchEntry and asks the writer in no other place", () => {
+  const source = readFileSync(new URL("../scripts/stage-owner-pilot.mjs", import.meta.url), "utf8");
+  const step = source.slice(
+    source.indexOf('if (action === "switch-claude-handover") {'),
+    source.indexOf('if (action === "record-candidate" || action === "observe-before-rollback") {'),
+  );
+  assert.match(step, /need\(!switched \|\| switched\.stage === stage, "Foreign switch receipt"\)/);
+  assert.match(step, /claudeHandoverSwitchRefusal\(\{ handover, state, settlement, snapshot, switched, stage \}\)/);
+  assert.match(step, /const \{ entry, decided, reissued \} = claudeHandoverSwitchEntry\(\{/);
+  assert.match(step, /live: ownerPilotHandoverInEffect\(state, handover\.projectId\),/);
+  assert.match(
+    step,
+    /decide: \(\) =>\s+hostQuery\(spec, \[\s+"plugin", "dev", "request", spec\.candidate, "decide-owner-pilot-claude-handover",/,
+  );
+  assert.equal(step.match(/decide-owner-pilot-claude-handover/g).length, 1);
+  assert.match(step, /claudeHandoverSwitchReceiptRefusal\(\{ handover, entry, state: after, snapshot: snapshotAfter \}\)/);
+  assert.match(step, /jsonFile\(join\(stage, switchedFile\), \{/);
+  assert.match(step, /decided,\n\s+\.\.\.\(reissued && \{ reissued: true \}\),/);
 });

@@ -169,9 +169,13 @@ const writerHandoverRefusal = (snapshot, expected, code) =>
  * Everything is verified again against the Core state on disk, the current
  * ledger and the writer's own snapshot; pure, null when the switch may go on.
  * A candidate derived while the handover was already in effect is only
- * verified, never decided again.
+ * verified, never decided again. So is a handover Core holds for a candidate
+ * that carried none: this stage's own decision whose receipt never reached the
+ * stage — Core's record must carry exactly the candidate's digests and the
+ * writer must report it; the step then only re-issues the receipt.
+ * `stage`, when given, makes a receipt of another stage refuse as foreign.
  */
-export function claudeHandoverSwitchRefusal({ handover, state, settlement, snapshot, switched }) {
+export function claudeHandoverSwitchRefusal({ handover, state, settlement, snapshot, switched, stage }) {
   if (
     !plain(handover) ||
     handover.version !== 1 ||
@@ -180,7 +184,11 @@ export function claudeHandoverSwitchRefusal({ handover, state, settlement, snaps
     !digest(handover.activationsDigest)
   )
     return refusal("CLAUDE_HANDOVER_CANDIDATE", "Stage carries no valid Claude handover candidate");
-  if (switched) return refusal("CLAUDE_HANDOVER_ALREADY_SWITCHED", "Claude handover was already switched in this stage");
+  if (switched) {
+    if (stage !== undefined && switched.stage !== stage)
+      return refusal("CLAUDE_HANDOVER_FOREIGN_RECEIPT", "Foreign switch receipt");
+    return refusal("CLAUDE_HANDOVER_ALREADY_SWITCHED", "Claude handover was already switched in this stage");
+  }
   const projectId = handover.projectId;
   const anchor = state?.ownerPilotLedger;
   if (anchor?.projectId !== projectId || handoverDigest(anchor) !== handover.anchorDigest)
@@ -201,7 +209,6 @@ export function claudeHandoverSwitchRefusal({ handover, state, settlement, snaps
       return refusal("CLAUDE_HANDOVER_BINDING", "The handover in effect differs from the candidate's");
     return writerHandoverRefusal(snapshot, { projectId, ...handover.inEffect }, "CLAUDE_HANDOVER_WRITER_VIEW");
   }
-  if (live) return refusal("owner_pilot_handover_in_effect", "Owner pilot Claude handover already in effect");
   if (!settlement?.settled)
     return refusal("CLAUDE_HANDOVER_UNSETTLED", settlement?.message ?? "Pilot settlement is missing");
   if (
@@ -210,6 +217,11 @@ export function claudeHandoverSwitchRefusal({ handover, state, settlement, snaps
     settlement.facts.ledgerFileId !== anchor.ledgerFileId
   )
     return refusal("CLAUDE_HANDOVER_SETTLEMENT_STALE", "Pilot settlement does not describe this Core state");
+  if (live) {
+    if (live.anchorDigest !== handover.anchorDigest || live.activationsDigest !== handover.activationsDigest)
+      return refusal("CLAUDE_HANDOVER_BINDING", "The handover in effect differs from the candidate's");
+    return writerHandoverRefusal(snapshot, { projectId, ...live }, "CLAUDE_HANDOVER_WRITER_VIEW");
+  }
   if (
     snapshot?.ownerPilotInspection !== true ||
     snapshot.ownerPilotStartAvailable !== true ||
@@ -217,6 +229,19 @@ export function claudeHandoverSwitchRefusal({ handover, state, settlement, snaps
   )
     return refusal("CLAUDE_HANDOVER_WRITER_VIEW", "The trusted writer does not report the unchanged pilot");
   return null;
+}
+
+/**
+ * The entry the switch step records, once `claudeHandoverSwitchRefusal`
+ * returned null: the trusted writer's decision, or — for a candidate derived
+ * while the handover was already in effect, or for this stage's decision whose
+ * receipt was lost (`live`) — the handover Core holds, with the writer asked
+ * for nothing. `reissued` tells the two apart.
+ */
+export function claudeHandoverSwitchEntry({ handover, live, decide }) {
+  if (handover.inEffect || live)
+    return { entry: { projectId: handover.projectId, ...live }, decided: false, reissued: !handover.inEffect };
+  return { entry: decide(), decided: true, reissued: false };
 }
 
 /** The entry the trusted writer returned, verified against Core and its snapshot. */

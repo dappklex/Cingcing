@@ -9,6 +9,7 @@ import { assertAtomicPilotStopped } from "./release/owner-pilot-predecessor.mjs"
 import { managedExecutorRelease, pilotLedgerFileId, pilotSettlement } from "./release/pilot-settlement.mjs";
 import {
   claudeHandoverProposal,
+  claudeHandoverSwitchEntry,
   claudeHandoverSwitchReceiptRefusal,
   claudeHandoverSwitchRefusal,
   pilotStartCurrent,
@@ -17,6 +18,12 @@ import {
 } from "./release/claude-handover-proposal.mjs";
 import { ownerPilotHandoverInEffect } from "../src/managed-owner-pilot-handover.mjs";
 import { claudeLedgerFileId, claudeLedgerPhase } from "../src/managed-claude-ledger-identity.mjs";
+import {
+  claudeLedgerAt,
+  claudeLedgerRetention,
+  copyClaudeLedgerBackup,
+  sealedClaudeLedger,
+} from "./release/claude-ledger-retention.mjs";
 import { verifyRestrictedArtifact } from "./release/verify-restricted-artifact.mjs";
 import { checkWorkerOutboxFallback } from "./release/worker-outbox-preflight.mjs";
 import { createHash } from "node:crypto";
@@ -891,6 +898,9 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
         pilotProject(state, (spec.atomicPredecessor || spec.recoveredR8) && spec.sqliteId).scopeDigest === spec.scopeDigest,
         "Approved scope changed",
       );
+      // The Claude ledger beside Core's: what prepare staged, Core's fixed
+      // identity, read-only integrity and structure — before anything is copied.
+      const claudeLedger = sealedClaudeLedger({ stateDir: spec.stateDir, claudeLedgerId: spec.claudeLedgerId, core: state });
       mkdirSync(spec.backup, { mode: 0o700 });
       const files = {};
       for (const name of ["state.json", "conversations.sqlite", ...(spec.initialSchema === 6 ? ["credential-intents.json"] : [])]) {
@@ -899,6 +909,9 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
         copyFileSync(file, copy, constants.COPYFILE_EXCL);
         files[name] = sha(readFileSync(copy));
       }
+      // The paired copy is evidence and controlled recovery input only; it is
+      // recorded under the live file's identity, never its own.
+      const claudeLedgerCopy = claudeLedger && copyClaudeLedgerBackup(spec.stateDir, spec.backup, claudeLedger);
       checkQuiescentHost(spec, cutoverLock);
       for (const [name, hash] of Object.entries(files))
         need(
@@ -915,6 +928,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
         ...((spec.recoveredR8 || spec.ordinaryR13 || ["r7","r8","r9","r10","r11-selection"].includes(spec.atomicPredecessor?.release)) && {
           connectedBeforeStop:[...new Set([...verifiedConnections(spec), ...connectedProjects(state)])],
         }),
+        claudeLedger: claudeLedgerCopy ?? null,
         stableAdministratorInputs: true,
         independentConfigServer: "absent",
         files,
@@ -977,16 +991,22 @@ if (action === "switch-claude-handover") {
   const state = JSON.parse(readFileSync(join(spec.stateDir, "state.json")));
   const snapshot = hostQuery(spec, ["plugin", "dev", "request", spec.candidate, "snapshot"]).result;
   const settlement = pilotSettlement({ ledgerFile, state, projectId: handover.projectId });
-  const refused = claudeHandoverSwitchRefusal({ handover, state, settlement, snapshot, switched });
+  const refused = claudeHandoverSwitchRefusal({ handover, state, settlement, snapshot, switched, stage });
   need(!refused, refused?.message);
   // Only the unchanged, settled site reaches the sole trusted writer. A
-  // candidate derived while the handover was already in effect is verified.
-  const entry = handover.inEffect
-    ? ownerPilotHandoverInEffect(state, handover.projectId)
-    : hostQuery(spec, [
+  // candidate derived while the handover was already in effect is verified;
+  // a handover this stage decided before its receipt was lost is only
+  // re-issued from Core's record and the writer's view — the writer is asked
+  // for nothing, the receipt says so.
+  const { entry, decided, reissued } = claudeHandoverSwitchEntry({
+    handover,
+    live: ownerPilotHandoverInEffect(state, handover.projectId),
+    decide: () =>
+      hostQuery(spec, [
         "plugin", "dev", "request", spec.candidate, "decide-owner-pilot-claude-handover",
         "--data", JSON.stringify({ projectId: handover.projectId }), "--timeout-ms", "60000",
-      ]).result;
+      ]).result,
+  });
   const after = JSON.parse(readFileSync(join(spec.stateDir, "state.json")));
   const snapshotAfter = hostQuery(spec, ["plugin", "dev", "request", spec.candidate, "snapshot"]).result;
   const receipt = claudeHandoverSwitchReceiptRefusal({ handover, entry, state: after, snapshot: snapshotAfter });
@@ -998,11 +1018,17 @@ if (action === "switch-claude-handover") {
     sqliteId: spec.sqliteId,
     entry: { projectId: handover.projectId, ...entry },
     settlement: settlement.facts,
-    decided: !handover.inEffect,
+    decided,
+    ...(reissued && { reissued: true }),
     time: new Date().toISOString(),
   });
   console.log(
-    "Claude handover " + (handover.inEffect ? "verified in effect" : "appended by the trusted writer") +
+    "Claude handover " +
+      (decided
+        ? "appended by the trusted writer"
+        : reissued
+          ? "already in effect from this stage; receipt re-issued from Core's record and the writer's view"
+          : "verified in effect") +
       "; pilot entries refuse until a trusted withdrawal",
   );
 }
@@ -1190,17 +1216,18 @@ if (action === "seal-rollback") {
       // that no ledger existed before the release. An old ledger keeps its
       // prepare identity and is verified, never re-qualified; a file nobody
       // can attribute refuses the rollback. The receipt is unoverwritable.
+      let claudeLedger = null;
       {
         const claudeLedgerPath = join(spec.stateDir, "managed-claude.sqlite");
         const claudeLedgerLive = absent(claudeLedgerPath)
           ? null
           : identity(claudeLedgerPath);
         const evidenceFile = join(stage, "claude-ledger-evidence.json");
+        const core = JSON.parse(readFileSync(join(spec.stateDir, "state.json")));
         if (spec.claudeLedgerId === null) {
           if (claudeLedgerLive) {
             need(attempted, "Claude ledger appeared without a candidate");
             const writer = JSON.parse(readFileSync(join(stage, "candidate-writer.json")));
-            const core = JSON.parse(readFileSync(join(spec.stateDir, "state.json")));
             need(
               claudeLedgerPhase(core) === "fixed" &&
                 claudeLedgerFileId(core) === sha(claudeLedgerLive),
@@ -1221,6 +1248,10 @@ if (action === "seal-rollback") {
           need(claudeLedgerLive === spec.claudeLedgerId, "Old Claude ledger replaced since prepare");
         } else
           need(!claudeLedgerLive && absent(evidenceFile), "Unstaged Claude ledger requires a re-staged release");
+        // Then by what it physically is, read-only: Core's fixed identity, a
+        // standalone snapshot, full integrity, this route's structure. No file
+        // is a site without a ledger only when Core records none.
+        claudeLedger = claudeLedgerAt({ stateDir: spec.stateDir, core });
       }
       const files = {};
       for (const name of ["state.json", "conversations.sqlite", ...(spec.initialSchema === 6 ? ["credential-intents.json"] : [])]) {
@@ -1230,6 +1261,10 @@ if (action === "seal-rollback") {
         files[name] = sha(readFileSync(backup));
         need(sha(readFileSync(path)) === files[name], "Backup mismatch");
       }
+      // The paired copy: evidence and controlled recovery input only, recorded
+      // under the live file's identity; the fallback entry keeps verifying the
+      // actual file and nothing replaces it.
+      const claudeLedgerCopy = claudeLedger && copyClaudeLedgerBackup(spec.stateDir, dir, claudeLedger);
       checkQuiescentHost(spec, cutover);
       assertSettledJournal(spec.stateDir);
       const recovery = spec.atomicPredecessor?.release === "r11-selection" ?
@@ -1239,6 +1274,7 @@ if (action === "seal-rollback") {
         ...(recovery && {connectionRecovery:recovery}), stage,
         runtimeId: spec.runtimeId,
         files,
+        claudeLedger: claudeLedgerCopy ?? null,
         attempted,
         schema,
         audit: auditBalances(spec.hostProfile),
@@ -1381,6 +1417,9 @@ if (action === "reconcile") {
     db.close();
     backup.close();
   }
+  // The Claude ledger beside Core's, read-only: Core's record of it unchanged,
+  // the handover record only grown, every sealed row still there unchanged.
+  const claude = claudeLedgerRetention({ stateDir: spec.stateDir, stage, current, post });
   let connectionRecovery;
   if (spec.atomicPredecessor?.release === "r11-selection") {
     const handoff=JSON.parse(readFileSync(join(stage,"postpilot-backup/handoff.json")));
@@ -1404,6 +1443,7 @@ if (action === "reconcile") {
         .length,
       handoffUncertain: post.deliveries.filter((d) => d.status === "uncertain")
         .length,
+      claudeLedger: claude.claudeLedger, claudeHandoversRetained: claude.claudeHandoversRetained,
     }),
   );
 
