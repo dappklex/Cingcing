@@ -810,7 +810,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
     checkWorkerOutboxFallback(join(spec.stateDir, "state.json"), join(spec.candidate, "main.mjs"));
     verifyRollbackState(spec, false);
     need(
-      pilotProject(state, (spec.atomicPredecessor || spec.recoveredR8) && spec.sqliteId).scopeDigest === spec.scopeDigest &&
+      pilotProject(state, (spec.atomicPredecessor || spec.recoveredR8 || spec.ordinaryR13) && spec.sqliteId).scopeDigest === spec.scopeDigest &&
         state.contextService?.projectIds?.includes(spec.projectId),
       "STOP BLOCKED: project or namespace changed",
     );
