@@ -117,7 +117,7 @@ ca90e31 与 2909659：各 18/23（`layerA-ca90e31-run2.txt`、`layerA-2909659-ru
 - seal / seal-rollback：读码无反例。两点观察：拷贝副本之后才 `checkQuiescentHost`，之后只复核 Core 的文件哈希与旁件，Claude 账本没有同样的复核；补丁前已封存的 stage（handoff.json 无 claudeLedger 键）在 reconcile 处拒 "Sealed handoff carries no Claude ledger record"，需重新 prepare。
 - reconcile 保留对照，反例：Claude 账本 24 张表，`retainedTables` 只比 5 张。用 C 线实验室的真实账本封存为基线后逐例改：删除 2 条 sent 的 `managed_deliveries` 行 → 通过；sent 改 uncertain → 通过；sent 的 external_message_id 改写 → 通过；uncertain 伪造成 sent → 通过；`managed_turns` 的 completed 改 failed → 通过；整表删除 → 拒，但拒在 `verifyClaudeLedgerFile` 的 foreign_key_check，不是保留对照；覆盖表的删行 / 改行正常拒；封存时为 NULL 的列在现网填上值不被比（`claude_withdrawn_turns.source_key`，NULL → 'om_source' 通过）。
 
-两处反例已由协调者交整合者修；修订后的 SHA 到了再复审。2909659 上发布器样本 17/17、上游 `claude-route-composition` 2/2；基线 B 套件（`test/claude-paired-fallback-entry.test.mjs`，33b1a4c 修订版）在 2909659 上 7 过 / 1 跳过（`CINGCING_OLD_ORDINARY_ROOT` 未设）/ 0 败——此前在 ca90e31 上 0/6 是夹具与入口不匹配（五例停在 "Fallback Claude ledger was never staged"，一例 G2 正则，R3 例败在前提），不作产品证据。
+两处反例已由协调者交整合者修；修订后的 SHA 到了再复审。2909659 上发布器样本 17/17、上游 `claude-route-composition` 2/2；整合树自带的配对套件 `test/claude-paired-fallback-entry.test.mjs`（经 33b1a4c 修订的 8 例版）在 2909659 上 7 过 / 1 跳过（`CINGCING_OLD_ORDINARY_ROOT` 未设）/ 0 败。我方的基线套件 `test/claude-r280-rollback-review-fallback-entry.test.mjs`（为 33bbd2e 写的 6 例）此前在 ca90e31 上 0/6，是夹具与入口不匹配（四例停在 "Fallback Claude ledger was never staged"，一例 G2 正则，R3 例败在前提），不作产品证据。
 
 ## 首站已证事实与适用范围
 
