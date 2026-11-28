@@ -14,6 +14,8 @@ import { DatabaseSync } from "node:sqlite";
 import { Store, createProject } from "../src/core.mjs";
 import { FeishuConnection } from "../src/feishu.mjs";
 import { localModel } from "../scripts/claude-validation/model.mjs";
+import { ownerPilotApprovalId, ownerPilotChannelId } from "../src/managed-owner-pilot-contract.mjs";
+import { handoverDigest } from "../src/managed-owner-pilot-handover.mjs";
 
 const { activatePlugin } = await import(
   process.env.CINGCING_CLAUDE_TEST_ENTRY
@@ -54,7 +56,7 @@ const profile = (executable, endpoint) => ({
   endpoint,
 });
 
-async function harness(t, { file = false, reply, turnTimeoutMs } = {}) {
+async function harness(t, { file = false, reply, turnTimeoutMs, handover = false } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "cingcing-claude-entry-"));
   const t0 = Date.now();
   const model = await localModel(
@@ -69,6 +71,17 @@ async function harness(t, { file = false, reply, turnTimeoutMs } = {}) {
   const workspace = join(dir, "private");
   const other = join(dir, "other");
   await Promise.all([mkdir(workspace), mkdir(other)]);
+  // Teardown closes whatever exists by then: a failure before the activation
+  // must not leave the model's listener keeping the runner alive.
+  let instance = null;
+  t.after(async () => {
+    try {
+      await instance?.close();
+    } finally {
+      await model.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
   const store = new Store(join(dir, "state.json"));
   await store.load();
   const project = (id, name, workspacePath, appId, ownerId, terminal) =>
@@ -101,8 +114,77 @@ async function harness(t, { file = false, reply, turnTimeoutMs } = {}) {
       project("q", "Other", other, "cli_other", "ou_other", "other-terminal"),
     );
   });
+  let handoff;
+  if (handover) {
+    // The anchor project's pilot, formally closed, and the trusted decision in
+    // effect: the shape test/claude-handover-window.test.mjs seeds, written as
+    // a freshly loaded Core file accepts it.
+    const pilotAnchor = {
+      approvalId: ownerPilotApprovalId,
+      projectId: "p",
+      chatId: "oc_dm",
+      appId: "cli_fixture",
+      ownerId: "ou_owner",
+      bindingRevision: 0,
+      ledgerFileId: "a".repeat(64),
+    };
+    const activation = {
+      activationId: "op_1",
+      approvalId: ownerPilotApprovalId,
+      approvalRevision: 1,
+      scope: { projectId: "p", channelId: ownerPilotChannelId, agentId: "owner" },
+      sourceAudience: { externalChatId: "oc_dm", chatType: "p2p" },
+      actorId: "ou_owner",
+      endpoint: { endpointId: "cli_fixture", appId: "cli_fixture", brand: "feishu", ownerId: "ou_owner" },
+      targetId: "owner",
+      bindingRevision: 0,
+      workspaceRealpath: workspace,
+      profileId: "prof",
+      profileRevision: 1,
+      contractVersion: "cv",
+      costApprovalId: "cost",
+      state: "blocked",
+      code: "closed",
+      enrollmentId: "enr_1",
+      sources: [{
+        sourceKey: "om_decision_1",
+        eventId: "evt_1",
+        inputDigest: "d".repeat(64),
+        route: "managed",
+        state: "admitted",
+        code: "managed_admitted",
+        dispatchId: "dsp_1",
+      }],
+    };
+    handoff = {
+      version: 1,
+      anchorDigest: handoverDigest(pilotAnchor),
+      activationsDigest: handoverDigest([activation]),
+    };
+    const decidedAt = Date.now();
+    const stateFile = join(dir, "state.json");
+    await writeFile(
+      stateFile,
+      JSON.stringify({
+        ...JSON.parse(await readFile(stateFile, "utf8")),
+        ownerPilotLedger: pilotAnchor,
+        managedRuntimeRoutes: { version: 1, activations: [activation] },
+        ownerPilotClaudeHandover: {
+          version: 1,
+          projectId: "p",
+          handovers: [{
+            decidedAt,
+            notBefore: decidedAt,
+            anchorDigest: handoff.anchorDigest,
+            activationsDigest: handoff.activationsDigest,
+          }],
+        },
+      }),
+      { mode: 0o600 },
+    );
+  }
   const selection = {
-    projects: [{ projectId: "p", ownerId: "ou_owner", appId: "cli_fixture" }],
+    projects: [{ projectId: "p", ownerId: "ou_owner", appId: "cli_fixture", ...(handover ? { handoff } : {}) }],
     profile: profile(claudeExecutable, model.endpoint),
   };
   if (file)
@@ -148,6 +230,9 @@ async function harness(t, { file = false, reply, turnTimeoutMs } = {}) {
     },
   };
   const dispose = () => ({ dispose() {} });
+  // The panel handlers as the entry registers them (the snapshot is the
+  // panel's visible state).
+  const panelHandlers = new Map();
   const host = {
     host: {
       has: () => true,
@@ -156,7 +241,13 @@ async function harness(t, { file = false, reply, turnTimeoutMs } = {}) {
           ? { value: "fixture-local-only" }
           : {},
     },
-    panels: { handle: dispose, post() {} },
+    panels: {
+      handle(name, handler) {
+        panelHandlers.set(name, handler);
+        return { dispose() {} };
+      },
+      post() {},
+    },
     commands: { register: dispose },
     events: { on: dispose },
   };
@@ -187,16 +278,8 @@ async function harness(t, { file = false, reply, turnTimeoutMs } = {}) {
           },
         }),
   };
-  let instance = await activatePlugin(host, options);
+  instance = await activatePlugin(host, options);
   await instance.recovery;
-  t.after(async () => {
-    try {
-      await instance?.close();
-    } finally {
-      await model.close();
-      await rm(dir, { recursive: true, force: true });
-    }
-  });
   const receive = async (
     messageId,
     text,
@@ -206,6 +289,10 @@ async function harness(t, { file = false, reply, turnTimeoutMs } = {}) {
       app = "cli_fixture",
       actor = "ou_owner",
       eventId = "evt_" + messageId,
+      // Feishu carries message.create_time as epoch milliseconds in a decimal
+      // string; a handoff binding serves only a source created at or after
+      // the decision.
+      createdAt,
     } = {},
   ) => {
     observed.delete(app);
@@ -221,6 +308,7 @@ async function harness(t, { file = false, reply, turnTimeoutMs } = {}) {
             chat_type: type,
             message_type: "text",
             content: JSON.stringify({ text }),
+            ...(createdAt === undefined ? {} : { create_time: String(createdAt) }),
           },
         },
         {},
@@ -261,6 +349,15 @@ async function harness(t, { file = false, reply, turnTimeoutMs } = {}) {
     setProjectStatus,
     close,
     reopen,
+    // The panel's visible state.
+    snapshot: () => panelHandlers.get("snapshot")(),
+    // The pilot state as the next activation reads it from disk.
+    pilotState: async () => {
+      const reloaded = new Store(join(dir, "state.json"));
+      await reloaded.load();
+      const s = reloaded.snapshot();
+      return { anchor: s.ownerPilotLedger, handover: s.ownerPilotClaudeHandover };
+    },
     get instance() {
       return instance;
     },
@@ -556,6 +653,81 @@ test(
     const ledger = await h.ledger();
     assert.deepEqual(ledger.claims.map((r) => r.messageId), ["om_dm8"]);
     assert.deepEqual(ledger.launches, ["stopped"]);
+  },
+);
+
+// E3b (a release gate): the rollback entry's shape with the handover in
+// effect — the selection file is still in place but composed by nothing, the
+// ledger keeps the claims made before the rollback, and the record says the
+// anchor chat belongs to the Claude route. The anchor chat's new sources must
+// not be served silently by the ordinary path: the record alone fences the
+// target and tells the owner once (as a refused proposal does); another
+// private chat stays ordinary, the old claim stays denied, pilot commands stay
+// refused, nothing reaches a model, the record is untouched, and the panel
+// shows the state. (Before the fix nothing read the record: the anchor chat was
+// ordinary again, silently.)
+test(
+  "E3b, the rollback shape with the handover in effect: the anchor chat's new sources are fenced by the record with one owner notice — never the ordinary path, no model — the old claim stays denied, another private chat stays ordinary, pilot commands stay refused, the record is untouched and the panel shows the suspended fenced state",
+  { timeout: 180000, skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed" },
+  async (t) => {
+    const h = await harness(t, { file: true, handover: true });
+    // Before the rollback shape: the selection composes the route for the
+    // decision in effect, and a timely anchor source turns on it.
+    assert.equal(
+      (await h.receive("om_rb1", "Remember WORD-rollback. Reply OK.", { createdAt: Date.now() })).status,
+      "received",
+    );
+    assert.deepEqual(h.outboundText(), ["stored WORD-rollback"]);
+    // (A composed ordinary route has no panel key of its own — unchanged.)
+    assert.equal((await h.snapshot()).ownerPilotClaudeRouting, undefined);
+    await h.reopen({ claudeSelectionFile: false });
+    assert.ok((await stat(join(h.dir, "claude-routing.json"))).isFile());
+    // The claim made before the rollback stays denied; it is never a turn.
+    assert.equal(
+      (await h.receive("om_rb1", "Remember WORD-rollback. Reply OK.", { createdAt: Date.now(), eventId: "evt_again" })).status,
+      "ignored",
+    );
+    // A new anchor-chat source: fenced by the record, one notice to the owner,
+    // never the ordinary path.
+    assert.equal((await h.receive("om_rb2", "ordinary under rollback", { createdAt: Date.now() })).status, "ignored");
+    assert.equal(h.privateInputs.length, 0);
+    assert.equal(h.outbound.length, 2);
+    assert.equal(JSON.parse(h.outbound[1].data.content).text, "Claude 私聊路由已暂停（claude_handover_without_route）：本项目的私聊消息暂不处理，已交接的旧来源与试运行指令不受影响。");
+    assert.equal(h.outbound[1].data.receive_id, "oc_dm");
+    assert.equal(h.outbound[1].params.receive_id_type, "chat_id");
+    // Again, and timeless: fenced, no second notice.
+    assert.equal((await h.receive("om_rb3", "ordinary under rollback, again", { createdAt: Date.now() })).status, "ignored");
+    assert.equal((await h.receive("om_rb4", "ordinary under rollback, timeless")).status, "ignored");
+    assert.equal(h.outbound.length, 2);
+    assert.equal(h.privateInputs.length, 0);
+    // Another private chat of the anchor project is fenced as well, silently —
+    // the suspension's own scope is the whole target (M3); no second notice.
+    assert.equal(
+      (await h.receive("om_rb5", "other chat under rollback", { chat: "oc_other", createdAt: Date.now() })).status,
+      "ignored",
+    );
+    assert.equal(h.outbound.length, 2);
+    assert.equal(h.privateInputs.length, 0);
+    // Pilot commands stay refused on the anchor project.
+    assert.equal((await h.receive("om_rb6", "/cingcing-pilot 恢复这次零提交试验", { createdAt: Date.now() })).status, "ignored");
+    assert.equal(h.privateInputs.length, 0);
+    // Another project keeps the ordinary path untouched.
+    await h.receive("om_rb7", "other project under rollback", { app: "cli_other", actor: "ou_other", chat: "oc_q" });
+    assert.deepEqual(h.privateInputs.map((i) => i.terminal), ["other-terminal"]);
+    assert.match(h.privateInputs[0].text, /"text":"other project under rollback"/);
+    assert.equal(h.model.requests.length, 1);
+    assert.equal(h.outbound.length, 2);
+    const ledger = await h.ledger();
+    assert.deepEqual(ledger.claims.map((r) => r.messageId), ["om_rb1"]);
+    assert.deepEqual(ledger.launches, ["stopped"]);
+    // The record is untouched: one handover, in effect.
+    const state = await h.pilotState();
+    assert.equal(state.handover.handovers.length, 1);
+    assert.equal(state.handover.handovers[0].withdrawnAt, undefined);
+    // The panel shows the state.
+    assert.deepEqual((await h.snapshot()).ownerPilotClaudeRouting, {
+      projectId: "p", status: "suspended", code: "claude_handover_without_route", fenced: true,
+    });
   },
 );
 

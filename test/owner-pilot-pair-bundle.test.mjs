@@ -150,12 +150,15 @@ test("the published candidate's trusted decision handler persists first and comp
   // touches the route or the record (a withdrawal and a decision of one
   // project never cross), and releases a suspended route's fence in the same
   // instance: residual claims only, visible as unavailable; the held sources
-  // resume through the route the withdrawal left.
+  // resume through the route the withdrawal left. A ledger that cannot be
+  // opened (what kept the route suspended) leaves no handle to keep — the
+  // catch logs only, so the withdrawal still resolves with the record
+  // withdrawn (never a rejection after the record).
   const release = candidate.slice(withdraw, end);
   assert.match(release, /runtime\.holdClaudeTarget\(projectId\);\s*let withdrawn;\s*try \{\s*await claudeRouting\?\.withdraw\?\.\(projectId\);/);
   assert.equal(positions(candidate, "runtime.holdClaudeTarget(").length, 2);
   assert.match(release, /if \(claudeRoutingStatus\.status === "suspended"\) \{/);
-  assert.match(release, /claudeRouting = claude\.openManagedClaudeClaims\(\{ file: claudeLedger \}\);\s*claudeRoutingStatus = \{ status: "unavailable" \};\s*atomic\.attachClaudeRouting\(claudeRouting\);\s*await previous\w*\?\.close\?\.\(\);/);
+  assert.match(release, /const previous\w* = claudeRouting;\s*claudeRouting = null;\s*try \{\s*claudeRouting = claude\.openManagedClaudeClaims\(\{ file: claudeLedger \}\);\s*\} catch \(error\d*\) \{\s*console\.error\([^;]*\);\s*\}\s*claudeRoutingStatus = \{ status: "unavailable" \};\s*atomic\.attachClaudeRouting\(claudeRouting\);\s*await previous\w*\?\.close\?\.\(\);/);
   assert.match(release, /catch \(error\d*\) \{\s*runtime\.releaseClaudeTarget\(projectId, null\);\s*throw error\d*;\s*\}\s*runtime\.attachClaudeRouting\(claudeRouting\);\s*runtime\.releaseClaudeTarget\(projectId\);\s*return withdrawn;/);
   // The fallback (ordinary entry) carries the handler source but registers it
   // under `if (atomic)` only; it never carries the site's proposal, and its
@@ -166,4 +169,25 @@ test("the published candidate's trusted decision handler persists first and comp
   assert.match(fallback, /options\.claudeRouting \?\? \(options\.claudeSelectionFile === false \? null : await readClaudeRoutingSelection\(directory\)\)/);
   // The candidate's ordinary entry keeps the same explicit switch.
   assert.match(candidate, /options\.claudeSelectionFile === false \? null : await readClaudeRoutingSelection\(directory\d*\)/);
+  // Both published entries carry the ordinary path, where a decision in effect
+  // without a composed route (the rollback switch, or a composition that
+  // failed) fences the anchor project through the suspended route alone: the
+  // route opens the ledger itself (old claims stay denied when it is readable)
+  // and the record is its visible state on the panel.
+  for (const [name, bundle] of [["candidate", candidate], ["fallback", fallback]]) {
+    const ordinary = bundle.indexOf("const anchorProject = store.snapshot().ownerPilotLedger?.projectId;");
+    assert.ok(ordinary > 0, name);
+    assert.match(
+      bundle.slice(ordinary, ordinary + 2500),
+      /else if \(anchorProject && ownerPilotHandoverInEffect\(store\.snapshot\(\), anchorProject\)\) \{\s*const claudeModule = new URL\("\.\/managed-claude-routing\.mjs", import\.meta\.url\);\s*const claude = await import\(claudeModule\.href\);\s*claudeRouting = suspendedClaudeRouting\(\s*\[anchorProject\],\s*"claude_handover_without_route",\s*claude\.openManagedClaudeClaims\s*\);\s*claudeRoutingStatus = \{ status: "suspended", code: "claude_handover_without_route" \};/,
+    );
+    // A ledger that cannot be opened or read never fails the route: the
+    // residue is absent (logged) and the fence stands on the record — the
+    // occupation is asked of the durable facts on every claim, receive and
+    // status, never fixed at composition.
+    assert.match(bundle, /let residual = null;\s*if \(existsSync\(claudeLedger\)\)\s*try \{\s*residual = openManagedClaudeClaims\(\{ file: claudeLedger \}\);\s*\} catch \(error\d*\) \{\s*console\.error\([^;]*\);\s*\}\s*const occupied = \(projectId\) => \{/);
+    assert.match(bundle, /let retained\w* = false;\s*try \{\s*retained\w* = residual\?\.retained\(projectId\) === true;\s*\} catch \(error\d*\) \{\s*console\.error\([^;]*\);\s*\}\s*return retained\w* \|\| Boolean\(ownerPilotHandoverInEffect\(store\.snapshot\(\), projectId\)\);/);
+    assert.match(bundle, /return listed\.has\(projectId\) \? \{ status: "suspended", code, fenced: occupied\(projectId\) \} : \{ status: "unavailable" \};/);
+    assert.match(bundle, /if \(!atomic\)\s*return claudeRoutingStatus\.status === "suspended" && state\.ownerPilotLedger \? \{\s*\.\.\.snapshot\d*,\s*ownerPilotClaudeRouting: \{\s*projectId: state\.ownerPilotLedger\.projectId,\s*\.\.\.claudeRoutingStatus,\s*fenced: claudeRouting\?\.status\?\.\(state\.ownerPilotLedger\.projectId\)\?\.fenced === true\s*\}\s*\} : snapshot\d*;/);
+  }
 });

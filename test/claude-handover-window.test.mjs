@@ -24,6 +24,7 @@ import {
   readFile,
   realpath,
   rm,
+  stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
@@ -412,9 +413,30 @@ async function open(t, { periodic } = {}) {
       `SELECT o.seq, y.state, y.attempted_at AS attemptedAt, y.external_message_id AS externalId, y.attempt_id AS attemptId
        FROM managed_deliveries y JOIN managed_outbox o ON y.outbox_id=o.id ORDER BY o.seq`,
     );
+  // An unreadable ledger (a directory or a foreign file at its path) has no
+  // rows to read: these readers are no probe of it.
+  const openLedger = () => {
+    if (!existsSync(ledgerFile)) return null;
+    try {
+      const db = new DatabaseSync(ledgerFile, { readOnly: true });
+      db.prepare("SELECT 1").get();
+      return db;
+    } catch {
+      return null;
+    }
+  };
+  const emptyLedger = {
+    claims: [],
+    sessions: 0,
+    turns: [],
+    launches: [],
+    receipts: [],
+    fenced: [],
+    unserved: [],
+  };
   receiptsNow = () => {
-    if (!existsSync(ledgerFile)) return [];
-    const db = new DatabaseSync(ledgerFile, { readOnly: true });
+    const db = openLedger();
+    if (!db) return [];
     try {
       return receiptRows((sql) => db.prepare(sql).all().map((r) => ({ ...r })));
     } finally {
@@ -422,9 +444,8 @@ async function open(t, { periodic } = {}) {
     }
   };
   const ledger = async () => {
-    if (!existsSync(ledgerFile))
-      return { claims: [], sessions: 0, turns: [], launches: [], receipts: [], fenced: [], unserved: [] };
-    const db = new DatabaseSync(ledgerFile, { readOnly: true });
+    const db = openLedger();
+    if (!db) return emptyLedger;
     const rows = (sql) => db.prepare(sql).all().map((r) => ({ ...r }));
     try {
       return {
@@ -1048,3 +1069,135 @@ test(
     assert.deepEqual(after.fenced, []);
   },
 );
+
+// SW5 (a release gate): the route's ledger cannot be opened once the decision
+// is in effect — its path holds a directory (SQLite cannot open it) or a file
+// that is not the original ledger (not a database). The decision persists the
+// record first and then composes nothing. The target must still be fenced
+// precisely: the owner is told once across the resumed decision, nothing takes
+// the ordinary path or reaches a model; the state is visible with its code; the
+// crossing receipts are ordinary; and the withdrawal resolves — the record is
+// what says the handover is over. (Before the fix the decision rejected after
+// its durable record, the resumed decision returned the activation-time route
+// that fenced nothing — the anchor chat was ordinary — and the withdrawal
+// rejected after deleting the record.)
+for (const [shape, plant, untouched] of [
+  [
+    "a directory",
+    (file) => mkdir(file),
+    async (file) => assert.equal((await stat(file)).isDirectory(), true),
+  ],
+  [
+    "a file that is not the ledger",
+    (file) => writeFile(file, "not a database\n"),
+    async (file) => assert.equal(await readFile(file, "utf8"), "not a database\n"),
+  ],
+])
+  test(
+    `SW5, the ledger path holding ${shape}: the decision resolves suspended and fenced with its record durable and the boundary released, the anchor chat's sources are fenced with one owner notice across a resumed decision and never the ordinary path, a crossing decision is busy and a crossing withdrawal refused, the panel shows the suspended fenced state, and the withdrawal resolves with the record withdrawn and the anchor chat ordinary again`,
+    { timeout: 240000, skip },
+    async (t) => {
+      const h = await open(t);
+      const ledgerFile = join(h.f.domain.actualRoot, "managed-claude.sqlite");
+      const s1 = source("om_s1", "Remember WORD-s1. Reply OK.", { createdAt: fresh() });
+      const s2 = source("om_s2", "Remember WORD-s2. Reply OK.", { createdAt: fresh() });
+      const s3 = source("om_s3", "Remember WORD-s3. Reply OK.", { createdAt: fresh() });
+      const a = await h.activate({ p: [s1, s2, s3] });
+      let queue;
+      t.after(async () => {
+        queue?.release();
+        await a.plugin.close();
+        await h.close();
+      });
+      // Before the decision: no record, no ledger; the activation-time
+      // suspension names the target but fences nothing (nothing is handed over).
+      assert.equal(existsSync(ledgerFile), false);
+      assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, {
+        projectId: "p", status: "suspended", code: "managed_claude_unavailable", fenced: false,
+      });
+      queue = holdQueue(a.instance);
+      const deciding = a.decide();
+      assert.equal(a.runtime.claudeTargetHeld("p"), true);
+      h.release(a.p);
+      await h.sent(a.p, 1);
+      await eventually(() => h.arrivals.length === 1, "the held source at the descriptor");
+      assert.deepEqual([h.arrivals[0].messageId, h.arrivals[0].held], ["om_s1", true]);
+      // Crossings while the decision holds the boundary: busy, and refused.
+      await assert.rejects(a.decide(), { code: "claude_handover_busy" });
+      await assert.rejects(a.withdraw(), { code: "owner_pilot_handover_not_in_effect" });
+      assert.equal(await h.persisted(), undefined);
+      assert.equal(h.sends.length, 0);
+      // The ledger becomes unreadable before the decision composes anything.
+      await plant(ledgerFile);
+      queue.release();
+      const decided = await deciding;
+      const { routing, ...entry } = decided;
+      // Resolved, not rejected: the record is durable and the target fenced by
+      // the route this instance holds for it.
+      assert.deepEqual(routing, { status: "suspended", code: "ERR_SQLITE_ERROR" });
+      assert.equal(a.runtime.claudeTargetHeld("p"), false);
+      assert.equal((await h.persisted()).handovers.length, 1);
+      // The held source resumes through the fence: ignored and acknowledged,
+      // one notice to the owner; no ordinary path, no model request.
+      await h.acked(a.p, 1);
+      await eventually(() => h.sends.length === 1, "the owner's notice");
+      assert.match(
+        JSON.parse(h.sends[0].request.data.content).text,
+        /^Claude 私聊路由已暂停（ERR_SQLITE_ERROR）：本项目的私聊消息暂不处理，已交接的旧来源与试运行指令不受影响。$/,
+      );
+      assert.equal(h.sends[0].request.data.receive_id, "oc_dm");
+      assert.equal(h.sends[0].request.params.receive_id_type, "chat_id");
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal(h.arrivals[0].status, "ignored");
+      assert.equal(h.applied.length, 0);
+      assert.equal(h.requests, 0);
+      const panel = await a.snapshot();
+      assert.deepEqual(panel.ownerPilotClaudeRouting, {
+        projectId: "p", status: "suspended", code: "ERR_SQLITE_ERROR", fenced: true,
+      });
+      assert.deepEqual(panel.ownerPilotClaudeHandover, {
+        projectId: "p", decidedAt: entry.decidedAt, notBefore: entry.notBefore,
+      });
+      assert.equal(panel.ownerPilotStartAvailable, false);
+      // A resumed decision: the same route and the same receipt, one record,
+      // and the next source fenced without a second notice.
+      assert.deepEqual(await a.decide(), decided);
+      assert.equal((await h.persisted()).handovers.length, 1);
+      h.release(a.p);
+      await h.sent(a.p, 2);
+      await h.acked(a.p, 2);
+      await new Promise((r) => setTimeout(r, 300));
+      assert.deepEqual(
+        h.arrivals.map((x) => [x.messageId, x.held, x.status ?? x.error]),
+        [["om_s1", true, "ignored"], ["om_s2", false, "ignored"]],
+      );
+      assert.equal(h.sends.length, 1);
+      assert.equal(h.applied.length, 0);
+      assert.equal(h.requests, 0);
+      // Nothing was written to the unreadable ledger.
+      await untouched(ledgerFile);
+      assert.deepEqual(await h.ledger(), {
+        claims: [], sessions: 0, turns: [], launches: [], receipts: [], fenced: [], unserved: [],
+      });
+      // The withdrawal resolves: the record is withdrawn, the fence gone with
+      // it, the pilot start available again, the next source ordinary.
+      const withdrawn = await a.withdraw();
+      assert.ok(withdrawn.withdrawnAt >= entry.decidedAt);
+      assert.equal((await h.persisted()).handovers.length, 1);
+      assert.equal(a.runtime.claudeTargetHeld("p"), false);
+      await assert.rejects(a.withdraw(), { code: "owner_pilot_handover_not_in_effect" });
+      const after = await a.snapshot();
+      assert.deepEqual(after.ownerPilotClaudeRouting, { projectId: "p", status: "unavailable" });
+      assert.equal(after.ownerPilotClaudeHandover, undefined);
+      assert.equal(after.ownerPilotStartAvailable, true);
+      h.release(a.p);
+      await h.acked(a.p, 3);
+      await eventually(() => h.applied.length === 1, "the ordinary path after the withdrawal");
+      assert.equal(h.applied[0].terminal, "t");
+      assert.match(h.applied[0].text, /"text":"Remember WORD-s3. Reply OK."/);
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal(h.arrivals[2].status, "received");
+      assert.equal(h.sends.length, 1);
+      assert.equal(h.requests, 0);
+    },
+  );

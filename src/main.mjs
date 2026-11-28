@@ -635,28 +635,49 @@ async function composePlugin(host, options, atomic) {
       );
     const suspendedClaudeRouting = (named, code, openManagedClaudeClaims) => {
       const listed = new Set(named);
-      const residual = existsSync(claudeLedger)
-        ? openManagedClaudeClaims({ file: claudeLedger })
-        : null;
-      const snapshot = store.snapshot();
-      // Old occupation is read once, from the durable facts the route left.
-      const occupied = new Set(
-        [...listed].filter(
-          (projectId) =>
-            residual?.retained(projectId) === true ||
-            Boolean(ownerPilotHandoverInEffect(snapshot, projectId)),
-        ),
-      );
+      // The route's durable residue: old claims and fenced sources. A ledger
+      // that cannot be opened or read leaves none of it readable: the fence
+      // below then stands on the record alone (logged, never a failed
+      // composition; the decision's record is already durable at that point).
+      let residual = null;
+      if (existsSync(claudeLedger))
+        try {
+          residual = openManagedClaudeClaims({ file: claudeLedger });
+        } catch (error) {
+          console.error(
+            "[Cingcing] Claude 私聊账本无法打开，挂起的路由只以交接记录围栏；账本不可读期间旧 claim 无法拒绝普通路径。",
+            error?.message ?? error,
+          );
+        }
+      // Occupation is read from the durable facts whenever asked — the route's
+      // own residue, or a decision in effect — never once at composition: a
+      // decision that comes into effect (or ends) after this route was built
+      // fences (or releases) its target at once.
+      const occupied = (projectId) => {
+        if (!listed.has(projectId)) return false;
+        let retained = false;
+        try {
+          retained = residual?.retained(projectId) === true;
+        } catch (error) {
+          console.error(
+            "[Cingcing] Claude 私聊账本无法读取，挂起的路由只以交接记录围栏。",
+            error?.message ?? error,
+          );
+        }
+        return (
+          retained || Boolean(ownerPilotHandoverInEffect(store.snapshot(), projectId))
+        );
+      };
       const notified = new Set();
       return Object.freeze({
         claims(projectId, chatId, messageId, text) {
           if (residual?.claims(projectId, chatId, messageId) === true) return true;
-          return occupied.has(projectId) && !ownerPilotCommand(text);
+          return occupied(projectId) && !ownerPilotCommand(text);
         },
         // One visible notice per occupied target, sent only to the project
         // owner's own private chat; the fenced source itself is never executed.
         async receive(projectId, event, transport) {
-          if (!occupied.has(projectId) || notified.has(projectId))
+          if (!occupied(projectId) || notified.has(projectId))
             return { status: "ignored" };
           const owner = store.snapshot().projects.find((p) => p.id === projectId)?.ownerId;
           if (event?.actorId !== owner || typeof transport?.sendText !== "function")
@@ -680,7 +701,7 @@ async function composePlugin(host, options, atomic) {
         },
         status(projectId) {
           return listed.has(projectId)
-            ? { status: "suspended", code, fenced: occupied.has(projectId) }
+            ? { status: "suspended", code, fenced: occupied(projectId) }
             : { status: "unavailable" };
         },
         close() {
@@ -697,6 +718,12 @@ async function composePlugin(host, options, atomic) {
         (options.claudeSelectionFile === false
           ? null
           : await readClaudeRoutingSelection(directory));
+      // A handover in effect with no route composed here (that switch, or no
+      // proposal at all): the record alone fences the anchor project's private
+      // chat — visibly, telling the owner once, as a refused proposal does —
+      // instead of leaving it to the ordinary path. The old claims stay denied
+      // by the same route's residue.
+      const anchorProject = store.snapshot().ownerPilotLedger?.projectId;
       if (selection) {
         // Keep SQLite and the provider adapter out of the default plugin bundle.
         const claudeModule = new URL("./managed-claude-routing.mjs", import.meta.url);
@@ -706,6 +733,18 @@ async function composePlugin(host, options, atomic) {
           file: claudeLedger,
           core: store,
         });
+      } else if (
+        anchorProject &&
+        ownerPilotHandoverInEffect(store.snapshot(), anchorProject)
+      ) {
+        const claudeModule = new URL("./managed-claude-routing.mjs", import.meta.url);
+        const claude = await import(claudeModule.href);
+        claudeRouting = suspendedClaudeRouting(
+          [anchorProject],
+          "claude_handover_without_route",
+          claude.openManagedClaudeClaims,
+        );
+        claudeRoutingStatus = { status: "suspended", code: "claude_handover_without_route" };
       } else if (existsSync(claudeLedger)) {
         // Residual claims: sources claimed earlier stay denied to the ordinary
         // path after the selection lost a project or disappeared.
@@ -930,6 +969,20 @@ async function composePlugin(host, options, atomic) {
       // Sources a terminated transport left unserved while the decision held
       // the target, which no healthy transport has served since.
       const unserved = claudeRouting?.status?.(state.ownerPilotLedger?.projectId)?.unserved;
+      if (!atomic)
+        // The ordinary entry composes no route for a decision in effect (the
+        // rollback entry's switch): the record fences the target, and that is
+        // its visible state on the panel.
+        return claudeRoutingStatus.status === "suspended" && state.ownerPilotLedger
+          ? {
+              ...snapshot,
+              ownerPilotClaudeRouting: {
+                projectId: state.ownerPilotLedger.projectId,
+                ...claudeRoutingStatus,
+                fenced: claudeRouting?.status?.(state.ownerPilotLedger.projectId)?.fenced === true,
+              },
+            }
+          : snapshot;
       return atomic ? { ...snapshot, ownerPilotInspection: true,
         ...(atomic.managedGroupRouting ? { managedGroupProjects: atomic.managedGroupRouting.groups.map(g => g.projectId) } : {}),
         ...(handover ? { ownerPilotClaudeHandover: { projectId: state.ownerPilotLedger.projectId,
@@ -1146,10 +1199,21 @@ async function composePlugin(host, options, atomic) {
             // that fence for its lifetime: the same instance releases it with the
             // record, keeping only the sources the route claimed (they stay
             // denied to the ordinary path) — otherwise only a rollback would.
+            // A ledger that cannot be opened (what kept the route suspended)
+            // leaves no handle to keep: the withdrawal still resolves — the
+            // record is what ended the handover.
             if (claudeRoutingStatus.status === "suspended") {
               const claude = await import(new URL("./managed-claude-routing.mjs", import.meta.url).href);
               const previous = claudeRouting;
-              claudeRouting = claude.openManagedClaudeClaims({ file: claudeLedger });
+              claudeRouting = null;
+              try {
+                claudeRouting = claude.openManagedClaudeClaims({ file: claudeLedger });
+              } catch (error) {
+                console.error(
+                  "[Cingcing] Claude 私聊账本无法打开，撤回后旧 claim 无法拒绝普通路径。",
+                  error?.message ?? error,
+                );
+              }
               claudeRoutingStatus = { status: "unavailable" };
               atomic.attachClaudeRouting(claudeRouting);
               await previous?.close?.();
