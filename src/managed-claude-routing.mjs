@@ -897,12 +897,14 @@ export async function startManagedClaudeRouting(options) {
           code: "claude_handover_turn_in_flight",
         });
       assertLedgerFile();
-      // A source the route claimed that provably never started — queued behind
-      // a turn the stop cut off, then refused before any launch (or never
-      // dispatched at all): no model request, no reply, no turn. Marked as
-      // never served, durably and visibly, before the settlement reads the
-      // ledger. Its claim stands: the source stays deduped (a redelivery is
-      // a duplicate, never a replay), and stays off the ordinary path.
+      // A source the route claimed that provably never started — one that
+      // reached the route behind a turn the stop cut off: its own turn began
+      // only after the cut (a claim is written when a turn begins, not when a
+      // source is queued), and its dispatch was refused before any launch (or
+      // never made): no model request, no reply, no turn. Marked as never
+      // served, durably and visibly, before the settlement reads the ledger.
+      // Its claim stands: the source stays deduped (a redelivery is a
+      // duplicate, never a replay), and stays off the ordinary path.
       const neverStarted = store.claudeClaimedNeverStarted(projectId);
       for (const source of neverStarted)
         store.fenceClaudeSource({
@@ -957,23 +959,29 @@ export async function startManagedClaudeRouting(options) {
 
 // Residual guard after the selection loses a project or the plugin restarts
 // without one: previously claimed sources stay denied to the ordinary path.
-// What it may trust comes from Core: the file Core fixed — checked read only
-// to still hold a ledger — is read read-only (no schema creation, no
-// migration, not a byte written); a registered path holding anything else,
-// or the fixed file no longer holding a ledger, opens no reader — the claims
-// it may hold cannot be
-// read, so they cannot be told apart from a source never claimed: the
-// bindings Core's record names keep every private source of theirs off the
-// ordinary path on the record alone (said once, with Core's code), and every
-// other project reads as before. A site Core knows no ledger at reads as
-// before.
+// What it may trust comes from Core, and Core's record decides before the
+// path's existence does: a site Core holds a record for (fixed, blocked, or
+// an intent in progress) is never read as a site without a ledger — an absent
+// path is no evidence that no source was ever claimed (a run, a shutdown and
+// a deleted ledger look exactly like a path that never held one), and under
+// an intent the handover's project is already this route's to fence. So a
+// registered path holding nothing, anything else, or the fixed file no longer
+// holding a ledger opens no reader: the claims it may hold cannot be read, so
+// they cannot be told apart from a source never claimed, and the bindings
+// Core's record names keep every private source of theirs off the ordinary
+// path on the record alone (said once, with Core's code), while every other
+// project reads as before.
+// The file Core fixed — checked read only to still hold a ledger — is read
+// read-only (no schema creation, no migration, not a byte written). A site
+// Core knows no ledger at reads as before, and an unregistered site without a
+// file has nothing to guard.
 export function openManagedClaudeClaims({ file, core }) {
-  if (typeof file !== "string" || !isAbsolute(file) || !existsSync(file))
-    return null;
+  if (typeof file !== "string" || !isAbsolute(file)) return null;
   const trust = core
     ? claudeLedgerTrust(core.snapshot(), file)
     : { phase: "unregistered", fileId: null, code: null };
   if (trust.code) return recordOnlyResidual(core, trust.code);
+  if (!existsSync(file)) return null;
   // The file Core fixed, read only, must still hold a ledger before any
   // reader opens it (`claudeLedgerStructure`): the same file emptied or
   // overwritten in place keeps its identity and nothing else, and a reader
