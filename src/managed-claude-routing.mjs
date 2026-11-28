@@ -671,17 +671,14 @@ export async function startManagedClaudeRouting(options) {
       return null;
     return event;
   };
-  // What a withdrawal's stop already disposed, read from the ledger alone:
-  // the turns the stop cut off that no settlement accounts yet, the sources
-  // the executor refused before any launch with the session a cut or
-  // timed-out turn left blocked (fenced with that code at the turn's own
-  // settlement, or still carrying the dispatch refusal), the sources a
-  // withdrawal marked never served, and the claims that were served through
-  // to an answer anyway. A refused withdrawal's stop has done all of this
-  // before it refuses, so both its refusal and status() name the same facts
-  // until a later withdrawal settles them.
-  const dispositions = (projectId) => ({
-    interrupted: store.claudeInterruptedTurns(projectId).length,
+  // What a withdrawal's stop disposes, read from the ledger alone: the turns
+  // a stop cut off that no settlement accounts yet, the sources the executor
+  // refused before any launch with the session a cut or timed-out turn left
+  // blocked (fenced with that code at the turn's own settlement, or still
+  // carrying the dispatch refusal), the sources a withdrawal marked never
+  // served, and the claims that were served through to an answer anyway.
+  const lifetimeDispositions = (projectId) => ({
+    interrupted: store.claudeInterruptedTurns(projectId),
     refused:
       store.claudeFencedSources(projectId).filter((r) => r.reason === "session_conflict")
         .length +
@@ -691,6 +688,25 @@ export async function startManagedClaudeRouting(options) {
     neverServed: store.claudeWithdrawnBeforeTurn(projectId).length,
     drained: store.claudeTurns(projectId).filter((t) => t.status === "completed").length,
   });
+  // The stop's OWN work, not the project's lifetime: the withdrawal
+  // snapshots the ledger before its stop runs, and the counts are the
+  // differences against that snapshot — an earlier stop or timeout keeps
+  // what it cut, refused and served, and a later withdrawal re-snapshots.
+  // neverServed stays as the withdrawal record left it. A route that never
+  // withdrew has no stop to name: all four read zero. A refused withdrawal's
+  // stop has done its work before it refuses, so both its refusal and
+  // status() name the same facts until a later withdrawal settles them.
+  const dispositions = (binding, projectId) => {
+    const pre = binding.preStop;
+    if (!pre) return { interrupted: 0, refused: 0, neverServed: 0, drained: 0 };
+    const live = lifetimeDispositions(projectId);
+    return {
+      interrupted: live.interrupted.filter((turn) => !pre.interruptedIds.has(turn.id)).length,
+      refused: Math.max(0, live.refused - pre.refused),
+      neverServed: live.neverServed,
+      drained: Math.max(0, live.drained - pre.drained),
+    };
+  };
   // The withdrawal's own resolution. While it runs, the binding carries the
   // withdrawing flag, and the routing's session_conflict fence stays out of
   // that lane: a source refused behind the stop is recorded by the
@@ -713,6 +729,14 @@ export async function startManagedClaudeRouting(options) {
     const pre = settleWithdrawnClaudeTurns(store, projectId, { write: false });
     const hits = pre.refused?.unconfirmed?.filter((r) => quiet || r.state === "uncertain") ?? [];
     if (hits.length) throw unknownRefusal(pre, hits);
+    // Snapshot before the stop runs: whatever the ledger already disposed is
+    // an earlier stop's or timeout's work, never this stop's own.
+    const before = lifetimeDispositions(projectId);
+    binding.preStop = {
+      interruptedIds: new Set(before.interrupted.map((turn) => turn.id)),
+      refused: before.refused,
+      drained: before.drained,
+    };
     await stopBinding(binding);
     // The stop settles the turns it cut off. What remains of the chain gets
     // the same bound to go quiet: a send in flight, ending within its own
@@ -729,7 +753,7 @@ export async function startManagedClaudeRouting(options) {
     if (!(await within(binding.chain, WITHDRAW_GRACE_MS)))
       throw Object.assign(new Error("Claude private-chat turn still in flight"), {
         code: "claude_handover_turn_in_flight",
-        ...dispositions(projectId),
+        ...dispositions(binding, projectId),
       });
     assertLedgerFile();
     // A source the route claimed that provably never started — one that
@@ -1083,7 +1107,7 @@ export async function startManagedClaudeRouting(options) {
         // sources marked never served, the claims served through anyway: the
         // same dispositions a refused withdrawal names, standing until a
         // later withdrawal accounts them.
-        ...dispositions(projectId),
+        ...dispositions(binding, projectId),
         // Replies whose send began and ended unknown: what makes a withdrawal
         // refuse, visible until the operator reconciles it.
         unconfirmed: store

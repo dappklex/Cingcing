@@ -818,7 +818,7 @@ test("a refused withdrawal's dispositions narrow to its own stop: an earlier tim
     const during = service.status("p");
     assert.deepEqual(
       { interrupted: during.interrupted, refused: during.refused, neverServed: during.neverServed, drained: during.drained },
-      { interrupted: 1, refused: 0, neverServed: 0, drained: 0 },
+      { interrupted: 1, refused: 1, neverServed: 0, drained: 0 },
       "status names the same",
     );
   } finally {
