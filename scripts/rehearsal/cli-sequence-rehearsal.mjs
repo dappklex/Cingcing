@@ -47,6 +47,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -88,10 +89,12 @@ const readJson = (path) => JSON.parse(readFileSync(path, "utf8"));
 const slice = (v) => (typeof v === "string" && v.length > 14 ? v.slice(0, 12) + "…" : v);
 
 const report = {
+  sensitivity:
+    "SENSITIVE: this report carries real production ids (activation/message/project, truncated for display). It is written 0600 and must never be committed.",
   tree: { p1Only, cloneHead: null, overlayCommit: null },
   declarations: {
     syntheticSite:
-      "every identity in this report is synthetic; production was only read for the three hash-pinned r13 archive files",
+      "production read surface = the three hash-pinned r13 archive files (release-site.json, verified-baseline.json, ordinary/) plus byte copies of four state files (state.json, conversations.sqlite, conversations.sqlite.owner.sqlite, credential-intents.json); -wal/-shm/-journal sidecars are never copied, and the copies' consistency with the live production moment is NOT proven (production carried a hot owner journal at the 1i copy time); the report's activation/message/project ids are REAL production ids (truncated for display); no ~/.orca, no socket, no production profile path is read or written",
     p1Assembly:
       "prepare-after-r13-diagnostics structurally refuses on any synthetic site (the r13 reservation is pinned to the production ledger's dev/ino/birthtimeNs identity, stage :648-654, before any mkdirSync); the P1 stage is assembled mechanically replicating prepare's post-gate writes (:759-812), with the settlement pin derived by the clone's real ownerPilotSettlementSite module while the tail is still enabled",
     shimHostObservation:
@@ -258,6 +261,50 @@ async function main() {
     assert.fail(label + ": synthetic connection health did not hold");
   }
 
+  // ---------- freeze-window bookkeeping (SIGSTOP orphans) ----------
+  // The settle freezes the P1 writer pair from the mechanical settle through
+  // P2 verify. A failure inside that window must not leave T-state orphans:
+  // every frozen boot is tracked so the finally below can resume (SIGCONT),
+  // stop and await each process before removing the site. The injection knob
+  // (--fault settle-window) exists only for the orphan test; it injects the
+  // in-window failure the red control needs.
+  const fault = arg("--fault");
+  const frozenPids = [];
+  const frozenBoots = [];
+  const freezeBoot = (b) => {
+    for (const pid of [b.contextPid, b.pid]) process.kill(pid, "SIGSTOP");
+    frozenPids.push(b.contextPid, b.pid);
+    frozenBoots.push(b);
+  };
+  const resumeFrozen = () => {
+    for (const pid of frozenPids) {
+      try {
+        process.kill(pid, "SIGCONT");
+      } catch {}
+    }
+    frozenPids.length = 0;
+  };
+  const stopFrozen = async () => {
+    resumeFrozen();
+    for (const b of frozenBoots.splice(0)) {
+      // A boot the sequence itself already stopped has a torn-down IPC
+      // channel; calling stop() again would emit an unhandled 'error' event
+      // on the dead ChildProcess (not catchable here). Skip those, and skip
+      // anything whose main is already gone.
+      if (!b.workerStopped && !exited(b.pid)) {
+        try {
+          await b.worker.stop();
+        } catch {}
+      }
+      for (const pid of [b.contextPid, b.pid]) {
+        for (let i = 0; i < 30 && !exited(pid); i++) await sleep(500);
+        try {
+          if (!exited(pid)) process.kill(pid, "SIGKILL");
+        } catch {}
+      }
+    }
+  };
+
   const stageScript = join(clone, "scripts/stage-owner-pilot.mjs");
   report.shimFacts.stageFlapRetries = [];
   // The offline worker flaps its synthetic connection health (its WS retry
@@ -326,6 +373,38 @@ async function main() {
   const stateJsonPath = join(stateDir, "state.json");
   const ledgerFile = join(stateDir, "conversations.sqlite");
   const loaderDirs = [];
+  // ---------- zero-write census (writer-stable product state) ----------
+  // The refusal probes' zero-write assertion is a full-tree census of the
+  // synthetic site home (relative path → sha256 of the bytes), minus the
+  // files the live writer legitimately rewrites: state.json, both SQLite
+  // databases and their sidecars, worker.lock, and the shim's own state
+  // file. What remains — credential-intents.json and the whole hostProfile
+  // tree — is byte-stable while a writer is alive, so a refusal that wrote
+  // ANY of it fails the probe. The excluded files are a live writer's domain
+  // and are honestly out of census scope (recorded in the report and the
+  // runbook).
+  const censusExcluded = (rel) =>
+    rel.endsWith("/state.json") ||
+    rel.includes("conversations.sqlite") ||
+    rel.endsWith("/worker.lock") ||
+    rel.endsWith(".orca-rehearsal-shim-state.json");
+  const census = () => {
+    const out = {};
+    const walk = (dir, base) => {
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const path = join(dir, entry.name);
+        if (entry.isDirectory()) walk(path, base);
+        else {
+          const rel = path.slice(base.length + 1);
+          if (!censusExcluded(rel)) out[rel] = sha(readFileSync(path));
+        }
+      }
+    };
+    walk(home, home);
+    return out;
+  };
+  const assertCensusHolds = (label, before) =>
+    assert.deepEqual(census(), before, label + ": site-tree product-state census unchanged");
   try {
     mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     mkdirSync(join(hostProfile, "plugins-data"), { recursive: true, mode: 0o700 });
@@ -514,6 +593,7 @@ async function main() {
     }
     async function stop(booted, label) {
       await booted.worker.stop();
+      booted.workerStopped = true;
       assert.ok(exited(booted.pid), label + ": main exited");
       assert.ok(exited(booted.contextPid), label + ": context exited");
       assert.ok(absent(join(stateDir, "worker.lock")), label + ": writer lock released");
@@ -551,6 +631,7 @@ async function main() {
 
     // [Probe 1] structural refusal — zero-write, before any mkdirSync.
     const p1Stage = join(releaseParent, "owner-pilot-rehearsal-p1");
+    const probe1Census = census();
     const probe1 = stage("prepare-after-r13-diagnostics", p1Stage, [
       "--owner-settlement-message-id",
       authMessage.id,
@@ -558,9 +639,12 @@ async function main() {
     assert.notEqual(probe1.status, 0, "probe 1 must refuse");
     assert.match(probe1.stderr, /r13-diagnostics-280 physical ledger changed/, "probe 1 refusal message");
     assert.ok(absent(p1Stage), "probe 1 must be zero-write");
+    assertCensusHolds("probe 1", probe1Census);
     record("p1-prepare-structural-refusal", {
       refusal: "r13-diagnostics-280 physical ledger changed",
       zeroWrite: true,
+      census:
+        "site-tree product-state census held (writer-stable subset; state.json / conversations.sqlite* / worker.lock / shim state are the live writer's domain and out of census scope)",
       gate:
         "the r13 reservation is pinned to the production ledger identity (stage :648-654); every earlier production gate (live writer, archive record hashes, pilotProject scope, the real pin derivation) passed first",
     });
@@ -773,9 +857,11 @@ async function main() {
     // [Probe 2] r13 action on the archived-r13 site, live writer: the archive
     // binding itself refuses — the ordinary package is gone from its recorded
     // path (verifyLivePackage :420-421 file hashes).
+    const archiveProbeDir = join(releaseParent, "owner-pilot-rehearsal-archive-probe");
+    const probe2Census = census();
     const archiveProbe = stage(
       "prepare-after-r13-diagnostics",
-      join(releaseParent, "owner-pilot-rehearsal-archive-probe"),
+      archiveProbeDir,
       ["--owner-settlement-message-id", authMessage.id],
     );
     assert.notEqual(archiveProbe.status, 0, "archive probe must refuse");
@@ -784,13 +870,12 @@ async function main() {
       /ENOENT: no such file or directory, lstat '.*r13-diagnostics-280\/ordinary'/,
       "archive probe refuses at the archived package path",
     );
-    assert.ok(
-      absent(join(releaseParent, "owner-pilot-rehearsal-archive-probe")),
-      "archive probe zero-write",
-    );
+    assert.ok(absent(archiveProbeDir), "archive probe zero-write");
+    assertCensusHolds("probe 2", probe2Census);
     record("p1-prepare-after-archive-refusal", {
       refusal: "ENOENT on the archived r13 ordinary package path (prepare oldRoot realpath)",
       zeroWrite: true,
+      census: "site-tree product-state census held (writer-stable subset)",
       liveWriter: p1Boot.pid,
     });
 
@@ -800,7 +885,13 @@ async function main() {
     // here through P2 verify the two writer processes are frozen (SIGSTOP —
     // pids, open fds and ps lines are unaffected) and resumed (SIGCONT) right
     // before the P2 stop. Disclosed process control; no product code touched.
-    for (const pid of [p1Boot.contextPid, p1Boot.pid]) process.kill(pid, "SIGSTOP");
+    freezeBoot(p1Boot);
+    if (fault === "settle-window") {
+      process.stdout.write(
+        "frozen-orphan-pids " + [p1Boot.contextPid, p1Boot.pid].join(",") + "\n",
+      );
+      throw new Error("injected fault in the settle freeze window (--fault settle-window)");
+    }
     const stateNow = readJson(stateJsonPath);
     const ro = new h.DatabaseSync(ledgerFile, { readOnly: true });
     const inspected = inspectRetiredTail(ro, projectId);
@@ -846,10 +937,16 @@ async function main() {
       settledAt: settleRecord.settledAt != null,
     });
 
-    // [Probe 3] prepare-after-settlement derives no pin — it carries P1's.
+    // [Probe 3] the r13-era settlement flag on prepare-after-settlement: an
+    // UNCONDITIONAL argument-validation refusal ("prepare-after-settlement
+    // derives no settlement pin") that fires before any read or stage mkdir
+    // — not a pin-derivation probe; the action never derives a pin at all
+    // (it carries P1's).
+    const pinProbeDir = join(releaseParent, "owner-pilot-rehearsal-pin-probe");
+    const probe3Census = census();
     const pinRefusal = stage(
       "prepare-after-settlement",
-      join(releaseParent, "owner-pilot-rehearsal-pin-probe"),
+      pinProbeDir,
       ["--owner-settlement-message-id", authMessage.id],
     );
     assert.notEqual(pinRefusal.status, 0, "pin refusal probe must refuse");
@@ -858,11 +955,14 @@ async function main() {
       /prepare-after-settlement derives no settlement pin/,
       "pin refusal message",
     );
-    assert.ok(absent(join(releaseParent, "owner-pilot-rehearsal-pin-probe")), "pin refusal probe zero-write");
-    record("p2-pin-derivation-refusal", {
-      refusal:
-        "prepare-after-settlement derives no settlement pin: carry the settled P1's site pin — the tail is closed and a new pin is not derivable",
+    assert.ok(absent(pinProbeDir), "pin refusal probe zero-write");
+    assertCensusHolds("probe 3", probe3Census);
+    record("p2-prepare-flag-refusal", {
+      refusal: "prepare-after-settlement derives no settlement pin",
+      gate:
+        "unconditional flag refusal (prepare-after-settlement accepts no --owner-settlement-message-id), before any read or stage mkdir",
       zeroWrite: true,
+      census: "site-tree product-state census held (writer-stable subset)",
     });
 
     // ================= P2 (REAL end-to-end prepare) =================
@@ -911,7 +1011,7 @@ async function main() {
     assert.equal(p2Verify.status, 0, "p2 verify green: " + stderrBoth(p2Verify));
     record("p2-verify", { green: true });
 
-    for (const pid of [p1Boot.pid, p1Boot.contextPid]) process.kill(pid, "SIGCONT");
+    resumeFrozen();
     await sleep(500);
     await stop(p1Boot, "p2-unload");
     // A graceful stop persists the frozen worker's stale in-memory state;
@@ -1012,6 +1112,10 @@ async function main() {
     record("final", { workersStopped: true, shimLoaded: null, refusedDecisions: 1 });
     finish();
   } finally {
+    // No SIGSTOPped writer may outlive the driver: resume (SIGCONT) every
+    // frozen process, stop it gracefully, and wait for exit (SIGKILL only as
+    // the bounded fallback) before the site is removed.
+    await stopFrozen();
     for (const d of loaderDirs) rmSync(d, { recursive: true, force: true });
     rmSync(work, { recursive: true, force: true });
   }
@@ -1019,6 +1123,7 @@ async function main() {
 
 function finish() {
   writeFile(reportPath, JSON.stringify(report, null, 2));
+  chmodSync(reportPath, 0o600); // sensitive: real production ids (see report.sensitivity)
   process.stdout.write(
     "rehearsal " + (p1Only ? "RED control" : "sequence") + " complete → " + reportPath + "\n",
   );

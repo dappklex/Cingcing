@@ -106,7 +106,7 @@ test(
         "p1-record-candidate",
         "p1-prepare-after-archive-refusal",
         "p2-mechanical-settle",
-        "p2-pin-derivation-refusal",
+        "p2-prepare-flag-refusal",
         "p2-prepare",
         "p2-verify",
         "p2-archive-rename",
@@ -119,16 +119,25 @@ test(
       "the full true order ran",
     );
 
-    // Refusal probes: each recorded with its verbatim code and zero-write.
+    // Refusal probes: each recorded with its verbatim code and zero-write —
+    // the zero-write census covers the writer-stable site-tree subset
+    // (credential-intents.json + hostProfile; state.json / conversations.sqlite* /
+    // worker.lock / shim state are the live writer's domain, out of scope).
     const structural = report.steps.find((s) => s.step === "p1-prepare-structural-refusal");
     assert.equal(structural.refusal, "r13-diagnostics-280 physical ledger changed");
     assert.equal(structural.zeroWrite, true);
+    assert.match(structural.census, /census held/);
     const archived = report.steps.find((s) => s.step === "p1-prepare-after-archive-refusal");
     assert.match(archived.refusal, /ENOENT on the archived r13 ordinary package path/);
     assert.equal(archived.zeroWrite, true);
-    const pinProbe = report.steps.find((s) => s.step === "p2-pin-derivation-refusal");
-    assert.match(pinProbe.refusal, /derives no settlement pin/);
-    assert.equal(pinProbe.zeroWrite, true);
+    assert.match(archived.census, /census held/);
+    // Probe 3 is named for what it is: the unconditional argument-validation
+    // refusal of the r13-era flag, before any read or stage mkdir.
+    const flagProbe = report.steps.find((s) => s.step === "p2-prepare-flag-refusal");
+    assert.equal(flagProbe.refusal, "prepare-after-settlement derives no settlement pin");
+    assert.match(flagProbe.gate, /unconditional flag refusal/);
+    assert.equal(flagProbe.zeroWrite, true);
+    assert.match(flagProbe.census, /census held/);
 
     // Real stage greens on this tree.
     const p1Verify = report.steps.find((s) => s.step === "p1-verify");
@@ -162,6 +171,11 @@ test(
       assert.ok(report.declarations[key], "declaration: " + key);
     assert.ok(report.shimFacts.connectionRepairs.length >= 3, "each boot recorded its connection repair");
     assert.ok(report.shimFacts.approvalFingerprints.length === 3, "all three packages went through the real approval flow");
+    // Sensitive report: real production ids, written 0600, never committed.
+    assert.match(report.sensitivity, /0600/);
+    assert.match(report.sensitivity, /never be committed/);
+    const stat = spawnSync("/usr/bin/stat", ["-f", "%Lp", reportPath], { encoding: "utf8" });
+    assert.equal(stat.stdout.trim(), "600", "report file is 0600");
   },
 );
 
@@ -203,5 +217,49 @@ test(
       report.steps.find((s) => s.step === "p1-prepare-structural-refusal").refusal,
       "r13-diagnostics-280 physical ledger changed",
     );
+  },
+);
+
+test(
+  "CLI rehearsal: a failure inside the settle freeze window leaves zero frozen orphans (finally resumes SIGCONT, stops and awaits every frozen writer)",
+  { skip, timeout: 2400000 },
+  (t) => {
+    // Red control (recorded, pre-fix e686a8e): the same injected in-window
+    // failure left the two frozen writers as T-state orphans (the old finally
+    // only removed directories). The test's own cleanup killed them. With the
+    // fix the same injection must leave no process behind.
+    const { r } = runDriver(t, "HEAD", ["--fault", "settle-window"]);
+    assert.notEqual(r.status, 0, "the injected fault fails the driver");
+    assert.match(r.stderr ?? "", /injected fault in the settle freeze window/);
+    const pidLine = (r.stdout ?? "")
+      .split("\n")
+      .find((l) => l.startsWith("frozen-orphan-pids "));
+    assert.ok(pidLine, "the driver printed the frozen pids before failing");
+    const pids = pidLine
+      .slice("frozen-orphan-pids ".length)
+      .split(",")
+      .map((s) => Number(s.trim()));
+    assert.equal(pids.length, 2, "the P1 writer pair was frozen");
+    // Zero residue: both resumed processes are stopped by the finally and
+    // gone — poll ps until absent (bounded), then assert.
+    const alive = () =>
+      spawnSync("/bin/ps", ["-axo", "pid="], { encoding: "utf8" })
+        .stdout.split("\n")
+        .map((s) => s.trim())
+        .filter(Number);
+    for (let i = 0; i < 60; i++) {
+      const remaining = pids.filter((pid) => alive().includes(String(pid)));
+      if (remaining.length === 0) break;
+      spawnSync("/bin/sleep", ["1"]);
+    }
+    const still = pids.filter((pid) => alive().includes(String(pid)));
+    assert.deepEqual(still, [], "no frozen orphan survives the driver's finally");
+    // Belt and braces for the machine, never a pass condition: if anything
+    // did leak, kill it here so the test leaves nothing behind.
+    for (const pid of still) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {}
+    }
   },
 );
