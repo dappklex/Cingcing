@@ -205,7 +205,7 @@ export function assertHost(spec) {
     : { readFileSync };
   need(
     originalProcess(spec.hostPid) === spec.hostProcess &&
-      sha(fs.readFileSync(hostArchive)) === (spec.ordinaryR13 ? ordinary280HostHash : spec.recoveredR8 || spec.independentR9Operation || spec.independentR10Operation ? "a151f9da7aa65b0cce434e2bf605c9b3fedfed677aceca039fc40a912d616a44" : reviewedHostHash) &&
+      sha(fs.readFileSync(hostArchive)) === (spec.ordinaryR13 || spec.ownerPilotSettledCandidate ? ordinary280HostHash : spec.recoveredR8 || spec.independentR9Operation || spec.independentR10Operation ? "a151f9da7aa65b0cce434e2bf605c9b3fedfed677aceca039fc40a912d616a44" : reviewedHostHash) &&
       sha(readFileSync(loader)) === spec.loaderHash,
     "Orca host/build changed since staging",
   );
@@ -320,7 +320,7 @@ export function assertReleaseConnections(state, site, connectedBeforeStop = []) 
   // and the target project protected, and verifies per id the union of what
   // was already connected at prepare and before the stop; unprotected offline
   // peers are listed by the caller instead of blocking the release.
-  if (!site.recoveredR8 && !site.ordinaryR13 && !["r7","r8","r9","r10","r11-selection"].includes(site.atomicPredecessor?.release)) return assertPilotConnections(state, site.activeProjects);
+  if (!site.recoveredR8 && !site.ordinaryR13 && !site.ownerPilotSettledCandidate && !["r7","r8","r9","r10","r11-selection"].includes(site.atomicPredecessor?.release)) return assertPilotConnections(state, site.activeProjects);
   need(Array.isArray(site.connectedAtPrepare) && site.activeProjects?.includes(site.projectId),
     "Missing R7 connection baseline");
   checkProjectRecovery(state, site.activeProjects,

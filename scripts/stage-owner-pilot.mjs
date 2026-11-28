@@ -20,6 +20,10 @@ import {
 } from "./release/claude-handover-proposal.mjs";
 import { ownerPilotHandoverInEffect } from "../src/managed-owner-pilot-handover.mjs";
 import { ownerPilotSettlementSite } from "./release/owner-pilot-settlement-site.mjs";
+import {
+  assertSettledPredecessor,
+  liveSettledCandidate,
+} from "./release/owner-pilot-settled-predecessor.mjs";
 import { claudeLedgerFileId, claudeLedgerPhase } from "../src/managed-claude-ledger-identity.mjs";
 import {
   claudeLedgerAt,
@@ -102,6 +106,7 @@ need(
       "prepare-after-r10",
       "prepare-after-r11-selection",
       "prepare-after-r13-diagnostics",
+      "prepare-after-settlement",
       "seal",
       "verify",
       "verify-packages",
@@ -394,7 +399,16 @@ const atomicInventories = new Map([
   ["r8", "5c590773feb9510d62a968c6e6602209771f0c4b2e806c6f0cc143d20074ed65"],
   ["r7", "a79409580944bbf269d83aabbea73c98bf31c1f275247866d7c859642f75581b"],
 ]);
-function verifyLivePackage(releaseParent, oldRoot, schema, atomic, recovered, ordinaryR13 = false) {
+function verifyLivePackage(releaseParent, oldRoot, schema, atomic, recovered, ordinaryR13 = false, settled = null) {
+  if (settled) {
+    // The settled predecessor is verified against its own P1 stage records:
+    // the recorded inventory is unchanged and the live candidate package
+    // matches it file by file.
+    const inventory = readFileSync(join(dirname(oldRoot), "artifacts.json"));
+    need(sha(inventory) === settled.artifactsSha, "Settled predecessor inventory changed");
+    assert.deepEqual(manifest(oldRoot), JSON.parse(inventory).candidate);
+    return;
+  }
   if (ordinaryR13) {
     const { root, record } = readOrdinaryR13(releaseParent);
     need(oldRoot === join(root, "ordinary"), "Expected the r13-diagnostics-280 ordinary predecessor");
@@ -488,7 +502,7 @@ function assertLiveAtomic(site) {
   }
   return snap;
 }
-if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "prepare-after-r8", "prepare-after-r8-recovery", "prepare-after-r9", "prepare-after-r10","prepare-after-r11-selection","prepare-after-r13-diagnostics"].includes(action)) {
+if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "prepare-after-r8", "prepare-after-r8-recovery", "prepare-after-r9", "prepare-after-r10","prepare-after-r11-selection","prepare-after-r13-diagnostics","prepare-after-settlement"].includes(action)) {
   // Optional reviewed deployment inputs, each an absolute file path. The Claude
   // proposal is read-only toward Core: it derives a candidate handover, and the
   // trusted writer decides at the explicit switch step, never here.
@@ -504,6 +518,10 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
     );
     proposals[flags[i]] = flags[i + 1];
   }
+  need(
+    !(action === "prepare-after-settlement" && proposals["--owner-settlement-message-id"]),
+    "prepare-after-settlement derives no settlement pin: carry the settled P1's site pin — the tail is closed and a new pin is not derivable",
+  );
   need(absent(stage), "Choose a new release directory");
   execFileSync("git", ["diff", "--quiet", "HEAD"], { cwd: root });
   const repo = execFileSync("git", ["worktree", "list", "--porcelain"], {
@@ -516,13 +534,11 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
   const atomicRelease = action.slice("prepare-after-".length);
   const atomic = atomicInventories.has(atomicRelease) && {release:atomicRelease};
   const initialSchema = action === "prepare" ? 5 : 6;
-  const oldRoot = realpathSync(recovered ? join(releaseParent,"r8-restart-278","ordinary") : ordinaryR13 ? join(ordinaryR13Record.root, "ordinary") : atomic ? join(releaseParent, "owner-pilot-v5-" + atomicRelease, "candidate")
-    : initialSchema === 6 ? join(releaseParent, "owner-pilot-v5-r4/rollback") : join(repo, "dist/cingcing"));
-  need(
-    dirname(stage) === releaseParent,
-    "Stage under the existing unwatched release archive",
-  );
-  verifyLivePackage(releaseParent, oldRoot, initialSchema, atomic, recovered, ordinaryR13);
+  // The live writer is read first for every prepare. For the settled
+  // predecessor it IS the identity evidence — the worker.lock holder's
+  // unique Context child names the staged P1 candidate and everything else
+  // is proven against P1's own records; the archive-path actions check the
+  // same writer against their derived predecessor instead.
   const stateDir = realpathSync(join(homedir(), ".local/share/cingcing"));
   const hostProfile = realpathSync(
     join(homedir(), "Library/Application Support/orca"),
@@ -537,6 +553,17 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
   const ps = execFileSync("/bin/ps", ["-ww", "-axo", "pid=,ppid=,command="], {
     encoding: "utf8",
   });
+  const settledPredecessor =
+    action === "prepare-after-settlement"
+      ? liveSettledCandidate({ psOutput: ps, workerPid: oldWorker })
+      : null;
+  const oldRoot = realpathSync(settledPredecessor ? settledPredecessor.candidateRoot : recovered ? join(releaseParent,"r8-restart-278","ordinary") : ordinaryR13 ? join(ordinaryR13Record.root, "ordinary") : atomic ? join(releaseParent, "owner-pilot-v5-" + atomicRelease, "candidate")
+    : initialSchema === 6 ? join(releaseParent, "owner-pilot-v5-r4/rollback") : join(repo, "dist/cingcing"));
+  need(
+    dirname(stage) === releaseParent,
+    "Stage under the existing unwatched release archive",
+  );
+  if (!settledPredecessor) verifyLivePackage(releaseParent, oldRoot, initialSchema, atomic, recovered, ordinaryR13);
   const contexts = ps
     .split("\n")
     .map((s) => s.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/))
@@ -572,8 +599,18 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
   // The ordinary r13 predecessor owns the same physical ledger the R10-era
   // anchor bound, so its reservation is verified against the file — not
   // demanded pristine.
-  const original = pilotProject(state, (atomic || recovered || ordinaryR13) && identity(join(stateDir, "conversations.sqlite")));
+  const original = pilotProject(state, (atomic || recovered || ordinaryR13 || settledPredecessor) && identity(join(stateDir, "conversations.sqlite")));
   const dbFile = join(stateDir, "conversations.sqlite");
+  // The settled predecessor's full evidence chain, read-only: P1's manifest
+  // and recorded writer generation against the live writer, and Core's
+  // settlement against the P1 site record's pin, field by field.
+  const settledEvidence = settledPredecessor
+    ? assertSettledPredecessor({
+        state,
+        ledgerFile: dbFile,
+        predecessor: settledPredecessor,
+      })
+    : null;
   // Optional reviewed Claude proposal for the anchor project: read-only toward
   // Core and the ledger. It requires the pilot route formally closed in Core
   // and the pilot physically settled in its ledger; the handover record itself
@@ -591,7 +628,9 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
   // words or recency; the owner, chat, tail activation and physical ledger
   // come from the anchor's own records and are verified whole before the pin
   // exists.
-  const ownerSettlementSitePin = proposals["--owner-settlement-message-id"]
+  const ownerSettlementSitePin = settledPredecessor
+    ? settledEvidence.pin
+    : proposals["--owner-settlement-message-id"]
     ? ownerPilotSettlementSite({
         state,
         projectId: original.projectId,
@@ -601,7 +640,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
     : undefined;
   verifyStartingJournal(stateDir, initialSchema);
   need(sqliteFacts(dbFile) === initialSchema, "Wrong predecessor schema");
-  if (initialSchema === 6 && !atomic && !recovered && !ordinaryR13) {
+  if (initialSchema === 6 && !atomic && !recovered && !ordinaryR13 && !settledPredecessor) {
     const prior = JSON.parse(readFileSync(join(dirname(oldRoot), "fallback-established.json")));
     need(prior.stage === dirname(oldRoot) && prior.sqliteId === identity(dbFile),
       "R4 established ledger mismatch");
@@ -640,7 +679,12 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
     ...(recovered && {recoveredR8:{operationId:recovered.operationId,port:recovered.baseline.port}}),
     ...(ordinaryR13 && {ordinaryR13:{release:"r13-diagnostics-280", commit:ordinaryR13Commit,
       approvalFingerprint:ordinaryR13Approval.fingerprint, asarSha256:ordinary280HostHash}}),
-    ...((recovered || ordinaryR13 || ["r7","r8","r9","r10","r11-selection"].includes(atomicRelease)) && {connectedAtPrepare:recovered ? recovered.restart.activeProjects : connectedProjects(state)}),
+    ...(settledPredecessor && {ownerPilotSettledCandidate: {
+      stage: settledPredecessor.p1Stage,
+      candidate: settledPredecessor.candidateRoot,
+      artifactsSha: settledEvidence.artifactsSha,
+    }}),
+    ...((recovered || ordinaryR13 || settledPredecessor || ["r7","r8","r9","r10","r11-selection"].includes(atomicRelease)) && {connectedAtPrepare:recovered ? recovered.restart.activeProjects : connectedProjects(state)}),
     activeProjects: state.projects.filter(p => p.status === "active").map(p => p.id),
     restrictedExecutable: launch.executableIdentity,
     stage,
@@ -659,7 +703,10 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
     manifestHash: sha(readFileSync(join(oldRoot, "orca-plugin.json"))),
     cliHash: sha(readFileSync(join(oldRoot, "cli.mjs"))),
     retiredCandidate: join(stage, "retired-pilot-root"),
-    retiredRoot: atomic ? join(dirname(oldRoot), "retired-pilot-root") : join(stage, "retired-prepilot-root"),
+    // The settled predecessor is a staged candidate: it archives into its own
+    // P1 stage (as the atomic candidates do), never under the new stage where
+    // retiredCandidate names this release's own candidate for re-verification.
+    retiredRoot: (atomic || settledPredecessor) ? join(dirname(oldRoot), "retired-pilot-root") : join(stage, "retired-prepilot-root"),
     candidate: join(stage, "candidate"),
     backup: join(stage, "stopped-backup"),
     fallback: join(stage, "rollback"),
@@ -671,7 +718,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
   assertHost(site);
   const host = hostQuery(site, ["status"]);
   need(
-    host.app.pid === hostPid && host.runtime.appVersion === (ordinaryR13 ? "1.4.280" : recovered || ["r9","r10","r11-selection"].includes(atomicRelease) ? "1.4.278" : "1.4.267"),
+    host.app.pid === hostPid && host.runtime.appVersion === (ordinaryR13 || settledPredecessor ? "1.4.280" : recovered || ["r9","r10","r11-selection"].includes(atomicRelease) ? "1.4.278" : "1.4.267"),
     "Unexpected running publish host",
   );
   site.runtimeId = host.runtime.runtimeId;
@@ -755,7 +802,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
     oldWorker,
     oldContext: site.oldContext,
     oldRoot,
-    oldManifestSha256: recovered ? recoveredPackageHash : ordinaryR13 ? ordinaryR13RecordHash : atomic ? atomicInventories.get(atomicRelease) : initialSchema === 6 ? r4ArtifactsHash : liveListDigest,
+    oldManifestSha256: settledEvidence ? settledEvidence.artifactsSha : recovered ? recoveredPackageHash : ordinaryR13 ? ordinaryR13RecordHash : atomic ? atomicInventories.get(atomicRelease) : initialSchema === 6 ? r4ArtifactsHash : liveListDigest,
     audit: auditBalances(hostProfile),
     projects: state.projects.length,
     active: state.projects.filter((p) => p.status === "active").length,
@@ -803,7 +850,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
         identity(spec.stateDir, true) === spec.stateDirId,
       "STOP BLOCKED: original directories changed",
     );
-    verifyLivePackage(dirname(stage), spec.oldRoot, spec.initialSchema, spec.atomicPredecessor, spec.recoveredR8, Boolean(spec.ordinaryR13));
+    verifyLivePackage(dirname(stage), spec.oldRoot, spec.initialSchema, spec.atomicPredecessor, spec.recoveredR8, Boolean(spec.ordinaryR13), spec.ownerPilotSettledCandidate);
     const live = spec.atomicPredecessor ? assertLiveAtomic(spec) : undefined;
     verifyStartingJournal(spec.stateDir, spec.initialSchema);
     const worker = originalProcess(spec.oldWorker),
@@ -834,7 +881,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
     checkWorkerOutboxFallback(join(spec.stateDir, "state.json"), join(spec.candidate, "main.mjs"));
     verifyRollbackState(spec, false);
     need(
-      pilotProject(state, (spec.atomicPredecessor || spec.recoveredR8 || spec.ordinaryR13) && spec.sqliteId).scopeDigest === spec.scopeDigest &&
+      pilotProject(state, (spec.atomicPredecessor || spec.recoveredR8 || spec.ordinaryR13 || spec.ownerPilotSettledCandidate) && spec.sqliteId).scopeDigest === spec.scopeDigest &&
         state.contextService?.projectIds?.includes(spec.projectId),
       "STOP BLOCKED: project or namespace changed",
     );
@@ -857,7 +904,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
     verifyRestrictedArtifact();
     if (spec.recoveredR8) checkRecoveredWriter(spec,state,readRecoveredR8(dirname(stage)));
     if (spec.atomicPredecessor || spec.recoveredR8) assertAtomicPilotStopped(spec, state);
-    if (spec.recoveredR8 || spec.ordinaryR13 || ["r7","r8","r9","r10","r11-selection"].includes(spec.atomicPredecessor?.release)) {
+    if (spec.recoveredR8 || spec.ordinaryR13 || spec.ownerPilotSettledCandidate || ["r7","r8","r9","r10","r11-selection"].includes(spec.atomicPredecessor?.release)) {
       const verified = verifiedConnections(spec);
       assertReleaseConnections(state, spec, verified);
       const online = connectedProjects(state);
@@ -912,7 +959,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
       need(sqliteFacts(dbFile) === (spec.initialSchema ?? 5), "Unexpected predecessor schema");
       const state = JSON.parse(readFileSync(join(spec.stateDir, "state.json")));
       need(
-        pilotProject(state, (spec.atomicPredecessor || spec.recoveredR8) && spec.sqliteId).scopeDigest === spec.scopeDigest,
+        pilotProject(state, (spec.atomicPredecessor || spec.recoveredR8 || spec.ordinaryR13 || spec.ownerPilotSettledCandidate) && spec.sqliteId).scopeDigest === spec.scopeDigest,
         "Approved scope changed",
       );
       // The Claude ledger beside Core's: what prepare staged, Core's fixed
@@ -942,7 +989,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
         runtimeId: spec.runtimeId,
         oldWorker: spec.oldWorker,
         oldContext: spec.oldContext,
-        ...((spec.recoveredR8 || spec.ordinaryR13 || ["r7","r8","r9","r10","r11-selection"].includes(spec.atomicPredecessor?.release)) && {
+        ...((spec.recoveredR8 || spec.ordinaryR13 || spec.ownerPilotSettledCandidate || ["r7","r8","r9","r10","r11-selection"].includes(spec.atomicPredecessor?.release)) && {
           connectedBeforeStop:[...new Set([...verifiedConnections(spec), ...connectedProjects(state)])],
         }),
         claudeLedger: claudeLedgerCopy ?? null,
