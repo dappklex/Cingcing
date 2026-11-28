@@ -632,6 +632,32 @@ node --test --test-reporter=tap <1c 的 13 个文件>                           
 #   = 1c 的 101 条 + retention 6 条 + receipt 1 条。全套未在修订后重跑：补丁只动 scripts/ 与发布层测试，
 #   产品测试不导入这些文件；冻结后在冻结 SHA 全套复跑。
 
+# 1e) 结清链感知（§10.5 第 14 条裁定 msg_ec824906991e、msg_e718ff63291d）+ 检查点 039176c 证据复核
+#   （只动 scripts/release/pilot-settlement.mjs 与 test/pilot-settlement.test.mjs；生产不动）
+#   先复核不重跑：039176c 的两项证据在本树原样复现——四个文件（proposal / switch-receipt / switch / retention）
+#   tests 24 / pass 24 / fail 0；1c 的 13 个发布层文件 tests 108 / pass 107 / fail 0 / skipped 1（exit=0）。
+#   链感知：test/pilot-settlement.test.mjs 4 → 7 条。未打补丁（单路由形态）上 3 条新样本全红
+#   （六链全关的绿例被 PILOT_ROUTE_OPEN 拒）；打补丁后 7/7。回归：1c 的 13 文件 + settlement +
+#   assertAtomicPilotStopped 的消费者（atomic-predecessor、claude-handover-entry、claude-handover、recovery）
+#   共 18 文件：tests 127 / pass 126 / fail 0 / skipped 1，177 s（exit=0）。
+#   检查点待办里的“修订后真实 loader 隔离路径”补跑（bundle 只含 src/ 产物，scripts/-only 补丁不改包内容；
+#   本树 src 与 2909659 相同，上次隔离路径停在 ca90e31 构建，33b1a4c 动了 src 后未量过）：
+CINGCING_BUILD_DIR=/private/tmp/cingcing-integ-lab/build-candidate-039176c-chain node scripts/build.mjs   # exit 0
+node scripts/release/loader-boundary-rehearsal.mjs probe /private/tmp/cingcing-integ-lab/probe-039176c-chain.json
+node scripts/release/loader-boundary-rehearsal.mjs isolated /private/tmp/cingcing-integ-lab \
+  /private/tmp/cingcing-integ-lab/build-candidate-039176c-chain \
+  /Users/shuli/orca/projects/Cingcing/.superpowers/releases/r13-diagnostics-280/ordinary \
+  /Users/shuli/orca/projects/Cingcing/.superpowers/releases/r13-diagnostics-280/offline \
+  /private/tmp/cingcing-integ-lab/isolated-039176c-chain.json
+#   末行 ISOLATED OK（exit 0）。同一宿主前后不变（1.4.280，runtimeId 871c7b4a…，loader 3d2b34dc…、asar d3176585…）；
+#   candidate → rollback → candidate 三次 startup complete、第二实例拒（“另一个 Cingcing 实例正在运行。”）、
+#   退出释放锁、Core/SQLite 事实五项 retained 全真、SQLite 仅第 1 页变化（仅头部写）、离线源 sourceUnchanged=true；
+#   探针 gap1–3 pin 成立，实站连接 7/9（与 §10.5 第 7 条的连接抖动一致）。
+#   报告 sha256  probe-039176c-chain.json aa3c7c8c14b0775b3b66d57b234d9a09255ce4b6c4bf1f389986c83288d0796c
+#               isolated-039176c-chain.json de1ccb2cbc70027ac333f68c5dc1687bbd143e13bf98220738a7a2af7c2a9ffb
+#   全套仍未在本树重跑（协调线指示不重复已过全套；补丁与样本不进 bundle）；真实宿主上的丢回执补写演练、
+#   seal / seal-rollback / reconcile 实跑仍缺（§10.5 第 4、10、11 条不变）。
+
 # 2) 全套（默认并发；机器上同时有 A、B 两线的测试在跑）
 node --test test/*.test.mjs
 # c09668c：tests 3564 / pass 3545 / fail 14 / skipped 5 / todo 0，745 s
@@ -822,6 +848,20 @@ node --test test/claude-paired-fallback-entry.test.mjs     # tests 8 / pass 7 / 
     路由等同允许新 activation，不绕过）；owner 已回复“同意结清旧试点”，但**授权 ≠ 实际结清**，发布工具仍按全链真实性校验；
     产品的可支持关闭入口另查另报。任何生产记录不在本线关闭 / 迁移；若正式切换确需操作，作为切换前置（§4.0）。
     本线 11-28 早先的 §10.3 记录没有数过 activation，是证据缺口；首站 R3 证据在候选窗口按真实链重取。
+    链感知结清已交付（本轮，隔离样本先红后绿，§10.2 1e）：`pilotEnrollmentRelease` 增加链形态——全链须是 owner
+    批准的连续深度序（0..n-1；外来路由、断档仍 `PILOT_ROUTE_OPEN`），Core 自己的 `formallyClosed` 对整链成立
+    （链尾 enabled、中间未关保持红例），相邻两行过 Core 自己的 `closedOwnerPredecessor`，并逐行与原账一一绑定：
+    该 approval 恰一条 enrollment 且 id / project / channel（`owner-pilot:`+自己 approvalId）/ agent 相符、
+    lifecycle durably ended、恰一条 dispatch 与该行 admitted 来源的 dispatchId + sourceKey 相符、恰一条 launch
+    以同 owner / workspace 绑定到该 enrollment，第二条起恰一条 successor link 且 predecessor / original_approval /
+    owner_source 相符；链外不得再有 owner 试点 enrollment；executor 释放与回执码原样保留
+    （`PILOT_EXIT_RECEIPT_MISSING` 等）。绑定不符新码 `PILOT_CHAIN_MISMATCH`。口径：结清是账目证明，不重审进站
+    失败码 / 发送目标（那是准入与 decide 的严格性，本函数不复制）；终止旧路由不等同允许新 activation——函数只读、
+    不写任何记录，candidate 的 decide 仍在 Core 边界重查 `formallyClosed`，宿主批准一步未绕过。未测与前提照实记：
+    真实锚项目的账本行从未被读过（B 线那次只读 `state.json`），生产六行是否逐行满足绑定未证；真实链的 R3 证据按
+    裁定在候选窗口重取；深度 5 路由的受支持关闭入口仍未交付（另线），样本按合同构造的是关闭后的形态——若真实
+    关闭写法与该形态不同（例如 lifecycle 非 revoked/disabled），结清会拒绝并以 `PILOT_CHAIN_MISMATCH` 如实上报，
+    到时候按真实行修订样本，不放宽规则。
 15. **R2 形态的 A 线反例对照**（协调线 `msg_3763b20157cc`、裁定 `msg_0b5d2131fb23`）：A 线备选 `71bc1c3` 的 E3c / E3d
     行为断言拿到整合树（`8350c92` + 本轮发布器修订，src 即 `33b1a4c`）上跑：E3d 通过；E3c 的行为断言全部成立
     （锚私聊围栏 + 一次 owner 通知、无模型回合、独立路由服务、目标另一私聊普通、试点指令仍拒、记录未动、claim 恰为已服务
