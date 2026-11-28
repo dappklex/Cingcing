@@ -1022,8 +1022,10 @@ export function createManagedConversationExecutor(options) {
       }
       return status(input);
     },
-    stop(input) {
-      return stop(input);
+    // A stop that retains keeps the enrollment for a later composition of the
+    // same conversation; only the session is stopped.
+    stop(input, retain = false) {
+      return stop(input, retain === true);
     },
     close() {
       if (closing) return closing;

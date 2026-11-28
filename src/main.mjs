@@ -1113,6 +1113,10 @@ async function composePlugin(host, options, atomic) {
             ? { conflict: { code: conflict.code, message: conflict.message } }
             : { entry: apply(state) };
         }).then((outcome) => {
+          // A transaction the shutdown fenced resolves without an outcome: the
+          // write did not happen, and the caller learns it as the typed refusal
+          // of a closing plugin — never as a decision.
+          if (!outcome) atomic.assertAdmission();
           if (outcome.conflict)
             throw Object.assign(new Error(outcome.conflict.message), { code: outcome.conflict.code });
           return outcome.entry;
@@ -1140,6 +1144,10 @@ async function composePlugin(host, options, atomic) {
           const claudeModule = new URL("./managed-claude-routing.mjs", import.meta.url);
           const claude = await import(claudeModule.href);
           const named = claudeNamedProjects(claude.isClaudeIdentity, projects);
+          // Nothing composes once the shutdown began: a route attached to a
+          // closing instance would never be closed. The refusal is the typed one;
+          // the durable record stays and the same decision is resumed later.
+          atomic.assertAdmission();
           try {
             const route = await claude.startManagedClaudeRouting({
               projects,

@@ -386,14 +386,17 @@ export async function startManagedClaudeRouting(options) {
   };
   // Stop new managed inbound, then drain or seal every in-flight session. Only
   // after that may a new source take the ordinary path; old claimed sources
-  // never do.
+  // never do. The session stops; its enrollment stays: a later decision of the
+  // same project binds the same conversation, and an enrollment revoked here
+  // would make that route claim every new source and then refuse it. The
+  // retired binding itself is fenced by its own state and the policy check.
   const retire = (binding) => {
     if (binding.retired) return;
     binding.retired = true;
     contextService.revokeChannel(binding);
     const draining = Promise.allSettled(
       [...binding.enrollments].map((enrollmentId) =>
-        controller.stop({ enrollmentId, reason: "revoked" }),
+        controller.stop({ enrollmentId, reason: "revoked" }, true),
       ),
     ).then((results) => {
       binding.unconfirmed = results.some(
@@ -652,7 +655,7 @@ export async function startManagedClaudeRouting(options) {
         throw error;
       });
       operations.add(operation);
-      void operation.finally(() => operations.delete(operation));
+      operation.finally(() => operations.delete(operation)).catch(() => {});
       // The ingress callback result is the protocol disposition only: the owned
       // Feishu callback admits exactly { status }. The settled turn is an
       // observation for the owner's measurements, never a business receipt.

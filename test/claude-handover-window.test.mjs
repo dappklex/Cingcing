@@ -14,7 +14,13 @@
 // is refused explicitly. The decision's own window is pinned by a queue hold the
 // test owns (the Core write queue), released once the held sources are
 // observed; the withdrawal's window needs no such hold (its drain waits for
-// the route's own operation, here a gated send).
+// the route's own operation, here a gated send). The shutdown's own window
+// (K1, K2) closes the plugin while the boundary is held: the handler refuses
+// with the typed cleanup refusal, the held copy is refused explicitly, nothing
+// is claimed, turned or sent, the close resolves without a deadline, and the
+// next activation completes the path (a decision again, or the record in
+// effect with its redelivered copy served, then the withdrawal and a new
+// decision).
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -1413,5 +1419,220 @@ test(
     assert.equal(h.sends.length, 1);
     assert.equal(h.requests, requests);
     assert.deepEqual((await h.ledger()).launches, ["stopped"]);
+  },
+);
+
+// The shutdown's own window: the plugin closes while a trusted decision (K1)
+// or withdrawal (K2) holds the target's boundary with a source waiting there.
+// The decision's window is pinned by the test's queue hold as above; the
+// withdrawal's record write is pinned the same way once its drain is done.
+// What the closing instance owes is bounded: the handler refuses with the
+// typed cleanup refusal, the held copy is never acknowledged, claimed, turned
+// or sent, its receipt is refused explicitly, the boundary is released and the
+// close resolves without any deadline. What is durable stays consistent: no
+// half-decided record (K1), or the record in effect with its launch confirmed
+// stopped (K2). The next activation completes the path: K1 decides again and
+// serves the redelivered copy; K2 composes the route for the record in effect
+// and serves the redelivered copy — the retired binding stopped its session
+// without revoking the enrollment a later decision binds — then the withdrawal
+// resolves, and a new decision after it serves its first source as well.
+test(
+  "K1, the plugin closing during the decision's hold: the decision refuses with the typed cleanup refusal (no record, no composition after the shutdown began), the held copy gets no acknowledgement, claim, turn or send and its receipt is refused explicitly, the close resolves without a deadline, and the next activation decides again and serves the redelivered copy exactly once",
+  { timeout: 240000, skip },
+  async (t) => {
+    const h = await open(t);
+    const m1 = source("om_k1", "Remember WORD-k1. Reply OK.", { createdAt: fresh() });
+    const a = await h.activate({ p: [m1] });
+    const before = await a.snapshot();
+    let queue, deciding, closing;
+    try {
+      queue = holdQueue(a.instance);
+      deciding = a.decide();
+      h.release(a.p);
+      await eventually(() => h.arrivals.length === 1, "the held source at the descriptor");
+      const [k1] = h.arrivals;
+      assert.deepEqual([k1.projectId, k1.held], ["p", true]);
+      // The close begins while the decision waits at the test's queue hold; the
+      // hold is released only once the shutdown is in progress.
+      const startedAt = Date.now();
+      closing = a.plugin.close();
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal(k1.settledAt, undefined);
+      queue.release();
+      await assert.rejects(deciding, { code: "atomic_cleanup_unconfirmed" });
+      await closing;
+      const closedAfter = Date.now() - startedAt;
+      // Bounded: no callback deadline or turn timeout was ever waited for.
+      assert.ok(closedAfter < 10_000, "close resolved in " + closedAfter + " ms");
+      await eventually(() => k1.settledAt !== undefined, "the held copy's refusal");
+      // The held copy: refused explicitly, acknowledged by nobody, never a
+      // claim, a turn, a model request or a send — and never the ordinary path.
+      assert.equal(k1.error, "claude_handover_source_unconfirmed");
+      assert.equal(Atomics.load(a.p, 4), 0);
+      assert.equal(h.sends.length, 0);
+      assert.equal(h.requests, 0);
+      assert.equal(h.legacy.length, 0);
+      assert.equal(a.runtime.claudeTargetHeld("p"), false);
+      // Nothing was decided: no record, nothing in the route's ledger.
+      assert.equal(await h.persisted(), undefined);
+      assert.deepEqual(await h.ledger(), {
+        claims: [], sessions: 0, turns: [], launches: [], receipts: [], fenced: [], unserved: [],
+      });
+      // The next activation finds the site exactly as the first one did: the
+      // same route state, no handover, the decision available.
+      const b = await h.activate({ p: [m1] });
+      const again = await b.snapshot();
+      assert.deepEqual(again.ownerPilotClaudeRouting, before.ownerPilotClaudeRouting);
+      assert.equal(again.ownerPilotClaudeHandover, undefined);
+      assert.equal(again.ownerPilotStartAvailable, true);
+      assert.deepEqual((await b.decide()).routing, { status: "composed" });
+      h.release(b.p);
+      await h.acked(b.p, 1);
+      await eventually(() => h.sends.length === 1, "the redelivered copy's send");
+      await new Promise((r) => setTimeout(r, 300));
+      // The redelivered copy is the one service.
+      assert.deepEqual(
+        h.arrivals.map((x) => [x.messageId, x.held, x.status ?? x.error]),
+        [["om_k1", true, "claude_handover_source_unconfirmed"], ["om_k1", false, "received"]],
+      );
+      assert.equal(h.requests, 1);
+      assert.equal(h.sends.length, 1);
+      assert.equal(h.applied.length, 0);
+      const live = await h.ledger();
+      assert.deepEqual(live.claims.map((x) => x.messageId), ["om_k1"]);
+      assert.deepEqual(live.turns.map((x) => x.status), ["completed"]);
+      assert.deepEqual(live.receipts.map((r) => [r.state, r.externalId]), [["sent", "om_out1"]]);
+      assert.deepEqual(live.fenced, []);
+      assert.equal((await b.snapshot()).ownerPilotStartAvailable, false);
+    } finally {
+      // Also on a failure: the held write must not stay pinned, or the plugin's
+      // close (the fixture's own after hook closes it) would drain it forever;
+      // the decision's own refusal is settled here, and the instance closes
+      // before the harness's own cleanup.
+      queue?.release();
+      await Promise.allSettled([deciding, closing ?? a.plugin.close()]);
+      await h.close();
+    }
+  },
+);
+
+test(
+  "K2, the plugin closing during the withdrawal's hold, after the route served a turn: the withdrawal refuses with the typed cleanup refusal (the record stays in effect, the launch confirmed stopped), the held copy gets no acknowledgement, claim, turn or send and its receipt is refused explicitly, the close resolves without a deadline; the next activation composes the route for the record in effect and serves the redelivered copy exactly once, the withdrawal then resolves, and a new decision after it serves its first source too",
+  { timeout: 240000, skip },
+  async (t) => {
+    const h = await open(t);
+    const s1 = source("om_k2a", "Remember WORD-k2a. Reply OK.", { createdAt: fresh() });
+    const s2 = source("om_k2b", "Remember WORD-k2b. Reply OK.", { createdAt: fresh() + 5000 });
+    const s3 = source("om_k2c", "Remember WORD-k2c. Reply OK.", { createdAt: fresh() + 10000 });
+    const a = await h.activate({ p: [s1, s2] });
+    const decided = await a.decide();
+    assert.deepEqual(decided.routing, { status: "composed" });
+    h.release(a.p);
+    await h.acked(a.p, 1);
+    await eventually(() => h.sends.length === 1, "the served turn's send");
+    await new Promise((r) => setTimeout(r, 300));
+    // The withdrawal holds the boundary. Its drain (the served turn's launch)
+    // is awaited here to its confirmed stop; what is left of the withdrawal is
+    // its record write, which waits at the test's queue hold — the second
+    // source waits at the boundary meanwhile. (A close arriving before the
+    // drain is done fences that write before it is queued instead: the same
+    // typed refusal and the same explicit refusal of the held copy follow,
+    // observed by probe; this test pins the one interleaving.)
+    let queue, withdrawing, closing;
+    try {
+      queue = holdQueue(a.instance);
+      withdrawing = a.withdraw();
+      h.release(a.p);
+      await eventually(() => h.arrivals.length === 2, "the held source at the descriptor");
+      const k2 = h.arrivals[1];
+      assert.deepEqual([k2.messageId, k2.held], ["om_k2b", true]);
+      await eventually(async () => (await h.ledger()).launches[0] === "stopped", "the withdrawal's drain");
+      const startedAt = Date.now();
+      closing = a.plugin.close();
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal(k2.settledAt, undefined);
+      queue.release();
+      await assert.rejects(withdrawing, { code: "atomic_cleanup_unconfirmed" });
+      await closing;
+      const closedAfter = Date.now() - startedAt;
+      assert.ok(closedAfter < 10_000, "close resolved in " + closedAfter + " ms");
+      await eventually(() => k2.settledAt !== undefined, "the held copy's refusal");
+      // The held copy: refused explicitly, acknowledged by nobody, never a claim,
+      // a turn, a model request or a send — and never the ordinary path.
+      assert.equal(k2.error, "claude_handover_source_unconfirmed");
+      assert.equal(Atomics.load(a.p, 4), 1);
+      assert.equal(h.sends.length, 1);
+      assert.equal(h.requests, 1);
+      assert.equal(h.legacy.length, 0);
+      assert.equal(a.runtime.claudeTargetHeld("p"), false);
+      // The withdrawal changed nothing durable: the record stays in effect and
+      // the served turn's launch is confirmed stopped by the close.
+      const kept = await h.persisted();
+      assert.equal(kept.handovers.length, 1);
+      assert.equal(kept.handovers[0].withdrawnAt, undefined);
+      const stopped = await h.ledger();
+      assert.deepEqual(stopped.claims.map((x) => x.messageId), ["om_k2a"]);
+      assert.deepEqual(stopped.turns.map((x) => x.status), ["completed"]);
+      assert.deepEqual(stopped.launches, ["stopped"]);
+      assert.deepEqual(stopped.receipts.map((r) => [r.state, r.externalId]), [["sent", "om_out1"]]);
+      // The next activation composes the route for the record in effect, and the
+      // redelivered copy is the one service: the enrollment the retired binding
+      // stopped is the one this route binds.
+      const b = await h.activate({ p: [s2, s3] });
+      const resumed = await b.snapshot();
+      assert.deepEqual(resumed.ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
+      assert.deepEqual(resumed.ownerPilotClaudeHandover, {
+        projectId: "p", decidedAt: decided.decidedAt, notBefore: decided.notBefore,
+      });
+      assert.equal(resumed.ownerPilotStartAvailable, false);
+      h.release(b.p);
+      await h.acked(b.p, 1);
+      await eventually(() => h.sends.length === 2, "the redelivered copy's send");
+      await new Promise((r) => setTimeout(r, 300));
+      assert.deepEqual(
+        h.arrivals.slice(2).map((x) => [x.messageId, x.held, x.status ?? x.error]),
+        [["om_k2b", false, "received"]],
+      );
+      assert.equal(h.requests, 2);
+      const served = await h.ledger();
+      assert.deepEqual(served.claims.map((x) => x.messageId), ["om_k2a", "om_k2b"]);
+      assert.deepEqual(served.turns.map((x) => x.status), ["completed", "completed"]);
+      assert.deepEqual([...served.launches].sort(), ["active", "stopped"]);
+      // The withdrawal resolves through this route, and the record says so.
+      const withdrawn = await b.withdraw();
+      assert.ok(withdrawn.withdrawnAt >= decided.decidedAt);
+      assert.equal((await h.persisted()).handovers[0].withdrawnAt, withdrawn.withdrawnAt);
+      assert.deepEqual((await h.ledger()).launches, ["stopped", "stopped"]);
+      assert.equal((await b.snapshot()).ownerPilotStartAvailable, true);
+      // A new decision composes its route, and its first source is served: the
+      // withdrawn binding's enrollment was stopped, not revoked.
+      const second = await b.decide();
+      assert.ok(second.decidedAt > decided.decidedAt);
+      assert.deepEqual(second.routing, { status: "composed" });
+      h.release(b.p);
+      await h.acked(b.p, 2);
+      await eventually(() => h.sends.length === 3, "the third source's send");
+      await new Promise((r) => setTimeout(r, 300));
+      assert.deepEqual(
+        h.arrivals.slice(3).map((x) => [x.messageId, x.held, x.status ?? x.error]),
+        [["om_k2c", false, "received"]],
+      );
+      assert.equal(h.requests, 3);
+      assert.equal(h.applied.length, 0);
+      const after = await h.ledger();
+      assert.deepEqual(after.claims.map((x) => x.messageId), ["om_k2a", "om_k2b", "om_k2c"]);
+      assert.deepEqual(after.turns.map((x) => x.status), ["completed", "completed", "completed"]);
+      assert.deepEqual(
+        (await h.persisted()).handovers.map((x) => x.withdrawnAt !== undefined),
+        [true, false],
+      );
+    } finally {
+      // Also on a failure: as in K1 — the held write is released first, the
+      // withdrawal's own refusal is settled here, and the instance closes
+      // before the harness's own cleanup.
+      queue?.release();
+      await Promise.allSettled([withdrawing, closing ?? a.plugin.close()]);
+      await h.close();
+    }
   },
 );
