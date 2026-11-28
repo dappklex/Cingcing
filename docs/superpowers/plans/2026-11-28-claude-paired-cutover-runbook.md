@@ -2,10 +2,12 @@
 
 适用范围：普通服务 → 配对候选（Claude 私聊切换）→ 配对回退 → 对账，由单执行者按序执行。
 基线：代码树 `33bbd2e`（含 `b9c681d`），证据分支 `shuli/claude-release-rehearsal`。
-临时整合（未冻结）：分支 `shuli/claude-release-integration`，HEAD `82014e8` = `ca90e31`（产品 `42b3392`（含 `0ca8944`）+
+临时整合（未冻结）：分支 `shuli/claude-release-integration`，HEAD `2909659` = `ca90e31`（产品 `42b3392`（含 `0ca8944`）+
 A 线发布层 `a95fa1a` + 本线切换清单）+ `4bdcfa3`（本手册）+ `82014e8`（发布器补丁：同阶段补回执、双库封存 /
 成对备份 / 对账保留对照，只动 `scripts/stage-owner-pilot.mjs`、`scripts/release/claude-handover-proposal.mjs`、
-新模块 `scripts/release/claude-ledger-retention.mjs` 与测试）；可在其上执行的证据与仍缺项见 §10。§1–§9 保留 33bbd2e 基线的记录，
+新模块 `scripts/release/claude-ledger-retention.mjs` 与测试）+ `00ae79a`（本手册）+ 合并 DeepSeek R2 `33b1a4c`
+（协调线 `msg_455adce786ee`：保留独立路由时也按 handover 生效围栏目标，动 `src/main.mjs`、
+`src/managed-claude-routing.mjs` 与三个测试文件）；可在其上执行的证据与仍缺项见 §10。§1–§9 保留 33bbd2e 基线的记录，
 各缺口在整合 SHA 上的状态以 §10.5 为准（§6 逐项标了状态）。
 本手册只写隔离环境已实测、或可按发布器代码静态核对的步骤。真实宿主（loader、批准、真实 `orca`
 CLI）归 A 线；同库回退的独立复验归 B 线；生产切换另走当前宿主获准的流程，本手册不授权任何生产动作。
@@ -317,8 +319,12 @@ CINGCING_OLD_ORDINARY_ROOT=/tmp/cingcing-772e40f \
   实测：真实打包的正式回退入口对残留 `claude-routing.json` 仍为已回退目标重组路由并回复。
   最窄修复：回退入口 `import { activatePlugin }` 并调用 `activatePlugin(host, { claudeSelectionFile: false })`。
 - R2（状态：已交付 `a95fa1a`——同一处保留其它项目的独立路由；两条 acceptance 用例在整合 SHA 转绿。
-  遗留口径问题：目标 handover 生效且保留独立路由时，目标的新来源落普通路径，而 R1 形态是围栏 + 一次通知，
-  同一条回退只因是否保留另一条路由而对目标 owner 处置不同；B 线与 C 线各自实测一致，交协调线裁定，§10.5）
+  遗留口径问题已裁定并交付：目标 handover 生效且保留独立路由时，目标的新来源原落普通路径，而 R1 形态是围栏 + 一次通知
+  （`ca90e31` 实测，§10.4 第 7 条）；协调线 `msg_455adce786ee` 要求围栏，DeepSeek `33b1a4c`（`if (selection)` 分支在
+  保留路由旁按记录组装 `suspendedClaudeRouting` 的目标围栏，`src/managed-claude-routing.mjs` 新增
+  `composeManagedClaudeRouting`：两读取器 claim 取并、按项目分派 receive/status/unserved/withdraw、两账本都断言、
+  一起关闭）并入整合 `2909659`；acceptance R2 改为断言围栏 + owner 一次通知 + 目标非锚私聊与第三项目普通（§10.1、§10.2 1c）。
+  A 线同处的未提交写法（`fenceAnchorBeside`）比较后未取，理由见 §10.1）
   “无其它 Claude 路由误停”：整份禁用选择文件会连带停掉另一项目的独立路由。需按 Core 记录点名的
   切换目标过滤选择文件（只去掉本次切换的项目）；产品入口已证该形态可行（`test/claude-paired-rollback.test.mjs`
   「rollback scope …」）。验收：两条 `todo` 的 acceptance 用例转绿后去掉 `todo`。
@@ -401,9 +407,10 @@ CINGCING_OLD_ORDINARY_ROOT=/tmp/cingcing-772e40f \
 
 ### 8.1 候选冻结条件（冻结 SHA 前必须满足；裁定 `msg_dd916876144b`，门槛按协调线命名 G1/G2）
 
-- [ ] G1 “应用未按范围停用”（= R1 + R2）。状态（整合 `ca90e31`，§10.4）：A 线 `a95fa1a` 修复后，打包回退入口
+- [ ] G1 “应用未按范围停用”（= R1 + R2）。状态（整合 `2909659`，§10.4）：A 线 `a95fa1a` 修复后，打包回退入口
       在进程层（替身宿主、首站形态）两条 acceptance 用例转绿——目标新来源不进 Claude 轮、旧 claim 仍拒、
-      另一项目的独立路由保留；冻结 SHA 上须复跑。原缺口：`owner-pilot-fallback.mjs:91` 传的
+      另一项目的独立路由保留；DeepSeek `33b1a4c` 并入后 R2 形态的目标新来源也围栏并通知一次（§10.2 1c）；
+      冻结 SHA 上须复跑。原缺口：`owner-pilot-fallback.mjs:91` 传的
       `{claudeSelectionFile:false}` 被 `src/main.mjs:264-266` 默认导出丢弃。生产形态（候选靠选择文件装配、
       该文件残留）下回退不是“挂起”：旧 sent/uncertain 重投虽仍被账本拒绝（duplicate），锚私聊的新来源却继续
       跑 Claude 轮。门槛：回退后本轮目标的任何来源都不进 Claude 轮，可信独立路由不被误停（§8.2 两条
@@ -426,9 +433,10 @@ CINGCING_OLD_ORDINARY_ROOT=/tmp/cingcing-772e40f \
       样本 9 + 发布器接线按位置）；勾选仍等真实宿主 / 真实文件上的一次实跑（§10.5 第 4、11 项）。
 - [ ] q 红例保留（`om_q1`，R3 交叉例，排在进程层用例最后）：只有 A 的目标过滤能保护可信独立路由时，
       才让它通过该反例。
-- [ ] （整合发现，§10.5）R2 形态的口径裁定：目标 handover 生效且残留选择文件仍含另一项目的独立路由时，
-      回退后目标的新来源落普通路径（无围栏、无通知），R1 形态则是围栏 + owner 一次通知。冻结前须由协调线
-      裁定前者是否可接受；若要求两种形态一致，A 线须补“`if (selection)` 分支也按 handover 生效围栏目标”。
+- [x] （整合发现，§10.5）R2 形态的口径裁定：目标 handover 生效且残留选择文件仍含另一项目的独立路由时，
+      回退后目标的新来源落普通路径（无围栏、无通知），R1 形态则是围栏 + owner 一次通知。协调线裁定
+      （`msg_455adce786ee`）：要求围栏；DeepSeek `33b1a4c` 补“`if (selection)` 分支也按 handover 生效围栏目标”，
+      并入整合 `2909659`，acceptance R2 在整合 SHA 转绿（§10.2 1c）。
 - [ ] （整合发现，§10.5）候选新建账本的可封存前提写入 prepare 的证明：目标 = 锚项目且切换后 handover 生效
       （Core 固定记录）；否则 `seal-rollback` 以 “Rollback Claude ledger is not the file Core fixed” 拒绝，
       回退包无法封存。
@@ -493,22 +501,38 @@ CINGCING_OLD_ORDINARY_ROOT=/tmp/cingcing-772e40f \
 |---|---|---|
 | 产品线 | `663aca2` → `0ca8944`（坏账本修复；B 线独立 14/14，协调线 `msg_f8203b57c28c`）→ `42b3392`（D1 路径缺失窄修：残留读取器先看 Core 记录；协调线 `msg_6de5e2799458`，B9 复验另派） | `src/`、产品测试、发布说明 |
 | A 线发布层 | `0c405f7`、`aa62cda`、`dfeaaf1`、`276d038`、`a95fa1a`（合并提交 `a9a8c9a`） | `scripts/stage-owner-pilot.mjs`、`scripts/release/*`、发布层测试 |
-| C 线 | `adc2b76`（合并提交 `b69d47a`）、`482b791`、`4bdcfa3`、`82014e8` | 本手册、`scripts/release/cutover-connections.mjs`、`scripts/verify-claude-paired-rollback.mjs`、`test/claude-paired-fallback-entry.test.mjs`；`82014e8` 发布器补丁（协调线 `msg_537ae5ffa29a`）：`scripts/stage-owner-pilot.mjs`、`scripts/release/claude-handover-proposal.mjs`、新模块 `scripts/release/claude-ledger-retention.mjs`、`test/claude-handover-switch-receipt.test.mjs`、`test/claude-handover-switch.test.mjs`、新样本 `test/claude-ledger-retention.test.mjs`——不动 A 线入口文件（`owner-pilot-fallback.mjs` / `owner-pilot-entry.mjs` / `owner-pilot-site.mjs`）与 `src/` |
-| 合并 | `c09668c`（“Merge commit '0ca8944'”）、`ca90e31`（“Merge commit '42b3392'”）；当前 HEAD `82014e8`（= `ca90e31` + `4bdcfa3` + `82014e8`） | `c09668c` 唯一自动合并的文件是 `test/owner-pilot-pair-bundle.test.mjs`（取 0ca8944 的正则）；`ca90e31` 无冲突、无自动合并 |
+| C 线 | `adc2b76`（合并提交 `b69d47a`）、`482b791`、`4bdcfa3`、`82014e8`、`00ae79a` | 本手册、`scripts/release/cutover-connections.mjs`、`scripts/verify-claude-paired-rollback.mjs`、`test/claude-paired-fallback-entry.test.mjs`；`82014e8` 发布器补丁（协调线 `msg_537ae5ffa29a`）：`scripts/stage-owner-pilot.mjs`、`scripts/release/claude-handover-proposal.mjs`、新模块 `scripts/release/claude-ledger-retention.mjs`、`test/claude-handover-switch-receipt.test.mjs`、`test/claude-handover-switch.test.mjs`、新样本 `test/claude-ledger-retention.test.mjs`——不动 A 线入口文件（`owner-pilot-fallback.mjs` / `owner-pilot-entry.mjs` / `owner-pilot-site.mjs`）与 `src/` |
+| DeepSeek R2 | `33b1a4c`（基于 `ca90e31`，协调线 `msg_455adce786ee`） | 保留独立路由时按 handover 生效围栏目标：`src/main.mjs`（`anchorHandedOver` 一次求值；`if (selection)` 且选择文件不含目标时 `composeManagedClaudeRouting`，`claudeRoutingStatus` 记 `suspended` / `claude_handover_without_route`；账本拒绝分支把目标并入 `named`）、`src/managed-claude-routing.mjs`（新导出 `composeManagedClaudeRouting`）、新 `test/claude-route-composition.test.mjs`（2）、`test/claude-paired-fallback-entry.test.mjs`（acceptance R2 改断言，加第三项目 `r`）、`test/owner-pilot-pair-bundle.test.mjs`（按位置钉新形态） |
+| 合并 | `c09668c`（“Merge commit '0ca8944'”）、`ca90e31`（“Merge commit '42b3392'”）、`2909659`（“Merge commit '33b1a4c'”）；当前 HEAD `2909659`（= `ca90e31` + `4bdcfa3` + `82014e8` + `00ae79a` + `33b1a4c`） | `c09668c` 唯一自动合并的文件是 `test/owner-pilot-pair-bundle.test.mjs`（取 0ca8944 的正则）；`ca90e31` 无冲突、无自动合并；`2909659` 无冲突、无自动合并（`33b1a4c` 的 5 个文件与本线两个补丁提交互不相交） |
 
 核对内容（已执行，结果如注释）：
 
 ```sh
 cd /Users/shuli/orca/workspaces/Cingcing/claude-release-rehearsal
-git rev-parse HEAD                              # 82014e800973071ebf28b66254d0e4772f07ad1e（手册再次提交后为新的 docs 提交）
+git rev-parse HEAD                              # 2909659（合并 33b1a4c；手册再次提交后为新的 docs 提交）
 git status --short                              # 空
-git diff --stat 42b3392 HEAD -- src/            # 空：产品代码逐字节等于 42b3392
+git diff --stat 42b3392 2909659 -- src/         # 33b1a4c 的两个文件：src/main.mjs（34）、src/managed-claude-routing.mjs（67）；+97/-4
 git diff --stat a95fa1a ca90e31 -- scripts/     # 只多 C 线两个脚本（cutover-connections.mjs、verify-claude-paired-rollback.mjs）
 git diff --stat ca90e31 82014e8                 # 7 个文件：手册、claude-handover-proposal.mjs、claude-ledger-retention.mjs（新）、
                                                 # stage-owner-pilot.mjs、两个 handover-switch 测试、claude-ledger-retention.test.mjs（新）
+git diff --stat 00ae79a 2909659                 # 恰为 33b1a4c 的 5 个文件（+291/-21）
 ```
 
-两次合并都没有冲突。`42b3392` 的 B9 独立复验由协调线另派，所以本节不是冻结 SHA 的证据；冻结后全部复跑。
+三次合并都没有冲突。`42b3392` 的 B9 独立复验由协调线另派（已通过，`msg_da05e000d5db`）；`33b1a4c` 的正式 acceptance R2
+由协调线在回环本机执行（`msg_455adce786ee`：p 锚围栏、旧 claim 拒、q Claude 1 回合、第三项目普通；协调侧当时仍在等夹具退出，
+未宣称全套通过）。本节不是冻结 SHA 的证据；冻结后全部复跑。
+
+**R2 两版比较与取舍**（协调线 `msg_455adce786ee`：“与原 Claude 未提交改动比较，仅选一版”）。取 DeepSeek `33b1a4c`；
+A 线在 `r280-loader-rehearsal` 工作树里的未提交写法（`src/main.mjs` 的 `fenceAnchorBeside(composed, claude, anchorProject)`，
+只读查看，未改动）未取。两处在组装时是否加围栏的触发条件相同（锚项目 handover 生效且选择文件不含它），差别在：
+
+| 方面 | DeepSeek `33b1a4c`（已取） | A 线未提交 `fenceAnchorBeside` |
+|---|---|---|
+| 围栏本体 | 复用 `suspendedClaudeRouting`：与 R1（无选择文件）分支同一套 claims / receive / status / withdraw / close，`occupied` 每次问记录 | 自写包装：`recordHolds()` 每次问记录，只按记录围栏（记录结束即放开，不看残留）——与 R1 分支的语义不同 |
+| 旧 claim 去重 | 两读取器取并 | `composed.claims` 已含 `hasClaudeSource`（同一账本），去重也在 |
+| 面板可见 | `claudeRoutingStatus = suspended / claude_handover_without_route` → 快照 `ownerPilotClaudeRouting` 显示围栏（同 R1） | 不改 `claudeRoutingStatus`（仍是 `composed`）→ `!atomic` 快照不带 `ownerPilotClaudeRouting`，围栏在面板上不可见 |
+| `takeResidual` | 未透出（`src/main.mjs:1432` 的撤回换路由只在 atomic 实例的 handler 里，非 atomic 入口不走） | 透出 composed 的 |
+| 样本 | 单元 2 条（`test/claude-route-composition.test.mjs`）、acceptance R2 改断言、pair-bundle 按位置钉新形态；协调线正式 acceptance 业务断言通过 | 无测试改动、未提交；`ca90e31` 的 acceptance R2（断言“目标新来源落普通路径”）在它上面会红而未改 |
 
 ### 10.2 可执行命令与结果
 
@@ -541,6 +565,23 @@ node --test --test-reporter=tap \
 #   switch：:204 owner_pilot_handover_in_effect），改后 15/15（三文件）；最后两处小改（seal-rollback 无条件调用
 #   claudeLedgerAt、handoff 无 claudeLedger 键即拒绝）后 claude-ledger-retention 9/9
 #   全套未在 82014e8 上重跑：补丁只动 scripts/ 与发布层测试，产品测试不导入这些文件；冻结后在冻结 SHA 全套复跑
+
+# 1c) 合并 DeepSeek R2（2909659）：十二个发布层文件 + 新的 claude-route-composition
+node --test --test-reporter=tap \
+  test/claude-handover-proposal.test.mjs test/claude-handover-switch-receipt.test.mjs \
+  test/claude-handover-switch.test.mjs test/claude-handover-window.test.mjs \
+  test/claude-ledger-identity.test.mjs test/claude-ledger-retention.test.mjs \
+  test/claude-paired-fallback-entry.test.mjs test/claude-paired-rollback.test.mjs \
+  test/claude-route-composition.test.mjs test/claude-routing-entry.test.mjs \
+  test/cutover-connections.test.mjs test/owner-pilot-pair-bundle.test.mjs \
+  test/owner-pilot-v6-fallback.test.mjs
+# 2909659：tests 101 / pass 100 / fail 0 / skipped 1 / todo 0，177 s（exit=0）
+#   = 1b 的 99 条 + claude-route-composition 2 条；test/claude-paired-fallback-entry.test.mjs 整文件通过（8 条：
+#   7 通过 + 1 跳过），其中 acceptance R2 按 33b1a4c 的新断言：目标锚私聊新来源围栏、owner 收到恰好一次
+#   claude_handover_without_route 通知、q 1 次 Claude 回合并回复、目标非锚私聊与第三项目 r 普通发送、
+#   旧 claim（om_rb1）与新锚来源（om_rb6）都不进普通写入、outbound 恰好 +2。本机这次进程正常退出（exit=0），
+#   协调侧那次“仍等夹具退出”未在这里复现。
+#   33b1a4c 动了 src/，产品测试的导入图受影响，所以全套另在 2909659 的独立工作树里跑（结果见本节末尾）
 
 # 2) 全套（默认并发；机器上同时有 A、B 两线的测试在跑）
 node --test test/*.test.mjs
@@ -634,13 +675,15 @@ node --test test/claude-paired-fallback-entry.test.mjs     # tests 8 / pass 7 / 
 | 4 | gone ledger | 删掉 `managed-claude.sqlite`：带封存回执 / 不带回执 / 残留选择文件点名 p、q，三种都在触碰站点前拒绝（“Claude ledger evidence names no file”、“Fallback Claude ledger is gone while Core still records it”） |
 | 5 | scope | 选择文件越界 → 整站拒绝（§10.3） |
 | 6 | acceptance R1 | 残留选择文件只剩目标：目标新来源围栏 + 一次通知（ outbound 恰好 +1），旧 claim 仍拒，另一项目普通 |
-| 7 | acceptance R2 | 残留选择文件含目标与 `q` 的独立路由：`q` 跑 1 次 Claude 回合并回复；目标旧 claim 仍拒；**目标的新来源落普通路径**（终端收到 1 条普通发送），无围栏、无通知 |
+| 7 | acceptance R2 | 残留选择文件含目标与 `q` 的独立路由（回退入口过滤掉目标后 `q` 的路由保留）：`q` 跑 1 次 Claude 回合并回复；目标旧 claim 仍拒。**`ca90e31` 实测：目标的新来源落普通路径**（终端收到 1 条普通发送），无围栏、无通知。**`2909659`（DeepSeek `33b1a4c`）实测：目标锚私聊的新来源围栏，owner 收到恰好一次 `claude_handover_without_route` 通知；目标非锚私聊与第三项目 `r` 走普通路径**（outbound 恰好 +2） |
 | 8 | old ordinary 772e40f | 跳过（未设 `CINGCING_OLD_ORDINARY_ROOT`） |
 
-第 7 条是实测结果的记录，不是认可：同一条回退，残留选择文件只剩目标时目标的 owner 被围栏并得到通知，
+第 7 条在 `ca90e31` 上是实测结果的记录，不是认可：同一条回退，残留选择文件只剩目标时目标的 owner 被围栏并得到通知，
 多保留一条独立路由时目标的新来源就回到普通终端。原因是 `src/main.mjs:871-897` 的 `if (selection)` 分支
 （有路由可组装）没有 handover 围栏，`:898-909` 的 `claude_handover_without_route` 分支才有。B 线在
-`a95fa1a` 与 `b69d47a` 上各自量到同样结果（`msg_3165d707b8e1`、`msg_9821e298635f`）。交协调线裁定（§8.1）。
+`a95fa1a` 与 `b69d47a` 上各自量到同样结果（`msg_3165d707b8e1`、`msg_9821e298635f`）。交协调线裁定（§8.1）→
+已裁定要求围栏（`msg_455adce786ee`），DeepSeek `33b1a4c` 并入 `2909659` 后同一条用例量到围栏 + 一次通知（上表）。
+字节一致那段里“第 7 条那种保留独立路由的形态下激活后字节必变”在 `2909659` 上同理：`q` 的组合路由一打开就做仅头部的写。
 
 字节一致这件事本身：Core 记录为 `fixed` 时，回退入口的残留读取器只读打开 Claude 账本，激活不改一个字节；
 早期 harness 不带 handover（记录停在 `unregistered`）时激活会改写第 1 页。机理与 B 线一致（`msg_63518de079de`）：
@@ -654,8 +697,9 @@ node --test test/claude-paired-fallback-entry.test.mjs     # tests 8 / pass 7 / 
 1. **D1 路径缺失的窄修**已并入整合（`42b3392`）；协调线独立复验通过（`msg_da05e000d5db`：B9 a–d 4/4，排队已认领未执行
    也通过），**D1 正式关闭**，`ca90e31` 含两者；本线未复验。冻结后 §10.2–§10.4 全部在冻结 SHA 复跑。
    W8 口径（同条）：宿主仅排队、未 ACK / claim / 执行的来源仍按撤回后首次产品接收的路径走，保留已认领去重。
-2. **R2 形态的口径裁定**（§8.1、§10.4 第 7 条）：是否要求“保留独立路由时也围栏目标”；已交宿主线
-   （协调线 `msg_537ae5ffa29a`）。若要求一致，A 线补 `if (selection)` 分支的目标围栏，C 线补对应用例。
+2. **R2 形态的口径裁定**（§8.1、§10.4 第 7 条）：已裁定要求“保留独立路由时也围栏目标”（协调线 `msg_455adce786ee`）；
+   DeepSeek `33b1a4c` 并入整合 `2909659`，acceptance R2 在整合 SHA 转绿（§10.2 1c）。A 线同处的未提交写法比较后未取（§10.1）。
+   协调侧正式 acceptance 那次进程仍在等夹具退出；本机 13 文件定向复跑 exit=0，未复现。冻结 SHA 上须复跑。
 3. **真实 loader 下的成对入口**（候选入口、回退入口的加载与拒绝，含 `assertHost`）：B 线接手，在 lab 站点用
    真实已安装 loader 加载 `bundle-owner-pair.mjs` 的产物（`msg_63518de079de`，待回报）；真实 Core 的 prepare 与
    只读实站核对仍归本线 / D 线。
