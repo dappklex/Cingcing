@@ -2493,7 +2493,7 @@ test(
     });
     // The route serves on: the third source's turn answers once the gate
     // opens; the cut and refused sources stay answered by nobody.
-    h.release(a.p);
+    h.openModel();
     await eventually(() => h.sends.length === 1, "the third source's reply", 120000);
     await new Promise((r) => setTimeout(r, 300));
     assert.equal(h.requests, 2, "one request for the cut turn, one for the served one");
