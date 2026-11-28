@@ -38,8 +38,8 @@ function routeLedger(file) {
     INSERT INTO messages(id,project,channel,source_key,conversation,agent,actor,body)
       VALUES('m1','p','oc_dm','k1','c1','owner','o','answered once');
     INSERT INTO tasks VALUES('t1','m1','uncertain');
-    INSERT INTO claude_dm_sources VALUES('p','oc_dm','om_old_1','evt_1','o',1);
-    INSERT INTO claude_dm_sources VALUES('p','oc_dm','om_old_2','evt_2','o',2);
+    INSERT INTO claude_dm_sources(project,channel,message_id,event_id,actor_id,claimed_at)
+      VALUES('p','oc_dm','om_old_1','evt_1','o',1),('p','oc_dm','om_old_2','evt_2','o',2);
     INSERT INTO claude_fenced_sources VALUES('p','oc_dm','om_old_3','evt_3','uncertain delivery',3);
     INSERT INTO claude_withdrawn_turns VALUES('p','turn_1','interrupted','k9',4);
     INSERT INTO managed_enrollments VALUES('e1','c1','approval_1','owner',1,'/ws/one','prof',0);
