@@ -33,6 +33,7 @@ const fields = {
   inspectOwnerSuccessorLedger: ["ledgerFileId","projectId","operationId"],
   inspectIndependentPredecessor: ["ledgerFileId","projectId"],
   inspectOwnerSuccessorPredecessor: ["ledgerFileId", "projectId"],
+  inspectRetiredOwnerPilot: ["ledgerFileId", "projectId"],
   inspectOwnerPilotLedger: ["ledgerFileId", "scope"],
   managedStatus: ["dispatchId"],
   managedReconcile: ["dispatchId"],

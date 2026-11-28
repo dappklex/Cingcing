@@ -196,6 +196,7 @@ function inspectSettled(db,projectId,approval,observing,acceptedUnknown) {
       ));
   const eligibleFailure =
     approval === independentApproval ? !!inspectIndependentStartupFailure(db, dispatch.id) :
+    approval === independentLoginRenewal ? dispatch.code === "auth_grant_deadline" :
     index < 2 ? dispatch.code === "store_unavailable" : verifiedOpen;
   if (
     (acceptedUnknown ? dispatch.code !== "provider_unavailable" : !eligibleFailure) ||
@@ -397,4 +398,52 @@ export function installSuccessorLinkSchema(db) {
     BEGIN SELECT RAISE(ABORT,'immutable successor operation'); END;
     CREATE TRIGGER IF NOT EXISTS managed_successor_no_delete BEFORE DELETE ON managed_owner_successor_operations
     BEGIN SELECT RAISE(ABORT,'immutable successor operation'); END;`);
+}
+
+// The retired tail close reads the whole six-row chain: the five settled
+// predecessors through the normal walk, then the login-renewal tail whose
+// only eligible ending is a zero-submission auth_grant_deadline behind a
+// revoked enrollment, stopped launch and distinct process exits. The tail
+// link must chain the depth-4 digest, and the returned history is the
+// immutable evidence the Core reconciliation replays.
+export function inspectRetiredTail(db, projectId) {
+  const previous = inspectPredecessor(db, projectId, independentLoginRenewal);
+  const tail = inspectSettled(db, projectId, independentLoginRenewal, false, false);
+  const link = one(
+    db
+      .prepare(
+        "SELECT * FROM managed_owner_successor_operations WHERE successor=?",
+      )
+      .all(tail.dispatchId),
+  );
+  if (
+    link.original_approval !== ownerPilotApprovalId ||
+    link.predecessor !== previous.dispatchId ||
+    link.evidence !== previous.predecessor ||
+    link.owner_source !== tail.sourceKey ||
+    ["workspace", "profile", "ownerId", "appId", "chatId", "bindingRevision"].some(
+      (k) => tail[k] !== previous[k],
+    )
+  )
+    throw refusal();
+  const code = db
+    .prepare("SELECT code FROM managed_dispatches WHERE id=?")
+    .get(tail.dispatchId)?.code;
+  if (code !== "auth_grant_deadline") throw refusal();
+  const history = [
+    ...previous.history,
+    {
+      approvalId: independentLoginRenewal,
+      enrollmentId: tail.enrollmentId,
+      dispatchId: tail.dispatchId,
+      sourceKey: tail.sourceKey,
+      launchId: tail.launchId,
+      stopReceipt: tail.stopReceipt,
+      loginLaunchId: tail.loginLaunchId,
+      processExits: tail.processExits,
+      operationId: link.operation,
+      evidence: link.evidence,
+    },
+  ];
+  return { ...tail, code, history, nextApproval: independentLoginRenewal };
 }

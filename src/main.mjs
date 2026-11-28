@@ -49,6 +49,9 @@ import {
   independentStartupSource,
   reconcileIndependentHistory,
   reconcileRetiredR8,
+  reconcileRetiredOwnerTail,
+  retiredOwnerTailRoute,
+  ownerSettlementAuthorization,
   retiredR8Route,
   ownerChannel,
   ownerOperations,
@@ -1230,6 +1233,8 @@ async function composePlugin(host, options, atomic) {
         atomic.prepareSuccessor(input, runtime.contextJournal?.service, true));
       if (atomic.ownerPilotConfigured) handle("prepare-owner-pilot-successor", input =>
         atomic.prepareSuccessor(input, runtime.contextJournal?.service));
+      if (atomic.ownerPilotConfigured) handle("close-owner-pilot", (input) =>
+        atomic.closeRetiredOwnerPilot(input, runtime.contextJournal?.service));
       if (atomic.ownerPilotConfigured) handle("start-owner-pilot", (input) =>
         atomic.startObservedOwnerPilot(input, runtime.contextJournal?.service));
       // Trusted handover decisions. The store queues writes, so a decision or
@@ -3721,6 +3726,64 @@ export function createAtomicPlugin(host, config, options = {}) {
       ),
     };
   }
+  // Trusted close of the retired owner-pilot tail: no new activation, no
+  // restart. The owner's unique authorization message, the anchor's physical
+  // ledger identity, the whole six-row chain's physical evidence and the
+  // enabled tail itself are all checked; the write is one Core transaction
+  // whose refusal paths leave the draft untouched.
+  async function closeRetiredOwnerPilot(input, facade) {
+    if (
+      !ownerStartup ||
+      !pilotShape(input, ["projectId", "activationId", "authorizationMessageId"]) ||
+      managedAssembly ||
+      observingOwner
+    )
+      throw managedCompositionError();
+    assertSiteCurrent?.();
+    const { projectId } = input;
+    const service = managedServiceFacades.get(facade);
+    if (!service) throw managedCompositionError();
+    const raw = rawStore.snapshot();
+    const route = retiredOwnerTailRoute(raw, input.activationId);
+    if (!route || route.scope.projectId !== projectId)
+      throw preparationError("pilot_predecessor_unconfirmed");
+    const authorization = ownerSettlementAuthorization(
+      raw,
+      projectId,
+      input.authorizationMessageId,
+    );
+    if (!authorization) throw preparationError("pilot_approval_unconfirmed");
+    const ledgerFileId = claimContextAuthorityService(service.raw).ledgerFileId;
+    if (ledgerFileId !== raw.ownerPilotLedger?.ledgerFileId)
+      throw managedCompositionError();
+    let tail;
+    try {
+      tail = await facade.control("inspectRetiredOwnerPilot", {
+        projectId,
+        ledgerFileId,
+      });
+    } catch {
+      throw preparationError("pilot_predecessor_unconfirmed");
+    }
+    await storeFacade.transact((state) => {
+      assertSiteCurrent();
+      if (
+        managedAssembly ||
+        observingOwner ||
+        state.ownerPilotLedger?.projectId !== projectId ||
+        state.ownerPilotLedger.ledgerFileId !== ledgerFileId
+      )
+        throw managedCompositionError();
+      if (
+        ownerSettlementAuthorization(state, projectId, input.authorizationMessageId) !==
+          authorization ||
+        retiredOwnerTailRoute(state, input.activationId) !== route
+      )
+        throw managedCompositionError();
+      reconcileRetiredOwnerTail(state, tail.history, input);
+    });
+    return { status: "settled", settlement: rawStore.snapshot().ownerPilotSettlement };
+  }
   async function receiveSuccessor(event, group, forward) {
     const challenge = successorChallenge;
     if (
@@ -4528,6 +4591,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       capturePilotFeishuPath({ projectId, appId, chatId, groupScope: true });
     },
     prepareSuccessor,
+    closeRetiredOwnerPilot,
     startObservedOwnerPilot(input, facade) {
       if (!pilotShape(input, ["projectId"]) || !ownerStartup) throw managedCompositionError();
       const handedOver = pilotEntryRefusal(input.projectId);

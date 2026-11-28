@@ -51,6 +51,7 @@ export const independentApproval = "owner-pilot-" + independentDecision.id;
 export const independentLoginRenewal = independentApproval + "-login-renewal-1";
 export const independentApprovals = Object.freeze([independentApproval, independentLoginRenewal]);
 export const independentLoginCommand = "/cingcing-pilot 授权额外登录一次 确认本次所选账户和远端工作区 gpt-6.1-sol 订阅只读 沿用两轮总额";
+export const ownerSettlementAuthorizationText = "同意结清旧试点";
 export const isIndependentApproval = id => independentApprovals.includes(id);
 export const ownerPilotStartupNoticeKind = "owner-pilot-startup-notice";
 export const ownerPilotStartupFailureText =
@@ -197,6 +198,114 @@ export function reconcileRetiredR8(state, operationId, history) {
     throw Error("Retired R8 receipts do not match");
   Object.assign(route, { state: "blocked", code: "closed" });
 }
+// The retired tail is the enabled login-renewal route of a complete six-route
+// chain whose five predecessors are closed and whose renewal operation is the
+// last owner operation. It exists only before settlement.
+export function retiredOwnerTailRoute(state, operationId) {
+  const operations = ownerOperations(state);
+  const routes = state.managedRuntimeRoutes?.activations;
+  const route = routes?.at(-1);
+  if (
+    !operationId ||
+    state.ownerIndependentLoginRenewal?.operationId !== operationId ||
+    operations.length !== 5 ||
+    routes?.length !== operations.length + 1 ||
+    route?.approvalId !== independentLoginRenewal ||
+    route.activationId !== operationId ||
+    route.state !== "enabled" ||
+    route.code !== "enabled"
+  )
+    return;
+  return route;
+}
+// The owner's authorization is one unique inbound Feishu chat message on the
+// anchor ledger's own chat; Core owns the fact and nothing else rewrites it.
+export function ownerSettlementAuthorization(state, projectId, messageId) {
+  const ledger = state.ownerPilotLedger;
+  if (!ledger || ledger.projectId !== projectId || typeof messageId !== "string")
+    return;
+  const matches = state.messages.filter(
+    (m) => m.text === ownerSettlementAuthorizationText,
+  );
+  if (matches.length !== 1) return;
+  const m = matches[0];
+  return m.id === messageId &&
+    m.projectId === projectId &&
+    m.direction === "inbound" &&
+    m.status === "received" &&
+    m.source?.source === "feishu" &&
+    m.source.chatType === "p2p" &&
+    m.source.chatId === ledger.chatId &&
+    m.source.actorId === ledger.ownerId &&
+    m.source.senderType === "user"
+    ? m
+    : undefined;
+}
+// Trusted in-place close of the retired tail. The caller supplies the joined,
+// immutable history from the original Context ledger and the owner's
+// authorization message id; every refusal leaves state untouched.
+export function reconcileRetiredOwnerTail(
+  state,
+  history,
+  { authorizationMessageId, ledgerFileId },
+) {
+  const settlement = state.ownerPilotSettlement;
+  if (settlement) {
+    const closed = state.managedRuntimeRoutes?.activations.find(
+      (r) =>
+        r.approvalId === independentLoginRenewal &&
+        r.activationId === settlement.activationId,
+    );
+    if (!closed || closed.state !== "blocked" || closed.code !== "closed")
+      throw Error("Retired owner settlement mismatch");
+    return settlement;
+  }
+  const ledger = state.ownerPilotLedger;
+  const route = retiredOwnerTailRoute(
+    state,
+    state.ownerIndependentLoginRenewal?.operationId,
+  );
+  if (
+    !route ||
+    !Array.isArray(history) ||
+    history.length !== 6 ||
+    !ledger ||
+    ledgerFileId !== ledger.ledgerFileId ||
+    !ownerSettlementAuthorization(state, ledger.projectId, authorizationMessageId)
+  )
+    throw Error("Retired owner tail unavailable");
+  const closed = { ...route, state: "blocked", code: "closed" };
+  const routes = state.managedRuntimeRoutes.activations.map((r) =>
+    r === route ? closed : r,
+  );
+  if (!matchesOwnerHistory(routes, ownerOperations(state), history))
+    throw Error("Retired owner tail receipts disagree");
+  const record = {
+    activationId: route.activationId,
+    approvalId: independentLoginRenewal,
+    authorizationMessageId,
+    ledgerFileId,
+    settledAt: Date.now(),
+    evidenceDigest: successorDigest(
+      JSON.stringify([
+        "retired-owner-tail-v1",
+        history.map((row) => [
+          row.approvalId,
+          row.enrollmentId,
+          row.dispatchId,
+          row.sourceKey,
+          row.launchId,
+          row.stopReceipt,
+          row.operationId ?? null,
+          row.evidence ?? null,
+        ]),
+      ]),
+    ),
+  };
+  state.ownerPilotSettlement = record;
+  Object.assign(route, { state: "blocked", code: "closed" });
+  return record;
+}
 // Join SQLite facts to the original Core route and Feishu admission.
 export function matchesOwnerHistory(routes, operations, history) {
   return (
@@ -207,7 +316,11 @@ export function matchesOwnerHistory(routes, operations, history) {
       const source = route?.sources?.[0];
       const op = operations[i - 1];
       return (
-        (i === 4 && operations[3]?.approvalId === independentApproval ? independentApproval : ownerApprovals[i]) === row.approvalId &&
+        (i === 5
+          ? independentLoginRenewal
+          : i === 4 && operations[3]?.approvalId === independentApproval
+            ? independentApproval
+            : ownerApprovals[i]) === row.approvalId &&
         route?.enrollmentId === row.enrollmentId &&
         route.state === "blocked" &&
         route.code === "closed" &&

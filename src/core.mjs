@@ -869,6 +869,45 @@ function validate(state, before) {
         routeInvalid();
     }
   }
+  // The settlement seals the retired tail: it exists only with the complete
+  // chain, binds the renewal operation and the anchor's physical ledger, and
+  // the tail route it names must be closed. Once written it is retained.
+  const settlement = state.ownerPilotSettlement;
+  if (settlement !== undefined) {
+    const renewal = state.ownerIndependentLoginRenewal;
+    const tail = state.managedRuntimeRoutes?.activations.find(
+      (r) => r.approvalId === independentLoginRenewal,
+    );
+    if (
+      !anchor ||
+      !renewal ||
+      operations.length !== 5 ||
+      !routeShape(settlement, [
+        "activationId",
+        "approvalId",
+        "authorizationMessageId",
+        "ledgerFileId",
+        "settledAt",
+        "evidenceDigest",
+      ]) ||
+      settlement.approvalId !== independentLoginRenewal ||
+      settlement.activationId !== renewal.operationId ||
+      settlement.ledgerFileId !== anchor.ledgerFileId ||
+      !routeId(settlement.authorizationMessageId) ||
+      !routeInteger(settlement.settledAt) ||
+      typeof settlement.evidenceDigest !== "string" ||
+      !/^[a-f0-9]{64}$/.test(settlement.evidenceDigest) ||
+      tail?.activationId !== renewal.operationId ||
+      tail.state !== "blocked" ||
+      tail.code !== "closed"
+    )
+      throw new TypeError("Invalid owner pilot settlement");
+  }
+  if (
+    before?.ownerPilotSettlement !== undefined &&
+    !isDeepStrictEqual(before.ownerPilotSettlement, settlement)
+  )
+    throw new TypeError("Owner pilot settlement must be retained");
   validateFence(state);
   validateManagedRuntimeRoutes(state);
   validateOwnerPilotHandover(state, before);

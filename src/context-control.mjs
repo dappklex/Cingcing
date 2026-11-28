@@ -989,6 +989,7 @@ export function createContextControl({
       if (action === "inspectOwnerSuccessorLedger") return store.inspectOwnerSuccessorLedger(args);
       if (action === "inspectIndependentPredecessor") return store.inspectOwnerSuccessorPredecessor(args,true);
       if (action === "inspectOwnerSuccessorPredecessor") return store.inspectOwnerSuccessorPredecessor(args);
+      if (action === "inspectRetiredOwnerPilot") return store.inspectRetiredOwnerPilot(args);
       if (action === "inspectOwnerPilotLedger")
         return store.inspectOwnerPilotLedger(args);
       if (action === "managedDispatch") return controller.dispatch(args);
