@@ -74,6 +74,71 @@ CINGCING_OLD_ORDINARY_ROOT=/tmp/cingcing-772e40f \
 
 每一步写明输入、输出、通过条件；任一停止信号（§5）出现即停，按该步的“回退点”回到上一个已证实状态。
 
+### 包顺序：P1（只结清）→ P2（Claude 交接）（裁定 `msg_35f4acb9d670`，Opus 接线复核无阻断）
+
+事实：站点钉定 pin 与 Claude handover 候选在任何 Core 状态下互斥——pin 的 activationId 只在链尾（续期尾）仍
+enabled 时可推导，而交接提案（`claudeHandoverProposal`）要求全链 formally closed 且物理已结清。所以一个包不能
+「load → 结清 → switch」：P1 的 stage 里没有交接提案，switch 会以 "Stage carries no Claude handover candidate" 拒。
+可运行顺序是**两个包、两次 prepare**（下方 §4.0–§4.11 是单包内的步骤细节，两段命令在这里逐条给出）：
+
+**P1 —— 只结清包：带 `--owner-settlement-message-id`，不带 `--managed-claude-proposal`**
+
+```sh
+# 前置核对（§4.0，只读）
+node scripts/stage-owner-pilot.mjs prepare-after-r13-diagnostics \
+  <repo>/.superpowers/releases/<p1-stage> \
+  --owner-settlement-message-id <现场验证过的 Core 消息 id>     # 七字段 pin 只读推导（§10.2 1h）
+node scripts/stage-owner-pilot.mjs verify <p1-stage>                          # §4.2
+orca plugin dev unload <r13-diagnostics-280/ordinary> --json                  # §4.4（操作者，需批准）
+node scripts/stage-owner-pilot.mjs seal <p1-stage> --stable-administrator-inputs --no-independent-config-server   # §4.5
+# §4.6 归档原插件目录：<r13 路径> 改名为 <p1-stage>/retired-prepilot-root，原路径只留 cli.mjs 桥
+orca plugin dev load <p1-stage>/candidate --json                              # §4.7 → 退出码 3 → 操作者 --approve <候选指纹>
+node scripts/stage-owner-pilot.mjs record-candidate <p1-stage>                # §4.8
+# 结清：运行中候选的**面板动作** close-owner-pilot（stage 脚本没有此步；候选的 main.mjs 才有该入口）。
+#   输入恰三字段 {projectId, activationId, authorizationMessageId}，
+#   取 <p1-stage>/site.json 里 ownerPilotSettlementSite 的同名字段（projectId / 启用中续期尾 activationId /
+#   钉死的已验证消息 id）。
+```
+
+- 「**结清之后再 prepare 且带 flag 会被拒（not the enabled renewal tail）**」：pin 的 activationId 只在续期尾仍
+  enabled 时可推导；close 把链尾写成 blocked/closed，此后任何带 `--owner-settlement-message-id` 的 prepare 都拒绝
+  ——P1 必须（也只能）在结清前 prepare。重复 close 是幂等的已结清分支（保留记录原样返回）。
+- **close-owner-pilot 的连接门**（裁定 `msg_869a2e120c3d` 二(a)）：入口在读任何数据之前先 `assertSiteCurrent`
+  （`src/main.mjs:3791`）——锚项目在**调用时刻** `connectionStatus !== "connected"` 即拒
+  `pilot_feishu_unavailable`（面板包装为 `action_failed`），**零写入、可重试**。同一实例上同参重试得到同一拒绝
+  即是「被拒不毒化实例」的证据（离线预演三连拒、state 摘要不变，§10.2 1i）；处置 = 等连接稳定后在**同一实例上
+  重试**，不必重新 stage。
+- 生产锚项目此刻在抖动（裁定 二(b)：协调线 00:41 只读看到 connected；本轮两份副本一份 connected、一份
+  reconnecting）。切换当天按 §4.3 / §5 的连接窗等待；**P1 的 close 与 P2 的 switch 受同一类连接门约束**。
+- 预演边界声明（裁定 二(c)）：本轮 P1 结清预演跑在**再锚定副本**上——仅 `ownerPilotLedger.ledgerFileId` 由生产的
+  `f6ffa6ef…` 改写为副本库自身的 `dd62131c…`（副本 (dev, ino, birthtimeNs)），其余逐字段未动；**仅限预演，绝不用于
+  生产**（生产锚必须始终指向那一个真实账本文件）。生产文件的时点身份证据已留档（§10.5 第 17 条），切换当天须重读。
+
+**P2 —— 交接包：不带 settlement flag，带 `--managed-claude-proposal`**
+
+```sh
+node scripts/stage-owner-pilot.mjs prepare-after-r13-diagnostics \
+  <repo>/.superpowers/releases/<p2-stage> \
+  --managed-claude-proposal <claude-proposal.json 绝对路径>
+node scripts/stage-owner-pilot.mjs verify <p2-stage>
+orca plugin dev unload <p1-stage>/candidate --json            # 卸载已结清的 P1 候选（§4.11 第 1 步同形）
+node scripts/stage-owner-pilot.mjs seal <p2-stage> --stable-administrator-inputs --no-independent-config-server
+# 归档 P1 候选目录（§4.6 同形：改名为 <p2-stage>/retired-pilot-root，原路径只留 cli.mjs 桥）
+orca plugin dev load <p2-stage>/candidate --json              # → --approve <候选指纹>
+node scripts/stage-owner-pilot.mjs record-candidate <p2-stage>
+node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9（受信写者决定，一次性）
+```
+
+- **工具缺口（照实，切换当天前须解决）**：P2 的 prepare 动作把前任绑定到 r13 普通包——oldRoot 从 r13 回执档案
+  推导（`scripts/stage-owner-pilot.mjs:519`），Context 子进程按 `<r13 路径>/context-worker.mjs` 匹配（:547），
+  ordinaryR13 分支逐一 sha r13 包文件（:406-407）。P1 结清并归档后，r13 目录已改名进 P1 的 stage、在位写者是
+  P1 候选——今天的 `prepare-after-r13-diagnostics` 会在 Context 子进程核对处拒（"Cannot identify a unique live
+  Context child"）或 r13 文件读取处拒。需要一个新的「前任 = 已结清 P1 候选」prepare 动作（同样只读；P2 不带
+  settlement flag，不推导 pin）。P2 提案派生本身要求已结清（`CLAUDE_HANDOVER_UNSETTLED`），所以 P2 的 prepare
+  只能发生在 P1 的 close 之后——上面的先后顺序不可交换。
+- 离线预演未覆盖（裁定 二(d)，§10.5 第 17 条）：真实 close 越过连接门之后的持久化（首次真实 close 就是生产步骤
+  本身，需用户同意）；已结清真实站点上的 P2。
+
 ### 0. 前置核对（只读）
 
 - 输入：`orca status`、`orca plugin list`、`<stateDir>/worker.lock`、r13 回执（`release-site.json`、`verified-baseline.json`）。
@@ -93,7 +158,9 @@ CINGCING_OLD_ORDINARY_ROOT=/tmp/cingcing-772e40f \
 
 ### 1. prepare（只读于现网）
 
-- 命令：`node scripts/stage-owner-pilot.mjs <prepare 动作> <新 stage 目录> --managed-claude-proposal <claude-proposal.json 绝对路径>`。
+- 命令：P1（只结清）`node scripts/stage-owner-pilot.mjs <prepare 动作> <新 stage 目录> --owner-settlement-message-id <已验证消息 id>`；
+  P2（交接）`node scripts/stage-owner-pilot.mjs <prepare 动作> <新 stage 目录> --managed-claude-proposal <claude-proposal.json 绝对路径>`。
+  两包的先后顺序与 close-owner-pilot 步骤见本章开头「包顺序」小节；两次 prepare 的 flag 互斥，不得同包。
   `<prepare 动作>`：33bbd2e 的现有动作都拒绝现网前任；A 线 `a95fa1a` 已补面向普通前任 r13 的动作并修了 P1/P2，
   真实宿主上的只读回执是 `loader-rehearsal-280/{site.json,prepared.json}`（基线 f1b361df…、来源 276d038…、
   9 个活跃项目、prepare 时 7 个已连接，§10.5）。本线的隔离运行用的是 A 线同一工具，见 §10.2。
@@ -190,6 +257,8 @@ CINGCING_OLD_ORDINARY_ROOT=/tmp/cingcing-772e40f \
 
 ### 9. switch-claude-handover（受信写者决定，一次性）
 
+- 本步属 **P2**。P1 在 §8 之后走 close-owner-pilot（面板动作，见本章开头「包顺序」）即告结束，不进本步——
+  P1 的 stage 没有交接提案，switch 会以 "Stage carries no Claude handover candidate" 拒。
 - 命令：`node scripts/stage-owner-pilot.mjs switch-claude-handover <stage 目录>`。
 - 前置：§8 已跑过（`candidate-writer.json` 在；`candidate-attempt.json` 由候选启动写入）；发布器环境没有 `TZ`
   （候选启动时刻从 `ps lstart` 读，按系统时区；发布器带 `TZ` 会把它算错 → “The publisher's TZ would misdate the
@@ -538,6 +607,7 @@ CINGCING_OLD_ORDINARY_ROOT=/tmp/cingcing-772e40f \
 | 合并 | `c09668c`（“Merge commit '0ca8944'”）、`ca90e31`（“Merge commit '42b3392'”）、`2909659`（“Merge commit '33b1a4c'”）；当前 HEAD `2909659`（= `ca90e31` + `4bdcfa3` + `82014e8` + `00ae79a` + `33b1a4c`） | `c09668c` 唯一自动合并的文件是 `test/owner-pilot-pair-bundle.test.mjs`（取 0ca8944 的正则）；`ca90e31` 无冲突、无自动合并；`2909659` 无冲突、无自动合并（`33b1a4c` 的 5 个文件与本线两个补丁提交互不相交） |
 | 关闭入口合入（task_33f3ee980202 + A1 修复合入 task_78d50cae0ada；独立 Opus 复核并行、结论前不冻结） | `65f908a`（产品关闭入口 `7aedfad`（基于 `42b3392`）的临时合并，`--no-ff`，无冲突）+ `697ce02`（受信关闭接线窄修 + 新样本）+ `4445633`（A1 修复：产品线 `acaa7da` 的 cherry-pick，parent `d164ba7`，自动合并 `src/main.mjs` 无冲突；`9ee3577` 的 seam 内容 = 已在先的 `697ce02`，不重复合两份） | `65f908a`：`src/` 五个文件、`src/managed-owner-pilot-contract.mjs`、`src/owner-pilot-successor-ledger.mjs`、新 `test/retired-owner-tail-close.test.mjs`；`697ce02`：`src/main.mjs` 一处调用点（绑定 authority 身份）+ 新 `test/retired-tail-close-settlement.test.mjs`；`4445633`：`src/main.mjs`（事务草稿按值重核 + 拒绝 outcome 化、no-write 提交后抛 + 已结清幂等）、`src/managed-owner-pilot-contract.mjs`（授权钉死消息 id，去唯一性扫描）、新 `test/retired-owner-tail-close-review.test.mjs` + `test/fixtures/retired-tail-close-{helpers,peer}.mjs`、`test/retired-owner-tail-close.test.mjs` 适配；证据见 §10.2 1f/1g、余项见 §10.5 第 15 条 |
 | 站点钉定合入 + 接线（task_150f19ee3912；Opus 定向复核 7a78578 通过无阻断——协调线 `msg_555a0b8ee24e`） | `e2992b1`（产品 A4 站点钉定 `7a78578` 的临时合并，`--no-ff`）+ `824daa0`（接线：prepare 只读推导 + 入口透传 + W 样本 + 只结清包预演）+ `126e7d5`（Opus 28 例 review suite + peer 原样拷贝交叉跑，产品 site-pin C1/C2 适配新 peer 合同） | `e2992b1`：`src/main.mjs` 4 个冲突块逐 hunk 解决（全取 site-pin 侧：路由查 `site.activationId`、草稿重核加 ownerId/chatId 与 site 三 id、midflight 比较 site 形、reconcile 输入 `{authorizationMessageId: site.messageId}`）+ 组装校验（`ownerPilotSettlementSite` 进 allow-list，`pilotShape` 七字段 + `pilotId` 全值，仅与 ownerStartup 同在）+ `test/retired-owner-tail-close-site-pin.test.mjs`（A1/A2/B1/C1/C2）；**第一次合入 `b688697` 作废**：对 `src/main.mjs` 用了 `git checkout --theirs`（整文件取侧，不只冲突块），悄悄回退了本线 33b1a4c 围栏——被 acceptance R2 稳定红（20.5 s，单独复跑仍红）抓到、`git diff HEAD 7a78578 -- src/main.mjs` 为空证实，reset 后重做；教训：三方合并只许 hunk 级手解，`--theirs/--ours` 只用于整文件取侧明确的 add/add；`824daa0`：新 `scripts/release/owner-pilot-settlement-site.mjs`（`ownerPilotSettlementSite({state, projectId, ledgerFile, messageId})`：钉死 staged 已验证消息 id 及其原 Feishu id、启用中的续期尾 activation、`pilotLedgerFileId(ledgerFile)` 物理身份、账本自身 owner/chat——全只读、不扫消息、不读 `ownerPilotSettlement`）、`scripts/stage-owner-pilot.mjs`（`--owner-settlement-message-id` + 推导 + site 记录携带）、`scripts/release/owner-pilot-entry.mjs`（A 的入口文件，按本任务协调指令接线——原“不动 A 线入口文件”规则由该指令取代，一行 spread）、新 `test/claude-release-settlement-site.test.mjs`（W1 接线源断言/W2 七字段冻结/W3 钉 staged id 拒最新同文副本与字节副本库/W4 阶段顺序无环）、新 `scripts/verify-settlement-site-package.mjs`（合成七字段站点的只结清包预演）；`126e7d5`：`test/retired-owner-tail-close-review.test.mjs` + `test/fixtures/retired-tail-close-peer.mjs` 按协调线原样覆盖为 Opus 扩展版（28 例：window/oldid/statepin/pinledger/otherledger/mutate/feishudrift），产品 suite C1/C2 适配（oldid 为反例合成、unpinned 新证据形、launcher 改发 `{scenario}`）；当前 HEAD `126e7d5`（证据见 §10.2 1h、余项见 §10.5 第 16 条） |
+| 真实站点只结清预演 + P2 有界尝试（task_a001e6062568；裁定 `msg_c47404ec91c3` / `msg_35f4acb9d670` / `msg_869a2e120c3d`；手册提交 `7e106ed` 在前） | `d945ae3`（新 `scripts/verify-settlement-site-real.mjs` 预演驱动 + `scripts/fixtures/installed-loader-client.mjs` 加性 `wrap` 参数 + 证据样本 `scripts/fixtures/verify-settlement-site-real-evidence.json`）+ 本手册提交 | 不动 `src/` 与发布层九文件；两个站点 = 生产 state 目录五文件的 0700 私有副本（control 未改 / re-anchored 仅改 `ownerPilotLedger.ledgerFileId`），真实 build + 真实 bundler + 真实已安装 loader + 真实 close handler；P2 有界尝试 = 第三份副本落真实 reconcile 产物后跑真实 `prepare-after-r13-diagnostics`；生产只 lstat、SQLite 从不开生产文件、副本用后即删、非回环远端 0 条；证据见 §10.2 1i、余项见 §10.5 第 17 条，当前 HEAD = `d945ae3` + 本手册提交 |
 
 核对内容（已执行，结果如注释）：
 
@@ -770,6 +840,44 @@ for f in test/claude-release-settlement-site.test.mjs test/retired-owner-tail-cl
 #   的真实站点演练仍未跑，包预演止于 bundling + loader 拒绝 + 产品 peer 真句柄）；e2992b1 + 824daa0 + 126e7d5
 #   保持临时、不冻结；生产未动，未启新试点。
 
+# 1i) 真实站点只结清预演 + P2 有界尝试（协调线 task_a001e6062568；裁定 msg_c47404ec91c3 + msg_35f4acb9d670
+#   + msg_869a2e120c3d；补上 §10.5 第 16 条前的两处缺口：「真实站点整包启动到结清从未跑」「真实锚项目账本行
+#   从未读过」——在本轮边界内能做的部分）。驱动 d945ae3：scripts/verify-settlement-site-real.mjs，
+#   证据样本 scripts/fixtures/verify-settlement-site-real-evidence.json。运行（真实已安装 loader 作 Electron Node）：
+ELECTRON_RUN_AS_NODE=1 "/Applications/Orca.app/Contents/Frameworks/Orca Helper.app/Contents/MacOS/Orca Helper" \
+  scripts/verify-settlement-site-real.mjs
+#   边界：两个站点 = 生产 state 目录五文件（state.json、conversations.sqlite、owner 对 + journal、
+#   credential-intents.json）的 0700 私有 mktemp 副本（永不拷 worker.lock）；生产只 lstat（identity），SQLite
+#   从不开生产文件；副本用后即删；只打印 id / 计数 / 摘要 / 拒绝码。凭据隔离：seatbelt 结构性不可用——
+#   /bin/ps 是 setuid，Seatbelt 任何 profile 都拒其 exec（裸 (allow default) 亦拒；/bin/echo 可过），而真实入口
+#   在子进程跑两次 /bin/ps（assertHost、candidateGeneration）——§10.5 第 13 条口径的实测确认；改用边界允许的
+#   第二机制「剥离凭据」：副本无凭据材料、HOME 指向假副本家目录（无钥匙串）、监督端只对 token:* 回合成
+#   token、其余 not_permitted；启动期间每秒 lsof -a -i 子进程对 → 非回环远端 0 条。
+#   control（未改副本）：pin 推导当场以 "Original physical ledger changed" 拒（副本库身份 ≠ 锚记身份）；
+#   真实 loader 引导（startup complete，0/9 连接）后 close-owner-pilot 同参三连拒，面板包装
+#   {refused:true, code:"action_failed", message:"pilot_feishu_unavailable"}——连接门 assertSiteCurrent 在读任何
+#   数据之前（src/main.mjs:3791）；零写（settlementFactsDigest 前后一致、行增量 {}、停机后无 sidecar、残留恰
+#   4 文件、worker.lock 已释放）；发布层身份门 PILOT_LEDGER_IDENTITY（"Retained owner approval or physical
+#   ledger changed"）——副本账本不能结清，两路证明。
+#   re-anchored：仅 ownerPilotLedger.ledgerFileId 由生产的 f6ffa6ef… 改写为副本库自身 dd62131c…（副本
+#   (dev, ino, birthtimeNs)），其余逐字段未动；预演专用、绝不用于生产。身份门通过（只剩 PILOT_ROUTE_OPEN =
+#   链尾 enabled）；同一连接门三连拒、零写；**真实六行链首次整体读出**（inspectRetiredTail 全链过：逐行
+#   approval/enrollment/dispatch/launch/stopReceipt、第 2-6 行 successor link、链尾 auth_grant_deadline 零提交；
+#   managedExecutorRelease null）；内存克隆 reconcile（真实模块）恰两处差异（+ownerPilotSettlement、链尾
+#   enabled/enabled → blocked/closed）且 pilotSettlement settled:true（facts schema 6 / enrollmentId aefba099-… /
+#   lifecycle revoked）——「真实关闭会在真实数据上写什么」的机械答案；control 克隆 reconcile 后仍拒
+#   PILOT_LEDGER_IDENTITY；无 pin 回退包在同一副本上过真实 loader 引导 + acceptance（worker running/complete，
+#   fallback-established.json 的 stage/sqliteId 相符）。
+#   P2 有界尝试（裁定 msg_869a2e120c3d 三）：第三份私有副本，state.json = 真实 reconcileRetiredOwnerTail 在
+#   副本库真实六行上的机械产物（差异恰 +ownerPilotSettlement + 链尾 enabled→blocked/closed，另加声明的再锚定
+#   一处；两库不动），对其跑真实 prepare-after-r13-diagnostics（不带 settlement flag、带
+#   --managed-claude-proposal 指向不存在且从未被读的提案路径，HOME → 副本家目录）：在第一处活性核对即机械拒绝
+#   ——open <副本>/.local/share/cingcing/worker.lock ENOENT，exit 1、零 stdout、state 摘要不变、stage 目录未
+#   创建。副本无法持有真实在位写者身份；伪造即违裁定 → 记缺口（§4「包顺序」的 P2 prepare 前任绑定缺口 +
+#   §10.5 第 17 条），不做任何手工拼装。
+#   未测（照实）：真实 close 越过连接门后的持久化；已结清真实站点上的 P2；第二次结清幂等在真实 handler 上
+#   未测（离线连接门不可越，由 Opus 28/28 ×3 合成站点真句柄套件覆盖）；生产未动，未启新试点。
+
 # 2) 全套（默认并发；机器上同时有 A、B 两线的测试在跑）
 node --test test/*.test.mjs
 # c09668c：tests 3564 / pass 3545 / fail 14 / skipped 5 / todo 0，745 s
@@ -1001,3 +1109,23 @@ node --test test/claude-paired-fallback-entry.test.mjs     # tests 8 / pass 7 / 
     `ledgerFileId !== site.ledgerFileId` 拒），结清记录本身不可变且携带绑定，结清后物理库被换仍会因 settled vs 当前
     service 身份不符而 mismatch；缺口仅在重复路径不再重核 pin 对象自身。裁定按上述口径维持行为，冻结前如产品线另议
     再跟。
+17. **真实站点只结清预演的余项**（§10.2 1i，task_a001e6062568；裁定 `msg_c47404ec91c3` / `msg_35f4acb9d670` /
+    `msg_869a2e120c3d`）：
+    - **真实 close 越过连接门后的持久化从未实跑**：`closeRetiredOwnerPilot` 读任何东西前先 `assertSiteCurrent`
+      （锚项目调用时刻须 `connected`，否则 `pilot_feishu_unavailable`，面板包装 `action_failed`），离线副本全部停在
+      门上；写入路径由 Opus 28/28 ×3 真实 handler 套件（合成站点）+ tail-close 15/15 + pilot-settlement 7/7 覆盖；
+      真实账本上的首次真实 close 就是生产步骤本身，需用户同意。同一实例三连同参拒 = 被拒不毒化实例（零写、可重试，
+      处置是等连接稳定后同一实例重试，不必重新 stage）。
+    - **已结清真实站点上的 P2 未跑**：P2 prepare 的前任绑定（r13 包路径 + Context 子进程路径 + r13 文件 sha）在 P1
+      结清并归档后机械不成立（§4「包顺序」工具缺口，需要 A 线的「前任 = 已结清 P1 候选」prepare 动作）；第三份副本
+      上的真实 prepare 在 worker.lock ENOENT 即拒（零写、stage 目录未创建、提案从未被读）。
+    - **再锚定声明（预演专用）**：仅 `ownerPilotLedger.ledgerFileId` 由 `f6ffa6ef…` 改写为副本库自身身份
+      `dd62131c…`（副本 (dev, ino, birthtimeNs)），其余逐字段未动；**绝不用于生产**。
+    - **生产文件时点身份**（裁定：切换当天须重读）：readAt 2026-11-28T16:38:40.698Z、dev 16777234、ino 20003217、
+      birthtimeNs 1794560851365693092、size 364544、mtimeMs 1795866420771、identitySha
+      `f6ffa6eff185cae7878c5369bfefacf2da7bdd23ec6c04efd57f0fc15f44d007` = 锚记身份（当时生产 `connected`）。
+    - **seatbelt 实测确认第 13 条**：/bin/ps setuid，Seatbelt 任何 profile 拒其 exec；真实入口子进程两次 /bin/ps →
+      凭据隔离走「剥离凭据」机制（副本无凭据材料 + 假 HOME 无钥匙串 + 监督端只回合成 token + 每秒 lsof 子进程对，
+      非回环远端 0 条）。
+    - **生产锚项目连接在抖**（协调线 00:41 只读 connected；本轮两份副本一份 connected、一份 reconnecting）——切换
+      按 §4.3 / §5 等连接窗；P1 的 close 与 P2 的 switch 受同一类连接门约束。
