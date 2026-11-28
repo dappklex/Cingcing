@@ -105,6 +105,25 @@ const observeNet = (...pids) => {
 };
 const json = (file, value) =>
   writeFileSync(file, JSON.stringify(value), { mode: 0o600 });
+// The stage tool's package manifest (stage-owner-pilot.mjs manifest(): every
+// regular file's {relPath: sha256}, sorted, any ".orca" directory excluded) —
+// computed locally so the site's artifacts.json and the receipt's
+// artifactsSha256 below carry what a real record-candidate would hash.
+const manifest = (folder) => {
+  const rels = [];
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === ".orca") continue;
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else rels.push(path.slice(folder.length + 1));
+    }
+  };
+  walk(folder);
+  return Object.fromEntries(
+    rels.sort().map((rel) => [rel, sha(readFileSync(join(folder, rel)))]),
+  );
+};
 const slice = (v) => (typeof v === "string" ? v.slice(0, 12) + "…" : v);
 const tableCounts = (file) => {
   const db = new DatabaseSync(file, { readOnly: true });
@@ -361,6 +380,14 @@ async function runSite(reanchored) {
       ownerPilotSettlementSite: pin,
     };
     await bundleOwnerPair(root, spec);
+    // The same prepare face the real stage tool writes (artifacts.json = both
+    // package manifests), so the settled-predecessor evidence chain — the
+    // receipt's artifactsSha256 against this inventory — is exercised here
+    // exactly as it will be on the real site.
+    json(join(stage, "artifacts.json"), {
+      candidate: manifest(candidate),
+      rollback: manifest(fallback),
+    });
     // The candidate embeds the pin whole and hands it to createAtomicPlugin;
     // the fallback never composes the plugin and never inherits it.
     const entry = readFileSync(join(candidate, "main.mjs"), "utf8");
@@ -457,6 +484,7 @@ async function runSite(reanchored) {
         generation,
         roster: spec.activeProjects,
         connected: spec.activeProjects,
+        artifactsSha256: sha(readFileSync(join(stage, "artifacts.json"))),
         recordedAt: new Date().toISOString(),
       });
       site.boot = { pid: worker.pid, contextPid, recorded: true };
