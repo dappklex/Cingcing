@@ -524,7 +524,9 @@ function liveClaudePids(stateDir) {
 }
 async function waitFor(predicate, what, timeoutMs = 60000) {
   const deadline = Date.now() + timeoutMs;
-  while (!(await predicate())) {
+  for (;;) {
+    const v = await predicate();
+    if (v) return v;
     assert.ok(Date.now() < deadline, "timed out waiting for " + what);
     await sleep(25);
   }
