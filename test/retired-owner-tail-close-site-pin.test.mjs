@@ -286,3 +286,42 @@ test("C2 [real handler] a site without a pin cannot settle at all: the entry ref
   assert.equal(r.close, "released");
   assert.equal(r.contextClosed, true);
 });
+
+test("C3 [P2 re-close, real handler] the P2-shaped site — the P1 pin and the managed Claude routing together — re-closes idempotently: the same three ids return the preserved settled record zero-write and a different id is a mismatch", { timeout: 180000 }, async (t) => {
+  const child = await closePeer(t, "p2re");
+  const r = await child.next();
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.handlerRegistered, true, "the composition accepted the pin and the routing together");
+  assert.equal(r.historyRows, 6);
+  // The P2 site carries both keys, and the panel names the anchor as the
+  // routing's project.
+  assert.equal(r.panelRouting, r.pin.projectId);
+  // Core arrives already settled (P1's close): the record durable, the tail
+  // closed.
+  assert.deepEqual(r.presetTail, ["blocked", "closed"]);
+  // The close with the same three ids: the already-settled branch returns the
+  // preserved record — and writes nothing.
+  assert.equal(r.result.refused, undefined, JSON.stringify(r.result));
+  assert.equal(r.result.settled.status, "settled");
+  assert.deepEqual(r.result.settled.settlement, r.presetSettlement);
+  assert.equal(r.coreUnchangedAfterMain, true);
+  assert.deepEqual(r.changedPaths, []);
+  assert.deepEqual(
+    r.activations,
+    Array.from({ length: 6 }, () => ["blocked", "closed"]),
+  );
+  // The repeat is the same preserved record; a different id is a mismatch;
+  // both zero-write.
+  assert.equal(r.repeat.settled.status, "settled");
+  assert.deepEqual(r.repeat.settled.settlement, r.presetSettlement);
+  assert.equal(r.coreUnchangedAfterRepeat, true);
+  assert.deepEqual(r.otherId, { refused: "pilot_settlement_mismatch" });
+  assert.equal(r.coreUnchangedAfterOtherId, true);
+  assert.equal(r.ledgerUnchangedAfterRepeats, true, "the ledger is never touched");
+  // The preserved repeat and the expected refusal never poison the write gate.
+  assert.deepEqual(
+    { lateWrite: r.lateWrite, close: r.close },
+    { lateWrite: "committed", close: "released" },
+    `after the P2 re-close: an unrelated Core write → ${r.lateWrite}, close() → ${JSON.stringify(r.close)}`,
+  );
+});

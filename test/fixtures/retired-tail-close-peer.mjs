@@ -47,6 +47,12 @@
 //                the entry still compares against what was pinned at creation.
 //   feishudrift  the pinned Core message's original Feishu message id was
 //                changed on disk; the pin keeps the verified one → refused.
+//   p2re         the P2 re-close: the composition carries the P2 site shape —
+//                the P1 pin AND the managed Claude routing derived alongside
+//                it — and Core arrives already settled (P1's close committed
+//                the record and closed the tail). The close with the same
+//                three ids returns the preserved settled record and writes
+//                nothing; a different id is a mismatch.
 //
 // redNoPin (message flag, red control only): omit the config pin on a tree
 // that has no such config key (acaa7da), so the same scenarios show the
@@ -64,6 +70,10 @@ import {
   startContextProcess,
 } from "../../src/context-process.mjs";
 import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../../src/codex-restricted-app-server-profile.mjs";
+import {
+  handoverDigest,
+  projectActivations,
+} from "../../src/managed-owner-pilot-handover.mjs";
 import { fixture } from "./plugin-atomic-fixture.mjs";
 import {
   authorizationMessage,
@@ -104,7 +114,7 @@ const settle = (promise) =>
   );
 
 // Scenario families.
-const SETTLES = new Set(["main", "unique", "oldid", "mutate"]);
+const SETTLES = new Set(["main", "unique", "oldid", "mutate", "p2re"]);
 const WINDOWS = new Set(["window", "window-same", "window-noise", "window-old"]);
 // The pin is absent from the composition config.
 const NO_PIN = new Set(["unpinned", "statepin"]);
@@ -204,6 +214,7 @@ async function run({ base, scenario = "main", redNoPin = false }) {
       "window-noise": ["pinned", "redelivered"],
       oldid: ["old", "pinned"],
       "window-old": ["old", "pinned"],
+      p2re: ["pinned"],
     }[scenario] ?? full;
     state.messages.push(...cast.map((name) => messages[name]));
     // The trusted site's pin: the one Core message id verified on site, its
@@ -230,6 +241,47 @@ async function run({ base, scenario = "main", redNoPin = false }) {
       evidence.statePinSeeded = true;
     }
     if (scenario === "otherledger") pilot.ownerPilotLedger.ledgerFileId = anchorIdentity;
+    // p2re: Core arrives already settled — P1's close committed the record and
+    // closed the tail — and the composition carries the P2 site shape: the P1
+    // pin AND the managed Claude routing derived alongside it (the projects
+    // entry the proposal would carry, with the same two digests).
+    let routing;
+    if (scenario === "p2re") {
+      reconcileRetiredOwnerTail(state, history, {
+        projectId: id.project,
+        activationId: pin.activationId,
+        authorizationMessageId: messages.pinned.id,
+        ledgerFileId: id.ledgerFileId,
+      });
+      evidence.presetSettlement = state.ownerPilotSettlement;
+      const presetTail = state.managedRuntimeRoutes.activations.at(-1);
+      evidence.presetTail = [presetTail.state, presetTail.code];
+      routing = {
+        projects: [
+          {
+            projectId: id.project,
+            ownerId: id.owner,
+            appId: id.app,
+            chatId: id.chat,
+            handoff: {
+              version: 1,
+              anchorDigest: handoverDigest(state.ownerPilotLedger),
+              activationsDigest: handoverDigest(projectActivations(state, id.project)),
+            },
+          },
+        ],
+        profile: {
+          id: "claude-fixture",
+          provider: "claude",
+          mode: "fixture",
+          executable: process.execPath,
+          model: "m",
+          contractVersion: "claude-dm-v1",
+          contract: "c",
+          endpoint: "http://127.0.0.1:9",
+        },
+      };
+    }
     await writeFile(file, JSON.stringify(state), { mode: 0o600 });
     evidence.messageIds = Object.fromEntries(
       Object.entries(messages).map(([name, m]) => [name, m.id]),
@@ -260,6 +312,7 @@ async function run({ base, scenario = "main", redNoPin = false }) {
           independentConfigServer: "absent",
         },
         ...(configPin ? { ownerPilotSettlementSite: configPin } : {}),
+        ...(routing ? { managedClaudeRouting: routing } : {}),
       },
       {
         native: null,
@@ -310,6 +363,13 @@ async function run({ base, scenario = "main", redNoPin = false }) {
     const oldInput = { ...input, authorizationMessageId: messages.old.id };
     const newerInput = { ...input, authorizationMessageId: messages.redelivered.id };
     evidence.handlerRegistered = typeof f.handlers.get("close-owner-pilot") === "function";
+    if (scenario === "p2re") {
+      // The site carries both keys: the panel names the anchor project as the
+      // routing's project, proving the composition accepted pin + routing
+      // together.
+      const panel = await f.handlers.get("snapshot")({ projectId: id.project });
+      evidence.panelRouting = panel?.ownerPilotClaudeRouting?.projectId ?? null;
+    }
     const readState = async () => JSON.parse(await readFile(file, "utf8"));
     const readBytes = () => readFile(file, "utf8");
     const tailOf = (s) => {
@@ -432,6 +492,12 @@ async function run({ base, scenario = "main", redNoPin = false }) {
       } else if (scenario === "oldid" || scenario === "mutate") {
         evidence.thenOld = await settle(call(oldInput));
         evidence.coreUnchangedAfterThenOld = (await readBytes()) === bytesAfterMain;
+      } else if (scenario === "p2re") {
+        // A different id cannot ride the preserved record.
+        evidence.otherId = await settle(
+          call({ ...input, authorizationMessageId: messages.redelivered.id }),
+        );
+        evidence.coreUnchangedAfterOtherId = (await readBytes()) === bytesAfterMain;
       }
       if (scenario === "oldid") {
         // The decoy stays as it was, and the fake pin inside Core state too.
