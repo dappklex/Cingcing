@@ -11,7 +11,7 @@ import { createManagedConversationExecutor } from "./managed-conversation-execut
 import { createManagedProcessRegistry } from "./managed-process-registry.mjs";
 import { createManagedProviderConfig } from "./managed-provider-config.mjs";
 import { buildCodexInput } from "./codex-managed.mjs";
-import { openClaudeSession } from "./claude-managed.mjs";
+import { claudeCredentialRef, openClaudeSession } from "./claude-managed.mjs";
 import { managedProjectBlocked } from "./authority-tracker.mjs";
 import { ownerPilotCommand } from "./managed-owner-pilot-contract.mjs";
 import {
@@ -239,6 +239,12 @@ export async function startManagedClaudeRouting(options) {
   // A live profile can only launch through a credentials reader; without one
   // nothing is composed (never a route whose every launch would fail).
   if (live && !credentials) throw new Error("A credentials reader is required for a live Claude profile");
+  // Every live launch derives its fixed credential reference from its project
+  // and this profile; a binding whose ids cannot form one (a colon is the
+  // reference's separator) would compose but fail every launch at open, so it
+  // is refused here, before any ledger opens.
+  if (live && [...byProject.values()].some((b) => !claudeCredentialRef(b.projectId, profile.id)))
+    throw new Error("A live Claude profile needs a credential reference for every binding");
   const providerConfig = createManagedProviderConfig({
     mode: live ? "live" : "fixture",
     profiles: [profile],

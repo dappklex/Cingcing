@@ -76,12 +76,12 @@ async function harness(t) {
   let reader = async () => undefined;
   // credentials null composes without a reader; a given object is passed as
   // is (malformed ones included); otherwise the reader records every key it is
-  // asked for.
-  const start = async (profile, { credentials } = {}) => {
+  // asked for. projects overrides the bindings (the default is project p).
+  const start = async (profile, { credentials, projects } = {}) => {
     const service = await startManagedClaudeRouting({
       file,
       core,
-      projects: [{ projectId: "p", ownerId: "ou_owner", appId: "cli_fixture" }],
+      projects: projects ?? [{ projectId: "p", ownerId: "ou_owner", appId: "cli_fixture" }],
       profile,
       observe: (record) => events.push(record),
       ...(credentials === null
@@ -154,6 +154,7 @@ async function harness(t) {
     workspace,
     file,
     model,
+    snapshot,
     events,
     asks,
     outbound,
@@ -179,7 +180,7 @@ async function harness(t) {
 
 const live = () => profileOf("live", gateway, "glm-5.4");
 
-test("composition: a live profile composes nothing without a credentials reader, with a malformed one, or against anything but the exact reviewed gateway and model — and no ledger opens", async (t) => {
+test("composition: a live profile composes nothing without a credentials reader, with a malformed one, against anything but the exact reviewed gateway and model, or with a binding whose ids cannot form a credential reference — and no ledger opens", async (t) => {
   const h = await harness(t);
   await assert.rejects(h.start(live(), { credentials: null }), /credentials reader/);
   await assert.rejects(
@@ -196,9 +197,30 @@ test("composition: a live profile composes nothing without a credentials reader,
       (error) => error.code === "invalid_options",
       what,
     );
+  // A binding whose ids cannot form the fixed credential reference (a colon
+  // is the reference's separator) would compose but fail every launch at
+  // open: refused at composition for the project id and the profile id alike.
+  const colon = join(h.dir, "colon");
+  await mkdir(colon);
+  h.snapshot.projects.push({ ...h.snapshot.projects[0], id: "p:1", workspacePath: colon });
+  await assert.rejects(
+    h.start(live(), { projects: [{ projectId: "p:1", ownerId: "ou_owner", appId: "cli_fixture" }] }),
+    /credential reference for every binding/,
+  );
+  await assert.rejects(h.start({ ...live(), id: "claude:live" }), /credential reference for every binding/);
   assert.equal(existsSync(h.file), false);
   assert.deepEqual(h.asks, []);
   assert.equal(await readFile(join(h.workspace, ".claude-env-probe-version.json"), "utf8").then(() => true, () => false), false);
+});
+
+test("a fixture profile with the same colon-bearing ids composes and serves: only a live launch derives a credential reference", { timeout: 120000 }, async (t) => {
+  const h = await harness(t);
+  const service = await h.start({ ...profileOf("fixture", h.model.endpoint, "claude-sonnet-4-6"), id: "claude:live" });
+  assert.equal((await h.receive(service, "om_cx1", "Remember WORD-cx1. Reply OK.")).status, "received");
+  await eventually(() => h.settled("om_cx1"), "the fixture turn to settle");
+  assert.equal(h.settled("om_cx1").delivery, "sent");
+  assert.equal(h.opened()[0].credentialRef, null);
+  assert.deepEqual(h.asks, []);
 });
 
 test("a fixture profile never asks the reader, even though the entry always passes one: the child's environment is the fixture's", { timeout: 120000 }, async (t) => {
