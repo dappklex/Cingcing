@@ -1,0 +1,365 @@
+{
+  "tool": "scripts/claude-st/real.mjs",
+  "startedAt": "2026-11-28T05:14:02.190Z",
+  "preflight": {
+    "node": "v25.2.1",
+    "claude": {
+      "path": "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+      "version": "2.1.81 (Claude Code)",
+      "qualified": true
+    },
+    "repo": {
+      "head": "a0b5477",
+      "clean": true
+    },
+    "production": {
+      "directory": "/Users/shuli/.local/share/cingcing",
+      "workerLockPid": "25184",
+      "claudeRoutingFile": false,
+      "claudeLedger": false,
+      "settingsMtime": 1795830773230
+    },
+    "productionInventoryEntries": 30
+  },
+  "package": {
+    "dir": "/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-real-package-Kw944f",
+    "built": {
+      "inMs": 947,
+      "from": {
+        "head": "a0b5477",
+        "clean": true
+      }
+    },
+    "entrySha256": "8a304cdacfd9a85b5afaeacb6257f22fbb1622f92fbcbbb48ca4faa9e3fad4ac",
+    "routeSha256": "ae67c97ca7ea339819d69fbe1037d38f1c72352054dc5c4b332cb0e1149219b0"
+  },
+  "site": {
+    "root": "/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-claude-real-tIlUlW",
+    "stateDir": "/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-claude-real-tIlUlW/home/.local/share/cingcing",
+    "isolatedProfile": "/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-claude-real-tIlUlW/orca-profile",
+    "seeded": {
+      "projects": [
+        [
+          "st-live",
+          "active",
+          "cli_st_placeholder",
+          "ou_st_owner"
+        ]
+      ],
+      "ownerPilotLedgerPresent": false,
+      "managedRuntimeRoutesPresent": false
+    }
+  },
+  "handover": {},
+  "timeline": [],
+  "failures": [],
+  "toolSha256": {
+    "scripts/claude-st/real.mjs": "bd410fca2df800d220a74c1cef8c12e7305f38618f0d1bc587e98510bcaa0541",
+    "scripts/claude-st/real-worker.mjs": "834734247bec0e4aa0b1e9298c4229fad02ddf844365a030a3b8707b086a8d20"
+  },
+  "selfCheck": {
+    "realCliWithoutCredential": {
+      "connected": [
+        {
+          "id": "st-live",
+          "status": "active",
+          "connectionStatus": "connected",
+          "transport": "connected",
+          "fault": null,
+          "ingress": null
+        }
+      ],
+      "first": {
+        "status": "received"
+      },
+      "settled": {
+        "turn": null,
+        "reason": null,
+        "session": null,
+        "code": "waiting_credentials",
+        "delivery": "none",
+        "externalId": null
+      },
+      "dispatches": [
+        {
+          "messageId": "om_real_1",
+          "launch": null,
+          "session": null,
+          "generation": null,
+          "epoch": null,
+          "code": "waiting_credentials"
+        }
+      ],
+      "launches": [
+        {
+          "id": "14a1fdf4-bd95-4c61-8a74-4b876d85b68c",
+          "enrollment": "84054790-0794-4b29-9197-782ab5cee136",
+          "workspace": "/private/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-claude-real-tIlUlW/workspace",
+          "state": "stopped",
+          "code": null,
+          "stopReceipt": "5d7d7b66-46c4-4aca-ad18-0ad7ffa5eec0"
+        }
+      ],
+      "processes": [],
+      "sessions": 0,
+      "outbound": 0,
+      "terminal": 0,
+      "asks": [
+        "token:st-live",
+        "app:st-live",
+        "claude:st-live:claude-live-glm-5.4"
+      ],
+      "liveClaudePids": [],
+      "closed": {
+        "exit": {
+          "code": 0,
+          "signal": null
+        },
+        "closeError": null,
+        "lockAfterClose": false,
+        "launches": [
+          {
+            "id": "14a1fdf4-bd95-4c61-8a74-4b876d85b68c",
+            "enrollment": "84054790-0794-4b29-9197-782ab5cee136",
+            "workspace": "/private/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-claude-real-tIlUlW/workspace",
+            "state": "stopped",
+            "code": null,
+            "stopReceipt": "5d7d7b66-46c4-4aca-ad18-0ad7ffa5eec0"
+          }
+        ],
+        "processes": [],
+        "reservations": [],
+        "liveClaudePids": [],
+        "unconfirmedLog": []
+      }
+    },
+    "syntheticSecretsFile": {
+      "s1": {
+        "status": "received"
+      },
+      "s2": {
+        "status": "received"
+      },
+      "first": {
+        "turn": "completed",
+        "reason": null,
+        "session": "0ba8eeb4-badf-404b-b75a-a57b7b50178e",
+        "code": null,
+        "delivery": "sent",
+        "externalId": "om_out_selfcheck-2_1"
+      },
+      "second": {
+        "turn": "completed",
+        "reason": null,
+        "session": "0ba8eeb4-badf-404b-b75a-a57b7b50178e",
+        "code": null,
+        "delivery": "sent",
+        "externalId": "om_out_selfcheck-2_2"
+      },
+      "outbound": [
+        [
+          "chat_id",
+          "oc_st_dm",
+          "WORD-b2"
+        ],
+        [
+          "chat_id",
+          "oc_st_dm",
+          "none"
+        ]
+      ],
+      "asks": [
+        "app:st-live",
+        "claude:st-live:claude-live-glm-5.4"
+      ],
+      "facts": {
+        "pid": 97022,
+        "home": "/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-claude-real-tIlUlW/home",
+        "path": "/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-claude-real-tIlUlW/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "tmpdir": "/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-claude-real-tIlUlW/tmp",
+        "entry": "/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-real-package-Kw944f/main.mjs",
+        "stateDirectory": "/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-claude-real-tIlUlW/home/.local/share/cingcing",
+        "node": "v25.2.1",
+        "offline": true,
+        "secretsFile": "/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-claude-real-tIlUlW/secrets.json",
+        "secretsPresent": {
+          "app": true,
+          "claude": true
+        }
+      },
+      "probe": {
+        "baseUrl": "https://open.bigmodel.cn/api/anthropic",
+        "apiKey": null,
+        "authTokenBytes": 27,
+        "authTokenSha256": "3ac331fa91c97810f6aba93a3f3e3418dbeea856560f32e2cf8db27974fff6dc"
+      },
+      "sessions": [
+        [
+          "claude",
+          "claude-2.1.81-stream-json-v1",
+          "active"
+        ]
+      ],
+      "launches": [
+        {
+          "id": "14a1fdf4-bd95-4c61-8a74-4b876d85b68c",
+          "enrollment": "84054790-0794-4b29-9197-782ab5cee136",
+          "workspace": "/private/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-claude-real-tIlUlW/workspace",
+          "state": "stopped",
+          "code": null,
+          "stopReceipt": "5d7d7b66-46c4-4aca-ad18-0ad7ffa5eec0"
+        },
+        {
+          "id": "210e1bc8-f0b0-4d13-96f2-0c12321a7503",
+          "enrollment": "84054790-0794-4b29-9197-782ab5cee136",
+          "workspace": "/private/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-claude-real-tIlUlW/workspace",
+          "state": "active",
+          "code": null,
+          "stopReceipt": null
+        }
+      ],
+      "valueInWorkerLogs": false,
+      "liveClaudePids": [
+        97026
+      ],
+      "closed": {
+        "exit": {
+          "code": 0,
+          "signal": null
+        },
+        "closeError": null,
+        "lockAfterClose": false,
+        "launches": [
+          {
+            "id": "14a1fdf4-bd95-4c61-8a74-4b876d85b68c",
+            "enrollment": "84054790-0794-4b29-9197-782ab5cee136",
+            "workspace": "/private/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-claude-real-tIlUlW/workspace",
+            "state": "stopped",
+            "code": null,
+            "stopReceipt": "5d7d7b66-46c4-4aca-ad18-0ad7ffa5eec0"
+          },
+          {
+            "id": "210e1bc8-f0b0-4d13-96f2-0c12321a7503",
+            "enrollment": "84054790-0794-4b29-9197-782ab5cee136",
+            "workspace": "/private/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-claude-real-tIlUlW/workspace",
+            "state": "stopped",
+            "code": null,
+            "stopReceipt": "dbc1e2ca-7bbd-4ed8-ab38-fa6c3d6fccca"
+          }
+        ],
+        "processes": [
+          {
+            "launch": "210e1bc8-f0b0-4d13-96f2-0c12321a7503",
+            "role": "app-server",
+            "pid": 97026,
+            "exitReceipt": "71b836e0-e5f0-42d6-b141-19888ff3a0b5"
+          }
+        ],
+        "reservations": [],
+        "liveClaudePids": [],
+        "unconfirmedLog": []
+      }
+    },
+    "looseFileRefused": {
+      "exit": {
+        "code": 1,
+        "signal": null
+      },
+      "refused": true,
+      "started": false
+    },
+    "hygiene": {
+      "orphans": [],
+      "production": {
+        "added": [],
+        "claudeFilesAdded": [],
+        "workerLockPidUnchanged": true,
+        "gatewaySettingsMtimeUnchanged": true
+      }
+    }
+  },
+  "finishedAt": "2026-11-28T05:14:05.638Z",
+  "result": "passed",
+  "workerLogs": [
+    {
+      "generation": "selfcheck-1",
+      "kind": "stderr",
+      "text": "(node:97012) ExperimentalWarning: SQLite is an experimental feature and might change at any time"
+    },
+    {
+      "generation": "selfcheck-1",
+      "kind": "stderr",
+      "text": "(Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "generation": "selfcheck-2",
+      "kind": "stderr",
+      "text": "(node:97022) ExperimentalWarning: SQLite is an experimental feature and might change at any time"
+    },
+    {
+      "generation": "selfcheck-2",
+      "kind": "stderr",
+      "text": "(Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "generation": "selfcheck-3",
+      "kind": "stderr",
+      "text": "file:///private/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-real-a0b5477-Z3oyFH/scripts/claude-st/real-worker.mjs:59"
+    },
+    {
+      "generation": "selfcheck-3",
+      "kind": "stderr",
+      "text": "    throw new Error(\"secrets file must be readable by its owner only (chmod 600)\");"
+    },
+    {
+      "generation": "selfcheck-3",
+      "kind": "stderr",
+      "text": "          ^"
+    },
+    {
+      "generation": "selfcheck-3",
+      "kind": "stderr",
+      "text": ""
+    },
+    {
+      "generation": "selfcheck-3",
+      "kind": "stderr",
+      "text": "Error: secrets file must be readable by its owner only (chmod 600)"
+    },
+    {
+      "generation": "selfcheck-3",
+      "kind": "stderr",
+      "text": "    at file:///private/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-real-a0b5477-Z3oyFH/scripts/claude-st/real-worker.mjs:59:11"
+    },
+    {
+      "generation": "selfcheck-3",
+      "kind": "stderr",
+      "text": "    at ModuleJob.run (node:internal/modules/esm/module_job:413:25)"
+    },
+    {
+      "generation": "selfcheck-3",
+      "kind": "stderr",
+      "text": "    at process.processTicksAndRejections (node:internal/process/task_queues:103:5)"
+    },
+    {
+      "generation": "selfcheck-3",
+      "kind": "stderr",
+      "text": "    at async onImport.tracePromise.__proto__ (node:internal/modules/esm/loader:654:26)"
+    },
+    {
+      "generation": "selfcheck-3",
+      "kind": "stderr",
+      "text": "    at async asyncRunEntryPointWithESMLoader (node:internal/modules/run_main:101:5)"
+    },
+    {
+      "generation": "selfcheck-3",
+      "kind": "stderr",
+      "text": ""
+    },
+    {
+      "generation": "selfcheck-3",
+      "kind": "stderr",
+      "text": "Node.js v25.2.1"
+    }
+  ]
+}

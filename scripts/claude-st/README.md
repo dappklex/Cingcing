@@ -132,6 +132,86 @@ fixture 场景的回环模型），live 场景 0 次模型请求、0 次网络�
   首版复用 fixture 项目时，该异常未被捕获，worker 以 exit 1 退出——这是 ST 的站点设计错误，不是产品缺陷；
   现在 live 场景用独立的 `st-live` 项目。
 
+## 真实联测入口 real.mjs（已复核 a0b5477；真实飞书 WS/REST + 真实 GLM）
+
+`scripts/claude-st/real.mjs`（监督器）+ `real-worker.mjs`（一代工作进程）是 `run.mjs` 的真实资源对应物：同一个
+打包入口 `activatePlugin(host, options)`、同一种隔离（独立 HOME / 状态目录 / Orca profile、`site.json` 标记、
+`real-worker.mjs` 校验状态目录必须是隔离 HOME 的默认派生路径且在站点内、拒绝真实 HOME），但 Feishu 连接是**产品自己的
+默认组合**（不传 `connectionFactory`，SDK 来自包内，真实长连接 + 真实 REST 发送），模型是**真实 GLM 网关**（真实
+Claude Code 2.1.81，`ANTHROPIC_AUTH_TOKEN` 来自下文的凭证文件）。`run.mjs` / `worker.mjs` 不改（三份归档证据钉住其
+`toolSha256`），共用基础代码在此按最小集复制。
+
+**工具自己从不发送任何消息。** 绑定探针只监听一条事件取 owner `open_id` / `chat_id`；之后由产品入口处理人在测试
+私聊里发出的业务消息，监督器只读产品账本并记录可核对的回执（进/出的飞书消息 id）。
+
+### 凭证文件（模式 0600，仓库之外；只由 worker 读值，监督器只取标识符）
+
+```json
+{
+  "appId": "cli_…",
+  "appSecret": "…",
+  "glmCredential": "…",
+  "owner": { "openId": "ou_…", "chatId": "oc_…" }
+}
+```
+
+`owner` 可省略：省略时运行先做绑定探针并把两个 id 写回同一文件（模式保持 0600）。创建：
+
+```bash
+install -d -m 700 ~/cingcing-st-secrets && chmod 600 ~/cingcing-st-secrets/live.json
+# 用编辑器写入上面四个字段（不要用 echo/cat 回显）；确认：stat -f '%Lp' ~/cingcing-st-secrets/live.json  →  600
+```
+
+### 启动命令（任一提交；默认 `a0b5477`）
+
+```bash
+node /Users/shuli/orca/projects/Cingcing/.claude/worktrees/claude-st-tier-b-credentials/scripts/claude-st/real.mjs \
+  --sha a0b5477 --secrets ~/cingcing-st-secrets/live.json --evidence /tmp/claude-real-a0b5477.json
+```
+
+`--sha` 把该提交导出到临时 detached 工作树、`npm ci`、复制 `real.mjs` + `real-worker.mjs` 后在导出内重跑自身
+（约 1.5 分钟含安装），结束后移除导出（`--keep-export` 保留）。退出码 `0` = 观察到的回合全部完成且回复均有真实
+`om_` 回执、关闭确认、卫生检查通过；`1` = 任一不满足或监督器故障。
+
+### 人的三个步骤
+
+1. 等终端出现 `probe: long connection ready; send ONE message …`，在测试私聊里发**一条**消息（任意文本）。
+   工具打印 `probe: captured open_id ou_… chat_id oc_…` 并写回文件，随后自动构建、建站、启动产品入口。
+2. 等终端出现 `ready: Feishu long connection up …`，在同一私聊里发**两条**业务消息（例如“记住 WORD-x，回复 OK”，再
+   “返回刚记住的词”）。每条消息终端依次打印 `claim` / `dispatch` / `turn` / `reply` 四行，`reply` 行带真实回执 `om_…`。
+3. 两条回合结清 30 秒后工具自动关闭路由、写证据并退出（`--turns N`、`--tail S`、`--duration S` 可调；Ctrl-C 提前结束）。
+
+可选：`--probe-only` 只做探针并写回 owner 后退出；`--keep` 保留站点与包目录供检查（`evidence.json` 在站点根）。
+
+### 证据内容与判读
+
+`evidence.json`：`toolSha256`、`preflight`（node / claude / 生产只读事实）、`package`（构建来源、`main.mjs` 与
+`managed-claude-routing.mjs` 的 sha256）、`handover`（文件路径、`appId`、owner ids、凭证引用；**不含值**）、
+`site`（目录、种入事实）、`worker`（`secretsPresent`）、`activation`（连接状态）、`timeline`（带时间戳的
+`claim/dispatch/turn/reply` 行）、`ledger`（认领 / 会话 / 回合 / dispatch / 投递 / launch / 进程 / 预约）、`checks`
+（`turnsCompleted`、`everyClaimAnswered`、`oneOwnedSession`、`closeConfirmed`）、`final.closed`、`hygiene`、`workerLogs`。
+判读要点：`everyClaimAnswered.ok` 为真且每条 `reply` 的外部 id 形如 `om_…`，即真实 REST 发送已被飞书确认；
+`ledger.sessions` 恰一条 `claude` 会话说明两条消息在同一会话；`hygiene.production.claudeFilesAdded` 为空、
+`workerLockPidUnchanged` / `gatewaySettingsMtimeUnchanged` 为真说明未触生产。联测结束后删除凭证文件
+（`rm ~/cingcing-st-secrets/live.json`）。
+
+### 离线自检（无账号即可执行）
+
+```bash
+node …/scripts/claude-st/real.mjs --self-check --sha a0b5477 --evidence /tmp/real-selfcheck-a0b5477.json
+```
+
+三段：真实 CLI 无凭证 → `waiting_credentials`（launch 结清、无子进程、无外发）；合成 0600 文件 + 替身可执行文件 →
+两回合 `completed`/`sent`、凭证只到子进程 `ANTHROPIC_AUTH_TOKEN`（字节数 + sha256 对上）、值不出现在任何日志；
+0644 文件 → worker 在激活插件之前拒绝启动（exit 1，日志 `secrets file must be readable by its owner only (chmod 600)`，
+无 `worker.lock`）。归档证据：`docs/validation/claude-2.1.81/st-real-selfcheck-a0b5477.json`。
+
+### 已验证 / 首次真实运行才能证明的
+
+离线已验证（自检）：导出/安装/构建、站点隔离、选择文件、真实 CLI 的 `--version` 探测与缺凭证收口、凭证文件注入与
+脱敏、宽松权限文件被拒、关闭与卫生。**首次真实运行才能证明**：绑定探针捕获、真实长连接、真实入站解析、真实 GLM
+往返、真实 REST 回执。本工具未发过任何真实请求；真实运行由协调者发探针与两条业务消息。
+
 ## 证据文件
 
 `evidence.json`（每个场景结束后即写盘）：`toolSha256`（监督器与 worker 的内容哈希，证据可追到确切的工具版本）、
