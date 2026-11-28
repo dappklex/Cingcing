@@ -41,10 +41,13 @@ node scripts/claude-st/run.mjs --evidence FILE        # 证据副本（默认 <s
 | `docs/validation/claude-2.1.81/st-live-f236424-red.json` | `f236424`（仅接线，无收口） | **红证**：17/21，缺凭证四项全红——launch `orphaned/close_unconfirmed` 且工作区预约不释放、后续来源 `session_conflict`、恢复凭证后新来源仍 `session_conflict`、关闭报“后台关闭未全部完成”、重启后新来源 `workspace_busy`。 |
 | `docs/validation/claude-2.1.81/st-live-e8fcca4.json` | `e8fcca4`（启动前收口） | 21/21，退出码 0。 |
 | `docs/validation/claude-2.1.81/st-live-a0b5477.json` | `a0b5477`（收口 + 组合期凭证引用检查，拣选终点） | 21/21，退出码 0。 |
+| `docs/validation/claude-2.1.81/st-live-42b3392.json`、`…-r2.json`、`…-r3.json` | `42b3392`（a0b5477 之后的分支头，仅作证据、非门禁；该分支自带的是 Tier A 版工具，叠放时两文件都被本分支版本覆盖） | 三次都是 21/21，退出码 0。与 a0b5477 绿证逐叶比对，除时间戳/耗时/临时路径/回环端口/pid/随机 id 外只有一处不同：graceful restart 场景重启前的健康快照里 fixture 项目入站计数为 `seen 9 / parsed 8`（归档绿证为 9/9）。同日对 a0b5477 的新导出重跑一次（`st-live-a0b5477-recheck.json`，21/21）也是 9/8，故这是快照时序（`parsed` 的健康推送经串行事务落盘，晚于快照），不是被测提交的行为变化；该场景不对这两个计数断言。 |
 
 复跑（任一产品提交）：在临时 detached 工作树 `npm ci` 后，把本分支的 `scripts/claude-st/run.mjs`、`worker.mjs`
-复制过去，`node scripts/claude-st/run.mjs --evidence <file>`。三份证据里 `model.requestCount` 均为 7（全部来自
+复制过去，`node scripts/claude-st/run.mjs --evidence <file>`。各份证据里 `model.requestCount` 均为 7（全部来自
 fixture 场景的回环模型），live 场景 0 次模型请求、0 次网络连接；凭证合成值不出现在任何证据文件中。
+ST 站点按设计不进入 pilot / 受管 / 挂起 / 交接路由，所以 `42b3392` 新增的 stderr 诊断行、`claude_withdrawn_turns`
+表与 Core `claudeLedger` 记录不在本 ST 的证明范围内。
 
 ## 站点与隔离
 

@@ -83,5 +83,6 @@ node --test test/{feishu-inbound,owned-session-ledger,managed-outbound-store,con
 - [红证 `f236424`](st-live-f236424-red.json)（仅接线、无收口）：17/21，退出码 1。缺凭证 → `waiting_credentials` 但 launch `orphaned/close_unconfirmed`、live 工作区预约不释放；后续来源 `session_conflict`；恢复凭证后新来源仍 `session_conflict`；关闭留下“后台关闭未全部完成”；重启后新来源 `workspace_busy`。
 - [绿证 `e8fcca4`](st-live-e8fcca4.json)（启动前收口）：21/21，退出码 0。缺凭证 → `waiting_credentials`、无 turn/子进程/模型请求/外发、launch `stopped`（never-started 回执）、无预约；后续来源各是一次新的结清 launch 与一次读取；路由正常关闭；恢复凭证后旧来源 `duplicate`、新来源在新 owned 会话上 `sent`，凭证值只出现在子进程环境（字节数/sha256 与合成值一致、`ANTHROPIC_API_KEY` 缺席）。
 - [绿证 `a0b5477`](st-live-a0b5477.json)（收口 + 组合期凭证引用检查，拣选终点）：21/21，退出码 0。
+- [叠跑 `42b3392`](st-live-42b3392.json)（a0b5477 之后的分支头；仅作证据、非门禁）：同一工具叠放，21/21，退出码 0；再跑两次 [r2](st-live-42b3392-r2.json)、[r3](st-live-42b3392-r3.json) 都是 21/21。与 a0b5477 绿证逐叶比对，除时间戳/耗时/临时路径/回环端口/pid/随机 id 外只有一处不同：graceful restart 场景重启前的健康快照里 fixture 项目入站计数 `seen 9 / parsed 8`（归档绿证为 9/9）。同日对 a0b5477 的新导出重跑一次（[a0b5477 复跑](st-live-a0b5477-recheck.json)，21/21）也是 9/8，所以这是快照时序（`parsed` 的健康推送经串行事务落盘，晚于快照），不是 42b3392 的行为变化；该场景不对这两个计数断言。ST 站点不进入 pilot / 受管 / 挂起 / 交接路由，42b3392 新增的 stderr 诊断行、`claude_withdrawn_turns` 表与 Core `claudeLedger` 记录不在本 ST 的证明范围内。
 
 三份记录中回环模型请求数均为 7（全部来自 fixture 场景），live 场景 0 次模型请求、0 次网络连接，合成凭证值不出现在任何记录中。场景与证明范围见 [scripts/claude-st/README.md](../../../scripts/claude-st/README.md)。
