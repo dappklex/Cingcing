@@ -94,6 +94,8 @@ ca90e31 与 2909659：各 18/23（`layerA-ca90e31-run2.txt`、`layerA-2909659-ru
 
 21 例：就绪的 worker 每例 1–3 个 TCP 端点，全部 127.0.0.1；整站 fatal 的 4 例 0 端点；遗留进程 0；向宿主只问 statusBar.update 与 secrets.get；0 次 CLI、0 条 applied、0 次模型请求。
 
+0ca8944 的 dist（产品线窄修首版，不在任何整合树里）在真实 loader 下与 ca90e31 同形态（`layerC-run1.txt`，6 例，与 dist-a95fa1a 同批）：全部就绪、exit 0；原地清空 / 不可读 / 非库 → `claude_handover_ledger_damaged`，移走 → `claude_handover_ledger_replaced`，无选择文件的原地清空 → `claude_handover_without_route`，完整库 → 面板 null；坏文件的身份 / 大小 / mode / sha 前后一致。这一批的记录里“遗留进程 2”是早期夹具在子进程退出前采的样，之后的 run4–7 都是 0，事后复查也没有残留进程。
+
 成对回退入口（ca90e31 与 2909659 各自的 `bundleOwnerPair`，无替身；`layerC-pair-run7.txt`、`layerC-pair-2909659-run2.txt` 各 7/7）：
 
 - 拒绝 4 例（原地清空 / 不可读 / 非库 / 移走）：不就绪，loader fatal，exit 1；无 worker.lock；文件未被写；Core 的 Claude 记录不变；无 fallback-established.json；未向宿主问任何东西；0 次 CLI / 发送 / 模型请求；0 端点；无遗留进程。拒绝点 verifyClaudeLedgerFile ← assertFallbackClaudeLedger ← rollbackClaudeRouting ← activate："Fallback Claude ledger structure is not this route's ledger"、"…cannot be read as a database"（两例）、"Fallback Claude ledger identity changed"。
