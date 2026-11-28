@@ -1,6 +1,6 @@
 // Test supervisor only. The installed worker loads the actual bundled default entry.
 import assert from "node:assert/strict";
-import { fork } from "node:child_process";
+import { fork, spawn } from "node:child_process";
 import { once } from "node:events";
 export async function startInstalledLoader({
   pluginRoot,
@@ -8,22 +8,33 @@ export async function startInstalledLoader({
   executable,
   home,
   dir,
+  // Optional argv prefix wrapped around the loader (e.g. a sandbox-exec
+  // profile). Additive: absent, the loader is forked exactly as before.
+  wrap,
 }) {
-  const child = fork(loader, [], {
-    execPath: executable,
-    execArgv: [],
-    // The installed 1.4.280 loader runs Electron's Node 24; a Node >=25
-    // supervisor must speak JSON IPC or every message silently fails to parse.
-    serialization: "json",
-    cwd: home,
-    stdio: ["ignore", "ignore", "ignore", "ipc"],
-    env: {
-      ELECTRON_RUN_AS_NODE: "1",
-      HOME: home,
-      TMPDIR: dir,
-      PATH: "/usr/bin:/bin",
-    },
-  });
+  const env = {
+    ELECTRON_RUN_AS_NODE: "1",
+    HOME: home,
+    TMPDIR: dir,
+    PATH: "/usr/bin:/bin",
+  };
+  const child = wrap
+    ? spawn(wrap[0], [...wrap.slice(1), loader], {
+        serialization: "json",
+        cwd: home,
+        stdio: ["ignore", "ignore", "ignore", "ipc"],
+        env,
+      })
+    : fork(loader, [], {
+        execPath: executable,
+        execArgv: [],
+        // The installed 1.4.280 loader runs Electron's Node 24; a Node >=25
+        // supervisor must speak JSON IPC or every message silently fails to parse.
+        serialization: "json",
+        cwd: home,
+        stdio: ["ignore", "ignore", "ignore", "ipc"],
+        env,
+      });
   const exit = once(child, "exit");
   const requests = new Map();
   let id = 0,
