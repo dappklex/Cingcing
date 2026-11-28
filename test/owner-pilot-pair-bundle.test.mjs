@@ -130,9 +130,15 @@ test("the published candidate's trusted decision handler persists first and comp
   // close the residual claims the attached route still answers with).
   assert.match(handler, /runtime\.releaseClaudeTarget\(projectId, composed\.route\);\s*if \((previous\w*) !== composed\.route\) await \1\?\.close\?\.\(\);/);
   // The handler's composition (the helper defined beside it) is the route
-  // module's own start, with the carried proposal and the Core store; a
-  // failure leaves a suspended route, and a resumed failure keeps it.
-  assert.match(candidate, /const route = await claude\.startManagedClaudeRouting\(\{\s*projects,\s*profile,\s*file: claudeLedger,\s*core: store\s*\}\)/);
+  // module's own start, with the carried proposal, the Core store and the one
+  // trusted secrets reader (a live Claude profile's credential, read by the
+  // CLI adapter at launch — never here); a failure leaves a suspended route,
+  // and a resumed failure keeps it.
+  assert.match(candidate, /const route = await claude\.startManagedClaudeRouting\(\{\s*projects,\s*profile,\s*file: claudeLedger,\s*core: store,\s*credentials: claudeCredentials\s*\}\)/);
+  assert.match(candidate, /const claudeCredentials = \{ get: \(key\) => secrets\.get\(key\) \};/);
+  // Every composition passes that same reader; nothing else reads a secret
+  // for the route.
+  assert.equal(positions(candidate, "credentials: claudeCredentials").length, 3);
   assert.match(candidate, /route: suspendedClaudeRouting\(named, code, claude\.openManagedClaudeClaims\)/);
   assert.match(candidate, /if \(resuming && claudeRoutingStatus\.status === "suspended" && claudeRouting\)\s*return \{ route: claudeRouting, routing: claudeRoutingStatus \};/);
   // Exactly three compositions exist in the entry: the ordinary selection, the

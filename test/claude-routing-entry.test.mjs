@@ -233,13 +233,20 @@ async function harness(t, { file = false, reply, turnTimeoutMs, handover = false
   // The panel handlers as the entry registers them (the snapshot is the
   // panel's visible state).
   const panelHandlers = new Map();
+  // Every key the entry asks the trusted secrets reader for: the application
+  // secrets at activation, and — only for a live Claude profile's launch, which
+  // no fixture profile here ever is — a claude:<project>:<profile> credential.
+  const secretAsks = [];
   const host = {
     host: {
       has: () => true,
-      call: async (name, input) =>
-        name === "secrets.get" && ["app:p", "app:q"].includes(input.key)
+      call: async (name, input) => {
+        if (name !== "secrets.get") return {};
+        secretAsks.push(input.key);
+        return ["app:p", "app:q"].includes(input.key)
           ? { value: "fixture-local-only" }
-          : {},
+          : {};
+      },
     },
     panels: {
       handle(name, handler) {
@@ -341,6 +348,7 @@ async function harness(t, { file = false, reply, turnTimeoutMs, handover = false
     outbound,
     privateInputs,
     events,
+    secretAsks,
     // The ingress result is the protocol disposition only; the settled turn
     // is an observation. A selection file carries no observer.
     settled: (messageId) =>
@@ -404,6 +412,9 @@ test(
     const first = await h.receive("om_dm1", "Remember WORD-abc123. Reply OK.");
     assert.equal(first.status, "received");
     assert.equal(h.settled("om_dm1").delivery, "sent");
+    // The entry hands the route a credentials reader (for a live profile);
+    // a fixture profile never asks it for one.
+    assert.deepEqual(h.secretAsks.filter((k) => k.startsWith("claude:")), []);
     assert.deepEqual(
       h.outbound.map(({ appId, params, data }) => [
         appId,

@@ -601,8 +601,17 @@ export function createManagedConversationExecutor(options) {
             providerProfileId: e.providerProfileId,
             workspacePath: e.workspacePath,
           });
+      // The fixture service is the qualified default. The one live exception
+      // is a Claude profile the provider config resolved with auth:"credential"
+      // under a live service: its project-bound credential is read by the CLI
+      // adapter at open, never here; nothing else live is ever launched.
+      const liveClaude =
+        config.provider === "claude" &&
+        config.mode === "live" &&
+        config.auth === "credential";
       if (
         !interactive &&
+        !liveClaude &&
         (config.mode !== "fixture" || config.auth !== "fixture")
       )
         throw error("waiting_credentials");

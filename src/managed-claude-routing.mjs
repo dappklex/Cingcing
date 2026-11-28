@@ -213,22 +213,34 @@ function bindings(projects, profile, snapshot) {
 }
 
 /**
- * The only live-mode fact this slice qualifies is the isolated loopback model.
- * A live endpoint never reaches here: the provider config refuses it first.
+ * The service mode follows the profile: a fixture profile (the isolated
+ * loopback model) runs as before, without any credential; the one live
+ * exception is a Claude profile qualified by the provider config against the
+ * reviewed gateway, whose project-bound credential the CLI adapter reads at
+ * open time through `credentials.get` — never here, never at composition.
  */
 export async function startManagedClaudeRouting(options) {
   if (
     !options ||
     Reflect.ownKeys(options).some(
-      (k) => !["file", "core", "projects", "profile", "observe", "turnTimeoutMs"].includes(k),
+      (k) =>
+        !["file", "core", "projects", "profile", "observe", "turnTimeoutMs", "credentials"].includes(k),
     ) ||
-    (options.observe !== undefined && typeof options.observe !== "function")
+    (options.observe !== undefined && typeof options.observe !== "function") ||
+    (options.credentials !== undefined &&
+      (typeof options.credentials !== "object" ||
+        options.credentials === null ||
+        typeof options.credentials.get !== "function"))
   )
     throw new Error("Invalid Claude routing options");
-  const { file, core, projects, profile, observe, turnTimeoutMs } = options;
+  const { file, core, projects, profile, observe, turnTimeoutMs, credentials } = options;
   const { byProject, workspaces } = bindings(projects, profile, core.snapshot());
+  const live = profile.mode === "live";
+  // A live profile can only launch through a credentials reader; without one
+  // nothing is composed (never a route whose every launch would fail).
+  if (live && !credentials) throw new Error("A credentials reader is required for a live Claude profile");
   const providerConfig = createManagedProviderConfig({
-    mode: "fixture",
+    mode: live ? "live" : "fixture",
     profiles: [profile],
     authorizedWorkspaces: [...workspaces],
     buildCodexInput,
@@ -255,13 +267,37 @@ export async function startManagedClaudeRouting(options) {
       contextService,
       providerConfig,
       runtimeOwner: claudeRuntimeOwner,
-      providerFactory: (options) =>
-        openClaudeSession({
+      providerFactory: (options) => {
+        if (!live)
+          return openClaudeSession({
+            ...options,
+            endpoint: profile.endpoint,
+            observe,
+            turnTimeoutMs,
+          });
+        // A live launch is bound to the one project whose workspace it runs
+        // in (bindings require distinct workspaces): the adapter derives the
+        // fixed credential reference from that project and this profile and
+        // reads the value itself, once per launch.
+        const binding = [...byProject.values()].find(
+          (b) => b.workspacePath === options.cwd,
+        );
+        if (!binding)
+          throw Object.assign(new Error("Claude live launch outside its binding"), {
+            code: "waiting_credentials",
+          });
+        return openClaudeSession({
           ...options,
           endpoint: profile.endpoint,
           observe,
           turnTimeoutMs,
-        }),
+          credential: {
+            projectId: binding.projectId,
+            profileId: profile.id,
+            get: (key) => credentials.get(key),
+          },
+        });
+      },
       processRegistry: createManagedProcessRegistry,
       retainGenericEnrollments: true,
       policy: {

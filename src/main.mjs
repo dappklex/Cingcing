@@ -709,6 +709,10 @@ async function composePlugin(host, options, atomic) {
         },
       });
     };
+    // The trusted secrets reader for a live Claude profile: the CLI adapter
+    // reads the project-bound credential through it once per launch (never at
+    // composition); a fixture profile never asks.
+    const claudeCredentials = { get: (key) => secrets.get(key) };
     if (!atomic) {
       // An audited caller may disable the selection file explicitly (the
       // rollback entry does): a residual claude-routing.json then never
@@ -732,6 +736,7 @@ async function composePlugin(host, options, atomic) {
           ...selection,
           file: claudeLedger,
           core: store,
+          credentials: claudeCredentials,
         });
       } else if (
         anchorProject &&
@@ -756,7 +761,13 @@ async function composePlugin(host, options, atomic) {
       const claudeModule = new URL("./managed-claude-routing.mjs", import.meta.url);
       const claude = await import(claudeModule.href);
       const { projects, profile } = atomic.managedClaudeRouting;
-      const selection = { projects, profile, file: claudeLedger, core: store };
+      const selection = {
+        projects,
+        profile,
+        file: claudeLedger,
+        core: store,
+        credentials: claudeCredentials,
+      };
       try {
         // The same validation as the ordinary entry: an invalid binding or
         // profile throws here and suspends only the listed projects.
@@ -1073,6 +1084,7 @@ async function composePlugin(host, options, atomic) {
               profile,
               file: claudeLedger,
               core: store,
+              credentials: claudeCredentials,
             });
             return { route, routing: { status: "composed" } };
           } catch (error) {
