@@ -671,6 +671,26 @@ export async function startManagedClaudeRouting(options) {
       return null;
     return event;
   };
+  // What a withdrawal's stop already disposed, read from the ledger alone:
+  // the turns the stop cut off that no settlement accounts yet, the sources
+  // the executor refused before any launch with the session a cut or
+  // timed-out turn left blocked (fenced with that code at the turn's own
+  // settlement, or still carrying the dispatch refusal), the sources a
+  // withdrawal marked never served, and the claims that were served through
+  // to an answer anyway. A refused withdrawal's stop has done all of this
+  // before it refuses, so both its refusal and status() name the same facts
+  // until a later withdrawal settles them.
+  const dispositions = (projectId) => ({
+    interrupted: store.claudeInterruptedTurns(projectId).length,
+    refused:
+      store.claudeFencedSources(projectId).filter((r) => r.reason === "session_conflict")
+        .length +
+      store
+        .claudeClaimedNeverStarted(projectId)
+        .filter((r) => r.code === "session_conflict").length,
+    neverServed: store.claudeWithdrawnBeforeTurn(projectId).length,
+    drained: store.claudeTurns(projectId).filter((t) => t.status === "completed").length,
+  });
   // One claimed source, queued in the binding's turn order. A rejected turn
   // is its caller's result, never the next source's start.
   const enqueue = (binding, event, transport) => {
@@ -946,9 +966,6 @@ export async function startManagedClaudeRouting(options) {
         fenced: store.claudeFencedSources(projectId).length,
         // Of those, the ones no healthy transport has served yet.
         unserved: store.claudeUnservedSources(projectId).length,
-        // Sources the route claimed that provably never started, marked so at
-        // a withdrawal: never answered, still deduped, never replayed.
-        neverServed: store.claudeWithdrawnBeforeTurn(projectId).length,
         // Of the claimed-but-never-started, what the next live transport
         // would resume, and what is stranded without a usable payload.
         resumable,
@@ -956,6 +973,12 @@ export async function startManagedClaudeRouting(options) {
         // Turns a withdrawal settled as never answered (never completed, or a
         // reply it provably never tried to send).
         abandoned: store.claudeWithdrawnTurns(projectId).length,
+        // What the stops already cut or refused and no withdrawal settled —
+        // the turns cut off, the sources refused before any launch, the
+        // sources marked never served, the claims served through anyway: the
+        // same dispositions a refused withdrawal names, standing until a
+        // later withdrawal accounts them.
+        ...dispositions(projectId),
         // Replies whose send began and ended unknown: what makes a withdrawal
         // refuse, visible until the operator reconciles it.
         unconfirmed: store
@@ -999,10 +1022,17 @@ export async function startManagedClaudeRouting(options) {
       // timeout; a source already queued behind the cut-off turns, dispatched
       // after the stop on the controller's own terms (a new session once the
       // stop released the fenced one, otherwise session_conflict and no turn).
-      // Still busy past it: refused, nothing settled.
+      // Still busy past it: refused, nothing settled. The refusal is not a
+      // no-op: the stop above has already cut the turns that were in flight
+      // and let the executor dispose of the sources queued behind them. It
+      // names what was lost the way status() keeps naming it — the cut
+      // turns, the sources refused before any launch, the sources marked
+      // never served, the claims served through anyway — so the operator
+      // reconciles from the dispositions, not from silence.
       if (!(await within(binding.chain, WITHDRAW_GRACE_MS)))
         throw Object.assign(new Error("Claude private-chat turn still in flight"), {
           code: "claude_handover_turn_in_flight",
+          ...dispositions(projectId),
         });
       assertLedgerFile();
       // A source the route claimed that provably never started — one that

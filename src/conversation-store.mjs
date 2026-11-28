@@ -532,6 +532,29 @@ export class ConversationStore {
         settledAt: r.settled_at,
       }));
   }
+  // Turns a stop cut off that no withdrawal has settled yet: not completed,
+  // their dispatch ran on a launch the stop marked stopped, their writer
+  // released, and no claude_withdrawn_turns row accounts them. A turn still
+  // in flight runs on an active launch and is never listed; a turn cut by a
+  // mere timeout keeps its launch and is never listed either — this is the
+  // stop's own work, and a later withdrawal's settlement reads the same
+  // turns and moves them to abandoned.
+  claudeInterruptedTurns(projectId) {
+    return this.#db
+      .prepare(
+        `SELECT t.id, d.source_key FROM managed_turns t
+         JOIN owned_sessions s ON s.id = t.session
+         JOIN conversations c ON c.id = s.conversation
+         LEFT JOIN managed_dispatches d ON d.task = t.task AND d.message = t.message
+         JOIN managed_launches l ON l.id = d.launch AND l.state = 'stopped'
+         WHERE c.project = ? AND t.status != 'completed' AND t.writer_held = 0
+           AND NOT EXISTS (SELECT 1 FROM claude_withdrawn_turns w
+                           WHERE w.project = c.project AND w.turn_id = t.id)
+         ORDER BY t.id`,
+      )
+      .all(id(projectId))
+      .map((r) => ({ id: r.id, sourceKey: r.source_key ?? null }));
+  }
   settleClaudeWithdrawnTurns(projectId, turns, settledAt) {
     if (!Number.isSafeInteger(settledAt) || settledAt < 0)
       throw new TypeError("Invalid settlement time");

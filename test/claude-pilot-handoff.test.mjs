@@ -847,7 +847,7 @@ test("a source that reached the route behind a turn the withdrawal cuts off — 
   await service.close();
   h.decide(T0 + 120000);
   const again = await h.start(h.record());
-  assert.deepEqual(again.status("p"), { status: "active", channelId: "dm:oc_dm", pending: 0, fenced: 1, unserved: 0, abandoned: 1, neverServed: 1, unconfirmed: 0, resumable: 0, stranded: 0 });
+  assert.deepEqual(again.status("p"), { status: "active", channelId: "dm:oc_dm", pending: 0, fenced: 1, unserved: 0, abandoned: 1, neverServed: 1, unconfirmed: 0, resumable: 0, stranded: 0, interrupted: 0, refused: 0, drained: 0 });
   assert.equal(again.claims("p", "oc_dm", "om_new2", "x"), true);
   assert.deepEqual(await h.receive(again, "om_new2", "Remember WORD-q2. Reply OK."), { status: "ignored" });
   assert.equal(h.hold.requests, 1);
