@@ -759,8 +759,14 @@ test(
         },
         async (c) => {
           assert.deepEqual(await c.emit("p", 1), { status: "duplicate" });
+          // The ingress disposition settles on the durable receipt; the
+          // turn's reply leaves in the background like any other turn's.
           assert.deepEqual(await c.emit("p", 2), { status: "received" });
-          assert.equal(h.outbound.length, outboundBefore + 3);
+          await eventually(
+            () => h.outbound.length === outboundBefore + 3,
+            "the re-composed route's new reply",
+            60000,
+          );
           assert.deepEqual(await c.emit("q", 1), { status: "received" });
           assert.equal(JSON.parse(h.outbound.at(-1).data.content).text, "stored WORD-atomic11");
           assert.equal(h.requests, requestsAfterB + 1);

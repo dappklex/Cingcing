@@ -696,7 +696,203 @@ export async function startManagedClaudeRouting(options) {
     }
   }
 
-  async function route(binding, event, transport) {
+  // The claim and the canonical event that must survive a transport loss are
+  // one row, one write: the receipt the ingress callback settles on carries
+  // the turn's own source with it. Over-cap payloads claim without one — the
+  // receipt still stands, the resume strands visibly, nothing is guessed.
+  const pendingPayload = (binding, event) => {
+    try {
+      const payload = JSON.stringify({ v: 1, approvalId: binding.approvalId, event });
+      return Buffer.byteLength(payload) <= 262144 ? payload : null;
+    } catch {
+      return null;
+    }
+  };
+  // The pending payload a claim carries, if this binding may still serve it:
+  // the same audience checks the live path applies, plus the claim row's own
+  // identity (channel, actor, both ids). Null means stranded — visible in the
+  // ledger and the status counts, never replayed.
+  const pendingEvent = (binding, source) => {
+    let payload = null;
+    try {
+      payload =
+        typeof source.pending_event === "string" ? JSON.parse(source.pending_event) : null;
+    } catch {
+      payload = null;
+    }
+    const event =
+      payload?.v === 1 && payload.approvalId === binding.approvalId ? payload.event : null;
+    if (
+      !event ||
+      source.channel !== binding.channelId ||
+      source.actor_id !== binding.ownerId ||
+      !isCanonicalFeishuInbound(event) ||
+      event.chatType !== "p2p" ||
+      event.messageType !== "text" ||
+      event.messageId !== source.message_id ||
+      event.eventId !== source.event_id ||
+      event.actorId !== binding.ownerId ||
+      (binding.chatId !== null && event.chatId !== binding.chatId) ||
+      (binding.fence && (ownerPilotCommand(event.text) || fencedReason(binding, event)))
+    )
+      return null;
+    return event;
+  };
+  // What a withdrawal's stop disposes, read from the ledger alone: the turns
+  // a stop cut off that no settlement accounts yet, the sources the executor
+  // refused before any launch with the session a cut or timed-out turn left
+  // blocked (fenced with that code at the turn's own settlement, or still
+  // carrying the dispatch refusal), the sources a withdrawal marked never
+  // served, and the claims that were served through to an answer anyway.
+  const lifetimeDispositions = (projectId) => ({
+    interrupted: store.claudeInterruptedTurns(projectId),
+    refused:
+      store.claudeFencedSources(projectId).filter((r) => r.reason === "session_conflict")
+        .length +
+      store
+        .claudeClaimedNeverStarted(projectId)
+        .filter((r) => r.code === "session_conflict").length,
+    neverServed: store.claudeWithdrawnBeforeTurn(projectId).length,
+    drained: store.claudeTurns(projectId).filter((t) => t.status === "completed").length,
+  });
+  // The stop's OWN work, not the project's lifetime: the withdrawal
+  // snapshots the ledger before its stop runs, and the counts are the
+  // differences against that snapshot — an earlier stop or timeout keeps
+  // what it cut, refused and served, and a later withdrawal re-snapshots.
+  // neverServed is the withdrawal record's own count (the rows a withdrawal
+  // marked), standing whatever binding reads it, across restarts too. A
+  // route that never withdrew has no stop to name: interrupted, refused and
+  // drained read zero. A refused withdrawal's stop has done its work before
+  // it refuses, so both its refusal and status() name the same facts until
+  // a later withdrawal settles them.
+  const dispositions = (binding, projectId) => {
+    const neverServed = store.claudeWithdrawnBeforeTurn(projectId).length;
+    const pre = binding.preStop;
+    if (!pre) return { interrupted: 0, refused: 0, neverServed, drained: 0 };
+    const live = lifetimeDispositions(projectId);
+    return {
+      interrupted: live.interrupted.filter((turn) => !pre.interruptedIds.has(turn.id)).length,
+      refused: Math.max(0, live.refused - pre.refused),
+      neverServed,
+      drained: Math.max(0, live.drained - pre.drained),
+    };
+  };
+  // The withdrawal's own resolution. While it runs, the binding carries the
+  // withdrawing flag, and the routing's session_conflict fence stays out of
+  // that lane: a source refused behind the stop is recorded by the
+  // withdrawal itself (withdrawn_before_turn), never fenced
+  // session_conflict by the turn path — the two markings name different
+  // deaths, and the withdrawal's ledger reads go by reason.
+  const withdrawBinding = async (binding, projectId) => {
+    assertLedgerFile();
+    // Read-only, at once: a send that already ended unknown is a hit
+    // whatever the chain does.
+    const stood = settleWithdrawnClaudeTurns(store, projectId, { write: false });
+    const ended = stood.refused?.unconfirmed?.filter((r) => r.state === "uncertain") ?? [];
+    if (ended.length) throw unknownRefusal(stood, ended);
+    const quiet = await within(binding.chain, WITHDRAW_GRACE_MS);
+    // Read-only again, before anything is stopped. A send still in flight
+    // may still end well, so with the bound expired and a turn running only
+    // a send that ended unknown is a hit; with the chain quiet (no live send
+    // left) a send still marked sending is one too: it ended without its
+    // result.
+    const pre = settleWithdrawnClaudeTurns(store, projectId, { write: false });
+    const hits = pre.refused?.unconfirmed?.filter((r) => quiet || r.state === "uncertain") ?? [];
+    if (hits.length) throw unknownRefusal(pre, hits);
+    // Snapshot before the stop runs: whatever the ledger already disposed is
+    // an earlier stop's or timeout's work, never this stop's own.
+    const before = lifetimeDispositions(projectId);
+    binding.preStop = {
+      interruptedIds: new Set(before.interrupted.map((turn) => turn.id)),
+      refused: before.refused,
+      drained: before.drained,
+    };
+    await stopBinding(binding);
+    // The stop settles the turns it cut off. What remains of the chain gets
+    // the same bound to go quiet: a send in flight, ending within its own
+    // timeout; a source already queued behind the cut-off turns, dispatched
+    // after the stop on the controller's own terms (a new session once the
+    // stop released the fenced one, otherwise session_conflict and no turn).
+    // Still busy past it: refused, nothing settled. The refusal is not a
+    // no-op: the stop above has already cut the turns that were in flight
+    // and let the executor dispose of the sources queued behind them. It
+    // names what was lost the way status() keeps naming it — the cut
+    // turns, the sources refused before any launch, the sources marked
+    // never served, the claims served through anyway — so the operator
+    // reconciles from the dispositions, not from silence.
+    if (!(await within(binding.chain, WITHDRAW_GRACE_MS)))
+      throw Object.assign(new Error("Claude private-chat turn still in flight"), {
+        code: "claude_handover_turn_in_flight",
+        ...dispositions(binding, projectId),
+      });
+    assertLedgerFile();
+    // A source the route claimed that provably never started — one that
+    // reached the route behind a turn the stop cut off: its claim was
+    // written at receipt (a source queues with its claim, never at turn
+    // start), and its dispatch was refused before any launch (or never
+    // made): no model request, no reply, no turn. Marked as never served,
+    // durably and visibly, before the settlement reads the ledger.
+    // Its claim stands: the source stays deduped (a redelivery is a
+    // duplicate, never a replay), and stays off the ordinary path.
+    const neverStarted = store.claudeClaimedNeverStarted(projectId);
+    for (const source of neverStarted)
+      store.fenceClaudeSource({
+        projectId,
+        channelId: binding.channelId,
+        messageId: source.message_id,
+        eventId: source.event_id,
+        reason: "withdrawn_before_turn",
+        fencedAt: Date.now(),
+      });
+    if (binding.unconfirmed) throw drainUnconfirmed();
+    const drained = settleWithdrawnClaudeTurns(store, projectId);
+    if (drained.refused) throw drainRefusal(drained.refused);
+    // Audited again, read-only: the settlement left nothing to settle and
+    // nothing unknown.
+    const again = settleWithdrawnClaudeTurns(store, projectId, { write: false });
+    if (again.refused || again.settled.length)
+      throw drainUnconfirmed("Claude private-chat settlement unconfirmed after writing");
+    await retire(binding);
+    assertLedgerFile();
+    return { abandoned: drained.settled.length, neverServed: neverStarted.length };
+  };
+  // One claimed source, queued in the binding's turn order. A rejected turn
+  // is its caller's result, never the next source's start.
+  const enqueue = (binding, event, transport) => {
+    const previous = binding.chain;
+    const run = previous.then(
+      () => turn(binding, event, transport),
+      () => turn(binding, event, transport),
+    );
+    binding.chain = run.catch(() => {});
+    return run;
+  };
+  // A background turn: tracked for close(), observed when it settles. The
+  // ingress callback has long returned by then — the settled turn is an
+  // observation for the owner's measurements, never a business receipt.
+  const track = (projectId, messageId, run) => {
+    const operation = run.catch((error) => {
+      if (error?.code === "authorization_revoked") return { status: "ignored" };
+      throw error;
+    });
+    operations.add(operation);
+    operation.finally(() => operations.delete(operation)).catch(() => {});
+    if (observe)
+      operation.then((settled) => {
+        try {
+          observe(
+            Object.freeze({
+              kind: "settled",
+              projectId,
+              messageId,
+              ...settled,
+            }),
+          );
+        } catch {}
+      });
+  };
+
+  function route(binding, event, transport) {
     if (closed || binding.retired || !binding.authorized) return { status: "ignored" };
     if (
       !isCanonicalFeishuInbound(event) ||
@@ -727,21 +923,31 @@ export async function startManagedClaudeRouting(options) {
     }
     // The claim is durable and ordered ahead of the turn it authorizes, so a
     // redelivered source is a duplicate even while the first copy is queued.
+    // The receipt is written HERE — synchronously, with the event it must
+    // carry — so the ingress callback settles before any turn runs and the
+    // host's callback deadline never waits behind a model. The turn is the
+    // claim's consequence, run in the background on the binding's order.
     const sourceKey = event.messageId;
     if (binding.jobs.has(sourceKey) || store.hasClaudeSource(binding.projectId, sourceKey))
       return { status: "duplicate" };
+    const claimed = store.claimClaudeSource({
+      projectId: binding.projectId,
+      channelId: binding.channelId,
+      messageId: sourceKey,
+      eventId: event.eventId,
+      actorId: event.actorId,
+      claimedAt: Date.now(),
+      pendingEvent: pendingPayload(binding, event),
+    });
+    if (!claimed) return { status: "duplicate" };
     binding.jobs.set(sourceKey, { check: null });
-    const previous = binding.chain;
-    const run = previous.then(
-      () => turn(binding, event, transport),
-      () => turn(binding, event, transport),
-    );
-    // A rejected turn is this caller's result, never the next source's.
-    binding.chain = run.catch(() => {});
-    return run;
+    const run = enqueue(binding, event, transport);
+    return { status: "received", run };
   }
 
-  // One claimed source, executed in the binding's turn order.
+  // One claimed source, executed in the binding's turn order. Its claim was
+  // written when the source was received — by route() for a live delivery,
+  // or before this process ever ran for a resumed one.
   async function turn(binding, event, transport) {
     const check = () => {
       transport.check();
@@ -750,17 +956,6 @@ export async function startManagedClaudeRouting(options) {
     const sourceKey = event.messageId;
     if (closed || binding.retired || !binding.authorized) return { status: "ignored" };
     check();
-    if (
-      !store.claimClaudeSource({
-        projectId: binding.projectId,
-        channelId: binding.channelId,
-        messageId: sourceKey,
-        eventId: event.eventId,
-        actorId: event.actorId,
-        claimedAt: Date.now(),
-      })
-    )
-      return { status: "duplicate" };
     binding.chatId ??= event.chatId;
     const send = (text, uuid) =>
       transport.sendText({
@@ -808,6 +1003,30 @@ export async function startManagedClaudeRouting(options) {
         const delivery = await deliver(settled.outboxId, binding, event, send, check);
         return { status: "received", delivery, dispatchId: admission.dispatchId };
       }
+      // A dispatch the executor refused before any launch or turn — the
+      // session a timed-out or cut-off turn left blocked is this source's
+      // verdict. The durable claim plus the enrollment's dedup make every
+      // later attempt a duplicate for good, so this source will never be
+      // served on this binding and must never count resumable. Fenced with
+      // the refusal's own code: kept out without a turn, durable and
+      // visible, never replayed — the owner's resend is a new message.
+      // A withdrawal being resolved marks its own never-started sources
+      // (withdrawn_before_turn), so while binding.withdrawing this fence
+      // stays out of that lane.
+      if (
+        settled.code === "session_conflict" &&
+        !settled.turnId &&
+        !settled.outboxId &&
+        !binding.withdrawing
+      )
+        store.fenceClaudeSource({
+          projectId: binding.projectId,
+          channelId: binding.channelId,
+          messageId: sourceKey,
+          eventId: event.eventId,
+          reason: "session_conflict",
+          fencedAt: Date.now(),
+        });
       // No model reply to send: report the durable state, never invent text.
       return {
         status: "received",
@@ -873,34 +1092,71 @@ export async function startManagedClaudeRouting(options) {
       if (closed) return Promise.resolve({ status: "ignored" });
       const binding = byProject.get(projectId);
       if (!binding) return Promise.resolve({ status: "ignored" });
-      const operation = route(binding, event, transport).catch((error) => {
-        if (error?.code === "authorization_revoked") return { status: "ignored" };
-        throw error;
-      });
-      operations.add(operation);
-      operation.finally(() => operations.delete(operation)).catch(() => {});
-      // The ingress callback result is the protocol disposition only: the owned
-      // Feishu callback admits exactly { status }. The settled turn is an
-      // observation for the owner's measurements, never a business receipt.
-      return operation.then((settled) => {
-        if (observe) {
-          try {
-            observe(
-              Object.freeze({
-                kind: "settled",
-                projectId,
-                messageId: event.messageId,
-                ...settled,
-              }),
-            );
-          } catch {}
+      // The ingress callback result is the protocol disposition only: the
+      // owned Feishu callback admits exactly { status }, and it settles on
+      // the durable receipt route() wrote — never behind the model turn,
+      // which runs in the background, tracked for close() and observed when
+      // it settles.
+      let settled;
+      try {
+        settled = route(binding, event, transport);
+      } catch (error) {
+        if (error?.code === "authorization_revoked") return Promise.resolve({ status: "ignored" });
+        return Promise.reject(error);
+      }
+      if (settled.run) track(projectId, event.messageId, settled.run);
+      return Promise.resolve({ status: settled.status });
+    },
+    // One fresh transport, one pass over the claims that provably never
+    // started: the ledger's positive proof decides (no dispatch row, or one
+    // refused before any launch — never a conclusion from a missing row
+    // alone), and the pending payload must still agree with this binding
+    // (generation, channel, actor, ids, the same audience checks). Stranded
+    // payloads stay visible and are never replayed; an in-flight turn holds
+    // its source in jobs, a dispatched one left the proof, so this is
+    // idempotent however often a transport connects.
+    resume(projectId, transport) {
+      if (closed) return;
+      const binding = byProject.get(projectId);
+      if (!binding || binding.retired || !binding.authorized) return;
+      let candidates;
+      try {
+        candidates = store
+          .claudeClaimedNeverStarted(projectId)
+          // A source refused session_conflict before any launch was answered:
+          // the dispatch refusal is the settled reply (F2), in the timeout
+          // lane and in a withdrawal's lane alike — never replayed.
+          .filter((source) => source.code !== "session_conflict");
+      } catch {
+        return;
+      }
+      for (const source of candidates) {
+        const sourceKey = source.message_id;
+        if (binding.jobs.has(sourceKey)) continue;
+        const event = pendingEvent(binding, source);
+        if (!event) continue;
+        try {
+          checkBinding(binding);
+        } catch {
+          continue;
         }
-        return { status: settled.status };
-      });
+        binding.jobs.set(sourceKey, { check: null });
+        track(projectId, sourceKey, enqueue(binding, event, transport));
+      }
     },
     status(projectId) {
       const binding = byProject.get(projectId);
       if (closed || !binding) return { status: "unavailable" };
+      // Claimed sources that provably never started, split by what a live
+      // transport would still do: resumable (proof and payload agree) and
+      // stranded (no usable payload) — both visible, neither replayed. A
+      // source refused session_conflict before any launch is neither: the
+      // dispatch refusal settled it (F2), in the timeout lane and in a
+      // withdrawal's lane alike.
+      const claimed = store
+        .claudeClaimedNeverStarted(projectId)
+        .filter((source) => source.code !== "session_conflict");
+      const resumable = claimed.filter((source) => pendingEvent(binding, source) !== null).length;
       return {
         status: binding.retired ? (binding.drained ? "retired" : "draining") : binding.authorized ? "active" : "unauthorized",
         channelId: binding.channelId,
@@ -909,12 +1165,27 @@ export async function startManagedClaudeRouting(options) {
         fenced: store.claudeFencedSources(projectId).length,
         // Of those, the ones no healthy transport has served yet.
         unserved: store.claudeUnservedSources(projectId).length,
-        // Sources the route claimed that provably never started, marked so at
-        // a withdrawal: never answered, still deduped, never replayed.
-        neverServed: store.claudeWithdrawnBeforeTurn(projectId).length,
+        // Of the claimed-but-never-started, what the next live transport
+        // would resume, and what is stranded without a usable payload.
+        resumable,
+        stranded: claimed.length - resumable,
         // Turns a withdrawal settled as never answered (never completed, or a
         // reply it provably never tried to send).
         abandoned: store.claudeWithdrawnTurns(projectId).length,
+        // What the stops already cut or refused and no withdrawal settled —
+        // the turns cut off, the sources refused before any launch, the
+        // sources marked never served, the claims served through anyway: the
+        // same dispositions a refused withdrawal names, standing until a
+        // later withdrawal accounts them.
+        ...dispositions(binding, projectId),
+        // Sources refused before any launch with the session a turn left
+        // blocked, counted for their lifetime whatever binding reads them,
+        // across restarts too: the timeout lane's fenced rows and the
+        // withdrawal lane's still-unmarked claims. The latter leave the
+        // count when the next successful withdrawal marks them
+        // withdrawn_before_turn (neverServed taking them over); the fences
+        // are never re-marked.
+        refusedBeforeStart: lifetimeDispositions(projectId).refused,
         // Replies whose send began and ended unknown: what makes a withdrawal
         // refuse, visible until the operator reconciles it.
         unconfirmed: store
@@ -937,62 +1208,12 @@ export async function startManagedClaudeRouting(options) {
     async withdraw(projectId) {
       const binding = byProject.get(projectId);
       if (closed || !binding) throw new Error("Claude private-chat binding unavailable");
-      assertLedgerFile();
-      // Read-only, at once: a send that already ended unknown is a hit
-      // whatever the chain does.
-      const stood = settleWithdrawnClaudeTurns(store, projectId, { write: false });
-      const ended = stood.refused?.unconfirmed?.filter((r) => r.state === "uncertain") ?? [];
-      if (ended.length) throw unknownRefusal(stood, ended);
-      const quiet = await within(binding.chain, WITHDRAW_GRACE_MS);
-      // Read-only again, before anything is stopped. A send still in flight
-      // may still end well, so with the bound expired and a turn running only
-      // a send that ended unknown is a hit; with the chain quiet (no live send
-      // left) a send still marked sending is one too: it ended without its
-      // result.
-      const pre = settleWithdrawnClaudeTurns(store, projectId, { write: false });
-      const hits = pre.refused?.unconfirmed?.filter((r) => quiet || r.state === "uncertain") ?? [];
-      if (hits.length) throw unknownRefusal(pre, hits);
-      await stopBinding(binding);
-      // The stop settles the turns it cut off. What remains of the chain gets
-      // the same bound to go quiet: a send in flight, ending within its own
-      // timeout; a source already queued behind the cut-off turns, dispatched
-      // after the stop on the controller's own terms (a new session once the
-      // stop released the fenced one, otherwise session_conflict and no turn).
-      // Still busy past it: refused, nothing settled.
-      if (!(await within(binding.chain, WITHDRAW_GRACE_MS)))
-        throw Object.assign(new Error("Claude private-chat turn still in flight"), {
-          code: "claude_handover_turn_in_flight",
-        });
-      assertLedgerFile();
-      // A source the route claimed that provably never started — one that
-      // reached the route behind a turn the stop cut off: its own turn began
-      // only after the cut (a claim is written when a turn begins, not when a
-      // source is queued), and its dispatch was refused before any launch (or
-      // never made): no model request, no reply, no turn. Marked as never
-      // served, durably and visibly, before the settlement reads the ledger.
-      // Its claim stands: the source stays deduped (a redelivery is a
-      // duplicate, never a replay), and stays off the ordinary path.
-      const neverStarted = store.claudeClaimedNeverStarted(projectId);
-      for (const source of neverStarted)
-        store.fenceClaudeSource({
-          projectId,
-          channelId: binding.channelId,
-          messageId: source.message_id,
-          eventId: source.event_id,
-          reason: "withdrawn_before_turn",
-          fencedAt: Date.now(),
-        });
-      if (binding.unconfirmed) throw drainUnconfirmed();
-      const drained = settleWithdrawnClaudeTurns(store, projectId);
-      if (drained.refused) throw drainRefusal(drained.refused);
-      // Audited again, read-only: the settlement left nothing to settle and
-      // nothing unknown.
-      const again = settleWithdrawnClaudeTurns(store, projectId, { write: false });
-      if (again.refused || again.settled.length)
-        throw drainUnconfirmed("Claude private-chat settlement unconfirmed after writing");
-      await retire(binding);
-      assertLedgerFile();
-      return { abandoned: drained.settled.length, neverServed: neverStarted.length };
+      binding.withdrawing = true;
+      try {
+        return await withdrawBinding(binding, projectId);
+      } finally {
+        binding.withdrawing = false;
+      }
     },
     // The ledger this route opened is still the file at its path and Core's
     // record still names it: what the withdrawal's record change re-checks

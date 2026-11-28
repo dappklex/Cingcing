@@ -267,6 +267,66 @@ test("recheck after a sleep-like gap leaves an SDK retry in charge and only repl
   assert.equal(f.callbacks.length, 2, "a second failure before verified stability stays blocked");
 });
 
+test("a slot disposed by the host's callback deadline is replaced like a terminal sdk fault, in generation, bounded, and a callback failure is never a replacement", async (t) => {
+  const samples = [];
+  let now = 1_000_000;
+  const f = await setup(t, {
+    publishConnection() {},
+    transport() {
+      const sample = { state: "connected", sdkState: "connected", capability: "available", faultCode: null };
+      samples.push(sample);
+      return {
+        getHealthSnapshot: () => ({ ...sample }),
+        async refreshHealth() { return { ...sample }; },
+      };
+    },
+  });
+  f.runtime.clock = () => now;
+  await f.runtime.connect("p");
+  // The host fenced itself on its callback deadline and disposed its worker:
+  // nothing acknowledges such a callback and no reply leaves through it, so
+  // the periodic check owns the replacement, exactly as for sdk_failed.
+  Object.assign(samples[0], { state: "blocked", faultCode: "callback_timeout" });
+  const old = f.callbacks[0].attempt;
+  now += 60_000;
+  await f.runtime.recheckTransport();
+  assert.equal(f.callbacks.length, 2, "the disposed slot is replaced");
+  assert.equal(f.runtime.project("p").connectionStatus, "connected");
+  assert.throws(() => current(f.runtime, old), unavailable);
+  // A callback that merely failed is a live callback's business, never a
+  // replacement: the slot keeps serving.
+  Object.assign(samples[1], { state: "blocked", faultCode: "callback_failed" });
+  now += 60_000;
+  await f.runtime.recheckTransport();
+  assert.equal(f.callbacks.length, 2, "a callback_failed slot is never replaced");
+  // Bounded: three starts per window, then the check stops replacing.
+  const clearStability = async () => {
+    now += 60_000;
+    await f.runtime.recheckTransport();
+    now += 60_000;
+    await f.runtime.recheckTransport();
+  };
+  // The spent probe only clears through a stable connected window, so the
+  // slot the first replacement left — the one this test kept flipping —
+  // returns to health before the bound is exercised.
+  Object.assign(samples[1], { state: "connected", sdkState: "connected", faultCode: null });
+  await clearStability();
+  Object.assign(samples[1], { state: "blocked", faultCode: "callback_timeout" });
+  now += 60_000;
+  await f.runtime.recheckTransport();
+  assert.equal(f.callbacks.length, 3, "second replacement within the window");
+  await clearStability();
+  Object.assign(samples[2], { state: "blocked", faultCode: "callback_timeout" });
+  now += 60_000;
+  await f.runtime.recheckTransport();
+  assert.equal(f.callbacks.length, 4, "third replacement within the window");
+  await clearStability();
+  Object.assign(samples[3], { state: "blocked", faultCode: "callback_timeout" });
+  now += 60_000;
+  await f.runtime.recheckTransport();
+  assert.equal(f.callbacks.length, 4, "the probe cap holds: no fourth start");
+});
+
 test("startup timeout with unconfirmed disposal cannot start a successor", async (t) => {
   const f = await setup(t, {
     publishConnection() {},

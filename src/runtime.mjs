@@ -686,8 +686,15 @@ export class Runtime {
           continue;
 
         let health = slot?.getHealthSnapshot?.();
+        // A slot the host itself fenced is dead for good. A terminal SDK
+        // fault always was; a callback the host timed out is the same kind
+        // of death — the worker is disposed and nothing on this slot can
+        // send. A callback that failed (callback_failed) disposes its
+        // worker the same way: the slot is just as dead, only never
+        // replaced by this check.
         const terminated = () =>
-          health?.state === "blocked" && health.faultCode === "sdk_failed";
+          health?.state === "blocked" &&
+          (health.faultCode === "sdk_failed" || health.faultCode === "callback_timeout");
         let refreshed = false;
         if (slot && !terminated() && (resumed || probe?.spent || health?.state !== "connected")) {
           try {
@@ -1258,6 +1265,33 @@ export class Runtime {
         slots = this.connections;
         slots.set(id, connection);
         if (!repair) this.unreadyProjects.delete(id);
+        // A fresh transport is the route's one chance to serve what an
+        // earlier transport received but provably never started: the route
+        // decides from its own ledger, idempotently, whatever connected
+        // here. Fire and forget — this connect's callback budget is not the
+        // resumed turn's, and the transport's own checks guard every send.
+        const resumeRouting = this.#claudeRouting;
+        if (typeof resumeRouting?.resume === "function") {
+          try {
+            resumeRouting.resume(id, {
+              appId: p.appId,
+              check: () => {
+                if (
+                  !current() ||
+                  this.#ingressObservations.get(connection) !== observation
+                )
+                  throw Object.assign(new Error("Claude transport retired"), {
+                    code: "authorization_revoked",
+                  });
+              },
+              sendText: (input, assertCurrent) =>
+                createFeishuEgressDiagnostic(input.uuid, () => {
+                  assertCurrent();
+                  return true;
+                }).run(() => connection.sendText(input)),
+            });
+          } catch {}
+        }
       } finally {
         this.connecting.delete(connection);
       }

@@ -131,7 +131,8 @@ export class ConversationStore {
       `);
       // The Claude private-chat route records each claimed source before
       // admission, so a retired audience never lets an old source fall back.
-      if (claudeRouting) this.#db.exec(`
+      if (claudeRouting) {
+        this.#db.exec(`
         CREATE TABLE IF NOT EXISTS claude_dm_sources (
           project TEXT NOT NULL, channel TEXT NOT NULL, message_id TEXT NOT NULL,
           event_id TEXT NOT NULL, actor_id TEXT NOT NULL, claimed_at INTEGER NOT NULL,
@@ -147,6 +148,20 @@ export class ConversationStore {
           source_key TEXT, settled_at INTEGER NOT NULL,
           PRIMARY KEY(project,turn_id));
       `);
+        // The pending event a claim carries: the canonical source itself, so
+        // the turn a transport received but never started can be served by
+        // the next one. Nullable by design — claims predate the column and
+        // over-cap payloads claim without one — so no version moves and a
+        // reader that ignores it reads the same ledger.
+        if (
+          !this.#db
+            .prepare(
+              "SELECT 1 FROM pragma_table_info('claude_dm_sources') WHERE name='pending_event'",
+            )
+            .get()
+        )
+          this.#db.exec("ALTER TABLE claude_dm_sources ADD COLUMN pending_event TEXT");
+      }
       migrateOwnedLedger(this.#db);
       migrateManagedExecutor(this.#db);
       migrateManagedOutbound(this.#db, version);
@@ -368,13 +383,18 @@ export class ConversationStore {
   }
   // Durable claim of one private-chat source by the Claude route. The first
   // claim wins; a later delivery of the same message is a duplicate forever.
-  claimClaudeSource({ projectId, channelId, messageId, eventId, actorId, claimedAt }) {
+  // `pendingEvent` is the serialized canonical source the turn will need if
+  // the receiving transport dies before the turn starts — written in this
+  // same row, this same write, or not at all.
+  claimClaudeSource({ projectId, channelId, messageId, eventId, actorId, claimedAt, pendingEvent = null }) {
     if (!Number.isSafeInteger(claimedAt) || claimedAt < 0) throw new TypeError("Invalid claim time");
+    if (pendingEvent !== null && typeof pendingEvent !== "string")
+      throw new TypeError("Invalid pending event");
     return this.#db.prepare(
-      `INSERT OR IGNORE INTO claude_dm_sources(project,channel,message_id,event_id,actor_id,claimed_at)
-       VALUES(?,?,?,?,?,?)`,
+      `INSERT OR IGNORE INTO claude_dm_sources(project,channel,message_id,event_id,actor_id,claimed_at,pending_event)
+       VALUES(?,?,?,?,?,?,?)`,
     ).run(
-      id(projectId), id(channelId), id(messageId), id(eventId), id(actorId), claimedAt,
+      id(projectId), id(channelId), id(messageId), id(eventId), id(actorId), claimedAt, pendingEvent,
     ).changes === 1;
   }
   hasClaudeSource(projectId, messageId) {
@@ -419,7 +439,7 @@ export class ConversationStore {
   claudeClaimedNeverStarted(projectId) {
     return this.#db
       .prepare(
-        `SELECT s.message_id, s.event_id, s.actor_id, s.claimed_at, d.code
+        `SELECT s.message_id, s.event_id, s.actor_id, s.channel, s.claimed_at, s.pending_event, d.code
          FROM claude_dm_sources s
          LEFT JOIN managed_dispatches d
            ON d.source_key=s.message_id
@@ -527,6 +547,32 @@ export class ConversationStore {
         sourceKey: r.source_key ?? null,
         settledAt: r.settled_at,
       }));
+  }
+  // Turns a stop cut off that no withdrawal has settled yet: not completed,
+  // their dispatch ran on a launch the stop marked stopped, their writer
+  // released, and no claude_withdrawn_turns row accounts them. A turn still
+  // in flight runs on an active launch and is never listed; the route's own
+  // timeout does not stop the launch either — it blocks the dispatch and
+  // marks the turn uncertain while the launch stays active — so a timed-out
+  // turn is listed only once a later dispatch refusal's cleanup, the route's
+  // close, or a withdrawal's stop marks its launch stopped. A later
+  // withdrawal's settlement reads the same turns and moves them to
+  // abandoned.
+  claudeInterruptedTurns(projectId) {
+    return this.#db
+      .prepare(
+        `SELECT t.id, d.source_key FROM managed_turns t
+         JOIN owned_sessions s ON s.id = t.session
+         JOIN conversations c ON c.id = s.conversation
+         LEFT JOIN managed_dispatches d ON d.task = t.task AND d.message = t.message
+         JOIN managed_launches l ON l.id = d.launch AND l.state = 'stopped'
+         WHERE c.project = ? AND t.status != 'completed' AND t.writer_held = 0
+           AND NOT EXISTS (SELECT 1 FROM claude_withdrawn_turns w
+                           WHERE w.project = c.project AND w.turn_id = t.id)
+         ORDER BY t.id`,
+      )
+      .all(id(projectId))
+      .map((r) => ({ id: r.id, sourceKey: r.source_key ?? null }));
   }
   settleClaudeWithdrawnTurns(projectId, turns, settledAt) {
     if (!Number.isSafeInteger(settledAt) || settledAt < 0)

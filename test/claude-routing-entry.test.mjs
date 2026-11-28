@@ -24,6 +24,24 @@ const { activatePlugin } = await import(
     : "../src/main.mjs"
 );
 
+// The ingress result settles on the durable receipt; the turn it authorized
+// is an observation that lands afterwards. Await that observation before any
+// outcome read.
+const eventually = async (fn, { timeout = 30000, step = 25 } = {}) => {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    if (await fn()) return;
+    assert.ok(Date.now() < deadline, "eventually timed out");
+    await new Promise((resolve) => setTimeout(resolve, step));
+  };
+};
+const turnSettled = (h, messageId) =>
+  eventually(() => h.settled(messageId) !== undefined, { timeout: 60000 });
+// A selection file composes without an observer, so no settled record ever
+// arrives: the reply itself is the turn's visible completion.
+const replyStored = (h, text) =>
+  eventually(() => h.outboundText().includes(text), { timeout: 60000 });
+
 // Only the qualified CLI build is accepted, and only against the loopback
 // model fixture: ANTHROPIC_BASE_URL is 127.0.0.1 and the key is a placeholder.
 const claudeExecutable = await (async () => {
@@ -460,6 +478,7 @@ test(
     const h = await harness(t);
     const first = await h.receive("om_dm1", "Remember WORD-abc123. Reply OK.");
     assert.equal(first.status, "received");
+    await turnSettled(h, "om_dm1");
     assert.equal(h.settled("om_dm1").delivery, "sent");
     // The entry hands the route a credentials reader (for a live profile);
     // a fixture profile never asks it for one.
@@ -514,6 +533,7 @@ test(
     // Second turn: same owned session, only the new question applied.
     const second = await h.receive("om_dm2", "Return the remembered word.");
     assert.equal(second.status, "received");
+    await turnSettled(h, "om_dm2");
     assert.equal(h.settled("om_dm2").delivery, "sent");
     assert.deepEqual(h.outboundText(), ["stored WORD-abc123", "recalled WORD-abc123"]);
     const next = await h.ledger();
@@ -637,6 +657,7 @@ test(
     const result = await pending;
     assert.ok(["ignored", "received"].includes(result.status), JSON.stringify(result));
     if (result.status === "received") {
+      await turnSettled(h, "om_dm5");
       const settled = h.settled("om_dm5");
       assert.equal(settled.delivery, "none");
       assert.notEqual(settled.state, "completed");
@@ -665,6 +686,7 @@ test(
     const h = await harness(t, { file: true });
     const first = await h.receive("om_dm6", "Remember WORD-file. Reply OK.");
     assert.equal(first.status, "received");
+    await replyStored(h, "stored WORD-file");
     assert.deepEqual(h.outboundText(), ["stored WORD-file"]);
     assert.equal((await stat(join(h.dir, "claude-routing.json"))).mode & 0o777, 0o600);
 
@@ -695,6 +717,7 @@ test(
   async (t) => {
     const h = await harness(t, { file: true });
     assert.equal((await h.receive("om_dm8", "Remember WORD-disabled. Reply OK.")).status, "received");
+    await replyStored(h, "stored WORD-disabled");
     assert.deepEqual(h.outboundText(), ["stored WORD-disabled"]);
     // The selection file stays exactly where the product left it; only the
     // audited switch keeps this entry from composing a route from it.
@@ -737,6 +760,7 @@ test(
       (await h.receive("om_rb1", "Remember WORD-rollback. Reply OK.", { createdAt: Date.now() })).status,
       "received",
     );
+    await replyStored(h, "stored WORD-rollback");
     assert.deepEqual(h.outboundText(), ["stored WORD-rollback"]);
     // (A composed ordinary route has no panel key of its own — unchanged.)
     assert.equal((await h.snapshot()).ownerPilotClaudeRouting, undefined);
@@ -847,6 +871,13 @@ test(
     // Release the first turn: its receipt precedes the second frame.
     release();
     await Promise.all([first, second]);
+    await eventually(
+      () =>
+        h.settled("om_g1") !== undefined &&
+        h.settled("om_g2") !== undefined &&
+        h.outbound.length === 2,
+      { timeout: 60000 },
+    );
     assert.equal(h.settled("om_g1").delivery, "sent");
     assert.equal(h.settled("om_g2").delivery, "sent");
     assert.deepEqual(h.outbound.map((o) => JSON.parse(o.data.content).text), [
@@ -885,6 +916,7 @@ test(
     });
     const first = await h.receive("om_h1", "Remember WORD-hang1. Reply OK.");
     assert.equal(first.status, "received");
+    await turnSettled(h, "om_h1");
     assert.equal(h.settled("om_h1").delivery, "none");
     assert.notEqual(h.settled("om_h1").state, "completed");
     assert.equal(h.outbound.length, 0);
@@ -892,6 +924,7 @@ test(
     // no longer trusted: no frame, no reply, never the ordinary path.
     const second = await h.receive("om_h2", "Remember WORD-hang2. Reply OK.");
     assert.equal(second.status, "received");
+    await turnSettled(h, "om_h2");
     assert.equal(h.settled("om_h2").delivery, "none");
     assert.equal(h.events.filter((e) => e.kind === "frame").length, 1);
     assert.equal(h.model.requests.length, 1);
@@ -917,6 +950,8 @@ test(
     const question2 = "Return the remembered word.";
     assert.equal((await h.receive("om_m1", question1)).status, "received");
     assert.equal((await h.receive("om_m2", question2)).status, "received");
+    await turnSettled(h, "om_m1");
+    await turnSettled(h, "om_m2");
     assert.equal(h.settled("om_m1").delivery, "sent");
     assert.equal(h.settled("om_m2").delivery, "sent");
     // The ordinary path for the same project state receives the full owner
@@ -1006,6 +1041,7 @@ test(
       (await h.receive("om_d1", "Remember WORD-d1. Reply OK.", { createdAt: Date.now() })).status,
       "received",
     );
+    await replyStored(h, "stored WORD-d1");
     assert.deepEqual(h.outboundText(), ["stored WORD-d1"]);
     await h.close();
     const record = await h.coreRecord();
@@ -1097,6 +1133,7 @@ test(
     // no identity in Core.
     const h = await harness(t, { file: true });
     assert.equal((await h.receive("om_m1", "Remember WORD-mx6. Reply OK.")).status, "received");
+    await replyStored(h, "stored WORD-mx6");
     assert.equal(await h.coreRecord(), null);
     await h.close();
     const legacy = await h.fileShape();
@@ -1215,6 +1252,7 @@ test(
       (await h.receive("om_d1x", "Remember WORD-d3. Reply OK.", { createdAt: Date.now() })).status,
       "received",
     );
+    await replyStored(h, "stored WORD-d3");
     assert.deepEqual(h.outboundText(), ["stored WORD-d3"]);
     await h.close();
     const record = await h.coreRecord();
@@ -1325,6 +1363,7 @@ test(
       (await h.receive("om_d1y", "Remember WORD-d4y. Reply OK.", { createdAt: Date.now() })).status,
       "received",
     );
+    await replyStored(h, "stored WORD-d4y");
     await h.close();
     const record = await h.coreRecord();
     assert.match(record.fileId, /^[0-9a-f]{64}$/);
@@ -1423,6 +1462,7 @@ test(
       (await h.receive("om_d5", "Remember WORD-d5. Reply OK.", { createdAt: Date.now() })).status,
       "received",
     );
+    await replyStored(h, "stored WORD-d5");
     assert.deepEqual(h.outboundText(), ["stored WORD-d5"]);
     await h.close();
     const record = await h.coreRecord();
@@ -1533,6 +1573,7 @@ test(
     // no identity in Core (as D2), then the decision blocked the path.
     const h = await harness(t, { file: true });
     assert.equal((await h.receive("om_m7", "Remember WORD-d6. Reply OK.")).status, "received");
+    await replyStored(h, "stored WORD-d6");
     assert.equal(await h.coreRecord(), null);
     await h.close();
     const legacy = await h.fileShape();
