@@ -604,6 +604,20 @@ node --test test/*.test.mjs
 #   plugin-owner-integration、plugin-owner）：tests 455 / pass 452 / fail 0 / skipped 3，219 s（exit=0）。
 #   两条 owner_busy 失败串行下不复现——归为同机并发争用（插件 owner 被另一轮测试占着），不是 ca90e31 的回归；
 #   但默认并发下它们确实会红，整套 exit=1 这一点照实记，不改口径。
+# 2909659（独立工作树 /private/tmp/cingcing-2909659-full；机器上同时有 A、B 两线的测试在跑）：
+#   tests 3579 / pass 3567 / fail 7 / skipped 5 / todo 0，717 s（exit=1）
+#   7 条失败分两类。① 六条是独立工作树自己的环境问题，不是 2909659 的回归：工作树的 node_modules 是指回
+#   claude-release-rehearsal 的符号链接，esbuild 解析出的依赖路径落在工作树之外，scripts/build.mjs:205 的
+#   “Invalid standalone Feishu WS worker dependency boundary”于是拒建（bundle ×3、feishu-isolated-build ×2、
+#   managed-executor-build ×1）；同型回归在 ca90e31 / 2909659 之前的全套里从未出现，同目录构建在
+#   claude-release-rehearsal 里直接通过。补成真实目录后重跑这五个文件（见下）。
+#   ② 两条 owner_busy（“Plugin owner unavailable”，acquirePluginOwner）：context-worker-interactive-auth
+#   “stop while parent source is pending remains responsive and joins actual child cleanup”、
+#   managed-interactive-auth-source “original five-minute auth deadline fences owner-reentry without extending the grant”
+#   ——与 ca90e31 那两条同型（同机并发争用，串行下不复现）。
+#   补成真实目录后，五个文件单独串行重跑（--test-concurrency=1；bundle、feishu-isolated-build、
+#   managed-executor-build、context-worker-interactive-auth、managed-interactive-auth-source）：
+#   tests 96 / pass 96 / fail 0 / skipped 0，116 s（exit=0）。
 
 # 3) 真实 loader 隔离路径（A 线工具 scripts/release/loader-boundary-rehearsal.mjs；lab 须 /private/tmp/<名>、0700）
 mkdir -m 700 /private/tmp/cingcing-integ-lab
