@@ -686,8 +686,14 @@ export class Runtime {
           continue;
 
         let health = slot?.getHealthSnapshot?.();
+        // A slot the host itself fenced is dead for good. A terminal SDK
+        // fault always was; a callback the host timed out is the same kind of
+        // death — the worker is disposed and nothing on this slot can send.
+        // A callback that merely failed (callback_failed) leaves the slot
+        // alive: it is retried there, never replaced here.
         const terminated = () =>
-          health?.state === "blocked" && health.faultCode === "sdk_failed";
+          health?.state === "blocked" &&
+          (health.faultCode === "sdk_failed" || health.faultCode === "callback_timeout");
         let refreshed = false;
         if (slot && !terminated() && (resumed || probe?.spent || health?.state !== "connected")) {
           try {

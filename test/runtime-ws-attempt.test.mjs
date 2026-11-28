@@ -306,6 +306,10 @@ test("a slot disposed by the host's callback deadline is replaced like a termina
     now += 60_000;
     await f.runtime.recheckTransport();
   };
+  // The spent probe only clears through a stable connected window, so the
+  // slot the first replacement left — the one this test kept flipping —
+  // returns to health before the bound is exercised.
+  Object.assign(samples[1], { state: "connected", sdkState: "connected", faultCode: null });
   await clearStability();
   Object.assign(samples[1], { state: "blocked", faultCode: "callback_timeout" });
   now += 60_000;
