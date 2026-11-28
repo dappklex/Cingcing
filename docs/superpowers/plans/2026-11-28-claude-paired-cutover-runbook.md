@@ -536,6 +536,7 @@ CINGCING_OLD_ORDINARY_ROOT=/tmp/cingcing-772e40f \
 | C 线 | `adc2b76`（合并提交 `b69d47a`）、`482b791`、`4bdcfa3`、`82014e8`、`00ae79a` | 本手册、`scripts/release/cutover-connections.mjs`、`scripts/verify-claude-paired-rollback.mjs`、`test/claude-paired-fallback-entry.test.mjs`；`82014e8` 发布器补丁（协调线 `msg_537ae5ffa29a`）：`scripts/stage-owner-pilot.mjs`、`scripts/release/claude-handover-proposal.mjs`、新模块 `scripts/release/claude-ledger-retention.mjs`、`test/claude-handover-switch-receipt.test.mjs`、`test/claude-handover-switch.test.mjs`、新样本 `test/claude-ledger-retention.test.mjs`——不动 A 线入口文件（`owner-pilot-fallback.mjs` / `owner-pilot-entry.mjs` / `owner-pilot-site.mjs`）与 `src/` |
 | DeepSeek R2 | `33b1a4c`（基于 `ca90e31`，协调线 `msg_455adce786ee`） | 保留独立路由时按 handover 生效围栏目标：`src/main.mjs`（`anchorHandedOver` 一次求值；`if (selection)` 且选择文件不含目标时 `composeManagedClaudeRouting`，`claudeRoutingStatus` 记 `suspended` / `claude_handover_without_route`；账本拒绝分支把目标并入 `named`）、`src/managed-claude-routing.mjs`（新导出 `composeManagedClaudeRouting`）、新 `test/claude-route-composition.test.mjs`（2）、`test/claude-paired-fallback-entry.test.mjs`（acceptance R2 改断言，加第三项目 `r`）、`test/owner-pilot-pair-bundle.test.mjs`（按位置钉新形态） |
 | 合并 | `c09668c`（“Merge commit '0ca8944'”）、`ca90e31`（“Merge commit '42b3392'”）、`2909659`（“Merge commit '33b1a4c'”）；当前 HEAD `2909659`（= `ca90e31` + `4bdcfa3` + `82014e8` + `00ae79a` + `33b1a4c`） | `c09668c` 唯一自动合并的文件是 `test/owner-pilot-pair-bundle.test.mjs`（取 0ca8944 的正则）；`ca90e31` 无冲突、无自动合并；`2909659` 无冲突、无自动合并（`33b1a4c` 的 5 个文件与本线两个补丁提交互不相交） |
+| 关闭入口合入（本轮，task_33f3ee980202；独立 Opus 复核并行、结论前不冻结） | `65f908a`（产品关闭入口 `7aedfad`（基于 `42b3392`）的临时合并，`--no-ff`，无冲突）+ `697ce02`（受信关闭接线窄修 + 新样本） | `65f908a`：`src/` 五个文件、`src/managed-owner-pilot-contract.mjs`、`src/owner-pilot-successor-ledger.mjs`、新 `test/retired-owner-tail-close.test.mjs`；`697ce02`：`src/main.mjs` 一处调用点（绑定 authority 身份）+ 新 `test/retired-tail-close-settlement.test.mjs`；当前 HEAD `697ce02`（= 结清链感知轮 `8a077ec` 之上加这两个提交，证据见 §10.2 1f、余项见 §10.5 第 15 条） |
 
 核对内容（已执行，结果如注释）：
 
@@ -657,6 +658,49 @@ node scripts/release/loader-boundary-rehearsal.mjs isolated /private/tmp/cingcin
 #               isolated-039176c-chain.json de1ccb2cbc70027ac333f68c5dc1687bbd143e13bf98220738a7a2af7c2a9ffb
 #   全套仍未在本树重跑（协调线指示不重复已过全套；补丁与样本不进 bundle）；真实宿主上的丢回执补写演练、
 #   seal / seal-rollback / reconcile 实跑仍缺（§10.5 第 4、10、11 条不变）。
+
+# 1f) 产品关闭入口 7aedfad 临时合入整合线，与链感知结清（1e）在同一真实 v6 六段隔离夹具上对照
+#   （协调线 task_33f3ee980202：只跑关闭后到 prepare 校验的关键链；复用已有证据，不重跑真实 ST、
+#   不启新试点、不动生产；独立 Opus 复核并行，结论前不冻结）
+git merge --no-ff 7aedfad    # 65f908a，无冲突（7aedfad 基于 42b3392，动 src/ 与自己的测试）
+#   同一夹具 = 7aedfad 自己的 joined 夹具（chainLedger + coreState，生产真实形态）：五段 closed、
+#   第三段是“原未知”（dispatch d3 = provider_unavailable，released session s3、uncertain turn mt3、
+#   accepted receipt ar3、physical-stop 回执、task t3 uncertain），尾段 enabled login-renewal 以
+#   auth_grant_deadline 收尾，五条 link 的 evidence = inspector 自己派生的 predecessor 摘要链。
+#   （结清样本 1e 里 link evidence 用 evd_i 桩、dispatch 码一律 store_unavailable——那是合同构造，
+#   不是真实形态；真实形态只有 inspectPredecessor 这条链认。）
+#   关键链（新样本 test/retired-tail-close-settlement.test.mjs，一条穿全缝）：
+#   关闭前 prepare 红 PILOT_ROUTE_OPEN（链尾 enabled 保持红例）；锚身份换常量红 PILOT_LEDGER_IDENTITY；
+#   受信关闭（store.inspectRetiredOwnerPilot 只在自有文件身份下交出全链 → reconcileRetiredOwnerTail）后
+#   prepare 绿 settled（facts schema 6 / 物理 ledgerFileId / e0 / revoked），账本逐字节不变，
+#   原未知整行保留（mt3、ar3 + physical-stop、d3 provider_unavailable、t3、s3 released）。
+#   三文件 23/23（seam 1 + tail-close 15 + settlement 7，exit 0）。
+#   契约对照结论：两补丁实质一致——successor link 同查 predecessor / original_approval(=深度0试点批准) /
+#   owner_source 三元组；Core 给 login-renewal 路由记 costApprovalId=independentApproval（main.mjs:4009），
+#   过 closedOwnerPredecessor 的独立分支（链尾只会作 successor 出现，曾疑不符、实核无误）；发布层查证是
+#   产品查证的严格子集（不查 evidence 摘要链、不查各段合格失败码、不限恰六段——恰六/恰五操作是产品侧硬性）。
+#   发现的唯一真缺口在 7aedfad 自己的接线，先红后绿：确切字段 = close-owner-pilot 输入的 ledgerFileId——
+#   pilotShape（managed-pilot-profile.mjs:14）要求键数恰等，三字段输入（projectId/activationId/
+#   authorizationMessageId）永远带不上它，而 reconcileRetiredOwnerTail（contract.mjs:276）要求它 →
+#   每次受信关闭都在事务内抛 Error("Retired owner tail unavailable")、原样回滚（单测直调带第四键全绿，
+#   掩盖了接线）。最窄修法 = 调用点绑定 authority 派生的身份：main.mjs 改传 { ...input, ledgerFileId }
+#   （697ce02，入口三字段协议不动，绑定的是 Core 自己核过的身份，比信调用方更强）。
+#   临时包真实 loader：build-candidate-tail-close 构建成功（bundle 含 7aedfad 的 src + 修复）；
+node scripts/release/loader-boundary-rehearsal.mjs probe /private/tmp/cingcing-integ-lab/probe-tail-close.json
+node scripts/release/loader-boundary-rehearsal.mjs isolated /private/tmp/cingcing-integ-lab \
+  /private/tmp/cingcing-integ-lab/build-candidate-tail-close \
+  /Users/shuli/orca/projects/Cingcing/.superpowers/releases/r13-diagnostics-280/ordinary \
+  /Users/shuli/orca/projects/Cingcing/.superpowers/releases/r13-diagnostics-280/offline \
+  /private/tmp/cingcing-integ-lab/isolated-tail-close.json
+#   ISOLATED OK（exit 0）：candidate → rollback → candidate 三次 startup complete、第二实例拒、退出释放锁、
+#   retained 全真、SQLite 仅第 1 页（仅头部写）、离线源 sourceUnchanged=true、宿主前后不变
+#   （1.4.280，runtimeId 871c7b4a…）；探针 gap1–3 pin 成立，实站连接 4/9（连接抖动口径同 §10.5 第 7 条）。
+#   报告 sha256  probe-tail-close.json    4c3371eeb150f1af0e0454706298722086286a2706a365845eafbc6afb75889e
+#               isolated-tail-close.json f267ccac081576d341fafe9b664de90b509c029cbff2766ab281c85488e3860f
+#   未测照实：受信 closeRetiredOwnerPilot 本体从未在真实宿主上跑过（没有测试能拉起宿主绑定的原子插件，
+#   样本只到合同缝）；真实 ST 未重跑、全套未在本树重跑（均按协调线指示）；真实锚项目的账本行仍未读过
+#   （§10.5 第 14 条前提不变，生产六行逐行绑定未证）；结清/封存/对照在真实宿主的实跑仍缺（第 4、10、11 条）；
+#   独立 Opus 复核并行未出结论——65f908a + 697ce02 保持临时、不冻结；生产未动，未启新试点。
 
 # 2) 全套（默认并发；机器上同时有 A、B 两线的测试在跑）
 node --test test/*.test.mjs
@@ -862,6 +906,13 @@ node --test test/claude-paired-fallback-entry.test.mjs     # tests 8 / pass 7 / 
     裁定在候选窗口重取；深度 5 路由的受支持关闭入口仍未交付（另线），样本按合同构造的是关闭后的形态——若真实
     关闭写法与该形态不同（例如 lifecycle 非 revoked/disabled），结清会拒绝并以 `PILOT_CHAIN_MISMATCH` 如实上报，
     到时候按真实行修订样本，不放宽规则。
+15. **关闭入口合入后的余项**（§10.2 1f，task_33f3ee980202）：第 14 条“深度 5 路由没有受支持的受信关闭入口”
+    已由产品关闭入口 7aedfad 回答——临时合入 65f908a 后，同一真实 v6 六段夹具上关闭→prepare 缝全绿
+    （尾段红例、身份绑定、原未知保留三条关键链全过），其接线缺口（三字段输入带不上 ledgerFileId、
+    受信关闭必抛 Retired owner tail unavailable）已按最窄修法绑定 authority 身份修复（697ce02）。
+    仍缺：closeRetiredOwnerPilot 本体无真实宿主实跑（样本到合同缝为止）；真实锚项目账本行仍未读、
+    生产逐行绑定未证（本条第 14 款口径不变）；独立 Opus 复核并行未出结论，65f908a + 697ce02
+    保持临时、不冻结；生产未动，未启新试点。
 15. **R2 形态的 A 线反例对照**（协调线 `msg_3763b20157cc`、裁定 `msg_0b5d2131fb23`）：A 线备选 `71bc1c3` 的 E3c / E3d
     行为断言拿到整合树（`8350c92` + 本轮发布器修订，src 即 `33b1a4c`）上跑：E3d 通过；E3c 的行为断言全部成立
     （锚私聊围栏 + 一次 owner 通知、无模型回合、独立路由服务、目标另一私聊普通、试点指令仍拒、记录未动、claim 恰为已服务
