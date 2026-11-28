@@ -251,7 +251,17 @@ test("the published candidate's trusted decision handler persists first and comp
     assert.ok(ordinary > 0, name);
     assert.match(
       bundle.slice(ordinary, ordinary + 2500),
-      /else if \(anchorProject && ownerPilotHandoverInEffect\(store\.snapshot\(\), anchorProject\)\) \{\s*const claudeModule = new URL\("\.\/managed-claude-routing\.mjs", import\.meta\.url\);\s*const claude = await import\(claudeModule\.href\);\s*claudeRouting = suspendedClaudeRouting\(\s*\[anchorProject\],\s*"claude_handover_without_route",\s*claude,?\s*\);\s*claudeRoutingStatus = \{ status: "suspended", code: "claude_handover_without_route" \};/,
+      /const anchorHandedOver =\s*anchorProject &&\s*ownerPilotHandoverInEffect\(store\.snapshot\(\), anchorProject\);/,
+    );
+    // A retained route is kept, but the anchor project's record fence is
+    // assembled beside it instead of disappearing with the selection entry.
+    assert.match(
+      bundle.slice(ordinary, ordinary + 2500),
+      /if \(\s*anchorHandedOver &&\s*!selection\.projects\.some\(\s*\(entry\) => entry\?\.projectId === anchorProject,?\s*\)\s*\) \{\s*claudeRouting = claude\.composeManagedClaudeRouting\(\{\s*routing: claudeRouting,\s*suspended: suspendedClaudeRouting\(\s*\[anchorProject\],\s*"claude_handover_without_route",\s*claude,?\s*\),\s*projects: \[anchorProject\],?\s*\}\)/,
+    );
+    assert.match(
+      bundle.slice(ordinary, ordinary + 2500),
+      /else if \(anchorHandedOver\) \{\s*const claudeModule = new URL\("\.\/managed-claude-routing\.mjs", import\.meta\.url\);\s*const claude = await import\(claudeModule\.href\);\s*claudeRouting = suspendedClaudeRouting\(\s*\[anchorProject\],\s*"claude_handover_without_route",\s*claude,?\s*\);\s*claudeRoutingStatus = \{ status: "suspended", code: "claude_handover_without_route" \};/,
     );
     // The ordinary entry opens the path only as the module's reader trusts it,
     // and says once, with Core's own code and the projects its record names,
