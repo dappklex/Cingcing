@@ -111,7 +111,7 @@ ca90e31 与 2909659：各 18/23（`layerA-ca90e31-run2.txt`、`layerA-2909659-ru
 
 ## 82014e8 发布器补丁复审
 
-隔离树 82014e8，只读代码、复跑样本、四个只读探针（`/tmp/r280rr/probe-82014e8-{retention,reissue,null,tables}.mjs`、`/tmp/r280rr/pub82014e8-*.txt`）。样本：三个改动文件 15/15（switch-receipt 2、switch 4、ledger-retention 9）；claude-handover-proposal 2/2；发布器夹具 `scripts/fixtures/verify-owner-pilot-atomic-cutover.mjs` 0/2，与补丁前相同，停在 assertHost 的 "Orca host/build changed since staging"，不计入证据。
+隔离树 82014e8，只读代码、复跑样本、四个只读探针（`/tmp/r280rr/probe-82014e8-{retention,reissue,null,tables}.mjs`、`/tmp/r280rr/pub82014e8-*.txt`）。样本：三个改动文件 15/15（switch-receipt 2、switch 4、ledger-retention 9）；发布器夹具 `scripts/fixtures/verify-owner-pilot-atomic-cutover.mjs` 0/2，与补丁前相同，停在 assertHost 的 "Orca host/build changed since staging"，不计入证据。claude-handover-proposal 的两例不在 82014e8 上单独跑过；它们在 2909659 的样本 17/17 里（`pub2909659-samples.txt`）。
 
 - 补回执，反例：同摘要但别阶段的决定会被当作本 stage 的回执补写。A、B 两个 stage 在决定前各自派生候选（同锚、同激活史 → 摘要相同）；A 的运行让写者决定；B 跑 switch：`claudeHandoverSwitchRefusal` → null，`claudeHandoverSwitchEntry` → {entry: A 的条目, decided:false, reissued:true}（decide 未被调用），回执检查与 `pilotStartCurrent` 都接受。Core 的条目和步骤的任何输入都不带“是哪个 stage 的哪次运行决定的”。产品上等价，证据链上不是“本 stage 取得的决定”。2909659 上的 switch-receipt 2/2 是补丁自己的样本，不覆盖这一形态。
 - seal / seal-rollback：读码无反例。两点观察：拷贝副本之后才 `checkQuiescentHost`，之后只复核 Core 的文件哈希与旁件，Claude 账本没有同样的复核；补丁前已封存的 stage（handoff.json 无 claudeLedger 键）在 reconcile 处拒 "Sealed handoff carries no Claude ledger record"，需重新 prepare。
