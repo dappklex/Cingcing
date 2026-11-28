@@ -230,6 +230,7 @@ async function harness(t, build, { executable = claudeExecutable } = {}) {
         },
       ],
       profile,
+      createLedger: !existsSync(file),
     });
     services.push(service);
     return service;

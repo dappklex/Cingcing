@@ -354,7 +354,7 @@ test("a candidate that carries no handoff refuses the decision before any write;
   }
 });
 
-test("a composition that fails after the decision keeps the decision, fences the target visibly, resumes without a second decision and is released by the trusted withdrawal in the same instance", { timeout: 180000 }, async (t) => {
+test("a composition that fails after the decision keeps the decision, fences the target visibly, preserves an idempotent resumption, and refuses withdrawal without verifiable drain evidence", { timeout: 180000 }, async (t) => {
   const s = await site(t);
   const derived = await s.derive();
   // The executable the staging verified is gone by the time the decision
@@ -383,23 +383,21 @@ test("a composition that fails after the decision keeps the decision, fences the
     assert.deepEqual(resumed, entry);
     assert.deepEqual((await s.disk()).ownerPilotClaudeHandover, { version: 1, projectId: "p", handovers: [persisted] });
     assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, suspended);
-    // The trusted withdrawal releases the fence in the same instance: the old
-    // path is back exactly as before the decision (no rollback needed).
-    const withdrawn = await a.withdraw();
-    assert.equal(withdrawn.decidedAt, entry.decidedAt);
-    assert.ok(withdrawn.withdrawnAt >= entry.decidedAt);
-    assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, { projectId: "p", status: "unavailable" });
-    assert.equal((await a.snapshot()).ownerPilotStartAvailable, true);
+    // There is no ledger to verify or drain. The withdrawal is refused before
+    // its Core write, leaving the decision and target fence in effect.
+    await assert.rejects(a.withdraw(), {
+      code: "claude_handover_drain_unconfirmed",
+    });
+    assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, {
+      ...suspended,
+      code: "claude_handover_drain_unconfirmed",
+    });
+    assert.equal((await a.snapshot()).ownerPilotStartAvailable, false);
     for (const [name, run] of a.oldEntries())
-      await assert.rejects(run, { code: "atomic_managed_unavailable" }, name);
+      await assert.rejects(run, { code: "owner_pilot_handed_over" }, name);
     const after = await s.disk();
     assert.equal(after.ownerPilotClaudeHandover.handovers.length, 1);
-    assert.equal(after.ownerPilotClaudeHandover.handovers[0].withdrawnAt, withdrawn.withdrawnAt);
-    // A new decision after the withdrawal is a new entry (the proof is checked again).
-    const fresh = await a.decide();
-    assert.equal(fresh.decidedAt >= withdrawn.withdrawnAt, true);
-    assert.equal((await s.disk()).ownerPilotClaudeHandover.handovers.length, 2);
-    assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, suspended);
+    assert.equal(after.ownerPilotClaudeHandover.handovers[0].withdrawnAt, undefined);
   } finally {
     await a.close();
   }

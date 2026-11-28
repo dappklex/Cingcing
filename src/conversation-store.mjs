@@ -14,7 +14,7 @@ import {
 import { independentApproval, independentLoginRenewal, independentApprovals, isIndependentApproval, ownerPredecessorApprovals, ownerChannel, ownerApprovals, ownerPilotApprovalId, ownerApproval } from "./managed-owner-pilot-contract.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID, createHash } from "node:crypto";
-import { chmodSync, lstatSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync } from "node:fs";
 
 function id(value) {
   if (
@@ -30,6 +30,54 @@ function id(value) {
 function fileIdentity(stat) {
   if (!stat?.isFile() || stat.ino <= 0n || stat.birthtimeNs <= 0n) return undefined;
   return createHash("sha256").update([stat.dev, stat.ino, stat.birthtimeNs].join("/")).digest("hex");
+}
+const claudeLedgerIdentityTable = "claude_ledger_identity";
+const claudeLedgerSidecars = ["-journal", "-wal", "-shm"];
+/**
+ * Read-only proof for a stopped Claude ledger. The certificate is stored in
+ * the same database, but binds to the physical file: copying or recreating the
+ * database changes the inode/birth identity and therefore cannot inherit it.
+ * Null means the file, schema, integrity or certificate is unconfirmed.
+ */
+export function inspectManagedClaudeLedger(file) {
+  if (
+    typeof file !== "string" ||
+    !file ||
+    file.includes("\0") ||
+    claudeLedgerSidecars.some((suffix) => existsSync(file + suffix))
+  )
+    return null;
+  let before, db;
+  try {
+    before = lstatSync(file, { bigint: true });
+    const fileId = fileIdentity(before);
+    if (!fileId) return null;
+    db = new DatabaseSync(file, { readOnly: true });
+    if (db.prepare("PRAGMA quick_check").get()?.quick_check !== "ok")
+      return null;
+    if (
+      !db.prepare(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name=? LIMIT 1",
+      ).get(claudeLedgerIdentityTable)
+    )
+      return null;
+    const rows = db.prepare(
+      "SELECT singleton,file_id FROM claude_ledger_identity",
+    ).all();
+    if (rows.length !== 1 || rows[0].singleton !== 1 || rows[0].file_id !== fileId)
+      return null;
+    db.close();
+    db = null;
+    const after = lstatSync(file, { bigint: true });
+    if (fileIdentity(after) !== fileId) return null;
+    return Object.freeze({ fileId });
+  } catch {
+    return null;
+  } finally {
+    try {
+      db?.close();
+    } catch {}
+  }
 }
 export class ConversationStore {
   #db;
@@ -126,6 +174,9 @@ export class ConversationStore {
       // The Claude private-chat route records each claimed source before
       // admission, so a retired audience never lets an old source fall back.
       if (claudeRouting) this.#db.exec(`
+        CREATE TABLE IF NOT EXISTS claude_ledger_identity (
+          singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+          file_id TEXT NOT NULL CHECK(length(file_id)=64));
         CREATE TABLE IF NOT EXISTS claude_dm_sources (
           project TEXT NOT NULL, channel TEXT NOT NULL, message_id TEXT NOT NULL,
           event_id TEXT NOT NULL, actor_id TEXT NOT NULL, claimed_at INTEGER NOT NULL,
@@ -149,6 +200,116 @@ export class ConversationStore {
       }
       throw error;
     }
+  }
+  // The physical certificate this route writes once and verifies before every
+  // drain. A missing certificate is not evidence that the ledger never existed.
+  claudeLedgerIdentity() {
+    try {
+      if (!this.#file || !this.#ledgerFileId) return null;
+      if (
+        fileIdentity(lstatSync(this.#file, { bigint: true })) !==
+        this.#ledgerFileId
+      )
+        return null;
+      const rows = this.#db.prepare(
+        "SELECT singleton,file_id FROM claude_ledger_identity",
+      ).all();
+      if (
+        rows.length !== 1 ||
+        rows[0].singleton !== 1 ||
+        rows[0].file_id !== this.#ledgerFileId
+      )
+        return null;
+      if (
+        fileIdentity(lstatSync(this.#file, { bigint: true })) !==
+        this.#ledgerFileId
+      )
+        return null;
+      return this.#ledgerFileId;
+    } catch {
+      return null;
+    }
+  }
+  certifyClaudeLedgerIdentity() {
+    if (!this.#file || !this.#ledgerFileId) return null;
+    if (
+      fileIdentity(lstatSync(this.#file, { bigint: true })) !==
+      this.#ledgerFileId
+    )
+      return null;
+    this.#db.prepare(
+      `INSERT INTO claude_ledger_identity(singleton,file_id) VALUES(1,?)
+       ON CONFLICT(singleton) DO NOTHING`,
+    ).run(this.#ledgerFileId);
+    return this.claudeLedgerIdentity();
+  }
+  // A project is drained only when the same verified ledger has no live
+  // session, launch, process, reservation, turn or unsent outbox row.
+  claudeDrainState(projectId) {
+    const identity = this.claudeLedgerIdentity();
+    if (
+      !identity ||
+      claudeLedgerSidecars.some((suffix) => existsSync(this.#file + suffix))
+    )
+      throw new Error("Claude ledger identity unconfirmed");
+    const project = id(projectId);
+    const count = (sql, ...args) =>
+      this.#db.prepare(sql).get(...args).n;
+    const counts = Object.freeze({
+      activeSessions: count(
+        `SELECT count(*) n FROM owned_sessions s
+         JOIN conversations c ON c.id=s.conversation
+         WHERE c.project=? AND s.state='active'`,
+        project,
+      ),
+      unsettledTurns: count(
+        `SELECT count(*) n FROM managed_turns t
+         JOIN conversations c ON c.id=t.conversation
+         WHERE c.project=? AND t.status NOT IN ('completed','failed','interrupted')`,
+        project,
+      ),
+      activeLaunches: count(
+        `SELECT count(*) n FROM managed_launches l
+         JOIN managed_enrollments e ON e.id=l.enrollment
+         JOIN conversations c ON c.id=e.conversation
+         WHERE c.project=? AND l.state!='stopped'`,
+        project,
+      ),
+      unexitedProcesses: count(
+        `SELECT count(*) n FROM managed_processes p
+         JOIN managed_launches l ON l.id=p.launch
+         JOIN managed_enrollments e ON e.id=l.enrollment
+         JOIN conversations c ON c.id=e.conversation
+         WHERE c.project=? AND p.exit_receipt IS NULL`,
+        project,
+      ),
+      reservations: count(
+        `SELECT count(*) n FROM managed_workspace_reservations r
+         JOIN managed_launches l ON l.id=r.launch
+         JOIN managed_enrollments e ON e.id=l.enrollment
+         JOIN conversations c ON c.id=e.conversation
+         WHERE c.project=?`,
+        project,
+      ),
+      pendingOutbox: count(
+        `SELECT count(*) n FROM managed_outbox o
+         JOIN conversations c ON c.id=o.conversation
+         LEFT JOIN managed_deliveries d ON d.outbox_id=o.id
+         WHERE c.project=? AND (d.outbox_id IS NULL OR d.state!='sent')`,
+        project,
+      ),
+    });
+    if (
+      this.claudeLedgerIdentity() !== identity ||
+      claudeLedgerSidecars.some((suffix) => existsSync(this.#file + suffix))
+    )
+      throw new Error("Claude ledger identity changed");
+    return Object.freeze({
+      status: Object.values(counts).every((n) => n === 0)
+        ? "drained"
+        : "unconfirmed",
+      counts,
+    });
   }
   // Only the trusted service controller holds this handle; read services expose
   // read/message explicitly and must not forward arbitrary method names here.

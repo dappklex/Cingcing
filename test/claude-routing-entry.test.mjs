@@ -12,6 +12,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import { Store, createProject } from "../src/core.mjs";
+import { ConversationStore } from "../src/conversation-store.mjs";
 import { FeishuConnection } from "../src/feishu.mjs";
 import { localModel } from "../scripts/claude-validation/model.mjs";
 import { ownerPilotApprovalId, ownerPilotChannelId } from "../src/managed-owner-pilot-contract.mjs";
@@ -182,6 +183,14 @@ async function harness(t, { file = false, reply, turnTimeoutMs, handover = false
       }),
       { mode: 0o600 },
     );
+    const ledger = new ConversationStore(join(dir, "managed-claude.sqlite"), {
+      claudeRouting: true,
+    });
+    try {
+      assert.ok(ledger.certifyClaudeLedgerIdentity());
+    } finally {
+      ledger.close();
+    }
   }
   const selection = {
     projects: [{ projectId: "p", ownerId: "ou_owner", appId: "cli_fixture", ...(handover ? { handoff } : {}) }],
@@ -700,14 +709,17 @@ test(
     assert.equal((await h.receive("om_rb4", "ordinary under rollback, timeless")).status, "ignored");
     assert.equal(h.outbound.length, 2);
     assert.equal(h.privateInputs.length, 0);
-    // Another private chat of the anchor project is fenced as well, silently —
-    // the suspension's own scope is the whole target (M3); no second notice.
+    // The suspension is pinned to the handover's anchor chat. Another private
+    // chat of the same project keeps the ordinary path and produces no second
+    // notice from the suspended route.
     assert.equal(
       (await h.receive("om_rb5", "other chat under rollback", { chat: "oc_other", createdAt: Date.now() })).status,
-      "ignored",
+      "received",
     );
     assert.equal(h.outbound.length, 2);
-    assert.equal(h.privateInputs.length, 0);
+    assert.equal(h.privateInputs.length, 1);
+    assert.equal(h.privateInputs[0].terminal, "dm-terminal");
+    assert.match(h.privateInputs[0].text, /"text":"other chat under rollback"/);
     // Pilot commands stay refused on the anchor project.
     assert.equal((await h.receive("om_rb6", "/cingcing-pilot 恢复这次零提交试验", { createdAt: Date.now() })).status, "ignored");
     assert.equal(h.privateInputs.length, 0);
@@ -715,7 +727,7 @@ test(
     await h.receive("om_rb7", "other project under rollback", { app: "cli_other", actor: "ou_other", chat: "oc_q" });
     assert.deepEqual(h.privateInputs.map((i) => i.terminal), ["other-terminal"]);
     assert.match(h.privateInputs[0].text, /"text":"other project under rollback"/);
-    assert.equal(h.model.requests.length, 1);
+    assert.equal(h.model.requests.length, 2);
     assert.equal(h.outbound.length, 2);
     const ledger = await h.ledger();
     assert.deepEqual(ledger.claims.map((r) => r.messageId), ["om_rb1"]);

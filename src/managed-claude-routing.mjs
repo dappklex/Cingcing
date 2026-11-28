@@ -4,7 +4,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
-import { ConversationStore } from "./conversation-store.mjs";
+import {
+  ConversationStore,
+  inspectManagedClaudeLedger,
+} from "./conversation-store.mjs";
 import { createContextService } from "./context-service.mjs";
 import { isCanonicalFeishuInbound } from "./feishu-inbound.mjs";
 import { createManagedConversationExecutor } from "./managed-conversation-executor.mjs";
@@ -31,6 +34,18 @@ const denied = () =>
   Object.assign(new Error("Claude private-chat authorization unavailable"), {
     code: "authorization_revoked",
   });
+export const claudeHandoverDrainUnconfirmed = (cause) =>
+  Object.assign(new Error("Claude handover drain unconfirmed"), {
+    code: "claude_handover_drain_unconfirmed",
+    ...(cause ? { cause } : {}),
+  });
+export function requireManagedClaudeLedger(file, { createLedger = false } = {}) {
+  if (createLedger === true && !existsSync(file))
+    return Object.freeze({ fileId: null, create: true });
+  const proof = inspectManagedClaudeLedger(file);
+  if (!proof) throw claudeHandoverDrainUnconfirmed();
+  return Object.freeze({ fileId: proof.fileId, create: false });
+}
 const profileKeys = [
   "id", "provider", "mode", "executable", "model",
   "contractVersion", "contract", "endpoint",
@@ -220,20 +235,52 @@ export async function startManagedClaudeRouting(options) {
   if (
     !options ||
     Reflect.ownKeys(options).some(
-      (k) => !["file", "core", "projects", "profile", "observe", "turnTimeoutMs"].includes(k),
+      (k) => !["file", "core", "projects", "profile", "observe", "turnTimeoutMs", "createLedger"].includes(k),
     ) ||
     (options.observe !== undefined && typeof options.observe !== "function")
   )
     throw new Error("Invalid Claude routing options");
   const { file, core, projects, profile, observe, turnTimeoutMs } = options;
   const { byProject, workspaces } = bindings(projects, profile, core.snapshot());
+  // A handover ledger is only allowed to appear once, by the same trusted
+  // decision that created the record. Every later composition must verify the
+  // physical file and its persisted certificate before opening it; ENOENT is
+  // therefore not an empty ledger after a restart.
+  const handoffBinding = [...byProject.values()].find((binding) => binding.handoff);
+  let verifiedLedger = null;
+  if (handoffBinding)
+    verifiedLedger = requireManagedClaudeLedger(file, {
+      createLedger: options.createLedger === true,
+    });
   const providerConfig = createManagedProviderConfig({
     mode: "fixture",
     profiles: [profile],
     authorizedWorkspaces: [...workspaces],
     buildCodexInput,
   });
-  const store = new ConversationStore(file, { claudeRouting: true });
+  let store;
+  try {
+    store = new ConversationStore(file, { claudeRouting: true });
+  } catch (error) {
+    throw handoffBinding
+      ? claudeHandoverDrainUnconfirmed(error)
+      : error;
+  }
+  let ledgerFileId;
+  try {
+    ledgerFileId =
+      verifiedLedger?.fileId ??
+      (handoffBinding
+        ? store.certifyClaudeLedgerIdentity()
+        : (store.claudeLedgerIdentity() ?? store.certifyClaudeLedgerIdentity()));
+    if (handoffBinding && (!ledgerFileId || store.claudeLedgerIdentity() !== ledgerFileId))
+      throw claudeHandoverDrainUnconfirmed();
+  } catch (error) {
+    store.close();
+    throw error?.code === "claude_handover_drain_unconfirmed"
+      ? error
+      : claudeHandoverDrainUnconfirmed(error);
+  }
   let contextService, controller;
   try {
     for (const binding of byProject.values()) {
@@ -636,7 +683,17 @@ export async function startManagedClaudeRouting(options) {
       if (closed || !binding) throw new Error("Claude private-chat binding unavailable");
       retire(binding);
       await Promise.allSettled([binding.draining, ...operations]);
-      if (binding.unconfirmed) throw new Error("Claude private-chat drain unconfirmed");
+      if (binding.unconfirmed) throw claudeHandoverDrainUnconfirmed();
+      let drained;
+      try {
+        if (store.claudeLedgerIdentity() !== ledgerFileId)
+          throw new Error("Claude ledger identity changed");
+        drained = store.claudeDrainState(projectId);
+      } catch (error) {
+        throw claudeHandoverDrainUnconfirmed(error);
+      }
+      if (drained.status !== "drained")
+        throw claudeHandoverDrainUnconfirmed();
       return true;
     },
     close() {

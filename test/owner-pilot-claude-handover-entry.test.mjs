@@ -74,8 +74,9 @@ const oldEntries = [
   "prepare-independent-owner-pilot",
 ];
 
-async function harness(t) {
+async function harness(t, { executable } = {}) {
   const f = await fixture(t);
+  executable ??= join(f.base, "absent-claude");
   await f.seed();
   // The retained pilot history and the anchor, as a previous composition left
   // them on disk; Core validates them when the plugin loads the file.
@@ -130,7 +131,7 @@ async function harness(t) {
             id: "claude-fixture",
             provider: "claude",
             mode: "fixture",
-            executable: join(f.base, "absent-claude"),
+            executable,
             model: "m",
             contractVersion: "claude-dm-v1",
             contract: "c",
@@ -177,7 +178,7 @@ async function harness(t) {
   };
 }
 
-test("a settled pilot: the trusted decision persists the handover, every old pilot entry refuses with one code across a restart, and the trusted withdrawal ends the refusal without rewriting the decision", { timeout: 180000 }, async (t) => {
+test("a settled pilot: the trusted decision persists the handover, every old pilot entry refuses with one code across a restart, and a suspended route without a ledger cannot confirm withdrawal", { timeout: 180000 }, async (t) => {
   const h = await harness(t);
   let a = await h.activate();
   let entry, persisted;
@@ -220,7 +221,7 @@ test("a settled pilot: the trusted decision persists the handover, every old pil
     assert.deepEqual(snapshot.ownerPilotClaudeRouting, {
       projectId: "p",
       status: "suspended",
-      code: "managed_claude_unavailable",
+      code: "claude_handover_drain_unconfirmed",
       fenced: true,
     });
     assert.equal(snapshot.ownerPilotStartAvailable, false);
@@ -246,46 +247,32 @@ test("a settled pilot: the trusted decision persists the handover, every old pil
     assert.equal((await a.snapshot()).ownerPilotStartAvailable, false);
     for (const [name, call] of a.oldEntries())
       await assert.rejects(call(), { code: "owner_pilot_handed_over", projectId: "p" }, name);
-    // The trusted withdrawal appends the withdrawal to the same entry,
-    // releases the suspended route's fence in the same instance, and the
-    // start is available again.
-    const withdrawn = await a.withdraw();
-    assert.equal(withdrawn.withdrawnAt >= entry.decidedAt, true);
-    const { withdrawnAt, ...decision } = withdrawn;
-    assert.deepEqual(decision, persisted);
+    // No ledger was ever created because composition stopped at the absent
+    // executable. Absence is not proof that no source ran, so withdrawal is
+    // refused before the Core write and the original decision stays protected.
+    await assert.rejects(a.withdraw(), {
+      code: "claude_handover_drain_unconfirmed",
+    });
     assert.deepEqual(await h.persisted(), {
       version: 1,
       projectId: "p",
-      handovers: [withdrawn],
+      handovers: [persisted],
     });
     const snapshot = await a.snapshot();
-    assert.equal(snapshot.ownerPilotStartAvailable, true);
-    assert.equal(snapshot.ownerPilotClaudeHandover, undefined);
+    assert.equal(snapshot.ownerPilotStartAvailable, false);
+    assert.deepEqual(snapshot.ownerPilotClaudeHandover, {
+      projectId: "p",
+      decidedAt: entry.decidedAt,
+      notBefore: entry.notBefore,
+    });
     assert.deepEqual(snapshot.ownerPilotClaudeRouting, {
       projectId: "p",
-      status: "unavailable",
-    });
-    // The old entries are refused no longer by the handover: without a
-    // context service they fail for that reason, identically.
-    for (const [name, call] of a.oldEntries())
-      await assert.rejects(call(), { code: "atomic_managed_unavailable" }, name);
-    // A withdrawal with nothing in effect is refused and writes nothing.
-    await assert.rejects(a.withdraw(), { code: "owner_pilot_handover_not_in_effect" });
-    assert.deepEqual(await h.persisted(), { version: 1, projectId: "p", handovers: [withdrawn] });
-    // A new decision after the withdrawal is a second entry; the first keeps
-    // its withdrawal.
-    const { routing: againRouting, ...again } = await a.decide();
-    assert.ok(again.decidedAt >= withdrawn.withdrawnAt);
-    assert.deepEqual(againRouting, {
       status: "suspended",
       code: "managed_claude_unavailable",
+      fenced: true,
     });
-    assert.equal((await a.snapshot()).ownerPilotStartAvailable, false);
-    assert.deepEqual(await h.persisted(), {
-      version: 1,
-      projectId: "p",
-      handovers: [withdrawn, again],
-    });
+    for (const [name, call] of a.oldEntries())
+      await assert.rejects(call(), { code: "owner_pilot_handed_over", projectId: "p" }, name);
   } finally {
     await a.close();
   }
@@ -326,7 +313,7 @@ test("an operator the site does not vouch for can neither decide nor withdraw: n
 const outcome = (promise) => promise.then(() => "ok", (error) => error.code ?? error.message);
 
 test("concurrent clicks: a double decision appends once, a withdrawal and a decision of the same project never cross, the others refused as busy, and the plugin keeps writing", { timeout: 120000 }, async (t) => {
-  const h = await harness(t);
+  const h = await harness(t, { executable: process.execPath });
   const a = await h.activate();
   try {
     const decisions = await Promise.all([a.decide(), a.decide(), a.decide()].map(outcome));

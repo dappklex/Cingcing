@@ -1094,7 +1094,7 @@ for (const [shape, plant, untouched] of [
   ],
 ])
   test(
-    `SW5, the ledger path holding ${shape}: the decision resolves suspended and fenced with its record durable and the boundary released, the anchor chat's sources are fenced with one owner notice across a resumed decision and never the ordinary path, a crossing decision is busy and a crossing withdrawal refused, the panel shows the suspended fenced state, and the withdrawal resolves with the record withdrawn and the anchor chat ordinary again`,
+    `SW5, the ledger path holding ${shape}: the decision resolves suspended and fenced with its record durable and the boundary released, the anchor chat's sources are fenced with one owner notice across a resumed decision and never the ordinary path, a crossing decision is busy and a crossing withdrawal refused, the panel shows the suspended fenced state, and a withdrawal without a verified drain is refused while the record and fence remain`,
     { timeout: 240000, skip },
     async (t) => {
       const h = await open(t);
@@ -1179,24 +1179,30 @@ for (const [shape, plant, untouched] of [
       assert.deepEqual(await h.ledger(), {
         claims: [], sessions: 0, turns: [], launches: [], receipts: [], fenced: [], unserved: [],
       });
-      // The withdrawal resolves: the record is withdrawn, the fence gone with
-      // it, the pilot start available again, the next source ordinary.
-      const withdrawn = await a.withdraw();
-      assert.ok(withdrawn.withdrawnAt >= entry.decidedAt);
-      assert.equal((await h.persisted()).handovers.length, 1);
+      // The unreadable ledger cannot confirm identity or drain: the withdrawal
+      // is refused before the Core write, so the same decision and its fence
+      // remain in effect.
+      await assert.rejects(a.withdraw(), {
+        code: "claude_handover_drain_unconfirmed",
+      });
+      const kept = (await h.persisted()).handovers;
+      assert.equal(kept.length, 1);
+      assert.equal(kept[0].withdrawnAt, undefined);
       assert.equal(a.runtime.claudeTargetHeld("p"), false);
-      await assert.rejects(a.withdraw(), { code: "owner_pilot_handover_not_in_effect" });
       const after = await a.snapshot();
-      assert.deepEqual(after.ownerPilotClaudeRouting, { projectId: "p", status: "unavailable" });
-      assert.equal(after.ownerPilotClaudeHandover, undefined);
-      assert.equal(after.ownerPilotStartAvailable, true);
+      assert.deepEqual(after.ownerPilotClaudeRouting, {
+        projectId: "p", status: "suspended", code: "claude_handover_drain_unconfirmed", fenced: true,
+      });
+      assert.deepEqual(after.ownerPilotClaudeHandover, {
+        projectId: "p", decidedAt: entry.decidedAt, notBefore: entry.notBefore,
+      });
+      assert.equal(after.ownerPilotStartAvailable, false);
+      // The next anchor source remains fenced, never ordinary.
       h.release(a.p);
       await h.acked(a.p, 3);
-      await eventually(() => h.applied.length === 1, "the ordinary path after the withdrawal");
-      assert.equal(h.applied[0].terminal, "t");
-      assert.match(h.applied[0].text, /"text":"Remember WORD-s3. Reply OK."/);
       await new Promise((r) => setTimeout(r, 300));
-      assert.equal(h.arrivals[2].status, "received");
+      assert.equal(h.arrivals[2].status, "ignored");
+      assert.equal(h.applied.length, 0);
       assert.equal(h.sends.length, 1);
       assert.equal(h.requests, 0);
     },
