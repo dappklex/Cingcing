@@ -5,6 +5,7 @@
 // the physical settlement and the current binding again before it writes.
 import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
   handoverDigest,
   ownerPilotHandoverDecisionRefusal,
@@ -21,6 +22,13 @@ export const claudeProfileKeys = [
   "contractVersion", "contract", "endpoint",
 ];
 export const switchedFile = "claude-handover-switched.json";
+// The authorization the switch step writes once, before it asks the writer: the
+// candidate start in front of it and the digests it is about to decide for.
+export const intentFile = "claude-handover-intent.json";
+export const readIntent = (stage) => {
+  const file = join(stage, intentFile);
+  return absent(file) ? null : JSON.parse(readFileSync(file, "utf8"));
+};
 const digestHex = /^[a-f0-9]{64}$/;
 const epochMs = (v) => Number.isSafeInteger(v) && v >= 1;
 const refusal = (code, message) => Object.assign(new Error(message), { code });
@@ -164,6 +172,70 @@ const writerHandoverRefusal = (snapshot, expected, code) =>
     ? null
     : refusal(code, "The trusted writer does not report the handed-over pilot");
 
+// The start of the candidate's Main process as /bin/ps printed it under
+// LC_ALL=C (owner-pilot-site.mjs, originalProcess): ppid, lstart, command. The
+// lstart is the system zone's clock; it is read in the publisher's own local
+// time, so the step refuses a TZ set in the publisher's environment. Strict:
+// the weekday, month, day and clock must round-trip. Null when the line is not
+// that shape.
+const weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const psStart = new RegExp(
+  `^\\s*\\d+ (${weekdays.join("|")}) (${months.join("|")}) ( \\d|\\d{2}) (\\d{2}):(\\d{2}):(\\d{2}) (\\d{4})(?: |$)`,
+);
+export function candidateStartedAt(generation) {
+  const m = typeof generation?.main === "string" ? generation.main.match(psStart) : null;
+  if (!m) return null;
+  const [_, weekday, month, day, hour, minute, second, year] = m;
+  const at = new Date(
+    Number(year), months.indexOf(month), Number(day), Number(hour), Number(minute), Number(second),
+  );
+  const reads = [at.getFullYear(), at.getMonth(), at.getDate(), at.getDay(), at.getHours(), at.getMinutes(), at.getSeconds()];
+  return isDeepStrictEqual(reads, [Number(year), months.indexOf(month), Number(day), weekdays.indexOf(weekday), Number(hour), Number(minute), Number(second)])
+    ? at.getTime()
+    : null;
+}
+
+// The proof that a handover Core holds is this stage's own decision for the
+// candidate start at hand: the trusted record of that start (owner-pilot-site.mjs,
+// candidateGeneration — the attempt, the recorded writer, the site and both
+// process identities) and the authorization the step wrote before it asked the
+// writer: the same start, this stage, these digests. A runtimeId or equal
+// digests alone do not tell two starts of one runtime apart; without the proof
+// the re-issue refuses and Core's record is left to controlled recovery.
+function authorizationRefusal(handover, candidate) {
+  const generation = plain(candidate?.generation) ? candidate.generation : null;
+  const intent = plain(candidate?.intent) ? candidate.intent : null;
+  if (
+    candidateStartedAt(generation) === null ||
+    !intent ||
+    !isDeepStrictEqual(intent.generation, generation) ||
+    intent.stage !== generation.stage ||
+    intent.projectId !== handover.projectId ||
+    intent.anchorDigest !== handover.anchorDigest ||
+    intent.activationsDigest !== handover.activationsDigest ||
+    !epochMs(intent.writtenAt)
+  )
+    return refusal("CLAUDE_HANDOVER_GENERATION", "The handover in effect is not proven to be this candidate start's own decision");
+  return null;
+}
+
+/**
+ * Whether the handover Core holds may be re-issued for the candidate start at
+ * hand (`candidate`: the start's trusted record and the stage's authorization).
+ * Pure, null when the decision is proven to come after both; a decision that
+ * predates the start or the authorization is another stage's, under the same
+ * digests.
+ */
+export function claudeHandoverReissueRefusal({ live, handover, candidate }) {
+  const authorization = authorizationRefusal(handover, candidate);
+  if (authorization) return authorization;
+  const { generation, intent } = candidate;
+  if (live.decidedAt < candidateStartedAt(generation) || live.decidedAt < intent.writtenAt)
+    return refusal("CLAUDE_HANDOVER_OTHER_STAGE", "The handover in effect predates this candidate start or its authorization");
+  return null;
+}
+
 /**
  * The explicit switch step, before the trusted writer is asked to decide.
  * Everything is verified again against the Core state on disk, the current
@@ -171,11 +243,13 @@ const writerHandoverRefusal = (snapshot, expected, code) =>
  * A candidate derived while the handover was already in effect is only
  * verified, never decided again. So is a handover Core holds for a candidate
  * that carried none: this stage's own decision whose receipt never reached the
- * stage — Core's record must carry exactly the candidate's digests and the
- * writer must report it; the step then only re-issues the receipt.
+ * stage — Core's record must carry exactly the candidate's digests, the writer
+ * must report it and `candidate` must prove it this start's (above); the step
+ * then only re-issues the receipt. About to decide, an authorization already in
+ * the stage must be this start's too.
  * `stage`, when given, makes a receipt of another stage refuse as foreign.
  */
-export function claudeHandoverSwitchRefusal({ handover, state, settlement, snapshot, switched, stage }) {
+export function claudeHandoverSwitchRefusal({ handover, state, settlement, snapshot, switched, stage, candidate }) {
   if (
     !plain(handover) ||
     handover.version !== 1 ||
@@ -220,7 +294,10 @@ export function claudeHandoverSwitchRefusal({ handover, state, settlement, snaps
   if (live) {
     if (live.anchorDigest !== handover.anchorDigest || live.activationsDigest !== handover.activationsDigest)
       return refusal("CLAUDE_HANDOVER_BINDING", "The handover in effect differs from the candidate's");
-    return writerHandoverRefusal(snapshot, { projectId, ...live }, "CLAUDE_HANDOVER_WRITER_VIEW");
+    return (
+      writerHandoverRefusal(snapshot, { projectId, ...live }, "CLAUDE_HANDOVER_WRITER_VIEW") ??
+      claudeHandoverReissueRefusal({ live, handover, candidate })
+    );
   }
   if (
     snapshot?.ownerPilotInspection !== true ||
@@ -228,7 +305,7 @@ export function claudeHandoverSwitchRefusal({ handover, state, settlement, snaps
     snapshot.ownerPilotClaudeHandover !== undefined
   )
     return refusal("CLAUDE_HANDOVER_WRITER_VIEW", "The trusted writer does not report the unchanged pilot");
-  return null;
+  return plain(candidate?.intent) ? authorizationRefusal(handover, candidate) : null;
 }
 
 /**
@@ -281,11 +358,14 @@ export const readSwitched = (stage) => {
  * Whether a panel snapshot's `ownerPilotStartAvailable === false` is the
  * handover this stage carries: the switched receipt (or the handover the
  * candidate was derived from) and the writer's view must agree. A site that is
- * unknown or reports another handover is not current.
+ * unknown or reports another handover is not current. With `generation` — the
+ * candidate start in front of the caller — a receipt of another start (the same
+ * runtimeId, another attempt) is not current either.
  */
-export function pilotStartCurrent(snapshot, { handover, switched } = {}) {
+export function pilotStartCurrent(snapshot, { handover, switched, generation } = {}) {
   if (snapshot?.ownerPilotStartAvailable === true) return null;
-  const entry = plain(switched?.entry)
+  const receipt = plain(switched?.entry);
+  const entry = receipt
     ? switched.entry
     : plain(handover?.inEffect)
       ? { projectId: handover.projectId, anchorDigest: handover.anchorDigest, activationsDigest: handover.activationsDigest, ...handover.inEffect }
@@ -298,5 +378,7 @@ export function pilotStartCurrent(snapshot, { handover, switched } = {}) {
     handover.activationsDigest !== entry.activationsDigest
   )
     return refusal("PILOT_START_UNAVAILABLE", "The pilot start is unavailable without this stage's switched handover");
+  if (receipt && generation !== undefined && !isDeepStrictEqual(switched.generation, generation))
+    return refusal("PILOT_START_UNAVAILABLE", "The switched handover is not this candidate start's receipt");
   return writerHandoverRefusal(snapshot, entry, "PILOT_START_UNAVAILABLE");
 }

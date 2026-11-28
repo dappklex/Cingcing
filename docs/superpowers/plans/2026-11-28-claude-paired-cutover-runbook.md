@@ -185,31 +185,51 @@ CINGCING_OLD_ORDINARY_ROOT=/tmp/cingcing-772e40f \
 - 前置：`candidate-attempt.json` 在；启动完成；连接满足 §4.3 的保护判定。
 - 输出：`candidate-writer.json`、`candidate-complete.json`（记录唯一已核验写者）。
 - 停：存在第二个写者；受保护连接未全部恢复；名单变化。
+- 切换之后重跑本步（含 observe-before-rollback）：回执必须属于面前的这次候选启动——回执的 `generation` 与本步
+  重取的 `candidateGeneration` 深度相等，否则 `PILOT_START_UNAVAILABLE`（§9）。
 
 ### 9. switch-claude-handover（受信写者决定，一次性）
 
 - 命令：`node scripts/stage-owner-pilot.mjs switch-claude-handover <stage 目录>`。
-- 流程：`claudeHandoverSwitchRefusal`（候选在位、本 stage 无回执、绑定未变、试点已结算、写者视图一致；Core 已持有
-  handover 时再核对其摘要与写者视图）→ `claudeHandoverSwitchEntry`（只有 Core 未持有时才调用写者
+- 前置：§8 已跑过（`candidate-writer.json` 在；`candidate-attempt.json` 由候选启动写入）；发布器环境没有 `TZ`
+  （候选启动时刻从 `ps lstart` 读，按系统时区；发布器带 `TZ` 会把它算错 → “The publisher's TZ would misdate the
+  candidate's start”）。
+- 流程：`generation = candidateGeneration(spec, Main pid, Context pid)`（A 线 `owner-pilot-site.mjs`：尝试记录、已记录写者、
+  站点与两个进程身份；`candidate-complete.json` 在时与它的 `generation` 深度相等）→ 读 `<stage>/claude-handover-intent.json`
+  （本步授权，见下）→ `claudeHandoverSwitchRefusal`（候选在位、本 stage 无回执、绑定未变、试点已结算、写者视图一致；Core 已持有
+  handover 时再核对其摘要与写者视图，并核对补写证明）→ 不属“派生时已生效”且尚无授权时写授权（`wx`，不覆盖）→
+  `claudeHandoverSwitchEntry`（只有 Core 未持有时才调用写者
   `orca plugin dev request <stage>/candidate decide-owner-pilot-claude-handover --data {projectId}`）→
-  `claudeHandoverSwitchReceiptRefusal` → 写 `<stage>/claude-handover-switched.json`（`wx`，不覆盖；`decided`，
+  `claudeHandoverSwitchReceiptRefusal` → 写 `<stage>/claude-handover-switched.json`（`wx`，不覆盖；`generation`，`decided`，
   补写时另有 `reissued:true`）。
-- 停：任一 `CLAUDE_HANDOVER_*`（含 `CLAUDE_HANDOVER_FOREIGN_RECEIPT`、`CLAUDE_HANDOVER_ALREADY_SWITCHED`）、
-  `PILOT_START_UNAVAILABLE`；写者返回已生效但没有回执——此时**不得重跑决定**（产品侧：Core 记录已生效时受信写者拒绝
-  第二次决定；发布器侧：Core 记录已生效时根本不调用写者）。
-- 回执补写（整合 `82014e8`，隔离样本 `test/claude-handover-switch-receipt.test.mjs` 2 条：进程层 + 发布器接线按位置；
-  §10.2）：
-  - 候选派生时 handover 已生效的 stage（重新 prepare 的候选）：重跑本步只按 Core 记录补写回执（`decided:false`），不调用写者。
+- 停：任一 `CLAUDE_HANDOVER_*`（含 `CLAUDE_HANDOVER_FOREIGN_RECEIPT`、`CLAUDE_HANDOVER_ALREADY_SWITCHED`、
+  `CLAUDE_HANDOVER_GENERATION`、`CLAUDE_HANDOVER_OTHER_STAGE`）、`PILOT_START_UNAVAILABLE`；写者返回已生效但没有回执——
+  此时**不得重跑决定**（产品侧：Core 记录已生效时受信写者拒绝第二次决定；发布器侧：Core 记录已生效时根本不调用写者）。
+- 回执补写（整合 `82014e8` 起有补写；**代次绑定**为本轮修订，隔离样本 `test/claude-handover-switch-receipt.test.mjs`
+  3 条：进程层 + 纯函数证明 + 发布器接线按位置；§10.2 1d）：
+  - 候选派生时 handover 已生效的 stage（重新 prepare 的候选）：重跑本步只按 Core 记录补写回执（`decided:false`），不调用写者；
+    不需要授权（派生时的 `inEffect` 摘要就是它的证明）。
   - **同一 stage 内**决定之后回执丢失：重跑本步先把本步一贯的核对走完——站点（stage 根、宿主 pid / `runtimeId`、
-    Main 写者、唯一候选 Context 子进程）、身份（`sqliteId`）、目标（projectId、锚、私聊绑定）、代次（`runtimeId`，写进
-    回执）、记录（Core 的 handover 摘要 = 候选的 `anchorDigest` / `activationsDigest`，写者快照 = Core 记录）——全部
-    不变才继续；不调用写者，回执写 Core 的条目并标 `decided:false`、`reissued:true`，之后 record-candidate /
-    observe-before-rollback 照常受理。`claudeHandoverSwitchRefusal` 此前在此处返回 `owner_pilot_handover_in_effect`
-    （`ca90e31` 的 `claude-handover-proposal.mjs:204`），现在返回 null。
+    Main 写者、唯一候选 Context 子进程）、身份（`sqliteId`）、目标（projectId、锚、私聊绑定）、记录（Core 的 handover
+    摘要 = 候选的 `anchorDigest` / `activationsDigest`，写者快照 = Core 记录）——再核**补写证明**，全部成立才继续；
+    不调用写者，回执写 Core 的条目并标 `decided:false`、`reissued:true`、`generation`，之后 record-candidate /
+    observe-before-rollback 照常受理。
+  - 补写证明（`claudeHandoverReissueRefusal`）= (1) 面前的候选启动有可信记录：`generation.main` 是 `ps` 的 `ppid, lstart, command`
+    行，能严格读出启动时刻（星期、月、日、时分秒逐一回读）；(2) 本 stage 在询问写者**之前**写下的授权
+    `claude-handover-intent.json`：`{stage, generation, projectId, anchorDigest, activationsDigest, writtenAt}`，其中 `generation`
+    与面前的逐字段相等、stage 与摘要与候选相等；(3) Core 记录的 `decidedAt` 不早于该启动时刻、也不早于授权的 `writtenAt`。
+    只有 `runtimeId` 相同或摘要相同都不够：同一 runtime 里可以有不同候选启动，同一摘要可以是另一阶段做的决定。
   - 冲突即拒绝、不写文件：Core 持有的是另一份决定（`CLAUDE_HANDOVER_BINDING`）、写者视图与 Core 记录不符
     （`CLAUDE_HANDOVER_WRITER_VIEW`）、站点不再结算（`CLAUDE_HANDOVER_UNSETTLED` / `…SETTLEMENT_STALE`）、
     另一 stage 的回执（`CLAUDE_HANDOVER_FOREIGN_RECEIPT`）、回执已在（`CLAUDE_HANDOVER_ALREADY_SWITCHED`）。
-    产品 decide 的幂等另计（协调线 `msg_6cc8a2db7903`），本补丁不动 `src/`。
+  - 证明不成立也拒绝、不写：没有可信启动记录、没有授权、授权属于另一次启动 / 另一个 stage / 另一组摘要
+    （`CLAUDE_HANDOVER_GENERATION`）；决定早于本次启动或早于授权（`CLAUDE_HANDOVER_OTHER_STAGE`）。此时**不走自动补写**，
+    Core 的记录留给受控恢复：重新 prepare 的候选派生时 handover 已生效（§4.1），走上面“派生时已生效”的核对路径。
+    修订前封存的 stage：其回执没有 `generation`、也没有授权文件——record-candidate 以 `PILOT_START_UNAVAILABLE` 拒绝，
+    同样重新 prepare（B 线观察：修订前封存的 stage 须重新 prepare）。
+  - 即将做新决定时，stage 里已有授权必须是面前这次启动的（上一次运行询问写者失败、没有留下决定时，重跑照常决定）；
+    属于另一次启动的 → `CLAUDE_HANDOVER_GENERATION`。
+  - 产品 decide 的幂等另计（协调线 `msg_6cc8a2db7903`），本补丁不动 `src/`。
   - 真实宿主上的丢回执补写演练仍缺（§10.5）。seal-rollback 与回退入口不读回执，所以 §4.8 在本步之前已完成时回退
     不受影响。
 
@@ -217,6 +237,10 @@ CINGCING_OLD_ORDINARY_ROOT=/tmp/cingcing-772e40f \
 
 - 快照：`ownerPilotStartAvailable:false`；`ownerPilotClaudeHandover` 带 `decidedAt/notBefore`；
   仅目标项目的路由为 composed；其它项目仍走普通路径并能收发。
+- 回退入口保留了独立路由、不带目标的 R2 形态（`33b1a4c`，协调线 `msg_0b5d2131fb23` 裁定保留）：面板对目标明确给出
+  `ownerPilotClaudeRouting = {projectId, status:"suspended", code:"claude_handover_without_route", fenced:true}`
+  ——目标锚私聊被记录围栏（一次 owner 通知、无模型回合），被选的独立路由照常服务，目标的另一私聊走普通路径。
+  面板上的 suspended/fenced 是可见性优点，不是故障（A 线备选 `71bc1c3` 在同状态下面板无键，未取）。
 - 目标私聊：新消息进入 Claude 路由（有 claim），不进普通终端。
 - 停：非目标项目收发失败；出现第二条 Claude 路由或目标以外被围栏。
 
@@ -359,8 +383,16 @@ CINGCING_OLD_ORDINARY_ROOT=/tmp/cingcing-772e40f \
 - R4（状态：`a95fa1a` 部分交付——候选派生时 handover 已生效（重新 prepare 的 stage）则不再做决定，只按 Core 记录与
   写者视图写回执（`decided:false`）；**同一 stage 内的补写已由本线交付 `82014e8`**（协调线 `msg_537ae5ffa29a`）：重跑本步
   核对站点 / 目标 / 代次 / 身份 / 记录后只补写 `decided:false`、`reissued:true`，不调用 decide、不重切，冲突即拒绝、不写
-  文件（§9）。样本 `test/claude-handover-switch-receipt.test.mjs` 2 条 + `test/claude-handover-switch.test.mjs` 的重跑断言，
-  先红后绿，整合上 12 个发布层文件 99/98/0/1（§10.2）。真实宿主上的丢回执补写演练仍缺（§10.5）。
+  文件（§9）。**补写的代次绑定为本轮修订**（协调线 `msg_eb64993842de` (b)）：单 `runtimeId` / 相同摘要分不出同一宿主里的
+  不同候选启动；补写只对“面前的候选启动”做——启动的可信记录（`candidateGeneration`：尝试记录、已记录写者、站点、两个进程
+  身份，启动时刻从 `ps lstart` 严格读出）+ 本 stage 在询问写者之前写下的授权 `claude-handover-intent.json`（同一次启动、
+  同一 stage、同一组摘要）+ Core 记录的 `decidedAt` 不早于启动与授权。两个反例：同 runtimeId 另一次启动（授权或记录属于
+  另一次启动 → `CLAUDE_HANDOVER_GENERATION`；回执属于另一次启动 → record-candidate `PILOT_START_UNAVAILABLE`）；同摘要但
+  别阶段的决定（`decidedAt` 早于本次启动或早于授权 → `CLAUDE_HANDOVER_OTHER_STAGE`）。证明不成立不自动补写，Core 记录留给
+  受控恢复（重新 prepare → 派生时已生效路径）；回执带 `generation`，修订前封存的 stage 须重新 prepare（§9）。
+  样本 `test/claude-handover-switch-receipt.test.mjs` 3 条 + `test/claude-handover-switch.test.mjs` 的重跑断言（无证明 →
+  `CLAUDE_HANDOVER_GENERATION`），先红后绿（§10.2 1d）；整合上 13 个发布层文件 108/107/0/1（§10.2 1c）。真实宿主上的丢回执
+  补写演练仍缺（§10.5）。
   整合 `ca90e31` 时的缺口（`:980-981`、`claude-handover-proposal.mjs:204`，已被 `82014e8` 替换）：同一 stage 内决定之后
   回执丢失，重跑以 `owner_pilot_handover_in_effect` 拒绝，没有任何动作把回执写回；此后 record-candidate /
   observe-before-rollback 重跑以 `PILOT_START_UNAVAILABLE` 拒绝（seal-rollback 与回退入口不读回执；手册顺序里
@@ -583,6 +615,23 @@ node --test --test-reporter=tap \
 #   协调侧那次“仍等夹具退出”未在这里复现。
 #   33b1a4c 动了 src/，产品测试的导入图受影响，所以全套另在 2909659 的独立工作树里跑（结果见本节末尾）
 
+# 1d) 协调线 msg_eb64993842de 的两处修订（8350c92 之上，只动 scripts/release 与发布层测试；生产不动）
+#   (a) 双库保留对照按真实主键整行（含 NULL）：test/claude-ledger-retention.test.mjs 9 → 15 条
+#       未打补丁的对照函数上：tests 15 / pass 7 / fail 8（整表计数、跨表联表、按主键整行三条红）
+#       打补丁后：tests 15 / pass 15 / fail 0。产品自己的 forward transition 之外一律拒绝：
+#       sent / uncertain 投递冻结（删除、改状态、改 external id、NULL 变值都拒）；每个 transition 单列一条样本
+#       （含 endTurn 的 interrupted：managed-conversation-executor.mjs:545 → #terminal，旧规则上红、新规则上绿）。
+#   (b) 回执补写绑定候选本次启动（§6 R4、§9）：test/claude-handover-switch-receipt.test.mjs 2 → 3 条
+#       旧模块（HEAD 的 claude-handover-proposal.mjs + 四个空导出桩）+ 旧步骤（HEAD 的 stage-owner-pilot.mjs）上：
+#       tests 3 / pass 0 / fail 3（补写无证明放行、启动时刻读不出、步骤缺 TZ/代次/授权接线）
+#       打补丁后：tests 3 / pass 3 / fail 0；四个文件（proposal / switch-receipt / switch / retention）24/24；
+#       test/claude-handover-switch.test.mjs 的重跑断言改为 CLAUDE_HANDOVER_GENERATION（无证明不补写，受控恢复）。
+node --test test/claude-handover-switch-receipt.test.mjs test/claude-handover-switch.test.mjs \
+  test/claude-handover-proposal.test.mjs test/claude-ledger-retention.test.mjs      # tests 24 / pass 24 / fail 0
+node --test --test-reporter=tap <1c 的 13 个文件>                                      # tests 108 / pass 107 / fail 0 / skipped 1，177 s（exit=0）
+#   = 1c 的 101 条 + retention 6 条 + receipt 1 条。全套未在修订后重跑：补丁只动 scripts/ 与发布层测试，
+#   产品测试不导入这些文件；冻结后在冻结 SHA 全套复跑。
+
 # 2) 全套（默认并发；机器上同时有 A、B 两线的测试在跑）
 node --test test/*.test.mjs
 # c09668c：tests 3564 / pass 3545 / fail 14 / skipped 5 / todo 0，745 s
@@ -729,16 +778,21 @@ node --test test/claude-paired-fallback-entry.test.mjs     # tests 8 / pass 7 / 
 8. **候选新建账本的可封存前提**（目标是锚项目且 handover 生效）只是实测结论，prepare 没有显式证明它；
    首站成立，换目标时须重核（§4.1）。
 9. 旧 r13 普通包对照用例未跑（跳过）；该包已取消作回退目标，不影响结论。
-10. **同一 stage 内切换回执丢失的补写**（§6 R4、§9）：发布器补丁已交付 `82014e8`（隔离样本先红后绿，§10.2 1b）；
+10. **同一 stage 内切换回执丢失的补写**（§6 R4、§9）：发布器补丁已交付 `82014e8`（隔离样本先红后绿，§10.2 1b）；本轮修订
+    把补写绑定到候选本次启动（可信启动记录 + 询问写者前写下的授权 + 决定不早于两者；§10.2 1d）。B 线对 `82014e8` 的复审
+    （`msg_c3e91e1ecd4d`）确认了补写反例并指出单 runtimeId 不足以分辨候选启动，即本轮 (b) 的来源。
     真实宿主上的丢回执补写演练仍缺——发布器步骤宿主绑定，`scripts/fixtures/verify-owner-pilot-atomic-cutover.mjs`
     是唯一会拉起发布器的隔离夹具，但它在 `assertHost` 的宿主 pin 上过期（“Orca host/build changed since staging”，
     `ca90e31` 与 `82014e8` 同样 0/2），补丁前后一致，不能作证据。产品 decide 幂等（双击 / 重试只追加一次）进程内无缺口，
-    缺真实宿主上的一次实跑回执。
+    缺真实宿主上的一次实跑回执。修订前封存的 stage 没有授权文件、回执无 `generation`，须重新 prepare（§9）。
 11. **双库封存与对照**（§6 R3、§8.1）：发布器补丁已交付 `82014e8`——seal 按 prepare 的 `claudeLedgerId` 核对并做
     只读完整性 / 结构核对、成对备份（`handoff.json` 单列 `claudeLedger`，记现网文件身份）；seal-rollback 同样核对并成对
-    备份；reconcile 对照 `claudeLedger` / `ownerPilotClaudeHandover` 记录与 Claude 账本行（§4.5、§4.11）。隔离样本
-    `test/claude-ledger-retention.test.mjs` 9 条；**真实宿主 / 真实文件上的 seal、seal-rollback、reconcile 一次都没有跑过**
-    （同第 4、10 项），接线只按位置钉住。副本只作证据与受控恢复输入，回退入口仍只认实际文件的 identity，不做自动替换。
+    备份；reconcile 对照 `claudeLedger` / `ownerPilotClaudeHandover` 记录与 Claude 账本行（§4.5、§4.11）。B 线复审
+    （`msg_c3e91e1ecd4d`）量到旧对照的缺口（整表计数、按主键取列、NULL→值不比较）；本轮 (a) 改为 20 张表按真实主键整行
+    含 NULL、只认产品自己的 forward transition，隔离样本 `test/claude-ledger-retention.test.mjs` 15 条（§10.2 1d）。
+    B 线另核到成对入口在真实 loader 下 7/7 如期（`msg_a2e551464957`），并更正了自己早先的取样说法（以该条为准）。
+    **真实宿主 / 真实文件上的 seal、seal-rollback、reconcile 一次都没有跑过**（同第 4、10 项），接线只按位置钉住。
+    副本只作证据与受控恢复输入，回退入口仍只认实际文件的 identity，不做自动替换。
 12. **正常路线的长回合行为**（协调线 `msg_6cc8a2db7903`）：超过 60 s 的 WS 回调超时后连接是否恢复，独立线在测；
     冻结生产候选前必须确认，本线未测、不计入任何一项证据。
 13. **入口 / 宿主前提：成对入口的 `assertHost` 依赖 `/bin/ps`**（B 线 `msg_2b3cc02702f7`）：`originalProcess` 用
@@ -748,3 +802,30 @@ node --test test/claude-paired-fallback-entry.test.mjs     # tests 8 / pass 7 / 
     B 线量到的边界（`msg_beb1d23554af`）：只给 `/bin/ps` 这一个 literal 加 `(allow process-exec (literal "/bin/ps")
     (with no-sandbox))` 即可通过 `assertHost`，worker 及其子进程仍在外连 EPERM 的沙箱里；写成 `process-exec*` 会把
     worker 自己的外连也放出去（实测可连 1.1.1.1:443），不要那样放开。
+    口径（B 线 `msg_a2e551464957`）：沙箱拒 `/bin/ps` 是 **C 线实验室夹具条件**，不是成对入口的正式前提——现网 Orca
+    Helper 不在沙箱里，A 线成对入口在真实 loader 下 7/7。本步 §9 的启动时刻也读自 `/bin/ps`（`candidateGeneration`），
+    同一口径。
+14. **首站旧 Codex 路由的真实形态**（B 线 2026-11-28 19:37:05 CST 只读读取 `state.json`（9242998 字节那次）；这是该时刻的
+    读取，不是发布时 prepare / verify 的证明）：锚项目 `e8bb718d-…` 的 `managedRuntimeRoutes.activations` 是**一条** owner 私聊
+    路由链 0–5 层（`ownerDepth` 把独立批准映射到 4 + index，contract.mjs:126）：0 试点批准、1 `-successor-1`、2/3
+    `-login-renewal-1/-2`（以上 closed）、4 独立批准 `owner-pilot-20b76786-…`（closed）、5 其 `-login-renewal-1`
+    （**enabled/enabled**，`activations.at(-1)`，现行路由）。每行各一条带 dispatchId 的 admitted 来源，频道 = `owner-pilot:`
+    + 自己的 approvalId，过现行 Core 校验。无 Claude handover。后果（按 `2909659` 代码）：
+    - Core：`formallyClosed` 要求锚项目每条 activation 都 blocked/closed → 链尾 enabled 使 `decide-owner-pilot-claude-handover`
+      与 prepare 的 Claude 提案以 `OWNER_PILOT_ROUTE_NOT_CLOSED` 拒绝；
+    - 发布器：`pilotSettlement` 要求全 state 恰一条 activation（首站单路由形态），6 条 → `PILOT_ROUTE_OPEN`；链式结清规则只在
+      原子前任上（`assertAtomicPilotStopped`），普通 r13 前任与 `pilotSettlement` 都不认链；
+    - 深度 5 的 enabled 路由按代码没有受支持的受信写者能写成 closed（`reconcileRetiredR8` / `reconcileIndependentHistory`
+      都不是为它写的；contract.mjs:188-199、327-342）——只按代码推得，B 线未独立核，记“待核”，不写成产品缺口。
+    裁定（协调线 `msg_ec824906991e`、`msg_e718ff63291d`）：首站仍以原私聊交接为目标；发布器结清校验可在隔离测试内扩成
+    链感知（全链与账本一一关联且全部正式关闭、enrollment durably ended、executor 释放；链尾 enabled 保持红例；不把终止旧
+    路由等同允许新 activation，不绕过）；owner 已回复“同意结清旧试点”，但**授权 ≠ 实际结清**，发布工具仍按全链真实性校验；
+    产品的可支持关闭入口另查另报。任何生产记录不在本线关闭 / 迁移；若正式切换确需操作，作为切换前置（§4.0）。
+    本线 11-28 早先的 §10.3 记录没有数过 activation，是证据缺口；首站 R3 证据在候选窗口按真实链重取。
+15. **R2 形态的 A 线反例对照**（协调线 `msg_3763b20157cc`、裁定 `msg_0b5d2131fb23`）：A 线备选 `71bc1c3` 的 E3c / E3d
+    行为断言拿到整合树（`8350c92` + 本轮发布器修订，src 即 `33b1a4c`）上跑：E3d 通过；E3c 的行为断言全部成立
+    （锚私聊围栏 + 一次 owner 通知、无模型回合、独立路由服务、目标另一私聊普通、试点指令仍拒、记录未动、claim 恰为已服务
+    的两条；**重新打开**后——关闭实例、去掉记录、同一独立选择重开——锚私聊立即回到普通路径，旧 claim 仍拒、不再通知）。
+    唯一差异是面板：`33b1a4c` 对目标给出 `suspended / claude_handover_without_route / fenced:true`，A 线版本无键。裁定保留
+    `33b1a4c`（面板明确是可见性优点），不重开两版，手册按此更新（§10）。注意：E3c 的恢复证据是**重新打开之后**的行为，
+    不是同实例内撤回的实测；当前普通回退是否支持同实例正式撤回以实际入口合同为准。

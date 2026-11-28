@@ -12,7 +12,9 @@ import {
   claudeHandoverSwitchEntry,
   claudeHandoverSwitchReceiptRefusal,
   claudeHandoverSwitchRefusal,
+  intentFile,
   pilotStartCurrent,
+  readIntent,
   readSwitched,
   switchedFile,
 } from "./release/claude-handover-proposal.mjs";
@@ -987,12 +989,42 @@ if (action === "switch-claude-handover") {
     children.length === 1 && identity(ledgerFile) === spec.sqliteId,
     "Candidate Context unavailable or ledger replaced since prepare",
   );
+  // The candidate start in front of this step, from its trusted records (the
+  // attempt and the recorded writer; owner-pilot-site.mjs candidateGeneration),
+  // the one record-candidate took. Its start is read from ps's lstart, the
+  // system zone's clock: a TZ set for the publisher would misdate it.
+  need(!process.env.TZ, "The publisher's TZ would misdate the candidate's start");
+  need(
+    !absent(join(stage, "candidate-writer.json")) && !absent(join(stage, "candidate-attempt.json")),
+    "Record the candidate writer before the switch",
+  );
+  const generation = candidateGeneration(spec, p, Number(children[0][1]));
+  if (!absent(join(stage, "candidate-complete.json")))
+    assert.deepEqual(
+      JSON.parse(readFileSync(join(stage, "candidate-complete.json"))).generation,
+      generation,
+      "Completed writer identity changed",
+    );
+  const intent = readIntent(stage);
   // Read-only: the Core state on disk, the writer's own view, the ledger.
   const state = JSON.parse(readFileSync(join(spec.stateDir, "state.json")));
   const snapshot = hostQuery(spec, ["plugin", "dev", "request", spec.candidate, "snapshot"]).result;
   const settlement = pilotSettlement({ ledgerFile, state, projectId: handover.projectId });
-  const refused = claudeHandoverSwitchRefusal({ handover, state, settlement, snapshot, switched, stage });
+  const refused = claudeHandoverSwitchRefusal({ handover, state, settlement, snapshot, switched, stage, candidate: { generation, intent } });
   need(!refused, refused?.message);
+  // The authorization is written once, before the writer can be asked: this
+  // start, these digests. Never for a candidate derived while the handover was
+  // already in effect — that one is only verified; a lost receipt is re-issued
+  // only against it.
+  if (!handover.inEffect && !intent)
+    jsonFile(join(stage, intentFile), {
+      stage,
+      generation,
+      projectId: handover.projectId,
+      anchorDigest: handover.anchorDigest,
+      activationsDigest: handover.activationsDigest,
+      writtenAt: Date.now(),
+    });
   // Only the unchanged, settled site reaches the sole trusted writer. A
   // candidate derived while the handover was already in effect is verified;
   // a handover this stage decided before its receipt was lost is only
@@ -1011,11 +1043,13 @@ if (action === "switch-claude-handover") {
   const snapshotAfter = hostQuery(spec, ["plugin", "dev", "request", spec.candidate, "snapshot"]).result;
   const receipt = claudeHandoverSwitchReceiptRefusal({ handover, entry, state: after, snapshot: snapshotAfter });
   need(!receipt, receipt?.message);
-  // The receipt names the project the writer decided for.
+  // The receipt names the project the writer decided for, and the candidate
+  // start it was decided or re-issued for.
   jsonFile(join(stage, switchedFile), {
     stage,
     runtimeId: spec.runtimeId,
     sqliteId: spec.sqliteId,
+    generation,
     entry: { projectId: handover.projectId, ...entry },
     settlement: settlement.facts,
     decided,
@@ -1104,6 +1138,15 @@ if (action === "record-candidate" || action === "observe-before-rollback") {
       "Writer generation changed",
     );
   }
+  // With the start in front of this step known, a switch receipt of another
+  // start (the same runtimeId, another attempt) is not current.
+  const generation = candidateGeneration(spec, p, receipt.contextPid);
+  const startOf = pilotStartCurrent(snapshot, {
+    handover: spec.managedClaudeHandover,
+    switched: readSwitched(stage),
+    generation,
+  });
+  need(!startOf, startOf?.message ?? "Controlled Main is not current");
   if (action === "record-candidate") need(receipt.startup === "complete",
     "Writer recorded. Wait for complete recovery before starting a trial");
   const current = JSON.parse(readFileSync(join(spec.stateDir,"state.json")));
@@ -1112,7 +1155,6 @@ if (action === "record-candidate" || action === "observe-before-rollback") {
     need(Array.isArray(seal.connectedBeforeStop), "Missing sealed connection observation");
   if (action === "observe-before-rollback") {
     need(spec.atomicPredecessor?.release === "r11-selection", "Unsupported maintenance predecessor");
-    const generation=candidateGeneration(spec,p,receipt.contextPid);
     const completeFile = join(stage,"candidate-complete.json");
     if (!absent(completeFile)) assert.deepEqual(JSON.parse(readFileSync(completeFile)).generation, generation,
       "Completed writer identity changed");
@@ -1131,7 +1173,6 @@ if (action === "record-candidate" || action === "observe-before-rollback") {
       assertReleaseConnections(current, spec, seal.connectedBeforeStop);
       connected = connectedProjects(current);
     }
-    const generation = candidateGeneration(spec,p,receipt.contextPid);
     const completeFile = join(stage,"candidate-complete.json");
     if (absent(completeFile))
       jsonFile(completeFile,{generation,roster:spec.activeProjects,connected,recordedAt:Date.now()});
