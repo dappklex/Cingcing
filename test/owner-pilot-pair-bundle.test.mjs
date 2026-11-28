@@ -205,9 +205,85 @@ test("the published candidate's trusted decision handler persists first and comp
   // ledger.
   const refusalDetail = candidate.indexOf("const claudeWithdrawalRefusalDetail = (");
   assert.ok(refusalDetail > 0);
+  // Re-pinned (事实已变, merge cc85236): the merged main carries the W9 rewrite
+  // — an expression arrow opening with the Number.isFinite-gated stop counts
+  // (本次停止：切断/其后拒答/经排空送达/累计标为未服务), the unknown-delivery and
+  // unsettled-turn enumerations inlined as chained conditionals. The two
+  // enumeration sentences are pinned verbatim: this is strictly stronger than
+  // the old two-line prefix pin and carries exactly the semantics the comment
+  // above promises (the operator's only exit — authoritative receipt, never a
+  // resend, a forced status or a deleted ledger; protection held until
+  // reconciliation).
+  // The bundled candidate serialises CJK as literal \uXXXX escape text, so
+  // each sentence is written here in its original characters and rendered
+  // into that stored form by cjk() — the pin stays verbatim in content and
+  // matches the file's actual bytes. The function outgrew the old 900-char
+  // window (保持保护直到对账 ends at offset ~1275), so this slice is wider.
+  const cjk = (s) =>
+    s
+      .replace(
+        /[^\x00-\x7F]/g,
+        (ch) => `\\u${ch.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}`,
+      )
+      .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   assert.match(
-    candidate.slice(refusalDetail, refusalDetail + 900),
-    /const claudeWithdrawalRefusalDetail = \(error\d*\) => \{\s*const unconfirmed = Array\.isArray\(error\d*\?\.unconfirmed\) \? error\d*\.unconfirmed : \[\];\s*const unsettled = Array\.isArray\(error\d*\?\.unsettled\) \? error\d*\.unsettled : \[\];/,
+    candidate.slice(refusalDetail, refusalDetail + 1300),
+    new RegExp(
+      "const claudeWithdrawalRefusalDetail = \\(error\\d*\\) => \\(Number\\.isFinite\\(error\\d*\\?\\.interrupted\\) \\? `" +
+        cjk("；本次停止：切断") +
+        " \\$\\{error\\d*\\.interrupted\\} " +
+        cjk("回合，其后拒答") +
+        " \\$\\{error\\d*\\.refused\\} " +
+        cjk("来源，经排空送达") +
+        " \\$\\{error\\d*\\.drained\\}" +
+        cjk("；累计标为未服务") +
+        " \\$\\{error\\d*\\.neverServed\\} " +
+        cjk("来源（含此前撤回）") +
+        "` : \"\"\\) \\+",
+    ),
+  );
+  assert.match(
+    candidate.slice(refusalDetail, refusalDetail + 1300),
+    new RegExp(
+      "\\(Array\\.isArray\\(error\\d*\\?\\.unconfirmed\\) && error\\d*\\.unconfirmed\\.length \\? `" +
+        cjk("；未知投递") +
+        " \\$\\{error\\d*\\.unconfirmed\\.length\\}" +
+        cjk("：") +
+        "\\$\\{error\\d*\\.unconfirmed\\.map\\(\\(r\\) => `" +
+        cjk("来源") +
+        " \\$\\{r\\.sourceKey \\?\\? r\\.turnId\\}" +
+        cjk("（尝试") +
+        " \\$\\{r\\.attemptId \\?\\? \"" +
+        cjk("无") +
+        "\"\\}" +
+        cjk("，状态") +
+        " \\$\\{r\\.state\\}" +
+        cjk("）") +
+        "`\\)\\.join\\(\"" +
+        cjk("、") +
+        "\"\\)\\}" +
+        cjk("；仅接受可关联该来源与投递的权威回执，禁止重发、强标状态或删除账本"),
+    ),
+  );
+  assert.match(
+    candidate.slice(refusalDetail, refusalDetail + 1300),
+    new RegExp(
+      "\\(Array\\.isArray\\(error\\d*\\?\\.unsettled\\) && error\\d*\\.unsettled\\.length \\? `" +
+        cjk("；本次未结清轮次") +
+        " \\$\\{error\\d*\\.unsettled\\.length\\}" +
+        cjk("：") +
+        "\\$\\{error\\d*\\.unsettled\\.map\\(\\(t\\) => `" +
+        "\\$\\{t\\.sourceKey \\?\\? t\\.turnId\\}" +
+        cjk("（轮次状态") +
+        " \\$\\{t\\.status \\?\\? \"" +
+        cjk("未知") +
+        "\"\\}" +
+        cjk("）") +
+        "`\\)\\.join\\(\"" +
+        cjk("、") +
+        "\"\\)\\}" +
+        cjk("，保持保护直到对账"),
+    ),
   );
   assert.match(release, /\$\{claudeWithdrawalRefusalDetail\(error\d*\)\}/);
   assert.match(release, /catch \(error\d*\) \{\s*console\.error\(\s*drained\d*\s*\?\s*`\[Cingcing\] Claude [^`]*\$\{projectId\}[^`]*\$\{error\d*\?\.code \?\? error\d*\?\.message \?\? "unknown"\}[^`]*`\s*:\s*`\[Cingcing\] Claude [^`]*\$\{error\d*\?\.code \?\? error\d*\?\.message \?\? "unknown"\}[^`]*\$\{projectId\}[^`]*`\s*\);\s*runtime\.releaseClaudeTarget\(projectId, null\);\s*throw error\d*;\s*\}\s*runtime\.attachClaudeRouting\(claudeRouting\);\s*runtime\.releaseClaudeTarget\(projectId\);\s*return withdrawn;/);
