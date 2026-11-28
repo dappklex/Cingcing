@@ -1074,8 +1074,15 @@ test(
       120000,
     );
     await eventually(
-      async () => (await h.ledger()).turns.every((x) => x.status === "completed"),
-      "the redelivered copy's turn completed",
+      async () => {
+        const ledger = await h.ledger();
+        return (
+          ledger.turns.every((x) => x.status === "completed") &&
+          ledger.receipts.length > 0 &&
+          ledger.receipts.every((r) => r.state === "sent")
+        );
+      },
+      "the redelivered copy's turn completed and its receipt sent",
       120000,
     );
     assert.equal(h.applied.length, 0);
@@ -1127,8 +1134,15 @@ test(
       120000,
     );
     await eventually(
-      async () => (await h.ledger()).turns.every((x) => x.status === "completed"),
-      "the redelivered copy's turn completed",
+      async () => {
+        const ledger = await h.ledger();
+        return (
+          ledger.turns.every((x) => x.status === "completed") &&
+          ledger.receipts.length > 0 &&
+          ledger.receipts.every((r) => r.state === "sent")
+        );
+      },
+      "the redelivered copy's turn completed and its receipt sent",
       120000,
     );
     const live = await h.ledger();
