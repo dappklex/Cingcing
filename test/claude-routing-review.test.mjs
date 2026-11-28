@@ -1284,49 +1284,85 @@ test(
   },
 );
 
-// Packaging facts: the staged production site never names a Claude target.
-// 855a67a: createAtomicPlugin admits no Claude key and the entry forwards
-// nothing. 501db7c: the entry forwards site.managedClaudeRouting and the
-// atomic branch composes it, but the site is assembled by
-// scripts/stage-owner-pilot.mjs, which only reads a reviewed group proposal
-// (flags[1]) and never produces managedClaudeRouting; so the release pair
-// still composes no route, whatever the test bundle proves.
-test("REVIEW-FACT B1: the staged production site carries no Claude proposal, so the release pair composes no route", async () => {
+// Packaging facts: the staged production site names a Claude target only from
+// an explicit, reviewed proposal. 855a67a: createAtomicPlugin admitted no
+// Claude key. 501db7c: the entry forwarded site.managedClaudeRouting, but the
+// staging produced none (the former "B1 desired"). Since the proposal
+// derivation (59f8603/1d90e4c) the staging reads an optional
+// --managed-claude-proposal ({version:1, projectId, profile}) like the group
+// proposal, derives the anchor's single-target candidate read-only (the Core
+// state on disk, the pilot ledger's settlement) with a refusal code for every
+// way the switch step would refuse later, and seals it into the site with its
+// handover candidate; without the flag the site carries no Claude key. The
+// rollback entry's explicit switch (claudeSelectionFile: false, 730c8d8)
+// composes no route from a residual selection file (E3b in the entry review).
+test("REVIEW-FACT B1 (730c8d8; the 855a67a and 501db7c shapes kept): the staging derives the anchor's Claude proposal only from an explicit --managed-claude-proposal, read-only and with a code for every later refusal, and seals it into the site with its handover candidate; without the flag the site carries no Claude key and the release pair composes no route", async () => {
   const main = await readFile(new URL("../src/main.mjs", import.meta.url), "utf8");
   const entry = await readFile(new URL("../scripts/release/owner-pilot-entry.mjs", import.meta.url), "utf8");
+  const fallback = await readFile(new URL("../scripts/release/owner-pilot-fallback.mjs", import.meta.url), "utf8");
   const pair = await readFile(new URL("../scripts/release/bundle-owner-pair.mjs", import.meta.url), "utf8");
   const stage = await readFile(new URL("../scripts/stage-owner-pilot.mjs", import.meta.url), "utf8");
+  const proposal = await readFile(new URL("../scripts/release/claude-handover-proposal.mjs", import.meta.url), "utf8");
   // 855a67a only: the selection block is guarded by `if (!atomic)` and
   // createAtomicPlugin admits no Claude key.
   if (!/managedClaudeRouting/.test(entry)) {
     assert.match(main, /if \(!atomic\) \{\s*const selection = options\.claudeRouting \?\? \(await readClaudeRoutingSelection\(directory\)\);/);
     assert.match(main, /\[...required, "projectBaseDirectory", "ownerPilotStartupInputs", "assertOwnerPilotSiteCurrent", "recoveredOwnerOperationId", "managedGroupRouting"\]/);
     assert.doesNotMatch(entry, /claude/i);
+  } else if (!/--managed-claude-proposal/.test(stage)) {
+    // 501db7c up to the revision before the staging learned the flag: the
+    // entry forwards the key but the site spreads only the group proposal and
+    // the pilot project; no flag, decision or ledger input produces a Claude
+    // proposal.
+    assert.match(stage, /\.\.\.\(managedGroupRouting \? \{ managedGroupRouting \} : \{\}\),\s*\.\.\.original,/);
+    assert.doesNotMatch(stage, /managedClaudeRouting/);
+  } else {
+    // 730c8d8: the optional flag, like the group proposal's; the candidate is
+    // derived from the stopped, sealed state.json and the ledger's
+    // settlement, never assembled from the operator's file alone.
+    assert.match(stage, /\["--managed-group-proposal", "--managed-claude-proposal"\]\.includes\(flags\[i\]\)/);
+    assert.match(
+      stage,
+      /const managedClaude = proposals\["--managed-claude-proposal"\]\s*\? claudeHandoverProposal\(\{\s*file: proposals\["--managed-claude-proposal"\],\s*state,\s*projectId: original\.projectId,\s*settlement: pilotSettlement\(\{ ledgerFile: dbFile, state, projectId: original\.projectId \}\),\s*\}\)\s*: null;/,
+    );
+    assert.match(
+      stage,
+      /\.\.\.\(managedGroupRouting \? \{ managedGroupRouting \} : \{\}\),\s*\.\.\.\(managedClaude \? \{ managedClaudeRouting: managedClaude\.proposal, managedClaudeHandover: managedClaude\.handover \} : \{\}\),\s*\.\.\.original,/,
+    );
+    // Read-only: the proposal module writes nothing.
+    assert.doesNotMatch(proposal, /\bwriteFileSync\b|\bappendFileSync\b|\bmkdirSync\b|\brmSync\b/);
+    // One target, the anchor's; audience and digests come from Core, not the file.
+    assert.match(
+      proposal,
+      /projects: \[\s*\{\s*projectId,\s*ownerId: anchor\.ownerId,\s*appId: anchor\.appId,\s*chatId: anchor\.chatId,\s*handoff: \{ version: 1, anchorDigest, activationsDigest \},\s*\},\s*\],/,
+    );
+    for (const code of [
+      "CLAUDE_PROPOSAL_UNREADABLE",
+      "CLAUDE_PROPOSAL_INVALID",
+      "CLAUDE_PROPOSAL_PROJECT",
+      "CLAUDE_HANDOVER_UNSETTLED",
+      "CLAUDE_HANDOVER_BINDING",
+      "CLAUDE_HANDOVER_SETTLEMENT_STALE",
+      "CLAUDE_PROPOSAL_PROFILE",
+      "CLAUDE_PROPOSAL_BINDING",
+    ])
+      assert.ok(proposal.includes('"' + code + '"'), code);
+    // The production entry forwards the site's proposal; createAtomicPlugin
+    // admits it and the atomic branch composes it.
+    assert.match(entry, /\.\.\.\(site\.managedClaudeRouting \? \{ managedClaudeRouting: site\.managedClaudeRouting \} : \{\}\),/);
+    assert.match(main, /"managedGroupRouting", "managedClaudeRouting"\]/);
+    assert.match(main, /atomic\.managedClaudeRouting[\s\S]{0,600}startManagedClaudeRouting\(/);
+    // The rollback entry's explicit switch: no selection file is read.
+    assert.match(fallback, /await legacy\(host, \{ claudeSelectionFile: false \}\);/);
+    assert.match(
+      main,
+      /const selection =\s*options\.claudeRouting \?\?\s*\(options\.claudeSelectionFile === false\s*\? null\s*: await readClaudeRoutingSelection\(directory\)\);/,
+    );
   }
-  // The site spreads only the group proposal and the pilot project; no flag,
-  // decision or ledger input produces a Claude proposal.
-  assert.match(stage, /\.\.\.\(managedGroupRouting \? \{ managedGroupRouting \} : \{\}\),\s*\.\.\.original,/);
-  assert.doesNotMatch(stage, /managedClaudeRouting/);
   // The candidate and fallback main.mjs are the entry bundles written over
   // the ordinary build output (which ships the sidecars); the pair bundler
   // names no route module itself.
   assert.match(stage, /cpSync\(site\.fallback, site\.candidate, \{ recursive: true \}\);\s*site\.candidateId = identity\(site\.candidate, true\);\s*await bundleOwnerPair\(root, site\);/);
   assert.match(pair, /\["owner-pilot-entry", site\.candidate\],\s*\["owner-pilot-fallback", site\.fallback\]/);
   assert.match(pair, /define: \{ __CINGCING_OWNER_SITE__: JSON\.stringify\(site\) \}/);
-});
-
-test("REVIEW B1 desired: the staging derives and validates a single-target Claude proposal like the group proposal and seals it into the site", { todo: "501db7c: the entry forwards site.managedClaudeRouting, but stage-owner-pilot.mjs produces none, so the release pair never composes the route" }, async () => {
-  const main = await readFile(new URL("../src/main.mjs", import.meta.url), "utf8");
-  const entry = await readFile(new URL("../scripts/release/owner-pilot-entry.mjs", import.meta.url), "utf8");
-  const stage = await readFile(new URL("../scripts/stage-owner-pilot.mjs", import.meta.url), "utf8");
-  // createAtomicPlugin admits a managedClaudeRouting proposal and the atomic
-  // branch of composePlugin composes it with the same validation.
-  assert.match(main, /"managedGroupRouting", "managedClaudeRouting"\]/);
-  assert.match(main, /atomic\.managedClaudeRouting[\s\S]{0,600}startManagedClaudeRouting\(/);
-  // The production entry forwards the site's proposal.
-  assert.match(entry, /managedClaudeRouting/);
-  // The proposal is derived by the staging step from the stopped, sealed
-  // state.json and refused there (need) unless it names exactly one target.
-  assert.match(stage, /need\([^;]*managedClaudeRouting/);
-  assert.match(stage, /\.\.\.\(managedClaudeRouting \? \{ managedClaudeRouting \} : \{\}\),/);
 });
