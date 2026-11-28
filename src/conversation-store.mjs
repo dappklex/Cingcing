@@ -362,6 +362,17 @@ export class ConversationStore {
       "SELECT message_id, event_id, reason, fenced_at FROM claude_fenced_sources WHERE project=? ORDER BY fenced_at, message_id",
     ).all(id(projectId));
   }
+  // Sources recorded as unserved by a terminated transport and not claimed
+  // since: what the route still owes a healthy transport's redelivery.
+  claudeUnservedSources(projectId) {
+    return this.#db.prepare(
+      `SELECT f.message_id, f.event_id, f.fenced_at FROM claude_fenced_sources f
+       WHERE f.project=? AND f.reason='transport_terminated'
+         AND NOT EXISTS (SELECT 1 FROM claude_dm_sources s
+                         WHERE s.project=f.project AND s.message_id=f.message_id)
+       ORDER BY f.fenced_at, f.message_id`,
+    ).all(id(projectId));
+  }
   // Projects holding at least one durable Claude claim in this ledger.
   claudeSourceProjects() {
     return this.#db

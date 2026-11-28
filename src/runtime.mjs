@@ -76,6 +76,14 @@ const claimsManagedClaude = (runtime, projectId, source) =>
   source?.chatType === "p2p" &&
   typeof source.messageId === "string" &&
   managedClaudeRouting.get(runtime)?.claims(projectId, source.chatId, source.messageId, source.text) === true;
+// A source held at the handover boundary whose transport terminated or was
+// replaced, when no attached route could record it: neither received nor
+// promised a redelivery — its receipt is unconfirmed, explicitly.
+const handoverSourceUnconfirmed = (cause) =>
+  Object.assign(
+    new Error("Claude handover source receipt unconfirmed", cause ? { cause } : undefined),
+    { code: "claude_handover_source_unconfirmed" },
+  );
 // SEND-only observational receipt. This does not claim, schedule or drain work;
 // only the latest durable status decides whether a queue explanation applies.
 function sendActionResult(runtime, projectId, messageId, originalProject) {
@@ -765,6 +773,13 @@ export class Runtime {
       s.projects.find((p) => p.id === id)?.status === "active" &&
       s.projects.find((p) => p.id === id)?.componentHealth?.transport
         ?.generation === generation;
+    // The periodic check's own predicate for a transport that will never carry
+    // another frame (the SDK's reconnect exhaustion); such a connection stays
+    // current until that check replaces it.
+    const terminated = () => {
+      const health = connection?.getHealthSnapshot?.();
+      return health?.state === "blocked" && health.faultCode === "sdk_failed";
+    };
     try {
       try {
         await change((s) => {
@@ -912,10 +927,31 @@ export class Runtime {
             this.#ingressObservations.get(connection) === observation;
           // Held at the handover boundary: the same source resumes once the
           // decision attached its route, through the ordinary checks again.
+          // A copy whose transport terminated or was replaced while it waited
+          // never resumes: a turn would start on a dead transport and its reply
+          // could not leave. The attached route records it as unserved — never
+          // a claim, so a redelivery on the recovered connection is the one
+          // service — and it settles without acknowledgement. Without a route
+          // able to record it, its receipt cannot be confirmed: an explicit
+          // refusal, never "received".
           if (e?.chatType === "p2p" && this.claudeTargetHeld(id))
-            return this.claudeTargetReady(id).then(() =>
-              descriptor.onMessage(e, { check: originalCheck }),
-            );
+            return this.claudeTargetReady(id).then(() => {
+              if (current() && !terminated())
+                return descriptor.onMessage(e, { check: originalCheck });
+              const routing = this.#claudeRouting;
+              let settled = null;
+              try {
+                settled =
+                  claimsManagedClaude(this, id, e) &&
+                  typeof routing?.unserved === "function"
+                    ? routing.unserved(id, e, "transport_terminated")
+                    : null;
+              } catch (error) {
+                throw handoverSourceUnconfirmed(error);
+              }
+              if (settled) return settled;
+              throw handoverSourceUnconfirmed();
+            });
           if (e?.chatType === "group" && claimsManagedGroup(this, id, e.chatId)) {
             if (!eligible || !this.#groupRouting)
               return Promise.resolve({ status: "ignored" });

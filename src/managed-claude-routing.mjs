@@ -554,6 +554,39 @@ export async function startManagedClaudeRouting(options) {
       if (binding.chatId !== null && chatId !== binding.chatId) return false;
       return !ownerPilotCommand(text);
     },
+    // A private-chat source that waited at the handover boundary on a transport
+    // which terminated or was replaced before the route attached never re-enters:
+    // the route records it as kept out without a turn. A source the binding
+    // would have sealed keeps its seal reason; any other is the unserved record
+    // — correlatable, visible, and never a claim, so a redelivery on a healthy
+    // transport is still its one service. Null when this route cannot vouch for
+    // the source: nothing is recorded and its receipt stays unconfirmed.
+    unserved(projectId, event, reason) {
+      const binding = byProject.get(projectId);
+      if (closed || !binding || binding.retired || !binding.authorized) return null;
+      if (
+        !isCanonicalFeishuInbound(event) ||
+        event.chatType !== "p2p" ||
+        event.messageType !== "text" ||
+        event.actorId !== binding.ownerId ||
+        (binding.chatId !== null && event.chatId !== binding.chatId) ||
+        // A pilot command is never this route's.
+        ownerPilotCommand(event.text)
+      )
+        return null;
+      // Another copy already claimed the source on a healthy transport.
+      if (binding.jobs.has(event.messageId) || store.hasClaudeSource(projectId, event.messageId))
+        return { status: "duplicate" };
+      store.fenceClaudeSource({
+        projectId,
+        channelId: binding.channelId,
+        messageId: event.messageId,
+        eventId: event.eventId,
+        reason: binding.fence ? (fencedReason(binding, event) ?? reason) : reason,
+        fencedAt: Date.now(),
+      });
+      return { status: "ignored" };
+    },
     receive(projectId, event, transport) {
       if (closed) return Promise.resolve({ status: "ignored" });
       const binding = byProject.get(projectId);
@@ -592,6 +625,8 @@ export async function startManagedClaudeRouting(options) {
         pending: binding.jobs.size,
         // Sources kept out without a turn, correlatable through the ledger.
         fenced: store.claudeFencedSources(projectId).length,
+        // Of those, the ones no healthy transport has served yet.
+        unserved: store.claudeUnservedSources(projectId).length,
       };
     },
     // Trusted withdrawal: the project's sessions stop first and every stop

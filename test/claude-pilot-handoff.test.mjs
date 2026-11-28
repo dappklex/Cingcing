@@ -451,6 +451,74 @@ test("counterexample 2: formally closed and decided → only a timely, unsealed 
   assert.equal(service.status("p").status, "active");
 });
 
+test("a source the boundary released onto a terminated transport is recorded as unserved (transport_terminated), never claimed: a later copy on a healthy transport is served exactly once; a source the binding would have sealed keeps its seal reason; a claimed source is a duplicate; what the route cannot vouch for records nothing", async (t) => {
+  const h = await harness(t, (workspace) => formallyClosedVariant(workspace));
+  h.decide();
+  const service = await h.start(h.record());
+  assert.equal(service.status("p").unserved, 0);
+  // Not this route's to vouch for: nothing is recorded.
+  for (const [projectId, source] of [
+    ["p", { ...h.event("om_x1", "hello"), actorId: "ou_other" }],
+    ["p", h.event("om_x2", "hello", { chatId: "oc_other" })],
+    ["q", h.event("om_x3", "hello")],
+    ["p", { chatType: "p2p", messageId: "om_x4", text: "hello" }],
+    ["p", h.event("om_x5", "/cingcing-pilot start")],
+  ])
+    assert.equal(service.unserved(projectId, source, "transport_terminated"), null);
+  assert.deepEqual(h.fenced(), []);
+  assert.equal(service.status("p").unserved, 0);
+  // A source the binding would have sealed is recorded as that seal.
+  for (const [id, text, options, reason] of [
+    ["om_decision_6", "start trial", undefined, "sealed_source"],
+    ["om_late", "old input", { createTime: String(T0 - 1000) }, "before_handover"],
+    ["om_notime", "no time", { createTime: null }, "missing_time"],
+  ])
+    assert.deepEqual(
+      service.unserved("p", h.event(id, text, options), "transport_terminated"),
+      { status: "ignored" },
+    );
+  assert.deepEqual(
+    h.fenced().map((r) => [r.message_id, r.reason]),
+    [
+      ["om_decision_6", "sealed_source"],
+      ["om_late", "before_handover"],
+      ["om_notime", "missing_time"],
+    ],
+  );
+  assert.equal(service.status("p").unserved, 0);
+  // A timely source: the record is not a claim and does not deduplicate.
+  const held = h.event("om_unserved1", "Remember WORD-unserved1. Reply OK.");
+  assert.deepEqual(service.unserved("p", held, "transport_terminated"), { status: "ignored" });
+  assert.deepEqual(h.fenced().at(-1), { message_id: "om_unserved1", reason: "transport_terminated" });
+  assert.deepEqual(h.ledgerClaims(), []);
+  assert.equal(service.status("p").unserved, 1);
+  assert.equal(service.status("p").fenced, 4);
+  assert.equal(h.claims(service, "om_unserved1", "Remember WORD-unserved1. Reply OK."), true);
+  // The copy on a healthy transport is the one service; what is owed is gone,
+  // the record stays as the trace.
+  assert.deepEqual(
+    await h.receive(service, "om_unserved1", "Remember WORD-unserved1. Reply OK."),
+    { status: "received" },
+  );
+  assert.equal(h.outbound.length, 1);
+  assert.match(h.outbound[0].text, /stored WORD-unserved1/);
+  assert.deepEqual(h.ledgerClaims(), ["om_unserved1"]);
+  assert.equal(service.status("p").unserved, 0);
+  assert.equal(service.status("p").fenced, 4);
+  // A further copy — recorded or received — is a duplicate, never a turn.
+  assert.deepEqual(
+    service.unserved("p", held, "transport_terminated"),
+    { status: "duplicate" },
+  );
+  assert.deepEqual(
+    await h.receive(service, "om_unserved1", "Remember WORD-unserved1. Reply OK."),
+    { status: "duplicate" },
+  );
+  assert.equal(h.outbound.length, 1);
+  await service.close();
+  assert.equal(service.unserved("p", h.event("om_x9", "hello"), "transport_terminated"), null);
+});
+
 test("after a restart with the same ledger and the decision still in effect: old commands stay with the ordinary path, old sources stay fenced or duplicated, and only genuinely new input turns", async (t) => {
   const h = await harness(t, (workspace) => formallyClosedVariant(workspace));
   h.decide();

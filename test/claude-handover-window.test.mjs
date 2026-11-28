@@ -7,8 +7,11 @@
 // first at the boundary, the further ones behind it in the transport's single
 // event lane per connection — with no acknowledgement, claim, turn or send,
 // never the ordinary path, and resume exactly once through whichever route
-// results. A transport disconnect during the hold resolves boundedly. The
-// decision's own window is pinned by a queue hold the
+// results. A transport disconnect during the hold resolves boundedly: the
+// held copy never re-enters a terminated or replaced transport — the composed
+// route records it as unserved (never a claim), so a redelivery on a healthy
+// transport is its one service; without a route able to record it, its receipt
+// is refused explicitly. The decision's own window is pinned by a queue hold the
 // test owns (the Core write queue), released once the held sources are
 // observed; the withdrawal's window needs no such hold (its drain waits for
 // the route's own operation, here a gated send).
@@ -21,6 +24,7 @@ import {
   readFile,
   realpath,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -104,6 +108,8 @@ const packaged = (async () => {
   });
   const text = await readFile(entry, "utf8");
   assert.match(text, /runtime\.holdClaudeTarget\(projectId\)/);
+  // The boundary's release path carries the terminated-transport branch.
+  assert.match(text, /\.unserved\([\w$]+, [\w$]+, "transport_terminated"\)/);
   assert.doesNotMatch(text, /Claude private-chat bindings required/);
   return pathToFileURL(entry).href;
 })();
@@ -417,7 +423,7 @@ async function open(t, { periodic } = {}) {
   };
   const ledger = async () => {
     if (!existsSync(ledgerFile))
-      return { claims: [], sessions: 0, turns: [], launches: [], receipts: [], fenced: [] };
+      return { claims: [], sessions: 0, turns: [], launches: [], receipts: [], fenced: [], unserved: [] };
     const db = new DatabaseSync(ledgerFile, { readOnly: true });
     const rows = (sql) => db.prepare(sql).all().map((r) => ({ ...r }));
     try {
@@ -436,6 +442,14 @@ async function open(t, { periodic } = {}) {
         fenced: rows(
           "SELECT message_id AS messageId, reason FROM claude_fenced_sources ORDER BY fenced_at, message_id",
         ),
+        // The physical form of the route's unserved count: a terminated
+        // transport's record that no claim has settled since.
+        unserved: rows(
+          `SELECT f.message_id AS messageId FROM claude_fenced_sources f
+           WHERE f.reason='transport_terminated'
+             AND NOT EXISTS (SELECT 1 FROM claude_dm_sources s
+                             WHERE s.project=f.project AND s.message_id=f.message_id)`,
+        ).map((r) => r.messageId),
       };
     } finally {
       db.close();
@@ -798,19 +812,31 @@ test(
 // "received" can acknowledge anything, and the stand-in's redelivery below is a
 // frame the test releases by hand, not a proof that Feishu redelivers. What the
 // adapter can prove is what the held copy does once the decision completes:
-//   decision first  — the copy re-enters while its connection is still the
+//   decision first  — the copy resumes while its connection is still the
 //                     project's current one (current() only changes when the
 //                     periodic check replaces the connection);
-//   recovered first — the copy re-enters after the replacement. The replacement
+//   recovered first — the copy resumes after the replacement. The replacement
 //                     writes Core itself, so it cannot overtake a decision
 //                     pinned on the Core write queue; the test pins the copy's
 //                     re-entry instead (the runtime's claudeTargetReady, after
 //                     the real one resolved) and lets the decision complete.
-async function disconnectDuringHold(t, { recoveredFirst }) {
+// In either order the copy never re-enters (a turn would start on a transport
+// that cannot carry its reply): the composed route records it as unserved.
+// With `uncomposable` the decision's own composition fails — the profile's
+// executable is a link the test removes before the decision — so no route able
+// to record the copy attaches.
+async function disconnectDuringHold(t, { recoveredFirst, uncomposable = false }) {
   let periodicCheck;
   const h = await open(t, { periodic: (fn) => (periodicCheck = fn) });
   const m1 = source("om_d1", "Remember WORD-d1. Reply OK.", { createdAt: fresh() });
+  let executable = claudeExecutable;
+  if (uncomposable) {
+    executable = join(h.f.domain.actualRoot, "claude-executable");
+    await symlink(claudeExecutable, executable);
+    t.after(() => rm(executable, { force: true }));
+  }
   const a = await h.activate({
+    executable,
     p: [m1, null],
     scenario: "post-ready-terminal",
   });
@@ -843,6 +869,7 @@ async function disconnectDuringHold(t, { recoveredFirst }) {
     await a.plugin.close();
     await h.close();
   });
+  if (uncomposable) await rm(executable);
   const deciding = a.decide();
   h.release(a.p);
   await eventually(() => h.arrivals.length === 1, "the held source at the descriptor");
@@ -859,7 +886,7 @@ async function disconnectDuringHold(t, { recoveredFirst }) {
   assert.equal(h.requests, 0);
   // Release: the decision completes...
   queue.release();
-  assert.deepEqual((await deciding).routing, { status: "composed" });
+  const decided = await deciding;
   if (recoveredFirst) {
     // ...its copy is parked at its re-entry, the connection is replaced, then
     // the copy re-enters.
@@ -871,71 +898,90 @@ async function disconnectDuringHold(t, { recoveredFirst }) {
   await eventually(() => d1.settledAt !== undefined, "the old copy settles", 120000);
   // Its worker is gone: nothing acknowledges it, whichever way it settled.
   assert.equal(Atomics.load(a.p, 4), 0);
-  return { h, a, d1, recover, recovered };
+  return { h, a, d1, decided, recover, recovered };
 }
 
 test(
-  "a transport disconnect during the decision's hold, the decision completing before the connection is replaced (reproduces the defect): the held copy re-enters on the terminated connection, the turn runs, the reply is never sent and the redeliveries are duplicates",
+  "a transport disconnect during the decision's hold, the decision completing before the connection is replaced: the held copy never re-enters the terminated connection (no claim, no turn, no model request, no send, nothing uncertain); the composed route records it as unserved (transport_terminated, visible in the snapshot), and the redelivered copy on the recovered connection is served exactly once (a further redelivery is a duplicate)",
   { timeout: 240000, skip },
   async (t) => {
-    const { h, d1, recover, recovered } = await disconnectDuringHold(t, {
+    const { h, a, d1, decided, recover, recovered } = await disconnectDuringHold(t, {
       recoveredFirst: false,
     });
+    assert.deepEqual(decided.routing, { status: "composed" });
     const live = await h.ledger();
-    // The old copy ran a turn on the dead connection: a claim and a model
-    // request; the send never executed (its transport check refused), so the
-    // delivery row stops at uncertain (attempted, no external id).
-    assert.equal(d1.status, "received");
-    assert.equal(d1.requests, 1);
-    assert.deepEqual(d1.receipts.map((r) => [r.seq, r.state]), [[1, "uncertain"]]);
+    // The old copy settles without a turn: its receipt is acknowledged by
+    // nobody (its worker is gone), and the route recorded it as unserved —
+    // a ledger row, never a claim.
+    assert.equal(d1.status, "ignored");
+    assert.equal(d1.requests, 0);
+    assert.deepEqual(d1.receipts, []);
     assert.equal(d1.legacy, 0);
     assert.equal(h.sends.length, 0);
     assert.equal(h.applied.length, 0);
-    assert.deepEqual(live.claims.map((x) => x.messageId), ["om_d1"]);
-    assert.deepEqual(live.turns.map((x) => x.status), ["completed"]);
-    assert.deepEqual(live.fenced, []);
-    // Nothing resends an unknown send: not on recovery...
+    assert.deepEqual(live.claims, []);
+    assert.deepEqual(live.turns, []);
+    assert.deepEqual(live.receipts, []);
+    assert.deepEqual(live.sessions, 0);
+    assert.deepEqual(live.launches, []);
+    assert.deepEqual(live.fenced, [{ messageId: "om_d1", reason: "transport_terminated" }]);
+    assert.deepEqual(live.unserved, ["om_d1"]);
+    // The record is readable where the target's state is: the route's status
+    // and the snapshot's ownerPilotClaudeRouting.
+    assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, {
+      projectId: "p", status: "composed", unserved: 1,
+    });
+    // Nothing to resend on recovery: no send was ever attempted.
     await recover();
     await new Promise((r) => setTimeout(r, 1500));
     assert.equal(h.sends.length, 0);
-    assert.deepEqual((await h.ledger()).receipts.map((r) => r.state), ["uncertain"]);
-    // ...and the redeliveries on the recovered connection are duplicates.
+    assert.deepEqual((await h.ledger()).receipts, []);
+    // The redelivery on the recovered connection is the one service; a
+    // further redelivery is a duplicate.
     h.release(recovered.gate);
     await h.acked(recovered.gate, 1);
     h.release(recovered.gate);
     await h.acked(recovered.gate, 2);
     assert.deepEqual(
       h.arrivals.map((x) => [x.messageId, x.held, x.status ?? x.error]),
-      [["om_d1", true, "received"], ["om_d1", false, "duplicate"], ["om_d1", false, "duplicate"]],
+      [["om_d1", true, "ignored"], ["om_d1", false, "received"], ["om_d1", false, "duplicate"]],
     );
     assert.equal(h.requests, 1);
-    assert.equal(h.sends.length, 0);
+    assert.equal(h.sends.length, 1);
     assert.equal(h.applied.length, 0);
     const after = await h.ledger();
     assert.deepEqual(after.claims.map((x) => x.messageId), ["om_d1"]);
-    assert.deepEqual(after.receipts.map((r) => [r.state, r.externalId]), [["uncertain", null]]);
-    assert.equal(h.requests, 1);
+    assert.deepEqual(after.turns.map((x) => x.status), ["completed"]);
+    assert.deepEqual(after.receipts.map((r) => [r.state, r.externalId]), [["sent", "om_out1"]]);
+    // The record stays as the trace of the unserved copy; what is owed is not.
+    assert.deepEqual(after.fenced, [{ messageId: "om_d1", reason: "transport_terminated" }]);
+    assert.deepEqual(after.unserved, []);
+    assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
   },
 );
 
 test(
-  "a transport disconnect during the decision's hold, the connection replaced before the held copy re-enters: the copy's callback is refused by its retired transport's own check (no claim, no turn, no acknowledgement, and no durable trace of the unserved copy); the redelivered copy on the recovered connection is served exactly once through the composed route (a further redelivery is a duplicate)",
+  "a transport disconnect during the decision's hold, the connection replaced before the held copy resumes: the copy never re-enters and is recorded as unserved through the same route (no claim, no turn, no acknowledgement); the redelivered copy on the recovered connection is served exactly once through the composed route (a further redelivery is a duplicate)",
   { timeout: 240000, skip },
   async (t) => {
-    const { h, d1, recovered } = await disconnectDuringHold(t, {
+    const { h, a, d1, decided, recovered } = await disconnectDuringHold(t, {
       recoveredFirst: true,
     });
-    // The re-entry runs the original callback check first: the replaced
-    // connection's admission is gone, so the copy settles by rejection before
-    // the route sees it.
-    assert.equal(d1.status, undefined);
-    assert.equal(d1.error, "atomic_cleanup_unconfirmed");
+    assert.deepEqual(decided.routing, { status: "composed" });
+    assert.equal(d1.status, "ignored");
+    assert.equal(d1.error, undefined);
+    assert.equal(d1.requests, 0);
     assert.equal(h.requests, 0);
     assert.equal(h.sends.length, 0);
     const before = await h.ledger();
     assert.deepEqual(before.claims, []);
+    assert.deepEqual(before.turns, []);
     assert.deepEqual(before.receipts, []);
-    assert.deepEqual(before.fenced, []);
+    assert.deepEqual(before.fenced, [{ messageId: "om_d1", reason: "transport_terminated" }]);
+    assert.deepEqual(before.unserved, ["om_d1"]);
+    assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, {
+      projectId: "p", status: "composed", unserved: 1,
+    });
     h.release(recovered.gate);
     await h.acked(recovered.gate, 1);
     const redelivered = h.arrivals.at(-1);
@@ -949,11 +995,56 @@ test(
     assert.deepEqual(live.claims.map((x) => x.messageId), ["om_d1"]);
     assert.deepEqual(live.turns.map((x) => x.status), ["completed"]);
     assert.deepEqual(live.receipts.map((r) => [r.state, r.externalId]), [["sent", "om_out1"]]);
+    assert.deepEqual(live.unserved, []);
     h.release(recovered.gate);
     await h.acked(recovered.gate, 2);
     assert.equal(h.arrivals.at(-1).status, "duplicate");
     assert.equal(h.requests, 1);
     assert.equal(h.sends.length, 1);
     assert.equal(h.applied.length, 0);
+    assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
+  },
+);
+
+test(
+  "a transport disconnect during the decision's hold while the decision's composition fails: with no route able to record the copy, it settles by the explicit refusal claude_handover_source_unconfirmed (no model request, no send, no claim, no record — the evidence limitation); the decision resolves suspended and fenced, and the redeliveries on the recovered connection are fenced with one owner notice, never served",
+  { timeout: 240000, skip },
+  async (t) => {
+    const { h, a, d1, decided, recover, recovered } = await disconnectDuringHold(t, {
+      uncomposable: true,
+    });
+    assert.deepEqual(decided.routing, { status: "suspended", code: "managed_claude_unavailable" });
+    assert.equal(d1.status, undefined);
+    assert.equal(d1.error, "claude_handover_source_unconfirmed");
+    assert.equal(h.requests, 0);
+    assert.equal(h.sends.length, 0);
+    const before = await h.ledger();
+    assert.deepEqual(before.claims, []);
+    assert.deepEqual(before.fenced, []);
+    assert.deepEqual(before.unserved, []);
+    assert.deepEqual((await a.snapshot()).ownerPilotClaudeRouting, {
+      projectId: "p", status: "suspended", code: "managed_claude_unavailable", fenced: true,
+    });
+    // Recovery does not serve it: the suspended route fences the target and
+    // tells the owner once; the source is neither executed nor recorded.
+    await recover();
+    h.release(recovered.gate);
+    await h.acked(recovered.gate, 1);
+    h.release(recovered.gate);
+    await h.acked(recovered.gate, 2);
+    await eventually(() => h.sends.length === 1, "the owner's notice");
+    await new Promise((r) => setTimeout(r, 300));
+    assert.match(JSON.parse(h.sends[0].request.data.content).text, /Claude 私聊路由已暂停（managed_claude_unavailable）/);
+    assert.deepEqual(
+      h.arrivals.map((x) => [x.messageId, x.held, x.status ?? x.error]),
+      [["om_d1", true, "claude_handover_source_unconfirmed"], ["om_d1", false, "ignored"], ["om_d1", false, "ignored"]],
+    );
+    assert.equal(h.requests, 0);
+    assert.equal(h.sends.length, 1);
+    assert.equal(h.applied.length, 0);
+    const after = await h.ledger();
+    assert.deepEqual(after.claims, []);
+    assert.deepEqual(after.turns, []);
+    assert.deepEqual(after.fenced, []);
   },
 );

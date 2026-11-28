@@ -927,6 +927,9 @@ async function composePlugin(host, options, atomic) {
       const handover = atomic?.ownerPilotConfigured
         ? ownerPilotHandoverInEffect(state, state.ownerPilotLedger?.projectId)
         : null;
+      // Sources a terminated transport left unserved while the decision held
+      // the target, which no healthy transport has served since.
+      const unserved = claudeRouting?.status?.(state.ownerPilotLedger?.projectId)?.unserved;
       return atomic ? { ...snapshot, ownerPilotInspection: true,
         ...(atomic.managedGroupRouting ? { managedGroupProjects: atomic.managedGroupRouting.groups.map(g => g.projectId) } : {}),
         ...(handover ? { ownerPilotClaudeHandover: { projectId: state.ownerPilotLedger.projectId,
@@ -941,6 +944,7 @@ async function composePlugin(host, options, atomic) {
               ...(claudeRoutingStatus.status === "suspended"
                 ? { fenced: claudeRouting?.status?.(state.ownerPilotLedger.projectId)?.fenced === true }
                 : {}),
+              ...(unserved ? { unserved } : {}),
             } }
           : {}),
         ...(atomic.ownerPilotConfigured && state.ownerIndependentTrial && !state.ownerIndependentLoginRenewal &&
