@@ -517,6 +517,14 @@ d2ecae2 事实（读码 + 运行）：
 - 仍开（与 33bbd2e 相同）：`claude_handover_turn_in_flight` 支切断在途轮次且不结清、不计数；未知投递与 never-served 无恢复路径（人工）；K1/K2 无独立测试；宿主 60 s `callback_timeout`；被围来源无逐条诊断（设计，可指示）。W8 本轮按取舍不扩。0ca8944/42b3392 不改这些。
 - 结论：D1 窄修在 42b3392 上按 B9 a–d 同例验收通过，协调者已验收关闭；身份五项、MX 九例、H6/H6b 在 42b3392 上不变；③ 的合并前提只剩上述登记项。
 
+**派发复验 `task_e00b205d30f8`（42b3392 全新 `git archive` 导出 `/tmp/node36`，对照父提交 0ca8944 `/tmp/node37`；同一独立复审会话、模型配置沿用；不触生产、不重跑真实 ST；实现者 HEAD 仍 42b3392、工作树干净）**：
+
+- **B9 a–d 同例（首报）**：同构造（实现者 `claude-routing-entry` 前 455 行 + 同一探针体）、4/4，诊断与上一轮逐字相同——a 在位替换 / b blocked 在位保持绿；c 固定库删除 / d blocked 文件移走翻绿：旧已答来源同事件 id 与新事件 id 重投均 `ignored`、同 chat 新来源 `ignored`、普通输入 `[]`、模型请求不增；另一项目 `received` 且进普通终端、q 的 Core 写入照常；路径上不建库（c/d 目录无 `managed-claude.sqlite`）；每例恰一行诊断带 Core 的码（`_replaced` / `_blocked`）并点名 p。
+- **最小检查 N：无记录无文件 → 普通行为不变**（探针 `/tmp/node4-probe-keep/probe-dispatch2-body.mjs`，两树同跑，断言全过、诊断与目录列表逐字相同）：N1 纯净站点（无选择、无记录、无文件）——私聊来源走普通路径（`dm-terminal`）、无 `Claude 私聊` 诊断、不建库、Core 无 `claudeLedger`、无残留文件；N2a / N2b 无记录无文件 + 选择（内存选项 / 选择文件）——首次组合照旧在激活时创建账本文件，**Core 保持 unregistered**（记录只由首次交接组合写入，普通选择从不登记；发布说明 §9「未登记站点升级后行为不变」），p 由路由服务（`stored WORD-…`、模型请求 1）、q 走普通终端、无残留、无诊断。`claudeLedgerGuarded()` 对这种站点为假，与旧的 `existsSync` 门同路。
+- **最小检查 DMG：0ca8944 坏账本保护未退化**（两树同跑、逐字相同）：DMG-1 固定库原地清空（同 inode）/ DMG-2 原地覆写 4096 字节垃圾（同 inode）后普通入口的残余分支——`claude_handover_ledger_damaged` 一行诊断、面板 undefined、旧来源同 / 新事件 id 与新来源全部 `ignored`、普通输入 `[]`、模型请求不增、另一项目 `received` + Core 写入照常、**文件一字节不动**（sha / ino / size / mtime / mode 0600 在激活前后与关闭后全同）、Core 记录不改写、不建任何文件；DMG-3 决定在效时原地清空——组合以 `_damaged` 拒绝、面板 `{p, suspended, claude_handover_ledger_damaged, fenced}`、owner 恰通知一次、文件与记录不动、q 照常；原内容写回同一文件后下一激活重新组合，已答来源重投 `duplicate`、新来源 `received`。
+- 同例套件串行（`--test-concurrency=1 --test-isolation=none`，`/tmp/node4-probe-keep/node-runs17-summary.txt`）：我的 `claude-ledger-identity-core-review` 7/7 0 todo、`claude-ledger-identity-matrix-review` 9/9、`claude-pilot-handoff-review` 10/10（H6/H6b）、`claude-pilot-handover-entry-review` 22/22；实现者 `claude-ledger-identity` 15/15、`claude-routing-entry` 14/14（D1–D6）。排队未执行的正证只以 handoff-review 同例复跑，其余套件按派发未重跑。
+- 结论：a–d 通过，两项最小检查通过且与父提交逐字一致；无新发现，不新增合并前提。
+
 ## 部署与回退影响范围
 
 - 912b94f 起到 1d90e4c（含 19eef41、59f8603）：E4 未修前，真实形状的飞书消息在两个入口的普通路径上都被 `ignored`——上线即全部项目私聊无服务，与是否交接、是否组合 Claude 路由无关；可见挂起、时间围栏与 D3 闭环只能在无时间戳的替身事件下观察到。交接记录追加在 Core（`ownerPilotClaudeHandover`），回退到同代 fallback 仍认识该字段；退回更旧的已安装版本前是否需要先撤回记录未核对。挂起中的目标在受信撤回后要重载才恢复普通路径（M3）；在途轮次遇撤回静默丢失（H5）。
