@@ -1,0 +1,331 @@
+{
+  "version": "2.1.81 (Claude Code)",
+  "redirect": "http://127.0.0.1:63956 -> http://127.0.0.1:63955",
+  "variants": [
+    {
+      "credentialEnv": "ANTHROPIC_AUTH_TOKEN",
+      "redirectorRequests": [
+        {
+          "method": "POST",
+          "url": "/v1/messages?beta=true",
+          "headerNames": [
+            "accept",
+            "accept-encoding",
+            "accept-language",
+            "anthropic-beta",
+            "anthropic-dangerous-direct-browser-access",
+            "anthropic-version",
+            "authorization",
+            "connection",
+            "content-length",
+            "content-type",
+            "host",
+            "sec-fetch-mode",
+            "user-agent",
+            "x-app",
+            "x-stainless-arch",
+            "x-stainless-lang",
+            "x-stainless-os",
+            "x-stainless-package-version",
+            "x-stainless-retry-count",
+            "x-stainless-runtime",
+            "x-stainless-runtime-version",
+            "x-stainless-timeout"
+          ],
+          "authorization": "synthetic",
+          "xApiKey": "absent"
+        }
+      ],
+      "landingRequests": [
+        {
+          "method": "POST",
+          "url": "/v1/messages",
+          "headerNames": [
+            "accept",
+            "accept-encoding",
+            "accept-language",
+            "anthropic-beta",
+            "anthropic-dangerous-direct-browser-access",
+            "anthropic-version",
+            "connection",
+            "content-length",
+            "content-type",
+            "host",
+            "sec-fetch-mode",
+            "user-agent",
+            "x-app",
+            "x-stainless-arch",
+            "x-stainless-lang",
+            "x-stainless-os",
+            "x-stainless-package-version",
+            "x-stainless-retry-count",
+            "x-stainless-runtime",
+            "x-stainless-runtime-version",
+            "x-stainless-timeout"
+          ],
+          "authorization": "absent",
+          "xApiKey": "absent"
+        }
+      ],
+      "cli": {
+        "exitCode": 0,
+        "result": {
+          "type": "result",
+          "subtype": "success",
+          "is_error": false,
+          "result": "OK"
+        },
+        "eventTypes": [
+          "system:init",
+          "assistant",
+          "result:success"
+        ]
+      }
+    },
+    {
+      "credentialEnv": "ANTHROPIC_API_KEY",
+      "redirectorRequests": [
+        {
+          "method": "POST",
+          "url": "/v1/messages?beta=true",
+          "headerNames": [
+            "accept",
+            "accept-encoding",
+            "accept-language",
+            "anthropic-beta",
+            "anthropic-dangerous-direct-browser-access",
+            "anthropic-version",
+            "connection",
+            "content-length",
+            "content-type",
+            "host",
+            "sec-fetch-mode",
+            "user-agent",
+            "x-api-key",
+            "x-app",
+            "x-stainless-arch",
+            "x-stainless-lang",
+            "x-stainless-os",
+            "x-stainless-package-version",
+            "x-stainless-retry-count",
+            "x-stainless-runtime",
+            "x-stainless-runtime-version",
+            "x-stainless-timeout"
+          ],
+          "authorization": "absent",
+          "xApiKey": "synthetic"
+        }
+      ],
+      "landingRequests": [
+        {
+          "method": "POST",
+          "url": "/v1/messages",
+          "headerNames": [
+            "accept",
+            "accept-encoding",
+            "accept-language",
+            "anthropic-beta",
+            "anthropic-dangerous-direct-browser-access",
+            "anthropic-version",
+            "connection",
+            "content-length",
+            "content-type",
+            "host",
+            "sec-fetch-mode",
+            "user-agent",
+            "x-api-key",
+            "x-app",
+            "x-stainless-arch",
+            "x-stainless-lang",
+            "x-stainless-os",
+            "x-stainless-package-version",
+            "x-stainless-retry-count",
+            "x-stainless-runtime",
+            "x-stainless-runtime-version",
+            "x-stainless-timeout"
+          ],
+          "authorization": "absent",
+          "xApiKey": "synthetic"
+        }
+      ],
+      "cli": {
+        "exitCode": 0,
+        "result": {
+          "type": "result",
+          "subtype": "success",
+          "is_error": false,
+          "result": "OK"
+        },
+        "eventTypes": [
+          "system:init",
+          "assistant",
+          "result:success"
+        ]
+      }
+    },
+    {
+      "credentialEnv": "both",
+      "redirectorRequests": [
+        {
+          "method": "POST",
+          "url": "/v1/messages?beta=true",
+          "headerNames": [
+            "accept",
+            "accept-encoding",
+            "accept-language",
+            "anthropic-beta",
+            "anthropic-dangerous-direct-browser-access",
+            "anthropic-version",
+            "authorization",
+            "connection",
+            "content-length",
+            "content-type",
+            "host",
+            "sec-fetch-mode",
+            "user-agent",
+            "x-api-key",
+            "x-app",
+            "x-stainless-arch",
+            "x-stainless-lang",
+            "x-stainless-os",
+            "x-stainless-package-version",
+            "x-stainless-retry-count",
+            "x-stainless-runtime",
+            "x-stainless-runtime-version",
+            "x-stainless-timeout"
+          ],
+          "authorization": "synthetic",
+          "xApiKey": "synthetic"
+        }
+      ],
+      "landingRequests": [
+        {
+          "method": "POST",
+          "url": "/v1/messages",
+          "headerNames": [
+            "accept",
+            "accept-encoding",
+            "accept-language",
+            "anthropic-beta",
+            "anthropic-dangerous-direct-browser-access",
+            "anthropic-version",
+            "connection",
+            "content-length",
+            "content-type",
+            "host",
+            "sec-fetch-mode",
+            "user-agent",
+            "x-api-key",
+            "x-app",
+            "x-stainless-arch",
+            "x-stainless-lang",
+            "x-stainless-os",
+            "x-stainless-package-version",
+            "x-stainless-retry-count",
+            "x-stainless-runtime",
+            "x-stainless-runtime-version",
+            "x-stainless-timeout"
+          ],
+          "authorization": "absent",
+          "xApiKey": "synthetic"
+        }
+      ],
+      "cli": {
+        "exitCode": 0,
+        "result": {
+          "type": "result",
+          "subtype": "success",
+          "is_error": false,
+          "result": "OK"
+        },
+        "eventTypes": [
+          "system:init",
+          "assistant",
+          "result:success"
+        ]
+      }
+    },
+    {
+      "credentialEnv": "ANTHROPIC_AUTH_TOKEN + placeholder ANTHROPIC_API_KEY",
+      "redirectorRequests": [
+        {
+          "method": "POST",
+          "url": "/v1/messages?beta=true",
+          "headerNames": [
+            "accept",
+            "accept-encoding",
+            "accept-language",
+            "anthropic-beta",
+            "anthropic-dangerous-direct-browser-access",
+            "anthropic-version",
+            "authorization",
+            "connection",
+            "content-length",
+            "content-type",
+            "host",
+            "sec-fetch-mode",
+            "user-agent",
+            "x-api-key",
+            "x-app",
+            "x-stainless-arch",
+            "x-stainless-lang",
+            "x-stainless-os",
+            "x-stainless-package-version",
+            "x-stainless-retry-count",
+            "x-stainless-runtime",
+            "x-stainless-runtime-version",
+            "x-stainless-timeout"
+          ],
+          "authorization": "synthetic",
+          "xApiKey": "placeholder"
+        }
+      ],
+      "landingRequests": [
+        {
+          "method": "POST",
+          "url": "/v1/messages",
+          "headerNames": [
+            "accept",
+            "accept-encoding",
+            "accept-language",
+            "anthropic-beta",
+            "anthropic-dangerous-direct-browser-access",
+            "anthropic-version",
+            "connection",
+            "content-length",
+            "content-type",
+            "host",
+            "sec-fetch-mode",
+            "user-agent",
+            "x-api-key",
+            "x-app",
+            "x-stainless-arch",
+            "x-stainless-lang",
+            "x-stainless-os",
+            "x-stainless-package-version",
+            "x-stainless-retry-count",
+            "x-stainless-runtime",
+            "x-stainless-runtime-version",
+            "x-stainless-timeout"
+          ],
+          "authorization": "absent",
+          "xApiKey": "placeholder"
+        }
+      ],
+      "cli": {
+        "exitCode": 0,
+        "result": {
+          "type": "result",
+          "subtype": "success",
+          "is_error": false,
+          "result": "OK"
+        },
+        "eventTypes": [
+          "system:init",
+          "assistant",
+          "result:success"
+        ]
+      }
+    }
+  ]
+}
