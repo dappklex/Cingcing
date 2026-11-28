@@ -171,6 +171,7 @@ export default async function activate(host) {
       },
       ...(site.managedGroupRouting ? { managedGroupRouting: site.managedGroupRouting } : {}),
       ...(site.managedClaudeRouting ? { managedClaudeRouting: site.managedClaudeRouting } : {}),
+      ...(site.ownerPilotSettlementSite ? { ownerPilotSettlementSite: site.ownerPilotSettlementSite } : {}),
     });
   } catch (error) {
     if (!plugin) interlock.release();

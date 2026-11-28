@@ -19,6 +19,7 @@ import {
   switchedFile,
 } from "./release/claude-handover-proposal.mjs";
 import { ownerPilotHandoverInEffect } from "../src/managed-owner-pilot-handover.mjs";
+import { ownerPilotSettlementSite } from "./release/owner-pilot-settlement-site.mjs";
 import { claudeLedgerFileId, claudeLedgerPhase } from "../src/managed-claude-ledger-identity.mjs";
 import {
   claudeLedgerAt,
@@ -495,9 +496,9 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
   need(flags.length % 2 === 0, "Choose a new release directory");
   for (let i = 0; i < flags.length; i += 2) {
     need(
-      ["--managed-group-proposal", "--managed-claude-proposal"].includes(flags[i]) &&
+      ["--managed-group-proposal", "--managed-claude-proposal", "--owner-settlement-message-id"].includes(flags[i]) &&
         typeof flags[i + 1] === "string" &&
-        resolve(flags[i + 1]) === flags[i + 1] &&
+        (flags[i] === "--owner-settlement-message-id" || resolve(flags[i + 1]) === flags[i + 1]) &&
         proposals[flags[i]] === undefined,
       "Choose a new release directory",
     );
@@ -585,6 +586,19 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
         settlement: pilotSettlement({ ledgerFile: dbFile, state, projectId: original.projectId }),
       })
     : null;
+  // Optional retired-tail settlement pin, derived read-only from the original
+  // binding. The Core message id is the one verified on site — never chosen by
+  // words or recency; the owner, chat, tail activation and physical ledger
+  // come from the anchor's own records and are verified whole before the pin
+  // exists.
+  const ownerSettlementSitePin = proposals["--owner-settlement-message-id"]
+    ? ownerPilotSettlementSite({
+        state,
+        projectId: original.projectId,
+        ledgerFile: dbFile,
+        messageId: proposals["--owner-settlement-message-id"],
+      })
+    : undefined;
   verifyStartingJournal(stateDir, initialSchema);
   need(sqliteFacts(dbFile) === initialSchema, "Wrong predecessor schema");
   if (initialSchema === 6 && !atomic && !recovered && !ordinaryR13) {
@@ -651,6 +665,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
     fallback: join(stage, "rollback"),
     ...(managedGroupRouting ? { managedGroupRouting } : {}),
     ...(managedClaude ? { managedClaudeRouting: managedClaude.proposal, managedClaudeHandover: managedClaude.handover } : {}),
+    ...(ownerSettlementSitePin ? { ownerPilotSettlementSite: ownerSettlementSitePin } : {}),
     ...original,
   };
   assertHost(site);
