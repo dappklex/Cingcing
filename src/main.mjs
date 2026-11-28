@@ -1206,6 +1206,10 @@ async function composePlugin(host, options, atomic) {
               // Sources claimed but provably never started, marked so at a
               // withdrawal: deduped still, never replayed.
               ...(route?.neverServed ? { neverServed: route.neverServed } : {}),
+              // Sources refused before any launch, either lane, counted for
+              // their lifetime across restarts: a withdrawal's marking moves
+              // its lane's entries to neverServed.
+              ...(route?.refusedBeforeStart ? { refusedBeforeStart: route.refusedBeforeStart } : {}),
               // What the last withdrawal's stop disposed before it refused,
               // until a later withdrawal settles it: the turns it cut, the
               // sources refused behind it, the claims served through it.

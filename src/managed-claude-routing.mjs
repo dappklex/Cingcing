@@ -1111,6 +1111,14 @@ export async function startManagedClaudeRouting(options) {
         // same dispositions a refused withdrawal names, standing until a
         // later withdrawal accounts them.
         ...dispositions(binding, projectId),
+        // Sources refused before any launch with the session a turn left
+        // blocked, counted for their lifetime whatever binding reads them,
+        // across restarts too: the timeout lane's fenced rows and the
+        // withdrawal lane's still-unmarked claims. The latter leave the
+        // count when the next successful withdrawal marks them
+        // withdrawn_before_turn (neverServed taking them over); the fences
+        // are never re-marked.
+        refusedBeforeStart: lifetimeDispositions(projectId).refused,
         // Replies whose send began and ended unknown: what makes a withdrawal
         // refuse, visible until the operator reconciles it.
         unconfirmed: store
