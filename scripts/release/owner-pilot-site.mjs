@@ -231,8 +231,11 @@ export function hostQuery(spec, args) {
     // first line carried no refusal code. Parse the receipt out of the child's
     // stdout: raise the code and exit status in the first line, keep the
     // receipt verbatim in the message (no forensic loss), and the original
-    // error as cause. Stdout that parses to no receipt object is not ours to
-    // interpret — rethrow untouched.
+    // error as cause. What counts as a receipt here is any non-null JSON
+    // object — arrays and {} included (typeof "object") — so those wrap with
+    // requestCode ?? error?.code, falling back to "unknown"; null, numbers,
+    // JSON strings and unparseable stdout are not ours to interpret and
+    // rethrow untouched (the receipt test pins both paths).
     const raw = String(error.stdout ?? "");
     let receipt;
     try {
