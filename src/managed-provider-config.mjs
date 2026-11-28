@@ -1,9 +1,16 @@
 // Trusted service construction only. Never expose this factory through model
-// tools or IPC options. This module opens no provider and reads no credentials.
+// tools or IPC options. This module opens no provider and reads no credentials;
+// a live Claude profile is qualified here by shape alone (the reviewed gateway
+// and model), and the CLI adapter reads its credential at open time.
 import { realpathSync, statSync } from "node:fs";
 import { isAbsolute, relative, sep } from "node:path";
 import { assertCodexWireContract } from "./codex-wire-contract.mjs";
-import { assertClaudeStreamCapabilities, claudeStreamContract } from "./claude-managed.mjs";
+import {
+  assertClaudeStreamCapabilities,
+  claudeLiveGateway,
+  claudeQualifiedEndpoint,
+  claudeStreamContract,
+} from "./claude-managed.mjs";
 
 const fail = (code) => {
   throw Object.assign(new Error(`Managed provider: ${code}`), {
@@ -45,8 +52,12 @@ function directory(path) {
  *
  * buildCodexInput is the existing adapter export, supplied by the service at
  * construction. Using its actual serializer avoids a second wire-budget policy.
- * Live auth is deliberately unavailable until a credential-proxy integration is
- * implemented; even a trusted profile cannot assert auth:"ready" in this slice.
+ * Live Codex auth is deliberately unavailable until a credential-proxy
+ * integration is implemented; even a trusted profile cannot assert auth:"ready".
+ * The one exception is a live Claude profile: it must name the reviewed gateway
+ * exactly (no variant, userinfo, query or fragment) and one of its reviewed
+ * models, and resolves with auth:"credential" so the executor can require the
+ * project-bound credential at the CLI adapter's open.
  */
 export function createManagedProviderConfig(options) {
   if (
@@ -99,11 +110,16 @@ export function createManagedProviderConfig(options) {
     if (
       !["codex", "claude"].includes(provider) ||
       (profile.endpoint !== undefined && !text(profile.endpoint, 4096)) ||
-      // Only the loopback model fixture is qualified for Claude; live stays
-      // behind the existing waiting_credentials gate below.
+      // A Claude profile is qualified against one boundary by its mode: the
+      // isolated loopback model fixture, or the reviewed live gateway matched as
+      // the exact URL together with one of its reviewed models.
       (provider === "claude" &&
         profile.mode === "fixture" &&
-        !claudeFixtureEndpoint.test(profile.endpoint ?? ""))
+        !claudeFixtureEndpoint.test(profile.endpoint ?? "")) ||
+      (provider === "claude" &&
+        profile.mode === "live" &&
+        (profile.endpoint !== claudeLiveGateway.endpoint ||
+          !claudeLiveGateway.models.includes(profile.model)))
     )
       fail("invalid_options");
     // Codex keeps its exact resolved shape; a Claude profile names its provider
@@ -144,7 +160,15 @@ export function createManagedProviderConfig(options) {
       )
         fail("workspace_denied");
       if (!text(profile.model, 200)) fail("model_unconfigured");
-      if (profile.mode === "live") fail("waiting_credentials");
+      if (profile.mode === "live") {
+        // Live Codex auth stays unavailable. A live Claude profile was qualified
+        // at registration against the reviewed gateway; its credential is read
+        // by the CLI adapter at open, never here, and only when the service
+        // itself is live.
+        if (profile.provider !== "claude" || mode !== "live")
+          fail("waiting_credentials");
+        return Object.freeze({ ...profile, cwd, auth: "credential" });
+      }
       if (mode !== "fixture") fail("capability_unavailable");
       return Object.freeze({ ...profile, cwd, auth: "fixture" });
     },
@@ -156,7 +180,9 @@ export function createManagedProviderConfig(options) {
     // qualified selection, exactly as before.
     assertCapabilities(capabilities, ownership, selection, config) {
       if (config?.provider === "claude") {
-        if (config.endpoint !== null && !claudeFixtureEndpoint.test(config.endpoint))
+        // Only the isolated loopback fixture or the exact reviewed gateway is a
+        // qualified Claude endpoint; anything else is not a capability.
+        if (config.endpoint !== null && !claudeQualifiedEndpoint(config.endpoint))
           fail("capability_unavailable");
         assertClaudeStreamCapabilities(capabilities, ownership);
         return;
