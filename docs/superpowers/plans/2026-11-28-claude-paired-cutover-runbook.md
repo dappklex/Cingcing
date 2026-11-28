@@ -536,7 +536,7 @@ CINGCING_OLD_ORDINARY_ROOT=/tmp/cingcing-772e40f \
 | C 线 | `adc2b76`（合并提交 `b69d47a`）、`482b791`、`4bdcfa3`、`82014e8`、`00ae79a` | 本手册、`scripts/release/cutover-connections.mjs`、`scripts/verify-claude-paired-rollback.mjs`、`test/claude-paired-fallback-entry.test.mjs`；`82014e8` 发布器补丁（协调线 `msg_537ae5ffa29a`）：`scripts/stage-owner-pilot.mjs`、`scripts/release/claude-handover-proposal.mjs`、新模块 `scripts/release/claude-ledger-retention.mjs`、`test/claude-handover-switch-receipt.test.mjs`、`test/claude-handover-switch.test.mjs`、新样本 `test/claude-ledger-retention.test.mjs`——不动 A 线入口文件（`owner-pilot-fallback.mjs` / `owner-pilot-entry.mjs` / `owner-pilot-site.mjs`）与 `src/` |
 | DeepSeek R2 | `33b1a4c`（基于 `ca90e31`，协调线 `msg_455adce786ee`） | 保留独立路由时按 handover 生效围栏目标：`src/main.mjs`（`anchorHandedOver` 一次求值；`if (selection)` 且选择文件不含目标时 `composeManagedClaudeRouting`，`claudeRoutingStatus` 记 `suspended` / `claude_handover_without_route`；账本拒绝分支把目标并入 `named`）、`src/managed-claude-routing.mjs`（新导出 `composeManagedClaudeRouting`）、新 `test/claude-route-composition.test.mjs`（2）、`test/claude-paired-fallback-entry.test.mjs`（acceptance R2 改断言，加第三项目 `r`）、`test/owner-pilot-pair-bundle.test.mjs`（按位置钉新形态） |
 | 合并 | `c09668c`（“Merge commit '0ca8944'”）、`ca90e31`（“Merge commit '42b3392'”）、`2909659`（“Merge commit '33b1a4c'”）；当前 HEAD `2909659`（= `ca90e31` + `4bdcfa3` + `82014e8` + `00ae79a` + `33b1a4c`） | `c09668c` 唯一自动合并的文件是 `test/owner-pilot-pair-bundle.test.mjs`（取 0ca8944 的正则）；`ca90e31` 无冲突、无自动合并；`2909659` 无冲突、无自动合并（`33b1a4c` 的 5 个文件与本线两个补丁提交互不相交） |
-| 关闭入口合入（本轮，task_33f3ee980202；独立 Opus 复核并行、结论前不冻结） | `65f908a`（产品关闭入口 `7aedfad`（基于 `42b3392`）的临时合并，`--no-ff`，无冲突）+ `697ce02`（受信关闭接线窄修 + 新样本） | `65f908a`：`src/` 五个文件、`src/managed-owner-pilot-contract.mjs`、`src/owner-pilot-successor-ledger.mjs`、新 `test/retired-owner-tail-close.test.mjs`；`697ce02`：`src/main.mjs` 一处调用点（绑定 authority 身份）+ 新 `test/retired-tail-close-settlement.test.mjs`；当前 HEAD `697ce02`（= 结清链感知轮 `8a077ec` 之上加这两个提交，证据见 §10.2 1f、余项见 §10.5 第 15 条） |
+| 关闭入口合入（task_33f3ee980202 + A1 修复合入 task_78d50cae0ada；独立 Opus 复核并行、结论前不冻结） | `65f908a`（产品关闭入口 `7aedfad`（基于 `42b3392`）的临时合并，`--no-ff`，无冲突）+ `697ce02`（受信关闭接线窄修 + 新样本）+ `4445633`（A1 修复：产品线 `acaa7da` 的 cherry-pick，parent `d164ba7`，自动合并 `src/main.mjs` 无冲突；`9ee3577` 的 seam 内容 = 已在先的 `697ce02`，不重复合两份） | `65f908a`：`src/` 五个文件、`src/managed-owner-pilot-contract.mjs`、`src/owner-pilot-successor-ledger.mjs`、新 `test/retired-owner-tail-close.test.mjs`；`697ce02`：`src/main.mjs` 一处调用点（绑定 authority 身份）+ 新 `test/retired-tail-close-settlement.test.mjs`；`4445633`：`src/main.mjs`（事务草稿按值重核 + 拒绝 outcome 化、no-write 提交后抛 + 已结清幂等）、`src/managed-owner-pilot-contract.mjs`（授权钉死消息 id，去唯一性扫描）、新 `test/retired-owner-tail-close-review.test.mjs` + `test/fixtures/retired-tail-close-{helpers,peer}.mjs`、`test/retired-owner-tail-close.test.mjs` 适配；当前 HEAD `4445633`（= 关闭对照轮 `d164ba7` 之上加这一个提交，证据见 §10.2 1f/1g、余项见 §10.5 第 15 条） |
 
 核对内容（已执行，结果如注释）：
 
@@ -701,6 +701,35 @@ node scripts/release/loader-boundary-rehearsal.mjs isolated /private/tmp/cingcin
 #   样本只到合同缝）；真实 ST 未重跑、全套未在本树重跑（均按协调线指示）；真实锚项目的账本行仍未读过
 #   （§10.5 第 14 条前提不变，生产六行逐行绑定未证）；结清/封存/对照在真实宿主的实跑仍缺（第 4、10、11 条）；
 #   独立 Opus 复核并行未出结论——65f908a + 697ce02 保持临时、不冻结；生产未动，未启新试点。
+
+# 1g) A1 修复合入（协调线 task_78d50cae0ada）：Opus 复核在 7aedfad/697ce02 上钉死的真入口阻断已由产品线
+#   acaa7da 修复。A1 解剖：Store.snapshot() 与 transact 的草稿是两次 structuredClone，修复前的 `!==`
+#   跨克隆重核永真失败 → 每次真实 close 都在事务内抛 Error("Retired owner tail unavailable")、原样回滚，
+#   且写门（plugin-write-gate runWrite）对任一 rejected write 永久置 failed → 后续写入全被误报
+#   writer_cleanup_unconfirmed、其他入口 atomic_cleanup_unconfirmed、close 保留 owner_cleanup_unconfirmed。
+#   修复内容（= 9ee3577..acaa7da，seam 部分等价于本线已有的 697ce02，不重复合两份）：
+git cherry-pick acaa7da    # → 4445633（parent d164ba7），自动合并 src/main.mjs，无冲突；
+#   合同文件改动与 5a88374 的链查证零交叠（本线该文件在 cherry-pick 前与 7aedfad 完全相同）。C 线发布对照
+#   与文档全保留。要点：closeRetiredOwnerPilot 在事务草稿上按值（isDeepStrictEqual）重核授权、路由
+#   （id + state 代次）、锚 projectId/ledgerFileId；全部 expected refusal 作为 outcome 返回，no-write
+#   提交之后才 raise——conflict = pilot_settlement_conflict（可重试、零写、封不死写门），error 提交后
+#   再抛；事务内他人同键（activationId+messageId+ledgerFileId）已结清 → 幂等返回保留记录；入口级重复
+#   预检在路由查找前（拒绝码不漂移）：同键 + 锚一致 → 保留记录，替换 id / 外项目 → pilot_settlement_mismatch
+#   （settlement 记录不带 projectId，外项目由锚身份把守）；授权语义按协调裁定改为钉死消息 id 整体验证
+#   （精确文本、live feishu 来源、p2p、锚 owner+chat、inbound received），去唯一性扫描——同文他消息既不
+#   使钉死事实失效也不能顶替，回收副本仍拒，光凭文本不授权任何事。
+#   窄链复跑（真实 close→发布结清缝 + 代次/两库关键路径；其余不重跑）：
+node --test test/retired-tail-close-settlement.test.mjs test/retired-owner-tail-close.test.mjs \
+  test/retired-owner-tail-close-review.test.mjs test/claude-ledger-retention.test.mjs \
+  test/claude-handover-proposal.test.mjs
+#   五文件 48/48/0/0，exit 0，3.8 s：seam 1（关闭前尾段红 PILOT_ROUTE_OPEN、身份换常量红、关闭后绿且
+#   账本逐字节不变、原未知保留）+ tail-close 15 + review 15（peer-child 真句柄真入口：合法 close 落定、
+#   conflict 可重试零写封不死写门、重复幂等返回保留记录、替换/外项目拒、钉死消息 id）+ retention 15
+#   （两库封存、COPYFILE_EXCL 配对备份、reconcile 行级对照、positions 接线）+ proposal 2（同代次候选、
+#   同阶段回执补发缝）。
+#   窄链之外未重跑（照实）：真实 ST、全套、真实宿主实跑（1f 未测清单口径不变——closeRetiredOwnerPilot
+#   本体仍无真实宿主实跑，样本到合同缝为止）；独立 Opus 复核仍未出结论，65f908a + 697ce02 + 4445633
+#   保持临时、不冻结；生产未动，未启新试点。
 
 # 2) 全套（默认并发；机器上同时有 A、B 两线的测试在跑）
 node --test test/*.test.mjs
@@ -910,8 +939,14 @@ node --test test/claude-paired-fallback-entry.test.mjs     # tests 8 / pass 7 / 
     已由产品关闭入口 7aedfad 回答——临时合入 65f908a 后，同一真实 v6 六段夹具上关闭→prepare 缝全绿
     （尾段红例、身份绑定、原未知保留三条关键链全过），其接线缺口（三字段输入带不上 ledgerFileId、
     受信关闭必抛 Retired owner tail unavailable）已按最窄修法绑定 authority 身份修复（697ce02）。
+    复核钉死的 A1 真入口阻断（snapshot 与事务草稿是两次 structuredClone、修复前的 `!==` 重核永真失败 →
+    每次真实 close 在事务内抛错、写门对任一 rejected write 永久封死、误报 writer/owner_cleanup_unconfirmed）
+    已由产品线 acaa7da 修复，按协调线 cherry-pick 合入本线（4445633，seam 不重复合两份；
+    task_78d50cae0ada）：conflict 改为可重试零写的 pilot_settlement_conflict、在 no-write 提交后抛出，
+    重复结清幂等返回保留记录（替换 id / 外项目 → pilot_settlement_mismatch），授权改为钉死消息 id
+    整体验证；窄链复跑（close→结清缝 + 代次/两库）五文件 48/48（§10.2 1g）。
     仍缺：closeRetiredOwnerPilot 本体无真实宿主实跑（样本到合同缝为止）；真实锚项目账本行仍未读、
-    生产逐行绑定未证（本条第 14 款口径不变）；独立 Opus 复核并行未出结论，65f908a + 697ce02
+    生产逐行绑定未证（本条第 14 款口径不变）；独立 Opus 复核并行未出结论，65f908a + 697ce02 + 4445633
     保持临时、不冻结；生产未动，未启新试点。
 15. **R2 形态的 A 线反例对照**（协调线 `msg_3763b20157cc`、裁定 `msg_0b5d2131fb23`）：A 线备选 `71bc1c3` 的 E3c / E3d
     行为断言拿到整合树（`8350c92` + 本轮发布器修订，src 即 `33b1a4c`）上跑：E3d 通过；E3c 的行为断言全部成立
