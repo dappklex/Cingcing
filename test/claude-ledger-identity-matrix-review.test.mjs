@@ -432,7 +432,22 @@ const notices = (h) =>
 // the recorded line carries what actually happened.
 // ---------------------------------------------------------------------------
 const CERT = typeof ConversationStore.prototype.certifyClaudeLedgerIdentity === "function";
-const DESIGN = CERT ? "certificate-in-ledger" : "identity-at-open";
+// 9df8aed (plan item ③): Core records the ledger's physical identity in its own
+// record (state.json `claudeLedger`) and lets a reader trust the path only
+// while the file there is the one Core fixed; anything else at a registered
+// path is refused by name (`_replaced`, `_blocked`, `_pending`) and nothing
+// composes on it — the route suspends, fenced by the record.
+const CORE = /export async function ensureClaudeLedger/.test(
+  readFileSync(new URL("../src/managed-claude-ledger.mjs", import.meta.url), "utf8"),
+);
+const DESIGN = CORE ? "core-recorded-identity" : CERT ? "certificate-in-ledger" : "identity-at-open";
+// b9c681d (③b): with a registered path no reader may open, the ordinary entry
+// keeps every private source of the record-named project off the ordinary path
+// on the record alone (a residual that reads nothing) — until then they fell
+// through, another private chat of the project included.
+const RECORD_ONLY = CORE && /record-only/.test(
+  readFileSync(new URL("../src/managed-claude-routing.mjs", import.meta.url), "utf8"),
+);
 // aa9b110 (plan item ②): the withdrawal stops the sessions of the binding,
 // then settles from the ledger — and refuses while a launch of the ledger is
 // not stopped or a reply's send ended unknown. The file's identity is still
@@ -535,6 +550,7 @@ test(
     assert.deepEqual(served.turns, ["completed"]);
     freshLedger(h.ledgerFile);
     const replacement = ledgerFacts(h.ledgerFile);
+    const replacementDigest = await sha256(h.ledgerFile);
     const third = await h.activate(h.proposal(proof), {
       p: [rawEvent("om_other", "other chat while replaced", { chat: "oc_other", createdAt: future() })],
     });
@@ -547,9 +563,25 @@ test(
       startAvailable: (await h.snapshot()).ownerPilotStartAvailable,
       records: h.record(third)?.length,
     };
-    recordLine(t, { case: "MX1", served, replacement, routing, otherChatOrdinary, withdrawn, after });
-    assert.equal(otherChatOrdinary, 1, "another private chat keeps the ordinary path");
-    if (CERT) {
+    const replacementUntouched = (await sha256(h.ledgerFile)) === replacementDigest;
+    recordLine(t, { case: "MX1", served, replacement, routing, otherChatOrdinary, withdrawn, after, replacementUntouched });
+    assert.equal(
+      otherChatOrdinary,
+      RECORD_ONLY ? 0 : 1,
+      RECORD_ONLY
+        ? "b9c681d: the record-named project's private sources stay off the ordinary path, its other private chats included"
+        : "another private chat keeps the ordinary path",
+    );
+    if (CORE) {
+      assert.equal(routing.status, "suspended", "nothing composes on a file Core did not fix");
+      assert.equal(routing.code, "claude_handover_ledger_replaced");
+      assert.equal(routing.fenced, true);
+      assert.equal(withdrawn.refused, "claude_handover_ledger_replaced", "the withdrawal names the replacement");
+      assert.equal(after.startAvailable, false);
+      assert.equal(after.records, 1, "the record stays");
+      assert.ok(replacementUntouched, "the refused file is not a byte changed");
+      assert.equal(h.model.requests.length, 1, "no turn on the replacement");
+    } else if (CERT) {
       assert.equal(withdrawn.refused, "claude_handover_drain_unconfirmed");
       assert.equal(after.startAvailable, false);
       assert.equal(after.records, 1);
@@ -573,6 +605,7 @@ test(
     const { proof, served, original } = await servedAndStopped(t, h, "mx2");
     await copyFile(original, h.ledgerFile);
     const same = (await sha256(original)) === (await sha256(h.ledgerFile));
+    const copyDigest = await sha256(h.ledgerFile);
     const third = await h.activate(h.proposal(proof));
     const routing = (await h.snapshot()).ownerPilotClaudeRouting;
     const withdrawn = await h.capture(() => outcome(h.withdraw));
@@ -580,9 +613,18 @@ test(
       startAvailable: (await h.snapshot()).ownerPilotStartAvailable,
       records: h.record(third)?.length,
     };
-    recordLine(t, { case: "MX2", served, byteIdentical: same, routing, withdrawn, after });
+    const copyUntouched = (await sha256(h.ledgerFile)) === copyDigest;
+    recordLine(t, { case: "MX2", served, byteIdentical: same, routing, withdrawn, after, copyUntouched });
     assert.ok(same);
-    if (CERT) {
+    if (CORE) {
+      // A byte-identical copy is another file: Core's identity is physical.
+      assert.equal(routing.status, "suspended");
+      assert.equal(routing.code, "claude_handover_ledger_replaced");
+      assert.equal(routing.fenced, true);
+      assert.equal(withdrawn.refused, "claude_handover_ledger_replaced");
+      assert.equal(after.startAvailable, false);
+      assert.ok(copyUntouched, "the refused copy is not a byte changed");
+    } else if (CERT) {
       assert.equal(withdrawn.refused, "claude_handover_drain_unconfirmed");
       assert.equal(after.startAvailable, false);
       assert.equal(routing.status, "suspended");
@@ -697,7 +739,19 @@ test(
     await sleep(300);
     const anchorOrdinaryAgain = h.legacy.length;
     recordLine(t, { case: "MX5", served, routing, created, withdrawn, after, anchorOrdinaryAgain });
-    if (CERT) {
+    if (CORE) {
+      // The fixed file is gone: Core's record still names it, so the path is
+      // refused as replaced — nothing is created in its place and the anchor
+      // chat stays fenced; the record stays until an authorized recovery.
+      assert.equal(routing.status, "suspended");
+      assert.equal(routing.code, "claude_handover_ledger_replaced");
+      assert.equal(routing.fenced, true);
+      assert.equal(created, false, "nothing is created in its place");
+      assert.equal(withdrawn.refused, "claude_handover_ledger_replaced");
+      assert.equal(after.startAvailable, false);
+      assert.equal(after.records, 1, "the record stays");
+      assert.equal(anchorOrdinaryAgain, 0, "the anchor chat stays fenced");
+    } else if (CERT) {
       assert.equal(created, false, "the resumed state creates nothing");
       assert.equal(withdrawn.refused, "claude_handover_drain_unconfirmed");
       assert.equal(after.startAvailable, false);
@@ -741,10 +795,15 @@ test(
     await h.close(first);
     const second = await h.activate(h.proposal(proof));
     const activationRouting = (await h.snapshot()).ownerPilotClaudeRouting;
+    // The digest as the decision finds it: the activation-time route (a site
+    // Core knows no ledger at) opened the old ledger as before; what the
+    // decision then does to the file is measured from here.
+    const atDecision = await sha256(h.ledgerFile);
     const decided = await outcome(h.decide);
     const decidedRouting = (await h.snapshot()).ownerPilotClaudeRouting;
     const certified = CERT ? identityRows(h.ledgerFile) : null;
     const bytesChanged = (await sha256(h.ledgerFile)) !== before;
+    const bytesChangedByDecision = (await sha256(h.ledgerFile)) !== atDecision;
     await h.close(second);
     const third = await h.activate(h.proposal(proof));
     const routing = (await h.snapshot()).ownerPilotClaudeRouting;
@@ -753,9 +812,24 @@ test(
       startAvailable: (await h.snapshot()).ownerPilotStartAvailable,
       records: h.record(third)?.length,
     };
-    recordLine(t, { case: "MX6", activationRouting, decided, decidedRouting, certified, bytesChanged, routing, withdrawn, after });
+    recordLine(t, { case: "MX6", activationRouting, decided, decidedRouting, certified, bytesChanged, bytesChangedByDecision, routing, withdrawn, after });
     assert.ok(bytesChanged, "the old ledger is rewritten by the open (schema migration)");
-    if (CERT) {
+    if (CORE) {
+      // The decision refuses the file Core never verified (`_untrusted`) and
+      // records the path as blocked in the same breath; every later
+      // composition and the withdrawal name the block (`_blocked`); the
+      // refusal itself writes nothing to the file; the record stays.
+      assert.equal(decided.ok?.routing?.code, "claude_handover_ledger_untrusted", "resolved suspended, not rejected");
+      assert.equal(decidedRouting.status, "suspended");
+      assert.equal(decidedRouting.code, "claude_handover_ledger_untrusted");
+      assert.equal(decidedRouting.fenced, true);
+      assert.equal(bytesChangedByDecision, false, "the refusal writes nothing to the file");
+      assert.equal(routing.status, "suspended");
+      assert.equal(routing.code, "claude_handover_ledger_blocked");
+      assert.equal(withdrawn.refused, "claude_handover_ledger_blocked");
+      assert.equal(after.startAvailable, false);
+      assert.equal(after.records, 1, "the record stays");
+    } else if (CERT) {
       assert.equal(certified, 0, "no certificate is written for the old ledger");
       assert.equal(withdrawn.refused, "claude_handover_drain_unconfirmed");
       assert.equal(after.startAvailable, false);
@@ -817,6 +891,7 @@ test(
     makeUndrained(original);
     freshLedger(h.ledgerFile);
     const replacement = ledgerFacts(h.ledgerFile);
+    const replacementDigest = await sha256(h.ledgerFile);
     const third = await h.activate(h.proposal(proof));
     const routing = (await h.snapshot()).ownerPilotClaudeRouting;
     const withdrawn = await h.capture(() => outcome(h.withdraw));
@@ -824,8 +899,20 @@ test(
       startAvailable: (await h.snapshot()).ownerPilotStartAvailable,
       records: h.record(third)?.length,
     };
-    recordLine(t, { case: "MX7b", served, replacement, routing, withdrawn, after });
-    if (CERT) {
+    const replacementUntouched = (await sha256(h.ledgerFile)) === replacementDigest;
+    recordLine(t, { case: "MX7b", served, replacement, routing, withdrawn, after, replacementUntouched });
+    if (CORE) {
+      // The unstopped launch lived in the original, which is no longer at the
+      // path: Core's record still names the original, so the replacement is
+      // refused as replaced — the drain is not read from it at all.
+      assert.equal(routing.status, "suspended");
+      assert.equal(routing.code, "claude_handover_ledger_replaced");
+      assert.equal(routing.fenced, true);
+      assert.equal(withdrawn.refused, "claude_handover_ledger_replaced");
+      assert.equal(after.startAvailable, false);
+      assert.equal(after.records, 1, "the record stays");
+      assert.ok(replacementUntouched, "the refused replacement is not a byte changed");
+    } else if (CERT) {
       assert.equal(withdrawn.refused, "claude_handover_drain_unconfirmed", "the uncertified replacement is refused");
       assert.equal(after.startAvailable, false);
     } else {

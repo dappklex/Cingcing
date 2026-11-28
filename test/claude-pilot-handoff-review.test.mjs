@@ -48,6 +48,16 @@ const CERT = typeof ConversationStore.prototype.certifyClaudeLedgerIdentity === 
 const SETTLE = /export function settleWithdrawnClaudeTurns/.test(
   readFileSync(new URL("../src/managed-claude-routing.mjs", import.meta.url), "utf8"),
 );
+// 33bbd2e (③c): at a withdrawal, every source the route claimed that the
+// ledger proves never started (no dispatch row, or a dispatch refused before
+// any launch or session, and no turn) is marked never served — its own durable
+// record (claude_fenced_sources, reason withdrawn_before_turn) and its own
+// count; the claim stands, so the source stays deduped and off the ordinary
+// path. The withdrawal's result carries both counts from then on.
+const NEVER = /withdrawn_before_turn/.test(
+  readFileSync(new URL("../src/managed-claude-routing.mjs", import.meta.url), "utf8"),
+);
+const WITHDRAWN = (abandoned) => (NEVER ? { abandoned, neverServed: 0 } : { abandoned });
 const claudeExecutable = await (async () => {
   for (const candidate of [
     process.env.CLAUDE_CODE_EXECUTABLE,
@@ -184,6 +194,17 @@ function standInCore(initial) {
       current = next;
       for (const fn of listeners) fn();
     },
+    // 9df8aed: the ledger's identity is recorded through a Core transaction
+    // (the real Store clones a draft, runs the change on it, validates and
+    // commits it, and answers the change's own result — undefined meaning a
+    // transaction the shutdown fenced, which is no record at all).
+    async transact(change) {
+      const draft = structuredClone(current);
+      const result = await change(draft);
+      current = draft;
+      for (const fn of listeners) fn();
+      return structuredClone(result);
+    },
   };
 }
 
@@ -195,7 +216,9 @@ const textOf = (body) => {
   return { type: "text", text: "stored " + word };
 };
 
-async function harness(t, build, extra = {}, { reply = textOf } = {}) {
+// `send`, when given, shapes the transport's reply to one send (its index
+// counted from 1); a rejected promise is a send that ends unknown.
+async function harness(t, build, extra = {}, { reply = textOf, send } = {}) {
   assert.ok(claudeExecutable, "Claude Code 2.1.81 is required");
   const dir = await realpath(await mkdtemp(join(tmpdir(), "cingcing-review-handoff-")));
   const workspace = join(dir, "private");
@@ -234,7 +257,7 @@ async function harness(t, build, extra = {}, { reply = textOf } = {}) {
     check() {},
     sendText: async (input) => {
       outbound.push(input);
-      return { messageId: "om_out" + outbound.length };
+      return send ? send(input, outbound.length) : { messageId: "om_out" + outbound.length };
     },
   };
   // An authenticated Feishu event carrying its own creation time (epoch
@@ -314,6 +337,21 @@ async function harness(t, build, extra = {}, { reply = textOf } = {}) {
         reason: r.reason,
       })),
     turns: () => rows("SELECT status FROM managed_turns ORDER BY input_seq").map((r) => r.status),
+    dispatches: () =>
+      rows("SELECT source_key AS sourceKey, code, launch, session FROM managed_dispatches ORDER BY id").map((r) => ({
+        sourceKey: r.sourceKey,
+        code: r.code,
+        launch: r.launch,
+        session: r.session,
+      })),
+    // The fenced-source records as they sit in the ledger (the never-served
+    // marks among them), with the moment each was written.
+    marks: () =>
+      rows("SELECT message_id, reason, fenced_at FROM claude_fenced_sources ORDER BY message_id").map((r) => ({
+        messageId: r.message_id,
+        reason: r.reason,
+        fencedAt: r.fenced_at,
+      })),
     turnIds: () => rows("SELECT id FROM managed_turns ORDER BY input_seq").map((r) => r.id),
     // aa9b110: what a withdrawal settled as never answered (null on a tree
     // without the table), and the reply deliveries' durable states.
@@ -492,7 +530,7 @@ test(
     const service = await h.start(h.record());
     assert.deepEqual(await h.receive(service, "om_new1", "Remember WORD-review4. Reply OK."), { status: "received" });
     // aa9b110 answers with what it settled as never answered: nothing here.
-    assert.deepEqual(await service.withdraw("p"), SETTLE ? { abandoned: 0 } : true);
+    assert.deepEqual(await service.withdraw("p"), SETTLE ? WITHDRAWN(0) : true);
     assert.equal(service.status("p").status, "retired");
     assert.equal(service.status("p").abandoned, SETTLE ? 0 : undefined);
     assert.equal(h.claims(service, "om_new2", "hello"), false);
@@ -571,7 +609,7 @@ test(
       assert.equal(settled, false, "the withdrawal waits for the in-flight turn");
       assert.equal(service.status("p").status, "active", "nothing retired yet");
       release();
-      assert.deepEqual(await withdrawal, { abandoned: 0 }, "nothing settled as never answered");
+      assert.deepEqual(await withdrawal, WITHDRAWN(0), "nothing settled as never answered");
       assert.deepEqual(await turn, { status: "received" });
       assert.equal(service.status("p").status, "retired");
       assert.equal(service.status("p").abandoned, 0);
@@ -588,7 +626,7 @@ test(
       assert.deepEqual(h.ledgerClaims(), ["om_new1"]);
       // Across a recomposition the completed turn is neither counted nor refused.
       const again = await h.start(h.record());
-      assert.deepEqual(await again.withdraw("p"), { abandoned: 0 });
+      assert.deepEqual(await again.withdraw("p"), WITHDRAWN(0));
       assert.equal(again.status("p").abandoned, 0);
       assert.deepEqual(h.turns(), ["completed"]);
       assert.equal(h.outbound.length, 1, "no resend");
@@ -693,7 +731,7 @@ test(
     const elapsed = Date.now() - startedAt;
     t.diagnostic("the withdrawal of a turn that never finished resolved in " + elapsed + " ms");
     assert.ok(elapsed >= 29_000, "the withdrawal waited for its bound: " + elapsed);
-    assert.deepEqual(withdrawn, { abandoned: 1 });
+    assert.deepEqual(withdrawn, WITHDRAWN(1));
     assert.equal(service.status("p").status, "retired");
     assert.equal(service.status("p").abandoned, 1);
     assert.equal(service.status("p").unconfirmed, 0);
@@ -729,9 +767,165 @@ test(
     assert.deepEqual(h.outbound, []);
     // Across a recomposition the settled turn is neither counted again nor refused.
     const again = await h.start(h.record());
-    assert.deepEqual(await again.withdraw("p"), { abandoned: 0 });
+    assert.deepEqual(await again.withdraw("p"), WITHDRAWN(0));
     assert.equal(again.status("p").abandoned, 1);
     assert.equal(h.withdrawn().length, 1);
     assert.deepEqual(h.turns(), ["uncertain"]);
+  },
+);
+
+test(
+  "REVIEW-FACT H6 (33bbd2e) a source queued behind a turn the withdrawal cuts off, claimed as its turn comes up after the stop and refused before any launch: marked never served at the withdrawal — its own durable record (reason withdrawn_before_turn) and its own count (neverServed; not unserved, not abandoned), the withdrawal resolving with both counts; no model request, no reply, no turn for it; its claim stands (a redelivery is ignored on the retired route and the ordinary path is denied); across a restart on the same ledger the mark, the claim and the counts read the same and a timely redelivery is a duplicate by the claim itself; a second withdrawal neither counts nor rewrites the mark",
+  { timeout: 240000, skip: NEVER ? false : "33bbd2e: never-served marks" },
+  async (t) => {
+    if (!requiresCli(t)) return;
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const h = await harness(t, formallyClosed, {}, {
+      reply: async (body) => {
+        await gate;
+        return textOf(body);
+      },
+    });
+    h.decide();
+    const service = await h.start(h.record());
+    const first = h.receive(service, "om_new1", "Remember WORD-cut. Reply OK.");
+    await eventually(() => h.model.requests.length === 1, "the held model request");
+    // A second source reaches the route while the first turn is in flight: it
+    // is queued behind the turn, not yet claimed (the claim is written when
+    // its own turn comes up), and a redelivery of it is a duplicate.
+    const second = h.receive(service, "om_new2", "Remember WORD-queued. Reply OK.");
+    await eventually(() => service.status("p").pending === 2, "the queued source");
+    assert.deepEqual(h.ledgerClaims(), ["om_new1"], "queued, not yet claimed");
+    assert.deepEqual(await h.receive(service, "om_new2", "Remember WORD-queued. Reply OK."), { status: "duplicate" });
+    const startedAt = Date.now();
+    let withdrawn;
+    try {
+      withdrawn = await service.withdraw("p");
+    } finally {
+      release();
+    }
+    const elapsed = Date.now() - startedAt;
+    t.diagnostic("the withdrawal resolved in " + elapsed + " ms with " + JSON.stringify(withdrawn));
+    assert.ok(elapsed >= 29_000, "one bound given: " + elapsed);
+    assert.deepEqual(withdrawn, { abandoned: 1, neverServed: 1 });
+    // The ingress had answered both sources; the settled turns are no receipt
+    // of service — the ledger is: the cut turn and the queued source's mark.
+    assert.deepEqual(await first, { status: "received" });
+    assert.deepEqual(await second, { status: "received" });
+    assert.equal(h.model.requests.length, 1, "the queued source never asked the model");
+    await sleep(300);
+    assert.deepEqual(h.outbound, [], "no reply, no notice");
+    assert.deepEqual(h.ledgerClaims(), ["om_new1", "om_new2"]);
+    assert.deepEqual(h.turns(), ["uncertain"]);
+    const queued = h.dispatches().filter((d) => d.sourceKey === "om_new2");
+    assert.equal(queued.length, 1);
+    assert.equal(queued[0].launch, null);
+    assert.equal(queued[0].session, null);
+    assert.equal(typeof queued[0].code, "string", "refused before any launch");
+    assert.equal(h.dispatches().filter((d) => d.sourceKey === "om_new1")[0].launch !== null, true);
+    // Its own record, with its own reason; the cut turn keeps its own.
+    const marks = h.marks();
+    assert.deepEqual(
+      marks.map((m) => [m.messageId, m.reason]),
+      [["om_new2", "withdrawn_before_turn"]],
+    );
+    assert.deepEqual(
+      h.withdrawn().map((w) => [w.kind, w.sourceKey]),
+      [["interrupted", "om_new1"]],
+    );
+    assert.equal(h.claims(service, "om_new2", "hello"), true, "the mark is not on the ordinary path");
+    const status = service.status("p");
+    assert.equal(status.status, "retired");
+    assert.equal(status.fenced, 1);
+    assert.equal(status.unserved, 0);
+    assert.equal(status.neverServed, 1);
+    assert.equal(status.abandoned, 1);
+    assert.equal(status.unconfirmed, 0);
+    // The claim stands on the retired route: a redelivery stays out (never a
+    // replay, never the ordinary path), nothing is asked or sent.
+    assert.deepEqual(await h.receive(service, "om_new2", "Remember WORD-queued. Reply OK."), { status: "ignored" });
+    assert.equal(h.model.requests.length, 1);
+    assert.deepEqual(h.outbound, []);
+    // Across a restart on the same ledger (the record unchanged): the mark,
+    // the claim and the counts read the same; a timely redelivery is denied
+    // by the claim itself (a duplicate), not by the time fence.
+    await service.close();
+    const again = await h.start(h.record());
+    const restarted = again.status("p");
+    assert.equal(restarted.status, "active");
+    assert.equal(restarted.fenced, 1);
+    assert.equal(restarted.unserved, 0);
+    assert.equal(restarted.neverServed, 1);
+    assert.equal(restarted.abandoned, 1);
+    assert.equal(h.claims(again, "om_new2", "hello"), true);
+    assert.deepEqual(await h.receive(again, "om_new2", "Remember WORD-queued. Reply OK."), { status: "duplicate" });
+    assert.equal(h.model.requests.length, 1);
+    assert.deepEqual(h.marks(), marks, "the mark is not rewritten");
+    // A second withdrawal: neither count includes the mark again.
+    assert.deepEqual(await again.withdraw("p"), { abandoned: 0, neverServed: 0 });
+    assert.equal(again.status("p").neverServed, 1);
+    assert.equal(again.status("p").abandoned, 1);
+    assert.deepEqual(h.marks(), marks);
+    assert.equal(h.claims(again, "om_new2", "hello"), true);
+  },
+);
+
+test(
+  "REVIEW-FACT H6b (33bbd2e) a withdrawal refused by the first pre-check — a reply whose send already ended unknown — stops nothing and marks nothing: refused at once (no bound given), the route active, the queued sources unmarked; once the held turn is released the queued source turns and is answered as usual",
+  { timeout: 240000, skip: NEVER ? false : "33bbd2e: never-served marks" },
+  async (t) => {
+    if (!requiresCli(t)) return;
+    let calls = 0;
+    let release;
+    const gate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const h = await harness(t, formallyClosed, {}, {
+      reply: async (body) => {
+        if (++calls === 2) await gate;
+        return textOf(body);
+      },
+      send: async (input, index) => {
+        if (index === 1) throw new Error("socket hang up");
+        return { messageId: "om_out" + index };
+      },
+    });
+    h.decide();
+    const service = await h.start(h.record());
+    // The first reply's send ends unknown.
+    assert.deepEqual(await h.receive(service, "om_new1", "Remember WORD-unknown. Reply OK."), { status: "received" });
+    assert.deepEqual(h.deliveries().map((d) => d.state), ["uncertain"]);
+    const held = h.receive(service, "om_new2", "Remember WORD-held. Reply OK.");
+    await eventually(() => h.model.requests.length === 2, "the held model request");
+    const queued = h.receive(service, "om_new3", "Remember WORD-after. Reply OK.");
+    const startedAt = Date.now();
+    await assert.rejects(service.withdraw("p"), { code: "claude_handover_send_unconfirmed" });
+    const elapsed = Date.now() - startedAt;
+    t.diagnostic("the refused withdrawal resolved in " + elapsed + " ms");
+    assert.ok(elapsed < 29_000, "refused at once, no bound given: " + elapsed);
+    assert.equal(service.status("p").status, "active", "nothing stopped, nothing retired");
+    assert.equal(service.status("p").unconfirmed, 1);
+    assert.equal(service.status("p").neverServed, 0);
+    assert.equal(service.status("p").abandoned, 0);
+    assert.deepEqual(h.marks(), [], "a refusal without a stop marks nothing");
+    // The held turn's row is already written (submitting: its model call is
+    // pending); the queued source has none.
+    assert.deepEqual(h.turns(), ["completed", "submitting"]);
+    // The turn in flight runs on; the queued source turns after it.
+    release();
+    assert.deepEqual(await held, { status: "received" });
+    assert.deepEqual(await queued, { status: "received" });
+    await eventually(() => h.outbound.length === 3, "every reply asked for");
+    assert.equal(h.model.requests.length, 3);
+    assert.deepEqual(h.turns(), ["completed", "completed", "completed"]);
+    assert.deepEqual(h.deliveries().map((d) => d.state), ["uncertain", "sent", "sent"]);
+    assert.deepEqual(h.marks(), []);
+    assert.deepEqual(h.ledgerClaims(), ["om_new1", "om_new2", "om_new3"]);
+    assert.equal(service.status("p").status, "active");
+    assert.equal(service.status("p").neverServed, 0);
+    for (const [index, word] of [[1, "held"], [2, "after"]]) assert.match(h.outbound[index].text, new RegExp("stored WORD-" + word));
   },
 );

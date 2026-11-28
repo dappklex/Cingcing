@@ -55,6 +55,30 @@ const RETAIN = /controller\.stop\(\{ enrollmentId, reason: "revoked" \}, true\)/
 const SETTLE = /export function settleWithdrawnClaudeTurns/.test(
   readFileSync(new URL("../src/managed-claude-routing.mjs", import.meta.url), "utf8"),
 );
+// 9df8aed (③): Core records the ledger's physical identity and a composition
+// whose path holds anything but Core's fixed file is refused with a typed code
+// (the route suspended for the named projects alone, nothing written at the
+// path; a file Core never verified is recorded as blocked, never lifted).
+// SW5 and WX1's refusal line branch on this.
+const CORE = /export async function ensureClaudeLedger/.test(
+  readFileSync(new URL("../src/managed-claude-ledger.mjs", import.meta.url), "utf8"),
+);
+// b9c681d: the ordinary entry, finding a registered path no reader may open,
+// keeps the record-named projects' private sources off the ordinary path on the
+// record alone (a residual that reads nothing) — until then they fell through.
+const RECORD_ONLY = /record-only/.test(
+  readFileSync(new URL("../src/managed-claude-routing.mjs", import.meta.url), "utf8"),
+);
+// 9df8aed: a read-only audit of unknown deliveries precedes everything in the
+// withdrawal — the wait and the stop happen only when nothing is unknown. WX4
+// branches on this.
+const AUDIT = /settleWithdrawnClaudeTurns\(store, projectId, \{ write: false \}\)/.test(
+  readFileSync(new URL("../src/managed-claude-routing.mjs", import.meta.url), "utf8"),
+);
+// 9df8aed: the turn row a refused withdrawal leaves in flight is still
+// submitting (its model call is pending); the held model call is awaited
+// before any reply is asked for.
+const AUDIT_STATUS = "submitting";
 
 const claudeExecutable = await (async () => {
   for (const candidate of [
@@ -2440,12 +2464,17 @@ for (const [shape, plant, untouched] of [
   ],
 ])
   test(
-    `REVIEW-FACT SW5 managed entry, the ledger path holding ${shape} (3a4777a; withdrawal since 86f615a): the decision resolves suspended and fenced with its record durable and the boundary released; the anchor chat's sources are fenced with one owner notice across a resumed decision, pilot commands stay refused, the panel shows the fenced state, the ledger path is untouched; the withdrawal refuses (claude_handover_drain_unconfirmed) and leaves the record, the fence and the suspended panel in place — the anchor chat's next source is fenced without a second notice; ${CERT ? "a restart with the path freed creates no ledger: still suspended with one notice of its own, the withdrawal refuses again and the anchor chat stays fenced" : "a restart with the path freed composes on a fresh ledger and its composed withdrawal resolves — the record gone, the pilot start available, the anchor chat ordinary again"}`,
+    `REVIEW-FACT SW5 managed entry, the ledger path holding ${shape} (3a4777a; withdrawal since 86f615a): the decision resolves suspended and fenced with its record durable and the boundary released; the anchor chat's sources are fenced with one owner notice across a resumed decision, pilot commands stay refused, the panel shows the fenced state, the ledger path is untouched; the withdrawal refuses (claude_handover_drain_unconfirmed) and leaves the record, the fence and the suspended panel in place — the anchor chat's next source is fenced without a second notice; ${CORE ? "the withdrawal refuses on Core's block (claude_handover_ledger_blocked) and leaves the record, the fence and the suspended panel in place; a restart with the path freed creates no ledger: the block never lifts (claude_handover_ledger_blocked), still suspended with one notice of its own, the withdrawal refuses again and the anchor chat stays fenced" : CERT ? "a restart with the path freed creates no ledger: still suspended with one notice of its own, the withdrawal refuses again and the anchor chat stays fenced" : "a restart with the path freed composes on a fresh ledger and its composed withdrawal resolves — the record gone, the pilot start available, the anchor chat ordinary again"}`,
     { timeout: 300000 },
     async (t) => {
       if (!requiresCli(t)) return;
       const h = await managed(t);
-      const code = CERT ? "claude_handover_drain_unconfirmed" : "ERR_SQLITE_ERROR";
+      // 9df8aed: what is at the path was never verified by Core — recorded as
+      // blocked and refused as untrusted; every later composition, and the
+      // withdrawal, name the block itself.
+      const code = CORE ? "claude_handover_ledger_untrusted" : CERT ? "claude_handover_drain_unconfirmed" : "ERR_SQLITE_ERROR";
+      const restartCode = CORE ? "claude_handover_ledger_blocked" : code;
+      const withdrawCode = CORE ? "claude_handover_ledger_blocked" : "claude_handover_drain_unconfirmed";
       const first = await h.activate(null);
       const proof = h.proof(first);
       await h.close(first);
@@ -2480,23 +2509,42 @@ for (const [shape, plant, untouched] of [
       assert.deepEqual(handovers[0], entry);
       // The decide logs the failed composition, then the route's absent
       // residue: two lines, in that order.
+      if (CORE) t.diagnostic("SW5 diagnostics after the decision: " + JSON.stringify(second.claudeDiagnostics()));
       const lines = second.claudeDiagnostics().slice(-2);
-      assert.match(
-        lines[0],
-        new RegExp(`交接决定后未装配（${code}），目标保持围栏直至同一决定恢复装配`),
-        "the diagnostic now describes a fence that is there",
-      );
-      if (!CERT)
+      if (CORE) {
+        // 9df8aed (both shapes, both trees): the decision's own line carries
+        // the typed refusal's cause — Core saw what it never verified and
+        // recorded the path as blocked — and no residue line follows it (the
+        // decision's route is the record's suspension, which opens nothing);
+        // the line before it is the activation-time route's.
+        assert.equal(second.claudeDiagnostics().length, 2, "exactly two lines so far");
         assert.match(
           lines[0],
-          / (unable to open database file|file is not a database)$/,
-          "the ledger's own error is the cause",
+          /^\[Cingcing\] Claude 私聊路由未装配（managed_claude_unavailable），仅挂起提案中归属可验证的项目 p；其他项目不受影响。 Owner pilot Claude handover is not in effect$/,
         );
-      assert.match(
-        lines[1],
-        /Claude 私聊账本无法打开，挂起的路由只以交接记录围栏；账本不可读期间旧 claim 无法拒绝普通路径。 (unable to open database file|file is not a database)$/,
-        "the residue is absent, logged",
-      );
+        assert.match(
+          lines[1],
+          /^\[Cingcing\] Claude 私聊路由在交接决定后未装配（claude_handover_ledger_untrusted），目标保持围栏直至同一决定恢复装配；其他项目不受影响。 A (ledger Core never verified|file Core never verified) is at the Claude ledger path; recorded as blocked, nothing composes on it$/,
+          "the typed refusal's cause, once",
+        );
+      } else {
+        assert.match(
+          lines[0],
+          new RegExp(`交接决定后未装配（${code}），目标保持围栏直至同一决定恢复装配`),
+          "the diagnostic now describes a fence that is there",
+        );
+        if (!CERT)
+          assert.match(
+            lines[0],
+            / (unable to open database file|file is not a database)$/,
+            "the ledger's own error is the cause",
+          );
+        assert.match(
+          lines[1],
+          /Claude 私聊账本无法打开，挂起的路由只以交接记录围栏；账本不可读期间旧 claim 无法拒绝普通路径。 (unable to open database file|file is not a database)$/,
+          "the residue is absent, logged",
+        );
+      }
       // The first anchor source: fenced, and the owner told once (that notice
       // is the one send).
       await second.emit("anchor source after the decision");
@@ -2541,21 +2589,23 @@ for (const [shape, plant, untouched] of [
       // route's absent-residue line and no refusal of its own; aa9b110's
       // withdrawal handler logs every refusal with one line of its own.
       const refusedWithdrawal = second.claudeDiagnostics().length;
+      if (CORE) t.diagnostic("SW5 diagnostics before the refused withdrawal: " + JSON.stringify(second.claudeDiagnostics()));
       assert.match(
         second.claudeDiagnostics()[refusedWithdrawal - 1],
-        new RegExp(`交接决定后未装配（${code}），目标保持围栏直至同一决定恢复装配`),
+        new RegExp(`交接决定后未装配（${CORE ? "claude_handover_ledger_blocked|claude_handover_ledger_untrusted" : code}），目标保持围栏直至同一决定恢复装配`),
         "the last line before the refusal is the resumed decision's failed composition",
       );
-      await assert.rejects(h.capture(() => h.withdraw()), { code: "claude_handover_drain_unconfirmed" });
+      await assert.rejects(h.capture(() => h.withdraw()), { code: withdrawCode });
       const logged = second.claudeDiagnostics().slice(refusedWithdrawal);
       assert.equal(
         logged.length,
         SETTLE || CERT ? 1 : 0,
         "the refusal itself is logged by neither handler before aa9b110 (d2ecae2 adds only its rebuild's residue line), once by the withdrawal handler since",
       );
+      if (CORE) t.diagnostic("SW5 withdrawal refusal logged: " + JSON.stringify(logged));
       if (SETTLE)
         assert.deepEqual(logged, [
-          "[Cingcing] Claude 私聊撤回被拒（claude_handover_drain_unconfirmed）：项目 p 的路由与交接记录未变，被持有的私聊来源按原路径处理。",
+          `[Cingcing] Claude 私聊撤回被拒（${withdrawCode}）：项目 p 的路由与交接记录未变，被持有的私聊来源按原路径处理。`,
         ]);
       if (CERT)
         assert.match(
@@ -2583,7 +2633,7 @@ for (const [shape, plant, untouched] of [
       await managedChecks(h, second, { model: 0, sends: 1 });
       assert.equal(h.legacy.length, 0, "still fenced");
       // A second attempt refuses the same way: the record is still in effect.
-      await assert.rejects(h.capture(() => h.withdraw()), { code: "claude_handover_drain_unconfirmed" });
+      await assert.rejects(h.capture(() => h.withdraw()), { code: withdrawCode });
       assert.equal((await h.snapshot()).ownerPilotStartAvailable, false);
       // The instance stops cleanly with the record in effect.
       await h.close(second);
@@ -2592,15 +2642,16 @@ for (const [shape, plant, untouched] of [
       const third = await h.activate(h.proposal(proof), {
         p: [rawEvent("om_after", "ordinary after the exit")],
       });
-      if (CERT) {
+      if (CERT || CORE) {
         // The resumed decision may not create the ledger: still suspended,
         // a notice of its own, the withdrawal refuses again and the anchor
-        // chat stays fenced.
+        // chat stays fenced. (9df8aed: Core's block names the code now.)
         assert.equal(existsSync(ledgerFile), false, "nothing is created");
+        if (CORE) t.diagnostic("SW5 restart diagnostics: " + JSON.stringify(third.claudeDiagnostics()));
         assert.deepEqual((await h.snapshot()).ownerPilotClaudeRouting, {
           projectId: "p",
           status: "suspended",
-          code,
+          code: restartCode,
           fenced: true,
         });
         await third.emit("anchor source after the restart");
@@ -2608,9 +2659,9 @@ for (const [shape, plant, untouched] of [
         assert.equal(h.legacy.length, 0, "the anchor chat stays fenced");
         assert.match(
           JSON.parse(h.sendRequests()[1].data.content).text,
-          new RegExp(`^Claude 私聊路由已暂停（${code}）：`),
+          new RegExp(`^Claude 私聊路由已暂停（${restartCode}）：`),
         );
-        await assert.rejects(h.capture(() => h.withdraw()), { code: "claude_handover_drain_unconfirmed" });
+        await assert.rejects(h.capture(() => h.withdraw()), { code: restartCode });
         assert.equal((await h.snapshot()).ownerPilotStartAvailable, false);
         assert.equal(third.store.snapshot().ownerPilotClaudeHandover.handovers.length, 1);
       } else {
@@ -2673,10 +2724,15 @@ test(
     const before = { sends: h.f.counts.sends, rest: h.sendRequests().length, model: h.model.requests.length };
     const refused = await h.capture(() => outcome(h.withdraw()));
     assert.equal(refused, "claude_handover_send_unconfirmed");
+    // 9df8aed: the refusal line names the unknown delivery (source, attempt,
+    // state) and what alone may reconcile it; the attempt id is random.
+    const refusals = () => second.claudeDiagnostics().filter((d) => /私聊撤回/.test(d));
     assert.deepEqual(
-      second.claudeDiagnostics().filter((d) => /私聊撤回/.test(d)),
+      refusals().map((line) => line.replace(/尝试 [0-9a-f-]{36}/, "尝试 <attempt>")),
       [
-        "[Cingcing] Claude 私聊撤回被拒（claude_handover_send_unconfirmed）：项目 p 的路由与交接记录未变，被持有的私聊来源按原路径处理。",
+        CORE
+          ? "[Cingcing] Claude 私聊撤回被拒（claude_handover_send_unconfirmed）：项目 p 的路由与交接记录未变，被持有的私聊来源按原路径处理；未知投递 1：来源 om_wx1b（尝试 <attempt>，状态 uncertain）；仅接受可关联该来源与投递的权威回执，禁止重发、强标状态或删除账本。"
+          : "[Cingcing] Claude 私聊撤回被拒（claude_handover_send_unconfirmed）：项目 p 的路由与交接记录未变，被持有的私聊来源按原路径处理。",
       ],
     );
     const snapshot = await h.snapshot();
@@ -2704,8 +2760,14 @@ test(
     assert.deepEqual(h.ledger().turns, ["completed", "completed", "completed"]);
     t.diagnostic("launches after the refused withdrawal and a new turn: " + JSON.stringify(h.ledger().launches));
     // One launch stopped by the refusal's own stop, one active for the new
-    // turn (launch ids are random, so the order is not a fact).
-    assert.deepEqual([...h.ledger().launches].sort(), ["active", "stopped"]);
+    // turn (launch ids are random, so the order is not a fact). 9df8aed: the
+    // refusal stops nothing (the audit refuses before any stop), so the
+    // session of the first turns serves the third as well.
+    if (AUDIT) t.diagnostic("WX1 under the audit-first withdrawal: launches " + JSON.stringify(h.ledger().launches));
+    assert.deepEqual(
+      [...h.ledger().launches].sort(),
+      AUDIT ? ["active"] : ["active", "stopped"],
+    );
     // A redelivery of the uncertain reply's source: no second turn, no resend.
     await second.emit("the redelivery");
     await managedChecks(h, second, { model: 3, sends: 3 });
@@ -2939,7 +3001,7 @@ test(
 // not finish within the bound, and a refusal settles nothing. Pinned as the
 // fact it is (an observation for the report, not a desired behaviour).
 test(
-  "REVIEW-FACT WX4 (aa9b110) managed entry, a refused withdrawal with a turn that never finishes: with an earlier unknown send (WX1's shape) and a turn in flight, the withdrawal waits its bound, stops the session — cutting the turn — and then refuses on the unknown send: one refusal line, the record in effect, the binding serving on, nothing resent; the cut turn is left uncertain with no settlement row and is not counted — a later refused withdrawal leaves it so",
+  `REVIEW-FACT WX4 (aa9b110${AUDIT ? "; 9df8aed: the audit refuses before any wait or stop" : ""}) managed entry, a refused withdrawal with a turn that never finishes: with an earlier unknown send (WX1's shape) and a turn in flight, ${AUDIT ? "the withdrawal refuses at once on the unknown send — the turn is neither waited for nor cut: one refusal line naming the delivery, the record in effect, the binding serving on, nothing resent, the session still active; once the model answers the turn completes and is delivered — a later refused withdrawal still settles nothing" : "the withdrawal waits its bound, stops the session — cutting the turn — and then refuses on the unknown send: one refusal line, the record in effect, the binding serving on, nothing resent; the cut turn is left uncertain with no settlement row and is not counted — a later refused withdrawal leaves it so"}`,
   { timeout: 420000, skip: SETTLE ? false : "aa9b110: withdrawal settlement" },
   async (t) => {
     if (!requiresCli(t)) return;
@@ -2990,13 +3052,24 @@ test(
       const elapsed = Date.now() - startedAt;
       t.diagnostic("the refused withdrawal of a route with a turn that never finished answered " + refused + " in " + elapsed + " ms");
       assert.equal(refused, "claude_handover_send_unconfirmed");
-      assert.ok(elapsed >= 29_000, "it waited its bound before stopping the turn: " + elapsed);
-      t.diagnostic("the cut source's ingress: " + (await turn));
-      assert.equal(await turn, "acked");
+      if (AUDIT) assert.ok(elapsed < 5_000, "refused at once, before any wait or stop: " + elapsed);
+      else assert.ok(elapsed >= 29_000, "it waited its bound before stopping the turn: " + elapsed);
+      if (AUDIT) {
+        // Nothing was stopped: the turn is still in flight.
+        assert.equal(
+          await Promise.race([turn, sleep(300).then(() => "still in flight")]),
+          "still in flight",
+        );
+      } else {
+        t.diagnostic("the cut source's ingress: " + (await turn));
+        assert.equal(await turn, "acked");
+      }
       assert.deepEqual(
-        second.claudeDiagnostics().filter((d) => /私聊撤回/.test(d)),
+        second.claudeDiagnostics().filter((d) => /私聊撤回/.test(d)).map((line) => line.replace(/尝试 [0-9a-f-]{36}/, "尝试 <attempt>")),
         [
-          "[Cingcing] Claude 私聊撤回被拒（claude_handover_send_unconfirmed）：项目 p 的路由与交接记录未变，被持有的私聊来源按原路径处理。",
+          AUDIT
+            ? "[Cingcing] Claude 私聊撤回被拒（claude_handover_send_unconfirmed）：项目 p 的路由与交接记录未变，被持有的私聊来源按原路径处理；未知投递 1：来源 om_wx4b（尝试 <attempt>，状态 uncertain）；仅接受可关联该来源与投递的权威回执，禁止重发、强标状态或删除账本；本次未结清轮次 1：om_wx4c（轮次状态 submitting），保持保护直到对账。"
+            : "[Cingcing] Claude 私聊撤回被拒（claude_handover_send_unconfirmed）：项目 p 的路由与交接记录未变，被持有的私聊来源按原路径处理。",
         ],
         "the refusal is logged; nothing is reported as settled",
       );
@@ -3010,24 +3083,57 @@ test(
       // The ledger: the cut turn is uncertain and unsettled; its launch stopped.
       t.diagnostic(
         "turns " + JSON.stringify(h.ledger().turns) + " launches " + JSON.stringify(h.ledger().launches) +
-          " withdrawn " + JSON.stringify(h.settlement().withdrawn),
+          " withdrawn " + JSON.stringify(h.settlement().withdrawn) + " panel " + JSON.stringify((await h.snapshot()).ownerPilotClaudeRouting),
       );
-      assert.deepEqual(h.ledger().turns, ["completed", "completed", "uncertain"]);
-      assert.deepEqual(h.settlement().withdrawn, []);
-      assert.ok(h.ledger().launches.every((state) => state === "stopped"), "every session stopped");
-      // Its redelivery is a duplicate: never a second turn.
-      await second.emit("the redelivery");
-      await managedChecks(h, second, { model: 3, sends: 2 });
-      // The binding serves on: once the model answers, the next source turns.
+      if (AUDIT) {
+        // The in-flight turn is neither cut nor settled; its session serves on
+        // (the turn row is still submitting: its reply was never asked for).
+        assert.deepEqual(h.ledger().turns, ["completed", "completed", AUDIT_STATUS]);
+        assert.deepEqual(h.settlement().withdrawn, []);
+        assert.ok(h.ledger().launches.every((state) => state === "active"), "no session stopped: " + JSON.stringify(h.ledger().launches));
+      } else {
+        assert.deepEqual(h.ledger().turns, ["completed", "completed", "uncertain"]);
+        assert.deepEqual(h.settlement().withdrawn, []);
+        assert.ok(h.ledger().launches.every((state) => state === "stopped"), "every session stopped");
+      }
+      // Its redelivery is a duplicate: never a second turn. (Since 9df8aed the
+      // held turn is not cut, so the chain is still busy: a redelivery emitted
+      // now would only be answered once the model answers — it is emitted
+      // there instead.)
+      if (!AUDIT) {
+        await second.emit("the redelivery");
+        await managedChecks(h, second, { model: 3, sends: 2 });
+      }
+      // The binding serves on: once the model answers, the next source turns
+      // (9df8aed: the held turn's own reply is delivered first).
       release();
-      await second.emit("after the refusal");
-      await managedChecks(h, second, { model: 4, sends: 3 });
-      assert.deepEqual(h.ledger().claims, ["om_wx4", "om_wx4b", "om_wx4c", "om_wx4d"]);
-      assert.deepEqual(h.ledger().turns, ["completed", "completed", "uncertain", "completed"]);
+      if (AUDIT) {
+        assert.equal(await turn, "acked");
+        await managedChecks(h, second, { model: 3, sends: 3 });
+        await second.emit("the redelivery");
+        await managedChecks(h, second, { model: 3, sends: 3 });
+      } else {
+        await second.emit("after the refusal");
+        await managedChecks(h, second, { model: 4, sends: 3 });
+      }
+      // Since 9df8aed the binding's serving on is the held turn's own
+      // completion: the model answered after the refusal and the reply was
+      // delivered. (A fourth source is not emitted under the audit: the
+      // stand-in's one fixed receipt makes every reply after the first a
+      // conflict, and the fourth send never settles its ingress — a probe
+      // showed the fourth turn itself completes, claimed, with a model
+      // request; the real Feishu answers each message with its own id.)
+      assert.deepEqual(
+        h.ledger().claims,
+        AUDIT ? ["om_wx4", "om_wx4b", "om_wx4c"] : ["om_wx4", "om_wx4b", "om_wx4c", "om_wx4d"],
+      );
       // A second refused withdrawal still settles nothing.
       assert.equal(await h.capture(() => outcome(h.withdraw())), "claude_handover_send_unconfirmed");
       assert.deepEqual(h.settlement().withdrawn, []);
-      assert.deepEqual(h.ledger().turns, ["completed", "completed", "uncertain", "completed"]);
+      assert.deepEqual(
+        h.ledger().turns,
+        AUDIT ? ["completed", "completed", "completed"] : ["completed", "completed", "uncertain", "completed"],
+      );
       const rows = () => {
         const r = enrollmentRows(join(h.f.domain.actualRoot, "managed-claude.sqlite"));
         r.dispatches.sort();
@@ -3036,7 +3142,7 @@ test(
       assert.deepEqual(rows(), {
         enrollments: 1,
         lifecycle: [],
-        dispatches: ["om_wx4", "om_wx4b", "om_wx4c", "om_wx4d"],
+        dispatches: AUDIT ? ["om_wx4", "om_wx4b", "om_wx4c"] : ["om_wx4", "om_wx4b", "om_wx4c", "om_wx4d"],
       });
       await h.close(second);
     } finally {
