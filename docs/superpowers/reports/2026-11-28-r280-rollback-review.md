@@ -12,7 +12,8 @@
 | --- | --- | --- |
 | 33bbd2e | b9c681d + 1 提交（打包回退入口） | 基线 G2 |
 | b69d47a / a95fa1a | 发布线（窄修之前的产品） | 发布层 B、普通入口 dist 的旧产品 |
-| 0ca8944 | 产品线 | A′ 同 inode 反例 |
+| 0ca8944 | 产品线（窄修首版：坏账本只读即拒，不开读写构造器） | A′ 同 inode 反例、普通入口 dist |
+| c09668c | 整合线合入 0ca8944 | 普通入口 dist、A′ R3 |
 | ca90e31 | c09668c + 42b3392（Core 先读记录再看路径） | 整合中间树 |
 | 82014e8 | ca90e31 + 4bdcfa3 + 82014e8（发布器补丁） | 发布器补丁复审 |
 | 2909659 | ca90e31 + 4bdcfa3 + 82014e8 + 33b1a4c + 00ae79a + 合并 | 最终整合树 |
@@ -94,7 +95,7 @@ ca90e31 与 2909659：各 18/23（`layerA-ca90e31-run2.txt`、`layerA-2909659-ru
 
 21 例：就绪的 worker 每例 1–3 个 TCP 端点，全部 127.0.0.1；整站 fatal 的 4 例 0 端点；遗留进程 0；向宿主只问 statusBar.update 与 secrets.get；0 次 CLI、0 条 applied、0 次模型请求。
 
-0ca8944 的 dist（产品线窄修首版，不在任何整合树里）在真实 loader 下与 ca90e31 同形态（`layerC-run1.txt`，6 例，与 dist-a95fa1a 同批）：全部就绪、exit 0；原地清空 / 不可读 / 非库 → `claude_handover_ledger_damaged`，移走 → `claude_handover_ledger_replaced`，无选择文件的原地清空 → `claude_handover_without_route`，完整库 → 面板 null；坏文件的身份 / 大小 / mode / sha 前后一致。这一批的记录里“遗留进程 2”是早期夹具在子进程退出前采的样，之后的 run4–7 都是 0，事后复查也没有残留进程。
+0ca8944 的 dist（产品线窄修首版，不在任何整合树里）在真实 loader 下与 ca90e31 同形态（`layerC-run1.txt`，6 例，与 dist-a95fa1a 同批）：全部就绪、exit 0；原地清空 / 不可读 / 非库 → `claude_handover_ledger_damaged`，移走 → `claude_handover_ledger_replaced`，无选择文件的原地清空 → `claude_handover_without_route`，完整库 → 面板 null；坏文件的身份 / 大小 / mode / sha 前后一致。这一批的记录里“遗留进程 2”是早期夹具在子进程退出前采的样，之后的 run4–7 都是 0，事后复查也没有残留进程。c09668c 的 dist（整合线合入 0ca8944 的那一版）同形态 7/7，含“完整库、无选择文件”一例（`layerC-run4.txt`）；同一批里带窄修之前产品的 dist-b69d47a / dist-a95fa1a 仍是整站 fatal（不可读 / 非库，exit 1）与被采用初始化（原地清空，面板 null、0 → 331776 字节）。
 
 成对回退入口（ca90e31 与 2909659 各自的 `bundleOwnerPair`，无替身；`layerC-pair-run7.txt`、`layerC-pair-2909659-run2.txt` 各 7/7）：
 
