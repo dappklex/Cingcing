@@ -881,6 +881,9 @@ async function composePlugin(host, options, atomic) {
       // instead of leaving it to the ordinary path. The old claims stay denied
       // by the same route's residue.
       const anchorProject = store.snapshot().ownerPilotLedger?.projectId;
+      const anchorHandedOver =
+        anchorProject &&
+        ownerPilotHandoverInEffect(store.snapshot(), anchorProject);
       if (selection) {
         // Keep SQLite and the provider adapter out of the default plugin bundle.
         const claudeModule = new URL("./managed-claude-routing.mjs", import.meta.url);
@@ -892,6 +895,31 @@ async function composePlugin(host, options, atomic) {
             core: store,
             credentials: claudeCredentials,
           });
+          // A retained independent route must not erase the target's durable
+          // handover fence. When the selection no longer names the anchor, the
+          // retained route keeps serving its own projects through this same
+          // Runtime, while a read-only suspended route owns the anchor chat and
+          // its old claims. The record is still the source of that fence.
+          if (
+            anchorHandedOver &&
+            !selection.projects.some(
+              (entry) => entry?.projectId === anchorProject,
+            )
+          ) {
+            claudeRouting = claude.composeManagedClaudeRouting({
+              routing: claudeRouting,
+              suspended: suspendedClaudeRouting(
+                [anchorProject],
+                "claude_handover_without_route",
+                claude,
+              ),
+              projects: [anchorProject],
+            });
+            claudeRoutingStatus = {
+              status: "suspended",
+              code: "claude_handover_without_route",
+            };
+          }
         } catch (error) {
           // The ledger's identity refused this composition (Core holds a
           // ledger identity, a creation intent or a block at the path, and the
@@ -901,6 +929,7 @@ async function composePlugin(host, options, atomic) {
           // composition failure is the worker's, as before.
           if (!claude.isClaudeLedgerRefusal(error)) throw error;
           const named = claudeNamedProjects(claude.isClaudeIdentity, selection.projects);
+          if (anchorHandedOver) named.add(anchorProject);
           claudeRouting = suspendedClaudeRouting(named, error.code, claude);
           claudeRoutingStatus = { status: "suspended", code: error.code };
           console.error(
@@ -908,10 +937,7 @@ async function composePlugin(host, options, atomic) {
             error?.message ?? error,
           );
         }
-      } else if (
-        anchorProject &&
-        ownerPilotHandoverInEffect(store.snapshot(), anchorProject)
-      ) {
+      } else if (anchorHandedOver) {
         const claudeModule = new URL("./managed-claude-routing.mjs", import.meta.url);
         const claude = await import(claudeModule.href);
         claudeRouting = suspendedClaudeRouting(

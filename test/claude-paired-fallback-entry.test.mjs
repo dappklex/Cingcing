@@ -156,6 +156,11 @@ const otherEvent = (messageId) =>
     chat: "oc_other",
     actor: "FAKE-OWNER-Q",
   });
+const ordinaryEvent = (messageId) =>
+  privateEventFor(messageId, "ordinary project request " + messageId, {
+    chat: "oc_r",
+    actor: "FAKE-OWNER-R",
+  });
 
 async function eventually(fn, label, timeout = 8000) {
   const end = Date.now() + timeout;
@@ -223,6 +228,7 @@ async function harness() {
   const projects = [
     { id: "p", name: "Target", workspace: join(base, "workspace-p"), worktreeId: "wp", terminalHandle: "tp", appId: target.appId, ownerId: target.ownerId },
     { id: "q", name: "Other", workspace: join(base, "workspace-q"), worktreeId: "wq", terminalHandle: "tq", appId: "FAKE-APP-Q", ownerId: "FAKE-OWNER-Q" },
+    { id: "r", name: "Ordinary", workspace: join(base, "workspace-r"), worktreeId: "wr", terminalHandle: "tr", appId: "FAKE-APP-R", ownerId: "FAKE-OWNER-R" },
   ];
   const store = new Store(join(stateDir, "state.json"));
   await store.load();
@@ -443,7 +449,7 @@ else if (args[0] === "terminal" && args[1] === "send") {
     oldRoot, oldRootId: identity(oldRoot, true), retiredRoot,
     oldWorker: context.pid, oldContext: context.contextPid, hostProfile,
     cliHash: sha(readFileSync(join(root, "src", "cli.mjs"))),
-    claudeLedgerId: null, claudeRoutingSelection: ["p", "q"], projectId: "p", activeProjects: ["p", "q"],
+    claudeLedgerId: null, claudeRoutingSelection: ["p", "q"], projectId: "p", activeProjects: ["p", "q", "r"],
   };
   // The pair, bundled exactly as the publisher does, with the site baked in.
   const define = { __CINGCING_OWNER_SITE__: JSON.stringify(spec) };
@@ -829,7 +835,7 @@ test(
 );
 
 test(
-  "acceptance R2: with a residual selection naming the rolled-back target and another project's independent Claude route, the fallback keeps that route, does not re-assemble the switched target, and still denies the target's old claims",
+  "acceptance R2: with a residual selection naming the rolled-back target and another project's independent Claude route, the fallback keeps that route, fences the switched target's anchor chat, denies its old claim, and leaves a third project on the ordinary path",
   { timeout: 180000, skip },
   async (t) => {
     const h = await harness();
@@ -845,16 +851,14 @@ test(
       // The target's old claim, redelivered while only the other project's
       // route is composed: the shared ledger must still deny it.
       await f.request("emit", { appId: "FAKE-APP", event: privateEventFor("om_rb1", "Remember WORD-rb1. Reply OK.") });
-      // The target's new source while only the other project's route is
-      // composed. Measured on the integrated product (663aca2): it takes the
-      // ordinary path — main.mjs's `if (selection)` branch has no fence for a
-      // handover in effect, unlike the R1 branch — so the same rollback treats
-      // the target's owner differently with and without a kept independent
-      // route. Pinned here as the observation it is (reported for a ruling).
+      // The target's new source while the other project's route is composed:
+      // the record still fences the anchor chat, so it must not fall through
+      // to the ordinary path merely because the selection has a survivor.
       await f.request("emit", { appId: "FAKE-APP", event: privateEventFor("om_rb6", "Remember WORD-rb6. Reply OK.") });
-      await eventually(() => h.applied().slice(appliedBefore).find((a) => a.handle === "tp" && /"text":"Remember WORD-rb6/.test(a.text)), "the switched target's new source takes the ordinary path", 20000).catch(() => {
+      const notices = () => h.outbound().slice(outboundBefore).filter((o) => /claude_handover_without_route/.test(JSON.stringify(o)));
+      await eventually(() => notices().length === 1, "the owner's one notice for the fenced target", 20000).catch(() => {
         throw new Error(
-          `the switched target was re-assembled: Claude replies ${h.outbound().length - outboundBefore}, model requests ${h.model.requests.length - requestsBefore}`,
+          `the switched target was neither re-assembled nor fenced: Claude replies ${h.outbound().length - outboundBefore}, model requests ${h.model.requests.length - requestsBefore}, ordinary sends ${JSON.stringify(h.applied().slice(appliedBefore).map((a) => a.handle))}`,
         );
       });
       await f.request("emit", { appId: "FAKE-APP-Q", event: privateEventFor("om_q_claude1", "Remember WORD-q1. Reply OK.", { chat: "oc_other", actor: "FAKE-OWNER-Q" }) });
@@ -864,19 +868,35 @@ test(
         );
       });
       await eventually(() => h.model.requests.length === requestsBefore + 1, "the independent route's Claude turn", 30000);
+      await f.request("emit", {
+        appId: "FAKE-APP",
+        event: privateEventFor("om_p_other_chat1", "target project's other private chat", {
+          chat: "oc_other",
+        }),
+      });
+      await eventually(
+        () => h.applied().some((a) => a.handle === "tp" && /"text":"target project's other private chat"/.test(a.text)),
+        "the target's non-anchor private chat stays ordinary",
+        30000,
+      );
+      await f.request("emit", { appId: "FAKE-APP-R", event: ordinaryEvent("om_r_ordinary1") });
+      await eventually(
+        () => h.applied().some((a) => a.handle === "tr" && /"text":"ordinary project request om_r_ordinary1"/.test(a.text)),
+        "the third project's ordinary send",
+        30000,
+      );
       await f.request("deactivate", {}, "fallback stopped");
       await f.exited;
     });
     // The independent route's whole Claude turn has passed since the old
     // claim arrived: an ordinary serve of it would long since have been written.
-    const targetSends = h.applied().slice(appliedBefore).filter((a) => a.handle === "tp");
-    assert.equal(targetSends.length, 1, "the target: only its new source, ordinarily; its old claim is not served");
-    assert.match(targetSends[0].text, /"text":"Remember WORD-rb6\. Reply OK\."/);
-    assert.doesNotMatch(targetSends[0].text, /WORD-rb1/, "the redelivered old claim is in no ordinary write");
-    assert.equal(h.outbound().length, outboundBefore + 1, "the independent route's reply alone: no notice, the suspended route is not built in this shape");
+    const served = h.applied().slice(appliedBefore);
+    assert.deepEqual(served.map((a) => a.handle).sort(), ["tp", "tr"], "the target's non-anchor chat and the third project take the ordinary path");
+    assert.doesNotMatch(JSON.stringify(served), /WORD-rb1|WORD-rb6/, "the target's old claim and new anchor source are never ordinary");
+    assert.equal(h.outbound().length, outboundBefore + 2, "one target notice and the independent route's reply");
     const after = await h.ledger(h.claudeLedger);
     assert.deepEqual(after.tables.claude_dm_sources.map((c) => c.message_id).sort(), ["om_q_claude1", "om_rb1", "om_rb2"], "one new claim, the independent route's own; none for the rolled-back target");
-    t.diagnostic("residual selection naming the target and an independent route: independent route kept (one Claude turn), switched target's old claim denied, its new source ordinary (no fence, no notice — differs from R1)");
+    t.diagnostic("residual selection naming the target and an independent route: independent route kept (one Claude turn), switched target's old claim denied and its new anchor source fenced with one notice, the third project served ordinarily");
   },
 );
 

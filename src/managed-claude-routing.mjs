@@ -59,6 +59,73 @@ const within = (promise, ms) =>
       setTimeout(() => resolve(false), ms).unref?.();
     }),
   ]);
+
+// Product assembly for the rollback shape where this round's target is absent
+// from a residual selection but another independently authorized project keeps
+// its route. The ordinary Runtime admits each private source through one route,
+// so the retained route alone would leave the switched target's anchor chat on
+// the ordinary path. The suspended route owns only the named target's durable
+// fence and claims; every other project stays with the retained route. Claims
+// are the union of both readers: an old claim stays denied even when it belongs
+// to the project whose new route is gone. Neither route's new-source policy is
+// widened: the fence changes only the named project, and only in its anchor
+// chat, while its Core decision remains in effect.
+export function composeManagedClaudeRouting({ routing, suspended, projects }) {
+  if (!routing || !suspended) throw new Error("Claude route composition unavailable");
+  const fenced = new Set(projects);
+  const routeFor = (projectId) => (fenced.has(projectId) ? suspended : routing);
+  let closing;
+  return Object.freeze({
+    claims(projectId, chatId, messageId, text) {
+      return (
+        routeFor(projectId).claims(projectId, chatId, messageId, text) === true ||
+        (routeFor(projectId) === routing
+          ? suspended.claims(projectId, chatId, messageId, text) === true
+          : routing.claims(projectId, chatId, messageId, text) === true)
+      );
+    },
+    receive(projectId, event, transport) {
+      return routeFor(projectId).receive(projectId, event, transport);
+    },
+    status(projectId) {
+      return routeFor(projectId).status(projectId);
+    },
+    unserved(projectId, event, reason) {
+      const route = routeFor(projectId);
+      return typeof route.unserved === "function"
+        ? route.unserved(projectId, event, reason)
+        : null;
+    },
+    withdraw(projectId) {
+      return routeFor(projectId).withdraw?.(projectId);
+    },
+    assertLedger() {
+      suspended.assertLedger?.();
+      routing.assertLedger?.();
+    },
+    projects() {
+      return [
+        ...new Set([
+          ...(routing.projects?.() ?? []),
+          ...(suspended.projects?.() ?? []),
+          ...fenced,
+        ]),
+      ];
+    },
+    close() {
+      if (closing) return closing;
+      closing = Promise.allSettled([
+        routing.close?.(),
+        suspended.close?.(),
+      ]).then((results) => {
+        const refused = results.find((result) => result.status === "rejected");
+        if (refused) throw refused.reason;
+      });
+      return closing;
+    },
+  });
+}
+
 // What a withdrawal settles, and what it refuses, from the ledger alone, once
 // the project's sessions are stopped:
 //  - every launch of the project's conversations stopped and every turn's
