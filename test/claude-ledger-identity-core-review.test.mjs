@@ -1,5 +1,6 @@
 // Independent re-verification of the Claude ledger's physical identity (③:
-// implementer commits 9df8aed → b9c681d → 33bbd2e) at the unit level, by a
+// implementer commits 9df8aed → b9c681d → 33bbd2e → 0ca8944 → 42b3392) at the
+// unit level, by a
 // method of its own: a real process death (SIGKILL from inside the creation
 // procedure's own hook — no finally, no close, no flush) at every step, with
 // the next process reading Core's record from disk; Core's state file, the
@@ -40,6 +41,18 @@ const CORE = /export async function ensureClaudeLedger/.test(
 // reads nothing and stands on the record alone.
 const RECORD_ONLY = CORE && /record-only/.test(
   readFileSync(new URL("../src/managed-claude-routing.mjs", import.meta.url), "utf8"),
+);
+// 0ca8944: a Core-fixed file is checked read only — non-empty, SQLite, of this
+// build's schema, intact — before any reader opens it; a failure is the typed
+// refusal claude_handover_ledger_damaged and nothing opens.
+const DAMAGED = CORE && /export function claudeLedgerStructure/.test(
+  readFileSync(new URL("../src/managed-claude-ledger.mjs", import.meta.url), "utf8"),
+);
+// 42b3392: Core's record decides before the path's existence does — a
+// registered path holding nothing leaves a record-only residual on Core's code,
+// and the ordinary entry guards on a file or a record (claudeLedgerGuarded).
+const GUARDED = RECORD_ONLY && /claudeLedgerGuarded/.test(
+  readFileSync(new URL("../src/main.mjs", import.meta.url), "utf8"),
 );
 
 const worker = fileURLToPath(new URL("./fixtures/claude-ledger-create-worker.mjs", import.meta.url));
@@ -321,7 +334,9 @@ test(
     assert.equal(lstatSync(f.file).mode & 0o777, 0o600);
     // An older shape: tables the current shape has are missing. The reader
     // neither creates nor migrates them; whatever it answers, the file is as
-    // it was.
+    // it was. 0ca8944+: the read-only structure check refuses the file before
+    // any reader opens it — nothing opens, and the record alone fences the
+    // named projects, with the damaged code.
     const older = await fixture(t);
     await older.ensure("p");
     const g = new DatabaseSync(older.file);
@@ -330,7 +345,14 @@ test(
     const beforeOlder = await fingerprint(older);
     assert.equal(beforeOlder.tables.includes("claude_withdrawn_turns"), false);
     const oldReader = openManagedClaudeClaims({ file: older.file, core: older.core });
-    assert.deepEqual(oldReader.trust, { phase: "fixed", fileId: claudeLedgerPathIdentity(older.file) });
+    if (DAMAGED) {
+      assert.deepEqual(oldReader.trust, { phase: "record-only", fileId: null, code: "claude_handover_ledger_damaged" });
+      assert.deepEqual(oldReader.projects(), ["p"]);
+      assert.equal(oldReader.claims("p", "oc_dm", "om_any"), true);
+      assert.equal(oldReader.claims("q", "oc_q", "om_any"), false);
+    } else {
+      assert.deepEqual(oldReader.trust, { phase: "fixed", fileId: claudeLedgerPathIdentity(older.file) });
+    }
     const answers = {};
     for (const [name, call] of [
       ["claims", () => oldReader.claims("p", "dm:oc_dm", "om_old")],
@@ -379,8 +401,19 @@ test(
     const halt = Object.assign(new Error("crash at intent"), { code: "CRASH" });
     await assert.rejects(g.ensure("r", (step) => { if (step === "intent") throw halt; }), halt);
     const pending = openManagedClaudeClaims({ file: g.file, core: g.core });
-    // Nothing at the path yet: no reader at all (U5).
-    assert.equal(pending, null);
+    if (GUARDED) {
+      // 42b3392: an intent in progress already names its handover's project;
+      // with nothing at the path the residual stands on the record alone.
+      assert.deepEqual(pending.trust, { phase: "record-only", fileId: null, code: "claude_handover_ledger_pending" });
+      assert.deepEqual(pending.projects(), ["r"]);
+      assert.equal(pending.claims("r", "oc_dm", "om_any"), true);
+      assert.equal(pending.claims("p", "oc_dm", "om_any"), false);
+      assert.equal(existsSync(g.file), false);
+      pending.close();
+    } else {
+      // Nothing at the path yet: no reader at all (U5).
+      assert.equal(pending, null);
+    }
     // Fixed for r, then replaced: named by the fixed entry alone.
     const next = await g.restart();
     await next.ensure("r");
@@ -396,20 +429,40 @@ test(
 );
 
 test(
-  "REVIEW-FACT U5 (③b b9c681d, open) with nothing at the path there is no residual at all: a fixed identity whose file was deleted, and a blocked path whose file was moved away, both leave the reader factory with null — the ordinary entry gates on the file's existence (src/main.mjs), so nothing denies the record-named project's sources the ordinary path and nothing is said (entry level: probes B9-c and B9-d)",
+  `REVIEW-FACT U5 (③b b9c681d${GUARDED ? "; 42b3392: closed — the record decides before the path's existence" : ", open"}) with nothing at the path: a fixed identity whose file was deleted, and a blocked path whose file was moved away — ${GUARDED ? "the reader factory leaves a record-only residual on Core's own code for each: the record-named project's private sources are denied the ordinary path, another project is not its business, nothing is created at the path" : "there is no residual at all: both leave the reader factory with null — the ordinary entry gates on the file's existence (src/main.mjs), so nothing denies the record-named project's sources the ordinary path and nothing is said (entry level: probes B9-c and B9-d)"}`,
   { timeout: 60000, skip: RECORD_ONLY ? false : "b9c681d: record-only residual" },
   async (t) => {
     const f = await fixture(t);
     await f.ensure("p");
     await rm(f.file);
     assert.equal(claudeLedgerTrust(f.core.snapshot(), f.file).code, "claude_handover_ledger_replaced");
-    assert.equal(openManagedClaudeClaims({ file: f.file, core: f.core }), null, "fixed, deleted");
+    const deleted = openManagedClaudeClaims({ file: f.file, core: f.core });
     const g = await fixture(t);
     legacyLedger(g.file);
     await assert.rejects(g.ensure("p"), refusal("claude_handover_ledger_untrusted"));
     await rename(g.file, g.original);
     assert.equal(claudeLedgerTrust(g.core.snapshot(), g.file).code, "claude_handover_ledger_blocked");
-    assert.equal(openManagedClaudeClaims({ file: g.file, core: g.core }), null, "blocked, moved away");
+    const moved = openManagedClaudeClaims({ file: g.file, core: g.core });
+    if (!GUARDED) {
+      assert.equal(deleted, null, "fixed, deleted");
+      assert.equal(moved, null, "blocked, moved away");
+      return;
+    }
+    for (const [label, reader, code, file] of [
+      ["fixed, deleted", deleted, "claude_handover_ledger_replaced", f.file],
+      ["blocked, moved away", moved, "claude_handover_ledger_blocked", g.file],
+    ]) {
+      assert.deepEqual(reader.trust, { phase: "record-only", fileId: null, code }, label);
+      assert.deepEqual(reader.projects(), ["p"], label);
+      assert.equal(reader.claims("p", "oc_dm", "om_any"), true, label);
+      assert.equal(reader.claims("p", "oc_other", "om_any"), true, label);
+      assert.equal(reader.claims("q", "oc_q", "om_any"), false, label);
+      assert.deepEqual(await reader.receive(), { status: "ignored" }, label);
+      assert.equal(reader.settle("p").refused.ledger, code, label);
+      assert.equal(existsSync(file), false, label + ": nothing is created at the path");
+      reader.close();
+      assert.equal(existsSync(file), false, label + ": still nothing after close");
+    }
   },
 );
 
@@ -418,7 +471,9 @@ test(
   {
     timeout: 60000,
     skip: RECORD_ONLY ? false : "b9c681d: record-only residual",
-    todo: "b9c681d/33bbd2e: the residual is opened only when the path exists (two existsSync gates in main.mjs and the factory's own), so a deleted fixed ledger or a blocked path emptied lets the old answered sources take the ordinary path again, replayed, with no diagnostic",
+    todo: GUARDED
+      ? undefined
+      : "b9c681d/33bbd2e: the residual is opened only when the path exists (two existsSync gates in main.mjs and the factory's own), so a deleted fixed ledger or a blocked path emptied lets the old answered sources take the ordinary path again, replayed, with no diagnostic",
   },
   async (t) => {
     const f = await fixture(t);
