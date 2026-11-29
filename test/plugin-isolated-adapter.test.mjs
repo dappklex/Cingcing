@@ -1900,8 +1900,8 @@ if (!process.argv.includes("task5-child")) {
       assert.equal(card.choice, "a");
       assert.deepEqual(f.rest.filter(([kind]) => kind === "send").map(([, p]) =>
         JSON.parse(p.data.content).text), [
-        "无法核对原卡片，本次点击未执行。请以项目中的最新记录为准。",
-        "这张卡片的选择已保存，本次点击未更改原选择，无需再次点击。",
+        "无法核对原卡片，本次点击未执行。请以项目中的最新记录为准。\n\n【IDLE】",
+        "这张卡片的选择已保存，本次点击未更改原选择，无需再次点击。\n\n【IDLE】",
       ]);
       assert.ok(s.events.some((e) => e.id === "p:card:control-sdk-card"));
       const doc = s.deliveries.find(
