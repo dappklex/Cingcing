@@ -38,6 +38,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -230,6 +231,96 @@ test(
       report.steps.find((s) => s.step === "p1-prepare-structural-refusal").refusal,
       "r13-diagnostics-280 physical ledger changed",
     );
+  },
+);
+
+test(
+  "CLI rehearsal driver startup guards: refuses this repository, a linked worktree of it, a symlink to it, and --red-control-seal without --p1-only — all zero-write, in seconds",
+  { timeout: 120000 },
+  (t) => {
+    const refuse = (clonePath, extra = []) => {
+      const scratch = mkdtempSync(join(tmpdir(), "cingcing-csr-guard-"));
+      t.after(() => rmSync(scratch, { recursive: true, force: true }));
+      const r = spawnSync(
+        process.execPath,
+        [
+          join(root, "scripts/rehearsal/cli-sequence-rehearsal.mjs"),
+          "--clone",
+          clonePath,
+          "--report",
+          join(scratch, "report.json"),
+          ...extra,
+        ],
+        { encoding: "utf8", timeout: 60000, maxBuffer: 33554432 },
+      );
+      assert.equal(
+        r.status,
+        1,
+        "driver must refuse with exit 1, stdout tail: " + (r.stdout ?? "").slice(-300),
+      );
+      return r;
+    };
+
+    const headBefore = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: root,
+      encoding: "utf8",
+    }).trim();
+    const porcelainBefore = spawnSync("git", ["status", "--porcelain"], {
+      cwd: root,
+      encoding: "utf8",
+    }).stdout;
+
+    // (i) --clone = the real repository root itself: refused, and the repo is
+    // untouched — HEAD unchanged (no overlay commit), working tree exactly as
+    // before the refusal (compared against the pre-refusal snapshot so the
+    // zero-write proof holds even if the operator's tree carries unrelated
+    // uncommitted edits; on a clean tree porcelain is simply empty).
+    const ownRepo = refuse(root);
+    assert.match(ownRepo.stderr, /--clone must not be this repository or any of its worktrees/);
+    assert.equal(
+      execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim(),
+      headBefore,
+      "HEAD unchanged after the refusal (no overlay commit landed)",
+    );
+    assert.equal(
+      spawnSync("git", ["status", "--porcelain"], { cwd: root, encoding: "utf8" }).stdout,
+      porcelainBefore,
+      "working tree unchanged by the refusal (zero-write)",
+    );
+
+    // (ii) --clone = a temporary linked worktree of the same repository (they
+    // share the common dir): refused, worktree HEAD unchanged.
+    const wtScratch = mkdtempSync(join(tmpdir(), "cingcing-csr-wt-"));
+    const wt = join(wtScratch, "wt");
+    execFileSync("git", ["worktree", "add", "--detach", wt, headBefore], {
+      cwd: root,
+      stdio: "pipe",
+    });
+    t.after(() => {
+      execFileSync("git", ["worktree", "remove", "--force", wt], { cwd: root, stdio: "pipe" });
+      rmSync(wtScratch, { recursive: true, force: true });
+    });
+    const inWt = refuse(wt);
+    assert.match(inWt.stderr, /--clone must not be this repository or any of its worktrees/);
+    assert.equal(
+      execFileSync("git", ["rev-parse", "HEAD"], { cwd: wt, encoding: "utf8" }).trim(),
+      headBefore,
+      "worktree HEAD unchanged after the refusal",
+    );
+
+    // (iii) --clone = a symlink pointing at the repository root (the driver's
+    // realpathSync resolves it): refused with the same message.
+    const scratch3 = mkdtempSync(join(tmpdir(), "cingcing-csr-guard-"));
+    t.after(() => rmSync(scratch3, { recursive: true, force: true }));
+    const link = join(scratch3, "repo-link");
+    symlinkSync(root, link, "dir");
+    const viaLink = refuse(link);
+    assert.match(viaLink.stderr, /--clone must not be this repository or any of its worktrees/);
+
+    // (iv) --red-control-seal without --p1-only: refused at startup, before
+    // any clone work (checked first, so it fires even with a refused target).
+    const flagOnly = refuse(scratch3, ["--red-control-seal"]);
+    assert.match(flagOnly.stderr, /--red-control-seal requires --p1-only/);
   },
 );
 

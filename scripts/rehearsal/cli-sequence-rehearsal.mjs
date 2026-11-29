@@ -1,10 +1,13 @@
 // CLI-level sequence rehearsal on a synthetic site: the REAL
 // scripts/stage-owner-pilot.mjs executable is driven with real argument
-// shapes, in order, against a throwaway clone of this tree whose only change
-// is a disclosed mechanical overlay commit (the `cli` constant in the clone's
-// scripts/release/owner-pilot-site.mjs is redirected to scripts/rehearsal/
-// orca-shim.mjs — the synthetic host-observation shim; the installed `orca`
-// CLI and the real host are never touched).
+// shapes, in order, against a throwaway clone of this tree whose only changes
+// are disclosed mechanical overlay commits — always the first (the `cli`
+// constant in the clone's scripts/release/owner-pilot-site.mjs is redirected
+// to scripts/rehearsal/orca-shim.mjs, the synthetic host-observation shim),
+// and with --red-control-seal a second that injects the reversed 49163c2
+// seal retained-arg fix into the clone's stage tool (guards refuse any
+// --clone that is this repository or one of its worktrees; the installed
+// `orca` CLI and the real host are never touched).
 //
 // Sequence (true order — seal's assertRetired requires the archive rename to
 // have happened, so unload → 归档改名 → seal, not seal → 归档改名):
@@ -15,8 +18,11 @@
 //       assembled mechanically, replicating prepare's post-gate writes
 //       (:759-812) with the pin derived by the REAL
 //       ownerPilotSettlementSite module → verify (real, green) → unload →
-//       archive rename → seal (real; GREEN after 49163c2's ordinaryR13 fix,
-//       RED on 4525e8a with "Existing reservation requires reconciliation")
+//       archive rename → seal (real; GREEN on this tree after 49163c2's
+//       ordinaryR13 fix; under the red control it refuses with "Existing
+//       reservation requires reconciliation" — the 4525e8a defect re-injected
+//       reversed on HEAD as the second overlay commit, 4525e8a being only the
+//       defect's provenance, not the tree under test)
 //       → load (real approval_required → approve receipt shapes) → boot P1
 //       candidate → record-candidate (real) → [probe] r13 action on the
 //       archived-r13 site refuses (live writer, archive binding) → the
@@ -86,6 +92,29 @@ const redControlSeal = process.argv.includes("--red-control-seal");
 assert.ok(cloneRaw && cloneRaw.startsWith("/"), "--clone must be an absolute path");
 assert.ok(reportPath && reportPath.startsWith("/"), "--report must be an absolute path");
 const clone = realpathSync(cloneRaw);
+
+// Startup guards: zero-write, before anything reads or mutates the clone.
+assert.ok(
+  !redControlSeal || p1Only,
+  "--red-control-seal requires --p1-only: it recreates the seal defect that only the --p1-only red control records",
+);
+// --clone must not be this driver's own repository or any of its linked
+// worktrees: the rehearsal commits disclosed overlay commits into its
+// target, and on a real tree that would rewrite the checked-out branch.
+// Linked worktrees of one repository share its common dir, so comparing
+// `git rev-parse --git-common-dir` refuses the repo root and every
+// worktree of it; a symlink to either resolves through realpathSync above.
+const driverCommonDir = realpathSync(
+  execFileSync("git", ["-C", driverRoot, "rev-parse", "--git-common-dir"], { encoding: "utf8" }).trim(),
+);
+const cloneCommonDir = realpathSync(
+  execFileSync("git", ["-C", clone, "rev-parse", "--git-common-dir"], { encoding: "utf8" }).trim(),
+);
+assert.notEqual(
+  cloneCommonDir,
+  driverCommonDir,
+  "--clone must not be this repository or any of its worktrees — the rehearsal commits disclosed overlays into its target; clone a throwaway copy instead",
+);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const jsonFile = (path, value) =>
