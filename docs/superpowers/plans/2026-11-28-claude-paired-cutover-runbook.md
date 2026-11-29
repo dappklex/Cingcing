@@ -1695,6 +1695,18 @@ shim snapshot 用例与源钉用例均绿）。
   覆盖）。
 - seal-rollback / reconcile / close 在 1.4.281 上仍缺真实实跑（§9 不变）；`prepare-after-handover`
   的首次真实运行 = 下一次换代切换日。
+- **`--confirm` 绑定的是摘要，不是文件实例**（RR 跟进轮 D10-4）：`--confirm` = inspect 时刻
+  8 个证据文件（STAGE_FILES，`scripts/release/claude-handover-predecessor.mjs:42-51`）十六身份字段
+  规范化 JSON 的 sha256；通过「evidence changed since inspect」门（`scripts/stage-owner-pilot.mjs:613`）
+  之后，prepare 仍**按路径**从盘重读后继/前身输入（candidate-complete.json / site.json / prepared.json，
+  `:615-626`），verify 的 handover 分支重算前身证据——复核的是值，不是「同一文件实例」的证明
+  （实例绑定另有 dev/ino/birthtime 的 identity 面）。
+- **dead PID 判定依赖 `ps -ww`**（RR 跟进轮 D10-5）：退出判定走 `process.kill(pid, 0)` + `/bin/ps -ww`
+  的 ppid / lstart / command 三元组（`exited()` / `originalProcess`）；EPERM（杀不了的探询）→ 保守按
+  未死处理（`69d89f3` 起 `exited()` EPERM→false）；ps 看不见的 pid（行缺失 = 无记录行）按 dead 臂的
+  「无记录行拒 / 异命令行 = pid 复用接受并报告 `pid_reused`」处置（§11.1 `69d89f3` 行）。
+- **跨世代门只认落定签名**（RR 跟进轮 D10-6，核对既有句不改）：§11.2 已载——只拒「合法结算 +
+  自有尾路由 blocked/closed」恰一签名，生产已结算站点只能经 `--p3-only`。
 - 生产 P2 stage（`p2-handover-43ff618`）与 releases 列表在预演前后普查钉死不变；生产 state 四文件
   只读副本、用后不留。
 - 预演夹具的 Claude 账本是合成的（夹具删除 state.claudeLedger），既有固定账本跨世代存活只有单元覆盖
