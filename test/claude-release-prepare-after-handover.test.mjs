@@ -616,26 +616,39 @@ test("S2f on the passing path the rename is the only write before the writer exc
 });
 
 // =====================================================================
-// C2b. The confirm digest is compared verbatim (C4/M3): a case-variant of
-//      the digest is not the digest — it must refuse at the usage gate
-//      before any read, zero-write, so no case-insensitive normalization
-//      can ever creep into the operator confirmation.
+// C2b. The usage gate admits any 64-hex string in either case (D6: an
+//      operator pasting an uppercased inspect digest is not a usage error);
+//      the verbatim strict compare deeper in the flow is what refuses a
+//      case-variant (it is not the evidence digest, never normalized).
+//      A 64-character NON-hex confirm is still a usage refusal.
 // =====================================================================
 
-test("C2b a case-variant confirm digest refuses at the usage gate before any read, zero-write", (t) => {
+test("C2b a case-variant confirm digest passes the usage gate and refuses deeper, zero-write", (t) => {
   const home = tempHome(t, "cingcing-pah-case-");
   const stage = join(home, "pah-c2b");
   const stageScript = join(root(), "scripts", "stage-owner-pilot.mjs");
   const usage = /Usage: stage-owner-pilot\.mjs prepare-after-handover <new-release-dir> --confirm <digest>/;
   const before = manifest(home);
+  // Uppercase and mixed-case hex: the usage gate admits them, so the refusal
+  // comes from DEEPER (here: the fixture-less filesystem gates) — the usage
+  // message must never appear for a well-shaped digest.
   for (const digest of ["F".repeat(64), "a".repeat(32) + "A".repeat(32)]) {
     const run = runStage(stageScript, ["prepare-after-handover", stage, "--confirm", digest], {
       HOME: home,
     });
     assert.notEqual(run.status, 0, `expected a refusal for ${digest}`);
-    assert.match(run.stderr, usage);
+    assert.doesNotMatch(run.stderr, usage, `the case variant must pass the usage gate (${digest})`);
     assert.ok(!existsSync(stage), `no stage directory was created for ${digest}`);
   }
+  // 64 non-hex characters is not a digest shape: the usage gate refuses.
+  const nonHex = runStage(
+    stageScript,
+    ["prepare-after-handover", stage, "--confirm", "g".repeat(64)],
+    { HOME: home },
+  );
+  assert.notEqual(nonHex.status, 0);
+  assert.match(nonHex.stderr, usage);
+  assert.ok(!existsSync(stage));
   assert.deepEqual(manifest(home), before, "the refusals wrote nothing");
 });
 

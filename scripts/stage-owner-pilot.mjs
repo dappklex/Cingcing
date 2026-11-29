@@ -558,7 +558,7 @@ if (
   }
   need(
     action === "prepare-after-handover"
-      ? /^[0-9a-f]{64}$/.test(confirm ?? "")
+      ? /^[0-9a-fA-F]{64}$/.test(confirm ?? "")
       : true,
     handoverUsage,
   );

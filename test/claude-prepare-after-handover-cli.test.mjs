@@ -153,6 +153,19 @@ test("R1e the P3 site record re-derives the handover from the current Core; the 
   );
   assert.equal(prepared.status, 0, "prepare must complete in the clone: " + clean(prepared.stderr));
 
+  // D6/M17: the digest is compared verbatim, never case-normalized. An
+  // uppercased copy of the very same inspect digest passes the usage gate
+  // (64 hex, either case) and refuses at the strict compare with the
+  // evidence-drift message, writing nothing.
+  const upperStage = join(cloneDir, ".superpowers", "releases", "pah-r1e-upper");
+  const upper = runStage(
+    stageScript, ["prepare-after-handover", upperStage, "--confirm", digest.toUpperCase()], env, cloneDir,
+  );
+  assert.notEqual(upper.status, 0);
+  assert.doesNotMatch(upper.stderr, /Usage: stage-owner-pilot/, "the uppercase digest must pass the usage gate");
+  assert.match(upper.stderr, /evidence changed since inspect/);
+  assert.ok(!existsSync(upperStage), "the refused uppercase prepare wrote nothing");
+
   // The P3 site record: the re-derived decided form, never the P2's verbatim
   // production shape (which carries no inEffect).
   const p3 = JSON.parse(readFileSync(join(newStage, "site.json"), "utf8"));
