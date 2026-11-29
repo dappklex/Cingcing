@@ -3845,12 +3845,14 @@ export class Runtime {
       if (now - d.updatedAt < STATUS_NOTICE_LIMITS.unknownStartMs) return false;
       if (!latest.complete || !latest.stable || !latest.currentTurn)
         return false;
-      if (latest.currentTurn.matchedId === d.id) return false;
-      // Session busy on an earlier input: the queued-behind delivery has not
-      // been reached yet — that is not an unknown state.
+      // Busy on any working turn, matched or not: a queued-behind delivery is
+      // in a known waiting state. A matched turn that is NOT working is the
+      // opposite — d sits in the current turn without observable progress,
+      // which is exactly what this notice reports (v2 removed the matched-id
+      // exclusion that silenced it forever).
       if (
-        latest.currentTurn.matchedId != null &&
-        latest.currentTurn.agentState === "working"
+        latest.currentTurn.agentState === "working" &&
+        !latest.currentTurn.interrupted
       )
         return false;
       return true;

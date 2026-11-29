@@ -702,8 +702,12 @@ test("a start older than the reportable window is never enqueued", async (t) => 
 
 test("an accepted input with no start evidence reports unknown-start after two minutes", async (t) => {
   const f = await awaitingFixture(t);
+  // The host is idle on an earlier finished input: no evidence for d, no busy
+  // turn, and no matched-id exclusion — this is exactly the unknown to report.
   const nobody = () =>
-    nativeSnapshot(f.dir, { turn: turnEvidence("别的会话正在执行的内容") });
+    nativeSnapshot(f.dir, {
+      turn: turnEvidence("别的会话正在执行的内容", { agentState: "done" }),
+    });
   f.runtime.native = { read: nobody };
   f.advance(119000);
   await f.runtime.syncNative();
@@ -726,6 +730,64 @@ test("an accepted input with no start evidence reports unknown-start after two m
     f.sent.some((m) => m.text === row.text),
     true,
   );
+});
+
+// F2 (PR-A): the host is busy working a turn that is not this delivery (typed
+// directly in the terminal) — the input is queued behind it, a known state.
+test("a busy unmatched working turn keeps a queued input out of unknown-start", async (t) => {
+  const f = await awaitingFixture(t);
+  const busy = () =>
+    nativeSnapshot(f.dir, { turn: turnEvidence("终端里直接敲的输入") });
+  f.runtime.native = { read: busy };
+  f.advance(119000);
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 0);
+  f.advance(2000);
+  await f.runtime.syncNative();
+  const latest = f.runtime.statusLatest.get("p1:owner");
+  assert.equal(latest.currentTurn.matchedId, null);
+  assert.equal(latest.currentTurn.agentState, "working");
+  assert.equal(noticeRows(f).length, 0);
+  assert.equal(f.sent.length, 0);
+});
+
+// F2 (S8/PR-E): the turn matches d but the agent is already done — no start
+// evidence was ever recorded, and this is precisely the stall to report after
+// two minutes, not a permanent silence.
+test("a matched turn whose agent already stopped reports unknown-start", async (t) => {
+  const f = await awaitingFixture(t);
+  const stopped = () =>
+    nativeSnapshot(f.dir, {
+      turn: turnEvidence(f.prompt, { agentState: "done", tailRows: 3 }),
+    });
+  f.runtime.native = { read: stopped };
+  f.advance(121000);
+  await f.runtime.syncNative();
+  const rows = noticeRows(f);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].statusNotice.kind, "unknown-start");
+  // The turn matched d, so the row pins the matched turn's identity.
+  assert.deepEqual(rows[0].statusNotice.turn, {
+    userRowId: "u1",
+    cursor: "cursor-1",
+  });
+  assert.equal(rows[0].status, "sent");
+});
+
+// F2 (PR-M): a host vocabulary other than "working" is not busy — the notice
+// fires instead of staying silent for the whole turn.
+test("a matched turn in a foreign agent vocabulary reports unknown-start", async (t) => {
+  const f = await awaitingFixture(t);
+  const running = () =>
+    nativeSnapshot(f.dir, {
+      turn: turnEvidence(f.prompt, { agentState: "running" }),
+    });
+  f.runtime.native = { read: running };
+  f.advance(121000);
+  await f.runtime.syncNative();
+  const rows = noticeRows(f);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].statusNotice.kind, "unknown-start");
 });
 
 test("an idle native session does not report unknown-start", async (t) => {
@@ -767,7 +829,9 @@ test("an incomplete observation does not report unknown-start", async (t) => {
 test("an expired unknown notice cancels and re-notifies with the next sequence", async (t) => {
   const f = await awaitingFixture(t);
   const nobody = () =>
-    nativeSnapshot(f.dir, { turn: turnEvidence("别的会话正在执行的内容") });
+    nativeSnapshot(f.dir, {
+      turn: turnEvidence("别的会话正在执行的内容", { agentState: "done" }),
+    });
   f.runtime.native = { read: nobody };
   f.runtime.unreadyProjects.add("p1");
   f.advance(121000);
@@ -1024,7 +1088,9 @@ test("a receipt-only start stays silent across a restart", async (t) => {
 test("a sent unknown-start notice is not re-created while conditions still hold", async (t) => {
   const f = await awaitingFixture(t);
   const nobody = () =>
-    nativeSnapshot(f.dir, { turn: turnEvidence("别的会话正在执行的内容") });
+    nativeSnapshot(f.dir, {
+      turn: turnEvidence("别的会话正在执行的内容", { agentState: "done" }),
+    });
   f.runtime.native = { read: nobody };
   f.advance(121000);
   await f.runtime.syncNative();
@@ -1085,7 +1151,9 @@ test("the stale clock restarts with the boot and re-counts from the first re-rea
 test("a queued unknown-start notice cancels across boots and re-fires with the next sequence", async (t) => {
   const f = await awaitingFixture(t);
   const nobody = () =>
-    nativeSnapshot(f.dir, { turn: turnEvidence("别的会话正在执行的内容") });
+    nativeSnapshot(f.dir, {
+      turn: turnEvidence("别的会话正在执行的内容", { agentState: "done" }),
+    });
   f.runtime.native = { read: nobody };
   f.runtime.unreadyProjects.add("p1");
   f.advance(121000);
