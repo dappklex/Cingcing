@@ -504,6 +504,9 @@ async function bfFixture(t, { claudeRouting } = {}) {
     workers: new Set(),
     autoAllowed: true,
     hook: null,
+    // The hook inside the lane's own terminals() fetch — the I/O window
+    // between the entry checks and the commit transaction.
+    termHook: null,
     terminalsFail: false,
   };
   const transport = {
@@ -548,6 +551,7 @@ async function bfFixture(t, { claudeRouting } = {}) {
       },
       terminals: async () => {
         calls.push("terminals");
+        if (orca.termHook) await orca.termHook("terminals");
         if (orca.terminalsFail) throw new Error("orca down");
         return orca.rows;
       },
@@ -2091,3 +2095,406 @@ test("C4 T26 blockedNotice speaks the follow truth, quota variant, 【阻塞】 
     assert.ok(!f.sent[0].text.includes("已暂停"));
   }
 });
+
+// ---------------------------------------------------------------------------
+// Review adoption R1/R2/R5: the in-transaction fence re-checks, the
+// cross-project handle refusal, and the auto lane's kind/mode gate are
+// pinned behaviourally. The injection point is the lane's own terminals()
+// fetch — the I/O window between the entry checks and the commit
+// transaction — so a fence that only appears mid-lane still refuses
+// zero-write (spec §4.2 / R2-06 / I3).
+// ---------------------------------------------------------------------------
+
+const bfSeedAnchor = (f) =>
+  f.store.transact((s) => {
+    const p = s.projects.find((x) => x.id === "p1");
+    p.nativeSessions = {
+      owner: {
+        terminalHandle: "term1",
+        anchor: {
+          version: 1,
+          worktreeId: p.worktreeId,
+          workspacePath: p.workspacePath,
+          harness: "codex",
+          providerId: "codex",
+          providerKey: "session_id",
+          transcriptPath: join(f.dir, "t.jsonl"),
+        },
+      },
+    };
+  });
+
+const bfClick = (f, decision, choice, over = {}) =>
+  f.runtime.card("p1", {
+    eventId: "card-" + Math.random(),
+    actorId: "ou_owner",
+    chatId: "dm",
+    messageId: decision.messageId,
+    value: {
+      projectId: "p1",
+      decisionId: decision.id,
+      version: decision.version,
+      choice,
+    },
+    ...over,
+  });
+
+// The /rebind admission itself writes the dedupe event, the inbound row and
+// the outbound reply; everything else must be byte-identical.
+const stripAdmission = (snap, messageId) => {
+  snap.events = snap.events.filter((e) => e.id !== `p1:message:${messageId}`);
+  snap.messages = snap.messages.filter(
+    (m) => m.direction !== "inbound" && m.purpose !== "reply",
+  );
+  return snap;
+};
+
+const bfHandoff = (p, anchor) => ({
+  id: "oh-drift",
+  phase: "prepared",
+  from: p.terminalHandle,
+  revision: p.bindingRevision ?? 0,
+  chatId: "chat",
+  chatFence: 1,
+  chatPane: "pane",
+  hostRuntime: "local",
+  oldIncarnation: "inc-1",
+  anchor,
+  ownerId: p.ownerId,
+  appId: p.appId,
+  brand: "feishu",
+});
+
+// Each fenced class with the way it drifts INSIDE the lane's fetch window.
+const DRIFT_CLASSES = [
+  {
+    code: "managed",
+    // managedClaudeRouting.projects() is live in production (a store read),
+    // so it can start naming the project at any moment relative to a lane.
+    make: () => {
+      const live = { projects: [] };
+      return {
+        claudeRouting: { claims: () => false, projects: () => live.projects },
+        drift: () => {
+          live.projects = ["p1"];
+        },
+      };
+    },
+  },
+  {
+    code: "inactive",
+    make: () => ({
+      drift: (f) =>
+        f.store.transact((s) => {
+          s.projects.find((x) => x.id === "p1").status = "paused";
+        }),
+      expected: (snap) => {
+        snap.projects.find((x) => x.id === "p1").status = "paused";
+      },
+    }),
+  },
+  {
+    code: "handoff",
+    seed: bfSeedAnchor,
+    make: () => ({
+      drift: (f) =>
+        f.store.transact((s) => {
+          const p = s.projects.find((x) => x.id === "p1");
+          p.ownerTerminalHandoff = bfHandoff(p, p.nativeSessions.owner.anchor);
+        }),
+      expected: (snap) => {
+        const p = snap.projects.find((x) => x.id === "p1");
+        p.ownerTerminalHandoff = bfHandoff(p, p.nativeSessions.owner.anchor);
+      },
+    }),
+  },
+  {
+    code: "legacy",
+    make: () => ({
+      drift: (f) =>
+        f.store.transact((s) => {
+          s.managedAuthorityFence = {
+            blockedProjectIds: ["p1"],
+            allBlocked: false,
+          };
+        }),
+      expected: (snap) => {
+        snap.managedAuthorityFence = {
+          blockedProjectIds: ["p1"],
+          allBlocked: false,
+        };
+      },
+    }),
+  },
+];
+
+const DRIFT_REPLY = {
+  managed: "该项目已由托管 Claude 路由接管，不能在这里重新绑定。【等待决策】",
+  inactive: "当前状态不允许重新绑定。【等待决策】",
+  handoff: "负责人交接已登记。【等待决策】",
+  legacy: "该项目在托管保护围栏下，不能在这里重新绑定。【等待决策】",
+};
+
+for (const cls of DRIFT_CLASSES) {
+  test(`R1 drift ${cls.code}: the lane refuses zero-write when the fence lands inside its fetch window`, async (t) => {
+    const spec = cls.make();
+    const f = await bfFixture(t, { claudeRouting: spec.claudeRouting });
+    if (cls.seed) await cls.seed(f);
+    f.orca.rows = [rtRow(f, "term2")];
+    const before = structuredClone(f.store.snapshot());
+    let drifts = 0;
+    f.orca.termHook = async () => {
+      drifts += 1;
+      await spec.drift(f);
+    };
+    const result = await f.runtime.resolveBindingFollow("p1", {
+      trigger: "command",
+    });
+    f.orca.termHook = null;
+    const after = f.store.snapshot();
+    const expectedAfter = structuredClone(before);
+    spec.expected?.(expectedAfter);
+    assert.equal(drifts, 1, "the drift landed inside the lane window");
+    assert.deepEqual(result, { status: "refused", code: cls.code });
+    assert.deepEqual(after, expectedAfter);
+    assert.equal(followedEvent(f), undefined);
+    assert.equal(f.sent.length, 0);
+    assert.equal(project0(f).terminalHandle, "term1");
+    assert.equal(
+      project0(f).bindingRevision ?? 0,
+      before.projects[0].bindingRevision ?? 0,
+    );
+  });
+
+  test(`R1 drift ${cls.code}: /rebind inside the window answers the typed refusal`, async (t) => {
+    const spec = cls.make();
+    const f = await bfFixture(t, { claudeRouting: spec.claudeRouting });
+    if (cls.seed) await cls.seed(f);
+    f.orca.rows = [rtRow(f, "term2")];
+    const before = structuredClone(f.store.snapshot());
+    let drifts = 0;
+    f.orca.termHook = async () => {
+      drifts += 1;
+      await spec.drift(f);
+    };
+    const mid = "m-r1-" + cls.code;
+    await f.runtime.sessionInput("p1", bfChatEvent(mid, "/rebind"), "/rebind");
+    f.orca.termHook = null;
+    const raw = f.store.snapshot();
+    const after = structuredClone(raw);
+    const expectedAfter = structuredClone(before);
+    spec.expected?.(expectedAfter);
+    stripAdmission(expectedAfter, mid);
+    stripAdmission(after, mid);
+    assert.equal(drifts, 1, "the drift landed inside the lane window");
+    // A project paused mid-lane no longer has a live owner channel: its
+    // reply stays queued (pre-existing behaviour for non-active projects).
+    assert.equal(
+      raw.messages.filter(
+        (m) =>
+          m.direction === "outbound" &&
+          (m.text ?? "").includes(DRIFT_REPLY[cls.code]),
+      ).length,
+      1,
+      "the typed refusal reply row",
+    );
+    assert.equal(
+      f.sent.filter((s) => JSON.stringify(s).includes(DRIFT_REPLY[cls.code]))
+        .length,
+      cls.code === "inactive" ? 0 : 1,
+      "the refusal on the wire",
+    );
+    assert.deepEqual(after, expectedAfter);
+    assert.equal(followedEvent(f), undefined);
+    assert.equal(project0(f).terminalHandle, "term1");
+  });
+}
+
+const S3_SENTENCE = "已清除旧的会话锚";
+for (const cls of DRIFT_CLASSES.filter((x) => x.code !== "inactive")) {
+  test(`R1 drift ${cls.code}: the S3 verdict refuses in its own transaction`, async (t) => {
+    const spec = cls.make();
+    const f = await bfFixture(t, { claudeRouting: spec.claudeRouting });
+    await bfSeedAnchor(f);
+    f.orca.rows = [{ ...rtOwner(f), worktreeId: "r::elsewhere" }];
+    const before = structuredClone(f.store.snapshot());
+    let drifts = 0;
+    f.orca.termHook = async () => {
+      drifts += 1;
+      await spec.drift(f);
+    };
+    const mid = "m-r1s3-" + cls.code;
+    await f.runtime.sessionInput("p1", bfChatEvent(mid, "/rebind"), "/rebind");
+    f.orca.termHook = null;
+    const raw = f.store.snapshot();
+    const after = structuredClone(raw);
+    const expectedAfter = structuredClone(before);
+    spec.expected?.(expectedAfter);
+    stripAdmission(expectedAfter, mid);
+    stripAdmission(after, mid);
+    assert.equal(drifts, 1);
+    assert.equal(
+      raw.messages.filter(
+        (m) =>
+          m.direction === "outbound" &&
+          (m.text ?? "").includes(DRIFT_REPLY[cls.code]),
+      ).length,
+      1,
+    );
+    assert.equal(
+      f.sent.filter((s) => (s.text ?? "").includes(S3_SENTENCE)).length,
+      0,
+      "the S3 sentence is not spoken",
+    );
+    assert.ok(
+      raw.projects[0].nativeSessions?.owner !== undefined,
+      "the session anchor is NOT cleared",
+    );
+    assert.equal(
+      raw.projects[0].bindingRevision ?? 0,
+      before.projects[0].bindingRevision ?? 0,
+    );
+    assert.deepEqual(after, expectedAfter);
+    assert.equal(f.sent.length, 1);
+  });
+}
+
+test("R1 drift managed on the auto sweep: the fence lands in the lane's own fetch", async (t) => {
+  const live = { projects: [] };
+  const f = await bfFixture(t, {
+    claudeRouting: { claims: () => false, projects: () => live.projects },
+  });
+  f.orca.rows = [rtRow(f, "term2")];
+  await f.runtime.syncNative(); // observation 1 (clean)
+  f.advance(120_000);
+  let n = 0;
+  // Observation 2 must stay clean; the lane's own fetch drifts.
+  f.orca.termHook = async () => {
+    if (++n === 2) live.projects = ["p1"];
+  };
+  const before = structuredClone(f.store.snapshot());
+  await f.runtime.syncNative();
+  await f.runtime.syncNative(); // a later sweep must not retry either
+  f.orca.termHook = null;
+  assert.ok(n >= 2, "the lane fetch was reached with the fence landing in it");
+  assert.deepEqual(f.store.snapshot(), before);
+  assert.equal(project0(f).terminalHandle, "term1");
+  assert.equal(followedEvent(f), undefined);
+  assert.equal(f.sent.length, 0);
+});
+
+test("R2 the transaction refuses a handle another project already owns", async (t) => {
+  const f = await bfFixture(t);
+  // p2 lives in its own workspace and owns term2.
+  const dir2 = await mkdtemp(join(tmpdir(), "bf-rt-p2-"));
+  execFileSync("git", ["init", "--quiet", dir2]);
+  t.after(() => rm(dir2, { recursive: true, force: true }));
+  await f.runtime.bind({
+    id: "p2",
+    name: "项目二",
+    workspacePath: dir2,
+    worktreeId: "r::" + dir2,
+    terminalHandle: "term2",
+    harness: "codex",
+    appId: "cli_2",
+    appSecret: "secret",
+    ownerId: "ou_owner",
+    profile: "standard",
+  });
+  f.sent.length = 0;
+  // p1's workspace now shows term2 as the only same-kind terminal (the
+  // worktree moved into the terminal p2 owns).
+  f.orca.rows = [rtRow(f, "term2")];
+  const before = structuredClone(f.store.snapshot());
+  const r = await f.runtime.resolveBindingFollow("p1", { trigger: "command" });
+  assert.deepEqual(r, { status: "refused", code: "handle-owned" });
+  assert.deepEqual(f.store.snapshot(), before);
+  assert.equal(project0(f).terminalHandle, "term1");
+  assert.equal(followedEvent(f), undefined);
+  // The auto sweep must not follow into the occupied handle either.
+  await f.runtime.syncNative();
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  assert.equal(followedEvent(f), undefined);
+  assert.equal(project0(f).terminalHandle, "term1");
+  assert.equal(
+    f.store.snapshot().projects.find((x) => x.id === "p2").terminalHandle,
+    "term2",
+  );
+});
+
+// The auto lane compares the fresh view with the debounce entry by kind AND
+// mode; a difference must supersede zero-write (the 120 s stability belongs
+// to ONE observed candidate set, spec §3.3/§4.1). `first` / `lane` are
+// handle lists; "S2" means the lane sees the owner handle back as a plain
+// shell (identity drift S1 → S2).
+async function autoDrift(t, { first, lane, waitMs }) {
+  const f = await bfFixture(t);
+  const mk = (handles) => handles.map((h) => rtRow(f, h));
+  f.orca.rows = mk(first);
+  await f.runtime.syncNative(); // observation 1
+  f.advance(waitMs);
+  let n = 0;
+  f.orca.termHook = async () => {
+    if (++n === 2) {
+      // the lane's own fetch
+      f.orca.rows =
+        lane === "S2"
+          ? [
+              rtRow(f, "term1", { agentIdentity: "shell", title: "zsh" }),
+              ...mk(first),
+            ]
+          : mk(lane);
+    }
+  };
+  const before = structuredClone(f.store.snapshot());
+  await f.runtime.syncNative(); // observation 2 (ready) → lane
+  f.orca.termHook = null;
+  return { f, before, laneFetches: n };
+}
+
+for (const [name, first, lane, waitMs, expect] of [
+  ["R5 kind drift S1 → S2 in card mode", ["term2", "term3"], "S2", 10_000, "superseded"],
+  ["R5 mode drift auto-same → card (a second candidate appeared)", ["term2"], ["term2", "term3"], 120_000, "card"],
+  ["R5 mode drift card → auto-same (the lone candidate has no 120 s stability)", ["term2", "term3"], ["term2"], 10_000, "superseded"],
+]) {
+  test(`${name}: ${expect === "card" ? "downgrades to a card, no automatic commit" : "superseded, zero-write"}`, async (t) => {
+    const { f, before, laneFetches } = await autoDrift(t, {
+      first,
+      lane,
+      waitMs,
+    });
+    const after = f.store.snapshot();
+    assert.ok(laneFetches >= 2, "the lane fetch saw the drifted view");
+    assert.equal(project0(f).terminalHandle, "term1");
+    assert.equal(followedEvent(f), undefined);
+    if (expect === "superseded") {
+      assert.equal(f.sent.length, 0);
+      assert.deepEqual(after, before);
+    } else {
+      // The declared degradation: auto → card commits nothing automatically.
+      const cards = after.decisions.filter(
+        (d) => d.kind === "binding-follow" && d.status === "pending",
+      );
+      assert.equal(cards.length, 1);
+      assert.deepEqual(
+        cards[0].options.map((o) => o.id).sort(),
+        ["none", bindingFollowOptionId("term2"), bindingFollowOptionId("term3")].sort(),
+      );
+      assert.equal(f.sent.length, 1);
+      assert.ok(f.sent[0].card !== undefined);
+      assert.equal(f.sent[0].text, undefined);
+      assert.equal(
+        f.runtime.bindingFollowObserved.get("p1")?.fingerprint,
+        undefined,
+      );
+      assert.deepEqual(
+        {
+          decisions: after.decisions.length - before.decisions.length,
+          messages: after.messages.length - before.messages.length,
+        },
+        { decisions: 1, messages: 1 },
+      );
+    }
+  });
+}
