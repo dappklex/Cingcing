@@ -42,6 +42,14 @@ import { isDeepStrictEqual, promisify, types } from "node:util";
 import { pilotShape } from "./managed-pilot-profile.mjs";
 import { managedProjectBlocked } from "./authority-tracker.mjs";
 import {
+  COORDINATOR_NOTIFY_KIND,
+  coordinatorNotifyId,
+  coordinatorNotifyInput,
+  coordinatorNotifyRate,
+  coordinatorNotifyLookup,
+  recordCoordinatorNotify,
+} from "./coordinator-notify.mjs";
+import {
   workerFaultNoticeText,
   workerNoticeAuthorized,
 } from "./project-worker-watch.mjs";
@@ -1338,7 +1346,9 @@ export class Runtime {
             (m) =>
               m.projectId === id &&
               m.direction === "outbound" &&
-              m.status === "sent",
+              m.status === "sent" &&
+              // 协调通知不是 Agent 的对外交付，不能替代 introduction。
+              m.kind !== "coordinator-notify",
           )
         ) {
           item.introductionEstablished = true;
@@ -1730,6 +1740,9 @@ export class Runtime {
       .messages.filter(
         (m) =>
           m.projectId === p.id &&
+          // 协调通知只走 history 审计，不进入项目 Agent 的上下文，
+          // ownerPrompt 也不宣传 notify 动作。
+          m.kind !== "coordinator-notify" &&
           (!initializing || !m.duringInitialization) &&
           (m.target?.id ?? "owner") === (p.targetId ?? "owner") &&
           (!m.target || this.sameTarget(m.target, p)) &&
@@ -3260,6 +3273,97 @@ export class Runtime {
         }
       });
       return { target };
+    }
+    if (input.action === "notify") {
+      // 协调线通知（托管服务项目唯一的普通出站行）。信任模型：调用方只持有
+      // 本机连接文件，不能自证协调者身份——kind / purpose / urgency / 目标
+      // （owner 私聊）与状态标签全部由运行时按 status 固定生成，调用方只能
+      // 给 notificationId / status / 正文。入队即计数（限速跨重启持久）；
+      // 同键同内容幂等去重，同键不同内容拒绝；预期拒绝从事务里以结果返回、
+      // 零写入提交后再抛出。
+      const parsed = coordinatorNotifyInput(input);
+      return this.serial(async () => {
+        const outcome = await this.change((s) => {
+          const current = s.projects.find((project) => project.id === id);
+          if (current?.status !== "active")
+            return { refusal: "项目已暂停或归档。" };
+          // 确定性行 id（coordinatorNotifyId）使幂等键与行一一对应：
+          // 同项目下该键出现过（不论是否超出 ids 保留窗）即按键内容判定。
+          const rowId = coordinatorNotifyId(id, parsed.notificationId);
+          const stored = s.messages.find(
+            (m) =>
+              m.projectId === id &&
+              m.kind === COORDINATOR_NOTIFY_KIND &&
+              (m.id === rowId ||
+                m.coordinatorNotify?.notificationId === parsed.notificationId),
+          );
+          if (stored)
+            return stored.coordinatorNotify.status === parsed.status &&
+              stored.coordinatorNotify.text === parsed.text
+              ? {
+                  duplicate: {
+                    id: stored.id,
+                    status: stored.status,
+                    createdAt: stored.createdAt,
+                  },
+                }
+              : {
+                  refusal: "幂等键已用于不同内容的通知，不能复用。",
+                  conflictId: stored.id,
+                };
+          const rate = coordinatorNotifyRate(s, id, this.clock());
+          if (!rate.allowed)
+            return {
+              refusal: `协调通知被限速（每项目每小时 20 条、最小间隔 60 秒）；可在 ${new Date(rate.retryAt).toISOString()} 之后重试。`,
+              retryAt: rate.retryAt,
+            };
+          const message = {
+            id: rowId,
+            projectId: id,
+            ownerId: current.ownerId,
+            direction: "outbound",
+            kind: COORDINATOR_NOTIFY_KIND,
+            target: this.pinTarget(current),
+            purpose: "progress",
+            urgency: parsed.urgency,
+            text: parsed.wireText,
+            status: "queued",
+            createdAt: this.clock(),
+            coordinatorNotify: {
+              notificationId: parsed.notificationId,
+              status: parsed.status,
+              text: parsed.text,
+            },
+          };
+          s.messages.push(message);
+          recordCoordinatorNotify(
+            s,
+            id,
+            parsed.notificationId,
+            parsed.digest,
+            message.id,
+            this.clock(),
+          );
+          return { queued: true, messageId: message.id };
+        });
+        if (outcome.refusal) {
+          const error = new Error(outcome.refusal);
+          if (outcome.retryAt !== undefined) error.retryAt = outcome.retryAt;
+          throw error;
+        }
+        if (outcome.duplicate)
+          return {
+            duplicate: outcome.duplicate,
+            notificationId: parsed.notificationId,
+            coordinatorStatus: parsed.status,
+          };
+        await this.flushMessagesNow({ projectId: id });
+        return {
+          ...sendActionResult(this, id, outcome.messageId, p),
+          notificationId: parsed.notificationId,
+          coordinatorStatus: parsed.status,
+        };
+      });
     }
     if (
       ![

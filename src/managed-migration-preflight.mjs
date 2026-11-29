@@ -343,7 +343,9 @@ function inspectCore(core, scope, issue) {
   }
   legacySources("inbound", core.messages.filter((row) => row?.direction === "inbound"));
   legacySources("deliveries", core.deliveries);
-  for (const row of core.messages.filter((row) => belongs(row) && row.direction === "outbound")) {
+  // 协调通知行没有 delivery 来源与目标（owner 私聊、由运行时固定生成），
+  // 不参与 legacy 迁移归属检查。
+  for (const row of core.messages.filter((row) => belongs(row) && row.direction === "outbound" && row.kind !== "coordinator-notify")) {
     const origin = deliveryIndex.get(row.replyTo);
     const room = typedRoom(origin?.source?.chatType, origin?.source?.chatId);
     const target = id(row.target?.id);
