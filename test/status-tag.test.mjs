@@ -11,6 +11,7 @@ import {
   withStatusTag,
 } from "../src/status-tag.mjs";
 import { ownerPrompt } from "../src/core.mjs";
+import { forcedStatusTag } from "../src/runtime.mjs";
 
 test("STATUS_TAGS is the frozen four-tag vocabulary in product order", () => {
   assert.deepEqual(STATUS_TAGS, ["【执行中】", "【IDLE】", "【等待决策】", "【阻塞】"]);
@@ -141,4 +142,14 @@ test("withStatusTag appends the default 【IDLE】 when nothing is tagged", () =
 
 test("withStatusTag treats an unknown force like no force", () => {
   assert.equal(withStatusTag("已经完成", { force: "mystery" }), "已经完成\n\n【IDLE】");
+});
+
+test("forcedStatusTag forces 【阻塞】 for exactly the three fault kinds and nothing else", () => {
+  assert.equal(forcedStatusTag("native-alert"), "blocked");
+  assert.equal(forcedStatusTag("report-fault-notice"), "blocked");
+  assert.equal(forcedStatusTag("worker-fault-notice"), "blocked");
+  assert.equal(forcedStatusTag("text"), null);
+  assert.equal(forcedStatusTag("decision"), null);
+  assert.equal(forcedStatusTag("image"), null);
+  assert.equal(forcedStatusTag(undefined), null);
 });

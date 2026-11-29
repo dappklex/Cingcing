@@ -16,6 +16,7 @@ import { Store, createProject } from "../src/core.mjs";
 import { FeishuConnection } from "../src/feishu.mjs";
 import { STATUS_TAG_RULE, MANAGED_STATUS_TAG_NOTE } from "../src/status-tag.mjs";
 import {
+  claudeNoticeUuid,
   claudeStartNoticeMs,
   claudeStartNoticeText,
   startManagedClaudeRouting,
@@ -184,6 +185,9 @@ async function harness(
     // (900000 is the option's own upper bound — never reached here.)
     startNoticeMs = 900000,
     failStartNotice = false,
+    // Refuse every blocked-tagged notice send (the failure-notice lane): the
+    // route must report the refusal, not swallow it into a success shape.
+    failNotice = false,
   } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), "cingcing-claude-entry-"));
@@ -275,6 +279,8 @@ async function harness(
               JSON.parse(request.data.content).text === claudeStartNoticeText
             )
               throw new Error("start notice refused");
+            if (failNotice && JSON.parse(request.data.content).text.startsWith("【阻塞】"))
+              throw new Error("notice refused");
             outbound.push({ ...request, appId: this.appId, at: Date.now() - t0 });
             return { code: 0, data: { message_id: "om_out" + outbound.length } };
           },
@@ -1777,5 +1783,140 @@ test(
       h.outboundText()[0],
       "【阻塞】处理结果未知（可能已执行一部分）。请先核对再决定是否重发。",
     );
+  },
+);
+
+test(
+  "a model reply that still ends with 【执行中】 lands as 【IDLE】 on the managed wire",
+  {
+    timeout: 180000,
+    skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed",
+  },
+  async (t) => {
+    // The turn is complete when its reply is delivered: a trailing "still
+    // running" tag on the model's own text would be false busyness, so the
+    // managed delivery must swap it for the idle tag.
+    const h = await harness(t, {
+      reply: (body) =>
+        /WORD-tag1/.test(JSON.stringify(body.messages))
+          ? { type: "text", text: "stored WORD-tag1\n\n【执行中】" }
+          : { type: "text", text: "stored other" },
+    });
+    const first = await h.receive("om_t1", "Remember WORD-tag1. Reply OK.");
+    assert.equal(first.status, "received");
+    await replyStored(h, "stored WORD-tag1");
+    assert.deepEqual(h.outboundText(), ["stored WORD-tag1\n\n【IDLE】"]);
+  },
+);
+
+test(
+  "a refused failure-notice send keeps the settled outcome and reports notice failed",
+  {
+    timeout: 180000,
+    skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed",
+  },
+  async (t) => {
+    // The transport refuses every 【阻塞】-tagged send: the turn still settles
+    // exactly as it would have, and the settled record names the notice as
+    // failed — the failure is observed, never rewritten into a success.
+    const h = await harness(t, {
+      turnTimeoutMs: 1200,
+      failNotice: true,
+      reply: (body) =>
+        /WORD-fn1/.test(JSON.stringify(body.messages))
+          ? null
+          : { type: "text", text: "stored WORD-fn2" },
+    });
+    const first = await h.receive("om_f1", "Remember WORD-fn1. Reply OK.");
+    assert.equal(first.status, "received");
+    await turnSettled(h, "om_f1");
+    const settled = h.settled("om_f1");
+    assert.equal(settled.delivery, "none");
+    assert.equal(settled.state, "uncertain");
+    assert.equal(settled.notice, "failed");
+    // The refused send never reached the wire and no retry loop followed.
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.equal(h.outbound.length, 0);
+  },
+);
+
+test(
+  "the failure notice carries the deterministic per-source uuid on the wire",
+  {
+    timeout: 180000,
+    skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed",
+  },
+  async (t) => {
+    // A retry of the same source's notice would dedupe against this uuid, so
+    // the wire request must carry exactly the value the call site derives —
+    // not a random id.
+    const h = await harness(t, {
+      turnTimeoutMs: 1200,
+      reply: (body) =>
+        /WORD-un1/.test(JSON.stringify(body.messages))
+          ? null
+          : { type: "text", text: "stored WORD-un2" },
+    });
+    const first = await h.receive("om_u1", "Remember WORD-un1. Reply OK.");
+    assert.equal(first.status, "received");
+    await turnSettled(h, "om_u1");
+    const noticeRequest = h.outbound.find(
+      ({ data }) => JSON.parse(data.content).text.startsWith("【阻塞】"),
+    );
+    assert.notEqual(noticeRequest, undefined);
+    assert.equal(noticeRequest.data.uuid, claudeNoticeUuid("claude-failure-notice", "p", "om_u1"));
+  },
+);
+
+test(
+  "a turn that settles well inside the start-notice threshold stays silent past it",
+  {
+    timeout: 180000,
+    skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed",
+  },
+  async (t) => {
+    // The production threshold is far above one quick fixture turn: the
+    // observation stays open past the threshold, so a timer that survived
+    // the settle would be caught firing after the outcome.
+    const h = await harness(t, {
+      startNoticeMs: claudeStartNoticeMs,
+      reply: (body) =>
+        /WORD-fast1/.test(JSON.stringify(body.messages))
+          ? { type: "text", text: "stored WORD-fast1" }
+          : { type: "text", text: "stored other" },
+    });
+    const start = Date.now();
+    const first = await h.receive("om_q1", "Remember WORD-fast1. Reply OK.");
+    assert.equal(first.status, "received");
+    await replyStored(h, "stored WORD-fast1");
+    // The observe record's `at` and the local clock share the wall clock; the
+    // local anchor undercounts elapsed time, so this wait always ends after
+    // the threshold.
+    const remaining = h.settled("om_q1").at + claudeStartNoticeMs + 500 - (Date.now() - start);
+    if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, remaining));
+    assert.deepEqual(h.outboundText(), ["stored WORD-fast1\n\n【IDLE】"]);
+  },
+);
+
+test(
+  "a decision-seeking reply keeps its own 【等待决策】 tag through the managed wire",
+  {
+    timeout: 180000,
+    skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed",
+  },
+  async (t) => {
+    // 【等待决策】 is a truthful trailing tag of the model's text; the managed
+    // delivery must pass it through untouched, neither forcing blocked nor
+    // appending idle over it.
+    const h = await harness(t, {
+      reply: (body) =>
+        /WORD-d1/.test(JSON.stringify(body.messages))
+          ? { type: "text", text: "方案 A 或方案 B？请回复选择。【等待决策】" }
+          : { type: "text", text: "stored other" },
+    });
+    const first = await h.receive("om_d1", "Remember WORD-d1. Reply OK.");
+    assert.equal(first.status, "received");
+    await replyStored(h, "方案 A 或方案 B");
+    assert.deepEqual(h.outboundText(), ["方案 A 或方案 B？请回复选择。【等待决策】"]);
   },
 );

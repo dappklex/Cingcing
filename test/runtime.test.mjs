@@ -8355,6 +8355,18 @@ test("status tags: the forced blocked native alert never duplicates its tag", as
   assert.ok(f.sent[0].text.endsWith("【阻塞】"));
 });
 
+test("status tags: the report fault notice is forced 【阻塞】 on the wire though its source text carries none", async (t) => {
+  const f = await fixture(t, { git: false });
+  await failReportWake(f, "blocked");
+  const [notice] = reportNotices(f.store);
+  assert.equal(notice.status, "sent");
+  // The queued notice's own sentence has no tag at all: the wire's blocked
+  // tag comes from the kind's forced normalization alone, so dropping the
+  // force would leave the fault untagged.
+  assert.equal(notice.text.endsWith("【阻塞】"), false);
+  assert.equal(f.sent[0].text, notice.text + "\n\n【阻塞】");
+});
+
 test("status tags: the blocked delivery notice carries 【阻塞】 at the source and on the wire", async (t) => {
   const f = await fixture(t);
   const delivery = {

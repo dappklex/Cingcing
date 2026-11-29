@@ -67,7 +67,7 @@ const transportProbeWindowMs = 15 * 60_000;
 // Fault-shaped outbound kinds always carry the blocked tag on the wire, even
 // if their source text ever loses it; every other kind keeps its truthful
 // trailing tag or gets the default idle tag at flush time.
-const forcedStatusTag = (kind) =>
+export const forcedStatusTag = (kind) =>
   kind === "native-alert" ||
   kind === "report-fault-notice" ||
   kind === "worker-fault-notice"
