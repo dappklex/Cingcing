@@ -3812,6 +3812,17 @@ export class Runtime {
       return false;
     if (kind === "start") {
       if (!Number.isFinite(d.turnStartedObservedAt)) return false;
+      // A contradicting latest observation vetoes the claim: only a complete
+      // read that explicitly matched this delivery and is no longer working
+      // (or was interrupted) refutes the recorded start. A lagging read that
+      // cannot match the delivery stays out of the way.
+      const latestTurn = latest.currentTurn;
+      if (
+        latest.complete &&
+        latestTurn?.matchedId === d.id &&
+        (latestTurn.agentState !== "working" || latestTurn.interrupted)
+      )
+        return false;
       const age = now - d.turnStartedObservedAt;
       if (
         age < STATUS_NOTICE_LIMITS.startStableMs ||

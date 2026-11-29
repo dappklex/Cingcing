@@ -517,6 +517,45 @@ test("a receipt-only start goes silent once the grace window passes without read
   assert.equal(noticeRows(f).length, 0);
 });
 
+// F1 (PR-B): a start claim must be vetoed when the latest complete read
+// explicitly matches the delivery and contradicts it (no longer working, or
+// interrupted) — even inside the settle window after the evidence was recorded.
+test("a contradicting latest read vetoes the start notice at report time", async (t) => {
+  for (const variant of [
+    { label: "interrupted", over: { interrupted: true } },
+    { label: "done", over: { agentState: "done", cursor: "c-done" } },
+  ]) {
+    const f = await readStartFixture(t);
+    f.advance(20000);
+    f.runtime.native = {
+      read: async () =>
+        nativeSnapshot(f.dir, { turn: turnEvidence(f.prompt, variant.over) }),
+    };
+    await f.runtime.syncNative();
+    const latest = f.runtime.statusLatest.get("p1:owner");
+    assert.equal(latest.currentTurn.matchedId, f.d.id);
+    assert.equal(noticeRows(f).length, 0, variant.label);
+    assert.equal(f.sent.length, 0, variant.label);
+  }
+});
+
+// F1 (PR-K): receipt-only start with a contradicting read inside the grace
+// window — the read matched this delivery and shows interrupted, so silence.
+test("a receipt-only start is vetoed when the read shows the turn interrupted", async (t) => {
+  const f = await receiptFixture(t);
+  f.advance(20000);
+  f.runtime.native = {
+    read: async () =>
+      nativeSnapshot(f.dir, { turn: turnEvidence(f.d.text, { interrupted: true }) }),
+  };
+  await f.runtime.syncNative();
+  const latest = f.runtime.statusLatest.get("p1:owner");
+  assert.equal(latest.currentTurn.matchedId, f.d.id);
+  assert.equal(latest.currentTurn.interrupted, true);
+  assert.equal(noticeRows(f).length, 0);
+  assert.equal(f.sent.length, 0);
+});
+
 test("a read-confirmed start reports through the whole window and then cancels", async (t) => {
   const f = await readStartFixture(t);
   f.runtime.unreadyProjects.add("p1");
