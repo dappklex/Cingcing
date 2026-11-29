@@ -1239,12 +1239,17 @@ async function main() {
         p2Boot = await boot(p2copyCandidate, "p2-copy", { stderrPath: p3BootStderr });
       } catch (error) {
         // The loader client carries only error.message; the writer's own
-        // diagnostic stderr and its state.json record are the surfaces.
+        // diagnostic stderr and its state.json record are the surfaces. The
+        // stderr file exists only once the loader client opened it — a boot
+        // refused before that (the isolation gate, the spawn itself) has no
+        // file, and a diagnostic ENOENT here would REPLACE the refusal.
         process.stderr.write(
           "p2-copy boot diagnostic — worker record: " +
             JSON.stringify(readJson(stateJsonPath).worker ?? null) +
             "\np2-copy boot diagnostic — stderr tail: " +
-            readFileSync(p3BootStderr, "utf8").slice(-2500) +
+            (existsSync(p3BootStderr)
+              ? readFileSync(p3BootStderr, "utf8").slice(-2500)
+              : "(no boot stderr file)") +
             "\n",
         );
         throw error;

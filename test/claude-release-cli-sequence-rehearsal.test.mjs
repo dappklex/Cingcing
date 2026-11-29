@@ -262,6 +262,15 @@ test(
       /handoff: \{ \.\.\.p\.handoff, anchorDigest: dNew, activationsDigest: dAct \} \}/,
       "the baked routing handoff re-points BOTH digests — the isolation rewrite changes the activations' workspaceRealpath surfaces, so the production routing digest would refuse the route as stale",
     );
+    // The p2-copy boot diagnostic must survive a boot refused BEFORE the
+    // loader client ever opened its stderr file (the isolation gate sits
+    // inside boot()): an unconditional readFileSync there would ENOENT and
+    // REPLACE the refusal as the reported failure (review N4/E5).
+    assert.match(
+      src,
+      /p2-copy boot diagnostic — stderr tail: " \+\s*\n\s*\(existsSync\(p3BootStderr\)\s*\n\s*\? readFileSync\(p3BootStderr, "utf8"\)\.slice\(-2500\)\s*\n\s*: "\(no boot stderr file\)"\)/,
+      "the p2-copy boot diagnostic guards the stderr tail read with existsSync",
+    );
   },
 );
 
