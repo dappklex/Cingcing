@@ -38,6 +38,8 @@ import {
   rmSync,
   seedChain,
   sha,
+  writerPair,
+  captureWriterContext,
   killWriterPair,
 } from "./fixtures/retired-tail-close-helpers.mjs";
 import { ownerPilotSettlementSite } from "../scripts/release/owner-pilot-settlement-site.mjs";
@@ -532,11 +534,12 @@ test("S4a prepare-after-settlement refuses the settlement flag before any read, 
 // identity check requires) and whose unique Context child lives in a plain
 // (non-candidate) root — mechanically what an ordinary in-place writer looks
 // like to prepare-after-settlement, without ever reading the machine's real
-// HOME. Both children are killed in t.after and waited out: the Context
-// child's pid is captured from the file the worker writes at spawn time
-// BEFORE the temp HOME can be removed (the HOME's rm hook is registered
-// first), and the shared killWriterPair teardown identity-checks and reaps
-// the grandchild that launchd would otherwise leak.
+// HOME. The pair is owned as a kernel-tracked set: the leader is spawned
+// detached (its own process group), the Context child's identity is captured
+// from the file the worker writes at spawn time WHILE it is verifiably the
+// leader's child — never read back at teardown, since the pidfile lives in the
+// temp HOME whose rm hook is registered first — and the shared killWriterPair
+// tears exactly that set down and waits for it, grandchild included.
 function liveWriterHome(t, { loaderTail }) {
   const home = tempHome(t, "cingcing-pas-livehome-");
   const stateDir = join(home, ".local", "share", "cingcing");
@@ -566,21 +569,16 @@ setInterval(() => {}, 1000);
     {
       env: { ...process.env, PAS_CONTEXT: contextPath, PAS_PIDFILE: pidfile },
       stdio: "ignore",
+      detached: true,
     },
   );
-  // The Context child's pid is captured into `pair` at fixture time, not at
-  // teardown: the pidfile lives in the temp HOME whose rm hook is registered
-  // FIRST (node:test runs t.after hooks in registration order), so by the
-  // time the kill hook runs the pidfile is already deleted. killWriterPair
-  // kills the exact captured pair, identity-checks both pids against /bin/ps
-  // before every SIGKILL, and waits until both are reaped.
-  const pair = { leader: worker, leaderArgvTail: loaderTailPath, contextPid: null, contextPath };
+  const pair = writerPair(worker, contextPath);
   t.after(() => killWriterPair(pair));
   // The Context child must exist before the stage script scans /bin/ps.
   for (let i = 0; i < 100 && !existsSync(pidfile); i++)
     spawnSync("/bin/sleep", ["0.02"]);
   if (!existsSync(pidfile)) throw new Error("the synthetic Context child never started");
-  pair.contextPid = Number(readFileSync(pidfile, "utf8"));
+  captureWriterContext(pair, Number(readFileSync(pidfile, "utf8")));
   writeFileSync(join(stateDir, "worker.lock"), String(worker.pid));
   return { home, workerPid: worker.pid };
 }

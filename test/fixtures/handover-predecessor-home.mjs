@@ -19,6 +19,7 @@ import {
   ConversationStore,
   DatabaseSync,
   authorizationMessage,
+  captureWriterContext,
   chainHistory,
   coreState,
   identities,
@@ -31,6 +32,7 @@ import {
   rmSync as rmTree,
   seedChain,
   sha,
+  writerPair,
 } from "./retired-tail-close-helpers.mjs";
 import { ownerPilotSettlementSite } from "../../scripts/release/owner-pilot-settlement-site.mjs";
 import { pilotLedgerFileId, pilotSettlement } from "../../scripts/release/pilot-settlement.mjs";
@@ -206,20 +208,23 @@ export function handoverHome(t, { withHandover = true } = {}) {
         PAH_DB: ledgerFile,
       },
       stdio: "ignore",
+      // Its own process group: the pair is a kernel-tracked set the teardown
+      // owns (writerPair below verifies the group and refuses otherwise).
+      detached: true,
     },
   );
-  // The Context child's pid is captured into `pair` at fixture time, not at
-  // teardown: the pidfile lives in the temp HOME whose rm hook is registered
-  // FIRST (node:test runs t.after hooks in registration order), so by the
-  // time the kill hook runs the pidfile is already deleted. killWriterPair
-  // kills the exact captured pair, identity-checks both pids against /bin/ps
-  // before every SIGKILL, and waits until both are reaped.
-  const pair = { leader: worker, leaderArgvTail: loader, contextPid: null, contextPath: join(candidate, "context-worker.mjs") };
+  // The Context child's identity is captured into `pair` at fixture time,
+  // not read back at teardown: the pidfile lives in the temp HOME whose rm
+  // hook is registered FIRST (node:test runs t.after hooks in registration
+  // order), so by the time the kill hook runs the pidfile is already deleted.
+  // killWriterPair kills the leader through its handle, the Context child only
+  // while it still carries the captured identity, and waits until both are reaped.
+  const pair = writerPair(worker, join(candidate, "context-worker.mjs"));
   t.after(() => killWriterPair(pair));
   for (let i = 0; i < 200 && !existsSync(pidfile); i++)
     spawnSync("/bin/sleep", ["0.02"]);
   if (!existsSync(pidfile)) throw new Error("the synthetic Context child never started");
-  pair.contextPid = Number(readFileSync(pidfile, "utf8"));
+  captureWriterContext(pair, Number(readFileSync(pidfile, "utf8")));
   const contextPid = pair.contextPid;
   // The pidfile is written at spawn; the child only holds both ledgers open
   // once it has executed. candidateGeneration demands exactly that, so wait
