@@ -1624,7 +1624,15 @@ test("C3 T4 card flows: full list, unauthorized, offline candidate, repeat, expi
   assert.equal(project0(f).terminalHandle, "term1");
 
   // A candidate that went offline between the card and the click → superseded.
+  // A sweep in between must NOT retire the card: a partial candidate change
+  // keeps the surviving options operable (R1 retires only when NO candidate
+  // of the card is still observable).
   f.orca.rows = [rtRow(f, "term2", { agentIdentity: "claude", title: "Claude 接手" })];
+  await f.runtime.syncNative();
+  assert.equal(
+    f.store.snapshot().decisions.find((d) => d.id === decision.id).status,
+    "pending",
+  );
   assert.equal((await click(bindingFollowOptionId("term3"))).status, "superseded");
   assert.equal(project0(f).terminalHandle, "term1");
   assert.equal(followedEvent(f), undefined);
