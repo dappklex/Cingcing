@@ -260,7 +260,8 @@ export function handoverHome(t, { withHandover = true } = {}) {
   }));
   // The receipt shape the stage's switch action writes (sqliteId and the
   // ledger's settlement facts included) — the predecessor binding in both
-  // modes reads exactly these.
+  // modes reads exactly these. decided:true is the provenance flag of the
+  // decided entry (no reissued key) — the shape the cutover switch wrote.
   writeFileSync(join(stage, "claude-handover-switched.json"), JSON.stringify({
     stage,
     runtimeId,
@@ -268,6 +269,7 @@ export function handoverHome(t, { withHandover = true } = {}) {
     generation,
     entry: { projectId: id.project, decidedAt, notBefore, anchorDigest, activationsDigest },
     settlement: pilotSettlement({ ledgerFile, state, projectId: id.project }).facts,
+    decided: true,
   }));
   const site = {
     stage,
