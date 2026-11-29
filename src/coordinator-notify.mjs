@@ -9,6 +9,17 @@
 // 正文。ownerPrompt 的动作清单不宣传 notify，项目 Agent 不会被告知该动作。
 //
 // 本模块自带状态标签映射；P0 合并后以 status-tag.mjs 的 STATUS_TAGS 为准。
+//
+// 使用契约（协调线必读）：
+// - notify 动作的回执 {status, externalId, …} 是本次调用的结局；同键同内容
+//   重试回 duplicate.status ∈ {queued, sent, cancelled, uncertain}，它是原行
+//   的结局。cancelled（cancelReason "expired" / "fenced"）与 uncertain 都
+//   不补发——需要重发请换一个新 notificationId，同键不会复活。
+// - status 的紧急度：executing / idle 是 normal，免打扰与静默期只排队，
+//   30 分钟后落 cancelled(expired)；必须送达的状态用 waiting_decision /
+//   blocked（urgent，静默/免打扰也送达，12 小时后过期）。
+// - uncertain（errorCode 外科边界内的传输错误）表示发送结果不可知，系统
+//   不会自动重发；它与 cancelled 一样视为未送达。
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { managedProjectBlocked } from "./authority-tracker.mjs";
