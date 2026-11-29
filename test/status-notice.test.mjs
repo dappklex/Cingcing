@@ -1241,6 +1241,55 @@ test("a queued status notice cancels at flush when the project moves to managed 
   assert.equal(f.sent.length, 0);
 });
 
+// H2 (review R2): a hand-made / corrupted status-notice row that carries no
+// statusNotice must not crash the global flush under the managed fence — the
+// row still cancels and later outbound rows of other projects are processed.
+test("a status row without statusNotice cancels at the managed fence without stalling the flush", async (t) => {
+  const f = await awaitingFixture(t);
+  // A second, non-fenced project with an ordinary outbound row behind the
+  // hand-made row.
+  await f.runtime.bind({
+    id: "p2",
+    name: "项目二",
+    workspacePath: f.dir,
+    worktreeId: "r::" + join(f.dir, "p2"),
+    terminalHandle: "term2",
+    harness: "codex",
+    appId: "cli_2",
+    appSecret: "secret-2",
+    ownerId: "ou_owner",
+    profile: "standard",
+  });
+  await f.store.transact((s) => s.messages.push(statusRow(f)));
+  const baseline = f.sent.length;
+  await f.store.transact((s) =>
+    s.messages.push({
+      id: "plain-p2",
+      projectId: "p2",
+      direction: "outbound",
+      kind: "text",
+      purpose: "reply",
+      replyTo: f.d.id,
+      chatId: "dm",
+      ownerId: "ou_owner",
+      text: "另一项目的普通出站行",
+      status: "queued",
+      ownerChat: true,
+      createdAt: f.now(),
+    }),
+  );
+  await f.store.transact((s) => {
+    s.managedAuthorityFence = { blockedProjectIds: ["p1"], allBlocked: false };
+  });
+  // Production flushes globally; on the unfixed tree this throws TypeError.
+  await f.runtime.flushMessagesNow();
+  const hand = f.store.snapshot().messages.find((m) => m.id === "status-row-1");
+  assert.equal(hand.status, "cancelled");
+  const plainP2 = f.store.snapshot().messages.find((m) => m.id === "plain-p2");
+  assert.equal(plainP2.status, "sent", "the later row is not stuck behind the fence");
+  assert.ok(f.sent.length > baseline, "the later row reached the transport");
+});
+
 // F7: every cancel site labels the row with a reason from the fixed
 // vocabulary (replied / expired / anchor / boot / condition / managed).
 test("cancelled status notices carry a reason from the fixed vocabulary", async (t) => {

@@ -5501,7 +5501,7 @@ export class Runtime {
             const item = s.messages.find((m) => m.id === message.id);
             if (item?.status === "queued") {
               item.status = "cancelled";
-              item.statusNotice.cancelReason = "managed";
+              if (item.statusNotice) item.statusNotice.cancelReason = "managed";
             }
           });
           continue;
