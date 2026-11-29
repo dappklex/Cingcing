@@ -132,6 +132,7 @@ function assertIsolationRecord(report, extraRealPrefixes = []) {
   assert.match(report.isolation.workRoot, REHEARSAL_WORK_ROOT_SHAPE, "workRoot sits under the rehearsal site work dir");
   assert.ok(report.isolation.projects >= 1, "every rostered project was rewritten");
   assert.ok(Number.isInteger(report.isolation.nativeSessionAnchors), "the report counts the native session anchors (the third real-path surface)");
+  assert.ok(Number.isInteger(report.isolation.messageTargets), "the report counts the message routing targets (the fourth real-path surface)");
   const hits = [];
   walkReportStrings(report, "", (s, at) => {
     for (const p of REAL_PATH_FORBIDDEN) if (s.includes(p)) hits.push(at + " :: " + p);
@@ -161,7 +162,7 @@ test(
       () =>
         assertIsolationRecord(
           {
-            isolation: { productionPathsAbsent: true, workRoot: "/x/cingcing-cli-seq-site-abc/workspaces", projects: 3, nativeSessionAnchors: 3 },
+            isolation: { productionPathsAbsent: true, workRoot: "/x/cingcing-cli-seq-site-abc/workspaces", projects: 3, nativeSessionAnchors: 3, messageTargets: 2 },
             steps: [{ step: "s", note: "kept workspace /Users/shuli/orca/projects/proj-x as-is" }],
           },
           [],
@@ -192,6 +193,7 @@ test(
           projects: 9,
           targets: 4,
           nativeSessionAnchors: 5,
+          messageTargets: 7,
         },
         steps: [{ step: "site", surface: "/Users/shuli/orca/projects/Cingcing/.superpowers/releases/p2-handover-43ff618 census unchanged" }],
       },
@@ -234,7 +236,10 @@ test(
     assert.ok(!src.includes("isolationAllowlist"), "no isolation allowlist exists — every production-path residue must throw");
     assert.doesNotMatch(src, /neither is a path the rehearsal tools resolve/, "the wrong comment about workspace records is gone");
     assert.match(src, /nativeSessionAnchors: isolated\.projects\.reduce\(/, "the report counts the rewritten native session anchors");
-    assert.match(src, /nativeSessions\[<key>\]\.workspacePath session anchors/, "the disclosure names the native session anchor surface");
+    assert.match(src, /messageTargets: \(isolated\.messages \?\? \[\]\)\.filter\(/, "the report counts the rewritten message routing targets");
+    assert.match(src, /nativeSessions\[<key>\]\.anchor\.workspacePath session anchor/, "the disclosure names the native session anchor surface");
+    assert.match(src, /messages\[\]\.target\.workspacePath routing target/, "the disclosure names the message routing target surface");
+    assert.match(src, /equality-preserving/, "the disclosure names the equality-preserving map");
   },
 );
 

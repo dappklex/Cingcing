@@ -3,16 +3,24 @@
 // The CLI sequence rehearsal copies the production state.json verbatim into
 // its synthetic site (scripts/rehearsal/cli-sequence-rehearsal.mjs, the two
 // state-copy chains). A verbatim copy names the REAL projects'
-// workspacePath / connectionWorkspacePath / targets[].workspacePath values
-// plus the nativeSessions[<key>].workspacePath session anchors (the anchor
-// copies its project's workspace, src/native.mjs sessionAnchor) — and the
-// candidate's Runtime writes connection files into exactly those paths at
-// boot (src/runtime.mjs writeConnection → writeConnectionFile:
+// workspacePath / connectionWorkspacePath / targets[].workspacePath values,
+// the nativeSessions[<key>].anchor.workspacePath session anchors (the anchor
+// copies its project's workspace, src/native.mjs sessionAnchor; wrapper
+// shape src/runtime.mjs:3857) and the messages[].target.workspacePath
+// routing targets (src/runtime.mjs targetProject builds the effective
+// project from target.workspacePath) — and the candidate's Runtime writes
+// connection files into exactly those paths at boot (src/runtime.mjs
+// writeConnection → writeConnectionFile:
 // <workspacePath>/.cingcing/.gitignore, git info/exclude, connection.json).
 // The isolation boundary sits between "production state copied" and "first
 // boot": rewrite every workspace the copied state resolves into
 // rehearsal-private directories under the driver's work root, and refuse to
-// boot any state that still resolves a production path. The anchors'
+// boot any state that still resolves a production path. The rewrite is
+// EQUALITY-PRESERVING (one global original→rewritten map): identical
+// originals rewrite to identical paths, so every production path-equality —
+// a target on its project's path, an anchor equal to its project, a message
+// routed at a project's path — keeps holding after the rewrite and the
+// rehearsal's routing/matching behavior is unchanged. The anchors'
 // transcriptPath stays the verbatim production reference (read-only,
 // outside the forbidden prefix set) — disclosed below and in the driver's
 // report.isolation.
@@ -53,23 +61,28 @@ const safeName = (s) => {
 
 const stringPath = (v) => typeof v === "string" && v !== "";
 
-// Every workspace path the state resolves: for each project its
-// workspacePath, connectionWorkspacePath (when present), every
-// targets[].workspacePath, and every nativeSessions[<key>].workspacePath
-// anchor (src/native.mjs sessionAnchor copies project.workspacePath into
-// the anchor, so the anchors carry the same real paths) — regardless of
+// Every workspace path the state resolves, with the project index that owns
+// it (null when only messages reference it): each project's workspacePath /
+// connectionWorkspacePath / targets[].workspacePath / nativeSessions
+// anchor, plus every messages[].target.workspacePath — regardless of
 // project status (a retired project's path is still a real directory the
 // Runtime could touch).
 const workspacePathsOf = (state) => {
   const out = [];
   for (const [i, project] of (state?.projects ?? []).entries()) {
     if (!project || typeof project !== "object") continue;
-    if (stringPath(project.workspacePath)) out.push({ at: `projects[${i}].workspacePath`, path: project.workspacePath });
-    if (stringPath(project.connectionWorkspacePath)) out.push({ at: `projects[${i}].connectionWorkspacePath`, path: project.connectionWorkspacePath });
+    if (stringPath(project.workspacePath)) out.push({ at: `projects[${i}].workspacePath`, path: project.workspacePath, projectIndex: i });
+    if (stringPath(project.connectionWorkspacePath)) out.push({ at: `projects[${i}].connectionWorkspacePath`, path: project.connectionWorkspacePath, projectIndex: i });
     for (const [t, target] of (project.targets ?? []).entries())
-      if (target && stringPath(target.workspacePath)) out.push({ at: `projects[${i}].targets[${t}].workspacePath`, path: target.workspacePath });
-    for (const [key, anchor] of Object.entries(project.nativeSessions ?? {}))
-      if (anchor && stringPath(anchor.workspacePath)) out.push({ at: `projects[${i}].nativeSessions.${key}.workspacePath`, path: anchor.workspacePath });
+      if (target && stringPath(target.workspacePath)) out.push({ at: `projects[${i}].targets[${t}].workspacePath`, path: target.workspacePath, projectIndex: i });
+    for (const [key, entry] of Object.entries(project.nativeSessions ?? {})) {
+      const anchorPath = entry?.anchor?.workspacePath;
+      if (stringPath(anchorPath)) out.push({ at: `projects[${i}].nativeSessions.${key}.anchor.workspacePath`, path: anchorPath, projectIndex: i });
+    }
+  }
+  for (const [m, message] of (state?.messages ?? []).entries()) {
+    if (message && stringPath(message.target?.workspacePath))
+      out.push({ at: `messages[${m}].target.workspacePath`, path: message.target.workspacePath, projectIndex: null });
   }
   return out;
 };
@@ -85,39 +98,60 @@ export function collectRehearsalIsolationPrefixes(state, extraPrefixes = []) {
   return [...new Set(raw.map((p) => normalizeRehearsalPrefix(p) + sep))];
 }
 
-// Deep-copy `state` and rewrite every project / connection / target
-// workspace into <workRoot>/projects/<index>-<safe-name>/…, one distinct
-// directory per field (the index prefix guarantees uniqueness). Native
-// session anchors follow their own project's rewritten workspacePath —
-// production anchors equal their project's workspace by construction
-// (src/native.mjs sessionAnchor), so the anchor≡project invariant is kept
-// and rehearsal boot behavior is unchanged (an anchor with no project
-// workspace beside it is rewritten on its own). The input state is never
-// mutated; the returned copy is written back by the driver BEFORE the
-// state.json write-back, so no booted state ever names a real workspace.
-// Disclosed residue: nativeSessions[<key>].transcriptPath stays the
-// verbatim production reference (read-only, outside the forbidden prefix
-// set) so adoption behavior matches every previous rehearsal run.
+// Deep-copy `state` and rewrite every resolved workspace path into
+// <workRoot>/projects/<index>-<safe-name>/<origName> through ONE global
+// original→rewritten map, so identical originals land on identical paths
+// (equalities preserved: a target on its project's path stays there; an
+// anchor equal to its project stays equal; a message routed at a project's
+// path follows the same rewritten path) and distinct originals stay
+// distinct (a basename collision appends -2, -3, …). Paths referenced only
+// by messages map to their owning project's entry when one matches,
+// otherwise under <workRoot>/unclaimed/… The input state is never mutated;
+// the returned copy is written back by the driver BEFORE the state.json
+// write-back, so no booted state ever names a real workspace. Disclosed
+// residue: nativeSessions[<key>].anchor.transcriptPath stays the verbatim
+// production reference (read-only, outside the forbidden prefix set) so
+// adoption behavior matches every previous rehearsal run.
 export function rewriteRehearsalWorkspaces(state, { workRoot }) {
   assert.ok(state && typeof state === "object" && !Array.isArray(state), "state must be a plain object");
   assert.ok(typeof workRoot === "string" && workRoot.startsWith(sep), "workRoot must be an absolute path");
   const next = structuredClone(state);
+  const occurrences = workspacePathsOf(next);
+  const rewritten = new Map();
+  const taken = new Set();
+  const claim = (original, projectIndex) => {
+    if (rewritten.has(original)) return rewritten.get(original);
+    let candidate;
+    if (projectIndex === null || projectIndex === undefined || !next.projects?.[projectIndex]) {
+      candidate = join(workRoot, "unclaimed", safeName(baseName(original)), baseName(original));
+    } else {
+      const dirName = `${String(projectIndex).padStart(3, "0")}-${safeName(baseName(next.projects[projectIndex].workspacePath ?? `project-${projectIndex}`))}`;
+      candidate = join(workRoot, "projects", dirName, baseName(original));
+    }
+    for (let n = 2; taken.has(candidate); n++) candidate = `${candidate}-${n}`;
+    taken.add(candidate);
+    rewritten.set(original, candidate);
+    return candidate;
+  };
+  // Project-owned surfaces claim their dirs first; message-only paths then
+  // resolve against the same map (a message routed at a project's path
+  // reuses that project's rewritten entry).
+  for (const occurrence of occurrences) if (occurrence.projectIndex !== null) claim(occurrence.path, occurrence.projectIndex);
+  for (const occurrence of occurrences) if (occurrence.projectIndex === null) claim(occurrence.path, null);
   for (const [i, project] of (Array.isArray(next.projects) ? next.projects : []).entries()) {
     if (!project || typeof project !== "object") continue;
-    const parent = join(workRoot, "projects", `${String(i).padStart(3, "0")}-${safeName(baseName(project.workspacePath ?? `project-${i}`))}`);
-    if (stringPath(project.workspacePath)) project.workspacePath = join(parent, "ws", baseName(project.workspacePath));
-    if (stringPath(project.connectionWorkspacePath)) project.connectionWorkspacePath = join(parent, "connection", baseName(project.connectionWorkspacePath));
-    for (const [t, target] of (Array.isArray(project.targets) ? project.targets : []).entries())
-      if (target && stringPath(target.workspacePath)) target.workspacePath = join(parent, "targets", String(t), baseName(target.workspacePath));
-    if (project.nativeSessions && typeof project.nativeSessions === "object") {
-      for (const anchor of Object.values(project.nativeSessions)) {
-        if (!anchor || typeof anchor !== "object" || !stringPath(anchor.workspacePath)) continue;
-        anchor.workspacePath = stringPath(project.workspacePath)
-          ? project.workspacePath
-          : join(parent, "native-sessions", safeName(baseName(anchor.workspacePath)), baseName(anchor.workspacePath));
-      }
-    }
+    if (stringPath(project.workspacePath)) project.workspacePath = rewritten.get(project.workspacePath) ?? project.workspacePath;
+    if (stringPath(project.connectionWorkspacePath)) project.connectionWorkspacePath = rewritten.get(project.connectionWorkspacePath) ?? project.connectionWorkspacePath;
+    for (const target of (Array.isArray(project.targets) ? project.targets : []))
+      if (target && stringPath(target.workspacePath)) target.workspacePath = rewritten.get(target.workspacePath) ?? target.workspacePath;
+    if (project.nativeSessions && typeof project.nativeSessions === "object")
+      for (const entry of Object.values(project.nativeSessions))
+        if (entry?.anchor && stringPath(entry.anchor.workspacePath))
+          entry.anchor.workspacePath = rewritten.get(entry.anchor.workspacePath) ?? entry.anchor.workspacePath;
   }
+  for (const message of (Array.isArray(next.messages) ? next.messages : []))
+    if (message?.target && stringPath(message.target.workspacePath))
+      message.target.workspacePath = rewritten.get(message.target.workspacePath) ?? message.target.workspacePath;
   return next;
 }
 
