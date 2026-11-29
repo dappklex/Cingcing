@@ -17,7 +17,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash } from "node:crypto";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   mkdirSync,
   readdirSync,
@@ -27,7 +27,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   ConversationStore,
   DatabaseSync,
@@ -1205,6 +1205,101 @@ test("R6b the evidence files and the journal are read once — sha and parse sha
     source,
     /const STAGE_FILES = \[\s*"site\.json",\s*"prepared\.json",/,
   );
+});
+
+test("R6c one dead evidence flow reads each staged evidence file exactly once — behaviorally", async (t) => {
+  // The source pin (R6b) freezes the caching shape; this pin counts REAL
+  // readFileSync calls during one deadHandoverPredecessor flow in a child
+  // process whose CJS --require preload patches node:fs BEFORE the ESM
+  // graph loads (then the module's named import binds to the patched
+  // built-in). With the stageReader cache disabled (mutation M18) the
+  // digest loop and the parsed records read several of these files twice
+  // and this pin goes red.
+  const worker = await deadPid(t);
+  const context = await deadPid(t);
+  const world = handoverWorld(t, { workerPid: worker, contextPid: context });
+  const stageFiles = [
+    "site.json",
+    "prepared.json",
+    "candidate-attempt.json",
+    "candidate-writer.json",
+    "candidate-complete.json",
+    "claude-handover-switched.json",
+    "artifacts.json",
+    "stopped-backup/handoff.json",
+  ];
+  const work = realpathSync(mkdtempSync(join(tmpdir(), "cingcing-r6c-")));
+  t.after(() => rmTree(work, { recursive: true, force: true }));
+  const patchPath = join(work, "count-reads.cjs");
+  writeFileSync(
+    patchPath,
+    `const fs = require("node:fs");
+const orig = fs.readFileSync;
+globalThis.__reads = [];
+fs.readFileSync = (...a) => {
+  try { globalThis.__reads.push(String(a[0])); } catch {}
+  return orig(...a);
+};
+`,
+  );
+  const runnerPath = join(work, "runner.mjs");
+  writeFileSync(
+    runnerPath,
+    `import { readFileSync, writeFileSync } from "node:fs";
+const [inputPath, outPath] = process.argv.slice(2);
+const input = JSON.parse(readFileSync(inputPath, "utf8"));
+const mod = await import(input.moduleUrl);
+const evidence = mod.deadHandoverPredecessor({
+  failedStage: input.stage,
+  stateDir: input.stateDir,
+  state: input.state,
+  host: input.host,
+  pluginList: [],
+});
+const perFile = {};
+for (const p of globalThis.__reads) {
+  if (!p.startsWith(input.stage + "/")) continue;
+  const rel = p.slice(input.stage.length + 1);
+  if (input.stageFiles.includes(rel)) perFile[rel] = (perFile[rel] ?? 0) + 1;
+}
+writeFileSync(outPath, JSON.stringify({ perFile, digest: evidence.digest }), { mode: 0o600 });
+`,
+  );
+  const inputPath = join(work, "input.json");
+  const outPath = join(work, "out.json");
+  writeFileSync(
+    inputPath,
+    JSON.stringify({
+      moduleUrl: pathToFileURL(join(root(), "scripts", "release", "claude-handover-predecessor.mjs")).href,
+      stage: world.stage,
+      stateDir: world.stateDir,
+      state: world.state,
+      host: newHost,
+      stageFiles,
+    }),
+  );
+  const r = spawnSync(
+    process.execPath,
+    ["--require", patchPath, runnerPath, inputPath, outPath],
+    { encoding: "utf8", timeout: 120_000 },
+  );
+  assert.equal(r.status, 0, `the counted flow must complete: ${r.stderr}`);
+  const { perFile, digest } = JSON.parse(readFileSync(outPath, "utf8"));
+  assert.match(digest, /^[0-9a-f]{64}$/, "the flow produced the evidence digest");
+  // The cached counts: every file the stageReader serves — digest sha AND
+  // parsed record — comes from ONE read. The honest exception is site.json:
+  // the dead branch parses it directly BEFORE the reader exists (its
+  // host-incarnation checks run first), so it is read once directly plus
+  // once for the digest (disclosed; a mutation that disables the cache
+  // pushes the reader-served files to two-plus reads and dies here).
+  const expected = Object.fromEntries(stageFiles.map((n) => [n, 1]));
+  expected["site.json"] = 2;
+  for (const name of stageFiles)
+    assert.equal(
+      perFile[name] ?? 0,
+      expected[name],
+      `${name} must be read exactly ${expected[name]} time(s), was read ${perFile[name] ?? 0}`,
+    );
 });
 
 // =====================================================================

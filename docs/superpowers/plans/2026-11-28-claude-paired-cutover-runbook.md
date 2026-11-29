@@ -241,7 +241,7 @@ node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9�
   重写这份回执本身；没有任何更外层的哈希链或签名把它钉住：`candidateGeneration` 只哈希
   `candidate-writer.json` / `candidate-attempt.json` / `<backup>/handoff.json`，清单标记就是 `artifacts.json`
   自身的 sha，批准指纹是宿主 asar 常量（批准指纹现值的证据来源 = `r13-diagnostics-280/restore-281.json` 的记载 +
-  下次 prepare 的 verifyLivePackage（`scripts/stage-owner-pilot.mjs:404-425`）；只读 CLI 不暴露批准指纹，
+  下次 prepare 的 verifyLivePackage（`scripts/stage-owner-pilot.mjs:412-427`）；只读 CLI 不暴露批准指纹，
   窗口前只能核 consentFingerprint），而 P1 的 `site.json` 在 prepare 时写下、早于回执存在。结论：该绑定在
   操作者信任域内成立（能写 stage 目录的人权限等价于操作者本身），切换当天照 §4 实跑即是同一信任域内的复核，
   不额外增大或减小信任面。
@@ -265,7 +265,7 @@ node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9�
   现读为准）。**r13 回执（`release-site.json`、`verified-baseline.json`）里的 hostPid / runtimeId / loaderHash /
   asarSha256 是 1.4.280 时代值，不与现宿主比对**（1.4.280 宿主已不存在）。回执仍提供两项：**sqliteId**
   `16777234/20003217/1794560851365693092`（物理账本身份，与宿主无关；prepare 自身的物理账本门
-  `scripts/stage-owner-pilot.mjs:665-667` 会再核）；**活跃项目清单**取自 `orca status` 现读
+  会再核（`scripts/stage-owner-pilot.mjs:677` 记录 sqliteId、`:908-910` ordinary-r13 比对、`:958` site 记录））；**活跃项目清单**取自 `orca status` 现读
   （`r13-diagnostics-280/restore-281.json` 记 10:16:29 为 9/9；该文件没有 sqliteId / 项目数）。
 - 首站的 Claude 绑定范围（2026-11-28 只读核对，整合时复核，§10.3）：本轮目标 = 锚项目
   `e8bb718d-7afe-421b-b4ab-1e679fa6f2ec`（生产 `ownerPilotLedger.projectId`）；生产 `claudeLedger` 与
@@ -284,7 +284,7 @@ node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9�
   之后变才拒。真实升级后的拒绝映射：最先抛的是 assertHost 的 `Orca host/build changed since staging`
   （prepare :975、跨世代 handover prepare :698、verify :1114（dead 分支 :1099）、switch :1341、
   record-candidate :1457、reconcile :1721、seal / seal-rollback 经 checkQuiescentHost
-  （`scripts/release/owner-pilot-site.mjs:344`）、候选入口 :48）；`Unexpected running publish host` 只由
+  （`scripts/release/owner-pilot-site.mjs:345`）、候选入口 :48）；`Unexpected running publish host` 只由
   prepare :979 抛（inspect-handover-predecessor 的宿主核对 :580 同文案）。任一出现 → 停，重新 prepare。
 - **窗口前只读核对（自动更新）**：`orca status --json` → `result.runtime.remoteUpdateSupport`（2026-11-29 10:5x
   读值 `{installMode:"interactive", automatic:true, reason:"available"}`）。不改 Orca 的更新设置（宿主配置；
@@ -1522,7 +1522,10 @@ evaluatedStateJsonSha256}`。门在克隆质量守卫之后；只拒该恰一签
 （只 import node:crypto；approval id 是参数——拷出驱动无 src/ 也能加载，照常在克隆质量守卫上拒），
 单元钉 `test/claude-p3-cross-generation-gate.test.mjs`（10 例：落定签名三字段报告、七种 pre-settlement
 null 形、路由须双匹配、坏字节抛、模块纯性、驱动机制源钉、行为套件门行逐字节一致）；driver 只留机制
-（一行 stderr、exit 4、0600 报告），行为钉不变。
+（一行 stderr、exit 4、0600 报告），行为钉不变。披露：驱动烤进夹具的 `inEffect`（driver :1169，手写
+`{decidedAt, notBefore}`）是对「切换后 P2 记录形状」的既有形状建模，不是 P3 prepare 的产物——真实站点上
+P3 prepare 的 handover 记录由 `rederiveSuccessorHandover` 从当前 Core 现场重派生
+（`scripts/release/claude-handover-predecessor.mjs:220`，inEffect 于 :235），不读这份手写值。
 
 ### 11.3 `--p3-only` 预演（24 步全绿；克隆内 stage、合成宿主、生产只读）
 

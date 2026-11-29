@@ -12,9 +12,11 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { spawn, spawnSync } from "node:child_process";
 import {
+  closeSync,
   existsSync,
   linkSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   rmSync,
@@ -613,6 +615,32 @@ test("S2f on the passing path the rename is the only write before the writer exc
     { ...withoutLock, [f.retired.slice(f.home.length + 1)]: sha(lockBytes) },
     "the rename is the only write before taking the exclusion lock",
   );
+});
+
+test("S2g a held SQLite writer refuses the seal's read-only half before the recovery renames anything, zero-write", async (t) => {
+  // D8/M15: the dead-mode seal runs assertQuiescentHostReadonly FIRST, and
+  // its ledger-writers branch refuses while any writable holder still has
+  // the pilot or owner ledger open — so the residual-lock recovery (the
+  // rename, a write) can never run under a live writer. A real open
+  // read-write fd (lsof reports it "aw") stands in for the writer.
+  const f = await sealQuiescentFixture(t, "s2g");
+  const fd = openSync(join(f.stateDir, "conversations.sqlite"), "r+");
+  t.after(() => {
+    try {
+      closeSync(fd);
+    } catch {}
+  });
+  const lockBytes = readFileSync(join(f.stateDir, "worker.lock"));
+  const before = manifest(f.home);
+  const run = runStage(f.stageScript, sealArgs(f.stage), { HOME: f.home });
+  assert.notEqual(run.status, 0);
+  assert.match(run.stderr, /A previous SQLite writer is still open/);
+  // Nothing was written: no retired copy of the lock appeared, the lock is
+  // still in place, and the home is byte-for-byte what it was.
+  assert.ok(!existsSync(f.retired), "the recovery rename never ran");
+  assert.ok(existsSync(join(f.stateDir, "worker.lock")), "the residual lock was not touched");
+  assert.deepEqual(readFileSync(join(f.stateDir, "worker.lock")), lockBytes);
+  assert.deepEqual(manifest(f.home), before, "the refusal wrote nothing");
 });
 
 // =====================================================================
