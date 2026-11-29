@@ -3655,23 +3655,24 @@ test("clear invalidates old final correlations and in-flight native snapshots", 
   assert.equal(f.sent.length, before);
 });
 
-test("queued owner input remains pinned and is blocked after owner rebind", async (t) => {
+test("queued owner input follows the owner rebind (§4.4 panel re-pin)", async (t) => {
   const f = await fixture(t);
   f.runtime.unreadyProjects.add("p1");
   await f.runtime.incoming("p1", chatEvent("owner-pinned", "必须留在原会话"));
   await f.runtime.rebind("p1", "other-owner");
   f.runtime.unreadyProjects.delete("p1");
-  const before = f.prompts.length;
   await f.runtime.flush();
-  assert.equal(
-    f.store
-      .snapshot()
-      .deliveries.find((d) => d.source?.messageId === "owner-pinned").status,
-    "blocked",
-  );
-  assert.ok(
-    !f.prompts.slice(before).some((x) => x.text.includes("必须留在原会话")),
-  );
+  // §4.4: a queued owner-lane row is re-pinned onto the new binding — its
+  // old-session anchor is cleared (row content is not consulted) so the
+  // message follows the new owner and the user never resends it.
+  const d = f.store
+    .snapshot()
+    .deliveries.find((x) => x.source?.messageId === "owner-pinned");
+  assert.equal(d.status, "input_accepted");
+  assert.equal(d.followedFrom.terminalHandle, "term1");
+  assert.equal(d.followedFrom.harness, "codex");
+  assert.equal(d.followedFrom.bindingRevision, 0);
+  assert.ok(f.prompts.some((x) => x.text.includes("必须留在原会话")));
 });
 
 test("blocked selected target gives one visible notice and never reroutes or retries", async (t) => {
@@ -5084,7 +5085,12 @@ test("blocked decision feedback requires the saved choice from the original card
             /选择已保存。通知原负责人会话时受阻，无需再次点击。\n\n【阻塞】$/,
           );
         } else {
-          assert.match(f.sent[0].text, /消息尚未提交，正在核对原会话/);
+          // T26 + P0 R1: the terminal_binding_missing sentence speaks the
+          // follow truth and its wire tail is two newlines + 【阻塞】.
+          assert.match(
+            f.sent[0].text,
+            /消息尚未提交：负责人会话已失效，正在查找接手的会话；找到后转交，找不到会另行通知，无需重发。\n\n【阻塞】$/,
+          );
         }
       }
 
@@ -5128,7 +5134,9 @@ test("verified terminal restoration retries only definitely unsubmitted anchored
     .deliveries.find((d) => d.source?.messageId === "recover-msg");
   assert.deepEqual(delivery.sessionAnchor, f.anchor);
   assert.ok(
-    f.sent.some((m) => /仅确认原会话恢复后继续提交/.test(m.text ?? "")),
+    f.sent.some((m) =>
+      /消息尚未提交：负责人会话已失效，正在查找接手的会话/.test(m.text ?? ""),
+    ),
   );
   await f.store.transact((s) => {
     for (const [id, status, kind] of [

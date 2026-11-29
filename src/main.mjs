@@ -1975,7 +1975,14 @@ async function composePlugin(host, options, atomic) {
     // warning when the target is a worker terminal.
     handle("rebind", async ({ id, terminalHandle }) => {
       const p = runtime.project(id);
-      const binding = await validateBinding({ ...p, terminalHandle });
+      // §5.3: the panel may follow a cross-kind successor — the harness is
+      // the target terminal's real agentIdentity, so the project's current
+      // harness must not leak into the validation as an identity fence.
+      const binding = await validateBinding({
+        ...p,
+        terminalHandle,
+        harness: undefined,
+      });
       const result = await runtime.rebind(id, terminalHandle, {
         harness: binding.harness,
       });

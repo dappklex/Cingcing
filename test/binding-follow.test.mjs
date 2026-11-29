@@ -1920,3 +1920,75 @@ test("C3 T24 a group-triggered follow also posts the short notice to the group",
     f.sent.some((m) => (m.text ?? "").startsWith("【执行中】项目一 负责人已跟随交接")),
   );
 });
+
+test("C4 T26 blockedNotice speaks the follow truth, quota variant, 【阻塞】 tail", async (t) => {
+  const blocked = (id, f) => ({
+    id,
+    text: "原文 " + id,
+    status: "blocked",
+    errorCode: "terminal_binding_missing",
+    error: "原始负责人会话已变化；未改发新会话。",
+    sessionAnchor: {
+      version: 1,
+      worktreeId: "r::" + f.dir,
+      workspacePath: f.dir,
+      harness: "codex",
+      providerId: "codex",
+      providerKey: "session_id",
+      transcriptPath: join(f.dir, "t.jsonl"),
+    },
+    source: { messageId: id, chatId: "dm", chatType: "p2p" },
+  });
+  {
+    // Plain variant: nobody has burned the automatic-follow quota.
+    const f = await bfFixture(t);
+    await seedDeliveries(f, [blocked("bm1", f)]);
+    const delivery = f.store.snapshot().deliveries.find((d) => d.id === "bm1");
+    await f.runtime.blockedNotice(f.runtime.project("p1"), delivery);
+    await f.runtime.flush();
+    assert.equal(f.sent.length, 1);
+    assert.equal(
+      f.sent[0].text,
+      "【核心负责人】消息尚未提交：负责人会话已失效，正在查找接手的会话；" +
+        "找到后转交，找不到会另行通知，无需重发。\n\n【阻塞】",
+    );
+    assert.ok(f.sent[0].text.endsWith("\n\n【阻塞】"));
+  }
+  {
+    // Quota variant: bindingFollowNoticeAt.quota is inside the 24 h window.
+    const f = await bfFixture(t);
+    await seedDeliveries(f, [blocked("bm2", f)]);
+    await f.store.transact((s) => {
+      s.projects.find((x) => x.id === "p1").bindingFollowNoticeAt = {
+        quota: f.clock(),
+      };
+    });
+    const delivery = f.store.snapshot().deliveries.find((d) => d.id === "bm2");
+    await f.runtime.blockedNotice(f.runtime.project("p1"), delivery);
+    await f.runtime.flush();
+    assert.equal(f.sent.length, 1);
+    assert.equal(
+      f.sent[0].text,
+      "【核心负责人】消息尚未提交：负责人会话已失效，自动跟随已暂停" +
+        "（24 小时内已多次跟随）。请回复 /rebind 或在插件面板重新绑定；" +
+        "无需重发，转交前这条消息会保留。\n\n【阻塞】",
+    );
+    assert.ok(f.sent[0].text.endsWith("\n\n【阻塞】"));
+  }
+  {
+    // Outside the window the plain sentence returns, and a quota older than
+    // 24 h never leaks the 暂停 wording.
+    const f = await bfFixture(t);
+    await seedDeliveries(f, [blocked("bm3", f)]);
+    await f.store.transact((s) => {
+      s.projects.find((x) => x.id === "p1").bindingFollowNoticeAt = {
+        quota: f.clock() - 24 * 60 * 60 * 1000 - 1,
+      };
+    });
+    const delivery = f.store.snapshot().deliveries.find((d) => d.id === "bm3");
+    await f.runtime.blockedNotice(f.runtime.project("p1"), delivery);
+    await f.runtime.flush();
+    assert.ok(f.sent[0].text.includes("正在查找接手的会话"));
+    assert.ok(!f.sent[0].text.includes("已暂停"));
+  }
+});

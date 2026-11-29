@@ -54,6 +54,7 @@ import {
   FORWARD_PREFIX,
   bindingFollowAutoNoticeText,
   bindingFollowBootstrapFailedText,
+  bindingFollowBlockedNoticeText,
   bindingFollowCardContext,
   bindingFollowGroupNoticeText,
   bindingFollowName,
@@ -4962,8 +4963,11 @@ export class Runtime {
         current.errorCode === "terminal_binding_missing" &&
         sameSessionAnchor(current.sessionAnchor, current.sessionAnchor)
       )
-        text =
-          "消息尚未提交，正在核对原会话；仅确认原会话恢复后继续提交，无需重发。\n\n【阻塞】";
+        text = bindingFollowBlockedNoticeText({
+          quota:
+            this.clock() - (project?.bindingFollowNoticeAt?.quota ?? -Infinity) <
+            BINDING_FOLLOW_LIMITS.noticeIntervalMs,
+        });
       current.failureNoticeSent = true;
       s.messages.push({
         id: randomUUID(),

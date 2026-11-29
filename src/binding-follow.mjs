@@ -185,6 +185,17 @@ export function bindingFollowUnreachableNoticeText() {
   );
 }
 
+// The blockedNotice terminal_binding_missing copy (T26, §4.6): the plain
+// "looking for a successor" sentence, or the quota variant when the project
+// already burned its automatic-follow quota within the notice window.
+export function bindingFollowBlockedNoticeText({ quota = false } = {}) {
+  return quota
+    ? "消息尚未提交：负责人会话已失效，自动跟随已暂停（24 小时内已多次跟随）。" +
+        "请回复 /rebind 或在插件面板重新绑定；无需重发，转交前这条消息会保留。\n\n【阻塞】"
+    : "消息尚未提交：负责人会话已失效，正在查找接手的会话；找到后转交，" +
+        "找不到会另行通知，无需重发。\n\n【阻塞】";
+}
+
 export function bindingFollowBootstrapFailedText({ name, to, reason }) {
   return (
     `${name} 已跟随交接到 ${to}，但上任汇报未能提交（${reason}）。` +
