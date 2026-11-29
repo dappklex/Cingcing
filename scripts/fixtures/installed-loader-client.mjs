@@ -28,8 +28,9 @@ export async function startInstalledLoader({
     : fork(loader, [], {
         execPath: executable,
         execArgv: [],
-        // The installed 1.4.280 loader runs Electron's Node 24; a Node >=25
-        // supervisor must speak JSON IPC or every message silently fails to parse.
+        // The installed 1.4.281 loader runs Electron's Node 24 (45.4.1/24.22.3,
+        // unchanged from 1.4.280); a Node >=25 supervisor must speak JSON IPC or
+        // every message silently fails to parse.
         serialization: "json",
         cwd: home,
         stdio: ["ignore", "ignore", "ignore", "ipc"],

@@ -1,10 +1,13 @@
 // CLI-level sequence rehearsal on a synthetic site: the REAL
 // scripts/stage-owner-pilot.mjs executable is driven with real argument
-// shapes, in order, against a throwaway clone of this tree whose only change
-// is a disclosed mechanical overlay commit (the `cli` constant in the clone's
-// scripts/release/owner-pilot-site.mjs is redirected to scripts/rehearsal/
-// orca-shim.mjs — the synthetic host-observation shim; the installed `orca`
-// CLI and the real host are never touched).
+// shapes, in order, against a throwaway clone of this tree whose only changes
+// are disclosed mechanical overlay commits — always the first (the `cli`
+// constant in the clone's scripts/release/owner-pilot-site.mjs is redirected
+// to scripts/rehearsal/orca-shim.mjs, the synthetic host-observation shim),
+// and with --red-control-seal a second that injects the reversed 49163c2
+// seal retained-arg fix into the clone's stage tool (guards refuse any
+// --clone that is this repository or one of its worktrees; the installed
+// `orca` CLI and the real host are never touched).
 //
 // Sequence (true order — seal's assertRetired requires the archive rename to
 // have happened, so unload → 归档改名 → seal, not seal → 归档改名):
@@ -15,8 +18,11 @@
 //       assembled mechanically, replicating prepare's post-gate writes
 //       (:759-812) with the pin derived by the REAL
 //       ownerPilotSettlementSite module → verify (real, green) → unload →
-//       archive rename → seal (real; GREEN after 49163c2's ordinaryR13 fix,
-//       RED on 4525e8a with "Existing reservation requires reconciliation")
+//       archive rename → seal (real; GREEN on this tree after 49163c2's
+//       ordinaryR13 fix; under the red control it refuses with "Existing
+//       reservation requires reconciliation" — the 4525e8a defect re-injected
+//       reversed on HEAD as the second overlay commit, 4525e8a being only the
+//       defect's provenance, not the tree under test)
 //       → load (real approval_required → approve receipt shapes) → boot P1
 //       candidate → record-candidate (real) → [probe] r13 action on the
 //       archived-r13 site refuses (live writer, archive binding) → the
@@ -41,7 +47,7 @@
 //
 // Usage:
 //   node scripts/rehearsal/cli-sequence-rehearsal.mjs --clone <abs> \
-//     --report <abs> [--p1-only]
+//     --report <abs> [--p1-only [--red-control-seal]]
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
@@ -61,6 +67,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
+import { commonDirFor } from "./git-common-dir.mjs";
 
 const driverRoot = realpathSync(fileURLToPath(new URL("../..", import.meta.url)));
 const executable =
@@ -82,9 +89,33 @@ const arg = (name) => {
 const cloneRaw = arg("--clone");
 const reportPath = arg("--report");
 const p1Only = process.argv.includes("--p1-only");
+const redControlSeal = process.argv.includes("--red-control-seal");
 assert.ok(cloneRaw && cloneRaw.startsWith("/"), "--clone must be an absolute path");
 assert.ok(reportPath && reportPath.startsWith("/"), "--report must be an absolute path");
 const clone = realpathSync(cloneRaw);
+
+// Startup guards: zero-write, before anything reads or mutates the clone.
+assert.ok(
+  !redControlSeal || p1Only,
+  "--red-control-seal requires --p1-only: it recreates the seal defect that only the --p1-only red control records",
+);
+// --clone must not be this driver's own repository or any of its linked
+// worktrees: the rehearsal commits disclosed overlay commits into its
+// target, and on a real tree that would rewrite the checked-out branch.
+// Linked worktrees of one repository share its common dir, so comparing
+// the common dirs refuses the repo root and every worktree of it; a
+// symlink to either resolves through realpathSync above. commonDirFor
+// resolves git's output against the probed directory (git prints a
+// relative ".git" for main worktree roots — resolving it against the
+// process cwd instead once let a linked-worktree driver wave the main
+// checkout through and falsely refuse plain clones).
+const driverCommonDir = commonDirFor(driverRoot);
+const cloneCommonDir = commonDirFor(clone);
+assert.notEqual(
+  cloneCommonDir,
+  driverCommonDir,
+  "--clone must not be this repository or any of its worktrees — the rehearsal commits disclosed overlays into its target; clone a throwaway copy instead",
+);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const jsonFile = (path, value) =>
@@ -99,7 +130,13 @@ const slice = (v) => (typeof v === "string" && v.length > 14 ? v.slice(0, 12) + 
 const report = {
   sensitivity:
     "SENSITIVE: this report carries real production ids (activation/message/project, truncated for display). It is written 0600 and must never be committed.",
-  tree: { p1Only, cloneHead: null, overlayCommit: null },
+  tree: {
+    p1Only,
+    redControlSeal,
+    cloneHead: null,
+    overlayCommit: null,
+    sealInjectionCommit: null,
+  },
   declarations: {
     syntheticSite:
       "production read surface = the three hash-pinned r13 archive files (release-site.json, verified-baseline.json, ordinary/) plus byte copies of four state files (state.json, conversations.sqlite, conversations.sqlite.owner.sqlite, credential-intents.json); -wal/-shm/-journal sidecars are never copied, and the copies' consistency with the live production moment is NOT proven (production carried a hot owner journal at the 1i copy time); the report's activation/message/project ids are REAL production ids (truncated for display); no ~/.orca, no socket, no production profile path is read or written",
@@ -113,6 +150,8 @@ const report = {
       "candidate-attempt.json is written mechanically per boot — the {stage, pid, hostPid} receipt record-candidate's candidateGeneration cross-checks",
     trueOrder:
       "unload → 归档改名 → seal for both P1 and P2 (seal's assertRetired requires the rename done; a listed 'seal → 归档改名' order would refuse)",
+    redControlSeal:
+      "--red-control-seal only: the driver recreates the historical 4525e8a seal defect on the current generation's tree — the 49163c2 seal retained-arg fix reversed, i.e. seal's pilotProject retained arg drops || spec.ordinaryR13 || spec.ownerPilotSettledCandidate — as a second disclosed overlay commit on top of the cli-redirect overlay; verify's identical-looking retained expression (trailing &&, not the seal's trailing comma) is anchored separately and asserted untouched; no historical-tree cloning (the pinned 4525e8a clone dies on this generation's host pins before seal)",
   },
   site: {},
   steps: [],
@@ -191,6 +230,49 @@ async function main() {
   report.tree.overlayCommit = slice(git(["rev-parse", "HEAD"]));
   report.tree.cloneHead = slice(git(["rev-parse", "HEAD~1"]));
 
+  // Red-control injection (--red-control-seal): recreate the historical
+  // 4525e8a seal defect on this generation's tree — the 49163c2 fix reversed,
+  // i.e. seal's pilotProject retained arg loses || spec.ordinaryR13
+  // || spec.ownerPilotSettledCandidate. Verify's identical-looking retained
+  // expression is anchored separately by its terminator (&&, not the seal's
+  // trailing comma) and asserted untouched. Any absent or ambiguous anchor
+  // fails loudly here — the control never skips silently.
+  if (redControlSeal) {
+    const stageFile = join(clone, "scripts/stage-owner-pilot.mjs");
+    const stageSrc = readFileSync(stageFile, "utf8");
+    const sealAnchor =
+      "pilotProject(state, (spec.atomicPredecessor || spec.recoveredR8 || spec.ordinaryR13 || spec.ownerPilotSettledCandidate) && spec.sqliteId).scopeDigest === spec.scopeDigest,";
+    const verifyAnchor = sealAnchor.slice(0, -1) + " &&";
+    const injected = sealAnchor.replace(
+      " || spec.ordinaryR13 || spec.ownerPilotSettledCandidate",
+      "",
+    );
+    assert.equal(
+      stageSrc.split(verifyAnchor).length,
+      2,
+      "exactly one verify retained expression (injection anchor sanity)",
+    );
+    assert.equal(
+      stageSrc.split(sealAnchor).length,
+      2,
+      "exactly one seal retained expression to inject the defect into",
+    );
+    assert.notEqual(injected, sealAnchor, "injection must change the anchor");
+    writeFile(stageFile, stageSrc.split(sealAnchor).join(injected));
+    assert.equal(
+      readFileSync(stageFile, "utf8").split(verifyAnchor).length,
+      2,
+      "verify's retained expression untouched by the injection",
+    );
+    git(["add", "scripts/stage-owner-pilot.mjs"]);
+    git([
+      "commit",
+      "-m",
+      "rehearsal overlay (red control): reverse the 49163c2 seal retained-arg fix — seal's pilotProject drops || spec.ordinaryR13 || spec.ownerPilotSettledCandidate (mechanical, disclosed; never on the integration line)",
+    ]);
+    report.tree.sealInjectionCommit = slice(git(["rev-parse", "HEAD"]));
+  }
+
   // ---------- clone module imports (per-tree consistency) ----------
   const im = (p) => import(pathToFileURL(join(clone, p)).href);
   const {
@@ -200,7 +282,7 @@ async function main() {
     exited,
     identity,
     loader,
-    ordinary280HostHash,
+    ordinary281HostHash,
     originalProcess,
     sha,
     writableHolders,
@@ -513,7 +595,7 @@ async function main() {
       JSON.stringify({
         hostPid: process.pid, // the driver forks the loader, so it IS the host (prior-driver precedent)
         runtimeId: "cli-seq-" + randomUUID().slice(0, 8),
-        appVersion: "1.4.280",
+        appVersion: "1.4.281",
         projectId,
         loaded: null,
         refusedDecisions: [],
@@ -732,7 +814,7 @@ async function main() {
         release: "r13-diagnostics-280",
         commit: "772e40ff4f91552cea720e6feeba85532e088571",
         approvalFingerprint: record0.approval.fingerprint,
-        asarSha256: ordinary280HostHash,
+        asarSha256: ordinary281HostHash,
       },
       ownerPilotSettlementSite: pin,
       projectId,
@@ -808,10 +890,20 @@ async function main() {
     ]);
     const sealExpected = "Existing reservation requires reconciliation";
     if (p1Only) {
-      // RED CONTROL (4525e8a): verify passed above (its retained list already
-      // included ordinaryR13); seal's pilotProject retained arg omitted it →
-      // the else-branch refuses exactly here, before any mkdirSync.
-      assert.notEqual(p1Seal.status, 0, "red tree: p1 seal must refuse");
+      // RED CONTROL: verify passed above (its retained list still includes
+      // ordinaryR13 — untouched by the injection). With --red-control-seal the
+      // driver reversed the 49163c2 fix in the clone as a disclosed overlay
+      // commit, so seal's pilotProject retained arg omits ordinaryR13 → the
+      // else-branch refuses exactly here, before any mkdirSync. Without the
+      // flag a plain --p1-only on this green tree makes the seal SUCCEED and
+      // the assertion below fails loudly — that mismatch is itself the
+      // missing-injection control.
+      assert.notEqual(
+        p1Seal.status,
+        0,
+        "red tree: p1 seal must refuse — status 0 means the injection is missing (pass --red-control-seal) or the retained fix regressed: " +
+          stderrBoth(p1Seal),
+      );
       assert.match(
         p1Seal.stderr,
         new RegExp(sealExpected.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
@@ -821,7 +913,8 @@ async function main() {
       record("p1-seal-RED", {
         refusal: sealExpected,
         zeroWrite: true,
-        redControl: "4525e8a (before the ordinaryR13 retained-arg fix)",
+        redControl:
+          "4525e8a seal retained-arg defect, re-injected reversed on HEAD as a disclosed overlay commit (--red-control-seal)",
       });
       finish();
       return;

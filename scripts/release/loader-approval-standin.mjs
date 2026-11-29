@@ -1,4 +1,5 @@
-// Live-host rehearsal of the REAL Orca 1.4.280 dev-plugin approval mechanism
+// Live-host rehearsal of the REAL Orca dev-plugin approval mechanism (first
+// proven on 1.4.280, target host now 1.4.281)
 // with a throwaway stand-in id (local.cingcing-loader-standin). It must never
 // touch the production local.cingcing registration: the stand-in's own id is
 // used, its folders live in the lab, and the production entry is captured

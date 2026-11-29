@@ -51,7 +51,7 @@ import {
   identity,
   loader,
   originalProcess,
-  ordinary280HostHash,
+  ordinary281HostHash,
   sha,
   writableHolders,
 } from "./release/owner-pilot-site.mjs";
@@ -384,7 +384,7 @@ async function runSite(reanchored) {
       manifestHash,
       cliHash,
       claudeLedgerId: null,
-      ordinaryR13: { release: "r13-diagnostics-280", asarSha256: ordinary280HostHash },
+      ordinaryR13: { release: "r13-diagnostics-280", asarSha256: ordinary281HostHash },
       ownerPilotSettlementSite: pin,
     };
     await bundleOwnerPair(root, spec);

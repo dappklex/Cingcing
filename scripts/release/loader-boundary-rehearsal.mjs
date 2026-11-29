@@ -1,9 +1,11 @@
-// Loader-boundary rehearsal for the ordinary 1.4.280 line. Two modes, both
+// Loader-boundary rehearsal for the ordinary line (first run on 1.4.280,
+// host now 1.4.281). Two modes, both
 // rerunnable evidence tools; neither ever registers the production plugin id
 // and neither writes anywhere outside its explicit outputs.
 //
 //   probe <report.json>
-//     Read-only live evidence for the four 1.4.280 ordinary-path gaps
+//     Read-only live evidence for the four ordinary-path gaps (observed on
+//     1.4.280; the pins themselves are now the 1.4.281 values)
 //     (assertHost asar pin, prepare appVersion gate, schema-6 ordinary
 //     predecessor resolution, ordinary 9/9 connection assumption).
 //

@@ -10,11 +10,18 @@
 //   binds the settled P1 candidate and carries the pin; the switch stops
 //   exactly at the trusted-writer boundary.
 //
-//   Red control (4525e8a, before the fix, --p1-only): P1's REAL verify passes
-//   (its retained list already included ordinaryR13) and P1's REAL seal
-//   refuses with exactly "Existing reservation requires reconciliation",
+//   Red control (--p1-only --red-control-seal): the driver injects the
+//   historical 4525e8a defect into the HEAD clone as a second disclosed
+//   overlay commit — the 49163c2 seal retained-arg fix reversed (seal's
+//   pilotProject drops || spec.ordinaryR13 || spec.ownerPilotSettledCandidate;
+//   verify's retained list untouched). P1's REAL verify passes and P1's REAL
+//   seal refuses with exactly "Existing reservation requires reconciliation",
 //   zero-write. The same driver, the same synthetic site, the same sequence —
-//   only the tree differs.
+//   only the injected defect differs. No historical-tree cloning: the pinned
+//   4525e8a clone died on this generation's host pins (assertHost refused
+//   before the seal), so the defect is recreated on the current tree instead;
+//   a missing injection fails loudly (the green seal trips the red-tree
+//   assertion).
 //
 // Every refusal probe (structural r13 pin, post-archive r13,
 // p2-prepare-flag-refusal: the settlement flag refused before any read or
@@ -31,10 +38,13 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { commonDirFor } from "../scripts/rehearsal/git-common-dir.mjs";
 
 const root = realpathSync(fileURLToPath(new URL("..", import.meta.url)));
 const loader =
@@ -43,7 +53,6 @@ const helper =
   "/Applications/Orca.app/Contents/Frameworks/Orca Helper.app/Contents/MacOS/Orca Helper";
 const prodR13 =
   "/Users/shuli/orca/projects/Cingcing/.superpowers/releases/r13-diagnostics-280";
-const RED_REV = "4525e8a";
 const skip =
   process.platform !== "darwin" || !existsSync(loader) || !existsSync(helper) || !existsSync(prodR13)
     ? "requires the installed Orca loader and the local r13-diagnostics-280 archive records"
@@ -181,16 +190,10 @@ test(
 );
 
 test(
-  "CLI sequence rehearsal RED control (4525e8a, --p1-only): P1 verify passes, P1 seal refuses exactly 'Existing reservation requires reconciliation', zero-write",
+  "CLI sequence rehearsal RED control (HEAD + injected reversed seal fix, --p1-only): P1 verify passes, P1 seal refuses exactly 'Existing reservation requires reconciliation', zero-write",
   { skip, timeout: 2400000 },
   (t) => {
-    // Repo-rooted, not cwd-rooted: this gate must find RED_REV in THIS tree's
-    // repository even when the suite is started from an unrelated directory.
-    execFileSync("git", ["cat-file", "-e", RED_REV + "^{commit}"], {
-      cwd: root,
-      stdio: "pipe",
-    });
-    const { r, reportPath } = runDriver(t, RED_REV, ["--p1-only"]);
+    const { r, reportPath } = runDriver(t, "HEAD", ["--p1-only", "--red-control-seal"]);
     assert.equal(
       r.status,
       0,
@@ -198,6 +201,12 @@ test(
         (r.stderr ?? "").slice(-4000),
     );
     const report = JSON.parse(readFileSync(reportPath, "utf8"));
+    // The injection is disclosed in the report: a second overlay commit on
+    // top of the cli-redirect overlay, distinct from it.
+    assert.equal(report.tree.redControlSeal, true);
+    assert.ok(report.tree.sealInjectionCommit, "injection commit recorded");
+    assert.ok(report.tree.overlayCommit, "cli-redirect overlay recorded");
+    assert.notEqual(report.tree.sealInjectionCommit, report.tree.overlayCommit);
     assert.deepEqual(
       report.steps.map((s) => s.step),
       [
@@ -211,18 +220,176 @@ test(
       ],
       "the red control stops after the seal verdict",
     );
-    // The same tree's REAL verify is green — the defect is seal-specific.
+    // The same (injected) tree's REAL verify is green — the defect is
+    // seal-specific: the injection touched only seal's retained expression.
     assert.equal(report.steps.find((s) => s.step === "p1-verify").green, true);
     // And the seal refuses with exactly the prescribed message, zero-write.
     const red = report.steps.find((s) => s.step === "p1-seal-RED");
     assert.equal(red.refusal, "Existing reservation requires reconciliation");
     assert.equal(red.zeroWrite, true);
     assert.match(red.redControl, /4525e8a/);
-    // The structural refusal probe behaves identically on the old tree.
+    // The structural refusal probe behaves identically on the injected tree.
     assert.equal(
       report.steps.find((s) => s.step === "p1-prepare-structural-refusal").refusal,
       "r13-diagnostics-280 physical ledger changed",
     );
+  },
+);
+
+test(
+  "CLI rehearsal driver startup guards: refuses this repository, a linked worktree of it, a symlink to it, and --red-control-seal without --p1-only — all zero-write, in seconds",
+  { timeout: 120000 },
+  (t) => {
+    const refuse = (clonePath, extra = []) => {
+      const scratch = mkdtempSync(join(tmpdir(), "cingcing-csr-guard-"));
+      t.after(() => rmSync(scratch, { recursive: true, force: true }));
+      const r = spawnSync(
+        process.execPath,
+        [
+          join(root, "scripts/rehearsal/cli-sequence-rehearsal.mjs"),
+          "--clone",
+          clonePath,
+          "--report",
+          join(scratch, "report.json"),
+          ...extra,
+        ],
+        { encoding: "utf8", timeout: 60000, maxBuffer: 33554432 },
+      );
+      assert.equal(
+        r.status,
+        1,
+        "driver must refuse with exit 1, stdout tail: " + (r.stdout ?? "").slice(-300),
+      );
+      return r;
+    };
+
+    const headBefore = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: root,
+      encoding: "utf8",
+    }).trim();
+    const porcelainBefore = spawnSync("git", ["status", "--porcelain"], {
+      cwd: root,
+      encoding: "utf8",
+    }).stdout;
+
+    // (i) --clone = the real repository root itself: refused, and the repo is
+    // untouched — HEAD unchanged (no overlay commit), working tree exactly as
+    // before the refusal (compared against the pre-refusal snapshot so the
+    // zero-write proof holds even if the operator's tree carries unrelated
+    // uncommitted edits; on a clean tree porcelain is simply empty).
+    const ownRepo = refuse(root);
+    assert.match(ownRepo.stderr, /--clone must not be this repository or any of its worktrees/);
+    assert.equal(
+      execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim(),
+      headBefore,
+      "HEAD unchanged after the refusal (no overlay commit landed)",
+    );
+    assert.equal(
+      spawnSync("git", ["status", "--porcelain"], { cwd: root, encoding: "utf8" }).stdout,
+      porcelainBefore,
+      "working tree unchanged by the refusal (zero-write)",
+    );
+
+    // (ii) --clone = a temporary linked worktree of the same repository (they
+    // share the common dir): refused, worktree HEAD unchanged.
+    const wtScratch = mkdtempSync(join(tmpdir(), "cingcing-csr-wt-"));
+    const wt = join(wtScratch, "wt");
+    execFileSync("git", ["worktree", "add", "--detach", wt, headBefore], {
+      cwd: root,
+      stdio: "pipe",
+    });
+    t.after(() => {
+      execFileSync("git", ["worktree", "remove", "--force", wt], { cwd: root, stdio: "pipe" });
+      rmSync(wtScratch, { recursive: true, force: true });
+    });
+    const inWt = refuse(wt);
+    assert.match(inWt.stderr, /--clone must not be this repository or any of its worktrees/);
+    assert.equal(
+      execFileSync("git", ["rev-parse", "HEAD"], { cwd: wt, encoding: "utf8" }).trim(),
+      headBefore,
+      "worktree HEAD unchanged after the refusal",
+    );
+
+    // (iii) --clone = a symlink pointing at the repository root (the driver's
+    // realpathSync resolves it): refused with the same message.
+    const scratch3 = mkdtempSync(join(tmpdir(), "cingcing-csr-guard-"));
+    t.after(() => rmSync(scratch3, { recursive: true, force: true }));
+    const link = join(scratch3, "repo-link");
+    symlinkSync(root, link, "dir");
+    const viaLink = refuse(link);
+    assert.match(viaLink.stderr, /--clone must not be this repository or any of its worktrees/);
+
+    // (iv) --red-control-seal without --p1-only: refused at startup, before
+    // any clone work (checked first, so it fires even with a refused target).
+    const flagOnly = refuse(scratch3, ["--red-control-seal"]);
+    assert.match(flagOnly.stderr, /--red-control-seal requires --p1-only/);
+
+    // (v) the MAIN repository root (this worktree is a linked worktree of a
+    // larger checkout, and the owner's main checkout carries uncommitted
+    // edits): the guard must refuse it too. Pre-fix, this slipped through —
+    // `git -C <main-root> rev-parse --git-common-dir` prints a relative
+    // ".git" for main worktree roots and the old code resolved it against the
+    // driver's cwd, so the comparison never met. Snapshot-compare HEAD and
+    // porcelain (never assert empty — the main checkout is not ours).
+    const mainRoot = dirname(commonDirFor(root));
+    if (mainRoot !== root) {
+      const mainHead = execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd: mainRoot,
+        encoding: "utf8",
+      }).trim();
+      const mainPorcelain = spawnSync("git", ["status", "--porcelain"], {
+        cwd: mainRoot,
+        encoding: "utf8",
+      }).stdout;
+      const mainRefused = refuse(mainRoot);
+      assert.match(
+        mainRefused.stderr,
+        /--clone must not be this repository or any of its worktrees/,
+      );
+      assert.equal(
+        execFileSync("git", ["rev-parse", "HEAD"], { cwd: mainRoot, encoding: "utf8" }).trim(),
+        mainHead,
+        "main repo HEAD unchanged after the refusal",
+      );
+      assert.equal(
+        spawnSync("git", ["status", "--porcelain"], { cwd: mainRoot, encoding: "utf8" }).stdout,
+        mainPorcelain,
+        "main repo working tree unchanged after the refusal (snapshot compare)",
+      );
+    }
+    // If this tree IS the main repository root, (v) degenerates to (i) —
+    // nothing extra to refuse.
+  },
+);
+
+test(
+  "git-common-dir resolution: plain repo root, its linked worktree, and a subdirectory all resolve to the same real common dir",
+  { timeout: 60000 },
+  (t) => {
+    const scratch = realpathSync(mkdtempSync(join(tmpdir(), "cingcing-csr-cd-")));
+    t.after(() => rmSync(scratch, { recursive: true, force: true }));
+    const repo = join(scratch, "T");
+    mkdirSync(repo);
+    execFileSync("git", ["init", "-q", repo], { stdio: "pipe" });
+    execFileSync("git", ["-C", repo, "config", "user.email", "t@example.invalid"], { stdio: "pipe" });
+    execFileSync("git", ["-C", repo, "config", "user.name", "t"], { stdio: "pipe" });
+    writeFileSync(join(repo, "f.txt"), "x\n");
+    execFileSync("git", ["-C", repo, "add", "f.txt"], { stdio: "pipe" });
+    execFileSync("git", ["-C", repo, "commit", "-q", "-m", "init"], { stdio: "pipe" });
+    const wt = join(scratch, "W");
+    execFileSync("git", ["-C", repo, "worktree", "add", "--detach", wt], { stdio: "pipe" });
+    const sub = join(repo, "sub");
+    mkdirSync(sub);
+    const fromRoot = commonDirFor(repo);
+    const fromWorktree = commonDirFor(wt);
+    const fromSub = commonDirFor(sub);
+    // All three paths exercise the resolve(dir, out) fix: the main root and
+    // the subdirectory both get relative ".git"-style output, the linked
+    // worktree gets an absolute path.
+    assert.equal(fromRoot, fromWorktree, "worktree resolves to the same common dir");
+    assert.equal(fromRoot, fromSub, "subdirectory resolves to the same common dir");
+    assert.equal(realpathSync(fromRoot), fromRoot, "common dir is already a real path");
+    assert.match(fromRoot, /\/T\/\.git$/, "the common dir is the main repo's .git");
   },
 );
 
