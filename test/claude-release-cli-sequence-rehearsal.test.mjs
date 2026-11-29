@@ -131,6 +131,7 @@ function assertIsolationRecord(report, extraRealPrefixes = []) {
   assert.equal(report.isolation.productionPathsAbsent, true, "the fixture rewrote the copied production state");
   assert.match(report.isolation.workRoot, REHEARSAL_WORK_ROOT_SHAPE, "workRoot sits under the rehearsal site work dir");
   assert.ok(report.isolation.projects >= 1, "every rostered project was rewritten");
+  assert.ok(Number.isInteger(report.isolation.nativeSessionAnchors), "the report counts the native session anchors (the third real-path surface)");
   const hits = [];
   walkReportStrings(report, "", (s, at) => {
     for (const p of REAL_PATH_FORBIDDEN) if (s.includes(p)) hits.push(at + " :: " + p);
@@ -160,7 +161,7 @@ test(
       () =>
         assertIsolationRecord(
           {
-            isolation: { productionPathsAbsent: true, workRoot: "/x/cingcing-cli-seq-site-abc/workspaces", projects: 3 },
+            isolation: { productionPathsAbsent: true, workRoot: "/x/cingcing-cli-seq-site-abc/workspaces", projects: 3, nativeSessionAnchors: 3 },
             steps: [{ step: "s", note: "kept workspace /Users/shuli/orca/projects/proj-x as-is" }],
           },
           [],
@@ -171,6 +172,16 @@ test(
       () => assertIsolationRecord({ isolation: { productionPathsAbsent: true, workRoot: "/somewhere/else/workspaces", projects: 3 } }, []),
       /workRoot/,
     );
+    // A pre-native-sessions report shape (no anchor count) also fails the
+    // pin — the anchor surface is a pinned part of the isolation record.
+    assert.throws(
+      () =>
+        assertIsolationRecord(
+          { isolation: { productionPathsAbsent: true, workRoot: "/x/cingcing-cli-seq-site-abc/workspaces", projects: 3 } },
+          [],
+        ),
+      /native session anchors/,
+    );
     // Green control: the fixed report shape passes (sanctioned .superpowers
     // strings are allowed to mention the read-only surface).
     assertIsolationRecord(
@@ -180,6 +191,7 @@ test(
           workRoot: "/private/var/folders/x/T/cingcing-cli-seq-site-abc/workspaces",
           projects: 9,
           targets: 4,
+          nativeSessionAnchors: 5,
         },
         steps: [{ step: "site", surface: "/Users/shuli/orca/projects/Cingcing/.superpowers/releases/p2-handover-43ff618 census unchanged" }],
       },
@@ -221,6 +233,8 @@ test(
     assert.match(src, /writeFile\(reportPath, JSON\.stringify\(report, null, 2\)\);\s*\n\s*chmodSync\(reportPath, 0o600\)/, "the refusal writes the 0600 report before the nonzero exit");
     assert.ok(!src.includes("isolationAllowlist"), "no isolation allowlist exists — every production-path residue must throw");
     assert.doesNotMatch(src, /neither is a path the rehearsal tools resolve/, "the wrong comment about workspace records is gone");
+    assert.match(src, /nativeSessionAnchors: isolated\.projects\.reduce\(/, "the report counts the rewritten native session anchors");
+    assert.match(src, /nativeSessions\[<key>\]\.workspacePath session anchors/, "the disclosure names the native session anchor surface");
   },
 );
 

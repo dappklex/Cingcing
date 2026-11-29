@@ -3,14 +3,19 @@
 // The CLI sequence rehearsal copies the production state.json verbatim into
 // its synthetic site (scripts/rehearsal/cli-sequence-rehearsal.mjs, the two
 // state-copy chains). A verbatim copy names the REAL projects'
-// workspacePath / connectionWorkspacePath / targets[].workspacePath values —
-// and the candidate's Runtime writes connection files into exactly those
-// paths at boot (src/runtime.mjs writeConnection → writeConnectionFile:
+// workspacePath / connectionWorkspacePath / targets[].workspacePath values
+// plus the nativeSessions[<key>].workspacePath session anchors (the anchor
+// copies its project's workspace, src/native.mjs sessionAnchor) — and the
+// candidate's Runtime writes connection files into exactly those paths at
+// boot (src/runtime.mjs writeConnection → writeConnectionFile:
 // <workspacePath>/.cingcing/.gitignore, git info/exclude, connection.json).
 // The isolation boundary sits between "production state copied" and "first
 // boot": rewrite every workspace the copied state resolves into
 // rehearsal-private directories under the driver's work root, and refuse to
-// boot any state that still resolves a production path.
+// boot any state that still resolves a production path. The anchors'
+// transcriptPath stays the verbatim production reference (read-only,
+// outside the forbidden prefix set) — disclosed below and in the driver's
+// report.isolation.
 //
 // Honest distortion, disclosed in the driver's report.isolation: the
 // rewritten workspaces are fresh empty git repos (created here), not the
@@ -49,9 +54,12 @@ const safeName = (s) => {
 const stringPath = (v) => typeof v === "string" && v !== "";
 
 // Every workspace path the state resolves: for each project its
-// workspacePath, connectionWorkspacePath (when present) and every
-// targets[].workspacePath — regardless of project status (a retired
-// project's path is still a real directory the Runtime could touch).
+// workspacePath, connectionWorkspacePath (when present), every
+// targets[].workspacePath, and every nativeSessions[<key>].workspacePath
+// anchor (src/native.mjs sessionAnchor copies project.workspacePath into
+// the anchor, so the anchors carry the same real paths) — regardless of
+// project status (a retired project's path is still a real directory the
+// Runtime could touch).
 const workspacePathsOf = (state) => {
   const out = [];
   for (const [i, project] of (state?.projects ?? []).entries()) {
@@ -60,6 +68,8 @@ const workspacePathsOf = (state) => {
     if (stringPath(project.connectionWorkspacePath)) out.push({ at: `projects[${i}].connectionWorkspacePath`, path: project.connectionWorkspacePath });
     for (const [t, target] of (project.targets ?? []).entries())
       if (target && stringPath(target.workspacePath)) out.push({ at: `projects[${i}].targets[${t}].workspacePath`, path: target.workspacePath });
+    for (const [key, anchor] of Object.entries(project.nativeSessions ?? {}))
+      if (anchor && stringPath(anchor.workspacePath)) out.push({ at: `projects[${i}].nativeSessions.${key}.workspacePath`, path: anchor.workspacePath });
   }
   return out;
 };
@@ -77,10 +87,17 @@ export function collectRehearsalIsolationPrefixes(state, extraPrefixes = []) {
 
 // Deep-copy `state` and rewrite every project / connection / target
 // workspace into <workRoot>/projects/<index>-<safe-name>/…, one distinct
-// directory per field (the index prefix guarantees uniqueness). The input
-// state is never mutated; the returned copy is written back by the driver
-// BEFORE the state.json write-back, so no booted state ever names a real
-// workspace.
+// directory per field (the index prefix guarantees uniqueness). Native
+// session anchors follow their own project's rewritten workspacePath —
+// production anchors equal their project's workspace by construction
+// (src/native.mjs sessionAnchor), so the anchor≡project invariant is kept
+// and rehearsal boot behavior is unchanged (an anchor with no project
+// workspace beside it is rewritten on its own). The input state is never
+// mutated; the returned copy is written back by the driver BEFORE the
+// state.json write-back, so no booted state ever names a real workspace.
+// Disclosed residue: nativeSessions[<key>].transcriptPath stays the
+// verbatim production reference (read-only, outside the forbidden prefix
+// set) so adoption behavior matches every previous rehearsal run.
 export function rewriteRehearsalWorkspaces(state, { workRoot }) {
   assert.ok(state && typeof state === "object" && !Array.isArray(state), "state must be a plain object");
   assert.ok(typeof workRoot === "string" && workRoot.startsWith(sep), "workRoot must be an absolute path");
@@ -92,20 +109,31 @@ export function rewriteRehearsalWorkspaces(state, { workRoot }) {
     if (stringPath(project.connectionWorkspacePath)) project.connectionWorkspacePath = join(parent, "connection", baseName(project.connectionWorkspacePath));
     for (const [t, target] of (Array.isArray(project.targets) ? project.targets : []).entries())
       if (target && stringPath(target.workspacePath)) target.workspacePath = join(parent, "targets", String(t), baseName(target.workspacePath));
+    if (project.nativeSessions && typeof project.nativeSessions === "object") {
+      for (const anchor of Object.values(project.nativeSessions)) {
+        if (!anchor || typeof anchor !== "object" || !stringPath(anchor.workspacePath)) continue;
+        anchor.workspacePath = stringPath(project.workspacePath)
+          ? project.workspacePath
+          : join(parent, "native-sessions", safeName(baseName(anchor.workspacePath)), baseName(anchor.workspacePath));
+      }
+    }
   }
   return next;
 }
 
-// Recursive walk over every string value in `state`; the first string that
-// resolves inside any forbidden prefix throws with the exact field path and
-// value. Returns undefined when the state is clean. A string equal to a
-// prefix directory itself is also refused.
+// Recursive walk over every string value in `state`; throws listing EVERY
+// string that resolves inside any forbidden prefix, each with its exact
+// field path and value (one refusal discloses all residues — a gate that
+// names only the first hit would need one run per residue to diagnose).
+// Returns undefined when the state is clean. A string equal to a prefix
+// directory itself is also refused.
 export function assertRehearsalIsolated(state, forbiddenPrefixes) {
   const bases = (Array.isArray(forbiddenPrefixes) ? forbiddenPrefixes : [forbiddenPrefixes]).map(normalizeRehearsalPrefix);
   const hit = (s) => bases.some((b) => s === b || s.startsWith(b + sep));
+  const violations = [];
   const walk = (node, at) => {
     if (typeof node === "string") {
-      if (hit(node)) throw new Error(`Rehearsal state still resolves a production path: ${at} = ${node}`);
+      if (hit(node)) violations.push(`${at} = ${node}`);
       return;
     }
     if (Array.isArray(node)) {
@@ -115,6 +143,10 @@ export function assertRehearsalIsolated(state, forbiddenPrefixes) {
     if (node && typeof node === "object") for (const [k, v] of Object.entries(node)) walk(v, at === "" ? k : `${at}.${k}`);
   };
   walk(state, "");
+  assert.ok(
+    violations.length === 0,
+    `Rehearsal state still resolves a production path: ${violations.join("; ")}`,
+  );
   return undefined;
 }
 

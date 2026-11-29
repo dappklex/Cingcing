@@ -30,11 +30,44 @@ const prodLikeState = () => ({
         { id: "t1", workspacePath: "/Users/real/proj-alpha" },
         { id: "t2", workspacePath: "/Users/real/other-beta" },
       ],
+      // Native session anchors carry the same real paths (src/native.mjs
+      // sessionAnchor copies project.workspacePath into the anchor).
+      nativeSessions: {
+        owner: {
+          version: 1,
+          worktreeId: "wt-alpha",
+          workspacePath: "/Users/real/proj-alpha",
+          harness: "claude",
+          providerId: "pi-1",
+          providerKey: "session_id",
+          transcriptPath: "/Users/real/.claude/transcripts/alpha.jsonl",
+        },
+        t2: {
+          version: 1,
+          worktreeId: "wt-alpha",
+          workspacePath: "/Users/real/proj-alpha",
+          harness: "codex",
+          providerId: "pi-2",
+          providerKey: "conversation_id",
+          transcriptPath: "/Users/real/.codex/transcripts/alpha2.jsonl",
+        },
+      },
     },
     {
       id: "p-retired",
       status: "retired",
       workspacePath: "/Users/real/old-gamma",
+      nativeSessions: {
+        owner: {
+          version: 1,
+          worktreeId: "wt-gamma",
+          workspacePath: "/Users/real/old-gamma",
+          harness: "pi",
+          providerId: "pi-3",
+          providerKey: "session_id",
+          transcriptPath: "/Users/real/.pi/transcripts/gamma.jsonl",
+        },
+      },
     },
     {
       id: "p-plain",
@@ -62,6 +95,22 @@ test("rewriteRehearsalWorkspaces lands every project/target/connection path unde
       for (const t of p.targets ?? []) {
         assert.match(t.workspacePath, new RegExp("^" + root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + sep));
         paths.push(t.workspacePath);
+      }
+      // Native session anchors: the anchor's workspacePath follows its own
+      // project's rewritten workspace (the production anchor≡project
+      // invariant, src/native.mjs sessionAnchor) — never the real path.
+      for (const [key, anchor] of Object.entries(p.nativeSessions ?? {})) {
+        if (anchor && typeof anchor.workspacePath === "string") {
+          assert.equal(anchor.workspacePath, p.workspacePath, `project ${i} native session ${key} anchor follows its project`);
+          assert.match(anchor.workspacePath, new RegExp("^" + root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + sep));
+        }
+        if (anchor && typeof anchor.transcriptPath === "string") {
+          assert.doesNotMatch(
+            anchor.transcriptPath,
+            new RegExp("^" + root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
+            `project ${i} native session ${key} transcriptPath stays the disclosed verbatim reference (read-only, outside the forbidden prefixes)`,
+          );
+        }
       }
     }
     assert.equal(new Set(paths).size, paths.length, "rewritten paths are mutually distinct");
@@ -105,6 +154,26 @@ test("assertRehearsalIsolated throws for a targets[].workspacePath residue and f
   assert.throws(
     () => assertRehearsalIsolated(connectionOnly, prefixes),
     (error) => error.message.includes("projects[0].connectionWorkspacePath"),
+  );
+});
+
+test("assertRehearsalIsolated lists every residue field path in one refusal, not just the first", () => {
+  const both = {
+    projects: [
+      {
+        id: "p",
+        status: "active",
+        workspacePath: "/Users/real/proj-alpha",
+        nativeSessions: { owner: { workspacePath: "/Users/real/old-gamma" } },
+      },
+    ],
+  };
+  assert.throws(
+    () => assertRehearsalIsolated(both, ["/Users/real/"]),
+    (error) =>
+      /Rehearsal state still resolves a production path/.test(error.message) &&
+      error.message.includes("projects[0].workspacePath") &&
+      error.message.includes("projects[0].nativeSessions.owner.workspacePath = /Users/real/old-gamma"),
   );
 });
 

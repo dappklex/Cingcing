@@ -254,7 +254,7 @@ const report = {
     productTransactions:
       "the settle is landed mechanically through the clone's real reconcileRetiredOwnerTail module (what the trusted close writes), the two writer processes are frozen (SIGSTOP) from the settle through P2 verify so the offline WS-flap persist cannot drop the settled facts (resumed before the stop), and the switch's trusted-writer Core decision is refused at the shim boundary (intent written, no switched receipt, Core untouched); all of it stays covered by the real-handler suites — first real runs on cutover day",
     workspaceIsolation:
-      "every state assembled from production bytes (the P1/P2 chain copy and the --p3-only P2-stage chain copy) has its projects' / targets' / connectionWorkspacePath values rewritten into rehearsal-private 0700 git repos under the work root BEFORE the state.json write-back (scripts/rehearsal/rehearsal-workspaces.mjs; the booted Runtime otherwise writes connection files into the real project dirs via src/runtime.mjs writeConnection), and boot() refuses any state that still resolves a production workspace, the production stateDir or the real HOME's .local/share/cingcing before every loader start (refusal = report.isolation.lastRefusal, 0600 report, nonzero exit); the rewritten workspaces are fresh empty git repos — rehearsal distortion, disclosed in report.isolation",
+      "every state assembled from production bytes (the P1/P2 chain copy and the --p3-only P2-stage chain copy) has its projects' / targets' / connectionWorkspacePath values AND its nativeSessions[<key>].workspacePath session anchors rewritten into rehearsal-private 0700 git repos under the work root BEFORE the state.json write-back (scripts/rehearsal/rehearsal-workspaces.mjs; the booted Runtime otherwise writes connection files into the real project dirs via src/runtime.mjs writeConnection; each anchor follows its own project's rewritten workspace — the production anchor≡project invariant, src/native.mjs sessionAnchor; the anchors' transcriptPath stays a read-only verbatim reference, outside the forbidden prefix set), and boot() refuses any state that still resolves a production workspace, the production stateDir or the real HOME's .local/share/cingcing before every loader start (refusal names every residue field path = report.isolation.lastRefusal, 0600 report, nonzero exit); the rewritten workspaces are fresh empty git repos — rehearsal distortion, disclosed in report.isolation",
     candidateAttemptReceipt:
       "candidate-attempt.json is written mechanically per boot — the {stage, pid, hostPid} receipt record-candidate's candidateGeneration cross-checks",
     trueOrder:
@@ -625,11 +625,15 @@ async function main() {
         (n, p) => n + (p.targets ?? []).filter((t) => typeof t?.workspacePath === "string" && t.workspacePath.startsWith(isolationWorkRoot + "/")).length,
         0,
       ),
+      nativeSessionAnchors: isolated.projects.reduce(
+        (n, p) => n + Object.values(p?.nativeSessions ?? {}).filter((a) => typeof a?.workspacePath === "string").length,
+        0,
+      ),
       createdWorkspaces: created.created,
       gitInited: created.gitInited,
       gitFailed: created.gitFailed,
       disclosed:
-        "every project/target/connectionWorkspacePath the copied production state resolved was rewritten into private 0700 git repos under the work root (rehearsal distortion: fresh empty repos, not the real trees); production prefixes collected pre-rewrite; boot() asserts the isolation before every loader start — a refusal writes this 0600 report and exits nonzero",
+        "every project/target/connectionWorkspacePath and nativeSessions[<key>].workspacePath session anchor the copied production state resolved was rewritten into private 0700 git repos under the work root — each anchor follows its own project's rewritten workspace, the production anchor≡project invariant (rehearsal distortion: fresh empty repos, not the real trees); the anchors' transcriptPath stays the verbatim production reference (read-only, outside the forbidden prefix set); production prefixes collected pre-rewrite; boot() asserts the isolation before every loader start — a refusal names every residue field path, writes this 0600 report and exits nonzero",
       chain,
     };
     if (created.gitFailed.length > 0)
@@ -1087,7 +1091,7 @@ async function main() {
           "ledgerFileId re-anchor (D' = handoverDigest of the re-anchored anchor)",
           "handover entry re-anchored to D', production decidedAt/notBefore kept",
           "claudeLedger record removed (the writer stamps the synthetic ledger)",
-          "projects/targets/connectionWorkspacePath rewritten into the rehearsal-private work root before the state.json write-back (report.isolation; boot() refuses any state still resolving a production path)",
+          "projects/targets/connectionWorkspacePath and the nativeSessions session anchors' workspacePath rewritten into the rehearsal-private work root before the state.json write-back (report.isolation; boot() refuses any state still resolving a production path)",
           "prepared/handoff stage fields re-pointed",
           "stopped-backup pinned copies + handoff digest entries re-pointed at the fixture's current state bytes (production drifted since the cutover backup; activate re-runs assertBackup)",
           "site record re-derived pre-boot and re-bundled into candidate/rollback main.mjs via the clone's bundleOwnerPair (the production candidate is site-bound at build); claudeLedgerId added to the stage record after the boot; candidate records + switched receipt left absent",
@@ -1261,9 +1265,12 @@ async function main() {
       // content, which names the production archive by design), and the
       // copied state.json + credential-intents.json are the same verbatim
       // production-record class. The writer-facing workspace surface is
-      // separately clean: every project/target/connectionWorkspacePath was
-      // rewritten into the rehearsal-private work root before the state.json
-      // write-back (report.isolation), and boot() refused any state still
+      // separately clean: every project/target/connectionWorkspacePath and
+      // nativeSessions[<key>].workspacePath session anchor was rewritten
+      // into the rehearsal-private work root before the state.json
+      // write-back (report.isolation; each anchor follows its project's
+      // rewritten workspace, transcriptPath stays a read-only verbatim
+      // reference), and boot() refused any state still
       // resolving a production path before every loader start — the Runtime
       // resolves connection-file paths only from that rewritten state
       // (src/runtime.mjs writeConnection).
