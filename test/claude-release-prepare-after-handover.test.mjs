@@ -699,6 +699,21 @@ test("C1 inspect prints the evidence digest; prepare refuses a foreign confirm a
   assert.match(matched.stderr, /Stage under the existing unwatched release archive/);
   assert.ok(!existsSync(newStage), "no stage directory was created");
   assert.deepEqual(manifest(home), before, "the refusal wrote nothing");
+  // D6/M17: an UPPERCASED copy of the very same inspect digest passes the
+  // usage gate and is refused by the verbatim compare — the digest is never
+  // case-normalized (a case-insensitive compare here would let this prepare
+  // proceed past the evidence gate and start writing).
+  const upperStage = join(wt, ".superpowers", "releases", "pah-c1-upper");
+  const upper = runStage(
+    stageScript,
+    ["prepare-after-handover", upperStage, "--confirm", report.digest.toUpperCase()],
+    env,
+  );
+  assert.notEqual(upper.status, 0);
+  assert.doesNotMatch(upper.stderr, /Usage: stage-owner-pilot/, "the uppercase digest must pass the usage gate");
+  assert.match(upper.stderr, /evidence changed since inspect/);
+  assert.ok(!existsSync(upperStage), "the refused uppercase prepare wrote nothing");
+  assert.deepEqual(manifest(home), before, "the refusal wrote nothing");
   assert.equal(ledgerDigest(join(stateDir, "conversations.sqlite")), digestBefore, "the ledger is untouched");
 });
 
