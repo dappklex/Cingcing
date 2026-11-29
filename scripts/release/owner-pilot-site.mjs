@@ -207,7 +207,7 @@ export function assertHost(spec) {
     : { readFileSync };
   need(
     originalProcess(spec.hostPid) === spec.hostProcess &&
-      sha(fs.readFileSync(hostArchive)) === (spec.ordinaryR13 || spec.ownerPilotSettledCandidate ? ordinary281HostHash : spec.recoveredR8 || spec.independentR9Operation || spec.independentR10Operation ? "a151f9da7aa65b0cce434e2bf605c9b3fedfed677aceca039fc40a912d616a44" : reviewedHostHash) &&
+      sha(fs.readFileSync(hostArchive)) === (spec.ordinaryR13 || spec.ownerPilotSettledCandidate || spec.ownerPilotHandoverPredecessor ? ordinary281HostHash : spec.recoveredR8 || spec.independentR9Operation || spec.independentR10Operation ? "a151f9da7aa65b0cce434e2bf605c9b3fedfed677aceca039fc40a912d616a44" : reviewedHostHash) &&
       sha(readFileSync(loader)) === spec.loaderHash,
     "Orca host/build changed since staging",
   );
