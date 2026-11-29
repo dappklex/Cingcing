@@ -151,6 +151,13 @@ node scripts/stage-owner-pilot.mjs record-candidate <p2-stage>
 #   orca plugin dev request <ABS p2-stage>/candidate set-claude-credential \
 #     --data "$(cat <仓库外 0600 文件>)" --environment local --json --timeout-ms 60000
 #   （0600 文件内容恰为：{"projectId":"<e8bb718d-…>","profileId":"<提案里的 profile.id>","value":"<GLM key>"}）
+#   projectId 的来源：P2 提案（--managed-claude-proposal）里绑定工作区的 projects[].projectId
+#     （managed-claude-routing.mjs 的绑定读取路径 :341-402 / :506-522），不是随手标识符。
+#   本步任何 plugin_request_failed 都停，报告协调线（错误消息只含静态文案，绝不含 value）。
+#   value 经 --data 进入本机进程 argv 列表（同机用户可见；设计已接受此面）。
+#   原子路径经 transport-credentials 日志提交：journal 未走到 acknowledged 即拒绝且零写
+#     （transport-credentials.mjs:312-321）；若宿主侧写入失败，该实例不再重放，处置 = 重载 candidate 再录
+#     （credential-completion.mjs:318-326）。
 node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9（受信写者决定，一次性）
 ```
 
