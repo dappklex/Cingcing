@@ -1409,6 +1409,13 @@ async function main() {
       writeFile(attempt3Path, JSON.stringify(attempt3));
       complete3.generation.attemptHash = sha(readFileSync(attempt3Path));
       writeFile(complete3Path, JSON.stringify(complete3));
+      // The switched receipt must keep describing THIS candidate start: the
+      // predecessor binding compares the receipt's generation with the
+      // completion record's, so the rewrite carries the receipt with it.
+      const switched3Path = join(p3Stage, "claude-handover-switched.json");
+      const switched3 = readJson(switched3Path);
+      switched3.generation = complete3.generation;
+      writeFile(switched3Path, JSON.stringify(switched3));
       site3.ownerPilotSettledCandidate = {
         stage: p3Stage,
         candidate: site3.candidate,
@@ -1424,6 +1431,7 @@ async function main() {
           "attempt.hostPid",
           "complete.generation.hostPid",
           "complete.generation.attemptHash",
+          "switched.generation (kept identical to the rewritten completion record)",
           "ownerPilotSettledCandidate self-pin",
         ],
       });

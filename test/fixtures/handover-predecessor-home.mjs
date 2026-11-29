@@ -258,11 +258,16 @@ export function handoverHome(t, { withHandover = true } = {}) {
     artifactsSha256: sha(readFileSync(join(stage, "artifacts.json"))),
     recordedAt: 1,
   }));
+  // The receipt shape the stage's switch action writes (sqliteId and the
+  // ledger's settlement facts included) — the predecessor binding in both
+  // modes reads exactly these.
   writeFileSync(join(stage, "claude-handover-switched.json"), JSON.stringify({
     stage,
     runtimeId,
+    sqliteId,
     generation,
     entry: { projectId: id.project, decidedAt, notBefore, anchorDigest, activationsDigest },
+    settlement: pilotSettlement({ ledgerFile, state, projectId: id.project }).facts,
   }));
   const site = {
     stage,

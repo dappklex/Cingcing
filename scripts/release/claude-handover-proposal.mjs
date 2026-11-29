@@ -13,7 +13,7 @@ import {
   projectActivations,
 } from "../../src/managed-owner-pilot-handover.mjs";
 import { isClaudeIdentity } from "../../src/managed-claude-routing.mjs";
-import { absent } from "./owner-pilot-site.mjs";
+import { absent, identity, need } from "./owner-pilot-site.mjs";
 
 export const claudeProposalKeys = ["version", "projectId", "profile"];
 // The same keys the plugin's composition accepts for a Claude profile.
@@ -368,6 +368,55 @@ export const readSwitched = (stage) => {
   const file = join(stage, switchedFile);
   return absent(file) ? null : JSON.parse(readFileSync(file, "utf8"));
 };
+/**
+ * The switched receipt must bind the candidate start it was recorded for:
+ * the same generation as the completion record, this stage, this runtime,
+ * this ledger, and the settlement of the ledger as it is now. In dead mode
+ * the generation cannot be re-derived from any live process, so the writer
+ * record is bound too — its stage and ledger, the recorded process lines,
+ * and the candidate package the site record names (by path and identity).
+ * Any drift refuses before anything is written.
+ */
+export function assertSwitchedReceiptBindsCandidate({
+  switched,
+  complete,
+  stage,
+  site,
+  settlement,
+  dead = false,
+  writerRecord,
+}) {
+  need(
+    complete?.generation && isDeepStrictEqual(switched?.generation, complete.generation),
+    "The switched receipt is not this candidate start's",
+  );
+  need(switched.stage === stage, "The switched receipt is not this stage's");
+  need(switched.runtimeId === site.runtimeId, "The switched receipt is not this runtime's");
+  need(switched.sqliteId === site.sqliteId, "The switched receipt is not this ledger's");
+  need(
+    isDeepStrictEqual(switched.settlement, settlement.facts),
+    "The switched receipt's settlement is not this ledger's settlement",
+  );
+  if (!dead) return;
+  need(writerRecord.stage === stage, "The writer record is not this stage's");
+  need(writerRecord.sqliteId === site.sqliteId, "The writer record is not this ledger's");
+  need(
+    complete.generation.main === writerRecord.mainProcess,
+    "The recorded generation is not this writer's recorded process line",
+  );
+  need(
+    complete.generation.context === writerRecord.contextProcess,
+    "The recorded generation is not this writer's recorded Context line",
+  );
+  need(
+    site.candidate === join(stage, "candidate"),
+    "The predecessor candidate is not the staged package",
+  );
+  need(
+    identity(site.candidate, true) === site.candidateId,
+    "The candidate identity is not the staged package's",
+  );
+}
 /**
  * Whether a panel snapshot's `ownerPilotStartAvailable === false` is the
  * handover this stage carries: the switched receipt (or the handover the

@@ -136,12 +136,19 @@ function rewriteGeneration(world, generation) {
   writeFileSync(join(world.stage, "claude-handover-switched.json"), JSON.stringify(switched));
 }
 function rewriteWriter(world, writer) {
-  writeFileSync(join(world.stage, "candidate-writer.json"), JSON.stringify(writer));
+  // The writer record stays consistent with the recorded generation: lines
+  // not supplied keep the recorded ones (the production record carries both).
   const complete = completeOf(world);
+  const full = {
+    mainProcess: complete.generation.main,
+    contextProcess: complete.generation.context,
+    ...writer,
+  };
+  writeFileSync(join(world.stage, "candidate-writer.json"), JSON.stringify(full));
   complete.generation.pid = writer.pid;
   complete.generation.contextPid = writer.contextPid;
-  complete.generation.main = writer.mainProcess ?? complete.generation.main;
-  complete.generation.context = writer.contextProcess ?? complete.generation.context;
+  complete.generation.main = full.mainProcess;
+  complete.generation.context = full.contextProcess;
   complete.generation.writerHash = sha(readFileSync(join(world.stage, "candidate-writer.json")));
   rewriteGeneration(world, complete.generation);
 }
@@ -281,6 +288,9 @@ function handoverWorld(
   writeFileSync(join(stage, "artifacts.json"), JSON.stringify(artifacts));
   const seal = { stage, connected: [id.project], files: {} };
   writeFileSync(join(stage, "stopped-backup", "handoff.json"), JSON.stringify(seal));
+  // The real candidate identity, as record-candidate records it — the dead
+  // mode binds site.candidateId to identity(site.candidate, true).
+  const candidateId = identity(candidate, true);
   const site = {
     stage,
     candidate,
@@ -288,7 +298,7 @@ function handoverWorld(
     hostPid: host.hostPid,
     hostProcess: host.hostProcess,
     sqliteId: "1/2/3",
-    candidateId: "4/5/6",
+    candidateId,
     stateDirId: "7/8/9",
     projectId: id.project,
     activeProjects: [id.project],
@@ -317,7 +327,14 @@ function handoverWorld(
     ].join("\n");
   writeFileSync(
     join(stage, "candidate-writer.json"),
-    JSON.stringify({ stage, pid: workerPid, contextPid, sqliteId: "1/2/3" }),
+    JSON.stringify({
+      stage,
+      pid: workerPid,
+      contextPid,
+      sqliteId: "1/2/3",
+      mainProcess: writerLine.trim(),
+      contextProcess: contextLine.trim(),
+    }),
   );
   writeFileSync(
     join(stage, "candidate-attempt.json"),
@@ -330,7 +347,7 @@ function handoverWorld(
     pid: workerPid,
     contextPid,
     sqliteId: "1/2/3",
-    candidateId: "4/5/6",
+    candidateId,
     stateDirId: "7/8/9",
     main: writerLine.trim(),
     context: contextLine.trim(),
@@ -350,13 +367,17 @@ function handoverWorld(
       recordedAt: 1,
     }),
   );
+  // The receipt's settlement is the ledger's settlement as it is now — the
+  // same facts the stage script recorded at the switch and the dead mode
+  // re-derives.
+  const settlement = pilotSettlement({ ledgerFile, state, projectId: id.project });
   const switched = {
     stage,
     runtimeId: host.runtimeId,
     sqliteId: "1/2/3",
     generation,
     entry: { projectId: id.project, decidedAt, notBefore, anchorDigest, activationsDigest },
-    settlement: { schema: 6, ledgerFileId: pin.ledgerFileId },
+    settlement: settlement.facts,
     decided: false,
     reissued: true,
     time: "2026-11-29T00:00:00.000Z",
@@ -448,7 +469,7 @@ test("L1 the live handover predecessor binds writer, stage records and Core, and
   for (const [name, digest] of Object.entries(evidence.fileSha256))
     assert.equal(digest, sha(readFileSync(join(world.stage, name))), name);
   assert.equal(evidence.sqliteId, "1/2/3");
-  assert.equal(evidence.candidateId, "4/5/6");
+  assert.equal(evidence.candidateId, identity(world.candidate, true));
   assert.equal(evidence.stateDirId, "7/8/9");
   assert.equal(evidence.ownerSqliteId, "10/11/12");
   assert.equal(evidence.lockId, identity(join(world.stateDir, "worker.lock")));
@@ -812,7 +833,18 @@ test("D5c a candidate process that is still itself, with or without a residual l
 test("D5d a live candidate process with no recorded line refuses (cannot prove it is new)", async (t) => {
   const recycled = livePid(t);
   await refusedDead(t, (w) => {
-    rewriteWriter(w, { stage: w.stage, pid: recycled, contextPid: w.contextPid, sqliteId: "1/2/3" });
+    // The pre-R2 production shape: a writer record with no process lines at
+    // all — written directly, the hash re-pinned, so the live pid carries
+    // no recorded line and liveness cannot be proven either way.
+    writeFileSync(
+      join(w.stage, "candidate-writer.json"),
+      JSON.stringify({ stage: w.stage, pid: recycled, contextPid: w.contextPid, sqliteId: "1/2/3" }),
+    );
+    rewriteGeneration(w, {
+      ...w.generation,
+      pid: recycled,
+      writerHash: sha(readFileSync(join(w.stage, "candidate-writer.json"))),
+    });
     rewriteAttempt(w, { pid: recycled, hostPid: OLD_HOST_PID });
   }, /The predecessor writer process is still alive/);
 });
@@ -859,7 +891,15 @@ test("D5i the recorded hashes must match the stage files as they are now", async
   await refusedDead(t, (w) => {
     writeFileSync(
       join(w.stage, "candidate-writer.json"),
-      JSON.stringify({ stage: w.stage, pid: w.workerPid, contextPid: w.contextPid, sqliteId: "1/2/3", extra: true }),
+      JSON.stringify({
+        stage: w.stage,
+        pid: w.workerPid,
+        contextPid: w.contextPid,
+        sqliteId: "1/2/3",
+        mainProcess: w.generation.main,
+        contextProcess: w.generation.context,
+        extra: true,
+      }),
     );
   }, /The recorded writer record changed/);
   await refusedDead(t, (w) => {
@@ -1136,4 +1176,107 @@ test("R1d an old handover whose settlement is not this ledger's refuses the re-d
     );
   }
   assertUnwritten(world, before);
+});
+
+// =====================================================================
+// R2. The switched receipt binds the candidate start, the stage, the
+//     runtime, the ledger and the ledger's settlement — in both modes;
+//     dead mode additionally binds the writer record and the candidate
+//     identity. The real production shape passes (L1/D1/D2 are the
+//     upgraded controls); every probe refuses, zero-write.
+// =====================================================================
+
+function rewriteSwitched(world, patch) {
+  const switched = JSON.parse(
+    readFileSync(join(world.stage, "claude-handover-switched.json"), "utf8"),
+  );
+  writeFileSync(
+    join(world.stage, "claude-handover-switched.json"),
+    JSON.stringify({ ...switched, ...patch }),
+  );
+}
+function rewriteSite(world, patch) {
+  const site = JSON.parse(readFileSync(join(world.stage, "site.json"), "utf8"));
+  writeFileSync(join(world.stage, "site.json"), JSON.stringify({ ...site, ...patch }));
+}
+
+test("R2a a switched receipt of another stage refuses, live and dead", async (t) => {
+  const mutate = (w) => rewriteSwitched(w, { stage: join(w.dir, "elsewhere") });
+  refusedLive(t, mutate, /The switched receipt is not this stage's/);
+  await refusedDead(t, mutate, /The switched receipt is not this stage's/);
+});
+
+test("R2b a switched receipt of another runtime refuses, live and dead", async (t) => {
+  const mutate = (w) => rewriteSwitched(w, { runtimeId: "rt-other" });
+  refusedLive(t, mutate, /The switched receipt is not this runtime's/);
+  await refusedDead(t, mutate, /The switched receipt is not this runtime's/);
+});
+
+test("R2c a switched receipt of another ledger refuses, live and dead", async (t) => {
+  const mutate = (w) => rewriteSwitched(w, { sqliteId: "9/8/7" });
+  refusedLive(t, mutate, /The switched receipt is not this ledger's/);
+  await refusedDead(t, mutate, /The switched receipt is not this ledger's/);
+});
+
+test("R2d a switched receipt whose settlement is not this ledger's refuses, live and dead", async (t) => {
+  const mutate = (w) =>
+    rewriteSwitched(w, { settlement: { ...w.switched.settlement, lifecycle: "writing" } });
+  refusedLive(t, mutate, /The switched receipt's settlement is not this ledger's settlement/);
+  await refusedDead(t, mutate, /The switched receipt's settlement is not this ledger's settlement/);
+});
+
+test("R2e a switched receipt of another candidate start refuses in dead mode too", async (t) => {
+  // switched-only swap: the completion record is untouched, so the dead
+  // mode's field-by-field checks pass — the receipt binding is what catches
+  // it (live mode has caught it since the generation comparison existed).
+  await refusedDead(t, (w) => {
+    rewriteSwitched(w, { generation: { ...w.generation, pid: 999999 } });
+  }, /The switched receipt is not this candidate start's/);
+});
+
+test("R2f a writer record of another stage or another ledger refuses", async (t) => {
+  await refusedDead(t, (w) => {
+    rewriteWriter(w, {
+      pid: w.workerPid,
+      contextPid: w.contextPid,
+      stage: join(w.dir, "elsewhere"),
+    });
+  }, /The writer record is not this stage's/);
+  await refusedDead(t, (w) => {
+    rewriteWriter(w, {
+      stage: w.stage,
+      pid: w.workerPid,
+      contextPid: w.contextPid,
+      sqliteId: "9/8/7",
+    });
+  }, /The writer record is not this ledger's/);
+});
+
+test("R2g a recorded process line that is not the writer record's refuses", async (t) => {
+  // The completion record's lines drift from the writer record's — the
+  // generation stays internally consistent (both receipts updated), so only
+  // the writer-record binding catches it.
+  await refusedDead(t, (w) => {
+    rewriteGeneration(w, { ...w.generation, main: "999 dead recorded line" });
+  }, /The recorded generation is not this writer's recorded process line/);
+  await refusedDead(t, (w) => {
+    rewriteGeneration(w, { ...w.generation, context: "999 dead context line" });
+  }, /The recorded generation is not this writer's recorded Context line/);
+});
+
+test("R2h a candidate package recorded outside the stage refuses", async (t) => {
+  await refusedDead(t, (w) => {
+    rewriteSite(w, { candidate: join(w.dir, "elsewhere-candidate") });
+  }, /The predecessor candidate is not the staged package/);
+});
+
+test("R2i a candidate identity that is not the staged package's refuses", async (t) => {
+  // Construction-consistent fakery: the site record and the recorded
+  // generation name the same fake candidateId, so the field-by-field checks
+  // pass — the identity binding is what catches it.
+  await refusedDead(t, (w) => {
+    const fake = "f".repeat(64);
+    rewriteSite(w, { candidateId: fake });
+    rewriteGeneration(w, { ...w.generation, candidateId: fake });
+  }, /The candidate identity is not the staged package's/);
 });

@@ -29,7 +29,10 @@ import {
   writableHolders,
 } from "./owner-pilot-site.mjs";
 import { claudeLedgerAt, claudeLedgerName } from "./claude-ledger-retention.mjs";
-import { claudeHandoverRecord } from "./claude-handover-proposal.mjs";
+import {
+  assertSwitchedReceiptBindsCandidate,
+  claudeHandoverRecord,
+} from "./claude-handover-proposal.mjs";
 import { pilotSettlement } from "./pilot-settlement.mjs";
 import { ownerPilotHandoverInEffect } from "../../src/managed-owner-pilot-handover.mjs";
 
@@ -302,11 +305,22 @@ export function liveHandoverPredecessor({
     isDeepStrictEqual(generation, complete.generation),
     "The recorded candidate generation is not this live writer",
   );
-  need(
-    isDeepStrictEqual(switched.generation, generation),
-    "The switched receipt is not this candidate start's",
-  );
   const core = coreHandoverEvidence(stateDir, state, switched.entry);
+  // The switched receipt binds this candidate start, this stage, this
+  // runtime, this ledger and this ledger's current settlement — the receipt
+  // of another start (same runtime, another attempt) or a stale settlement
+  // is not current.
+  assertSwitchedReceiptBindsCandidate({
+    switched,
+    complete,
+    stage,
+    site,
+    settlement: pilotSettlement({
+      ledgerFile: join(stateDir, "conversations.sqlite"),
+      state,
+      projectId: switched.entry.projectId,
+    }),
+  });
   const report = journalReport(stateDir);
   const fileSha256 = {};
   for (const name of STAGE_FILES) fileSha256[name] = sha(readFileSync(join(stage, name)));
@@ -410,6 +424,23 @@ export function deadHandoverPredecessor({ failedStage, stateDir, state, host, pl
     attempt.pid === writerRecord.pid && attempt.hostPid === site.hostPid,
     "The attempt record is not this writer",
   );
+  // The switched receipt binds this candidate start, stage, runtime, ledger
+  // and settlement; the writer record and the candidate identity bind too —
+  // in dead mode nothing may be re-derived from a live process, so every
+  // identity is the one the records recorded.
+  assertSwitchedReceiptBindsCandidate({
+    switched,
+    complete,
+    stage,
+    site,
+    dead: true,
+    writerRecord,
+    settlement: pilotSettlement({
+      ledgerFile: join(stateDir, "conversations.sqlite"),
+      state,
+      projectId: switched.entry.projectId,
+    }),
+  });
 
   // The residual writer interlock: recorded stale for seal to retire, never
   // deleted here; a lock naming another writer is not this failure's lock.
@@ -432,7 +463,8 @@ export function deadHandoverPredecessor({ failedStage, stateDir, state, host, pl
   }
 
   // The recorded generation, field by field against the site and writer
-  // records and the recomputed identities of the files as they are now.
+  // records and the current file hashes — never re-derived from dead
+  // processes.
   const generation = complete.generation;
   need(generation && typeof generation === "object", "The recorded candidate generation is missing");
   need(
