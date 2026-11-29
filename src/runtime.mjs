@@ -3982,6 +3982,7 @@ export class Runtime {
         (m) =>
           m.kind === STATUS_NOTICE_KIND &&
           m.statusNotice?.kind === "start" &&
+          m.status !== "cancelled" &&
           m.projectId === p.id &&
           (m.target?.id ?? "owner") === (p.targetId ?? "owner") &&
           m.chatId === d.source.chatId &&

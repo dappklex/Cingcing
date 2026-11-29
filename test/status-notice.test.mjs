@@ -74,6 +74,7 @@ async function fixture(t, { sendStatus = "input_accepted" } = {}) {
     dir,
     sent,
     prompts,
+    secrets,
     now: () => now,
     advance: (ms) => {
       now += ms;
@@ -882,6 +883,222 @@ test("currentTurn evidence shape is pinned", async (t) => {
   assert.throws(
     () => f.runtime.validateNative({ ...base, currentTurn: "working" }),
     /原生回合证据不可用/,
+  );
+});
+
+// ---- Restart and composition (commit 4): the same store under a new boot.
+
+// A second Runtime over the persisted store: fresh boot id, fresh
+// statusLatest/statusActivity, its own Feishu transport, the shared clock.
+async function restartRuntime(f) {
+  const store = new Store(join(f.dir, "state.json"));
+  await store.load();
+  const sent = [];
+  const prompts = [];
+  const transport = {
+    connect: async () => {},
+    close: async () => {},
+    sendText: async (data) => {
+      sent.push(data);
+      return { messageId: "om2-" + sent.length };
+    },
+    sendCard: async (data) => {
+      sent.push(data);
+      return { messageId: "om2-" + sent.length };
+    },
+    updateCard: async () => {},
+  };
+  const secrets = f.secrets;
+  const runtime = new Runtime({
+    store,
+    secrets: {
+      get: async (k) => secrets.get(k),
+      set: async (k, v) => secrets.set(k, v),
+    },
+    orca: {
+      send: async (p, text) => {
+        prompts.push({ p, text });
+        return { status: "input_accepted" };
+      },
+    },
+    connectionFactory: () => transport,
+    clock: f.now,
+    cliPath: "/app/cli.mjs",
+  });
+  runtime.endpoint = "http://127.0.0.1:12345";
+  // Startup order: load, then recover. No re-bind — the project already exists.
+  await runtime.recover();
+  return { runtime, store, sent, prompts };
+}
+
+test("a queued start notice cancels across boots and re-fires once under read reconfirmation", async (t) => {
+  const f = await readStartFixture(t);
+  f.runtime.unreadyProjects.add("p1");
+  f.advance(20000);
+  f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  await f.runtime.syncNative();
+  const first = noticeRows(f)[0];
+  assert.equal(first.status, "queued");
+  const boot1 = f.runtime.statusBoot;
+  const r2 = await restartRuntime(f);
+  f.store = r2.store; // reads must go through the new boot's store
+  assert.notEqual(r2.runtime.statusBoot, boot1);
+  r2.runtime.unreadyProjects.add("p1");
+  r2.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  await r2.runtime.syncNative();
+  const rows = noticeRows(f);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].id, first.id);
+  assert.equal(rows[0].status, "cancelled");
+  assert.equal(rows[1].id, `status-start-${f.d.id}-2`);
+  assert.equal(rows[1].status, "queued");
+  assert.equal(rows[1].statusNotice.boot, r2.runtime.statusBoot);
+  assert.equal(
+    r2.sent.some((m) => m.text === first.text),
+    false,
+    "the stale boot's row is never re-sent",
+  );
+});
+
+test("a receipt-only start stays silent across a restart", async (t) => {
+  const f = await receiptFixture(t);
+  f.runtime.unreadyProjects.add("p1");
+  f.advance(20000);
+  f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  await f.runtime.syncNative();
+  const first = noticeRows(f)[0];
+  assert.equal(first.status, "queued");
+  const r2 = await restartRuntime(f);
+  f.store = r2.store; // reads must go through the new boot's store
+  r2.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  await r2.runtime.syncNative();
+  const rows = noticeRows(f);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].status, "cancelled");
+  assert.equal(
+    r2.sent.some((m) => m.text === first.text),
+    false,
+    "a receipt from a dead boot never re-fires",
+  );
+});
+
+test("a sent unknown-start notice is not re-created while conditions still hold", async (t) => {
+  const f = await awaitingFixture(t);
+  const nobody = () =>
+    nativeSnapshot(f.dir, { turn: turnEvidence("别的会话正在执行的内容") });
+  f.runtime.native = { read: nobody };
+  f.advance(121000);
+  await f.runtime.syncNative();
+  const first = noticeRows(f)[0];
+  assert.equal(first.status, "sent");
+  const r2 = await restartRuntime(f);
+  f.store = r2.store; // reads must go through the new boot's store
+  r2.runtime.native = { read: nobody };
+  await r2.runtime.syncNative();
+  const rows = noticeRows(f);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].id, first.id);
+  assert.equal(rows[0].status, "sent");
+  assert.equal(
+    r2.sent.some((m) => m.text === first.text),
+    false,
+    "the delivered notice is never duplicated",
+  );
+});
+
+test("the stale clock restarts with the boot and re-counts from the first re-read", async (t) => {
+  const f = await readStartFixture(t);
+  const working = () =>
+    nativeSnapshot(f.dir, { turn: turnEvidence(f.prompt) });
+  f.runtime.native = { read: working };
+  f.advance(20000);
+  await f.runtime.syncNative();
+  f.advance(30 * 60_000);
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 2);
+  const r2 = await restartRuntime(f);
+  f.store = r2.store; // reads must go through the new boot's store
+  r2.runtime.native = { read: working };
+  await r2.runtime.syncNative();
+  const activity = r2.runtime.statusActivity.get("p1:owner");
+  assert.deepEqual(activity, { cursor: "cursor-1", changedAt: f.now() });
+  r2.runtime.unreadyProjects.add("p1");
+  f.advance(29 * 60_000);
+  await r2.runtime.syncNative();
+  assert.equal(
+    noticeRows(f).filter((m) => m.statusNotice.kind === "unknown-stale").length,
+    1,
+    "no second stale notice within the fresh 30-minute count",
+  );
+  f.advance(60_000);
+  await r2.runtime.syncNative();
+  assert.equal(
+    noticeRows(f).filter((m) => m.statusNotice.kind === "unknown-stale").length,
+    1,
+    "the delivered stale row still pins re-creation after the fresh count elapses",
+  );
+  assert.equal(
+    r2.sent.some((m) => m.text.includes("没有新的活动记录")),
+    false,
+  );
+});
+
+test("a queued unknown-start notice cancels across boots and re-fires with the next sequence", async (t) => {
+  const f = await awaitingFixture(t);
+  const nobody = () =>
+    nativeSnapshot(f.dir, { turn: turnEvidence("别的会话正在执行的内容") });
+  f.runtime.native = { read: nobody };
+  f.runtime.unreadyProjects.add("p1");
+  f.advance(121000);
+  await f.runtime.syncNative();
+  const first = noticeRows(f)[0];
+  assert.equal(first.status, "queued");
+  const r2 = await restartRuntime(f);
+  f.store = r2.store; // reads must go through the new boot's store
+  r2.runtime.unreadyProjects.add("p1");
+  r2.runtime.native = { read: nobody };
+  await r2.runtime.syncNative();
+  const rows = noticeRows(f);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].status, "cancelled");
+  assert.equal(rows[1].id, `status-unknown-start-${f.d.id}-2`);
+  assert.equal(rows[1].status, "queued");
+  assert.equal(rows[1].statusNotice.boot, r2.runtime.statusBoot);
+  assert.equal(r2.sent.some((m) => m.text === first.text), false);
+});
+
+test("an unavailable native read after a restart cancels the boot's queued rows", async (t) => {
+  const f = await readStartFixture(t);
+  f.runtime.unreadyProjects.add("p1");
+  f.advance(20000);
+  f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 1);
+  const r2 = await restartRuntime(f);
+  f.store = r2.store; // reads must go through the new boot's store
+  r2.runtime.unreadyProjects.add("p1");
+  r2.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  await r2.runtime.syncNative();
+  const row = noticeRows(f).at(-1);
+  assert.equal(row.statusNotice.boot, r2.runtime.statusBoot);
+  assert.equal(row.status, "queued");
+  r2.runtime.native = {
+    read: async () => {
+      throw new Error("原生读取失败");
+    },
+  };
+  await r2.runtime.syncNative();
+  assert.equal(
+    f.store.snapshot().projects.find((x) => x.id === "p1").nativeStatus,
+    "unavailable",
+  );
+  // snapshot() clones; re-read the row's status from the current store.
+  const after = noticeRows(f).find((m) => m.id === row.id);
+  assert.equal(after.status, "cancelled");
+  assert.equal(
+    r2.sent.some((m) => m.text === row.text),
+    false,
+    "the queued row cancels in silence",
   );
 });
 
