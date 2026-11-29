@@ -54,7 +54,9 @@ export const claudeFailureNoticeText = (settled) => {
       return "【阻塞】这条消息没有执行：上一轮对话尚未结束。请稍后重新发送。";
     case "interrupted":
       return "【阻塞】处理被中断，结果未知。请核对后决定是否重发。";
-    case "outcome_unknown":
+    case "uncertain":
+    case "submitting":
+    case "accepted":
       return "【阻塞】处理结果未知（可能已执行一部分）。请先核对再决定是否重发。";
     case "failed":
       return "【阻塞】处理失败。请稍后重发；持续失败请联系协调线。";

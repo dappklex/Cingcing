@@ -967,10 +967,10 @@ test(
     assert.equal(h.settled("om_h1").notice, "sent");
     assert.equal(h.outbound.length, 1);
     // The model never answered, so the settled code is the provider
-    // unavailable outcome; the generic sentence names exactly it.
+    // unavailable outcome; the result-unknown sentence names exactly it.
     assert.equal(
       h.outboundText()[0],
-      "【阻塞】这条消息没有执行（状态：uncertain，代码：provider_unavailable）。",
+      "【阻塞】处理结果未知（可能已执行一部分）。请先核对再决定是否重发。",
     );
     // The second source is still claimed and attributed, but the session is
     // no longer trusted: no frame, no reply, never the ordinary path — and
@@ -1724,7 +1724,7 @@ test(
     assert.equal(h.outboundText()[0], claudeStartNoticeText);
     assert.equal(
       h.outboundText()[1],
-      "【阻塞】这条消息没有执行（状态：uncertain，代码：provider_unavailable）。",
+      "【阻塞】处理结果未知（可能已执行一部分）。请先核对再决定是否重发。",
     );
     // Nothing follows the settle: the timer was cleared with it.
     await new Promise((resolve) => setTimeout(resolve, 400));
@@ -1775,7 +1775,7 @@ test(
     assert.equal(h.outbound.length, 1);
     assert.equal(
       h.outboundText()[0],
-      "【阻塞】这条消息没有执行（状态：uncertain，代码：provider_unavailable）。",
+      "【阻塞】处理结果未知（可能已执行一部分）。请先核对再决定是否重发。",
     );
   },
 );

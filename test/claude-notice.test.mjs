@@ -33,11 +33,18 @@ test("an interrupted turn reports the unknown outcome", () => {
   );
 });
 
-test("an outcome-unknown turn reports the possible partial execution", () => {
-  assert.equal(
-    claudeFailureNoticeText({ state: "outcome_unknown", code: "accepted_deadline" }),
-    "【阻塞】处理结果未知（可能已执行一部分）。请先核对再决定是否重发。",
-  );
+test("a result-unknown turn reports the possible partial execution", () => {
+  const expected =
+    "【阻塞】处理结果未知（可能已执行一部分）。请先核对再决定是否重发。";
+  for (const code of [
+    "provider_unavailable",
+    "controller_callback_failed",
+    "store_unavailable",
+    "accepted_deadline",
+  ])
+    assert.equal(claudeFailureNoticeText({ state: "uncertain", code }), expected);
+  assert.equal(claudeFailureNoticeText({ state: "submitting", code: "accepted_deadline" }), expected);
+  assert.equal(claudeFailureNoticeText({ state: "accepted" }), expected);
 });
 
 test("a failed turn reports the failure", () => {
@@ -49,12 +56,28 @@ test("a failed turn reports the failure", () => {
 
 test("any other settled fact gets the generic sentence naming state and code only", () => {
   assert.equal(
-    claudeFailureNoticeText({ state: "uncertain", code: "accepted_deadline" }),
-    "【阻塞】这条消息没有执行（状态：uncertain，代码：accepted_deadline）。",
+    claudeFailureNoticeText({ state: "prepared", code: "provider_unavailable" }),
+    "【阻塞】这条消息没有执行（状态：prepared，代码：provider_unavailable）。",
+  );
+  assert.equal(
+    claudeFailureNoticeText({ state: "admitted" }),
+    "【阻塞】这条消息没有执行（状态：admitted，代码：unknown）。",
+  );
+  assert.equal(
+    claudeFailureNoticeText({ state: "blocked", code: "policy_unavailable" }),
+    "【阻塞】这条消息没有执行（状态：blocked，代码：policy_unavailable）。",
+  );
+  assert.equal(
+    claudeFailureNoticeText({ state: "blocked", code: "provider_unavailable" }),
+    "【阻塞】这条消息没有执行（状态：blocked，代码：provider_unavailable）。",
   );
   assert.equal(
     claudeFailureNoticeText({ state: "blocked", code: "target_denied" }),
     "【阻塞】这条消息没有执行（状态：blocked，代码：target_denied）。",
+  );
+  assert.equal(
+    claudeFailureNoticeText({ state: "outcome_unknown", code: "accepted_deadline" }),
+    "【阻塞】这条消息没有执行（状态：outcome_unknown，代码：accepted_deadline）。",
   );
   assert.equal(
     claudeFailureNoticeText(undefined),

@@ -774,7 +774,7 @@ test("the source behind a timed-out turn is refused by the blocked session and f
     // refused source's own session-conflict notice.
     assert.deepEqual(
       h.outboundText(),
-      "【阻塞】这条消息没有执行（状态：uncertain，代码：provider_unavailable）。\n" +
+      "【阻塞】处理结果未知（可能已执行一部分）。请先核对再决定是否重发。\n" +
         "【阻塞】这条消息没有执行：上一轮对话尚未结束。请稍后重新发送。",
     );
     // The route serves on: the source after the next opens a fresh session.
@@ -904,7 +904,7 @@ test("the source refused behind a refused withdrawal is still visible after the 
     // old silence: the cut turn's and the refused source's session-conflict.
     assert.deepEqual(
       h.outboundText(),
-      "【阻塞】这条消息没有执行（状态：uncertain，代码：provider_unavailable）。\n" +
+      "【阻塞】处理结果未知（可能已执行一部分）。请先核对再决定是否重发。\n" +
         "【阻塞】这条消息没有执行：上一轮对话尚未结束。请稍后重新发送。",
     );
     assert.deepEqual(

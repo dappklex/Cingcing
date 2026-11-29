@@ -745,7 +745,7 @@ test("a turn the model still holds at the withdrawal gets its bound, is then sto
   // notice (the held model request died with the stopped sessions — the
   // settled fact is uncertain/provider_unavailable).
   assert.deepEqual(h.outbound.map(({ text }) => text), [
-    "【阻塞】这条消息没有执行（状态：uncertain，代码：provider_unavailable）。",
+    "【阻塞】处理结果未知（可能已执行一部分）。请先核对再决定是否重发。",
   ]);
   assert.equal(h.hold.requests, 1);
   assert.equal(service.status("p").status, "retired");
@@ -822,7 +822,7 @@ test("a source that reached the route behind a turn the withdrawal cuts off — 
   // No model request and no reply: the only wire traffic is the cut turn's
   // failure notice and the queued source's session-conflict notice.
   assert.deepEqual(h.outbound.map(({ text }) => text), [
-    "【阻塞】这条消息没有执行（状态：uncertain，代码：provider_unavailable）。",
+    "【阻塞】处理结果未知（可能已执行一部分）。请先核对再决定是否重发。",
     "【阻塞】这条消息没有执行：上一轮对话尚未结束。请稍后重新发送。",
   ]);
   assert.deepEqual(h.ledgerTurns(), [
