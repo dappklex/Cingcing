@@ -14,6 +14,7 @@ import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import { Store, createProject } from "../src/core.mjs";
 import { FeishuConnection } from "../src/feishu.mjs";
+import { STATUS_TAG_RULE, MANAGED_STATUS_TAG_NOTE } from "../src/status-tag.mjs";
 import { localModel } from "../scripts/claude-validation/model.mjs";
 import { ownerPilotApprovalId, ownerPilotChannelId } from "../src/managed-owner-pilot-contract.mjs";
 import { handoverDigest } from "../src/managed-owner-pilot-handover.mjs";
@@ -490,7 +491,7 @@ test(
         data.receive_id,
         JSON.parse(data.content).text,
       ]),
-      [["cli_fixture", "chat_id", "oc_dm", "stored WORD-abc123"]],
+      [["cli_fixture", "chat_id", "oc_dm", "stored WORD-abc123\n\n【IDLE】"]],
     );
     // The sender is bound to the original message and the private chat.
     const after = await h.ledger();
@@ -523,10 +524,14 @@ test(
     assert.equal(frames[0].bytes, wire("Remember WORD-abc123. Reply OK."));
     assert.equal(h.events.filter((e) => e.kind === "open").length, 1);
     assert.equal(h.model.requests.length, 1);
-    // The CLI prepends its own billing header and agent preamble; the contract
-    // is the final system block.
+    // The CLI prepends its own billing header and agent preamble; the final
+    // system block is the contract plus the status-tag rule and the managed
+    // turn note, exactly.
     const system = h.model.requests[0].system;
-    assert.equal(system.at(-1).text, contract);
+    assert.equal(
+      system.at(-1).text,
+      contract + "\n\n" + STATUS_TAG_RULE + "\n" + MANAGED_STATUS_TAG_NOTE,
+    );
     assert.equal(system.length, 3);
     assert.equal(h.privateInputs.length, 0);
 
@@ -535,7 +540,10 @@ test(
     assert.equal(second.status, "received");
     await turnSettled(h, "om_dm2");
     assert.equal(h.settled("om_dm2").delivery, "sent");
-    assert.deepEqual(h.outboundText(), ["stored WORD-abc123", "recalled WORD-abc123"]);
+    assert.deepEqual(h.outboundText(), [
+      "stored WORD-abc123\n\n【IDLE】",
+      "recalled WORD-abc123\n\n【IDLE】",
+    ]);
     const next = await h.ledger();
     assert.equal(next.sessions.length, 1);
     assert.equal(next.sessions[0].providerSession, after.sessions[0].providerSession);
@@ -687,7 +695,7 @@ test(
     const first = await h.receive("om_dm6", "Remember WORD-file. Reply OK.");
     assert.equal(first.status, "received");
     await replyStored(h, "stored WORD-file");
-    assert.deepEqual(h.outboundText(), ["stored WORD-file"]);
+    assert.deepEqual(h.outboundText(), ["stored WORD-file\n\n【IDLE】"]);
     assert.equal((await stat(join(h.dir, "claude-routing.json"))).mode & 0o777, 0o600);
 
     // Removing the selection is an activation-time change: after the reload
@@ -718,7 +726,7 @@ test(
     const h = await harness(t, { file: true });
     assert.equal((await h.receive("om_dm8", "Remember WORD-disabled. Reply OK.")).status, "received");
     await replyStored(h, "stored WORD-disabled");
-    assert.deepEqual(h.outboundText(), ["stored WORD-disabled"]);
+    assert.deepEqual(h.outboundText(), ["stored WORD-disabled\n\n【IDLE】"]);
     // The selection file stays exactly where the product left it; only the
     // audited switch keeps this entry from composing a route from it.
     await h.reopen({ claudeSelectionFile: false });
@@ -761,7 +769,7 @@ test(
       "received",
     );
     await replyStored(h, "stored WORD-rollback");
-    assert.deepEqual(h.outboundText(), ["stored WORD-rollback"]);
+    assert.deepEqual(h.outboundText(), ["stored WORD-rollback\n\n【IDLE】"]);
     // (A composed ordinary route has no panel key of its own — unchanged.)
     assert.equal((await h.snapshot()).ownerPilotClaudeRouting, undefined);
     await h.reopen({ claudeSelectionFile: false });
@@ -881,8 +889,8 @@ test(
     assert.equal(h.settled("om_g1").delivery, "sent");
     assert.equal(h.settled("om_g2").delivery, "sent");
     assert.deepEqual(h.outbound.map((o) => JSON.parse(o.data.content).text), [
-      "stored WORD-gate1",
-      "stored WORD-gate2",
+      "stored WORD-gate1\n\n【IDLE】",
+      "stored WORD-gate2\n\n【IDLE】",
     ]);
     const frames = h.events.filter((e) => e.kind === "frame");
     assert.equal(frames.length, 2);
@@ -919,16 +927,32 @@ test(
     await turnSettled(h, "om_h1");
     assert.equal(h.settled("om_h1").delivery, "none");
     assert.notEqual(h.settled("om_h1").state, "completed");
-    assert.equal(h.outbound.length, 0);
+    // Silence is gone: the unknown outcome owes the owner exactly one fixed
+    // notice (the generic sentence for its settled state/code), while the
+    // ledger keeps no model outbox row — the notice is not a model reply.
+    assert.equal(h.settled("om_h1").notice, "sent");
+    assert.equal(h.outbound.length, 1);
+    // The model never answered, so the settled code is the provider
+    // unavailable outcome; the generic sentence names exactly it.
+    assert.equal(
+      h.outboundText()[0],
+      "【阻塞】这条消息没有执行（状态：uncertain，代码：provider_unavailable）。",
+    );
     // The second source is still claimed and attributed, but the session is
-    // no longer trusted: no frame, no reply, never the ordinary path.
+    // no longer trusted: no frame, no reply, never the ordinary path — and
+    // its refusal owes the owner the session_conflict notice alone.
     const second = await h.receive("om_h2", "Remember WORD-hang2. Reply OK.");
     assert.equal(second.status, "received");
     await turnSettled(h, "om_h2");
     assert.equal(h.settled("om_h2").delivery, "none");
+    assert.equal(h.settled("om_h2").notice, "sent");
     assert.equal(h.events.filter((e) => e.kind === "frame").length, 1);
     assert.equal(h.model.requests.length, 1);
-    assert.equal(h.outbound.length, 0);
+    assert.equal(h.outbound.length, 2);
+    assert.equal(
+      h.outboundText()[1],
+      "【阻塞】这条消息没有执行：上一轮对话尚未结束。请稍后重新发送。",
+    );
     assert.equal(h.privateInputs.length, 0);
     await h.close();
     const ledger = await h.ledger();
@@ -936,6 +960,7 @@ test(
       ledger.claims.map((r) => r.messageId),
       ["om_h1", "om_h2"],
     );
+    assert.deepEqual(ledger.receipts, []);
     assert.ok(ledger.turns.every((r) => r.status !== "completed"), JSON.stringify(ledger.turns));
     assert.deepEqual(ledger.launches, ["stopped"]);
   },
@@ -1042,7 +1067,7 @@ test(
       "received",
     );
     await replyStored(h, "stored WORD-d1");
-    assert.deepEqual(h.outboundText(), ["stored WORD-d1"]);
+    assert.deepEqual(h.outboundText(), ["stored WORD-d1\n\n【IDLE】"]);
     await h.close();
     const record = await h.coreRecord();
     // Core's fixed record: the generation and the file it fixed, no intent.
@@ -1253,7 +1278,7 @@ test(
       "received",
     );
     await replyStored(h, "stored WORD-d3");
-    assert.deepEqual(h.outboundText(), ["stored WORD-d3"]);
+    assert.deepEqual(h.outboundText(), ["stored WORD-d3\n\n【IDLE】"]);
     await h.close();
     const record = await h.coreRecord();
     assert.match(record.fileId, /^[0-9a-f]{64}$/);
@@ -1433,7 +1458,7 @@ test(
       "received",
     );
     for (let i = 0; i < 100 && h.outbound.length < 3; i++) await new Promise((resolve) => setTimeout(resolve, 100));
-    assert.deepEqual(h.outboundText(), ["stored WORD-d4y", "Claude 私聊路由已暂停（claude_handover_ledger_damaged）：本项目的私聊消息暂不处理，已交接的旧来源与试运行指令不受影响。", "stored WORD-d4z"]);
+    assert.deepEqual(h.outboundText(), ["stored WORD-d4y\n\n【IDLE】", "Claude 私聊路由已暂停（claude_handover_ledger_damaged）：本项目的私聊消息暂不处理，已交接的旧来源与试运行指令不受影响。", "stored WORD-d4z\n\n【IDLE】"]);
     assert.equal(h.model.requests.length, 2);
     // The other project's terminal input alone: nothing of the anchor's
     // sources fell to the ordinary path.
@@ -1463,7 +1488,7 @@ test(
       "received",
     );
     await replyStored(h, "stored WORD-d5");
-    assert.deepEqual(h.outboundText(), ["stored WORD-d5"]);
+    assert.deepEqual(h.outboundText(), ["stored WORD-d5\n\n【IDLE】"]);
     await h.close();
     const record = await h.coreRecord();
     assert.match(record.fileId, /^[0-9a-f]{64}$/);
@@ -1637,3 +1662,4 @@ test(
     assert.deepEqual(await h.strangers(), ["legacy.sqlite.moved"]);
   },
 );
+

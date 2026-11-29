@@ -22,6 +22,7 @@ import { createManagedProcessRegistry } from "./managed-process-registry.mjs";
 import { createManagedProviderConfig } from "./managed-provider-config.mjs";
 import { buildCodexInput } from "./codex-managed.mjs";
 import { claudeCredentialRef, openClaudeSession } from "./claude-managed.mjs";
+import { withStatusTag } from "./status-tag.mjs";
 import { managedProjectBlocked } from "./authority-tracker.mjs";
 import { ownerPilotCommand } from "./managed-owner-pilot-contract.mjs";
 import {
@@ -41,6 +42,30 @@ const denied = () =>
   Object.assign(new Error("Claude private-chat authorization unavailable"), {
     code: "authorization_revoked",
   });
+// A turn that settled without a model reply still owes the owner one Feishu
+// sentence: the fixed notice for its settled code or state. The wording is a
+// fixed table — never a path, an id or a stack.
+export const claudeFailureNoticeText = (settled) => {
+  const { code, state } = settled ?? {};
+  switch (code === "session_conflict" || code === "waiting_credentials" ? code : state) {
+    case "waiting_credentials":
+      return "【阻塞】这条消息没有执行：负责人凭据未就位。请联系协调线重新录入凭据后重发。";
+    case "session_conflict":
+      return "【阻塞】这条消息没有执行：上一轮对话尚未结束。请稍后重新发送。";
+    case "interrupted":
+      return "【阻塞】处理被中断，结果未知。请核对后决定是否重发。";
+    case "outcome_unknown":
+      return "【阻塞】处理结果未知（可能已执行一部分）。请先核对再决定是否重发。";
+    case "failed":
+      return "【阻塞】处理失败。请稍后重发；持续失败请联系协调线。";
+    default:
+      return `【阻塞】这条消息没有执行（状态：${state ?? "unknown"}，代码：${code ?? "unknown"}）。`;
+  }
+};
+// The dedupe key for this route's own notices: deterministic per source, so a
+// retried notice for the same source stays the same Feishu message.
+export const claudeNoticeUuid = (kind, projectId, sourceKey) =>
+  createHash("sha256").update(`${kind}:${projectId}:${sourceKey}`).digest("hex").slice(0, 32);
 // A withdrawal that cannot confirm the drain refuses with this code: the
 // record is untouched and the held sources take the path they had.
 const drainUnconfirmed = (message = "Claude private-chat drain unconfirmed") =>
@@ -682,7 +707,13 @@ export async function startManagedClaudeRouting(options) {
     if (!attempt.shouldSend) return row.state;
     try {
       check();
-      const { messageId } = await send(row.result.text, attemptId);
+      // The ledger's outbox row keeps the model's own text; the Feishu wire
+      // alone carries the normalized tag. A finished turn can never stay
+      // honestly 【执行中】.
+      const { messageId } = await send(
+        withStatusTag(row.result.text, { managedTurnComplete: true }),
+        attemptId,
+      );
       outbox.recordReceipt({
         attemptId,
         targetDigest,
@@ -1027,13 +1058,29 @@ export async function startManagedClaudeRouting(options) {
           reason: "session_conflict",
           fencedAt: Date.now(),
         });
-      // No model reply to send: report the durable state, never invent text.
+      // No model reply to send: report the durable state, never invent text —
+      // the notice is the one fixed sentence for this settled code/state, so
+      // the owner hears about the failure instead of silence. The fence above
+      // is written before any notice, and a notice that cannot be sent leaves
+      // the return untouched.
+      let notice = "skipped";
+      try {
+        check();
+        await send(
+          claudeFailureNoticeText(settled),
+          claudeNoticeUuid("claude-failure-notice", binding.projectId, sourceKey),
+        );
+        notice = "sent";
+      } catch {
+        notice = "failed";
+      }
       return {
         status: "received",
         delivery: "none",
         state: settled.state,
         code: settled.code,
         dispatchId: admission.dispatchId,
+        notice,
       };
     } finally {
       binding.jobs.delete(sourceKey);

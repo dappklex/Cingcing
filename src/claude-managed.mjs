@@ -11,6 +11,7 @@ import { join, isAbsolute } from "node:path";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { promisify } from "node:util";
+import { STATUS_TAG_RULE, MANAGED_STATUS_TAG_NOTE } from "./status-tag.mjs";
 
 const execute = promisify(execFile);
 
@@ -210,7 +211,7 @@ export async function openClaudeSession(options) {
       "--disable-slash-commands",
       "--setting-sources", "",
       "--model", model,
-      "--system-prompt", contract,
+      "--system-prompt", contract + "\n\n" + STATUS_TAG_RULE + "\n" + MANAGED_STATUS_TAG_NOTE,
     ],
     {
       cwd,
