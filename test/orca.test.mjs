@@ -499,6 +499,163 @@ test("Pi without a model reports a setup block before submitting user input", as
   assert.match(r.error, /模型/);
 });
 
+// The real Orca 1.4.281 `orchestration worker-list --json` page shape,
+// desensitized (keys verified read-only on the host): workers[].{dispatchId,
+// taskId, state, outcome, liveness, agent, terminal, terminalState,
+// workspace, host}, scope.{source}, nextCursor, warnings.
+const workerRow = (terminal, over = {}) => ({
+  dispatchId: "ctx_" + terminal,
+  taskId: "task_" + terminal,
+  state: "ready",
+  outcome: null,
+  liveness: "alive",
+  agent: "claude",
+  terminal,
+  terminalState: "running",
+  workspace: { path: "/synthetic/ws" },
+  host: "local",
+  ...over,
+});
+const workerPage = (workers, { nextCursor = null, source = "all" } = {}) => ({
+  ok: true,
+  result: {
+    workers,
+    scope: { source },
+    nextCursor,
+    warnings: nextCursor ? ["Showing 100 of 712 Dispatches, newest first"] : [],
+  },
+});
+const workerAdapter = (page) => {
+  const seen = [];
+  const adapter = new OrcaAdapter({
+    run: async (_exe, args) => {
+      seen.push(args);
+      return { stdout: JSON.stringify(page(args, seen.length)) };
+    },
+  });
+  return { adapter, seen };
+};
+
+test("B1 worker pages follow the real contract: workers[].terminal, nextCursor, scope", async () => {
+  const { adapter, seen } = workerAdapter((args) =>
+    args.includes("--cursor")
+      ? workerPage([workerRow("term_w2")], { source: "bound" })
+      : workerPage(
+          [workerRow("term_w1"), workerRow("structworker_x"), workerRow("term_done", { state: "succeeded", outcome: "succeeded", liveness: "gone", terminalState: "exited" }), workerRow("term_stopped", { state: "stopped", liveness: "gone", terminalState: "exited" }), workerRow("term_abandoned", { state: "abandoned", liveness: "gone", terminalState: "exited" })],
+          { nextCursor: "page-2" },
+        ),
+  );
+  const out = await adapter.listWorkerTerminals();
+  // Live workers occupy their terminals; finished ones release them.
+  assert.deepEqual([...out.workerTerminals].sort(), [
+    "structworker_x",
+    "term_w1",
+    "term_w2",
+  ]);
+  // Pagination follows nextCursor with --cursor, once per page.
+  assert.equal(seen.length, 2);
+  assert.deepEqual(
+    seen[1].slice(seen[1].indexOf("--cursor"), seen[1].indexOf("--cursor") + 2),
+    ["--cursor", "page-2"],
+  );
+  // A bound-scope page anywhere proves the range incomplete: no auto.
+  assert.equal(out.autoAllowed, false);
+});
+
+test("B1 unknown worker states keep the terminal conservatively occupied", async () => {
+  const { adapter } = workerAdapter(() =>
+    workerPage([
+      workerRow("term_stateless", { state: undefined }),
+      workerRow("term_exiting", { state: "finalizing", terminalState: "running" }),
+    ]),
+  );
+  const out = await adapter.listWorkerTerminals();
+  assert.equal(out.autoAllowed, true);
+  assert.deepEqual([...out.workerTerminals].sort(), [
+    "term_exiting",
+    "term_stateless",
+  ]);
+});
+
+test("B1 a page that cannot prove completeness or structure forbids auto", async () => {
+  // Missing scope: the range cannot be proven complete.
+  {
+    const { adapter } = workerAdapter(() => ({
+      ok: true,
+      result: { workers: [workerRow("term_w1")], nextCursor: null },
+    }));
+    const out = await adapter.listWorkerTerminals();
+    assert.equal(out.autoAllowed, false);
+    assert.equal(out.workerTerminals.has("term_w1"), true);
+  }
+  // A row without a recognizable terminal key: structure unknown.
+  {
+    const { adapter } = workerAdapter(() =>
+      workerPage([workerRow("term_w1"), { dispatchId: "ctx_x" }]),
+    );
+    const out = await adapter.listWorkerTerminals();
+    assert.equal(out.autoAllowed, false);
+    // The recognizable rows are still collected.
+    assert.equal(out.workerTerminals.has("term_w1"), true);
+  }
+  // workers missing or not an array: page structure unknown.
+  {
+    const { adapter } = workerAdapter(() => ({
+      ok: true,
+      result: { scope: { source: "all" }, nextCursor: null },
+    }));
+    const out = await adapter.listWorkerTerminals();
+    assert.equal(out.autoAllowed, false);
+  }
+});
+
+test("B1 interrupted, duplicated, or over-limit pagination degrades, never lies", async () => {
+  // A page failure mid-pagination keeps what it saw and forbids auto.
+  {
+    const { adapter } = workerAdapter((args, n) =>
+      n === 1
+        ? workerPage([workerRow("term_w1")], { nextCursor: "page-2" })
+        : (() => {
+            const e = new Error("orca down");
+            e.code = 1;
+            throw e;
+          })(),
+    );
+    const out = await adapter.listWorkerTerminals();
+    assert.equal(out.autoAllowed, false);
+    assert.equal(out.workerTerminals.has("term_w1"), true);
+  }
+  // A server that returns the same nextCursor twice must not loop forever.
+  {
+    const { adapter, seen } = workerAdapter(() =>
+      workerPage([workerRow("term_w1")], { nextCursor: "page-2" }),
+    );
+    const out = await adapter.listWorkerTerminals();
+    assert.equal(out.autoAllowed, false);
+    assert.ok(seen.length < 10);
+  }
+  // Endless pages hit the page cap: incomplete range, bounded calls.
+  {
+    const { adapter, seen } = workerAdapter((_args, n) =>
+      workerPage([workerRow("term_w" + n)], { nextCursor: "page-" + (n + 1) }),
+    );
+    const out = await adapter.listWorkerTerminals();
+    assert.equal(out.autoAllowed, false);
+    assert.equal(seen.length, 64);
+    assert.equal(out.workerTerminals.size, 64);
+  }
+  // A clean single page with nothing more stays automatic.
+  {
+    const { adapter, seen } = workerAdapter(() =>
+      workerPage([workerRow("term_w1")]),
+    );
+    const out = await adapter.listWorkerTerminals();
+    assert.equal(out.autoAllowed, true);
+    assert.equal(seen.length, 1);
+    assert.deepEqual([...out.workerTerminals], ["term_w1"]);
+  }
+});
+
 test("Pi historical warning does not block a configured current model", async () => {
   const adapter = new OrcaAdapter({
     run: async (_b, args) => ({

@@ -71,42 +71,79 @@ export class OrcaAdapter {
     );
     return result.terminals ?? [];
   }
-  // Orchestration worker pages (spec §3.2 / R2-05): the set of handles the
-  // orchestration layer already manages, plus whether automatic modes are
-  // allowed at all this round (a partially-scoped page source disqualifies
-  // them). Unknown worker states are kept conservatively — only the states
-  // this code knows are terminal are excluded.
+  // Orchestration worker pages (spec §3.2 / R2-05). Real Orca ≥1.4.281
+  // contract: workers[].terminal carries the handle, pagination rides
+  // result.nextCursor (sent back as --cursor), and every page restates
+  // scope.source. The set holds the terminals still occupied by the
+  // orchestration layer — a worker releases its terminal only when its
+  // state is one this code knows is terminal, so unknown states stay
+  // conservatively occupied. Any page that cannot prove the range is
+  // complete (missing scope, unknown row structure, failed call, repeated
+  // cursor, page cap reached) forbids the automatic modes this round.
+  static #WORKER_DONE_STATES = new Set(["succeeded", "stopped", "abandoned"]);
   async listWorkerTerminals(signal) {
     const workerTerminals = new Set();
     let autoAllowed = true;
+    let complete = false;
     let cursor;
-    for (let page = 0; page < 64; ++page) {
-      const result = await this.call(
-        [
-          "orchestration",
-          "worker-list",
-          "--environment",
-          "local",
-          ...(cursor ? ["--cursor", cursor] : []),
-        ],
-        undefined,
-        AbortSignal.any([
-          AbortSignal.timeout(8000),
-          ...(signal ? [signal] : []),
-        ]),
-      );
-      for (const worker of result.workers ?? result.tasks ?? []) {
-        if (typeof worker?.handle !== "string" || !worker.handle) continue;
-        if (
-          ["succeeded", "stopped", "abandoned"].includes(worker.state)
-        )
-          continue;
-        workerTerminals.add(worker.handle);
+    const seenCursors = new Set();
+    for (let page = 0; page < 64 && !complete; ++page) {
+      let result;
+      try {
+        result = await this.call(
+          [
+            "orchestration",
+            "worker-list",
+            "--environment",
+            "local",
+            ...(cursor ? ["--cursor", cursor] : []),
+          ],
+          undefined,
+          AbortSignal.any([
+            AbortSignal.timeout(8000),
+            ...(signal ? [signal] : []),
+          ]),
+        );
+      } catch {
+        // An interrupted page leaves the range unproven: keep what the
+        // earlier pages saw, but never let an automatic mode run on it.
+        autoAllowed = false;
+        break;
       }
-      if (result.scope && result.scope.source !== "all") autoAllowed = false;
-      if (typeof result.cursor !== "string" || !result.cursor) break;
-      cursor = result.cursor;
+      if (!Array.isArray(result?.workers)) {
+        // Page structure unknown — the rows cannot be classified.
+        autoAllowed = false;
+        break;
+      }
+      for (const worker of result.workers) {
+        const handle =
+          typeof worker?.terminal === "string" && worker.terminal
+            ? worker.terminal
+            : typeof worker?.handle === "string" && worker.handle
+              ? worker.handle
+              : null;
+        if (!handle) {
+          autoAllowed = false;
+          continue;
+        }
+        if (!OrcaAdapter.#WORKER_DONE_STATES.has(worker?.state))
+          workerTerminals.add(handle);
+      }
+      if (result?.scope?.source !== "all") autoAllowed = false;
+      const next = result?.nextCursor;
+      if (typeof next !== "string" || !next) {
+        complete = true;
+        break;
+      }
+      if (seenCursors.has(next)) {
+        // The host is repeating itself: the pages cannot be trusted.
+        autoAllowed = false;
+        break;
+      }
+      seenCursors.add(next);
+      cursor = next;
     }
+    if (!complete) autoAllowed = false;
     return { workerTerminals, autoAllowed };
   }
   async targets(project) {

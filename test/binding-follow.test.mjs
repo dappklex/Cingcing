@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { Store } from "../src/core.mjs";
 import { Runtime } from "../src/runtime.mjs";
+import { OrcaAdapter } from "../src/orca.mjs";
 import {
   BINDING_FOLLOW_LIMITS,
   bindingFollowStableMs,
@@ -952,6 +953,82 @@ test("C2 T12c worker pages are fetched fresh every round, never cached", async (
   f.advance(120_000);
   await f.runtime.syncNative();
   assert.notEqual(followedEvent(f), undefined);
+});
+
+test("C2 T12d the real worker-list contract: an orchestration terminal on page 2 never follows", async (t) => {
+  const f = await bfFixture(t);
+  // The actual OrcaAdapter.listWorkerTerminals with only the CLI layer
+  // faked: page 1 (scope all) carries no live workers and hands the
+  // nextCursor to page 2, where the lone same-kind candidate sits as a
+  // real-shaped orchestration worker row.
+  const seen = [];
+  const adapter = new OrcaAdapter({
+    run: async (_exe, args) => {
+      seen.push(args);
+      return {
+        stdout: JSON.stringify(
+          args.includes("--cursor")
+            ? {
+                ok: true,
+                result: {
+                  workers: [
+                    {
+                      dispatchId: "ctx_w",
+                      taskId: "task_w",
+                      state: "ready",
+                      outcome: null,
+                      liveness: "alive",
+                      agent: "codex",
+                      terminal: "term2",
+                      terminalState: "running",
+                      workspace: { path: f.dir },
+                      host: "local",
+                    },
+                  ],
+                  scope: { source: "all" },
+                  nextCursor: null,
+                  warnings: [],
+                },
+              }
+            : {
+                ok: true,
+                result: {
+                  workers: [],
+                  scope: { source: "all" },
+                  nextCursor: "page-2",
+                  warnings: ["Showing 100 of 101 Dispatches, newest first"],
+                },
+              },
+        ),
+      };
+    },
+  });
+  f.runtime.orca.listWorkerTerminals = adapter.listWorkerTerminals.bind(adapter);
+  f.orca.rows = [rtRow(f, "term2")]; // S1: owner term1 gone; lone same-kind = the worker on page 2
+  await f.runtime.syncNative();
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  // The lane's own fetch (R2-05) walked both pages of the real shape.
+  assert.equal(seen.length, 2);
+  assert.ok(seen[0].includes("worker-list"));
+  assert.deepEqual(
+    seen[1].slice(seen[1].indexOf("--cursor"), seen[1].indexOf("--cursor") + 2),
+    ["--cursor", "page-2"],
+  );
+  // I11: the orchestration worker is never auto-followed as the owner.
+  assert.equal(project0(f).terminalHandle, "term1");
+  assert.equal(followedEvent(f), undefined);
+  // No successor bootstrap was ever queued: the only bootstrap delivery is
+  // the one bind() itself sent to the original owner (term1).
+  assert.equal(
+    f.store.snapshot().deliveries.filter((d) => d.kind === "bootstrap").length,
+    1,
+  );
+  // The owner gets the truthful none notice instead (all scope → the
+  // orchestration sentence; auto modes still allowed).
+  assert.equal(f.sent.length, 1);
+  assert.ok(f.sent[0].text.includes("都属于编排任务，不作为负责人候选。"));
+  assert.ok(f.sent[0].text.endsWith("\n\n【等待决策】"));
 });
 
 test("C2 T13 a legacy project without bindingRevision follows with revision 1", async (t) => {
