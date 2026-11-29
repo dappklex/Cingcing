@@ -156,8 +156,15 @@ node scripts/stage-owner-pilot.mjs record-candidate <p2-stage>
 #   本步任何 plugin_request_failed 都停，报告协调线（错误消息只含静态文案，绝不含 value）。
 #   value 经 --data 进入本机进程 argv 列表（同机用户可见；设计已接受此面）。
 #   原子路径经 transport-credentials 日志提交：journal 未走到 acknowledged 即拒绝且零写
-#     （transport-credentials.mjs:312-321）；若宿主侧写入失败，该实例不再重放，处置 = 重载 candidate 再录
-#     （credential-completion.mjs:318-326）。
+#     （transport-credentials.mjs:312-321）；若宿主侧写入失败，该实例进入 drain 不再重放
+#     （credential-completion.mjs:318-326），journal 中该 key 停在 writing，此后任何原子实例的凭据
+#     读写一律拒 credential_write_unreconciled（设计如此，plugin-owner-boundary-design.md:172-180）；
+#     候选带一次性 candidate-attempt.json 不可重载（owner-pilot-entry.mjs:119-128）→
+#     **停、报告协调线；不得重载、不得重录**。结算 = 协调线放行后，在无原子实例运行时执行新离线工具
+#     node scripts/release/settle-credential-intent.mjs <stateDir> <key> <writeId> --confirm <journal 文件 sha256>
+#     （先证静止：worker.lock 缺席 + lsof 无写持有者；再经 journal 模块自身的读取/封印/持久写协议落盘；
+#     先落 0600 时间戳备份再清除该 key 的未决 intent；回执静态、永不含 value；残留不止一个 intent 时逐个结算），
+#     然后重新 prepare P2，由负责人按上面两步重录凭据。
 node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9（受信写者决定，一次性）
 ```
 
