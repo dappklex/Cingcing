@@ -39,10 +39,12 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { commonDirFor } from "../scripts/rehearsal/git-common-dir.mjs";
 
 const root = realpathSync(fileURLToPath(new URL("..", import.meta.url)));
 const loader =
@@ -321,6 +323,73 @@ test(
     // any clone work (checked first, so it fires even with a refused target).
     const flagOnly = refuse(scratch3, ["--red-control-seal"]);
     assert.match(flagOnly.stderr, /--red-control-seal requires --p1-only/);
+
+    // (v) the MAIN repository root (this worktree is a linked worktree of a
+    // larger checkout, and the owner's main checkout carries uncommitted
+    // edits): the guard must refuse it too. Pre-fix, this slipped through —
+    // `git -C <main-root> rev-parse --git-common-dir` prints a relative
+    // ".git" for main worktree roots and the old code resolved it against the
+    // driver's cwd, so the comparison never met. Snapshot-compare HEAD and
+    // porcelain (never assert empty — the main checkout is not ours).
+    const mainRoot = dirname(commonDirFor(root));
+    if (mainRoot !== root) {
+      const mainHead = execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd: mainRoot,
+        encoding: "utf8",
+      }).trim();
+      const mainPorcelain = spawnSync("git", ["status", "--porcelain"], {
+        cwd: mainRoot,
+        encoding: "utf8",
+      }).stdout;
+      const mainRefused = refuse(mainRoot);
+      assert.match(
+        mainRefused.stderr,
+        /--clone must not be this repository or any of its worktrees/,
+      );
+      assert.equal(
+        execFileSync("git", ["rev-parse", "HEAD"], { cwd: mainRoot, encoding: "utf8" }).trim(),
+        mainHead,
+        "main repo HEAD unchanged after the refusal",
+      );
+      assert.equal(
+        spawnSync("git", ["status", "--porcelain"], { cwd: mainRoot, encoding: "utf8" }).stdout,
+        mainPorcelain,
+        "main repo working tree unchanged after the refusal (snapshot compare)",
+      );
+    }
+    // If this tree IS the main repository root, (v) degenerates to (i) —
+    // nothing extra to refuse.
+  },
+);
+
+test(
+  "git-common-dir resolution: plain repo root, its linked worktree, and a subdirectory all resolve to the same real common dir",
+  { timeout: 60000 },
+  (t) => {
+    const scratch = realpathSync(mkdtempSync(join(tmpdir(), "cingcing-csr-cd-")));
+    t.after(() => rmSync(scratch, { recursive: true, force: true }));
+    const repo = join(scratch, "T");
+    mkdirSync(repo);
+    execFileSync("git", ["init", "-q", repo], { stdio: "pipe" });
+    execFileSync("git", ["-C", repo, "config", "user.email", "t@example.invalid"], { stdio: "pipe" });
+    execFileSync("git", ["-C", repo, "config", "user.name", "t"], { stdio: "pipe" });
+    writeFileSync(join(repo, "f.txt"), "x\n");
+    execFileSync("git", ["-C", repo, "add", "f.txt"], { stdio: "pipe" });
+    execFileSync("git", ["-C", repo, "commit", "-q", "-m", "init"], { stdio: "pipe" });
+    const wt = join(scratch, "W");
+    execFileSync("git", ["-C", repo, "worktree", "add", "--detach", wt], { stdio: "pipe" });
+    const sub = join(repo, "sub");
+    mkdirSync(sub);
+    const fromRoot = commonDirFor(repo);
+    const fromWorktree = commonDirFor(wt);
+    const fromSub = commonDirFor(sub);
+    // All three paths exercise the resolve(dir, out) fix: the main root and
+    // the subdirectory both get relative ".git"-style output, the linked
+    // worktree gets an absolute path.
+    assert.equal(fromRoot, fromWorktree, "worktree resolves to the same common dir");
+    assert.equal(fromRoot, fromSub, "subdirectory resolves to the same common dir");
+    assert.equal(realpathSync(fromRoot), fromRoot, "common dir is already a real path");
+    assert.match(fromRoot, /\/T\/\.git$/, "the common dir is the main repo's .git");
   },
 );
 

@@ -67,6 +67,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
+import { commonDirFor } from "./git-common-dir.mjs";
 
 const driverRoot = realpathSync(fileURLToPath(new URL("../..", import.meta.url)));
 const executable =
@@ -102,14 +103,14 @@ assert.ok(
 // worktrees: the rehearsal commits disclosed overlay commits into its
 // target, and on a real tree that would rewrite the checked-out branch.
 // Linked worktrees of one repository share its common dir, so comparing
-// `git rev-parse --git-common-dir` refuses the repo root and every
-// worktree of it; a symlink to either resolves through realpathSync above.
-const driverCommonDir = realpathSync(
-  execFileSync("git", ["-C", driverRoot, "rev-parse", "--git-common-dir"], { encoding: "utf8" }).trim(),
-);
-const cloneCommonDir = realpathSync(
-  execFileSync("git", ["-C", clone, "rev-parse", "--git-common-dir"], { encoding: "utf8" }).trim(),
-);
+// the common dirs refuses the repo root and every worktree of it; a
+// symlink to either resolves through realpathSync above. commonDirFor
+// resolves git's output against the probed directory (git prints a
+// relative ".git" for main worktree roots — resolving it against the
+// process cwd instead once let a linked-worktree driver wave the main
+// checkout through and falsely refuse plain clones).
+const driverCommonDir = commonDirFor(driverRoot);
+const cloneCommonDir = commonDirFor(clone);
 assert.notEqual(
   cloneCommonDir,
   driverCommonDir,
