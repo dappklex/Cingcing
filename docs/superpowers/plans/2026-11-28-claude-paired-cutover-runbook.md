@@ -202,13 +202,29 @@ node scripts/stage-owner-pilot.mjs record-candidate <p2-stage>
 #         而本凭据步先于 switch → 失败后 stateDir 不会有该文件（seal/switch 对 unreconciled 无
 #         额外拒绝；重录前该 key 的每次启动以 credential_write_unreconciled 失败，设计内）。
 #         (b) 不变式：fallback 入口与候选都绑定宿主代际（site.hostPid 钉 / 一次性
-#         candidate-attempt.json），恰与结算工具拒绝同代际互补——普通 fallback 入口（无逐 key
-#         读拒绝、secrets 直达宿主）见不到 unreconciled journal——该结论在步骤 (4) 停住、没有新
-#         prepare 的前提下成立（verifyStartingJournal 的 stage 侧实现 stage-owner-pilot.mjs:485-496
-#         接受 unreconciled；若将来在新宿主上重新 prepare，其 schema-6 fallback
-#         （owner-pilot-fallback.mjs:261-266，无 atomic）一加载即可读到未知值）；将来交付
-#         「失败 P2 之后重新 prepare」路径时，普通 fallback 必须同时获得逐 key 读拒绝——这是
-#         该路径的验收条件。
+#         candidate-attempt.json），恰与结算工具拒绝同代际互补——这条围栏不变。普通 fallback
+#         入口的逐 key 读拒绝**已交付**（即本段旧文把「必须同时获得逐 key 读拒绝」记为该路径
+#         验收条件的 R-r2-2 收口；d558cfc 轮复核记录在案）：schema-6 fallback 分支以
+#         `withCredentialJournalGate` 包裹宿主（`fallback-credential-gate.mjs`，接线
+#         `owner-pilot-fallback.mjs:261-266`，闸门本体 `:128-155`、包装 `:157`；src/ 不动，
+#         只有这个知道自家 stateDir 的合成入口付费 journal 读），拦截 host.call 的
+#         secrets.get/set/delete 与 loader 顶层 secrets 便捷成员（形参形状逐一对应；拒绝在裸
+#         宿主调用之前抛出，零宿主 I/O、值不出宿主）——「secrets 直达宿主、见不到 unreconciled
+#         journal、一加载即可读到未知值」的旧结论作废。触发条件（每次拦截调用同步读盘、
+#         fail-closed，`fallback-credential-gate.mjs:94-120` 读、`:86-87` 码）：无 journal 文件 =
+#         无键，照常放行；journal 不可读（坏 JSON / 顶层非对象 / 缺 keys 表 / version ≠ 1 /
+#         非 ENOENT 读错误）→ 拒 `credential_journal_unreadable`；keys 表中任一条目为 writing
+#         intent、null、无 phase 或未知 phase → 整个命名空间拒 `credential_write_unreconciled`；
+#         所请求 key 的 phase === "unreconciled" → get/set/delete 一律拒
+#         `credential_write_unreconciled`（set 亦拒：本入口不是重录入口，重录只走原子入口的
+#         epoch+1）；其余键照常可用。运维操作不变式：激活门 `assertSettledJournal`
+#         （owner-pilot-fallback.mjs:247）依旧「writing 拒、unreconciled 过」——fallback 能引导，
+#         但 unreconciled key 的每次凭据读/写/删以 `credential_write_unreconciled` 拒（launch 读
+#         拒 → 会话不启动；凭据面板同样拒），与候选侧重录前的启动失败同码；恢复仍只经原子
+#         入口同 key 全新写入（epoch+1）。行为钉 = `test/claude-fallback-credential-gate.test.mjs`
+#         9 例。不变的部分：verifyStartingJournal 的 stage 侧实现（stage-owner-pilot.mjs:485-496）
+#         仍接受 unreconciled，「失败 P2 之后重新 prepare」路径仍未交付（步骤 (4) 停）——变的
+#         只是：即使将来在新宿主上重新 prepare 并引导 schema-6 fallback，未知值也不再可读。
 node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9（受信写者决定，一次性）
 ```
 
