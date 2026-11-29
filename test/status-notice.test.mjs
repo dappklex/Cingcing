@@ -6,6 +6,13 @@ import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { Store } from "../src/core.mjs";
 import { Runtime } from "../src/runtime.mjs";
+import {
+  STATUS_NOTICE_KIND,
+  STATUS_NOTICE_LIMITS,
+  STATUS_NOTICE_TAGS,
+  stamp,
+  statusNoticeText,
+} from "../src/status-notice.mjs";
 
 async function fixture(t, { sendStatus = "input_accepted" } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "cingcing-status-notice-"));
@@ -413,4 +420,492 @@ test("a queued status notice row does not suppress a matching native completion 
   };
   await f.runtime.syncNative();
   assert.equal(f.sent.some((m) => m.text === "完成了"), true);
+});
+
+// ---- Notice lifecycle (commit 3): enqueue, hold, cancel, merge, sequence.
+
+const idleSnapshot = (dir) => nativeSnapshot(dir, { currentTurn: null });
+
+const noticeRows = (f) =>
+  f.store.snapshot().messages.filter((m) => m.kind === STATUS_NOTICE_KIND);
+
+const queuedNotices = (f) => noticeRows(f).filter((m) => m.status === "queued");
+
+// Receipt-start delivery: the native session is proven first so the incoming
+// input claims against it and carries the session anchor.
+async function receiptFixture(t, { text = "开始任务" } = {}) {
+  const f = await fixture(t, { sendStatus: "turn_started" });
+  f.runtime.orca.send = async (p, prompt) => {
+    f.advance(5000);
+    return { status: "turn_started" };
+  };
+  f.runtime.native = { read: async () => nativeSnapshot(f.dir) };
+  await f.runtime.syncNative();
+  await f.runtime.incoming("p1", {
+    eventId: "e1",
+    messageId: "m1",
+    actorId: "ou_owner",
+    chatType: "p2p",
+    chatId: "dm",
+    text,
+  });
+  const d = f.store.snapshot().deliveries.at(-1);
+  return { ...f, d };
+}
+
+// Read-start delivery: a stable working turn whose text claims the input.
+async function readStartFixture(t) {
+  const f = await awaitingFixture(t);
+  f.runtime.native = {
+    read: async () => nativeSnapshot(f.dir, { turn: turnEvidence(f.prompt) }),
+  };
+  await f.runtime.syncNative();
+  const d = f.store.snapshot().deliveries.find((x) => x.id === f.d.id);
+  assert.equal(d.turnStartSource, "read");
+  return f;
+}
+
+test("a stable start enqueues exactly one 执行中 notice with the pinned row shape", async (t) => {
+  const f = await receiptFixture(t);
+  f.advance(20000);
+  f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  await f.runtime.syncNative();
+  const rows = noticeRows(f);
+  assert.equal(rows.length, 1);
+  const row = rows[0];
+  assert.equal(row.id, `status-start-${f.d.id}-1`);
+  assert.equal(row.direction, "outbound");
+  assert.equal(row.purpose, "progress");
+  assert.equal(row.replyTo, f.d.id);
+  assert.equal(row.chatId, "dm");
+  assert.equal(row.ownerId, "ou_owner");
+  assert.equal(row.urgency, "normal");
+  assert.equal(row.status, "sent");
+  assert.equal(row.createdAt, row.statusNotice.observedAt);
+  assert.equal(row.expiresAt, row.createdAt + STATUS_NOTICE_LIMITS.startTtlMs);
+  assert.equal(row.statusNotice.kind, "start");
+  assert.equal(row.statusNotice.deliveryId, f.d.id);
+  assert.equal(row.statusNotice.boot, f.runtime.statusBoot);
+  assert.equal(row.statusNotice.source, "receipt");
+  assert.equal(row.statusNotice.turn, null);
+  assert.equal(row.statusNotice.activityCursor, "");
+  assert.ok(row.text.includes("观测于"));
+  assert.ok(row.text.includes(STATUS_NOTICE_TAGS.executing));
+  assert.equal(
+    f.sent.some((m) => m.text === row.text),
+    true,
+  );
+});
+
+test("no 执行中 notice before the start is stable for twenty seconds", async (t) => {
+  const f = await receiptFixture(t);
+  f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  f.advance(19999);
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 0);
+  f.advance(1);
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 1);
+});
+
+test("a receipt-only start goes silent once the grace window passes without read confirmation", async (t) => {
+  const f = await receiptFixture(t);
+  f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  f.advance(36000);
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 0);
+});
+
+test("a read-confirmed start reports through the whole window and then cancels", async (t) => {
+  const f = await readStartFixture(t);
+  f.runtime.unreadyProjects.add("p1");
+  f.advance(20000);
+  f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 1);
+  assert.equal(noticeRows(f)[0].statusNotice.source, "read");
+  assert.equal(noticeRows(f)[0].status, "queued");
+  f.advance(STATUS_NOTICE_LIMITS.startMaxAgeMs);
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f)[0].status, "cancelled");
+  assert.equal(queuedNotices(f).length, 0);
+});
+
+test("consecutive inputs share one start notice per merge window", async (t) => {
+  const f = await receiptFixture(t);
+  f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  f.advance(20000);
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 1);
+  f.advance(5000);
+  await f.runtime.incoming("p1", {
+    eventId: "e2",
+    messageId: "m2",
+    actorId: "ou_owner",
+    chatType: "p2p",
+    chatId: "dm",
+    text: "第二条",
+  });
+  f.advance(20000);
+  await f.runtime.syncNative();
+  const rows = noticeRows(f);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].replyTo, f.d.id);
+});
+
+test("a queued-behind input does not report unknown-start while the session is busy", async (t) => {
+  const f = await receiptFixture(t);
+  const receiptSend = f.runtime.orca.send;
+  f.runtime.orca.send = async (p, prompt) => ({ status: "input_accepted" });
+  await f.runtime.incoming("p1", {
+    eventId: "e2",
+    messageId: "m2",
+    actorId: "ou_owner",
+    chatType: "p2p",
+    chatId: "dm",
+    text: "第二条",
+  });
+  f.runtime.orca.send = receiptSend;
+  const behind = f.store.snapshot().deliveries.at(-1);
+  assert.equal(behind.status, "input_accepted");
+  // Past the read window the working turn still belongs to the earlier input,
+  // so the queued-behind input stays in a known waiting state, not unknown.
+  f.advance(STATUS_NOTICE_LIMITS.startMaxAgeMs + 5000);
+  f.runtime.native = {
+    read: async () => nativeSnapshot(f.dir, { turn: turnEvidence(f.d.text) }),
+  };
+  await f.runtime.syncNative();
+  const latest = f.runtime.statusLatest.get("p1:owner");
+  assert.equal(latest.currentTurn.matchedId, f.d.id);
+  assert.equal(latest.currentTurn.agentState, "working");
+  assert.equal(noticeRows(f).length, 0);
+});
+
+test("a group delivery records no start notice even when it is awaiting", async (t) => {
+  const f = await fixture(t);
+  f.runtime.native = { read: async () => nativeSnapshot(f.dir) };
+  await f.runtime.syncNative();
+  await f.store.transact((s) => {
+    s.projects.find((x) => x.id === "p1").allowedChatIds = ["g1"];
+    s.deliveries.push({
+      id: "gd1",
+      projectId: "p1",
+      kind: "message",
+      status: "input_accepted",
+      text: "群里的任务",
+      startedAt: f.now(),
+      updatedAt: f.now(),
+      source: { chatType: "group", chatId: "g1", actorId: "ou_owner" },
+      sessionAnchor: sessionAnchor(f.dir),
+    });
+  });
+  f.runtime.native = {
+    read: async () =>
+      nativeSnapshot(f.dir, { turn: turnEvidence("群里的任务") }),
+  };
+  await f.runtime.syncNative();
+  const d = f.store.snapshot().deliveries.find((x) => x.id === "gd1");
+  assert.equal(d.turnStartSource, "read");
+  f.advance(20000);
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 0);
+});
+
+test("a pending decision silences and cancels the start notice", async (t) => {
+  const f = await readStartFixture(t);
+  f.runtime.unreadyProjects.add("p1");
+  f.advance(20000);
+  f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 1);
+  await f.store.transact((s) =>
+    s.decisions.push({ id: "dc1", projectId: "p1", status: "pending" }),
+  );
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f)[0].status, "cancelled");
+  assert.equal(queuedNotices(f).length, 0);
+});
+
+test("a provider-error alert silences and cancels the start notice", async (t) => {
+  const f = await receiptFixture(t);
+  f.runtime.unreadyProjects.add("p1");
+  f.advance(20000);
+  f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 1);
+  await f.store.transact((s) =>
+    s.messages.push({
+      id: "na1",
+      projectId: "p1",
+      direction: "outbound",
+      kind: "native-alert",
+      replyTo: f.d.id,
+      status: "queued",
+      nativeAlert: { category: "provider_error" },
+      text: "告警",
+      createdAt: f.now(),
+    }),
+  );
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).find((m) => m.id.startsWith("status-start-")).status,
+    "cancelled");
+  assert.equal(queuedNotices(f).length, 0);
+});
+
+test("a start older than the reportable window is never enqueued", async (t) => {
+  const f = await readStartFixture(t);
+  f.advance(STATUS_NOTICE_LIMITS.startMaxAgeMs + 1);
+  f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 0);
+});
+
+test("an accepted input with no start evidence reports unknown-start after two minutes", async (t) => {
+  const f = await awaitingFixture(t);
+  const nobody = () =>
+    nativeSnapshot(f.dir, { turn: turnEvidence("别的会话正在执行的内容") });
+  f.runtime.native = { read: nobody };
+  f.advance(119000);
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 0);
+  f.advance(2000);
+  await f.runtime.syncNative();
+  const rows = noticeRows(f);
+  assert.equal(rows.length, 1);
+  const row = rows[0];
+  assert.equal(row.id, `status-unknown-start-${f.d.id}-1`);
+  assert.equal(row.statusNotice.kind, "unknown-start");
+  assert.equal(row.urgency, "urgent");
+  assert.equal(row.statusNotice.turn, null);
+  assert.equal(row.statusNotice.source, null);
+  assert.equal(row.expiresAt, row.createdAt + STATUS_NOTICE_LIMITS.unknownTtlMs);
+  assert.ok(row.text.includes("没有观察到开始执行的记录"));
+  assert.ok(row.text.includes(STATUS_NOTICE_TAGS.blocked));
+  assert.equal(row.status, "sent");
+  assert.equal(
+    f.sent.some((m) => m.text === row.text),
+    true,
+  );
+});
+
+test("an idle native session does not report unknown-start", async (t) => {
+  const f = await awaitingFixture(t);
+  f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  f.advance(121000);
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 0);
+});
+
+test("an unstable observation does not report unknown-start", async (t) => {
+  const f = await awaitingFixture(t);
+  f.runtime.native = {
+    read: async () =>
+      nativeSnapshot(f.dir, {
+        turn: turnEvidence("别的会话正在执行的内容"),
+        stable: false,
+      }),
+  };
+  f.advance(121000);
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 0);
+});
+
+test("an incomplete observation does not report unknown-start", async (t) => {
+  const f = await awaitingFixture(t);
+  f.runtime.native = {
+    read: async () =>
+      nativeSnapshot(f.dir, {
+        turn: turnEvidence("别的会话正在执行的内容"),
+        complete: false,
+      }),
+  };
+  f.advance(121000);
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 0);
+});
+
+test("an expired unknown notice cancels and re-notifies with the next sequence", async (t) => {
+  const f = await awaitingFixture(t);
+  const nobody = () =>
+    nativeSnapshot(f.dir, { turn: turnEvidence("别的会话正在执行的内容") });
+  f.runtime.native = { read: nobody };
+  f.runtime.unreadyProjects.add("p1");
+  f.advance(121000);
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 1);
+  assert.equal(noticeRows(f)[0].status, "queued");
+  f.advance(STATUS_NOTICE_LIMITS.unknownTtlMs + 1000);
+  await f.runtime.syncNative();
+  const rows = noticeRows(f);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0].status, "cancelled");
+  assert.equal(rows[1].id, `status-unknown-start-${f.d.id}-2`);
+  assert.equal(rows[1].status, "queued");
+  assert.equal(rows[1].expiresAt, rows[1].createdAt + STATUS_NOTICE_LIMITS.unknownTtlMs);
+});
+
+test("a matched turn without cursor movement for thirty minutes reports unknown-stale", async (t) => {
+  const f = await readStartFixture(t);
+  f.runtime.native = {
+    read: async () => nativeSnapshot(f.dir, { turn: turnEvidence(f.prompt) }),
+  };
+  f.advance(20000);
+  await f.runtime.syncNative();
+  const start = noticeRows(f).find((m) => m.statusNotice.kind === "start");
+  assert.equal(start.status, "sent");
+  f.advance(30 * 60_000);
+  await f.runtime.syncNative();
+  assert.equal(start.status, "sent");
+  const rows = noticeRows(f);
+  assert.equal(rows.length, 2);
+  const stale = rows[1];
+  assert.equal(stale.id, `status-unknown-stale-${f.d.id}-1`);
+  assert.equal(stale.statusNotice.kind, "unknown-stale");
+  assert.equal(stale.urgency, "normal");
+  assert.deepEqual(stale.statusNotice.turn, {
+    userRowId: "u1",
+    cursor: "cursor-1",
+  });
+  assert.equal(stale.statusNotice.activityCursor, "cursor-1");
+  assert.ok(stale.text.includes("已 30 分钟没有新的活动记录"));
+  assert.ok(stale.text.includes(STATUS_NOTICE_TAGS.blocked));
+  assert.equal(stale.status, "sent");
+});
+
+test("cursor movement resets the stale clock", async (t) => {
+  const f = await readStartFixture(t);
+  let k = 1;
+  f.runtime.native = {
+    read: async () =>
+      nativeSnapshot(f.dir, {
+        turn: turnEvidence(f.prompt, { cursor: `cursor-${k}` }),
+      }),
+  };
+  f.advance(20000);
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 1);
+  for (k = 2; k <= 4; k += 1) {
+    f.advance(10 * 60_000);
+    await f.runtime.syncNative();
+    assert.equal(
+      noticeRows(f).some((m) => m.statusNotice.kind === "unknown-stale"),
+      false,
+      `cursor-${k}`,
+    );
+  }
+});
+
+test("cursor movement cancels a queued stale notice and later silence re-notifies", async (t) => {
+  const f = await readStartFixture(t);
+  const working = (cursor) =>
+    nativeSnapshot(f.dir, { turn: turnEvidence(f.prompt, { cursor }) });
+  const staleRows = () =>
+    noticeRows(f).filter((m) => m.statusNotice.kind === "unknown-stale");
+  f.runtime.native = { read: async () => working("cursor-1") };
+  f.runtime.unreadyProjects.add("p1");
+  f.advance(20000);
+  await f.runtime.syncNative();
+  f.advance(30 * 60_000);
+  await f.runtime.syncNative();
+  assert.equal(staleRows().length, 1);
+  assert.equal(staleRows()[0].id, `status-unknown-stale-${f.d.id}-1`);
+  assert.equal(staleRows()[0].status, "queued");
+  f.advance(10 * 60_000);
+  f.runtime.native = { read: async () => working("cursor-2") };
+  await f.runtime.syncNative();
+  assert.equal(staleRows()[0].status, "cancelled");
+  assert.equal(queuedNotices(f).length, 0);
+  f.advance(30 * 60_000);
+  await f.runtime.syncNative();
+  assert.equal(staleRows().length, 2);
+  const again = staleRows().at(-1);
+  assert.equal(again.id, `status-unknown-stale-${f.d.id}-2`);
+  assert.equal(again.status, "queued");
+  assert.ok(again.text.includes("已 30 分钟没有新的活动记录"));
+});
+
+test("a sent start notice does not move lastContactAt and stays out of prompt context", async (t) => {
+  const f = await receiptFixture(t);
+  const before = f.runtime.project("p1").lastContactAt;
+  assert.ok(Number.isFinite(before));
+  f.advance(20000);
+  f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  await f.runtime.syncNative();
+  const row = noticeRows(f)[0];
+  assert.equal(row.status, "sent");
+  assert.equal(f.runtime.project("p1").lastContactAt, before);
+  await f.runtime.incoming("p1", {
+    eventId: "e2",
+    messageId: "m2",
+    actorId: "ou_owner",
+    chatType: "p2p",
+    chatId: "dm",
+    text: "下一条",
+  });
+  const next = f.store.snapshot().deliveries.at(-1);
+  assert.ok(next.text.includes("开始任务"), "history keeps earlier inputs");
+  assert.equal(next.text.includes("已开始处理这条消息"), false);
+  assert.ok(
+    f.store
+      .snapshot()
+      .messages.some((m) => m.id === row.id && m.status === "sent"),
+    "the sent notice row is retained in history",
+  );
+});
+
+test("currentTurn evidence shape is pinned", async (t) => {
+  const f = await fixture(t);
+  const base = { identity: "x", complete: true, pending: [], completions: [] };
+  assert.equal(f.runtime.validateNative(base), base);
+  assert.equal(f.runtime.validateNative({ ...base, currentTurn: null }).currentTurn, null);
+  assert.equal(
+    f.runtime.validateNative({ ...base, currentTurn: turnEvidence("t") })
+      .currentTurn.userRowId,
+    "u1",
+  );
+  assert.throws(
+    () =>
+      f.runtime.validateNative({
+        ...base,
+        currentTurn: { ...turnEvidence("t"), extra: 1 },
+      }),
+    /原生回合证据不可用/,
+  );
+  assert.throws(
+    () =>
+      f.runtime.validateNative({
+        ...base,
+        currentTurn: { ...turnEvidence("t"), cursor: undefined },
+      }),
+    /原生回合证据不可用/,
+  );
+  assert.throws(
+    () => f.runtime.validateNative({ ...base, currentTurn: "working" }),
+    /原生回合证据不可用/,
+  );
+});
+
+test("status notice copy is fixed, tagged and bounded", () => {
+  const at = Date.UTC(2026, 10, 9, 12);
+  assert.equal(stamp(at, "UTC"), "11/09 12:00");
+  assert.equal(stamp(at, "Asia/Shanghai"), "11/09 20:00");
+  const start = statusNoticeText("start", { observedAt: at, timezone: "UTC" });
+  const unknownStart = statusNoticeText("unknown-start", {
+    observedAt: at,
+    timezone: "UTC",
+  });
+  const stale = statusNoticeText("unknown-stale", {
+    observedAt: at,
+    timezone: "UTC",
+    minutes: 30,
+  });
+  assert.ok(start.includes("观测于 11/09 12:00 UTC"));
+  assert.ok(start.includes(STATUS_NOTICE_TAGS.executing));
+  assert.ok(unknownStart.includes("不会自动重发原问题"));
+  assert.ok(unknownStart.includes(STATUS_NOTICE_TAGS.blocked));
+  assert.ok(stale.includes("已 30 分钟没有新的活动记录"));
+  assert.ok(stale.includes(STATUS_NOTICE_TAGS.blocked));
+  for (const text of [start, unknownStart, stale])
+    assert.ok(text.length <= STATUS_NOTICE_LIMITS.maxTextLength);
+  assert.equal(STATUS_NOTICE_KIND, "status-notice");
 });

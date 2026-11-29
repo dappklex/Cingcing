@@ -29,6 +29,11 @@ import {
 import { isReportMarkdown } from "./message-format.mjs";
 import { sameSessionAnchor } from "./native.mjs";
 import {
+  STATUS_NOTICE_KIND,
+  STATUS_NOTICE_LIMITS,
+  statusNoticeText,
+} from "./status-notice.mjs";
+import {
   mkdir,
   writeFile,
   readFile,
@@ -181,6 +186,19 @@ const scheduledReport = (delivery) =>
 const reportFaultAcknowledged = (delivery) =>
   delivery.reportFault !== undefined &&
   Object.hasOwn(delivery, "reportFaultAcknowledgedAt");
+
+// The persisted status-notice turn reference: {userRowId, cursor} or null.
+const boundedNoticeTurn = (turn) =>
+  !!turn &&
+  typeof turn === "object" &&
+  !Array.isArray(turn) &&
+  Object.keys(turn).length === 2 &&
+  typeof turn.userRowId === "string" &&
+  turn.userRowId.length > 0 &&
+  turn.userRowId.length <= 4096 &&
+  typeof turn.cursor === "string" &&
+  turn.cursor.length > 0 &&
+  turn.cursor.length <= 128;
 
 function followUpBlocked(state, projectId, report, exceptId) {
   return state.deliveries.some(
@@ -371,6 +389,12 @@ export class Runtime {
     // Identifies this process boot for start-evidence scoping: receipts only
     // count as start evidence for the boot that observed them.
     this.statusBoot = randomUUID();
+    // Per project+target session-activity tracking for status notices: the
+    // last stable activity cursor with the time it first appeared, and the
+    // latest native observation seen by this boot (re-verification source for
+    // notice rows at enqueue and at outbound flush).
+    this.statusActivity = new Map();
+    this.statusLatest = new Map();
     this.connections = new Map();
     this.tokens = new Map();
     this.tail = Promise.resolve();
@@ -1733,6 +1757,7 @@ export class Runtime {
       .messages.filter(
         (m) =>
           m.projectId === p.id &&
+          m.kind !== STATUS_NOTICE_KIND &&
           (!initializing || !m.duringInitialization) &&
           (m.target?.id ?? "owner") === (p.targetId ?? "owner") &&
           (!m.target || this.sameTarget(m.target, p)) &&
@@ -3753,6 +3778,270 @@ export class Runtime {
     );
     return candidates.length === 1 ? candidates[0] : null;
   }
+  // Whether a status notice of this kind may exist for the delivery right
+  // now. Fault/decision/awaiting gates are shared; per-kind evidence rules
+  // re-read the latest observation recorded by this boot, so enqueue and
+  // outbound flush verify against the same source.
+  #statusNoticeKindHolds(s, root, p, d, kind, anchor, now) {
+    const key = p.id + ":" + (p.targetId ?? "owner");
+    const latest = this.statusLatest.get(key);
+    if (!latest) return false;
+    if (root?.nativeStatus !== "connected") return false;
+    if (
+      s.messages.some(
+        (m) =>
+          m.projectId === p.id &&
+          m.replyTo === d.id &&
+          m.kind === "native-alert" &&
+          ["provider_error", "monitoring_unavailable"].includes(
+            m.nativeAlert?.category,
+          ),
+      )
+    )
+      return false;
+    if (
+      s.decisions.some(
+        (x) =>
+          x.projectId === p.id &&
+          x.status === "pending" &&
+          (x.native?.targetId ?? null) === (p.targetId ?? null),
+      )
+    )
+      return false;
+    if (!this.nativeAwaiting(s, p, anchor).some((x) => x.id === d.id))
+      return false;
+    if (kind === "start") {
+      if (!Number.isFinite(d.turnStartedObservedAt)) return false;
+      const age = now - d.turnStartedObservedAt;
+      if (
+        age < STATUS_NOTICE_LIMITS.startStableMs ||
+        age > STATUS_NOTICE_LIMITS.startMaxAgeMs
+      )
+        return false;
+      // Read-confirmed evidence stays reportable for the whole window; a
+      // receipt alone counts only inside the short grace window and only for
+      // the boot that observed it.
+      const live =
+        d.turnStartSource === "read" ||
+        (d.turnStartSource === "receipt" &&
+          d.turnStartBoot === this.statusBoot &&
+          now - d.turnStartedObservedAt <= STATUS_NOTICE_LIMITS.receiptGraceMs);
+      if (!live) return false;
+      return this.nativeAlertChatType(s, d) === "p2p";
+    }
+    if (kind === "unknown-start") {
+      if (Number.isFinite(d.turnStartedObservedAt)) return false;
+      if (now - d.updatedAt < STATUS_NOTICE_LIMITS.unknownStartMs) return false;
+      if (!latest.complete || !latest.stable || !latest.currentTurn)
+        return false;
+      if (latest.currentTurn.matchedId === d.id) return false;
+      // Session busy on an earlier input: the queued-behind delivery has not
+      // been reached yet — that is not an unknown state.
+      if (
+        latest.currentTurn.matchedId != null &&
+        latest.currentTurn.agentState === "working"
+      )
+        return false;
+      return true;
+    }
+    // unknown-stale
+    if (!Number.isFinite(d.turnStartedObservedAt)) return false;
+    if (latest.currentTurn?.matchedId !== d.id) return false;
+    const activity = this.statusActivity.get(key);
+    return (
+      !!activity &&
+      activity.cursor === latest.currentTurn.cursor &&
+      now - activity.changedAt >= STATUS_NOTICE_LIMITS.staleMs
+    );
+  }
+  // Full row validity: persisted shape, same boot, anchored to the session
+  // still proven, unexpired, and its kind's production conditions still true.
+  #statusNoticeHolds(s, root, p, row, anchor, now) {
+    const notice = row.statusNotice;
+    if (
+      !notice ||
+      !["start", "unknown-start", "unknown-stale"].includes(notice.kind) ||
+      notice.deliveryId !== row.replyTo ||
+      notice.boot !== this.statusBoot ||
+      typeof notice.observedAt !== "number" ||
+      !Number.isFinite(notice.observedAt) ||
+      !(
+        notice.turn === null ||
+        (boundedNoticeTurn(notice.turn) &&
+          notice.activityCursor === notice.turn.cursor)
+      ) ||
+      typeof notice.activityCursor !== "string" ||
+      notice.activityCursor.length > 128 ||
+      (notice.source !== null && notice.source !== "read" && notice.source !== "receipt") ||
+      row.direction !== "outbound" ||
+      row.purpose !== "progress" ||
+      row.ownerId !== root?.ownerId ||
+      now > row.expiresAt
+    )
+      return false;
+    const d = s.deliveries.find((x) => x.id === row.replyTo);
+    if (!d || d.projectId !== p.id) return false;
+    if (row.chatId !== d.source?.chatId) return false;
+    if (
+      (row.target?.id ?? "owner") !== (d.target?.id ?? "owner") ||
+      (row.target && !this.sameTarget(row.target, p))
+    )
+      return false;
+    if (!sameSessionAnchor(notice.sessionAnchor, anchor)) return false;
+    return this.#statusNoticeKindHolds(s, root, p, d, notice.kind, anchor, now);
+  }
+  #statusNoticeCurrent(state, p, row) {
+    const root = state.projects.find((x) => x.id === p.id);
+    return this.#statusNoticeHolds(
+      state,
+      root,
+      p,
+      row,
+      this.sessionProof(p),
+      this.clock(),
+    );
+  }
+  // Single rule entry for status notices, run inside syncNative's change
+  // transaction after the completion loop. Records this read as the latest
+  // observation, cancels rows whose conditions no longer hold, and enqueues
+  // at most one notice kind per awaiting delivery.
+  #syncStatusNotices(s, p, snapshot, now = this.clock()) {
+    if (managedLegacyBlocked(this, p.id, undefined)) return;
+    if (snapshot.currentTurn === undefined) return;
+    const root = s.projects.find((x) => x.id === p.id);
+    const key = p.id + ":" + (p.targetId ?? "owner");
+    const match = this.#turnStartMatch(s, p, snapshot);
+    const turn = snapshot.currentTurn;
+    this.statusLatest.set(key, {
+      at: now,
+      complete: snapshot.complete === true,
+      stable: snapshot.stable === true,
+      currentTurn: turn
+        ? {
+            userRowId: turn.userRowId,
+            cursor: turn.cursor,
+            agentState: turn.agentState,
+            interrupted: turn.interrupted === true,
+            matchedId: match?.id ?? null,
+          }
+        : null,
+    });
+    if (turn && snapshot.stable === true && match) {
+      const activity = this.statusActivity.get(key);
+      if (!activity || activity.cursor !== turn.cursor)
+        this.statusActivity.set(key, { cursor: turn.cursor, changedAt: now });
+    }
+    for (const row of s.messages) {
+      if (
+        row.projectId === p.id &&
+        row.kind === STATUS_NOTICE_KIND &&
+        row.status === "queued" &&
+        (row.target?.id ?? "owner") === (p.targetId ?? "owner") &&
+        !this.#statusNoticeHolds(
+          s,
+          root,
+          p,
+          row,
+          snapshot.sessionAnchor,
+          now,
+        )
+      )
+        row.status = "cancelled";
+    }
+    const anchor = snapshot.sessionAnchor;
+    for (const d of this.nativeAwaiting(s, p, anchor)) {
+      const kind = Number.isFinite(d.turnStartedObservedAt)
+        ? "unknown-stale"
+        : "unknown-start";
+      const start =
+        Number.isFinite(d.turnStartedObservedAt) &&
+        this.#statusNoticeKindHolds(s, root, p, d, "start", anchor, now)
+          ? "start"
+          : null;
+      if (start) {
+        this.#enqueueStatusNotice(s, root, p, d, "start", anchor, now);
+        continue;
+      }
+      if (this.#statusNoticeKindHolds(s, root, p, d, kind, anchor, now))
+        this.#enqueueStatusNotice(s, root, p, d, kind, anchor, now);
+    }
+  }
+  #enqueueStatusNotice(s, root, p, d, kind, anchor, now) {
+    const existing = s.messages.filter(
+      (m) =>
+        m.kind === STATUS_NOTICE_KIND &&
+        m.statusNotice?.deliveryId === d.id &&
+        m.statusNotice?.kind === kind,
+    );
+    // Deterministic sequence across restarts: re-creation is allowed only
+    // when every earlier row of this kind was cancelled.
+    if (existing.some((m) => m.status !== "cancelled")) return;
+    if (
+      kind === "start" &&
+      s.messages.some(
+        (m) =>
+          m.kind === STATUS_NOTICE_KIND &&
+          m.statusNotice?.kind === "start" &&
+          m.projectId === p.id &&
+          (m.target?.id ?? "owner") === (p.targetId ?? "owner") &&
+          m.chatId === d.source.chatId &&
+          now - m.createdAt < STATUS_NOTICE_LIMITS.startMergeMs,
+      )
+    )
+      return;
+    const key = p.id + ":" + (p.targetId ?? "owner");
+    const latest = this.statusLatest.get(key);
+    const turn =
+      latest?.currentTurn && latest.currentTurn.matchedId === d.id
+        ? { userRowId: latest.currentTurn.userRowId, cursor: latest.currentTurn.cursor }
+        : null;
+    const activity = this.statusActivity.get(key);
+    const text = statusNoticeText(kind, {
+      observedAt: now,
+      timezone: s.settings?.timezone,
+      minutes: Math.floor(
+        (now - (activity?.changedAt ?? now)) / 60000,
+      ),
+    });
+    if (text.length > STATUS_NOTICE_LIMITS.maxTextLength) return;
+    s.messages.push({
+      id: `status-${kind}-${d.id}-${existing.length + 1}`,
+      projectId: p.id,
+      direction: "outbound",
+      kind: STATUS_NOTICE_KIND,
+      purpose: "progress",
+      replyTo: d.id,
+      chatId: d.source.chatId,
+      ownerId: root.ownerId,
+      target: this.pinTarget(root, d.target),
+      ownerChat: d.source.chatType !== "group",
+      statusNotice: {
+        kind,
+        deliveryId: d.id,
+        sessionAnchor: clean(anchor),
+        observedAt: now,
+        boot: this.statusBoot,
+        activityCursor: activity?.cursor ?? "",
+        turn,
+        source:
+          kind === "start" && d.turnStartSource === "receipt"
+            ? "receipt"
+            : kind === "start"
+              ? "read"
+              : null,
+      },
+      text,
+      status: "queued",
+      urgency:
+        kind === "unknown-start" ? "urgent" : "normal",
+      createdAt: now,
+      expiresAt:
+        now +
+        (kind === "start"
+          ? STATUS_NOTICE_LIMITS.startTtlMs
+          : STATUS_NOTICE_LIMITS.unknownTtlMs),
+    });
+  }
   queueNativeAlert(state, p, origin, anchor, occurrenceId, category) {
     if (category === "provider_error")
       origin.nativeFailureEvidence = {
@@ -4187,6 +4476,7 @@ export class Runtime {
                   });
                 } else s.messages.push(message);
               }
+            this.#syncStatusNotices(s, p, snapshot);
             });
             for (const d of changed) await this.refreshDecision(d);
             await this.flushMessagesNow();
@@ -5115,6 +5405,18 @@ export class Runtime {
         });
         continue;
       }
+      // Status notices re-verify against the latest observation of this boot
+      // before the quiet-hours gate, so expired rows also cancel in silence.
+      if (
+        message.kind === STATUS_NOTICE_KIND &&
+        !this.#statusNoticeCurrent(this.store.snapshot(), p, message)
+      ) {
+        await this.change((s) => {
+          const item = s.messages.find((m) => m.id === message.id);
+          if (item?.status === "queued") item.status = "cancelled";
+        });
+        continue;
+      }
       const reportNotice = message.kind === "report-fault-notice";
       const startupNotice = message.kind === ownerPilotStartupNoticeKind;
       const cardFeedback = message.kind === "decision-card-feedback";
@@ -5438,6 +5740,8 @@ export class Runtime {
               row.chatId === message.chatId &&
               (!startupNotice || ownerPilotStartupNoticeCurrent(current, row)) &&
               (!cardFeedback || this.#cardFeedbackCurrent(project, row)) &&
+              (row.kind !== STATUS_NOTICE_KIND ||
+                this.#statusNoticeCurrent(current, project, row)) &&
               (message.kind !== "onboarding-invitation" ||
                 (Number.isFinite(invitationNow) &&
                   isDeepStrictEqual(
@@ -5474,7 +5778,11 @@ export class Runtime {
           if (reusedLink) m.linkMessageId = reusedLink.id;
           else {
             const project = s.projects.find((item) => item.id === p.id);
-            if (project && (!workerNotice || workerNoticeAuthorized(s, m)))
+            if (
+              project &&
+              m.kind !== STATUS_NOTICE_KIND &&
+              (!workerNotice || workerNoticeAuthorized(s, m))
+            )
               project.lastContactAt = this.clock();
           }
           if (decision)
