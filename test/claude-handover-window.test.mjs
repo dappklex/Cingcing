@@ -787,8 +787,8 @@ test(
       ]);
       assert.equal(h.requests, 2);
       assert.equal(h.sends.length, 2);
-      assert.equal(JSON.parse(h.sends[0].request.data.content).text, "stored WORD-w1");
-      assert.equal(JSON.parse(h.sends[1].request.data.content).text, "recalled WORD-w1");
+      assert.equal(JSON.parse(h.sends[0].request.data.content).text, "stored WORD-w1\n\n【IDLE】");
+      assert.equal(JSON.parse(h.sends[1].request.data.content).text, "recalled WORD-w1\n\n【IDLE】");
       // The other project was served by the ordinary path with its terminal.
       assert.equal(h.applied.length, 1);
       assert.equal(h.applied[0].terminal, "tq");
@@ -1341,7 +1341,7 @@ test(
         "the redelivered copy's turn completed",
         120000,
       );
-      assert.equal(JSON.parse(h.sends[0].request.data.content).text, "stored WORD-t1");
+      assert.equal(JSON.parse(h.sends[0].request.data.content).text, "stored WORD-t1\n\n【IDLE】");
       // The next activation composes the route for the record in effect: the
       // redelivery was already served on the replacement, so its copies are
       // duplicates — no second service, no second claim, no second send.
@@ -1369,7 +1369,7 @@ test(
       assert.equal(h.requests, 1);
       assert.equal(h.sends.length, 1);
       assert.equal(h.applied.length, 1);
-      assert.equal(JSON.parse(h.sends[0].request.data.content).text, "stored WORD-t1");
+      assert.equal(JSON.parse(h.sends[0].request.data.content).text, "stored WORD-t1\n\n【IDLE】");
       const after = await h.ledger();
       assert.deepEqual(after.claims.map((x) => x.messageId), ["om_t1"]);
       assert.deepEqual(after.turns.map((x) => x.status), ["completed"]);
@@ -1534,7 +1534,7 @@ test(
       assert.equal(h.requests, 1);
       assert.equal(h.sends.length, 1);
       assert.equal(h.applied.length, 1);
-      assert.equal(JSON.parse(h.sends[0].request.data.content).text, "stored WORD-t3");
+      assert.equal(JSON.parse(h.sends[0].request.data.content).text, "stored WORD-t3\n\n【IDLE】");
       const after = await h.ledger();
       assert.deepEqual(after.claims.map((x) => x.messageId), ["om_t3"]);
       assert.deepEqual(after.turns.map((x) => x.status), ["completed"]);
@@ -1952,7 +1952,7 @@ test(
     assert.deepEqual(
       h.sends.map((s) => JSON.parse(s.request.data.content).text),
       [
-        "stored WORD-w4x",
+        "stored WORD-w4x\n\n【IDLE】",
         "Claude 私聊路由已暂停（claude_handover_ledger_damaged）：本项目的私聊消息暂不处理，已交接的旧来源与试运行指令不受影响。",
       ],
     );
@@ -2126,11 +2126,32 @@ test(
     assert.ok(withdrawn.withdrawnAt >= decided.decidedAt);
     assert.equal((await h.persisted()).handovers[0].withdrawnAt, withdrawn.withdrawnAt);
     await h.acked(a.p, 1);
-    // The turn never completed: no reply exists, none was sent, and the model
-    // saw the source once. Its stop is confirmed (the launch stopped, the
-    // writer released) and the settlement names its source.
+    // The turn never completed: no reply exists, and the model saw the source
+    // once. What the owner heard instead is the route's own wire: the fixed
+    // "processing" sentence once the turn ran past the start-notice
+    // threshold, then the one blocked sentence owed to a settlement without
+    // a reply — never silence, never an invented reply. Its stop is
+    // confirmed (the launch stopped, the writer released) and the settlement
+    // names its source. Each notice uuid is the route's deterministic
+    // per-source dedupe key: sha256 of kind:projectId:sourceKey, 32 hex.
     assert.equal(h.requests, 1);
-    assert.equal(h.sends.length, 0);
+    assert.deepEqual(
+      h.sends.map((s) => s.request.data),
+      [
+        {
+          receive_id: "oc_dm",
+          msg_type: "text",
+          content: JSON.stringify({ text: "【执行中】已收到，正在处理。" }),
+          uuid: "084caf37f3ad1033b3ed95a1b21ef4ad",
+        },
+        {
+          receive_id: "oc_dm",
+          msg_type: "text",
+          content: JSON.stringify({ text: "【阻塞】处理结果未知（可能已执行一部分）。请先核对再决定是否重发。" }),
+          uuid: "7d4d9bd165ed3910874e8726f77c6a8b",
+        },
+      ],
+    );
     const live = await h.ledger();
     assert.deepEqual(live.claims.map((c) => c.messageId), ["om_w5x"]);
     assert.deepEqual(live.turns.map((x) => x.status), ["uncertain"]);
@@ -2162,7 +2183,9 @@ test(
     assert.match(h.applied[0].text, /"text":"Remember WORD-w5y. Reply OK."/);
     await new Promise((r) => setTimeout(r, 300));
     assert.equal(h.requests, 1);
-    assert.equal(h.sends.length, 0);
+    // Nothing further was sent: the next source took the ordinary path, and
+    // the withdrawal's own resolution sent nothing.
+    assert.equal(h.sends.length, 2);
     assert.equal(withdrawalDiagnostics(h).length, 1);
   },
 );
@@ -2205,7 +2228,7 @@ test(
     assert.deepEqual(live.launches, ["stopped"]);
     assert.deepEqual(await h.settled(), []);
     assert.equal(h.requests, 1);
-    assert.equal(JSON.parse(h.sends[0].request.data.content).text, "stored WORD-w6x");
+    assert.equal(JSON.parse(h.sends[0].request.data.content).text, "stored WORD-w6x\n\n【IDLE】");
     const snapshot = await a.snapshot();
     assert.deepEqual(snapshot.ownerPilotClaudeRouting, { projectId: "p", status: "composed" });
     assert.equal(snapshot.ownerPilotClaudeHandover, undefined);
@@ -2283,7 +2306,7 @@ test(
       h.arrivals.map((x) => [x.messageId, x.status ?? x.error]).slice(1),
       [["om_w7y", "received"]],
     );
-    assert.equal(JSON.parse(h.sends[1].request.data.content).text, "stored WORD-w7x");
+    assert.equal(JSON.parse(h.sends[1].request.data.content).text, "stored WORD-w7x\n\n【IDLE】");
     // The session the refusal left serving keeps its memory: the fake model
     // answers with the first word it saw in that session — the second turn
     // ran in the same session, which nothing stopped.
@@ -2376,11 +2399,38 @@ test(
     assert.ok(elapsed < 60_000, "bounded: " + elapsed);
     assert.ok(withdrawn.withdrawnAt >= decided.decidedAt);
     // The cut turn's callback settled as received at its durable receipt —
-    // and only that: the model saw the source once, no reply exists, none
-    // was sent; the ledger and the snapshot say it never completed.
+    // and only that: the model saw the source once, no reply exists; the
+    // ledger and the snapshot say it never completed. What the owner heard
+    // is the route's own wire: the cut turn's "processing" sentence, its
+    // blocked settlement sentence, then the queued source's one fixed
+    // sentence for a dispatch refused before any launch — never silence,
+    // never an invented reply. Each notice uuid is the route's deterministic
+    // per-source dedupe key: sha256 of kind:projectId:sourceKey, 32 hex.
     assert.equal(x.status, "received");
     assert.equal(h.requests, 1);
-    assert.equal(h.sends.length, 0);
+    assert.deepEqual(
+      h.sends.map((s) => s.request.data),
+      [
+        {
+          receive_id: "oc_dm",
+          msg_type: "text",
+          content: JSON.stringify({ text: "【执行中】已收到，正在处理。" }),
+          uuid: "82f6414529c8106918caa1f35c61a8aa",
+        },
+        {
+          receive_id: "oc_dm",
+          msg_type: "text",
+          content: JSON.stringify({ text: "【阻塞】处理结果未知（可能已执行一部分）。请先核对再决定是否重发。" }),
+          uuid: "0cb050ec09e84d283846a3586d1b59d1",
+        },
+        {
+          receive_id: "oc_dm",
+          msg_type: "text",
+          content: JSON.stringify({ text: "【阻塞】这条消息没有执行：上一轮对话尚未结束。请稍后重新发送。" }),
+          uuid: "76c60f75b96c64420b33ad24101326e8",
+        },
+      ],
+    );
     // The claim queued behind the cut turn is cut with the same withdrawal:
     // never started (its only dispatch was refused before any launch), kept
     // out as never served — deduped, never replayed, never the ordinary path.
@@ -2417,7 +2467,8 @@ test(
     await new Promise((r) => setTimeout(r, 300));
     assert.equal(h.arrivals[2].status, "ignored");
     assert.equal(h.requests, 1);
-    assert.equal(h.sends.length, 0);
+    // Nothing further was sent: the redelivery stayed out, nothing ran again.
+    assert.equal(h.sends.length, 3);
     assert.equal(h.applied.length, 0);
     assert.equal(withdrawalDiagnostics(h).length, 2);
   },
@@ -2492,13 +2543,55 @@ test(
     assert.deepEqual(snapshot.ownerPilotClaudeRouting, {
       projectId: "p", status: "composed", interrupted: 1, refused: 1, refusedBeforeStart: 1,
     });
-    // The route serves on: the third source's turn answers once the gate
-    // opens; the cut and refused sources stay answered by nobody.
+    // The route serves on: the third source's turn — the one that kept the
+    // chain busy past the bound — answers once the gate opens; the cut and
+    // refused sources stay answered by nobody. What the owner heard in full
+    // while the withdrawal refused: the cut turn's "processing" sentence,
+    // its blocked settlement sentence, the refused source's one fixed
+    // sentence, the third turn's own "processing" sentence, and only then
+    // the third source's reply. Each notice uuid is the route's
+    // deterministic per-source dedupe key: sha256 of
+    // kind:projectId:sourceKey, 32 hex; the reply's uuid is its own random
+    // delivery attempt id.
     h.openModel();
-    await eventually(() => h.sends.length === 1, "the third source's reply", 120000);
+    await eventually(() => h.sends.length === 5, "the third source's reply after the four notices", 120000);
     await new Promise((r) => setTimeout(r, 300));
     assert.equal(h.requests, 2, "one request for the cut turn, one for the served one");
-    assert.match(JSON.parse(h.sends[0].request.data.content).text, /stored WORD-w9z/);
+    assert.deepEqual(
+      h.sends.map((s) => s.request.data),
+      [
+        {
+          receive_id: "oc_dm",
+          msg_type: "text",
+          content: JSON.stringify({ text: "【执行中】已收到，正在处理。" }),
+          uuid: "fb3118c3ccdcb2122c27bcc9d031c812",
+        },
+        {
+          receive_id: "oc_dm",
+          msg_type: "text",
+          content: JSON.stringify({ text: "【阻塞】处理结果未知（可能已执行一部分）。请先核对再决定是否重发。" }),
+          uuid: "7575efafc3a125f4f83a689560023b22",
+        },
+        {
+          receive_id: "oc_dm",
+          msg_type: "text",
+          content: JSON.stringify({ text: "【阻塞】这条消息没有执行：上一轮对话尚未结束。请稍后重新发送。" }),
+          uuid: "eabad46bfdb3d84cbf7ed39056aa9397",
+        },
+        {
+          receive_id: "oc_dm",
+          msg_type: "text",
+          content: JSON.stringify({ text: "【执行中】已收到，正在处理。" }),
+          uuid: "2e387eef72fb8f009d69e4e7f07a055d",
+        },
+        {
+          receive_id: "oc_dm",
+          msg_type: "text",
+          content: JSON.stringify({ text: "stored WORD-w9z\n\n【IDLE】" }),
+          uuid: h.sends[4].request.data.uuid,
+        },
+      ],
+    );
     const served = await a.snapshot();
     assert.equal(served.ownerPilotClaudeRouting.interrupted, 1, "the cut turn is still this stop's to account");
     assert.equal(served.ownerPilotClaudeRouting.refused, 1);
@@ -2584,7 +2677,7 @@ test(
     await h.acked(a.p, 2);
     assert.equal(h.sends[1].failed, undefined);
     // Same session, same memory: the fake model's first word again.
-    assert.equal(JSON.parse(h.sends[1].request.data.content).text, "stored WORD-wx5x");
+    assert.equal(JSON.parse(h.sends[1].request.data.content).text, "stored WORD-wx5x\n\n【IDLE】");
     await eventually(
       async () => {
         const l = await h.ledger();
