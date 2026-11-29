@@ -21,9 +21,14 @@ export const STATUS_NOTICE_LIMITS = {
   unknownStartMs: 2 * 60_000,
   // At least this long between successive rows of one delivery and kind, so
   // a flapping connection cannot churn cancel/re-create cycles without
-  // bound. Deliberately no hard cap: after a long quiet period the re-create
-  // must still be possible.
-  rowMinIntervalMs: 600_000,
+  // bound. This interval only constrains the cancel → re-create loop; a row
+  // that is not cancelled (e.g. already sent) blocks re-creation forever via
+  // the non-cancelled check. For the start kind the age window is the real
+  // cap, so this value must stay below startMaxAgeMs − startStableMs or the
+  // re-create would become unreachable (pinned in the suite). The longer
+  // unknown-start / unknown-stale TTLs keep their re-creates reachable after
+  // arbitrarily long quiet periods — there is deliberately no hard cap.
+  rowMinIntervalMs: 300_000,
   // Start evidence but no cursor movement for this long → unknown-stale.
   staleMs: 30 * 60_000,
   unknownTtlMs: 2 * 3_600_000,

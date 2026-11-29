@@ -970,8 +970,8 @@ test("an expired unknown notice cancels and re-notifies with the next sequence",
 });
 
 // F8: connection-flap containment — a new row of one delivery and kind waits
-// at least ten minutes after the previous row of any status.
-test("a re-created notice of one kind waits ten minutes after the previous row", async (t) => {
+// at least rowMinIntervalMs after the previous row of any status.
+test("a re-created notice of one kind waits rowMinIntervalMs after the previous row", async (t) => {
   const f = await awaitingFixture(t);
   const nobody = () =>
     nativeSnapshot(f.dir, {
@@ -1580,10 +1580,21 @@ async function restartRuntime(f) {
   return { runtime, store, sent, prompts };
 }
 
-// F8 re-pin: the boot-cancelled start row no longer re-fires. The ten-minute
-// creation interval outlives the start evidence window (ten minutes from the
-// recorded observation), so the same evidence never supports a second row.
-test("a queued start notice cancels across boots and never re-fires from the same evidence", async (t) => {
+// H1 structural pin: for the start kind a cancelled row can only be
+// re-created inside the age window, so the row interval must stay below
+// startMaxAgeMs − startStableMs or the re-create becomes unreachable.
+test("start re-creation stays reachable: rowMinIntervalMs < startMaxAgeMs − startStableMs", () => {
+  assert.ok(
+    STATUS_NOTICE_LIMITS.rowMinIntervalMs <
+      STATUS_NOTICE_LIMITS.startMaxAgeMs - STATUS_NOTICE_LIMITS.startStableMs,
+  );
+});
+
+// H1 (a): a boot-cancelled start row re-fires exactly once once the row
+// interval has passed, the read re-confirms the delivery, and the recorded
+// evidence is still inside the age window; with the connection available the
+// new row is actually sent.
+test("a boot-cancelled start notice re-fires once inside the age window when the read re-confirms", async (t) => {
   const f = await readStartFixture(t);
   f.runtime.unreadyProjects.add("p1");
   f.advance(20000);
@@ -1591,27 +1602,112 @@ test("a queued start notice cancels across boots and never re-fires from the sam
   await f.runtime.syncNative();
   const first = noticeRows(f)[0];
   assert.equal(first.status, "queued");
-  const boot1 = f.runtime.statusBoot;
   const r2 = await restartRuntime(f);
   f.store = r2.store; // reads must go through the new boot's store
-  assert.notEqual(r2.runtime.statusBoot, boot1);
-  r2.runtime.unreadyProjects.add("p1");
-  r2.runtime.native = { read: async () => idleSnapshot(f.dir) };
-  await r2.runtime.syncNative();
-  let rows = noticeRows(f);
-  assert.equal(rows.length, 1);
-  assert.equal(rows[0].id, first.id);
-  assert.equal(rows[0].status, "cancelled");
-  assert.equal(rows[0].statusNotice.cancelReason, "boot");
-  // Even past the creation interval the recorded start is too old to claim.
+  r2.runtime.native = {
+    read: async () => nativeSnapshot(f.dir, { turn: turnEvidence(f.prompt) }),
+  };
   f.advance(STATUS_NOTICE_LIMITS.rowMinIntervalMs);
   await r2.runtime.syncNative();
-  rows = noticeRows(f);
-  assert.equal(rows.length, 1);
+  const rows = noticeRows(f);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[1].id, `status-start-${f.d.id}-2`);
+  assert.equal(rows[1].statusNotice.kind, "start");
+  assert.equal(rows[1].statusNotice.boot, r2.runtime.statusBoot);
+  // The row joins after the flush pass snapshot; the next trip sends it —
+  // recover() opens no connection, so give boot2 the fixture transport.
+  r2.runtime.connections.set("p1", r2.runtime.connectionFactory());
+  await r2.runtime.syncNative();
+  const sent = noticeRows(f).find((m) => m.id === rows[1].id);
+  assert.equal(sent.status, "sent");
+  assert.equal(
+    r2.sent.some((m) => m.text === sent.text),
+    true,
+    "the re-created notice is sent when the connection is available",
+  );
   assert.equal(
     r2.sent.some((m) => m.text === first.text),
     false,
-    "the stale boot's row is never re-sent",
+    "the cancelled first row is never re-sent",
+  );
+});
+
+// H1 (b): inside the row interval the boot-cancelled start row stays silent.
+test("a boot-cancelled start notice stays silent inside the row interval", async (t) => {
+  const f = await readStartFixture(t);
+  f.runtime.unreadyProjects.add("p1");
+  f.advance(20000);
+  f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  await f.runtime.syncNative();
+  const first = noticeRows(f)[0];
+  assert.equal(first.status, "queued");
+  const r2 = await restartRuntime(f);
+  f.store = r2.store;
+  r2.runtime.unreadyProjects.add("p1");
+  r2.runtime.native = {
+    read: async () => nativeSnapshot(f.dir, { turn: turnEvidence(f.prompt) }),
+  };
+  f.advance(STATUS_NOTICE_LIMITS.rowMinIntervalMs - 1000);
+  await r2.runtime.syncNative();
+  const rows = noticeRows(f);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].id, first.id);
+  assert.equal(
+    r2.sent.some((m) => m.statusNotice?.kind === "start"),
+    false,
+  );
+});
+
+// H1 (c): past the age window the boot-cancelled start row stays silent —
+// the failure shape is silence, never a misreport.
+test("a boot-cancelled start notice stays silent past the start age window", async (t) => {
+  const f = await readStartFixture(t);
+  f.runtime.unreadyProjects.add("p1");
+  f.advance(20000);
+  f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  await f.runtime.syncNative();
+  const first = noticeRows(f)[0];
+  assert.equal(first.status, "queued");
+  const r2 = await restartRuntime(f);
+  f.store = r2.store;
+  r2.runtime.unreadyProjects.add("p1");
+  r2.runtime.native = {
+    read: async () => nativeSnapshot(f.dir, { turn: turnEvidence(f.prompt) }),
+  };
+  f.advance(STATUS_NOTICE_LIMITS.startMaxAgeMs + 1000);
+  await r2.runtime.syncNative();
+  const rows = noticeRows(f);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].id, first.id);
+  assert.equal(
+    r2.sent.some((m) => m.text?.includes(STATUS_NOTICE_TAGS.executing)),
+    false,
+    "no start notice is misreported outside the age window",
+  );
+});
+
+// H1 (d): a start row that was already sent is never re-created, at any
+// interval — the permanent duplicate guard is the non-cancelled status, not
+// the interval.
+test("a sent start notice is never re-created regardless of the row interval", async (t) => {
+  const f = await readStartFixture(t);
+  f.advance(20000);
+  f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  await f.runtime.syncNative();
+  const first = noticeRows(f)[0];
+  assert.equal(first.status, "sent");
+  f.runtime.native = {
+    read: async () => nativeSnapshot(f.dir, { turn: turnEvidence(f.prompt) }),
+  };
+  f.advance(STATUS_NOTICE_LIMITS.rowMinIntervalMs);
+  await f.runtime.syncNative();
+  const rows = noticeRows(f);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].id, first.id);
+  assert.equal(
+    f.sent.filter((m) => m.text?.includes(STATUS_NOTICE_TAGS.executing)).length,
+    1,
+    "the delivered notice is never duplicated",
   );
 });
 
@@ -1712,7 +1808,7 @@ test("a queued unknown-start notice cancels across boots and re-fires with the n
   await f.runtime.syncNative();
   const first = noticeRows(f)[0];
   assert.equal(first.status, "queued");
-  // F8 re-pin: the re-create respects the ten-minute row interval, so the
+  // F8 re-pin: the re-create respects the rowMinIntervalMs interval, so the
   // restart lands past it and the next sequence still fires.
   f.advance(STATUS_NOTICE_LIMITS.rowMinIntervalMs);
   const r2 = await restartRuntime(f);
@@ -1731,10 +1827,10 @@ test("a queued unknown-start notice cancels across boots and re-fires with the n
 
 test("an unavailable native read after a restart cancels the boot's queued rows", async (t) => {
   const f = await awaitingFixture(t);
-  // F8 re-pin: the cross-boot re-create needs the ten-minute row interval to
-  // have elapsed, so the pre-restart clock advances past it (start rows no
-  // longer re-create across boots at all — their evidence window is shorter
-  // than the interval).
+  // F8 re-pin: the cross-boot re-create needs the rowMinIntervalMs interval
+  // to have elapsed, so the pre-restart clock advances past it. (Start rows
+  // also re-create across boots once the interval has passed, but only inside
+  // their age window — this test pins the unknown-start kind.)
   const nobody = () =>
     nativeSnapshot(f.dir, {
       turn: turnEvidence("别的会话正在执行的内容", { agentState: "done" }),

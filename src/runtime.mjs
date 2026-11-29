@@ -4058,8 +4058,13 @@ export class Runtime {
     // Connection-flap containment: a new row of this delivery and kind waits
     // at least rowMinIntervalMs after the previous row of any status, so
     // disconnect-cancel / reconnect-re-create cycles cannot grow without
-    // bound. No hard cap: after a long quiet period re-creation must still
-    // be possible.
+    // bound. The interval only gates this cancel → re-create loop; the
+    // non-cancelled check above is what permanently prevents duplicates of a
+    // delivered row. For the start kind re-creation is additionally bounded
+    // by the age window below, so rowMinIntervalMs must stay below
+    // startMaxAgeMs − startStableMs (pinned in the suite); the longer
+    // unknownTtlMs keeps the unknown kinds re-creatable after arbitrarily
+    // long quiet periods.
     const previous = existing.reduce(
       (a, m) => (a === null || m.createdAt > a.createdAt ? m : a),
       null,
