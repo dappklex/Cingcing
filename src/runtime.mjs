@@ -3859,6 +3859,14 @@ export class Runtime {
     }
     // unknown-stale
     if (!Number.isFinite(d.turnStartedObservedAt)) return false;
+    // An untrustworthy observation cannot support the claim (B5: complete ∧
+    // stable). Intentional deviation from B5: there is deliberately no
+    // working ∧ ¬interrupted requirement here — a turn already done or
+    // interrupted with thirty minutes of no activity and no reply landing is
+    // exactly the stall the user needs to know about, and the copy honestly
+    // says it cannot tell running from stopped. Adding the condition would
+    // turn this case into a permanent silence.
+    if (!latest.complete || !latest.stable) return false;
     if (latest.currentTurn?.matchedId !== d.id) return false;
     const activity = this.statusActivity.get(key);
     return (

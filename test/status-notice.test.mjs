@@ -899,6 +899,100 @@ test("cursor movement resets the stale clock", async (t) => {
   }
 });
 
+// F3: an untrustworthy latest observation (unstable or incomplete) cannot
+// support the stale claim even when the activity clock has run out.
+test("an unstable latest observation does not report unknown-stale", async (t) => {
+  const f = await readStartFixture(t);
+  f.runtime.native = {
+    read: async () => nativeSnapshot(f.dir, { turn: turnEvidence(f.prompt) }),
+  };
+  f.advance(20000);
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 1);
+  f.advance(30 * 60_000);
+  f.runtime.native = {
+    read: async () =>
+      nativeSnapshot(f.dir, {
+        turn: turnEvidence(f.prompt),
+        stable: false,
+      }),
+  };
+  await f.runtime.syncNative();
+  const latest = f.runtime.statusLatest.get("p1:owner");
+  assert.equal(latest.complete, true);
+  assert.equal(latest.stable, false);
+  assert.equal(
+    noticeRows(f).some((m) => m.statusNotice.kind === "unknown-stale"),
+    false,
+  );
+  assert.equal(f.sent.length, 1, "only the start notice went out");
+});
+
+test("an incomplete latest observation does not report unknown-stale", async (t) => {
+  const f = await readStartFixture(t);
+  f.runtime.native = {
+    read: async () => nativeSnapshot(f.dir, { turn: turnEvidence(f.prompt) }),
+  };
+  f.advance(20000);
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 1);
+  f.advance(30 * 60_000);
+  f.runtime.native = {
+    read: async () =>
+      nativeSnapshot(f.dir, {
+        turn: turnEvidence(f.prompt),
+        complete: false,
+      }),
+  };
+  await f.runtime.syncNative();
+  assert.equal(
+    noticeRows(f).some((m) => m.statusNotice.kind === "unknown-stale"),
+    false,
+  );
+});
+
+// F3 (PR-C): the agent reached done two minutes after the start and the cursor
+// has not moved for thirty minutes — the notice fires although the agent is no
+// longer working. This is an intentional deviation from B5's working ∧
+// ¬interrupted requirement: the copy honestly says it cannot tell running from
+// stopped, and adding the condition would silence this stall forever.
+test("a thirty-minute silent cursor reports unknown-stale even with the agent done", async (t) => {
+  const f = await readStartFixture(t);
+  f.runtime.native = {
+    read: async () => nativeSnapshot(f.dir, { turn: turnEvidence(f.prompt) }),
+  };
+  f.advance(20000);
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 1);
+  f.advance(120_000);
+  f.runtime.native = {
+    read: async () =>
+      nativeSnapshot(f.dir, {
+        turn: turnEvidence(f.prompt, { agentState: "done", cursor: "c-done" }),
+      }),
+  };
+  await f.runtime.syncNative();
+  assert.equal(
+    noticeRows(f).some((m) => m.statusNotice.kind === "unknown-stale"),
+    false,
+    "the fresh cursor restarts the stale clock",
+  );
+  f.advance(29 * 60_000);
+  await f.runtime.syncNative();
+  assert.equal(
+    noticeRows(f).some((m) => m.statusNotice.kind === "unknown-stale"),
+    false,
+  );
+  f.advance(2 * 60_000);
+  await f.runtime.syncNative();
+  const stale = noticeRows(f).find(
+    (m) => m.statusNotice.kind === "unknown-stale",
+  );
+  assert.ok(stale);
+  assert.equal(stale.status, "sent");
+  assert.ok(stale.text.includes("没有新的活动记录"));
+});
+
 test("cursor movement cancels a queued stale notice and later silence re-notifies", async (t) => {
   const f = await readStartFixture(t);
   const working = (cursor) =>
