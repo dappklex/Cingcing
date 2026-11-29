@@ -91,8 +91,9 @@ const runTool = (stateDir, key, writeId, opts = {}) => {
   );
 };
 // The real CLI entry: only for the entry-guard/usage path, which reads
-// nothing (no orca, no journal) — a preloaded stray environment variable
-// must grant it nothing.
+// nothing (no orca, no journal). This case proves the argv parse and the
+// usage refusal only — it never reaches the status read; env-inertness of
+// that read rests on the static zero-hits pin plus module-path equivalence.
 const runCli = (args, extraEnv = {}) =>
   new Promise((resolve) => {
     execFile(
@@ -117,6 +118,7 @@ const failedStage = async (t, root, runtimeId = "rt-failed", opts = {}) => {
     birth: 123.5,
     hostPid: opts.attemptHostPid ?? hostPid,
   };
+  if (opts.dropAttemptPid) delete attempt.pid;
   if (!opts.noAttempt)
     await fs.writeFile(
       join(stage, "candidate-attempt.json"),
@@ -539,6 +541,28 @@ test("refuses failed-stage mismatches, missing generation evidence, a live candi
     },
     "attempt names another host generation",
   );
+  // A malformed candidate pid is not evidence of "not running": it refuses
+  // before the interlock. (The old tool coerced pid with Number() into
+  // process.kill and read a type error as "not alive", letting a stage with
+  // a missing, non-numeric, fractional or non-positive pid settle.)
+  await refuse(
+    {
+      failedStage: (
+        await failedStage(t, root, "rt-failed", { dropAttemptPid: true })
+      ).dir,
+    },
+    "attempt names no pid",
+  );
+  for (const badPid of ["abc", 1.5, 0, -1]) {
+    await refuse(
+      {
+        failedStage: (
+          await failedStage(t, root, "rt-failed", { attemptPid: badPid })
+        ).dir,
+      },
+      `attempt pid ${JSON.stringify(badPid)} is not a candidate pid`,
+    );
+  }
   // A candidate Main that is still running refuses; once it really exits the
   // same invocation settles.
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
@@ -587,7 +611,7 @@ test("refuses failed-stage mismatches, missing generation evidence, a live candi
   }
 });
 
-test("the removed CINGCING_SETTLEMENT_STATUS_JSON seam is gone: a preloaded environment grants nothing", async (t) => {
+test("the removed CINGCING_SETTLEMENT_STATUS_JSON seam is gone: zero static hits, module-path equivalence with the variable preloaded, and a CLI usage refusal", async (t) => {
   const f = await fixture(t);
   const root = f.domain.namespaceRoot;
   const journalPath = join(root, "credential-intents.json");
@@ -619,8 +643,10 @@ test("the removed CINGCING_SETTLEMENT_STATUS_JSON seam is gone: a preloaded envi
   } finally {
     delete process.env.CINGCING_SETTLEMENT_STATUS_JSON;
   }
-  // CLI: the entry guard parses argv (usage refusal before any status read),
-  // and a preloaded variable grants the real entry point nothing either.
+  // CLI: the entry guard parses argv and refuses on usage before any status
+  // read — this case proves the argv parse only, not env-inertness of the
+  // status read (that is the static zero-hits pin plus the module-path
+  // equivalence asserted above).
   const cli = await runCli(
     [root, "app:p", writeId],
     {
@@ -681,6 +707,13 @@ test("an audit rewrite failure leaves the journal abandoned, the audit attempted
     /^refusing: journal already abandoned; audit still reads attempted at /,
   );
   assert.equal(r.stderr.includes(auditPath), true);
+  // The tool's own rewrite temp did not survive the failure: only the
+  // backup and the attempted audit (here held aside by the test) remain in
+  // the namespace — no `.settlement-audit.*.tmp` residue.
+  assert.deepEqual(
+    (await fs.readdir(root)).filter((n) => n.endsWith(".tmp")),
+    [],
+  );
   // The settlement itself is durable: the allowed non-zero-write outcome.
   const after = await readCredentialIntentsFile({ namespaceRoot: root });
   assert.deepEqual(after.value.keys["app:p"], {

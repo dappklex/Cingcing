@@ -42,7 +42,10 @@
 // tests and rehearsals; runStatus stands in for the `orca status` read and
 // receives { args, cwd, env }. There is deliberately no environment-variable
 // injection: a stray value inherited from an operator's shell must never
-// stand in for a host generation.
+// stand in for a host generation. The suite's evidence for that is a static
+// zero-hits pin on this source plus module-path equivalence with a variable
+// preloaded; its CLI case reaches only the usage refusal, never the status
+// read.
 //
 // usage:
 //   node scripts/release/settle-credential-intent.mjs <stateDir> <key> <writeId>
@@ -238,9 +241,11 @@ export async function settle(argv, { runStatus = defaultRunStatus } = {}) {
     refuse(
       "refusing: the failed stage's candidate-attempt.json names a different host generation",
     );
+  if (!Number.isInteger(attempt.pid) || attempt.pid <= 0)
+    refuse("refusing: candidate-attempt.json names no valid candidate pid");
   let candidateAlive = true;
   try {
-    process.kill(Number(attempt.pid), 0);
+    process.kill(attempt.pid, 0);
   } catch (error) {
     candidateAlive = error.code === "EPERM";
   }
@@ -434,11 +439,11 @@ export async function settle(argv, { runStatus = defaultRunStatus } = {}) {
       journalSha256After: sha256(after),
       result: "abandoned",
     };
+    const temp = join(
+      stateDir,
+      `.settlement-audit.${randomBytes(6).toString("hex")}.tmp`,
+    );
     try {
-      const temp = join(
-        stateDir,
-        `.settlement-audit.${randomBytes(6).toString("hex")}.tmp`,
-      );
       const tempHandle = await fs.open(temp, "wx", 0o600);
       try {
         await tempHandle.writeFile(`${JSON.stringify(abandoned, null, 2)}\n`);
@@ -453,7 +458,12 @@ export async function settle(argv, { runStatus = defaultRunStatus } = {}) {
     } catch {
       // The settlement itself is durable and correct; only the review
       // chain's final form is missing. The attempted record (journal
-      // digest null) is the true state on disk.
+      // digest null) is the true state on disk. Best-effort remove this
+      // tool's own temp file (ENOENT ignored) so only the backup and the
+      // attempted audit record remain, as the header promises.
+      try {
+        await fs.unlink(temp);
+      } catch {}
       refuse(
         `refusing: journal already abandoned; audit still reads attempted at ${auditPath}`,
       );
