@@ -560,7 +560,16 @@ test(
     execFileSync("git", ["init", "-q", sim], { stdio: "pipe" });
     execFileSync("git", ["-C", sim, "config", "user.email", "t@example.invalid"], { stdio: "pipe" });
     execFileSync("git", ["-C", sim, "config", "user.name", "t"], { stdio: "pipe" });
-    for (const name of ["cli-sequence-rehearsal.mjs", "git-common-dir.mjs"])
+    // The copied driver must carry every one of its scripts/rehearsal sibling
+    // imports — since the gate-predicate extraction it also imports
+    // p3-cross-generation-gate.mjs statically, and a copy without it dies at
+    // module load (ERR_MODULE_NOT_FOUND) instead of reaching the own-repo
+    // guard this test pins.
+    for (const name of [
+      "cli-sequence-rehearsal.mjs",
+      "git-common-dir.mjs",
+      "p3-cross-generation-gate.mjs",
+    ])
       copyFileSync(join(root, "scripts/rehearsal", name), join(sim, "scripts/rehearsal", name));
     execFileSync("git", ["-C", sim, "add", "."], { stdio: "pipe" });
     execFileSync("git", ["-C", sim, "commit", "-q", "-m", "init"], { stdio: "pipe" });
