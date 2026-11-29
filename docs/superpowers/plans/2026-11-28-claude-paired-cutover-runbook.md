@@ -160,10 +160,17 @@ node scripts/stage-owner-pilot.mjs record-candidate <p2-stage>
 #     （transport-credentials.mjs:320-331）；若宿主侧写入失败，该实例进入 drain 不再重放
 #     （credential-completion.mjs:318-326），journal 中该 key 停在 writing，此后任何原子实例的凭据
 #     读写一律拒 credential_write_unreconciled（transport-credentials.mjs:320-331；设计如此，
-#     plugin-owner-boundary-design.md:172-180），且发布闸门同样拒之（assertSettledJournal 单一
-#     实现，实际闸门五处：stage-owner-pilot.mjs 的 prepare（含 prepare-after-settlement，经
-#     verifyStartingJournal）:465 / verify :862 / seal :957 / seal-rollback :1280-1282 与 :1380，
-#     以及 fallback 入口 owner-pilot-fallback.mjs:247——writing 拒、unreconciled 过；
+#     plugin-owner-boundary-design.md:172-180），且发布闸门同样拒之（单一实现 assertSettledJournal，
+#     实际闸门五处，stage 侧四处按动作与时机定位——在 stage-owner-pilot.mjs 内全局搜
+#     verifyStartingJournal / assertSettledJournal 即达，不钉绝对行号：prepare 家族经
+#     verifyStartingJournal（prepare 本身按 schema-5 要求 journal 不在场；各 prepare-after-*，
+#     含 prepare-after-settlement，按 schema-6 要求 journal 在场且已结算；调用点在该分支的
+#     schema 事实核对之前）；verify 两个分支各过一次闸门——活体分支在 verifyLivePackage 与
+#     assertLiveAtomic 之后，dead 前任分支在 deadHandoverPredecessor 证据链重跑之后；seal 在
+#     受限产物核对之后、SQLite 快照独立性核对之前；seal-rollback 过两次——首次激活前分支经
+#     verifyStartingJournal，其后 writerExclusion 取锁前无条件 assertSettledJournal，
+#     checkQuiescentHost 之后、handoff.json 写入之前再 assertSettledJournal 一次；以及 fallback
+#     入口 owner-pilot-fallback.mjs:247 的激活门 assertSettledJournal——writing 拒、unreconciled 过；
 #     close-owner-pilot 没有 journal 闸门，close 路径不读 credential journal）；候选带一次性
 #     candidate-attempt.json 不可重载（owner-pilot-entry.mjs:119-128）→ **停、报告协调线；
 #     不得重载、不得重录**。结算 = 协调线放行后，按序：
@@ -198,7 +205,8 @@ node scripts/stage-owner-pilot.mjs record-candidate <p2-stage>
 #         包同样已归档。此时站点停在什么状态、以何种方式恢复服务，由协调线裁定（本 runbook 不
 #         给命令）。停机报告须记录：备份路径、attempted/abandoned 审计路径、结算回执。两条事实
 #         随报告带上：(a) managed-claude.sqlite 由 handover 生效后的首次成功路由装配创建
-#         （managed-claude-routing.mjs:427→:454，pilotHandoff :268-269 要求 handover 已生效），
+#         （managed-claude-routing.mjs:427→:454，pilotHandoff 的 ownerPilotHandoverInEffect
+#         在效检查要求 handover 已生效），
 #         而本凭据步先于 switch → 失败后 stateDir 不会有该文件（seal/switch 对 unreconciled 无
 #         额外拒绝；重录前该 key 的每次启动以 credential_write_unreconciled 失败，设计内）。
 #         (b) 不变式：fallback 入口与候选都绑定宿主代际（site.hostPid 钉 / 一次性
@@ -222,7 +230,7 @@ node scripts/stage-owner-pilot.mjs record-candidate <p2-stage>
 #         但 unreconciled key 的每次凭据读/写/删以 `credential_write_unreconciled` 拒（launch 读
 #         拒 → 会话不启动；凭据面板同样拒），与候选侧重录前的启动失败同码；恢复仍只经原子
 #         入口同 key 全新写入（epoch+1）。行为钉 = `test/claude-fallback-credential-gate.test.mjs`
-#         9 例。不变的部分：verifyStartingJournal 的 stage 侧实现（stage-owner-pilot.mjs:485-496）
+#         9 例。不变的部分：verifyStartingJournal 的 stage 侧实现（stage-owner-pilot.mjs:485-493）
 #         仍接受 unreconciled，「失败 P2 之后重新 prepare」路径仍未交付（步骤 (4) 停）——变的
 #         只是：即使将来在新宿主上重新 prepare 并引导 schema-6 fallback，未知值也不再可读。
 node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9（受信写者决定，一次性）
