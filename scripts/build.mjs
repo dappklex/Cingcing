@@ -95,6 +95,10 @@ if (Object.hasOwn(mainBuild.metafile.inputs, "src/conversation-store.mjs"))
   throw new Error("Conversation storage must remain outside the default plugin bundle");
 await copyFile("src/cli.mjs", `${out}/cli.mjs`);
 await copyFile("src/owner-codex-account-probe.py", `${out}/owner-codex-account-probe.py`);
+// The credential face loads its acceptance rule by a runtime URL literal
+// (src/main.mjs), so the module must ship beside the bundle; the check below
+// keeps it out of the main bundle itself.
+await copyFile("src/claude-managed.mjs", `${out}/claude-managed.mjs`);
 // The independent worker cannot resolve dependencies from the plugin install's
 // parent checkout. Bundle its SDK transports and ledger; node:sqlite remains a
 // built-in dependency of the explicitly selected Node >=24 service runtime.

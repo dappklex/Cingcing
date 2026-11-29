@@ -145,6 +145,19 @@ orca plugin dev unload <p1-stage>/candidate --json            # 卸载已结清�
 node scripts/stage-owner-pilot.mjs seal <p2-stage> --stable-administrator-inputs --no-independent-config-server
 orca plugin dev load <p2-stage>/candidate --json              # → --approve <候选指纹>
 node scripts/stage-owner-pilot.mjs record-candidate <p2-stage>
+# 录入 live 网关启动时读取的那把 Claude 凭据（唯一录入面 set-claude-credential，即 claude-managed.mjs 的
+#   claude:<projectId>:<profileId> 读取点；不是模型映射）。没有这把凭据，每次 Claude 私聊启动都停在
+#   waiting_credentials（静默：来源已认领、不再重派）。owner 本人亲手执行，value 不经协调线：
+#   orca plugin dev request <ABS p2-stage>/candidate set-claude-credential \
+#     --data "$(cat <仓库外 0600 文件>)" --environment local --json --timeout-ms 60000
+#   （0600 文件内容恰为：{"projectId":"<e8bb718d-…>","profileId":"<提案里的 profile.id>","value":"<GLM key>"}）
+#   projectId 的来源：P2 提案（--managed-claude-proposal）里绑定工作区的 projects[].projectId
+#     （managed-claude-routing.mjs 的绑定读取路径 :341-402 / :506-522），不是随手标识符。
+#   本步任何 plugin_request_failed 都停，报告协调线（错误消息只含静态文案，绝不含 value）。
+#   value 经 --data 进入本机进程 argv 列表（同机用户可见；设计已接受此面）。
+#   原子路径经 transport-credentials 日志提交：journal 未走到 acknowledged 即拒绝且零写
+#     （transport-credentials.mjs:312-321）；若宿主侧写入失败，该实例不再重放，处置 = 重载 candidate 再录
+#     （credential-completion.mjs:318-326）。
 node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9（受信写者决定，一次性）
 ```
 
