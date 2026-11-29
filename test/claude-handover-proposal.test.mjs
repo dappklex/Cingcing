@@ -174,6 +174,23 @@ test("a Claude proposal refuses whatever the switch step would refuse, without w
     }),
     { code: "CLAUDE_HANDOVER_SETTLEMENT_STALE" },
   );
+  // A tampered settlement whose facts carry a foreign anchor digest (only the
+  // digest differs — ledger file identity and the rest still match) is stale
+  // too (D2/M05): the record builder compares the settlement facts' digests
+  // against the CURRENT anchor, not just the ledger file id.
+  const tampered = structuredClone(
+    pilotSettlement({ ledgerFile: s.ledgerFile, state: current, projectId: "p" }),
+  );
+  tampered.facts.anchorDigest = "d".repeat(64);
+  assert.throws(
+    () => claudeHandoverProposal({
+      file,
+      state: current,
+      projectId: "p",
+      settlement: tampered,
+    }),
+    { code: "CLAUDE_HANDOVER_SETTLEMENT_STALE" },
+  );
 });
 
 // The bc15c26 record shape, pinned before the R1 extraction of the record

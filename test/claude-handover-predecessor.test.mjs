@@ -1255,6 +1255,13 @@ test("R1d an old handover whose settlement is not this ledger's refuses the re-d
     (s) => { s.enrollmentId = "other-enrollment"; },
     (s) => { s.schema = 5; },
     (s) => { s.lifecycle = "active"; },
+    // The settlement facts' digests bind too (D2/M05): the old record's
+    // settlement must be the CURRENT facts' superset twin — a flipped anchor
+    // or activations digest, or a missing key, is not this ledger's
+    // settlement even when the record's top-level digests still match.
+    (s) => { s.anchorDigest = "f".repeat(64); },
+    (s) => { s.activationsDigest = "e".repeat(64); },
+    (s) => { delete s.activationsDigest; },
   ]) {
     const old = JSON.parse(JSON.stringify(world.derivedHandover));
     mutate(old.settlement);

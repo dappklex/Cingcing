@@ -246,7 +246,10 @@ export function rederiveSuccessorHandover({ stateDir, state, projectId, oldHando
       oldHandover.settlement.schema === handover.settlement.schema &&
       oldHandover.settlement.ledgerFileId === handover.settlement.ledgerFileId &&
       oldHandover.settlement.enrollmentId === handover.settlement.enrollmentId &&
-      oldHandover.settlement.lifecycle === handover.settlement.lifecycle,
+      oldHandover.settlement.lifecycle === handover.settlement.lifecycle &&
+      oldHandover.settlement.anchorDigest === handover.settlement.anchorDigest &&
+      oldHandover.settlement.activationsDigest ===
+        handover.settlement.activationsDigest,
     "The predecessor handover settlement is not this ledger's",
   );
   return handover;
