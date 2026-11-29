@@ -145,6 +145,12 @@ orca plugin dev unload <p1-stage>/candidate --json            # 卸载已结清�
 node scripts/stage-owner-pilot.mjs seal <p2-stage> --stable-administrator-inputs --no-independent-config-server
 orca plugin dev load <p2-stage>/candidate --json              # → --approve <候选指纹>
 node scripts/stage-owner-pilot.mjs record-candidate <p2-stage>
+# 录入 live 网关启动时读取的那把 Claude 凭据（唯一录入面 set-claude-credential，即 claude-managed.mjs 的
+#   claude:<projectId>:<profileId> 读取点；不是模型映射）。没有这把凭据，每次 Claude 私聊启动都停在
+#   waiting_credentials（静默：来源已认领、不再重派）。owner 本人亲手执行，value 不经协调线：
+#   orca plugin dev request <ABS p2-stage>/candidate set-claude-credential \
+#     --data "$(cat <仓库外 0600 文件>)" --environment local --json --timeout-ms 60000
+#   （0600 文件内容恰为：{"projectId":"<e8bb718d-…>","profileId":"<提案里的 profile.id>","value":"<GLM key>"}）
 node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9（受信写者决定，一次性）
 ```
 
