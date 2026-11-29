@@ -40,7 +40,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
@@ -72,6 +72,12 @@ import {
 } from "../src/managed-owner-pilot-contract.mjs";
 import { claudeLedgerPhase } from "../src/managed-claude-ledger-identity.mjs";
 import { startInstalledLoader } from "./fixtures/installed-loader-client.mjs";
+import {
+  assertRehearsalIsolated,
+  collectRehearsalIsolationPrefixes,
+  createRehearsalWorkspaces,
+  rewriteRehearsalWorkspaces,
+} from "./rehearsal/rehearsal-workspaces.mjs";
 
 assert.ok(process.versions.electron, "Run with the installed Orca Helper and ELECTRON_RUN_AS_NODE=1");
 const root = realpathSync(fileURLToPath(new URL("..", import.meta.url)));
@@ -242,6 +248,37 @@ async function runSite(reanchored) {
       copied.push(f);
     }
     site.copiedFiles = copied;
+    // Real-workspace isolation (the same fixture layer as the CLI sequence
+    // rehearsal, scripts/rehearsal/rehearsal-workspaces.mjs): the verbatim
+    // copy names the real projects' workspaces, and every boot below would
+    // otherwise write connection files into the real project dirs
+    // (src/runtime.mjs writeConnection). Rewrite every workspace into this
+    // site's private work root BEFORE anything reads the copy, and collect
+    // the production prefixes each boot refuses on.
+    const isolationWorkRoot = join(stage, "workspaces");
+    const rawCopiedState = JSON.parse(readFileSync(join(stateDir, "state.json"), "utf8"));
+    const isolationPrefixes = collectRehearsalIsolationPrefixes(rawCopiedState, [
+      prod,
+      join(homedir(), ".local/share/cingcing"),
+    ]);
+    const isolatedState = rewriteRehearsalWorkspaces(rawCopiedState, { workRoot: isolationWorkRoot });
+    site.isolation = {
+      workRoot: isolationWorkRoot,
+      ...createRehearsalWorkspaces(isolatedState, { workRoot: isolationWorkRoot }),
+      productionPathsAbsent: true, // stays true unless a boot-time refusal flips it
+      disclosed:
+        "every workspace the copied production state resolved was rewritten into fresh empty 0700 git repos under the site's work root before the first boot (rehearsal distortion); boot() refuses any state still resolving a production path",
+    };
+    writeFileSync(join(stateDir, "state.json"), JSON.stringify(isolatedState), { mode: 0o600 });
+    const assertBootIsolated = (at) => {
+      try {
+        assertRehearsalIsolated(JSON.parse(readFileSync(join(stateDir, "state.json"), "utf8")), isolationPrefixes);
+      } catch (error) {
+        site.isolation.productionPathsAbsent = false;
+        site.isolation.lastRefusal = { at, message: String(error.message) };
+        throw error;
+      }
+    };
     const copyDb = join(stateDir, "conversations.sqlite");
     const before = JSON.parse(readFileSync(join(stateDir, "state.json"), "utf8"));
     site.copiedStateDigest = sha(readFileSync(join(stateDir, "state.json")));
@@ -433,6 +470,7 @@ async function runSite(reanchored) {
     // Boot the candidate through the real installed loader, stripped
     // credentials (no seatbelt — see the header: /bin/ps is setuid).
     const dir = realpathSync(mkdtempSync(join(tmpdir(), "cingcing-settlement-loader-")));
+    assertBootIsolated("candidate boot"); // real-workspace gate: refuse before any loader start
     let worker;
     try {
       worker = await startInstalledLoader({
@@ -661,6 +699,7 @@ async function runSite(reanchored) {
       rmSync(join(retiredCandidate, "main.mjs"));
       rmSync(join(retiredCandidate, "orca-plugin.json"));
       const dir2 = realpathSync(mkdtempSync(join(tmpdir(), "cingcing-settlement-loader-")));
+      assertBootIsolated("rollback boot"); // real-workspace gate: refuse before any loader start
       let fbWorker;
       try {
         fbWorker = await startInstalledLoader({
