@@ -532,6 +532,22 @@ test("a receipt-only start reports inside the grace window and goes silent after
   assert.equal(f2.sent.length, 0);
 });
 
+// N2 (H4): creation pin for the grace window's tail — the first observation
+// at 49 s must itself create exactly one queued start row, independent of
+// the 36 s survival pin above.
+test("a first observation at 49 seconds creates exactly one queued start row", async (t) => {
+  const f = await receiptFixture(t);
+  f.runtime.unreadyProjects.add("p1");
+  f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  f.advance(49000); // age 49 s from the recorded observation
+  await f.runtime.syncNative();
+  const rows = noticeRows(f);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].statusNotice.kind, "start");
+  assert.equal(rows[0].statusNotice.source, "receipt");
+  assert.equal(rows[0].status, "queued");
+});
+
 // F1 (PR-B): a start claim must be vetoed when the latest complete read
 // explicitly matches the delivery and contradicts it (no longer working, or
 // interrupted) — even inside the settle window after the evidence was recorded.
