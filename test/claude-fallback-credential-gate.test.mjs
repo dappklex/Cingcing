@@ -1,6 +1,6 @@
 // The ordinary (schema-6 fallback) entry's secrets channel gains a per-key
-// read denial: a Proxy wrapper over the host refuses secrets.get/set out of
-// an unsettled credential journal BEFORE any host call, and passes everything
+// read denial: a gated copy of the host refuses secrets.get/set out of an
+// unsettled credential journal BEFORE any host call, and passes everything
 // else through untouched. This is the acceptance condition the runbook
 // records for the day a "re-prepare after failed P2" path is delivered
 // (runbook d558cfc, review R-r2-2): the ordinary fallback entry
@@ -11,8 +11,13 @@
 // enforce (src/transport-credentials.mjs metadata()). Journal facts: a file
 // the gate cannot read refuses fail-closed (credential_journal_unreadable);
 // a missing file means no keys at all (the assertSettledJournal reading in
-// scripts/release/owner-pilot-site.mjs). Fixture facts only: synthetic
-// values, synthetic state directories, no production, no real orca.
+// scripts/release/owner-pilot-site.mjs). Host fact: the real loader hands
+// activate() an object frozen through and through, so every fake host below
+// replicates that frozen shape (outer frozen, members frozen, call/has
+// arrows, call taking the loader's third options argument) — a plain
+// mutable fake would mask a gate that only works on unfrozen hosts.
+// Fixture facts only: synthetic values, synthetic state directories, no
+// production, no real orca.
 //
 // RED-CONTROL SEAM (deliberate, documented): the gate module is imported
 // dynamically and may be absent. On a tree older than the gate commit the
@@ -64,40 +69,70 @@ const writeJournal = async (dir, keys) => {
   );
 };
 
-// A fake ordinary-entry host (the claude-credential-entry.test.mjs P2 shape)
-// with a secrets counter and a value store. Every secrets call records the
-// ORIGINAL params object so identity can be asserted.
+// A fake ordinary-entry host replicating the real loader's host constructor
+// (plugin-host-entry.js g(), sha256 84e63c7a…, the build assertHost pins):
+// an object literal frozen through and through — outer Object.freeze, every
+// member Object.freeze, host.call/host.has arrow functions, call taking the
+// loader's (method, params, options{signal}) three-argument shape. Every
+// host call records the ORIGINAL params/options references so identity can
+// be asserted.
 function fakeHost(values = {}) {
   const calls = [];
   const store = new Map(Object.entries(values));
   const handlers = new Map();
+  const commands = new Map();
   const dispose = () => ({ dispose() {} });
-  const host = {
-    host: {
-      has: () => true,
-      call: async (name, args) => {
-        if (name === "secrets.get" || name === "secrets.set")
-          calls.push({ name, args });
+  const host = Object.freeze({
+    api: Object.freeze({ major: 1, minor: 0 }),
+    commands: Object.freeze({
+      register(name, fn) {
+        commands.set(name, fn);
+        return dispose();
+      },
+    }),
+    events: Object.freeze({ on() { return dispose(); } }),
+    hooks: Object.freeze({ on() { return dispose(); } }),
+    host: Object.freeze({
+      call: async (name, params, options) => {
+        calls.push({ name, params, options });
         if (name === "secrets.get")
-          return { value: store.has(args.key) ? store.get(args.key) : null };
+          return {
+            value: store.has(params.key) ? store.get(params.key) : null,
+          };
         if (name === "secrets.set") {
-          store.set(args.key, args.value);
+          store.set(params.key, params.value);
           return { ok: true };
         }
         return { ok: true };
       },
-    },
-    panels: {
+      has: (name) => name === "statusBar.update",
+    }),
+    panels: Object.freeze({
       handle(name, fn) {
         handlers.set(name, fn);
         return dispose();
       },
       post() {},
-    },
-    commands: { register: dispose },
-    events: { on: dispose },
-  };
-  return { host, calls, store, handlers };
+    }),
+    storage: Object.freeze({
+      get: async () => null,
+      set: async () => {},
+      delete: async () => {},
+      keys: async () => [],
+    }),
+    settings: Object.freeze({
+      get: async () => ({}),
+      set: async () => {},
+    }),
+    secrets: Object.freeze({
+      get: async () => null,
+      set: async () => {},
+      delete: async () => {},
+    }),
+    grantedCapabilities: Object.freeze([]),
+    log: () => {},
+  });
+  return { host, calls, store, handlers, commands };
 }
 const secretsCalls = (f) =>
   f.calls.filter((c) => c.name === "secrets.get" || c.name === "secrets.set");
@@ -191,8 +226,8 @@ test("(a) acknowledged journal: the wrapped ordinary entry behaves identically t
   // Identical secrets call sequences (the gate itself makes no host calls;
   // the journal read is a local file read).
   assert.deepEqual(
-    secretsCalls(fA).map((c) => [c.name, c.args.key]),
-    secretsCalls(fB).map((c) => [c.name, c.args.key]),
+    secretsCalls(fA).map((c) => [c.name, c.params.key]),
+    secretsCalls(fB).map((c) => [c.name, c.params.key]),
   );
 
   // Same persisted state, up to fields that record wall-clock facts of the
@@ -280,12 +315,12 @@ test("(c) other keys pass through with identical params identity and answers", a
   const gotRaw = await g.host.host.call("secrets.get", { key: "app:p" });
   assert.deepEqual(got, gotRaw);
   assert.deepEqual(got, { value: "app-secret-fixture" });
-  assert.equal(secretsCalls(f).at(-1).args, getParams);
+  assert.equal(secretsCalls(f).at(-1).params, getParams);
 
   const setParams = { key: "token:p", value: VALUE };
   await wrapped.host.call("secrets.set", setParams);
   await g.host.host.call("secrets.set", { key: "token:p", value: VALUE });
-  assert.equal(secretsCalls(f).at(-1).args, setParams);
+  assert.equal(secretsCalls(f).at(-1).params, setParams);
   assert.deepEqual(f.store.get("token:p"), g.store.get("token:p"));
   assert.equal(f.store.get("token:p"), VALUE);
 });
@@ -431,4 +466,88 @@ test("(f) the schema-6 fallback branch wires withCredentialJournalGate around th
     wiring > branch,
     "the schema-6 branch must wrap the host before activatePlugin",
   );
+});
+
+// =====================================================================
+// (g) The loader's real host shape: frozen through and through, so a
+//     Proxy cannot substitute for the non-writable non-configurable
+//     `host` member (the Proxy get invariant throws — the B1 red on the
+//     first gate commit). The gate must deliver the same refusal on a
+//     frozen replica of the loader's host constructor: the ordinary
+//     entry starts (the statusBar host.host.has check passes through
+//     the delegated has), the secrets refusal still throws the code
+//     with zero raw host secrets calls, a non-secrets call carries all
+//     three loader arguments to the raw host untouched, and has
+//     delegates.
+// =====================================================================
+test("(g) frozen loader-shaped host: the gated copy starts the entry, refuses secrets with zero raw calls, forwards the third call argument, and delegates has", async (t) => {
+  const root = await tmpTree(t, "frozen");
+  const dir = join(root, "state");
+  await writeJournal(dir, {
+    [CLAUDE_KEY]: entry("unreconciled"),
+    "app:p": entry("acknowledged"),
+  });
+  const f = fakeHost({ "app:p": "app-secret-fixture" });
+  assert.equal(Object.isFrozen(f.host), true);
+  const gated = wrap(f.host, dir);
+  // The gated copy preserves the loader's frozen contract and is not the
+  // raw host, with its own inner host member.
+  assert.notEqual(gated, f.host);
+  assert.notEqual(gated.host, f.host.host);
+  assert.equal(Object.isFrozen(gated), true);
+  assert.equal(Object.isFrozen(gated.host), true);
+
+  // The ordinary entry starts against the gated copy: the statusBar
+  // check (src/main.mjs host.host.has) passes through the delegated has.
+  const instance = await activatePlugin(gated, {
+    stateDirectory: dir,
+    orca,
+  });
+  t.after(() => instance.close());
+  await instance.recovery;
+
+  // The secrets refusal still throws the code, the raw host never sees a
+  // secrets call, and the entry's own credential panel refuses the same
+  // way through the full composition.
+  const refusal = (error) => {
+    assert.equal(error.code, "credential_write_unreconciled");
+    return true;
+  };
+  await assert.rejects(
+    () => gated.host.call("secrets.get", { key: CLAUDE_KEY }),
+    refusal,
+  );
+  await assert.rejects(
+    () =>
+      f.handlers.get("set-claude-credential")({
+        projectId: "p",
+        profileId: "prof1",
+        value: VALUE,
+      }),
+    refusal,
+  );
+  assert.equal(secretsCalls(f).length, 0);
+
+  // Acknowledged keys pass through to the raw host.
+  assert.deepEqual(await gated.host.call("secrets.get", { key: "app:p" }), {
+    value: "app-secret-fixture",
+  });
+
+  // A non-secrets call carries all three loader arguments to the raw host
+  // untouched (the loader's call signature is (method, params, options)
+  // and the third argument carries the cancellation signal).
+  const params = { text: "fixture" };
+  const options = { signal: undefined };
+  await gated.host.call("statusBar.update", params, options);
+  assert.deepEqual(f.calls.at(-1), {
+    name: "statusBar.update",
+    params,
+    options,
+  });
+  assert.equal(f.calls.at(-1).params, params);
+  assert.equal(f.calls.at(-1).options, options);
+
+  // host.has delegates to the raw host's has.
+  assert.equal(gated.host.has("statusBar.update"), true);
+  assert.equal(gated.host.has("workspace.changed"), false);
 });

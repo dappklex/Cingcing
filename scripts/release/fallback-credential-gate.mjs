@@ -21,21 +21,44 @@
 //     reading in owner-pilot-site.mjs);
 //   - a journal that cannot be read as {version, keys:{...}} refuses
 //     fail-closed (credential_journal_unreadable).
-// A refusal is thrown before any host call, so the underlying host sees
-// nothing and no value ever crosses. Everything else — every other method,
-// property, getter, receiver and identity on both proxy layers — is
-// forwarded to the raw host unchanged; the gate never clones panels,
-// commands or events, and a shallow spread would not do (non-enumerable
-// members, frozen objects, `this`).
+// A refusal is thrown before the raw host call, so the underlying host sees
+// nothing and no value ever crosses.
 //
-// Caveat, on record: a loader host that carries `host` as a non-writable,
-// non-configurable own data property (e.g. a frozen host object) makes any
-// transparent substitution impossible — the Proxy's get invariant would
-// throw on the wrapped `host` member. The fallback entry receives the
-// loader's live host, not a frozen publication (the freeze-and-spread in
-// owner-pilot-entry.mjs builds its own published object), and a violated
-// invariant fails loudly at activation rather than silently bypassing the
-// gate.
+// Host shape (coordinator finding B1 against the first gate commit, which
+// used a Proxy): the loader that hands activate(host) to this entry is
+// Orca's plugin-host-entry.js — the build whose sha256 the release pins
+// through assertHost (read-only reference,
+// /Applications/Orca.app/Contents/Resources/app.asar.unpacked/out/main/plugin-host-entry.js,
+// sha256 84e63c7a74775b5c…). Its host constructor ends with
+//   return Object.freeze({ api: Object.freeze({...}), commands:
+//     Object.freeze({...}), events: Object.freeze({...}), hooks:
+//     Object.freeze({...}), host: Object.freeze({ call: (method, params,
+//     options) => hostCall(method, params, options), has: (name) =>
+//     approved.has(name) }), panels: Object.freeze({...}), storage:
+//     Object.freeze({...}), settings: Object.freeze({...}), secrets:
+//     Object.freeze({...}), grantedCapabilities: Object.freeze([...]),
+//     log: ... })
+// so the object activate() receives is frozen through and through: `host`
+// is a non-writable, non-configurable data property, and the Proxy get
+// invariant forces the original value back — any transparent substitution
+// throws `TypeError: 'get' on proxy: property 'host' is a read-only and
+// non-configurable data property …` on the first gated.host access (that
+// Proxy design is what the first commit shipped; the frozen-shape test (g)
+// is its standing red control). Hence this module returns a SHALLOW COPY,
+// not a Proxy: Object.assign(Object.create(Object.getPrototypeOf(raw)),
+// raw) with the `host` member replaced by { ...raw.host, call: gatedCall,
+// has: (name) => raw.host.has(name) }, frozen again like the original.
+// Every loader member is an own enumerable data property of that object
+// literal (true of this loader build; the sha is pinned), so the copy
+// carries panels/commands/events/hooks/storage/settings/secrets by
+// reference — the same frozen objects, whose methods bring their own
+// receivers — and replaces only the two secrets-carrying arrows, which are
+// this-independent. gatedCall forwards ALL arguments (the loader's call
+// signature is (method, params, options) and the third argument carries
+// the {signal} cancellation the loader resolves — it must never be
+// dropped). The shape assumption is guaranteed jointly by test (g) (a
+// frozen replica of the loader constructor's shape) and the pinned loader
+// sha.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -77,8 +100,7 @@ function readJournal(stateDir) {
 // The secrets fence. A params object without a usable key property passes
 // through so the host itself rejects malformed calls; only a string key is
 // a key this gate must answer for.
-function gateSecrets(args, stateDir) {
-  const [name, params] = args;
+function gateSecrets(name, params, stateDir) {
   if (name !== "secrets.get" && name !== "secrets.set") return;
   if (params === null || typeof params !== "object") return;
   if (typeof params.key !== "string") return;
@@ -94,46 +116,20 @@ function gateSecrets(args, stateDir) {
     throw refuse(UNRECONCILED);
 }
 
-const forwards = (raw) => ({
-  set: (t, prop, value) => Reflect.set(raw, prop, value, raw),
-  defineProperty: (t, prop, descriptor) =>
-    Reflect.defineProperty(raw, prop, descriptor),
-  deleteProperty: (t, prop) => Reflect.deleteProperty(raw, prop),
-  ownKeys: () => Reflect.ownKeys(raw),
-  getOwnPropertyDescriptor: (t, prop) =>
-    Reflect.getOwnPropertyDescriptor(raw, prop),
-  has: (t, prop) => Reflect.has(raw, prop),
-  setPrototypeOf: (t, proto) => Reflect.setPrototypeOf(raw, proto),
-  getPrototypeOf: () => Reflect.getPrototypeOf(raw),
-  isExtensible: () => Reflect.isExtensible(raw),
-  preventExtensions: () => Reflect.preventExtensions(raw),
-});
-
 export function withCredentialJournalGate(host, { stateDir } = {}) {
   const raw = host;
-  const rawInner = raw.host;
-  const rawCall = rawInner.call;
-  const rawHas = rawInner.has;
-  const inner = new Proxy(rawInner, {
-    get(t, prop) {
-      // The refusal is a rejected promise, the same shape an unreachable
-      // host call would have had — thrown inside the async call so callers
-      // that await (the plugin's callHost) see it identically.
-      if (prop === "call")
-        return async (...args) => {
-          gateSecrets(args, stateDir);
-          return Reflect.apply(rawCall, rawInner, args);
-        };
-      if (prop === "has") return (...args) => Reflect.apply(rawHas, rawInner, args);
-      return Reflect.get(rawInner, prop, rawInner);
-    },
-    ...forwards(rawInner),
-  });
-  return new Proxy(raw, {
-    get(t, prop) {
-      if (prop === "host") return inner;
-      return Reflect.get(raw, prop, raw);
-    },
-    ...forwards(raw),
-  });
+  const rawHost = raw.host;
+  // The refusal is a rejected promise, the same shape an unreachable host
+  // call would have had — thrown inside the async call so callers that
+  // await (the plugin's callHost) see it identically. Non-secrets calls
+  // and every argument beyond the params are forwarded untouched.
+  const gatedCall = async (name, ...rest) => {
+    gateSecrets(name, rest[0], stateDir);
+    return Reflect.apply(rawHost.call, rawHost, [name, ...rest]);
+  };
+  return Object.freeze(
+    Object.assign(Object.create(Object.getPrototypeOf(raw)), raw, {
+      host: Object.freeze({ ...rawHost, call: gatedCall, has: (name) => rawHost.has(name) }),
+    }),
+  );
 }
