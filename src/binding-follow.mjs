@@ -103,6 +103,47 @@ export function bindingFollowGroupNoticeText({ name, from, to, forwarded }) {
   );
 }
 
+// §5.1 /rebind replies. The typed lane result decides the sentence and the
+// trailing tag; followed / card / none ride the lane's own wire rows (the
+// §4.6 notice, the decision card, the no-candidate notice), so there is no
+// second reply here — returning null means "the wire already answered".
+export function bindingFollowRebindReply(result, { who, blocked } = {}) {
+  switch (result?.status) {
+    case "unreachable":
+      return "无法确认终端状态，未做任何更改。【阻塞】";
+    case "superseded":
+      if (result.reason === "healthy")
+        return `负责人会话正常（${who}），无需重新绑定。【IDLE】`;
+      if (result.reason === "owner-live")
+        return "原负责人会话已恢复，未切换。【IDLE】";
+      if (result.reason === "revised")
+        return "绑定刚刚被其它操作修改，未做任何更改。【等待决策】";
+      return "会话状态已变化，未做任何更改。【等待决策】";
+    case "session-unverified":
+      return (
+        "已清除旧的会话锚，恢复向当前会话发送；此前的会话历史无法核对。" +
+        `仍有 ${blocked ?? 0} 条被拦的消息钉在旧会话锚上，只能重发。【等待决策】`
+      );
+    case "refused":
+      switch (result.code) {
+        case "interval":
+          return "刚刚才切换过负责人，请在 60 秒后再试。【等待决策】";
+        case "managed":
+          return "该项目已由托管 Claude 路由接管，不能在这里重新绑定。【等待决策】";
+        case "legacy":
+          return "该项目在托管保护围栏下，不能在这里重新绑定。【等待决策】";
+        case "handoff":
+          return "负责人交接已登记。【等待决策】";
+        case "handle-owned":
+          return "该终端已被其它项目绑定。【等待决策】";
+        default:
+          return "当前状态不允许重新绑定。【等待决策】";
+      }
+    default:
+      return null;
+  }
+}
+
 export function bindingFollowNoneNoticeText({
   name,
   from,

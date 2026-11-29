@@ -488,7 +488,7 @@ test("forwardable keeps byte-exact spot checks for the pinned wire rows", () => 
 // C2: runtime wiring — triggers, the follow transaction, notices, bootstrap.
 // ---------------------------------------------------------------------------
 
-async function bfFixture(t) {
+async function bfFixture(t, { claudeRouting } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "bf-rt-"));
   execFileSync("git", ["init", "--quiet", dir]);
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -522,6 +522,7 @@ async function bfFixture(t) {
   let sendMode = "ok";
   const runtime = new Runtime({
     store,
+    claudeRouting,
     secrets: {
       get: async (k) => secrets.get(k),
       set: async (k, v) => secrets.set(k, v),
@@ -1438,4 +1439,484 @@ test("C2 context lineage: the boundary note precedes old-owner history", async (
   assert.ok(prompt.includes(boundary));
   assert.ok(prompt.includes("旧会话留下的记录"));
   assert.ok(prompt.indexOf(boundary) < prompt.indexOf("旧会话留下的记录"));
+});
+
+// ---- C3: entries (spec §5.1 /rebind, §5.2 card, §5.3 panel) ----
+
+test("C3 T3 a lone cross-kind candidate only draws a card; the click switches harness", async (t) => {
+  const f = await bfFixture(t);
+  f.orca.rows = [rtRow(f, "term2", { agentIdentity: "claude", title: "Claude 接手" })];
+  await f.runtime.syncNative();
+  f.advance(10_000);
+  await f.runtime.syncNative();
+  // No auto commit for a cross-kind successor; only the card.
+  const p = project0(f);
+  assert.equal(p.terminalHandle, "term1");
+  assert.equal(p.harness, "codex");
+  assert.equal(followedEvent(f), undefined);
+  const decision = f.store
+    .snapshot()
+    .decisions.find((d) => d.kind === "binding-follow");
+  assert.equal(decision.status, "pending");
+  // The card message rode the wire (the only outbound row so far).
+  assert.equal(f.sent.length, 1);
+
+  const result = await f.runtime.card("p1", {
+    eventId: "card-t3",
+    actorId: "ou_owner",
+    chatId: "dm",
+    messageId: decision.messageId,
+    value: {
+      projectId: "p1",
+      decisionId: decision.id,
+      version: decision.version,
+      choice: bindingFollowOptionId("term2"),
+    },
+  });
+  assert.equal(result.status, "applied");
+  assert.equal(project0(f).terminalHandle, "term2");
+  assert.equal(project0(f).harness, "claude");
+  assert.equal(followedEvent(f).mode, "card");
+});
+
+test("C3 T4 card flows: full list, unauthorized, offline candidate, repeat, expiry", async (t) => {
+  const f = await bfFixture(t);
+  f.orca.rows = [
+    rtRow(f, "term2", { agentIdentity: "claude", title: "Claude 接手" }),
+    rtRow(f, "term3"),
+  ];
+  await f.runtime.syncNative();
+  f.advance(10_000);
+  await f.runtime.syncNative();
+  const decision = f.store
+    .snapshot()
+    .decisions.find((d) => d.kind === "binding-follow");
+  // The card lists every candidate plus 「都不是」.
+  assert.deepEqual(decision.options.map((o) => o.id), [
+    bindingFollowOptionId("term2"),
+    bindingFollowOptionId("term3"),
+    "none",
+  ]);
+  assert.equal(decision.candidates.length, 2);
+
+  const click = (choice, actorId = "ou_owner") =>
+    f.runtime.card("p1", {
+      eventId: "card-" + choice + "-" + actorId,
+      actorId,
+      chatId: "dm",
+      messageId: decision.messageId,
+      value: {
+        projectId: "p1",
+        decisionId: decision.id,
+        version: decision.version,
+        choice,
+      },
+    });
+
+  // Not the owner → unauthorized, zero writes.
+  assert.equal((await click(bindingFollowOptionId("term2"), "ou_stranger")).status, "unauthorized");
+  assert.equal(project0(f).terminalHandle, "term1");
+
+  // A candidate that went offline between the card and the click → superseded.
+  f.orca.rows = [rtRow(f, "term2", { agentIdentity: "claude", title: "Claude 接手" })];
+  assert.equal((await click(bindingFollowOptionId("term3"))).status, "superseded");
+  assert.equal(project0(f).terminalHandle, "term1");
+  assert.equal(followedEvent(f), undefined);
+
+  // The live candidate still applies; a second click on the resolved card is
+  // superseded.
+  assert.equal((await click(bindingFollowOptionId("term2"))).status, "applied");
+  assert.equal(project0(f).terminalHandle, "term2");
+  assert.equal((await click(bindingFollowOptionId("term2"))).status, "superseded");
+  assert.equal(project0(f).terminalHandle, "term2");
+  assert.equal(project0(f).bindingRevision, 1);
+
+  // An expired card is refused outright.
+  f.advance(3600_000 * 25);
+  const late = await f.runtime.card("p1", {
+    eventId: "card-late-expired",
+    actorId: "ou_owner",
+    chatId: "dm",
+    messageId: decision.messageId,
+    value: {
+      projectId: "p1",
+      decisionId: decision.id,
+      version: decision.version,
+      choice: bindingFollowOptionId("term2"),
+    },
+  });
+  assert.equal(late.status, "expired");
+});
+
+test("C3 T9 every entry refuses the fenced classes with zero writes", async (t) => {
+  // A native session anchor the fabricated handoff record can bind to.
+  const seedAnchor = async (f) => {
+    await f.store.transact((s) => {
+      const p = s.projects.find((x) => x.id === "p1");
+      p.nativeSessions = {
+        owner: {
+          terminalHandle: "term1",
+          anchor: {
+            version: 1,
+            worktreeId: p.worktreeId,
+            workspacePath: p.workspacePath,
+            harness: "codex",
+            providerId: "codex",
+            providerKey: "session_id",
+            transcriptPath: join(f.dir, "t.jsonl"),
+          },
+        },
+      };
+    });
+  };
+  // Registered owner handoff.
+  {
+    const f = await bfFixture(t);
+    await seedAnchor(f);
+    await f.store.transact((s) => {
+      const p = s.projects.find((x) => x.id === "p1");
+      p.ownerTerminalHandoff = {
+        id: "oh1",
+        phase: "prepared",
+        from: "term1",
+        revision: 0,
+        chatId: "chat",
+        chatFence: 1,
+        chatPane: "pane",
+        hostRuntime: "local",
+        oldIncarnation: "inc-1",
+        anchor: s.projects.find((x) => x.id === "p1").nativeSessions.owner
+          .anchor,
+        ownerId: "ou_owner",
+        appId: "cli_1",
+        brand: "feishu",
+      };
+    });
+    const before = structuredClone(f.store.snapshot().projects);
+    await f.runtime.sessionInput("p1", bfChatEvent("m-h1", "/rebind"), "/rebind");
+    assert.ok(
+      f.sent.at(-1).text.includes("负责人交接已登记"),
+      "reply names the registered handoff",
+    );
+    assert.equal(followedEvent(f), undefined);
+    assert.deepEqual(f.store.snapshot().projects, before);
+    await assert.rejects(
+      () => f.runtime.rebind("p1", "term2", { harness: "codex" }),
+      /负责人交接已登记/,
+    );
+    assert.deepEqual(f.store.snapshot().projects, before);
+  }
+  // Legacy managed fence.
+  {
+    const f = await bfFixture(t);
+    await f.store.transact((s) => {
+      s.managedAuthorityFence = { blockedProjectIds: ["p1"], allBlocked: false };
+    });
+    const before = structuredClone(f.store.snapshot().projects);
+    await f.runtime.sessionInput("p1", bfChatEvent("m-h2", "/rebind"), "/rebind");
+    assert.ok(f.sent.at(-1).text.includes("托管保护围栏"));
+    assert.equal(followedEvent(f), undefined);
+    assert.deepEqual(f.store.snapshot().projects, before);
+    await assert.rejects(
+      () => f.runtime.rebind("p1", "term2", { harness: "codex" }),
+      /托管保护围栏/,
+    );
+    assert.deepEqual(f.store.snapshot().projects, before);
+  }
+  // Managed Claude routing owns the project (source undefined still refuses).
+  {
+    const f = await bfFixture(t, {
+      claudeRouting: { claims: () => false, projects: () => ["p1"] },
+    });
+    const before = structuredClone(f.store.snapshot().projects);
+    await assert.rejects(
+      () => f.runtime.rebind("p1", "term2", { harness: "codex" }),
+      /托管 Claude 路由/,
+    );
+    assert.deepEqual(f.store.snapshot().projects, before);
+    const direct = await f.runtime.resolveBindingFollow("p1", {
+      trigger: "command",
+    });
+    assert.deepEqual(direct, { status: "refused", code: "managed" });
+    assert.deepEqual(f.store.snapshot().projects, before);
+  }
+});
+
+test("C3 T17 /rebind replies per verdict", async (t) => {
+  // unreachable: probe failed, nothing changed.
+  {
+    const f = await bfFixture(t);
+    f.orca.terminalsFail = true;
+    await f.runtime.sessionInput("p1", bfChatEvent("m-u1", "/rebind"), "/rebind");
+    assert.equal(
+      f.sent.at(-1).text,
+      "无法确认终端状态，未做任何更改。【阻塞】",
+    );
+    assert.equal(project0(f).bindingRevision ?? 0, 0);
+    assert.equal(followedEvent(f), undefined);
+  }
+  // healthy: owner live, no prior observation.
+  {
+    const f = await bfFixture(t);
+    f.orca.rows = [rtOwner(f)];
+    await f.runtime.sessionInput("p1", bfChatEvent("m-h3", "/rebind"), "/rebind");
+    assert.equal(
+      f.sent.at(-1).text,
+      "负责人会话正常（Codex），无需重新绑定。【IDLE】",
+    );
+    assert.equal(project0(f).bindingRevision ?? 0, 0);
+  }
+  // owner recovered after a stale observation → the recovery sentence.
+  {
+    const f = await bfFixture(t);
+    f.orca.rows = [rtRow(f, "term2")];
+    await f.runtime.syncNative();
+    f.orca.rows = [rtOwner(f)];
+    await f.runtime.sessionInput("p1", bfChatEvent("m-h4", "/rebind"), "/rebind");
+    assert.equal(
+      f.sent.at(-1).text,
+      "原负责人会话已恢复，未切换。【IDLE】",
+    );
+    assert.equal(project0(f).terminalHandle, "term1");
+  }
+  // S3: same handle, same kind, unverifiable session → clear the anchor only.
+  {
+    const f = await bfFixture(t);
+    await f.store.transact((s) => {
+      const p = s.projects.find((x) => x.id === "p1");
+      p.nativeSessions = {
+        owner: {
+          terminalHandle: "term1",
+          anchor: {
+            version: 1,
+            worktreeId: p.worktreeId,
+            workspacePath: p.workspacePath,
+            harness: "codex",
+            providerId: "codex",
+            providerKey: "session_id",
+            transcriptPath: join(f.dir, "t.jsonl"),
+          },
+        },
+      };
+    });
+    const id = await f.runtime.enqueue("p1", "被拦的一条", "message");
+    f.setSendMode("blocked");
+    await f.runtime.flushNow();
+    f.setSendMode("ok");
+    await seedDeliveries(f, [
+      { id: "q-s3", text: "还在排队", status: "queued" },
+    ]);
+    assert.notEqual(project0(f).nativeSessions?.owner, undefined);
+    const before = f.store.snapshot();
+    const blockedCount = before.deliveries.filter(
+      (d) => d.projectId === "p1" && d.status === "blocked",
+    ).length;
+    assert.equal(blockedCount, 1);
+    f.orca.rows = [{ ...rtOwner(f), worktreeId: "r::elsewhere" }];
+    await f.runtime.sessionInput("p1", bfChatEvent("m-s3", "/rebind"), "/rebind");
+    assert.equal(
+      f.sent.at(-1).text,
+      "已清除旧的会话锚，恢复向当前会话发送；此前的会话历史无法核对。" +
+        `仍有 ${blockedCount} 条被拦的消息钉在旧会话锚上，只能重发。【等待决策】`,
+    );
+    const p = project0(f);
+    assert.equal(p.terminalHandle, "term1");
+    assert.equal(p.harness, "codex");
+    assert.equal(p.bindingRevision, 1);
+    assert.equal(p.nativeSessions?.owner, undefined);
+    // No forward, no bootstrap, no event; the queued row stayed queued.
+    const saved = f.store.snapshot();
+    assert.equal(followedEvent(f), undefined);
+    assert.equal(
+      saved.deliveries.find((d) => d.id === "q-s3").status,
+      "queued",
+    );
+    assert.equal(saved.deliveries.find((d) => d.id === id).status, "blocked");
+    assert.ok(!saved.messages.some((m) => (m.text ?? "").includes("已跟随交接")));
+  }
+  // stale: /rebind commits the follow immediately and the §4.6 notice is the
+  // only reply (no extra session sentence).
+  {
+    const f = await bfFixture(t);
+    f.orca.rows = [rtRow(f, "term2", { title: "接手者" })];
+    await f.runtime.sessionInput("p1", bfChatEvent("m-st1", "/rebind"), "/rebind");
+    const p = project0(f);
+    assert.equal(p.terminalHandle, "term2");
+    assert.equal(p.bindingRevision, 1);
+    const event = followedEvent(f);
+    assert.equal(event.trigger, "command");
+    assert.equal(event.mode, "auto-same");
+    assert.equal(event.automatic, false);
+    // Exactly one wire row: the follow notice. No extra /rebind echo.
+    assert.equal(f.sent.length, 1);
+    assert.ok(f.sent[0].text.includes("已跟随交接"));
+    assert.ok(f.sent[0].text.endsWith("\n\n【执行中】"));
+  }
+});
+
+test("C3 T18b the 60s interval binds /rebind and the panel alike", async (t) => {
+  const f = await bfFixture(t);
+  f.orca.rows = [rtRow(f, "term2")];
+  await f.runtime.sessionInput("p1", bfChatEvent("m-i1", "/rebind"), "/rebind");
+  assert.equal(project0(f).terminalHandle, "term2");
+  const changedAt = project0(f).bindingChangedAt;
+
+  // /rebind again within the window → refused with the interval sentence.
+  f.orca.rows = [rtRow(f, "term3")];
+  f.advance(30_000);
+  await f.runtime.sessionInput("p1", bfChatEvent("m-i2", "/rebind"), "/rebind");
+  assert.equal(
+    f.sent.at(-1).text,
+    "刚刚才切换过负责人，请在 60 秒后再试。【等待决策】",
+  );
+  assert.equal(project0(f).terminalHandle, "term2");
+  assert.equal(project0(f).bindingChangedAt, changedAt);
+
+  // The panel is refused inside the same window…
+  await assert.rejects(
+    () => f.runtime.rebind("p1", "term3", { harness: "codex" }),
+    /刚刚才切换过负责人/,
+  );
+  assert.equal(project0(f).terminalHandle, "term2");
+
+  // …and allowed once it passed; the anchor moves with the change.
+  f.advance(31_000);
+  const r = await f.runtime.rebind("p1", "term3", { harness: "codex" });
+  assert.equal(r.changed, true);
+  assert.equal(project0(f).terminalHandle, "term3");
+  assert.equal(project0(f).bindingLineage.length, 2);
+
+  // A same-quadruple panel rebind never counts as a change.
+  f.advance(1000);
+  const same = await f.runtime.rebind("p1", "term3", { harness: "codex" });
+  assert.equal(same.changed, false);
+  assert.equal(same.warning, undefined);
+  assert.equal(project0(f).bindingRevision, 3);
+  assert.equal(project0(f).bindingLineage.length, 2);
+});
+
+test("C3 T18c a rebind right after bind is never interval-refused", async (t) => {
+  const f = await bfFixture(t);
+  // bind() does not write bindingChangedAt, so the first change is free.
+  assert.equal(project0(f).bindingChangedAt, undefined);
+  const r = await f.runtime.rebind("p1", "term2", { harness: "codex" });
+  assert.equal(r.changed, true);
+  assert.equal(project0(f).terminalHandle, "term2");
+});
+
+test("C3 T21 panel rebind: harness switch, lineage, re-pin, no requeue", async (t) => {
+  const f = await bfFixture(t);
+  await seedDeliveries(f, [
+    { id: "q1", text: "排队的一条", status: "queued" },
+    {
+      id: "b1",
+      text: "被拦的一条",
+      status: "blocked",
+      errorCode: "terminal_binding_missing",
+      failureNoticeSent: true,
+    },
+    { id: "r1", text: "重置过", status: "blocked", contextReset: true },
+    { id: "s1", text: "已提交", status: "sending" },
+    { id: "c1", text: "已取消", status: "cancelled" },
+  ]);
+  const bootBefore = f.store.snapshot().deliveries.filter(
+    (d) => d.kind === "bootstrap",
+  ).length;
+
+  // Inspect the committed re-pin shape; the panel's trailing flush would
+  // otherwise deliver the re-pinned rows before the assertions run.
+  f.runtime.flushNow = async () => {};
+  const r = await f.runtime.rebind("p1", "term2", { harness: "claude" });
+  delete f.runtime.flushNow;
+  assert.equal(r.changed, true);
+  const p = project0(f);
+  assert.equal(p.terminalHandle, "term2");
+  assert.equal(p.harness, "claude");
+  assert.equal(p.bindingRevision, 1);
+  assert.equal(p.bindingFollow.trigger, "panel");
+  assert.equal(p.bindingFollow.mode, "panel");
+  assert.equal(p.bindingFollow.eventId, undefined);
+  assert.equal(p.bindingLineage.length, 1);
+  assert.equal(p.bindingLineage[0].terminalHandle, "term1");
+
+  const saved = f.store.snapshot();
+  const find = (id) => saved.deliveries.find((d) => d.id === id);
+  // Forwardables re-pinned, prefix-free, stale fields cleared.
+  assert.equal(find("q1").status, "queued");
+  assert.equal(find("q1").text, "排队的一条");
+  assert.equal(find("q1").target.terminalHandle, "term2");
+  assert.equal(find("q1").target.harness, "claude");
+  assert.deepEqual(find("q1").followedFrom, {
+    terminalHandle: "term1",
+    harness: "codex",
+    bindingRevision: 0,
+    at: p.bindingChangedAt,
+  });
+  assert.equal(find("b1").status, "queued");
+  assert.equal(find("b1").errorCode, undefined);
+  assert.equal(find("b1").failureNoticeSent, undefined);
+  // Everything else stays exactly as it was — nothing is requeued.
+  assert.equal(find("r1").status, "blocked");
+  assert.equal(find("r1").contextReset, true);
+  assert.equal(find("s1").status, "sending");
+  assert.equal(find("c1").status, "cancelled");
+  // No FOLLOW bootstrap, no event, no Feishu notice from the panel. The
+  // pre-existing forced initializing bootstrap (ensureBootstrapNow(id,true))
+  // is kept and counted separately.
+  assert.equal(followedEvent(f), undefined);
+  assert.equal(project0(f).bindingFollowBootstrap, undefined);
+  assert.equal(f.sent.length, 0);
+  // The forced initializing bootstrap was already queued inside the
+  // rebind (so it is in `saved`); the restored flush only delivers it —
+  // the count is unchanged, only the status moves.
+  await f.runtime.flushNow();
+  assert.equal(
+    f.store.snapshot().deliveries.filter((d) => d.kind === "bootstrap").length,
+    saved.deliveries.filter((d) => d.kind === "bootstrap").length,
+  );
+  assert.equal(project0(f).bootstrapStatus, "delivered");
+
+  // An orchestration terminal is allowed, with the warning.
+  f.orca.workers = new Set(["term3"]);
+  f.advance(61_000);
+  const w = await f.runtime.rebind("p1", "term3", { harness: "codex" });
+  assert.equal(w.changed, true);
+  assert.equal(w.warning, "注意：该终端是编排任务终端");
+  assert.equal(project0(f).terminalHandle, "term3");
+});
+
+test("C3 T24 a group-triggered follow also posts the short notice to the group", async (t) => {
+  const f = await bfFixture(t);
+  await f.store.transact((s) => {
+    const p = s.projects.find((x) => x.id === "p1");
+    p.allowedChatIds = [...p.allowedChatIds, "oc_group"];
+  });
+  await seedDeliveries(f, [{ id: "qg", text: "群后排队", status: "queued" }]);
+  f.orca.rows = [rtRow(f, "term2")];
+  await f.runtime.sessionInput("p1", {
+    actorId: "ou_owner",
+    messageId: "m-g1",
+    chatId: "oc_group",
+    chatType: "group",
+    mentionedBot: true,
+    text: "/rebind",
+  }, "/rebind");
+  assert.equal(project0(f).terminalHandle, "term2");
+  const event = followedEvent(f);
+  const saved = f.store.snapshot();
+  const full = saved.messages.find((m) => m.id === event.id + ":notice");
+  const short = saved.messages.find((m) => m.id === event.id + ":notice-group");
+  assert.equal(full.ownerChat, true);
+  assert.ok(full.text.includes("已跟随交接"));
+  assert.equal(short.chatId, "oc_group");
+  assert.equal(short.ownerChat, false);
+  assert.equal(
+    short.text,
+    "【执行中】项目一 负责人已跟随交接：Codex → Codex。已转交 1 条未提交的消息。",
+  );
+  // Both rode the wire.
+  assert.ok(f.sent.some((m) => (m.text ?? "").includes("已跟随交接")));
+  assert.ok(
+    f.sent.some((m) => (m.text ?? "").startsWith("【执行中】项目一 负责人已跟随交接")),
+  );
 });

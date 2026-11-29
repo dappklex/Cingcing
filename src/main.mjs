@@ -1970,15 +1970,16 @@ async function composePlugin(host, options, atomic) {
       await runtime.serial(() => secrets.set(ref, value));
       return { ok: true, credentialRef: ref };
     });
+    // §5.3: cross-harness panel rebind — the harness follows the chosen
+    // terminal's real agentIdentity; the runtime returns an orchestration
+    // warning when the target is a worker terminal.
     handle("rebind", async ({ id, terminalHandle }) => {
       const p = runtime.project(id);
-      await validateBinding({
-        ...p,
-        terminalHandle,
-        harness: p.harness ?? "codex",
+      const binding = await validateBinding({ ...p, terminalHandle });
+      const result = await runtime.rebind(id, terminalHandle, {
+        harness: binding.harness,
       });
-      await runtime.rebind(id, terminalHandle);
-      return { ok: true };
+      return { ok: true, ...(result?.warning ? { warning: result.warning } : {}) };
     });
     handle("policy", (input) =>
       runtime.serial(() =>

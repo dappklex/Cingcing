@@ -55,12 +55,14 @@ import {
   bindingFollowAutoNoticeText,
   bindingFollowBootstrapFailedText,
   bindingFollowCardContext,
+  bindingFollowGroupNoticeText,
   bindingFollowName,
   bindingFollowNativeBinding,
   bindingFollowOwnerLineageTarget,
   bindingFollowNoneNoticeText,
   bindingFollowOptionId,
   bindingFollowQuotaNoticeText,
+  bindingFollowRebindReply,
   bindingFollowRecoveredText,
   bindingFollowToken,
   bindingFollowUnreachableNoticeText,
@@ -204,6 +206,7 @@ const sessionCommands = new Set([
   "/sessions",
   "/agents",
   "/owner",
+  "/rebind",
   "/clear",
   "/new",
 ]);
@@ -2018,6 +2021,23 @@ export class Runtime {
           item.chatTargets[event.chatId] = "owner";
         });
         await this.sessionNotice(p, event, "已切换到核心负责人。");
+      } else if (text === "/rebind") {
+        // §5.1: same lane as the auto paths, minus the debounce. We are
+        // already inside this serial; call the lane directly so the inner
+        // resolveBindingFollow serial cannot queue behind ourselves.
+        const result = await this.#bindingFollowLane(id, {
+          trigger: "command",
+          event,
+          check,
+        });
+        const current = this.project(id);
+        const reply = bindingFollowRebindReply(result, {
+          who: bindingFollowName(current.harness),
+          blocked: result.blocked,
+        });
+        // followed / card / none already answered on the wire (§4.6 notice,
+        // decision card, no-candidate notice).
+        if (reply) await this.sessionNotice(p, event, reply, { check });
       } else {
         const target = this.selectedTarget(p, event.chatId),
           effective = this.targetProject(p, target);
@@ -5810,6 +5830,15 @@ export class Runtime {
     this.assertOpen();
     check?.();
     const p = this.project(id);
+    // I3/R2-06: the fenced classes refuse at every entry before any fetch or
+    // verdict — zero writes, no notice, no card (also keeps the auto lane
+    // from answering a fenced project with a none notice).
+    if (p.status !== "active") return { status: "refused", code: "inactive" };
+    if (p.ownerTerminalHandoff) return { status: "refused", code: "handoff" };
+    if (managedLegacyBlocked(this, id, undefined))
+      return { status: "refused", code: "legacy" };
+    if (managedClaudeRouting.get(this)?.projects().includes(id) === true)
+      return { status: "refused", code: "managed" };
     let rows;
     try {
       rows = await this.orca.terminals(p);
@@ -5821,9 +5850,12 @@ export class Runtime {
       autoAllowed: workers.autoAllowed,
     });
     if (view.state === "healthy") {
+      // A prior stale observation makes this a recovery (owner-live); a
+      // plain /rebind probe with no such entry is just a healthy owner.
+      const observed = this.bindingFollowObserved.has(id);
       this.bindingFollowObserved.delete(id);
       await this.#bindingFollowOwnerLive(id, trigger, check);
-      return { status: "superseded", reason: "owner-live" };
+      return { status: "superseded", reason: observed ? "owner-live" : "healthy" };
     }
     if (view.state === "session-unverified") {
       if (trigger === "command") return this.#bindingFollowS3(id, { check });
@@ -5895,10 +5927,44 @@ export class Runtime {
     });
     await this.flushMessagesNow({ projectId: id, check });
   }
-  // S3: only reachable through /rebind or the panel (spec §2). Fully wired in
-  // the entries group; the auto lanes treat session-unverified as no evidence.
+  // S3 (§5.1): only reachable through /rebind. Clear the session anchor,
+  // revision+1, handle and harness unchanged; no forward, no bootstrap.
   async #bindingFollowS3(id, { check } = {}) {
-    return { status: "session-unverified" };
+    return await this.change((s) => {
+      check?.();
+      const p = s.projects.find((x) => x.id === id);
+      if (!p || p.status !== "active")
+        return { status: "refused", code: "inactive" };
+      if (p.ownerTerminalHandoff) return { status: "refused", code: "handoff" };
+      if (managedLegacyBlocked(this, id, undefined))
+        return { status: "refused", code: "legacy" };
+      if (
+        managedClaudeRouting.get(this)?.projects().includes(id) === true
+      )
+        return { status: "refused", code: "managed" };
+      if (
+        !Number.isSafeInteger(p.bindingRevision ?? 0) ||
+        (p.bindingRevision ?? 0) >= Number.MAX_SAFE_INTEGER
+      )
+        return { status: "superseded", reason: "revised" };
+      if (p.nativeSessions) delete p.nativeSessions.owner;
+      if (p.nativeResetFences) delete p.nativeResetFences.owner;
+      p.bindingRevision = (p.bindingRevision ?? 0) + 1;
+      const lane = {
+        id: "owner",
+        workspacePath: p.workspacePath,
+        worktreeId: p.worktreeId,
+        terminalHandle: p.terminalHandle,
+        harness: p.harness,
+      };
+      const blocked = s.deliveries.filter(
+        (d) =>
+          d.projectId === id &&
+          d.status === "blocked" &&
+          ownerLane(d, lane),
+      ).length;
+      return { status: "session-unverified", blocked };
+    });
   }
   async #bindingFollowNoneNotice(id, view) {
     const now = this.clock();
@@ -6299,6 +6365,23 @@ export class Runtime {
             eventId + ":notice",
           ),
         );
+        // A trigger from an authorized group chat also gets the short form.
+        if (event?.chatType === "group" && event.chatId)
+          s.messages.push({
+            ...this.#bindingFollowNoticeRow(
+              p,
+              bindingFollowGroupNoticeText({
+                name: p.name,
+                from: bindingFollowName(old.harness),
+                to: bindingFollowName(p.harness),
+                forwarded,
+              }),
+              now,
+              eventId + ":notice-group",
+            ),
+            chatId: event.chatId,
+            ownerChat: false,
+          });
       }
       if (card) {
         const live = s.decisions.find(
@@ -6393,25 +6476,167 @@ export class Runtime {
         event: options.follow.event,
         check: options.follow.check,
       });
-    await this.change((s) => {
-      const p = s.projects.find((p) => p.id === id);
-      if (p.ownerTerminalHandoff) throw new Error("负责人交接已登记。");
+    // Panel rebind (§5.3): the same unified preconditions as every other
+    // entry, refusals surface as thrown errors for the plugin UI.
+    const outcome = await this.change((s) => {
+      const p = s.projects.find((x) => x.id === id);
+      if (!p || p.status !== "active")
+        return { status: "refused", code: "inactive" };
+      if (p.ownerTerminalHandoff) return { status: "refused", code: "handoff" };
+      if (managedLegacyBlocked(this, id, undefined))
+        return { status: "refused", code: "legacy" };
+      if (
+        managedClaudeRouting.get(this)?.projects().includes(id) === true
+      )
+        return { status: "refused", code: "managed" };
+      if (
+        s.projects.some(
+          (x) => x.id !== id && x.terminalHandle === terminalHandle,
+        )
+      )
+        return { status: "refused", code: "handle-owned" };
+      if (
+        !Number.isSafeInteger(p.bindingRevision ?? 0) ||
+        (p.bindingRevision ?? 0) >= Number.MAX_SAFE_INTEGER
+      )
+        return { status: "superseded", reason: "revised" };
+      const now = this.clock();
+      const old = {
+        terminalHandle: p.terminalHandle,
+        workspacePath: p.workspacePath,
+        worktreeId: p.worktreeId,
+        harness: p.harness,
+        revision: p.bindingRevision ?? 0,
+      };
+      const changed = !(
+        terminalHandle === old.terminalHandle &&
+        (options.harness ?? old.harness) === old.harness
+      );
+      if (
+        changed &&
+        now - (p.bindingChangedAt ?? -Infinity) <
+          BINDING_FOLLOW_LIMITS.minIntervalMs
+      )
+        return { status: "refused", code: "interval" };
       p.terminalHandle = terminalHandle;
-      p.bindingRevision = (p.bindingRevision ?? 0) + 1;
+      if (options.harness && options.harness !== p.harness)
+        p.harness = options.harness;
+      p.bindingRevision = old.revision + 1;
       if (p.nativeSessions) delete p.nativeSessions.owner;
       if (p.nativeResetFences) delete p.nativeResetFences.owner;
-      for (const d of s.deliveries)
-        if (
-          d.projectId === id &&
-          d.status === "blocked" &&
-          !["native-answer", "command"].includes(d.kind) &&
-          !scheduledReport(d)
-        )
+      p.bindingFollow = {
+        token: { handle: terminalHandle, agentIdentity: p.harness },
+        trigger: "panel",
+        mode: "panel",
+        at: now,
+      };
+      if (changed) {
+        p.bindingLineage = [
+          ...(p.bindingLineage ?? []),
+          {
+            terminalHandle: old.terminalHandle,
+            workspacePath: old.workspacePath,
+            worktreeId: old.worktreeId,
+            harness: old.harness,
+            revision: old.revision,
+            followedAt: now,
+          },
+        ].slice(-BINDING_FOLLOW_LIMITS.lineageMax);
+        p.bindingChangedAt = now;
+        // §4.2 6 (dead old-binding targets only — no terminal fetch here)
+        const deadTarget = (t) =>
+          t.terminalHandle === old.terminalHandle &&
+          t.workspacePath === old.workspacePath &&
+          t.worktreeId === old.worktreeId &&
+          t.harness === old.harness;
+        const removed = new Set(
+          (p.targets ?? []).filter(deadTarget).map((t) => t.id),
+        );
+        if (p.targets) p.targets = p.targets.filter((t) => !deadTarget(t));
+        for (const key of Object.keys(p.chatTargets ?? {}))
+          if (removed.has(p.chatTargets[key])) delete p.chatTargets[key];
+        if (p.defaultTarget && removed.has(p.defaultTarget))
+          delete p.defaultTarget;
+        // §4.2 7 pending non-native decision re-pin
+        const oldBinding = {
+          id: "owner",
+          workspacePath: old.workspacePath,
+          worktreeId: old.worktreeId,
+          terminalHandle: old.terminalHandle,
+          harness: old.harness,
+        };
+        for (const d of s.decisions)
+          if (
+            d.projectId === id &&
+            d.status === "pending" &&
+            !d.native &&
+            d.target &&
+            this.sameTarget(d.target, oldBinding)
+          )
+            d.target = this.pinTarget(p);
+        // §4.2 8 onboarding observation sync
+        for (const o of s.onboardings ?? [])
+          if (o.projectId === id && o.bindingObservation) {
+            o.bindingObservation.terminalHandle = terminalHandle;
+            o.bindingObservation.harness = p.harness;
+            o.bindingFollowedAt = now;
+          }
+        // §4.4: forwardables re-pinned (no prefix line), the rest of the
+        // blocked rows stay blocked — nothing is requeued here.
+        s.deliveries.forEach((d) => {
+          if (d.projectId !== id || !ownerLane(d, oldBinding)) return;
+          if (d.kind === "bootstrap") return;
+          if (!forwardable(d, oldBinding)) return;
+          d.target = this.pinTarget(p);
+          for (const key of [
+            "sessionAnchor",
+            "error",
+            "errorCode",
+            "failureNoticeSent",
+            "startedAt",
+          ])
+            if (key in d) delete d[key];
           d.status = "queued";
+          d.followedFrom = {
+            terminalHandle: old.terminalHandle,
+            harness: old.harness,
+            bindingRevision: old.revision,
+            at: now,
+          };
+        });
+      }
+      return { status: "ok", changed };
     });
+    if (outcome.status !== "ok") {
+      const sentences = {
+        inactive: "项目未在运行，不能重新绑定。",
+        handoff: "负责人交接已登记。",
+        legacy: "该项目在托管保护围栏下，不能重新绑定。",
+        managed: "该项目已由托管 Claude 路由接管，不能重新绑定。",
+        "handle-owned": "该终端已被其它项目绑定。",
+        interval: "刚刚才切换过负责人，请在 60 秒后再试。",
+      };
+      throw new Error(
+        outcome.status === "superseded"
+          ? "绑定状态已变化，请刷新后重试。"
+          : (sentences[outcome.code] ?? "不能重新绑定。"),
+      );
+    }
+    // An orchestration terminal is allowed for a human, but the panel says so.
+    let warning;
+    if (typeof this.orca.listWorkerTerminals === "function") {
+      try {
+        const workers = await this.orca.listWorkerTerminals();
+        if (workers.workerTerminals.has(terminalHandle))
+          warning = "注意：该终端是编排任务终端";
+      } catch {
+        // Worker pages unavailable: allow, just without the warning.
+      }
+    }
     await this.writeConnection(this.project(id));
     await this.ensureBootstrapNow(id, true);
     await this.flushNow();
+    return { changed: outcome.changed, ...(warning ? { warning } : {}) };
   }
   async close() {
     stopRuntimeAttempts(this);
