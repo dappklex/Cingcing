@@ -29,6 +29,7 @@ import {
   writableHolders,
 } from "./owner-pilot-site.mjs";
 import { claudeLedgerAt, claudeLedgerName } from "./claude-ledger-retention.mjs";
+import { claudeHandoverRecord } from "./claude-handover-proposal.mjs";
 import { pilotSettlement } from "./pilot-settlement.mjs";
 import { ownerPilotHandoverInEffect } from "../../src/managed-owner-pilot-handover.mjs";
 
@@ -183,6 +184,50 @@ function coreHandoverEvidence(stateDir, state, entry) {
     "The pilot settlement is not current in Core",
   );
   return { coreHandover: entry, claudeLedgerGeneration: state.claudeLedger.generation };
+}
+
+/**
+ * The successor P3's handover record, re-derived from the CURRENT Core instead
+ * of copied from the predecessor's site record: the P2 site record is the
+ * pre-switch shape (no inEffect — the start gate needs the in-effect entry) and
+ * comparison material only. Requires the handover to be in effect in Core now,
+ * the physical settlement of this state directory and ledger, and the old
+ * record to still describe the same Core and the same settlement — any drift
+ * refuses (zero-write) rather than silently carrying a stale handover.
+ */
+export function rederiveSuccessorHandover({ stateDir, state, projectId, oldHandover }) {
+  const live = ownerPilotHandoverInEffect(state, projectId);
+  need(
+    live,
+    "The current Core holds no handover in effect for this project (handover_not_in_effect)",
+  );
+  const settlement = pilotSettlement({
+    ledgerFile: join(stateDir, "conversations.sqlite"),
+    state,
+    projectId,
+  });
+  const handover = claudeHandoverRecord({
+    state,
+    projectId,
+    settlement,
+    inEffect: { decidedAt: live.decidedAt, notBefore: live.notBefore },
+  });
+  need(
+    oldHandover &&
+      oldHandover.projectId === handover.projectId &&
+      oldHandover.anchorDigest === handover.anchorDigest &&
+      oldHandover.activationsDigest === handover.activationsDigest,
+    "The predecessor handover no longer describes the current Core state",
+  );
+  need(
+    oldHandover.settlement &&
+      oldHandover.settlement.schema === handover.settlement.schema &&
+      oldHandover.settlement.ledgerFileId === handover.settlement.ledgerFileId &&
+      oldHandover.settlement.enrollmentId === handover.settlement.enrollmentId &&
+      oldHandover.settlement.lifecycle === handover.settlement.lifecycle,
+    "The predecessor handover settlement is not this ledger's",
+  );
+  return handover;
 }
 
 /**

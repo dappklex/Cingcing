@@ -253,7 +253,7 @@ const report = {
     shimHostObservation:
       "host observation is synthetic: scripts/rehearsal/orca-shim.mjs reached through a disclosed overlay commit redirecting only the clone's cli const; approval fingerprints are sha256('dev:'+dir)[0:32] prefixed ap1- (shim facts); after each offline boot the synthetic connected roster and worker health are re-asserted in state.json (shim-fact domain, before/after recorded)",
     p3Fixture:
-      "--p3-only: the 'P2 in effect' fixture is built by DRIVER CODE from the production read-only surface — byte copies of the four state files plus a copy of the production P2 stage — with disclosed mechanical bridges: the anchor's ledgerFileId re-pointed at the copy ledger (rehearsal-only, D' = handoverDigest of the re-anchored anchor) and the Core settlement's ledgerFileId carried with it (core.mjs settlement validation requires settlement.ledgerFileId === anchor.ledgerFileId); Core's handover entry re-anchored to D' with production decidedAt/notBefore kept AND stripped to exactly the four entry keys (the production reissued receipt carries receipt-level extras — projectId, routing — that Core's validateOwnerPilotHandover refuses, so the bridge re-derives the Core-form entry and the projectId travels separately); Core's claudeLedger record removed so the REAL writer's first route assembly creates and fixes the synthetic managed-claude.sqlite itself (product-verified stamping); the site config baked in main.mjs's managedClaudeRouting.projects[].handoff.anchorDigest re-pointed to D' as well (pilotHandoff re-derives the anchor digest from the live ledger every boot — 'Claude handoff anchor changed'); the P2 stage's site record re-derived for the synthetic site (stage/candidate/identities/host facts recomputed, retired-predecessor placeholder, settled-candidate self-pin, managedClaudeHandover bridged with inEffect + D' + real projectId) and the candidate/rollback main.mjs re-bundled from the clone under test with that record via the clone's own bundleOwnerPair — the production candidate is site-bound at build (activate pins loader argv/ppid/candidate dir) so a verbatim copy can never boot; the production static assets (orca-plugin.json, context-worker.mjs) stay the copied originals; prepared.json/stopped-backup stage fields re-pointed, the backup's pinned state-file copies + digest entries re-pointed at the fixture's current bytes (production drifted since the cutover backup; activate re-runs assertBackup against the live stateDir files), and artifacts.json's candidate/rollback manifest maps re-pinned to the re-bundled pair (verifyManifests compares BOTH packages against this map on record-candidate/verify/seal — prepare pins the map it builds the same way, and the verbatim production pins can never match a re-bundle); the four candidate records and the switched receipt deleted so the real steps rewrite them; a post-bridge zero-hits scan proves no DRIVER-WRITTEN synthetic .json names the production .superpowers path (the three verbatim production-state copies — artifacts.json's release-identity fields and the state/credential copies in the stateDir and stopped backup — are exempted as the same disclosed class as syntheticSite); the production P2 stage tree and the releases top-level listing are census-pinned unchanged before/after; the shim serves startAvailable:false plus the carried handover so the snapshot mirrors the post-cutover writer precedent (main.mjs ownerPilotStartAvailable: !handover) and the switch's inEffect branch runs against a live writer; the offline writer's WS-flap persist is mitigated the disclosed way — applyHealth before every stage invocation, flap-refusal retries, and SIGSTOP/SIGCONT of the rehearsal's own writer pair across the four state.json-reading invocations (record-candidate ×3, live verify; shimFacts.writerFreezes), the boot's loader stderr captured through the fixture's stderrPath for diagnostics",
+      "--p3-only: the 'P2 in effect' fixture is built by DRIVER CODE from the production read-only surface — byte copies of the four state files plus a copy of the production P2 stage — with disclosed mechanical bridges: the anchor's ledgerFileId re-pointed at the copy ledger (rehearsal-only, D' = handoverDigest of the re-anchored anchor) and the Core settlement's ledgerFileId carried with it (core.mjs settlement validation requires settlement.ledgerFileId === anchor.ledgerFileId); Core's handover entry re-anchored to D' with production decidedAt/notBefore kept AND stripped to exactly the four entry keys (the production reissued receipt carries receipt-level extras — projectId, routing — that Core's validateOwnerPilotHandover refuses, so the bridge re-derives the Core-form entry and the projectId travels separately); Core's claudeLedger record removed so the REAL writer's first route assembly creates and fixes the synthetic managed-claude.sqlite itself (product-verified stamping); the site config baked in main.mjs's managedClaudeRouting.projects[].handoff.anchorDigest re-pointed to D' as well (pilotHandoff re-derives the anchor digest from the live ledger every boot — 'Claude handoff anchor changed'); the P2 stage's site record re-derived for the synthetic site (stage/candidate/identities/host facts recomputed, retired-predecessor placeholder, settled-candidate self-pin, managedClaudeHandover re-derived via claudeHandoverRecord on the bridged Core (D' + the CURRENT activations digest — the successor prepare re-derives and compares, so switch-time production digests would refuse as stale) with the in-effect entry appended for the rehearsal's own P2-copy steps) and the candidate/rollback main.mjs re-bundled from the clone under test with that record via the clone's own bundleOwnerPair — the production candidate is site-bound at build (activate pins loader argv/ppid/candidate dir) so a verbatim copy can never boot; the production static assets (orca-plugin.json, context-worker.mjs) stay the copied originals; prepared.json/stopped-backup stage fields re-pointed, the backup's pinned state-file copies + digest entries re-pointed at the fixture's current bytes (production drifted since the cutover backup; activate re-runs assertBackup against the live stateDir files), and artifacts.json's candidate/rollback manifest maps re-pinned to the re-bundled pair (verifyManifests compares BOTH packages against this map on record-candidate/verify/seal — prepare pins the map it builds the same way, and the verbatim production pins can never match a re-bundle); the four candidate records and the switched receipt deleted so the real steps rewrite them; a post-bridge zero-hits scan proves no DRIVER-WRITTEN synthetic .json names the production .superpowers path (the three verbatim production-state copies — artifacts.json's release-identity fields and the state/credential copies in the stateDir and stopped backup — are exempted as the same disclosed class as syntheticSite); the production P2 stage tree and the releases top-level listing are census-pinned unchanged before/after; the shim serves startAvailable:false plus the carried handover so the snapshot mirrors the post-cutover writer precedent (main.mjs ownerPilotStartAvailable: !handover) and the switch's inEffect branch runs against a live writer; the offline writer's WS-flap persist is mitigated the disclosed way — applyHealth before every stage invocation, flap-refusal retries, and SIGSTOP/SIGCONT of the rehearsal's own writer pair across the four state.json-reading invocations (record-candidate ×3, live verify; shimFacts.writerFreezes), the boot's loader stderr captured through the fixture's stderrPath for diagnostics",
     productTransactions:
       "the settle is landed mechanically through the clone's real reconcileRetiredOwnerTail module (what the trusted close writes), the two writer processes are frozen (SIGSTOP) from the settle through P2 verify so the offline WS-flap persist cannot drop the settled facts (resumed before the stop), and the switch's trusted-writer Core decision is refused at the shim boundary (intent written, no switched receipt, Core untouched); all of it stays covered by the real-handler suites — first real runs on cutover day",
     candidateAttemptReceipt:
@@ -401,6 +401,7 @@ async function main() {
   const { bundleOwnerPair } = await im("scripts/release/bundle-owner-pair.mjs");
   const { ownerPilotSettlementSite } = await im("scripts/release/owner-pilot-settlement-site.mjs");
   const { pilotLedgerFileId, pilotSettlement } = await im("scripts/release/pilot-settlement.mjs");
+  const { claudeHandoverRecord } = await im("scripts/release/claude-handover-proposal.mjs");
   const { inspectRetiredTail } = await im("src/owner-pilot-successor-ledger.mjs");
   const { reconcileRetiredOwnerTail, ownerSettlementAuthorizationText } = await im(
     "src/managed-owner-pilot-contract.mjs",
@@ -912,15 +913,22 @@ async function main() {
           ledgerFileId: fixtureState.ownerPilotLedger.ledgerFileId,
         };
       const dNew = handoverDigest(fixtureState.ownerPilotLedger);
+      // The activations digest the CURRENT fixture state computes. The
+      // successor prepare re-derives the handover from the live Core and
+      // checks the in-effect entry against the recomputed digests, so the
+      // switch-time production value would refuse as stale.
+      const dAct = handoverDigest(
+        projectActivations(fixtureState, fixtureState.ownerPilotLedger.projectId),
+      );
       // The receipt's entry may carry receipt-level extras (the production
       // reissued entry has projectId and routing) — the Core state record's
       // handover entries admit exactly the four keys, so the bridge strips to
-      // those and re-points the anchor digest at the fixture's ledger.
+      // those and re-points both digests at the fixture's Core.
       const bridgedEntry = {
         decidedAt: prodEntry.decidedAt,
         notBefore: prodEntry.notBefore,
         anchorDigest: dNew,
-        activationsDigest: prodEntry.activationsDigest,
+        activationsDigest: dAct,
       };
       fixtureState.ownerPilotClaudeHandover = {
         ...(fixtureState.ownerPilotClaudeHandover ?? {}),
@@ -1065,13 +1073,19 @@ async function main() {
           artifactsSha: sha(readFileSync(join(p2copy, "artifacts.json"))),
         },
         managedClaudeHandover: {
-          ...prodSite.managedClaudeHandover,
-          anchorDigest: dNew,
-          inEffect: {
-            projectId: fixtureState.ownerPilotLedger.projectId,
-            decidedAt: bridgedEntry.decidedAt,
-            notBefore: bridgedEntry.notBefore,
-          },
+          // The record exactly as claudeHandoverProposal derives it on the
+          // bridged Core (current digests, this ledger's settlement facts) —
+          // what a real P2 site record carries — plus the in-effect entry the
+          // rehearsal's P2-copy steps re-enact (record-candidate's start gate
+          // and the switch's "verified in effect" branch). The P3 prepare
+          // re-derives the record from this same Core and compares digests,
+          // so any drift refuses instead of carrying a stale handover.
+          ...claudeHandoverRecord({
+            state: fixtureState,
+            projectId: projectId3,
+            settlement: pilotSettlement({ ledgerFile, state: fixtureState, projectId: projectId3 }),
+          }),
+          inEffect: { decidedAt: bridgedEntry.decidedAt, notBefore: bridgedEntry.notBefore },
         },
         // The baked routing config carries the per-project handoff the entry
         // passes to the route assembly; pilotHandoff re-derives the anchor

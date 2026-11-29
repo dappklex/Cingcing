@@ -36,6 +36,7 @@ import { checkWorkerOutboxFallback } from "./release/worker-outbox-preflight.mjs
 import {
   deadHandoverPredecessor,
   liveHandoverPredecessor,
+  rederiveSuccessorHandover,
 } from "./release/claude-handover-predecessor.mjs";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -640,7 +641,16 @@ if (
       ownerPilotSettledCandidate: oldSpec.ownerPilotSettledCandidate,
       ownerPilotSettlementSite: oldSpec.ownerPilotSettlementSite,
       managedClaudeRouting: oldSpec.managedClaudeRouting,
-      managedClaudeHandover: oldSpec.managedClaudeHandover,
+      // The P3 handover is re-derived from the CURRENT Core (the in-effect
+      // entry included); the old site's record is comparison material only —
+      // a production-shaped P2 record carries no inEffect, and copying it
+      // verbatim made the new stage's start gate refuse.
+      managedClaudeHandover: rederiveSuccessorHandover({
+        stateDir,
+        state,
+        projectId: oldSpec.projectId,
+        oldHandover: oldSpec.managedClaudeHandover,
+      }),
       projectId: oldSpec.projectId,
       scopeDigest: oldSpec.scopeDigest,
       activeProjects: state.projects

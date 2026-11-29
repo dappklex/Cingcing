@@ -55,6 +55,40 @@ function bindingRefusal(state, projectId, anchor) {
 }
 
 /**
+ * The handover record for a settled pilot: the current anchor and activation
+ * digests, the settlement facts, and — when the pilot route is formally closed
+ * and a handover is in effect (`inEffect` = {decidedAt, notBefore}) — that
+ * in-effect entry, verified against the same digests. Every refusal the switch
+ * step would raise for the record raises here; nothing is written.
+ */
+export function claudeHandoverRecord({ state, projectId, settlement, inEffect }) {
+  if (!settlement?.settled)
+    throw refusal("CLAUDE_HANDOVER_UNSETTLED", settlement?.message ?? "Pilot settlement is missing");
+  const anchor = state.ownerPilotLedger;
+  const anchorDigest = handoverDigest(anchor);
+  const activationsDigest = handoverDigest(projectActivations(state, projectId));
+  if (inEffect) {
+    const live = ownerPilotHandoverInEffect(state, projectId);
+    if (live.anchorDigest !== anchorDigest || live.activationsDigest !== activationsDigest)
+      throw refusal("CLAUDE_HANDOVER_BINDING", "The handover in effect differs from the formally closed pilot route");
+  }
+  if (
+    settlement.facts.anchorDigest !== anchorDigest ||
+    settlement.facts.activationsDigest !== activationsDigest ||
+    settlement.facts.ledgerFileId !== anchor.ledgerFileId
+  )
+    throw refusal("CLAUDE_HANDOVER_SETTLEMENT_STALE", "Pilot settlement does not describe this Core state");
+  return {
+    version: 1,
+    projectId,
+    anchorDigest,
+    activationsDigest,
+    settlement: settlement.facts,
+    ...(inEffect && { inEffect }),
+  };
+}
+
+/**
  * Read the operator's proposal file ({version:1, projectId, profile}) and derive
  * the candidate for the anchor project. `state` is the Core state as read from
  * disk (never a copy from the writer) and `settlement` the physical settlement
@@ -89,21 +123,8 @@ export function claudeHandoverProposal({ file, state, projectId, settlement }) {
     if (!live) throw decided;
     inEffect = { decidedAt: live.decidedAt, notBefore: live.notBefore };
   }
-  if (!settlement?.settled)
-    throw refusal("CLAUDE_HANDOVER_UNSETTLED", settlement?.message ?? "Pilot settlement is missing");
-  const anchorDigest = handoverDigest(anchor);
-  const activationsDigest = handoverDigest(projectActivations(state, projectId));
-  if (inEffect) {
-    const live = ownerPilotHandoverInEffect(state, projectId);
-    if (live.anchorDigest !== anchorDigest || live.activationsDigest !== activationsDigest)
-      throw refusal("CLAUDE_HANDOVER_BINDING", "The handover in effect differs from the formally closed pilot route");
-  }
-  if (
-    settlement.facts.anchorDigest !== anchorDigest ||
-    settlement.facts.activationsDigest !== activationsDigest ||
-    settlement.facts.ledgerFileId !== anchor.ledgerFileId
-  )
-    throw refusal("CLAUDE_HANDOVER_SETTLEMENT_STALE", "Pilot settlement does not describe this Core state");
+  const handover = claudeHandoverRecord({ state, projectId, settlement, inEffect });
+  const { anchorDigest, activationsDigest } = handover;
   // The audience comes from the trusted anchor; the project record must still
   // carry the same owner and application as the anchor.
   const binding = bindingRefusal(state, projectId, anchor);
@@ -131,14 +152,7 @@ export function claudeHandoverProposal({ file, state, projectId, settlement }) {
       ],
       profile,
     },
-    handover: {
-      version: 1,
-      projectId,
-      anchorDigest,
-      activationsDigest,
-      settlement: settlement.facts,
-      ...(inEffect && { inEffect }),
-    },
+    handover,
   };
 }
 

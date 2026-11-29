@@ -45,15 +45,17 @@ import {
   sha,
 } from "./fixtures/retired-tail-close-helpers.mjs";
 import { ownerPilotSettlementSite } from "../scripts/release/owner-pilot-settlement-site.mjs";
-import { pilotLedgerFileId } from "../scripts/release/pilot-settlement.mjs";
+import { pilotLedgerFileId, pilotSettlement } from "../scripts/release/pilot-settlement.mjs";
 import { exited, identity, loader, originalProcess } from "../scripts/release/owner-pilot-site.mjs";
 import { handoverDigest, projectActivations } from "../src/managed-owner-pilot-handover.mjs";
+import { claudeHandoverProposal } from "../scripts/release/claude-handover-proposal.mjs";
 import {
   deadHandoverPredecessor,
   journalReport,
   liveHandoverPredecessor,
   predecessorEvidenceDigest,
 } from "../scripts/release/claude-handover-predecessor.mjs";
+import * as predecessorModule from "../scripts/release/claude-handover-predecessor.mjs";
 
 const root = () => fileURLToPath(new URL("..", import.meta.url));
 void root;
@@ -203,6 +205,35 @@ function handoverWorld(
     projectId: id.project,
     handovers: [{ decidedAt, notBefore, anchorDigest, activationsDigest }],
   };
+  // The predecessor's own handover record, in the production shape: derived by
+  // the real claudeHandoverProposal on the pre-switch Core (before the decision
+  // above), so it carries NO inEffect — what a cutover-day P2 site record
+  // carries. The handwritten inEffect fixtures hid the verbatim-copy defect
+  // (the P3's start gate needs the in-effect entry) this line exists to fix.
+  const preSwitch = JSON.parse(JSON.stringify(state));
+  delete preSwitch.ownerPilotClaudeHandover;
+  preSwitch.projects[0] = { ...preSwitch.projects[0], workspacePath: dir };
+  const proposalFile = join(dir, "claude-proposal.json");
+  writeFileSync(proposalFile, JSON.stringify({
+    version: 1,
+    projectId: id.project,
+    profile: {
+      id: "claude-fixture", provider: "claude", mode: "fixture",
+      executable: process.execPath, model: "m",
+      contractVersion: "claude-dm-v1", contract: "c",
+      endpoint: "http://127.0.0.1:9",
+    },
+  }));
+  const derivedHandover = claudeHandoverProposal({
+    file: proposalFile,
+    state: preSwitch,
+    projectId: id.project,
+    settlement: pilotSettlement({ ledgerFile, state: preSwitch, projectId: id.project }),
+  }).handover;
+  assert.ok(
+    !Object.hasOwn(derivedHandover, "inEffect"),
+    "the production-shape handover carries no inEffect",
+  );
   // The Claude ledger the handover route created, fixed in Core by identity.
   const claudeLedger = join(stateDir, "managed-claude.sqlite");
   const cdb = new DatabaseSync(claudeLedger);
@@ -262,13 +293,7 @@ function handoverWorld(
     projectId: id.project,
     activeProjects: [id.project],
     backup: join(stage, "stopped-backup"),
-    managedClaudeHandover: {
-      version: 1,
-      projectId: id.project,
-      anchorDigest,
-      activationsDigest,
-      inEffect: { decidedAt, notBefore },
-    },
+    managedClaudeHandover: derivedHandover,
     ownerPilotSettlementSite: pin,
     ownerPilotSettledCandidate: {
       stage: join(dir, "p1-stage"),
@@ -358,6 +383,7 @@ function handoverWorld(
     workerPid,
     contextPid,
     ps: psTable,
+    derivedHandover,
   };
 }
 
@@ -1003,4 +1029,111 @@ test("J2 the evidence digest is sha256 over canonical JSON: key order never matt
     mutate(changed);
     assert.notEqual(predecessorEvidenceDigest(changed), evidence.digest);
   }
+});
+
+// =====================================================================
+// R1. The successor prepare re-derives the P3 handover from the CURRENT
+//     Core instead of copying the P2 site record verbatim: the record the
+//     old site carries is production-shaped (no inEffect) and comparison
+//     material only.
+// =====================================================================
+
+const rederiveSuccessorHandover = predecessorModule.rederiveSuccessorHandover;
+
+test("R1a a Core without a handover in effect refuses the re-derivation, zero-write", async (t) => {
+  assert.equal(typeof rederiveSuccessorHandover, "function", "rederiveSuccessorHandover is not exported");
+  const world = handoverWorld(t, { workerPid: livePid(t) });
+  const before = snapshot(world);
+  assert.throws(
+    () =>
+      rederiveSuccessorHandover({
+        stateDir: world.stateDir,
+        state: { ...world.state, ownerPilotClaudeHandover: undefined },
+        projectId: world.id.project,
+        oldHandover: world.derivedHandover,
+      }),
+    /handover_not_in_effect/,
+  );
+  assertUnwritten(world, before);
+});
+
+test("R1b the re-derived record is the decided form: in-effect entry appended, current digests and this ledger's settlement facts", (t) => {
+  const world = handoverWorld(t, { workerPid: livePid(t) });
+  const handover = rederiveSuccessorHandover({
+    stateDir: world.stateDir,
+    state: world.state,
+    projectId: world.id.project,
+    oldHandover: world.derivedHandover,
+  });
+  const settlement = pilotSettlement({
+    ledgerFile: world.ledgerFile,
+    state: world.state,
+    projectId: world.id.project,
+  });
+  // Key order is the committed literal: the five pre-switch keys, inEffect last.
+  assert.deepEqual(
+    Object.keys(handover),
+    ["version", "projectId", "anchorDigest", "activationsDigest", "settlement", "inEffect"],
+  );
+  assert.equal(handover.version, 1);
+  assert.equal(handover.projectId, world.id.project);
+  assert.equal(handover.anchorDigest, handoverDigest(world.state.ownerPilotLedger));
+  assert.equal(
+    handover.activationsDigest,
+    handoverDigest(projectActivations(world.state, world.id.project)),
+  );
+  assert.deepEqual(handover.settlement, settlement.facts);
+  assert.deepEqual(handover.inEffect, { decidedAt: 1764379200000, notBefore: 1764379260000 });
+});
+
+test("R1c an old handover that no longer describes the current Core refuses the re-derivation, zero-write", async (t) => {
+  const world = handoverWorld(t, { workerPid: livePid(t) });
+  const before = snapshot(world);
+  for (const mutate of [
+    (h) => { h.projectId = "other-project"; },
+    (h) => { h.anchorDigest = "b".repeat(64); },
+    (h) => { h.activationsDigest = "c".repeat(64); },
+    (h) => { delete h.anchorDigest; },
+  ]) {
+    const old = JSON.parse(JSON.stringify(world.derivedHandover));
+    mutate(old);
+    assert.throws(
+      () =>
+        rederiveSuccessorHandover({
+          stateDir: world.stateDir,
+          state: world.state,
+          projectId: world.id.project,
+          oldHandover: old,
+        }),
+      /no longer describes the current Core state/,
+      "mutation " + Object.keys(old).join(",") + " was not refused",
+    );
+  }
+  assertUnwritten(world, before);
+});
+
+test("R1d an old handover whose settlement is not this ledger's refuses the re-derivation, zero-write", async (t) => {
+  const world = handoverWorld(t, { workerPid: livePid(t) });
+  const before = snapshot(world);
+  for (const mutate of [
+    (s) => { s.ledgerFileId = "9".repeat(64); },
+    (s) => { s.enrollmentId = "other-enrollment"; },
+    (s) => { s.schema = 5; },
+    (s) => { s.lifecycle = "active"; },
+  ]) {
+    const old = JSON.parse(JSON.stringify(world.derivedHandover));
+    mutate(old.settlement);
+    assert.throws(
+      () =>
+        rederiveSuccessorHandover({
+          stateDir: world.stateDir,
+          state: world.state,
+          projectId: world.id.project,
+          oldHandover: old,
+        }),
+      /settlement is not this ledger's/,
+      "settlement mutation was not refused",
+    );
+  }
+  assertUnwritten(world, before);
 });

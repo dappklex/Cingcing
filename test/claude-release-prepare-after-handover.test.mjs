@@ -38,6 +38,7 @@ import {
   seedChain,
   sha,
 } from "./fixtures/retired-tail-close-helpers.mjs";
+import { handoverHome, SHIM_STATE_NAME } from "./fixtures/handover-predecessor-home.mjs";
 import { ownerPilotSettlementSite } from "../scripts/release/owner-pilot-settlement-site.mjs";
 import { pilotLedgerFileId } from "../scripts/release/pilot-settlement.mjs";
 import {
@@ -115,7 +116,6 @@ async function deadPid(t) {
 // ledgers open. The host CLI is the shim (below); nothing real is started.
 // =====================================================================
 
-const SHIM_STATE_NAME = ".orca-rehearsal-shim-state.json";
 
 // The synthetic host CLI the overlay installs: host identity and plugin list
 // come from a driver-writable state file beside the state directory (hostQuery
@@ -233,222 +233,6 @@ const runStage = (script, args, env = {}) =>
     env: { ...process.env, ...env },
   });
 
-// A synthetic handed-over-P2 world with a real writer pair. Returns the home,
-// the pids, the P2 stage and the live writer pair — everything the stage
-// script's evidence recompute reads, plus the shim state file it answers from.
-function handoverHome(t, { withHandover = true } = {}) {
-  const home = tempHome(t, "cingcing-pah-home-");
-  const stateDir = join(home, ".local", "share", "cingcing");
-  mkdirSync(stateDir, { recursive: true });
-  mkdirSync(join(home, "Library", "Application Support", "orca"), {
-    recursive: true,
-  });
-  const ledgerFile = join(stateDir, "conversations.sqlite");
-  new ConversationStore(ledgerFile).close();
-  const id = identities({ ledgerFileId: pilotLedgerFileId(ledgerFile) });
-  const db = new DatabaseSync(ledgerFile);
-  db.exec("BEGIN");
-  seedChain(db, id);
-  db.exec("COMMIT");
-  db.close();
-  const ownerLedger = join(stateDir, "conversations.sqlite.owner.sqlite");
-  const odb = new DatabaseSync(ownerLedger);
-  odb.exec("CREATE TABLE holder (x TEXT)");
-  odb.close();
-  const state = coreState(id);
-  const message = authorizationMessage(id);
-  state.messages.push(message);
-  const pin = ownerPilotSettlementSite({
-    state,
-    projectId: id.project,
-    ledgerFile,
-    messageId: message.id,
-  });
-  reconcileRetiredOwnerTail(state, chainHistory(id), {
-    authorizationMessageId: message.id,
-    ledgerFileId: pin.ledgerFileId,
-  });
-  // Core's handover record, matching the switched receipt written below.
-  const anchorDigest = handoverDigest(state.ownerPilotLedger);
-  const activationsDigest = handoverDigest(projectActivations(state, id.project));
-  const decidedAt = 1764379200000;
-  const notBefore = decidedAt + 60000;
-  state.ownerPilotClaudeHandover = {
-    version: 1,
-    projectId: id.project,
-    handovers: [{ decidedAt, notBefore, anchorDigest, activationsDigest }],
-  };
-  // The Claude ledger the handover route created, fixed in Core by identity.
-  const claudeLedger = join(stateDir, "managed-claude.sqlite");
-  const cdb = new DatabaseSync(claudeLedger);
-  cdb.exec(
-    "CREATE TABLE agents (id TEXT);" +
-      "CREATE TABLE channels (id TEXT);" +
-      "CREATE TABLE conversations (id TEXT);" +
-      "CREATE TABLE messages (id TEXT);" +
-      "CREATE TABLE claude_dm_sources (project TEXT, message_id TEXT);" +
-      "CREATE TABLE claude_fenced_sources (project TEXT, message_id TEXT);" +
-      "CREATE TABLE claude_withdrawn_turns (project TEXT, turn_id TEXT);" +
-      "INSERT INTO claude_dm_sources VALUES ('p', 'm1');",
-  );
-  cdb.close();
-  const claudeGeneration = sha("claude-ledger-generation");
-  const claudeFileId = sha(identity(claudeLedger));
-  state.claudeLedger = {
-    version: 1,
-    generation: claudeGeneration,
-    fileId: claudeFileId,
-    history: [
-      { kind: "created", at: 1, handover: "h", generation: claudeGeneration, fileId: claudeFileId },
-    ],
-  };
-  // The P2 stage as its prepare, seal, record-candidate and switch left it.
-  const stage = join(home, "p2-handover-stage");
-  const candidate = join(stage, "candidate");
-  mkdirSync(candidate, { recursive: true });
-  mkdirSync(join(stage, "stopped-backup"), { recursive: true });
-  writeFileSync(join(candidate, "main.mjs"), "candidate main\n");
-  writeFileSync(join(candidate, "cli.mjs"), "candidate cli\n");
-  writeFileSync(join(candidate, "orca-plugin.json"), '{\n  "name": "cingcing"\n}\n');
-  // The Context child the pair will really run: it holds both ledgers open.
-  writeFileSync(
-    join(candidate, "context-worker.mjs"),
-    'import { DatabaseSync } from "node:sqlite";\n' +
-      'const a = new DatabaseSync(process.env.PAH_DB);\n' +
-      'const b = new DatabaseSync(process.env.PAH_DB + ".owner.sqlite");\n' +
-      "setInterval(() => {}, 1000);\n",
-  );
-  writeFileSync(join(stage, "stopped-backup", "handoff.json"), JSON.stringify({
-    stage, connected: [id.project], files: {},
-  }));
-  // The real writer pair: the worker's command line ends with the installed
-  // loader path; its unique Context child runs the candidate's context worker.
-  const pidfile = join(home, "context.pid");
-  const workerScript =
-    'const { spawn } = require("node:child_process");\n' +
-    'const fs = require("node:fs");\n' +
-    'const child = spawn(process.execPath, [process.env.PAH_CONTEXT], { stdio: "ignore", env: process.env });\n' +
-    'fs.writeFileSync(process.env.PAH_PIDFILE, String(child.pid));\n' +
-    "setInterval(() => {}, 1000);\n";
-  const worker = spawn(
-    process.execPath,
-    ["-e", workerScript, loader],
-    {
-      env: {
-        ...process.env,
-        PAH_CONTEXT: join(candidate, "context-worker.mjs"),
-        PAH_PIDFILE: pidfile,
-        PAH_DB: ledgerFile,
-      },
-      stdio: "ignore",
-    },
-  );
-  t.after(() => {
-    worker.kill("SIGKILL");
-    try {
-      process.kill(Number(readFileSync(pidfile, "utf8")), "SIGKILL");
-    } catch {}
-  });
-  for (let i = 0; i < 200 && !existsSync(pidfile); i++)
-    spawnSync("/bin/sleep", ["0.02"]);
-  if (!existsSync(pidfile)) throw new Error("the synthetic Context child never started");
-  const contextPid = Number(readFileSync(pidfile, "utf8"));
-  // The pidfile is written at spawn; the child only holds both ledgers open
-  // once it has executed. candidateGeneration demands exactly that, so wait
-  // for it before recording the generation.
-  for (let i = 0; i < 250 && JSON.stringify(writableHolders(ledgerFile)) !== JSON.stringify([contextPid]); i++)
-    spawnSync("/bin/sleep", ["0.02"]);
-  assert.deepEqual(writableHolders(ledgerFile), [contextPid], "the Context child never held both ledgers");
-  const hostPid = process.pid;
-  const runtimeId = "rt-handover-1";
-  writeFileSync(join(stateDir, "worker.lock"), String(worker.pid));
-  const sqliteId = identity(ledgerFile);
-  const candidateId = identity(candidate, true);
-  const stateDirId = identity(stateDir, true);
-  writeFileSync(join(stage, "candidate-writer.json"), JSON.stringify({
-    stage, pid: worker.pid, contextPid, sqliteId,
-  }));
-  writeFileSync(join(stage, "candidate-attempt.json"), JSON.stringify({
-    pid: worker.pid, hostPid,
-  }));
-  const artifacts = { candidate: manifest(candidate), rollback: {} };
-  writeFileSync(join(stage, "artifacts.json"), JSON.stringify(artifacts));
-  // The recorded generation is the REAL candidateGeneration of this pair.
-  const siteLike = {
-    stage,
-    candidate,
-    backup: join(stage, "stopped-backup"),
-    stateDir,
-    sqliteId,
-    candidateId,
-    stateDirId,
-    hostPid,
-    hostProcess: originalProcess(hostPid),
-    runtimeId,
-  };
-  const generation = candidateGeneration(siteLike, worker.pid, contextPid);
-  writeFileSync(join(stage, "candidate-complete.json"), JSON.stringify({
-    generation,
-    roster: [id.project],
-    connected: [id.project],
-    artifactsSha256: sha(readFileSync(join(stage, "artifacts.json"))),
-    recordedAt: 1,
-  }));
-  writeFileSync(join(stage, "claude-handover-switched.json"), JSON.stringify({
-    stage,
-    runtimeId,
-    generation,
-    entry: { projectId: id.project, decidedAt, notBefore, anchorDigest, activationsDigest },
-  }));
-  const site = {
-    stage,
-    candidate,
-    runtimeId,
-    hostPid,
-    hostProcess: originalProcess(hostPid),
-    sqliteId,
-    candidateId,
-    stateDirId,
-    stateDir,
-    projectId: id.project,
-    activeProjects: [id.project],
-    backup: join(stage, "stopped-backup"),
-    ...(withHandover && {
-      managedClaudeHandover: {
-        version: 1,
-        projectId: id.project,
-        anchorDigest,
-        activationsDigest,
-        inEffect: { decidedAt, notBefore },
-      },
-    }),
-    ownerPilotSettlementSite: pin,
-    ownerPilotSettledCandidate: {
-      stage: join(home, "p1-stage"),
-      candidate: join(home, "p1-stage", "candidate"),
-      artifactsSha: "a".repeat(64),
-    },
-    managedClaudeRouting: { profile: { id: "claude-x" }, projects: [id.project] },
-    claudeRoutingSelection: [id.project],
-    connectedAtPrepare: [id.project],
-  };
-  writeFileSync(join(stage, "site.json"), JSON.stringify(site));
-  // A predecessor prepared.json naming a real ancestor of this HEAD.
-  const ancestor = spawnSync("git", ["rev-parse", "HEAD~1"], {
-    cwd: root(), encoding: "utf8",
-  }).stdout.trim();
-  writeFileSync(join(stage, "prepared.json"), JSON.stringify({ source: ancestor }));
-  // The synthetic host CLI's answer file, beside the state directory
-  // (hostQuery runs with cwd = dirname(stateDir)).
-  writeFileSync(join(home, ".local", "share", SHIM_STATE_NAME), JSON.stringify({
-    hostPid,
-    runtimeId,
-    appVersion: "1.4.281",
-    plugins: [{ pluginKey: "local.cingcing", isDev: true, status: "running", needsReconsent: false }],
-  }));
-  writeFileSync(join(stateDir, "state.json"), JSON.stringify(state));
-  return { home, stateDir, stage, workerPid: worker.pid, contextPid, id, digestBefore: ledgerDigest(ledgerFile) };
-}
 
 // =====================================================================
 // S1. The wiring exists end to end: both actions registered, the branch
@@ -481,7 +265,12 @@ test("S1 the stage script wires inspect-handover-predecessor and prepare-after-h
   assert.match(stage, /ownerPilotSettledCandidate: oldSpec\.ownerPilotSettledCandidate/);
   assert.match(stage, /ownerPilotSettlementSite: oldSpec\.ownerPilotSettlementSite/);
   assert.match(stage, /managedClaudeRouting: oldSpec\.managedClaudeRouting/);
-  assert.match(stage, /managedClaudeHandover: oldSpec\.managedClaudeHandover/);
+  // The P3 handover is RE-DERIVED from the current Core (in-effect entry
+  // included) — the old site record is comparison material only, never copied.
+  assert.match(
+    stage,
+    /managedClaudeHandover: rederiveSuccessorHandover\(\{\s*stateDir,\s*state,\s*projectId: oldSpec\.projectId,\s*oldHandover: oldSpec\.managedClaudeHandover,\s*\}\)/,
+  );
   assert.match(stage, /projectId: oldSpec\.projectId/);
   assert.match(
     stage,
