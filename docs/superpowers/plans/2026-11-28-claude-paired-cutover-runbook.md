@@ -156,14 +156,16 @@ node scripts/stage-owner-pilot.mjs record-candidate <p2-stage>
 #   本步任何 plugin_request_failed 都停，报告协调线（错误消息只含静态文案，绝不含 value）。
 #   value 经 --data 进入本机进程 argv 列表（同机用户可见；设计已接受此面）。
 #   原子路径经 transport-credentials 日志提交：journal 未走到 acknowledged 即拒绝且零写
-#     （transport-credentials.mjs:312-321）；若宿主侧写入失败，该实例进入 drain 不再重放
+#     （transport-credentials.mjs:320-331）；若宿主侧写入失败，该实例进入 drain 不再重放
 #     （credential-completion.mjs:318-326），journal 中该 key 停在 writing，此后任何原子实例的凭据
-#     读写一律拒 credential_write_unreconciled（transport-credentials.mjs:312-321；设计如此，
-#     plugin-owner-boundary-design.md:172-180），且全部发布闸门同样拒之（assertSettledJournal
-#     单一实现，六处共用：stage-owner-pilot.mjs 的 prepare :465 / verify :862 / seal :957 /
-#     close :1282 / seal-rollback :1380 与 owner-pilot-fallback.mjs:246——writing 拒、
-#     unreconciled 过）；候选带一次性 candidate-attempt.json 不可重载（owner-pilot-entry.mjs:
-#     119-128）→ **停、报告协调线；不得重载、不得重录**。结算 = 协调线放行后，按序：
+#     读写一律拒 credential_write_unreconciled（transport-credentials.mjs:320-331；设计如此，
+#     plugin-owner-boundary-design.md:172-180），且发布闸门同样拒之（assertSettledJournal 单一
+#     实现，实际闸门五处：stage-owner-pilot.mjs 的 prepare（含 prepare-after-settlement，经
+#     verifyStartingJournal）:465 / verify :862 / seal :957 / seal-rollback :1280-1282 与 :1380，
+#     以及 fallback 入口 owner-pilot-fallback.mjs:246——writing 拒、unreconciled 过；
+#     close-owner-pilot 没有 journal 闸门，close 路径不读 credential journal）；候选带一次性
+#     candidate-attempt.json 不可重载（owner-pilot-entry.mjs:119-128）→ **停、报告协调线；
+#     不得重载、不得重录**。结算 = 协调线放行后，按序：
 #     (1) 若失败候选仍注册，先卸载它；确认该站点无原子实例运行；
 #     (2) 重启整个 Orca 宿主进程（不是只卸载/重载插件）——宿主代际围栏：插件退出取消的是
 #         响应投递，不是未决的宿主写效果（installed-orca-secrets-contract-review.md:37-43,
@@ -172,14 +174,36 @@ node scripts/stage-owner-pilot.mjs record-candidate <p2-stage>
 #         node scripts/release/settle-credential-intent.mjs <stateDir> <key> <writeId>
 #           --failed-stage <失败 p2-stage 绝对路径> --confirm <journal 文件 sha256>
 #         （语义=把该精确 intent 标为 unreconciled 终态：epoch/writeId 原样保留、该 key 的读
-#         一直拒绝、只有同 key 全新写入可过（epoch+1）；工具自拒同一宿主代际——读失败 stage 的
-#         site.json runtimeId 与当前 orca status 比对；writerExclusion（worker.lock）互斥全程持有
-#         + lsof 无写持有者；先落 0600 时间戳备份，再经 journal 模块自身的读取/持久写协议落盘，
-#         随后写 <备份名>.audit.json 审计记录（含前后 sha256、失败 stage 与两代 runtimeId、
-#         工具散列、操作者，永不含 value）；回执与审计静态；残留不止一个 intent 时逐个结算）；
-#     (4) 以全新 stage 目录重新 prepare P2 → verify → seal → load/approve；
-#     (5) 负责人按上面两步重录凭据（全新 epoch；unreconciled 的 key 读仍拒，只有全新 set 可过）；
-#     (6) 把备份路径与审计路径记入切换记录。
+#         一直拒绝、只有同 key 全新写入可过（epoch+1）。--failed-stage 必须是失败 stage 的真实
+#         绝对路径且等于其 site.json 的 stage 字段；site.json 须带 stateDir/runtimeId/home/
+#         hostProfile/hostPid，candidate-attempt.json 须在场、hostPid 与 site 一致、其 pid 已不
+#         在运行（候选先卸载）。工具以该 site 自己的 home/hostProfile 读取 orca status（与
+#         hostQuery 同一解析），同 runtimeId 或同 hostPid 即拒——同一宿主代际不得结算，不存在
+#         环境变量注入缝。writerExclusion（worker.lock）互斥全程持有 + lsof 无写持有者；全部
+#         参数/证据核验先于取锁（打错参数连 worker.lock 都不碰）。先落 0600 时间戳备份（目录
+#         fsync），审计两段式：journal 模块写之前先落 "attempted" 审计 <备份名>.audit.json
+#         （0600、文件+目录 fsync；含失败 stage、两代 runtimeId 与 hostPid、失败候选 pid、
+#         工具散列、操作者，永不含 value），提交成功后原子改写为 "abandoned"（补 after sha256）；
+#         改写失败 = 结算已持久、审计停在 attempted，工具拒并给出路径——这是唯一允许的非零写
+#         结局；重跑已结算的 key 会在拒绝里指认该 attempted 审计路径。回执静态，remainingWriting
+#         = 仍为 writing 的 intent 数；备份之前的拒绝一律零写，备份之后只剩备份与 attempted 审计；
+#         残留不止一个 intent 时逐个结算）；
+#     (4) **停，报告协调线**：「失败 P2 之后如何回到 P2」的重新 prepare 路径尚未交付（已登记为
+#         切换前必须补齐项）——prepare-after-settlement 要求在位写者 = 已结清的 P1 候选
+#         （stage-owner-pilot.mjs:547/:557-560 → owner-pilot-settled-predecessor.mjs:39-72），而
+#         P1 候选早已卸载并归档（<p1-stage>/retired-pilot-root，seal 的 assertRetired 要求改名已
+#         发生）且候选一次性不可重载；fallback 入口又钉 process.ppid === site.hostPid
+#         （owner-pilot-fallback.mjs:187-193）→ 全宿主重启后没有任何 staged 包能加载，r13 普通
+#         包同样已归档。此时站点停在什么状态、以何种方式恢复服务，由协调线裁定（本 runbook 不
+#         给命令）。停机报告须记录：备份路径、attempted/abandoned 审计路径、结算回执。两条事实
+#         随报告带上：(a) managed-claude.sqlite 由 handover 生效后的首次成功路由装配创建
+#         （managed-claude-routing.mjs:427→:454，pilotHandoff :268-269 要求 handover 已生效），
+#         而本凭据步先于 switch → 失败后 stateDir 不会有该文件（seal/switch 对 unreconciled 无
+#         额外拒绝；重录前该 key 的每次启动以 credential_write_unreconciled 失败，设计内）。
+#         (b) 不变式：fallback 入口与候选都绑定宿主代际（site.hostPid 钉 / 一次性
+#         candidate-attempt.json），恰与结算工具拒绝同代际互补——普通 fallback 入口（无逐 key
+#         读拒绝、secrets 直达宿主）因此永远不会真的见到 unreconciled journal；若将来放宽这一
+#         代际绑定，必须随之补上逐 key 读拒绝。
 node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9（受信写者决定，一次性）
 ```
 
