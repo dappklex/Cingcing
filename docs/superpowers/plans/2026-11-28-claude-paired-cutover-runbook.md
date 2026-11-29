@@ -202,8 +202,12 @@ node scripts/stage-owner-pilot.mjs record-candidate <p2-stage>
 #         额外拒绝；重录前该 key 的每次启动以 credential_write_unreconciled 失败，设计内）。
 #         (b) 不变式：fallback 入口与候选都绑定宿主代际（site.hostPid 钉 / 一次性
 #         candidate-attempt.json），恰与结算工具拒绝同代际互补——普通 fallback 入口（无逐 key
-#         读拒绝、secrets 直达宿主）因此永远不会真的见到 unreconciled journal；若将来放宽这一
-#         代际绑定，必须随之补上逐 key 读拒绝。
+#         读拒绝、secrets 直达宿主）见不到 unreconciled journal——该结论在步骤 (4) 停住、没有新
+#         prepare 的前提下成立（verifyStartingJournal 的 stage 侧实现 owner-pilot-site.mjs:461-468
+#         接受 unreconciled；若将来在新宿主上重新 prepare，其 schema-6 fallback
+#         （owner-pilot-fallback.mjs:255-257，无 atomic）一加载即可读到未知值）；将来交付
+#         「失败 P2 之后重新 prepare」路径时，普通 fallback 必须同时获得逐 key 读拒绝——这是
+#         该路径的验收条件。
 node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9（受信写者决定，一次性）
 ```
 
