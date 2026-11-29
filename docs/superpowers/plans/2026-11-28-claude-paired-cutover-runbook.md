@@ -193,10 +193,13 @@ node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9�
 - 输入：`orca status`、`orca plugin list`、`<stateDir>/worker.lock`、r13 回执（`release-site.json`、`verified-baseline.json`）。
 - 核对：宿主进程与 runtimeId 未变；已注册插件是现网普通包 `r13-diagnostics-280/ordinary`；
   `worker.lock` 的 pid 仍存活且其命令行以 loader 结尾；唯一 Context 子进程；SQLite 无第二写者（lsof）。
-  期望值取自 r13 回执：loader
-  `3d2b34dc2be03ccfc0e5626f9d08a8cb8ba02160b458a23f7df275744ad51c3c`，app.asar
-  `d31765857e93329a0d23fa63d0bced93ed1f94f3283a2e1f19fe5cf8e8102d5c`，Orca 1.4.280，runtimeId
-  `871c7b4a-0557-4363-9e48-4d784144a758`，sqliteId `16777234/20003217/1794560851365693092`，9 个活跃项目。
+  期望值 = 2026-11-29 10:11:47 宿主升级到 1.4.281 后的只读回读（r13 已在同一宿主重恢复；切换窗口仍以当时的
+  r13 回执为准再核一次）：loader
+  `84e63c7a74775b5c3d13435034ca2686e66c2dc5f09c42de787ef9942b2eb425`，app.asar
+  `dd75b675e6f360d87d87f3ffcc9732b85e01bd85305f114581fbd2eab79d4a77`，Orca 1.4.281，runtimeId
+  `b2ce1a44-880b-4590-96f2-ff0482656fbd`，sqliteId
+  `16777234/20003217/1794560851365693092` 与 9 个活跃项目（两者是 1.4.280 时代回执值：SQLite 文件与项目清单
+  不经宿主升级改变；窗口内以重恢复后的 r13 回执为准）。
 - 首站的 Claude 绑定范围（2026-11-28 只读核对，整合时复核，§10.3）：本轮目标 = 锚项目
   `e8bb718d-7afe-421b-b4ab-1e679fa6f2ec`（生产 `ownerPilotLedger.projectId`）；生产 `claudeLedger` 与
   `ownerPilotClaudeHandover` 均为 null，无 `claude-routing.json`，无 `managed-claude.sqlite`。A 线真实宿主上的
@@ -204,8 +207,9 @@ node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9�
   无 `claudeRoutingSelection`、同一 runtimeId。切换当时须再核一次，不符即停（§4.1 的证明）。
 - 停：任何一项与回执不符；`managed-claude.sqlite` 已存在（现网普通包从未创建它）。
 - 注意：R12 候选曾因宿主升级后 hostPid 变化被入口拒绝（“Unexpected production owner pilot loader”）；宿主重启即需重新 prepare。
-- **宿主版本门（切换窗口内不得升级 Orca）**：prepare 严格要求 `appVersion === "1.4.280"` 且 asar / loader sha
-  钉死（`scripts/stage-owner-pilot.mjs:720-723`、`scripts/release/owner-pilot-site.mjs:201-211`）；Orca 升级后
+- **宿主版本门（切换窗口内不得升级 Orca）**：prepare 严格要求 `appVersion === "1.4.281"` 且 asar / loader sha
+  钉死（`scripts/stage-owner-pilot.mjs:720-723`、`scripts/release/owner-pilot-site.mjs:203-213`，1.4.281 生代的
+  ordinary281HostHash）；Orca 升级后
   所有步骤以 `Unexpected running publish host` / `Orca host/build changed since staging` 拒 → 停，重新 prepare。
 
 ### 1. prepare（只读于现网）
