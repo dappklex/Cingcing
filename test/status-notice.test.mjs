@@ -911,6 +911,27 @@ test("a matched turn in a foreign agent vocabulary reports unknown-start", async
   assert.equal(rows[0].statusNotice.kind, "unknown-start");
 });
 
+// N1 (H3): the interrupted exception — a matched turn that still reads
+// working but carries interrupted is not a known waiting state, so the
+// unknown-start fires instead of staying silent for the whole turn.
+test("a matched turn working but interrupted reports unknown-start", async (t) => {
+  const f = await awaitingFixture(t);
+  const interrupted = () =>
+    nativeSnapshot(f.dir, {
+      turn: turnEvidence(f.prompt, { interrupted: true }),
+    });
+  f.runtime.native = { read: interrupted };
+  f.advance(121000);
+  await f.runtime.syncNative();
+  const latest = f.runtime.statusLatest.get("p1:owner");
+  assert.equal(latest.currentTurn.matchedId, f.d.id);
+  assert.equal(latest.currentTurn.agentState, "working");
+  assert.equal(latest.currentTurn.interrupted, true);
+  const rows = noticeRows(f);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].statusNotice.kind, "unknown-start");
+});
+
 test("an idle native session does not report unknown-start", async (t) => {
   const f = await awaitingFixture(t);
   f.runtime.native = { read: async () => idleSnapshot(f.dir) };
