@@ -387,8 +387,14 @@ test("git init is idempotent: re-running createRehearsalWorkspaces over the same
 // enumeration/assignment loops — the fixture's anchors and message targets
 // all EQUAL claimed project paths, so the generic exact-match tier rewrites
 // them even with the loops gone (mutations M4/M12 survived). These two cases
-// use paths that ONLY the dedicated loop resolves, so a removed loop leaves
-// a verbatim production path behind.
+// use paths distinct from every other surface, so the enumeration claim is
+// what kills M4/M12: workspacePathsOf picks up nativeSessions anchors and
+// message targets, making the path both a forbidden prefix and a claimed
+// original — remove that and the path stays verbatim. The explicit
+// assignment loops are NOT the resolver: once the path is claimed, the
+// generic exact-match tier (replaceExact) rewrites the field even with the
+// loop deleted (deleting the loop alone is an equivalent mutant), so the
+// landing assertions below pin the exact path but cannot fail on their own.
 
 test("a nativeSessions anchor that no project surface shares is claimed as its own project-owned path (kills M4)", () => {
   const root = work();
@@ -405,8 +411,9 @@ test("a nativeSessions anchor that no project surface shares is claimed as its o
                 version: 1,
                 worktreeId: "wt-side",
                 // Differs from every project/target/message path in this
-                // state — only projects[i].nativeSessions.<key>.anchor
-                // enumeration + assignment can resolve it.
+                // state — the nativeSessions anchor enumeration claims it
+                // (forbidden prefix + claimed original); the generic
+                // exact-match tier then rewrites it, assignment loop or not.
                 workspacePath: "/Users/real/anchor-only",
                 harness: "claude",
                 providerId: "pi-9",
@@ -429,7 +436,7 @@ test("a nativeSessions anchor that no project surface shares is claimed as its o
     assert.equal(
       anchor.workspacePath,
       join(root, "projects", "000-solo-one", "anchor-only"),
-      "the unique anchor lands under its owning project's claim dir (assignment tooth)",
+      "the unique anchor lands under its owning project's claim dir (landing pin — the claim entry plus the generic exact-match tier already force it)",
     );
     // The transcript path (not an exact claimed original) stays verbatim.
     assert.equal(anchor.transcriptPath, "/Users/real/.claude/transcripts/side.jsonl");
@@ -452,7 +459,7 @@ test("a message target whose path no project resolves lands under unclaimed/<saf
     assert.equal(
       rewritten.messages[0].target.workspacePath,
       join(root, "unclaimed", "msg-only", "msg-only"),
-      "the message-only path claims its own unclaimed dir (assignment tooth)",
+      "the message-only path claims its own unclaimed dir (landing pin — the claim entry plus the generic exact-match tier already force it)",
     );
     assert.equal(rewritten.projects[0].workspacePath, join(root, "projects", "000-solo-two", "solo-two"));
     assert.doesNotThrow(() => assertRehearsalIsolated(rewritten, prefixes));

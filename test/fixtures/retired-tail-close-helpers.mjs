@@ -4,6 +4,7 @@
 // and the owner's authorization as the Feishu intake records it.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -460,6 +461,166 @@ async function tempDir(t, prefix) {
   return dir;
 }
 
+// The synthetic writer pairs the prepare-after-handover / -settlement fixtures
+// start (a loader-tailed `node -e` leader and its unique Context child, both
+// spawned with stdio ignore) are owned as a kernel-tracked set: the leader is
+// spawned DETACHED, so it heads its own process group — id = leader pid, every
+// child it spawns inherits it, the id stays reserved while any member lives —
+// and the teardown never looks outside that group nor trusts a command-line
+// substring. Ownership, in order: the leader through its ChildProcess handle;
+// the Context child through the identity captured while it was verifiably the
+// leader's child running exactly the fixture's script (group, start time,
+// exact command — a reused pid carries none of them); and whatever else the
+// group still holds once the leader is gone, which is where a Context child
+// whose pid was never captured (the leader died before the pidfile) is found
+// after being reparented to launchd. A group member is signalled only when its
+// command is EXACTLY the Context child's; anything else is left alone and
+// reported. Nothing scans the whole process table.
+const psEnv = { PATH: "/usr/bin:/bin", LC_ALL: "C" };
+const ps = (args) =>
+  spawnSync("/bin/ps", ["-ww", ...args], { encoding: "utf8", env: psEnv }).stdout;
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const alive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const groupAlive = (pgid) => {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+// Exactly what the fixtures' leader spawns: `node <context-worker.mjs>`.
+const contextCommand = (contextPath) => process.execPath + " " + contextPath;
+// One ps row as the identity a pid carries: state, parent, group, start time
+// (lstart — five words, one-second resolution) and the full command line.
+const identityOf = (pid) => {
+  const row = /^\s*(\S+)\s+(\d+)\s+(\d+)\s+(\w{3} +\w{3} +\d+ \d\d:\d\d:\d\d \d{4})\s+(.*)$/m.exec(
+    ps(["-p", String(pid), "-o", "stat=,ppid=,pgid=,lstart=,command="]),
+  );
+  return (
+    row && {
+      stat: row[1],
+      ppid: Number(row[2]),
+      pgid: Number(row[3]),
+      lstart: row[4],
+      command: row[5],
+    }
+  );
+};
+const killNow = (pid) => {
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch (error) {
+    if (error.code !== "ESRCH") throw error;
+  }
+};
+// The Context child is launchd's once the leader is gone, so launchd reaps it
+// and a kill(pid, 0) poll converges without this event loop's help.
+async function waitReaped(pid, label) {
+  for (let i = 0; i < 250 && alive(pid); i++) await pause(20);
+  if (alive(pid))
+    throw new Error(label + " (pid " + pid + ") outlived its teardown SIGKILL");
+}
+
+// The pair a fixture just started. The leader must already head its own
+// process group (spawn it detached): the group is what the teardown later
+// enumerates, so a leader without one is refused here, loudly, and killed.
+function writerPair(leader, contextPath) {
+  let pgid = 0;
+  for (
+    let i = 0;
+    i < 100 && pgid !== leader.pid && leader.exitCode === null && leader.signalCode === null;
+    i++
+  ) {
+    pgid = Number(ps(["-p", String(leader.pid), "-o", "pgid="]).trim());
+    if (pgid !== leader.pid) spawnSync("/bin/sleep", ["0.02"]);
+  }
+  if (pgid !== leader.pid) {
+    leader.kill("SIGKILL");
+    throw new Error(
+      "a writer pair's leader must head its own process group (spawn it detached): pid " +
+        leader.pid + ", pgid " + pgid,
+    );
+  }
+  return { leader, contextPath, pgid, contextPid: null, contextIdentity: null };
+}
+
+// Capture the Context child's identity while it is verifiably the leader's
+// child running exactly the fixture's script. The teardown signals the pid
+// again only while this identity still holds.
+function captureWriterContext(pair, pid) {
+  const row = identityOf(pid);
+  if (!row || row.ppid !== pair.leader.pid || row.command !== contextCommand(pair.contextPath))
+    throw new Error(
+      "pid " + pid + " is not the writer pair's Context child (leader " + pair.leader.pid +
+        "): " + (row ? "ppid " + row.ppid + " " + row.command : "no such process"),
+    );
+  pair.contextPid = pid;
+  pair.contextIdentity = row;
+}
+
+async function killWriterPair(pair) {
+  const { leader, pgid, contextPath, contextPid, contextIdentity } = pair;
+  // The leader is a DIRECT child: its handle is the ownership — after its exit
+  // the handle is gone and kill() is a no-op, so a reused pid is never
+  // signalled. Await the exit event: as a zombie of ours it stays alive to
+  // kill(pid, 0) until this very event loop reaps it.
+  if (leader.exitCode === null && leader.signalCode === null) {
+    const exited = new Promise((resolve) => leader.once("exit", resolve));
+    let timer;
+    leader.kill("SIGKILL");
+    await Promise.race([exited, new Promise((resolve) => (timer = setTimeout(resolve, 5000)))]);
+    clearTimeout(timer);
+    if (leader.exitCode === null && leader.signalCode === null)
+      throw new Error("the writer pair's leader (pid " + leader.pid + ") outlived its teardown SIGKILL");
+  }
+  const refused = [];
+  // The Context child whose pid was captured: signalled only while it still
+  // carries the identity captured when it was verifiably the leader's child;
+  // a refused pid is not waited for either — it is not ours.
+  if (contextPid !== null) {
+    const row = identityOf(contextPid);
+    const ours = row && row.pgid === contextIdentity.pgid && row.lstart === contextIdentity.lstart &&
+      row.command === contextIdentity.command;
+    if (row && row.stat[0] === "Z") await waitReaped(contextPid, "the writer pair's Context child"); // dead, launchd's reap pending
+    else if (row && ours) {
+      killNow(contextPid);
+      await waitReaped(contextPid, "the writer pair's Context child");
+    } else if (row)
+      refused.push("the captured Context pid " + contextPid + " now names another process — not killed: " + row.command);
+  }
+  // What else the pair's own process group still holds — the kernel's answer
+  // to "what did the leader spawn", closed under the leader's death.
+  for (const line of ps(["-g", String(pgid), "-o", "pid=,stat=,command="]).split("\n")) {
+    const member = /^\s*(\d+)\s+(\S+)\s+(.*)$/.exec(line);
+    if (!member || member[2][0] === "Z") continue;
+    const pid = Number(member[1]);
+    if (pid === leader.pid || pid === process.pid) continue;
+    if (member[3] !== contextCommand(contextPath)) {
+      refused.push("process group " + pgid + " member " + pid + " is not the Context child — not killed: " + member[3]);
+      continue;
+    }
+    killNow(pid);
+    await waitReaped(pid, "the writer pair's Context child");
+  }
+  // Nothing of the group may remain.
+  for (let i = 0; i < 250 && groupAlive(pgid); i++) await pause(20);
+  if (groupAlive(pgid))
+    throw new Error(
+      "the writer pair's process group " + pgid + " still has members after teardown: " +
+        ps(["-g", String(pgid), "-o", "pid=,stat=,command="]).trim() +
+        (refused.length ? "\n" + refused.join("\n") : ""),
+    );
+  if (refused.length) throw new Error(refused.join("\n"));
+}
+
 async function storedState(t, state) {
   const dir = await tempDir(t, "cingcing-retired-core-");
   const file = join(dir, "state.json");
@@ -526,6 +687,9 @@ export {
   chainLedger,
   ledgerDigest,
   tempDir,
+  writerPair,
+  captureWriterContext,
+  killWriterPair,
   storedState,
   authorized,
 };
