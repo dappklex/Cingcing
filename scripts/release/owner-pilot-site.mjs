@@ -56,6 +56,9 @@ export function exited(pid) {
     process.kill(pid, 0);
   } catch (error) {
     if (error.code === "ESRCH") return true;
+    // EPERM proves the process exists but is not ours to signal: it has not
+    // exited. Refusing is the caller's job; crashing here is not.
+    if (error.code === "EPERM") return false;
     throw error;
   }
   return false;
@@ -192,11 +195,29 @@ export function assertAtomicHandoff(spec) {
     receipt.attempted === true && receipt.schema === 6 &&
     absent(join(prior.stage, "fallback-established.json")), "R5 handoff no longer current");
 }
-export function assertPredecessorsExited(spec) {
-  need(
-    exited(spec.oldWorker) && exited(spec.oldContext),
-    "Original Main/Context exit unconfirmed",
-  );
+export function assertPredecessorsExited(
+  spec,
+  dead = {},
+  { originalProcess: lineOf = originalProcess } = {},
+) {
+  // Legacy sites prove exit by pid alone. The dead-handover mode carries the
+  // recorded process lines: a pid that is alive with another command line is
+  // a reused pid — a new process, accepted; alive with no recorded line, or
+  // with the recorded line still itself, or with a line that cannot be
+  // obtained at all, cannot prove the old generation is gone and refuses.
+  const gone = (pid, recordedLine) => {
+    if (exited(pid)) return;
+    if (!recordedLine) need(false, "Original Main/Context exit unconfirmed");
+    let line;
+    try {
+      line = lineOf(pid);
+    } catch {
+      need(false, "Original Main/Context exit unconfirmed");
+    }
+    need(line !== recordedLine, "Original Main/Context exit unconfirmed");
+  };
+  gone(spec.oldWorker, dead.mainLine);
+  gone(spec.oldContext, dead.contextLine);
   if (spec.atomicPredecessor) assertAtomicPortOwner(spec.atomicPredecessor.ports);
   if (spec.recoveredR8) assertAtomicPortOwner([spec.recoveredR8.port]);
 }
@@ -298,7 +319,13 @@ export function checkQuiescentHost(spec, interlock) {
     !plugins.some((p) => p.pluginKey === "local.cingcing"),
     "Old plugin root is still registered",
   );
-  assertPredecessorsExited(spec);
+  const pred = spec.ownerPilotHandoverPredecessor;
+  assertPredecessorsExited(
+    spec,
+    pred?.mode === "dead"
+      ? { mainLine: pred.generation?.main, contextLine: pred.generation?.context }
+      : {},
+  );
   assertRetired(spec);
   if (!interlock)
     for (const name of [

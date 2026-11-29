@@ -46,7 +46,13 @@ import {
 } from "./fixtures/retired-tail-close-helpers.mjs";
 import { ownerPilotSettlementSite } from "../scripts/release/owner-pilot-settlement-site.mjs";
 import { pilotLedgerFileId, pilotSettlement } from "../scripts/release/pilot-settlement.mjs";
-import { exited, identity, loader, originalProcess } from "../scripts/release/owner-pilot-site.mjs";
+import {
+  exited,
+  identity,
+  loader,
+  originalProcess,
+} from "../scripts/release/owner-pilot-site.mjs";
+import * as ownerPilotSite from "../scripts/release/owner-pilot-site.mjs";
 import { handoverDigest, projectActivations } from "../src/managed-owner-pilot-handover.mjs";
 import { claudeHandoverProposal } from "../scripts/release/claude-handover-proposal.mjs";
 import {
@@ -1279,4 +1285,79 @@ test("R2i a candidate identity that is not the staged package's refuses", async 
     rewriteSite(w, { candidateId: fake });
     rewriteGeneration(w, { ...w.generation, candidateId: fake });
   }, /The candidate identity is not the staged package's/);
+});
+
+// =====================================================================
+// R3. The dead-generation exit check: legacy sites keep bare exited; the
+//     dead mode carries the recorded process lines — a reused pid whose
+//     line differs is a new process (accepted), the recorded line still
+//     itself refuses, an unobtainable line refuses, and exited() maps
+//     EPERM to false instead of throwing.
+// =====================================================================
+
+test("R3a legacy sites keep the bare exited check", async (t) => {
+  const alive = livePid(t);
+  const dead1 = await deadPid(t);
+  const dead2 = await deadPid(t);
+  assert.throws(
+    () => ownerPilotSite.assertPredecessorsExited({ oldWorker: alive, oldContext: dead1 }),
+    /Original Main\/Context exit unconfirmed/,
+  );
+  assert.doesNotThrow(() =>
+    ownerPilotSite.assertPredecessorsExited({ oldWorker: dead1, oldContext: dead2 }),
+  );
+});
+
+test("R3b the dead mode accepts a reused pid whose command line differs", async (t) => {
+  const recycled = livePid(t);
+  const dead = await deadPid(t);
+  const recorded = originalProcess(recycled).replace(/\S$/, "x");
+  assert.notEqual(recorded, originalProcess(recycled), "fixture sanity: a different line");
+  assert.doesNotThrow(() =>
+    ownerPilotSite.assertPredecessorsExited(
+      { oldWorker: recycled, oldContext: dead },
+      { mainLine: recorded, contextLine: "" },
+    ),
+  );
+});
+
+test("R3c the dead mode refuses a pid that is still itself, and one with no recorded line", async (t) => {
+  const alive = livePid(t);
+  const dead = await deadPid(t);
+  assert.throws(
+    () =>
+      ownerPilotSite.assertPredecessorsExited(
+        { oldWorker: alive, oldContext: dead },
+        { mainLine: originalProcess(alive), contextLine: "" },
+      ),
+    /Original Main\/Context exit unconfirmed/,
+  );
+  assert.throws(
+    () =>
+      ownerPilotSite.assertPredecessorsExited(
+        { oldWorker: alive, oldContext: dead },
+        { mainLine: "", contextLine: "" },
+      ),
+    /Original Main\/Context exit unconfirmed/,
+  );
+});
+
+test("R3d the dead mode refuses when the process line is unobtainable", async (t) => {
+  const alive = livePid(t);
+  const dead = await deadPid(t);
+  assert.throws(
+    () =>
+      ownerPilotSite.assertPredecessorsExited(
+        { oldWorker: alive, oldContext: dead },
+        { mainLine: "some recorded line", contextLine: "" },
+        { originalProcess: () => { throw Error("ps unavailable"); } },
+      ),
+    /Original Main\/Context exit unconfirmed/,
+  );
+});
+
+test("R3e exited() maps EPERM to false instead of throwing", (t) => {
+  // Pid 1 (launchd) is not ours to signal: non-root gets EPERM, root gets
+  // a live process — both prove "not exited", neither may throw.
+  assert.doesNotThrow(() => assert.equal(exited(1), false));
 });
