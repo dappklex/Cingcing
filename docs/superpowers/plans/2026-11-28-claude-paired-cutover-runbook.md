@@ -1577,12 +1577,16 @@ not formally closed as recorded」（隔离前两侧字节相同，巧合被本�
 `scripts/verify-settlement-site-real.mjs`（它同样复制生产 state 并启动候选：拷贝 :245-247、
 重写 + 0700 work root + 披露 :258-272、candidate/rollback 两处启动前 `assertBootIsolated`
 :473/:702，`site.isolation` 落盘）。同类手工工具 `scripts/release/loader-boundary-rehearsal.mjs`
-（`isolated` 模式）**未接入**：它把操作员传入的切换日离线备份 state 逐字拷进 lab home（:135，
-handoff.json sha 钉死校验 ：133-134），再用真实 loader 启动 candidate/rollback/candidate
-（:140 起步器、:143/:176 两处 start）——备份 state 与生产 state 一样逐字携带真实项目的
-workspacePath，在套用同一重写与断言之前运行它，同样会把 `.cingcing/connection.json` 写进真实
-项目目录，**不得在本机运行**；属 `scripts/release/**` 范围（本轮明确不做清单），另行裁定，
-隔离模块导出的纯函数（node 内建 only）保持可供其日后 import。
+（`isolated` 模式）**已接入同一层**（RR 跟进轮 D9）：拷贝循环之后、任何读取之前先收集生产前缀
+（raw state + 生产 stateDir）、把备份 state 的全部 workspace 重写进 lab 私有 work root
+（`<lab>/home/rehearsal-workspaces`，0700，git init）、0600 写回 state.json，再物化工作区并以
+隔离后的 state 计算 baseline；`start()` 包装了 `assertBootIsolated`（candidate/rollback/对抗第二实例
+三处启动全部过门；state.json 从盘重读，拒绝时翻转 `productionPathsAbsent` + 记录 `lastRefusal` 并
+先落盘报告再抛）；报告 0600 早写（boot 死也留下隔离记录）、结尾覆写（flag "w"）。行为钉 =
+`test/claude-loader-boundary-isolation.test.mjs`（合成备份 + 桩化 startInstalledLoader，一次性拷贝
+即删；真实 loader 不启动；红控制 = 去掉重写行则门在桩运行之前拒绝）。它仍只在授权实跑时以真实
+切换日备份运行——本机依旧**不得以真实备份运行**（隔离层消除的是写真实项目目录的路径面，不是
+备份本身的生产性）；隔离模块导出的纯函数（node 内建 only）保持双方共用。
 
 24 步（每步真实 stage 调用，除非注明机械）：
 

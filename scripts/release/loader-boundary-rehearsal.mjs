@@ -12,13 +12,20 @@
 //   isolated <lab> <candidate> <rollback> <offline-source> <report.json>
 //     Drives the REAL installed Orca loader (plugin-host-entry.js under the
 //     real Orca Helper, ELECTRON_RUN_AS_NODE) against a lab HOME containing a
-//     copy of a stopped release's offline state. Candidate then rollback then
-//     candidate again, each proving: worker startup completes, worker.lock
+//     copy of a stopped release's offline state. The copied state.json is
+//     real-workspace isolated FIRST (rehearsal-workspaces.mjs: every
+//     workspace rewritten into fresh 0700 git repos under the lab's work
+//     root, and every loader start refuses any state still resolving a
+//     production path) — the offline backup names the real projects'
+//     workspacePaths exactly like production state. Candidate then rollback
+//     then candidate again, each proving: worker startup completes, worker.lock
 //     names the loaded Main, the Context child is the unique SQLite writer,
 //     only loopback listeners, a second instance is refused, shutdown exits
 //     Main+Context and releases the lock, Core facts and SQLite are retained,
 //     and the offline source never changes. The running Orca host is only
-//     status-checked (before/after) to prove non-interference.
+//     status-checked (before/after) to prove non-interference. The report is
+//     written 0600 early (so a dead boot still leaves the isolation record)
+//     and overwritten at the end.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
@@ -36,6 +43,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import {
+  assertRehearsalIsolated,
+  collectRehearsalIsolationPrefixes,
+  createRehearsalWorkspaces,
+  rewriteRehearsalWorkspaces,
+} from "../rehearsal/rehearsal-workspaces.mjs";
 import { startInstalledLoader } from "../fixtures/installed-loader-client.mjs";
 
 const loader = "/Applications/Orca.app/Contents/Resources/app.asar.unpacked/out/main/plugin-host-entry.js";
@@ -133,11 +146,51 @@ const sourceBefore = Object.fromEntries(files.map((n) => [n, sha(join(source, n)
 const handoff = facts(join(source, "handoff.json"));
 for (const n of files) assert.equal(sourceBefore[n], handoff.files[n].sha256, "offline copy drifted: " + n);
 for (const name of files) copyFileSync(join(source, name), join(state, name), constants.COPYFILE_EXCL);
+// Real-workspace isolation (the same fixture layer as the CLI sequence
+// rehearsal, scripts/rehearsal/rehearsal-workspaces.mjs): the cutover-day
+// offline backup names the real projects' workspacePaths exactly like
+// production state, so a verbatim lab copy would have every boot below
+// write connection files into the real project dirs. Rewrite every
+// workspace into the lab's private work root BEFORE anything reads the
+// copy, and collect the production prefixes each loader start refuses on.
+const workRoot = join(home, "rehearsal-workspaces");
+mkdirSync(workRoot, { recursive: true, mode: 0o700 });
+const rawState = JSON.parse(readFileSync(join(state, "state.json"), "utf8"));
+const isolationPrefixes = collectRehearsalIsolationPrefixes(rawState, [productionStateDir]);
+const isolatedState = rewriteRehearsalWorkspaces(rawState, { workRoot });
+writeFileSync(join(state, "state.json"), JSON.stringify(isolatedState), { mode: 0o600 });
 const baseline = coreFacts(facts(join(state, "state.json")));
 const sqliteBaseline = sqliteFacts(join(state, "conversations.sqlite"));
 const out = { lab, time: new Date().toISOString(), host: { loader, loaderSha256: sha(loader), asarSha256: sha(asar), before: { pid: hostBefore.app.pid, runtimeId: hostBefore.runtime.runtimeId, appVersion: hostBefore.runtime.appVersion } }, candidate: { root: candidate, manifest: manifest(candidate) }, rollback: { root: rollback, manifest: manifest(rollback) }, sourceBefore, baseline: { counts: baseline.counts, messageStatus: baseline.messageStatus, deliveryStatus: baseline.deliveryStatus }, runs: [] };
+out.isolation = {
+  workRoot,
+  ...createRehearsalWorkspaces(isolatedState, { workRoot }),
+  productionPathsAbsent: true, // stays true unless a boot-time refusal flips it
+  disclosed:
+    "every workspace the copied offline state resolved was rewritten into fresh empty 0700 git repos under the lab's work root before the first boot (rehearsal distortion); every loader start refuses any state still resolving a production path",
+};
+const assertBootIsolated = (at) => {
+  try {
+    assertRehearsalIsolated(JSON.parse(readFileSync(join(state, "state.json"), "utf8")), isolationPrefixes);
+  } catch (error) {
+    out.isolation.productionPathsAbsent = false;
+    out.isolation.lastRefusal = { at, message: String(error.message) };
+    // The refusal must be ON DISK, not just in memory: overwrite the early
+    // write before dying.
+    writeFileSync(report, JSON.stringify(out, null, 2) + "\n", { mode: 0o600 });
+    throw error;
+  }
+};
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const start = (pluginRoot) => startInstalledLoader({ pluginRoot, loader, executable, home, dir: lab });
+const start = (pluginRoot) => {
+  // Real-workspace gate: refuse before ANY loader start (candidate, rollback,
+  // and the contender second instance all come through here).
+  assertBootIsolated("loader start " + pluginRoot);
+  return startInstalledLoader({ pluginRoot, loader, executable, home, dir: lab });
+};
+// Early evidence write: if a boot dies, the isolation record and host
+// baseline are already on disk (the final write overwrites it, flag "w").
+writeFileSync(report, JSON.stringify(out, null, 2) + "\n", { mode: 0o600, flag: "wx" });
 
 async function run(label, build, { contender = false } = {}) {
   const handle = await start(build);
@@ -210,5 +263,6 @@ const hostAfter = hostStatus();
 assert.deepEqual({ pid: hostAfter.app.pid, runtimeId: hostAfter.runtime.runtimeId, appVersion: hostAfter.runtime.appVersion }, out.host.before, "running Orca host changed during the rehearsal");
 out.sourceUnchanged = true;
 out.time = new Date().toISOString();
-writeFileSync(report, JSON.stringify(out, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+// Overwrites the early evidence write below (same 0600, now flag "w").
+writeFileSync(report, JSON.stringify(out, null, 2) + "\n", { mode: 0o600 });
 console.log("ISOLATED OK " + report);
