@@ -66,6 +66,11 @@ export const claudeFailureNoticeText = (settled) => {
 // retried notice for the same source stays the same Feishu message.
 export const claudeNoticeUuid = (kind, projectId, sourceKey) =>
   createHash("sha256").update(`${kind}:${projectId}:${sourceKey}`).digest("hex").slice(0, 32);
+// The production start-notice threshold: a turn silent this long owes the
+// owner one fixed "received and processing" sentence while it is still
+// running. The composition may override it; nothing reads user settings.
+export const claudeStartNoticeMs = 15000;
+export const claudeStartNoticeText = "【执行中】已收到，正在处理。";
 // A withdrawal that cannot confirm the drain refuses with this code: the
 // record is untouched and the held sources take the path they had.
 const drainUnconfirmed = (message = "Claude private-chat drain unconfirmed") =>
@@ -439,16 +444,23 @@ export async function startManagedClaudeRouting(options) {
     !options ||
     Reflect.ownKeys(options).some(
       (k) =>
-        !["file", "core", "projects", "profile", "observe", "turnTimeoutMs", "credentials"].includes(k),
+        !["file", "core", "projects", "profile", "observe", "turnTimeoutMs", "credentials", "startNoticeMs"].includes(k),
     ) ||
     (options.observe !== undefined && typeof options.observe !== "function") ||
     (options.credentials !== undefined &&
       (typeof options.credentials !== "object" ||
         options.credentials === null ||
-        typeof options.credentials.get !== "function"))
+        typeof options.credentials.get !== "function")) ||
+    (options.startNoticeMs !== undefined &&
+      (!Number.isSafeInteger(options.startNoticeMs) ||
+        options.startNoticeMs < 100 ||
+        options.startNoticeMs > 900000))
   )
     throw new Error("Invalid Claude routing options");
   const { file, core, projects, profile, observe, turnTimeoutMs, credentials } = options;
+  // The in-flight start notice threshold: how long a turn may stay silent
+  // before the owner hears one fixed "received and processing" sentence.
+  const startNoticeMs = options.startNoticeMs ?? claudeStartNoticeMs;
   const { byProject, workspaces } = bindings(projects, profile, core.snapshot());
   const live = profile.mode === "live";
   // A live profile can only launch through a credentials reader; without one
@@ -1029,7 +1041,24 @@ export async function startManagedClaudeRouting(options) {
         },
       });
       if (admission.state === "duplicate") return { status: "duplicate" };
-      const settled = await controller.wait({ dispatchId: admission.dispatchId });
+      // One fixed "received and processing" notice while the turn is still in
+      // flight: armed after a non-duplicate admission, fired only before the
+      // settle (cleared in the same breath the wait resolves, so it can never
+      // follow the outcome), its own failure swallowed — the turn's verdict
+      // and the ledger stay untouched, and no outbox row is written for it.
+      const startTimer = setTimeout(() => {
+        send(
+          claudeStartNoticeText,
+          claudeNoticeUuid("claude-start-notice", binding.projectId, sourceKey),
+        ).catch(() => {});
+      }, startNoticeMs);
+      startTimer.unref?.();
+      let settled;
+      try {
+        settled = await controller.wait({ dispatchId: admission.dispatchId });
+      } finally {
+        clearTimeout(startTimer);
+      }
       if (settled.outboxId) {
         const delivery = await deliver(settled.outboxId, binding, event, send, check);
         return { status: "received", delivery, dispatchId: admission.dispatchId };

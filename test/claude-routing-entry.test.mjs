@@ -15,6 +15,11 @@ import { DatabaseSync } from "node:sqlite";
 import { Store, createProject } from "../src/core.mjs";
 import { FeishuConnection } from "../src/feishu.mjs";
 import { STATUS_TAG_RULE, MANAGED_STATUS_TAG_NOTE } from "../src/status-tag.mjs";
+import {
+  claudeStartNoticeMs,
+  claudeStartNoticeText,
+  startManagedClaudeRouting,
+} from "../src/managed-claude-routing.mjs";
 import { localModel } from "../scripts/claude-validation/model.mjs";
 import { ownerPilotApprovalId, ownerPilotChannelId } from "../src/managed-owner-pilot-contract.mjs";
 import { handoverDigest } from "../src/managed-owner-pilot-handover.mjs";
@@ -163,7 +168,19 @@ const fileShape = async (file) => {
   };
 };
 
-async function harness(t, { file = false, reply, turnTimeoutMs, handover = false } = {}) {
+async function harness(
+  t,
+  {
+    file = false,
+    reply,
+    turnTimeoutMs,
+    handover = false,
+    // The start-notice threshold defaults to never firing inside this
+    // harness: every pre-existing pin counts its outbound messages exactly.
+    startNoticeMs = 3600000,
+    failStartNotice = false,
+  } = {},
+) {
   const dir = await mkdtemp(join(tmpdir(), "cingcing-claude-entry-"));
   const t0 = Date.now();
   const model = await localModel(
@@ -226,6 +243,7 @@ async function harness(t, { file = false, reply, turnTimeoutMs, handover = false
   const selection = {
     projects: [{ projectId: "p", ownerId: "ou_owner", appId: "cli_fixture", ...(handover ? { handoff } : {}) }],
     profile: profile(claudeExecutable, model.endpoint),
+    ...(startNoticeMs ? { startNoticeMs } : {}),
   };
   if (file)
     await writeFile(join(dir, "claude-routing.json"), JSON.stringify(selection), {
@@ -246,6 +264,11 @@ async function harness(t, { file = false, reply, turnTimeoutMs, handover = false
       im = {
         message: {
           create: async (request) => {
+            if (
+              failStartNotice &&
+              JSON.parse(request.content).text === claudeStartNoticeText
+            )
+              throw new Error("start notice refused");
             outbound.push({ ...request, appId: this.appId, at: Date.now() - t0 });
             return { code: 0, data: { message_id: "om_out" + outbound.length } };
           },
@@ -1663,3 +1686,85 @@ test(
   },
 );
 
+test(
+  "a turn still running after the start-notice threshold owes the owner exactly one received-and-processing notice before the outcome",
+  {
+    timeout: 180000,
+    skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed",
+  },
+  async (t) => {
+    // The model never answers, so the turn runs past the 200 ms threshold
+    // and settles only at its own 1.5 s turn timeout: the start notice is
+    // observed strictly before the failure notice, never after the settle.
+    const h = await harness(t, {
+      turnTimeoutMs: 1500,
+      startNoticeMs: 200,
+      reply: (body) =>
+        /WORD-start1/.test(JSON.stringify(body.messages))
+          ? null
+          : { type: "text", text: "stored WORD-start2" },
+    });
+    const first = await h.receive("om_n1", "Remember WORD-start1. Reply OK.");
+    assert.equal(first.status, "received");
+    await turnSettled(h, "om_n1");
+    assert.equal(h.settled("om_n1").delivery, "none");
+    assert.equal(h.settled("om_n1").notice, "sent");
+    assert.equal(h.outbound.length, 2);
+    assert.equal(h.outboundText()[0], claudeStartNoticeText);
+    assert.equal(
+      h.outboundText()[1],
+      "【阻塞】这条消息没有执行（状态：uncertain，代码：provider_unavailable）。",
+    );
+    // Nothing follows the settle: the timer was cleared with it.
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.equal(h.outbound.length, 2);
+  },
+);
+
+test(
+  "a turn that settles inside the start-notice threshold sends no start notice",
+  {
+    timeout: 180000,
+    skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed",
+  },
+  async (t) => {
+    // The production threshold (15 s) is far above one quick fixture turn:
+    // only the tagged model reply reaches the wire.
+    const h = await harness(t, { startNoticeMs: claudeStartNoticeMs });
+    const first = await h.receive("om_n2", "Remember WORD-start3. Reply OK.");
+    assert.equal(first.status, "received");
+    await replyStored(h, "stored WORD-start3");
+    assert.deepEqual(h.outboundText(), ["stored WORD-start3\n\n【IDLE】"]);
+  },
+);
+
+test(
+  "a failed start notice leaves the turn's own outcome untouched",
+  {
+    timeout: 180000,
+    skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed",
+  },
+  async (t) => {
+    const h = await harness(t, {
+      turnTimeoutMs: 1500,
+      startNoticeMs: 200,
+      failStartNotice: true,
+      reply: (body) =>
+        /WORD-start4/.test(JSON.stringify(body.messages))
+          ? null
+          : { type: "text", text: "stored WORD-start5" },
+    });
+    const first = await h.receive("om_n3", "Remember WORD-start4. Reply OK.");
+    assert.equal(first.status, "received");
+    await turnSettled(h, "om_n3");
+    assert.equal(h.settled("om_n3").delivery, "none");
+    assert.equal(h.settled("om_n3").notice, "sent");
+    // Only the failure notice reached the wire; the swallowed start-notice
+    // send left no trace in the ledger or the return shape.
+    assert.equal(h.outbound.length, 1);
+    assert.equal(
+      h.outboundText()[0],
+      "【阻塞】这条消息没有执行（状态：uncertain，代码：provider_unavailable）。",
+    );
+  },
+);

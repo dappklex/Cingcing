@@ -7,6 +7,9 @@ import assert from "node:assert/strict";
 import {
   claudeFailureNoticeText,
   claudeNoticeUuid,
+  claudeStartNoticeMs,
+  claudeStartNoticeText,
+  startManagedClaudeRouting,
 } from "../src/managed-claude-routing.mjs";
 
 test("waiting_credentials has its fixed notice sentence", () => {
@@ -88,3 +91,20 @@ test("notice uuids are stable per source and 32 hex characters", () => {
   );
 });
 
+test("the start notice carries its fixed sentence and the production default is 15000 ms", () => {
+  assert.equal(claudeStartNoticeMs, 15000);
+  assert.equal(claudeStartNoticeText, "【执行中】已收到，正在处理。");
+});
+
+test("the start-notice threshold is validated before anything else is touched", async () => {
+  for (const bad of [99, 900001, 1.5, "15000", NaN])
+    await assert.rejects(
+      startManagedClaudeRouting({ startNoticeMs: bad }),
+      (error) => error.message === "Invalid Claude routing options",
+    );
+  for (const good of [100, 15000, 900000])
+    await assert.rejects(
+      startManagedClaudeRouting({ startNoticeMs: good }),
+      (error) => error.message !== "Invalid Claude routing options",
+    );
+});
