@@ -213,11 +213,14 @@ test("S1 the stage script wires prepare-after-settlement with evidence-bound pre
   assert.match(stage, /settledEvidence\.pin\b/);
   assert.match(stage, /ownerPilotSettledCandidate: \{/);
   // Downstream truth lists: host hash, verifyLivePackage's settled branch,
-  // verify and seal retained-ledger checks, connection baselines.
+  // verify and seal retained-ledger checks, connection baselines. The
+  // ownerPilotHandoverPredecessor arm rode in with prepare-after-handover
+  // (the successor line): the ordinary-281 host pin and verify's live
+  // predecessor call cover it exactly like the settled candidate.
   const siteHelpers = read("scripts/release/owner-pilot-site.mjs");
   assert.match(
     siteHelpers,
-    /spec\.ordinaryR13 \|\| spec\.ownerPilotSettledCandidate \? ordinary281HostHash/,
+    /spec\.ordinaryR13 \|\| spec\.ownerPilotSettledCandidate \|\| spec\.ownerPilotHandoverPredecessor \? ordinary281HostHash/,
   );
   assert.match(
     siteHelpers,
@@ -225,7 +228,7 @@ test("S1 the stage script wires prepare-after-settlement with evidence-bound pre
   );
   assert.match(
     stage,
-    /verifyLivePackage\(dirname\(stage\), spec\.oldRoot, spec\.initialSchema, spec\.atomicPredecessor, spec\.recoveredR8, Boolean\(spec\.ordinaryR13\), spec\.ownerPilotSettledCandidate\)/,
+    /verifyLivePackage\(dirname\(stage\), spec\.oldRoot, spec\.initialSchema, spec\.atomicPredecessor, spec\.recoveredR8, Boolean\(spec\.ordinaryR13\), spec\.ownerPilotSettledCandidate, spec\.ownerPilotHandoverPredecessor\)/,
   );
   assert.match(
     stage,
