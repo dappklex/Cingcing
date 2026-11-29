@@ -23,6 +23,7 @@ import {
   coreState,
   identities,
   join,
+  killWriterPair,
   ledgerDigest,
   mkdtempSync,
   realpathSync,
@@ -207,16 +208,19 @@ export function handoverHome(t, { withHandover = true } = {}) {
       stdio: "ignore",
     },
   );
-  t.after(() => {
-    worker.kill("SIGKILL");
-    try {
-      process.kill(Number(readFileSync(pidfile, "utf8")), "SIGKILL");
-    } catch {}
-  });
+  // The Context child's pid is captured into `pair` at fixture time, not at
+  // teardown: the pidfile lives in the temp HOME whose rm hook is registered
+  // FIRST (node:test runs t.after hooks in registration order), so by the
+  // time the kill hook runs the pidfile is already deleted. killWriterPair
+  // kills the exact captured pair, identity-checks both pids against /bin/ps
+  // before every SIGKILL, and waits until both are reaped.
+  const pair = { leader: worker, leaderArgvTail: loader, contextPid: null, contextPath: join(candidate, "context-worker.mjs") };
+  t.after(() => killWriterPair(pair));
   for (let i = 0; i < 200 && !existsSync(pidfile); i++)
     spawnSync("/bin/sleep", ["0.02"]);
   if (!existsSync(pidfile)) throw new Error("the synthetic Context child never started");
-  const contextPid = Number(readFileSync(pidfile, "utf8"));
+  pair.contextPid = Number(readFileSync(pidfile, "utf8"));
+  const contextPid = pair.contextPid;
   // The pidfile is written at spawn; the child only holds both ledgers open
   // once it has executed. candidateGeneration demands exactly that, so wait
   // for it before recording the generation.

@@ -4,6 +4,7 @@
 // and the owner's authorization as the Feishu intake records it.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { spawnSync } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -460,6 +461,96 @@ async function tempDir(t, prefix) {
   return dir;
 }
 
+// Teardown for the synthetic writer pairs (the loader-tailed `node -e`
+// leader and its unique Context child, spawned with stdio ignore): SIGKILL
+// the exact pair the fixture started and WAIT until both are gone before
+// the teardown ends. The Context child is a GRANDCHILD — once the leader
+// dies, launchd reparents it and nothing kills or reaps it implicitly, and
+// its pidfile lives inside the temp HOME whose rm hook is registered FIRST
+// (node:test runs t.after hooks in registration order), so the pid must be
+// captured at fixture time and this function must never re-read the HOME.
+// Identity guard: a pid is killed only while /bin/ps still names OUR
+// context script (or, for the leader, still ends with the loader tail the
+// fixture spawned) — a reused pid is never touched, it fails the teardown
+// loudly instead. Failure paths: an already-reaped pid is skipped; a pid
+// that outlives its grace window fails the teardown loudly; and when the
+// leader died before it could write the pidfile (contextPid null), the
+// child is still recovered by scanning /bin/ps for OUR exact mkdtemp-unique
+// context path — never a broad pattern.
+const pairAlive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+// The Context child is reparented to launchd, which reaps it outside this
+// process — a plain kill(pid,0) poll converges without our event loop.
+const waitPairGone = (label, pid) => {
+  for (let i = 0; i < 250 && pairAlive(pid); i++)
+    spawnSync("/bin/sleep", ["0.02"]);
+  if (pairAlive(pid))
+    throw new Error(label + " (pid " + pid + ") outlived its teardown SIGKILL");
+};
+const commandLineOf = (pid) =>
+  spawnSync("/bin/ps", ["-ww", "-p", String(pid), "-o", "command="], {
+    encoding: "utf8",
+  }).stdout.trim();
+
+async function killWriterPair({ leader, leaderArgvTail, contextPid, contextPath }) {
+  if (leader) {
+    const line = commandLineOf(leader.pid);
+    if (line === "") {
+      // The leader already exited — its exit event may already have fired,
+      // so skip the wait below entirely.
+    } else if (leaderArgvTail && !line.endsWith(leaderArgvTail)) {
+      throw new Error(
+        "the recorded writer pid " + leader.pid +
+          " now names another process — not killed: " + line,
+      );
+    } else {
+      // The leader is a DIRECT child: after SIGKILL it is a zombie until
+      // this process's own event loop reaps it, so a kill(pid,0) poll would
+      // never converge — await the ChildProcess 'exit' event instead.
+      const exited = new Promise((resolve) => leader.once("exit", resolve));
+      const timedOut = new Promise((resolve) => setTimeout(resolve, 5000).unref());
+      leader.kill("SIGKILL");
+      await Promise.race([exited, timedOut]);
+      if (leader.exitCode === null && leader.signalCode === null)
+        throw new Error(
+          "the synthetic writer leader (pid " + leader.pid +
+            ") outlived its teardown SIGKILL",
+        );
+    }
+  }
+  if (contextPid == null) {
+    // The leader never wrote the pidfile: recover our child by its exact
+    // mkdtemp-unique context path before the HOME's rm hook has fully run.
+    const out = spawnSync("/bin/ps", ["-ax", "-ww", "-o", "pid=,command="], {
+      encoding: "utf8",
+    }).stdout;
+    for (const row of out.split("\n")) {
+      if (!row.includes(contextPath)) continue;
+      const pid = Number(row.trimStart().split(/\s+/)[0]);
+      if (Number.isFinite(pid) && pid !== process.pid) {
+        process.kill(pid, "SIGKILL");
+        waitPairGone("the synthetic Context child", pid);
+      }
+    }
+    return;
+  }
+  const line = commandLineOf(contextPid);
+  if (line === "") return; // already reaped (or a reaping-in-progress zombie with no argv)
+  if (!line.includes(contextPath))
+    throw new Error(
+      "the captured Context pid " + contextPid +
+        " now names another process — not killed: " + line,
+    );
+  process.kill(contextPid, "SIGKILL");
+  waitPairGone("the synthetic Context child", contextPid);
+}
+
 async function storedState(t, state) {
   const dir = await tempDir(t, "cingcing-retired-core-");
   const file = join(dir, "state.json");
@@ -526,6 +617,7 @@ export {
   chainLedger,
   ledgerDigest,
   tempDir,
+  killWriterPair,
   storedState,
   authorized,
 };
