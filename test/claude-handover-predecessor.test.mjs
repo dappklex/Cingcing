@@ -1,0 +1,1006 @@
+// The evidence-bound predecessor of prepare-after-handover: the already
+// handed-over P2 as the P3 (successor candidate) prepare's predecessor, in
+// two modes. Live: the worker.lock holder IS the identity evidence — the
+// host's plugin child whose unique Context child names the staged P2
+// candidate, proven against P2's own records (the recorded candidate
+// generation, the switched handover receipt) and against Core (the handover
+// in effect, the fixed Claude ledger, the physical settlement). Dead: a
+// whole-host restart killed P2 — only a new host incarnation is accepted,
+// the old generation's processes must be gone (a reused pid with another
+// command line is a new process, reported), the plugin registration must be
+// unloaded (errored registrations included), no writer may hold the ledgers,
+// a residual worker.lock is recorded as stale for seal to retire, and the
+// recorded generation is validated field by field without re-deriving it
+// from dead processes. Both modes return the same canonical evidence object
+// whose digest is what `--confirm` must repeat verbatim. Everything is
+// read-only: every refusal here is asserted zero-write.
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createHash } from "node:crypto";
+import { spawn } from "node:child_process";
+import {
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
+import {
+  ConversationStore,
+  DatabaseSync,
+  authorizationMessage,
+  chainHistory,
+  coreState,
+  identities,
+  join,
+  ledgerDigest,
+  mkdtempSync,
+  randomUUID,
+  realpathSync,
+  reconcileRetiredOwnerTail,
+  rmSync as rmTree,
+  seedChain,
+  sha,
+} from "./fixtures/retired-tail-close-helpers.mjs";
+import { ownerPilotSettlementSite } from "../scripts/release/owner-pilot-settlement-site.mjs";
+import { pilotLedgerFileId } from "../scripts/release/pilot-settlement.mjs";
+import { exited, identity, loader, originalProcess } from "../scripts/release/owner-pilot-site.mjs";
+import { handoverDigest, projectActivations } from "../src/managed-owner-pilot-handover.mjs";
+import {
+  deadHandoverPredecessor,
+  journalReport,
+  liveHandoverPredecessor,
+  predecessorEvidenceDigest,
+} from "../scripts/release/claude-handover-predecessor.mjs";
+
+const root = () => fileURLToPath(new URL("..", import.meta.url));
+void root;
+
+const tempHome = (t, prefix) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  t.after(() => rmTree(dir, { recursive: true, force: true }));
+  return dir;
+};
+
+// A file manifest of everything under a folder (relative name → sha256),
+// the same shape the stage script and the settled-predecessor module use.
+function manifest(folder) {
+  const out = {};
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else out[path.slice(folder.length + 1)] = sha(readFileSync(path));
+    }
+  };
+  walk(folder);
+  return out;
+}
+
+// A real live process, killed at test end.
+function livePid(t) {
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000);"], {
+    stdio: "ignore",
+  });
+  t.after(() => {
+    try {
+      child.kill("SIGKILL");
+    } catch {}
+  });
+  return child.pid;
+}
+
+// A real process that is killed and reaped before use (its pid is ESRCH).
+async function deadPid(t) {
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000);"], {
+    stdio: "ignore",
+  });
+  t.after(() => {
+    try {
+      child.kill("SIGKILL");
+    } catch {}
+  });
+  child.kill("SIGKILL");
+  for (let i = 0; i < 300; i++) {
+    if (exited(child.pid)) return child.pid;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error("the killed child never got reaped");
+}
+
+const OLD_HOST_PID = 4300;
+const NEW_HOST_PID = 5100;
+const OLD_HOST_LINE = "    1 Sun Nov 29 09:00:00 2026 /Applications/Orca.app/Contents/MacOS/Orca";
+const NEW_HOST_LINE = "    1 Sun Nov 29 12:00:00 2026 /Applications/Orca.app/Contents/MacOS/Orca";
+const oldHost = { hostPid: OLD_HOST_PID, runtimeId: "rt-2", hostProcess: OLD_HOST_LINE };
+const newHost = { hostPid: NEW_HOST_PID, runtimeId: "rt-3", hostProcess: NEW_HOST_LINE };
+
+// The complete.json read/write helpers for the recorded-generation mutations.
+function completeOf(world) {
+  return JSON.parse(readFileSync(join(world.stage, "candidate-complete.json"), "utf8"));
+}
+function writeComplete(world, complete) {
+  writeFileSync(join(world.stage, "candidate-complete.json"), JSON.stringify(complete));
+}
+function rewriteGeneration(world, generation) {
+  writeComplete(world, { ...completeOf(world), generation });
+  world.generation = generation;
+  const switched = JSON.parse(
+    readFileSync(join(world.stage, "claude-handover-switched.json"), "utf8"),
+  );
+  switched.generation = generation;
+  writeFileSync(join(world.stage, "claude-handover-switched.json"), JSON.stringify(switched));
+}
+function rewriteWriter(world, writer) {
+  writeFileSync(join(world.stage, "candidate-writer.json"), JSON.stringify(writer));
+  const complete = completeOf(world);
+  complete.generation.pid = writer.pid;
+  complete.generation.contextPid = writer.contextPid;
+  complete.generation.main = writer.mainProcess ?? complete.generation.main;
+  complete.generation.context = writer.contextProcess ?? complete.generation.context;
+  complete.generation.writerHash = sha(readFileSync(join(world.stage, "candidate-writer.json")));
+  rewriteGeneration(world, complete.generation);
+}
+function rewriteAttempt(world, attempt) {
+  writeFileSync(join(world.stage, "candidate-attempt.json"), JSON.stringify(attempt));
+  const complete = completeOf(world);
+  complete.generation.attemptHash = sha(readFileSync(join(world.stage, "candidate-attempt.json")));
+  rewriteGeneration(world, complete.generation);
+}
+
+// A synthetic post-switch P2 world: a real settled v6 ledger with Core's
+// handover record and a real fixed Claude ledger, the P2 stage as seal and
+// record-candidate and the switch left it (site record, artifacts, stop
+// backup, candidate writer/attempt/complete records, switched receipt), a
+// worker.lock, and a forged ps table. `workerPid` is a real process for the
+// live mode (the module probes its liveness) and a real killed one for the
+// dead mode; the forged ps table describes the world the module must see.
+function handoverWorld(
+  t,
+  {
+    workerPid,
+    contextPid = 54321,
+    lock = true,
+    lockPid = null,
+    host = oldHost,
+    journal = null,
+    ps = null,
+  } = {},
+) {
+  const dir = tempHome(t, "cingcing-chp-world-");
+  const stateDir = join(dir, "state");
+  mkdirSync(stateDir, { recursive: true });
+  const ledgerFile = join(stateDir, "conversations.sqlite");
+  new ConversationStore(ledgerFile).close();
+  const db = new DatabaseSync(ledgerFile);
+  const id = identities({ ledgerFileId: pilotLedgerFileId(ledgerFile) });
+  db.exec("BEGIN");
+  seedChain(db, id);
+  db.exec("COMMIT");
+  db.close();
+  const state = coreState(id);
+  const message = authorizationMessage(id);
+  state.messages.push(message);
+  const pin = ownerPilotSettlementSite({
+    state,
+    projectId: id.project,
+    ledgerFile,
+    messageId: message.id,
+  });
+  reconcileRetiredOwnerTail(state, chainHistory(id), {
+    authorizationMessageId: message.id,
+    ledgerFileId: pin.ledgerFileId,
+  });
+  // Core's handover record, matching the switched receipt below.
+  const anchorDigest = handoverDigest(state.ownerPilotLedger);
+  const activationsDigest = handoverDigest(projectActivations(state, id.project));
+  const decidedAt = 1764379200000;
+  const notBefore = decidedAt + 60000;
+  state.ownerPilotClaudeHandover = {
+    version: 1,
+    projectId: id.project,
+    handovers: [{ decidedAt, notBefore, anchorDigest, activationsDigest }],
+  };
+  // The Claude ledger the handover route created, fixed in Core by identity.
+  const claudeLedger = join(stateDir, "managed-claude.sqlite");
+  const cdb = new DatabaseSync(claudeLedger);
+  cdb.exec(
+    "CREATE TABLE agents (id TEXT);" +
+      "CREATE TABLE channels (id TEXT);" +
+      "CREATE TABLE conversations (id TEXT);" +
+      "CREATE TABLE messages (id TEXT);" +
+      "CREATE TABLE claude_dm_sources (project TEXT, message_id TEXT);" +
+      "CREATE TABLE claude_fenced_sources (project TEXT, message_id TEXT);" +
+      "CREATE TABLE claude_withdrawn_turns (project TEXT, turn_id TEXT);" +
+      "INSERT INTO claude_dm_sources VALUES ('p', 'm1');",
+  );
+  cdb.close();
+  const claudeGeneration = createHash("sha256")
+    .update("claude-ledger-generation")
+    .digest("hex");
+  const claudeFileId = sha(identity(claudeLedger));
+  state.claudeLedger = {
+    version: 1,
+    generation: claudeGeneration,
+    fileId: claudeFileId,
+    history: [
+      {
+        kind: "created",
+        at: 1,
+        handover: "h",
+        generation: claudeGeneration,
+        fileId: claudeFileId,
+      },
+    ],
+  };
+  if (journal)
+    writeFileSync(join(stateDir, "credential-intents.json"), JSON.stringify(journal));
+  // The P2 stage as its prepare, seal, record-candidate and switch left it.
+  const stage = join(dir, "p2-stage");
+  const candidate = join(stage, "candidate");
+  mkdirSync(candidate, { recursive: true });
+  mkdirSync(join(stage, "stopped-backup"), { recursive: true });
+  writeFileSync(join(candidate, "main.mjs"), "candidate main\n");
+  writeFileSync(join(candidate, "context-worker.mjs"), "candidate context\n");
+  writeFileSync(join(candidate, "cli.mjs"), "candidate cli\n");
+  writeFileSync(join(candidate, "orca-plugin.json"), '{\n  "name": "cingcing"\n}\n');
+  const artifacts = { candidate: manifest(candidate), rollback: {} };
+  writeFileSync(join(stage, "artifacts.json"), JSON.stringify(artifacts));
+  const seal = { stage, connected: [id.project], files: {} };
+  writeFileSync(join(stage, "stopped-backup", "handoff.json"), JSON.stringify(seal));
+  const site = {
+    stage,
+    candidate,
+    runtimeId: host.runtimeId,
+    hostPid: host.hostPid,
+    hostProcess: host.hostProcess,
+    sqliteId: "1/2/3",
+    candidateId: "4/5/6",
+    stateDirId: "7/8/9",
+    projectId: id.project,
+    activeProjects: [id.project],
+    backup: join(stage, "stopped-backup"),
+    managedClaudeHandover: {
+      version: 1,
+      projectId: id.project,
+      anchorDigest,
+      activationsDigest,
+      inEffect: { decidedAt, notBefore },
+    },
+    ownerPilotSettlementSite: pin,
+    ownerPilotSettledCandidate: {
+      stage: join(dir, "p1-stage"),
+      candidate: join(dir, "p1-stage", "candidate"),
+      artifactsSha: "a".repeat(64),
+    },
+    managedClaudeRouting: { profile: { id: "claude-x" }, projects: [id.project] },
+    claudeRoutingSelection: [id.project],
+    connectedAtPrepare: [id.project],
+  };
+  writeFileSync(join(stage, "site.json"), JSON.stringify(site));
+  const writerLine = `  ${workerPid}   ${host.hostPid} node ${loader}`;
+  const contextLine = `  ${contextPid}  ${workerPid} node ${candidate}/context-worker.mjs`;
+  const psTable =
+    ps ??
+    [
+      "    1     0 /sbin/launchd",
+      ` ${host.hostPid}     1 /Applications/Orca.app/Contents/MacOS/Orca`,
+      writerLine,
+      contextLine,
+    ].join("\n");
+  writeFileSync(
+    join(stage, "candidate-writer.json"),
+    JSON.stringify({ stage, pid: workerPid, contextPid, sqliteId: "1/2/3" }),
+  );
+  writeFileSync(
+    join(stage, "candidate-attempt.json"),
+    JSON.stringify({ pid: workerPid, hostPid: host.hostPid }),
+  );
+  const generation = {
+    stage,
+    runtimeId: host.runtimeId,
+    hostPid: host.hostPid,
+    pid: workerPid,
+    contextPid,
+    sqliteId: "1/2/3",
+    candidateId: "4/5/6",
+    stateDirId: "7/8/9",
+    main: writerLine.trim(),
+    context: contextLine.trim(),
+    ownerSqliteId: "10/11/12",
+    lockId: "13/14/15",
+    writerHash: sha(readFileSync(join(stage, "candidate-writer.json"))),
+    attemptHash: sha(readFileSync(join(stage, "candidate-attempt.json"))),
+    sealHash: sha(readFileSync(join(stage, "stopped-backup", "handoff.json"))),
+  };
+  writeFileSync(
+    join(stage, "candidate-complete.json"),
+    JSON.stringify({
+      generation,
+      roster: [id.project],
+      connected: [id.project],
+      artifactsSha256: sha(readFileSync(join(stage, "artifacts.json"))),
+      recordedAt: 1,
+    }),
+  );
+  const switched = {
+    stage,
+    runtimeId: host.runtimeId,
+    sqliteId: "1/2/3",
+    generation,
+    entry: { projectId: id.project, decidedAt, notBefore, anchorDigest, activationsDigest },
+    settlement: { schema: 6, ledgerFileId: pin.ledgerFileId },
+    decided: false,
+    reissued: true,
+    time: "2026-11-29T00:00:00.000Z",
+  };
+  writeFileSync(
+    join(stage, "claude-handover-switched.json"),
+    JSON.stringify(switched),
+  );
+  if (lock)
+    writeFileSync(join(stateDir, "worker.lock"), String(lockPid ?? workerPid));
+  return {
+    dir,
+    stateDir,
+    ledgerFile,
+    claudeLedger,
+    id,
+    state,
+    pin,
+    stage,
+    candidate,
+    site,
+    generation,
+    switched,
+    workerPid,
+    contextPid,
+    ps: psTable,
+  };
+}
+
+// A deriveGeneration fake that records what it was called with.
+function recordingDerive(world) {
+  const calls = [];
+  const derive = (...args) => {
+    calls.push(args);
+    return world.generation;
+  };
+  return { derive, calls };
+}
+
+const liveEvidenceOf = (world, overrides = {}) =>
+  liveHandoverPredecessor({
+    stateDir: world.stateDir,
+    state: world.state,
+    host: oldHost,
+    ps: world.ps,
+    candidateGeneration: () => world.generation,
+    ...overrides,
+  });
+
+const deadEvidenceOf = (world, overrides = {}) =>
+  deadHandoverPredecessor({
+    failedStage: world.stage,
+    stateDir: world.stateDir,
+    state: world.state,
+    host: newHost,
+    pluginList: [],
+    ...overrides,
+  });
+
+const snapshot = (world) => [manifest(world.dir), ledgerDigest(world.ledgerFile)];
+const assertUnwritten = (world, before) => {
+  assert.deepEqual(manifest(world.dir), before[0], "the step wrote nothing");
+  assert.equal(ledgerDigest(world.ledgerFile), before[1], "the step wrote nothing");
+};
+
+// =====================================================================
+// L1. Live positive: the running P2 is the predecessor, the evidence is
+//     complete, and nothing is written.
+// =====================================================================
+
+test("L1 the live handover predecessor binds writer, stage records and Core, and writes nothing", (t) => {
+  const world = handoverWorld(t, { workerPid: livePid(t) });
+  const { derive, calls } = recordingDerive(world);
+  const before = snapshot(world);
+  const evidence = liveEvidenceOf(world, { candidateGeneration: derive });
+  assert.equal(evidence.mode, "live");
+  assert.equal(evidence.domain, "cingcing/prepare-after-handover/v1");
+  assert.equal(evidence.predecessorStage, world.stage);
+  assert.deepEqual(Object.keys(evidence.fileSha256).sort(), [
+    "artifacts.json",
+    "candidate-attempt.json",
+    "candidate-complete.json",
+    "candidate-writer.json",
+    "claude-handover-switched.json",
+    "site.json",
+    "stopped-backup/handoff.json",
+  ]);
+  for (const [name, digest] of Object.entries(evidence.fileSha256))
+    assert.equal(digest, sha(readFileSync(join(world.stage, name))), name);
+  assert.equal(evidence.sqliteId, "1/2/3");
+  assert.equal(evidence.candidateId, "4/5/6");
+  assert.equal(evidence.stateDirId, "7/8/9");
+  assert.equal(evidence.ownerSqliteId, "10/11/12");
+  assert.equal(evidence.lockId, identity(join(world.stateDir, "worker.lock")));
+  assert.equal(evidence.lockIdSource, "file");
+  assert.deepEqual(evidence.predecessor, {
+    hostPid: OLD_HOST_PID,
+    runtimeId: "rt-2",
+    hostProcess: OLD_HOST_LINE,
+    pid: world.workerPid,
+    contextPid: world.contextPid,
+  });
+  assert.deepEqual(evidence.current, oldHost);
+  assert.deepEqual(evidence.coreHandover, world.switched.entry);
+  assert.equal(evidence.claudeLedgerGeneration, world.state.claudeLedger.generation);
+  assert.equal(evidence.journalSha256, null);
+  assert.equal(evidence.journalReRecordAfterLoad, false);
+  // The recorded generation derivation saw the site record and this pair.
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0][0], world.site);
+  assert.equal(calls[0][1], world.workerPid);
+  assert.equal(calls[0][2], world.contextPid);
+  // The attached digest is the recomputation.
+  assert.equal(evidence.digest, predecessorEvidenceDigest(evidence));
+  assertUnwritten(world, before);
+});
+
+// =====================================================================
+// L2. Live refusals: every broken piece of evidence refuses, zero-write.
+// =====================================================================
+
+function refusedLive(t, mutate, pattern, overrides = {}, options = {}) {
+  const world = handoverWorld(t, { workerPid: livePid(t), ...options });
+  mutate?.(world);
+  const before = snapshot(world);
+  assert.throws(() => liveEvidenceOf(world, overrides), pattern);
+  assertUnwritten(world, before);
+}
+
+test("L2a a missing worker.lock or a dead holder refuses", (t) => {
+  refusedLive(t, (w) => rmSync(join(w.stateDir, "worker.lock")), /No worker.lock names a live predecessor writer/);
+  refusedLive(
+    t,
+    null,
+    /The worker.lock holder is not alive/,
+    {},
+    { workerPid: undefined, lockPid: 5999999 },
+  );
+});
+
+test("L2b a writer that is not the host's plugin child refuses", (t) => {
+  refusedLive(t, (w) => {
+    w.ps = w.ps.replace(loader, "/somewhere/else/plugin-host-entry.js");
+  }, /The live writer is not the host's plugin child/);
+  refusedLive(
+    t,
+    null,
+    /The live writer is not the host's plugin child/,
+    { host: { hostPid: NEW_HOST_PID, runtimeId: "rt-2", hostProcess: NEW_HOST_LINE } },
+  );
+});
+
+test("L2c no unique live Context child refuses", (t) => {
+  refusedLive(t, (w) => {
+    w.ps = w.ps
+      .split("\n")
+      .filter((line) => !line.includes("context-worker.mjs"))
+      .join("\n");
+  }, /Cannot identify a unique live Context child/);
+  refusedLive(t, (w) => {
+    w.ps += `\n  ${w.contextPid + 1}  ${w.workerPid} node ${w.candidate}/context-worker.mjs`;
+  }, /Cannot identify a unique live Context child/);
+});
+
+test("L2d a Context child outside a staged candidate package refuses", (t) => {
+  refusedLive(t, (w) => {
+    w.ps = w.ps.replace(
+      `${w.candidate}/context-worker.mjs`,
+      `${join(w.stage, "rollback")}/context-worker.mjs`,
+    );
+  }, /Live writer is not a staged candidate package/);
+});
+
+test("L2e a predecessor stage without the site record or any of the four generation records refuses", (t) => {
+  refusedLive(t, (w) => rmSync(join(w.stage, "site.json")), /The live predecessor's stage has no site record/);
+  for (const [name, pattern] of [
+    ["candidate-attempt.json", /no candidate attempt record/],
+    ["candidate-writer.json", /no candidate writer record/],
+    ["candidate-complete.json", /no candidate completion record/],
+    ["claude-handover-switched.json", /no switched handover receipt/],
+  ])
+    refusedLive(t, (w) => rmSync(join(w.stage, name)), pattern);
+});
+
+test("L2f a P1-form predecessor (no managed Claude handover on the site record) refuses", (t) => {
+  refusedLive(t, (w) => {
+    writeFileSync(
+      join(w.stage, "site.json"),
+      JSON.stringify({ ...w.site, managedClaudeHandover: undefined }),
+    );
+  }, /Predecessor carries no Claude handover/);
+});
+
+test("L2g the attempt and writer records must name this writer", (t) => {
+  refusedLive(t, (w) => {
+    writeFileSync(
+      join(w.stage, "candidate-attempt.json"),
+      JSON.stringify({ pid: 999, hostPid: OLD_HOST_PID }),
+    );
+  }, /The attempt record is not this writer/);
+  refusedLive(t, (w) => {
+    writeFileSync(
+      join(w.stage, "candidate-writer.json"),
+      JSON.stringify({ stage: w.stage, pid: 999, contextPid: w.contextPid, sqliteId: "1/2/3" }),
+    );
+  }, /The writer record is not this writer/);
+});
+
+test("L2h a recomputed generation that is not the recorded one refuses", (t) => {
+  refusedLive(
+    t,
+    (w) => {
+      w.generation = { ...w.generation, pid: 999 };
+    },
+    /The recorded candidate generation is not this live writer/,
+    { candidateGeneration: (w) => w.generation },
+  );
+});
+
+test("L2i a switched receipt of another candidate start refuses", (t) => {
+  refusedLive(t, (w) => {
+    const switched = JSON.parse(readFileSync(join(w.stage, "claude-handover-switched.json"), "utf8"));
+    switched.generation = { ...switched.generation, pid: 999 };
+    writeFileSync(join(w.stage, "claude-handover-switched.json"), JSON.stringify(switched));
+  }, /The switched receipt is not this candidate start's/);
+});
+
+test("L2j Core must hold the handover the switched receipt recorded", (t) => {
+  refusedLive(t, (w) => {
+    delete w.state.ownerPilotClaudeHandover;
+  }, /Core holds no handover matching the switched receipt/);
+  refusedLive(t, (w) => {
+    w.state.ownerPilotClaudeHandover.projectId = "other";
+  }, /Core holds no handover matching the switched receipt/);
+  refusedLive(t, (w) => {
+    w.state.ownerPilotClaudeHandover.handovers[0].decidedAt += 1;
+  }, /Core holds no handover matching the switched receipt/);
+  refusedLive(t, (w) => {
+    w.state.ownerPilotClaudeHandover.handovers[0].anchorDigest = randomUUID();
+  }, /Core holds no handover matching the switched receipt/);
+});
+
+test("L2k a Claude ledger Core has not fixed, or whose file changed, refuses", (t) => {
+  refusedLive(t, (w) => {
+    delete w.state.claudeLedger.fileId;
+  }, /Claude ledger is not the file Core fixed/);
+  refusedLive(t, (w) => {
+    w.state.claudeLedger.fileId = sha("another ledger");
+  }, /Claude ledger is not the file Core fixed/);
+});
+
+test("L2l a settlement that is not current refuses", (t) => {
+  refusedLive(t, (w) => {
+    w.state.managedRuntimeRoutes.activations.at(-1).state = "enabled";
+  }, /The pilot settlement is not current in Core/);
+  refusedLive(t, (w) => {
+    w.state.ownerPilotLedger.projectId = "other";
+  }, /The pilot settlement is not current in Core/);
+});
+
+test("L2m a predecessor whose site record is not the current host refuses", (t) => {
+  refusedLive(
+    t,
+    null,
+    /The predecessor site record is not the current host/,
+    { host: { hostPid: OLD_HOST_PID, runtimeId: "rt-9", hostProcess: OLD_HOST_LINE } },
+  );
+});
+
+test("L2n a journal with a writing intent refuses; the check is zero-write", (t) => {
+  refusedLive(
+    t,
+    null,
+    /Unresolved credential journal; a writing intent remains outstanding/,
+    {},
+    { journal: { version: 1, keys: { "seed:keeper": { phase: "writing", epoch: 1 } } } },
+  );
+});
+
+// =====================================================================
+// D1-D4. Dead positives: the restarted host, the dead generation, the
+//        stale lock, a reused pid, an unreconciled journal.
+// =====================================================================
+
+test("D1 the dead handover predecessor accepts a restarted host with no residual lock", async (t) => {
+  const worker = await deadPid(t);
+  const context = await deadPid(t);
+  const world = handoverWorld(t, { workerPid: worker, contextPid: context, lock: false });
+  const before = snapshot(world);
+  const evidence = deadEvidenceOf(world);
+  assert.equal(evidence.mode, "dead");
+  assert.equal(evidence.predecessorStage, world.stage);
+  assert.equal(evidence.lockId, world.generation.lockId);
+  assert.equal(evidence.lockIdSource, "recorded");
+  assert.equal(evidence.staleLock, null);
+  assert.equal(evidence.pid_reused, undefined);
+  assert.deepEqual(evidence.predecessor, {
+    hostPid: OLD_HOST_PID,
+    runtimeId: "rt-2",
+    hostProcess: OLD_HOST_LINE,
+    pid: worker,
+    contextPid: context,
+  });
+  assert.deepEqual(evidence.current, newHost);
+  assert.deepEqual(evidence.coreHandover, world.switched.entry);
+  assert.equal(evidence.digest, predecessorEvidenceDigest(evidence));
+  assertUnwritten(world, before);
+});
+
+test("D2 a residual worker.lock of the dead writer is recorded stale, not refused", async (t) => {
+  const worker = await deadPid(t);
+  const context = await deadPid(t);
+  const world = handoverWorld(t, { workerPid: worker, contextPid: context });
+  const before = snapshot(world);
+  const evidence = deadEvidenceOf(world);
+  assert.deepEqual(evidence.staleLock, { pid: worker, willBeRetiredAt: "seal" });
+  assert.equal(evidence.lockId, identity(join(world.stateDir, "worker.lock")));
+  assert.equal(evidence.lockIdSource, "file");
+  assertUnwritten(world, before);
+});
+
+test("D3 a reused writer pid with another command line is a new process: accepted and reported", async (t) => {
+  const worker = await deadPid(t);
+  const context = await deadPid(t);
+  const recycled = livePid(t);
+  const world = handoverWorld(t, { workerPid: worker, contextPid: context, lock: false });
+  // The writer record names the real live process's pid but a command line
+  // that process never had — the recorded line is the dead generation's.
+  rewriteWriter(world, {
+    stage: world.stage,
+    pid: recycled,
+    contextPid: context,
+    sqliteId: "1/2/3",
+    mainProcess: "999 dead recorded line",
+  });
+  rewriteAttempt(world, { pid: recycled, hostPid: OLD_HOST_PID });
+  const before = snapshot(world);
+  const evidence = deadEvidenceOf(world);
+  assert.deepEqual(evidence.pid_reused, [recycled]);
+  assert.equal(evidence.digest, predecessorEvidenceDigest(evidence));
+  assertUnwritten(world, before);
+});
+
+test("D4 an unreconciled journal passes with reRecordAfterLoad set", async (t) => {
+  const worker = await deadPid(t);
+  const context = await deadPid(t);
+  const world = handoverWorld(
+    t,
+    {
+      workerPid: worker,
+      contextPid: context,
+      lock: false,
+      journal: {
+        version: 1,
+        keys: { "seed:keeper": { phase: "unreconciled", epoch: 3, writeId: "w3" } },
+      },
+    },
+  );
+  const before = snapshot(world);
+  const evidence = deadEvidenceOf(world);
+  assert.equal(evidence.journalReRecordAfterLoad, true);
+  assert.equal(
+    evidence.journalSha256,
+    sha(readFileSync(join(world.stateDir, "credential-intents.json"))),
+  );
+  assertUnwritten(world, before);
+});
+
+// =====================================================================
+// D5. Dead refusals: every broken piece of evidence refuses, zero-write.
+// =====================================================================
+
+async function refusedDead(t, mutate, pattern, overrides = {}, options = {}) {
+  const worker = await deadPid(t);
+  const context = await deadPid(t);
+  const world = handoverWorld(t, { workerPid: worker, contextPid: context, ...options });
+  mutate?.(world);
+  const before = snapshot(world);
+  assert.throws(() => deadEvidenceOf(world, overrides), pattern);
+  assertUnwritten(world, before);
+}
+
+test("D5a the same host incarnation refuses the dead path", async (t) => {
+  await refusedDead(
+    t,
+    null,
+    /predecessor_died_on_current_host/,
+    { host: { hostPid: OLD_HOST_PID, runtimeId: "rt-9", hostProcess: NEW_HOST_LINE } },
+  );
+  await refusedDead(
+    t,
+    null,
+    /predecessor_died_on_current_host/,
+    { host: { hostPid: NEW_HOST_PID, runtimeId: "rt-2", hostProcess: NEW_HOST_LINE } },
+  );
+});
+
+test("D5b a predecessor host process that is still itself refuses", async (t) => {
+  // A real live process stands in for the old host: the recorded hostProcess
+  // is exactly what /bin/ps prints for it now.
+  const host = livePid(t);
+  const worker = await deadPid(t);
+  const context = await deadPid(t);
+  const world = handoverWorld(t, {
+    workerPid: worker,
+    contextPid: context,
+    host: { hostPid: host, runtimeId: "rt-2", hostProcess: originalProcess(host) },
+  });
+  const before = snapshot(world);
+  assert.throws(
+    () => deadEvidenceOf(world, { host: newHost }),
+    /The predecessor's host incarnation is still running/,
+  );
+  assertUnwritten(world, before);
+});
+
+test("D5c a candidate process that is still itself, with or without a residual lock, refuses", async (t) => {
+  const worker = await deadPid(t);
+  const context = await deadPid(t);
+  // The writer process is alive as recorded (with the residual lock present —
+  // the trio check refuses before the lock is ever consulted, by design).
+  const recycled = livePid(t);
+  const world = handoverWorld(t, { workerPid: worker, contextPid: context });
+  rewriteWriter(world, {
+    stage: world.stage,
+    pid: recycled,
+    contextPid: context,
+    sqliteId: "1/2/3",
+    mainProcess: originalProcess(recycled),
+  });
+  rewriteAttempt(world, { pid: recycled, hostPid: OLD_HOST_PID });
+  const before = snapshot(world);
+  assert.throws(() => deadEvidenceOf(world), /The predecessor writer process is still alive/);
+  assertUnwritten(world, before);
+
+  // The Context process alive as recorded refuses too.
+  const ctxAlive = livePid(t);
+  const world2 = handoverWorld(t, { workerPid: worker, contextPid: ctxAlive, lock: false });
+  rewriteWriter(world2, {
+    stage: world2.stage,
+    pid: worker,
+    contextPid: ctxAlive,
+    sqliteId: "1/2/3",
+    contextProcess: originalProcess(ctxAlive),
+  });
+  rewriteAttempt(world2, { pid: worker, hostPid: OLD_HOST_PID });
+  const before2 = snapshot(world2);
+  assert.throws(() => deadEvidenceOf(world2), /The predecessor Context process is still alive/);
+  assertUnwritten(world2, before2);
+});
+
+test("D5d a live candidate process with no recorded line refuses (cannot prove it is new)", async (t) => {
+  const recycled = livePid(t);
+  await refusedDead(t, (w) => {
+    rewriteWriter(w, { stage: w.stage, pid: recycled, contextPid: w.contextPid, sqliteId: "1/2/3" });
+    rewriteAttempt(w, { pid: recycled, hostPid: OLD_HOST_PID });
+  }, /The predecessor writer process is still alive/);
+});
+
+test("D5e a present plugin registration, errored included, refuses", async (t) => {
+  await refusedDead(t, null, /predecessor_registration_present/, {
+    pluginList: [{ pluginKey: "local.cingcing", status: "errored" }],
+  });
+});
+
+test("D5f a writer still holding a ledger refuses", async (t) => {
+  const worker = await deadPid(t);
+  const context = await deadPid(t);
+  const world = handoverWorld(t, { workerPid: worker, contextPid: context, lock: false });
+  // A real open read-write handle on the pilot ledger: lsof must see it.
+  const holder = new DatabaseSync(world.ledgerFile);
+  t.after(() => {
+    try {
+      holder.close();
+    } catch {}
+  });
+  const before = snapshot(world);
+  assert.throws(() => deadEvidenceOf(world), /A writer still holds the pilot ledger/);
+  assertUnwritten(world, before);
+});
+
+test("D5g a residual worker.lock naming another writer refuses", async (t) => {
+  await refusedDead(t, null, /The residual worker.lock is not the predecessor writer's/, {}, { lockPid: 5999998 });
+});
+
+test("D5h the recorded generation must match the site and writer records field by field", async (t) => {
+  const cases = [
+    [(w) => rewriteGeneration(w, { ...w.generation, stage: join(w.dir, "elsewhere") }), /The recorded generation is not this stage's/],
+    [(w) => rewriteGeneration(w, { ...w.generation, pid: 999 }), /The recorded generation is not the writer's process/],
+    [(w) => rewriteGeneration(w, { ...w.generation, contextPid: 999 }), /The recorded generation is not the writer's Context process/],
+    [(w) => rewriteGeneration(w, { ...w.generation, sqliteId: "9/9/9" }), /The recorded generation is not this ledger's/],
+    [(w) => rewriteGeneration(w, { ...w.generation, candidateId: "9/9/9" }), /The recorded generation is not this candidate package's/],
+    [(w) => rewriteGeneration(w, { ...w.generation, stateDirId: "9/9/9" }), /The recorded generation is not this state directory's/],
+  ];
+  for (const [mutate, pattern] of cases) await refusedDead(t, mutate, pattern);
+});
+
+test("D5i the recorded hashes must match the stage files as they are now", async (t) => {
+  await refusedDead(t, (w) => {
+    writeFileSync(
+      join(w.stage, "candidate-writer.json"),
+      JSON.stringify({ stage: w.stage, pid: w.workerPid, contextPid: w.contextPid, sqliteId: "1/2/3", extra: true }),
+    );
+  }, /The recorded writer record changed/);
+  await refusedDead(t, (w) => {
+    writeFileSync(
+      join(w.stage, "candidate-attempt.json"),
+      JSON.stringify({ pid: w.workerPid, hostPid: OLD_HOST_PID, extra: true }),
+    );
+  }, /The recorded attempt record changed/);
+  await refusedDead(t, (w) => {
+    writeFileSync(join(w.stage, "stopped-backup", "handoff.json"), JSON.stringify({ stage: w.stage, more: true }));
+  }, /The recorded stop backup changed/);
+  await refusedDead(t, (w) => {
+    writeFileSync(
+      join(w.stage, "candidate-attempt.json"),
+      JSON.stringify({ pid: 999, hostPid: OLD_HOST_PID }),
+    );
+  }, /The attempt record is not this writer/);
+});
+
+test("D5j the inventory receipt and the package manifest must be current", async (t) => {
+  await refusedDead(t, (w) => {
+    writeFileSync(
+      join(w.stage, "artifacts.json"),
+      JSON.stringify({ candidate: manifest(w.candidate), rollback: {}, extra: true }),
+    );
+  }, /The predecessor inventory receipt changed/);
+  await refusedDead(t, (w) => {
+    const artifacts = JSON.parse(readFileSync(join(w.stage, "artifacts.json"), "utf8"));
+    artifacts.candidate["main.mjs"] = sha("drifted bytes");
+    writeFileSync(join(w.stage, "artifacts.json"), JSON.stringify(artifacts));
+    const complete = completeOf(w);
+    complete.artifactsSha256 = sha(readFileSync(join(w.stage, "artifacts.json")));
+    writeComplete(w, complete);
+  }, /The predecessor package drifted from its release manifest/);
+});
+
+// =====================================================================
+// J. The journal report, and the digest's canonical form.
+// =====================================================================
+
+test("J1 journalReport reads phases, refuses a writing intent and marks unreconciled", async (t) => {
+  const worker = await deadPid(t);
+  const context = await deadPid(t);
+  const world = handoverWorld(t, { workerPid: worker, contextPid: context, lock: false });
+  assert.deepEqual(journalReport(world.stateDir), {
+    total: 0,
+    writing: 0,
+    unreconciled: 0,
+    reRecordAfterLoad: false,
+    sha256: null,
+  });
+  const path = join(world.stateDir, "credential-intents.json");
+  writeFileSync(path, JSON.stringify({ version: 1, keys: { a: { phase: "acknowledged", epoch: 1 } } }));
+  let report = journalReport(world.stateDir);
+  assert.equal(report.total, 1);
+  assert.equal(report.reRecordAfterLoad, false);
+  assert.equal(report.sha256, sha(readFileSync(path)));
+  writeFileSync(
+    path,
+    JSON.stringify({ version: 1, keys: { a: { phase: "acknowledged" }, b: { phase: "unreconciled", epoch: 2 } } }),
+  );
+  report = journalReport(world.stateDir);
+  assert.equal(report.unreconciled, 1);
+  assert.equal(report.reRecordAfterLoad, true);
+  writeFileSync(path, JSON.stringify({ version: 1, keys: { a: { phase: "writing", epoch: 3 } } }));
+  assert.throws(
+    () => journalReport(world.stateDir),
+    /Unresolved credential journal; a writing intent remains outstanding/,
+  );
+  writeFileSync(path, "{ not json");
+  assert.throws(() => journalReport(world.stateDir), /Malformed credential journal/);
+  writeFileSync(path, JSON.stringify({ version: 1, keys: [] }));
+  assert.throws(() => journalReport(world.stateDir), /Malformed credential journal/);
+});
+
+test("J2 the evidence digest is sha256 over canonical JSON: key order never matters, any value change does", async (t) => {
+  const worker = await deadPid(t);
+  const context = await deadPid(t);
+  const world = handoverWorld(t, { workerPid: worker, contextPid: context, lock: false });
+  const evidence = deadEvidenceOf(world);
+  const canonical = (value) => {
+    const stable = (v) =>
+      Array.isArray(v) ? v.map(stable)
+      : v && typeof v === "object"
+        ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, stable(v[k])]))
+        : v;
+    return JSON.stringify(stable(value));
+  };
+  const payload = (e) => ({
+    domain: e.domain,
+    mode: e.mode,
+    predecessorStage: e.predecessorStage,
+    fileSha256: e.fileSha256,
+    sqliteId: e.sqliteId,
+    candidateId: e.candidateId,
+    stateDirId: e.stateDirId,
+    ownerSqliteId: e.ownerSqliteId,
+    lockId: e.lockId,
+    lockIdSource: e.lockIdSource,
+    predecessor: e.predecessor,
+    current: e.current,
+    coreHandover: e.coreHandover,
+    claudeLedgerGeneration: e.claudeLedgerGeneration,
+    journalSha256: e.journalSha256,
+    journalReRecordAfterLoad: e.journalReRecordAfterLoad,
+  });
+  assert.equal(
+    evidence.digest,
+    createHash("sha256").update(canonical(payload(evidence))).digest("hex"),
+  );
+  // Key insertion order of the input never changes the digest.
+  const reordered = {
+    journalReRecordAfterLoad: evidence.journalReRecordAfterLoad,
+    journalSha256: evidence.journalSha256,
+    claudeLedgerGeneration: evidence.claudeLedgerGeneration,
+    coreHandover: {
+      activationsDigest: evidence.coreHandover.activationsDigest,
+      anchorDigest: evidence.coreHandover.anchorDigest,
+      notBefore: evidence.coreHandover.notBefore,
+      decidedAt: evidence.coreHandover.decidedAt,
+      projectId: evidence.coreHandover.projectId,
+    },
+    current: {
+      hostProcess: evidence.current.hostProcess,
+      runtimeId: evidence.current.runtimeId,
+      hostPid: evidence.current.hostPid,
+    },
+    predecessor: {
+      contextPid: evidence.predecessor.contextPid,
+      pid: evidence.predecessor.pid,
+      hostProcess: evidence.predecessor.hostProcess,
+      runtimeId: evidence.predecessor.runtimeId,
+      hostPid: evidence.predecessor.hostPid,
+    },
+    lockIdSource: evidence.lockIdSource,
+    lockId: evidence.lockId,
+    ownerSqliteId: evidence.ownerSqliteId,
+    stateDirId: evidence.stateDirId,
+    candidateId: evidence.candidateId,
+    sqliteId: evidence.sqliteId,
+    fileSha256: {
+      "artifacts.json": evidence.fileSha256["artifacts.json"],
+      "site.json": evidence.fileSha256["site.json"],
+      "stopped-backup/handoff.json": evidence.fileSha256["stopped-backup/handoff.json"],
+      "claude-handover-switched.json": evidence.fileSha256["claude-handover-switched.json"],
+      "candidate-complete.json": evidence.fileSha256["candidate-complete.json"],
+      "candidate-writer.json": evidence.fileSha256["candidate-writer.json"],
+      "candidate-attempt.json": evidence.fileSha256["candidate-attempt.json"],
+    },
+    predecessorStage: evidence.predecessorStage,
+    mode: evidence.mode,
+    domain: evidence.domain,
+  };
+  assert.equal(predecessorEvidenceDigest(reordered), evidence.digest);
+  // Any single input change changes the digest.
+  for (const mutate of [
+    (e) => { e.sqliteId = "9/9/9"; },
+    (e) => { e.lockId = "9/9/9"; },
+    (e) => { e.coreHandover.decidedAt += 1; },
+    (e) => { e.fileSha256["site.json"] = sha("drift"); },
+    (e) => { e.predecessor.pid = 1; },
+    (e) => { e.journalSha256 = sha("journal"); },
+    (e) => { e.journalReRecordAfterLoad = true; },
+    (e) => { e.mode = "live"; },
+  ]) {
+    const changed = structuredClone(payload(evidence));
+    mutate(changed);
+    assert.notEqual(predecessorEvidenceDigest(changed), evidence.digest);
+  }
+});
