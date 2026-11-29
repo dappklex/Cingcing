@@ -278,8 +278,8 @@ node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9�
 - 停：旧写者未退出、锁仍在（`Legacy writer lock still present`、`A previous SQLite writer is still open`）。
 - 回退点：重新 `orca plugin dev load <r13 ordinary> --approve <指纹>`，同内容身份（r13 回执记录的做法）
   （归档已发生时须先反归档，见 §4.11 第 3 步）。
-- 照实注记（合并树实测，R3）：本注只对带 Claude 路由的候选（即 P2，§4.11 第 1 步）成立；r13 与 P1 候选无
-  Claude 路由，不适用。
+- 照实注记（R3）：§4.11 第 1 步的关闭窗口注只对带 Claude 路由的候选（即 P2）成立；本步卸的是 r13
+  （P1 候选亦然），无 Claude 路由，不适用。
 
 ### 5. 归档原插件目录（手工，与 A 线核对；在 seal 之前——seal 的通过条件要求归档已完成）
 
@@ -428,8 +428,8 @@ node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9�
    从未启动的候选在生产站点 seal-rollback 以 `Unexpected owner enrollment` 拒（`:1299-1304`）→
    **停，报告协调线**，`<stage>/rollback` 不可用。恢复 r13 的步骤（反归档 + load）在协调线确认后执行：
    先移走原路径上只剩 `cli.mjs` 的桥目录，把 `<p1-stage>/retired-prepilot-root` 改回 r13 原路径
-   （核对目录身份；五文件 sha 由下一次 prepare 自动核对（`ordinaryR13Files`，`stage-owner-pilot.mjs:362-368`，
-   比较 `:420-421`）；人工核对用 r13 回执 `release-site.json` / `verified-baseline.json`（§4.0）），
+   （核对目录身份；五文件 sha 由下一次 prepare 自动核对——`ordinaryR13Files`，`stage-owner-pilot.mjs:362-368`，
+   比较 `:420-421`；人工核对用 r13 回执 `release-site.json` / `verified-baseline.json`，§4.0），
    `orca plugin dev load <r13 ordinary> --approve <指纹>`
    （§4.4 回退点；r13 原路径 load+approve 有真实先例，反归档本身从未实跑）；重新 prepare 用**新** stage
    目录（`:525`，旧 stage 保留）。P2 回退遇此情形同样只能回 r13（P1 候选带一次性 `candidate-attempt.json`，
@@ -1153,8 +1153,8 @@ node --test test/claude-paired-fallback-entry.test.mjs     # tests 8 / pass 7 / 
 
 第 7 条在 `ca90e31` 上是实测结果的记录，不是认可：同一条回退，残留选择文件只剩目标时目标的 owner 被围栏并得到通知，
 多保留一条独立路由时目标的新来源就回到普通终端。原因是 `src/main.mjs:892-944` 的 `if (selection)` 分支
-（有路由可组装；`if (selection)` 内 `:908-927` 已含 33b1a4c 围栏）没有 handover 围栏，`:945-953` 的
-`claude_handover_without_route` 分支才有。B 线在
+没有 handover 围栏，`:945-953` 的 `claude_handover_without_route` 分支才有（以上为现行树行号，记的是
+`ca90e31` 当时；现行树 `if (selection)` 内 `:908-927` 已含 33b1a4c 围栏，2909659 起）。B 线在
 `a95fa1a` 与 `b69d47a` 上各自量到同样结果（`msg_3165d707b8e1`、`msg_9821e298635f`）。交协调线裁定（§8.1）→
 已裁定要求围栏（`msg_455adce786ee`），DeepSeek `33b1a4c` 并入 `2909659` 后同一条用例量到围栏 + 一次通知（上表）。
 字节一致那段里“第 7 条那种保留独立路由的形态下激活后字节必变”在 `2909659` 上同理：`q` 的组合路由一打开就做仅头部的写。
