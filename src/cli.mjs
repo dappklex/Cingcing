@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 
 if (process.argv.includes("--help")) {
   console.log(
-    "Cingcing：node cli.mjs --connection /project/.cingcing/connection.json < action.json\nJSON actions: send, send-image (path, replyTo), send-file (path, replyTo, deliveryKey), publish-document (path, title, replyTo?, deliveryKey?, chatId?), report-policy (mode: document|chat), resume-document (messageId), inspect-document (messageId), decide, history, policy, schedule, resolve, reply-comment, create-project.\nSEND 回执保留实际 status；queued 时 queue.reason 解释当前阻塞，queue.nextPolicyEligibleAt 仅为快照不变时的策略允许时间（null 表示未知），不保证实际发送时间；sent/uncertain 不代表排队。",
+    "Cingcing：node cli.mjs --connection /project/.cingcing/connection.json < action.json\nJSON actions: send, send-image (path, replyTo), send-file (path, replyTo, deliveryKey), publish-document (path, title, replyTo?, deliveryKey?, chatId?), report-policy (mode: document|chat), resume-document (messageId), inspect-document (messageId), decide, notify (notificationId, status: executing|idle|waiting_decision|blocked, text), history, policy, schedule, resolve, reply-comment, create-project.\nSEND 回执保留实际 status；queued 时 queue.reason 解释当前阻塞，queue.nextPolicyEligibleAt 仅为快照不变时的策略允许时间（null 表示未知），不保证实际发送时间；sent/uncertain 不代表排队。",
   );
 } else {
   try {
