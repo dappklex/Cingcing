@@ -22,7 +22,10 @@
 // originals rewrite to identical paths, so every production path-equality —
 // a target on its project's path, an anchor equal to its project, a message
 // routed at a project's path — keeps holding after the rewrite and the
-// rehearsal's routing/matching behavior is unchanged. The anchors'
+// rehearsal's routing/matching behavior is unchanged. After the enumerated
+// surfaces, a GENERIC exact-match tier rewrites every other exact copy of a
+// claimed original anywhere in the state (nativeAlert anchors, delivery
+// targets/anchors, carriers not yet enumerated). The anchors'
 // transcriptPath stays the verbatim production reference (read-only,
 // outside the forbidden prefix set) — disclosed below and in the driver's
 // report.isolation.
@@ -182,6 +185,28 @@ export function rewriteRehearsalWorkspaces(state, { workRoot }) {
     }
     message.attachment.path = claim(realPath, owner, "attachments");
   }
+  // Generic exact-match tier: every OTHER exact copy of a claimed original
+  // anywhere in the state (nativeAlert.sessionAnchor.workspacePath,
+  // deliveries[].target/sessionAnchor, carriers not yet enumerated) is
+  // rewritten through the same map — equalities survive by construction.
+  // Strings that are not exact originals (transcript paths, digests, text)
+  // stay untouched.
+  const replaceExact = (node) => {
+    if (Array.isArray(node)) {
+      for (const [i, v] of node.entries()) {
+        if (typeof v === "string" && rewritten.has(v)) node[i] = rewritten.get(v);
+        else replaceExact(v);
+      }
+      return;
+    }
+    if (node && typeof node === "object") {
+      for (const [k, v] of Object.entries(node)) {
+        if (typeof v === "string" && rewritten.has(v)) node[k] = rewritten.get(v);
+        else replaceExact(v);
+      }
+    }
+  };
+  replaceExact(next);
   return next;
 }
 

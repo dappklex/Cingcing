@@ -103,6 +103,46 @@ const prodLikeState = () => ({
       target: { id: "t2", workspacePath: "/Users/real/other-beta" },
       attachment: { path: "/Users/real/other-beta/artifacts/demo.png", fileName: "demo.png", sha256: "bb".repeat(32), size: 4 },
     },
+    // Native alert occurrences carry the same session-anchor copy
+    // (src/runtime.mjs:3725 nativeAlert: {occurrenceId, category,
+    // sessionAnchor}).
+    {
+      id: "m4",
+      nativeAlert: {
+        occurrenceId: "occ-1",
+        category: "native-exit",
+        sessionAnchor: {
+          version: 1,
+          worktreeId: "wt-alpha",
+          workspacePath: "/Users/real/proj-alpha",
+          harness: "claude",
+          providerId: "pi-1",
+          providerKey: "session_id",
+          transcriptPath: "/Users/real/.claude/transcripts/alpha.jsonl",
+        },
+      },
+    },
+  ],
+  deliveries: [
+    // Queued deliveries carry a pinned target and optionally the session
+    // anchor proof (src/runtime.mjs:2498-2516, :4681).
+    {
+      id: "d1",
+      projectId: "p-anchor",
+      status: "queued",
+      kind: "message",
+      target: { id: "owner", workspacePath: "/Users/real/proj-alpha" },
+      sessionAnchor: {
+        version: 1,
+        worktreeId: "wt-alpha",
+        workspacePath: "/Users/real/proj-alpha",
+        harness: "claude",
+        providerId: "pi-1",
+        providerKey: "session_id",
+        transcriptPath: "/Users/real/.claude/transcripts/alpha.jsonl",
+      },
+      text: "报一下进度",
+    },
   ],
 });
 
@@ -154,6 +194,18 @@ test("rewriteRehearsalWorkspaces lands every resolved workspace under workRoot a
     assert.equal(rewritten.messages[1].attachment.sha256, "aa".repeat(32), "the attachment digest stays the real one");
     under(rewritten.messages[2].attachment.path);
     assert.notEqual(rewritten.messages[1].attachment.path, rewritten.messages[2].attachment.path, "distinct attachment originals stay distinct");
+    // The generic exact-match tier: every other exact copy of a claimed
+    // original (native alert anchors, delivery targets/anchors) rewrites
+    // through the same map — the equality with its project survives.
+    assert.equal(rewritten.messages[3].nativeAlert.sessionAnchor.workspacePath, anchor.workspacePath, "nativeAlert sessionAnchor follows its project");
+    assert.doesNotMatch(
+      rewritten.messages[3].nativeAlert.sessionAnchor.transcriptPath,
+      new RegExp("^" + root.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
+      "the nativeAlert anchor's transcriptPath stays the disclosed verbatim reference",
+    );
+    assert.equal(rewritten.deliveries[0].target.workspacePath, anchor.workspacePath, "a delivery target follows its project");
+    assert.equal(rewritten.deliveries[0].sessionAnchor.workspacePath, anchor.workspacePath, "a delivery's sessionAnchor proof follows its project");
+    assert.equal(rewritten.deliveries[0].text, "报一下进度", "non-path strings stay untouched");
     // Injectivity: distinct originals never collapse onto one rewritten path.
     const distinct = [anchor.workspacePath, anchor.targets[1].workspacePath, retired.workspacePath, plain.workspacePath];
     assert.equal(new Set(distinct).size, 4, "distinct originals stay mutually distinct: " + JSON.stringify(distinct));
@@ -215,6 +267,7 @@ test("assertRehearsalIsolated lists every residue field path in one refusal, not
         id: "m",
         target: { id: "owner", workspacePath: "/Users/real/proj-alpha" },
         attachment: { path: "/Users/real/proj-alpha/output/report.pdf", fileName: "report.pdf", sha256: "cc".repeat(32), size: 5 },
+        nativeAlert: { occurrenceId: "occ", category: "native-exit", sessionAnchor: { workspacePath: "/Users/real/proj-alpha" } },
       },
     ],
   };
@@ -225,7 +278,8 @@ test("assertRehearsalIsolated lists every residue field path in one refusal, not
       error.message.includes("projects[0].workspacePath") &&
       error.message.includes("projects[0].nativeSessions.owner.anchor.workspacePath = /Users/real/old-gamma") &&
       error.message.includes("messages[0].target.workspacePath = /Users/real/proj-alpha") &&
-      error.message.includes("messages[0].attachment.path = /Users/real/proj-alpha/output/report.pdf"),
+      error.message.includes("messages[0].attachment.path = /Users/real/proj-alpha/output/report.pdf") &&
+      error.message.includes("messages[0].nativeAlert.sessionAnchor.workspacePath = /Users/real/proj-alpha"),
   );
 });
 
