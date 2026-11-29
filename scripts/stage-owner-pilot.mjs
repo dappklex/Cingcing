@@ -411,10 +411,17 @@ function verifyLivePackage(releaseParent, oldRoot, schema, atomic, recovered, or
   if (handover) {
     // The handover predecessor is verified against its own P2 stage records:
     // the recorded inventory is unchanged and the staged candidate package
-    // matches it file by file.
-    const inventory = readFileSync(join(dirname(handover.stage), "artifacts.json"));
+    // matches it file by file. handover.stage IS the predecessor stage (not a
+    // candidate dir like the settled branch's oldRoot, whose dirname is the
+    // stage) — the inventory sits in the stage itself. The handover check is
+    // the terminal predecessor check for this site: the settled pin carried
+    // from the P2 site names the P1 stage's own inventory, which dirname(
+    // oldRoot) (the P2 stage) can never point at — a P3 verify judges its
+    // immediate P2 predecessor, never re-judges the P1 stage.
+    const inventory = readFileSync(join(handover.stage, "artifacts.json"));
     need(sha(inventory) === handover.artifactsSha, "Handover predecessor inventory changed");
     assert.deepEqual(manifest(handover.candidate), JSON.parse(inventory).candidate);
+    return;
   }
   if (settled) {
     // The settled predecessor is verified against its own P1 stage records:

@@ -62,7 +62,13 @@ const snapshot = (state) => ({
     { id: state.projectId, status: "active", connectionStatus: "connected" },
   ],
   ownerPilotInspection: true,
-  ownerPilotStartAvailable: true,
+  // Defaults keep the P1/P2 behaviour byte-identical; the --p3-only driver
+  // sets startAvailable:false plus the carried handover so the snapshot
+  // mirrors the post-cutover writer precedent (main.mjs :1264
+  // ownerPilotStartAvailable: !handover) and the switch step's
+  // handover.inEffect branch can be exercised against a live writer.
+  ownerPilotStartAvailable: state.startAvailable ?? true,
+  ...(state.handover ? { ownerPilotClaudeHandover: state.handover } : {}),
 });
 
 if (rest.join(" ") === "status") {

@@ -55,6 +55,16 @@ const helper =
   "/Applications/Orca.app/Contents/Frameworks/Orca Helper.app/Contents/MacOS/Orca Helper";
 const prodR13 =
   "/Users/shuli/orca/projects/Cingcing/.superpowers/releases/r13-diagnostics-280";
+const prodP2Stage =
+  "/Users/shuli/orca/projects/Cingcing/.superpowers/releases/p2-handover-43ff618";
+// Exact driver gate line (scripts/rehearsal/cli-sequence-rehearsal.mjs): when
+// production matches the settled post-cutover signature (pilot settled, tail
+// route blocked/closed) every chain-running invocation refuses pre-write with
+// exit 4 and exactly this line on stderr. The three site cases map that
+// outcome to t.skip — the post-cutover successor path has its own --p3-only
+// case below.
+const P3_GATE_LINE =
+  "P1 chain needs a pre-settlement production state; this site is post-cutover — use --p3-only";
 const skip =
   process.platform !== "darwin" || !existsSync(loader) || !existsSync(helper) || !existsSync(prodR13)
     ? "requires the installed Orca loader and the local r13-diagnostics-280 archive records"
@@ -93,6 +103,10 @@ test(
   { skip, timeout: 2400000 },
   (t) => {
     const { r, reportPath } = runDriver(t, "HEAD");
+    if (r.status === 4 && (r.stderr ?? "").trimEnd() === P3_GATE_LINE)
+      return t.skip(
+        "production is post-cutover (pilot settled, tail blocked/closed): the P1 chain needs a pre-settlement state; the post-cutover successor path is covered by the --p3-only case",
+      );
     assert.equal(
       r.status,
       0,
@@ -196,6 +210,10 @@ test(
   { skip, timeout: 2400000 },
   (t) => {
     const { r, reportPath } = runDriver(t, "HEAD", ["--p1-only", "--red-control-seal"]);
+    if (r.status === 4 && (r.stderr ?? "").trimEnd() === P3_GATE_LINE)
+      return t.skip(
+        "production is post-cutover (pilot settled, tail blocked/closed): the P1 chain needs a pre-settlement state; the post-cutover successor path is covered by the --p3-only case",
+      );
     assert.equal(
       r.status,
       0,
@@ -588,6 +606,10 @@ test(
     // test itself SIGCONTs and SIGKILLs every frozen pid. A manual red
     // control on an unfixed tree still relies on human cleanup.
     const { r } = runDriver(t, "HEAD", ["--fault", "settle-window"]);
+    if (r.status === 4 && (r.stderr ?? "").trimEnd() === P3_GATE_LINE)
+      return t.skip(
+        "production is post-cutover (pilot settled, tail blocked/closed): the P1 chain needs a pre-settlement state; the post-cutover successor path is covered by the --p3-only case",
+      );
     const pidLine = (r.stdout ?? "")
       .split("\n")
       .find((l) => l.startsWith("frozen-orphan-pids "));
@@ -629,5 +651,174 @@ test(
     }
     const still = pids.filter((pid) => alive().includes(String(pid)));
     assert.deepEqual(still, [], "no frozen orphan survives the driver's finally");
+  },
+);
+
+test(
+  "CLI sequence rehearsal --p3-only: the post-cutover successor prepare-after-handover path runs the dead-predecessor arm to a sealed P4 against the synthetic host",
+  { timeout: 2400000 },
+  (t) => {
+    // The fixture is built by the driver from production read-only copies
+    // (the settled P2 stage) — if those are absent this machine cannot build
+    // the "P2 in effect" state, so skip rather than fake.
+    if (!existsSync("/Users/shuli/.local/share/cingcing/state.json") || !existsSync(prodP2Stage))
+      return t.skip("requires the production state.json and the p2-handover-43ff618 stage records");
+    const { r, reportPath } = runDriver(t, "HEAD", ["--p3-only"]);
+    if (r.status === 4 && (r.stderr ?? "").trimEnd() === P3_GATE_LINE)
+      return t.skip("production has not reached the settled post-cutover signature yet");
+    assert.equal(
+      r.status,
+      0,
+      "p3-only driver green:\n-- stdout tail --\n" +
+        (r.stdout ?? "").slice(-1500) +
+        "\n-- stderr tail --\n" +
+        (r.stderr ?? "").slice(-4000),
+    );
+    assert.match(r.stdout ?? "", /rehearsal p3-sequence complete/);
+    const report = JSON.parse(readFileSync(reportPath, "utf8"));
+    assert.equal(report.tree.p3Only, true, "the report marks the p3-only tree");
+    const steps = report.steps.map((s) => s.step);
+    for (const step of [
+      "p3-fixture",
+      "p2-copy-boot",
+      "p3-fixture-zero-hits",
+      "p2-copy-record-candidate",
+      "p2-copy-switch",
+      "p2-copy-switch-again",
+      "p2-inspect-live",
+      "p3-prepare-red-control",
+      "p3-prepare",
+      "p3-verify",
+      "p2-copy-archive",
+      "p3-seal",
+      "p3-live-chain",
+      "p3-kill-quiesce",
+      "inspect-same-host-refusal",
+      "host-swap-dead-rewrite",
+      "inspect-registration-refusal",
+      "inspect-dead",
+      "p4-prepare",
+      "p4-verify",
+      "p3-archive",
+      "p4-seal",
+      "p4-live-chain",
+      "final",
+    ])
+      assert.ok(steps.includes(step), "missing step " + step + " in " + JSON.stringify(steps));
+    // The red control really ran against prepare's evidence digest, and the
+    // dead arm really took the dead path and retired the stale lock.
+    assert.equal(
+      report.steps.find((s) => s.step === "p3-prepare-red-control").detail.refusal,
+      "evidence changed since inspect",
+    );
+    const p4Seal = report.steps.find((s) => s.step === "p4-seal");
+    assert.ok(
+      Number.isInteger(p4Seal.detail.staleLockRetired) && p4Seal.detail.staleLockRetired > 0,
+      "the P3 writer's stale lock was retired into the P4 stage",
+    );
+    assert.equal(
+      report.steps.find((s) => s.step === "inspect-dead").detail.mode,
+      "dead",
+      "the inspect reached after the host swap records the dead mode",
+    );
+    // Only the three p3 packages were ever dev-loaded: no r13-ordinary, no P1.
+    assert.deepEqual(
+      report.shimFacts.approvalFingerprints.map((f) => f.package),
+      ["p2-copy", "p3-candidate", "p4-candidate"],
+    );
+    assert.match(
+      JSON.stringify(report.steps.find((s) => s.step === "final").detail),
+      /P2 stage census \+ releases listing unchanged/,
+      "the production pins are recorded in the final step",
+    );
+  },
+);
+
+test(
+  "orca-shim snapshot carries the p3 driver's startAvailable/handover fields; the default shape stays byte-identical for P1/P2",
+  { timeout: 30000 },
+  (t) => {
+    // Pure node against the checked-in shim: no Orca loader, no clone, no
+    // production read. The shim resolves its state file from the cwd, so each
+    // leg runs in its own temp directory (spawned via process.execPath — the
+    // worktree shim keeps its literal shebang; only the driver's overlay
+    // rewrites it).
+    const shimPath = join(root, "scripts/rehearsal/orca-shim.mjs");
+    const snapshot = (state) => {
+      const dir = realpathSync(mkdtempSync(join(tmpdir(), "cingcing-shim-snap-")));
+      t.after(() => rmSync(dir, { recursive: true, force: true }));
+      writeFileSync(
+        join(dir, ".orca-rehearsal-shim-state.json"),
+        JSON.stringify({
+          hostPid: process.pid,
+          runtimeId: "shim-snap-" + Math.random().toString(16).slice(2),
+          appVersion: "1.4.281",
+          projectId: "proj",
+          refusedDecisions: [],
+          ...state,
+        }),
+      );
+      const r = spawnSync(
+        process.execPath,
+        [shimPath, "plugin", "dev", "request", "/some/dir", "snapshot", "--environment", "local", "--json"],
+        { cwd: dir, encoding: "utf8" },
+      );
+      assert.equal(r.status, 0, "shim snapshot green: " + (r.stderr ?? ""));
+      // The shim wraps the snapshot in the request reply envelope:
+      // {ok, result: {result: snapshot}} — parse through both layers.
+      return JSON.parse((r.stdout ?? "").trim().split("\n").pop()).result.result;
+    };
+    // p3 leg: the driver's fixture state — the post-cutover writer shape
+    // (start NOT available because the handover is already in effect
+    // (main.mjs ownerPilotStartAvailable: !handover), plus the carried
+    // handover for the switch step's inEffect branch).
+    const handover = { projectId: "proj", decidedAt: 1700000000000, notBefore: 1700000001000 };
+    const p3 = snapshot({ loaded: "/some/dir", startAvailable: false, handover });
+    assert.equal(p3.ownerPilotStartAvailable, false);
+    assert.deepEqual(p3.ownerPilotClaudeHandover, handover);
+    assert.equal(p3.ownerPilotInspection, true);
+    // Default leg: no startAvailable/handover keys — the P1/P2 snapshot is
+    // unchanged (start available, no handover field at all).
+    const plain = snapshot({ loaded: "/some/dir" });
+    assert.equal(plain.ownerPilotStartAvailable, true);
+    assert.equal("ownerPilotClaudeHandover" in plain, false);
+  },
+);
+
+test(
+  "stage verify's handover predecessor branch reads the predecessor stage's own inventory and is terminal over the settled branch",
+  { timeout: 30000 },
+  () => {
+    // Behavioral reds on the pre-fix tree (both found by the --p3-only
+    // sequence): the inventory read used join(dirname(handover.stage), ...)
+    // — the releases PARENT, never written by any prepare — so live verify
+    // died on ENOENT (run 27); and without a terminal return the settled
+    // branch also ran for the handover-successor site, comparing the P2
+    // stage's inventory sha against the P1-recorded artifactsSha — a
+    // mismatch by construction ("Settled predecessor inventory changed",
+    // run 29). handover.stage IS the predecessor stage (unlike the settled
+    // branch's oldRoot, a candidate dir whose dirname is the stage), and a
+    // handover site's settled pin names the P1 stage two generations back —
+    // not verify's business, which judges the immediate predecessor.
+    const src = readFileSync(join(root, "scripts/stage-owner-pilot.mjs"), "utf8");
+    const branch = src.slice(
+      src.indexOf("function verifyLivePackage"),
+      src.indexOf("function verifyRollbackState"),
+    );
+    assert.match(
+      branch,
+      /const inventory = readFileSync\(join\(handover\.stage, "artifacts\.json"\)\);/,
+      "the handover branch reads the predecessor stage's own artifacts.json",
+    );
+    assert.doesNotMatch(
+      branch,
+      /readFileSync\(join\(dirname\(handover\.stage\)/,
+      "no parent-directory inventory read remains",
+    );
+    assert.match(
+      branch,
+      /assert\.deepEqual\(manifest\(handover\.candidate\), JSON\.parse\(inventory\)\.candidate\);\s*\n\s*return;/,
+      "the handover branch returns before the settled branch",
+    );
   },
 );
