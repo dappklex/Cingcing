@@ -689,7 +689,9 @@ node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9�
 - [ ] `CINGCING_OLD_ORDINARY_ROOT=… node --test test/claude-paired-fallback-entry.test.mjs`
       （整合 SHA：8 条 = 7 通过 + 1 跳过；设置该变量后旧 r13 普通包对照也跑，33bbd2e 时为 5 通过 + 2 todo）。
       该文件共用一个站点，必须整文件跑（第 1 条做首次激活，后面的用例依赖它）。
-- [ ] A 线：真实 loader / 批准 / 1.4.281 宿主观测回执（1.4.281 上的观测回执尚无）。loader-rehearsal-280 的
+- [ ] A 线：真实 loader / 批准 / 1.4.281 宿主观测回执（1.4.281 上已由 2026-11-29 的 P1/P2 上线实跑提供：
+      prepare / verify / unload / seal / load / approve / record-candidate / credential / switch 各实跑一次）。
+      loader-rehearsal-280 的
       只读 prepare 与替身批准回执是 1.4.280 代证据，对现宿主不再计入（§0、§10.5 第 4 条）。已有（§10.5，
       均 1.4.280 代、不再计入）：A 线真实只读 prepare
       `loader-rehearsal-280/{site.json,prepared.json}`、A 线替身批准回执 `standin-approval.json`、本线真实
@@ -746,9 +748,9 @@ node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9�
       运维接受这条路径（或产品补对账命令）。
 - [ ] （整合发现，§10.5）真实 loader 下的成对入口（候选入口、回退入口的加载与拒绝）由 B 线在 lab 站点上做
       （`msg_63518de079de`，待回报）；1.4.280 上 prepare / verify / seal 已于 2026-11-29 10:03–10:11 实跑一次
-      （restore-281.json），1.4.281 上 verify / seal / seal-rollback / switch / record-candidate / reconcile /
-      close 仍缺；现有真实 loader 证据只覆盖
-      产品包 `main.mjs`（§10.2）。
+      （restore-281.json）；1.4.281 上 P1/P2 已于 2026-11-29 实跑完成 prepare / verify / unload / seal / load /
+      approve / record-candidate / credential / switch，seal-rollback / reconcile / close 仍缺；现有真实 loader
+      证据只覆盖产品包 `main.mjs`（§10.2）。
 - [ ] （整合发现，§10.5）正常路线的长回合行为：实际长回合可能触发 60 s WS 回调超时且连接不自动恢复（协调线
       `msg_6cc8a2db7903`，独立线在测）。冻结生产候选前必须确认；本线未测，不把它算进现有任何一项证据。
 - [ ] （整合发现，§10.5）停机前的受信连接观测：生产连接在抖（17:20 prepare 7/9、18:03 探针 9/9、18:18 探针 6/9），
@@ -789,7 +791,8 @@ node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9�
   替身批准回执 `loader-rehearsal-280/standin-approval.json`（`load-unapproved-A` 退出 0 “already-approved”、
   `load-same-bytes-different-dir` 退出 3 `approval_required`、指纹 `ap1-bff650c0…`）；本线未运行任何批准动作。
 - 1.4.280 上 prepare / verify / seal 已于 2026-11-29 10:03–10:11 实跑一次（restore-281.json）；1.4.281 上
-  verify / seal / seal-rollback / switch / record-candidate / reconcile / close 仍缺。
+  P1/P2 已于 2026-11-29 实跑完成 prepare / verify / unload / seal / load / approve / record-candidate /
+  credential / switch，seal-rollback / reconcile / close 仍缺。
 - 生产九个活跃项目的真实连接恢复观测（隔离环境只有纸面站点）。已知事实：A 线 prepare 时 7/9 连接，
   目标当时未连接（§4.3）；隔离运行在假凭据下 9 个活跃、0 个连接。
 
@@ -1086,6 +1089,7 @@ ELECTRON_RUN_AS_NODE=1 "/Applications/Orca.app/Contents/Frameworks/Orca Helper.a
 #   --test-concurrency=1，每个测试各自克隆钉死树并断言整份报告）。运行：
 #   红对照自 4575c0f 起改为 HEAD 克隆 + `--red-control-seal` 注入反转的 49163c2 seal retained-arg 修复
 #   （不再是 4525e8a 历史树克隆——旧树在本代宿主 pin 下 assertHost 先拒；上句「克隆钉死树」记 a147706 当时）。
+#   驱动从冻结 SHA 的工作树运行，不从克隆内运行；`--clone` 只能是一次性克隆。
 node --test --test-concurrency=1 test/claude-release-cli-sequence-rehearsal.test.mjs
 #   站点：生产 state 目录四文件（state.json、conversations.sqlite、conversations.sqlite.owner.sqlite、
 #   credential-intents.json）的 0700 私有副本（worker.lock 与热旁件永不拷贝；拷贝后断言 conversations.sqlite
