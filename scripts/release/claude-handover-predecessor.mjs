@@ -41,6 +41,7 @@ export const prepareAfterHandoverDomain = "cingcing/prepare-after-handover/v1";
 // The stage files the evidence digest pins, in the predecessor stage.
 const STAGE_FILES = [
   "site.json",
+  "prepared.json",
   "candidate-attempt.json",
   "candidate-writer.json",
   "candidate-complete.json",
@@ -55,6 +56,23 @@ const RECORDS = [
   ["claude-handover-switched.json", "no switched handover receipt"],
 ];
 const CONTEXT_SUFFIX = "/context-worker.mjs";
+
+// One read per evidence file: the digest's sha and the parsed records come
+// from the same bytes, so a stage file swapped between two reads can never
+// show one half from the old content and the other from the new. The
+// existence refusals stay with the mode's own pre-checks; this refuses only
+// the unreachable-through-them remainder (a file vanishing mid-inspect).
+const stageReader = (stage) => {
+  const cache = {};
+  return (name) => {
+    if (cache[name] === undefined) {
+      const file = join(stage, name);
+      need(!absent(file), `The predecessor's stage has no ${name}`);
+      cache[name] = readFileSync(file);
+    }
+    return cache[name];
+  };
+};
 
 // Canonical JSON: recursively key-sorted, no whitespace — the digest is a
 // function of the evidence's values alone, never of key insertion order.
@@ -134,8 +152,9 @@ export function journalReport(stateDir) {
   if (absent(path))
     return { total: 0, writing: 0, unreconciled: 0, reRecordAfterLoad: false, sha256: null };
   let journal;
+  const bytes = readFileSync(path);
   try {
-    journal = JSON.parse(readFileSync(path, "utf8"));
+    journal = JSON.parse(bytes);
   } catch {
     throw Error("Malformed credential journal");
   }
@@ -159,7 +178,7 @@ export function journalReport(stateDir) {
     writing,
     unreconciled,
     reRecordAfterLoad: unreconciled > 0,
-    sha256: sha(readFileSync(path)),
+    sha256: sha(bytes),
   };
 }
 
@@ -281,15 +300,20 @@ export function liveHandoverPredecessor({
   for (const [file, what] of RECORDS)
     need(!absent(join(stage, file)), `The live predecessor's stage has ${what}`);
   need(
+    !absent(join(stage, "prepared.json")),
+    "The live predecessor's stage has no prepared record",
+  );
+  need(
     site.hostPid === host.hostPid &&
       site.runtimeId === host.runtimeId &&
       site.hostProcess === host.hostProcess,
     "The predecessor site record is not the current host",
   );
-  const attempt = JSON.parse(readFileSync(join(stage, "candidate-attempt.json"), "utf8"));
-  const writerRecord = JSON.parse(readFileSync(join(stage, "candidate-writer.json"), "utf8"));
-  const complete = JSON.parse(readFileSync(join(stage, "candidate-complete.json"), "utf8"));
-  const switched = JSON.parse(readFileSync(join(stage, "claude-handover-switched.json"), "utf8"));
+  const bytes = stageReader(stage);
+  const attempt = JSON.parse(bytes("candidate-attempt.json"));
+  const writerRecord = JSON.parse(bytes("candidate-writer.json"));
+  const complete = JSON.parse(bytes("candidate-complete.json"));
+  const switched = JSON.parse(bytes("claude-handover-switched.json"));
   need(
     attempt.pid === pid && attempt.hostPid === site.hostPid,
     "The attempt record is not this writer",
@@ -323,7 +347,7 @@ export function liveHandoverPredecessor({
   });
   const report = journalReport(stateDir);
   const fileSha256 = {};
-  for (const name of STAGE_FILES) fileSha256[name] = sha(readFileSync(join(stage, name)));
+  for (const name of STAGE_FILES) fileSha256[name] = sha(bytes(name));
   return freezeEvidence({
     domain: prepareAfterHandoverDomain,
     mode: "live",
@@ -414,10 +438,15 @@ export function deadHandoverPredecessor({ failedStage, stateDir, state, host, pl
   );
   for (const [file, what] of RECORDS)
     need(!absent(join(stage, file)), `The failed predecessor's stage has ${what}`);
-  const attempt = JSON.parse(readFileSync(join(stage, "candidate-attempt.json"), "utf8"));
-  const writerRecord = JSON.parse(readFileSync(join(stage, "candidate-writer.json"), "utf8"));
-  const complete = JSON.parse(readFileSync(join(stage, "candidate-complete.json"), "utf8"));
-  const switched = JSON.parse(readFileSync(join(stage, "claude-handover-switched.json"), "utf8"));
+  need(
+    !absent(join(stage, "prepared.json")),
+    "The failed predecessor's stage has no prepared record",
+  );
+  const bytes = stageReader(stage);
+  const attempt = JSON.parse(bytes("candidate-attempt.json"));
+  const writerRecord = JSON.parse(bytes("candidate-writer.json"));
+  const complete = JSON.parse(bytes("candidate-complete.json"));
+  const switched = JSON.parse(bytes("claude-handover-switched.json"));
 
   // The recorded processes must be gone. A pid that is alive with the
   // recorded command line is the old generation; alive with no recorded
@@ -508,24 +537,24 @@ export function deadHandoverPredecessor({ failedStage, stateDir, state, host, pl
     "The recorded generation is not this state directory's",
   );
   need(
-    sha(readFileSync(join(stage, "candidate-writer.json"))) === generation.writerHash,
+    sha(bytes("candidate-writer.json")) === generation.writerHash,
     "The recorded writer record changed",
   );
   need(
-    sha(readFileSync(join(stage, "candidate-attempt.json"))) === generation.attemptHash,
+    sha(bytes("candidate-attempt.json")) === generation.attemptHash,
     "The recorded attempt record changed",
   );
   need(
-    sha(readFileSync(join(stage, "stopped-backup", "handoff.json"))) === generation.sealHash,
+    sha(bytes(join("stopped-backup", "handoff.json"))) === generation.sealHash,
     "The recorded stop backup changed",
   );
   need(
-    sha(readFileSync(join(stage, "artifacts.json"))) === complete.artifactsSha256,
+    sha(bytes("artifacts.json")) === complete.artifactsSha256,
     "The predecessor inventory receipt changed",
   );
   need(
     isDeepStrictEqual(
-      JSON.parse(readFileSync(join(stage, "artifacts.json"), "utf8")).candidate,
+      JSON.parse(bytes("artifacts.json")).candidate,
       manifest(join(stage, "candidate")),
     ),
     "The predecessor package drifted from its release manifest",
@@ -545,7 +574,7 @@ export function deadHandoverPredecessor({ failedStage, stateDir, state, host, pl
   const core = coreHandoverEvidence(stateDir, state, switched.entry);
   const report = journalReport(stateDir);
   const fileSha256 = {};
-  for (const name of STAGE_FILES) fileSha256[name] = sha(readFileSync(join(stage, name)));
+  for (const name of STAGE_FILES) fileSha256[name] = sha(bytes(name));
   return freezeEvidence({
     domain: prepareAfterHandoverDomain,
     mode: "dead",

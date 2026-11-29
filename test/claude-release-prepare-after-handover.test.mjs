@@ -616,6 +616,30 @@ test("S2f on the passing path the rename is the only write before the writer exc
 });
 
 // =====================================================================
+// C2b. The confirm digest is compared verbatim (C4/M3): a case-variant of
+//      the digest is not the digest — it must refuse at the usage gate
+//      before any read, zero-write, so no case-insensitive normalization
+//      can ever creep into the operator confirmation.
+// =====================================================================
+
+test("C2b a case-variant confirm digest refuses at the usage gate before any read, zero-write", (t) => {
+  const home = tempHome(t, "cingcing-pah-case-");
+  const stage = join(home, "pah-c2b");
+  const stageScript = join(root(), "scripts", "stage-owner-pilot.mjs");
+  const usage = /Usage: stage-owner-pilot\.mjs prepare-after-handover <new-release-dir> --confirm <digest>/;
+  const before = manifest(home);
+  for (const digest of ["F".repeat(64), "a".repeat(32) + "A".repeat(32)]) {
+    const run = runStage(stageScript, ["prepare-after-handover", stage, "--confirm", digest], {
+      HOME: home,
+    });
+    assert.notEqual(run.status, 0, `expected a refusal for ${digest}`);
+    assert.match(run.stderr, usage);
+    assert.ok(!existsSync(stage), `no stage directory was created for ${digest}`);
+  }
+  assert.deepEqual(manifest(home), before, "the refusals wrote nothing");
+});
+
+// =====================================================================
 // C1. CLI live flow: inspect prints the canonical digest; prepare refuses a
 //     foreign confirm zero-write, and a matching confirm outside the release
 //     archive refuses at the archive gate, also zero-write.

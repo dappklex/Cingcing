@@ -294,6 +294,12 @@ function handoverWorld(
   writeFileSync(join(stage, "artifacts.json"), JSON.stringify(artifacts));
   const seal = { stage, connected: [id.project], files: {} };
   writeFileSync(join(stage, "stopped-backup", "handoff.json"), JSON.stringify(seal));
+  // The prepare record the digest pins (R6): the predecessor's own prepare
+  // wrote it, naming the source commit the stage was built from.
+  writeFileSync(
+    join(stage, "prepared.json"),
+    JSON.stringify({ source: "fixture-ancestor-of-head" }),
+  );
   // The real candidate identity, as record-candidate records it — the dead
   // mode binds site.candidateId to identity(site.candidate, true).
   const candidateId = identity(candidate, true);
@@ -469,6 +475,7 @@ test("L1 the live handover predecessor binds writer, stage records and Core, and
     "candidate-complete.json",
     "candidate-writer.json",
     "claude-handover-switched.json",
+    "prepared.json",
     "site.json",
     "stopped-backup/handoff.json",
   ]);
@@ -1048,6 +1055,7 @@ test("J2 the evidence digest is sha256 over canonical JSON: key order never matt
     sqliteId: evidence.sqliteId,
     fileSha256: {
       "artifacts.json": evidence.fileSha256["artifacts.json"],
+      "prepared.json": evidence.fileSha256["prepared.json"],
       "site.json": evidence.fileSha256["site.json"],
       "stopped-backup/handoff.json": evidence.fileSha256["stopped-backup/handoff.json"],
       "claude-handover-switched.json": evidence.fileSha256["claude-handover-switched.json"],
@@ -1066,6 +1074,7 @@ test("J2 the evidence digest is sha256 over canonical JSON: key order never matt
     (e) => { e.lockId = "9/9/9"; },
     (e) => { e.coreHandover.decidedAt += 1; },
     (e) => { e.fileSha256["site.json"] = sha("drift"); },
+    (e) => { e.fileSha256["prepared.json"] = sha("drift"); },
     (e) => { e.predecessor.pid = 1; },
     (e) => { e.journalSha256 = sha("journal"); },
     (e) => { e.journalReRecordAfterLoad = true; },
@@ -1075,6 +1084,71 @@ test("J2 the evidence digest is sha256 over canonical JSON: key order never matt
     mutate(changed);
     assert.notEqual(predecessorEvidenceDigest(changed), evidence.digest);
   }
+});
+
+// =====================================================================
+// R6. The evidence digest pins the predecessor's prepared.json too (C4:
+//     the prepare record naming the source commit is evidence), a missing
+//     one refuses explicitly in both modes, and every evidence file — the
+//     journal included — is read ONCE, its sha and its parsed records
+//     coming from the same bytes.
+// =====================================================================
+
+test("R6a a predecessor stage without prepared.json refuses the inspect explicitly, both modes, zero-write", async (t) => {
+  const worker = livePid(t);
+  const live = handoverWorld(t, { workerPid: worker });
+  rmSync(join(live.stage, "prepared.json"));
+  const beforeLive = snapshot(live);
+  assert.throws(
+    () => liveEvidenceOf(live),
+    /The live predecessor's stage has no prepared record/,
+  );
+  assertUnwritten(live, beforeLive);
+
+  const deadWorker = await deadPid(t);
+  const deadContext = await deadPid(t);
+  const dead = handoverWorld(t, {
+    workerPid: deadWorker, contextPid: deadContext, lock: false,
+  });
+  rmSync(join(dead.stage, "prepared.json"));
+  const beforeDead = snapshot(dead);
+  assert.throws(
+    () => deadEvidenceOf(dead),
+    /The failed predecessor's stage has no prepared record/,
+  );
+  assertUnwritten(dead, beforeDead);
+});
+
+test("R6b the evidence files and the journal are read once — sha and parse share the same bytes", () => {
+  const source = readFileSync(
+    join(root(), "scripts", "release", "claude-handover-predecessor.mjs"),
+    "utf8",
+  );
+  // The journal: one read, parse and sha256 from the same bytes.
+  assert.match(source, /let journal;\s*const bytes = readFileSync\(path\);\s*try \{\s*journal = JSON\.parse\(bytes\);/);
+  assert.match(source, /reRecordAfterLoad: unreconciled > 0,\s*sha256: sha\(bytes\),/);
+  assert.doesNotMatch(source, /sha256: sha\(readFileSync\(path\)\)/);
+  // The stage evidence: the per-mode reader caches the bytes; the digest
+  // loops and the parsed records all go through it.
+  assert.match(source, /const stageReader = \(stage\) => \{\s*const cache = \{\};/);
+  assert.match(source, /const bytes = stageReader\(stage\);/);
+  assert.match(source, /for \(const name of STAGE_FILES\) fileSha256\[name\] = sha\(bytes\(name\)\);/);
+  assert.match(source, /JSON\.parse\(bytes\("candidate-attempt\.json"\)\)/);
+  assert.match(source, /JSON\.parse\(bytes\("artifacts\.json"\)\)\.candidate/);
+  assert.match(source, /sha\(bytes\("artifacts\.json"\)\) === complete\.artifactsSha256/);
+  // No second read of any evidence file remains.
+  assert.doesNotMatch(source, /sha\(readFileSync\(join\(stage, name\)\)\)/);
+  assert.doesNotMatch(source, /JSON\.parse\(readFileSync\(join\(stage, "candidate-attempt\.json"\)/);
+  assert.doesNotMatch(source, /JSON\.parse\(readFileSync\(join\(stage, "artifacts\.json"\)/);
+  assert.doesNotMatch(source, /sha\(readFileSync\(join\(stage, "artifacts\.json"\)\)\)/);
+  assert.doesNotMatch(source, /sha\(readFileSync\(join\(stage, "candidate-writer\.json"\)\)\)/);
+  assert.doesNotMatch(source, /sha\(readFileSync\(join\(stage, "candidate-attempt\.json"\)\)\)/);
+  assert.doesNotMatch(source, /sha\(readFileSync\(join\(stage, "stopped-backup", "handoff\.json"\)\)\)/);
+  // The digest pins prepared.json.
+  assert.match(
+    source,
+    /const STAGE_FILES = \[\s*"site\.json",\s*"prepared\.json",/,
+  );
 });
 
 // =====================================================================

@@ -621,9 +621,12 @@ if (
     const oldSpec = JSON.parse(
       readFileSync(join(evidence.predecessorStage, "site.json")),
     );
-    const oldPrepared = JSON.parse(
-      readFileSync(join(evidence.predecessorStage, "prepared.json")),
+    const oldPreparedFile = join(evidence.predecessorStage, "prepared.json");
+    need(
+      !absent(oldPreparedFile),
+      "The predecessor stage has no prepared record",
     );
+    const oldPrepared = JSON.parse(readFileSync(oldPreparedFile));
     const oldRoot = realpathSync(oldSpec.candidate);
     try {
       execFileSync(
