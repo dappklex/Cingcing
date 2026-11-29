@@ -1011,37 +1011,63 @@ export async function startManagedClaudeRouting(options) {
       }, check);
     binding.jobs.set(sourceKey, { check });
     try {
-      const { enrollmentId } = await controller.enroll({
-        scope: { projectId: binding.projectId, channelId: binding.channelId, agentId: claudeAgentId },
-        approvalId: binding.approvalId,
-        authorizationVersion: 1,
-        workspacePath: binding.workspacePath,
-        providerProfileId: profile.id,
-        origin: "new-owned",
-        accessMode: "read-only",
-        audience: "new",
-      });
-      binding.enrollments.add(enrollmentId);
-      check();
-      const admission = await controller.dispatch({
-        enrollmentId,
-        authorizationVersion: 1,
-        sourceKey,
-        actorId: binding.ownerId,
-        body: event.text,
-        references: [],
-        target: { ownerId: binding.ownerId, endpointId: binding.appId },
-        sendTarget: {
+      let admission;
+      try {
+        const { enrollmentId } = await controller.enroll({
+          scope: { projectId: binding.projectId, channelId: binding.channelId, agentId: claudeAgentId },
           approvalId: binding.approvalId,
-          approvalRevision: 1,
-          bindingRevision: 0,
-          appId: binding.appId,
-          brand: "feishu",
-          externalChatId: event.chatId,
-          chatType: "p2p",
-          targetId: event.chatId,
-        },
-      });
+          authorizationVersion: 1,
+          workspacePath: binding.workspacePath,
+          providerProfileId: profile.id,
+          origin: "new-owned",
+          accessMode: "read-only",
+          audience: "new",
+        });
+        binding.enrollments.add(enrollmentId);
+        check();
+        admission = await controller.dispatch({
+          enrollmentId,
+          authorizationVersion: 1,
+          sourceKey,
+          actorId: binding.ownerId,
+          body: event.text,
+          references: [],
+          target: { ownerId: binding.ownerId, endpointId: binding.appId },
+          sendTarget: {
+            approvalId: binding.approvalId,
+            approvalRevision: 1,
+            bindingRevision: 0,
+            appId: binding.appId,
+            brand: "feishu",
+            externalChatId: event.chatId,
+            chatType: "p2p",
+            targetId: event.chatId,
+          },
+        });
+      } catch (error) {
+        // The claim is durable but nothing was enrolled, dispatched, launched
+        // or submitted: this source owes the owner the same single fixed
+        // blocked sentence as any other settle without a reply — through the
+        // same notice path, never silence. The turn stays out of the ledger.
+        let notice = "skipped";
+        try {
+          check();
+          await send(
+            claudeFailureNoticeText({ state: "blocked", code: error.code }),
+            claudeNoticeUuid("claude-failure-notice", binding.projectId, sourceKey),
+          );
+          notice = "sent";
+        } catch {
+          notice = "failed";
+        }
+        return {
+          status: "received",
+          delivery: "none",
+          state: "blocked",
+          code: error.code,
+          notice,
+        };
+      }
       if (admission.state === "duplicate") return { status: "duplicate" };
       // One fixed "received and processing" notice while the turn is still in
       // flight: armed after a non-duplicate admission, fired only before the

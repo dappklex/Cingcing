@@ -1894,6 +1894,7 @@ test(
     // the threshold.
     const remaining = h.settled("om_q1").at + claudeStartNoticeMs + 500 - (Date.now() - start);
     if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, remaining));
+    await turnSettled(h, "om_q1");
     assert.deepEqual(h.outboundText(), ["stored WORD-fast1\n\n【IDLE】"]);
   },
 );
@@ -1920,3 +1921,82 @@ test(
     assert.deepEqual(h.outboundText(), ["方案 A 或方案 B？请回复选择。【等待决策】"]);
   },
 );
+
+test(
+  "an enrollment refused before the turn still owes the owner exactly one blocked notice",
+  {
+    timeout: 180000,
+    skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed",
+  },
+  async (t) => {
+    // The durable claim is already written when the second source's enroll
+    // refuses (a lifecycle row the store keeps for the conversation): without
+    // the pre-wait notice the owner would hold a claimed message with zero
+    // Feishu output and no ledger turn at all.
+    const h = await harness(t);
+    const first = await h.receive("om_pw1", "Remember WORD-pw1. Reply OK.");
+    assert.equal(first.status, "received");
+    await replyStored(h, "stored WORD-pw1");
+    const db = new DatabaseSync(h.file);
+    try {
+      const { id } = db.prepare("SELECT id FROM managed_enrollments LIMIT 1").get();
+      db.prepare(
+        "INSERT INTO managed_enrollment_lifecycle VALUES(?, 'disabled', 'disabled')",
+      ).run(id);
+    } finally {
+      db.close();
+    }
+    const second = await h.receive("om_pw2", "Remember WORD-pw2. Reply OK.");
+    assert.equal(second.status, "received");
+    await turnSettled(h, "om_pw2");
+    const settled = h.settled("om_pw2");
+    assert.equal(settled.delivery, "none");
+    assert.equal(settled.state, "blocked");
+    assert.equal(settled.code, "enrollment_disabled");
+    assert.equal(settled.notice, "sent");
+    assert.deepEqual(h.outboundText(), [
+      "stored WORD-pw1\n\n【IDLE】",
+      "【阻塞】这条消息没有执行（状态：blocked，代码：enrollment_disabled）。",
+    ]);
+    // No second model turn: the refusal happened before any launch.
+    assert.equal((await h.ledger()).receipts.length, 1);
+  },
+);
+
+test(
+  "a dispatch refused before the turn still owes the owner exactly one blocked notice",
+  {
+    timeout: 180000,
+    skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed",
+  },
+  async (t) => {
+    // The enrollment is reusable (its row still matches), but the admission
+    // refuses: the enabled_after bump makes every new dispatch land before
+    // the enrollment's enabled sequence. Again a claimed source, no launch,
+    // and — before the fix — no word to the owner.
+    const h = await harness(t);
+    const first = await h.receive("om_pt1", "Remember WORD-pt1. Reply OK.");
+    assert.equal(first.status, "received");
+    await replyStored(h, "stored WORD-pt1");
+    const db = new DatabaseSync(h.file);
+    try {
+      db.prepare("UPDATE managed_enrollments SET enabled_after = 1000000").run();
+    } finally {
+      db.close();
+    }
+    const second = await h.receive("om_pt2", "Remember WORD-pt2. Reply OK.");
+    assert.equal(second.status, "received");
+    await turnSettled(h, "om_pt2");
+    const settled = h.settled("om_pt2");
+    assert.equal(settled.delivery, "none");
+    assert.equal(settled.state, "blocked");
+    assert.equal(settled.code, "existing_journal_task");
+    assert.equal(settled.notice, "sent");
+    assert.deepEqual(h.outboundText(), [
+      "stored WORD-pt1\n\n【IDLE】",
+      "【阻塞】这条消息没有执行（状态：blocked，代码：existing_journal_task）。",
+    ]);
+    assert.equal((await h.ledger()).receipts.length, 1);
+  },
+);
+
