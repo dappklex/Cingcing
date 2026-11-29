@@ -13,6 +13,7 @@ import test from "node:test";
 import { spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
+  linkSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -43,8 +44,10 @@ import { ownerPilotSettlementSite } from "../scripts/release/owner-pilot-settlem
 import { pilotLedgerFileId } from "../scripts/release/pilot-settlement.mjs";
 import {
   exited,
+  hostArchive,
   identity,
   loader,
+  ordinary281HostHash,
   originalProcess,
   writableHolders,
 } from "../scripts/release/owner-pilot-site.mjs";
@@ -307,17 +310,40 @@ test("S1 the stage script wires inspect-handover-predecessor and prepare-after-h
   assert.match(stage, /deadHandoverPredecessor\(\{\s*failedStage: spec\.ownerPilotHandoverPredecessor\.stage/);
   assert.match(stage, /Dead predecessor evidence re-verified/);
   // seal dead mode: the residual lock is renamed into the new stage, never
-  // deleted, and only the recorded dead writer's own lock qualifies.
+  // deleted, and only the recorded dead writer's own lock qualifies. Every
+  // read-only quiescence gate runs BEFORE the rename — a quiescence refusal
+  // must never leave the rename already written — and the retirement target
+  // and the lock's plain-unlinked shape are checked before it too. The rename
+  // itself precedes the full quiescence re-check and the writer exclusion.
   assert.match(stage, /renameSync\(stalePath, join\(stage, "stale-worker-lock\.json"\)\)/);
   assert.match(stage, /Residual worker\.lock does not name the dead predecessor writer/);
   assert.match(stage, /Residual worker\.lock's writer generation is not all dead/);
+  assert.match(stage, /Residual worker\.lock's retirement target already exists/);
+  assert.match(stage, /Residual worker\.lock is not a plain unlinked file/);
+  assert.match(stage, /from "\.\/release\/owner-pilot-site\.mjs"/);
+  assert.ok(/\bassertQuiescentHostReadonly\b/.test(stage), "the read-only quiescence half is imported");
   const sealStart = stage.indexOf('} else if (action === "seal") {');
+  const gone = stage.indexOf("Residual worker.lock's writer generation is not all dead", sealStart);
+  const readonlyGate = stage.indexOf("assertQuiescentHostReadonly(spec);", sealStart);
+  const targetAbsent = stage.indexOf('absent(join(stage, "stale-worker-lock.json"))', sealStart);
+  const plainLock = stage.indexOf("lstatSync(stalePath)", sealStart);
   const recovery = stage.indexOf('renameSync(stalePath, join(stage, "stale-worker-lock.json"))');
   const manifests = stage.indexOf("verifyManifests(spec);", sealStart);
   const quiescent = stage.indexOf("checkQuiescentHost(spec);", sealStart);
+  const exclusion = stage.indexOf("writerExclusion(spec.stateDir)", sealStart);
   assert.ok(
-    recovery > manifests && recovery < quiescent,
-    "the stale-lock recovery must sit between verifyManifests and checkQuiescentHost",
+    recovery > manifests,
+    "the stale-lock recovery must sit after verifyManifests",
+  );
+  assert.ok(
+    gone > manifests &&
+      readonlyGate > gone &&
+      targetAbsent > readonlyGate &&
+      plainLock > targetAbsent &&
+      recovery > plainLock &&
+      recovery < quiescent &&
+      quiescent < exclusion,
+    "the recovery order must be: pid/gone → read-only gates → target absent → plain-unlinked lock → rename → full quiescence → writer exclusion",
   );
   assert.ok(!stage.includes('unlinkSync(join(spec.stateDir, "worker.lock"))'), "the residual lock is never bare-deleted");
   // The 1.4.281 host pin covers the handover line, in both files.
@@ -380,7 +406,7 @@ function sealFixture(t, { oldWorker, oldContext, lockContent, hostPid }) {
   return { home, stateDir, stage, spec };
 }
 
-test("S2a seal recovers the dead predecessor's residual worker.lock into the new stage, content preserved", async (t) => {
+test("S2a seal refuses at the host gate before recovering the residual worker.lock, leaving it untouched", async (t) => {
   const oldWorker = await deadPid(t);
   const oldContext = await deadPid(t);
   const predHost = await deadPid(t);
@@ -396,16 +422,12 @@ test("S2a seal recovers the dead predecessor's residual worker.lock into the new
   );
   assert.notEqual(run.status, 0, "seal must still refuse on this synthetic home");
   assert.match(run.stderr, /Orca host\/build changed since staging/);
-  const renamed = join(stage, "stale-worker-lock.json");
-  assert.ok(existsSync(renamed), "the residual lock was renamed into the new stage");
-  assert.deepEqual(readFileSync(renamed), lockBytes, "the lock content is preserved verbatim");
-  assert.ok(!existsSync(join(stateDir, "worker.lock")), "the residual lock left the state directory");
-  const { [join(stateDir, "worker.lock").slice(home.length + 1)]: _moved, ...withoutLock } = before;
-  assert.deepEqual(
-    manifest(home),
-    { ...withoutLock, [join(stage, "stale-worker-lock.json").slice(home.length + 1)]: sha(lockBytes) },
-    "the rename is the only write",
-  );
+  // The read-only quiescence gates precede the recovery: this refusal (the
+  // pid and gone checks passed, the host gate refused) leaves the residual
+  // lock exactly where the dead writer left it, and the home untouched.
+  assert.deepEqual(readFileSync(join(stateDir, "worker.lock")), lockBytes, "the residual lock is untouched");
+  assert.ok(!existsSync(join(stage, "stale-worker-lock.json")), "nothing was renamed");
+  assert.deepEqual(manifest(home), before, "the refusal wrote nothing");
   void spec;
 });
 
@@ -448,6 +470,149 @@ test("S2c seal refuses the recovery while the recorded writer generation is not 
   assert.deepEqual(readFileSync(join(stateDir, "worker.lock")), lockBytes, "the live writer's lock is untouched");
   assert.ok(!existsSync(join(stage, "stale-worker-lock.json")), "nothing was renamed");
   assert.deepEqual(manifest(home), before, "the refusal wrote nothing");
+});
+
+// A seal fixture whose every read-only quiescence gate passes against the
+// shim host CLI (C1's harness): the real host pid and process line, the real
+// pinned 1.4.281 host archive and loader hashes, an empty ledger pair with
+// matching identities, a retired plugin root, and the shim answer file beside
+// the state directory (hostQuery runs with cwd = dirname(stateDir)). The
+// stage script under test is the worktree's own copy, so the redirected
+// `cli` constant serves the shim. Skips when this machine's host archive is
+// not the pinned 1.4.281 generation — the rehearsal's disclosed skip
+// mapping — since assertHost's build pin would then refuse every case
+// identically.
+async function sealQuiescentFixture(t, label) {
+  if (sha(readFileSync(hostArchive)) !== ordinary281HostHash)
+    t.skip("this machine's host archive is not the pinned 1.4.281 generation");
+  const { wt } = shimWorktree(t);
+  const home = tempHome(t, "cingcing-pah-sealq-");
+  const stateDir = join(home, "state");
+  mkdirSync(stateDir, { recursive: true });
+  const stage = join(home, "p3-stage");
+  const candidate = join(stage, "candidate");
+  const rollback = join(stage, "rollback");
+  const retiredRoot = join(home, "retired-root");
+  mkdirSync(candidate, { recursive: true });
+  mkdirSync(rollback, { recursive: true });
+  mkdirSync(retiredRoot, { recursive: true });
+  writeFileSync(join(candidate, "main.mjs"), "candidate main\n");
+  writeFileSync(join(rollback, "main.mjs"), "rollback main\n");
+  writeFileSync(join(stage, "artifacts.json"), JSON.stringify({
+    candidate: manifest(candidate),
+    rollback: manifest(rollback),
+  }));
+  const oldWorker = await deadPid(t);
+  const oldContext = await deadPid(t);
+  writeFileSync(join(stateDir, "conversations.sqlite"), "");
+  writeFileSync(join(stateDir, "conversations.sqlite.owner.sqlite"), "");
+  writeFileSync(join(stateDir, "worker.lock"), String(oldWorker));
+  // The shim answer file: hostQuery runs with cwd = dirname(stateDir).
+  writeFileSync(join(home, SHIM_STATE_NAME), JSON.stringify({
+    hostPid: process.pid,
+    runtimeId: "rt-sealq-" + label,
+  }));
+  const spec = {
+    stage,
+    stateDir,
+    home,
+    initialSchema: 6,
+    retiredCandidate: join(stage, "retired-pilot-root"),
+    hostPid: process.pid,
+    hostProcess: originalProcess(process.pid),
+    loaderHash: sha(readFileSync(loader)),
+    runtimeId: "rt-sealq-" + label,
+    hostProfile: join(home, "host-profile"),
+    oldWorker,
+    oldContext,
+    sqliteId: identity(join(stateDir, "conversations.sqlite")),
+    stateDirId: identity(stateDir, true),
+    retiredRoot,
+    oldRootId: identity(retiredRoot, true),
+    oldRoot: join(home, "old-root"),
+    ownerPilotHandoverPredecessor: {
+      mode: "dead",
+      stage: join(home, "failed-p2-stage"),
+      candidate: join(home, "failed-p2-stage", "candidate"),
+      artifactsSha: "b".repeat(64),
+      generation: {},
+      hostPid: oldWorker,
+      runtimeId: "rt-old",
+      hostProcess: "seal-fixture predecessor host line",
+    },
+  };
+  writeFileSync(join(stage, "site.json"), JSON.stringify(spec));
+  return {
+    home, stateDir, stage,
+    stageScript: join(wt, "scripts", "stage-owner-pilot.mjs"),
+    retired: join(stage, "stale-worker-lock.json"),
+  };
+}
+
+const sealArgs = (stage) =>
+  ["seal", stage, "--stable-administrator-inputs", "--no-independent-config-server"];
+
+test("S2d seal refuses the recovery when the stage already holds a retired lock, zero-write", async (t) => {
+  const f = await sealQuiescentFixture(t, "s2d");
+  const lockBytes = readFileSync(join(f.stateDir, "worker.lock"));
+  writeFileSync(f.retired, "previous retirement evidence\n");
+  const before = manifest(f.home);
+  const run = runStage(f.stageScript, sealArgs(f.stage), { HOME: f.home });
+  assert.notEqual(run.status, 0);
+  assert.match(run.stderr, /Residual worker\.lock's retirement target already exists/);
+  assert.deepEqual(readFileSync(join(f.stateDir, "worker.lock")), lockBytes, "the residual lock is untouched");
+  assert.equal(
+    readFileSync(f.retired, "utf8"),
+    "previous retirement evidence\n",
+    "the earlier retirement evidence is not overwritten",
+  );
+  assert.deepEqual(manifest(f.home), before, "the refusal wrote nothing");
+});
+
+test("S2e seal refuses a residual worker.lock that is not a plain unlinked file, zero-write", async (t) => {
+  for (const shape of ["symlink", "hardlink"]) {
+    const f = await sealQuiescentFixture(t, "s2e-" + shape);
+    const lockBytes = readFileSync(join(f.stateDir, "worker.lock"));
+    if (shape === "symlink") {
+      const target = join(f.home, "symlink-lock-target");
+      writeFileSync(target, lockBytes);
+      rmSync(join(f.stateDir, "worker.lock"));
+      symlinkSync(target, join(f.stateDir, "worker.lock"));
+    } else {
+      linkSync(join(f.stateDir, "worker.lock"), join(f.home, "hardlink-peer"));
+    }
+    const before = manifest(f.home);
+    const run = runStage(f.stageScript, sealArgs(f.stage), { HOME: f.home });
+    assert.notEqual(run.status, 0, `expected a refusal for the ${shape} lock`);
+    assert.match(run.stderr, /Residual worker\.lock is not a plain unlinked file/);
+    assert.deepEqual(
+      manifest(f.home),
+      before,
+      `the ${shape} refusal wrote nothing`,
+    );
+  }
+});
+
+test("S2f on the passing path the rename is the only write before the writer exclusion lock", async (t) => {
+  const f = await sealQuiescentFixture(t, "s2f");
+  const lockBytes = readFileSync(join(f.stateDir, "worker.lock"));
+  const before = manifest(f.home);
+  const run = runStage(f.stageScript, sealArgs(f.stage), { HOME: f.home });
+  // Every pre-lock gate passes, so the seal proceeds through the recovery,
+  // the full quiescence re-check and the writer exclusion lock, then refuses
+  // at the first body gate (this synthetic home carries no credential audit
+  // history). The exclusion lock is released by the finally; the only write
+  // that remains is the renamed residual lock.
+  assert.notEqual(run.status, 0);
+  assert.match(run.stderr, /Credential writes require reconciliation/);
+  const { [join(f.stateDir, "worker.lock").slice(f.home.length + 1)]: _moved, ...withoutLock } = before;
+  assert.deepEqual(readFileSync(f.retired), lockBytes, "the lock content is preserved verbatim");
+  assert.ok(!existsSync(join(f.stateDir, "worker.lock")), "the exclusion lock was released");
+  assert.deepEqual(
+    manifest(f.home),
+    { ...withoutLock, [f.retired.slice(f.home.length + 1)]: sha(lockBytes) },
+    "the rename is the only write before taking the exclusion lock",
+  );
 });
 
 // =====================================================================

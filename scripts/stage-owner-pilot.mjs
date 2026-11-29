@@ -77,6 +77,7 @@ import {
   assertAtomicPortOwner,
   assertAtomicHandoff,
   assertRetired,
+  assertQuiescentHostReadonly,
   checkQuiescentHost,
   cli,
   hostArchive,
@@ -1217,6 +1218,10 @@ if (
   // rename — content preserved verbatim, never deleted, and only the
   // recorded dead predecessor writer's own lock qualifies. A live writer's
   // lock, a foreign pid or any other residual refuses here unchanged.
+  // Every read-only quiescence gate runs BEFORE the rename, so a quiescence
+  // refusal can never leave the rename already written; the retirement
+  // target must be free and the residue must be a plain unlinked file (a
+  // symlink or hardlink refuses) before it moves.
   const stalePath = join(spec.stateDir, "worker.lock");
   if (spec.ownerPilotHandoverPredecessor?.mode === "dead" && !absent(stalePath)) {
     const lockPid = Number(readFileSync(stalePath, "utf8").trim());
@@ -1232,6 +1237,16 @@ if (
       gone(spec.oldWorker, pred.generation?.main) &&
         gone(spec.oldContext, pred.generation?.context),
       "Residual worker.lock's writer generation is not all dead",
+    );
+    assertQuiescentHostReadonly(spec);
+    need(
+      absent(join(stage, "stale-worker-lock.json")),
+      "Residual worker.lock's retirement target already exists",
+    );
+    const lockStat = lstatSync(stalePath);
+    need(
+      lockStat.isFile() && lockStat.nlink === 1,
+      "Residual worker.lock is not a plain unlinked file",
     );
     renameSync(stalePath, join(stage, "stale-worker-lock.json"));
   }

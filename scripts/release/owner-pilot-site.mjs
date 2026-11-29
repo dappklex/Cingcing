@@ -306,7 +306,12 @@ export function writableHolders(file) {
   }
   return [...result];
 }
-export function checkQuiescentHost(spec, interlock) {
+// The read-only half of the host-quiescence check: everything that only
+// observes the host, the retired roots and the ledger writers — no write of
+// any kind. Callers that must gate a write behind it (the dead-mode seal's
+// residual-lock recovery) run this first so a refusal can never leave the
+// write already done, then call checkQuiescentHost for the lock verdict.
+export function assertQuiescentHostReadonly(spec, checkLedgerWriters = true) {
   assertHost(spec);
   const status = hostQuery(spec, ["status"]);
   need(
@@ -327,7 +332,7 @@ export function checkQuiescentHost(spec, interlock) {
       : {},
   );
   assertRetired(spec);
-  if (!interlock)
+  if (checkLedgerWriters)
     for (const name of [
       "conversations.sqlite",
       "conversations.sqlite.owner.sqlite",
@@ -336,6 +341,9 @@ export function checkQuiescentHost(spec, interlock) {
         !writableHolders(join(spec.stateDir, name)).length,
         "A previous SQLite writer is still open",
       );
+}
+export function checkQuiescentHost(spec, interlock) {
+  assertQuiescentHostReadonly(spec, !interlock);
   if (interlock) interlock.check();
   else
     need(
