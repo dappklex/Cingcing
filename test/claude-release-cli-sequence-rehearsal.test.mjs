@@ -248,6 +248,11 @@ test(
     assert.match(src, /messages\[\]\.attachment\.path file reference/, "the disclosure names the attachment file surface");
     assert.match(src, /generic exact-match tier/, "the disclosure names the generic exact-match tier");
     assert.match(src, /equality-preserving/, "the disclosure names the equality-preserving map");
+    assert.match(
+      src,
+      /handoff: \{ \.\.\.p\.handoff, anchorDigest: dNew, activationsDigest: dAct \} \}/,
+      "the baked routing handoff re-points BOTH digests — the isolation rewrite changes the activations' workspaceRealpath surfaces, so the production routing digest would refuse the route as stale",
+    );
   },
 );
 
