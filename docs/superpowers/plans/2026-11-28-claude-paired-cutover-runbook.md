@@ -1503,6 +1503,12 @@ P2 于 2026-11-29 14:25:45 上线生效（§10.2 1j 门即以该落定签名为�
 | `584e7c1`（隔离轮 2） | 单元套件 `test/claude-rehearsal-workspaces.test.mjs` 11 例（重写覆盖/互异、深拷不改输入、三类残留各带字段路径、前缀边界 `/a/b` 不吃 `/a/bc`、0700/git/失败披露、幂等、内建-only import 钉）；行为套件增隔离报告钉（`isolation.productionPathsAbsent === true`、workRoot 形状、报告无真实路径泄漏、`.superpowers` 预演工件豁免）+ 静态接线钉（两链重写 + boot 断言序、无 isolationAllowlist、零命中注释更正）+ 自托管守卫拷贝清单补 `rehearsal-workspaces.mjs`。红证据 = 旧树 72a1b14 上单元套件 ERR_MODULE_NOT_FOUND（unit-red.log）+ 静态钉对 72a1b14 blob 探针全红（static-pin-red.log，不执行旧驱动——行为红会重写真实工作区，恰是本缺陷） |
 | `8f00057`（隔离轮 3，I4） | I4 排查命中 `scripts/verify-settlement-site-real.mjs`（复制生产 state 文件且启动候选）接线同一隔离层（前缀收集 + 重写 + 0600 隔离 state + candidate/rollback 两处 boot 前 `assertBootIsolated`，`site.isolation` 落盘）；其余命中为实验/合成或只读守卫，无生产写路径（详见报告 I4 清单）；`scripts/release/loader-boundary-rehearsal.mjs` 属 scripts/release/** 范围外（且从操作者传入的离线备份启动，非活生产）→ 已向协调者标记 |
 | 隔离轮手册提交（本提交） | 本节 §11.1 链表四行 + §11.3 的「真实工作区隔离」段（doc-only） | |
+| `8fcc28f`（隔离轮 4） | 锚嵌套层级修正 + 全残留一次列全：真实形状是 `nativeSessions[<key>].anchor.workspacePath`（wrapper `{anchor, terminalHandle}`，src/runtime.mjs:3857），首版重写看高一层、计数为 0 仍拒；`assertRehearsalIsolated` 改为收集**全部**违规字段路径一次性列出（只报首条则每条残留都要单独跑一次才能诊断） |
+| `9918368`（隔离轮 5） | 重写改为**单一等值保持全局映射**：每个被解析的原路径认领 `<workRoot>/projects/<序号>-<安全名>/<原名>`（项目面先认领目录，message-only 路径对同一映射解析，无主落 `unclaimed/`，基名冲突加 -2/-3），同原路径重写后仍相同——target≡project、anchor≡project、message 路由在项目路径上这些生产路径等值全部保持，替换首版按字段拆目录破坏等值的形状；第四真实面 `messages[].target.workspacePath`（src/runtime.mjs targetProject 由它构建生效项目）纳入；锚 transcriptPath 保持逐字只读引用（披露） |
+| `fd69bd6`（隔离轮 6） | 第五真实面 `messages[].attachment.path`（src/runtime.mjs:3356）：按最长原工作区前缀归属所属项目目录 `attachments/<原名>`；文件本体不物化、state 里真实 sha256 保留——重投递读会 ENOENT（披露失真）；归属对原 state 解析、写落在克隆（输入不被修改，钉死） |
+| `cffbdc9`（隔离轮 7） | 第六面类封闭于通用层：`messages[].nativeAlert.sessionAnchor.workspacePath` 及同形状随 `deliveries[]` 的 target/sessionAnchor 证明（src/runtime.mjs:3725/:2504/:2506/:4681）——枚举面认领映射后对整个克隆深走，凡与已认领原路径**精确相等**的字符串一律经同一映射重写，现有与未来的精确拷贝载体按构造收敛；非路径字符串（transcriptPath、digest、文本）不动（钉死） |
+| `2be54ff`（隔离轮 8） | 隔离改写的驱动侧连带：p3 夹具烤进 main.mjs 的 routing handoff 原只重指 anchorDigest，activationsDigest 仍是生产值——六个锚项目 activation 携带 `workspaceRealpath = /Users/shuli/orca/projects/Cingcing`（workspacePath 的精确拷贝，被通用层一并重写），pilotHandoff 每次启动对活快照重推导即拒「Owner pilot route is not formally closed as recorded」，p2-copy 启动死于「writer fixed the synthetic claude ledger」断言（隔离前两侧字节相同、巧合成立）。修 = routing 桥与既有 anchorDigest 同步重指 `activationsDigest: dAct`（与 bridged Core entry、重推导的 managedClaudeHandover 记录同源）；`declarations.p3Fixture` 披露同步。红 = /tmp/rr-iso-logs/iso-red6.log（新静态钉 1 红）；行为绿 = /tmp/rr-iso-logs/p3diag/repro9-{stdout,report.json}：`--p3-only` 全 24 步 exit 0，报告 isolation {productionPathsAbsent:true, projects:9, nativeSessionAnchors:9, messageTargets:852, messageAttachments:66, nativeAlertAnchors:15, createdWorkspaces:9, gitFailed:[]} |
+| 隔离轮手册提交 2（本提交） | 本节链表五行 + §11.3 隔离段对准当前重写形状（doc-only） | |
 
 ### 11.2 跨世代门（详见 §10.2 1j）
 
@@ -1543,12 +1549,28 @@ targets / connectionWorkspacePath 的 workspacePath 重写到预演私有 work r
 之前断言 state 中不再解析任何真实工作区、生产 stateDir 或真实 HOME 路径；预演通过不代表未写入
 真实目录——以预演报告的 `isolation` 记录为准。** 落地形态：`scripts/rehearsal/rehearsal-workspaces.mjs`
 （只 import node 内置模块，拷出驱动无仓库也能加载）；两条复制链（P1/P2 链与 `--p3-only` 链）都在
-写回 state.json **之前**调用重写（每字段独立目录，序号前缀保证唯一；输入 state 不被修改），
+写回 state.json **之前**调用重写。重写是**单一等值保持全局映射**：每个被解析的原路径认领
+`<workRoot>/projects/<序号>-<安全名>/<原名>`（项目面先认领目录，message-only 路径对同一映射解析，
+无主落 `unclaimed/`，基名冲突加 -2/-3），同原路径重写后仍相同——target≡project、anchor≡project、
+message 路由在项目路径上这些生产路径等值全部保持；输入 state 不被修改（钉死）。重写面 = 全部被
+state 解析的工作区：`projects[].workspacePath` / `connectionWorkspacePath` / `targets[].workspacePath`、
+嵌套的 `nativeSessions[<key>].anchor.workspacePath`（wrapper `{anchor, terminalHandle}`，
+src/runtime.mjs:3857）、`messages[].target.workspacePath`（targetProject 由它构建生效项目）、
+`messages[].attachment.path`（按最长原工作区前缀归属所属项目 `attachments/` 下；文件本体不物化、
+state 里真实 sha256 保留——重投递读会 ENOENT，披露失真），再加**通用精确匹配层**：枚举面认领映射后
+对整个克隆深走，凡与已认领原路径**精确相等**的字符串（nativeAlert sessionAnchor、delivery
+target/sessionAnchor 证明及未来载体）一律经同一映射重写；锚 `transcriptPath` 保持逐字只读引用（披露，
+在禁前缀集之外）。
 `boot()` 在每次 `startInstalledLoader` **之前**对磁盘上的当前 state 重跑前缀断言（前缀 = 重写前全部
 workspace 路径 + 生产 stateDir + 真实 HOME 的 `.local/share/cingcing`，按分隔符定界，`/a/b` 不误伤
-`/a/bc`；拒绝 = `report.isolation.lastRefusal` + 0600 报告照写 + 非零退出）；重写后的工作区是新建的
+`/a/bc`；违规字段路径全部一次列进拒绝消息；拒绝 = `report.isolation.lastRefusal` + 0600 报告照写 +
+非零退出）；重写后的工作区是新建的
 0700 git 仓库（连接文件的 git 排除路径属于被预演的行为；git 不可用→报告披露，绝不静默）。失真已
-披露：重写工作区是空仓库而非真实项目树，路由/名册/账本数据仍真实。同一层也接入
+披露：重写工作区是空仓库而非真实项目树，路由/名册/账本数据仍真实。隔离改写有一条驱动侧连带
+（`2be54ff`）：p3 夹具烤进 main.mjs 的 routing handoff 除 anchorDigest（D'）外还同步重指
+`activationsDigest: dAct`——activation 携带 `workspaceRealpath`（workspacePath 的精确拷贝，被通用层
+重写），pilotHandoff 每次启动对活快照重推导，生产 routing digest 改写后即拒「Owner pilot route is
+not formally closed as recorded」（隔离前两侧字节相同，巧合被本修复打破）。同一层也接入
 `scripts/verify-settlement-site-real.mjs`（它同样复制生产 state 并启动候选）；
 `scripts/release/loader-boundary-rehearsal.mjs` 启动的候选来自操作员传入的离线副本（切换日备份，
 非活生产），属 `scripts/release/**` 范围，另行裁定。
