@@ -1576,7 +1576,10 @@ state 解析的工作区：`projects[].workspacePath` / `connectionWorkspacePath
 嵌套的 `nativeSessions[<key>].anchor.workspacePath`（wrapper `{anchor, terminalHandle}`，
 src/runtime.mjs:3857）、`messages[].target.workspacePath`（targetProject 由它构建生效项目）、
 `messages[].attachment.path`（按最长原工作区前缀归属所属项目 `attachments/` 下；文件本体不物化、
-state 里真实 sha256 保留——重投递读会 ENOENT，披露失真），再加**通用精确匹配层**：枚举面认领映射后
+state 里真实 sha256 保留——重投递读会 ENOENT，披露失真；**相对路径**的 attachment 无绝对前缀可
+归属，直接落 `<workRoot>/unclaimed/<安全名>/<原名>` 绝对路径——src/attachments.mjs:81 用
+`resolve(project.workspacePath, path)` 按生效项目工作区解析，隔离前该形状会按相对路径读到
+真实项目树里的文件，隔离后只可能碰到假路径，ENOENT 披露不变），再加**通用精确匹配层**：枚举面认领映射后
 对整个克隆深走，凡与已认领原路径**精确相等**的字符串（nativeAlert sessionAnchor、delivery
 target/sessionAnchor 证明及未来载体）一律经同一映射重写；锚 `transcriptPath` 保持逐字只读引用（披露，
 在禁前缀集之外）。
