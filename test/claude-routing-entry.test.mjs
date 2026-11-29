@@ -188,6 +188,9 @@ async function harness(
     // Refuse every blocked-tagged notice send (the failure-notice lane): the
     // route must report the refusal, not swallow it into a success shape.
     failNotice = false,
+    // Hold the start-notice send open until the test releases it: the reply
+    // path must wait for that send to settle before it delivers.
+    deferStartNotice = false,
   } = {},
 ) {
   const dir = await mkdtemp(join(tmpdir(), "cingcing-claude-entry-"));
@@ -262,6 +265,7 @@ async function harness(
     handlers = new Map(),
     observed = new Map(),
     events = [];
+  let releaseStartNotice = null;
   const sdk = {
     AppType: { SelfBuild: 0 },
     Client: class {
@@ -281,6 +285,10 @@ async function harness(
               throw new Error("start notice refused");
             if (failNotice && JSON.parse(request.data.content).text.startsWith("【阻塞】"))
               throw new Error("notice refused");
+            if (deferStartNotice && JSON.parse(request.data.content).text === claudeStartNoticeText)
+              await new Promise((resolve) => {
+                releaseStartNotice = resolve;
+              });
             outbound.push({ ...request, appId: this.appId, at: Date.now() - t0 });
             return { code: 0, data: { message_id: "om_out" + outbound.length } };
           },
@@ -477,6 +485,8 @@ async function harness(
     get instance() {
       return instance;
     },
+    // Releases a start-notice send held open by deferStartNotice.
+    releaseStartNotice: () => releaseStartNotice?.(),
     outboundText: () => outbound.map(({ data }) => JSON.parse(data.content).text),
     ledger: async () => {
       const db = new DatabaseSync(join(dir, "managed-claude.sqlite"), { readOnly: true });
@@ -1895,6 +1905,9 @@ test(
     const remaining = h.settled("om_q1").at + claudeStartNoticeMs + 500 - (Date.now() - start);
     if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, remaining));
     await turnSettled(h, "om_q1");
+    // The threshold was never crossed before the settle: the settled record
+    // observes the start notice as skipped, not silently absent.
+    assert.equal(h.settled("om_q1").startNotice, "skipped");
     assert.deepEqual(h.outboundText(), ["stored WORD-fast1\n\n【IDLE】"]);
   },
 );
@@ -2000,3 +2013,64 @@ test(
   },
 );
 
+test(
+  "a hung start-notice send holds the reply path until it settles",
+  {
+    timeout: 180000,
+    skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed",
+  },
+  async (t) => {
+    // The threshold fires at 200 ms and the transport holds that send open;
+    // the turn settles at its 1.2 s timeout. The failure notice must not slip
+    // past the still-open start notice: the owner reads the outcome only
+    // after the in-flight sentence resolved, in wire order.
+    const h = await harness(t, {
+      turnTimeoutMs: 1200,
+      startNoticeMs: 200,
+      deferStartNotice: true,
+      reply: (body) =>
+        /WORD-sn1/.test(JSON.stringify(body.messages))
+          ? null
+          : { type: "text", text: "stored WORD-sn2" },
+    });
+    const first = await h.receive("om_sn1", "Remember WORD-sn1. Reply OK.");
+    assert.equal(first.status, "received");
+    await new Promise((resolve) => setTimeout(resolve, 1800));
+    // The settle has long happened; nothing may follow it while the start
+    // notice's own send is still in flight.
+    assert.equal(h.outbound.length, 0);
+    h.releaseStartNotice();
+    await turnSettled(h, "om_sn1");
+    const settled = h.settled("om_sn1");
+    assert.equal(settled.delivery, "none");
+    assert.equal(settled.notice, "sent");
+    assert.equal(settled.startNotice, "sent");
+    assert.deepEqual(h.outboundText(), [
+      claudeStartNoticeText,
+      "【阻塞】处理结果未知（可能已执行一部分）。请先核对再决定是否重发。",
+    ]);
+  },
+);
+
+test(
+  "a refused start-notice send is observed as failed and the reply still lands",
+  {
+    timeout: 180000,
+    skip: claudeExecutable ? false : "Claude Code 2.1.81 is not installed",
+  },
+  async (t) => {
+    // The threshold fires and its send is refused; the turn itself succeeds.
+    // The refused start notice is observed as failed on the observe record,
+    // and the model reply lands exactly as it would have without the knob.
+    const h = await harness(t, { startNoticeMs: 200, failStartNotice: true });
+    const first = await h.receive("om_sn3", "Remember WORD-sn3. Reply OK.");
+    assert.equal(first.status, "received");
+    await replyStored(h, "stored WORD-sn3");
+    await turnSettled(h, "om_sn3");
+    const settled = h.settled("om_sn3");
+    assert.equal(settled.startNotice, "failed");
+    assert.equal(settled.delivery, "sent");
+    assert.deepEqual(h.outboundText(), ["stored WORD-sn3\n\n【IDLE】"]);
+    assert.equal((await h.ledger()).receipts.length, 1);
+  },
+);

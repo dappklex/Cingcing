@@ -1066,19 +1066,34 @@ export async function startManagedClaudeRouting(options) {
           state: "blocked",
           code: error.code,
           notice,
+          // The start-notice threshold was never armed on this path.
+          startNotice: "skipped",
         };
       }
       if (admission.state === "duplicate") return { status: "duplicate" };
       // One fixed "received and processing" notice while the turn is still in
       // flight: armed after a non-duplicate admission, fired only before the
       // settle (cleared in the same breath the wait resolves, so it can never
-      // follow the outcome), its own failure swallowed — the turn's verdict
-      // and the ledger stay untouched, and no outbox row is written for it.
+      // follow the outcome), no outbox row is written for it. The send stays
+      // in flight on its own promise — never an unhandled rejection — and the
+      // turn awaits that promise after the settle, so the owner reads the
+      // verdict only after the in-flight sentence resolved, in wire order.
+      // Its result is observed on the record as sent | failed, skipped when
+      // the threshold never fired.
+      let startNotice = "skipped";
+      let startNoticeInFlight = null;
       const startTimer = setTimeout(() => {
-        send(
+        startNoticeInFlight = send(
           claudeStartNoticeText,
           claudeNoticeUuid("claude-start-notice", binding.projectId, sourceKey),
-        ).catch(() => {});
+        ).then(
+          () => {
+            startNotice = "sent";
+          },
+          () => {
+            startNotice = "failed";
+          },
+        );
       }, startNoticeMs);
       startTimer.unref?.();
       let settled;
@@ -1087,9 +1102,15 @@ export async function startManagedClaudeRouting(options) {
       } finally {
         clearTimeout(startTimer);
       }
+      await startNoticeInFlight;
       if (settled.outboxId) {
         const delivery = await deliver(settled.outboxId, binding, event, send, check);
-        return { status: "received", delivery, dispatchId: admission.dispatchId };
+        return {
+          status: "received",
+          delivery,
+          dispatchId: admission.dispatchId,
+          startNotice,
+        };
       }
       // A dispatch the executor refused before any launch or turn — the
       // session a timed-out or cut-off turn left blocked is this source's
@@ -1138,6 +1159,7 @@ export async function startManagedClaudeRouting(options) {
         code: settled.code,
         dispatchId: admission.dispatchId,
         notice,
+        startNotice,
       };
     } finally {
       binding.jobs.delete(sourceKey);
