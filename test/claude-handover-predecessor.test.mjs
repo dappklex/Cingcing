@@ -23,6 +23,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -337,6 +338,13 @@ function handoverWorld(
       writerLine,
       contextLine,
     ].join("\n");
+  // The residual lock, as the candidate start left it: written BEFORE the
+  // generation records its identity, so a lock-present world's recorded
+  // lockId is the file's real identity (a swapped-in same-bytes copy at a
+  // different inode fails the dead branch's binding).
+  if (lock)
+    writeFileSync(join(stateDir, "worker.lock"), String(lockPid ?? workerPid));
+  const lockIdentity = lock ? identity(join(stateDir, "worker.lock")) : "13/14/15";
   writeFileSync(
     join(stage, "candidate-writer.json"),
     JSON.stringify({
@@ -364,7 +372,7 @@ function handoverWorld(
     main: writerLine.trim(),
     context: contextLine.trim(),
     ownerSqliteId: "10/11/12",
-    lockId: "13/14/15",
+    lockId: lockIdentity,
     writerHash: sha(readFileSync(join(stage, "candidate-writer.json"))),
     attemptHash: sha(readFileSync(join(stage, "candidate-attempt.json"))),
     sealHash: sha(readFileSync(join(stage, "stopped-backup", "handoff.json"))),
@@ -398,8 +406,6 @@ function handoverWorld(
     join(stage, "claude-handover-switched.json"),
     JSON.stringify(switched),
   );
-  if (lock)
-    writeFileSync(join(stateDir, "worker.lock"), String(lockPid ?? workerPid));
   return {
     dir,
     stateDir,
@@ -786,6 +792,22 @@ test("D5a the same host incarnation refuses the dead path", async (t) => {
     null,
     /predecessor_died_on_current_host/,
     { host: { hostPid: NEW_HOST_PID, runtimeId: "rt-2", hostProcess: NEW_HOST_LINE } },
+  );
+});
+
+test("D3a a same-bytes different-inode residual lock is not the candidate start's recorded lock", async (t) => {
+  // The pid and the bytes match the predecessor writer, but the file was
+  // swapped (unlink + rewrite): the identity the candidate start recorded is
+  // the ORIGINAL lock's, so the copy under a new inode is not that lock.
+  await refusedDead(
+    t,
+    (world) => {
+      const lockPath = join(world.stateDir, "worker.lock");
+      const bytes = readFileSync(lockPath);
+      unlinkSync(lockPath);
+      writeFileSync(lockPath, bytes);
+    },
+    /not the candidate start's recorded lock/,
   );
 });
 
@@ -1325,6 +1347,44 @@ test("R2d a switched receipt whose settlement is not this ledger's refuses, live
     rewriteSwitched(w, { settlement: { ...w.switched.settlement, lifecycle: "writing" } });
   refusedLive(t, mutate, /The switched receipt's settlement is not this ledger's settlement/);
   await refusedDead(t, mutate, /The switched receipt's settlement is not this ledger's settlement/);
+});
+
+test("R2e-prime the receipt's provenance flags must be a writer shape, live and dead", async (t) => {
+  // The writer emits exactly three shapes: decided:true (no reissued key),
+  // decided:false + reissued:true (the re-issue — this fixture's shape, and
+  // the pass control for「reissued:true with decided not true」), and the
+  // verified-in-effect decided:false (no reissued key). Anything else was
+  // not written by the switch step.
+  // A decided flag flipped onto the re-issue shape is the ruled refusal.
+  const flipped = (w) => rewriteSwitched(w, { decided: true });
+  refusedLive(t, flipped, /The switched receipt's provenance flags are not a writer shape/);
+  await refusedDead(t, flipped, /The switched receipt's provenance flags are not a writer shape/);
+  // decided absent, or an explicit reissued:false (the writer omits falsy
+  // reissued), are equally not writer shapes.
+  await refusedDead(
+    t,
+    (w) => rewriteSwitched(w, { decided: undefined }),
+    /The switched receipt's provenance flags are not a writer shape/,
+  );
+  await refusedDead(
+    t,
+    (w) => rewriteSwitched(w, { reissued: false }),
+    /The switched receipt's provenance flags are not a writer shape/,
+  );
+  // The verified-in-effect shape (decided:false, no reissued key) passes:
+  // live evidence flows through, dead evidence too, zero-write.
+  const worker = await deadPid(t);
+  const context = await deadPid(t);
+  const deadWorld = handoverWorld(t, { workerPid: worker, contextPid: context });
+  rewriteSwitched(deadWorld, { reissued: undefined });
+  const deadBefore = snapshot(deadWorld);
+  assert.ok(deadEvidenceOf(deadWorld).digest);
+  assertUnwritten(deadWorld, deadBefore);
+  const liveWorld = handoverWorld(t, { workerPid: livePid(t) });
+  rewriteSwitched(liveWorld, { reissued: undefined });
+  const liveBefore = snapshot(liveWorld);
+  assert.ok(liveEvidenceOf(liveWorld).digest);
+  assertUnwritten(liveWorld, liveBefore);
 });
 
 test("R2e a switched receipt of another candidate start refuses in dead mode too", async (t) => {

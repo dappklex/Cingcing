@@ -397,6 +397,17 @@ export function assertSwitchedReceiptBindsCandidate({
     isDeepStrictEqual(switched.settlement, settlement.facts),
     "The switched receipt's settlement is not this ledger's settlement",
   );
+  // Provenance flags, not two different settlements: the switch step writes
+  // exactly three shapes — the decided entry (decided:true, no reissued key),
+  // the receipt-lost re-issue (decided:false, reissued:true), and the
+  // verified-in-effect entry (decided:false, no reissued key). Any other
+  // combination was not written by the writer.
+  need(
+    (switched.decided === true && switched.reissued === undefined) ||
+      (switched.decided === false &&
+        (switched.reissued === true || switched.reissued === undefined)),
+    "The switched receipt's provenance flags are not a writer shape",
+  );
   if (!dead) return;
   need(writerRecord.stage === stage, "The writer record is not this stage's");
   need(writerRecord.sqliteId === site.sqliteId, "The writer record is not this ledger's");

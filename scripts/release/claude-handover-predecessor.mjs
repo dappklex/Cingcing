@@ -512,6 +512,13 @@ export function deadHandoverPredecessor({ failedStage, stateDir, state, host, pl
     staleLock = { pid: writerRecord.pid, willBeRetiredAt: "seal" };
     lockId = identity(lockPath);
     lockIdSource = "file";
+    // The file on disk must be the lock the candidate start recorded the
+    // identity of — same bytes under a different inode (a swapped-in copy)
+    // is not that lock.
+    need(
+      lockId === complete.generation.lockId,
+      "The residual worker.lock is not the candidate start's recorded lock",
+    );
   }
 
   // The recorded generation, field by field against the site and writer
