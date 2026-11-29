@@ -38,6 +38,8 @@ import {
   claudeLiveGateway,
   openClaudeSession,
 } from "../src/claude-managed.mjs";
+import { Store, createProject } from "../src/core.mjs";
+import { FeishuConnection } from "../src/feishu.mjs";
 
 let gate = null;
 try {
@@ -103,6 +105,10 @@ function fakeHost(values = {}) {
           store.set(params.key, params.value);
           return { ok: true };
         }
+        if (name === "secrets.delete") {
+          store.delete(params.key);
+          return { ok: true };
+        }
         return { ok: true };
       },
       has: (name) => name === "statusBar.update",
@@ -125,9 +131,23 @@ function fakeHost(values = {}) {
       set: async () => {},
     }),
     secrets: Object.freeze({
-      get: async () => null,
-      set: async () => {},
-      delete: async () => {},
+      // The loader's convenience members close over its own hostCall —
+      // recorded here in the same calls log (same {name, params, options}
+      // shape) so zero-I/O assertions cover BOTH channels.
+      get: async (key) => {
+        calls.push({ name: "secrets.get", params: { key }, options: undefined });
+        return store.has(key) ? store.get(key) : null;
+      },
+      set: async (key, value) => {
+        calls.push({ name: "secrets.set", params: { key, value }, options: undefined });
+        store.set(key, value);
+        return { ok: true };
+      },
+      delete: async (key) => {
+        calls.push({ name: "secrets.delete", params: { key }, options: undefined });
+        store.delete(key);
+        return { ok: true };
+      },
     }),
     grantedCapabilities: Object.freeze([]),
     log: () => {},
@@ -411,13 +431,21 @@ test("(e) writing intent refuses the whole namespace, missing journal passes, un
   assert.equal(secretsCalls(g).length, 1);
 
   // Unreadable journals refuse fail-closed: broken JSON, a non-object
-  // top level, a missing keys table, a keys array.
+  // top level, a missing keys table, a keys array — and a version other
+  // than the pinned 1 (N1: the same version pin assertSettledJournal
+  // enforces at activation; a journal of another vintage is not a journal
+  // this gate answers for).
   const unreadable = [
     ["broken json", "{not json"],
     ["top-level array", JSON.stringify([1])],
     ["missing keys", JSON.stringify({ version: 1 })],
     ["keys array", JSON.stringify({ version: 1, keys: [] })],
     ["keys null", JSON.stringify({ version: 1, keys: null })],
+    [
+      "version 2",
+      JSON.stringify({ version: 2, keys: { "app:p": entry("acknowledged") } }),
+    ],
+    ["version missing", JSON.stringify({ keys: { "app:p": entry("acknowledged") } })],
   ];
   for (const [index, [name, body]] of unreadable.entries()) {
     const dir = join(root, `unreadable-${index}`);
@@ -436,6 +464,41 @@ test("(e) writing intent refuses the whole namespace, missing journal passes, un
     await assert.rejects(
       () => wrap(h.host, dir).host.call("secrets.set", { key: "app:p", value: VALUE }),
       failure,
+      name,
+    );
+    assert.equal(secretsCalls(h).length, 0, name);
+  }
+
+  // Entry shapes assertSettledJournal refuses at activation (N2, the same
+  // shape rule: every entry must be {phase: "acknowledged" |
+  // "unreconciled"}) refuse the whole namespace here too — a null, a
+  // phaseless or an unknown-phase entry anywhere in the keys table stops
+  // every key's get and set, with zero host calls.
+  const odd = [
+    ["null entry", JSON.stringify({ version: 1, keys: { "app:p": null } })],
+    ["phaseless entry", JSON.stringify({ version: 1, keys: { "app:p": {} } })],
+    [
+      "unknown phase",
+      JSON.stringify({ version: 1, keys: { "app:p": { phase: "settled" } } }),
+    ],
+  ];
+  for (const [index, [name, body]] of odd.entries()) {
+    const dir = join(root, `odd-${index}`);
+    await mkdir(dir);
+    await writeFile(journalFile(dir), body);
+    const h = fakeHost({ "app:p": "app-secret-fixture" });
+    const refusal = (error) => {
+      assert.equal(error.message, "credential_write_unreconciled");
+      return true;
+    };
+    await assert.rejects(
+      () => wrap(h.host, dir).host.call("secrets.get", { key: "app:p" }),
+      refusal,
+      name,
+    );
+    await assert.rejects(
+      () => wrap(h.host, dir).host.call("secrets.set", { key: "app:p", value: VALUE }),
+      refusal,
       name,
     );
     assert.equal(secretsCalls(h).length, 0, name);
@@ -465,6 +528,15 @@ test("(f) the schema-6 fallback branch wires withCredentialJournalGate around th
   assert.ok(
     wiring > branch,
     "the schema-6 branch must wrap the host before activatePlugin",
+  );
+  // N4: the gate is constructed WITH the stateDir argument. A gate built
+  // without it would refuse every string-key secrets call
+  // credential_journal_unreadable — fail-closed, but equal to all fallback
+  // credentials dead, and the module-level tests (which pass the stateDir
+  // themselves) would never see it.
+  assert.match(
+    source,
+    /withCredentialJournalGate\(host, \{ stateDir: site\.stateDir \}\)/,
   );
 });
 
@@ -550,4 +622,250 @@ test("(g) frozen loader-shaped host: the gated copy starts the entry, refuses se
   // host.has delegates to the raw host's has.
   assert.equal(gated.host.has("statusBar.update"), true);
   assert.equal(gated.host.has("workspace.changed"), false);
+});
+
+// =====================================================================
+// (i) The loader's top-level secrets convenience members (plugin-host-
+//     entry.js g(): secrets {get,set,delete}, each closing over its own
+//     hostCall and therefore able to bypass the host seam entirely) are
+//     REPLACED on the gated copy by members that answer through the same
+//     gateSecrets — same refusal codes, the exact param shapes the
+//     loader's members deliver ({key} / {key,value} / {key}) — and
+//     host.call("secrets.delete") is gated with the same rule as set
+//     (the fallback is not a re-record entry). Refusals happen before the
+//     raw member runs (zero host I/O on either channel); everything else
+//     reaches the raw member. The replacement is frozen like the loader's.
+// =====================================================================
+test("(i) convenience secrets members answer through the same gate: refusals with zero host I/O, passthrough otherwise, frozen replacement", async (t) => {
+  const root = await tmpTree(t, "convenience");
+  const dir = join(root, "state");
+  await writeJournal(dir, {
+    [CLAUDE_KEY]: entry("unreconciled"),
+    "app:p": entry("acknowledged"),
+    "token:p": entry("acknowledged"),
+  });
+  const f = fakeHost({
+    "app:p": "app-secret-fixture",
+    "token:p": "token-fixture",
+    [CLAUDE_KEY]: "uncertain-fixture-value",
+  });
+  const gated = wrap(f.host, dir);
+  // The replacement is a frozen object of its own, not the raw member set.
+  assert.equal(Object.isFrozen(gated.secrets), true);
+  assert.notEqual(gated.secrets, f.host.secrets);
+
+  const refusal = (error) => {
+    assert.equal(error.code, "credential_write_unreconciled");
+    assert.equal(error.message, "credential_write_unreconciled");
+    return true;
+  };
+  // Refusals on the convenience channel, before the raw member: get, set
+  // and delete of the unreconciled key — and delete through the host.call
+  // seam under the same rule.
+  await assert.rejects(() => gated.secrets.get(CLAUDE_KEY), refusal);
+  await assert.rejects(() => gated.secrets.set(CLAUDE_KEY, VALUE), refusal);
+  await assert.rejects(() => gated.secrets.delete(CLAUDE_KEY), refusal);
+  await assert.rejects(
+    () => gated.host.call("secrets.delete", { key: CLAUDE_KEY }),
+    refusal,
+  );
+  assert.equal(secretsCalls(f).length, 0);
+  assert.equal(f.store.get(CLAUDE_KEY), "uncertain-fixture-value");
+
+  // The namespace fence holds on the convenience channel too: with a
+  // writing intent anywhere, even an acknowledged key's convenience read
+  // refuses.
+  const writing = join(root, "writing");
+  await writeJournal(writing, { "app:p": entry("writing") });
+  const g = fakeHost({ "app:p": "app-secret-fixture" });
+  await assert.rejects(
+    () => wrap(g.host, writing).secrets.get("app:p"),
+    refusal,
+  );
+  assert.equal(secretsCalls(g).length, 0);
+
+  // Non-refusal paths reach the raw members (the store answers, both
+  // channels). The host.call delete passthrough uses an acknowledged key.
+  assert.equal(await gated.secrets.get("app:p"), "app-secret-fixture");
+  await gated.secrets.set("app:p", VALUE);
+  assert.equal(f.store.get("app:p"), VALUE);
+  await gated.secrets.delete("app:p");
+  assert.equal(f.store.has("app:p"), false);
+  await gated.host.call("secrets.delete", { key: "token:p" });
+  assert.equal(f.store.has("token:p"), false);
+  // Exactly two deletes crossed raw seams — one per channel (the
+  // convenience app:p delete and the host.call token:p delete); the
+  // refused CLAUDE_KEY convenience delete contributed none.
+  assert.equal(f.calls.filter((c) => c.name === "secrets.delete").length, 2);
+});
+
+// =====================================================================
+// (h) The composition, end to end (the review's P3, donated): the gated
+//     host copy under a FULL activatePlugin ordinary entry with a live
+//     Claude profile and a Feishu stand-in ingress. The journal holds
+//     claude:<project>:<profile> = unreconciled while the RAW host still
+//     holds that key's value — the very fact "unreconciled" means the
+//     host may or may not have stored the write. The launch read for
+//     that key must never reach the raw host, no session child may
+//     start, and the settlement is the blocked waiting_credentials with
+//     nothing delivered and nothing outbound. On a pre-gate tree the
+//     same composition reads the uncertain value and starts the child
+//     (this file's red control).
+// =====================================================================
+test("(h) composition: a live launch under an unreconciled claude key never reads the raw host and no session child starts", { timeout: 180000 }, async (t) => {
+  const root = await tmpTree(t, "compose");
+  const dir = join(root, "state");
+  const workspace = join(root, "private");
+  await mkdir(workspace);
+  const COMPOSE_KEY = "claude:p:claude-live";
+  const UNCERTAIN = "uncertain-fixture-value-0123456789abcdef";
+  await writeJournal(dir, { [COMPOSE_KEY]: entry("unreconciled") });
+  // The Core file, seeded the way the routing-entry harness seeds it.
+  const store = new Store(join(dir, "state.json"));
+  await store.load();
+  await store.transact((s) => {
+    s.projects.push(
+      createProject({
+        id: "p",
+        name: "Project",
+        workspacePath: workspace,
+        worktreeId: "p-worktree",
+        terminalHandle: "p-terminal",
+        appId: "cli_fixture",
+        ownerId: "ou_owner",
+        allowedChatIds: [],
+        defaultTarget: "dm-agent",
+        targets: [
+          {
+            id: "dm-agent",
+            label: "dm",
+            workspacePath: workspace,
+            worktreeId: "p-dm-worktree",
+            terminalHandle: "p-terminal",
+            harness: "codex",
+          },
+        ],
+        bootstrapStatus: "delivered",
+        introductionEstablished: true,
+      }),
+    );
+  });
+  const f = fakeHost({
+    "app:p": "fixture-local-only",
+    "token:p": "fixture-token",
+    [COMPOSE_KEY]: UNCERTAIN,
+  });
+  const wired = wrap(f.host, dir);
+  const handlers = new Map();
+  const observed = new Map();
+  const events = [];
+  const outbound = [];
+  const sdk = {
+    AppType: { SelfBuild: 0 },
+    Client: class {
+      constructor({ appId }) {
+        this.appId = appId;
+      }
+      request = async () => ({ code: 0, bot: { open_id: "ou_bot_" + this.appId } });
+      im = {
+        message: {
+          create: async (request) => {
+            outbound.push(request);
+            return { code: 0, data: { message_id: "om_out" + outbound.length } };
+          },
+        },
+      };
+    },
+    EventDispatcher: class {
+      register(map) {
+        this.handlers = map;
+        return this;
+      }
+    },
+    WSClient: class {
+      constructor(options) {
+        this.options = options;
+      }
+      async start({ eventDispatcher }) {
+        handlers.set(this.options.appId, eventDispatcher.handlers);
+        this.options.onReady();
+      }
+      close() {}
+    },
+  };
+  const instance = await activatePlugin(wired, {
+    stateDirectory: dir,
+    orca,
+    connectionFactory: (config) =>
+      new FeishuConnection({
+        ...config,
+        sdk,
+        onMessage: (event, context) =>
+          observed.set(config.appId, config.onMessage(event, context)).get(config.appId),
+      }),
+    claudeRouting: {
+      projects: [{ projectId: "p", ownerId: "ou_owner", appId: "cli_fixture" }],
+      profile: {
+        id: "claude-live",
+        provider: "claude",
+        mode: "live",
+        executable: probe,
+        model: "glm-5.4",
+        contractVersion: "claude-dm-v1",
+        contract: "You answer the project owner's current Feishu message.",
+        endpoint: claudeLiveGateway.endpoint,
+      },
+      observe: (record) => events.push(record),
+    },
+  });
+  t.after(() => instance.close());
+  await instance.recovery;
+  const receive = async (messageId, text) => {
+    observed.delete("cli_fixture");
+    const result = handlers.get("cli_fixture")["im.message.receive_v1"](
+      {
+        event_id: "evt_" + messageId,
+        app_id: "cli_fixture",
+        sender: { sender_type: "user", sender_id: { open_id: "ou_owner" } },
+        message: {
+          message_id: messageId,
+          chat_id: "oc_dm",
+          chat_type: "p2p",
+          message_type: "text",
+          content: JSON.stringify({ text }),
+        },
+      },
+      {},
+      {},
+    );
+    await Promise.resolve();
+    return observed.get("cli_fixture") ?? result;
+  };
+  await receive("om_1", "Remember WORD-1. Reply OK.");
+  const until = Date.now() + 90000;
+  let settled;
+  while (Date.now() < until && !settled) {
+    settled = events.findLast((e) => e.kind === "settled" && e.messageId === "om_1");
+    if (!settled) await new Promise((r) => setTimeout(r, 50));
+  }
+  // The protection: the raw host never sees a claude:* secrets read on
+  // EITHER channel, no session child ever starts, and the settlement is
+  // the blocked waiting_credentials with nothing delivered and nothing
+  // outbound.
+  const claudeAsks = f.calls.filter(
+    (c) => c.name === "secrets.get" && String(c.params?.key).startsWith("claude:"),
+  );
+  assert.equal(claudeAsks.length, 0);
+  await assert.rejects(
+    readFile(join(workspace, ".claude-env-probe-session.json")),
+  );
+  assert.deepEqual(
+    {
+      code: settled?.code,
+      delivery: settled?.delivery,
+      state: settled?.state,
+    },
+    { code: "waiting_credentials", delivery: "none", state: "blocked" },
+  );
+  assert.equal(outbound.length, 0);
 });

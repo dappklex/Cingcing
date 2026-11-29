@@ -253,9 +253,11 @@ export default async function activate(host) {
     // before anything serves. Refusal here keeps earlier claimed sources
     // off the ordinary path instead of guessing a scope.
     // Per-key read denial on this entry's secrets channel: an unsettled
-    // journal refuses secrets.get/set before the host sees anything (the
-    // acceptance condition the runbook's settlement contingency records for
-    // a re-prepare after failed P2). Same stateDir this entry already owns.
+    // journal refuses secrets get/set/delete — through host.call and the
+    // loader's convenience members alike — before the host sees anything
+    // (the acceptance condition the runbook's settlement contingency
+    // records for a re-prepare after failed P2). Same stateDir this entry
+    // already owns.
     const plugin = await activatePlugin(
       withCredentialJournalGate(host, { stateDir: site.stateDir }),
       {
