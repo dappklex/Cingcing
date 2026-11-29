@@ -21,9 +21,11 @@ export const cli = "/Applications/Orca.app/Contents/Resources/bin/orca";
 export const hostArchive = "/Applications/Orca.app/Contents/Resources/app.asar";
 export const reviewedHostHash =
   "0a779c1cb7dbd17fd231f84b575521dd4b56edd3fb24f9494967534ab7a35a9d";
-// Orca 1.4.280 host generation of the ordinary r13-diagnostics-280 line.
-export const ordinary280HostHash =
-  "d31765857e93329a0d23fa63d0bced93ed1f94f3283a2e1f19fe5cf8e8102d5c";
+// Orca 1.4.281 host generation of the ordinary r13-diagnostics-280 line
+// (2026-11-29 restart/upgrade; the 1.4.280 generation d3176585… is retired
+// and refused on this path).
+export const ordinary281HostHash =
+  "dd75b675e6f360d87d87f3ffcc9732b85e01bd85305f114581fbd2eab79d4a77";
 export const sha = (value) => createHash("sha256").update(value).digest("hex");
 export function need(value, message) {
   if (!value) throw Error(message);
@@ -205,7 +207,7 @@ export function assertHost(spec) {
     : { readFileSync };
   need(
     originalProcess(spec.hostPid) === spec.hostProcess &&
-      sha(fs.readFileSync(hostArchive)) === (spec.ordinaryR13 || spec.ownerPilotSettledCandidate ? ordinary280HostHash : spec.recoveredR8 || spec.independentR9Operation || spec.independentR10Operation ? "a151f9da7aa65b0cce434e2bf605c9b3fedfed677aceca039fc40a912d616a44" : reviewedHostHash) &&
+      sha(fs.readFileSync(hostArchive)) === (spec.ordinaryR13 || spec.ownerPilotSettledCandidate ? ordinary281HostHash : spec.recoveredR8 || spec.independentR9Operation || spec.independentR10Operation ? "a151f9da7aa65b0cce434e2bf605c9b3fedfed677aceca039fc40a912d616a44" : reviewedHostHash) &&
       sha(readFileSync(loader)) === spec.loaderHash,
     "Orca host/build changed since staging",
   );

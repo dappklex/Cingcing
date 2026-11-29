@@ -79,7 +79,7 @@ import {
   need,
   originalProcess,
   reviewedHostHash,
-  ordinary280HostHash,
+  ordinary281HostHash,
   unprotectedOfflineIds,
   sha,
 } from "./release/owner-pilot-site.mjs";
@@ -354,7 +354,7 @@ function pilotProject(state, retainedLedgerId) {
   };
 }
 const r4ArtifactsHash = "4b4272fb58790454d8b46f4cf92958b5b04ff0051b216c1df8c2e412579478a3";
-// The ordinary r13-diagnostics-280 predecessor on Orca 1.4.280: its reviewed
+// The ordinary r13-diagnostics-280 predecessor on Orca 1.4.281: its reviewed
 // release records, the approved package bytes, and the physical ledger the
 // approved writer owns. Any drift of any of these refuses the next prepare.
 const ordinaryR13RecordHash = "c4e9fd57e2e965920f80a2a64b75ca964b817e25383a37cf355ff0c0f10d27e7";
@@ -678,7 +678,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
     ...(atomicRelease === "r9" && {independentR9Operation: ownerOperations(state).at(-1)?.operationId}),
     ...(recovered && {recoveredR8:{operationId:recovered.operationId,port:recovered.baseline.port}}),
     ...(ordinaryR13 && {ordinaryR13:{release:"r13-diagnostics-280", commit:ordinaryR13Commit,
-      approvalFingerprint:ordinaryR13Approval.fingerprint, asarSha256:ordinary280HostHash}}),
+      approvalFingerprint:ordinaryR13Approval.fingerprint, asarSha256:ordinary281HostHash}}),
     ...(settledPredecessor && {ownerPilotSettledCandidate: {
       stage: settledPredecessor.p1Stage,
       candidate: settledPredecessor.candidateRoot,
@@ -718,7 +718,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
   assertHost(site);
   const host = hostQuery(site, ["status"]);
   need(
-    host.app.pid === hostPid && host.runtime.appVersion === (ordinaryR13 || settledPredecessor ? "1.4.280" : recovered || ["r9","r10","r11-selection"].includes(atomicRelease) ? "1.4.278" : "1.4.267"),
+    host.app.pid === hostPid && host.runtime.appVersion === (ordinaryR13 || settledPredecessor ? "1.4.281" : recovered || ["r9","r10","r11-selection"].includes(atomicRelease) ? "1.4.278" : "1.4.267"),
     "Unexpected running publish host",
   );
   site.runtimeId = host.runtime.runtimeId;

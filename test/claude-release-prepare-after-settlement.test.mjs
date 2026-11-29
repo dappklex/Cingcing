@@ -204,9 +204,9 @@ test("S1 the stage script wires prepare-after-settlement with evidence-bound pre
     stage,
     /initialSchema === 6 && !atomic && !recovered && !ordinaryR13 && !settledPredecessor/,
   );
-  // The retained-ledger check and the 1.4.280 host pin cover the new action.
+  // The retained-ledger check and the 1.4.281 host pin cover the new action.
   assert.match(stage, /\(atomic \|\| recovered \|\| ordinaryR13 \|\| settledPredecessor\) && identity/);
-  assert.match(stage, /ordinaryR13 \|\| settledPredecessor \? "1\.4\.280"/);
+  assert.match(stage, /ordinaryR13 \|\| settledPredecessor \? "1\.4\.281"/);
   // The carried pin rides the site record like every site key, and the
   // marker records the P1 stage identity for the downstream steps.
   assert.match(stage, /settledEvidence\.pin\b/);
@@ -216,7 +216,7 @@ test("S1 the stage script wires prepare-after-settlement with evidence-bound pre
   const siteHelpers = read("scripts/release/owner-pilot-site.mjs");
   assert.match(
     siteHelpers,
-    /spec\.ordinaryR13 \|\| spec\.ownerPilotSettledCandidate \? ordinary280HostHash/,
+    /spec\.ordinaryR13 \|\| spec\.ownerPilotSettledCandidate \? ordinary281HostHash/,
   );
   assert.match(
     siteHelpers,

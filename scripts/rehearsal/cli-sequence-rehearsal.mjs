@@ -200,7 +200,7 @@ async function main() {
     exited,
     identity,
     loader,
-    ordinary280HostHash,
+    ordinary281HostHash,
     originalProcess,
     sha,
     writableHolders,
@@ -513,7 +513,7 @@ async function main() {
       JSON.stringify({
         hostPid: process.pid, // the driver forks the loader, so it IS the host (prior-driver precedent)
         runtimeId: "cli-seq-" + randomUUID().slice(0, 8),
-        appVersion: "1.4.280",
+        appVersion: "1.4.281",
         projectId,
         loaded: null,
         refusedDecisions: [],
@@ -732,7 +732,7 @@ async function main() {
         release: "r13-diagnostics-280",
         commit: "772e40ff4f91552cea720e6feeba85532e088571",
         approvalFingerprint: record0.approval.fingerprint,
-        asarSha256: ordinary280HostHash,
+        asarSha256: ordinary281HostHash,
       },
       ownerPilotSettlementSite: pin,
       projectId,
