@@ -158,13 +158,28 @@ node scripts/stage-owner-pilot.mjs record-candidate <p2-stage>
 #   原子路径经 transport-credentials 日志提交：journal 未走到 acknowledged 即拒绝且零写
 #     （transport-credentials.mjs:312-321）；若宿主侧写入失败，该实例进入 drain 不再重放
 #     （credential-completion.mjs:318-326），journal 中该 key 停在 writing，此后任何原子实例的凭据
-#     读写一律拒 credential_write_unreconciled（设计如此，plugin-owner-boundary-design.md:172-180）；
-#     候选带一次性 candidate-attempt.json 不可重载（owner-pilot-entry.mjs:119-128）→
-#     **停、报告协调线；不得重载、不得重录**。结算 = 协调线放行后，在无原子实例运行时执行新离线工具
-#     node scripts/release/settle-credential-intent.mjs <stateDir> <key> <writeId> --confirm <journal 文件 sha256>
-#     （先证静止：worker.lock 缺席 + lsof 无写持有者；再经 journal 模块自身的读取/封印/持久写协议落盘；
-#     先落 0600 时间戳备份再清除该 key 的未决 intent；回执静态、永不含 value；残留不止一个 intent 时逐个结算），
-#     然后重新 prepare P2，由负责人按上面两步重录凭据。
+#     读写一律拒 credential_write_unreconciled（transport-credentials.mjs:312-321；设计如此，
+#     plugin-owner-boundary-design.md:172-180），且全部发布闸门同样拒之（assertSettledJournal
+#     单一实现，六处共用：stage-owner-pilot.mjs 的 prepare :465 / verify :862 / seal :957 /
+#     close :1282 / seal-rollback :1380 与 owner-pilot-fallback.mjs:246——writing 拒、
+#     unreconciled 过）；候选带一次性 candidate-attempt.json 不可重载（owner-pilot-entry.mjs:
+#     119-128）→ **停、报告协调线；不得重载、不得重录**。结算 = 协调线放行后，按序：
+#     (1) 若失败候选仍注册，先卸载它；确认该站点无原子实例运行；
+#     (2) 重启整个 Orca 宿主进程（不是只卸载/重载插件）——宿主代际围栏：插件退出取消的是
+#         响应投递，不是未决的宿主写效果（installed-orca-secrets-contract-review.md:37-43,
+#         144-171）；hostPid/runtimeId 反正会变 → 之后必须重新 prepare；
+#     (3) 无原子实例运行时执行结算工具
+#         node scripts/release/settle-credential-intent.mjs <stateDir> <key> <writeId>
+#           --failed-stage <失败 p2-stage 绝对路径> --confirm <journal 文件 sha256>
+#         （语义=把该精确 intent 标为 unreconciled 终态：epoch/writeId 原样保留、该 key 的读
+#         一直拒绝、只有同 key 全新写入可过（epoch+1）；工具自拒同一宿主代际——读失败 stage 的
+#         site.json runtimeId 与当前 orca status 比对；writerExclusion（worker.lock）互斥全程持有
+#         + lsof 无写持有者；先落 0600 时间戳备份，再经 journal 模块自身的读取/持久写协议落盘，
+#         随后写 <备份名>.audit.json 审计记录（含前后 sha256、失败 stage 与两代 runtimeId、
+#         工具散列、操作者，永不含 value）；回执与审计静态；残留不止一个 intent 时逐个结算）；
+#     (4) 以全新 stage 目录重新 prepare P2 → verify → seal → load/approve；
+#     (5) 负责人按上面两步重录凭据（全新 epoch；unreconciled 的 key 读仍拒，只有全新 set 可过）；
+#     (6) 把备份路径与审计路径记入切换记录。
 node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9（受信写者决定，一次性）
 ```
 
