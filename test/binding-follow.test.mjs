@@ -932,6 +932,28 @@ test("C2 T12b worker pages unavailable or failing downgrade auto modes to a card
   }
 });
 
+test("C2 T12c worker pages are fetched fresh every round, never cached", async (t) => {
+  const f = await bfFixture(t);
+  f.orca.rows = [rtRow(f, "term2")];
+  f.orca.workers = new Set(["term2"]);
+  await f.runtime.syncNative();
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  // Round 1: the only terminal is an orchestration worker → the none
+  // notice, no follow.
+  assert.equal(followedEvent(f), undefined);
+  assert.equal(f.sent.length, 1);
+  // Round 2: term2 has left the orchestration list. R2-05 demands the
+  // worker page be refetched in-lane, so term2 is now a lone same-kind
+  // candidate and the auto-same follow commits.
+  f.orca.workers = new Set();
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  assert.notEqual(followedEvent(f), undefined);
+});
+
 test("C2 T13 a legacy project without bindingRevision follows with revision 1", async (t) => {
   const f = await bfFixture(t);
   await f.store.transact((s) => {
