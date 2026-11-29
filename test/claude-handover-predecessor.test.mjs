@@ -922,6 +922,25 @@ test("D5h the recorded generation must match the site and writer records field b
   for (const [mutate, pattern] of cases) await refusedDead(t, mutate, pattern);
 });
 
+test("D7 a recorded main or Context process line that is an empty string refuses, dead mode", async (t) => {
+  // An empty line is not a line: the trio-exit check would classify any live
+  // pid against it as a reused pid (accepted and reported) instead of
+  // refusing the unprovable case. Both lines, then each alone — the records
+  // stay internally consistent (the writer record and the generation carry
+  // the same empty line).
+  await refusedDead(
+    t,
+    (w) => rewriteWriter(w, { mainProcess: "", contextProcess: "" }),
+    /The recorded writer process line is empty/,
+  );
+  await refusedDead(
+    t,
+    (w) => rewriteWriter(w, { mainProcess: w.generation.main, contextProcess: "" }),
+    /The recorded Context process line is empty/,
+  );
+  // A MISSING line (undefined) stays the trio's own unprovable refusal (D5d).
+});
+
 test("D5i the recorded hashes must match the stage files as they are now", async (t) => {
   await refusedDead(t, (w) => {
     writeFileSync(

@@ -18,13 +18,29 @@ export const P3_GATE_LINE =
 // state. A pre-settlement state (no settlement, or the tail still enabled or
 // merely blocked-but-open) returns null — the caller proceeds unchanged. The
 // bytes are parsed as given: a malformed state.json throws, exactly as the
-// driver always has.
+// driver always has, and a settlement that is present but not an object, one
+// that names no activation, or a tail approval matching more than one
+// activation is bad bytes too — refused, never silently forgiven.
 export function p3GateVerdict(prodStateBytes, { independentLoginRenewal } = {}) {
   const prodState = JSON.parse(prodStateBytes);
   const settled = prodState.ownerPilotSettlement;
-  const tailRoute = (prodState.managedRuntimeRoutes?.activations ?? []).find(
+  if (
+    settled !== undefined &&
+    settled !== null &&
+    (typeof settled !== "object" || Array.isArray(settled))
+  )
+    throw new Error("ownerPilotSettlement is not an object");
+  if (
+    settled &&
+    (typeof settled.activationId !== "string" || settled.activationId.length === 0)
+  )
+    throw new Error("the settled pilot names no activation");
+  const matches = (prodState.managedRuntimeRoutes?.activations ?? []).filter(
     (a) => a.approvalId === independentLoginRenewal && a.activationId === settled?.activationId,
   );
+  if (matches.length > 1)
+    throw new Error("the tail route matches more than one activation");
+  const tailRoute = matches[0];
   if (!(settled && tailRoute?.state === "blocked" && tailRoute?.code === "closed"))
     return null;
   return {

@@ -450,6 +450,12 @@ export function deadHandoverPredecessor({ failedStage, stateDir, state, host, pl
   const writerRecord = JSON.parse(bytes("candidate-writer.json"));
   const complete = JSON.parse(bytes("candidate-complete.json"));
   const switched = JSON.parse(bytes("claude-handover-switched.json"));
+  // An empty recorded line is not a line: the trio-exit check would misread
+  // a live pid against it as a reused pid instead of refusing the unprovable
+  // case. (An ABSENT line is the trio's own undefined case — still refused
+  // there as "still alive / unprovable".)
+  need(writerRecord.mainProcess !== "", "The recorded writer process line is empty");
+  need(writerRecord.contextProcess !== "", "The recorded Context process line is empty");
 
   // The recorded processes must be gone. A pid that is alive with the
   // recorded command line is the old generation; alive with no recorded

@@ -149,6 +149,78 @@ test("a malformed state.json throws — the module parses the bytes as given, li
   assert.throws(() => p3GateVerdict("{not json", { independentLoginRenewal: approvalId }));
 });
 
+test("a settlement that is present but not an object is bad bytes — refused, never forgiven", () => {
+  const opts = { independentLoginRenewal: approvalId };
+  for (const settlement of ["settled", 7, true, [activationId]]) {
+    assert.throws(
+      () =>
+        p3GateVerdict(
+          JSON.stringify({
+            ownerPilotSettlement: settlement,
+            managedRuntimeRoutes: {
+              activations: [{ approvalId, activationId, state: "blocked", code: "closed" }],
+            },
+          }),
+          opts,
+        ),
+      /ownerPilotSettlement is not an object/,
+      `settlement ${JSON.stringify(settlement)} must refuse`,
+    );
+  }
+  // A null settlement is no settlement: the pre-settlement null return.
+  assert.equal(
+    p3GateVerdict(
+      JSON.stringify({
+        ownerPilotSettlement: null,
+        managedRuntimeRoutes: {
+          activations: [{ approvalId, activationId, state: "blocked", code: "closed" }],
+        },
+      }),
+      opts,
+    ),
+    null,
+  );
+});
+
+test("a settlement that names no activation is bad bytes; a duplicated tail match is ambiguous", () => {
+  const opts = { independentLoginRenewal: approvalId };
+  // Missing or empty or non-string activationId.
+  for (const activationIdShape of [undefined, "", 7]) {
+    assert.throws(
+      () =>
+        p3GateVerdict(
+          JSON.stringify({
+            ownerPilotSettlement: { activationId: activationIdShape, settledAt },
+            managedRuntimeRoutes: {
+              activations: [{ approvalId, activationId, state: "blocked", code: "closed" }],
+            },
+          }),
+          opts,
+        ),
+      /the settled pilot names no activation/,
+      `activationId ${JSON.stringify(activationIdShape)} must refuse`,
+    );
+  }
+  // Two activations matching approvalId AND the settlement's activationId:
+  // find() used to take the first — now the ambiguity refuses.
+  assert.throws(
+    () =>
+      p3GateVerdict(
+        JSON.stringify({
+          ownerPilotSettlement: { activationId, settledAt },
+          managedRuntimeRoutes: {
+            activations: [
+              { approvalId, activationId, state: "blocked", code: "closed" },
+              { approvalId, activationId, state: "blocked", code: "closed" },
+            ],
+          },
+        }),
+        opts,
+      ),
+    /the tail route matches more than one activation/,
+  );
+});
+
 test("the module is pure: node built-ins only, no src/ import, approval id is a parameter", () => {
   const imports = [...moduleText.matchAll(/^import .*$/gm)].map((m) => m[0]);
   assert.deepEqual(imports, ['import { createHash } from "node:crypto";']);
