@@ -145,7 +145,10 @@ async function harness() {
   const replied = (text) =>
     outbound.some((o) => {
       try {
-        return JSON.parse(o.data.content).text === text;
+        // The wire text is the tagged one now: match the body inside the
+        // element instead of demanding an exact element equality the tag
+        // breaks.
+        return JSON.parse(o.data.content).text.includes(text);
       } catch {
         return false;
       }
@@ -428,6 +431,10 @@ async function routeHarness({ turnTimeoutMs } = {}) {
           endpoint: model.endpoint,
         },
         ...(timeout ? { turnTimeoutMs: timeout } : {}),
+        // The start notice is exercised by the routing-entry tests; these
+        // long-turn timelines hold turns past the 15 s default, so the
+        // harness keeps the notice non-triggering.
+        startNoticeMs: 900000,
       });
       services.push(service);
       return service;
@@ -627,7 +634,10 @@ test("two orphaned receipts resume in claim order, one receipt each, and a later
     );
     const order = h.outbound.map((o) => JSON.parse(o.data.content).text);
     assert.ok(
-      order.indexOf("stored WORD-ord1") < order.indexOf("stored WORD-ord2"),
+      // The wire elements carry the status tag now: locate each reply by its
+      // body instead of exact element equality the tag breaks.
+      order.findIndex((t) => t.includes("stored WORD-ord1")) <
+        order.findIndex((t) => t.includes("stored WORD-ord2")),
       "claim order kept: " + JSON.stringify(order),
     );
     assert.equal(h.modelRequests, before.requests + 2, "one model request each");
@@ -759,7 +769,14 @@ test("the source behind a timed-out turn is refused by the blocked session and f
     service.resume("p", h.transport);
     await new Promise((resolve) => setTimeout(resolve, 2000));
     assert.equal(h.modelRequests, 1, "no model request ever went to the refused source");
-    assert.deepEqual(h.outboundText(), "", "no reply, and no notice replaces it");
+    // No reply ever went out; what replaces the old silence is the two
+    // failure notices the route now owes: the timed-out turn's and the
+    // refused source's own session-conflict notice.
+    assert.deepEqual(
+      h.outboundText(),
+      "【阻塞】这条消息没有执行（状态：uncertain，代码：provider_unavailable）。\n" +
+        "【阻塞】这条消息没有执行：上一轮对话尚未结束。请稍后重新发送。",
+    );
     // The route serves on: the source after the next opens a fresh session.
     assert.deepEqual(await h.receive(service, "om_s3", "Remember WORD-s3. Reply OK."), {
       status: "received",
@@ -883,7 +900,13 @@ test("the source refused behind a refused withdrawal is still visible after the 
       2,
       "one request for the cut turn, one for the fresh hung turn the grace opened — none ever for the refused source",
     );
-    assert.deepEqual(h.outboundText(), "", "no reply, and no notice replaces it");
+    // No reply ever went out; the two notices the route now owes replace the
+    // old silence: the cut turn's and the refused source's session-conflict.
+    assert.deepEqual(
+      h.outboundText(),
+      "【阻塞】这条消息没有执行（状态：uncertain，代码：provider_unavailable）。\n" +
+        "【阻塞】这条消息没有执行：上一轮对话尚未结束。请稍后重新发送。",
+    );
     assert.deepEqual(
       h.dispatches().filter((d) => d.source_key === "om_v2").map((d) => [d.code, d.launch, d.session]),
       [["session_conflict", null, null]],

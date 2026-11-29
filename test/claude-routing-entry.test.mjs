@@ -46,7 +46,11 @@ const turnSettled = (h, messageId) =>
 // A selection file composes without an observer, so no settled record ever
 // arrives: the reply itself is the turn's visible completion.
 const replyStored = (h, text) =>
-  eventually(() => h.outboundText().includes(text), { timeout: 60000 });
+  // The wire text is the tagged one now: match the body inside the element
+  // instead of demanding an exact element equality the tag breaks.
+  eventually(() => h.outboundText().some((line) => line.includes(text)), {
+    timeout: 60000,
+  });
 
 // Only the qualified CLI build is accepted, and only against the loopback
 // model fixture: ANTHROPIC_BASE_URL is 127.0.0.1 and the key is a placeholder.
@@ -244,7 +248,6 @@ async function harness(
   const selection = {
     projects: [{ projectId: "p", ownerId: "ou_owner", appId: "cli_fixture", ...(handover ? { handoff } : {}) }],
     profile: profile(claudeExecutable, model.endpoint),
-    ...(startNoticeMs ? { startNoticeMs } : {}),
   };
   if (file)
     await writeFile(join(dir, "claude-routing.json"), JSON.stringify(selection), {
@@ -265,9 +268,11 @@ async function harness(
       im = {
         message: {
           create: async (request) => {
+            // The raw payload nests the message body under data: the text
+            // lives at request.data.content (outbound records the same shape).
             if (
               failStartNotice &&
-              JSON.parse(request.content).text === claudeStartNoticeText
+              JSON.parse(request.data.content).text === claudeStartNoticeText
             )
               throw new Error("start notice refused");
             outbound.push({ ...request, appId: this.appId, at: Date.now() - t0 });
@@ -345,6 +350,11 @@ async function harness(
           claudeRouting: {
             ...selection,
             ...(turnTimeoutMs ? { turnTimeoutMs } : {}),
+            // The knob rides the direct options only: the persisted selection
+            // file stays exactly the two-key shape the composition reader
+            // validates, so file-mode compositions run the production
+            // default.
+            ...(startNoticeMs ? { startNoticeMs } : {}),
             observe: (record) => events.push({ ...record, at: Date.now() - t0 }),
           },
         }),

@@ -254,6 +254,7 @@ for (const [shape, reader] of [
       messageId: "om_lv1",
       status: "received",
       delivery: "none",
+      notice: "sent",
       state: "blocked",
       code: "waiting_credentials",
       dispatchId: h.settled("om_lv1").dispatchId,
@@ -263,7 +264,11 @@ for (const [shape, reader] of [
     assert.equal((await h.probeRecord("version")).baseUrl, null);
     assert.equal(await readFile(join(h.workspace, ".claude-env-probe-session.json"), "utf8").then(() => true, () => false), false);
     assert.equal(h.opened().length, 0);
-    assert.deepEqual(h.outbound, []);
+    // Nothing but the failure notice the route now owes goes out while the
+    // credential is missing.
+    assert.deepEqual(h.outbound.map(({ text }) => text), [
+      "【阻塞】这条消息没有执行：负责人凭据未就位。请联系协调线重新录入凭据后重发。",
+    ]);
     // The durable facts of a launch that never started: the dispatch keeps the
     // adapter's visible code and the source keeps its claim (never the
     // ordinary path, never a replay), while the launch is released — stopped,
@@ -285,7 +290,11 @@ for (const [shape, reader] of [
     assert.deepEqual(h.rows("SELECT code FROM managed_dispatches"), [
       { code: "waiting_credentials" },
     ]);
-    assert.deepEqual(h.outbound, []);
+    // The duplicate sends nothing new: the notice from the first settle is
+    // still the only wire traffic.
+    assert.deepEqual(h.outbound.map(({ text }) => text), [
+      "【阻塞】这条消息没有执行：负责人凭据未就位。请联系协调线重新录入凭据后重发。",
+    ]);
     // A later source is a new launch (the enrollment's launch slot is free)
     // and one more read: still nothing sent while the credential is missing,
     // and again nothing left active.
@@ -304,7 +313,12 @@ for (const [shape, reader] of [
     assert.deepEqual(h.rows("SELECT role FROM managed_processes"), []);
     assert.deepEqual(h.rows("SELECT launch FROM managed_workspace_reservations"), []);
     assert.equal(h.opened().length, 0);
-    assert.deepEqual(h.outbound, []);
+    // The second missing-credential settle owes its own notice; two notices
+    // are now on the wire.
+    assert.deepEqual(h.outbound.map(({ text }) => text), [
+      "【阻塞】这条消息没有执行：负责人凭据未就位。请联系协调线重新录入凭据后重发。",
+      "【阻塞】这条消息没有执行：负责人凭据未就位。请联系协调线重新录入凭据后重发。",
+    ]);
     // Once the credential is present, a new source is served on a new launch;
     // the old sources are not repeated.
     h.setReader(async () => "test-value-not-a-secret");
@@ -314,10 +328,15 @@ for (const [shape, reader] of [
     assert.deepEqual(h.asks, ["claude:p:claude-live", "claude:p:claude-live", "claude:p:claude-live"]);
     assert.equal(h.opened().length, 1);
     assert.equal(h.opened()[0].credentialRef, "claude:p:claude-live");
-    assert.equal(h.outbound.length, 1);
+    // The served reply lands after the two earlier notices; the duplicates
+    // below add nothing. (The fixture reports the memory collected before
+    // this first-ever model request — nothing, 'none' — because the two
+    // missing-credential sources never reached the model.)
+    assert.equal(h.outbound.length, 3);
+    assert.equal(h.outbound[2].text, "none\n\n【IDLE】");
     assert.deepEqual(await h.receive(service, "om_lv1", "Remember WORD-lv1. Reply OK."), { status: "duplicate" });
     assert.deepEqual(await h.receive(service, "om_lv2", "Remember WORD-lv2. Reply OK."), { status: "duplicate" });
-    assert.equal(h.outbound.length, 1);
+    assert.equal(h.outbound.length, 3);
     assert.deepEqual(h.rows("SELECT state FROM managed_launches"), [
       { state: "stopped" },
       { state: "stopped" },
@@ -349,7 +368,11 @@ test("a profile whose build is not the qualified one: the version probe refuses 
   assert.deepEqual(h.rows("SELECT state FROM managed_launches"), [{ state: "stopped" }]);
   assert.deepEqual(h.rows("SELECT role FROM managed_processes"), []);
   assert.deepEqual(h.rows("SELECT launch FROM managed_workspace_reservations"), []);
-  assert.deepEqual(h.outbound, []);
+  // The refused launch's settle owes its failure notice; that notice is the
+  // only wire traffic.
+  assert.deepEqual(h.outbound.map(({ text }) => text), [
+    "【阻塞】这条消息没有执行（状态：blocked，代码：store_unavailable）。",
+  ]);
   await h.close(service);
   assert.deepEqual(h.rows("SELECT state FROM managed_launches"), [{ state: "stopped" }]);
 });
