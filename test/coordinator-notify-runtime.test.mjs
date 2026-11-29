@@ -305,3 +305,28 @@ test("已发送协调通知不能替代 introduction；普通出站行仍然可�
     true,
   );
 });
+
+test("原型键 status 经真实 agentAction 拒绝：「无效的状态。」、零写入、零发送、限速草稿不增长（F-P1B-1）", async (t) => {
+  const f = await fixture(t);
+  const before = JSON.stringify(f.store.snapshot());
+  await assert.rejects(
+    f.runtime.agentAction("p1", {
+      action: "notify",
+      notificationId: "n-proto",
+      status: "constructor",
+      text: "进展",
+    }),
+    /无效的状态。/,
+  );
+  assert.equal(
+    JSON.stringify(f.store.snapshot()),
+    before,
+    "快照逐字节相等（零行、零写入）",
+  );
+  assert.equal(f.sent.length, 0, "零发送");
+  assert.equal(
+    f.store.snapshot().coordinatorNotify?.p1?.timestamps?.length ?? 0,
+    0,
+    "限速草稿不增长",
+  );
+});

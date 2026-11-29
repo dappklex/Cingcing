@@ -437,3 +437,65 @@ test("出口封锁：authority fence 的 blockedProjectIds 与 allBlocked 各自
     false,
   );
 });
+
+const PROTO_STATUS_KEYS = [
+  "constructor",
+  "toString",
+  "toLocaleString",
+  "valueOf",
+  "hasOwnProperty",
+  "isPrototypeOf",
+  "propertyIsEnumerable",
+  "__proto__",
+  "__defineGetter__",
+  "__lookupGetter__",
+];
+
+test("原型键与非字符串 status 一律「无效的状态。」；authorized=false、expired=true（F-P1B-1）", () => {
+  for (const status of [...PROTO_STATUS_KEYS, 123, null, {}, ["blocked"]]) {
+    assert.throws(
+      () => coordinatorNotifyInput(input({ status, text: "正文" })),
+      /无效的状态。/,
+      `input status=${JSON.stringify(status)} 必须拒绝`,
+    );
+  }
+  const now = Date.UTC(2026, 10, 9, 4);
+  for (const status of PROTO_STATUS_KEYS) {
+    // 手工构造 urgency/正文都按继承值对齐的行——修复前这是 authorized=true 的形状
+    const row = {
+      ...storedRow(),
+      urgency: COORDINATOR_NOTIFY_URGENCY[status],
+      text: `卡住了\n\n${COORDINATOR_STATUS[status]}`,
+      coordinatorNotify: { notificationId: "coord-1", status, text: "卡住了" },
+    };
+    assert.equal(
+      coordinatorNotifyAuthorized(stateWith(), row),
+      false,
+      `authorized status=${status}`,
+    );
+    assert.equal(
+      coordinatorNotifyExpired({ ...row, createdAt: now }, now),
+      true,
+      `expired status=${status}`,
+    );
+  }
+});
+
+test("记账草稿 projectId 为原型键时取自身键、不污染原型（N4）", () => {
+  const state = {};
+  for (const projectId of PROTO_STATUS_KEYS)
+    recordCoordinatorNotify(
+      state,
+      projectId,
+      "n-" + projectId,
+      "d",
+      "m",
+      1000,
+    );
+  assert.equal("timestamps" in Object.prototype, false, "Object.prototype 无 timestamps");
+  assert.equal("ids" in Object.prototype, false, "Object.prototype 无 ids");
+  assert.equal("timestamps" in Object, false, "Object 无 timestamps");
+  assert.equal("ids" in Object, false, "Object 无 ids");
+  assert.equal(Object.hasOwn(state.coordinatorNotify, "constructor"), true, "constructor 是自身键");
+  assert.ok(Array.isArray(state.coordinatorNotify.constructor.timestamps));
+});

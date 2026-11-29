@@ -81,7 +81,13 @@ export function coordinatorNotifyInput(input) {
     throw new Error(
       `notificationId 需为 1–${COORDINATOR_NOTIFY_LIMITS.maxNotificationIdLength} 字符且不含控制字符的文本。`,
     );
-  const urgency = COORDINATOR_NOTIFY_URGENCY[status];
+  // 只认自身可枚举键：原型键（constructor/toString/__proto__/…）与非字符串
+  // 一律非法状态，不得经原型链取到继承值。
+  const urgency =
+    typeof status === "string" &&
+    Object.hasOwn(COORDINATOR_NOTIFY_URGENCY, status)
+      ? COORDINATOR_NOTIFY_URGENCY[status]
+      : undefined;
   if (!urgency) throw new Error("无效的状态。");
   if (typeof input.text !== "string") throw new Error("正文必须是文本。");
   // 控制字符在 trim 之前检查：VT(0x0B)/FF(0x0C) 属于空白，trim 会静默剥除。
@@ -121,7 +127,11 @@ export function coordinatorNotifyAuthorized(state, message) {
   const { notificationId, status, text } = notify;
   if (typeof notificationId !== "string" || typeof text !== "string")
     return false;
-  const urgency = COORDINATOR_NOTIFY_URGENCY[status];
+  const urgency =
+    typeof status === "string" &&
+    Object.hasOwn(COORDINATOR_NOTIFY_URGENCY, status)
+      ? COORDINATOR_NOTIFY_URGENCY[status]
+      : undefined;
   if (!urgency || row.urgency !== urgency) return false;
   if (!isDeepStrictEqual(notify, { notificationId, status, text }))
     return false;
@@ -169,7 +179,10 @@ export function recordCoordinatorNotify(
   limits = COORDINATOR_NOTIFY_LIMITS,
 ) {
   const drafts = (state.coordinatorNotify ??= {});
-  const draft = (drafts[projectId] ??= { timestamps: [], ids: {} });
+  // projectId 为原型键时不得取到继承值：只认自身键。
+  const draft = Object.hasOwn(drafts, projectId)
+    ? drafts[projectId]
+    : (drafts[projectId] = { timestamps: [], ids: {} });
   draft.timestamps = draft.timestamps.filter((t) => t > now - 3_600_000);
   draft.timestamps.push(now);
   if (draft.timestamps.length > 24)
@@ -196,7 +209,12 @@ export function coordinatorNotifyExpired(
   limits = COORDINATOR_NOTIFY_LIMITS,
 ) {
   const status = message?.coordinatorNotify?.status;
-  const urgency = COORDINATOR_NOTIFY_URGENCY[status];
+  // 非法状态（含原型键）按过期处理，永不放行。
+  const urgency =
+    typeof status === "string" &&
+    Object.hasOwn(COORDINATOR_NOTIFY_URGENCY, status)
+      ? COORDINATOR_NOTIFY_URGENCY[status]
+      : undefined;
   if (!urgency) return true;
   const ttl = urgency === "urgent" ? limits.urgentTtlMs : limits.normalTtlMs;
   return now - message.createdAt >= ttl;
