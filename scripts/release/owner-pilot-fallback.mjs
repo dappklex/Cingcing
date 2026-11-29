@@ -27,6 +27,7 @@ import {
   claudeLedgerFileId,
   claudeLedgerPhase,
 } from "../../src/managed-claude-ledger-identity.mjs";
+import { withCredentialJournalGate } from "./fallback-credential-gate.mjs";
 const site = __CINGCING_OWNER_SITE__;
 export { verifyWorkerOutboxState } from "../../src/core.mjs";
 let stop;
@@ -251,9 +252,18 @@ export default async function activate(host) {
     // staged record attributes survive, and the ledger evidence is verified
     // before anything serves. Refusal here keeps earlier claimed sources
     // off the ordinary path instead of guessing a scope.
-    const plugin = await activatePlugin(host, {
-      claudeRouting: await rollbackClaudeRouting(site),
-    });
+    // Per-key read denial on this entry's secrets channel: an unsettled
+    // journal refuses secrets get/set/delete — through host.call and the
+    // loader's convenience members alike — before the host sees anything
+    // (the acceptance condition the runbook's settlement contingency
+    // records for a re-prepare after failed P2). Same stateDir this entry
+    // already owns.
+    const plugin = await activatePlugin(
+      withCredentialJournalGate(host, { stateDir: site.stateDir }),
+      {
+        claudeRouting: await rollbackClaudeRouting(site),
+      },
+    );
     stop = async () => {
       await plugin?.close();
       await stopV6();

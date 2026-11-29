@@ -1418,3 +1418,129 @@ test("Codex retains proven later success for the same failed input", async (t) =
   assert.equal(result.completions[0].text, "Later success");
   assert.equal(result.completions[0].historical, true);
 });
+
+test("current turn evidence tracks the last delivered human input row", async () => {
+  const result = await fixture({
+    pages: [
+      { messages: [user("u1", "Feishu prompt"), ask(), answer()], hasMore: false },
+    ],
+  }).adapter.read(project);
+  assert.equal(result.currentTurn.userRowId, "u1");
+  assert.equal(result.currentTurn.userText, "Feishu prompt");
+  assert.equal(result.currentTurn.userTimestamp, 1794237000000);
+  assert.equal(result.currentTurn.tailRows, 2);
+  assert.equal(result.currentTurn.lastRowId, "a3");
+  assert.equal(result.currentTurn.lastRowTimestamp, 1794237000000);
+  assert.equal(result.currentTurn.agentState, "working");
+  assert.equal(result.currentTurn.agentUpdatedAt, 1794237005000);
+  assert.equal(result.currentTurn.interrupted, false);
+  assert.equal(result.currentTurn.stable, true);
+  assert.equal(typeof result.currentTurn.cursor, "string");
+  assert.ok(result.currentTurn.cursor.length > 0);
+  assert.ok(result.currentTurn.cursor.length <= 128);
+});
+
+test("current turn evidence handles an unparseable user timestamp and an empty text", async () => {
+  const result = await fixture({
+    pages: [
+      {
+        messages: [
+          user("u1", "", { timestamp: "not-a-date" }),
+          user("u2", "queued later", { queued: true }),
+        ],
+        hasMore: false,
+      },
+    ],
+  }).adapter.read(project);
+  assert.equal(result.currentTurn.userRowId, "u1");
+  assert.equal(result.currentTurn.userText, "");
+  assert.equal(result.currentTurn.userTimestamp, null);
+  assert.equal(result.currentTurn.tailRows, 1);
+  assert.equal(result.currentTurn.lastRowId, "u2");
+  assert.equal(result.currentTurn.lastRowTimestamp, 1794237000000);
+});
+
+test("a delivered user row with no following rows has an empty tail", async () => {
+  const result = await fixture({
+    pages: [{ messages: [user()], hasMore: false }],
+  }).adapter.read(project);
+  assert.equal(result.currentTurn.tailRows, 0);
+  assert.equal(result.currentTurn.lastRowId, null);
+  assert.equal(result.currentTurn.lastRowTimestamp, null);
+});
+
+test("a session without any delivered human input reports no current turn", async () => {
+  for (const flag of [
+    { queued: true },
+    { pendingSend: "op" },
+    { unsent: true },
+    { deliveryState: "pending" },
+    { stoppedBeforeStart: true },
+    { awaitsRetry: true },
+    { sentWhileStopping: true },
+    { from: { kind: "agent" } },
+  ]) {
+    const result = await fixture({
+      pages: [{ messages: [user("u1", "only input", flag)], hasMore: false }],
+    }).adapter.read(project);
+    assert.equal(result.currentTurn, null, JSON.stringify(flag));
+  }
+});
+
+test("an unstable read marks the current turn evidence unstable", async () => {
+  const changed = tab();
+  changed.agentStatus.updatedAt += 1000;
+  const result = await fixture({
+    afterTabs: [changed],
+    pages: [{ messages: [user(), ask()], hasMore: false }],
+  }).adapter.read(project);
+  assert.equal(result.currentTurn.stable, false);
+  assert.equal(result.currentTurn.agentUpdatedAt, 1794237006000);
+  assert.equal(result.complete, false);
+});
+
+test("the activity cursor moves with new tail rows, state and status movement but not question edits", async () => {
+  const base = await fixture({
+    pages: [{ messages: [user(), ask()], hasMore: false }],
+  }).adapter.read(project);
+  assert.equal(base.currentTurn.cursor, (await fixture({
+    pages: [{ messages: [user(), ask()], hasMore: false }],
+  }).adapter.read(project)).currentTurn.cursor);
+  const edited = ask();
+  edited.blocks[0].input.questions[0].title = "Reworded?";
+  assert.equal(base.currentTurn.cursor, (await fixture({
+    pages: [{ messages: [user(), edited], hasMore: false }],
+  }).adapter.read(project)).currentTurn.cursor);
+  assert.notEqual(base.currentTurn.cursor, (await fixture({
+    pages: [{ messages: [user(), ask(), answer()], hasMore: false }],
+  }).adapter.read(project)).currentTurn.cursor);
+  const done = tab();
+  done.agentStatus.state = "done";
+  assert.notEqual(base.currentTurn.cursor, (await fixture({
+    tabs: [done],
+    pages: [{ messages: [user(), ask()], hasMore: false }],
+  }).adapter.read(project)).currentTurn.cursor);
+  const moved = tab();
+  moved.agentStatus.updatedAt += 1000;
+  assert.notEqual(base.currentTurn.cursor, (await fixture({
+    tabs: [moved],
+    pages: [{ messages: [user(), ask()], hasMore: false }],
+  }).adapter.read(project)).currentTurn.cursor);
+});
+
+test("the activity cursor moves when the last row's text grows in place", async () => {
+  const base = await fixture({
+    pages: [{ messages: [user(), ask(), answer()], hasMore: false }],
+  }).adapter.read(project);
+  const grown = answer("a3", "Final answer grown in place");
+  assert.notEqual(base.currentTurn.cursor, (await fixture({
+    pages: [{ messages: [user(), ask(), grown], hasMore: false }],
+  }).adapter.read(project)).currentTurn.cursor);
+});
+
+test("the pi path keeps its return shape without current turn evidence", async (t) => {
+  const f = await logFixture(t, "pi", piTurns());
+  const result = await f.adapter.read(f.project);
+  assert.equal("currentTurn" in result, false);
+  assert.equal(result.completions.length, 1);
+});

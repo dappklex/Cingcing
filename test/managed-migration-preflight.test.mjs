@@ -422,3 +422,34 @@ test("已发送的协调通知行在 owner 频道 scope 下不得报 core_scope_
   assert.equal(result.preflight, "no_observed_blockers");
   assert.deepEqual(result.issues, []);
 });
+
+test("status-notice outbound rows follow the ordinary receipt rule", async (t) => {
+  const f = setup(t);
+  const base = {
+    projectId: "p1", direction: "outbound", kind: "status-notice",
+    purpose: "progress", replyTo: "core-delivery", chatId: "room",
+    target: { id: "owner" }, text: "【执行中】",
+  };
+  f.core.messages.push(
+    { id: "sn-queued", ...base, status: "queued", createdAt: 1 },
+    { id: "sn-sent", ...base, status: "sent", externalId: "sn-receipt", createdAt: 2 },
+    { id: "sn-cancelled", ...base, status: "cancelled", text: "【阻塞】", createdAt: 3 },
+  );
+  f.save();
+  const result = (await load())(f.input);
+  assert.deepEqual(
+    result.core.outbound
+      .filter((row) => row.id.startsWith("sn-"))
+      .map(({ id, state, externalMessageId, coreDeliveryId }) =>
+        [id, state, externalMessageId, coreDeliveryId]),
+    [
+      ["sn-queued", "queued", null, "core-delivery"],
+      ["sn-sent", "sent", "sn-receipt", "core-delivery"],
+      ["sn-cancelled", "cancelled", null, "core-delivery"],
+    ],
+  );
+  assert.deepEqual(
+    result.issues.filter((entry) => entry.code === "core_receipt_unresolved"),
+    [{ code: "core_receipt_unresolved", originalId: "sn-queued" }],
+  );
+});

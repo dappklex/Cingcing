@@ -29,6 +29,11 @@ import {
 import { isReportMarkdown } from "./message-format.mjs";
 import { sameSessionAnchor } from "./native.mjs";
 import {
+  STATUS_NOTICE_KIND,
+  STATUS_NOTICE_LIMITS,
+  statusNoticeText,
+} from "./status-notice.mjs";
+import {
   mkdir,
   writeFile,
   readFile,
@@ -202,6 +207,19 @@ const scheduledReport = (delivery) =>
 const reportFaultAcknowledged = (delivery) =>
   delivery.reportFault !== undefined &&
   Object.hasOwn(delivery, "reportFaultAcknowledgedAt");
+
+// The persisted status-notice turn reference: {userRowId, cursor} or null.
+const boundedNoticeTurn = (turn) =>
+  !!turn &&
+  typeof turn === "object" &&
+  !Array.isArray(turn) &&
+  Object.keys(turn).length === 2 &&
+  typeof turn.userRowId === "string" &&
+  turn.userRowId.length > 0 &&
+  turn.userRowId.length <= 4096 &&
+  typeof turn.cursor === "string" &&
+  turn.cursor.length > 0 &&
+  turn.cursor.length <= 128;
 
 function followUpBlocked(state, projectId, report, exceptId) {
   return state.deliveries.some(
@@ -389,6 +407,15 @@ export class Runtime {
       onChange,
     });
     this.nativeReads = new Map();
+    // Identifies this process boot for start-evidence scoping: receipts only
+    // count as start evidence for the boot that observed them.
+    this.statusBoot = randomUUID();
+    // Per project+target session-activity tracking for status notices: the
+    // last stable activity cursor with the time it first appeared, and the
+    // latest native observation seen by this boot (re-verification source for
+    // notice rows at enqueue and at outbound flush).
+    this.statusActivity = new Map();
+    this.statusLatest = new Map();
     this.connections = new Map();
     this.tokens = new Map();
     this.tail = Promise.resolve();
@@ -1754,8 +1781,10 @@ export class Runtime {
         (m) =>
           m.projectId === p.id &&
           // 协调通知只走 history 审计，不进入项目 Agent 的上下文，
-          // ownerPrompt 也不宣传 notify 动作。
+          // ownerPrompt 也不宣传 notify 动作；状态通知同样只对外发送，
+          // 不进入上下文。
           m.kind !== "coordinator-notify" &&
+          m.kind !== STATUS_NOTICE_KIND &&
           (!initializing || !m.duringInitialization) &&
           (m.target?.id ?? "owner") === (p.targetId ?? "owner") &&
           (!m.target || this.sameTarget(m.target, p)) &&
@@ -3631,6 +3660,36 @@ export class Runtime {
           throw new Error("原生失败类别不可用。");
       }
     }
+    if (snapshot.currentTurn !== undefined) {
+      const t = snapshot.currentTurn;
+      const finiteOrNull = (v) =>
+        v === null || (typeof v === "number" && Number.isFinite(v));
+      const boundedString = (v, max) =>
+        typeof v === "string" && v.length > 0 && v.length <= max;
+      if (
+        !(
+          t === null ||
+          (t &&
+            typeof t === "object" &&
+            !Array.isArray(t) &&
+            Object.keys(t).length === 11 &&
+            boundedString(t.userRowId, 4096) &&
+            typeof t.userText === "string" &&
+            t.userText.length <= 200000 &&
+            finiteOrNull(t.userTimestamp) &&
+            Number.isSafeInteger(t.tailRows) &&
+            t.tailRows >= 0 &&
+            (t.lastRowId === null || boundedString(t.lastRowId, 4096)) &&
+            finiteOrNull(t.lastRowTimestamp) &&
+            (t.agentState === null || boundedString(t.agentState, 4096)) &&
+            finiteOrNull(t.agentUpdatedAt) &&
+            typeof t.interrupted === "boolean" &&
+            typeof t.stable === "boolean" &&
+            boundedString(t.cursor, 128))
+        )
+      )
+        throw new Error("原生回合证据不可用。");
+    }
     return snapshot;
   }
   async readNative(p, { check } = {}) {
@@ -3798,11 +3857,392 @@ export class Runtime {
             m.projectId === p.id &&
             m.replyTo === d.id &&
             m.direction === "outbound" &&
-            !["decision", "image", "file", "native-alert"].includes(m.kind) &&
+            !["decision", "image", "file", "native-alert", "status-notice"].includes(
+              m.kind,
+            ) &&
             ["queued", "sending", "sent", "uncertain"].includes(m.status) &&
             m.text?.trim(),
         )
       );
+    });
+  }
+  // The delivery the read's current turn belongs to: the same uniqueness and
+  // window rules as completion matching, plus a hard session-anchor equality
+  // against this exact snapshot. Only a complete snapshot may match.
+  #turnStartMatch(state, p, snapshot) {
+    if (!snapshot?.complete || !snapshot.currentTurn) return null;
+    const turn = snapshot.currentTurn;
+    const canonical = (text) => text.replace(/\r\n/g, "\n").trim();
+    const candidates = state.deliveries.filter(
+      (d) =>
+        d.projectId === p.id &&
+        (d.target?.id ?? "owner") === (p.targetId ?? "owner") &&
+        (!d.target || this.sameTarget(d.target, p)) &&
+        ["message", "decision", "bootstrap", "native-answer"].includes(
+          d.kind,
+        ) &&
+        ["input_accepted", "turn_started"].includes(d.status) &&
+        typeof d.text === "string" &&
+        canonical(d.text) === canonical(turn.userText) &&
+        (!Number.isFinite(turn.userTimestamp) ||
+          (Number.isFinite(d.startedAt) &&
+            Number.isFinite(d.updatedAt) &&
+            turn.userTimestamp >= d.startedAt &&
+            turn.userTimestamp <= d.updatedAt + 2000)) &&
+        !d.contextReset &&
+        sameSessionAnchor(d.sessionAnchor, snapshot.sessionAnchor),
+    );
+    return candidates.length === 1 ? candidates[0] : null;
+  }
+  // Whether a status notice of this kind may exist for the delivery right
+  // now. Fault/decision/awaiting gates are shared; per-kind evidence rules
+  // re-read the latest observation recorded by this boot, so enqueue and
+  // outbound flush verify against the same source.
+  #statusNoticeKindHolds(s, root, p, d, kind, anchor, now) {
+    const key = p.id + ":" + (p.targetId ?? "owner");
+    const latest = this.statusLatest.get(key);
+    if (!latest) return false;
+    if (root?.nativeStatus !== "connected") return false;
+    if (
+      s.messages.some(
+        (m) =>
+          m.projectId === p.id &&
+          m.replyTo === d.id &&
+          m.kind === "native-alert" &&
+          ["provider_error", "monitoring_unavailable"].includes(
+            m.nativeAlert?.category,
+          ),
+      )
+    )
+      return false;
+    if (
+      s.decisions.some(
+        (x) =>
+          x.projectId === p.id &&
+          x.status === "pending" &&
+          (x.native?.targetId ?? null) === (p.targetId ?? null),
+      )
+    )
+      return false;
+    if (!this.nativeAwaiting(s, p, anchor).some((x) => x.id === d.id))
+      return false;
+    if (kind === "start") {
+      if (!Number.isFinite(d.turnStartedObservedAt)) return false;
+      // A contradicting latest observation vetoes the claim: only a complete
+      // read that explicitly matched this delivery and is no longer working
+      // (or was interrupted) refutes the recorded start. A lagging read that
+      // cannot match the delivery stays out of the way.
+      const latestTurn = latest.currentTurn;
+      if (
+        latest.complete &&
+        latestTurn?.matchedId === d.id &&
+        (latestTurn.agentState !== "working" || latestTurn.interrupted)
+      )
+        return false;
+      const age = now - d.turnStartedObservedAt;
+      if (
+        age < STATUS_NOTICE_LIMITS.startStableMs ||
+        age > STATUS_NOTICE_LIMITS.startMaxAgeMs
+      )
+        return false;
+      // Read-confirmed evidence stays reportable for the whole window; a
+      // receipt alone counts only inside the short grace window and only for
+      // the boot that observed it.
+      const live =
+        d.turnStartSource === "read" ||
+        (d.turnStartSource === "receipt" &&
+          d.turnStartBoot === this.statusBoot &&
+          now - d.turnStartedObservedAt <= STATUS_NOTICE_LIMITS.receiptGraceMs);
+      if (!live) return false;
+      return this.nativeAlertChatType(s, d) === "p2p";
+    }
+    if (kind === "unknown-start") {
+      if (Number.isFinite(d.turnStartedObservedAt)) return false;
+      if (now - d.updatedAt < STATUS_NOTICE_LIMITS.unknownStartMs) return false;
+      if (!latest.complete || !latest.stable || !latest.currentTurn)
+        return false;
+      // Busy on any working turn, matched or not: a queued-behind delivery is
+      // in a known waiting state. A matched turn that is NOT working is the
+      // opposite — d sits in the current turn without observable progress,
+      // which is exactly what this notice reports (v2 removed the matched-id
+      // exclusion that silenced it forever).
+      if (
+        latest.currentTurn.agentState === "working" &&
+        !latest.currentTurn.interrupted
+      )
+        return false;
+      return this.nativeAlertChatType(s, d) === "p2p";
+    }
+    // unknown-stale
+    if (!Number.isFinite(d.turnStartedObservedAt)) return false;
+    // An untrustworthy observation cannot support the claim (B5: complete ∧
+    // stable). Intentional deviation from B5: there is deliberately no
+    // working ∧ ¬interrupted requirement here — a turn already done or
+    // interrupted with thirty minutes of no activity and no reply landing is
+    // exactly the stall the user needs to know about, and the copy honestly
+    // says it cannot tell running from stopped. Adding the condition would
+    // turn this case into a permanent silence.
+    if (!latest.complete || !latest.stable) return false;
+    if (latest.currentTurn?.matchedId !== d.id) return false;
+    const activity = this.statusActivity.get(key);
+    return (
+      !!activity &&
+      // Cursor equality only binds the recorded activity to this turn's
+      // position — cursors are content hashes that stay equal across reads
+      // which merely reword stored questions. The staleness claim itself
+      // lives in changedAt, the time the cursor last moved.
+      activity.cursor === latest.currentTurn.cursor &&
+      now - activity.changedAt >= STATUS_NOTICE_LIMITS.staleMs &&
+      this.nativeAlertChatType(s, d) === "p2p"
+    );
+  }
+  // Full row validity: persisted shape, same boot, anchored to the session
+  // still proven, unexpired, and its kind's production conditions still true.
+  #statusNoticeHolds(s, root, p, row, anchor, now) {
+    const notice = row.statusNotice;
+    // Structural truth: a held row carries exactly the eight keys the
+    // enqueue wrote — no extra bookkeeping may ride along and none may be
+    // missing — and the state-derived fields (deliveryId, boot, anchor) are
+    // rebuilt here rather than trusted from the row. The observed fields are
+    // echoed and value-checked below; this subsumes the looser
+    // sameSessionAnchor comparison, which tolerated extra anchor keys.
+    if (
+      !notice ||
+      !isDeepStrictEqual(notice, {
+        kind: notice.kind,
+        deliveryId: row.replyTo,
+        sessionAnchor: clean(anchor),
+        observedAt: notice.observedAt,
+        boot: this.statusBoot,
+        activityCursor: notice.activityCursor,
+        turn: notice.turn,
+        source: notice.source,
+      }) ||
+      !["start", "unknown-start", "unknown-stale"].includes(notice.kind) ||
+      typeof notice.observedAt !== "number" ||
+      !Number.isFinite(notice.observedAt) ||
+      !(
+        notice.turn === null ||
+        (boundedNoticeTurn(notice.turn) &&
+          notice.activityCursor === notice.turn.cursor)
+      ) ||
+      typeof notice.activityCursor !== "string" ||
+      notice.activityCursor.length > 128 ||
+      (notice.source !== null && notice.source !== "read" && notice.source !== "receipt") ||
+      row.direction !== "outbound" ||
+      row.purpose !== "progress" ||
+      row.ownerId !== root?.ownerId ||
+      now > row.expiresAt
+    )
+      return false;
+    const d = s.deliveries.find((x) => x.id === row.replyTo);
+    if (!d || d.projectId !== p.id) return false;
+    if (row.chatId !== d.source?.chatId) return false;
+    if (
+      (row.target?.id ?? "owner") !== (d.target?.id ?? "owner") ||
+      (row.target && !this.sameTarget(row.target, p))
+    )
+      return false;
+    return this.#statusNoticeKindHolds(s, root, p, d, notice.kind, anchor, now);
+  }
+  #statusNoticeCurrent(state, p, row) {
+    const root = state.projects.find((x) => x.id === p.id);
+    return this.#statusNoticeHolds(
+      state,
+      root,
+      p,
+      row,
+      this.sessionProof(p),
+      this.clock(),
+    );
+  }
+  // Fixed support vocabulary for why a status-notice row stopped holding —
+  // production users ask "why did I not receive the notice". Only called on
+  // rows whose hold already failed; the managed case is labelled by the
+  // flush precheck before this runs.
+  #statusNoticeCancelReason(s, p, row, anchor, now) {
+    const notice = row.statusNotice;
+    if (!notice) return "condition";
+    if (now > row.expiresAt) return "expired";
+    if (notice.boot !== this.statusBoot) return "boot";
+    if (!sameSessionAnchor(notice.sessionAnchor, anchor)) return "anchor";
+    const d = s.deliveries.find((x) => x.id === row.replyTo);
+    if (
+      d &&
+      d.projectId === p.id &&
+      !this.nativeAwaiting(s, p, anchor).some((x) => x.id === d.id)
+    )
+      return "replied";
+    return "condition";
+  }
+  // Single rule entry for status notices, run inside syncNative's change
+  // transaction after the completion loop. Records this read as the latest
+  // observation, cancels rows whose conditions no longer hold, and enqueues
+  // at most one notice kind per awaiting delivery.
+  #syncStatusNotices(s, p, snapshot, now = this.clock()) {
+    if (managedLegacyBlocked(this, p.id, undefined)) return;
+    if (snapshot.currentTurn === undefined) return;
+    const root = s.projects.find((x) => x.id === p.id);
+    const key = p.id + ":" + (p.targetId ?? "owner");
+    const match = this.#turnStartMatch(s, p, snapshot);
+    const turn = snapshot.currentTurn;
+    this.statusLatest.set(key, {
+      at: now,
+      complete: snapshot.complete === true,
+      stable: snapshot.stable === true,
+      currentTurn: turn
+        ? {
+            userRowId: turn.userRowId,
+            cursor: turn.cursor,
+            agentState: turn.agentState,
+            interrupted: turn.interrupted === true,
+            matchedId: match?.id ?? null,
+          }
+        : null,
+    });
+    if (turn && snapshot.stable === true && match) {
+      const activity = this.statusActivity.get(key);
+      if (!activity || activity.cursor !== turn.cursor)
+        this.statusActivity.set(key, { cursor: turn.cursor, changedAt: now });
+    }
+    for (const row of s.messages) {
+      if (
+        row.projectId === p.id &&
+        row.kind === STATUS_NOTICE_KIND &&
+        row.status === "queued" &&
+        (row.target?.id ?? "owner") === (p.targetId ?? "owner") &&
+        !this.#statusNoticeHolds(
+          s,
+          root,
+          p,
+          row,
+          snapshot.sessionAnchor,
+          now,
+        )
+      ) {
+        row.status = "cancelled";
+        if (row.statusNotice)
+          row.statusNotice.cancelReason = this.#statusNoticeCancelReason(
+            s,
+            p,
+            row,
+            snapshot.sessionAnchor,
+            now,
+          );
+      }
+    }
+    const anchor = snapshot.sessionAnchor;
+    for (const d of this.nativeAwaiting(s, p, anchor)) {
+      const kind = Number.isFinite(d.turnStartedObservedAt)
+        ? "unknown-stale"
+        : "unknown-start";
+      const start =
+        Number.isFinite(d.turnStartedObservedAt) &&
+        this.#statusNoticeKindHolds(s, root, p, d, "start", anchor, now)
+          ? "start"
+          : null;
+      if (start) {
+        this.#enqueueStatusNotice(s, root, p, d, "start", anchor, now);
+        continue;
+      }
+      if (this.#statusNoticeKindHolds(s, root, p, d, kind, anchor, now))
+        this.#enqueueStatusNotice(s, root, p, d, kind, anchor, now);
+    }
+  }
+  #enqueueStatusNotice(s, root, p, d, kind, anchor, now) {
+    const existing = s.messages.filter(
+      (m) =>
+        m.kind === STATUS_NOTICE_KIND &&
+        m.statusNotice?.deliveryId === d.id &&
+        m.statusNotice?.kind === kind,
+    );
+    // Deterministic sequence across restarts: re-creation is allowed only
+    // when every earlier row of this kind was cancelled.
+    if (existing.some((m) => m.status !== "cancelled")) return;
+    if (
+      kind === "start" &&
+      s.messages.some(
+        (m) =>
+          m.kind === STATUS_NOTICE_KIND &&
+          m.statusNotice?.kind === "start" &&
+          m.status !== "cancelled" &&
+          m.projectId === p.id &&
+          (m.target?.id ?? "owner") === (p.targetId ?? "owner") &&
+          m.chatId === d.source.chatId &&
+          now - m.createdAt < STATUS_NOTICE_LIMITS.startMergeMs,
+      )
+    )
+      return;
+    // Connection-flap containment: a new row of this delivery and kind waits
+    // at least rowMinIntervalMs after the previous row of any status, so
+    // disconnect-cancel / reconnect-re-create cycles cannot grow without
+    // bound. The interval only gates this cancel → re-create loop; the
+    // non-cancelled check above is what permanently prevents duplicates of a
+    // delivered row. For the start kind re-creation is additionally bounded
+    // by the age window below, so rowMinIntervalMs must stay below
+    // startMaxAgeMs − startStableMs (pinned in the suite); the longer
+    // unknownTtlMs keeps the unknown kinds re-creatable after arbitrarily
+    // long quiet periods.
+    const previous = existing.reduce(
+      (a, m) => (a === null || m.createdAt > a.createdAt ? m : a),
+      null,
+    );
+    if (
+      previous &&
+      now - previous.createdAt < STATUS_NOTICE_LIMITS.rowMinIntervalMs
+    )
+      return;
+    const key = p.id + ":" + (p.targetId ?? "owner");
+    const latest = this.statusLatest.get(key);
+    const turn =
+      latest?.currentTurn && latest.currentTurn.matchedId === d.id
+        ? { userRowId: latest.currentTurn.userRowId, cursor: latest.currentTurn.cursor }
+        : null;
+    const activity = this.statusActivity.get(key);
+    const text = statusNoticeText(kind, {
+      observedAt: now,
+      timezone: s.settings?.timezone,
+      minutes: Math.floor(
+        (now - (activity?.changedAt ?? now)) / 60000,
+      ),
+    });
+    if (text.length > STATUS_NOTICE_LIMITS.maxTextLength) return;
+    s.messages.push({
+      id: `status-${kind}-${d.id}-${existing.length + 1}`,
+      projectId: p.id,
+      direction: "outbound",
+      kind: STATUS_NOTICE_KIND,
+      purpose: "progress",
+      replyTo: d.id,
+      chatId: d.source.chatId,
+      ownerId: root.ownerId,
+      target: this.pinTarget(root, d.target),
+      ownerChat: d.source.chatType !== "group",
+      statusNotice: {
+        kind,
+        deliveryId: d.id,
+        sessionAnchor: clean(anchor),
+        observedAt: now,
+        boot: this.statusBoot,
+        activityCursor: activity?.cursor ?? "",
+        turn,
+        source:
+          kind === "start" && d.turnStartSource === "receipt"
+            ? "receipt"
+            : kind === "start"
+              ? "read"
+              : null,
+      },
+      text,
+      status: "queued",
+      urgency:
+        kind === "unknown-start" ? "urgent" : "normal",
+      createdAt: now,
+      expiresAt:
+        now +
+        (kind === "start"
+          ? STATUS_NOTICE_LIMITS.startTtlMs
+          : STATUS_NOTICE_LIMITS.unknownTtlMs),
     });
   }
   queueNativeAlert(state, p, origin, anchor, occurrenceId, category) {
@@ -3991,6 +4431,29 @@ export class Runtime {
                   nativeIdentity: snapshot.identity,
                 },
               );
+              // Read-side start evidence: a stable, complete snapshot whose
+              // current turn belongs to exactly one awaiting delivery and whose
+              // agent is observably working. tailRows alone is never evidence.
+              // A receipt keeps its earlier timestamp; the read confirmation
+              // upgrades the source and an input_accepted status.
+              const started = this.#turnStartMatch(s, p, snapshot);
+              if (
+                started &&
+                snapshot.stable &&
+                snapshot.currentTurn.agentState === "working" &&
+                !snapshot.currentTurn.interrupted
+              ) {
+                if (!Number.isFinite(started.turnStartedObservedAt)) {
+                  Object.assign(started, {
+                    turnStartedObservedAt: this.clock(),
+                    turnStartSource: "read",
+                  });
+                  if (started.status === "input_accepted")
+                    started.status = "turn_started";
+                } else if (started.turnStartSource === "receipt") {
+                  started.turnStartSource = "read";
+                }
+              }
               for (const d of s.decisions.filter(
                 (d) =>
                   d.projectId === p.id &&
@@ -4166,9 +4629,13 @@ export class Runtime {
                     (m) =>
                       m.projectId === p.id &&
                       m.replyTo === origin.id &&
-                      !["decision", "image", "file", "native-alert"].includes(
-                        m.kind,
-                      ) &&
+                      ![
+                        "decision",
+                        "image",
+                        "file",
+                        "native-alert",
+                        "status-notice",
+                      ].includes(m.kind) &&
                       ["queued", "sending", "sent", "uncertain"].includes(
                         m.status,
                       ) &&
@@ -4212,6 +4679,7 @@ export class Runtime {
                   });
                 } else s.messages.push(message);
               }
+            this.#syncStatusNotices(s, p, snapshot);
             });
             for (const d of changed) await this.refreshDecision(d);
             await this.flushMessagesNow();
@@ -4870,6 +5338,17 @@ export class Runtime {
           clean(result),
           { updatedAt: this.clock() },
         );
+        // A turn_started receipt is direct start evidence from this boot.
+        const receipted = s.deliveries.find((d) => d.id === delivery.id);
+        if (
+          result.status === "turn_started" &&
+          !Number.isFinite(receipted.turnStartedObservedAt)
+        )
+          Object.assign(receipted, {
+            turnStartedObservedAt: this.clock(),
+            turnStartSource: "receipt",
+            turnStartBoot: this.statusBoot,
+          });
         if (report)
           this.#recordReportFault(
             s,
@@ -5156,6 +5635,42 @@ export class Runtime {
           s.messages.find((m) => m.id === message.id).status = "cancelled";
         });
         continue;
+      }
+      // Status notices re-verify against the latest observation of this boot
+      // before the quiet-hours gate, so expired rows also cancel in silence.
+      // A project that moved to managed routing cancels here already, before
+      // any claim or HTTP work, instead of falling to uncertain at the send
+      // gate.
+      if (message.kind === STATUS_NOTICE_KIND) {
+        if (managedLegacyBlocked(this, p.id, undefined)) {
+          await this.change((s) => {
+            const item = s.messages.find((m) => m.id === message.id);
+            if (item?.status === "queued") {
+              item.status = "cancelled";
+              if (item.statusNotice) item.statusNotice.cancelReason = "managed";
+            }
+          });
+          continue;
+        }
+        if (!this.#statusNoticeCurrent(this.store.snapshot(), p, message)) {
+          const snapshot = this.store.snapshot();
+          await this.change((s) => {
+            const item = s.messages.find((m) => m.id === message.id);
+            if (item?.status === "queued") {
+              item.status = "cancelled";
+              if (item.statusNotice)
+                item.statusNotice.cancelReason =
+                  this.#statusNoticeCancelReason(
+                    snapshot,
+                    p,
+                    item,
+                    this.sessionProof(p),
+                    this.clock(),
+                  );
+            }
+          });
+          continue;
+        }
       }
       const reportNotice = message.kind === "report-fault-notice";
       const startupNotice = message.kind === ownerPilotStartupNoticeKind;
@@ -5542,6 +6057,8 @@ export class Runtime {
               row.chatId === message.chatId &&
               (!startupNotice || ownerPilotStartupNoticeCurrent(current, row)) &&
               (!cardFeedback || this.#cardFeedbackCurrent(project, row)) &&
+              (row.kind !== STATUS_NOTICE_KIND ||
+                this.#statusNoticeCurrent(current, project, row)) &&
               (message.kind !== "onboarding-invitation" ||
                 (Number.isFinite(invitationNow) &&
                   isDeepStrictEqual(
@@ -5580,10 +6097,12 @@ export class Runtime {
           if (reusedLink) m.linkMessageId = reusedLink.id;
           else {
             const project = s.projects.find((item) => item.id === p.id);
-            // 协调通知不是项目 Agent 的对外联系，不算联系时间。
+            // 协调通知不是项目 Agent 的对外联系，不算联系时间；
+            // 状态通知（标签/启停提示）同样不算联系时间。
             if (
               project &&
               message.kind !== "coordinator-notify" &&
+              m.kind !== STATUS_NOTICE_KIND &&
               (!workerNotice || workerNoticeAuthorized(s, m))
             )
               project.lastContactAt = this.clock();
