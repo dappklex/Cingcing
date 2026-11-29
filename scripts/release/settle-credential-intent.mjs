@@ -57,7 +57,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
-import { readFileSync, readdirSync, realpathSync } from "node:fs";
+import { readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { userInfo } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -241,7 +241,11 @@ export async function settle(argv, { runStatus = defaultRunStatus } = {}) {
     refuse(
       "refusing: the failed stage's candidate-attempt.json names a different host generation",
     );
-  if (!Number.isInteger(attempt.pid) || attempt.pid <= 0)
+  if (
+    !Number.isInteger(attempt.pid) ||
+    attempt.pid <= 0 ||
+    attempt.pid > 0x7fffffff
+  )
     refuse("refusing: candidate-attempt.json names no valid candidate pid");
   let candidateAlive = true;
   try {
@@ -443,8 +447,10 @@ export async function settle(argv, { runStatus = defaultRunStatus } = {}) {
       stateDir,
       `.settlement-audit.${randomBytes(6).toString("hex")}.tmp`,
     );
+    let tempCreated = false;
     try {
       const tempHandle = await fs.open(temp, "wx", 0o600);
+      tempCreated = true;
       try {
         await tempHandle.writeFile(`${JSON.stringify(abandoned, null, 2)}\n`);
         await tempHandle.sync();
@@ -459,11 +465,16 @@ export async function settle(argv, { runStatus = defaultRunStatus } = {}) {
       // The settlement itself is durable and correct; only the review
       // chain's final form is missing. The attempted record (journal
       // digest null) is the true state on disk. Best-effort remove this
-      // tool's own temp file (ENOENT ignored) so only the backup and the
-      // attempted audit record remain, as the header promises.
-      try {
-        await fs.unlink(temp);
-      } catch {}
+      // tool's own temp file (ENOENT ignored after a successful rename) so
+      // only the backup and the attempted audit record remain, as the
+      // header promises — but only when this process actually created it:
+      // an open refused with EEXIST leaves a pre-existing foreign file of
+      // the same name untouched.
+      if (tempCreated) {
+        try {
+          await fs.unlink(temp);
+        } catch {}
+      }
       refuse(
         `refusing: journal already abandoned; audit still reads attempted at ${auditPath}`,
       );
@@ -490,7 +501,27 @@ export async function settle(argv, { runStatus = defaultRunStatus } = {}) {
   }
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+// The entry guard compares file identity, not path strings. Node does not
+// normalize process.argv[1], so the previous string comparison silently
+// treated a call through a symlinked directory as a bare import: the CLI did
+// nothing and exited 0 — for an operation that must happen, the worst
+// failure mode. stat(2) follows symlinks, so dev/ino equality holds for any
+// alias of this exact file; a failing stat (no argv[1], i.e. an import, or a
+// vanished path) means the module was only imported. Case-insensitive
+// volumes make a realpath comparison unreliable (a JS realpathSync preserves
+// the input's case, so case variants would still mismatch), so no realpath
+// is taken at all.
+const invokedAsScript = (() => {
+  try {
+    const invoked = statSync(process.argv[1]);
+    const self = statSync(fileURLToPath(import.meta.url));
+    return invoked.dev === self.dev && invoked.ino === self.ino;
+  } catch {
+    return false;
+  }
+})();
+
+if (invokedAsScript) {
   try {
     const receipt = await settle(process.argv.slice(2));
     console.log(JSON.stringify(receipt, null, 2));
