@@ -1084,7 +1084,10 @@ ELECTRON_RUN_AS_NODE=1 "/Applications/Orca.app/Contents/Frameworks/Orca Helper.a
 
 # 1j) CLI 级整序预演（协调线 msg_658922598d08 第三轮；驱动提交 a147706）：scripts/rehearsal/cli-sequence-rehearsal.mjs
 #   （真 stage-owner-pilot.mjs、真实参形状、真顺序）+ scripts/rehearsal/orca-shim.mjs（合成宿主观测）+
-#   test/claude-release-cli-sequence-rehearsal.test.mjs（3 条：整序绿 + 红对照 + 冻结窗口孤儿零残留，
+#   test/claude-release-cli-sequence-rehearsal.test.mjs（11 条：整序绿 + 红对照 + 冻结窗口孤儿零残留 +
+#   驱动守卫五条（自有仓库/链接 worktree/符号链接/--red-control-seal 组合、git-common-dir 解析、大小写变体、
+#   裸仓库、克隆内自调用）+ 跨世代后继序 --p3-only + shim snapshot 单元 + verify handover 分支源钉
+#   ——后三条见 §11；
 #   --test-concurrency=1，每个测试各自克隆钉死树并断言整份报告）。运行：
 #   红对照自 4575c0f 起改为 HEAD 克隆 + `--red-control-seal` 注入反转的 49163c2 seal retained-arg 修复
 #   （不再是 4525e8a 历史树克隆——旧树在本代宿主 pin 下 assertHost 先拒；上句「克隆钉死树」记 a147706 当时）。
@@ -1134,6 +1137,15 @@ node --test --test-concurrency=1 test/claude-release-cli-sequence-rehearsal.test
 #   close 与 switch 决定是产品事务，刻意不由 shim 模拟（真句柄套件覆盖：Opus 28/28 ×3 + site-pin C1/C2，
 #   首次真实运行在切换当天）；record-candidate 的 connected 名册是 shim 事实；面板 close 在 CLI 层从未模拟
 #   （结清是机械克隆内产物）；生产未动，无飞书调用，无模型调用，无第二个 app。
+#   跨世代门（后继线提交新增）：P1 链的 pin 推导要求生产 tail 仍 enabled；生产 state 恰为「试点已结清 +
+#   其 tail route blocked/closed」的落定签名时，任何 !--p3-only 的链调用在有合法一次性克隆的前提下于四文件
+#   拷贝与任何合成站点写入之前拒：stderr 恰一行「P1 chain needs a pre-settlement production state; this
+#   site is post-cutover — use --p3-only」+ 退出码 4 + 0600 门报告
+#   {tailEnabledAtPinDerivation:false, settledAt, evaluatedStateJsonSha256}。门位于克隆质量守卫之后
+#   （自有仓库/裸仓库/链接 worktree 等拒绝保持各自的消息与先序）；只拒该恰一签名（pre-settlement 状态或
+#   生产 state.json 不可读时照常放行）；--p3-only 跳过本门（它就是跨世代路径）。测试侧映射：上述退出码 4 +
+#   逐字行只在三个站点用例（整序绿/红对照/孤儿窗口）里映射为 t.skip（附原因）——生产已跨世代时这三条以
+#   skip 落地，链覆盖由 §11 的 --p3-only 用例承担；除此之外任何失败仍是红。
 
 # 2) 全套（默认并发；机器上同时有 A、B 两线的测试在跑）
 node --test test/*.test.mjs
@@ -1448,3 +1460,140 @@ node --test test/claude-paired-fallback-entry.test.mjs     # tests 8 / pass 7 / 
     prestop-connections.jsonl（§4.2 已声明该写面）；switch 的 decide 失败以裸 exec 抛出浮出（hostQuery 对非零
     子进程退出无回执包装）；生产名册 9 个活跃项目；生产 state 目录此刻无 managed-claude.sqlite 与
     claude-routing.json（site 记录如实缺省）。
+
+## 11. 跨世代后继路径（P2 落定之后：prepare-after-handover 与 `--p3-only` 预演）
+
+P2 于 2026-11-29 14:25:45 上线生效（§10.2 1j 门即以该落定签名为界）之后，「已经在手的 P2 的后继」
+成为 prepare 家族的第四条路径：后继 prepare 以**已交付的 P2 自身**为前身证据（live：worker.lock 持有者
+就是前身；dead：整机重启杀死了已交付的 P2，只剩新宿主世代可接受）。本节记录该路径的四次提交、
+跨世代门、`--p3-only` 预演的全部步骤与边界，以及预演在 stage verify 上发现的两个真实缺陷（行为红）
+及其修复。分支 `shuli/shuli/claude-restart-recovery`，基线 `43ff618`（P2 冻结提交）。
+
+### 11.1 提交链（TDD；基线 43ff618；3b 为提交 3 测试侧缺陷的更正提交）
+
+| 提交 | 内容 |
+|---|---|
+| `a02ed0a`（1/4） | 证据模块 `scripts/release/claude-handover-predecessor.mjs`（只读前身身份，live/dead 两态）+ `test/claude-handover-predecessor.test.mjs` 31 例。live：worker.lock 持有者必须存活、是宿主的 loader 子进程、唯一 Context 子进程跑在 staged `candidate` 包内；P2 自己的 stage 记录（site/attempt/writer/complete/switched/artifacts/stop backup）逐项核对，记录的 candidate generation 与 switched receipt 的 generation 都必须深度等于现推导；Core 尾（handover 逐字段生效、claudeLedger 是 Core 固定的文件、真实 pilotSettlement 已结清）。dead：只接受新宿主世代（site 的 hostPid 与 runtimeId 必须都不同，否则 `predecessor_died_on_current_host`）；记录的 writer/Context 进程必须已死（活着的同命令行拒、无记录行拒、异命令行 = pid 复用接受并报告 `pid_reused`）；残锁记 `staleLock:{pid, willBeRetiredAt:"seal"}` 交 seal 改名退役（绝不删除）；记录 generation 逐字段核对 + 三个记录哈希 + artifacts sha 与包 manifest 漂移核对；三个账本无写者；插件注册（含 errored）拒。`journalReport`：writing 拒、unreconciled 以 `reRecordAfterLoad:true` 放行。evidence digest = 十六身份字段的规范化 JSON sha256（`--confirm` 的唯一函数）。红：31 例在模块缺席树上 ERR_MODULE_NOT_FOUND（/tmp/chp-red1.log）；绿 31/31（/tmp/chp-green1.log） |
+| `b7d057b`（2/4） | stage 接线：`inspect-handover-predecessor`（只读打印 {mode, predecessorStage, digest, checks 全 PASS}）+ `prepare-after-handover`（先重算全部证据，`--confirm` 必须逐字等于 digest 否则「evidence changed since inspect」零写；发布档案门 dirname(stage)===releaseParent；前身 prepared.json source 必须是 HEAD 祖先；新 site 携带 P2 的 settled pin / settlement site pin / managedClaudeRouting / managedClaudeHandover / claudeRoutingSelection / projectId / scopeDigest，新增 `ownerPilotHandoverPredecessor` 记录；`retiredRoot` = 前身 stage 的 `retired-pilot-root`（旧 P2 candidate 归档进它自己的 stage）；orca-plugin.json 必须与前身逐字节相同；dead 模式分支在普通 prepare 的 worker.lock 读取**之前**独立成支）+ verify 的 handover 分支（先于 settled）+ dead-mode verify 分支 + seal 的 dead 残锁退役（foreign pid / 未全死 generation 拒零写）+ `assertHost` ordinary281 臂加 `ownerPilotHandoverPredecessor`。8 例套件（S1 源钉 + S2 seal 残锁真实三进程 + C1 CLI live 全流 + C2 九个用法拒 + C3 P1 形前身拒 + C4 死在当前宿主拒）。红 8/8（/tmp/pah-red2.log、/tmp/pah-red3.log），绿 8/8（/tmp/pah-green4.log） |
+| `db929a8` | 驱动加固 D1-D6（freeze-281 §5 R1 + host-pin REVIEW-2）：git-common-dir 大小写规范本位 + insideWorkTree 守卫；驱动 gitEnv() 剥 GIT_* + GIT_OPTIONAL_LOCKS=0；守卫用例 +3 |
+| `07d1115` | 手册 doc-only：三句 current-checklist 不再声称 1.4.281 代缺实跑（11-29 P1/P2 上线已交付）；1j 块补驱动/克隆纪律一句 |
+| `47d0612` | 合并 07d1115 加固线进后继线（协调提前告知 2 第 2 项；无冲突） |
+| 提交 3（本线） | 预演延续：`--p3-only` + 跨世代门 + 24 步 P3/P4 全序（§11.3）+ stage verify 两缺陷修复（§11.4）+ 测试侧 skip 映射、`--p3-only` 用例、shim snapshot 单元用例 + verify 修复源钉用例（§11.5） |
+| `e4fdfd6`（3b） | 提交 3 测试文件自带两缺陷的更正（红 = 树 3776567 上的 /tmp/p3-suite-green2.log：6 过 / 2 红 / 3 skip，详见 §11.5）：`--p3-only` 用例四条报告断言读了驱动不存在的 `.detail` 嵌套键（record() 平铺字段，驱动本身 24 步全绿也被访问器 TypeError 打死）→ 改平铺访问 ×4；源钉切片上界仍是 verifyRollbackState（在 verifyLivePackage 之前，切片为空自红）→ 改 verifyStartingJournal。仅此一个测试文件、两个断言侧 hunk |
+| 提交 4（本提交） | 本节 + §10.2 1j 的计数行与跨世代门说明（doc-only） |
+
+### 11.2 跨世代门（详见 §10.2 1j）
+
+P1 链的 pin 推导要求生产 tail 仍 enabled。生产 state 恰为「试点已结清 + 其 tail route blocked/closed」
+的落定签名时，任何非 `--p3-only` 的链调用在有合法一次性克隆的前提下于四文件拷贝与任何合成站点写入
+之前拒：stderr 恰一行「P1 chain needs a pre-settlement production state; this site is post-cutover —
+use --p3-only」+ 退出码 4 + 0600 门报告 `{tailEnabledAtPinDerivation:false, settledAt,
+evaluatedStateJsonSha256}`。门在克隆质量守卫之后；只拒该恰一签名；`--p3-only` 跳过本门（它就是跨世代
+路径）。测试侧只在三个站点用例把该退出码 + 逐字行映射为 t.skip（附原因）；其余失败仍红。
+
+### 11.3 `--p3-only` 预演（24 步全绿；克隆内 stage、合成宿主、生产只读）
+
+「P2 生效中」夹具由驱动代码从生产只读面构建：四 state 文件字节副本 + 生产 P2 stage
+（`p2-handover-43ff618`）副本，经披露的机械桥接（完整清单见报告 `declarations.p3Fixture`）：
+锚 ledgerFileId 重指副本账本、Core settlement 随锚、Core handover entry 重锚 D' 且**剥离为恰好四个
+entry 键**（生产重发收据带 receipt 级附加键，Core 校验拒）、main.mjs 内烤的 routing handoff anchorDigest
+同步重指 D'（pilotHandoff 每次启动对活账本重推导）、site 记录为合成站点重推导、candidate/rollback
+main.mjs 以被测克隆经 `bundleOwnerPair` 重打包并**重钉 artifacts.json 的两份 manifest**（verifyManifests
+在 record-candidate/verify/seal 都对照它，prepare 钉自己构建的包同理）、prepared.json/stopped-backup
+重指、四候选记录与 switched 收据删去由真实步骤重写、零命中扫描（三份逐字生产副本豁免）、生产 P2 stage
+树与 releases 顶层列表前后普查钉死。shim 以 `startAvailable:false` + 携带 handover 服务快照（对齐
+main.mjs `ownerPilotStartAvailable: !handover` 的换装后写者先例，switch 的 inEffect 分支对活写者运行）。
+
+24 步（每步真实 stage 调用，除非注明机械）：
+
+```
+p3-fixture → p2-copy-boot → p3-fixture-zero-hits → p2-copy-record-candidate →
+p2-copy-switch → p2-copy-switch-again → p2-inspect-live → p3-prepare-red-control →
+p3-prepare → p3-verify → p2-copy-archive → p3-seal → p3-live-chain（load→boot→record→
+switch，switch 仍停在受信写者边界、无 decide 调用）→ p3-kill-quiesce（SIGKILL 对 → 围栏探针前
+静默证明）→ inspect-same-host-refusal（predecessor_died_on_current_host，零写）→
+host-swap-dead-rewrite（机械：新宿主世代由 runtimeId + 重写的死前身 hostPid 携带；活 host pid 不动
+——candidateGeneration 钉 writer ppid）→ inspect-registration-refusal（死注册仍在，零写）→
+inspect-dead → p4-prepare（--failed-stage，dead 模式）→ p4-verify（dead 分支）→ p3-archive →
+p4-seal（残锁按内容改名退役为 stale-worker-lock.json）→ p4-live-chain → final（生产普查复核）
+```
+
+红对照（p3-prepare-red-control）：inspect 后翻转一个证据字节 → prepare 恰以「evidence changed since
+inspect」拒零写；字节恢复后 digest 不变。
+
+披露的合成宿主缓解：离线写者的 WS 重试环把 state.json 的连接标签打回 offline——每次 stage 调用前
+applyHealth、flap 拒绝重试 ×2，另外四个读 state.json 的调用（record-candidate ×3、live verify）对
+**驱动自己启动的**写者对 SIGSTOP/SIGCONT（`shimFacts.writerFreezes`；实现重试后仍竞输 flap 节奏
+——run 28 连输三次——才升级为冻结；冻结后 flap 重试次数降为 0）。boot 的 loader stderr 经夹具的
+`stderrPath` 捕获（[Cingcing] 诊断行可达）。
+
+边界（与 §10.2 1j 同类）：宿主观测全 shim 合成；switch 的 Core 决定在 shim 边界拒绝（P3/P4 两次
+switch 都是「verified in effect」分支——handover 已生效时的重录路径）；shim 恒拒 decide（意图已写、
+无 switched 收据、Core 未动）；P3/P4 stage 全在一次性克隆内；生产只读且普查钉死；无飞书、无模型调用。
+
+### 11.4 预演发现并修复的两个 stage verify 缺陷（真实切换日必踩）
+
+两个缺陷都在 `b7d057b` 交付的 verifyLivePackage handover 分支里，由 `--p3-only` 预演的行为运行暴露
+（该分支此前只有 S1 源钉，从未行为运行）：
+
+1. **inventory 路径**：分支读 `join(dirname(handover.stage), "artifacts.json")` —— releases **父目录**
+   （`handover.stage` 就是前身 stage 本身，不像 settled 分支的 oldRoot 是 candidate 目录）。任何 prepare
+   都从不写 `<releases>/artifacts.json`，生产 P3 verify 同样会 ENOENT。红：预演 run 27（修复前树）。
+   修复：读 `join(handover.stage, "artifacts.json")`（前身 stage 自己的 inventory——与 evidence 模块
+   `fileSha256` 的取文件一致）。
+2. **settled 分支未终结**：handover 分支通过后不 `return`，落进 settled 分支——P3 site 同时携带
+   P2 传下的 `ownerPilotSettledCandidate`（指向 **P1** stage 的 pin，stage-owner-pilot.mjs prepare 时
+   :920-924 记录、:635 原样携带）与 handover pin，于是 verify 又把 **P2** stage 的 artifacts.json sha
+   去对 **P1** 记录的 `artifactsSha` ——构造上必不相等（生产同样必踩）。红：预演 run 29。修复：handover
+   分支 `return`（b7d057b 提交语自称「PRIORITIZED OVER settled」——语义就应是终结；本提交落实它）。
+   P3 verify 只裁决其直接前身（P2），不重裁 P1 stage。
+
+两修复各带一个源钉用例（新测试文件末条），行为红即本节引用的两次预演运行；绿即 §11.3 的 24 步全绿。
+
+夹具韧性同轮：`installed-loader-client.mjs` 的 ready 窗 12 s → 30 s（机器负载下插件完成整个离线 boot
+超过 12 s，客户端先 SIGTERM——state.json 已显示 startup complete 而客户端已报「worker exited before
+ready」，run 30）。boot 失败诊断照旧打印 worker 记录 + stderr 尾。
+
+### 11.5 测试侧（test/claude-release-cli-sequence-rehearsal.test.mjs，3→11 条）
+
+- 三个站点用例（整序绿 / 红对照 seal / 孤儿窗口）新增退出码 4 + 逐字门行 → t.skip 映射（生产已跨世代
+  时以 skip 落地，链覆盖由 `--p3-only` 用例承担）。
+- 新用例「--p3-only」：24 步全序 + 报告钉死（步骤名表、红对照拒语、p4-seal 的 staleLockRetired、
+  inspect-dead 的 mode、approvalFingerprints 恰 [p2-copy, p3-candidate, p4-candidate]、final 的生产
+  普查句）；生产 state.json / P2 stage 缺席的机器 skip 而不伪造。
+- 新用例「shim snapshot 单元」：纯 node 起被检 shim——p3 腿（startAvailable:false + handover 字段）与
+  默认腿（P1/P2 形状逐字节不变：start available、无 handover 字段）。
+- 新用例「verify handover 分支源钉」：§11.4 两修复的正向源钉（读 predecessor stage 自身 inventory、
+  无 dirname 残留、分支终结 return）。
+
+红对照记录：两新链用例在 47d0612 前树各红（--p3-only 用例因门缺失收到整序输出而非门拒；
+shim 用例因快照缺字段断言失败；/tmp/p3-red-run1.log）。提交 3 之后的首轮 committed-tree
+suite（/tmp/p3-suite-green1.log）红在两处：test 9 因其克隆的 stage 工具尚无 §11.4 两修复
+（提交 3 的内容本身，预期红）；test 11 的源钉切片上界取错函数（verifyRollbackState 在
+verifyLivePackage **之前**——切片为空自红）。
+
+随后的 /tmp/p3-suite-green2.log（树 3776567）暴露了**提交 3 测试文件自带的**两个缺陷，
+构成本线 3b 提交（e4fdfd6）的行为红：其一，`--p3-only` 用例的四条报告断言读了驱动
+record() 从不写入的 `.detail` 嵌套键——事实平铺在步骤对象上（`{ step, refusal, ... }`），
+即使该轮驱动本身 24 步全绿、报告携带全部被钉字段，用例仍在首个访问器处死于
+「Cannot read properties of undefined (reading 'refusal')」（缺陷**掩盖了一次通过的全序**，
+而非相反）；其二，源钉切片上界在提交 3 落地的文件里仍是 verifyRollbackState——切片为空
+自红。green2 = 6 过 / 2 红 / 3 skip。3b 修平铺访问 ×4 与切片上界
+（verifyStartingJournal）；正式全绿 = /tmp/p3-suite-green3.log（树 e4fdfd6，11 条 /
+8 过 / 0 红 / 3 skip，exit 0——skip 即 1/2/8 三个站点用例的门映射，`--p3-only` 用例、
+shim snapshot 用例与源钉用例均绿）。
+
+提交 3 讯息两处失实（不可 amend，此处订正）：「TESTS (3→10 cases)」为笔误（实际
+11 条）；其把 green2 引为「Green」——green2 实为 3b 的红。
+
+### 11.6 不证边界与后继
+
+- 本预演的 dead 臂由机械 host-swap 重写构成（`host-swap-dead-rewrite` 披露：site/attempt/complete 的
+  hostPid 与 hostProcess 改写为死写者世代、runtimeId 换代）——真实整机重启的替身，不是重启本身；
+  真实死前驱的首次实跑在切换日。
+- switch 仍是受信写者边界（inEffect 重录分支首次在 CLI 层全序运行，但 Core 决定本身仍只在真句柄套件
+  覆盖）。
+- seal-rollback / reconcile / close 在 1.4.281 上仍缺真实实跑（§9 不变）；`prepare-after-handover`
+  的首次真实运行 = 下一次换代切换日。
+- 生产 P2 stage（`p2-handover-43ff618`）与 releases 列表在预演前后普查钉死不变；生产 state 四文件
+  只读副本、用后不留。
