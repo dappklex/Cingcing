@@ -1481,6 +1481,7 @@ P2 于 2026-11-29 14:25:45 上线生效（§10.2 1j 门即以该落定签名为�
 | 提交 3（本线） | 预演延续：`--p3-only` + 跨世代门 + 24 步 P3/P4 全序（§11.3）+ stage verify 两缺陷修复（§11.4）+ 测试侧 skip 映射、`--p3-only` 用例、shim snapshot 单元用例 + verify 修复源钉用例（§11.5） |
 | `e4fdfd6`（3b） | 提交 3 测试文件自带两缺陷的更正（红 = 树 3776567 上的 /tmp/p3-suite-green2.log：6 过 / 2 红 / 3 skip，详见 §11.5）：`--p3-only` 用例四条报告断言读了驱动不存在的 `.detail` 嵌套键（record() 平铺字段，驱动本身 24 步全绿也被访问器 TypeError 打死）→ 改平铺访问 ×4；源钉切片上界仍是 verifyRollbackState（在 verifyLivePackage 之前，切片为空自红）→ 改 verifyStartingJournal。仅此一个测试文件、两个断言侧 hunk |
 | 提交 4（本提交） | 本节 + §10.2 1j 的计数行与跨世代门说明（doc-only） |
+| `e8ecc85`（4b） | prepare-after-settlement 套件两枚过期源钉的更正（b7d057b 披露过的两行接线使然，邻近套件线末才跑故此刻显形；红 = /tmp/p3-adj-pas.log，树 335d2fa，13 例 12 过 1 红）：assertHost ordinary-281 臂补 `|| spec.ownerPilotHandoverPredecessor` 后旧钉不匹配 → 重钉三臂式（钉得更严）；verify 的 live 调用新增第八参 `spec.ownerPilotHandoverPredecessor` 后旧调用形状钉不匹配 → 重钉含第八参。S1 其余十二枚钉逐一对照现树复核仍匹配；无任何断言放松。修后邻近套件账：prepare-after-settlement 13/13（/tmp/p3-adj-pas-green.log）、credential-intent-settlement 11/11、credential-journal 60/60。rehearsal 套件的输入（驱动/shim/夹具/stage 工具）在本提交无变化，green3（/tmp/p3-suite-green3.log）仍为其正式绿 |
 
 ### 11.2 跨世代门（详见 §10.2 1j）
 
