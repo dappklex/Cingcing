@@ -74,12 +74,18 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
 import { commonDirFor, insideWorkTree } from "./git-common-dir.mjs";
 import { P3_GATE_LINE, p3GateVerdict } from "./p3-cross-generation-gate.mjs";
+import {
+  assertRehearsalIsolated,
+  collectRehearsalIsolationPrefixes,
+  createRehearsalWorkspaces,
+  rewriteRehearsalWorkspaces,
+} from "./rehearsal-workspaces.mjs";
 
 const driverRoot = realpathSync(fileURLToPath(new URL("../..", import.meta.url)));
 const executable =
@@ -247,6 +253,8 @@ const report = {
       "--p3-only: the 'P2 in effect' fixture is built by DRIVER CODE from the production read-only surface — byte copies of the four state files plus a copy of the production P2 stage — with disclosed mechanical bridges: the anchor's ledgerFileId re-pointed at the copy ledger (rehearsal-only, D' = handoverDigest of the re-anchored anchor) and the Core settlement's ledgerFileId carried with it (core.mjs settlement validation requires settlement.ledgerFileId === anchor.ledgerFileId); Core's handover entry re-anchored to D' with production decidedAt/notBefore kept AND stripped to exactly the four entry keys (the production reissued receipt carries receipt-level extras — projectId, routing — that Core's validateOwnerPilotHandover refuses, so the bridge re-derives the Core-form entry and the projectId travels separately); Core's claudeLedger record removed so the REAL writer's first route assembly creates and fixes the synthetic managed-claude.sqlite itself (product-verified stamping); the site config baked in main.mjs's managedClaudeRouting.projects[].handoff.anchorDigest re-pointed to D' as well (pilotHandoff re-derives the anchor digest from the live ledger every boot — 'Claude handoff anchor changed'); the P2 stage's site record re-derived for the synthetic site (stage/candidate/identities/host facts recomputed, retired-predecessor placeholder, settled-candidate self-pin, managedClaudeHandover re-derived via claudeHandoverRecord on the bridged Core (D' + the CURRENT activations digest — the successor prepare re-derives and compares, so switch-time production digests would refuse as stale) with the in-effect entry appended for the rehearsal's own P2-copy steps) and the candidate/rollback main.mjs re-bundled from the clone under test with that record via the clone's own bundleOwnerPair — the production candidate is site-bound at build (activate pins loader argv/ppid/candidate dir) so a verbatim copy can never boot; the production static assets (orca-plugin.json, context-worker.mjs) stay the copied originals; prepared.json/stopped-backup stage fields re-pointed, the backup's pinned state-file copies + digest entries re-pointed at the fixture's current bytes (production drifted since the cutover backup; activate re-runs assertBackup against the live stateDir files), and artifacts.json's candidate/rollback manifest maps re-pinned to the re-bundled pair (verifyManifests compares BOTH packages against this map on record-candidate/verify/seal — prepare pins the map it builds the same way, and the verbatim production pins can never match a re-bundle); the four candidate records and the switched receipt deleted so the real steps rewrite them; a post-bridge zero-hits scan proves no DRIVER-WRITTEN synthetic .json names the production .superpowers path (the three verbatim production-state copies — artifacts.json's release-identity fields and the state/credential copies in the stateDir and stopped backup — are exempted as the same disclosed class as syntheticSite); the production P2 stage tree and the releases top-level listing are census-pinned unchanged before/after; the shim serves startAvailable:false plus the carried handover so the snapshot mirrors the post-cutover writer precedent (main.mjs ownerPilotStartAvailable: !handover) and the switch's inEffect branch runs against a live writer; the offline writer's WS-flap persist is mitigated the disclosed way — applyHealth before every stage invocation, flap-refusal retries, and SIGSTOP/SIGCONT of the rehearsal's own writer pair across the four state.json-reading invocations (record-candidate ×3, live verify; shimFacts.writerFreezes), the boot's loader stderr captured through the fixture's stderrPath for diagnostics",
     productTransactions:
       "the settle is landed mechanically through the clone's real reconcileRetiredOwnerTail module (what the trusted close writes), the two writer processes are frozen (SIGSTOP) from the settle through P2 verify so the offline WS-flap persist cannot drop the settled facts (resumed before the stop), and the switch's trusted-writer Core decision is refused at the shim boundary (intent written, no switched receipt, Core untouched); all of it stays covered by the real-handler suites — first real runs on cutover day",
+    workspaceIsolation:
+      "every state assembled from production bytes (the P1/P2 chain copy and the --p3-only P2-stage chain copy) has its projects' / targets' / connectionWorkspacePath values rewritten into rehearsal-private 0700 git repos under the work root BEFORE the state.json write-back (scripts/rehearsal/rehearsal-workspaces.mjs; the booted Runtime otherwise writes connection files into the real project dirs via src/runtime.mjs writeConnection), and boot() refuses any state that still resolves a production workspace, the production stateDir or the real HOME's .local/share/cingcing before every loader start (refusal = report.isolation.lastRefusal, 0600 report, nonzero exit); the rewritten workspaces are fresh empty git repos — rehearsal distortion, disclosed in report.isolation",
     candidateAttemptReceipt:
       "candidate-attempt.json is written mechanically per boot — the {stage, pid, hostPid} receipt record-candidate's candidateGeneration cross-checks",
     trueOrder:
@@ -589,6 +597,61 @@ async function main() {
   const stateJsonPath = join(stateDir, "state.json");
   const ledgerFile = join(stateDir, "conversations.sqlite");
   const loaderDirs = [];
+  // ---------- real-workspace isolation (fixture composition layer) ----------
+  // A verbatim production state.json names the REAL projects' workspace
+  // paths, and the booted candidate's Runtime writes connection files into
+  // exactly those paths (src/runtime.mjs writeConnection →
+  // writeConnectionFile). Every state assembled from production bytes is
+  // therefore rewritten into private dirs under this work root (before the
+  // state.json write-back, before the first boot), and boot() refuses to
+  // start the loader while the state still resolves any production path.
+  const isolationWorkRoot = join(work, "workspaces");
+  const isolationPrefixes = []; // production prefixes, filled at each copy site
+  const rewriteCount = (state, field) =>
+    state.projects.filter((p) => typeof p?.[field] === "string" && p[field].startsWith(isolationWorkRoot + "/")).length;
+  const isolateProductionState = (state, chain) => {
+    isolationPrefixes.length = 0;
+    isolationPrefixes.push(
+      ...collectRehearsalIsolationPrefixes(state, [prod, join(homedir(), ".local/share/cingcing")]),
+    );
+    const isolated = rewriteRehearsalWorkspaces(state, { workRoot: isolationWorkRoot });
+    const created = createRehearsalWorkspaces(isolated, { workRoot: isolationWorkRoot });
+    report.isolation = {
+      workRoot: isolationWorkRoot,
+      productionPathsAbsent: false,
+      projects: rewriteCount(isolated, "workspacePath"),
+      connectionWorkspacePaths: rewriteCount(isolated, "connectionWorkspacePath"),
+      targets: isolated.projects.reduce(
+        (n, p) => n + (p.targets ?? []).filter((t) => typeof t?.workspacePath === "string" && t.workspacePath.startsWith(isolationWorkRoot + "/")).length,
+        0,
+      ),
+      createdWorkspaces: created.created,
+      gitInited: created.gitInited,
+      gitFailed: created.gitFailed,
+      disclosed:
+        "every project/target/connectionWorkspacePath the copied production state resolved was rewritten into private 0700 git repos under the work root (rehearsal distortion: fresh empty repos, not the real trees); production prefixes collected pre-rewrite; boot() asserts the isolation before every loader start — a refusal writes this 0600 report and exits nonzero",
+      chain,
+    };
+    if (created.gitFailed.length > 0)
+      process.stdout.write(
+        "rehearsal isolation: git init failed for " +
+          created.gitFailed.length +
+          " workspace(s) — plain dirs, disclosed in report.isolation.gitFailed\n",
+      );
+    return isolated;
+  };
+  const bootAssertIsolated = (label) => {
+    try {
+      assertRehearsalIsolated(readJson(stateJsonPath), isolationPrefixes);
+    } catch (error) {
+      report.isolation.productionPathsAbsent = false;
+      report.isolation.lastRefusal = { at: label, message: String(error.message) };
+      writeFile(reportPath, JSON.stringify(report, null, 2));
+      chmodSync(reportPath, 0o600); // sensitive: real production ids (see report.sensitivity)
+      throw error;
+    }
+    report.isolation.productionPathsAbsent = true;
+  };
   // ---------- zero-write census (writer-stable product state) ----------
   // The refusal probes' zero-write assertion is a full-tree census of the
   // synthetic site home (relative path → sha256 of the bytes), minus the
@@ -663,9 +726,15 @@ async function main() {
     // one mid-transaction); verify's ledger gate also demands their absence.
     for (const ext of ["-wal", "-shm", "-journal"])
       assert.ok(absent(ledgerFile + ext), "copied ledger carries a hot " + ext);
-    const state = readJson(stateJsonPath);
+    let state = readJson(stateJsonPath);
     // The rehearsal-only re-anchor (disclosed): the copy ledger's own identity.
     state.ownerPilotLedger.ledgerFileId = pilotLedgerFileId(ledgerFile);
+    // Real-workspace isolation (before the write-back): the verbatim copy
+    // names the real projects' workspaces — rewrite them into the private
+    // work root and collect the production prefixes boot() will refuse on,
+    // or the booted Runtime would write connection files into the real
+    // project directories (src/runtime.mjs writeConnection).
+    state = isolateProductionState(state, "p1-p2-chain");
     writeFile(stateJsonPath, JSON.stringify(state));
 
     const anchor = state.ownerPilotLedger;
@@ -764,6 +833,12 @@ async function main() {
     async function boot(pluginRoot, label, opts = {}) {
       const dir = realpathSync(mkdtempSync(join(tmpdir(), "cingcing-cli-seq-loader-")));
       loaderDirs.push(dir);
+      // Real-workspace isolation gate (before every loader start): refuse to
+      // boot a state that still resolves any production workspace / stateDir
+      // path — the Runtime would write connection files into the real
+      // project dirs. A refusal records report.isolation.lastRefusal, writes
+      // the 0600 report and exits nonzero.
+      bootAssertIsolated(label);
       const worker = await startInstalledLoader({
         pluginRoot,
         loader,
@@ -892,8 +967,15 @@ async function main() {
       }
       for (const ext of ["-wal", "-shm", "-journal"])
         assert.ok(absent(ledgerFile + ext), "copied ledger carries a hot " + ext);
-      const fixtureState = readJson(stateJsonPath);
+      let fixtureState = readJson(stateJsonPath);
       fixtureState.ownerPilotLedger.ledgerFileId = pilotLedgerFileId(ledgerFile);
+      // Real-workspace isolation (before the write-back below): same layer
+      // as the P1/P2 chain — the verbatim copy names the real projects'
+      // workspaces; rewrite them into the private work root and collect the
+      // production prefixes boot() will refuse on, or the booted Runtime
+      // would write connection files into the real project directories
+      // (src/runtime.mjs writeConnection).
+      fixtureState = isolateProductionState(fixtureState, "p3-chain");
       // The settlement seals the anchor's physical ledger (core.mjs settlement
       // validation: settlement.ledgerFileId === anchor.ledgerFileId) — the
       // anchor re-point therefore carries the settlement record with it, or
@@ -1005,10 +1087,11 @@ async function main() {
           "ledgerFileId re-anchor (D' = handoverDigest of the re-anchored anchor)",
           "handover entry re-anchored to D', production decidedAt/notBefore kept",
           "claudeLedger record removed (the writer stamps the synthetic ledger)",
+          "projects/targets/connectionWorkspacePath rewritten into the rehearsal-private work root before the state.json write-back (report.isolation; boot() refuses any state still resolving a production path)",
           "prepared/handoff stage fields re-pointed",
           "stopped-backup pinned copies + handoff digest entries re-pointed at the fixture's current state bytes (production drifted since the cutover backup; activate re-runs assertBackup)",
           "site record re-derived pre-boot and re-bundled into candidate/rollback main.mjs via the clone's bundleOwnerPair (the production candidate is site-bound at build); claudeLedgerId added to the stage record after the boot; candidate records + switched receipt left absent",
-          "zero-hits scan exempts the two verbatim production copies: artifacts.json (existence-checked only) and the copied state.json's production workspace records",
+          "zero-hits scan exempts the verbatim production copies: artifacts.json (existence-checked only), the copied state.json and credential-intents.json's remaining verbatim production-record fields — the state.json workspace surface itself is rewritten pre-write-back and boot-asserted (isolation bridge above)",
           "artifacts.json's candidate/rollback manifest maps re-pinned to the re-bundled pair (verifyManifests compares both packages against this map; prepare pins it the same way)",
         ],
         productionP2Census: "unchanged",
@@ -1176,8 +1259,14 @@ async function main() {
       // verbatim production copies are exempt by disclosure: artifacts.json is
       // existence-checked only (liveHandoverPredecessor never compares its
       // content, which names the production archive by design), and the
-      // copied state.json carries production project workspace records the
-      // writer reads as data — neither is a path the rehearsal tools resolve.
+      // copied state.json + credential-intents.json are the same verbatim
+      // production-record class. The writer-facing workspace surface is
+      // separately clean: every project/target/connectionWorkspacePath was
+      // rewritten into the rehearsal-private work root before the state.json
+      // write-back (report.isolation), and boot() refused any state still
+      // resolving a production path before every loader start — the Runtime
+      // resolves connection-file paths only from that rewritten state
+      // (src/runtime.mjs writeConnection).
       const zeroHits = [];
       const prodPathNeedles = [
         prodSuperpowers,
