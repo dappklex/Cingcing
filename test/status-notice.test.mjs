@@ -651,6 +651,110 @@ test("a group delivery records no start notice even when it is awaiting", async 
   assert.equal(noticeRows(f).length, 0);
 });
 
+// F4 (PR-F): unknown-start and unknown-stale are p2p-only like start — a
+// group delivery stays silent through both windows.
+test("an allowed group delivery stays silent for unknown-start", async (t) => {
+  const f = await fixture(t);
+  f.runtime.native = { read: async () => nativeSnapshot(f.dir, { turn: null }) };
+  await f.runtime.syncNative();
+  await f.store.transact((s) => {
+    s.projects.find((x) => x.id === "p1").allowedChatIds = ["g1"];
+    const root = s.projects.find((x) => x.id === "p1");
+    s.deliveries.push({
+      id: "gd1",
+      projectId: "p1",
+      kind: "message",
+      status: "input_accepted",
+      text: "群里的任务",
+      startedAt: f.now(),
+      updatedAt: f.now(),
+      source: { source: "feishu", chatType: "group", chatId: "g1", actorId: "ou_owner" },
+      target: f.runtime.pinTarget(root),
+      sessionAnchor: sessionAnchor(f.dir),
+    });
+  });
+  const idleHost = () =>
+    nativeSnapshot(f.dir, {
+      turn: turnEvidence("更早的任务", { agentState: "done" }),
+    });
+  f.runtime.native = { read: idleHost };
+  f.advance(119000);
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 0);
+  f.advance(2000);
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 0);
+  assert.equal(f.sent.length, 0);
+});
+
+test("an allowed group delivery stays silent for unknown-stale", async (t) => {
+  const f = await fixture(t);
+  f.runtime.native = { read: async () => nativeSnapshot(f.dir, { turn: null }) };
+  await f.runtime.syncNative();
+  await f.store.transact((s) => {
+    s.projects.find((x) => x.id === "p1").allowedChatIds = ["g1"];
+    const root = s.projects.find((x) => x.id === "p1");
+    s.deliveries.push({
+      id: "gd1",
+      projectId: "p1",
+      kind: "message",
+      status: "input_accepted",
+      text: "群里的任务",
+      startedAt: f.now(),
+      updatedAt: f.now(),
+      source: { source: "feishu", chatType: "group", chatId: "g1", actorId: "ou_owner" },
+      target: f.runtime.pinTarget(root),
+      sessionAnchor: sessionAnchor(f.dir),
+    });
+  });
+  f.runtime.native = {
+    read: async () => nativeSnapshot(f.dir, { turn: turnEvidence("群里的任务") }),
+  };
+  await f.runtime.syncNative();
+  f.advance(20000);
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 0, "start is p2p-only");
+  f.advance(30 * 60_000);
+  await f.runtime.syncNative();
+  assert.equal(
+    noticeRows(f).some((m) => m.statusNotice.kind === "unknown-stale"),
+    false,
+  );
+  assert.equal(f.sent.length, 0);
+});
+
+// F4: a delivery whose chat type is neither p2p nor group gets nothing.
+test("a delivery with an unknown chat type stays silent for unknown-start", async (t) => {
+  const f = await fixture(t);
+  f.runtime.native = { read: async () => nativeSnapshot(f.dir, { turn: null }) };
+  await f.runtime.syncNative();
+  await f.store.transact((s) => {
+    const root = s.projects.find((x) => x.id === "p1");
+    s.deliveries.push({
+      id: "ud1",
+      projectId: "p1",
+      kind: "message",
+      status: "input_accepted",
+      text: "未知来源的任务",
+      startedAt: f.now(),
+      updatedAt: f.now(),
+      source: { chatId: "u9", actorId: "ou_owner" },
+      target: f.runtime.pinTarget(root),
+      sessionAnchor: sessionAnchor(f.dir),
+    });
+  });
+  f.runtime.native = {
+    read: async () =>
+      nativeSnapshot(f.dir, {
+        turn: turnEvidence("更早的任务", { agentState: "done" }),
+      }),
+  };
+  f.advance(121000);
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 0);
+  assert.equal(f.sent.length, 0);
+});
+
 test("a pending decision silences and cancels the start notice", async (t) => {
   const f = await readStartFixture(t);
   f.runtime.unreadyProjects.add("p1");

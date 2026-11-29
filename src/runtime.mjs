@@ -3855,7 +3855,7 @@ export class Runtime {
         !latest.currentTurn.interrupted
       )
         return false;
-      return true;
+      return this.nativeAlertChatType(s, d) === "p2p";
     }
     // unknown-stale
     if (!Number.isFinite(d.turnStartedObservedAt)) return false;
@@ -3872,7 +3872,8 @@ export class Runtime {
     return (
       !!activity &&
       activity.cursor === latest.currentTurn.cursor &&
-      now - activity.changedAt >= STATUS_NOTICE_LIMITS.staleMs
+      now - activity.changedAt >= STATUS_NOTICE_LIMITS.staleMs &&
+      this.nativeAlertChatType(s, d) === "p2p"
     );
   }
   // Full row validity: persisted shape, same boot, anchored to the session
