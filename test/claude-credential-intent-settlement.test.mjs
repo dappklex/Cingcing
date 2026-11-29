@@ -18,11 +18,12 @@
 // and the abandoned key's reads refuse with zero host I/O.
 import test from "node:test";
 import fs from "node:fs/promises";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, basename, dirname } from "node:path";
 import { tmpdir, userInfo } from "node:os";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { fixture } from "./fixtures/credential-boundary.mjs";
@@ -55,7 +56,9 @@ const runTool = (stateDir, key, writeId, opts = {}) => {
     runtime: { runtimeId: opts.status ?? "rt-current" },
     app: { pid: fakeAppPid },
   };
+  let statusCalls = 0;
   const runStatus = (request) => {
+    statusCalls++;
     if (opts.expectEnv) {
       assert.equal(request.env.HOME, opts.expectEnv.home);
       assert.equal(request.env.ORCA_USER_DATA_PATH, opts.expectEnv.hostProfile);
@@ -82,23 +85,25 @@ const runTool = (stateDir, key, writeId, opts = {}) => {
       code: 0,
       stdout: `${JSON.stringify(receipt, null, 2)}\n`,
       receipt,
+      statusCalls,
     }),
     (error) => {
       if (error instanceof Refusal)
-        return { code: 1, stdout: "", stderr: error.message };
+        return { code: 1, stdout: "", stderr: error.message, statusCalls };
       throw error;
     },
   );
 };
-// The real CLI entry: only for the entry-guard/usage path, which reads
-// nothing (no orca, no journal). This case proves the argv parse and the
-// usage refusal only — it never reaches the status read; env-inertness of
-// that read rests on the static zero-hits pin plus module-path equivalence.
-const runCli = (args, extraEnv = {}) =>
+// The real CLI entry: only for the entry-guard/usage path (which reads
+// nothing — no orca, no journal) and, with a status-preload, for the full
+// CLI settlement through a symlinked directory. The preload is a test
+// fixture: it patches the child's child_process.execFileSync so the status
+// read never touches a real orca, and records the request for the assertions.
+const runCli = (args, extraEnv = {}, scriptPath = script) =>
   new Promise((resolve) => {
     execFile(
       process.execPath,
-      [script, ...args],
+      [scriptPath, ...args],
       { encoding: "utf8", env: { ...process.env, ...extraEnv } },
       (error, stdout, stderr) =>
         resolve({ code: error === null ? 0 : (error.code ?? 1), stdout, stderr }),
@@ -306,10 +311,17 @@ test("refuses wrong writeId, unknown key, acknowledged and already-abandoned pha
     ["nope:p", snap.keys["token:p"].writeId], // unknown key
     ["app:p", snap.keys["app:p"].writeId], // acknowledged phase
   ]) {
-    const r = await runTool(root, key, writeId, { confirm, failedStage: stage.dir });
+    const r = await runTool(root, key, writeId, {
+      confirm,
+      failedStage: stage.dir,
+      expectEnv: { home: stage.home, hostProfile: stage.hostProfile },
+    });
     assert.equal(r.code, 1, `${key} ${writeId}: ${r.stdout}`);
     assert.equal(r.stdout, "");
     assert.match(r.stderr, /^refusing: /);
+    // These refusals sit behind the host-generation fence: the status read
+    // ran exactly once, with the failed site's own identity.
+    assert.equal(r.statusCalls, 1, `${key} ${writeId}: status calls`);
   }
   assert.equal((await fs.readFile(journalPath)).equals(before), true);
   assert.deepEqual(await backups(root), []);
@@ -325,10 +337,12 @@ test("refuses wrong writeId, unknown key, acknowledged and already-abandoned pha
   const again = await runTool(root, "token:p", snap.keys["token:p"].writeId, {
     confirm: sha256(settled),
     failedStage: stage.dir,
+    expectEnv: { home: stage.home, hostProfile: stage.hostProfile },
   });
   assert.equal(again.code, 1);
   assert.equal(again.stdout, "");
   assert.match(again.stderr, /^refusing: /);
+  assert.equal(again.statusCalls, 1, "already-settled refusal: status calls");
   assert.equal(again.stderr.includes("attempted settlement audit"), false);
   assert.equal((await fs.readFile(journalPath)).equals(settled), true);
   assert.equal((await backups(root)).length, 1);
@@ -379,10 +393,12 @@ test("refuses a stale --confirm digest and a changed file with zero writes", asy
   const r = await runTool(root, "app:p", staleWriteId, {
     confirm: staleConfirm,
     failedStage: stage.dir,
+    expectEnv: { home: stage.home, hostProfile: stage.hostProfile },
   });
   assert.equal(r.code, 1);
   assert.equal(r.stdout, "");
   assert.match(r.stderr, /^refusing: /);
+  assert.equal(r.statusCalls, 1, "stale-confirm refusal: status calls");
   assert.equal((await fs.readFile(journalPath)).equals(now), true);
   assert.deepEqual(await backups(root), []);
   // Module-level parallel: a settlement pinned to the stale identity refuses.
@@ -409,10 +425,15 @@ test("refuses while the namespace is not quiescent: the writer interlock held or
   const stage = await failedStage(t, root);
   // The atomic-writer interlock of this tree: worker.lock (writerExclusion).
   await fs.writeFile(join(root, "worker.lock"), `${process.pid}\n`, { mode: 0o600 });
-  const locked = await runTool(root, "app:p", writeId, { confirm, failedStage: stage.dir });
+  const locked = await runTool(root, "app:p", writeId, {
+    confirm,
+    failedStage: stage.dir,
+    expectEnv: { home: stage.home, hostProfile: stage.hostProfile },
+  });
   assert.equal(locked.code, 1);
   assert.equal(locked.stdout, "");
   assert.match(locked.stderr, /^refusing: /);
+  assert.equal(locked.statusCalls, 1, "interlock-held refusal: status calls");
   await fs.rm(join(root, "worker.lock"));
   assert.equal((await fs.readFile(journalPath)).equals(before), true);
   assert.deepEqual(await backups(root), []);
@@ -420,13 +441,18 @@ test("refuses while the namespace is not quiescent: the writer interlock held or
   const handle = await fs.open(journalPath, "r+");
   let held;
   try {
-    held = await runTool(root, "app:p", writeId, { confirm, failedStage: stage.dir });
+    held = await runTool(root, "app:p", writeId, {
+      confirm,
+      failedStage: stage.dir,
+      expectEnv: { home: stage.home, hostProfile: stage.hostProfile },
+    });
   } finally {
     await handle.close();
   }
   assert.equal(held.code, 1);
   assert.equal(held.stdout, "");
   assert.match(held.stderr, /^refusing: /);
+  assert.equal(held.statusCalls, 1, "journal-held refusal: status calls");
   assert.equal((await fs.readFile(journalPath)).equals(before), true);
   assert.deepEqual(await backups(root), []);
   // Quiescent again, the same invocation now settles.
@@ -442,10 +468,12 @@ test("refuses missing and invalid journals with zero writes", async (t) => {
     const r = await runTool(empty, "app:p", randomUUID(), {
       confirm: "0".repeat(64),
       failedStage: stage.dir,
+      expectEnv: { home: stage.home, hostProfile: stage.hostProfile },
     });
     assert.equal(r.code, 1);
     assert.equal(r.stdout, "");
     assert.match(r.stderr, /^refusing: /);
+    assert.equal(r.statusCalls, 1, "missing-journal refusal: status calls");
     assert.deepEqual(await fs.readdir(empty), []);
   } finally {
     await fs.rm(empty, { recursive: true, force: true });
@@ -457,13 +485,16 @@ test("refuses missing and invalid journals with zero writes", async (t) => {
   // parsed, repaired or initialized; the tool refuses without writing.
   await fs.writeFile(journalPath, '{"version":1,"keys":{}} extra', { mode: 0o600 });
   const garbage = await fs.readFile(journalPath);
+  const garbageStage = await failedStage(t, root);
   const r = await runTool(root, "app:p", randomUUID(), {
     confirm: sha256(garbage),
-    failedStage: (await failedStage(t, root)).dir,
+    failedStage: garbageStage.dir,
+    expectEnv: { home: garbageStage.home, hostProfile: garbageStage.hostProfile },
   });
   assert.equal(r.code, 1);
   assert.equal(r.stdout, "");
   assert.match(r.stderr, /^refusing: /);
+  assert.equal(r.statusCalls, 1, "invalid-journal refusal: status calls");
   assert.equal((await fs.readFile(journalPath)).equals(garbage), true);
 });
 
@@ -491,6 +522,14 @@ test("refuses failed-stage mismatches, missing generation evidence, a live candi
     // Every refusal here happens before (or releases) the interlock: the
     // namespace never even transiently keeps a worker.lock.
     assert.equal(existsSync(join(root, "worker.lock")), false, label);
+    // Refusals ahead of the host-generation fence read no host status at
+    // all; the fence-internal refusals read it exactly once (and always
+    // with the failed site's own identity — expectEnv).
+    assert.equal(
+      r.statusCalls,
+      opts.expectedStatusCalls ?? 0,
+      `${label}: status calls`,
+    );
     return r;
   };
   // No --failed-stage at all (and a relative one, and a nonexistent stage).
@@ -542,10 +581,12 @@ test("refuses failed-stage mismatches, missing generation evidence, a live candi
     "attempt names another host generation",
   );
   // A malformed candidate pid is not evidence of "not running": it refuses
-  // before the interlock. (The old tool coerced pid with Number() into
-  // process.kill and read a type error as "not alive", letting a stage with
-  // a missing, non-numeric, fractional or non-positive pid settle.)
-  await refuse(
+  // before the interlock with exactly one static message. (The old tool
+  // coerced pid with Number() into process.kill and read a type error as
+  // "not alive", letting a stage with a missing, non-numeric, fractional or
+  // non-positive pid settle; integers beyond the int32 pid range threw
+  // ERR_OUT_OF_RANGE and were read the same way.)
+  const noPid = await refuse(
     {
       failedStage: (
         await failedStage(t, root, "rt-failed", { dropAttemptPid: true })
@@ -553,14 +594,24 @@ test("refuses failed-stage mismatches, missing generation evidence, a live candi
     },
     "attempt names no pid",
   );
-  for (const badPid of ["abc", 1.5, 0, -1]) {
-    await refuse(
+  assert.equal(
+    noPid.stderr,
+    "refusing: candidate-attempt.json names no valid candidate pid",
+    "attempt names no pid: exact stderr",
+  );
+  for (const badPid of ["abc", 1.5, 0, -1, 2 ** 31, 2 ** 40]) {
+    const bad = await refuse(
       {
         failedStage: (
           await failedStage(t, root, "rt-failed", { attemptPid: badPid })
         ).dir,
       },
       `attempt pid ${JSON.stringify(badPid)} is not a candidate pid`,
+    );
+    assert.equal(
+      bad.stderr,
+      "refusing: candidate-attempt.json names no valid candidate pid",
+      `attempt pid ${JSON.stringify(badPid)}: exact stderr`,
     );
   }
   // A candidate Main that is still running refuses; once it really exits the
@@ -587,17 +638,44 @@ test("refuses failed-stage mismatches, missing generation evidence, a live candi
   confirm = sha256(before);
   expectedBackups = await backups(root);
   // Same host generation by runtimeId: the injected current runtimeId equals
-  // the failed stage's recorded one.
-  await refuse({ status: "rt-failed" }, "same host generation");
+  // the failed stage's recorded one. The fence sits behind exactly one host
+  // status read, pinned to the failed site's own identity.
+  await refuse(
+    {
+      status: "rt-failed",
+      expectEnv: { home: stage.home, hostProfile: stage.hostProfile },
+      expectedStatusCalls: 1,
+    },
+    "same host generation",
+  );
   // Same incarnation by host pid: a fresh runtimeId is not enough if the
   // status names the failed site's own hostPid.
   await refuse(
-    { status: "rt-fresh", appPid: stage.hostPid },
+    {
+      status: "rt-fresh",
+      appPid: stage.hostPid,
+      expectEnv: { home: stage.home, hostProfile: stage.hostProfile },
+      expectedStatusCalls: 1,
+    },
     "same host generation by pid",
   );
   // A status read that fails (fail-closed) refuses too.
-  await refuse({ statusJson: "not-json" }, "unparseable status");
-  await refuse({ statusJson: '{"ok":false}' }, "refusing status");
+  await refuse(
+    {
+      statusJson: "not-json",
+      expectEnv: { home: stage.home, hostProfile: stage.hostProfile },
+      expectedStatusCalls: 1,
+    },
+    "unparseable status",
+  );
+  await refuse(
+    {
+      statusJson: '{"ok":false}',
+      expectEnv: { home: stage.home, hostProfile: stage.hostProfile },
+      expectedStatusCalls: 1,
+    },
+    "refusing status",
+  );
   // The failed site must carry the identity its status read is pinned with.
   for (const field of ["home", "hostProfile", "hostPid"]) {
     await refuse(
@@ -660,6 +738,105 @@ test("the removed CINGCING_SETTLEMENT_STATUS_JSON seam is gone: zero static hits
   assert.match(cli.stderr, /^usage: /);
   assert.equal((await fs.readFile(journalPath)).equals(before), true);
   assert.deepEqual(await backups(root), []);
+});
+
+test("the entry guard compares file identity, not path strings: through a symlinked directory the CLI refuses on usage with no args, and a fully-evidenced invocation settles for real", async (t) => {
+  // The old guard compared process.argv[1] with the module's real path as
+  // strings; Node does not normalize argv[1], so a call through a symlinked
+  // directory silently imported the module and exited 0 — for an operation
+  // that must happen, the worst failure mode. The guard now compares
+  // dev/ino of the invoked file and the module file (stat follows symlinks),
+  // so any alias of this exact file is the entry point.
+  const linkDir = join(tmpdir(), `settle-entry-link-${process.pid}-${Date.now()}`);
+  symlinkSync(dirname(script), linkDir, "dir");
+  t.after(() => fs.rm(linkDir, { force: true }));
+  const linkScript = join(linkDir, basename(script));
+
+  // (a) No arguments through the link: the CLI block must run and refuse on
+  // usage (exit 1). Pre-fix this exited 0 with empty stdout and stderr.
+  const usage = await runCli([], {}, linkScript);
+  assert.equal(usage.code, 1, `usage through the link: ${JSON.stringify(usage)}`);
+  assert.equal(usage.stdout, "");
+  assert.match(usage.stderr, /^usage: /);
+
+  // (b) A fully-evidenced invocation through the same link settles the real
+  // fixture journal. The child's status read is the tool's own
+  // defaultRunStatus — the test injects a --require preload that patches
+  // execFileSync (the CJS exports object backs the ESM binding) so no real
+  // orca is ever exec'd, and records the exact request for the assertions.
+  const f = await fixture(t);
+  const root = f.domain.namespaceRoot;
+  const journalPath = join(root, "credential-intents.json");
+  await f.journal.begin("app:p");
+  const stuck = (await f.journal.read()).keys["app:p"];
+  const before = await fs.readFile(journalPath);
+  const stage = await failedStage(t, root, "rt-failed");
+  const probePath = join(linkDir, "..", `settle-entry-probe-${process.pid}.json`);
+  const preloadPath = `${probePath}.cjs`;
+  t.after(() => fs.rm(preloadPath, { force: true }));
+  t.after(() => fs.rm(probePath, { force: true }));
+  writeFileSync(
+    preloadPath,
+    `const cp = require("node:child_process");
+const fs = require("node:fs");
+const real = cp.execFileSync;
+cp.execFileSync = (file, args, opts = {}) => {
+  if (Array.isArray(args) && args[0] === "status") {
+    fs.writeFileSync(process.env.SETTLE_ENTRY_PROBE, JSON.stringify({
+      args, cwd: opts.cwd, env: opts.env,
+    }));
+    return JSON.stringify({ ok: true, result: {
+      runtime: { runtimeId: "rt-current" }, app: { pid: ${fakeAppPid} },
+    } });
+  }
+  return real(file, args, opts);
+};
+`,
+    { mode: 0o600 },
+  );
+  const settled = await runCli(
+    [
+      root,
+      "app:p",
+      stuck.writeId,
+      "--confirm",
+      sha256(before),
+      "--failed-stage",
+      stage.dir,
+    ],
+    {
+      NODE_OPTIONS: `--require ${preloadPath}`,
+      SETTLE_ENTRY_PROBE: probePath,
+    },
+    linkScript,
+  );
+  assert.equal(
+    settled.code,
+    0,
+    `settlement through the link:\n-- stdout --\n${settled.stdout}\n-- stderr --\n${settled.stderr}`,
+  );
+  const receipt = JSON.parse(settled.stdout);
+  assert.equal(receipt.ok, true);
+  assert.equal(receipt.settled, "app:p");
+  assert.equal(receipt.toPhase, "unreconciled");
+  assert.equal(receipt.epoch, stuck.epoch);
+  assert.equal(receipt.writeId, stuck.writeId);
+  // The status read the CLI actually made: the failed site's own identity,
+  // exactly as the module path is pinned to use.
+  const probe = JSON.parse(await fs.readFile(probePath, "utf8"));
+  assert.deepEqual(probe.args, ["status", "--environment", "local", "--json"]);
+  assert.equal(probe.env.HOME, stage.home);
+  assert.equal(probe.env.ORCA_USER_DATA_PATH, stage.hostProfile);
+  assert.equal(probe.cwd, dirname(root));
+  // The settlement is durable: the key reached the terminal phase with its
+  // identity kept.
+  const after = await readCredentialIntentsFile({ namespaceRoot: root });
+  assert.deepEqual(after.value.keys["app:p"], {
+    epoch: stuck.epoch,
+    writeId: stuck.writeId,
+    phase: "unreconciled",
+  });
+  assert.equal(after.bytes.equals(before), false);
 });
 
 test("an audit rewrite failure leaves the journal abandoned, the audit attempted, and says so; the re-run points at the attempted record", async (t) => {
@@ -740,6 +917,92 @@ test("an audit rewrite failure leaves the journal abandoned, the audit attempted
   assert.equal(again.stderr.includes("attempted settlement audit"), true);
   assert.equal(again.stderr.includes(auditPath), true);
   assert.deepEqual(await backups(root), [basename(auditPath.replace(/\.audit\.json$/, ""))]);
+});
+
+test("a foreign file at the audit rewrite temp's exact name survives the rewrite failure: the catch unlinks only a temp this process created", async (t) => {
+  // The rewrite temp's name is 48 bits of randomBytes, unknowable in
+  // advance, so the test does not force the name — it intercepts the
+  // rewrite's open itself. The tool reaches fs.open through
+  // `import fs from "node:fs/promises"` and a per-call property lookup on
+  // the default-export object, which is exactly the CJS exports object
+  // (`createRequire(...)("node:fs/promises")` returns that same object), so
+  // a stub installed there is seen by every later fs.open the tool makes —
+  // unlike named-import bindings, which are snapshotted at link time and
+  // would not see any patch. For a "wx" open of a .settlement-audit.*.tmp
+  // path — the rewrite temp, and nothing else in the settle flow — the
+  // stub first writes the foreign bytes at that exact path and records it,
+  // then delegates to the real open, which now fails with EEXIST. The
+  // foreign file thus occupies the temp's name before the tool can create
+  // it, and the failure path must leave it alone. The stub is restored in
+  // a finally before any assertion runs.
+  const requireCjs = createRequire(import.meta.url);
+  const promisesCjs = requireCjs("node:fs/promises");
+  const realOpen = promisesCjs.open;
+  let foreignPath;
+  promisesCjs.open = async function seededForeignOpen(path, flags, mode) {
+    const p = String(path);
+    if (
+      flags === "wx" &&
+      basename(p).startsWith(".settlement-audit.") &&
+      basename(p).endsWith(".tmp")
+    ) {
+      foreignPath = p;
+      writeFileSync(p, "foreign-bytes\n", { mode: 0o600 });
+    }
+    return realOpen.call(this, path, flags, mode);
+  };
+  const f = await fixture(t);
+  const root = f.domain.namespaceRoot;
+  const journalPath = join(root, "credential-intents.json");
+  await f.journal.begin("app:p");
+  const stuck = (await f.journal.read()).keys["app:p"];
+  const before = await fs.readFile(journalPath);
+  const stage = await failedStage(t, root, "rt-failed");
+  let r;
+  try {
+    r = await runTool(root, "app:p", stuck.writeId, {
+      confirm: sha256(before),
+      failedStage: stage.dir,
+    });
+  } finally {
+    promisesCjs.open = realOpen;
+  }
+  t.after(() => foreignPath && fs.rm(foreignPath, { force: true }));
+  // The rewrite failed (EEXIST), so the outcome is the allowed
+  // non-zero-write one: journal already abandoned, audit still attempted.
+  assert.equal(r.code, 1);
+  assert.equal(r.stdout, "");
+  assert.match(
+    r.stderr,
+    /^refusing: journal already abandoned; audit still reads attempted at /,
+  );
+  // The settlement itself is durable and the attempted record stays.
+  const after = await readCredentialIntentsFile({ namespaceRoot: root });
+  assert.deepEqual(after.value.keys["app:p"], {
+    epoch: stuck.epoch,
+    writeId: stuck.writeId,
+    phase: "unreconciled",
+  });
+  const backupsAfter = await backups(root);
+  assert.equal(backupsAfter.length, 1);
+  const audit = JSON.parse(
+    await fs.readFile(join(root, `${backupsAfter[0]}.audit.json`), "utf8"),
+  );
+  assert.equal(audit.result, "attempted");
+  assert.equal(audit.journalSha256After, null);
+  // The stub must actually have fired; otherwise nothing below proves
+  // anything about the collision path.
+  assert.match(foreignPath, /^.+\.settlement-audit\.[0-9a-f]{12}\.tmp$/);
+  assert.equal(dirname(foreignPath), root);
+  // The foreign file is intact, byte for byte, and it is the only .tmp in
+  // the namespace — the tool's catch must never delete a file it did not
+  // itself create. (The pre-fix catch unlinked the path unconditionally and
+  // destroyed the foreign file here.)
+  assert.equal(await fs.readFile(foreignPath, "utf8"), "foreign-bytes\n");
+  assert.deepEqual(
+    (await fs.readdir(root)).filter((n) => n.endsWith(".tmp")),
+    [basename(foreignPath)],
+  );
 });
 
 test("one unresolved intent keeps blocking the namespace until each intent is abandoned", async (t) => {

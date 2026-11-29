@@ -67,7 +67,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
-import { commonDirFor } from "./git-common-dir.mjs";
+import { commonDirFor, insideWorkTree } from "./git-common-dir.mjs";
 
 const driverRoot = realpathSync(fileURLToPath(new URL("../..", import.meta.url)));
 const executable =
@@ -116,6 +116,33 @@ assert.notEqual(
   driverCommonDir,
   "--clone must not be this repository or any of its worktrees — the rehearsal commits disclosed overlays into its target; clone a throwaway copy instead",
 );
+// --clone must be a working-tree CHECKOUT: the rehearsal overlay-commits
+// into it and reads tracked files through its working tree. A bare
+// repository has neither — the old guard's only clone-side probe was the
+// common-dir comparison above, and a bare repo's common dir is itself
+// (never equal to this repo's), so a bare clone passed the guard and the
+// driver began writing into it (the node_modules copy landed first).
+assert.ok(
+  insideWorkTree(clone),
+  "--clone must be a working-tree checkout (git rev-parse --is-inside-work-tree answered false): a bare repository has no working tree to overlay-commit into or read tracked files from",
+);
+// The driver's own git calls (overlay add/commit, the clean-tree checks,
+// the rev-parse bookkeeping) must not inherit GIT_DIR / GIT_WORK_TREE /
+// GIT_INDEX_FILE / GIT_COMMON_DIR from the operator's shell: any of them
+// would redirect the overlay commits or the clean checks away from the
+// clone. The startup guards already strip through commonDirFor /
+// insideWorkTree.
+const gitEnv = () => {
+  const env = { ...process.env };
+  for (const name of [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+  ])
+    delete env[name];
+  return env;
+};
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const jsonFile = (path, value) =>
@@ -185,16 +212,17 @@ async function main() {
     cpSync(join(prodR13, name), join(r13, name));
   cpSync(join(prodR13, "ordinary"), join(r13, "ordinary"), { recursive: true });
   const git = (args) =>
-    execFileSync("git", args, { cwd: clone, encoding: "utf8" }).trim();
+    execFileSync("git", args, { cwd: clone, encoding: "utf8", env: gitEnv() }).trim();
   // gitignored node_modules never shows anyway; --untracked-files=no plus the
   // explicit `git diff --quiet HEAD` mirror exactly the stage tool's own gate.
   const dirty = spawnSync("git", ["status", "--porcelain", "--untracked-files=no"], {
     cwd: clone,
     encoding: "utf8",
+    env: gitEnv(),
   });
   assert.equal((dirty.stdout ?? "").trim(), "", "clone must be clean before the overlay commit");
   assert.equal(
-    spawnSync("git", ["diff", "--quiet", "HEAD"], { cwd: clone }).status,
+    spawnSync("git", ["diff", "--quiet", "HEAD"], { cwd: clone, env: gitEnv() }).status,
     0,
     "clone diff --quiet HEAD",
   );

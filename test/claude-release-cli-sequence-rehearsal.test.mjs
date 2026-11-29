@@ -32,10 +32,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -337,10 +339,17 @@ test(
         cwd: mainRoot,
         encoding: "utf8",
       }).trim();
-      const mainPorcelain = spawnSync("git", ["status", "--porcelain"], {
-        cwd: mainRoot,
-        encoding: "utf8",
-      }).stdout;
+      // GIT_OPTIONAL_LOCKS=0: the snapshot read must never take the main
+      // checkout's index.lock — the snapshot is a read, not a writer.
+      const mainPorcelain = spawnSync(
+        "git",
+        ["status", "--porcelain"],
+        {
+          cwd: mainRoot,
+          encoding: "utf8",
+          env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+        },
+      ).stdout;
       const mainRefused = refuse(mainRoot);
       assert.match(
         mainRefused.stderr,
@@ -352,7 +361,11 @@ test(
         "main repo HEAD unchanged after the refusal",
       );
       assert.equal(
-        spawnSync("git", ["status", "--porcelain"], { cwd: mainRoot, encoding: "utf8" }).stdout,
+        spawnSync("git", ["status", "--porcelain"], {
+          cwd: mainRoot,
+          encoding: "utf8",
+          env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+        }).stdout,
         mainPorcelain,
         "main repo working tree unchanged after the refusal (snapshot compare)",
       );
@@ -390,6 +403,175 @@ test(
     assert.equal(fromRoot, fromSub, "subdirectory resolves to the same common dir");
     assert.equal(realpathSync(fromRoot), fromRoot, "common dir is already a real path");
     assert.match(fromRoot, /\/T\/\.git$/, "the common dir is the main repo's .git");
+  },
+);
+
+test(
+  "startup guard identity: a case-variant path to the main repository is the same repository — commonDirFor canonicalizes and the driver refuses it zero-write",
+  { timeout: 120000 },
+  (t) => {
+    // D1 (freeze-281 review R1): a JS realpathSync preserves the input's
+    // case, so on this case-insensitive volume a --clone spelled with a
+    // different case resolved to ITSELF (not the canonical path), and the
+    // common-dir comparison compared a case-variant string against the
+    // canonical one — the guard missed, and the rehearsal would have
+    // overlay-committed into the owner's real checkout. The red-first
+    // tripwire below is the UNIT fact: pre-fix, commonDirFor of the
+    // case-variant path differs from commonDirFor of the canonical path,
+    // which is exactly why the old guard passed the clone through. That
+    // assertion runs BEFORE the driver is ever spawned, so on a pre-fix
+    // tree this test fails without letting the driver write into the real
+    // repository. Post-fix (realpathSync.native) both sides canonicalize
+    // and the behavioral half proves the driver refuses, zero-write.
+    const mainRoot = dirname(commonDirFor(root));
+    const flip = (s) =>
+      (s[0] === s[0].toLowerCase() ? s[0].toUpperCase() : s[0].toLowerCase()) +
+      s.slice(1);
+    const parts = mainRoot.split("/");
+    parts[parts.length - 1] = flip(parts[parts.length - 1]);
+    const variant = parts.join("/");
+    assert.notEqual(variant, mainRoot, "the variant must differ textually");
+    assert.equal(
+      commonDirFor(variant),
+      commonDirFor(mainRoot),
+      "case-variant of the main repository root resolves to the SAME common dir (pre-fix: JS realpathSync preserved the input's case and this comparison failed — that mismatch was the hole)",
+    );
+    // Behavioral: the driver must refuse the case-variant root in seconds,
+    // and the MAIN checkout must be untouched (HEAD + porcelain snapshot;
+    // never assert empty — the main checkout is not ours).
+    const scratch = mkdtempSync(join(tmpdir(), "cingcing-csr-case-"));
+    t.after(() => rmSync(scratch, { recursive: true, force: true }));
+    const mainHead = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: mainRoot,
+      encoding: "utf8",
+    }).trim();
+    const mainPorcelain = spawnSync("git", ["status", "--porcelain"], {
+      cwd: mainRoot,
+      encoding: "utf8",
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+    }).stdout;
+    const r = spawnSync(
+      process.execPath,
+      [
+        join(root, "scripts/rehearsal/cli-sequence-rehearsal.mjs"),
+        "--clone",
+        variant,
+        "--report",
+        join(scratch, "report.json"),
+      ],
+      { encoding: "utf8", timeout: 60000, maxBuffer: 33554432 },
+    );
+    assert.equal(r.status, 1, "driver must refuse the case-variant root");
+    assert.match(
+      r.stderr,
+      /--clone must not be this repository or any of its worktrees/,
+    );
+    assert.equal(
+      execFileSync("git", ["rev-parse", "HEAD"], { cwd: mainRoot, encoding: "utf8" }).trim(),
+      mainHead,
+      "HEAD unchanged after the refusal (no overlay commit landed)",
+    );
+    assert.equal(
+      spawnSync("git", ["status", "--porcelain"], {
+        cwd: mainRoot,
+        encoding: "utf8",
+        env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+      }).stdout,
+      mainPorcelain,
+      "main checkout unchanged by the refusal (zero-write, snapshot compare)",
+    );
+  },
+);
+
+test(
+  "startup guard: --clone must be a working-tree checkout — a bare repository is refused before any write",
+  { timeout: 300000 },
+  (t) => {
+    // D3: the rehearsal overlay-commits into --clone and reads tracked
+    // files through its working tree; a bare repository has neither. The
+    // old guard's only clone-side probe was the common-dir comparison, and
+    // a bare repo's common dir is itself — never equal to this repo's — so
+    // the guard passed a bare clone through and the driver began writing
+    // into it (the node_modules copy lands first). Red on a pre-fix tree:
+    // the driver does NOT refuse (no working-tree message), and whatever
+    // it managed to write into the bare repo shows in the census.
+    const scratch = realpathSync(mkdtempSync(join(tmpdir(), "cingcing-csr-bare-")));
+    t.after(() => rmSync(scratch, { recursive: true, force: true }));
+    const bare = join(scratch, "bare.git");
+    execFileSync("git", ["init", "--bare", "-q", bare], { stdio: "pipe" });
+    const censusBefore = readdirSync(bare).sort();
+    const r = spawnSync(
+      process.execPath,
+      [
+        join(root, "scripts/rehearsal/cli-sequence-rehearsal.mjs"),
+        "--clone",
+        bare,
+        "--report",
+        join(scratch, "report.json"),
+      ],
+      { encoding: "utf8", timeout: 240000, maxBuffer: 33554432 },
+    );
+    assert.equal(r.status, 1, "driver must refuse with exit 1");
+    assert.match(
+      r.stderr,
+      /--clone must be a working-tree checkout/,
+      "the refusal names the missing working tree (pre-fix: no such check — the driver crashed later on an unrelated error instead)",
+    );
+    assert.deepEqual(
+      readdirSync(bare).sort(),
+      censusBefore,
+      "bare repo untouched by the refusal (zero-write)",
+    );
+  },
+);
+
+test(
+  "startup guard: a driver copy invoked from inside its own --clone is refused (no overlay commit lands in the sim repo)",
+  { timeout: 120000 },
+  (t) => {
+    // D4: the guard compares --clone against the DRIVER's own repository —
+    // so a copied-in driver running from inside the clone must refuse its
+    // own host: driverRoot resolves to the clone, both common dirs are the
+    // clone's, and the comparison fires. Green on both trees (the guard
+    // exists on the baseline); this pins the self-invocation shape that
+    // D1's canonicalization must keep refusing.
+    const scratch = realpathSync(mkdtempSync(join(tmpdir(), "cingcing-csr-self-")));
+    t.after(() => rmSync(scratch, { recursive: true, force: true }));
+    const sim = join(scratch, "sim");
+    mkdirSync(join(sim, "scripts/rehearsal"), { recursive: true });
+    execFileSync("git", ["init", "-q", sim], { stdio: "pipe" });
+    execFileSync("git", ["-C", sim, "config", "user.email", "t@example.invalid"], { stdio: "pipe" });
+    execFileSync("git", ["-C", sim, "config", "user.name", "t"], { stdio: "pipe" });
+    for (const name of ["cli-sequence-rehearsal.mjs", "git-common-dir.mjs"])
+      copyFileSync(join(root, "scripts/rehearsal", name), join(sim, "scripts/rehearsal", name));
+    execFileSync("git", ["-C", sim, "add", "."], { stdio: "pipe" });
+    execFileSync("git", ["-C", sim, "commit", "-q", "-m", "init"], { stdio: "pipe" });
+    const headBefore = execFileSync("git", ["-C", sim, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+    const censusBefore = readdirSync(sim).sort();
+    const r = spawnSync(
+      process.execPath,
+      [
+        join(sim, "scripts/rehearsal/cli-sequence-rehearsal.mjs"),
+        "--clone",
+        sim,
+        "--report",
+        join(scratch, "report.json"),
+      ],
+      { encoding: "utf8", timeout: 60000, maxBuffer: 33554432 },
+    );
+    assert.equal(r.status, 1, "the self-hosted driver must refuse");
+    assert.match(
+      r.stderr,
+      /--clone must not be this repository or any of its worktrees/,
+    );
+    assert.equal(
+      execFileSync("git", ["-C", sim, "rev-parse", "HEAD"], { encoding: "utf8" }).trim(),
+      headBefore,
+      "no overlay commit landed in the sim repo",
+    );
+    assert.deepEqual(readdirSync(sim).sort(), censusBefore, "sim tree untouched");
   },
 );
 
