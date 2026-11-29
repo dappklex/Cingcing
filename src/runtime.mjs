@@ -5239,9 +5239,30 @@ export class Runtime {
             !isDeepStrictEqual(
               this.#coordinatorNotifyCore(item),
               this.#coordinatorNotifyCore(message),
+            ) ||
+            coordinatorNotifyEgressBlocked(
+              s,
+              [...(runtimeManaged.get(this)?.fences.values() ?? [])],
+              item.projectId,
             ))
         ) {
-          if (item?.status === "queued") item.status = "cancelled";
+          if (item?.status === "queued") {
+            // fence 命中与过期同形：认领前落确定的 cancelled(fenced)，不进
+            // 出口 catch（无 SEND_UNCERTAIN、lastError 不写「发送结果不确
+            // 定」），且 cancelReason 使行永久未授权（fence 单调，不补发）。
+            if (
+              coordinatorNotifyEgressBlocked(
+                s,
+                [...(runtimeManaged.get(this)?.fences.values() ?? [])],
+                item.projectId,
+              )
+            )
+              item.coordinatorNotify = {
+                ...item.coordinatorNotify,
+                cancelReason: "fenced",
+              };
+            item.status = "cancelled";
+          }
           return false;
         }
         Object.assign(item, {

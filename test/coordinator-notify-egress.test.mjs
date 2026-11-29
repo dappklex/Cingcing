@@ -239,3 +239,31 @@ test("协调通知不更新 project.lastContactAt；普通 send 仍然更新", a
   await f.runtime.agentAction("p1", { action: "send", text: "普通进展" });
   assert.ok(lastContact() > before);
 });
+
+test("fence 命中的 notify 行认领前落 cancelled(fenced)、不记 SEND_UNCERTAIN；同键同内容回 duplicate{cancelled}", async (t) => {
+  const f = await fixture(t);
+  // 入队时已 fence（authority 墓碑）：入队成功，发送认领前被守卫压住。
+  await f.runtime.change((s) => {
+    s.managedAuthorityFence = { blockedProjectIds: ["p1"], allBlocked: false };
+  });
+  await f.notify("fen1", "被 fence 压住", "executing");
+  await f.flush();
+  const row = notifyRow(f, "fen1");
+  assert.equal(row.status, "cancelled");
+  assert.equal(row.coordinatorNotify.cancelReason, "fenced");
+  assert.equal(f.sent.length, 0, "零 wire");
+  const project = f.store.snapshot().projects.find((p) => p.id === "p1");
+  assert.equal(
+    project.componentHealth?.egress?.fault?.code,
+    undefined,
+    "不记 SEND_UNCERTAIN",
+  );
+  assert.notEqual(
+    project.lastError,
+    "发送结果不确定，请检查飞书；系统不会自动重复发送。",
+  );
+  // F-P1B-2 契约不变：同键同内容重试 → duplicate 原样携带原行结局。
+  const retry = await f.notify("fen1", "被 fence 压住", "executing");
+  assert.equal(retry.duplicate.status, "cancelled");
+  assert.equal(f.sent.length, 0);
+});

@@ -273,21 +273,30 @@ test("managed 项目：普通 send 线级被拒零出口（uncertain），notify
   );
 });
 
-test("authority fence blockedProjectIds 压住 notify：零出口（行 uncertain 不重发）", async (t) => {
+test("authority fence blockedProjectIds 压住 notify：认领前 cancelled(fenced) 零出口、无 SEND_UNCERTAIN", async (t) => {
   const f = await managedFixture(t);
   await f.runtime.connect("p1");
   await f.runtime.change((s) => {
     s.managedAuthorityFence = { blockedProjectIds: ["p1"], allBlocked: false };
   });
-  await f.notify("af1", "被墓碑压住", "executing");
-  // 入队成功、发送被线级守卫拒绝：attempt.assertCurrent 在任何 HTTP 之前掷出，
-  // 行按不确定落账（系统不自动重发），零出口。
+  const receipt = await f.notify("af1", "被墓碑压住", "executing");
+  // 入队成功、认领前守卫即落确定的 cancelled(fenced)（不进出口 catch，
+  // 无 SEND_UNCERTAIN 记账、lastError 不写「发送结果不确定」），零出口。
+  assert.equal(receipt.status, "cancelled");
+  assert.equal(receipt.coordinatorNotify.cancelReason, "fenced");
   const row = notifyRow(f, "af1");
-  assert.equal(row.status, "uncertain");
+  assert.equal(row.status, "cancelled");
+  assert.equal(row.coordinatorNotify.cancelReason, "fenced");
   assert.equal(f.wireCalls.length, 0);
+  assert.equal(
+    f.store.snapshot().projects.find((p) => p.id === "p1").componentHealth
+      ?.egress?.fault?.code,
+    undefined,
+    "无 SEND_UNCERTAIN",
+  );
   await f.flush();
   await f.flush();
-  assert.equal(notifyRow(f, "af1").status, "uncertain");
+  assert.equal(notifyRow(f, "af1").status, "cancelled");
   assert.equal(f.wireCalls.length, 0);
 });
 
@@ -298,13 +307,15 @@ test("authority fence allBlocked 压住 notify：零出口，urgent 也不例外
     s.managedAuthorityFence = { blockedProjectIds: [], allBlocked: true };
   });
   await f.notify("ab1", "全站墓碑压住", "blocked");
-  assert.equal(notifyRow(f, "ab1").status, "uncertain");
+  const row = notifyRow(f, "ab1");
+  assert.equal(row.status, "cancelled");
+  assert.equal(row.coordinatorNotify.cancelReason, "fenced");
   assert.equal(f.wireCalls.length, 0);
   await f.flush();
   assert.equal(f.wireCalls.length, 0);
 });
 
-test("本地 fence（托管路由 port.fence）压住 notify：零出口", async (t) => {
+test("本地 fence（托管路由 port.fence）压住 notify：认领前 cancelled(fenced) 零出口", async (t) => {
   const f = await managedFixture(t);
   // 先接管（真实入口 API），再认领路由并落 fence，最后连接：
   // 连接捕获的 intent 在托管的 isCurrent 链里保持现势。
@@ -325,8 +336,16 @@ test("本地 fence（托管路由 port.fence）压住 notify：零出口", async
   });
   await f.runtime.connect("p1");
   await f.notify("lf1", "被本地 fence 压住", "executing");
-  assert.equal(notifyRow(f, "lf1").status, "uncertain");
+  const row = notifyRow(f, "lf1");
+  assert.equal(row.status, "cancelled");
+  assert.equal(row.coordinatorNotify.cancelReason, "fenced");
   assert.equal(f.wireCalls.length, 0);
+  assert.equal(
+    f.store.snapshot().projects.find((p) => p.id === "p1").componentHealth
+      ?.egress?.fault?.code,
+    undefined,
+    "无 SEND_UNCERTAIN",
+  );
   await f.flush();
   assert.equal(f.wireCalls.length, 0);
 });
