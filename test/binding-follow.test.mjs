@@ -2498,3 +2498,37 @@ for (const [name, first, lane, waitMs, expect] of [
     }
   });
 }
+
+test("R4 the auto round refuses when the candidate changed between the ready observation and the lane's own fetch", async (t) => {
+  const f = await bfFixture(t);
+  f.orca.rows = [rtRow(f, "term2")];
+  await f.runtime.syncNative(); // observation 1: the original successor
+  f.advance(120_000);
+  let n = 0;
+  f.orca.termHook = async () => {
+    // observation 2 still sees the original process; the lane's own fetch
+    // sees the restarted one (new incarnation + pty).
+    if (++n === 2)
+      f.orca.rows = [
+        rtRow(f, "term2", { incarnationId: "inc-term2-r", ptyId: "pty-term2-r" }),
+      ];
+  };
+  const before = structuredClone(f.store.snapshot());
+  await f.runtime.syncNative(); // observation 2 (ready) → lane
+  f.orca.termHook = null;
+  assert.ok(n >= 2, "the lane fetch saw the restarted process");
+  // The 120 s stability belonged to a candidate that no longer exists: the
+  // round is refused, the restart is re-observed from scratch.
+  assert.equal(project0(f).terminalHandle, "term1");
+  assert.equal(followedEvent(f), undefined);
+  assert.equal(f.sent.length, 0);
+  assert.deepEqual(f.store.snapshot(), before);
+  // Re-observation: the restarted candidate earns a fresh stable window and
+  // only then commits — to the new process, never the dead one.
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  assert.equal(project0(f).terminalHandle, "term2");
+  assert.notEqual(followedEvent(f), undefined);
+});

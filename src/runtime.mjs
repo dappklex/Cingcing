@@ -5715,7 +5715,15 @@ export class Runtime {
       observed.mode,
       now,
     );
-    const recorded = { ...next, kind: observed.kind };
+    const recorded = {
+      ...next,
+      kind: observed.kind,
+      // R4/I6: the candidate tokens the stability window was earned against.
+      // The lane re-checks them, so a candidate that restarts (new
+      // incarnation/pty) inside the I/O window cannot inherit the old
+      // window — the round is refused and the restart re-observes.
+      tokens: observed.candidates,
+    };
     this.bindingFollowObserved.set(id, recorded);
     if (debounceReady(next, now)) {
       await this.resolveBindingFollow(id, { trigger: "auto", entry: recorded });
@@ -5884,10 +5892,29 @@ export class Runtime {
     }
     if (trigger === "auto") {
       const sameKind = entry?.kind === view.kind;
+      // R4/I6: when the observed handle set is unchanged, the candidate
+      // tokens must be too — a restart (new incarnation/pty) inside the
+      // I/O window cannot inherit the stability window. A changed handle
+      // set is the kind/mode gate's business (the provisional observation
+      // deliberately never sees the worker exclusions, and card/none
+      // degradations are declared).
+      const sameHandles =
+        entry?.tokens?.length === view.candidates.length &&
+        entry.tokens.every((t, i) => t.handle === view.candidates[i].handle);
+      const sameTokens =
+        !entry?.tokens ||
+        !sameHandles ||
+        entry.tokens.every((t, i) =>
+          isDeepStrictEqual(t, view.candidates[i]),
+        );
       const degraded =
         ["auto-inplace", "auto-same"].includes(entry?.mode) &&
         ["card", "none"].includes(view.mode);
-      if (!sameKind || !(entry?.mode === view.mode || degraded))
+      if (
+        !sameKind ||
+        !sameTokens ||
+        !(entry?.mode === view.mode || degraded)
+      )
         return { status: "superseded", reason: "observation-changed" };
     }
     if (view.mode === "none") {
