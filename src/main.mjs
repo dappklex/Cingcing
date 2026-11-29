@@ -1929,6 +1929,47 @@ async function composePlugin(host, options, atomic) {
       await refreshHealth();
       return { ok: true };
     });
+    // Sole entry face for the credential the live gateway launch reads
+    // (claude-managed.mjs's `claude:<projectId>:<profileId>` read point) —
+    // this is the owner typing the secret once, not a model mapping.
+    handle("set-claude-credential", async (input) => {
+      if (
+        !input ||
+        Object.getPrototypeOf(input) !== Object.prototype ||
+        Reflect.ownKeys(input).length !== 3 ||
+        !["projectId", "profileId", "value"].every((k) =>
+          Reflect.ownKeys(input).includes(k),
+        )
+      )
+        throw new Error(
+          "set-claude-credential 需要恰好 projectId、profileId、value 三个字段。",
+        );
+      // Same key derivation as the launch read point; null on ':' in either id.
+      const claudeModule = new URL("./claude-managed.mjs", import.meta.url);
+      const { claudeCredentialRef } = await import(claudeModule.href);
+      const ref = claudeCredentialRef(input.projectId, input.profileId);
+      if (typeof ref !== "string" || !ref)
+        throw new Error(
+          "projectId 与 profileId 必须是不含冒号的短标识符。",
+        );
+      const { value } = input;
+      // Verbatim the launch read's acceptance test (claude-managed.mjs):
+      // a value the read would refuse is never written.
+      if (
+        !(
+          typeof value === "string" &&
+          !!value.trim() &&
+          !value.includes("\0") &&
+          value.isWellFormed() &&
+          Buffer.byteLength(value) <= 4096
+        )
+      )
+        throw new Error(
+          "value 必须是至多 4096 字节、无空字符且格式完好的非空字符串。",
+        );
+      await runtime.serial(() => secrets.set(ref, value));
+      return { ok: true, credentialRef: ref };
+    });
     handle("rebind", async ({ id, terminalHandle }) => {
       const p = runtime.project(id);
       await validateBinding({
