@@ -705,19 +705,19 @@ test(
       "final",
     ])
       assert.ok(steps.includes(step), "missing step " + step + " in " + JSON.stringify(steps));
-    // The red control really ran against prepare's evidence digest, and the
-    // dead arm really took the dead path and retired the stale lock.
+    // The driver's record() lays the facts flat on the step object
+    // ({ step, refusal, ... }) — there is no nested detail key.
     assert.equal(
-      report.steps.find((s) => s.step === "p3-prepare-red-control").detail.refusal,
+      report.steps.find((s) => s.step === "p3-prepare-red-control").refusal,
       "evidence changed since inspect",
     );
     const p4Seal = report.steps.find((s) => s.step === "p4-seal");
     assert.ok(
-      Number.isInteger(p4Seal.detail.staleLockRetired) && p4Seal.detail.staleLockRetired > 0,
+      Number.isInteger(p4Seal.staleLockRetired) && p4Seal.staleLockRetired > 0,
       "the P3 writer's stale lock was retired into the P4 stage",
     );
     assert.equal(
-      report.steps.find((s) => s.step === "inspect-dead").detail.mode,
+      report.steps.find((s) => s.step === "inspect-dead").mode,
       "dead",
       "the inspect reached after the host swap records the dead mode",
     );
@@ -727,7 +727,7 @@ test(
       ["p2-copy", "p3-candidate", "p4-candidate"],
     );
     assert.match(
-      JSON.stringify(report.steps.find((s) => s.step === "final").detail),
+      JSON.stringify(report.steps.find((s) => s.step === "final")),
       /P2 stage census \+ releases listing unchanged/,
       "the production pins are recorded in the final step",
     );
@@ -803,7 +803,7 @@ test(
     const src = readFileSync(join(root, "scripts/stage-owner-pilot.mjs"), "utf8");
     const branch = src.slice(
       src.indexOf("function verifyLivePackage"),
-      src.indexOf("function verifyRollbackState"),
+      src.indexOf("function verifyStartingJournal"),
     );
     assert.match(
       branch,
