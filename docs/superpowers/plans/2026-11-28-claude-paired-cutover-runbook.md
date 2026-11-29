@@ -1499,6 +1499,10 @@ P2 于 2026-11-29 14:25:45 上线生效（§10.2 1j 门即以该落定签名为�
 | `b9d580d`（修复 R8） | dead 侧缺 inventory 显式拒的行为钉：删 artifacts.json 的 dead 世界恰以 "The failed predecessor's stage has no inventory receipt" 拒、零写（红对照：摘掉显式 need 则退化为 stageReader 通用句——用例钉的是显式消息） |
 | 修复轮手册提交（本提交） | 本节 + §10.2 1j 的门模块说明（doc-only）；全手册对修复轮改文件的行号引用重新对准 |
 | `b41c3f7`（修复 11，R7 的伴随重钉） | 行为套件自托管守卫用例的逐文件拷贝清单补上 `p3-cross-generation-gate.mjs`——R7 抽取后驱动多了一条静态兄弟 import，旧清单拷出的驱动在模块加载即 ERR_MODULE_NOT_FOUND、到不了用例所钉的自己仓库守卫（红 = final-rehearsal.log on 8274633：11/7/1/3）；断言零改动（status 1、守卫正则、无 overlay 提交、sim 树 census 均原样——census 在拷贝后采集）；绿 = final-rehearsal2.log 11/8/0/3 skip |
+| `9bb839b`（隔离轮 1，Codex §Q6） | 夹具层「真实工作区隔离」：新模块 `scripts/rehearsal/rehearsal-workspaces.mjs`（只 import node 内建），驱动在**两条生产 state 复制链的写回之前**重写全部 projects/connectionWorkspacePath/targets 的 workspacePath 到预演私有 work root（`<work>/workspaces`，0700 + git init，git 失败披露不吞），并在 boot() 每次 `startInstalledLoader` 之前对 state 现读字节断言不再解析任何生产路径（前缀 = 全部原 workspacePath + 生产 stateDir + 真实 HOME 的 cingcing 目录，realpath/resolve 归一 + 分隔符结尾）；拒绝 = 非零退出 + 0600 报告 `report.isolation.lastRefusal`。详见 §11.3 隔离段 |
+| `584e7c1`（隔离轮 2） | 单元套件 `test/claude-rehearsal-workspaces.test.mjs` 11 例（重写覆盖/互异、深拷不改输入、三类残留各带字段路径、前缀边界 `/a/b` 不吃 `/a/bc`、0700/git/失败披露、幂等、内建-only import 钉）；行为套件增隔离报告钉（`isolation.productionPathsAbsent === true`、workRoot 形状、报告无真实路径泄漏、`.superpowers` 预演工件豁免）+ 静态接线钉（两链重写 + boot 断言序、无 isolationAllowlist、零命中注释更正）+ 自托管守卫拷贝清单补 `rehearsal-workspaces.mjs`。红证据 = 旧树 72a1b14 上单元套件 ERR_MODULE_NOT_FOUND（unit-red.log）+ 静态钉对 72a1b14 blob 探针全红（static-pin-red.log，不执行旧驱动——行为红会重写真实工作区，恰是本缺陷） |
+| `8f00057`（隔离轮 3，I4） | I4 排查命中 `scripts/verify-settlement-site-real.mjs`（复制生产 state 文件且启动候选）接线同一隔离层（前缀收集 + 重写 + 0600 隔离 state + candidate/rollback 两处 boot 前 `assertBootIsolated`，`site.isolation` 落盘）；其余命中为实验/合成或只读守卫，无生产写路径（详见报告 I4 清单）；`scripts/release/loader-boundary-rehearsal.mjs` 属 scripts/release/** 范围外（且从操作者传入的离线备份启动，非活生产）→ 已向协调者标记 |
+| 隔离轮手册提交（本提交） | 本节 §11.1 链表四行 + §11.3 的「真实工作区隔离」段（doc-only） | |
 
 ### 11.2 跨世代门（详见 §10.2 1j）
 
@@ -1528,6 +1532,26 @@ main.mjs 以被测克隆经 `bundleOwnerPair` 重打包并**重钉 artifacts.jso
 main.mjs `ownerPilotStartAvailable: !handover` 的换装后写者先例，switch 的 inEffect 分支对活写者运行）。
 零命中扫描按**文件名/目录名**豁免（artifacts.json / state.json / credential-intents.json，以及名为
 candidate / rollback / retired-predecessor 的目录），针不含生产工作区前缀。
+
+**真实工作区隔离（发布级修复，Codex 复核第 4 轮 §Q6）**：上述字节副本里的生产 `state.json`
+逐字携带真实项目的 `projects[].workspacePath` / `connectionWorkspacePath` /
+`targets[].workspacePath`，而被启动候选的 Runtime 会在每次启动时对这些路径写连接文件
+（`src/runtime.mjs` `writeConnection` → `writeConnectionFile`：`<workspacePath>/.cingcing/` 下的
+`connection.json`、`.gitignore` 与 git `info/exclude`）——隔离层落地前，行为套件每跑一次就把全部
+真实项目目录的连接文件覆盖一遍。因此规则是：**预演复制生产 state 后，夹具必须把 projects /
+targets / connectionWorkspacePath 的 workspacePath 重写到预演私有 work root，并在每次启动候选
+之前断言 state 中不再解析任何真实工作区、生产 stateDir 或真实 HOME 路径；预演通过不代表未写入
+真实目录——以预演报告的 `isolation` 记录为准。** 落地形态：`scripts/rehearsal/rehearsal-workspaces.mjs`
+（只 import node 内置模块，拷出驱动无仓库也能加载）；两条复制链（P1/P2 链与 `--p3-only` 链）都在
+写回 state.json **之前**调用重写（每字段独立目录，序号前缀保证唯一；输入 state 不被修改），
+`boot()` 在每次 `startInstalledLoader` **之前**对磁盘上的当前 state 重跑前缀断言（前缀 = 重写前全部
+workspace 路径 + 生产 stateDir + 真实 HOME 的 `.local/share/cingcing`，按分隔符定界，`/a/b` 不误伤
+`/a/bc`；拒绝 = `report.isolation.lastRefusal` + 0600 报告照写 + 非零退出）；重写后的工作区是新建的
+0700 git 仓库（连接文件的 git 排除路径属于被预演的行为；git 不可用→报告披露，绝不静默）。失真已
+披露：重写工作区是空仓库而非真实项目树，路由/名册/账本数据仍真实。同一层也接入
+`scripts/verify-settlement-site-real.mjs`（它同样复制生产 state 并启动候选）；
+`scripts/release/loader-boundary-rehearsal.mjs` 启动的候选来自操作员传入的离线副本（切换日备份，
+非活生产），属 `scripts/release/**` 范围，另行裁定。
 
 24 步（每步真实 stage 调用，除非注明机械）：
 
