@@ -174,4 +174,70 @@ test("a Claude proposal refuses whatever the switch step would refuse, without w
     }),
     { code: "CLAUDE_HANDOVER_SETTLEMENT_STALE" },
   );
+  // A tampered settlement whose facts carry a foreign anchor digest (only the
+  // digest differs — ledger file identity and the rest still match) is stale
+  // too (D2/M05): the record builder compares the settlement facts' digests
+  // against the CURRENT anchor, not just the ledger file id.
+  const tampered = structuredClone(
+    pilotSettlement({ ledgerFile: s.ledgerFile, state: current, projectId: "p" }),
+  );
+  tampered.facts.anchorDigest = "d".repeat(64);
+  assert.throws(
+    () => claudeHandoverProposal({
+      file,
+      state: current,
+      projectId: "p",
+      settlement: tampered,
+    }),
+    { code: "CLAUDE_HANDOVER_SETTLEMENT_STALE" },
+  );
+});
+
+// The bc15c26 record shape, pinned before the R1 extraction of the record
+// builder: the pre-switch handover carries NO inEffect (the production P2
+// shape), the key order is exactly the committed one, and the post-switch
+// form appends inEffect {decidedAt, notBefore} and nothing else. The R1
+// refactor of claudeHandoverProposal must keep this byte-identical.
+test("the handover record keeps the committed pre-switch shape and key order", (t) => {
+  const s = site(t);
+  const { handover } = s.derive();
+  const anchorDigest = handoverDigest(s.anchor);
+  const activationsDigest = handoverDigest([s.activation]);
+  assert.deepEqual(Object.keys(handover), [
+    "version", "projectId", "anchorDigest", "activationsDigest", "settlement",
+  ]);
+  assert.deepEqual(Object.keys(handover.settlement), [
+    "schema", "ledgerFileId", "enrollmentId", "lifecycle", "anchorDigest", "activationsDigest",
+  ]);
+  assert.equal(Object.hasOwn(handover, "inEffect"), false);
+  assert.deepEqual(handover, {
+    version: 1,
+    projectId: "p",
+    anchorDigest,
+    activationsDigest,
+    settlement: {
+      schema: 6,
+      ledgerFileId: s.anchor.ledgerFileId,
+      enrollmentId: "e",
+      lifecycle: "disabled",
+      anchorDigest,
+      activationsDigest,
+    },
+  });
+  // The decided form: inEffect is exactly {decidedAt, notBefore}, appended last.
+  const decided = s.derive({ version: 1, projectId: "p", profile: s.profile }, (state) => {
+    state.ownerPilotClaudeHandover = {
+      version: 1,
+      projectId: "p",
+      handovers: [{ decidedAt: 10, notBefore: 20, anchorDigest, activationsDigest }],
+    };
+  }).handover;
+  assert.deepEqual(Object.keys(decided), [
+    "version", "projectId", "anchorDigest", "activationsDigest", "settlement", "inEffect",
+  ]);
+  assert.deepEqual(decided.inEffect, { decidedAt: 10, notBefore: 20 });
+  assert.deepEqual(
+    { ...decided, inEffect: undefined },
+    { ...handover, inEffect: undefined },
+  );
 });

@@ -13,7 +13,7 @@ import {
   projectActivations,
 } from "../../src/managed-owner-pilot-handover.mjs";
 import { isClaudeIdentity } from "../../src/managed-claude-routing.mjs";
-import { absent } from "./owner-pilot-site.mjs";
+import { absent, identity, need } from "./owner-pilot-site.mjs";
 
 export const claudeProposalKeys = ["version", "projectId", "profile"];
 // The same keys the plugin's composition accepts for a Claude profile.
@@ -55,6 +55,40 @@ function bindingRefusal(state, projectId, anchor) {
 }
 
 /**
+ * The handover record for a settled pilot: the current anchor and activation
+ * digests, the settlement facts, and — when the pilot route is formally closed
+ * and a handover is in effect (`inEffect` = {decidedAt, notBefore}) — that
+ * in-effect entry, verified against the same digests. Every refusal the switch
+ * step would raise for the record raises here; nothing is written.
+ */
+export function claudeHandoverRecord({ state, projectId, settlement, inEffect }) {
+  if (!settlement?.settled)
+    throw refusal("CLAUDE_HANDOVER_UNSETTLED", settlement?.message ?? "Pilot settlement is missing");
+  const anchor = state.ownerPilotLedger;
+  const anchorDigest = handoverDigest(anchor);
+  const activationsDigest = handoverDigest(projectActivations(state, projectId));
+  if (inEffect) {
+    const live = ownerPilotHandoverInEffect(state, projectId);
+    if (live.anchorDigest !== anchorDigest || live.activationsDigest !== activationsDigest)
+      throw refusal("CLAUDE_HANDOVER_BINDING", "The handover in effect differs from the formally closed pilot route");
+  }
+  if (
+    settlement.facts.anchorDigest !== anchorDigest ||
+    settlement.facts.activationsDigest !== activationsDigest ||
+    settlement.facts.ledgerFileId !== anchor.ledgerFileId
+  )
+    throw refusal("CLAUDE_HANDOVER_SETTLEMENT_STALE", "Pilot settlement does not describe this Core state");
+  return {
+    version: 1,
+    projectId,
+    anchorDigest,
+    activationsDigest,
+    settlement: settlement.facts,
+    ...(inEffect && { inEffect }),
+  };
+}
+
+/**
  * Read the operator's proposal file ({version:1, projectId, profile}) and derive
  * the candidate for the anchor project. `state` is the Core state as read from
  * disk (never a copy from the writer) and `settlement` the physical settlement
@@ -89,21 +123,8 @@ export function claudeHandoverProposal({ file, state, projectId, settlement }) {
     if (!live) throw decided;
     inEffect = { decidedAt: live.decidedAt, notBefore: live.notBefore };
   }
-  if (!settlement?.settled)
-    throw refusal("CLAUDE_HANDOVER_UNSETTLED", settlement?.message ?? "Pilot settlement is missing");
-  const anchorDigest = handoverDigest(anchor);
-  const activationsDigest = handoverDigest(projectActivations(state, projectId));
-  if (inEffect) {
-    const live = ownerPilotHandoverInEffect(state, projectId);
-    if (live.anchorDigest !== anchorDigest || live.activationsDigest !== activationsDigest)
-      throw refusal("CLAUDE_HANDOVER_BINDING", "The handover in effect differs from the formally closed pilot route");
-  }
-  if (
-    settlement.facts.anchorDigest !== anchorDigest ||
-    settlement.facts.activationsDigest !== activationsDigest ||
-    settlement.facts.ledgerFileId !== anchor.ledgerFileId
-  )
-    throw refusal("CLAUDE_HANDOVER_SETTLEMENT_STALE", "Pilot settlement does not describe this Core state");
+  const handover = claudeHandoverRecord({ state, projectId, settlement, inEffect });
+  const { anchorDigest, activationsDigest } = handover;
   // The audience comes from the trusted anchor; the project record must still
   // carry the same owner and application as the anchor.
   const binding = bindingRefusal(state, projectId, anchor);
@@ -131,14 +152,7 @@ export function claudeHandoverProposal({ file, state, projectId, settlement }) {
       ],
       profile,
     },
-    handover: {
-      version: 1,
-      projectId,
-      anchorDigest,
-      activationsDigest,
-      settlement: settlement.facts,
-      ...(inEffect && { inEffect }),
-    },
+    handover,
   };
 }
 
@@ -354,6 +368,66 @@ export const readSwitched = (stage) => {
   const file = join(stage, switchedFile);
   return absent(file) ? null : JSON.parse(readFileSync(file, "utf8"));
 };
+/**
+ * The switched receipt must bind the candidate start it was recorded for:
+ * the same generation as the completion record, this stage, this runtime,
+ * this ledger, and the settlement of the ledger as it is now. In dead mode
+ * the generation cannot be re-derived from any live process, so the writer
+ * record is bound too — its stage and ledger, the recorded process lines,
+ * and the candidate package the site record names (by path and identity).
+ * Any drift refuses before anything is written.
+ */
+export function assertSwitchedReceiptBindsCandidate({
+  switched,
+  complete,
+  stage,
+  site,
+  settlement,
+  dead = false,
+  writerRecord,
+}) {
+  need(
+    complete?.generation && isDeepStrictEqual(switched?.generation, complete.generation),
+    "The switched receipt is not this candidate start's",
+  );
+  need(switched.stage === stage, "The switched receipt is not this stage's");
+  need(switched.runtimeId === site.runtimeId, "The switched receipt is not this runtime's");
+  need(switched.sqliteId === site.sqliteId, "The switched receipt is not this ledger's");
+  need(
+    isDeepStrictEqual(switched.settlement, settlement.facts),
+    "The switched receipt's settlement is not this ledger's settlement",
+  );
+  // Provenance flags, not two different settlements: the switch step writes
+  // exactly three shapes — the decided entry (decided:true, no reissued key),
+  // the receipt-lost re-issue (decided:false, reissued:true), and the
+  // verified-in-effect entry (decided:false, no reissued key). Any other
+  // combination was not written by the writer.
+  need(
+    (switched.decided === true && switched.reissued === undefined) ||
+      (switched.decided === false &&
+        (switched.reissued === true || switched.reissued === undefined)),
+    "The switched receipt's provenance flags are not a writer shape",
+  );
+  if (!dead) return;
+  need(writerRecord.stage === stage, "The writer record is not this stage's");
+  need(writerRecord.sqliteId === site.sqliteId, "The writer record is not this ledger's");
+  need(
+    complete.generation.main === writerRecord.mainProcess,
+    "The recorded generation is not this writer's recorded process line",
+  );
+  need(
+    complete.generation.context === writerRecord.contextProcess,
+    "The recorded generation is not this writer's recorded Context line",
+  );
+  need(
+    site.candidate === join(stage, "candidate"),
+    "The predecessor candidate is not the staged package",
+  );
+  need(
+    identity(site.candidate, true) === site.candidateId,
+    "The candidate identity is not the staged package's",
+  );
+}
 /**
  * Whether a panel snapshot's `ownerPilotStartAvailable === false` is the
  * handover this stage carries: the switched receipt (or the handover the

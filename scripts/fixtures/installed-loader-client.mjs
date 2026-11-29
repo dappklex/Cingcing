@@ -1,6 +1,7 @@
 // Test supervisor only. The installed worker loads the actual bundled default entry.
 import assert from "node:assert/strict";
 import { fork, spawn } from "node:child_process";
+import { openSync } from "node:fs";
 import { once } from "node:events";
 export async function startInstalledLoader({
   pluginRoot,
@@ -11,6 +12,9 @@ export async function startInstalledLoader({
   // Optional argv prefix wrapped around the loader (e.g. a sandbox-exec
   // profile). Additive: absent, the loader is forked exactly as before.
   wrap,
+  // Optional append-mode capture for the loader's stderr (the writer's
+  // [Cingcing] diagnostic lines). Additive: absent, stderr stays discarded.
+  stderrPath,
 }) {
   const env = {
     ELECTRON_RUN_AS_NODE: "1",
@@ -18,11 +22,12 @@ export async function startInstalledLoader({
     TMPDIR: dir,
     PATH: "/usr/bin:/bin",
   };
+  const stderr = stderrPath ? openSync(stderrPath, "a") : "ignore";
   const child = wrap
     ? spawn(wrap[0], [...wrap.slice(1), loader], {
         serialization: "json",
         cwd: home,
-        stdio: ["ignore", "ignore", "ignore", "ipc"],
+        stdio: ["ignore", "ignore", stderr, "ipc"],
         env,
       })
     : fork(loader, [], {
@@ -33,7 +38,7 @@ export async function startInstalledLoader({
         // every message silently fails to parse.
         serialization: "json",
         cwd: home,
-        stdio: ["ignore", "ignore", "ignore", "ipc"],
+        stdio: ["ignore", "ignore", stderr, "ipc"],
         env,
       });
   const exit = once(child, "exit");
@@ -115,7 +120,11 @@ export async function startInstalledLoader({
       });
     });
   }
-  const timer = setTimeout(() => child.kill("SIGTERM"), 12000);
+  // The installed loader emits ready only after the plugin's full offline
+  // boot; under post-suite machine load that has exceeded 12 s (the worker
+  // record showed startup complete while the client already SIGTERMed), so
+  // the ready window is the boot's, not a greeting's.
+  const timer = setTimeout(() => child.kill("SIGTERM"), 30000);
   try {
     await ready;
   } catch (e) {

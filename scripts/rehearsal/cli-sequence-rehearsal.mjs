@@ -47,7 +47,18 @@
 //
 // Usage:
 //   node scripts/rehearsal/cli-sequence-rehearsal.mjs --clone <abs> \
-//     --report <abs> [--p1-only [--red-control-seal]]
+//     --report <abs> [--p1-only [--red-control-seal] | --p3-only]
+//
+// --p3-only (post-cutover successor sequence): the P1→P2 chain cannot run on
+// the post-cutover site (its pin derivation requires the tail still enabled),
+// so the chain invocations refuse at a production-state gate (exact stderr
+// line, exit 4, 0600 gate report — see the gate below). --p3-only instead
+// builds the "P2 in effect" fixture from the production read-only surface
+// (the four state files plus a copy of the production P2 stage, bridged and
+// re-anchored, its site-bound candidate pair re-bundled from the clone under
+// test — see p3Sequence) and really runs inspect-handover-predecessor
+// / prepare-after-handover / verify / seal for the live successor and the
+// dead-predecessor recovery (--failed-stage) through to the P4 candidate.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
@@ -63,11 +74,18 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
 import { commonDirFor, insideWorkTree } from "./git-common-dir.mjs";
+import { P3_GATE_LINE, p3GateVerdict } from "./p3-cross-generation-gate.mjs";
+import {
+  assertRehearsalIsolated,
+  collectRehearsalIsolationPrefixes,
+  createRehearsalWorkspaces,
+  rewriteRehearsalWorkspaces,
+} from "./rehearsal-workspaces.mjs";
 
 const driverRoot = realpathSync(fileURLToPath(new URL("../..", import.meta.url)));
 const executable =
@@ -81,6 +99,12 @@ const executable =
 // proven. No production path is written, opened as SQLite, or renamed.
 const prodR13 =
   "/Users/shuli/orca/projects/Cingcing/.superpowers/releases/r13-diagnostics-280";
+// --p3-only: the production P2 stage ("P2 in effect" fixture source) and the
+// releases root whose top-level listing must stay unchanged. Read-only
+// toward production, like prodR13 above.
+const prodP2Stage =
+  "/Users/shuli/orca/projects/Cingcing/.superpowers/releases/p2-handover-43ff618";
+const prodReleases = "/Users/shuli/orca/projects/Cingcing/.superpowers/releases";
 
 const arg = (name) => {
   const i = process.argv.indexOf(name);
@@ -89,6 +113,7 @@ const arg = (name) => {
 const cloneRaw = arg("--clone");
 const reportPath = arg("--report");
 const p1Only = process.argv.includes("--p1-only");
+const p3Only = process.argv.includes("--p3-only");
 const redControlSeal = process.argv.includes("--red-control-seal");
 assert.ok(cloneRaw && cloneRaw.startsWith("/"), "--clone must be an absolute path");
 assert.ok(reportPath && reportPath.startsWith("/"), "--report must be an absolute path");
@@ -99,6 +124,25 @@ assert.ok(
   !redControlSeal || p1Only,
   "--red-control-seal requires --p1-only: it recreates the seal defect that only the --p1-only red control records",
 );
+assert.ok(
+  !p3Only || (!p1Only && !redControlSeal),
+  "--p3-only runs the post-cutover successor sequence alone; it excludes --p1-only/--red-control-seal",
+);
+
+// The post-cutover gate itself sits AFTER the clone-quality guards below —
+// their refusals (own repo / bare / linked worktree) must keep their own
+// exit-1 messages. Its helpers are declared here because the gate runs
+// during module evaluation and a later const would be TDZ.
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const jsonFile = (path, value) =>
+  writeFileSync(path, JSON.stringify(value, null, 2) + "\n", {
+    flag: "wx",
+    mode: 0o600,
+  });
+const writeFile = (path, value) => writeFileSync(path, value, { mode: 0o600 });
+const readJson = (path) => JSON.parse(readFileSync(path, "utf8"));
+const slice = (v) => (typeof v === "string" && v.length > 14 ? v.slice(0, 12) + "…" : v);
+const stderrBoth = (r) => (r.stderr ?? "").slice(0, 900) + "\n…\n" + (r.stderr ?? "").slice(-300);
 // --clone must not be this driver's own repository or any of its linked
 // worktrees: the rehearsal commits disclosed overlay commits into its
 // target, and on a real tree that would rewrite the checked-out branch.
@@ -144,21 +188,55 @@ const gitEnv = () => {
   return env;
 };
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const jsonFile = (path, value) =>
-  writeFileSync(path, JSON.stringify(value, null, 2) + "\n", {
-    flag: "wx",
-    mode: 0o600,
-  });
-const writeFile = (path, value) => writeFileSync(path, value, { mode: 0o600 });
-const readJson = (path) => JSON.parse(readFileSync(path, "utf8"));
-const slice = (v) => (typeof v === "string" && v.length > 14 ? v.slice(0, 12) + "…" : v);
+// ---------- post-cutover gate ----------
+// The P1→P2 chain derives its release pin while the production tail is still
+// enabled; on the post-cutover site (the pilot settled, its tail route
+// blocked and closed) that chain is impossible. The pure decision lives in
+// p3-cross-generation-gate.mjs (importable, unit-pinned); the driver keeps
+// the mechanics: every chain invocation with a LEGITIMATE throwaway clone
+// refuses HERE — before the four-file copy and any synthetic site write —
+// with the exact one-line stderr and exit 4, after writing a 0600 gate
+// report. Only that exact signature refuses: a pre-settlement state (or no
+// readable production state.json) proceeds unchanged. --p3-only is the
+// post-cutover path and skips the gate.
+const prodStateJson = "/Users/shuli/.local/share/cingcing/state.json";
+if (!p3Only && existsSync(prodStateJson)) {
+  // Loaded here, only when the gate actually evaluates — after the
+  // clone-quality guards: a copied-out driver (the self-invocation sim) has
+  // no src/ beside it and must still refuse on its own-repo guard instead of
+  // dying on a missing module before any guard runs.
+  const { independentLoginRenewal } = await import(
+    pathToFileURL(join(driverRoot, "src/managed-owner-pilot-contract.mjs"))
+  );
+  const bytes = readFileSync(prodStateJson, "utf8");
+  const verdict = p3GateVerdict(bytes, { independentLoginRenewal });
+  if (verdict) {
+    const gateDir = realpathSync(mkdtempSync(join(tmpdir(), "cingcing-p3-gate-")));
+    const gateReport = join(gateDir, "report.json");
+    writeFile(
+      gateReport,
+      JSON.stringify(
+        {
+          refusal: P3_GATE_LINE,
+          site: verdict,
+        },
+        null,
+        2,
+      ) + "\n",
+    );
+    chmodSync(gateReport, 0o600);
+    process.stdout.write("p3 gate report → " + gateReport + "\n");
+    process.stderr.write(P3_GATE_LINE + "\n");
+    process.exit(4);
+  }
+}
 
 const report = {
   sensitivity:
     "SENSITIVE: this report carries real production ids (activation/message/project, truncated for display). It is written 0600 and must never be committed.",
   tree: {
     p1Only,
+    p3Only,
     redControlSeal,
     cloneHead: null,
     overlayCommit: null,
@@ -171,8 +249,12 @@ const report = {
       "prepare-after-r13-diagnostics structurally refuses on any synthetic site (the r13 reservation is pinned to the production ledger's dev/ino/birthtimeNs identity, stage :648-654, before any mkdirSync); the P1 stage is assembled mechanically replicating prepare's post-gate writes (:759-812), with the settlement pin derived by the clone's real ownerPilotSettlementSite module while the tail is still enabled",
     shimHostObservation:
       "host observation is synthetic: scripts/rehearsal/orca-shim.mjs reached through a disclosed overlay commit redirecting only the clone's cli const; approval fingerprints are sha256('dev:'+dir)[0:32] prefixed ap1- (shim facts); after each offline boot the synthetic connected roster and worker health are re-asserted in state.json (shim-fact domain, before/after recorded)",
+    p3Fixture:
+      "--p3-only: the 'P2 in effect' fixture is built by DRIVER CODE from the production read-only surface — byte copies of the four state files plus a copy of the production P2 stage — with disclosed mechanical bridges: the anchor's ledgerFileId re-pointed at the copy ledger (rehearsal-only, D' = handoverDigest of the re-anchored anchor) and the Core settlement's ledgerFileId carried with it (core.mjs settlement validation requires settlement.ledgerFileId === anchor.ledgerFileId); Core's handover entry re-anchored to D' with production decidedAt/notBefore kept AND stripped to exactly the four entry keys (the production reissued receipt carries receipt-level extras — projectId, routing — that Core's validateOwnerPilotHandover refuses, so the bridge re-derives the Core-form entry and the projectId travels separately); Core's claudeLedger record removed so the REAL writer's first route assembly creates and fixes the synthetic managed-claude.sqlite itself (product-verified stamping); the site config baked in main.mjs's managedClaudeRouting.projects[].handoff anchorDigest re-pointed to D' AND activationsDigest re-pointed at the fixture's current activations digest (pilotHandoff re-derives both from the live snapshot every boot — 'Claude handoff anchor changed' / 'Owner pilot route is not formally closed as recorded'; the isolation rewrite changes the activations' workspaceRealpath surfaces, so the production routing digest would refuse as stale); the P2 stage's site record re-derived for the synthetic site (stage/candidate/identities/host facts recomputed, retired-predecessor placeholder, settled-candidate self-pin, managedClaudeHandover re-derived via claudeHandoverRecord on the bridged Core (D' + the CURRENT activations digest — the successor prepare re-derives and compares, so switch-time production digests would refuse as stale) with the in-effect entry appended for the rehearsal's own P2-copy steps) and the candidate/rollback main.mjs re-bundled from the clone under test with that record via the clone's own bundleOwnerPair — the production candidate is site-bound at build (activate pins loader argv/ppid/candidate dir) so a verbatim copy can never boot; the production static assets (orca-plugin.json, context-worker.mjs) stay the copied originals; prepared.json/stopped-backup stage fields re-pointed, the backup's pinned state-file copies + digest entries re-pointed at the fixture's current bytes (production drifted since the cutover backup; activate re-runs assertBackup against the live stateDir files), and artifacts.json's candidate/rollback manifest maps re-pinned to the re-bundled pair (verifyManifests compares BOTH packages against this map on record-candidate/verify/seal — prepare pins the map it builds the same way, and the verbatim production pins can never match a re-bundle); the four candidate records and the switched receipt deleted so the real steps rewrite them; a post-bridge zero-hits scan proves no DRIVER-WRITTEN synthetic .json names the production .superpowers path (the three verbatim production-state copies — artifacts.json's release-identity fields and the state/credential copies in the stateDir and stopped backup — are exempted as the same disclosed class as syntheticSite); the production P2 stage tree and the releases top-level listing are census-pinned unchanged before/after; the shim serves startAvailable:false plus the carried handover so the snapshot mirrors the post-cutover writer precedent (main.mjs ownerPilotStartAvailable: !handover) and the switch's inEffect branch runs against a live writer; the offline writer's WS-flap persist is mitigated the disclosed way — applyHealth before every stage invocation, flap-refusal retries, and SIGSTOP/SIGCONT of the rehearsal's own writer pair across the four state.json-reading invocations (record-candidate ×3, live verify; shimFacts.writerFreezes), the boot's loader stderr captured through the fixture's stderrPath for diagnostics",
     productTransactions:
       "the settle is landed mechanically through the clone's real reconcileRetiredOwnerTail module (what the trusted close writes), the two writer processes are frozen (SIGSTOP) from the settle through P2 verify so the offline WS-flap persist cannot drop the settled facts (resumed before the stop), and the switch's trusted-writer Core decision is refused at the shim boundary (intent written, no switched receipt, Core untouched); all of it stays covered by the real-handler suites — first real runs on cutover day",
+    workspaceIsolation:
+      "every state assembled from production bytes (the P1/P2 chain copy and the --p3-only P2-stage chain copy) has its projects' / targets' / connectionWorkspacePath values, its nativeSessions[<key>].anchor.workspacePath session anchors, its messages[].target.workspacePath routing targets, its messages[].attachment.path file references and every other exact copy of a claimed original anywhere in the state (nativeAlert session anchors, delivery targets/anchors — generic exact-match tier) rewritten into rehearsal-private 0700 git repos under the work root BEFORE the state.json write-back (scripts/rehearsal/rehearsal-workspaces.mjs; the booted Runtime otherwise writes connection files into the real project dirs via src/runtime.mjs writeConnection; the rewrite runs through one equality-preserving map — identical originals land on identical paths, so the production path equalities the routing relies on keep holding, src/native.mjs sessionAnchor + src/runtime.mjs targetProject; attachment files are not materialized — the state's real sha256 digests stay, a re-delivery read would ENOENT; the anchors' transcriptPath stays a read-only verbatim reference, outside the forbidden prefix set), and boot() refuses any state that still resolves a production workspace, the production stateDir or the real HOME's .local/share/cingcing before every loader start (refusal names every residue field path = report.isolation.lastRefusal, 0600 report, nonzero exit); the rewritten workspaces are fresh empty git repos — rehearsal distortion, disclosed in report.isolation",
     candidateAttemptReceipt:
       "candidate-attempt.json is written mechanically per boot — the {stage, pid, hostPid} receipt record-candidate's candidateGeneration cross-checks",
     trueOrder:
@@ -186,7 +268,7 @@ const report = {
     connectionRepairs: [],
     approvalFingerprints: [],
     snapshotShape:
-      "worker{lifecycle,startup,connections}, projects[connectionStatus], ownerPilotInspection, ownerPilotStartAvailable",
+      "worker{lifecycle,startup,connections}, projects[connectionStatus], ownerPilotInspection, ownerPilotStartAvailable (state.startAvailable ?? true), ownerPilotClaudeHandover{projectId,decidedAt,notBefore} (only when the shim state carries a handover)",
   },
 };
 const record = (step, facts) => {
@@ -318,6 +400,7 @@ async function main() {
   const { bundleOwnerPair } = await im("scripts/release/bundle-owner-pair.mjs");
   const { ownerPilotSettlementSite } = await im("scripts/release/owner-pilot-settlement-site.mjs");
   const { pilotLedgerFileId, pilotSettlement } = await im("scripts/release/pilot-settlement.mjs");
+  const { claudeHandoverRecord } = await im("scripts/release/claude-handover-proposal.mjs");
   const { inspectRetiredTail } = await im("src/owner-pilot-successor-ledger.mjs");
   const { reconcileRetiredOwnerTail, ownerSettlementAuthorizationText } = await im(
     "src/managed-owner-pilot-contract.mjs",
@@ -425,6 +508,7 @@ async function main() {
 
   const stageScript = join(clone, "scripts/stage-owner-pilot.mjs");
   report.shimFacts.stageFlapRetries = [];
+  report.shimFacts.writerFreezes = [];
   // The offline worker flaps its synthetic connection health (its WS retry
   // loop cannot connect); the stage actions read state.json directly, so
   // every invocation first re-asserts the roster (shim-fact domain,
@@ -447,17 +531,39 @@ async function main() {
     });
     return { status: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
   };
-  const stage = (action, dir, flags = []) => {
-    let r = stageOnce(action, dir, flags);
-    for (let attempt = 1; r.status !== 0 && attempt < 3 && rosterFlap.test(r.stderr); attempt++) {
-      report.shimFacts.stageFlapRetries.push({
-        action,
-        attempt,
-        refusal: ((r.stderr.match(/Error: [^\n]+/) ?? [""])[0] ?? "").slice(0, 200),
-      });
-      r = stageOnce(action, dir, flags);
+  // The retries alone raced the flap cadence (run 28: record-candidate lost
+  // three times in a row). Connection-sensitive invocations additionally
+  // SIGSTOP the rehearsal's own writer pair for the call — the flap cannot
+  // run while the tool reads state.json — and SIGCONT it in finally. Only
+  // driver-booted pids are ever frozen; each freeze is recorded.
+  const stage = (action, dir, flags = [], freeze = []) => {
+    const stopped = [];
+    for (const pid of freeze) {
+      try {
+        process.kill(pid, "SIGSTOP");
+        stopped.push(pid);
+      } catch {}
     }
-    return r;
+    if (stopped.length)
+      report.shimFacts.writerFreezes.push({ action, pids: stopped });
+    try {
+      let r = stageOnce(action, dir, flags);
+      for (let attempt = 1; r.status !== 0 && attempt < 3 && rosterFlap.test(r.stderr); attempt++) {
+        report.shimFacts.stageFlapRetries.push({
+          action,
+          attempt,
+          refusal: ((r.stderr.match(/Error: [^\n]+/) ?? [""])[0] ?? "").slice(0, 200),
+        });
+        r = stageOnce(action, dir, flags);
+      }
+      return r;
+    } finally {
+      for (const pid of stopped) {
+        try {
+          process.kill(pid, "SIGCONT");
+        } catch {}
+      }
+    }
   };
   const shim = (args) => {
     const r = spawnSync(shimPath, [...args, "--environment", "local", "--json"], {
@@ -491,6 +597,68 @@ async function main() {
   const stateJsonPath = join(stateDir, "state.json");
   const ledgerFile = join(stateDir, "conversations.sqlite");
   const loaderDirs = [];
+  // ---------- real-workspace isolation (fixture composition layer) ----------
+  // A verbatim production state.json names the REAL projects' workspace
+  // paths, and the booted candidate's Runtime writes connection files into
+  // exactly those paths (src/runtime.mjs writeConnection →
+  // writeConnectionFile). Every state assembled from production bytes is
+  // therefore rewritten into private dirs under this work root (before the
+  // state.json write-back, before the first boot), and boot() refuses to
+  // start the loader while the state still resolves any production path.
+  const isolationWorkRoot = join(work, "workspaces");
+  const isolationPrefixes = []; // production prefixes, filled at each copy site
+  const rewriteCount = (state, field) =>
+    state.projects.filter((p) => typeof p?.[field] === "string" && p[field].startsWith(isolationWorkRoot + "/")).length;
+  const isolateProductionState = (state, chain) => {
+    isolationPrefixes.length = 0;
+    isolationPrefixes.push(
+      ...collectRehearsalIsolationPrefixes(state, [prod, join(homedir(), ".local/share/cingcing")]),
+    );
+    const isolated = rewriteRehearsalWorkspaces(state, { workRoot: isolationWorkRoot });
+    const created = createRehearsalWorkspaces(isolated, { workRoot: isolationWorkRoot });
+    report.isolation = {
+      workRoot: isolationWorkRoot,
+      productionPathsAbsent: false,
+      projects: rewriteCount(isolated, "workspacePath"),
+      connectionWorkspacePaths: rewriteCount(isolated, "connectionWorkspacePath"),
+      targets: isolated.projects.reduce(
+        (n, p) => n + (p.targets ?? []).filter((t) => typeof t?.workspacePath === "string" && t.workspacePath.startsWith(isolationWorkRoot + "/")).length,
+        0,
+      ),
+      nativeSessionAnchors: isolated.projects.reduce(
+        (n, p) => n + Object.values(p?.nativeSessions ?? {}).filter((e) => typeof e?.anchor?.workspacePath === "string").length,
+        0,
+      ),
+      messageTargets: (isolated.messages ?? []).filter((m) => typeof m?.target?.workspacePath === "string" && m.target.workspacePath.startsWith(isolationWorkRoot + "/")).length,
+      messageAttachments: (isolated.messages ?? []).filter((m) => typeof m?.attachment?.path === "string" && m.attachment.path.startsWith(isolationWorkRoot + "/")).length,
+      nativeAlertAnchors: (isolated.messages ?? []).filter((m) => typeof m?.nativeAlert?.sessionAnchor?.workspacePath === "string" && m.nativeAlert.sessionAnchor.workspacePath.startsWith(isolationWorkRoot + "/")).length,
+      createdWorkspaces: created.created,
+      gitInited: created.gitInited,
+      gitFailed: created.gitFailed,
+      disclosed:
+        "every project/target/connectionWorkspacePath, nativeSessions[<key>].anchor.workspacePath session anchor, messages[].target.workspacePath routing target, messages[].attachment.path file reference and every other exact copy of a claimed original anywhere in the state (nativeAlert session anchors, delivery targets/anchors — generic exact-match tier) the copied production state resolved was rewritten into private 0700 git repos under the work root through one equality-preserving map — identical originals land on identical paths, so the production path equalities (target≡project, anchor≡project, message routed at a project's path) keep holding (rehearsal distortion: fresh empty repos, not the real trees; attachment files are not materialized — the state's real sha256 digests stay, a re-delivery read would ENOENT); the anchors' transcriptPath stays the verbatim production reference (read-only, outside the forbidden prefix set); production prefixes collected pre-rewrite; boot() asserts the isolation before every loader start — a refusal names every residue field path, writes this 0600 report and exits nonzero",
+      chain,
+    };
+    if (created.gitFailed.length > 0)
+      process.stdout.write(
+        "rehearsal isolation: git init failed for " +
+          created.gitFailed.length +
+          " workspace(s) — plain dirs, disclosed in report.isolation.gitFailed\n",
+      );
+    return isolated;
+  };
+  const bootAssertIsolated = (label) => {
+    try {
+      assertRehearsalIsolated(readJson(stateJsonPath), isolationPrefixes);
+    } catch (error) {
+      report.isolation.productionPathsAbsent = false;
+      report.isolation.lastRefusal = { at: label, message: String(error.message) };
+      writeFile(reportPath, JSON.stringify(report, null, 2));
+      chmodSync(reportPath, 0o600); // sensitive: real production ids (see report.sensitivity)
+      throw error;
+    }
+    report.isolation.productionPathsAbsent = true;
+  };
   // ---------- zero-write census (writer-stable product state) ----------
   // The refusal probes' zero-write assertion is a full-tree census of the
   // synthetic site home (relative path → sha256 of the bytes), minus the
@@ -542,6 +710,14 @@ async function main() {
         .join("\n"),
     );
 
+    // Hoisted above the p3-only branch: boot() (a hoisted declaration) reads
+    // it, and p3Sequence runs before this block's own const lines evaluate.
+    const stateSha = () => sha(readFileSync(stateJsonPath));
+    if (p3Only) {
+      await p3Sequence();
+      finish();
+      return;
+    }
     const copied = [];
     for (const f of [
       "state.json",
@@ -557,9 +733,15 @@ async function main() {
     // one mid-transaction); verify's ledger gate also demands their absence.
     for (const ext of ["-wal", "-shm", "-journal"])
       assert.ok(absent(ledgerFile + ext), "copied ledger carries a hot " + ext);
-    const state = readJson(stateJsonPath);
+    let state = readJson(stateJsonPath);
     // The rehearsal-only re-anchor (disclosed): the copy ledger's own identity.
     state.ownerPilotLedger.ledgerFileId = pilotLedgerFileId(ledgerFile);
+    // Real-workspace isolation (before the write-back): the verbatim copy
+    // names the real projects' workspaces — rewrite them into the private
+    // work root and collect the production prefixes boot() will refuse on,
+    // or the booted Runtime would write connection files into the real
+    // project directories (src/runtime.mjs writeConnection).
+    state = isolateProductionState(state, "p1-p2-chain");
     writeFile(stateJsonPath, JSON.stringify(state));
 
     const anchor = state.ownerPilotLedger;
@@ -655,11 +837,23 @@ async function main() {
     record("site", { tailEnabledAtPinDerivation: true });
 
     // ---------- boot / repair / stop helpers ----------
-    const stateSha = () => sha(readFileSync(stateJsonPath));
-    async function boot(pluginRoot, label) {
+    async function boot(pluginRoot, label, opts = {}) {
       const dir = realpathSync(mkdtempSync(join(tmpdir(), "cingcing-cli-seq-loader-")));
       loaderDirs.push(dir);
-      const worker = await startInstalledLoader({ pluginRoot, loader, executable, home, dir });
+      // Real-workspace isolation gate (before every loader start): refuse to
+      // boot a state that still resolves any production workspace / stateDir
+      // path — the Runtime would write connection files into the real
+      // project dirs. A refusal records report.isolation.lastRefusal, writes
+      // the 0600 report and exits nonzero.
+      bootAssertIsolated(label);
+      const worker = await startInstalledLoader({
+        pluginRoot,
+        loader,
+        executable,
+        home,
+        dir,
+        ...(opts.stderrPath ? { stderrPath: opts.stderrPath } : {}),
+      });
       let startup;
       for (let i = 0; i < 45; i++) {
         const s = readJson(stateJsonPath);
@@ -723,6 +917,717 @@ async function main() {
       );
       const r = shim(["plugin", "dev", "unload", booted.pluginRoot]);
       assert.equal(r.status, 0, label + ": shim unload");
+    }
+
+    // ================= --p3-only: the post-cutover successor sequence ========
+    // The "P2 in effect" fixture (see declarations.p3Fixture for the disclosed
+    // bridge set), then the successor chain — really, through the clone's own
+    // tools — for the live successor (P3: inspect → prepare → verify → seal →
+    // load/boot/record/switch) and the dead-predecessor recovery (P4: kill →
+    // fence probes → host swap → --failed-stage prepare → verify → archive →
+    // seal with the stale-lock retirement → P4 candidate).
+    async function p3Sequence() {
+      // ---------- production read-only census pins ----------
+      const censusTree = (root) => {
+        const out = {};
+        const walk = (dir) => {
+          for (const entry of readdirSync(dir, { withFileTypes: true })) {
+            const path = join(dir, entry.name);
+            if (entry.isDirectory()) walk(path);
+            else out[path.slice(root.length + 1)] = sha(readFileSync(path));
+          }
+        };
+        walk(root);
+        return out;
+      };
+      const prodP2Census = censusTree(prodP2Stage);
+      const prodReleasesListing = readdirSync(prodReleases).sort();
+      const prodSuperpowers = "/Users/shuli/orca/projects/Cingcing/.superpowers";
+
+      // ---------- fixture assembly ----------
+      const p2copy = join(releaseParent, "p2-handover-copy");
+      const p3Stage = join(releaseParent, "p3-handover-successor");
+      const p4Stage = join(releaseParent, "p4-handover-successor");
+      const claudeLedgerPath = join(stateDir, "managed-claude.sqlite");
+      mkdirSync(p2copy, { mode: 0o700 });
+      for (const name of ["candidate", "rollback", "stopped-backup"])
+        cpSync(join(prodP2Stage, name), join(p2copy, name), { recursive: true });
+      cpSync(join(prodP2Stage, "artifacts.json"), join(p2copy, "artifacts.json"));
+      const prodSite = readJson(join(prodP2Stage, "site.json"));
+      const prodSwitched = readJson(join(prodP2Stage, "claude-handover-switched.json"));
+      const prodEntry = prodSwitched.entry;
+      assert.ok(
+        prodEntry?.projectId !== undefined && prodEntry.decidedAt && prodEntry.notBefore,
+        "production switched receipt entry",
+      );
+      // Four state files (sidecars never copied) + the disclosed bridges.
+      const copiedP3 = [];
+      for (const f of [
+        "state.json",
+        "conversations.sqlite",
+        "conversations.sqlite.owner.sqlite",
+        "credential-intents.json",
+      ]) {
+        assert.ok(existsSync(join(prod, f)), "production state file " + f);
+        cpSync(join(prod, f), join(stateDir, f));
+        copiedP3.push(f);
+      }
+      for (const ext of ["-wal", "-shm", "-journal"])
+        assert.ok(absent(ledgerFile + ext), "copied ledger carries a hot " + ext);
+      let fixtureState = readJson(stateJsonPath);
+      fixtureState.ownerPilotLedger.ledgerFileId = pilotLedgerFileId(ledgerFile);
+      // Real-workspace isolation (before the write-back below): same layer
+      // as the P1/P2 chain — the verbatim copy names the real projects'
+      // workspaces; rewrite them into the private work root and collect the
+      // production prefixes boot() will refuse on, or the booted Runtime
+      // would write connection files into the real project directories
+      // (src/runtime.mjs writeConnection).
+      fixtureState = isolateProductionState(fixtureState, "p3-chain");
+      // The settlement seals the anchor's physical ledger (core.mjs settlement
+      // validation: settlement.ledgerFileId === anchor.ledgerFileId) — the
+      // anchor re-point therefore carries the settlement record with it, or
+      // store-load refuses with "Invalid owner pilot settlement".
+      if (fixtureState.ownerPilotSettlement !== undefined)
+        fixtureState.ownerPilotSettlement = {
+          ...fixtureState.ownerPilotSettlement,
+          ledgerFileId: fixtureState.ownerPilotLedger.ledgerFileId,
+        };
+      const dNew = handoverDigest(fixtureState.ownerPilotLedger);
+      // The activations digest the CURRENT fixture state computes. The
+      // successor prepare re-derives the handover from the live Core and
+      // checks the in-effect entry against the recomputed digests, so the
+      // switch-time production value would refuse as stale.
+      const dAct = handoverDigest(
+        projectActivations(fixtureState, fixtureState.ownerPilotLedger.projectId),
+      );
+      // The receipt's entry may carry receipt-level extras (the production
+      // reissued entry has projectId and routing) — the Core state record's
+      // handover entries admit exactly the four keys, so the bridge strips to
+      // those and re-points both digests at the fixture's Core.
+      const bridgedEntry = {
+        decidedAt: prodEntry.decidedAt,
+        notBefore: prodEntry.notBefore,
+        anchorDigest: dNew,
+        activationsDigest: dAct,
+      };
+      fixtureState.ownerPilotClaudeHandover = {
+        ...(fixtureState.ownerPilotClaudeHandover ?? {}),
+        handovers: [bridgedEntry],
+      };
+      // The synthetic site never created a Claude ledger; carrying production's
+      // fixed record would block the path forever (a fixed record is never
+      // adopted). Removing it lets the REAL writer's first route assembly
+      // create and fix the synthetic managed-claude.sqlite itself.
+      delete fixtureState.claudeLedger;
+      writeFile(stateJsonPath, JSON.stringify(fixtureState));
+      const projectId3 = fixtureState.ownerPilotLedger.projectId;
+      const activeRoster3 = fixtureState.projects
+        .filter((p) => p.status === "active")
+        .map((p) => p.id);
+      const shimRuntimeId1 = "cli-seq-p3-" + randomUUID().slice(0, 8);
+      writeFile(
+        shimStatePath(),
+        JSON.stringify({
+          hostPid: process.pid, // the driver forks the loader, so it IS the host
+          runtimeId: shimRuntimeId1,
+          appVersion: "1.4.281",
+          projectId: projectId3,
+          loaded: null,
+          refusedDecisions: [],
+          startAvailable: false,
+          handover: {
+            projectId: projectId3,
+            decidedAt: bridgedEntry.decidedAt,
+            notBefore: bridgedEntry.notBefore,
+          },
+        }),
+      );
+      // prepared.json: only .source is consumed (the ancestor check); the
+      // stage/identity fields are re-pointed so no synthetic json names a
+      // production path.
+      const prodPrepared = readJson(join(prodP2Stage, "prepared.json"));
+      jsonFile(join(p2copy, "prepared.json"), {
+        ...prodPrepared,
+        runtimeId: shimRuntimeId1,
+        oldRoot: join(p2copy, "candidate"),
+      });
+      const prodHandoff = readJson(join(prodP2Stage, "stopped-backup", "handoff.json"));
+      // The copied seal pins the production state-file digests as of the
+      // CUTOVER stop — and activate re-runs assertBackup, which compares
+      // backup copy, handoff digest entry and the live stateDir file for
+      // every pinned name. The production originals have drifted since that
+      // stop (conversations.sqlite carries post-cutover turns; state.json is
+      // additionally bridged below), so no digest can match both sides: the
+      // backup's pinned copies AND their digest entries are re-pointed at the
+      // fixture's current bytes. The asserted invariant becomes the fixture's
+      // internal stopped-state consistency, not production history — the
+      // cutover-day authority stays the real site's post-stop backup (§4.6).
+      const bridgedFiles = { ...prodHandoff.files };
+      for (const name of ["state.json", "conversations.sqlite", "credential-intents.json"]) {
+        if (prodHandoff.files?.[name] === undefined) continue;
+        const bytes = readFileSync(join(stateDir, name));
+        writeFile(join(p2copy, "stopped-backup", name), bytes);
+        bridgedFiles[name] = sha(bytes);
+      }
+      writeFile(
+        join(p2copy, "stopped-backup", "handoff.json"),
+        JSON.stringify({
+          ...prodHandoff,
+          stage: p2copy,
+          runtimeId: shimRuntimeId1,
+          files: bridgedFiles,
+        }),
+      );
+      // Retired-predecessor placeholder: assertRetired hashes the archive
+      // directory before the absent oldRoot short-circuits; a synthetic empty
+      // dir gives that identity check something real to hash.
+      mkdirSync(join(p2copy, "retired-predecessor"), { mode: 0o700 });
+      assert.deepEqual(
+        censusTree(prodP2Stage),
+        prodP2Census,
+        "production P2 stage census unchanged after the fixture copy",
+      );
+      record("p3-fixture", {
+        copiedStateFiles: copiedP3,
+        copiedStageEntries: ["candidate", "rollback", "stopped-backup", "artifacts.json", "prepared.json"],
+        bridges: [
+          "ledgerFileId re-anchor (D' = handoverDigest of the re-anchored anchor)",
+          "handover entry re-anchored to D', production decidedAt/notBefore kept",
+          "claudeLedger record removed (the writer stamps the synthetic ledger)",
+          "projects/targets/connectionWorkspacePath, the nativeSessions session anchors' workspacePath, the message routing targets' workspacePath, the message attachment file paths and every other exact copy of a claimed original (nativeAlert anchors, delivery targets/anchors) rewritten into the rehearsal-private work root before the state.json write-back, through one equality-preserving map (report.isolation; boot() refuses any state still resolving a production path)",
+          "prepared/handoff stage fields re-pointed",
+          "stopped-backup pinned copies + handoff digest entries re-pointed at the fixture's current state bytes (production drifted since the cutover backup; activate re-runs assertBackup)",
+          "site record re-derived pre-boot and re-bundled into candidate/rollback main.mjs via the clone's bundleOwnerPair (the production candidate is site-bound at build); claudeLedgerId added to the stage record after the boot; candidate records + switched receipt left absent",
+          "zero-hits scan exempts the verbatim production copies: artifacts.json (existence-checked only), the copied state.json and credential-intents.json's remaining verbatim production-record fields — the state.json workspace surface itself is rewritten pre-write-back and boot-asserted (isolation bridge above)",
+          "artifacts.json's candidate/rollback manifest maps re-pinned to the re-bundled pair (verifyManifests compares both packages against this map; prepare pins it the same way)",
+        ],
+        productionP2Census: "unchanged",
+      });
+
+      // ---------- P2 copy site record, re-derived BEFORE the boot ----------
+      // Candidates are site-bound at build (activate pins argv[1] === loader,
+      // process.ppid === site.hostPid and dirname(import.meta.url) ===
+      // site.candidate), so the verbatim production copy can never boot on
+      // the synthetic site. The site record is therefore assembled first and
+      // the pair re-bundled from the CLONE UNDER TEST with it — exactly what
+      // prepare itself bakes — keeping the production static assets already
+      // copied into place (orca-plugin.json / context-worker.mjs, pinned
+      // shas, so the successor's byte-identity check still compares the real
+      // artifact).
+      const p2copyCandidate = join(p2copy, "candidate");
+      assert.ok(
+        Number.isSafeInteger(prodSite.oldWorker) && Number.isSafeInteger(prodSite.oldContext),
+        "production site carries the predecessor writer pids",
+      );
+      const siteCore = {
+        ...prodSite,
+        stage: p2copy,
+        candidate: p2copyCandidate,
+        fallback: join(p2copy, "rollback"),
+        backup: join(p2copy, "stopped-backup"),
+        retiredCandidate: join(p2copy, "retired-pilot-root"),
+        retiredRoot: join(p2copy, "retired-predecessor"),
+        oldRoot: join(p2copy, "never-predecessor"),
+        oldRootId: identity(join(p2copy, "retired-predecessor"), true),
+        // Production values, NOT the copy's future pids: activate re-checks
+        // the copied seal's oldWorker/oldContext against this record, and
+        // assertPredecessorsExited passes because the production writers are
+        // long dead. The copy's own live pids live only in the candidate
+        // records the real steps rewrite below.
+        oldWorker: prodSite.oldWorker,
+        oldContext: prodSite.oldContext,
+        home,
+        hostProfile,
+        stateDir,
+        stateDirId: identity(stateDir, true),
+        sqliteId: identity(ledgerFile),
+        hostPid: process.pid,
+        hostProcess: originalProcess(process.pid),
+        runtimeId: shimRuntimeId1,
+        loaderHash: sha(readFileSync(loader)),
+        activeProjects: activeRoster3,
+        connectedAtPrepare: connectedProjects(readJson(stateJsonPath)),
+        candidateId: identity(p2copyCandidate, true),
+        ownerPilotSettledCandidate: {
+          stage: p2copy,
+          candidate: p2copyCandidate,
+          artifactsSha: sha(readFileSync(join(p2copy, "artifacts.json"))),
+        },
+        managedClaudeHandover: {
+          // The record exactly as claudeHandoverProposal derives it on the
+          // bridged Core (current digests, this ledger's settlement facts) —
+          // what a real P2 site record carries — plus the in-effect entry the
+          // rehearsal's P2-copy steps re-enact (record-candidate's start gate
+          // and the switch's "verified in effect" branch). The P3 prepare
+          // re-derives the record from this same Core and compares digests,
+          // so any drift refuses instead of carrying a stale handover.
+          ...claudeHandoverRecord({
+            state: fixtureState,
+            projectId: projectId3,
+            settlement: pilotSettlement({ ledgerFile, state: fixtureState, projectId: projectId3 }),
+          }),
+          inEffect: { decidedAt: bridgedEntry.decidedAt, notBefore: bridgedEntry.notBefore },
+        },
+        // The baked routing config carries the per-project handoff the entry
+        // passes to the route assembly; pilotHandoff re-derives the anchor
+        // digest from the LIVE ledger each boot ("Claude handoff anchor
+        // changed"), so every binding's handoff re-points with D' as well —
+        // and the activations digest re-points with the fixture's CURRENT
+        // activations: the isolation rewrite changes the activations'
+        // workspaceRealpath surfaces, so the production routing digest would
+        // refuse the route as stale ("Owner pilot route is not formally
+        // closed as recorded").
+        managedClaudeRouting: {
+          ...prodSite.managedClaudeRouting,
+          projects: (prodSite.managedClaudeRouting?.projects ?? []).map((p) => ({
+            ...p,
+            ...(p.handoff
+              ? { handoff: { ...p.handoff, anchorDigest: dNew, activationsDigest: dAct } }
+              : {}),
+          })),
+        },
+      };
+      // Re-bundle the entry+fallback pair from the clone under test (esbuild
+      // resolves through the clone's own node_modules). claudeLedgerId is
+      // absent here on purpose: the synthetic managed-claude.sqlite does not
+      // exist until the REAL writer's route assembly creates it during the
+      // boot below — it is added to the stage site record right after.
+      const { bundleOwnerPair } = await im("scripts/release/bundle-owner-pair.mjs");
+      await bundleOwnerPair(clone, siteCore);
+      // The re-bundled pair is pinned into artifacts.json exactly as prepare
+      // pins the package it builds: verifyManifests (record-candidate, verify,
+      // seal all re-run it) compares candidate AND rollback against this map,
+      // and the production pins can never match a re-bundled main.mjs. The
+      // release-identity fields stay verbatim; only the two package maps are
+      // refreshed from the packages as they now stand.
+      const manifestOf = (folder) => {
+        const out = {};
+        const walk = (dir) => {
+          for (const entry of readdirSync(dir, { withFileTypes: true })) {
+            const path = join(dir, entry.name);
+            if (entry.isDirectory()) {
+              if (!/\/\.orca$/.test(path)) walk(path);
+            } else out[path.slice(folder.length + 1)] = sha(readFileSync(path));
+          }
+        };
+        walk(folder);
+        return out;
+      };
+      const artifactsP2 = readJson(join(p2copy, "artifacts.json"));
+      writeFile(
+        join(p2copy, "artifacts.json"),
+        JSON.stringify({
+          ...artifactsP2,
+          candidate: manifestOf(p2copyCandidate),
+          rollback: manifestOf(join(p2copy, "rollback")),
+        }),
+      );
+
+      // ---------- P2 copy: load, boot (the live "P2 in effect") ----------
+      const loadP2Refused = shim(["plugin", "dev", "load", p2copyCandidate]);
+      assert.equal(loadP2Refused.status, 3, "p2copy load refusal exits 3");
+      const fpP2 = loadP2Refused.parsed.error.data.approvalFingerprint;
+      report.shimFacts.approvalFingerprints.push({ package: "p2-copy", fingerprint: fpP2 });
+      assert.equal(
+        shim(["plugin", "dev", "load", p2copyCandidate, "--approve", fpP2]).status,
+        0,
+        "p2copy load --approve",
+      );
+      let p2Boot;
+      const p3BootStderr = join(releaseParent, "boot-stderr.log");
+      try {
+        p2Boot = await boot(p2copyCandidate, "p2-copy", { stderrPath: p3BootStderr });
+      } catch (error) {
+        // The loader client carries only error.message; the writer's own
+        // diagnostic stderr and its state.json record are the surfaces. The
+        // stderr file exists only once the loader client opened it — a boot
+        // refused before that (the isolation gate, the spawn itself) has no
+        // file, and a diagnostic ENOENT here would REPLACE the refusal.
+        process.stderr.write(
+          "p2-copy boot diagnostic — worker record: " +
+            JSON.stringify(readJson(stateJsonPath).worker ?? null) +
+            "\np2-copy boot diagnostic — stderr tail: " +
+            (existsSync(p3BootStderr)
+              ? readFileSync(p3BootStderr, "utf8").slice(-2500)
+              : "(no boot stderr file)") +
+            "\n",
+        );
+        throw error;
+      }
+      frozenBoots.push(p2Boot); // orphan cleanup via the main finally
+      // The route assembly under the bridged handover creates and fixes the
+      // synthetic Claude ledger — the trusted writer's own stamping.
+      const stamped = readJson(stateJsonPath).claudeLedger;
+      assert.ok(
+        stamped?.fileId && stamped.fileId === sha(identity(claudeLedgerPath)),
+        "writer fixed the synthetic claude ledger during the boot",
+      );
+      record("p2-copy-boot", {
+        pid: p2Boot.pid,
+        contextPid: p2Boot.contextPid,
+        claudeLedgerFixedBy: "writer route assembly",
+      });
+
+      // Stage site record: the boot-derived ledger identity is the only
+      // post-boot field; the baked record inside main.mjs predates it.
+      const siteP2 = { ...siteCore, claudeLedgerId: identity(claudeLedgerPath) };
+      jsonFile(join(p2copy, "site.json"), siteP2);
+      // Zero-hits: no DRIVER-WRITTEN .json may name a production path (the
+      // release archive or the real state/profile dirs) — scanned only after
+      // every bridge, including the post-boot site record, is in place. The
+      // verbatim production copies are exempt by disclosure: artifacts.json is
+      // existence-checked only (liveHandoverPredecessor never compares its
+      // content, which names the production archive by design), and the
+      // copied state.json + credential-intents.json are the same verbatim
+      // production-record class. The writer-facing workspace surface is
+      // separately clean: every project/target/connectionWorkspacePath,
+      // nativeSessions[<key>].anchor.workspacePath session anchor and
+      // messages[].target.workspacePath routing target was rewritten
+      // into the rehearsal-private work root before the state.json
+      // write-back (report.isolation; equality-preserving map,
+      // transcriptPath stays a read-only verbatim
+      // reference), and boot() refused any state still
+      // resolving a production path before every loader start — the Runtime
+      // resolves connection-file paths only from that rewritten state
+      // (src/runtime.mjs writeConnection).
+      const zeroHits = [];
+      const prodPathNeedles = [
+        prodSuperpowers,
+        "/Users/shuli/.local/share/cingcing",
+        "/Users/shuli/Library/Application Support/orca",
+      ];
+      const scanJson = (root, skipNames = []) => {
+        for (const entry of readdirSync(root, { withFileTypes: true })) {
+          const path = join(root, entry.name);
+          if (entry.isDirectory()) {
+            if (!["candidate", "rollback", "retired-predecessor"].includes(entry.name))
+              scanJson(path, skipNames);
+          } else if (entry.name.endsWith(".json") && !skipNames.includes(entry.name)) {
+            const text = readFileSync(path, "utf8");
+            for (const needle of prodPathNeedles)
+              if (text.includes(needle))
+                zeroHits.push(path.slice(root.length + 1) + " :: " + needle);
+          }
+        }
+      };
+      // The stopped-backup's bridged state/credential copies are the same
+      // verbatim production-state class as the stateDir's own.
+      scanJson(p2copy, ["artifacts.json", "state.json", "credential-intents.json"]);
+      scanJson(stateDir, ["state.json", "credential-intents.json"]);
+      assert.deepEqual(
+        zeroHits,
+        [],
+        "no driver-written synthetic json names a production path: " + zeroHits.join(" | "),
+      );
+      record("p3-fixture-zero-hits", { needles: prodPathNeedles.length, hits: 0 });
+
+      writeFile(
+        join(p2copy, "candidate-attempt.json"),
+        JSON.stringify({ stage: p2copy, pid: p2Boot.pid, hostPid: process.pid }),
+      );
+      // The offline fixture's writer cannot hold real WS connections and
+      // flips the state's connection labels back offline within seconds of
+      // the boot's repair — the same disclosed synthetic-host limitation the
+      // P1 sequence repairs before every connection-sensitive step
+      // (shimFacts.connectionRepairs records each repair).
+      await repairConnections("p2-copy-record-candidate");
+      const p2Record = stage("record-candidate", p2copy, [], [p2Boot.pid, p2Boot.contextPid]);
+      assert.equal(p2Record.status, 0, "p2copy record-candidate: " + stderrBoth(p2Record));
+      record("p2-copy-record-candidate", { real: true, pid: p2Boot.pid, contextPid: p2Boot.contextPid });
+
+      // ---------- P2 copy switch: the inEffect branch (no decide call) --------
+      const p2Switch = stage("switch-claude-handover", p2copy);
+      assert.equal(p2Switch.status, 0, "p2copy switch green: " + stderrBoth(p2Switch));
+      assert.match(p2Switch.stdout, /verified in effect/, "inEffect switch prints verified in effect");
+      const switchedP2 = readJson(join(p2copy, "claude-handover-switched.json"));
+      assert.equal(switchedP2.entry.anchorDigest, dNew, "switched entry carries D'");
+      assert.equal(readShimState().refusedDecisions.length, 0, "no decide call at the inEffect switch");
+      assert.ok(absent(join(p2copy, "claude-handover-intent.json")), "no intent for the inEffect switch");
+      record("p2-copy-switch", { real: true, mode: "verified in effect", entryAnchorDigest: "D'" });
+      const p2SwitchAgain = stage("switch-claude-handover", p2copy);
+      assert.notEqual(p2SwitchAgain.status, 0, "p2copy second switch must refuse");
+      assert.match(p2SwitchAgain.stderr, /already/i, "already-switched refusal");
+      record("p2-copy-switch-again", { refusal: "already switched" });
+
+      // ---------- P3: inspect → red control → prepare → verify ---------------
+      const inspectInto = (dir, flags = []) => {
+        const r = stage("inspect-handover-predecessor", dir, flags);
+        assert.equal(r.status, 0, "inspect green: " + stderrBoth(r));
+        return JSON.parse(r.stdout.trim().split("\n").at(-1));
+      };
+      const live1 = inspectInto(p3Stage);
+      assert.equal(live1.mode, "live", "inspect mode live");
+      const dLive = live1.digest;
+      record("p2-inspect-live", { mode: "live", digest: slice(dLive) });
+
+      // Red control: flip an evidence byte after inspect → prepare refuses
+      // zero-write on the digest mismatch; restore byte-exact.
+      const artifactsPath = join(p2copy, "artifacts.json");
+      const artifactsBytes = readFileSync(artifactsPath);
+      writeFile(artifactsPath, Buffer.concat([artifactsBytes, Buffer.from("x")]));
+      const p3PrepareRed = stage("prepare-after-handover", p3Stage, ["--confirm", dLive]);
+      assert.notEqual(p3PrepareRed.status, 0, "red control prepare must refuse");
+      assert.match(p3PrepareRed.stderr, /evidence changed since inspect/, "red control refusal");
+      assert.ok(absent(p3Stage), "red control prepare zero-write");
+      writeFile(artifactsPath, artifactsBytes);
+      assert.equal(inspectInto(p3Stage).digest, dLive, "restored evidence digest unchanged");
+      record("p3-prepare-red-control", {
+        refusal: "evidence changed since inspect",
+        zeroWrite: true,
+        restored: true,
+      });
+
+      const p3Prepare = stage("prepare-after-handover", p3Stage, ["--confirm", dLive]);
+      assert.equal(p3Prepare.status, 0, "p3 prepare green: " + stderrBoth(p3Prepare));
+      const p3Prepared = JSON.parse(p3Prepare.stdout.trim().split("\n").at(-1));
+      assert.equal(p3Prepared.mode, "live", "p3 prepare live mode");
+      assert.equal(p3Prepared.stage, p3Stage, "p3 stage path");
+      record("p3-prepare", { real: true, mode: "live", digest: slice(dLive) });
+      const p3Verify = stage("verify", p3Stage, [], [p2Boot.pid, p2Boot.contextPid]);
+      assert.equal(p3Verify.status, 0, "p3 verify green: " + stderrBoth(p3Verify));
+      record("p3-verify", { green: true, branch: "live" });
+
+      // ---------- P2 copy stop + archive; P3 seal -----------------------------
+      await stop(p2Boot, "p3-unload");
+      const p2Retired = join(p2copy, "retired-pilot-root");
+      renameSync(p2copyCandidate, p2Retired);
+      rmSync(join(p2Retired, "orca-plugin.json"));
+      rmSync(join(p2Retired, "main.mjs"));
+      assert.equal(identity(p2Retired, true), siteP2.candidateId, "p2copy archive preserves identity");
+      record("p2-copy-archive", { retiredRoot: "p2-copy/retired-pilot-root", identityPreserved: true });
+      const p3Seal = stage("seal", p3Stage, [
+        "--stable-administrator-inputs",
+        "--no-independent-config-server",
+      ]);
+      assert.equal(p3Seal.status, 0, "p3 seal green: " + stderrBoth(p3Seal));
+      assert.ok(existsSync(join(p3Stage, "stopped-backup", "handoff.json")), "p3 handoff written");
+      record("p3-seal", { green: true });
+
+      // ---------- P3 candidate: load/boot/record/switch -----------------------
+      const p3Candidate = join(p3Stage, "candidate");
+      const loadP3Refused = shim(["plugin", "dev", "load", p3Candidate]);
+      assert.equal(loadP3Refused.status, 3, "p3 load refusal");
+      const fpP3 = loadP3Refused.parsed.error.data.approvalFingerprint;
+      report.shimFacts.approvalFingerprints.push({ package: "p3-candidate", fingerprint: fpP3 });
+      assert.equal(shim(["plugin", "dev", "load", p3Candidate, "--approve", fpP3]).status, 0, "p3 load --approve");
+      const p3Boot = await boot(p3Candidate, "p3-candidate");
+      frozenBoots.push(p3Boot); // orphan cleanup via the main finally
+      writeFile(
+        join(p3Stage, "candidate-attempt.json"),
+        JSON.stringify({ stage: p3Stage, pid: p3Boot.pid, hostPid: process.pid }),
+      );
+      await repairConnections("p3-record-candidate");
+      const p3Record = stage("record-candidate", p3Stage, [], [p3Boot.pid, p3Boot.contextPid]);
+      assert.equal(p3Record.status, 0, "p3 record-candidate: " + stderrBoth(p3Record));
+      const p3WriterRecord = readJson(join(p3Stage, "candidate-writer.json"));
+      const p3Switch = stage("switch-claude-handover", p3Stage);
+      assert.equal(p3Switch.status, 0, "p3 switch green: " + stderrBoth(p3Switch));
+      assert.match(p3Switch.stdout, /verified in effect/, "p3 switch inEffect");
+      assert.equal(readShimState().refusedDecisions.length, 0, "no decide call across P3");
+      const p3SwitchAgain = stage("switch-claude-handover", p3Stage);
+      assert.notEqual(p3SwitchAgain.status, 0, "p3 second switch must refuse");
+      record("p3-live-chain", {
+        loadBootRecordSwitch: true,
+        pid: p3Boot.pid,
+        contextPid: p3Boot.contextPid,
+      });
+
+      // ---------- dead phase: kill the pair, prove the fences, recover --------
+      process.kill(p3Boot.pid, "SIGKILL");
+      process.kill(p3Boot.contextPid, "SIGKILL");
+      // Gone for good: drop from the orphan-cleanup list so the finally's
+      // SIGKILL fallback can never hit a reused pid.
+      frozenBoots.splice(frozenBoots.indexOf(p3Boot), 1);
+      for (const [label, pid] of [["main", p3Boot.pid], ["context", p3Boot.contextPid]]) {
+        for (let i = 0; i < 20 && !exited(pid); i++) await sleep(500);
+        assert.ok(exited(pid), "p3 " + label + " killed");
+      }
+      for (const name of ["conversations.sqlite", "conversations.sqlite.owner.sqlite", "managed-claude.sqlite"]) {
+        for (let i = 0; i < 10 && writableHolders(join(stateDir, name)).length; i++) await sleep(1000);
+        assert.deepEqual(writableHolders(join(stateDir, name)), [], name + " writers gone");
+      }
+      assert.equal(
+        readFileSync(join(stateDir, "worker.lock"), "utf8"),
+        String(p3Boot.pid),
+        "the dead writer's worker.lock remains as residue",
+      );
+      // Disclosed mechanical quiesce: a killed writer can leave SQLite
+      // sidecars; the whole-host restart this dead phase models guarantees a
+      // standalone site (the restarted app's first open checkpoints and
+      // removes them). The driver removes them with no writer alive and
+      // records what it removed; the settlement and seal gates then judge the
+      // ledger for real.
+      const removedSidecars = [];
+      for (const name of ["conversations.sqlite", "managed-claude.sqlite"])
+        for (const ext of ["-wal", "-shm", "-journal"]) {
+          const p = join(stateDir, name + ext);
+          if (!absent(p)) {
+            removedSidecars.push(name + ext);
+            rmSync(p);
+          }
+        }
+      record("p3-kill-quiesce", {
+        pid: p3Boot.pid,
+        contextPid: p3Boot.contextPid,
+        staleLock: true,
+        removedSidecars,
+      });
+
+      // Fence probe 1: the failed site still names the host in hand (the
+      // dead arm — the host fence lives in deadHandoverPredecessor, so the
+      // probe passes --failed-stage).
+      const inspect1 = stage("inspect-handover-predecessor", p4Stage, [
+        "--failed-stage",
+        p3Stage,
+      ]);
+      assert.notEqual(inspect1.status, 0, "inspect on the same host must refuse");
+      assert.match(
+        inspect1.stderr,
+        /predecessor died on this host|predecessor_died_on_current_host/,
+        "same-host refusal",
+      );
+      assert.ok(absent(p4Stage), "inspect refusal zero-write");
+      record("inspect-same-host-refusal", { code: "predecessor_died_on_current_host", zeroWrite: true });
+
+      // Host swap + disclosed dead-mode rewrite of the P3 stage records: the
+      // failed site now names the dead writer's host incarnation, never the
+      // host in hand. The rehearsal's live host pid must stay the driver's
+      // (candidateGeneration pins the writer's ppid to site.hostPid, so a
+      // shim hostPid swap would refuse every later live phase); the new host
+      // generation is carried by the runtimeId and the rewritten dead
+      // predecessor hostPid.
+      const shimRuntimeId2 = "cli-seq-p4-host-" + randomUUID().slice(0, 8);
+      writeFile(shimStatePath(), JSON.stringify({ ...readShimState(), runtimeId: shimRuntimeId2 }));
+      const site3Path = join(p3Stage, "site.json");
+      const site3 = readJson(site3Path);
+      const attempt3Path = join(p3Stage, "candidate-attempt.json");
+      const attempt3 = readJson(attempt3Path);
+      const complete3Path = join(p3Stage, "candidate-complete.json");
+      const complete3 = readJson(complete3Path);
+      const deadPid = p3Boot.pid;
+      site3.hostPid = deadPid;
+      site3.hostProcess = p3WriterRecord.mainProcess;
+      attempt3.hostPid = deadPid;
+      complete3.generation.hostPid = deadPid;
+      writeFile(attempt3Path, JSON.stringify(attempt3));
+      complete3.generation.attemptHash = sha(readFileSync(attempt3Path));
+      writeFile(complete3Path, JSON.stringify(complete3));
+      // The switched receipt must keep describing THIS candidate start: the
+      // predecessor binding compares the receipt's generation with the
+      // completion record's, so the rewrite carries the receipt with it.
+      const switched3Path = join(p3Stage, "claude-handover-switched.json");
+      const switched3 = readJson(switched3Path);
+      switched3.generation = complete3.generation;
+      writeFile(switched3Path, JSON.stringify(switched3));
+      site3.ownerPilotSettledCandidate = {
+        stage: p3Stage,
+        candidate: site3.candidate,
+        artifactsSha: sha(readFileSync(join(p3Stage, "artifacts.json"))),
+      };
+      writeFile(site3Path, JSON.stringify(site3));
+      record("host-swap-dead-rewrite", {
+        newRuntimeId: shimRuntimeId2,
+        liveHostPid: "driver (unchanged — ppid pin)",
+        deadPredecessorHostPid: deadPid,
+        rewritten: [
+          "site.hostPid/hostProcess",
+          "attempt.hostPid",
+          "complete.generation.hostPid",
+          "complete.generation.attemptHash",
+          "switched.generation (kept identical to the rewritten completion record)",
+          "ownerPilotSettledCandidate self-pin",
+        ],
+      });
+
+      // Fence probe 2: the failed candidate's registration is still loaded
+      // (dead arm again — the host fence now passes on the rewritten dead
+      // predecessor, and the residual registration refuses).
+      const inspect2 = stage("inspect-handover-predecessor", p4Stage, [
+        "--failed-stage",
+        p3Stage,
+      ]);
+      assert.notEqual(inspect2.status, 0, "inspect with the registration still present must refuse");
+      assert.match(inspect2.stderr, /predecessor registration still present/, "registration refusal");
+      assert.ok(absent(p4Stage), "inspect refusal zero-write");
+      record("inspect-registration-refusal", { zeroWrite: true });
+      assert.equal(shim(["plugin", "dev", "unload", p3Candidate]).status, 0, "shim unload of the dead registration");
+      const dead1 = inspectInto(p4Stage, ["--failed-stage", p3Stage]);
+      assert.equal(dead1.mode, "dead", "inspect mode dead");
+      const dDead = dead1.digest;
+      record("inspect-dead", { mode: "dead", digest: slice(dDead), staleLock: true });
+
+      // ---------- P4: prepare --failed-stage → verify → archive → seal --------
+      const p4Prepare = stage("prepare-after-handover", p4Stage, [
+        "--failed-stage",
+        p3Stage,
+        "--confirm",
+        dDead,
+      ]);
+      assert.equal(p4Prepare.status, 0, "p4 prepare green: " + stderrBoth(p4Prepare));
+      const p4Prepared = JSON.parse(p4Prepare.stdout.trim().split("\n").at(-1));
+      assert.equal(p4Prepared.mode, "dead", "p4 prepare dead mode");
+      const site4 = readJson(join(p4Stage, "site.json"));
+      assert.equal(site4.ownerPilotHandoverPredecessor.mode, "dead", "P4 predecessor pin dead");
+      assert.equal(site4.ownerPilotHandoverPredecessor.stage, p3Stage, "P4 predecessor stage");
+      record("p4-prepare", { real: true, mode: "dead", failedStage: "p3 stage" });
+      const p4Verify = stage("verify", p4Stage);
+      assert.equal(p4Verify.status, 0, "p4 verify green: " + stderrBoth(p4Verify));
+      record("p4-verify", { green: true, branch: "dead" });
+      const p3Retired = join(p3Stage, "retired-pilot-root");
+      renameSync(p3Candidate, p3Retired);
+      rmSync(join(p3Retired, "orca-plugin.json"));
+      rmSync(join(p3Retired, "main.mjs"));
+      assert.equal(identity(p3Retired, true), site3.candidateId, "p3 archive preserves identity");
+      record("p3-archive", { retiredRoot: "p3/retired-pilot-root", identityPreserved: true });
+      const p4Seal = stage("seal", p4Stage, [
+        "--stable-administrator-inputs",
+        "--no-independent-config-server",
+      ]);
+      assert.equal(p4Seal.status, 0, "p4 seal green: " + stderrBoth(p4Seal));
+      assert.equal(
+        readFileSync(join(p4Stage, "stale-worker-lock.json"), "utf8").trim(),
+        String(p3Boot.pid),
+        "seal retired the stale lock by rename, content preserved",
+      );
+      assert.ok(existsSync(join(p4Stage, "stopped-backup", "handoff.json")), "p4 handoff written");
+      record("p4-seal", { green: true, staleLockRetired: p3Boot.pid });
+
+      // ---------- P4 candidate: load/boot/record/switch -----------------------
+      const p4Candidate = join(p4Stage, "candidate");
+      const loadP4Refused = shim(["plugin", "dev", "load", p4Candidate]);
+      assert.equal(loadP4Refused.status, 3, "p4 load refusal");
+      const fpP4 = loadP4Refused.parsed.error.data.approvalFingerprint;
+      report.shimFacts.approvalFingerprints.push({ package: "p4-candidate", fingerprint: fpP4 });
+      assert.equal(shim(["plugin", "dev", "load", p4Candidate, "--approve", fpP4]).status, 0, "p4 load --approve");
+      const p4Boot = await boot(p4Candidate, "p4-candidate");
+      frozenBoots.push(p4Boot); // orphan cleanup via the main finally
+      writeFile(
+        join(p4Stage, "candidate-attempt.json"),
+        JSON.stringify({ stage: p4Stage, pid: p4Boot.pid, hostPid: process.pid }),
+      );
+      await repairConnections("p4-record-candidate");
+      const p4Record = stage("record-candidate", p4Stage, [], [p4Boot.pid, p4Boot.contextPid]);
+      assert.equal(p4Record.status, 0, "p4 record-candidate: " + stderrBoth(p4Record));
+      const p4Switch = stage("switch-claude-handover", p4Stage);
+      assert.equal(p4Switch.status, 0, "p4 switch green: " + stderrBoth(p4Switch));
+      assert.match(p4Switch.stdout, /verified in effect/, "p4 switch inEffect");
+      const p4SwitchAgain = stage("switch-claude-handover", p4Stage);
+      assert.notEqual(p4SwitchAgain.status, 0, "p4 second switch must refuse");
+      record("p4-live-chain", { loadBootRecordSwitch: true, pid: p4Boot.pid, contextPid: p4Boot.contextPid });
+
+      await stop(p4Boot, "p4-final-stop");
+      assert.equal(readShimState().loaded, null, "shim registry empty at the end");
+      assert.deepEqual(
+        censusTree(prodP2Stage),
+        prodP2Census,
+        "production P2 stage census unchanged at the end",
+      );
+      assert.deepEqual(readdirSync(prodReleases).sort(), prodReleasesListing, "production releases listing unchanged");
+      record("final", {
+        workersStopped: true,
+        shimLoaded: null,
+        productionPins: "P2 stage census + releases listing unchanged",
+      });
     }
 
     // ================= P1 =================
@@ -889,7 +1794,6 @@ async function main() {
     });
 
     const p1Verify = stage("verify", p1Stage);
-    const stderrBoth = (r) => (r.stderr ?? "").slice(0, 900) + "\n…\n" + (r.stderr ?? "").slice(-300);
     assert.equal(p1Verify.status, 0, "p1 verify green: " + stderrBoth(p1Verify));
     const p1VerifyOut = JSON.parse(
       p1Verify.stdout.split("\n").find((l) => l.includes('"hostPid"')),
@@ -1254,6 +2158,10 @@ function finish() {
   writeFile(reportPath, JSON.stringify(report, null, 2));
   chmodSync(reportPath, 0o600); // sensitive: real production ids (see report.sensitivity)
   process.stdout.write(
-    "rehearsal " + (p1Only ? "RED control" : "sequence") + " complete → " + reportPath + "\n",
+    "rehearsal " +
+      (p1Only ? "RED control" : p3Only ? "p3-sequence" : "sequence") +
+      " complete → " +
+      reportPath +
+      "\n",
   );
 }

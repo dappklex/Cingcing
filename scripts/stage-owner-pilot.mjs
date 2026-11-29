@@ -33,6 +33,11 @@ import {
 } from "./release/claude-ledger-retention.mjs";
 import { verifyRestrictedArtifact } from "./release/verify-restricted-artifact.mjs";
 import { checkWorkerOutboxFallback } from "./release/worker-outbox-preflight.mjs";
+import {
+  deadHandoverPredecessor,
+  liveHandoverPredecessor,
+  rederiveSuccessorHandover,
+} from "./release/claude-handover-predecessor.mjs";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
@@ -46,6 +51,7 @@ import {
   mkdtempSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -71,6 +77,7 @@ import {
   assertAtomicPortOwner,
   assertAtomicHandoff,
   assertRetired,
+  assertQuiescentHostReadonly,
   checkQuiescentHost,
   cli,
   hostArchive,
@@ -108,6 +115,8 @@ need(
       "prepare-after-r11-selection",
       "prepare-after-r13-diagnostics",
       "prepare-after-settlement",
+      "inspect-handover-predecessor",
+      "prepare-after-handover",
       "seal",
       "verify",
       "verify-packages",
@@ -400,7 +409,22 @@ const atomicInventories = new Map([
   ["r8", "5c590773feb9510d62a968c6e6602209771f0c4b2e806c6f0cc143d20074ed65"],
   ["r7", "a79409580944bbf269d83aabbea73c98bf31c1f275247866d7c859642f75581b"],
 ]);
-function verifyLivePackage(releaseParent, oldRoot, schema, atomic, recovered, ordinaryR13 = false, settled = null) {
+function verifyLivePackage(releaseParent, oldRoot, schema, atomic, recovered, ordinaryR13 = false, settled = null, handover = null) {
+  if (handover) {
+    // The handover predecessor is verified against its own P2 stage records:
+    // the recorded inventory is unchanged and the staged candidate package
+    // matches it file by file. handover.stage IS the predecessor stage (not a
+    // candidate dir like the settled branch's oldRoot, whose dirname is the
+    // stage) — the inventory sits in the stage itself. The handover check is
+    // the terminal predecessor check for this site: the settled pin carried
+    // from the P2 site names the P1 stage's own inventory, which dirname(
+    // oldRoot) (the P2 stage) can never point at — a P3 verify judges its
+    // immediate P2 predecessor, never re-judges the P1 stage.
+    const inventory = readFileSync(join(handover.stage, "artifacts.json"));
+    need(sha(inventory) === handover.artifactsSha, "Handover predecessor inventory changed");
+    assert.deepEqual(manifest(handover.candidate), JSON.parse(inventory).candidate);
+    return;
+  }
   if (settled) {
     // The settled predecessor is verified against its own P1 stage records:
     // the recorded inventory is unchanged and the live candidate package
@@ -503,7 +527,239 @@ function assertLiveAtomic(site) {
   }
   return snap;
 }
-if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "prepare-after-r8", "prepare-after-r8-recovery", "prepare-after-r9", "prepare-after-r10","prepare-after-r11-selection","prepare-after-r13-diagnostics","prepare-after-settlement"].includes(action)) {
+// The successor of the already-handed-over P2: evidence-bound predecessor
+// identity (live worker pair or a whole-host-restart dead mode), the inspect
+// digest the operator repeats verbatim at prepare, and a new site that
+// carries the P2 chain's own records forward. Split BEFORE the ordinary
+// prepare's worker.lock read — in dead mode that lock is a stale residue
+// (retired at seal) or absent. No deployment flags: the handover, settlement
+// pin and routing scope all carry from the predecessor's own site record.
+if (
+  action === "inspect-handover-predecessor" ||
+  action === "prepare-after-handover"
+) {
+  const handoverUsage =
+    "Usage: stage-owner-pilot.mjs prepare-after-handover <new-release-dir> --confirm <digest> [--failed-stage <failed-release-dir>]";
+  let confirm;
+  let failedStage;
+  need(flags.length % 2 === 0, handoverUsage);
+  for (let i = 0; i < flags.length; i += 2) {
+    const flag = flags[i];
+    need(
+      (flag === "--confirm" || flag === "--failed-stage") &&
+        typeof flags[i + 1] === "string" &&
+        (flag === "--confirm" || resolve(flags[i + 1]) === flags[i + 1]) &&
+        (flag === "--failed-stage" || action === "prepare-after-handover") &&
+        (flag === "--confirm" ? confirm === undefined : failedStage === undefined),
+      handoverUsage,
+    );
+    if (flag === "--confirm") confirm = flags[i + 1];
+    else failedStage = flags[i + 1];
+  }
+  need(
+    action === "prepare-after-handover"
+      ? /^[0-9a-fA-F]{64}$/.test(confirm ?? "")
+      : true,
+    handoverUsage,
+  );
+  need(absent(stage), "Choose a new release directory");
+  execFileSync("git", ["diff", "--quiet", "HEAD"], { cwd: root });
+  const repo = execFileSync("git", ["worktree", "list", "--porcelain"], {
+    cwd: root, encoding: "utf8",
+  }).split("\n")[0].slice("worktree ".length);
+  const releaseParent = realpathSync(join(repo, ".superpowers/releases"));
+  const stateDir = realpathSync(join(homedir(), ".local/share/cingcing"));
+  const hostProfile = realpathSync(
+    join(homedir(), "Library/Application Support/orca"),
+  );
+  const state = JSON.parse(readFileSync(join(stateDir, "state.json")));
+  const siteLike = { stateDir, hostProfile, home: realpathSync(homedir()) };
+  const hostStatus = hostQuery(siteLike, ["status"]);
+  need(
+    hostStatus.app?.pid && hostStatus.runtime.appVersion === "1.4.281",
+    "Unexpected running publish host",
+  );
+  const host = {
+    hostPid: hostStatus.app.pid,
+    runtimeId: hostStatus.runtime.runtimeId,
+    hostProcess: originalProcess(hostStatus.app.pid),
+  };
+  // Fetched once: the dead evidence refuses a residual registration with it,
+  // the live prepare re-checks the same list for currency.
+  const pluginList = hostQuery(siteLike, ["plugin", "list"]).plugins;
+  const evidence = failedStage
+    ? deadHandoverPredecessor({
+        failedStage,
+        stateDir,
+        state,
+        host,
+        pluginList,
+      })
+    : liveHandoverPredecessor({ stateDir, state, host });
+  if (action === "inspect-handover-predecessor") {
+    console.log(
+      JSON.stringify({
+        mode: evidence.mode,
+        predecessorStage: evidence.predecessorStage,
+        digest: evidence.digest,
+        checks: {
+          predecessorEvidence: "PASS",
+          coreHandover: "PASS",
+          credentialJournal: "PASS",
+        },
+      }),
+    );
+  } else {
+    need(confirm === evidence.digest, "evidence changed since inspect");
+    need(
+      dirname(stage) === releaseParent,
+      "Stage under the existing unwatched release archive",
+    );
+    const complete = JSON.parse(
+      readFileSync(join(evidence.predecessorStage, "candidate-complete.json")),
+    );
+    const oldSpec = JSON.parse(
+      readFileSync(join(evidence.predecessorStage, "site.json")),
+    );
+    const oldPreparedFile = join(evidence.predecessorStage, "prepared.json");
+    need(
+      !absent(oldPreparedFile),
+      "The predecessor stage has no prepared record",
+    );
+    const oldPrepared = JSON.parse(readFileSync(oldPreparedFile));
+    const oldRoot = realpathSync(oldSpec.candidate);
+    try {
+      execFileSync(
+        "git",
+        ["merge-base", "--is-ancestor", oldPrepared.source, "HEAD"],
+        { cwd: root, stdio: "ignore" },
+      );
+    } catch {
+      need(false, "The predecessor source is not an ancestor of this HEAD");
+    }
+    const claudeLedgerPath = join(stateDir, "managed-claude.sqlite");
+    const site = {
+      initialSchema: 6,
+      claudeLedgerId: identity(claudeLedgerPath),
+      claudeRoutingSelection: oldSpec.claudeRoutingSelection,
+      ownerPilotSettledCandidate: oldSpec.ownerPilotSettledCandidate,
+      ownerPilotSettlementSite: oldSpec.ownerPilotSettlementSite,
+      managedClaudeRouting: oldSpec.managedClaudeRouting,
+      // The P3 handover is re-derived from the CURRENT Core (the in-effect
+      // entry included); the old site's record is comparison material only —
+      // a production-shaped P2 record carries no inEffect, and copying it
+      // verbatim made the new stage's start gate refuse.
+      managedClaudeHandover: rederiveSuccessorHandover({
+        stateDir,
+        state,
+        projectId: oldSpec.projectId,
+        oldHandover: oldSpec.managedClaudeHandover,
+      }),
+      projectId: oldSpec.projectId,
+      scopeDigest: oldSpec.scopeDigest,
+      activeProjects: state.projects
+        .filter((p) => p.status === "active")
+        .map((p) => p.id),
+      connectedAtPrepare: connectedProjects(state),
+      restrictedExecutable: launch.executableIdentity,
+      stage,
+      home: realpathSync(homedir()),
+      hostProfile,
+      oldRoot,
+      oldWorker: evidence.predecessor.pid,
+      oldContext: evidence.predecessor.contextPid,
+      hostPid: host.hostPid,
+      hostProcess: originalProcess(host.hostPid),
+      runtimeId: host.runtimeId,
+      loaderHash: sha(readFileSync(loader)),
+      stateDir,
+      stateDirId: identity(stateDir, true),
+      sqliteId: identity(join(stateDir, "conversations.sqlite")),
+      oldRootId: identity(oldRoot, true),
+      manifestHash: sha(readFileSync(join(oldRoot, "orca-plugin.json"))),
+      cliHash: sha(readFileSync(join(oldRoot, "cli.mjs"))),
+      retiredCandidate: join(stage, "retired-pilot-root"),
+      // The old P2 candidate archives into its own stage, never the new one.
+      retiredRoot: join(evidence.predecessorStage, "retired-pilot-root"),
+      candidate: join(stage, "candidate"),
+      backup: join(stage, "stopped-backup"),
+      fallback: join(stage, "rollback"),
+      ownerPilotHandoverPredecessor: {
+        stage: evidence.predecessorStage,
+        candidate: oldRoot,
+        artifactsSha: evidence.fileSha256["artifacts.json"],
+        generation: complete.generation,
+        mode: evidence.mode,
+        hostPid: evidence.predecessor.hostPid,
+        runtimeId: evidence.predecessor.runtimeId,
+        hostProcess: evidence.predecessor.hostProcess,
+      },
+    };
+    assertHost(site);
+    if (evidence.mode === "live") {
+      const current = pluginList.filter(
+        (p) => p.pluginKey === "local.cingcing",
+      );
+      need(
+        current.length === 1 &&
+          current[0].isDev &&
+          current[0].status === "running" &&
+          !current[0].needsReconsent,
+        "Original plugin is not current",
+      );
+    }
+    mkdirSync(stage, { mode: 0o700 });
+    const buildDir = mkdtempSync(join(tmpdir(), "cingcing-pilot-build-"));
+    try {
+      execFileSync(process.execPath, ["scripts/build.mjs"], {
+        cwd: root,
+        env: { ...cleanEnv, CINGCING_BUILD_DIR: buildDir },
+        stdio: "inherit",
+      });
+      cpSync(buildDir, site.fallback, { recursive: true });
+    } finally {
+      rmSync(buildDir, { recursive: true, force: true });
+    }
+    cpSync(site.fallback, site.candidate, { recursive: true });
+    site.candidateId = identity(site.candidate, true);
+    await bundleOwnerPair(root, site);
+    assertBundleNeighbors(site.candidate, ["main.mjs"]);
+    assertBundleNeighbors(site.fallback, ["main.mjs"], ["v5/main.mjs"]);
+    need(
+      readFileSync(join(site.candidate, "orca-plugin.json")).equals(
+        readFileSync(join(oldRoot, "orca-plugin.json")),
+      ),
+      "The new candidate's orca-plugin.json is not byte-identical to the predecessor's",
+    );
+    jsonFile(specFile, site);
+    jsonFile(join(stage, "artifacts.json"), {
+      candidate: manifest(site.candidate),
+      rollback: manifest(site.fallback),
+    });
+    jsonFile(join(stage, "prepared.json"), {
+      source: execFileSync("git", ["rev-parse", "HEAD"], {
+        cwd: root,
+        encoding: "utf8",
+      }).trim(),
+      runtimeId: site.runtimeId,
+      oldWorker: site.oldWorker,
+      oldContext: site.oldContext,
+      oldRoot,
+      sqlite: 6,
+    });
+    console.log(
+      JSON.stringify({
+        stage,
+        candidate: site.candidate,
+        rollback: site.fallback,
+        oldWorker: site.oldWorker,
+        oldContext: site.oldContext,
+        mode: evidence.mode,
+        digest: evidence.digest,
+      }),
+    );
+  }
+} else if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "prepare-after-r8", "prepare-after-r8-recovery", "prepare-after-r9", "prepare-after-r10","prepare-after-r11-selection","prepare-after-r13-diagnostics","prepare-after-settlement"].includes(action)) {
   // Optional reviewed deployment inputs, each an absolute file path. The Claude
   // proposal is read-only toward Core: it derives a candidate handover, and the
   // trusted writer decides at the explicit switch step, never here.
@@ -834,7 +1090,27 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
   if (action === "verify-rollback-state") {
     console.log(JSON.stringify(verifyRollbackState(spec, !absent(join(stage, "candidate-attempt.json")))));
   } else console.log("Both staged packages match the release manifest");
-  if (action === "verify") {
+  if (action === "verify" && spec.ownerPilotHandoverPredecessor?.mode === "dead") {
+    // The dead-predecessor verify: no live items — the whole-host restart
+    // killed the recorded writer pair, so only the evidence chain itself is
+    // re-run (records, incarnation, residual-lock identity, generation,
+    // manifests, ledger holders, unloaded registration, Core's tail) and the
+    // starting journal. assertRetired is seal's business, after the archive.
+    assertHost(spec);
+    deadHandoverPredecessor({
+      failedStage: spec.ownerPilotHandoverPredecessor.stage,
+      stateDir: spec.stateDir,
+      state: JSON.parse(readFileSync(join(spec.stateDir, "state.json"))),
+      host: {
+        hostPid: spec.hostPid,
+        runtimeId: spec.runtimeId,
+        hostProcess: spec.hostProcess,
+      },
+      pluginList: hostQuery(spec, ["plugin", "list"]).plugins,
+    });
+    verifyStartingJournal(spec.stateDir, spec.initialSchema);
+    console.log("Dead predecessor evidence re-verified");
+  } else if (action === "verify") {
     assertHost(spec);
     const host = hostQuery(spec, ["status"]);
     need(
@@ -857,7 +1133,7 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
         identity(spec.stateDir, true) === spec.stateDirId,
       "STOP BLOCKED: original directories changed",
     );
-    verifyLivePackage(dirname(stage), spec.oldRoot, spec.initialSchema, spec.atomicPredecessor, spec.recoveredR8, Boolean(spec.ordinaryR13), spec.ownerPilotSettledCandidate);
+    verifyLivePackage(dirname(stage), spec.oldRoot, spec.initialSchema, spec.atomicPredecessor, spec.recoveredR8, Boolean(spec.ordinaryR13), spec.ownerPilotSettledCandidate, spec.ownerPilotHandoverPredecessor);
     const live = spec.atomicPredecessor ? assertLiveAtomic(spec) : undefined;
     verifyStartingJournal(spec.stateDir, spec.initialSchema);
     const worker = originalProcess(spec.oldWorker),
@@ -939,6 +1215,44 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
   const spec = JSON.parse(readFileSync(specFile));
   need(spec.stage === stage, "Wrong release root");
   verifyManifests(spec);
+  // Dead-handover seal: the whole-host restart may leave the dead writer's
+  // own worker.lock as a residue in the state directory. It is evidence of
+  // the interrupted generation, so seal retires it into the new stage by
+  // rename — content preserved verbatim, never deleted, and only the
+  // recorded dead predecessor writer's own lock qualifies. A live writer's
+  // lock, a foreign pid or any other residual refuses here unchanged.
+  // Every read-only quiescence gate runs BEFORE the rename, so a quiescence
+  // refusal can never leave the rename already written; the retirement
+  // target must be free and the residue must be a plain unlinked file (a
+  // symlink or hardlink refuses) before it moves.
+  const stalePath = join(spec.stateDir, "worker.lock");
+  if (spec.ownerPilotHandoverPredecessor?.mode === "dead" && !absent(stalePath)) {
+    const lockPid = Number(readFileSync(stalePath, "utf8").trim());
+    need(
+      Number.isSafeInteger(lockPid) && lockPid === spec.oldWorker,
+      "Residual worker.lock does not name the dead predecessor writer",
+    );
+    const pred = spec.ownerPilotHandoverPredecessor;
+    const gone = (pid, recordedLine) =>
+      exited(pid) ||
+      (recordedLine !== undefined && originalProcess(pid) !== recordedLine);
+    need(
+      gone(spec.oldWorker, pred.generation?.main) &&
+        gone(spec.oldContext, pred.generation?.context),
+      "Residual worker.lock's writer generation is not all dead",
+    );
+    assertQuiescentHostReadonly(spec);
+    need(
+      absent(join(stage, "stale-worker-lock.json")),
+      "Residual worker.lock's retirement target already exists",
+    );
+    const lockStat = lstatSync(stalePath);
+    need(
+      lockStat.isFile() && lockStat.nlink === 1,
+      "Residual worker.lock is not a plain unlinked file",
+    );
+    renameSync(stalePath, join(stage, "stale-worker-lock.json"));
+  }
   checkQuiescentHost(spec);
   const cutoverLock = writerExclusion(spec.stateDir);
   try {

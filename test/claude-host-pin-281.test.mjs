@@ -40,11 +40,15 @@ test("H1 the site module exports the 1.4.281 generation asar hash and not the 1.
   assert.doesNotMatch(site, new RegExp(asar280));
 });
 
-test("H2 assertHost selects the new hash for the ordinary and settled paths", () => {
+test("H2 assertHost selects the new hash for the ordinary, settled and handover paths", () => {
   const site = read("scripts/release/owner-pilot-site.mjs");
+  // The prepare-after-handover line extended the ordinary-281 arm with the
+  // handover predecessor (b7d057b): the 281 generation now covers all three
+  // successor-of-P2 paths — pinned here as the full three-arm expression,
+  // strictly more than the original two-arm pin.
   assert.match(
     site,
-    /spec\.ordinaryR13 \|\| spec\.ownerPilotSettledCandidate \? ordinary281HostHash/,
+    /spec\.ordinaryR13 \|\| spec\.ownerPilotSettledCandidate \|\| spec\.ownerPilotHandoverPredecessor \? ordinary281HostHash/,
   );
 });
 
