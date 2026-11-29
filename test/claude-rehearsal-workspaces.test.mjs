@@ -382,3 +382,81 @@ test("git init is idempotent: re-running createRehearsalWorkspaces over the same
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+// E3 (msg_14bc6fb21a95): the shared-fixture cases mask the dedicated
+// enumeration/assignment loops — the fixture's anchors and message targets
+// all EQUAL claimed project paths, so the generic exact-match tier rewrites
+// them even with the loops gone (mutations M4/M12 survived). These two cases
+// use paths that ONLY the dedicated loop resolves, so a removed loop leaves
+// a verbatim production path behind.
+
+test("a nativeSessions anchor that no project surface shares is claimed as its own project-owned path (kills M4)", () => {
+  const root = work();
+  try {
+    const state = {
+      projects: [
+        {
+          id: "p-solo",
+          status: "active",
+          workspacePath: "/Users/real/solo-one",
+          nativeSessions: {
+            side: {
+              anchor: {
+                version: 1,
+                worktreeId: "wt-side",
+                // Differs from every project/target/message path in this
+                // state — only projects[i].nativeSessions.<key>.anchor
+                // enumeration + assignment can resolve it.
+                workspacePath: "/Users/real/anchor-only",
+                harness: "claude",
+                providerId: "pi-9",
+                providerKey: "session_id",
+                transcriptPath: "/Users/real/.claude/transcripts/side.jsonl",
+              },
+              terminalHandle: "th-side",
+            },
+          },
+        },
+      ],
+    };
+    const prefixes = collectRehearsalIsolationPrefixes(state, []);
+    assert.ok(
+      prefixes.includes("/Users/real/anchor-only/"),
+      "the anchor-only path is a forbidden prefix (enumeration tooth)",
+    );
+    const rewritten = rewriteRehearsalWorkspaces(state, { workRoot: root });
+    const anchor = rewritten.projects[0].nativeSessions.side.anchor;
+    assert.equal(
+      anchor.workspacePath,
+      join(root, "projects", "000-solo-one", "anchor-only"),
+      "the unique anchor lands under its owning project's claim dir (assignment tooth)",
+    );
+    // The transcript path (not an exact claimed original) stays verbatim.
+    assert.equal(anchor.transcriptPath, "/Users/real/.claude/transcripts/side.jsonl");
+    assert.doesNotThrow(() => assertRehearsalIsolated(rewritten, prefixes));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a message target whose path no project resolves lands under unclaimed/<safe>/<base> (kills M12)", () => {
+  const root = work();
+  try {
+    const state = {
+      projects: [{ id: "p-two", status: "active", workspacePath: "/Users/real/solo-two" }],
+      messages: [{ id: "m9", target: { id: "lost", workspacePath: "/Users/real/msg-only" } }],
+    };
+    const prefixes = collectRehearsalIsolationPrefixes(state, []);
+    assert.ok(prefixes.includes("/Users/real/msg-only/"), "the message-only path is a forbidden prefix (enumeration tooth)");
+    const rewritten = rewriteRehearsalWorkspaces(state, { workRoot: root });
+    assert.equal(
+      rewritten.messages[0].target.workspacePath,
+      join(root, "unclaimed", "msg-only", "msg-only"),
+      "the message-only path claims its own unclaimed dir (assignment tooth)",
+    );
+    assert.equal(rewritten.projects[0].workspacePath, join(root, "projects", "000-solo-two", "solo-two"));
+    assert.doesNotThrow(() => assertRehearsalIsolated(rewritten, prefixes));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
