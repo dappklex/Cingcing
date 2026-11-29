@@ -98,6 +98,132 @@ function runDriver(t, rev, extra = []) {
   return { r, reportPath };
 }
 
+// ---- real-workspace isolation pins (shared by the driver-run cases) ----
+// The driver-run report must prove the fixture rewrote every production
+// workspace into its rehearsal-private work root (report.isolation) and
+// that no real workspace path leaked anywhere into the report text. The
+// real projects live under /Users/shuli/orca/projects/ — every string
+// there is refused unless it is the sanctioned read-only surface
+// (.superpowers). The two always-real prefixes (stateDir, host profile)
+// are refused outright.
+const REHEARSAL_WORK_ROOT_SHAPE = /cingcing-cli-seq-site-[^/]+[/\\]workspaces$/;
+const REAL_PATH_FORBIDDEN = [
+  "/Users/shuli/.local/share/cingcing",
+  "/Users/shuli/Library/Application Support/orca",
+];
+const REAL_ORCA_PROJECTS = "/Users/shuli/orca/projects/";
+const REAL_ORCA_PROJECTS_ALLOWED = "/Users/shuli/orca/projects/Cingcing/.superpowers/";
+
+function walkReportStrings(node, at, visit) {
+  if (typeof node === "string") {
+    visit(node, at);
+    return;
+  }
+  if (Array.isArray(node)) {
+    for (const [i, v] of node.entries()) walkReportStrings(v, `${at}[${i}]`, visit);
+    return;
+  }
+  if (node && typeof node === "object") for (const [k, v] of Object.entries(node)) walkReportStrings(v, at === "" ? k : `${at}.${k}`, visit);
+}
+
+function assertIsolationRecord(report, extraRealPrefixes = []) {
+  assert.ok(report.isolation, "the report carries the isolation record");
+  assert.equal(report.isolation.productionPathsAbsent, true, "the fixture rewrote the copied production state");
+  assert.match(report.isolation.workRoot, REHEARSAL_WORK_ROOT_SHAPE, "workRoot sits under the rehearsal site work dir");
+  assert.ok(report.isolation.projects >= 1, "every rostered project was rewritten");
+  const hits = [];
+  walkReportStrings(report, "", (s, at) => {
+    for (const p of REAL_PATH_FORBIDDEN) if (s.includes(p)) hits.push(at + " :: " + p);
+    if (s.includes(REAL_ORCA_PROJECTS) && !s.includes(REAL_ORCA_PROJECTS_ALLOWED)) hits.push(at + " :: " + s.slice(0, 60));
+    for (const p of extraRealPrefixes) if (s.includes(p)) hits.push(at + " :: " + p);
+  });
+  assert.deepEqual(hits, [], "no real workspace path leaks into the report: " + hits.join(" | "));
+}
+
+test(
+  "isolation report pin discriminates (red control): a pre-fix report, an unisolated report, a leaking report and a foreign workRoot all fail the pin",
+  { timeout: 30000 },
+  () => {
+    // Red control without running the old driver: each shape below is what
+    // the pre-isolation driver produced (no isolation record at all) or a
+    // regression shape — the pin must refuse every one of them.
+    assert.throws(() => assertIsolationRecord({}, []), /isolation record/);
+    assert.throws(
+      () =>
+        assertIsolationRecord(
+          { isolation: { productionPathsAbsent: false, workRoot: "/x/cingcing-cli-seq-site-abc/workspaces", projects: 3 } },
+          [],
+        ),
+      /rewrote the copied production state/,
+    );
+    assert.throws(
+      () =>
+        assertIsolationRecord(
+          {
+            isolation: { productionPathsAbsent: true, workRoot: "/x/cingcing-cli-seq-site-abc/workspaces", projects: 3 },
+            steps: [{ step: "s", note: "kept workspace /Users/shuli/orca/projects/proj-x as-is" }],
+          },
+          [],
+        ),
+      /no real workspace path leaks/,
+    );
+    assert.throws(
+      () => assertIsolationRecord({ isolation: { productionPathsAbsent: true, workRoot: "/somewhere/else/workspaces", projects: 3 } }, []),
+      /workRoot/,
+    );
+    // Green control: the fixed report shape passes (sanctioned .superpowers
+    // strings are allowed to mention the read-only surface).
+    assertIsolationRecord(
+      {
+        isolation: {
+          productionPathsAbsent: true,
+          workRoot: "/private/var/folders/x/T/cingcing-cli-seq-site-abc/workspaces",
+          projects: 9,
+          targets: 4,
+        },
+        steps: [{ step: "site", surface: "/Users/shuli/orca/projects/Cingcing/.superpowers/releases/p2-handover-43ff618 census unchanged" }],
+      },
+      [],
+    );
+  },
+);
+
+test(
+  "fixture isolation wiring: both state-copy chains rewrite before their write-back and boot() asserts before every loader start",
+  { timeout: 30000 },
+  () => {
+    // Static pins on the committed driver (no driver execution): the
+    // isolation layer must sit between "production state copied" and
+    // "first boot", and boot() must refuse before startInstalledLoader.
+    const src = readFileSync(join(root, "scripts/rehearsal/cli-sequence-rehearsal.mjs"), "utf8");
+    assert.match(src, /from "\.\/rehearsal-workspaces\.mjs"/, "the driver imports the isolation module");
+    assert.match(
+      src,
+      /state = isolateProductionState\(state, "p1-p2-chain"\);\s*\n\s*writeFile\(stateJsonPath, JSON\.stringify\(state\)\)/,
+      "the P1/P2 chain rewrites before its state.json write-back",
+    );
+    assert.match(
+      src,
+      /fixtureState = isolateProductionState\(fixtureState, "p3-chain"\)/,
+      "the p3 chain rewrites before its fixture assembly completes",
+    );
+    assert.match(
+      src,
+      /writeFile\(stateJsonPath, JSON\.stringify\(fixtureState\)\)/,
+      "the p3 chain writes the isolated fixture state back",
+    );
+    const bootBody = src.slice(src.indexOf("async function boot("), src.indexOf("async function stop("));
+    const gateAt = bootBody.indexOf("bootAssertIsolated(label);");
+    const startAt = bootBody.indexOf("startInstalledLoader({");
+    assert.ok(gateAt >= 0 && startAt > gateAt, "boot() asserts the isolation BEFORE startInstalledLoader");
+    assert.match(src, /collectRehearsalIsolationPrefixes\(state, \[prod, join\(homedir\(\), "\.local\/share\/cingcing"\)\]\)/, "the production stateDir and the real HOME's cingcing dir are forbidden prefixes");
+    assert.match(src, /report\.isolation\.lastRefusal = \{ at: label, message: String\(error\.message\) \}/, "a boot-time refusal is recorded in the report");
+    assert.match(src, /writeFile\(reportPath, JSON\.stringify\(report, null, 2\)\);\s*\n\s*chmodSync\(reportPath, 0o600\)/, "the refusal writes the 0600 report before the nonzero exit");
+    assert.ok(!src.includes("isolationAllowlist"), "no isolation allowlist exists — every production-path residue must throw");
+    assert.doesNotMatch(src, /neither is a path the rehearsal tools resolve/, "the wrong comment about workspace records is gone");
+  },
+);
+
 test(
   "CLI sequence rehearsal: full P1+P2 order is green on this tree; probes refuse zero-write; the switch stops at the trusted-writer boundary",
   { skip, timeout: 2400000 },
@@ -116,6 +242,7 @@ test(
         (r.stderr ?? "").slice(-4000),
     );
     const report = JSON.parse(readFileSync(reportPath, "utf8"));
+    assertIsolationRecord(report); // real-workspace isolation held for the P1/P2 chain fixture
 
     // The whole true order, in sequence.
     assert.deepEqual(
@@ -562,13 +689,15 @@ test(
     execFileSync("git", ["-C", sim, "config", "user.name", "t"], { stdio: "pipe" });
     // The copied driver must carry every one of its scripts/rehearsal sibling
     // imports — since the gate-predicate extraction it also imports
-    // p3-cross-generation-gate.mjs statically, and a copy without it dies at
-    // module load (ERR_MODULE_NOT_FOUND) instead of reaching the own-repo
-    // guard this test pins.
+    // p3-cross-generation-gate.mjs statically, and since the real-workspace
+    // isolation it also imports rehearsal-workspaces.mjs statically; a copy
+    // without either dies at module load (ERR_MODULE_NOT_FOUND) instead of
+    // reaching the own-repo guard this test pins.
     for (const name of [
       "cli-sequence-rehearsal.mjs",
       "git-common-dir.mjs",
       "p3-cross-generation-gate.mjs",
+      "rehearsal-workspaces.mjs",
     ])
       copyFileSync(join(root, "scripts/rehearsal", name), join(sim, "scripts/rehearsal", name));
     execFileSync("git", ["-C", sim, "add", "."], { stdio: "pipe" });
@@ -685,6 +814,7 @@ test(
     );
     assert.match(r.stdout ?? "", /rehearsal p3-sequence complete/);
     const report = JSON.parse(readFileSync(reportPath, "utf8"));
+    assertIsolationRecord(report); // real-workspace isolation held for the p3 chain fixture
     assert.equal(report.tree.p3Only, true, "the report marks the p3-only tree");
     const steps = report.steps.map((s) => s.step);
     for (const step of [
