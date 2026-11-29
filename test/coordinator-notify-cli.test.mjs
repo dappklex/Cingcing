@@ -16,7 +16,12 @@ import { createBridge } from "../src/server.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const CLI = join(ROOT, "src", "cli.mjs");
-const BASE = "09f0ec5";
+// 集成基线：本候选 = merge(merge(0332a14, 0765517), 6760af3)。
+// 原基线 09f0ec5 是 P1-B 线自己的集成基线——并入 P0 修复线后，其 core.mjs
+// 改动（STATUS_TAG_RULE 进 ownerPrompt）合法存在于 HEAD，固定旧基线的
+// 零改动钉在集成树上恒红。改用 P0 修复头作基线：0332a14..HEAD 的
+// core.mjs 零改动 = 两次合并（P1-B、P1-A）都未触碰核心校验。
+const BASE = "0332a14";
 
 async function fixture(t) {
   const dir = await mkdtemp(join(tmpdir(), "cingcing-notify-cli-"));
