@@ -1208,6 +1208,92 @@ test("a queued status notice cancels at flush when the project moves to managed 
   assert.equal(f.sent.length, 0);
 });
 
+// F7: every cancel site labels the row with a reason from the fixed
+// vocabulary (replied / expired / anchor / boot / condition / managed).
+test("cancelled status notices carry a reason from the fixed vocabulary", async (t) => {
+  // expired — the row outlived its TTL and the sync trip cancelled it.
+  {
+    const f = await readStartFixture(t);
+    f.runtime.unreadyProjects.add("p1");
+    f.advance(20000);
+    f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+    await f.runtime.syncNative();
+    f.advance(STATUS_NOTICE_LIMITS.startTtlMs + 1000);
+    await f.runtime.syncNative();
+    assert.equal(noticeRows(f)[0].status, "cancelled");
+    assert.equal(noticeRows(f)[0].statusNotice.cancelReason, "expired");
+  }
+  // anchor — the row's recorded anchor no longer matches the proven session.
+  {
+    const f = await readStartFixture(t);
+    f.runtime.unreadyProjects.add("p1");
+    f.advance(20000);
+    f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+    await f.runtime.syncNative();
+    const row = noticeRows(f)[0];
+    await f.store.transact((s) => {
+      const notice = s.messages.find((m) => m.id === row.id).statusNotice;
+      notice.sessionAnchor = {
+        ...notice.sessionAnchor,
+        transcriptPath: join(f.dir, "other.jsonl"),
+      };
+    });
+    await f.runtime.syncNative();
+    assert.equal(noticeRows(f)[0].status, "cancelled");
+    assert.equal(noticeRows(f)[0].statusNotice.cancelReason, "anchor");
+  }
+  // replied — the delivery concluded, so it is no longer awaiting.
+  {
+    const f = await readStartFixture(t);
+    f.runtime.unreadyProjects.add("p1");
+    f.advance(20000);
+    f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+    await f.runtime.syncNative();
+    await f.store.transact((s) => {
+      s.deliveries.find((x) => x.id === f.d.id).status = "completed";
+    });
+    await f.runtime.syncNative();
+    assert.equal(noticeRows(f)[0].status, "cancelled");
+    assert.equal(noticeRows(f)[0].statusNotice.cancelReason, "replied");
+  }
+  // condition — the native read went unavailable.
+  {
+    const f = await readStartFixture(t);
+    f.runtime.unreadyProjects.add("p1");
+    f.advance(20000);
+    f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+    await f.runtime.syncNative();
+    const row = noticeRows(f)[0];
+    f.runtime.native = {
+      read: async () => {
+        throw new Error("原生读取失败");
+      },
+    };
+    await f.runtime.syncNative();
+    const after = noticeRows(f).find((m) => m.id === row.id);
+    assert.equal(after.status, "cancelled");
+    assert.equal(after.statusNotice.cancelReason, "condition");
+  }
+});
+
+test("a row cancelled by a newer boot is labelled boot", async (t) => {
+  const f = await readStartFixture(t);
+  f.runtime.unreadyProjects.add("p1");
+  f.advance(20000);
+  f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  await f.runtime.syncNative();
+  const first = noticeRows(f)[0];
+  assert.equal(first.status, "queued");
+  const r2 = await restartRuntime(f);
+  f.store = r2.store; // reads must go through the new boot's store
+  r2.runtime.unreadyProjects.add("p1");
+  r2.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  await r2.runtime.syncNative();
+  const cancelled = noticeRows(f).find((m) => m.id === first.id);
+  assert.equal(cancelled.status, "cancelled");
+  assert.equal(cancelled.statusNotice.cancelReason, "boot");
+});
+
 test("currentTurn evidence shape is pinned", async (t) => {
   const f = await fixture(t);
   const base = { identity: "x", complete: true, pending: [], completions: [] };

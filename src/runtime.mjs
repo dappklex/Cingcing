@@ -3923,6 +3923,25 @@ export class Runtime {
       this.clock(),
     );
   }
+  // Fixed support vocabulary for why a status-notice row stopped holding —
+  // production users ask "why did I not receive the notice". Only called on
+  // rows whose hold already failed; the managed case is labelled by the
+  // flush precheck before this runs.
+  #statusNoticeCancelReason(s, p, row, anchor, now) {
+    const notice = row.statusNotice;
+    if (!notice) return "condition";
+    if (now > row.expiresAt) return "expired";
+    if (notice.boot !== this.statusBoot) return "boot";
+    if (!sameSessionAnchor(notice.sessionAnchor, anchor)) return "anchor";
+    const d = s.deliveries.find((x) => x.id === row.replyTo);
+    if (
+      d &&
+      d.projectId === p.id &&
+      !this.nativeAwaiting(s, p, anchor).some((x) => x.id === d.id)
+    )
+      return "replied";
+    return "condition";
+  }
   // Single rule entry for status notices, run inside syncNative's change
   // transaction after the completion loop. Records this read as the latest
   // observation, cancels rows whose conditions no longer hold, and enqueues
@@ -3967,8 +3986,17 @@ export class Runtime {
           snapshot.sessionAnchor,
           now,
         )
-      )
+      ) {
         row.status = "cancelled";
+        if (row.statusNotice)
+          row.statusNotice.cancelReason = this.#statusNoticeCancelReason(
+            s,
+            p,
+            row,
+            snapshot.sessionAnchor,
+            now,
+          );
+      }
     }
     const anchor = snapshot.sessionAnchor;
     for (const d of this.nativeAwaiting(s, p, anchor)) {
@@ -5445,9 +5473,21 @@ export class Runtime {
           continue;
         }
         if (!this.#statusNoticeCurrent(this.store.snapshot(), p, message)) {
+          const snapshot = this.store.snapshot();
           await this.change((s) => {
             const item = s.messages.find((m) => m.id === message.id);
-            if (item?.status === "queued") item.status = "cancelled";
+            if (item?.status === "queued") {
+              item.status = "cancelled";
+              if (item.statusNotice)
+                item.statusNotice.cancelReason =
+                  this.#statusNoticeCancelReason(
+                    snapshot,
+                    p,
+                    item,
+                    this.sessionProof(p),
+                    this.clock(),
+                  );
+            }
           });
           continue;
         }
