@@ -1361,3 +1361,61 @@ test("R3e exited() maps EPERM to false instead of throwing", (t) => {
   // a live process — both prove "not exited", neither may throw.
   assert.doesNotThrow(() => assert.equal(exited(1), false));
 });
+
+// =====================================================================
+// R4. The dead host criterion: a host generation change is proven by the
+//     runtimeId together with a different host pid OR a different process
+//     line on the same pid (pid reuse across incarnations) — never by the
+//     pid alone. The site record must carry the predecessor's host process
+//     line for that comparison to mean anything.
+// =====================================================================
+
+test("R4a a dead predecessor whose host pid was reused accepts", async (t) => {
+  // Whole-host restart, the old host pid recycled by an unrelated live
+  // process with another command line: the same pid is no longer the
+  // predecessor's incarnation. The old criterion refused here.
+  const worker = await deadPid(t);
+  const context = await deadPid(t);
+  const recycled = livePid(t);
+  const world = handoverWorld(t, { workerPid: worker, contextPid: context, lock: false });
+  rewriteSite(world, { hostPid: recycled, hostProcess: OLD_HOST_LINE });
+  rewriteGeneration(world, { ...world.generation, hostPid: recycled });
+  rewriteAttempt(world, { pid: worker, hostPid: recycled });
+  const before = snapshot(world);
+  const host = { hostPid: recycled, runtimeId: "rt-new-host", hostProcess: NEW_HOST_LINE };
+  const evidence = deadEvidenceOf(world, { host });
+  assert.equal(evidence.mode, "dead");
+  assert.equal(evidence.digest, predecessorEvidenceDigest(evidence));
+  assertUnwritten(world, before);
+});
+
+test("R4b the old incarnation still itself on a new runtime refuses", async (t) => {
+  // Same pid, same process line, different runtimeId: the old incarnation
+  // genuinely still runs — no host generation change, refused unchanged.
+  const worker = await deadPid(t);
+  const context = await deadPid(t);
+  const recycled = livePid(t);
+  const world = handoverWorld(t, { workerPid: worker, contextPid: context, lock: false });
+  const line = originalProcess(recycled);
+  rewriteSite(world, { hostPid: recycled, hostProcess: line });
+  rewriteGeneration(world, { ...world.generation, hostPid: recycled });
+  rewriteAttempt(world, { pid: worker, hostPid: recycled });
+  const before = snapshot(world);
+  assert.throws(
+    () =>
+      deadEvidenceOf(world, {
+        host: { hostPid: recycled, runtimeId: "rt-new-host", hostProcess: NEW_HOST_LINE },
+      }),
+    /predecessor died on this host/,
+  );
+  assertUnwritten(world, before);
+});
+
+test("R4c a site record without a host process line refuses", async (t) => {
+  await refusedDead(t, (w) => {
+    rewriteSite(w, { hostProcess: "" });
+  }, /carries no predecessor host process line/);
+  await refusedDead(t, (w) => {
+    rewriteSite(w, { hostProcess: undefined });
+  }, /carries no predecessor host process line/);
+});

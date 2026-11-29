@@ -373,7 +373,27 @@ export function deadHandoverPredecessor({ failedStage, stateDir, state, host, pl
   need(stage === site.stage, "The failed stage is not its site record's stage");
   need(site.managedClaudeHandover, "Predecessor carries no Claude handover");
   need(
-    site.hostPid !== host.hostPid && site.runtimeId !== host.runtimeId,
+    typeof site.hostProcess === "string" && site.hostProcess.length > 0,
+    "The failed site record carries no predecessor host process line",
+  );
+  // The pid-reuse comparison: on a matching pid the CURRENT process line
+  // decides — a live process with another line is a reused pid (a new
+  // incarnation, proceed). Anything unprovable — the recorded line still
+  // itself, or no line obtainable at all (the pid is gone, or ps cannot see
+  // it) — is not proof of a new incarnation and refuses. The still-running
+  // check below judges liveness of the recorded incarnation separately.
+  let hostLine;
+  if (!exited(site.hostPid)) {
+    try {
+      hostLine = originalProcess(site.hostPid);
+    } catch {
+      hostLine = undefined;
+    }
+  }
+  need(
+    site.runtimeId !== host.runtimeId &&
+      (site.hostPid !== host.hostPid ||
+        (hostLine !== undefined && hostLine !== site.hostProcess)),
     "predecessor died on this host (predecessor_died_on_current_host): the site record still names host " +
       site.hostPid +
       " / runtime " +
