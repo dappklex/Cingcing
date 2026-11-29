@@ -56,7 +56,9 @@ function replaceTrailingTag(text, current, tag) {
 // busyness and becomes 【IDLE】), and an untagged text gains the default.
 export function withStatusTag(text, { force, managedTurnComplete, fallback } = {}) {
   if (typeof text !== "string" || !text.trim()) return text;
-  const forced = force === undefined || force === null ? null : (FORCE_TAGS[force] ?? null);
+  // Own keys only: a prototype key ("constructor", "__proto__") is not a
+  // force keyword — inherited look-alikes must fall through to no force.
+  const forced = Object.hasOwn(FORCE_TAGS, force) ? FORCE_TAGS[force] : null;
   const trailing = trailingStatusTag(text);
   if (forced !== null) {
     if (trailing === forced) return text;

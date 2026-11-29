@@ -29,7 +29,7 @@ import {
   ownerPilotHandoverProof,
   withdrawOwnerPilotHandover,
 } from "../src/managed-owner-pilot-handover.mjs";
-import { startManagedClaudeRouting } from "../src/managed-claude-routing.mjs";
+import { CLAUDE_START_NOTICE_MAX_MS, startManagedClaudeRouting } from "../src/managed-claude-routing.mjs";
 
 const claudeExecutable = await (async () => {
   for (const candidate of [
@@ -257,7 +257,7 @@ async function harness(t, build, { executable = claudeExecutable } = {}) {
       // The start notice is exercised by the routing-entry tests; these
       // handover timelines run past the 15 s default, so the harness keeps
       // the notice non-triggering.
-      startNoticeMs: 900000,
+      startNoticeMs: CLAUDE_START_NOTICE_MAX_MS,
     });
     services.push(service);
     return service;

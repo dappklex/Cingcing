@@ -14,8 +14,9 @@ import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import { Store, createProject } from "../src/core.mjs";
 import { FeishuConnection } from "../src/feishu.mjs";
-import { STATUS_TAG_RULE, MANAGED_STATUS_TAG_NOTE } from "../src/status-tag.mjs";
+import { STATUS_TAG_RULE, MANAGED_STATUS_TAG_NOTE, trailingStatusTag } from "../src/status-tag.mjs";
 import {
+  CLAUDE_START_NOTICE_MAX_MS,
   claudeNoticeUuid,
   claudeStartNoticeMs,
   claudeStartNoticeText,
@@ -47,11 +48,16 @@ const turnSettled = (h, messageId) =>
 // A selection file composes without an observer, so no settled record ever
 // arrives: the reply itself is the turn's visible completion.
 const replyStored = (h, text) =>
-  // The wire text is the tagged one now: match the body inside the element
-  // instead of demanding an exact element equality the tag breaks.
-  eventually(() => h.outboundText().some((line) => line.includes(text)), {
-    timeout: 60000,
-  });
+  // Exact equality with the body after the trailing status tag is stripped:
+  // the wire element is the body, a blank line, and the tag — nothing else.
+  eventually(
+    () =>
+      h.outboundText().some((line) => {
+        const tag = trailingStatusTag(line);
+        return (tag === null ? line : line.slice(0, line.length - tag.length)).trim() === text;
+      }),
+    { timeout: 60000 },
+  );
 
 // Only the qualified CLI build is accepted, and only against the loopback
 // model fixture: ANTHROPIC_BASE_URL is 127.0.0.1 and the key is a placeholder.
@@ -182,8 +188,8 @@ async function harness(
     handover = false,
     // The start-notice threshold defaults to never firing inside this
     // harness: every pre-existing pin counts its outbound messages exactly.
-    // (900000 is the option's own upper bound — never reached here.)
-    startNoticeMs = 900000,
+    // (The option's own upper bound — never reached here.)
+    startNoticeMs = CLAUDE_START_NOTICE_MAX_MS,
     failStartNotice = false,
     // Refuse every blocked-tagged notice send (the failure-notice lane): the
     // route must report the refusal, not swallow it into a success shape.
@@ -1930,7 +1936,7 @@ test(
     });
     const first = await h.receive("om_d1", "Remember WORD-d1. Reply OK.");
     assert.equal(first.status, "received");
-    await replyStored(h, "方案 A 或方案 B");
+    await replyStored(h, "方案 A 或方案 B？请回复选择。");
     assert.deepEqual(h.outboundText(), ["方案 A 或方案 B？请回复选择。【等待决策】"]);
   },
 );

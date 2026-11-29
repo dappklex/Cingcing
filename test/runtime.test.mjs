@@ -5077,9 +5077,11 @@ test("blocked decision feedback requires the saved choice from the original card
         assert.equal(f.sent.length, 1);
         assert.equal(f.sent[0].receiveId, event.chatId);
         if (scenario === "saved" || refusal) {
+          // The saved-choice sentence carries the blocked tag on the wire:
+          // the tag sits right after the sentence, at the text's end.
           assert.match(
             f.sent[0].text,
-            /选择已保存。通知原负责人会话时受阻，无需再次点击。/,
+            /选择已保存。通知原负责人会话时受阻，无需再次点击。\n\n【阻塞】$/,
           );
         } else {
           assert.match(f.sent[0].text, /消息尚未提交，正在核对原会话/);

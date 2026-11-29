@@ -20,7 +20,7 @@ import { DatabaseSync } from "node:sqlite";
 import { localModel } from "../scripts/claude-validation/model.mjs";
 import { parseFeishuInbound } from "../src/feishu-inbound.mjs";
 import { claudeLiveGateway } from "../src/claude-managed.mjs";
-import { startManagedClaudeRouting } from "../src/managed-claude-routing.mjs";
+import { CLAUDE_START_NOTICE_MAX_MS, startManagedClaudeRouting } from "../src/managed-claude-routing.mjs";
 
 const probe = fileURLToPath(new URL("fixtures/claude-env-probe.mjs", import.meta.url));
 const gateway = claudeLiveGateway.endpoint;
@@ -96,6 +96,10 @@ async function harness(t) {
                 },
               }),
           }),
+      // The start notice is exercised by the routing-entry tests; this
+      // harness's timelines run past the 15 s default, so the notice stays
+      // non-triggering at the option's own upper bound.
+      startNoticeMs: CLAUDE_START_NOTICE_MAX_MS,
     });
     services.push(service);
     return service;
@@ -258,6 +262,7 @@ for (const [shape, reader] of [
       state: "blocked",
       code: "waiting_credentials",
       dispatchId: h.settled("om_lv1").dispatchId,
+      startNotice: "skipped",
     });
     assert.deepEqual(h.asks, ["claude:p:claude-live"]);
     // The build probe ran in the launch workspace; no session child did.

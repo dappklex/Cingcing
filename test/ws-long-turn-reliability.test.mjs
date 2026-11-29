@@ -22,11 +22,19 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createAtomicPlugin } from "../src/main.mjs";
 import { parseFeishuInbound } from "../src/feishu-inbound.mjs";
-import { startManagedClaudeRouting } from "../src/managed-claude-routing.mjs";
+import { CLAUDE_START_NOTICE_MAX_MS, startManagedClaudeRouting } from "../src/managed-claude-routing.mjs";
+import { trailingStatusTag } from "../src/status-tag.mjs";
 import { ConversationStore } from "../src/conversation-store.mjs";
 import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../src/codex-restricted-app-server-profile.mjs";
 import { localModel } from "../scripts/claude-validation/model.mjs";
 import { fixture } from "./fixtures/plugin-atomic-fixture.mjs";
+
+// The wire element is the body, a blank line, and the trailing status tag:
+// strip the tag, then demand exact equality with the body.
+const bodyOf = (t) => {
+  const tag = trailingStatusTag(t);
+  return (tag === null ? t : t.slice(0, t.length - tag.length)).trim();
+};
 
 const executable = await (async () => {
   const run = promisify(execFile);
@@ -145,10 +153,7 @@ async function harness() {
   const replied = (text) =>
     outbound.some((o) => {
       try {
-        // The wire text is the tagged one now: match the body inside the
-        // element instead of demanding an exact element equality the tag
-        // breaks.
-        return JSON.parse(o.data.content).text.includes(text);
+        return bodyOf(JSON.parse(o.data.content).text) === text;
       } catch {
         return false;
       }
@@ -434,7 +439,7 @@ async function routeHarness({ turnTimeoutMs } = {}) {
         // The start notice is exercised by the routing-entry tests; these
         // long-turn timelines hold turns past the 15 s default, so the
         // harness keeps the notice non-triggering.
-        startNoticeMs: 900000,
+        startNoticeMs: CLAUDE_START_NOTICE_MAX_MS,
       });
       services.push(service);
       return service;
@@ -634,10 +639,10 @@ test("two orphaned receipts resume in claim order, one receipt each, and a later
     );
     const order = h.outbound.map((o) => JSON.parse(o.data.content).text);
     assert.ok(
-      // The wire elements carry the status tag now: locate each reply by its
-      // body instead of exact element equality the tag breaks.
-      order.findIndex((t) => t.includes("stored WORD-ord1")) <
-        order.findIndex((t) => t.includes("stored WORD-ord2")),
+      // Exact body equality (tag stripped): the ordered pair of wire elements
+      // is ord1's body then ord2's body, nothing loosely containing them.
+      order.findIndex((t) => bodyOf(t) === "stored WORD-ord1") <
+        order.findIndex((t) => bodyOf(t) === "stored WORD-ord2"),
       "claim order kept: " + JSON.stringify(order),
     );
     assert.equal(h.modelRequests, before.requests + 2, "one model request each");

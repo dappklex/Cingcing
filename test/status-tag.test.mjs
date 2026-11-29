@@ -144,6 +144,12 @@ test("withStatusTag treats an unknown force like no force", () => {
   assert.equal(withStatusTag("已经完成", { force: "mystery" }), "已经完成\n\n【IDLE】");
 });
 
+test("withStatusTag treats prototype-key forces like no force", () => {
+  assert.equal(withStatusTag("已经完成", { force: "constructor" }), "已经完成\n\n【IDLE】");
+  assert.equal(withStatusTag("已经完成", { force: "__proto__" }), "已经完成\n\n【IDLE】");
+  assert.equal(withStatusTag("已经完成", { force: "toString" }), "已经完成\n\n【IDLE】");
+});
+
 test("forcedStatusTag forces 【阻塞】 for exactly the three fault kinds and nothing else", () => {
   assert.equal(forcedStatusTag("native-alert"), "blocked");
   assert.equal(forcedStatusTag("report-fault-notice"), "blocked");

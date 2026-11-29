@@ -72,6 +72,8 @@ export const claudeNoticeUuid = (kind, projectId, sourceKey) =>
 // owner one fixed "received and processing" sentence while it is still
 // running. The composition may override it; nothing reads user settings.
 export const claudeStartNoticeMs = 15000;
+// The option's own validated upper bound for startNoticeMs (100..this).
+export const CLAUDE_START_NOTICE_MAX_MS = 900000;
 export const claudeStartNoticeText = "【执行中】已收到，正在处理。";
 // A withdrawal that cannot confirm the drain refuses with this code: the
 // record is untouched and the held sources take the path they had.
@@ -456,7 +458,7 @@ export async function startManagedClaudeRouting(options) {
     (options.startNoticeMs !== undefined &&
       (!Number.isSafeInteger(options.startNoticeMs) ||
         options.startNoticeMs < 100 ||
-        options.startNoticeMs > 900000))
+        options.startNoticeMs > CLAUDE_START_NOTICE_MAX_MS))
   )
     throw new Error("Invalid Claude routing options");
   const { file, core, projects, profile, observe, turnTimeoutMs, credentials } = options;
