@@ -1528,6 +1528,16 @@ test("the activity cursor moves with new tail rows, state and status movement bu
   }).adapter.read(project)).currentTurn.cursor);
 });
 
+test("the activity cursor moves when the last row's text grows in place", async () => {
+  const base = await fixture({
+    pages: [{ messages: [user(), ask(), answer()], hasMore: false }],
+  }).adapter.read(project);
+  const grown = answer("a3", "Final answer grown in place");
+  assert.notEqual(base.currentTurn.cursor, (await fixture({
+    pages: [{ messages: [user(), ask(), grown], hasMore: false }],
+  }).adapter.read(project)).currentTurn.cursor);
+});
+
 test("the pi path keeps its return shape without current turn evidence", async (t) => {
   const f = await logFixture(t, "pi", piTurns());
   const result = await f.adapter.read(f.project);

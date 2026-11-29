@@ -368,6 +368,9 @@ export class Runtime {
       onChange,
     });
     this.nativeReads = new Map();
+    // Identifies this process boot for start-evidence scoping: receipts only
+    // count as start evidence for the boot that observed them.
+    this.statusBoot = randomUUID();
     this.connections = new Map();
     this.tokens = new Map();
     this.tail = Promise.resolve();
@@ -3711,12 +3714,44 @@ export class Runtime {
             m.projectId === p.id &&
             m.replyTo === d.id &&
             m.direction === "outbound" &&
-            !["decision", "image", "file", "native-alert"].includes(m.kind) &&
+            !["decision", "image", "file", "native-alert", "status-notice"].includes(
+              m.kind,
+            ) &&
             ["queued", "sending", "sent", "uncertain"].includes(m.status) &&
             m.text?.trim(),
         )
       );
     });
+  }
+  // The delivery the read's current turn belongs to: the same uniqueness and
+  // window rules as completion matching, plus a hard session-anchor equality
+  // against this exact snapshot. Only a complete snapshot may match.
+  #turnStartMatch(state, p, snapshot) {
+    if (!snapshot?.complete || !snapshot.currentTurn) return null;
+    if (!sameSessionAnchor(snapshot.sessionAnchor, snapshot.sessionAnchor))
+      return null;
+    const turn = snapshot.currentTurn;
+    const canonical = (text) => text.replace(/\r\n/g, "\n").trim();
+    const candidates = state.deliveries.filter(
+      (d) =>
+        d.projectId === p.id &&
+        (d.target?.id ?? "owner") === (p.targetId ?? "owner") &&
+        (!d.target || this.sameTarget(d.target, p)) &&
+        ["message", "decision", "bootstrap", "native-answer"].includes(
+          d.kind,
+        ) &&
+        ["input_accepted", "turn_started"].includes(d.status) &&
+        typeof d.text === "string" &&
+        canonical(d.text) === canonical(turn.userText) &&
+        (!Number.isFinite(turn.userTimestamp) ||
+          (Number.isFinite(d.startedAt) &&
+            Number.isFinite(d.updatedAt) &&
+            turn.userTimestamp >= d.startedAt &&
+            turn.userTimestamp <= d.updatedAt + 2000)) &&
+        !d.contextReset &&
+        sameSessionAnchor(d.sessionAnchor, snapshot.sessionAnchor),
+    );
+    return candidates.length === 1 ? candidates[0] : null;
   }
   queueNativeAlert(state, p, origin, anchor, occurrenceId, category) {
     if (category === "provider_error")
@@ -3904,6 +3939,29 @@ export class Runtime {
                   nativeIdentity: snapshot.identity,
                 },
               );
+              // Read-side start evidence: a stable, complete snapshot whose
+              // current turn belongs to exactly one awaiting delivery and whose
+              // agent is observably working. tailRows alone is never evidence.
+              // A receipt keeps its earlier timestamp; the read confirmation
+              // upgrades the source and an input_accepted status.
+              const started = this.#turnStartMatch(s, p, snapshot);
+              if (
+                started &&
+                snapshot.stable &&
+                snapshot.currentTurn.agentState === "working" &&
+                !snapshot.currentTurn.interrupted
+              ) {
+                if (!Number.isFinite(started.turnStartedObservedAt)) {
+                  Object.assign(started, {
+                    turnStartedObservedAt: this.clock(),
+                    turnStartSource: "read",
+                  });
+                  if (started.status === "input_accepted")
+                    started.status = "turn_started";
+                } else if (started.turnStartSource === "receipt") {
+                  started.turnStartSource = "read";
+                }
+              }
               for (const d of s.decisions.filter(
                 (d) =>
                   d.projectId === p.id &&
@@ -4079,9 +4137,13 @@ export class Runtime {
                     (m) =>
                       m.projectId === p.id &&
                       m.replyTo === origin.id &&
-                      !["decision", "image", "file", "native-alert"].includes(
-                        m.kind,
-                      ) &&
+                      ![
+                        "decision",
+                        "image",
+                        "file",
+                        "native-alert",
+                        "status-notice",
+                      ].includes(m.kind) &&
                       ["queued", "sending", "sent", "uncertain"].includes(
                         m.status,
                       ) &&
@@ -4783,6 +4845,17 @@ export class Runtime {
           clean(result),
           { updatedAt: this.clock() },
         );
+        // A turn_started receipt is direct start evidence from this boot.
+        const receipted = s.deliveries.find((d) => d.id === delivery.id);
+        if (
+          result.status === "turn_started" &&
+          !Number.isFinite(receipted.turnStartedObservedAt)
+        )
+          Object.assign(receipted, {
+            turnStartedObservedAt: this.clock(),
+            turnStartSource: "receipt",
+            turnStartBoot: this.statusBoot,
+          });
         if (report)
           this.#recordReportFault(
             s,
