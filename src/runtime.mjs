@@ -45,6 +45,9 @@ import {
   COORDINATOR_NOTIFY_KIND,
   coordinatorNotifyId,
   coordinatorNotifyInput,
+  coordinatorNotifyAuthorized,
+  coordinatorNotifyExpired,
+  coordinatorNotifyEgressBlocked,
   coordinatorNotifyRate,
   coordinatorNotifyLookup,
   recordCoordinatorNotify,
@@ -5046,6 +5049,34 @@ export class Runtime {
       canNotify(state, project, message.urgency, now, message.purpose)
     );
   }
+  // 协调通知行的身份核心：认领与发送之间任何漂移（text/urgency/
+  // coordinatorNotify/id）都会让深比较失配。
+  #coordinatorNotifyCore(m) {
+    return (
+      m && {
+        id: m.id,
+        urgency: m.urgency,
+        text: m.text,
+        coordinatorNotify: m.coordinatorNotify,
+      }
+    );
+  }
+  // 发送瞬时现势判定：行仍是本项目的 sending 行、结构真相成立（authorized：
+  // kind/purpose/urgency 映射/确定性 id/wireText/无目标字段/项目存在）、owner
+  // 未变、未过期、与认领时的核心逐字段一致。
+  #coordinatorNotifyCurrent(state, row, claimed) {
+    return (
+      row?.status === "sending" &&
+      coordinatorNotifyAuthorized(state, row) &&
+      !coordinatorNotifyExpired(row, this.clock()) &&
+      row.ownerId ===
+        state.projects.find((p) => p.id === row.projectId)?.ownerId &&
+      isDeepStrictEqual(
+        this.#coordinatorNotifyCore(row),
+        this.#coordinatorNotifyCore(claimed),
+      )
+    );
+  }
   async flushMessagesNow({ signal, projectId, check, workerScope } = {}) {
     for (const message of this.store
       .snapshot()
@@ -5119,6 +5150,26 @@ export class Runtime {
       const reportNotice = message.kind === "report-fault-notice";
       const startupNotice = message.kind === ownerPilotStartupNoticeKind;
       const cardFeedback = message.kind === "decision-card-feedback";
+      const coordinatorNotice = message.kind === "coordinator-notify";
+      if (
+        coordinatorNotice &&
+        (!coordinatorNotifyAuthorized(this.store.snapshot(), message) ||
+          coordinatorNotifyExpired(message, this.clock()))
+      ) {
+        // 篡改行与过期行永不发送；过期行标 cancelReason（这同时使行永久
+        // 未授权——过期不补发）。
+        await this.change((s) => {
+          const item = s.messages.find((m) => m.id === message.id);
+          if (item?.status !== "queued") return;
+          if (coordinatorNotifyExpired(item, this.clock()))
+            item.coordinatorNotify = {
+              ...item.coordinatorNotify,
+              cancelReason: "expired",
+            };
+          item.status = "cancelled";
+        });
+        continue;
+      }
       if (
         reportNotice &&
         !this.#reportFaultNoticeAuthorized(this.store.snapshot(), message)
@@ -5176,6 +5227,18 @@ export class Runtime {
             !this.#cardFeedbackCurrent(
               s.projects.find((p) => p.id === item.projectId),
               item,
+            ))
+        ) {
+          if (item?.status === "queued") item.status = "cancelled";
+          return false;
+        }
+        if (
+          coordinatorNotice &&
+          (item?.status !== "queued" ||
+            !coordinatorNotifyAuthorized(s, item) ||
+            !isDeepStrictEqual(
+              this.#coordinatorNotifyCore(item),
+              this.#coordinatorNotifyCore(message),
             ))
         ) {
           if (item?.status === "queued") item.status = "cancelled";
@@ -5426,7 +5489,16 @@ export class Runtime {
               !this.unreadyProjects.has(p.id) &&
               this.connections.get(p.id) === c &&
               runtimeIntentCurrent(this, intent) &&
-              !managedLegacyBlocked(this, p.id, undefined) &&
+              // coordinator-notify 行按种类分流：authority 墓碑 / 本地 fence
+              // 命中即封锁（绝不让协调通知进入托管 audience，不看 activations），
+              // 且发送瞬时现势成立；其余行保持 managedLegacyBlocked 原判定。
+              (coordinatorNotice
+                ? !coordinatorNotifyEgressBlocked(
+                    current,
+                    [...(runtimeManaged.get(this)?.fences.values() ?? [])],
+                    p.id,
+                  ) && this.#coordinatorNotifyCurrent(current, row, message)
+                : !managedLegacyBlocked(this, p.id, undefined)) &&
               project?.status === "active" &&
               project.appId === p.appId &&
               project.brand === p.brand &&
@@ -5475,7 +5547,12 @@ export class Runtime {
           if (reusedLink) m.linkMessageId = reusedLink.id;
           else {
             const project = s.projects.find((item) => item.id === p.id);
-            if (project && (!workerNotice || workerNoticeAuthorized(s, m)))
+            // 协调通知不是项目 Agent 的对外联系，不算联系时间。
+            if (
+              project &&
+              message.kind !== "coordinator-notify" &&
+              (!workerNotice || workerNoticeAuthorized(s, m))
+            )
               project.lastContactAt = this.clock();
           }
           if (decision)
