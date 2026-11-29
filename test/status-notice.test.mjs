@@ -509,12 +509,27 @@ test("no 执行中 notice before the start is stable for twenty seconds", async 
   assert.equal(noticeRows(f).length, 1);
 });
 
-test("a receipt-only start goes silent once the grace window passes without read confirmation", async (t) => {
+// F5: a receipt-only start counts on its own for the whole 50 s grace window
+// (ages are measured from the recorded observation; the send advances 5 s).
+test("a receipt-only start reports inside the grace window and goes silent after it", async (t) => {
+  // Age 36 s: stable and inside the window → exactly one notice.
   const f = await receiptFixture(t);
   f.runtime.native = { read: async () => idleSnapshot(f.dir) };
-  f.advance(36000);
+  f.advance(41000);
   await f.runtime.syncNative();
-  assert.equal(noticeRows(f).length, 0);
+  assert.equal(noticeRows(f).length, 1);
+  assert.equal(noticeRows(f)[0].statusNotice.source, "receipt");
+  // Age 49 s: still inside the window — still exactly one.
+  f.advance(13000);
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 1);
+  // Age 51 s: the window passed without a read confirmation → silence.
+  const f2 = await receiptFixture(t);
+  f2.runtime.native = { read: async () => idleSnapshot(f2.dir) };
+  f2.advance(56000);
+  await f2.runtime.syncNative();
+  assert.equal(noticeRows(f2).length, 0);
+  assert.equal(f2.sent.length, 0);
 });
 
 // F1 (PR-B): a start claim must be vetoed when the latest complete read

@@ -24,7 +24,7 @@ export const STATUS_NOTICE_LIMITS = {
   unknownTtlMs: 2 * 3_600_000,
   // A receipt-only start observation counts on its own for at most this long;
   // afterwards only a read confirmation keeps it reportable.
-  receiptGraceMs: 30_000,
+  receiptGraceMs: 50_000,
   maxTextLength: 600,
 };
 
