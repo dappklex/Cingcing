@@ -274,7 +274,11 @@ async function readFile(context, check) {
     } catch {
       throw fail("journal_invalid");
     }
-    return { value: snapshot(parsed), identity: identity(after) };
+    return {
+      value: snapshot(parsed),
+      identity: identity(after),
+      bytes: buffer.subarray(0, used),
+    };
   } catch (e) {
     if (errors.has(e)) throw e;
     throw fail(
@@ -726,4 +730,99 @@ export function credentialIntentIdentity(input) {
     epoch: intent.epoch,
     writeId: intent.writeId,
   });
+}
+
+// Reviewed offline settlement path (plugin-owner-boundary-design.md:173-181):
+// the only sanctioned reader/writer of the journal outside a live atomic
+// owner. Legal solely when NO atomic instance is running for the namespace —
+// the caller must prove quiescence before calling; there is no owner
+// qualification, bootstrap admission or queue here. Reading and the durable
+// rewrite still go exclusively through this module's own guarded file
+// protocol (readFile / commit): canonical JSON + snapshot validation,
+// O_NOFOLLOW, identity stability, temp+fsync+rename+directory-fsync with
+// identity CAS. The journal holds nonsecret metadata only; no credential
+// value is involved or returned.
+function offlineContext(namespaceRoot) {
+  if (typeof namespaceRoot !== "string" || !namespaceRoot)
+    throw fail("journal_invalid");
+  try {
+    const stat = statSync(namespaceRoot, { bigint: true });
+    if (
+      !stat.isDirectory() ||
+      realpathSync.native(namespaceRoot) !== namespaceRoot
+    )
+      throw 0;
+  } catch {
+    throw fail("journal_unavailable");
+  }
+  return {
+    domain: { namespaceRoot },
+    path: join(namespaceRoot, "credential-intents.json"),
+    state: { fault: null, observed: true, handles: new Set() },
+  };
+}
+
+export async function readCredentialIntentsFile(input) {
+  try {
+    if (!exact(input, ["namespaceRoot"])) throw fail("journal_invalid");
+    const context = offlineContext(input.namespaceRoot);
+    const found = await readFile(context, () => {});
+    if (!found) throw fail("journal_intent_unavailable", "file_absent");
+    return Object.freeze({
+      value: found.value,
+      bytes: found.bytes,
+      identity: found.identity,
+    });
+  } catch (e) {
+    if (errors.has(e)) throw e;
+    consume(e);
+    throw fail("journal_unavailable");
+  }
+}
+
+export async function settleWritingCredentialIntent(input) {
+  try {
+    if (!exact(input, ["namespaceRoot", "key", "writeId", "identity"]))
+      throw fail("journal_invalid");
+    const { namespaceRoot, key, writeId, identity: expected } = input;
+    if (
+      !validKey(key) ||
+      typeof writeId !== "string" ||
+      !uuid.test(writeId) ||
+      typeof expected !== "string" ||
+      !expected.length
+    )
+      throw fail("journal_invalid");
+    const context = offlineContext(namespaceRoot);
+    const found = await readFile(context, () => {});
+    if (!found) throw fail("journal_intent_unavailable", "file_absent");
+    const current = Object.hasOwn(found.value.keys, key)
+      ? found.value.keys[key]
+      : null;
+    if (!current) throw fail("journal_intent_unavailable", "key_absent");
+    if (current.phase !== "writing")
+      throw fail("journal_intent_unavailable", "intent_phase");
+    if (current.writeId !== writeId)
+      throw fail("journal_intent_unavailable", "intent_mismatch");
+    if (found.identity !== expected)
+      throw fail("journal_intent_unavailable", "identity_changed");
+    // Settlement clears the exact outstanding intent: the key leaves the
+    // journal entirely, so the next begin records a brand-new intent with a
+    // fresh epoch/writeId. No acknowledged state is fabricated for the
+    // uncertain write, and no other key is touched.
+    const keys = Object.assign(Object.create(null), found.value.keys);
+    delete keys[key];
+    const value = snapshot({ version: 1, keys });
+    await commit(context, value, found.identity, () => {});
+    return Object.freeze({
+      value,
+      remaining: Object.values(value.keys).filter(
+        (r) => r.phase !== "acknowledged",
+      ).length,
+    });
+  } catch (e) {
+    if (errors.has(e)) throw e;
+    consume(e);
+    throw fail("journal_unavailable");
+  }
 }
