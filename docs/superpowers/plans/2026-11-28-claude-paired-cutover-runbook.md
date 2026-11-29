@@ -424,6 +424,16 @@ node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9�
   `atomicPredecessor.release === "r11-selection"`，P1 / P2 stage 没有 `atomicPredecessor`，即以
   `Unsupported maintenance predecessor` 拒（零写）。本站的回退连接证据 = verify 的
   `prestop-connections.jsonl`（`:1202`）与 seal 的 `connectedBeforeStop`（`:1314`）。）
+- **停止句（RR 跟进轮 D4，裁定方案 A「运行不变量 + 手册停止句」；代码级重派生 = backlog 不做）**：
+  prepare 与 record-candidate 之间 Core（`managedClaudeRouting` / `managedClaudeHandover` / 结算）
+  **不得变化**。若本步以 pilot start unavailable / handover binding 类理由拒绝——拒绝码字面量
+  （照代码写准）：`PILOT_START_UNAVAILABLE`（`scripts/release/claude-handover-proposal.mjs:454` /
+  `:456` / `:457` 的 `pilotStartCurrent`，本步经 `scripts/stage-owner-pilot.mjs:1473` 与 `:1527` 调用）；
+  handover binding 类 `CLAUDE_HANDOVER_UNSETTLED`（同模块 `:66`）、`CLAUDE_HANDOVER_SETTLEMENT_STALE`
+  （`:80`）、`CLAUDE_HANDOVER_BINDING`（`:73`、`:166`、`:176`、`:283`、`:285`——在 prepare / verify 面
+  浮出，与本步拒绝同义：Core 在窗口内变了）——**停止**：不要重试 record-candidate；按既有流程处理：
+  回退 = §4.11（`:504` 起）；重新 prepare = §4.1（`:295` 起，stage 目录不复用、新开 stage dir）；
+  复跑核对 = §7（`:693`）。
 
 ### 9. switch-claude-handover（受信写者决定，一次性）
 
