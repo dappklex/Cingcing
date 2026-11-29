@@ -234,6 +234,15 @@ test(
     const gateAt = bootBody.indexOf("bootAssertIsolated(label);");
     const startAt = bootBody.indexOf("startInstalledLoader({");
     assert.ok(gateAt >= 0 && startAt > gateAt, "boot() asserts the isolation BEFORE startInstalledLoader");
+    // WHAT the gate evaluates: state.json RE-READ FROM DISK at every boot —
+    // the runtime may have written between boots, so a gate over an in-memory
+    // object captured at the copy step (mutation M7) judges stale bytes. The
+    // position pin above is necessary but not sufficient without this.
+    assert.match(
+      src,
+      /assertRehearsalIsolated\(readJson\(stateJsonPath\), isolationPrefixes\)/,
+      "bootAssertIsolated re-reads state.json from disk at every boot",
+    );
     assert.match(src, /collectRehearsalIsolationPrefixes\(state, \[prod, join\(homedir\(\), "\.local\/share\/cingcing"\)\]\)/, "the production stateDir and the real HOME's cingcing dir are forbidden prefixes");
     assert.match(src, /report\.isolation\.lastRefusal = \{ at: label, message: String\(error\.message\) \}/, "a boot-time refusal is recorded in the report");
     assert.match(src, /writeFile\(reportPath, JSON\.stringify\(report, null, 2\)\);\s*\n\s*chmodSync\(reportPath, 0o600\)/, "the refusal writes the 0600 report before the nonzero exit");
