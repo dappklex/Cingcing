@@ -1498,6 +1498,7 @@ P2 于 2026-11-29 14:25:45 上线生效（§10.2 1j 门即以该落定签名为�
 | `0decf26`（修复 R7，M7） | 跨世代门谓词抽成可导入纯模块 `scripts/rehearsal/p3-cross-generation-gate.mjs`（只 import node:crypto；approval id 为参数——拷出驱动无 src/ 也能加载、照常在自己仓库守卫上拒）；driver 调 `p3GateVerdict(bytes, {independentLoginRenewal})`，exit 4 + 0600 报告 {refusal, site} 不变；单元套件 `test/claude-p3-cross-generation-gate.test.mjs` 10 例（签名用例 + 报告字段 + 驱动机制源钉 + 行为套件门行逐字节一致钉） |
 | `b9d580d`（修复 R8） | dead 侧缺 inventory 显式拒的行为钉：删 artifacts.json 的 dead 世界恰以 "The failed predecessor's stage has no inventory receipt" 拒、零写（红对照：摘掉显式 need 则退化为 stageReader 通用句——用例钉的是显式消息） |
 | 修复轮手册提交（本提交） | 本节 + §10.2 1j 的门模块说明（doc-only）；全手册对修复轮改文件的行号引用重新对准 |
+| `b41c3f7`（修复 11，R7 的伴随重钉） | 行为套件自托管守卫用例的逐文件拷贝清单补上 `p3-cross-generation-gate.mjs`——R7 抽取后驱动多了一条静态兄弟 import，旧清单拷出的驱动在模块加载即 ERR_MODULE_NOT_FOUND、到不了用例所钉的自己仓库守卫（红 = final-rehearsal.log on 8274633：11/7/1/3）；断言零改动（status 1、守卫正则、无 overlay 提交、sim 树 census 均原样——census 在拷贝后采集）；绿 = final-rehearsal2.log 11/8/0/3 skip |
 
 ### 11.2 跨世代门（详见 §10.2 1j）
 
