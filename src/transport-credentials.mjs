@@ -309,13 +309,23 @@ export function createTransportCredentials(input) {
       check();
       if (guard) guard();
     }
-    async function metadata(key, guard) {
+    // mode "read" (the default) serves get/capture/lease verification; mode
+    // "write" is the set() preflight on its own key. A "writing" intent
+    // anywhere means an in-flight host write may still be pending: the whole
+    // namespace refuses. A reviewed "unreconciled" entry (the offline
+    // settlement's terminal phase) blocks only its own key's reads — the
+    // uncertain write is never served and never replayed — while other keys
+    // and a fresh replacement set() over that same key (journal.begin over
+    // unreconciled, epoch+1) stay available.
+    async function metadata(key, guard, mode = "read") {
       if (!keyOK(key)) throw fail("credential_invalid");
       checked(guard);
       const s = await journal.read();
       checked(guard);
       const entry = Object.hasOwn(s.keys, key) ? s.keys[key] : null;
-      if (Object.values(s.keys).some((item) => item.phase !== "acknowledged"))
+      if (Object.values(s.keys).some((item) => item.phase === "writing"))
+        throw fail("credential_write_unreconciled");
+      if (entry?.phase === "unreconciled" && mode !== "write")
         throw fail("credential_write_unreconciled");
       return entry ?? { epoch: 0, writeId: null, phase: "acknowledged" };
     }
@@ -395,7 +405,7 @@ export function createTransportCredentials(input) {
             Buffer.byteLength(v) > 1048576
           )
             throw fail("credential_invalid");
-          await metadata(key);
+          await metadata(key, undefined, "write");
           invalidate(key);
           const intent = await journal.begin(key);
           await completionScope.setWithIntent(intent, { key, value: v });

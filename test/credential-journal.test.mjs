@@ -264,14 +264,24 @@ test("opaque intents bind exact journal/owner and reject copies or foreign modul
   await assert.rejects(fj.ack(intent), error("journal_intent_unavailable"));
   await a.ack(intent);
 });
-test("unreconciled marks only exact pending intent and does not become a settlement/reset route", async (t) => {
+test("unreconciled marks only exact pending intent; the only way forward is a fresh write at epoch+1 over it", async (t) => {
   const f = await fixture(t),
     j = f.make(),
     i = await j.begin("key");
   await j.unreconciled(i);
-  assert.equal((await j.read()).keys.key.phase, "unreconciled");
+  const stuck = (await j.read()).keys.key;
+  assert.equal(stuck.phase, "unreconciled");
   await assert.rejects(j.ack(i), error("journal_intent_unavailable"));
-  await assert.rejects(j.begin("key"), error("credential_write_unreconciled"));
+  // The reviewed terminal phase keeps the intent's identity; a replacement
+  // write begins at epoch+1 with a new writeId — never an ack of the
+  // abandoned intent.
+  const fresh = await j.begin("key");
+  const now = (await j.read()).keys.key;
+  assert.equal(now.phase, "writing");
+  assert.equal(now.epoch, stuck.epoch + 1);
+  assert.notEqual(now.writeId, stuck.writeId);
+  await j.ack(fresh);
+  assert.equal((await j.read()).keys.key.phase, "acknowledged");
 });
 test("rootA to rootB handoff preserves same namespace residue and rejects old owner intent", async (t) => {
   const f = await fixture(t),

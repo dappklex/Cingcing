@@ -328,6 +328,15 @@ export function assertBackup(stateDir, backup, initialSchema) {
   }
   return record;
 }
+// Single implementation shared by every release gate (prepare/verify/seal/
+// close/seal-rollback in stage-owner-pilot.mjs and the formal fallback
+// entry). A "writing" intent anywhere refuses: an in-flight host write may
+// still be pending (a plugin exit cancels response delivery, not the pending
+// host effect), so no release gate may pass. A reviewed "unreconciled" entry
+// passes: it is the terminal phase recorded by the offline settlement tool
+// after a whole-host restart and quiescence proof — no write is in flight by
+// construction, transport reads of that key refuse, and the replacement
+// record begins at epoch+1.
 export function assertSettledJournal(dir) {
   const path = join(dir, "credential-intents.json");
   if (absent(path)) return;
@@ -336,8 +345,10 @@ export function assertSettledJournal(dir) {
     journal.version === 1 &&
       journal.keys &&
       !Array.isArray(journal.keys) &&
-      Object.values(journal.keys).every((key) => key.phase === "acknowledged"),
-    "Unresolved credential journal; ordinary rollback refused",
+      Object.values(journal.keys).every(
+        (key) => key.phase === "acknowledged" || key.phase === "unreconciled",
+      ),
+    "Unresolved credential journal; a writing intent remains outstanding",
   );
 }
 

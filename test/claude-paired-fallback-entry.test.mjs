@@ -546,7 +546,7 @@ test(
     await refused(h, t, {}, /Legacy writer still owns the state/);
     rmSync(lock);
     h.writeJournal({ fixture: { phase: "pending" } });
-    await refused(h, t, {}, /Unresolved credential journal; ordinary rollback refused/);
+    await refused(h, t, {}, /Unresolved credential journal; a writing intent remains outstanding/);
     h.writeJournal({});
     // The loader guard is the real one: a HOME that is not the site's refuses.
     await refused(h, t, { homeDir: h.base }, /Unexpected fallback loader/);

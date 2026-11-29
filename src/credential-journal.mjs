@@ -608,9 +608,14 @@ export function createCredentialJournal(input) {
         const found = await read(ordinary);
         ordinary();
         const before = found.value.keys[key];
+        // A writing intent anywhere is an in-flight host write: never begin
+        // over it. A reviewed "unreconciled" entry is the terminal phase of
+        // the offline settlement path: its identity (epoch/writeId) is kept
+        // and a brand-new replacement write may begin over it at epoch+1.
         if (
           Object.hasOwn(found.value.keys, key) &&
-          before.phase !== "acknowledged"
+          before.phase !== "acknowledged" &&
+          before.phase !== "unreconciled"
         )
           throw fail("credential_write_unreconciled");
         if (before?.epoch === Number.MAX_SAFE_INTEGER)
@@ -735,9 +740,10 @@ export function credentialIntentIdentity(input) {
 // Reviewed offline settlement path (plugin-owner-boundary-design.md:173-181):
 // the only sanctioned reader/writer of the journal outside a live atomic
 // owner. Legal solely when NO atomic instance is running for the namespace —
-// the caller must prove quiescence before calling; there is no owner
-// qualification, bootstrap admission or queue here. Reading and the durable
-// rewrite still go exclusively through this module's own guarded file
+// the caller must prove quiescence (and a fresh host generation) before
+// calling; there is no owner qualification, bootstrap admission or queue
+// here. Reading and the durable rewrite still go exclusively through this
+// module's own guarded file
 // protocol (readFile / commit): canonical JSON + snapshot validation,
 // O_NOFOLLOW, identity stability, temp+fsync+rename+directory-fsync with
 // identity CAS. The journal holds nonsecret metadata only; no credential
@@ -780,7 +786,7 @@ export async function readCredentialIntentsFile(input) {
   }
 }
 
-export async function settleWritingCredentialIntent(input) {
+export async function abandonWritingCredentialIntent(input) {
   try {
     if (!exact(input, ["namespaceRoot", "key", "writeId", "identity"]))
       throw fail("journal_invalid");
@@ -806,18 +812,23 @@ export async function settleWritingCredentialIntent(input) {
       throw fail("journal_intent_unavailable", "intent_mismatch");
     if (found.identity !== expected)
       throw fail("journal_intent_unavailable", "identity_changed");
-    // Settlement clears the exact outstanding intent: the key leaves the
-    // journal entirely, so the next begin records a brand-new intent with a
-    // fresh epoch/writeId. No acknowledged state is fabricated for the
-    // uncertain write, and no other key is touched.
+    // Settlement keeps the exact outstanding intent's identity: epoch and
+    // writeId are preserved and the phase reaches the reviewed terminal
+    // state "unreconciled". The uncertain host write is never acknowledged
+    // and never replayed; transport reads of this key refuse until a
+    // brand-new begin over the unreconciled entry (epoch+1, fresh writeId)
+    // completes a verified host write. No other key is touched and no
+    // acknowledged state is fabricated.
     const keys = Object.assign(Object.create(null), found.value.keys);
-    delete keys[key];
+    keys[key] = { ...current, phase: "unreconciled" };
     const value = snapshot({ version: 1, keys });
     await commit(context, value, found.identity, () => {});
     return Object.freeze({
       value,
+      // Outstanding intents that still block the namespace: the settled key
+      // itself is now terminal and does not count.
       remaining: Object.values(value.keys).filter(
-        (r) => r.phase !== "acknowledged",
+        (r) => r.phase === "writing",
       ).length,
     });
   } catch (e) {
