@@ -19,7 +19,7 @@
 //     (owner-pilot-site.mjs): a writing intent, a null, a phaseless or an
 //     unknown-phase entry refuses the whole namespace
 //     (credential_write_unreconciled);
-//   - the requested key's phase === "unreconciled" refuses get and set (the
+//   - the requested key's phase === "unreconciled" refuses get, set and delete (the
 //     uncertain write is never served and never replayed); other keys stay
 //     available;
 //   - a missing journal file is no keys at all (the assertSettledJournal

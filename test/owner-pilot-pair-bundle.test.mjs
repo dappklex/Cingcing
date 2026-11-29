@@ -307,7 +307,24 @@ test("the published candidate's trusted decision handler persists first and comp
   // fail closed on every string-key secrets call (all credentials dead on
   // the fallback), a regression the module-level tests cannot see. The fact
   // guarded is unchanged: the fallback registers no trusted handler and its
-  // composition scope is the staged record's alone.
+  // composition scope is the staged record's alone. Count pin (R-r2-1): the
+  // gated wiring above is the ONLY activatePlugin entry in the fallback
+  // SOURCE — the existence pin reads the bundle and cannot see a second
+  // ungated activatePlugin appended after the gated call in the source
+  // (review mutation M1); the bundle carries one more occurrence from an
+  // inlined sibling, so the count is taken on the source file itself.
+  assert.equal(
+    positions(
+      readFileSync(
+        fileURLToPath(
+          new URL("../scripts/release/owner-pilot-fallback.mjs", import.meta.url),
+        ),
+        "utf8",
+      ),
+      "activatePlugin(",
+    ).length,
+    1,
+  );
   assert.match(
     fallback,
     /await activatePlugin\(\s*withCredentialJournalGate\(host, \{ stateDir: site\.stateDir \}\),\s*\{\s*claudeRouting: await rollbackClaudeRouting\(site\),?\s*\}\s*\)/,

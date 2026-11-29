@@ -538,6 +538,11 @@ test("(f) the schema-6 fallback branch wires withCredentialJournalGate around th
     source,
     /withCredentialJournalGate\(host, \{ stateDir: site\.stateDir \}\)/,
   );
+  // Count pin (R-r2-1): the gated wiring above is the fallback's ONLY
+  // activatePlugin entry — the existence pins above cannot see a second
+  // ungated activatePlugin appended after the gated call (review mutation
+  // M1 stays green without this).
+  assert.equal(source.split("activatePlugin(").length - 1, 1);
 });
 
 // =====================================================================
