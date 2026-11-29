@@ -1119,6 +1119,21 @@ test("R6a a predecessor stage without prepared.json refuses the inspect explicit
   assertUnwritten(dead, beforeDead);
 });
 
+test("R8 a failed predecessor stage without artifacts.json refuses the dead inspect explicitly, zero-write", async (t) => {
+  const deadWorker = await deadPid(t);
+  const deadContext = await deadPid(t);
+  const dead = handoverWorld(t, {
+    workerPid: deadWorker, contextPid: deadContext, lock: false,
+  });
+  rmSync(join(dead.stage, "artifacts.json"));
+  const before = snapshot(dead);
+  assert.throws(
+    () => deadEvidenceOf(dead),
+    /The failed predecessor's stage has no inventory receipt/,
+  );
+  assertUnwritten(dead, before);
+});
+
 test("R6b the evidence files and the journal are read once — sha and parse share the same bytes", () => {
   const source = readFileSync(
     join(root(), "scripts", "release", "claude-handover-predecessor.mjs"),
