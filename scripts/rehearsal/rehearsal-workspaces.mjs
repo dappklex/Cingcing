@@ -6,9 +6,11 @@
 // workspacePath / connectionWorkspacePath / targets[].workspacePath values,
 // the nativeSessions[<key>].anchor.workspacePath session anchors (the anchor
 // copies its project's workspace, src/native.mjs sessionAnchor; wrapper
-// shape src/runtime.mjs:3857) and the messages[].target.workspacePath
+// shape src/runtime.mjs:3857), the messages[].target.workspacePath
 // routing targets (src/runtime.mjs targetProject builds the effective
-// project from target.workspacePath) — and the candidate's Runtime writes
+// project from target.workspacePath) and the messages[].attachment.path
+// file references (src/runtime.mjs:3356; the digest stays real, the file
+// is not materialized) — and the candidate's Runtime writes
 // connection files into exactly those paths at boot (src/runtime.mjs
 // writeConnection → writeConnectionFile:
 // <workspacePath>/.cingcing/.gitignore, git info/exclude, connection.json).
@@ -119,14 +121,14 @@ export function rewriteRehearsalWorkspaces(state, { workRoot }) {
   const occurrences = workspacePathsOf(next);
   const rewritten = new Map();
   const taken = new Set();
-  const claim = (original, projectIndex) => {
+  const claim = (original, projectIndex, kind = null) => {
     if (rewritten.has(original)) return rewritten.get(original);
     let candidate;
     if (projectIndex === null || projectIndex === undefined || !next.projects?.[projectIndex]) {
       candidate = join(workRoot, "unclaimed", safeName(baseName(original)), baseName(original));
     } else {
       const dirName = `${String(projectIndex).padStart(3, "0")}-${safeName(baseName(next.projects[projectIndex].workspacePath ?? `project-${projectIndex}`))}`;
-      candidate = join(workRoot, "projects", dirName, baseName(original));
+      candidate = join(workRoot, "projects", dirName, ...(kind ? [kind] : []), baseName(original));
     }
     for (let n = 2; taken.has(candidate); n++) candidate = `${candidate}-${n}`;
     taken.add(candidate);
@@ -152,6 +154,34 @@ export function rewriteRehearsalWorkspaces(state, { workRoot }) {
   for (const message of (Array.isArray(next.messages) ? next.messages : []))
     if (message?.target && stringPath(message.target.workspacePath))
       message.target.workspacePath = rewritten.get(message.target.workspacePath) ?? message.target.workspacePath;
+  // Attachment file paths (src/runtime.mjs:3356 {path, fileName, sha256,
+  // size}): rewritten under the OWNING project's dir (longest workspace
+  // prefix among the ORIGINAL paths), never the real file path. The file
+  // itself is not materialized and the digest in state stays the real one —
+  // a re-delivery read in the rehearsal would ENOENT (disclosed distortion;
+  // production bytes are never copied). Ownership is resolved against the
+  // ORIGINAL state (the copy's paths are already rewritten); the write
+  // lands on the clone.
+  const originalMessages = Array.isArray(state?.messages) ? state.messages : [];
+  for (const [m, message] of (Array.isArray(next.messages) ? next.messages : []).entries()) {
+    const realPath = originalMessages[m]?.attachment?.path;
+    if (!stringPath(realPath) || !stringPath(message?.attachment?.path)) continue;
+    let owner = null;
+    let best = "";
+    for (const [i, project] of (Array.isArray(state?.projects) ? state.projects : []).entries()) {
+      for (const candidate of [
+        project?.workspacePath,
+        ...(Array.isArray(project?.targets) ? project.targets : []).map((t) => t?.workspacePath),
+      ]) {
+        if (!stringPath(candidate) || !realPath.startsWith(candidate + sep)) continue;
+        if (candidate.length > best.length) {
+          best = candidate;
+          owner = i;
+        }
+      }
+    }
+    message.attachment.path = claim(realPath, owner, "attachments");
+  }
   return next;
 }
 

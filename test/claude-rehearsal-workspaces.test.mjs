@@ -89,9 +89,20 @@ const prodLikeState = () => ({
     { id: "m1", text: "同意结清旧试点" },
     // Message routing targets carry the project's real workspace path
     // (src/runtime.mjs targetProject builds the effective project from
-    // target.workspacePath).
-    { id: "m2", text: "检查构建", target: { id: "owner", workspacePath: "/Users/real/proj-alpha" } },
-    { id: "m3", text: "部署", target: { id: "t2", workspacePath: "/Users/real/other-beta" } },
+    // target.workspacePath); attachments reference real files under the
+    // real project trees (the sha256 of the read bytes stays in state).
+    {
+      id: "m2",
+      text: "检查构建",
+      target: { id: "owner", workspacePath: "/Users/real/proj-alpha" },
+      attachment: { path: "/Users/real/proj-alpha/output/report.pdf", fileName: "report.pdf", sha256: "aa".repeat(32), size: 3 },
+    },
+    {
+      id: "m3",
+      text: "部署",
+      target: { id: "t2", workspacePath: "/Users/real/other-beta" },
+      attachment: { path: "/Users/real/other-beta/artifacts/demo.png", fileName: "demo.png", sha256: "bb".repeat(32), size: 4 },
+    },
   ],
 });
 
@@ -134,6 +145,15 @@ test("rewriteRehearsalWorkspaces lands every resolved workspace under workRoot a
       anchor.targets[1].workspacePath,
       "a message routed at a target follows that target's rewritten path",
     );
+    // Attachment file paths: rewritten under the OWNING project's dir
+    // (longest workspace-path prefix), never the real file path; the file
+    // itself is not materialized (content stays production-only; the
+    // sha256 in state stays the real digest).
+    under(rewritten.messages[1].attachment.path);
+    assert.match(rewritten.messages[1].attachment.path, /projects\/000-[^/]+\/attachments\/report\.pdf$/, "attachment lands under its owning project");
+    assert.equal(rewritten.messages[1].attachment.sha256, "aa".repeat(32), "the attachment digest stays the real one");
+    under(rewritten.messages[2].attachment.path);
+    assert.notEqual(rewritten.messages[1].attachment.path, rewritten.messages[2].attachment.path, "distinct attachment originals stay distinct");
     // Injectivity: distinct originals never collapse onto one rewritten path.
     const distinct = [anchor.workspacePath, anchor.targets[1].workspacePath, retired.workspacePath, plain.workspacePath];
     assert.equal(new Set(distinct).size, 4, "distinct originals stay mutually distinct: " + JSON.stringify(distinct));
@@ -190,7 +210,13 @@ test("assertRehearsalIsolated lists every residue field path in one refusal, not
         nativeSessions: { owner: { anchor: { workspacePath: "/Users/real/old-gamma" } } },
       },
     ],
-    messages: [{ id: "m", target: { id: "owner", workspacePath: "/Users/real/proj-alpha" } }],
+    messages: [
+      {
+        id: "m",
+        target: { id: "owner", workspacePath: "/Users/real/proj-alpha" },
+        attachment: { path: "/Users/real/proj-alpha/output/report.pdf", fileName: "report.pdf", sha256: "cc".repeat(32), size: 5 },
+      },
+    ],
   };
   assert.throws(
     () => assertRehearsalIsolated(both, ["/Users/real/"]),
@@ -198,7 +224,8 @@ test("assertRehearsalIsolated lists every residue field path in one refusal, not
       /Rehearsal state still resolves a production path/.test(error.message) &&
       error.message.includes("projects[0].workspacePath") &&
       error.message.includes("projects[0].nativeSessions.owner.anchor.workspacePath = /Users/real/old-gamma") &&
-      error.message.includes("messages[0].target.workspacePath = /Users/real/proj-alpha"),
+      error.message.includes("messages[0].target.workspacePath = /Users/real/proj-alpha") &&
+      error.message.includes("messages[0].attachment.path = /Users/real/proj-alpha/output/report.pdf"),
   );
 });
 
