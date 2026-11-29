@@ -54,6 +54,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { bundleOwnerPair } from "./release/bundle-owner-pair.mjs";
+import { assertBundleNeighbors } from "./release/bundle-neighbors.mjs";
 import { createOwnerDomainResolver } from "../src/plugin-owner-domain.mjs";
 import {
   absent,
@@ -771,6 +772,12 @@ if (["prepare", "prepare-after-r4", "prepare-after-r5", "prepare-after-r7", "pre
   cpSync(site.fallback, site.candidate, { recursive: true });
   site.candidateId = identity(site.candidate, true);
   await bundleOwnerPair(root, site);
+  // Every URL-literal neighbor the paired entries name must exist beside
+  // them before the site is recorded; the fallback's legacy `./v5/main.mjs`
+  // is the recorded lineage exception (the old pair is copied into place
+  // below, for pre-v6 sites only).
+  assertBundleNeighbors(site.candidate, ["main.mjs"]);
+  assertBundleNeighbors(site.fallback, ["main.mjs"], ["v5/main.mjs"]);
   // A never-activated trial must not force a schema migration to restore service.
   if (initialSchema === 5) {
     const oldPair = join(site.fallback, "v5");

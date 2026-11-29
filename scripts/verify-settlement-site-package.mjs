@@ -26,6 +26,7 @@ import { DatabaseSync } from "node:sqlite";
 import { ConversationStore } from "../src/conversation-store.mjs";
 import { identity, loader, originalProcess, sha } from "./release/owner-pilot-site.mjs";
 import { bundleOwnerPair } from "./release/bundle-owner-pair.mjs";
+import { assertBundleNeighbors } from "./release/bundle-neighbors.mjs";
 import { startInstalledLoader } from "./fixtures/installed-loader-client.mjs";
 
 assert.ok(process.versions.electron, "Run with the installed Orca Helper and ELECTRON_RUN_AS_NODE=1");
@@ -150,6 +151,22 @@ try {
   // member-access hand-off — the fallback never composes the plugin.
   assert.doesNotMatch(rollback, /\w+\.ownerPilotSettlementSite/);
   assert.equal(entry.includes("om_settlement_fixture"), true);
+
+  // The credential face's acceptance module ships beside both package roots,
+  // byte-identical to src, and every URL-literal neighbor each entry names
+  // exists beside it; the fallback's legacy `./v5/main.mjs` is the recorded
+  // lineage exception (prepare copies the old pair into place for pre-v6
+  // sites only).
+  for (const folder of [candidate, fallback]) {
+    assert.ok(existsSync(join(folder, "claude-managed.mjs")), folder + " claude-managed module");
+    assert.equal(
+      sha(readFileSync(join(folder, "claude-managed.mjs"))),
+      sha(readFileSync(join(root, "src/claude-managed.mjs"))),
+      folder + " claude-managed module matches src",
+    );
+  }
+  assertBundleNeighbors(candidate, ["main.mjs"]);
+  assertBundleNeighbors(fallback, ["main.mjs"], ["v5/main.mjs"]);
 
   // Both exact entries load in the installed loader and refuse before any
   // writer opens. On this host the refusal is the pinned host digest: the

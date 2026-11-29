@@ -25,6 +25,7 @@ import { DatabaseSync } from "node:sqlite";
 import { ConversationStore } from "../src/conversation-store.mjs";
 import { identity, loader, originalProcess, sha } from "./release/owner-pilot-site.mjs";
 import { bundleOwnerPair } from "./release/bundle-owner-pair.mjs";
+import { assertBundleNeighbors } from "./release/bundle-neighbors.mjs";
 import { startInstalledLoader } from "./fixtures/installed-loader-client.mjs";
 
 assert.ok(process.versions.electron, "Run with the installed Orca Helper and ELECTRON_RUN_AS_NODE=1");
@@ -138,7 +139,21 @@ try {
     assert.match(sidecar, /Claude private-chat bindings required/);
     assert.match(sidecar, /isClaudeIdentity/);
     assert.ok(existsSync(join(folder, "context-worker.mjs")), folder + " context worker");
+    // The credential face's acceptance module ships beside the bundle,
+    // byte-identical to src, and every URL-literal neighbor the entry names
+    // exists beside it.
+    assert.ok(existsSync(join(folder, "claude-managed.mjs")), folder + " claude-managed module");
+    assert.equal(
+      sha(readFileSync(join(folder, "claude-managed.mjs"))),
+      sha(readFileSync(join(root, "src/claude-managed.mjs"))),
+      folder + " claude-managed module matches src",
+    );
   }
+  // Every URL-literal neighbor each entry names exists beside it; the
+  // fallback's legacy `./v5/main.mjs` is the recorded lineage exception
+  // (prepare copies the old pair into place for pre-v6 sites only).
+  assertBundleNeighbors(candidate, ["main.mjs"]);
+  assertBundleNeighbors(fallback, ["main.mjs"], ["v5/main.mjs"]);
   assert.equal(
     sha(readFileSync(join(candidate, "managed-claude-routing.mjs"))),
     sha(readFileSync(join(fallback, "managed-claude-routing.mjs"))),

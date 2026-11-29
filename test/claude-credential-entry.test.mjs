@@ -170,7 +170,9 @@ test("malformed input refuses before any write, with the value nowhere in the er
     const before = f.counts.set;
     await assert.rejects(call(input), (error) => {
       assert.match(error.message, pattern);
-      assert.equal(error.message.includes(VALUE), false);
+      // Each case's own input value — not the shared constant, which is
+      // absent from several negative inputs entirely.
+      assert.equal(error.message.includes(String(input.value)), false);
       return true;
     }, name);
     assert.equal(f.counts.set, before, `${name}: zero host writes`);
