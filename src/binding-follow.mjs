@@ -435,5 +435,9 @@ export function observeBinding(
     binding: binding ?? bindingFollowNativeBinding(p),
     fingerprint,
     orchestrationOnly,
+    // Whether the automatic modes were allowed this round at all (worker
+    // pages proven). The none notice speaks about the workspace only when
+    // this round actually saw the whole range.
+    autoAllowed: autoAllowed !== false,
   };
 }

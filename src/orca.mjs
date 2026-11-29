@@ -75,12 +75,24 @@ export class OrcaAdapter {
   // contract: workers[].terminal carries the handle, pagination rides
   // result.nextCursor (sent back as --cursor), and every page restates
   // scope.source. The set holds the terminals still occupied by the
-  // orchestration layer — a worker releases its terminal only when its
-  // state is one this code knows is terminal, so unknown states stay
-  // conservatively occupied. Any page that cannot prove the range is
-  // complete (missing scope, unknown row structure, failed call, repeated
-  // cursor, page cap reached) forbids the automatic modes this round.
+  // orchestration layer. A handle row releases its terminal only when the
+  // run is one this code knows ended AND the row says the terminal was
+  // released (and no longer reports liveness) — retained, release_unknown,
+  // missing fields and failed runs stay conservatively occupied. A
+  // handle-less row is a dispatch record with no terminal left to occupy:
+  // it never blocks the round unless it still reports liveness. Any page
+  // that cannot prove the range is complete (missing scope, unknown row
+  // structure, failed call, repeated cursor, page cap reached) forbids the
+  // automatic modes this round.
   static #WORKER_DONE_STATES = new Set(["succeeded", "stopped", "abandoned"]);
+  static #WORKER_ENDED_LIVENESS = new Set(["exited", "unverifiable"]);
+  static #workerReleased(worker) {
+    return (
+      OrcaAdapter.#WORKER_DONE_STATES.has(worker?.state) &&
+      worker?.terminalState === "released" &&
+      worker?.liveness !== "live"
+    );
+  }
   async listWorkerTerminals(signal) {
     const workerTerminals = new Set();
     let autoAllowed = true;
@@ -123,10 +135,14 @@ export class OrcaAdapter {
               ? worker.handle
               : null;
         if (!handle) {
-          autoAllowed = false;
+          // Clearly-ended records without a terminal are history, not
+          // occupancy (380 of the real host's 716 rows); a row that still
+          // reports liveness, or reports nothing, stays conservative.
+          if (!OrcaAdapter.#WORKER_ENDED_LIVENESS.has(worker?.liveness))
+            autoAllowed = false;
           continue;
         }
-        if (!OrcaAdapter.#WORKER_DONE_STATES.has(worker?.state))
+        if (!OrcaAdapter.#workerReleased(worker))
           workerTerminals.add(handle);
       }
       if (result?.scope?.source !== "all") autoAllowed = false;

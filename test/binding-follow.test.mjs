@@ -7,6 +7,7 @@ import { execFileSync } from "node:child_process";
 import { Store } from "../src/core.mjs";
 import { Runtime } from "../src/runtime.mjs";
 import { OrcaAdapter } from "../src/orca.mjs";
+import { parseFeishuWsControl } from "../src/feishu-ws-control.mjs";
 import {
   BINDING_FOLLOW_LIMITS,
   bindingFollowStableMs,
@@ -518,7 +519,9 @@ async function bfFixture(t, { claudeRouting } = {}) {
     },
     sendCard: async (data) => {
       sent.push(data);
-      return { messageId: "om-" + sent.length };
+      // The real Feishu create receipt names the chat the card landed in
+      // (data.chat_id) alongside message_id — the decision records it.
+      return { messageId: "om-" + sent.length, chatId: "oc-dm-owner" };
     },
     updateCard: async () => {},
   };
@@ -981,10 +984,10 @@ test("C2 T12d the real worker-list contract: an orchestration terminal on page 2
                       taskId: "task_w",
                       state: "ready",
                       outcome: null,
-                      liveness: "alive",
+                      liveness: "live",
                       agent: "codex",
                       terminal: "term2",
-                      terminalState: "running",
+                      terminalState: "retained",
                       workspace: { path: f.dir },
                       host: "local",
                     },
@@ -1066,7 +1069,7 @@ test("C2 T10 a card click commits the follow", async (t) => {
   const result = await f.runtime.card("p1", {
     eventId: "card-callback",
     actorId: "ou_owner",
-    chatId: "dm",
+    chatId: "oc-dm-owner",
     messageId: decision.messageId,
     value: {
       projectId: "p1",
@@ -1104,7 +1107,7 @@ test("C2 T10b 「都不是」 cancels the card and sends the none notice", async
   const result = await f.runtime.card("p1", {
     eventId: "card-none",
     actorId: "ou_owner",
-    chatId: "dm",
+    chatId: "oc-dm-owner",
     messageId: decision.messageId,
     value: {
       projectId: "p1",
@@ -1133,7 +1136,7 @@ test("C2 T14 a card click after owner recovery is superseded with the recovery s
   const result = await f.runtime.card("p1", {
     eventId: "card-late",
     actorId: "ou_owner",
-    chatId: "dm",
+    chatId: "oc-dm-owner",
     messageId: decision.messageId,
     value: {
       projectId: "p1",
@@ -1567,7 +1570,7 @@ test("C3 T3 a lone cross-kind candidate only draws a card; the click switches ha
   const result = await f.runtime.card("p1", {
     eventId: "card-t3",
     actorId: "ou_owner",
-    chatId: "dm",
+    chatId: "oc-dm-owner",
     messageId: decision.messageId,
     value: {
       projectId: "p1",
@@ -1606,7 +1609,7 @@ test("C3 T4 card flows: full list, unauthorized, offline candidate, repeat, expi
     f.runtime.card("p1", {
       eventId: "card-" + choice + "-" + actorId,
       actorId,
-      chatId: "dm",
+      chatId: "oc-dm-owner",
       messageId: decision.messageId,
       value: {
         projectId: "p1",
@@ -1639,7 +1642,7 @@ test("C3 T4 card flows: full list, unauthorized, offline candidate, repeat, expi
   const late = await f.runtime.card("p1", {
     eventId: "card-late-expired",
     actorId: "ou_owner",
-    chatId: "dm",
+    chatId: "oc-dm-owner",
     messageId: decision.messageId,
     value: {
       projectId: "p1",
@@ -2131,7 +2134,7 @@ const bfClick = async (f, decision, choice, over = {}) => {
   const event = {
     eventId: "card-" + Math.random(),
     actorId: "ou_owner",
-    chatId: "dm",
+    chatId: "oc-dm-owner",
     messageId: decision.messageId,
     value: {
       projectId: "p1",
@@ -2711,25 +2714,33 @@ test("R6 a click after a manual rebind says the card is stale, never “recovere
   );
 });
 
-test("R7 a callback from a chat the card never went to is refused by the existing authorization", async (t) => {
+test("R7a the real callback shape: a click from a chat the card never went to is refused by the recorded send chat", async (t) => {
   const { f, decision } = await driveCardFixture(t);
-  // The decision records the chat class it was delivered to (owner p2p).
+  // The decision records the chat class it was delivered to (owner p2p) and
+  // the send receipt's chat id, in the same transaction as the messageId.
   assert.equal(decision.chatType, "p2p");
+  assert.equal(decision.chatId, "oc-dm-owner");
   const before = structuredClone(f.store.snapshot().projects);
-  // Owner identity, decision id and version all check out — but the click
-  // claims a group chat. The existing chat clause must refuse it.
-  const groupEvent = {
-    eventId: "card-group",
-    actorId: "ou_owner",
-    chatId: "grp1",
-    chatType: "group",
-    value: {
-      projectId: "p1",
-      decisionId: decision.id,
-      version: decision.version,
-      choice: bindingFollowOptionId("term2"),
+  // Real callbacks carry exactly open_chat_id/open_message_id and never a
+  // chatType. Owner identity, decision id, version and even the original
+  // messageId all check out — but the click claims a group chat, so it is
+  // not this decision's callback.
+  const rawClick = (chatId, messageId = decision.messageId) => ({
+    event_id: "evt-" + Math.random(),
+    operator: { open_id: "ou_owner" },
+    context: { open_chat_id: chatId, open_message_id: messageId },
+    action: {
+      value: {
+        projectId: "p1",
+        decisionId: decision.id,
+        version: decision.version,
+        choice: bindingFollowOptionId("term2"),
+      },
+      form_value: {},
     },
-  };
+  });
+  const groupEvent = parseFeishuWsControl("card-event", rawClick("grp1"));
+  assert.equal(groupEvent.chatType, undefined);
   const result = await f.runtime.card("p1", groupEvent);
   await f.runtime.reportCardRejection("p1", groupEvent, result);
   assert.equal(result.status, "unauthorized");
@@ -2738,19 +2749,33 @@ test("R7 a callback from a chat the card never went to is refused by the existin
   // Nothing went to the group; the answer rides the owner's private chat.
   assert.ok(f.sent.every((e) => e.receiveId !== "grp1"));
   assert.ok(f.sent.some((e) => e.receiveId === "ou_owner"));
-  // A genuine p2p click on the same card still applies.
-  const ok = await bfClick(f, decision, bindingFollowOptionId("term2"), {
-    chatType: "p2p",
-    eventId: "card-genuine",
-  });
+  // A forwarded copy of the card carries a different open_message_id: also
+  // refused even from the right chat.
+  const copy = parseFeishuWsControl(
+    "card-event",
+    rawClick("oc-dm-owner", "om-forwarded-copy"),
+  );
+  const copyResult = await f.runtime.card("p1", copy);
+  await f.runtime.reportCardRejection("p1", copy, copyResult);
+  assert.equal(copyResult.status, "unauthorized");
+  assert.deepEqual(f.store.snapshot().projects, before);
+  // A genuine p2p click with the recorded chat and messageId still applies.
+  const ok = await f.runtime.card(
+    "p1",
+    parseFeishuWsControl("card-event", rawClick("oc-dm-owner")),
+  );
   assert.equal(ok.status, "applied");
   assert.equal(project0(f).terminalHandle, "term2");
 });
 
-test("R7 legacy cards without a recorded chat keep their behaviour", async (t) => {
+test("R7 legacy cards without a recorded chat: class fallback intact, but R-a refuses the rebind with recovery copy", async (t) => {
   const { f, decision } = await driveCardFixture(t);
+  // A pre-R7 legacy row has neither the chat class nor the send receipt
+  // (both recordings are new): delete both to reconstruct that shape.
   await f.store.transact((s) => {
-    delete s.decisions.find((d) => d.id === decision.id).chatType;
+    const d = s.decisions.find((d) => d.id === decision.id);
+    delete d.chatType;
+    delete d.chatId;
   });
   // A group callback is still refused: the decision's default class is p2p.
   const groupEvent = {
@@ -2769,10 +2794,253 @@ test("R7 legacy cards without a recorded chat keep their behaviour", async (t) =
   await f.runtime.reportCardRejection("p1", groupEvent, g);
   assert.equal(g.status, "unauthorized");
   assert.equal(project0(f).terminalHandle, "term1");
-  // Old callers that omit chatType keep the old path.
+  // Round-1 behaviour (a legacy click applies) is superseded by the R-a
+  // ruling: with no recorded send chat there is no trusted source to match
+  // the click against, so the rebind is refused and the owner is told how
+  // to recover. Recorded here as the ruling-of-record conflict.
   const legacy = await bfClick(f, decision, bindingFollowOptionId("term2"), {
     eventId: "card-legacy-ok",
   });
-  assert.equal(legacy.status, "applied");
+  assert.equal(legacy.status, "unauthorized");
+  assert.equal(project0(f).terminalHandle, "term1");
+  assert.equal(
+    f.sent.at(-1).text,
+    "这张卡片缺少可核对的发送会话，本次点击未执行。如需更换负责人：回复 /rebind，或在插件面板重新选择。【等待决策】",
+  );
+});
+
+// ---------------------------------------------------------------------------
+// Fix round 2 (B1-1 / B2 / R-a / R-c / R-d red-first pins). The sweep lane
+// sees the worker exclusion only in its own fetch; the debounce entry was
+// written from the provisional observation that never sees it.
+// card→auto-same/none by worker exclusion alone must proceed once the
+// narrowed view has earned its own window — not rot into a perpetual
+// superseded with no card and no notice (review round 2, B2-新).
+// ---------------------------------------------------------------------------
+
+test("B2 the sweep follows the lone free candidate when the card entry narrows by worker exclusion", async (t) => {
+  const f = await bfFixture(t);
+  f.runtime.orca.listWorkerTerminals = async () => ({
+    workerTerminals: new Set(["term3"]),
+    autoAllowed: true,
+  });
+  f.orca.rows = [rtRow(f, "term2"), rtRow(f, "term3")];
+  await f.runtime.syncNative(); // provisional observation: card entry [term2, term3]
+  f.advance(120_000);
+  await f.runtime.syncNative(); // lane: term3 excluded → auto-same [term2]
+  assert.equal(followedEvent(f)?.mode, "auto-same");
   assert.equal(project0(f).terminalHandle, "term2");
+});
+
+test("B2 the narrowed auto-same still needs its own 120 s window", async (t) => {
+  const f = await bfFixture(t);
+  f.runtime.orca.listWorkerTerminals = async () => ({
+    workerTerminals: new Set(["term3"]),
+    autoAllowed: true,
+  });
+  f.orca.rows = [rtRow(f, "term2"), rtRow(f, "term3")];
+  await f.runtime.syncNative(); // card entry firstAt t0
+  f.advance(10_000);
+  await f.runtime.syncNative(); // entry ready for the card window, not auto-same's
+  assert.equal(followedEvent(f), undefined);
+  assert.equal(project0(f).terminalHandle, "term1");
+  assert.equal(f.sent.length, 0);
+  f.advance(110_000);
+  await f.runtime.syncNative(); // 120 s since the entry was first seen
+  assert.equal(followedEvent(f)?.mode, "auto-same");
+  assert.equal(project0(f).terminalHandle, "term2");
+});
+
+test("B2 every candidate a worker → the sweep answers 零候选 with the orchestration notice, every sweep", async (t) => {
+  const f = await bfFixture(t);
+  f.runtime.orca.listWorkerTerminals = async () => ({
+    workerTerminals: new Set(["term2", "term3"]),
+    autoAllowed: true,
+  });
+  f.orca.rows = [rtRow(f, "term2"), rtRow(f, "term3")];
+  const verdicts = [];
+  const orig = f.runtime.resolveBindingFollow.bind(f.runtime);
+  f.runtime.resolveBindingFollow = async (id, args) => {
+    const r = await orig(id, args);
+    verdicts.push(r.status);
+    return r;
+  };
+  await f.runtime.syncNative();
+  for (let i = 0; i < 3; ++i) {
+    f.advance(i === 0 ? 120_000 : 10_000);
+    await f.runtime.syncNative();
+  }
+  // Never a superseded rot: every ready sweep answers none.
+  assert.deepEqual(verdicts, ["none", "none", "none"]);
+  assert.equal(project0(f).terminalHandle, "term1");
+  assert.equal(followedEvent(f), undefined);
+  // The notice rides the wire once (daily dedupe), with the orchestration
+  // sentence (scope all, autoAllowed).
+  const notices = f.sent.filter((s) => (s.text ?? "").includes("负责人会话已失效"));
+  assert.equal(notices.length, 1);
+  assert.ok(notices[0].text.includes("都属于编排任务，不作为负责人候选。"));
+});
+
+test("B2/R-c an unproven worker scope withholds the orchestration sentence from the none notice", async (t) => {
+  const f = await bfFixture(t);
+  f.runtime.orca.listWorkerTerminals = async () => ({
+    workerTerminals: new Set(["term2", "term3"]),
+    autoAllowed: false, // scope not proven this round
+  });
+  f.orca.rows = [rtRow(f, "term2"), rtRow(f, "term3")];
+  await f.runtime.syncNative();
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  const notices = f.sent.filter((s) => (s.text ?? "").includes("负责人会话已失效"));
+  assert.equal(notices.length, 1);
+  assert.ok(!notices[0].text.includes("都属于编排任务"), "no orchestration sentence when the scope is unproven");
+  assert.equal(project0(f).terminalHandle, "term1");
+});
+
+test("B2/R5 a candidate that truly vanished (not a worker) refuses the round, then the lane converges", async (t) => {
+  const f = await bfFixture(t);
+  f.runtime.orca.listWorkerTerminals = async () => ({
+    workerTerminals: new Set(),
+    autoAllowed: true,
+  });
+  f.orca.rows = [rtRow(f, "term2"), rtRow(f, "term3")];
+  const verdicts = [];
+  const orig = f.runtime.resolveBindingFollow.bind(f.runtime);
+  f.runtime.resolveBindingFollow = async (id, args) => {
+    const r = await orig(id, args);
+    verdicts.push(r.status);
+    return r;
+  };
+  await f.runtime.syncNative();
+  let n = 0;
+  f.orca.termHook = async () => {
+    if (++n === 2) f.orca.rows = [rtRow(f, "term2")]; // term3 vanishes in the lane's own fetch
+  };
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  f.orca.termHook = null;
+  assert.deepEqual(verdicts, ["superseded"]);
+  assert.equal(project0(f).terminalHandle, "term1");
+  assert.equal(f.sent.length, 0);
+  // The changed rows restart the observation; the next stable window commits.
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  assert.deepEqual(verdicts, ["superseded", "followed"]);
+  assert.equal(project0(f).terminalHandle, "term2");
+});
+
+test("B2/R4 a restarted survivor cannot inherit the entry's window through a worker narrowing", async (t) => {
+  const f = await bfFixture(t);
+  f.runtime.orca.listWorkerTerminals = async () => ({
+    workerTerminals: new Set(["term3"]),
+    autoAllowed: true,
+  });
+  f.orca.rows = [rtRow(f, "term2"), rtRow(f, "term3")];
+  const verdicts = [];
+  const orig = f.runtime.resolveBindingFollow.bind(f.runtime);
+  f.runtime.resolveBindingFollow = async (id, args) => {
+    const r = await orig(id, args);
+    verdicts.push(r.status);
+    return r;
+  };
+  await f.runtime.syncNative();
+  let n = 0;
+  f.orca.termHook = async () => {
+    if (++n === 2)
+      f.orca.rows = [
+        rtRow(f, "term2", { ptyId: "pty-new", incarnationId: "inc-new" }),
+        rtRow(f, "term3"),
+      ];
+  };
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  f.orca.termHook = null;
+  assert.deepEqual(verdicts, ["superseded"]);
+  assert.equal(project0(f).terminalHandle, "term1");
+  assert.equal(f.sent.length, 0);
+  // The restart re-observes through a fresh stable window, then commits.
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  assert.deepEqual(verdicts, ["superseded", "followed"]);
+  assert.equal(project0(f).terminalHandle, "term2");
+});
+
+test("R-d a panel rebind in the card's own millisecond is a manual rebind, not a recovery", async (t) => {
+  const { f, decision } = await driveCardFixture(t);
+  // Frozen fixture clock: the rebind lands on the card's createdAt ms.
+  await f.runtime.rebind("p1", "term3", { harness: "codex" });
+  assert.equal(project0(f).bindingChangedAt, decision.createdAt);
+  f.advance(60_000);
+  const before = f.sent.length;
+  const r = await bfClick(f, decision, bindingFollowOptionId("term2"));
+  assert.deepEqual(
+    { status: r.status, reason: r.reason },
+    { status: "superseded", reason: "binding-moved" },
+  );
+  const replies = f.sent.slice(before).map((s) => s.text ?? "");
+  assert.ok(replies.some((text) => text.includes("这张卡片已失效")));
+  assert.ok(
+    replies.every((text) => !text.includes("原负责人会话已恢复")),
+    "no false recovery sentence",
+  );
+  assert.equal(project0(f).terminalHandle, "term3");
+  assert.equal(
+    f.store.snapshot().decisions.find((d) => d.id === decision.id).status,
+    "cancelled",
+  );
+});
+
+test("R-a a decision with no recorded send chat refuses clicks and tells the owner how to recover", async (t) => {
+  const { f, decision } = await driveCardFixture(t);
+  // Old card or a receipt without chat_id: no trusted chat source.
+  await f.store.transact((s) => {
+    delete s.decisions.find((d) => d.id === decision.id).chatId;
+  });
+  const before = f.sent.length;
+  const r = await bfClick(f, decision, bindingFollowOptionId("term2"));
+  assert.deepEqual(
+    { status: r.status, reason: r.reason },
+    { status: "unauthorized", reason: "no-chat-source" },
+  );
+  assert.equal(project0(f).terminalHandle, "term1");
+  assert.equal(followedEvent(f), undefined);
+  assert.equal(
+    f.store.snapshot().decisions.find((d) => d.id === decision.id).status,
+    "pending",
+  );
+  const replies = f.sent.slice(before).map((s) => s.text ?? "");
+  assert.ok(replies.some((text) => text.includes("/rebind")), "recovery instructions");
+  assert.ok(replies.some((text) => text.endsWith("【等待决策】")));
+  // A stranger's click on the same chat-less card stays silent.
+  const before2 = f.sent.length;
+  const stranger = await f.runtime.card("p1", {
+    eventId: "card-stranger",
+    actorId: "ou_stranger",
+    chatId: "oc-dm-owner",
+    messageId: decision.messageId,
+    value: {
+      projectId: "p1",
+      decisionId: decision.id,
+      version: decision.version,
+      choice: bindingFollowOptionId("term3"),
+    },
+  });
+  await f.runtime.reportCardRejection("p1", {
+    eventId: "card-stranger",
+    actorId: "ou_stranger",
+    chatId: "oc-dm-owner",
+    messageId: decision.messageId,
+    value: {
+      projectId: "p1",
+      decisionId: decision.id,
+      version: decision.version,
+      choice: bindingFollowOptionId("term3"),
+    },
+  }, stranger);
+  assert.equal(stranger.status, "unauthorized");
+  assert.equal(f.sent.length, before2);
 });

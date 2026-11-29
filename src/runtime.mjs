@@ -65,6 +65,7 @@ import {
   bindingFollowQuotaNoticeText,
   bindingFollowRebindReply,
   bindingFollowRecoveredText,
+  bindingFollowStableMs,
   bindingFollowToken,
   bindingFollowUnreachableNoticeText,
   debounceRecord,
@@ -2175,8 +2176,19 @@ export class Runtime {
       event.value?.projectId !== p.id ||
       d.projectId !== p.id ||
       event.actorId !== p.ownerId ||
-      (d.chatId && (event.chatId !== d.chatId || !event.messageId)) ||
-      (event.messageId && event.messageId !== d.messageId)
+      // R-a: a binding-follow card (the candidates family) must be clicked
+      // with THE messageId it was sent with, unconditionally — a forwarded
+      // copy of the card is never this decision's callback, whether or not
+      // a chat was recorded. The other decision families keep their
+      // historical contract: a click may omit the card identity
+      // (decisionId + version + choice is the capability), but a carried
+      // identity must match, and an explicit-chat decision still demands
+      // one.
+      (Array.isArray(d.candidates)
+        ? !event.messageId || event.messageId !== d.messageId
+        : ((d.chatId && !event.messageId) ||
+          (event.messageId && event.messageId !== d.messageId))) ||
+      (d.chatId && event.chatId !== d.chatId)
     )
       return false;
     // Older explicit-chat decisions did not record chatType. Keep their group
@@ -2719,7 +2731,13 @@ export class Runtime {
         );
         if (d?.native || d?.kind === "target-picker") return false;
         let text = unverifiedCardClickText;
-        if (
+        if (result.reason === "no-chat-source")
+          // R-a: the card cannot prove which chat it went to, so no click
+          // can be verified against it. The card stays pending; the owner
+          // decides through a trusted channel instead.
+          text =
+            "这张卡片缺少可核对的发送会话，本次点击未执行。如需更换负责人：回复 /rebind，或在插件面板重新选择。【等待决策】";
+        else if (
           this.cardAuthorized(project, event, d) &&
           d.version === event.value.version
         ) {
@@ -5507,9 +5525,20 @@ export class Runtime {
             if (project && (!workerNotice || workerNoticeAuthorized(s, m)))
               project.lastContactAt = this.clock();
           }
-          if (decision)
-            s.decisions.find((d) => d.id === decision.id).messageId =
-              result?.messageId ?? null;
+          if (decision) {
+            const decided = s.decisions.find((d) => d.id === decision.id);
+            decided.messageId = result?.messageId ?? null;
+            // R-a: the send receipt names the chat the card landed in
+            // (data.chat_id). Record it in the SAME transaction so later
+            // callbacks can be pinned to it; the first receipt wins and a
+            // receipt without chat_id records nothing.
+            if (
+              typeof result?.chatId === "string" &&
+              result.chatId &&
+              !decided.chatId
+            )
+              decided.chatId = result.chatId;
+          }
         });
       } catch (error) {
         // Keep only codes from the sanitized Feishu boundary, never upstream
@@ -5907,7 +5936,7 @@ export class Runtime {
           reason = "already-current";
         else if (
           Number.isFinite(p.bindingChangedAt) &&
-          p.bindingChangedAt > card.createdAt
+          p.bindingChangedAt >= card.createdAt
         )
           reason = "binding-moved";
         // The binding the card was issued against is untouched and healthy
@@ -5958,15 +5987,41 @@ export class Runtime {
       const degraded =
         ["auto-inplace", "auto-same"].includes(entry?.mode) &&
         ["card", "none"].includes(view.mode);
+      // B2: the entry was written from the provisional observation that
+      // never sees the worker exclusions. When the lane's view narrows
+      // card → auto-same/none ONLY by excluding known orchestration
+      // workers — nothing vanished, every survivor's identity token
+      // unchanged — the narrowed mode follows with its own stability
+      // window measured from the entry's first observation (auto-same
+      // 120 s, none 10 s). A candidate that is gone without being a
+      // worker stays superseded (R5), and a survivor that restarted
+      // cannot inherit the window (R4).
+      const narrowed =
+        entry?.mode === "card" &&
+        entry.kind === view.kind &&
+        ["auto-same", "none"].includes(view.mode) &&
+        entry.tokens.every(
+          (t) =>
+            view.candidates.some((c) => c.handle === t.handle) ||
+            workers.workerTerminals.has(t.handle),
+        ) &&
+        view.candidates.every((c) => {
+          const t = entry.tokens.find((x) => x.handle === c.handle);
+          return t !== undefined && isDeepStrictEqual(t, c);
+        }) &&
+        Number.isFinite(entry.firstAt) &&
+        this.clock() - entry.firstAt >= bindingFollowStableMs(view.mode);
       if (
         !sameKind ||
         !sameTokens ||
-        !(entry?.mode === view.mode || degraded)
+        !(entry?.mode === view.mode || degraded || narrowed)
       )
         return { status: "superseded", reason: "observation-changed" };
     }
     if (view.mode === "none") {
-      this.bindingFollowObserved.delete(id);
+      // Keep the debounce entry: a stable none stays a real verdict, so
+      // every ready sweep re-answers (the wire dedupes via
+      // noticeIntervalMs) instead of rotting into an observe-only rebuild.
       await this.#bindingFollowNoneNotice(id, view);
       return { status: "none" };
     }
@@ -6183,6 +6238,11 @@ export class Runtime {
   async followFromCard(id, event, recorded, { check } = {}) {
     if (!this.cardAuthorized(this.project(id), event, recorded))
       return { status: "unauthorized" };
+    // R-a: without the recorded send chat (old card, or a receipt that
+    // carried no chat_id) there is no trusted source to compare the
+    // callback's open_chat_id against — refuse the rebind; the card
+    // reporter answers the owner with recovery instructions instead.
+    if (!recorded.chatId) return { status: "unauthorized", reason: "no-chat-source" };
     if (recorded.expiresAt <= this.clock()) return { status: "expired" };
     const choice = event.value?.choice;
     if (choice === BINDING_FOLLOW_NONE_OPTION_ID) {
