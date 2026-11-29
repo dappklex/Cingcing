@@ -5430,15 +5430,27 @@ export class Runtime {
       }
       // Status notices re-verify against the latest observation of this boot
       // before the quiet-hours gate, so expired rows also cancel in silence.
-      if (
-        message.kind === STATUS_NOTICE_KIND &&
-        !this.#statusNoticeCurrent(this.store.snapshot(), p, message)
-      ) {
-        await this.change((s) => {
-          const item = s.messages.find((m) => m.id === message.id);
-          if (item?.status === "queued") item.status = "cancelled";
-        });
-        continue;
+      // A project that moved to managed routing cancels here already, before
+      // any claim or HTTP work, instead of falling to uncertain at the send
+      // gate.
+      if (message.kind === STATUS_NOTICE_KIND) {
+        if (managedLegacyBlocked(this, p.id, undefined)) {
+          await this.change((s) => {
+            const item = s.messages.find((m) => m.id === message.id);
+            if (item?.status === "queued") {
+              item.status = "cancelled";
+              item.statusNotice.cancelReason = "managed";
+            }
+          });
+          continue;
+        }
+        if (!this.#statusNoticeCurrent(this.store.snapshot(), p, message)) {
+          await this.change((s) => {
+            const item = s.messages.find((m) => m.id === message.id);
+            if (item?.status === "queued") item.status = "cancelled";
+          });
+          continue;
+        }
       }
       const reportNotice = message.kind === "report-fault-notice";
       const startupNotice = message.kind === ownerPilotStartupNoticeKind;

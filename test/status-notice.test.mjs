@@ -1170,6 +1170,44 @@ test("a sent start notice does not move lastContactAt and stays out of prompt co
   );
 });
 
+// F6: when the project moves to managed routing, the flush precheck cancels
+// the queued status row before any claim or HTTP work. Ordinary rows keep
+// their baseline outcome.
+test("a queued status notice cancels at flush when the project moves to managed routing", async (t) => {
+  const f = await readStartFixture(t);
+  f.runtime.unreadyProjects.add("p1");
+  f.advance(20000);
+  f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  await f.runtime.syncNative();
+  const row = noticeRows(f)[0];
+  assert.equal(row.status, "queued");
+  await f.store.transact((s) =>
+    s.messages.push({
+      id: "plain-1",
+      projectId: "p1",
+      direction: "outbound",
+      kind: "text",
+      purpose: "reply",
+      replyTo: f.d.id,
+      chatId: "dm",
+      ownerId: "ou_owner",
+      text: "普通回复",
+      status: "queued",
+      createdAt: f.now(),
+    }),
+  );
+  await f.store.transact((s) => {
+    s.managedAuthorityFence = { blockedProjectIds: ["p1"], allBlocked: false };
+  });
+  await f.runtime.flushMessagesNow({ projectId: "p1" });
+  const after = noticeRows(f).find((m) => m.id === row.id);
+  assert.equal(after.status, "cancelled");
+  assert.equal(after.statusNotice.cancelReason, "managed");
+  const plain = f.store.snapshot().messages.find((m) => m.id === "plain-1");
+  assert.equal(plain.status, "queued", "ordinary rows are untouched");
+  assert.equal(f.sent.length, 0);
+});
+
 test("currentTurn evidence shape is pinned", async (t) => {
   const f = await fixture(t);
   const base = { identity: "x", complete: true, pending: [], completions: [] };
