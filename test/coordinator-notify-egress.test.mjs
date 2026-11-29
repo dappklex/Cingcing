@@ -233,6 +233,9 @@ test("协调通知不更新 project.lastContactAt；普通 send 仍然更新", a
     f.store.snapshot().projects.find((p) => p.id === "p1").lastContactAt;
   const before = lastContact();
   assert.ok(Number.isFinite(before), "开场白先建立了 lastContactAt");
+  // 推进时钟：突变「去掉 notify 的 kind 排除」会把 lastContactAt 写成
+  // notify 时刻（before+5s），断言才转红——无此前推时钟断言恒真。
+  f.advance(5_000);
   await f.notify("lc", "不算联系");
   assert.equal(lastContact(), before);
   f.advance(5_000);
