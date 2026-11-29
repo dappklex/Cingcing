@@ -923,7 +923,7 @@ export class Runtime {
           return Promise.resolve({ status: "unauthorized" });
         const feedback = (result, check) =>
           name === "card"
-            ? this.#reportCardRejection(id, event, result, check)
+            ? this.reportCardRejection(id, event, result, check)
             : undefined;
         if (!managedFactory)
           return this[name](id, event)
@@ -2182,6 +2182,10 @@ export class Runtime {
     // Older explicit-chat decisions did not record chatType. Keep their group
     // scope; a private reply records p2p and must not depend on the allowlist.
     const chatType = decisionChatType(d);
+    // R7: a callback claiming a different chat class is not this decision's
+    // callback, no matter how the rest of the credentials check out.
+    if (event.chatType !== undefined && event.chatType !== chatType)
+      return false;
     return chatType !== "group" || p.allowedChatIds.includes(d.chatId);
   }
   async #changeWhileCurrent(check, mutate) {
@@ -2675,7 +2679,9 @@ export class Runtime {
       if (operation) runtimeManaged.get(this)?.operations.delete(operation);
     }
   }
-  async #reportCardRejection(projectId, event, result, check) {
+  // Internal (controlCallback calls it after every card verdict); named for
+  // the card-path tests, which replay the same wrapper contract.
+  async reportCardRejection(projectId, event, result, check) {
     if (
       ![
         "unauthorized",
@@ -2683,6 +2689,11 @@ export class Runtime {
         "duplicate",
         "superseded",
         "expired",
+        // R3: a refused or unreachable click is a failure the owner must
+        // hear about (I9 失败不沉默) — with retryable copy where retrying
+        // makes sense, never silence.
+        "refused",
+        "unreachable",
       ].includes(result?.status) ||
       event.value?.projectId !== projectId ||
       typeof event.eventId !== "string" ||
@@ -2716,11 +2727,27 @@ export class Runtime {
             text = "这张卡片的选择已保存，本次点击未更改原选择，无需再次点击。";
           else if (result.status === "duplicate" && d.status === "cancelled")
             text = "这张卡片已取消，本次点击未执行。";
+          else if (result.status === "refused")
+            text =
+              result.code === "handle-owned"
+                ? "本次选择暂未执行：该终端已被其他项目占用。卡片仍有效，可在解除占用后再点原卡片，或改选其他候选。【等待决策】"
+                : result.code === "interval"
+                  ? "本次选择暂未执行：距上一次换绑时间太近。卡片仍有效，稍后可在原卡片重试。【等待决策】"
+                  : "本次选择未执行：项目当前状态不允许换绑。请以项目中的最新记录为准。";
+          else if (result.status === "unreachable")
+            text =
+              "暂时无法确认终端状态，本次选择未执行。卡片仍有效，可稍后在原卡片重试。【等待决策】";
           else if (
             result.status === "expired" ||
             result.status === "superseded"
-          )
-            text = "这张卡片已失效，本次点击未执行。请以项目中的最新记录为准。";
+          ) {
+            // R6: a repeat click whose choice already IS the binding gets
+            // the duplicate truth; anything else means the card is stale.
+            text =
+              result.reason === "already-current"
+                ? "这张卡片的选择已保存，本次点击未更改原选择，无需再次点击。"
+                : "这张卡片已失效，本次点击未执行。请以项目中的最新记录为准。";
+          }
         }
         // Reply only to the verified owner, never an unconfirmed callback chat.
         s.messages.push({
@@ -5866,8 +5893,29 @@ export class Runtime {
       // plain /rebind probe with no such entry is just a healthy owner.
       const observed = this.bindingFollowObserved.has(id);
       this.bindingFollowObserved.delete(id);
-      await this.#bindingFollowOwnerLive(id, trigger, check);
-      return { status: "superseded", reason: observed ? "owner-live" : "healthy" };
+      // R6: a card click landing on a healthy view means one of three
+      // different things. The click's own choice already being the binding
+      // is a repeat click; a binding that moved after the card was issued
+      // is a manual rebind; only a binding untouched since the card speaks
+      // of a real recovery of the original owner session.
+      let reason = observed ? "owner-live" : "healthy";
+      if (trigger === "card" && card) {
+        if (
+          token.handle === p.terminalHandle &&
+          token.agentIdentity === p.harness
+        )
+          reason = "already-current";
+        else if (
+          Number.isFinite(p.bindingChangedAt) &&
+          p.bindingChangedAt > card.createdAt
+        )
+          reason = "binding-moved";
+        // The binding the card was issued against is untouched and healthy
+        // again: the original owner session really did come back.
+        else reason = "owner-live";
+      }
+      await this.#bindingFollowOwnerLive(id, trigger, { check, healthy: reason });
+      return { status: "superseded", reason };
     }
     if (view.state === "session-unverified") {
       if (trigger === "command") return this.#bindingFollowS3(id, { check });
@@ -5942,9 +5990,12 @@ export class Runtime {
       check,
     });
   }
-  async #bindingFollowOwnerLive(id, trigger, check) {
+  async #bindingFollowOwnerLive(id, trigger, { check, healthy = "plain" } = {}) {
     await this.#bindingFollowInvalidateCards(id);
-    if (trigger !== "card") return;
+    // R6: the recovery sentence is only for a real recovery. A repeat click
+    // or a manual rebind answers through the card feedback instead — the
+    // owner session never went away, so claiming it 「已恢复」 would lie.
+    if (trigger !== "card" || healthy !== "owner-live") return;
     await this.change((s) => {
       const project = s.projects.find((x) => x.id === id);
       if (project)
@@ -6098,6 +6149,11 @@ export class Runtime {
       ],
       candidates: view.candidates,
       staleKind: view.kind,
+      // R7/spec §5.2: the card is delivered to the owner's private chat
+      // only (ownerChat rows carry no chatId → receiveId = ownerId), so the
+      // chat class is p2p. cardAuthorized uses it to refuse callbacks that
+      // claim any other chat.
+      chatType: "p2p",
       version: 1,
       status: "pending",
       createdAt: now,

@@ -2124,8 +2124,11 @@ const bfSeedAnchor = (f) =>
     };
   });
 
-const bfClick = (f, decision, choice, over = {}) =>
-  f.runtime.card("p1", {
+// The production wrapper for a card callback is controlCallback: card(),
+// then #reportCardRejection with the verdict. Drive the same two steps so
+// the tests exercise the real reporter.
+const bfClick = async (f, decision, choice, over = {}) => {
+  const event = {
     eventId: "card-" + Math.random(),
     actorId: "ou_owner",
     chatId: "dm",
@@ -2137,7 +2140,11 @@ const bfClick = (f, decision, choice, over = {}) =>
       choice,
     },
     ...over,
-  });
+  };
+  const result = await f.runtime.card("p1", event);
+  await f.runtime.reportCardRejection("p1", event, result);
+  return result;
+};
 
 // The /rebind admission itself writes the dedupe event, the inbound row and
 // the outbound reply; everything else must be byte-identical.
@@ -2531,4 +2538,241 @@ test("R4 the auto round refuses when the candidate changed between the ready obs
   await f.runtime.syncNative();
   assert.equal(project0(f).terminalHandle, "term2");
   assert.notEqual(followedEvent(f), undefined);
+});
+
+// ---------------------------------------------------------------------------
+// Review R3/R6/R7: the card path must speak the truth in every direction.
+// R3 — a click the unified preconditions refuse, or one whose terminal
+// probe fails, answers the owner once with actionable, retryable copy
+// instead of silence (I9 失败不沉默); the card itself stays pending.
+// R6 — a click landing on a healthy view means three different things:
+// a repeat click (choice already applied), a manual rebind elsewhere, or
+// a true recovery of the original owner session; each gets its own
+// truthful reply, never a false 「原负责人会话已恢复」.
+// R7 — the decision records the chat class it was delivered to (owner
+// p2p only), so the existing cardAuthorized rejects callbacks claiming
+// another chat; legacy cards keep their behaviour (spec §5.2).
+// ---------------------------------------------------------------------------
+
+const bfBindSecond = async (t, f, handle) => {
+  const dir2 = await mkdtemp(join(tmpdir(), "bf-rt-p2-"));
+  execFileSync("git", ["init", "--quiet", dir2]);
+  t.after(() => rm(dir2, { recursive: true, force: true }));
+  await f.runtime.bind({
+    id: "p2",
+    name: "项目二",
+    workspacePath: dir2,
+    worktreeId: "r::" + dir2,
+    terminalHandle: handle,
+    harness: "codex",
+    appId: "cli_2",
+    appSecret: "secret",
+    ownerId: "ou_owner",
+    profile: "standard",
+  });
+  f.sent.length = 0;
+};
+
+test("R3 a refused click answers the owner once and keeps the card retryable", async (t) => {
+  const { f, decision } = await driveCardFixture(t);
+  // Another project takes the candidate terminal after the card was issued.
+  await bfBindSecond(t, f, "term2");
+  const click = (eventId) =>
+    bfClick(f, decision, bindingFollowOptionId("term2"), {
+      chatType: "p2p",
+      eventId,
+    });
+  const result = await click("card-redelivered");
+  assert.deepEqual(result, { status: "refused", code: "handle-owned" });
+  // Zero-write: the binding and the card are untouched by the refusal.
+  assert.equal(project0(f).terminalHandle, "term1");
+  assert.equal(followedEvent(f), undefined);
+  const saved = f.store.snapshot();
+  assert.equal(
+    saved.decisions.find((d) => d.id === decision.id).status,
+    "pending",
+  );
+  // The owner gets exactly one actionable, retryable answer — never silence.
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0].receiveId, "ou_owner");
+  assert.equal(
+    f.sent[0].text,
+    "本次选择暂未执行：该终端已被其他项目占用。卡片仍有效，可在解除占用后再点原卡片，或改选其他候选。【等待决策】",
+  );
+  // The same callback redelivered must not answer twice.
+  assert.deepEqual(await click("card-redelivered"), {
+    status: "refused",
+    code: "handle-owned",
+  });
+  assert.equal(f.sent.length, 1);
+  // A different callback (new event id) still earns its own answer, and the
+  // refusal still writes nothing business-shaped.
+  const other = await click("card-other");
+  assert.equal(other.status, "refused");
+  assert.equal(f.sent.length, 2);
+  assert.equal(project0(f).terminalHandle, "term1");
+  assert.equal(followedEvent(f), undefined);
+  assert.equal(
+    f.store.snapshot().decisions.find((d) => d.id === decision.id).status,
+    "pending",
+  );
+});
+
+test("R3 an unreachable click tells the owner the probe failed and the card survives", async (t) => {
+  const { f, decision } = await driveCardFixture(t);
+  f.sent.length = 0; // drop the card message itself
+  f.orca.terminalsFail = true;
+  const result = await bfClick(f, decision, bindingFollowOptionId("term2"), {
+    chatType: "p2p",
+  });
+  assert.deepEqual(result, { status: "unreachable" });
+  assert.equal(project0(f).terminalHandle, "term1");
+  assert.equal(followedEvent(f), undefined);
+  const saved = f.store.snapshot();
+  assert.equal(
+    saved.decisions.find((d) => d.id === decision.id).status,
+    "pending",
+  );
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0].receiveId, "ou_owner");
+  assert.equal(
+    f.sent[0].text,
+    "暂时无法确认终端状态，本次选择未执行。卡片仍有效，可稍后在原卡片重试。【等待决策】",
+  );
+});
+
+test("R6 a repeat click on an already-followed card says so, never “recovered”", async (t) => {
+  const { f, decision } = await driveCardFixture(t);
+  const first = await bfClick(f, decision, bindingFollowOptionId("term2"), {
+    chatType: "p2p",
+  });
+  assert.equal(first.status, "applied");
+  f.sent.length = 0;
+  const eventsBefore = f.store
+    .snapshot()
+    .events.filter((e) => e.kind === "binding-followed").length;
+  const second = await bfClick(f, decision, bindingFollowOptionId("term2"), {
+    chatType: "p2p",
+    eventId: "card-repeat",
+  });
+  assert.deepEqual(second, { status: "superseded", reason: "already-current" });
+  assert.ok(
+    !f.sent.some((e) => (e.text ?? "").includes("原负责人会话已恢复")),
+  );
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0].receiveId, "ou_owner");
+  assert.equal(
+    f.sent[0].text,
+    // The idle wire carries the egress status tag.
+    "这张卡片的选择已保存，本次点击未更改原选择，无需再次点击。\n\n【IDLE】",
+  );
+  // Zero-write: the binding, its revision and the ledger stay as they were.
+  const p = project0(f);
+  assert.equal(p.terminalHandle, "term2");
+  assert.equal(p.harness, "claude");
+  assert.equal(p.bindingRevision, 1);
+  assert.equal(
+    f.store
+      .snapshot()
+      .events.filter((e) => e.kind === "binding-followed").length,
+    eventsBefore,
+  );
+  const saved = f.store.snapshot();
+  assert.equal(saved.decisions.find((d) => d.id === decision.id).status, "resolved");
+});
+
+test("R6 a click after a manual rebind says the card is stale, never “recovered”", async (t) => {
+  const { f, decision } = await driveCardFixture(t);
+  // The owner rebinds p1 by hand (panel path) while the card is pending.
+  f.advance(120_000); // clear the 60 s change interval
+  await f.runtime.rebind("p1", "term3");
+  assert.equal(project0(f).terminalHandle, "term3");
+  f.sent.length = 0;
+  const result = await bfClick(f, decision, bindingFollowOptionId("term2"), {
+    chatType: "p2p",
+  });
+  assert.deepEqual(result, { status: "superseded", reason: "binding-moved" });
+  assert.ok(
+    !f.sent.some((e) => (e.text ?? "").includes("原负责人会话已恢复")),
+  );
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0].receiveId, "ou_owner");
+  assert.equal(
+    f.sent[0].text,
+    "这张卡片已失效，本次点击未执行。请以项目中的最新记录为准。\n\n【IDLE】",
+  );
+  assert.equal(project0(f).terminalHandle, "term3");
+  assert.equal(project0(f).bindingRevision, 1);
+  assert.equal(followedEvent(f), undefined);
+  const saved = f.store.snapshot();
+  assert.equal(
+    saved.decisions.find((d) => d.id === decision.id).status,
+    "cancelled",
+  );
+});
+
+test("R7 a callback from a chat the card never went to is refused by the existing authorization", async (t) => {
+  const { f, decision } = await driveCardFixture(t);
+  // The decision records the chat class it was delivered to (owner p2p).
+  assert.equal(decision.chatType, "p2p");
+  const before = structuredClone(f.store.snapshot().projects);
+  // Owner identity, decision id and version all check out — but the click
+  // claims a group chat. The existing chat clause must refuse it.
+  const groupEvent = {
+    eventId: "card-group",
+    actorId: "ou_owner",
+    chatId: "grp1",
+    chatType: "group",
+    value: {
+      projectId: "p1",
+      decisionId: decision.id,
+      version: decision.version,
+      choice: bindingFollowOptionId("term2"),
+    },
+  };
+  const result = await f.runtime.card("p1", groupEvent);
+  await f.runtime.reportCardRejection("p1", groupEvent, result);
+  assert.equal(result.status, "unauthorized");
+  assert.deepEqual(f.store.snapshot().projects, before);
+  assert.equal(followedEvent(f), undefined);
+  // Nothing went to the group; the answer rides the owner's private chat.
+  assert.ok(f.sent.every((e) => e.receiveId !== "grp1"));
+  assert.ok(f.sent.some((e) => e.receiveId === "ou_owner"));
+  // A genuine p2p click on the same card still applies.
+  const ok = await bfClick(f, decision, bindingFollowOptionId("term2"), {
+    chatType: "p2p",
+    eventId: "card-genuine",
+  });
+  assert.equal(ok.status, "applied");
+  assert.equal(project0(f).terminalHandle, "term2");
+});
+
+test("R7 legacy cards without a recorded chat keep their behaviour", async (t) => {
+  const { f, decision } = await driveCardFixture(t);
+  await f.store.transact((s) => {
+    delete s.decisions.find((d) => d.id === decision.id).chatType;
+  });
+  // A group callback is still refused: the decision's default class is p2p.
+  const groupEvent = {
+    eventId: "card-legacy-group",
+    actorId: "ou_owner",
+    chatId: "grp1",
+    chatType: "group",
+    value: {
+      projectId: "p1",
+      decisionId: decision.id,
+      version: decision.version,
+      choice: bindingFollowOptionId("term2"),
+    },
+  };
+  const g = await f.runtime.card("p1", groupEvent);
+  await f.runtime.reportCardRejection("p1", groupEvent, g);
+  assert.equal(g.status, "unauthorized");
+  assert.equal(project0(f).terminalHandle, "term1");
+  // Old callers that omit chatType keep the old path.
+  const legacy = await bfClick(f, decision, bindingFollowOptionId("term2"), {
+    eventId: "card-legacy-ok",
+  });
+  assert.equal(legacy.status, "applied");
+  assert.equal(project0(f).terminalHandle, "term2");
 });
