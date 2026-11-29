@@ -90,7 +90,12 @@ test("the published candidate writes its one-time attempt before createAtomicPlu
   // The fallback only reads the attempt to prove whether one was made.
   const mentions = positions(fallback, "candidate-attempt.json");
   assert.equal(mentions.length, 1);
-  assert.match(fallback.slice(mentions[0] - 60, mentions[0] + 40), /absent\(join6\(site\.stage, "candidate-attempt\.json"\)\)/);
+  // Re-pinned (事实已变, fallback credential gate): the gate module's
+  // `node:path` static import shifts the esbuild alias for `join` in the
+  // fallback bundle from join6 to join7. The exact alias stays pinned (not
+  // widened to join\d+) — the fact guarded is unchanged: the candidate's
+  // one-time attempt is only ever read, never removed, by either entry.
+  assert.match(fallback.slice(mentions[0] - 60, mentions[0] + 40), /absent\(join7\(site\.stage, "candidate-attempt\.json"\)\)/);
   assert.match(fallback, /receipt\.attempted === true/);
 });
 
@@ -296,7 +301,17 @@ test("the published candidate's trusted decision handler persists first and comp
   // identity or the qualified seal receipt before anything serves.
   assert.doesNotMatch(fallback, /managedClaudeRouting:\s*\w+\.managedClaudeRouting/);
   assert.match(fallback, /claude-routing\.json/);
-  assert.match(fallback, /await activatePlugin\(host, \{\s*claudeRouting: await rollbackClaudeRouting\(site\),?\s*\}\)/);
+  // Re-pinned (事实已变, fallback credential gate): the schema-6 branch now
+  // hands activatePlugin the gated host copy. The gate argument is pinned
+  // exactly — { stateDir: site.stateDir } — because a gate without it would
+  // fail closed on every string-key secrets call (all credentials dead on
+  // the fallback), a regression the module-level tests cannot see. The fact
+  // guarded is unchanged: the fallback registers no trusted handler and its
+  // composition scope is the staged record's alone.
+  assert.match(
+    fallback,
+    /await activatePlugin\(\s*withCredentialJournalGate\(host, \{ stateDir: site\.stateDir \}\),\s*\{\s*claudeRouting: await rollbackClaudeRouting\(site\),?\s*\}\s*\)/,
+  );
   assert.match(fallback, /selection\.projects\.filter\(\s*\(entry\) => entry\.projectId !== site\d*\.projectId,?\s*\)/);
   assert.match(fallback, /Fallback Claude selection is not attributable to the staged scope/);
   assert.match(fallback, /Fallback Claude ledger lacks qualified evidence/);
