@@ -1,5 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { execFileSync } from "node:child_process";
+import { Store } from "../src/core.mjs";
+import { Runtime } from "../src/runtime.mjs";
 import {
   BINDING_FOLLOW_LIMITS,
   bindingFollowStableMs,
@@ -11,6 +17,8 @@ import {
   ownerLane,
   preSendBlock,
   forwardable,
+  FORWARD_PREFIX,
+  bindingFollowOptionId,
 } from "../src/binding-follow.mjs";
 
 const WORKSPACE = "/ws/core";
@@ -474,4 +482,960 @@ test("forwardable keeps byte-exact spot checks for the pinned wire rows", () => 
   );
   // A queued message without a target (owner lane default) forwards.
   assert.equal(forwardable(delivery({ target: undefined }), OLD), true);
+});
+
+// ---------------------------------------------------------------------------
+// C2: runtime wiring — triggers, the follow transaction, notices, bootstrap.
+// ---------------------------------------------------------------------------
+
+async function bfFixture(t) {
+  const dir = await mkdtemp(join(tmpdir(), "bf-rt-"));
+  execFileSync("git", ["init", "--quiet", dir]);
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new Store(join(dir, "state.json"));
+  await store.load();
+  const secrets = new Map();
+  const sent = [];
+  const calls = [];
+  const prompts = [];
+  const orca = {
+    rows: [],
+    workers: new Set(),
+    autoAllowed: true,
+    hook: null,
+    terminalsFail: false,
+  };
+  const transport = {
+    connect: async () => {},
+    close: async () => {},
+    sendText: async (data) => {
+      sent.push(data);
+      return { messageId: "om-" + sent.length };
+    },
+    sendCard: async (data) => {
+      sent.push(data);
+      return { messageId: "om-" + sent.length };
+    },
+    updateCard: async () => {},
+  };
+  let now = Date.UTC(2026, 10, 9, 4);
+  let sendMode = "ok";
+  const runtime = new Runtime({
+    store,
+    secrets: {
+      get: async (k) => secrets.get(k),
+      set: async (k, v) => secrets.set(k, v),
+    },
+    orca: {
+      send: async (p, text) => {
+        calls.push("send");
+        prompts.push(text);
+        return sendMode === "ok"
+          ? { status: "input_accepted" }
+          : sendMode === "uncertain"
+            ? { status: "uncertain", error: "无法确认消息是否提交。" }
+            : {
+                status: "blocked",
+                errorCode: "terminal_binding_missing",
+                error: "test missing",
+              };
+      },
+      command: async () => {
+        calls.push("command");
+        return { status: "input_accepted" };
+      },
+      terminals: async () => {
+        calls.push("terminals");
+        if (orca.terminalsFail) throw new Error("orca down");
+        return orca.rows;
+      },
+      listWorkerTerminals: async () => {
+        if (orca.hook) {
+          const result = await orca.hook();
+          calls.push("workers");
+          return result;
+        }
+        calls.push("workers");
+        return { workerTerminals: orca.workers, autoAllowed: orca.autoAllowed };
+      },
+    },
+    connectionFactory: () => transport,
+    clock: () => now,
+    cliPath: "/app/cli.mjs",
+    native: {
+      read: async () => ({
+        identity: "term1:pty1:provider1",
+        complete: true,
+        pending: [],
+        completions: [],
+      }),
+    },
+  });
+  runtime.endpoint = "http://127.0.0.1:12345";
+  await runtime.bind({
+    id: "p1",
+    name: "项目一",
+    workspacePath: dir,
+    worktreeId: "r::" + dir,
+    terminalHandle: "term1",
+    harness: "codex",
+    appId: "cli_1",
+    appSecret: "secret",
+    ownerId: "ou_owner",
+    profile: "standard",
+  });
+  sent.length = 0;
+  calls.length = 0;
+  return {
+    runtime,
+    store,
+    dir,
+    sent,
+    calls,
+    prompts,
+    orca,
+    advance: (ms) => {
+      now += ms;
+    },
+    clock: () => now,
+    setSendMode: (m) => {
+      sendMode = m;
+    },
+  };
+}
+
+const rtRow = (f, handle, over = {}) => ({
+  handle,
+  worktreeId: "r::" + f.dir,
+  worktreePath: f.dir,
+  agentIdentity: "codex",
+  connected: true,
+  writable: true,
+  orphaned: false,
+  executionHostId: "local",
+  ptyId: "pty-" + handle,
+  incarnationId: "inc-" + handle,
+  title: "候选 " + handle,
+  ...over,
+});
+const rtOwner = (f, over = {}) => rtRow(f, "term1", { title: "核心", ...over });
+const bfChatEvent = (messageId, text) => ({
+  actorId: "ou_owner",
+  messageId,
+  chatId: "dm",
+  chatType: "p2p",
+  text,
+});
+const seedDeliveries = async (f, rows) =>
+  f.store.transact((s) => {
+    for (const row of rows)
+      s.deliveries.push({ projectId: "p1", kind: "message", ...row });
+  });
+const project0 = (f) => f.store.snapshot().projects.find((x) => x.id === "p1");
+const followedEvent = (f) =>
+  f.store
+    .snapshot()
+    .events.filter((e) => e.kind === "binding-followed")
+    .at(-1);
+
+async function driveAutoFollow(f, { stableMs = 120_000, rows } = {}) {
+  f.orca.rows = rows ?? [rtRow(f, "term2")];
+  await f.runtime.syncNative();
+  f.advance(stableMs);
+  await f.runtime.syncNative();
+}
+
+const OLD_BINDING = (f) => ({
+  terminalHandle: "term1",
+  workspacePath: f.dir,
+  worktreeId: "r::" + f.dir,
+  harness: "codex",
+});
+
+test("C2 T1 trigger A blocked delivery leads the auto follow (S1 auto-same)", async (t) => {
+  const f = await bfFixture(t);
+  f.setSendMode("blocked");
+  const id = await f.runtime.enqueue("p1", "你好", "message");
+  await f.runtime.flushNow();
+  const blocked = f.store
+    .snapshot()
+    .deliveries.find((d) => d.id === id);
+  assert.equal(blocked.status, "blocked");
+  assert.equal(blocked.errorCode, "terminal_binding_missing");
+
+  f.setSendMode("ok");
+  f.orca.rows = [rtRow(f, "term2")];
+  await f.runtime.syncNative();
+  // A single observation never moves the binding.
+  assert.equal(project0(f).terminalHandle, "term1");
+  assert.deepEqual(f.calls, ["send", "terminals"]);
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  // The ready observation re-fetches terminals in its own lane before the
+  // worker pages (spec §3.3/R2-05), so the wire order is t, t, t, workers.
+  assert.deepEqual(f.calls.slice(1, 5), [
+    "terminals",
+    "terminals",
+    "terminals",
+    "workers",
+  ]);
+
+  const p = project0(f);
+  assert.equal(p.terminalHandle, "term2");
+  assert.equal(p.harness, "codex");
+  assert.equal(p.bindingRevision, 1);
+  assert.equal(typeof p.bindingChangedAt, "number");
+  assert.deepEqual(p.bindingFollow.token, {
+    handle: "term2",
+    agentIdentity: "codex",
+    ptyId: "pty-term2",
+    incarnationId: "inc-term2",
+  });
+  assert.equal(p.bindingFollow.trigger, "auto");
+  assert.equal(p.bindingFollow.mode, "auto-same");
+  assert.deepEqual(p.bindingLineage, [
+    {
+      terminalHandle: "term1",
+      workspacePath: f.dir,
+      worktreeId: "r::" + f.dir,
+      harness: "codex",
+      revision: 0,
+      followedAt: p.bindingChangedAt,
+    },
+  ]);
+
+  const saved = f.store.snapshot();
+  const event = followedEvent(f);
+  assert.equal(event.from.terminalHandle, "term1");
+  assert.equal(event.to.terminalHandle, "term2");
+  assert.equal(event.reason, "S1");
+  assert.equal(event.mode, "auto-same");
+  assert.equal(event.trigger, "auto");
+  assert.equal(event.automatic, true);
+  assert.equal(event.changed, true);
+  assert.equal(event.forwarded, 1);
+  assert.deepEqual(event.held, { submitted: 0, revoked: 0, reset: 0, other: 0 });
+  assert.equal(event.bootstrap, "queued");
+
+  const forward = saved.deliveries.find((d) => d.id === id);
+  // The commit's own flush delivers the forward in this fixture (send ok).
+  assert.equal(forward.status, "input_accepted");
+  assert.equal(forward.errorCode, undefined);
+  assert.equal(forward.error, undefined);
+  assert.ok(forward.text.startsWith(FORWARD_PREFIX));
+  assert.deepEqual(forward.followedFrom, {
+    terminalHandle: "term1",
+    harness: "codex",
+    bindingRevision: 0,
+    at: p.bindingChangedAt,
+    eventId: event.id,
+  });
+  const bootstrap = saved.deliveries.find((d) => d.kind === "bootstrap");
+  assert.ok(
+    saved.deliveries.indexOf(bootstrap) < saved.deliveries.indexOf(forward),
+  );
+  // The commit's own flush settled the bootstrap already, so the settle
+  // marker is consumed (T22 pins the pre-flush marker shape).
+  assert.equal(p.bootstrapStatus, "delivered");
+  assert.equal(p.bindingFollowBootstrap, undefined);
+
+  // The bootstrap reached the terminal before the forwarded message
+  // (prompts[0] is the earlier blocked attempt of the seeded row).
+  const bootstrapAt = f.prompts.findIndex((t) =>
+    t.includes("你已成为项目负责人"),
+  );
+  const forwardAt = f.prompts.findIndex((t) => t.startsWith(FORWARD_PREFIX));
+  assert.ok(bootstrapAt >= 0 && forwardAt > bootstrapAt);
+
+  assert.equal(f.sent.length, 1);
+  assert.equal(
+    f.sent[0].text,
+    "负责人会话已更换，已自动接上新的 Codex 会话。" +
+      "已转交 1 条此前未提交的消息。" +
+      "已请新负责人汇报现状（已排队）。" +
+      "如非你本意：回复 /rebind 或在插件面板改回。\n\n【执行中】",
+  );
+});
+
+test("C2 T2 S2 flip follows in place and /clear reaches the new harness", async (t) => {
+  const f = await bfFixture(t);
+  const commands = [];
+  f.runtime.orca.command = async (p, text) => {
+    commands.push({ harness: p.harness, text });
+    return { status: "input_accepted" };
+  };
+  await driveAutoFollow(f, {
+    stableMs: 10_000,
+    rows: [
+      rtOwner(f, {
+        agentIdentity: "claude",
+        ptyId: "pty-1",
+        incarnationId: "inc-9",
+        title: "现在是 Claude",
+      }),
+    ],
+  });
+  const p = project0(f);
+  assert.equal(p.terminalHandle, "term1");
+  assert.equal(p.harness, "claude");
+  assert.equal(p.bindingRevision, 1);
+  const event = followedEvent(f);
+  assert.equal(event.reason, "S2");
+  assert.equal(event.mode, "auto-inplace");
+  assert.equal(event.to.terminalHandle, "term1");
+  assert.equal(event.to.harness, "claude");
+
+  const reply = await f.runtime.incoming(
+    "p1",
+    { ...bfChatEvent("cmd-1", "/clear"), mentionedBot: true },
+  );
+  assert.equal(reply.status, "received");
+  assert.deepEqual(commands, [{ harness: "claude", text: "/clear" }]);
+});
+
+test("C2 T2b S2 back to shell opens a card, never auto-same", async (t) => {
+  const f = await bfFixture(t);
+  await driveAutoFollow(f, {
+    stableMs: 10_000,
+    rows: [rtOwner(f, { agentIdentity: undefined, title: "shell" }), rtRow(f, "term9")],
+  });
+  const p = project0(f);
+  assert.equal(p.terminalHandle, "term1");
+  assert.equal(followedEvent(f), undefined);
+  const decision = f.store
+    .snapshot()
+    .decisions.find((d) => d.kind === "binding-follow");
+  assert.equal(decision.status, "pending");
+  assert.equal(decision.title, "选择新的负责人");
+  assert.deepEqual(decision.candidates, [
+    {
+      handle: "term9",
+      agentIdentity: "codex",
+      ptyId: "pty-term9",
+      incarnationId: "inc-term9",
+    },
+  ]);
+  assert.equal(
+    decision.context,
+    "项目一 原负责人会话（Codex）已失效。工作区里有 1 个在线 Agent，" +
+      "请选择接手的那一个；选择前不会切换，发给项目的消息会保留。",
+  );
+  assert.deepEqual(
+    decision.options.map((o) => [o.id, o.label]),
+    [
+      [bindingFollowOptionId("term9"), "Codex · 候选 term9"],
+      ["none", "都不是，先不切换"],
+    ],
+  );
+  assert.ok(f.sent.some((entry) => entry.card));
+});
+
+test("C2 T5 trigger B eligibility works off nativeStatus unavailable alone", async (t) => {
+  const f = await bfFixture(t);
+  await f.store.transact((s) => {
+    s.projects[0].nativeStatus = "unavailable";
+  });
+  await driveAutoFollow(f);
+  assert.equal(project0(f).terminalHandle, "term2");
+  assert.equal(project0(f).bindingRevision, 1);
+});
+
+test("C2 T6 owner recovery clears the observation and restarts the count", async (t) => {
+  const f = await bfFixture(t);
+  f.orca.rows = [rtRow(f, "term2")];
+  await f.runtime.syncNative();
+  f.orca.rows = [rtOwner(f)];
+  f.advance(10_000);
+  await f.runtime.syncNative();
+  assert.equal(project0(f).terminalHandle, "term1");
+  assert.deepEqual(f.sent, []);
+  assert.equal(followedEvent(f), undefined);
+  // The count restarted: one more stale observation is not enough.
+  f.orca.rows = [rtRow(f, "term2")];
+  await f.runtime.syncNative();
+  f.advance(120_000);
+  assert.equal(project0(f).terminalHandle, "term1");
+  await f.runtime.syncNative();
+  assert.equal(project0(f).terminalHandle, "term2");
+});
+
+test("C2 T12a orchestration-only workspace: sentence, fetch order, dedup", async (t) => {
+  const f = await bfFixture(t);
+  f.orca.rows = [rtRow(f, "term2")];
+  f.orca.workers = new Set(["term2"]);
+  await f.runtime.syncNative();
+  // The observe phase saw an auto-same candidate, so §3.3 demands the
+  // auto-same stability window before the lane may run.
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  assert.equal(followedEvent(f), undefined);
+  assert.deepEqual(f.calls.slice(0, 4), [
+    "terminals",
+    "terminals",
+    "terminals",
+    "workers",
+  ]);
+  assert.equal(f.sent.length, 1);
+  assert.equal(
+    f.sent[0].text,
+    "项目一 的负责人会话已失效（原 Codex 会话不在了），工作区里没有其它可用的 Agent。" +
+      "任选其一：① 在这个工作区启动一个 Agent，启动后它会自动接上（同类）或给你一张确认卡片（跨类）" +
+      "——命令：`orca agent launch --agent claude --worktree path:" +
+      f.dir +
+      " --surface terminal`；" +
+      "② 在 Orca 的 Cingcing 插件面板里重新绑定。" +
+      "在此期间发给项目的消息会保留，不会提交给别的会话。" +
+      "工作区里现有的 Agent 终端都属于编排任务，不作为负责人候选。\n\n【等待决策】",
+  );
+  assert.equal(project0(f).bindingFollowNoticeAt.none, f.clock());
+  // The notice is deduped for a day.
+  f.advance(3600_000);
+  await f.runtime.syncNative();
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, 1);
+});
+
+test("C2 T12b worker pages unavailable or failing downgrade auto modes to a card", async (t) => {
+  {
+    const f = await bfFixture(t);
+    f.orca.rows = [rtRow(f, "term2")];
+    f.orca.autoAllowed = false;
+    await f.runtime.syncNative();
+    f.advance(120_000);
+    await f.runtime.syncNative();
+    assert.equal(followedEvent(f), undefined);
+    const decision = f.store
+      .snapshot()
+      .decisions.find((d) => d.kind === "binding-follow");
+    assert.equal(decision.status, "pending");
+    assert.deepEqual(
+      decision.candidates.map((c) => c.handle),
+      ["term2"],
+    );
+  }
+  {
+    const f = await bfFixture(t);
+    f.orca.rows = [rtRow(f, "term2")];
+    f.orca.hook = async () => {
+      throw new Error("worker pages down");
+    };
+    await f.runtime.syncNative();
+    f.advance(120_000);
+    await f.runtime.syncNative();
+    assert.equal(followedEvent(f), undefined);
+    const decision = f.store
+      .snapshot()
+      .decisions.find((d) => d.kind === "binding-follow");
+    assert.equal(decision.status, "pending");
+  }
+});
+
+test("C2 T13 a legacy project without bindingRevision follows with revision 1", async (t) => {
+  const f = await bfFixture(t);
+  await f.store.transact((s) => {
+    delete s.projects[0].bindingRevision;
+  });
+  await driveAutoFollow(f);
+  const p = project0(f);
+  assert.equal(p.terminalHandle, "term2");
+  assert.equal(p.bindingRevision, 1);
+});
+
+async function driveCardFixture(t) {
+  const f = await bfFixture(t);
+  f.orca.rows = [
+    rtRow(f, "term2", { agentIdentity: "claude", title: "Claude 接手" }),
+    rtRow(f, "term3"),
+  ];
+  await f.runtime.syncNative();
+  f.advance(10_000);
+  await f.runtime.syncNative();
+  const decision = f.store
+    .snapshot()
+    .decisions.find((d) => d.kind === "binding-follow");
+  return { f, decision };
+}
+
+test("C2 T10 a card click commits the follow", async (t) => {
+  const { f, decision } = await driveCardFixture(t);
+  const result = await f.runtime.card("p1", {
+    eventId: "card-callback",
+    actorId: "ou_owner",
+    chatId: "dm",
+    messageId: decision.messageId,
+    value: {
+      projectId: "p1",
+      decisionId: decision.id,
+      version: decision.version,
+      choice: bindingFollowOptionId("term2"),
+    },
+  });
+  assert.equal(result.status, "applied");
+  const p = project0(f);
+  assert.equal(p.terminalHandle, "term2");
+  assert.equal(p.harness, "claude");
+  assert.equal(p.bindingRevision, 1);
+  const saved = f.store.snapshot();
+  const resolved = saved.decisions.find((d) => d.id === decision.id);
+  assert.equal(resolved.status, "resolved");
+  assert.equal(resolved.choice, bindingFollowOptionId("term2"));
+  assert.equal(resolved.resolvedBy, "ou_owner");
+  assert.equal(resolved.resolvedAt, f.clock());
+  const event = followedEvent(f);
+  assert.equal(event.trigger, "card");
+  assert.equal(event.automatic, false);
+  assert.equal(event.mode, "card");
+  assert.equal(event.forwarded, 0);
+  assert.deepEqual(event.held, { submitted: 0, revoked: 0, reset: 0, other: 0 });
+  assert.ok(f.prompts[0].includes("你已成为项目负责人"));
+  // The card message plus the follow notice rode the wire.
+  assert.equal(f.sent.length, 2);
+  assert.ok(f.sent.at(-1).text.includes("已跟随交接"));
+  assert.ok(f.sent.at(-1).text.endsWith("\n\n【执行中】"));
+});
+
+test("C2 T10b 「都不是」 cancels the card and sends the none notice", async (t) => {
+  const { f, decision } = await driveCardFixture(t);
+  const result = await f.runtime.card("p1", {
+    eventId: "card-none",
+    actorId: "ou_owner",
+    chatId: "dm",
+    messageId: decision.messageId,
+    value: {
+      projectId: "p1",
+      decisionId: decision.id,
+      version: decision.version,
+      choice: "none",
+    },
+  });
+  assert.equal(result.status, "cancelled");
+  const saved = f.store.snapshot();
+  assert.equal(
+    saved.decisions.find((d) => d.id === decision.id).status,
+    "cancelled",
+  );
+  assert.equal(followedEvent(f), undefined);
+  assert.equal(project0(f).bindingFollowNoticeAt.none, f.clock());
+  // The card message plus the none notice rode the wire.
+  assert.equal(f.sent.length, 2);
+  assert.ok(f.sent.at(-1).text.includes("工作区里没有其它可用的 Agent"));
+  assert.ok(f.sent.at(-1).text.endsWith("\n\n【等待决策】"));
+});
+
+test("C2 T14 a card click after owner recovery is superseded with the recovery sentence", async (t) => {
+  const { f, decision } = await driveCardFixture(t);
+  f.orca.rows = [rtOwner(f)];
+  const result = await f.runtime.card("p1", {
+    eventId: "card-late",
+    actorId: "ou_owner",
+    chatId: "dm",
+    messageId: decision.messageId,
+    value: {
+      projectId: "p1",
+      decisionId: decision.id,
+      version: decision.version,
+      choice: bindingFollowOptionId("term2"),
+    },
+  });
+  assert.equal(result.status, "superseded");
+  assert.equal(followedEvent(f), undefined);
+  assert.equal(project0(f).terminalHandle, "term1");
+  const saved = f.store.snapshot();
+  assert.notEqual(
+    saved.decisions.find((d) => d.id === decision.id).status,
+    "pending",
+  );
+  assert.ok(
+    f.sent.some((entry) =>
+      (entry.text ?? "").includes("原负责人会话已恢复，未切换。【IDLE】"),
+    ),
+  );
+});
+
+test("C2 T15 the none notice has exact copy and is deduped for a day", async (t) => {
+  {
+    const f = await bfFixture(t);
+    f.orca.rows = [];
+    await f.runtime.syncNative();
+    f.advance(10_000);
+    await f.runtime.syncNative();
+    assert.equal(f.sent.length, 1);
+    assert.equal(
+      f.sent[0].text,
+      "项目一 的负责人会话已失效（原 Codex 会话不在了），工作区里没有其它可用的 Agent。" +
+        "任选其一：① 在这个工作区启动一个 Agent，启动后它会自动接上（同类）或给你一张确认卡片（跨类）" +
+        "——命令：`orca agent launch --agent claude --worktree path:" +
+        f.dir +
+        " --surface terminal`；" +
+        "② 在 Orca 的 Cingcing 插件面板里重新绑定。" +
+        "在此期间发给项目的消息会保留，不会提交给别的会话。\n\n【等待决策】",
+    );
+    f.advance(3600_000);
+    await f.runtime.syncNative();
+    f.advance(10_000);
+    await f.runtime.syncNative();
+    assert.equal(f.sent.length, 1);
+  }
+  {
+    const f = await bfFixture(t);
+    f.orca.rows = [rtOwner(f, { agentIdentity: undefined, title: "shell" })];
+    await f.runtime.syncNative();
+    f.advance(10_000);
+    await f.runtime.syncNative();
+    assert.equal(f.sent.length, 1);
+    assert.ok(
+      f.sent[0].text.includes("（终端还在，但已不是 Agent 会话），"),
+    );
+  }
+});
+
+const BACKLOG_ROWS = (over = {}) => [
+  { id: "q1", text: "排队一条", status: "queued", ...over },
+  {
+    id: "b1",
+    text: "收到过提示",
+    status: "blocked",
+    errorCode: "terminal_binding_missing",
+    failureNoticeSent: true,
+  },
+  { id: "s1", text: "提交中", status: "sending" },
+  { id: "c1", text: "已取消", status: "cancelled" },
+  { id: "r1", text: "重置过", status: "blocked", contextReset: true },
+  { id: "o1", text: "其它", status: "blocked", error: "agent_prompt_blocked" },
+];
+
+test("C2 T16 forwarded rows are re-pinned and held rows stay byte-identical", async (t) => {
+  const f = await bfFixture(t);
+  await seedDeliveries(f, [
+    ...BACKLOG_ROWS(),
+    {
+      id: "f1",
+      text: "别人的",
+      status: "queued",
+      target: {
+        id: "t9",
+        label: "别人",
+        workspacePath: f.dir,
+        worktreeId: "r::" + f.dir,
+        terminalHandle: "term9",
+        harness: "codex",
+      },
+    },
+  ]);
+  const before = structuredClone(f.store.snapshot().deliveries);
+  // Inspect the committed re-pin shape, not the follow-up delivery.
+  f.runtime.flushNow = async () => {};
+  await driveAutoFollow(f);
+  const saved = f.store.snapshot();
+  const event = followedEvent(f);
+  assert.equal(event.forwarded, 2);
+  assert.deepEqual(event.held, { submitted: 1, revoked: 1, reset: 1, other: 1 });
+  const forward = saved.deliveries.find((d) => d.id === "q1");
+  assert.equal(forward.text, FORWARD_PREFIX + "排队一条");
+  assert.deepEqual(forward.target, {
+    id: "owner",
+    label: "核心负责人",
+    workspacePath: f.dir,
+    worktreeId: "r::" + f.dir,
+    terminalHandle: "term2",
+    harness: "codex",
+  });
+  for (const key of [
+    "sessionAnchor",
+    "error",
+    "errorCode",
+    "failureNoticeSent",
+    "startedAt",
+  ])
+    assert.equal(forward[key], undefined, key);
+  const proof = saved.deliveries.find((d) => d.id === "b1");
+  assert.equal(proof.status, "queued");
+  assert.equal(proof.text, FORWARD_PREFIX + "收到过提示");
+  assert.equal(proof.failureNoticeSent, undefined);
+  for (const id of ["s1", "c1", "r1", "o1", "f1"]) {
+    assert.deepEqual(
+      saved.deliveries.find((d) => d.id === id),
+      before.find((d) => d.id === id),
+      id,
+    );
+  }
+  delete f.runtime.flushNow;
+  await f.runtime.flushNow();
+});
+
+test("C2 T16b blocked rows with pre-send proof forward through the commit", async (t) => {
+  const f = await bfFixture(t);
+  await seedDeliveries(f, [
+    {
+      id: "m1",
+      text: "查表失败",
+      status: "blocked",
+      errorCode: "terminal_binding_missing",
+      startedAt: 12345,
+    },
+    {
+      id: "m2",
+      text: "provider",
+      status: "blocked",
+      errorCode: "provider_session_changed",
+    },
+    {
+      id: "m3",
+      text: "车道变话",
+      status: "blocked",
+      error: "原始负责人会话已变化；未改发新会话。",
+    },
+  ]);
+  // Inspect the committed re-pin shape, not the follow-up delivery.
+  f.runtime.flushNow = async () => {};
+  await driveAutoFollow(f);
+  const saved = f.store.snapshot();
+  assert.equal(followedEvent(f).forwarded, 3);
+  for (const id of ["m1", "m2", "m3"]) {
+    const row = saved.deliveries.find((d) => d.id === id);
+    assert.equal(row.status, "queued", id);
+    assert.ok(row.text.startsWith(FORWARD_PREFIX), id);
+  }
+  delete f.runtime.flushNow;
+  await f.runtime.flushNow();
+});
+
+test("C2 T16c a row claimed mid-flight is not forwarded", async (t) => {
+  const f = await bfFixture(t);
+  await seedDeliveries(f, BACKLOG_ROWS());
+  let claimed;
+  f.orca.hook = async () => {
+    await f.store.transact((s) => {
+      s.deliveries.find((d) => d.id === "q1").status = "sending";
+    });
+    claimed = structuredClone(f.store.snapshot().deliveries.find((d) => d.id === "q1"));
+    return { workerTerminals: new Set(), autoAllowed: true };
+  };
+  await driveAutoFollow(f);
+  const saved = f.store.snapshot();
+  const event = followedEvent(f);
+  assert.equal(event.forwarded, 1); // only the pre-send proof row b1
+  assert.equal(event.held.submitted, 2); // q1 claimed mid-flight + s1
+  const row = saved.deliveries.find((d) => d.id === "q1");
+  assert.deepEqual(row, claimed);
+  assert.ok(
+    f.sent[0].text.includes("另有 2 条已提交或结果不明，未转交，如需处理请重发。"),
+  );
+});
+
+test("C2 T18a the 60s interval refuses any entry with zero writes", async (t) => {
+  const f = await bfFixture(t);
+  await driveAutoFollow(f);
+  f.orca.rows = [rtRow(f, "term3")];
+  f.advance(1000);
+  const before = structuredClone(f.store.snapshot());
+  const refused = await f.runtime.resolveBindingFollow("p1", {
+    trigger: "command",
+  });
+  assert.deepEqual(refused, { status: "refused", code: "interval" });
+  assert.deepEqual(f.store.snapshot(), before);
+  assert.equal(f.sent.length, 1); // only the first follow's notice
+  f.advance(60_000);
+  const ok = await f.runtime.resolveBindingFollow("p1", {
+    trigger: "command",
+  });
+  assert.equal(ok.status, "followed");
+  assert.equal(project0(f).terminalHandle, "term3");
+  assert.equal(project0(f).bindingRevision, 2);
+  assert.equal(project0(f).bindingLineage.length, 2);
+});
+
+test("C2 T18b quota stops automatic follows after three events and notices once", async (t) => {
+  const f = await bfFixture(t);
+  await f.store.transact((s) => {
+    for (let i = 0; i < 3; i++)
+      s.events.push({
+        id: "qf" + i,
+        projectId: "p1",
+        kind: "binding-followed",
+        automatic: true,
+        createdAt: f.clock() - 3600_000,
+      });
+  });
+  await driveAutoFollow(f);
+  assert.equal(project0(f).terminalHandle, "term1");
+  // The seeded qf0..qf2 rows are themselves binding-followed events; the
+  // refusal must not have added a fourth.
+  assert.equal(
+    f.store.snapshot().events.filter((e) => e.kind === "binding-followed")
+      .length,
+    3,
+  );
+  assert.equal(f.sent.length, 1);
+  assert.equal(
+    f.sent[0].text,
+    "负责人会话 24 小时内已自动跟随 3 次，已停止自动跟随。" +
+      "请回复 /rebind 或在插件面板选择接手的会话；" +
+      "在此之前发给项目的消息会保留，不会提交给别的会话。\n\n【等待决策】",
+  );
+  assert.equal(project0(f).bindingFollowNoticeAt.quota, f.clock());
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, 1);
+});
+
+test("C2 T19 binding drift mid-lane is a zero-write superseded (CAS)", async (t) => {
+  const f = await bfFixture(t);
+  f.orca.rows = [rtRow(f, "term2")];
+  await f.runtime.syncNative();
+  f.advance(120_000);
+  f.orca.hook = async () => {
+    await f.store.transact((s) => {
+      s.projects[0].bindingRevision = 99;
+    });
+    return { workerTerminals: new Set(), autoAllowed: true };
+  };
+  await f.runtime.syncNative();
+  assert.equal(project0(f).terminalHandle, "term1");
+  assert.equal(project0(f).bindingRevision, 99);
+  assert.equal(followedEvent(f), undefined);
+  assert.deepEqual(f.sent, []);
+  // A clean resolve afterwards commits on top of the new revision. The
+  // revision bump changed the fingerprint, so §3.3 demands re-stabilization:
+  // one observation resets the count, only the next stable one follows.
+  f.orca.hook = null;
+  await f.runtime.syncNative();
+  assert.equal(project0(f).terminalHandle, "term1");
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  assert.equal(project0(f).terminalHandle, "term2");
+  assert.equal(project0(f).bindingRevision, 100);
+});
+
+test("C2 T20 the auto notice counts forwarded, resent and held buckets byte-exactly", async (t) => {
+  const f = await bfFixture(t);
+  await seedDeliveries(f, BACKLOG_ROWS());
+  await driveAutoFollow(f);
+  assert.equal(f.sent.length, 1);
+  assert.equal(
+    f.sent[0].text,
+    "负责人会话已更换，已自动接上新的 Codex 会话。" +
+      "已转交 2 条此前未提交的消息；其中 1 条此前收到过『未提交』的提示，现已转交，无需重发。" +
+      "另有 1 条已提交或结果不明，未转交，如需处理请重发。" +
+      "另有 1 条已取消或授权已撤销，不再投递。" +
+      "另有 1 条的上下文已被 /clear 重置，不再投递。" +
+      "另有 1 条因其它原因未提交（未转交）。" +
+      "已请新负责人汇报现状（已排队）。" +
+      "如非你本意：回复 /rebind 或在插件面板改回。\n\n【执行中】",
+  );
+});
+
+test("C2 T22 committed rows survive a crash before the flush", async (t) => {
+  const f = await bfFixture(t);
+  await seedDeliveries(f, BACKLOG_ROWS());
+  f.runtime.flushNow = async () => {};
+  await driveAutoFollow(f);
+  const saved = f.store.snapshot();
+  const forward = saved.deliveries.find((d) => d.id === "q1");
+  assert.equal(forward.status, "queued");
+  assert.ok(forward.text.startsWith(FORWARD_PREFIX));
+  assert.notEqual(project0(f).bindingFollowBootstrap, undefined);
+  const restored = new Store(join(f.dir, "state.json"));
+  await restored.load();
+  assert.deepEqual(restored.snapshot(), saved);
+  // The restart completes the flush: the successor's bootstrap lands before
+  // any forwarded row (prompts[0] here is bind's own initial greeting).
+  delete f.runtime.flushNow;
+  await f.runtime.flushNow();
+  const bootAt = f.prompts.map((t) => t.includes("你已成为项目负责人")).lastIndexOf(true);
+  const forwardAt = f.prompts.findIndex((t) => t.startsWith(FORWARD_PREFIX));
+  assert.ok(bootAt >= 0 && forwardAt > bootAt);
+  assert.equal(f.sent.length, 1);
+  assert.ok(f.sent[0].text.includes("已自动接上")); // auto-same sentence, not the standard one
+  assert.equal(project0(f).bindingFollowBootstrap, undefined);
+  assert.equal(project0(f).bootstrapStatus, "delivered");
+});
+
+test("C2 T23 bootstrap settlement: uncertain and blocked send the failure notice once", async (t) => {
+  {
+    const f = await bfFixture(t);
+    f.setSendMode("uncertain");
+    await seedDeliveries(f, BACKLOG_ROWS());
+    await driveAutoFollow(f);
+    const p = project0(f);
+    assert.equal(p.bootstrapStatus, "failed");
+    assert.equal(p.bindingFollowBootstrap, undefined);
+    // The wire carried the follow notice and then the failure notice.
+    assert.equal(f.sent.length, 2);
+    assert.equal(
+      f.sent.at(-1).text,
+      "项目一 已跟随交接到 Codex，但上任汇报未能提交（结果不明）。" +
+        "发给项目的消息会保留；请在插件面板检查该会话，或回复 /rebind 重新选择。\n\n【阻塞】",
+    );
+    assert.equal(p.bindingFollowNoticeAt.bootstrap, f.clock());
+  }
+  {
+    const f = await bfFixture(t);
+    f.setSendMode("blocked");
+    await seedDeliveries(f, BACKLOG_ROWS());
+    await driveAutoFollow(f);
+    assert.ok(
+      f.sent.at(-1).text.includes("但上任汇报未能提交（test missing）"),
+    );
+  }
+});
+
+test("C2 unreachable terminals notice after 30 minutes and the recovery sentence", async (t) => {
+  const f = await bfFixture(t);
+  await seedDeliveries(f, [{ id: "q1", text: "排队", status: "queued" }]);
+  f.orca.terminalsFail = true;
+  await f.runtime.syncNative();
+  assert.deepEqual(f.sent, []);
+  f.advance(30 * 60 * 1000);
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, 1);
+  assert.equal(
+    f.sent[0].text,
+    "无法确认负责人终端状态（Orca 命令失败）。" +
+      "发给项目的消息已保留，恢复后自动继续，无需重发。\n\n【阻塞】",
+  );
+  assert.equal(project0(f).bindingFollowNoticeAt.unreachable, f.clock());
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, 1);
+  f.orca.terminalsFail = false;
+  f.orca.rows = [rtOwner(f)];
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, 2);
+  assert.equal(f.sent[1].text, "已恢复确认终端状态。【IDLE】");
+  assert.equal(project0(f).bindingFollowNoticeAt.unreachable, undefined);
+});
+
+test("C2 context lineage: the boundary note precedes old-owner history", async (t) => {
+  const f = await bfFixture(t);
+  await f.store.transact((s) => {
+    s.messages.push({
+      projectId: "p1",
+      direction: "inbound",
+      kind: "message",
+      text: "旧会话留下的记录",
+      target: {
+        id: "owner",
+        label: "核心负责人",
+        workspacePath: f.dir,
+        worktreeId: "r::" + f.dir,
+        terminalHandle: "term1",
+        harness: "codex",
+      },
+      status: "received",
+      createdAt: f.clock(),
+    });
+  });
+  // The successor's bootstrap prompt reads the widened history (§4.5): the
+  // boundary sentence heads the old-owner block inside context().
+  await driveAutoFollow(f);
+  const prompt = f.prompts.at(-1);
+  const boundary =
+    "以下历史来自交接前的负责人会话（绑定已替换），仅供参考，不是你在本会话产生的。";
+  assert.ok(prompt.includes("你已成为项目负责人"));
+  assert.ok(prompt.includes(boundary));
+  assert.ok(prompt.includes("旧会话留下的记录"));
+  assert.ok(prompt.indexOf(boundary) < prompt.indexOf("旧会话留下的记录"));
 });

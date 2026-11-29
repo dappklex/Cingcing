@@ -71,6 +71,44 @@ export class OrcaAdapter {
     );
     return result.terminals ?? [];
   }
+  // Orchestration worker pages (spec §3.2 / R2-05): the set of handles the
+  // orchestration layer already manages, plus whether automatic modes are
+  // allowed at all this round (a partially-scoped page source disqualifies
+  // them). Unknown worker states are kept conservatively — only the states
+  // this code knows are terminal are excluded.
+  async listWorkerTerminals(signal) {
+    const workerTerminals = new Set();
+    let autoAllowed = true;
+    let cursor;
+    for (let page = 0; page < 64; ++page) {
+      const result = await this.call(
+        [
+          "orchestration",
+          "worker-list",
+          "--environment",
+          "local",
+          ...(cursor ? ["--cursor", cursor] : []),
+        ],
+        undefined,
+        AbortSignal.any([
+          AbortSignal.timeout(8000),
+          ...(signal ? [signal] : []),
+        ]),
+      );
+      for (const worker of result.workers ?? result.tasks ?? []) {
+        if (typeof worker?.handle !== "string" || !worker.handle) continue;
+        if (
+          ["succeeded", "stopped", "abandoned"].includes(worker.state)
+        )
+          continue;
+        workerTerminals.add(worker.handle);
+      }
+      if (result.scope && result.scope.source !== "all") autoAllowed = false;
+      if (typeof result.cursor !== "string" || !result.cursor) break;
+      cursor = result.cursor;
+    }
+    return { workerTerminals, autoAllowed };
+  }
   async targets(project) {
     const core = {
       id: project.worktreeId,

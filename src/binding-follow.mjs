@@ -4,6 +4,7 @@
 // facts into its serial lane, the orca client stays injectable, and every
 // text the feature sends is built from the literals further down this file.
 import { realpathSync } from "node:fs";
+import { createHash } from "node:crypto";
 
 // Every rate / window parameter in one place, each already its own ceiling.
 export const BINDING_FOLLOW_LIMITS = Object.freeze({
@@ -17,6 +18,150 @@ export const BINDING_FOLLOW_LIMITS = Object.freeze({
   unreachableAfterMs: 30 * 60 * 1000,
   lineageMax: 5,
 });
+
+const BINDING_FOLLOW_NAMES = { codex: "Codex", claude: "Claude Code" };
+
+export const bindingFollowName = (harness) =>
+  BINDING_FOLLOW_NAMES[harness] ?? harness;
+
+// The card option id derived from a candidate handle: stable, and never the
+// literal handle (the wire must not expose raw handles).
+export function bindingFollowOptionId(handle) {
+  return createHash("sha256")
+    .update("binding-follow:" + handle)
+    .digest("hex")
+    .slice(0, 32);
+}
+
+export const BINDING_FOLLOW_NONE_OPTION_ID = "none";
+
+export const bindingFollowTruncate = (text, max) =>
+  typeof text === "string" && text ? text.slice(0, max) : "";
+
+// §4.5: lineage only ever widens the context() history read filter; it is
+// never an authorization input.
+export function bindingFollowOwnerLineageTarget(lineage, t) {
+  return (lineage ?? []).some((b) =>
+    ["terminalHandle", "workspacePath", "worktreeId", "harness"].every(
+      (k) => t[k] === b[k],
+    ),
+  );
+}
+
+// The one boundary line that heads a lineage history block (R2-04).
+export const BINDING_FOLLOW_BOUNDARY_SENTENCE =
+  "以下历史来自交接前的负责人会话（绑定已替换），仅供参考，不是你在本会话产生的。";
+
+// §4.6 copy. Status tags ride at the END of the text (the wire's
+// withStatusTag only honors a trailing tag; a leading tag would be content
+// and would earn a false 【IDLE】 append).
+const truncateTitle = (title) =>
+  title ? "（" + title.slice(0, 40) + "）" : "";
+
+export function bindingFollowAutoNoticeText({
+  name,
+  from,
+  to,
+  title,
+  mode,
+  forwarded,
+  resent,
+  held,
+}) {
+  const first =
+    mode === "auto-same"
+      ? `负责人会话已更换，已自动接上新的 ${to} 会话。`
+      : `${name} 的负责人已跟随交接：${from} → ${to}${truncateTitle(title)}。工作区不变，之后发给项目的消息由新负责人处理。`;
+  let middle = "";
+  if (forwarded > 0)
+    middle +=
+      `已转交 ${forwarded} 条此前未提交的消息` +
+      (resent > 0
+        ? `；其中 ${resent} 条此前收到过『未提交』的提示，现已转交，无需重发`
+        : "") +
+      "。";
+  else if (!(held.submitted || held.revoked || held.reset || held.other))
+    middle += "没有积压的消息。";
+  if (held.submitted)
+    middle += `另有 ${held.submitted} 条已提交或结果不明，未转交，如需处理请重发。`;
+  if (held.revoked)
+    middle += `另有 ${held.revoked} 条已取消或授权已撤销，不再投递。`;
+  if (held.reset)
+    middle += `另有 ${held.reset} 条的上下文已被 /clear 重置，不再投递。`;
+  if (held.other)
+    middle += `另有 ${held.other} 条因其它原因未提交（未转交）。`;
+  return (
+    `${first}${middle}已请新负责人汇报现状（已排队）。` +
+    "如非你本意：回复 /rebind 或在插件面板改回。\n\n【执行中】"
+  );
+}
+
+export function bindingFollowGroupNoticeText({ name, from, to, forwarded }) {
+  return (
+    `【执行中】${name} 负责人已跟随交接：${from} → ${to}。` +
+    `已转交 ${forwarded} 条未提交的消息。`
+  );
+}
+
+export function bindingFollowNoneNoticeText({
+  name,
+  from,
+  identityGone,
+  workspacePath,
+  orchestrationOnly,
+  autoAllowed,
+}) {
+  const gone = identityGone
+    ? "终端还在，但已不是 Agent 会话"
+    : `原 ${from} 会话不在了`;
+  const orchestration =
+    autoAllowed && orchestrationOnly > 0
+      ? "工作区里现有的 Agent 终端都属于编排任务，不作为负责人候选。"
+      : "";
+  return (
+    `${name} 的负责人会话已失效（${gone}），工作区里没有其它可用的 Agent。` +
+    "任选其一：① 在这个工作区启动一个 Agent，启动后它会自动接上（同类）或给你一张确认卡片（跨类）" +
+    `——命令：\`orca agent launch --agent claude --worktree path:${workspacePath} --surface terminal\`；` +
+    "② 在 Orca 的 Cingcing 插件面板里重新绑定。" +
+    "在此期间发给项目的消息会保留，不会提交给别的会话。" +
+    orchestration +
+    "\n\n【等待决策】"
+  );
+}
+
+export function bindingFollowQuotaNoticeText() {
+  return (
+    "负责人会话 24 小时内已自动跟随 3 次，已停止自动跟随。" +
+    "请回复 /rebind 或在插件面板选择接手的会话；" +
+    "在此之前发给项目的消息会保留，不会提交给别的会话。\n\n【等待决策】"
+  );
+}
+
+export function bindingFollowUnreachableNoticeText() {
+  return (
+    "无法确认负责人终端状态（Orca 命令失败）。" +
+    "发给项目的消息已保留，恢复后自动继续，无需重发。\n\n【阻塞】"
+  );
+}
+
+export function bindingFollowBootstrapFailedText({ name, to, reason }) {
+  return (
+    `${name} 已跟随交接到 ${to}，但上任汇报未能提交（${reason}）。` +
+    "发给项目的消息会保留；请在插件面板检查该会话，或回复 /rebind 重新选择。\n\n【阻塞】"
+  );
+}
+
+export const bindingFollowRecoveredText = () => "已恢复确认终端状态。【IDLE】";
+
+export const BINDING_FOLLOW_CARD_TITLE = "选择新的负责人";
+
+export function bindingFollowCardContext({ name, from, count }) {
+  return (
+    `${name} 原负责人会话（${from}）已失效。` +
+    `工作区里有 ${count} 个在线 Agent，请选择接手的那一个；` +
+    "选择前不会切换，发给项目的消息会保留。"
+  );
+}
 
 // The first line of every forwarded delivery, verbatim (spec §4.6).
 export const FORWARD_PREFIX =
