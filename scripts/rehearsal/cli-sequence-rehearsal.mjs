@@ -77,8 +77,9 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { commonDirFor, insideWorkTree } from "./git-common-dir.mjs";
+import { P3_GATE_LINE, p3GateVerdict } from "./p3-cross-generation-gate.mjs";
 
 const driverRoot = realpathSync(fileURLToPath(new URL("../..", import.meta.url)));
 const executable =
@@ -135,7 +136,6 @@ const jsonFile = (path, value) =>
 const writeFile = (path, value) => writeFileSync(path, value, { mode: 0o600 });
 const readJson = (path) => JSON.parse(readFileSync(path, "utf8"));
 const slice = (v) => (typeof v === "string" && v.length > 14 ? v.slice(0, 12) + "…" : v);
-const shaOf = (value) => createHash("sha256").update(value).digest("hex");
 const stderrBoth = (r) => (r.stderr ?? "").slice(0, 900) + "\n…\n" + (r.stderr ?? "").slice(-300);
 // --clone must not be this driver's own repository or any of its linked
 // worktrees: the rehearsal commits disclosed overlay commits into its
@@ -185,15 +185,14 @@ const gitEnv = () => {
 // ---------- post-cutover gate ----------
 // The P1→P2 chain derives its release pin while the production tail is still
 // enabled; on the post-cutover site (the pilot settled, its tail route
-// blocked and closed) that chain is impossible. When the production state
-// matches exactly that settled signature, every chain invocation with a
-// LEGITIMATE throwaway clone refuses HERE — before the four-file copy and
-// any synthetic site write — with the exact one-line stderr below and exit
-// 4, after writing a 0600 gate report. Only that exact signature refuses: a
-// pre-settlement state (or no readable production state.json) proceeds
-// unchanged. --p3-only is the post-cutover path and skips the gate.
-const P3_GATE_LINE =
-  "P1 chain needs a pre-settlement production state; this site is post-cutover — use --p3-only";
+// blocked and closed) that chain is impossible. The pure decision lives in
+// p3-cross-generation-gate.mjs (importable, unit-pinned); the driver keeps
+// the mechanics: every chain invocation with a LEGITIMATE throwaway clone
+// refuses HERE — before the four-file copy and any synthetic site write —
+// with the exact one-line stderr and exit 4, after writing a 0600 gate
+// report. Only that exact signature refuses: a pre-settlement state (or no
+// readable production state.json) proceeds unchanged. --p3-only is the
+// post-cutover path and skips the gate.
 const prodStateJson = "/Users/shuli/.local/share/cingcing/state.json";
 if (!p3Only && existsSync(prodStateJson)) {
   // Loaded here, only when the gate actually evaluates — after the
@@ -204,12 +203,8 @@ if (!p3Only && existsSync(prodStateJson)) {
     pathToFileURL(join(driverRoot, "src/managed-owner-pilot-contract.mjs"))
   );
   const bytes = readFileSync(prodStateJson, "utf8");
-  const prodState = JSON.parse(bytes);
-  const settled = prodState.ownerPilotSettlement;
-  const tailRoute = (prodState.managedRuntimeRoutes?.activations ?? []).find(
-    (a) => a.approvalId === independentLoginRenewal && a.activationId === settled?.activationId,
-  );
-  if (settled && tailRoute?.state === "blocked" && tailRoute?.code === "closed") {
+  const verdict = p3GateVerdict(bytes, { independentLoginRenewal });
+  if (verdict) {
     const gateDir = realpathSync(mkdtempSync(join(tmpdir(), "cingcing-p3-gate-")));
     const gateReport = join(gateDir, "report.json");
     writeFile(
@@ -217,11 +212,7 @@ if (!p3Only && existsSync(prodStateJson)) {
       JSON.stringify(
         {
           refusal: P3_GATE_LINE,
-          site: {
-            tailEnabledAtPinDerivation: false,
-            settledAt: settled.settledAt ?? null,
-            evaluatedStateJsonSha256: shaOf(bytes),
-          },
+          site: verdict,
         },
         null,
         2,
