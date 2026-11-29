@@ -384,6 +384,12 @@ node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9�
 - 停：`Old plugin root is still registered`、`Original Main/Context exit unconfirmed`、`State changed during backup`。
 - 照实：`stopped-backup/` 一经 `mkdirSync`（`:968`）建立后若失败，重跑前先移除该目录（重跑撞原始 EEXIST；
   其中只是生产三文件的副本，生产文件未动）。
+- 照实（RR 跟进轮 D5）：seal 的 rename 序列**不是原子的**；工具按**单用户串行**使用。dead 分支的残锁
+  退役改名（`scripts/stage-owner-pilot.mjs:1254`，全部只读门之后、`writerExclusion` `:1257` 之前）落定后，
+  其后的静默门或备份写入若拒绝：残留锁**已被退役**（`stale-worker-lock.json` 已落 stage、stateDir 里不再有
+  `worker.lock`）；下次运行没有残锁可退役（dead 分支仅在 `worker.lock` 在场时走 `:1236-1254`），若届时又出现
+  新残锁而 `stale-worker-lock.json` 已在，则以「Residual worker.lock's retirement target already exists」拒
+  （`:1246-1248`，工具不覆盖）——由操作者裁定处置。
 - 已知缺口 R3（冻结前必须通过，裁定 `msg_dd916876144b`）：`managed-claude.sqlite` 不在备份内（现网此刻本就没有它；
   候选运行后才会有）。seal 与 seal-rollback 都要核对两库的实际身份、只读完整性/结构与保留证据，不只看大小。
   整合 SHA（`a95fa1a` 起）的 seal-rollback：Core 记录为 `fixed` 的候选新建账本须满足
