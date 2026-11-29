@@ -18,6 +18,7 @@ import {
 } from "../src/runtime.mjs";
 import { FeishuConnection } from "../src/feishu.mjs";
 import { ownerPilotApprovalId } from "../src/managed-owner-pilot-contract.mjs";
+import { coordinatorNotifyId } from "../src/coordinator-notify.mjs";
 
 const MESSAGE_ENDPOINT = "https://open.feishu.cn/open-apis/im/v1/messages";
 
@@ -348,4 +349,39 @@ test("本地 fence（托管路由 port.fence）压住 notify：认领前 cancell
   );
   await f.flush();
   assert.equal(f.wireCalls.length, 0);
+});
+
+test("手改 queued 行 ownerId：发送瞬时 owner 复核拒绝、零 wire、行 uncertain（M13）", async (t) => {
+  const f = await managedFixture(t);
+  await f.runtime.connect("p1");
+  // ownerId 是目的地身份的唯一闸门：authorized 与认领复核都不钉 owner，
+  // 唯一拦点是发送瞬间的 row.ownerId === 项目现势 ownerId
+  //（#coordinatorNotifyCurrent），在真实连接线上由 attempt.assertCurrent
+  // 于任何 HTTP 之前执行。认领已成功、拒绝发生在认领之后，按既有出口
+  // 语义落 uncertain（R2 的认领前 cancelled 只覆盖 fence/篡改/过期）。
+  // 本钉必须在真实 FeishuConnection 线上：egress 套件的假 transport 不走
+  // attempt 边界，代表不了这条守卫（probe4 4d 同一组合）。
+  const id = coordinatorNotifyId("p1", "t1");
+  await f.runtime.change((s) => {
+    s.messages.push({
+      id,
+      projectId: "p1",
+      ownerId: "ou_attacker",
+      direction: "outbound",
+      kind: "coordinator-notify",
+      target: { id: "owner" },
+      purpose: "progress",
+      urgency: "normal",
+      text: "x\n\n【执行中】",
+      status: "queued",
+      createdAt: Date.UTC(2026, 10, 9, 4),
+      coordinatorNotify: { notificationId: "t1", status: "executing", text: "x" },
+    });
+  });
+  await f.flush();
+  const row = f.store.snapshot().messages.find((m) => m.id === id);
+  assert.equal(f.wireCalls.length, 0, "零 wire");
+  assert.equal(row.status, "uncertain");
+  await f.flush();
+  assert.equal(f.wireCalls.length, 0, "重试 flush 不重发");
 });
