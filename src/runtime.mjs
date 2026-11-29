@@ -45,6 +45,7 @@ import {
   workerFaultNoticeText,
   workerNoticeAuthorized,
 } from "./project-worker-watch.mjs";
+import { withStatusTag } from "./status-tag.mjs";
 import {
   Store,
   createProject,
@@ -63,6 +64,15 @@ import {
 const execute = promisify(execFile);
 const transportStableMs = 60_000;
 const transportProbeWindowMs = 15 * 60_000;
+// Fault-shaped outbound kinds always carry the blocked tag on the wire, even
+// if their source text ever loses it; every other kind keeps its truthful
+// trailing tag or gets the default idle tag at flush time.
+const forcedStatusTag = (kind) =>
+  kind === "native-alert" ||
+  kind === "report-fault-notice" ||
+  kind === "worker-fault-notice"
+    ? "blocked"
+    : null;
 const managedGroupAudiences = new WeakMap();
 const managedGroupKey = (projectId, chatId) =>
   JSON.stringify([projectId, chatId]);
@@ -2044,7 +2054,7 @@ export class Runtime {
         await this.sessionNotice(
           p,
           event,
-          `【${target?.label ?? "核心负责人"}】${text}：${["input_accepted", "turn_started"].includes(result.status) ? "原生命令已提交；后续消息使用新上下文。" : "未确认执行，请检查桌面；不会自动重发。"}`,
+          `【${target?.label ?? "核心负责人"}】${text}：${["input_accepted", "turn_started"].includes(result.status) ? "原生命令已提交；后续消息使用新上下文。\n\n【IDLE】" : "未确认执行，请检查桌面；不会自动重发。\n\n【阻塞】"}`,
         );
       }
       check?.();
@@ -4855,15 +4865,15 @@ export class Runtime {
         isDeepStrictEqual(current.source, delivery.source) &&
         isDeepStrictEqual(current.target, delivery.target);
       let text =
-        "消息未能提交，目标会话或模型当前不可用。请检查该会话配置；没有改发其他会话，也不会自动重试。";
+        "消息未能提交，目标会话或模型当前不可用。请检查该会话配置；没有改发其他会话，也不会自动重试。\n\n【阻塞】";
       if (savedChoice)
-        text = "选择已保存。通知原负责人会话时受阻，无需再次点击。";
+        text = "选择已保存。通知原负责人会话时受阻，无需再次点击。\n\n【阻塞】";
       else if (
         current.errorCode === "terminal_binding_missing" &&
         sameSessionAnchor(current.sessionAnchor, current.sessionAnchor)
       )
         text =
-          "消息尚未提交，正在核对原会话；仅确认原会话恢复后继续提交，无需重发。";
+          "消息尚未提交，正在核对原会话；仅确认原会话恢复后继续提交，无需重发。\n\n【阻塞】";
       current.failureNoticeSent = true;
       s.messages.push({
         id: randomUUID(),
@@ -5229,7 +5239,7 @@ export class Runtime {
           result = await diagnostic.run(() =>
             Reflect.apply(sendText, c, [{
               receiveId: message.ownerId,
-              text: workerFaultNoticeText(message.workerDispatchId),
+              text: withStatusTag(workerFaultNoticeText(message.workerDispatchId), { force: "blocked" }),
               uuid: message.id,
             }]),
           );
@@ -5281,7 +5291,7 @@ export class Runtime {
           result = await Reflect.apply(sendText, c, [
             {
               receiveId: claimed.ownerId,
-              text: claimed.text,
+              text: withStatusTag(claimed.text, { force: "blocked" }),
               uuid: claimed.id,
             },
           ]);
@@ -5295,7 +5305,7 @@ export class Runtime {
         } else if (message.kind === "comment")
           result = await c.replyComment({
             ...message.source,
-            text: message.text,
+            text: withStatusTag(message.text),
           });
         else if (decision)
           result = await c.sendCard({
@@ -5353,7 +5363,9 @@ export class Runtime {
           const send = () =>
             c.sendText({
               ...target,
-              text: message.text,
+              text: withStatusTag(message.text, {
+                force: forcedStatusTag(message.kind),
+              }),
               uuid: message.id,
             });
           result = await (diagnostic ? diagnostic.run(send) : send());

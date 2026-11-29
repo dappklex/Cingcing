@@ -1386,7 +1386,7 @@ function decisionCard(decision, project) {
       header: {
         title: {
           tag: "plain_text",
-          content: `${project.name}: ${decision.title}`,
+          content: `${project.name}: 【等待决策】${decision.title}`,
         },
       },
       body: { elements },
@@ -1444,7 +1444,7 @@ Recommendation: ${decision.recommendation ?? ""}`,
     header: {
       title: {
         tag: "plain_text",
-        content: `${project.name}: ${decision.title}`,
+        content: `${project.name}: 【等待决策】${decision.title}`,
       },
     },
     body: { elements },

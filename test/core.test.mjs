@@ -611,3 +611,26 @@ test("optional Store gate is explicit trusted construction while legacy Store re
       TypeError,
     );
 });
+
+test("decision cards carry the awaiting-decision tag in the header of both shapes", () => {
+  const s = state();
+  // The plain option-button shape and the native question-form shape both
+  // prefix the decision title with the fixed status tag.
+  const plain = decisionCard(s.decisions[0], s.projects[0]);
+  assert.equal(
+    plain.header.title.content,
+    "Project: 【等待决策】Proceed?",
+  );
+  const native = decisionCard(
+    {
+      ...s.decisions[0],
+      native: {},
+      questions: [{ title: "选哪一个？", options: ["甲", "乙"] }],
+    },
+    s.projects[0],
+  );
+  assert.equal(
+    native.header.title.content,
+    "Project: 【等待决策】Proceed?",
+  );
+});

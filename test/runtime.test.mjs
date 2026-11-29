@@ -2627,7 +2627,7 @@ test("native completed replies only mirror known delivered prompts and explicit 
   await f.runtime.syncNative();
   await f.runtime.syncNative();
   assert.equal(f.sent.length, 1);
-  assert.equal(f.sent[0].text, "已经完成");
+  assert.equal(f.sent[0].text, "已经完成\n\n【IDLE】");
   await f.runtime.agentAction("p1", {
     action: "send",
     replyTo: d.id,
@@ -2709,7 +2709,7 @@ test("native final after an answered question is mirrored to its source chat", a
     ],
   };
   await f.runtime.syncNative();
-  assert.equal(f.sent.at(-1).text, "按你的选择继续了");
+  assert.equal(f.sent.at(-1).text, "按你的选择继续了\n\n【IDLE】");
   assert.equal(f.sent.at(-1).receiveId, "private");
 });
 
@@ -2789,7 +2789,7 @@ test("decision card alone does not suppress native final but cross-project and u
     }),
   };
   await f.runtime.syncNative();
-  assert.equal(f.sent.at(-1).text, "实际结果");
+  assert.equal(f.sent.at(-1).text, "实际结果\n\n【IDLE】");
   for (const [projectId, status] of [
     ["other", "input_accepted"],
     ["p1", "queued"],
@@ -3587,7 +3587,7 @@ test("choosing owner session canonicalizes native final routing", async (t) => {
     }),
   };
   await f.runtime.syncNative();
-  assert.equal(f.sent.at(-1).text, "负责人答复");
+  assert.equal(f.sent.at(-1).text, "负责人答复\n\n【IDLE】");
 });
 
 test("missing selected target and stale picker choices never fall back to owner", async (t) => {
@@ -5908,7 +5908,7 @@ test("proven native failure alerts only the original unanswered delivery once an
   });
   await f.runtime.syncNative();
   assert.equal(f.sent.length, 2);
-  assert.equal(f.sent[1].text, "手动继续后已完成");
+  assert.equal(f.sent[1].text, "手动继续后已完成\n\n【IDLE】");
 });
 
 test("uncertain failure alert sends are never automatically retried", async (t) => {
@@ -6469,7 +6469,7 @@ test("proven failed current turn alerts instead of forwarding its partial final"
   );
   await f.runtime.syncNative();
   assert.equal(f.sent.length, 2);
-  assert.equal(f.sent[1].text, currentText);
+  assert.equal(f.sent[1].text, currentText + "\n\n【IDLE】");
   assert.equal(f.store.snapshot().messages.at(-1).replyTo, currentOrigin.id);
 });
 
@@ -8282,4 +8282,102 @@ test("registered current SDK handler retires gen7 ingress display fault after ge
     f.runtime.project("p1").componentHealth.ingress.lastFault,
     old,
   );
+});
+
+test("status tags: an untagged native completion gains 【IDLE】 on the wire while the stored row keeps the author text", async (t) => {
+  const f = await fixture(t);
+  f.sent.length = 0;
+  await f.runtime.incoming("p1", {
+    eventId: "tag-origin",
+    messageId: "tag-origin",
+    actorId: "ou_owner",
+    chatType: "p2p",
+    chatId: "private",
+    text: "状态",
+  });
+  const d = f.store.snapshot().deliveries.at(-1);
+  f.runtime.native = {
+    read: async () => ({
+      ...nativeSnapshot([]),
+      completions: [{ id: "tag-answer", text: "已经完成", userText: d.text }],
+    }),
+  };
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, 1);
+  // The wire carries the default idle tag; the stored row stays the author's.
+  assert.equal(f.sent[0].text, "已经完成\n\n【IDLE】");
+  const row = f.store
+    .snapshot()
+    .messages.find((m) => m.replyTo === d.id && m.kind === "message");
+  assert.equal(row.text, "已经完成");
+});
+
+test("status tags: a truthful trailing 【执行中】 native completion is delivered unchanged", async (t) => {
+  const f = await fixture(t);
+  f.sent.length = 0;
+  await f.runtime.incoming("p1", {
+    eventId: "tag-running-origin",
+    messageId: "tag-running-origin",
+    actorId: "ou_owner",
+    chatType: "p2p",
+    chatId: "private",
+    text: "状态",
+  });
+  const d = f.store.snapshot().deliveries.at(-1);
+  f.runtime.native = {
+    read: async () => ({
+      ...nativeSnapshot([]),
+      completions: [
+        {
+          id: "tag-running",
+          text: "仍在执行，稍后汇报\n\n【执行中】",
+          userText: d.text,
+        },
+      ],
+    }),
+  };
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0].text, "仍在执行，稍后汇报\n\n【执行中】");
+});
+
+test("status tags: the forced blocked native alert never duplicates its tag", async (t) => {
+  const f = await nativeFaultFixture(t);
+  await f.runtime.syncNative();
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, 1);
+  const alert = f.store
+    .snapshot()
+    .messages.find((m) => m.kind === "native-alert");
+  // The source text already ends with the blocked tag; the forced wire
+  // normalization must reproduce it exactly, not append a second one.
+  assert.equal(alert.text, f.sent[0].text);
+  assert.ok(f.sent[0].text.endsWith("【阻塞】"));
+});
+
+test("status tags: the blocked delivery notice carries 【阻塞】 at the source and on the wire", async (t) => {
+  const f = await fixture(t);
+  const delivery = {
+    id: "dlv-tag-blocked",
+    projectId: "p1",
+    kind: "decision",
+    status: "blocked",
+    source: { chatId: "private", chatType: "p2p" },
+    createdAt: f.runtime.clock(),
+  };
+  await f.store.transact((s) => {
+    s.deliveries.push(structuredClone(delivery));
+  });
+  await f.runtime.blockedNotice(f.runtime.project("p1"), delivery);
+  await f.runtime.flush();
+  assert.equal(f.sent.length, 1);
+  assert.equal(
+    f.sent[0].text,
+    "【核心负责人】消息未能提交，目标会话或模型当前不可用。请检查该会话配置；没有改发其他会话，也不会自动重试。\n\n【阻塞】",
+  );
+  const row = f.store
+    .snapshot()
+    .messages.find((m) => m.text?.includes("消息未能提交"));
+  // The tag lives in the stored row itself, so restarts and reuse keep it.
+  assert.equal(row.text, f.sent[0].text);
 });
