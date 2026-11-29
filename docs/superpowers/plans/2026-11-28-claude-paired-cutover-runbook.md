@@ -193,7 +193,7 @@ node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9�
 ### 0. 前置核对（只读）
 
 - 输入：`orca status`、`orca plugin list`、`<stateDir>/worker.lock`、r13 回执（`release-site.json`、`verified-baseline.json`）。
-- 核对：宿主进程与 runtimeId 未变；已注册插件是现网普通包 `r13-diagnostics-280/ordinary`；
+- 核对：宿主进程与 runtimeId 与 :198-201 的期望值一致；已注册插件是现网普通包 `r13-diagnostics-280/ordinary`；
   `worker.lock` 的 pid 仍存活且其命令行以 loader 结尾；唯一 Context 子进程；SQLite 无第二写者（lsof）。
   现宿主比对期望值 = 2026-11-29 10:11:47 宿主升级到 1.4.281 后的只读回读（窗口内重读）：loader
   `84e63c7a74775b5c3d13435034ca2686e66c2dc5f09c42de787ef9942b2eb425`，app.asar
@@ -625,7 +625,9 @@ node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9�
 - [ ] `CINGCING_OLD_ORDINARY_ROOT=… node --test test/claude-paired-fallback-entry.test.mjs`
       （整合 SHA：8 条 = 7 通过 + 1 跳过；设置该变量后旧 r13 普通包对照也跑，33bbd2e 时为 5 通过 + 2 todo）。
       该文件共用一个站点，必须整文件跑（第 1 条做首次激活，后面的用例依赖它）。
-- [ ] A 线：真实 loader / 批准 / 1.4.280 宿主观测回执。已有（§10.5）：A 线真实只读 prepare
+- [ ] A 线：真实 loader / 批准 / 1.4.281 宿主观测回执（1.4.281 上的观测回执尚无）。loader-rehearsal-280 的
+      只读 prepare 与替身批准回执是 1.4.280 代证据，对现宿主不再计入（§0、§10.5 第 4 条）。已有（§10.5，
+      均 1.4.280 代、不再计入）：A 线真实只读 prepare
       `loader-rehearsal-280/{site.json,prepared.json}`、A 线替身批准回执 `standin-approval.json`、本线真实
       loader 隔离路径（产品包 `main.mjs`，§10.2）。成对入口（候选 / 回退入口）在真实 loader 下的加载与拒绝已由
       B 线接手（lab 站点，`bundle-owner-pair.mjs`，`msg_63518de079de`）；真实 Core 的 prepare 与只读实站核对仍归本线 / D 线。
@@ -679,7 +681,9 @@ node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9�
       （`claude_handover_send_unconfirmed`），目标锚私聊持续围栏，只能按发布说明 §4 人工对账。冻结前确认
       运维接受这条路径（或产品补对账命令）。
 - [ ] （整合发现，§10.5）真实 loader 下的成对入口（候选入口、回退入口的加载与拒绝）由 B 线在 lab 站点上做
-      （`msg_63518de079de`，待回报）；1.4.280 宿主上的 seal / seal-rollback 实跑仍缺；现有真实 loader 证据只覆盖
+      （`msg_63518de079de`，待回报）；1.4.280 上 prepare / verify / seal 已于 2026-11-29 10:03–10:11 实跑一次
+      （restore-281.json），1.4.281 上 verify / seal / seal-rollback / switch / record-candidate / reconcile /
+      close 仍缺；现有真实 loader 证据只覆盖
       产品包 `main.mjs`（§10.2）。
 - [ ] （整合发现，§10.5）正常路线的长回合行为：实际长回合可能触发 60 s WS 回调超时且连接不自动恢复（协调线
       `msg_6cc8a2db7903`，独立线在测）。冻结生产候选前必须确认；本线未测，不把它算进现有任何一项证据。
@@ -720,8 +724,8 @@ node scripts/stage-owner-pilot.mjs switch-claude-handover <p2-stage>   # §4.9�
 - `orca plugin dev load/unload`、`approval_required` 与 `--approve` 的真实回执（操作者动作）。已有：A 线
   替身批准回执 `loader-rehearsal-280/standin-approval.json`（`load-unapproved-A` 退出 0 “already-approved”、
   `load-same-bytes-different-dir` 退出 3 `approval_required`、指纹 `ap1-bff650c0…`）；本线未运行任何批准动作。
-- 1.4.280 宿主下 P1–P3 修复后的 prepare/verify/seal 实跑。已有：prepare（只读）`loader-rehearsal-280/
-  {site.json,prepared.json}`；verify / seal / seal-rollback / switch / reconcile 的真实实跑仍缺。
+- 1.4.280 上 prepare / verify / seal 已于 2026-11-29 10:03–10:11 实跑一次（restore-281.json）；1.4.281 上
+  verify / seal / seal-rollback / switch / record-candidate / reconcile / close 仍缺。
 - 生产九个活跃项目的真实连接恢复观测（隔离环境只有纸面站点）。已知事实：A 线 prepare 时 7/9 连接，
   目标当时未连接（§4.3）；隔离运行在假凭据下 9 个活跃、0 个连接。
 
@@ -1016,6 +1020,8 @@ ELECTRON_RUN_AS_NODE=1 "/Applications/Orca.app/Contents/Frameworks/Orca Helper.a
 #   （真 stage-owner-pilot.mjs、真实参形状、真顺序）+ scripts/rehearsal/orca-shim.mjs（合成宿主观测）+
 #   test/claude-release-cli-sequence-rehearsal.test.mjs（3 条：整序绿 + 红对照 + 冻结窗口孤儿零残留，
 #   --test-concurrency=1，每个测试各自克隆钉死树并断言整份报告）。运行：
+#   红对照自 4575c0f 起改为 HEAD 克隆 + `--red-control-seal` 注入反转的 49163c2 seal retained-arg 修复
+#   （不再是 4525e8a 历史树克隆——旧树在本代宿主 pin 下 assertHost 先拒；上句「克隆钉死树」记 a147706 当时）。
 node --test --test-concurrency=1 test/claude-release-cli-sequence-rehearsal.test.mjs
 #   站点：生产 state 目录四文件（state.json、conversations.sqlite、conversations.sqlite.owner.sqlite、
 #   credential-intents.json）的 0700 私有副本（worker.lock 与热旁件永不拷贝；拷贝后断言 conversations.sqlite
