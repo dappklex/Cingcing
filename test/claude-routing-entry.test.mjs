@@ -177,7 +177,8 @@ async function harness(
     handover = false,
     // The start-notice threshold defaults to never firing inside this
     // harness: every pre-existing pin counts its outbound messages exactly.
-    startNoticeMs = 3600000,
+    // (900000 is the option's own upper bound — never reached here.)
+    startNoticeMs = 900000,
     failStartNotice = false,
   } = {},
 ) {

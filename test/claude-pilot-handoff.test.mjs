@@ -254,6 +254,10 @@ async function harness(t, build, { executable = claudeExecutable } = {}) {
         },
       ],
       profile,
+      // The start notice is exercised by the routing-entry tests; these
+      // handover timelines run past the 15 s default, so the harness keeps
+      // the notice non-triggering.
+      startNoticeMs: 900000,
     });
     services.push(service);
     return service;
@@ -737,7 +741,12 @@ test("a turn the model still holds at the withdrawal gets its bound, is then sto
     { source_key: "om_new1", status: "uncertain", uncertain_reason: "physical_stop_unreconciled" },
   ]);
   assert.deepEqual(h.settled(), [{ kind: "interrupted", source_key: "om_new1" }]);
-  assert.equal(h.outbound.length, 0);
+  // No reply was ever sent; the only wire traffic is the cut turn's failure
+  // notice (the held model request died with the stopped sessions — the
+  // settled fact is uncertain/provider_unavailable).
+  assert.deepEqual(h.outbound.map(({ text }) => text), [
+    "【阻塞】这条消息没有执行（状态：uncertain，代码：provider_unavailable）。",
+  ]);
   assert.equal(h.hold.requests, 1);
   assert.equal(service.status("p").status, "retired");
   assert.equal(service.status("p").abandoned, 1);
@@ -784,7 +793,7 @@ test("a reply whose transport send is still in flight past both bounds: the with
     "the send's end and receipt",
   );
   assert.equal(h.outbound.length, 1);
-  assert.equal(h.outbound[0].text, "stored WORD-bound2");
+  assert.equal(h.outbound[0].text, "stored WORD-bound2\n\n【IDLE】");
   assert.deepEqual(h.deliveries(), [{ state: "sent" }]);
   assert.deepEqual(await service.withdraw("p"), { abandoned: 0, neverServed: 0 });
   assert.equal(service.status("p").status, "retired");
@@ -810,7 +819,12 @@ test("a source that reached the route behind a turn the withdrawal cuts off — 
   assert.deepEqual(await first, { status: "received" });
   assert.deepEqual(await second, { status: "received" });
   assert.equal(h.hold.requests, 1);
-  assert.equal(h.outbound.length, 0);
+  // No model request and no reply: the only wire traffic is the cut turn's
+  // failure notice and the queued source's session-conflict notice.
+  assert.deepEqual(h.outbound.map(({ text }) => text), [
+    "【阻塞】这条消息没有执行（状态：uncertain，代码：provider_unavailable）。",
+    "【阻塞】这条消息没有执行：上一轮对话尚未结束。请稍后重新发送。",
+  ]);
   assert.deepEqual(h.ledgerTurns(), [
     { source_key: "om_new1", status: "uncertain", uncertain_reason: "physical_stop_unreconciled" },
   ]);
