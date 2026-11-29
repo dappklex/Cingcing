@@ -395,3 +395,30 @@ test("owner command distinguishes a matching offline binding from permission to 
   const { ownerPilotChannelId } = await import("../src/managed-owner-pilot-contract.mjs");
   assert.equal(check(ownerPilotChannelId).scopeKind, "independent_pilot");
 });
+
+test("已发送的协调通知行在 owner 频道 scope 下不得报 core_scope_unattributed", async (t) => {
+  const { ownerPilotApprovalId } = await import("../src/managed-owner-pilot-contract.mjs");
+  const { coordinatorNotifyId } = await import("../src/coordinator-notify.mjs");
+  const f = setup(t);
+  // 协调通知行：owner 私聊、无 delivery 来源（replyTo/chatId 缺省）、已发送。
+  f.core.messages.push({
+    id: coordinatorNotifyId("p1", "coord-1"),
+    projectId: "p1", ownerId: "ou_o", direction: "outbound",
+    kind: "coordinator-notify", target: { id: "owner" },
+    purpose: "progress", urgency: "normal", text: "进展\n\n【执行中】",
+    status: "sent", createdAt: 1, externalId: "om-1",
+    coordinatorNotify: { notificationId: "coord-1", status: "executing", text: "进展" },
+  });
+  f.save();
+  // owner 频道 scope（试点频道）被预检接受；协调行没有 delivery 归属，
+  // 若去掉 outbound 循环里的种类排除，此行会被误报 core_scope_unattributed
+  // 并把预检挡成 blocked（并入后任何发过协调通知的项目都过不了预检）。
+  const channelId = "owner-pilot:" + ownerPilotApprovalId;
+  f.sql(`INSERT INTO channels VALUES ('p1','${channelId}','private','owner');`);
+  const result = (await load())({
+    ...f.input,
+    scope: { projectId: "p1", channelId, agentId: "owner" },
+  });
+  assert.equal(result.preflight, "no_observed_blockers");
+  assert.deepEqual(result.issues, []);
+});
