@@ -80,11 +80,19 @@ export class OrcaAdapter {
   // released (and no longer reports liveness) — retained, release_unknown,
   // missing fields and failed runs stay conservatively occupied. A
   // handle-less row is a dispatch record with no terminal left to occupy:
-  // it never blocks the round unless it still reports liveness. Any page
-  // that cannot prove the range is complete (missing scope, unknown row
-  // structure, failed call, repeated cursor, page cap reached) forbids the
-  // automatic modes this round.
+  // it is history — safe to ignore — ONLY when its state is a known end
+  // state AND it carries no live-occupancy evidence (review round 3, F2:
+  // an active/unknown state must never be waved through on the strength
+  // of an ended liveness alone). Any page that cannot prove the range is
+  // complete (missing scope, unknown row structure, failed call, repeated
+  // cursor, malformed cursor, page cap reached) forbids the automatic
+  // modes this round.
   static #WORKER_DONE_STATES = new Set(["succeeded", "stopped", "abandoned"]);
+  // Handle-less history: done states plus failed (nothing left to hold).
+  static #WORKER_HISTORY_STATES = new Set([
+    ...OrcaAdapter.#WORKER_DONE_STATES,
+    "failed",
+  ]);
   static #WORKER_ENDED_LIVENESS = new Set(["exited", "unverifiable"]);
   static #workerReleased(worker) {
     return (
@@ -135,11 +143,21 @@ export class OrcaAdapter {
               ? worker.handle
               : null;
         if (!handle) {
-          // Clearly-ended records without a terminal are history, not
-          // occupancy (380 of the real host's 716 rows); a row that still
-          // reports liveness, or reports nothing, stays conservative.
-          if (!OrcaAdapter.#WORKER_ENDED_LIVENESS.has(worker?.liveness))
-            autoAllowed = false;
+          // A handle-less row is history, not occupancy, only when its
+          // state is a recognised end state AND it reports no liveness
+          // beyond the ended kinds (F2: state and liveness must BOTH say
+          // ended; an active/unknown state keeps the round conservative
+          // even when liveness says exited/unverifiable, and a live row
+          // is evidence no matter its state). `failed` is included here —
+          // the real host carries failed handle-less rows, and without a
+          // terminal there is nothing left to hold — while a HANDLE row
+          // keeps the stricter #workerReleased gate.
+          const stateEnded = OrcaAdapter.#WORKER_HISTORY_STATES.has(
+            worker?.state,
+          );
+          const livenessEnded =
+            OrcaAdapter.#WORKER_ENDED_LIVENESS.has(worker?.liveness);
+          if (!(stateEnded && livenessEnded)) autoAllowed = false;
           continue;
         }
         if (!OrcaAdapter.#workerReleased(worker))
@@ -147,8 +165,16 @@ export class OrcaAdapter {
       }
       if (result?.scope?.source !== "all") autoAllowed = false;
       const next = result?.nextCursor;
-      if (typeof next !== "string" || !next) {
+      if (next === null || next === undefined || next === "") {
+        // The real protocol ends the range with an absent or empty cursor.
         complete = true;
+        break;
+      }
+      if (typeof next !== "string") {
+        // F3: any other type is a malformed page, not the end of the
+        // range — the pages seen so far stay proven, but the round is not
+        // trustworthy enough for an automatic mode.
+        autoAllowed = false;
         break;
       }
       if (seenCursors.has(next)) {

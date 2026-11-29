@@ -2810,6 +2810,225 @@ test("R7 legacy cards without a recorded chat: class fallback intact, but R-a re
 });
 
 // ---------------------------------------------------------------------------
+// Fix round 3 (R1 ruling): a pending follow card is only as good as the
+// candidate set it was issued against. A candidate that vanishes or changed
+// its identity kills the card at the very next observation (and a dead
+// click kills it on the spot); once the new set has earned its own
+// stability window the sweep offers the CURRENT choices; an explicit
+// /rebind always answers on the wire with the currently operable card
+// instead of silence. Same-candidate sweeps never re-ask.
+// ---------------------------------------------------------------------------
+
+const pendingFollowCards = (f) =>
+  f.store
+    .snapshot()
+    .decisions.filter(
+      (d) => d.kind === "binding-follow" && d.status === "pending",
+    );
+
+test("R1 a candidate change retires the pending card; the next stable sweep offers the current choices", async (t) => {
+  const { f, decision } = await driveCardFixture(t);
+  // The production receipt recorded the DM chat in the send transaction.
+  assert.equal(decision.chatId, "oc-dm-owner");
+  assert.equal(decision.chatType, "p2p");
+  // term2/term3 replaced wholesale by term4/term5.
+  f.orca.rows = [rtRow(f, "term4"), rtRow(f, "term5")];
+  await f.runtime.syncNative();
+  assert.equal(
+    f.store.snapshot().decisions.find((d) => d.id === decision.id).status,
+    "cancelled",
+  );
+  assert.equal(pendingFollowCards(f).length, 0);
+  // The old card has no side effects: the dead-option click is refused with
+  // the stale copy, the binding does not move, the projects are untouched.
+  const before = f.store.snapshot().projects;
+  const dead = await bfClick(f, decision, bindingFollowOptionId("term2"), {
+    eventId: "card-old",
+  });
+  assert.equal(dead.status, "superseded");
+  assert.equal(project0(f).terminalHandle, "term1");
+  assert.deepEqual(f.store.snapshot().projects, before);
+  assert.equal(followedEvent(f), undefined);
+  assert.ok(f.sent.at(-1).text.includes("这张卡片已失效"));
+  // The new set earns its own 10 s window, then the CURRENT choices are
+  // offered: exactly one fresh card, one pending decision, one wire send.
+  f.sent.length = 0;
+  f.advance(10_000);
+  await f.runtime.syncNative();
+  const cards = pendingFollowCards(f);
+  assert.equal(cards.length, 1);
+  assert.notEqual(cards[0].id, decision.id);
+  assert.deepEqual(
+    cards[0].candidates.map((c) => c.handle).sort(),
+    ["term4", "term5"],
+  );
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0].receiveId, "ou_owner");
+  assert.ok(f.sent[0].card !== undefined);
+  // Same-candidate sweeps do not re-ask: zero further sends, still one card.
+  f.sent.length = 0;
+  await f.runtime.syncNative();
+  f.advance(10_000);
+  await f.runtime.syncNative();
+  assert.equal(f.sent.length, 0);
+  assert.equal(pendingFollowCards(f).length, 1);
+});
+
+test("R1 a dead-option click retires the stale card even before any sweep ran", async (t) => {
+  const { f, decision } = await driveCardFixture(t);
+  // Two replacements keep the observation in card mode (a lone candidate
+  // would earn an auto-same window and follow by itself at 120 s).
+  f.orca.rows = [rtRow(f, "term4"), rtRow(f, "term5")];
+  const before = f.store.snapshot().projects;
+  const dead = await bfClick(f, decision, bindingFollowOptionId("term2"), {
+    eventId: "card-dead-nosweep",
+  });
+  assert.equal(dead.status, "superseded");
+  assert.equal(
+    f.store.snapshot().decisions.find((d) => d.id === decision.id).status,
+    "cancelled",
+  );
+  assert.equal(project0(f).terminalHandle, "term1");
+  assert.deepEqual(f.store.snapshot().projects, before);
+  assert.equal(followedEvent(f), undefined);
+  assert.ok(f.sent.at(-1).text.includes("这张卡片已失效"));
+  // The retirement frees the next stable sweep to offer the current choice:
+  // the first sweep records the candidate window, 10 s of stability later
+  // the second acts on it (bindingFollowStableMs("card")).
+  await f.runtime.syncNative();
+  f.advance(10_000);
+  await f.runtime.syncNative();
+  const cards = pendingFollowCards(f);
+  assert.equal(cards.length, 1);
+  assert.deepEqual(
+    cards[0].candidates.map((c) => c.handle),
+    ["term4", "term5"],
+  );
+});
+
+test("R1 /rebind with a live pending card answers on the wire with the currently operable card", async (t) => {
+  const { f, decision } = await driveCardFixture(t);
+  f.sent.length = 0;
+  await f.runtime.sessionInput("p1", bfChatEvent("m-r1", "/rebind"), "/rebind");
+  // {status:"card"} is now truthful: the old card is retired and a fresh
+  // card rode the wire to the owner's DM — no silent zero-send verdicts.
+  const cards = pendingFollowCards(f);
+  assert.equal(cards.length, 1);
+  assert.notEqual(cards[0].id, decision.id);
+  assert.equal(
+    f.store.snapshot().decisions.find((d) => d.id === decision.id).status,
+    "cancelled",
+  );
+  assert.equal(f.sent.length, 1);
+  assert.equal(f.sent[0].receiveId, "ou_owner");
+  assert.ok(f.sent[0].card !== undefined);
+  // The fresh card is clickable and applies.
+  const ok = await bfClick(f, cards[0], bindingFollowOptionId("term2"), {
+    eventId: "card-rebind-fresh",
+  });
+  assert.equal(ok.status, "applied");
+  assert.equal(project0(f).terminalHandle, "term2");
+});
+
+test("R1 dual project: sweep, stale click and /rebind race with one surviving operable card", async (t) => {
+  const f = await bfFixture(t);
+  // p2 owns term3 in its own workspace and stays healthy throughout.
+  const dir2 = await mkdtemp(join(tmpdir(), "bf-rt-p2-"));
+  execFileSync("git", ["init", "--quiet", dir2]);
+  t.after(() => rm(dir2, { recursive: true, force: true }));
+  await f.runtime.bind({
+    id: "p2",
+    name: "项目二",
+    workspacePath: dir2,
+    worktreeId: "r::" + dir2,
+    terminalHandle: "term3",
+    harness: "codex",
+    appId: "cli_2",
+    appSecret: "secret",
+    ownerId: "ou_owner",
+    profile: "standard",
+  });
+  f.sent.length = 0;
+  f.orca.rows = [rtRow(f, "term2"), rtRow(f, "term3")];
+  await f.runtime.syncNative();
+  f.advance(10_000);
+  await f.runtime.syncNative();
+  const card = pendingFollowCards(f).at(-1);
+  assert.ok(card);
+  assert.deepEqual(
+    card.candidates.map((c) => c.handle).sort(),
+    ["term2", "term3"],
+  );
+  // No misdelivery: p2 carries no decisions and every wire row went to the
+  // owner DM.
+  assert.equal(
+    f.store.snapshot().decisions.filter((d) => d.projectId === "p2").length,
+    0,
+  );
+  assert.ok(f.sent.every((s) => s.receiveId === "ou_owner"));
+
+  // term2 is replaced by term4 while a stale click and an explicit /rebind
+  // race each other (and the sweep) on the serial lane.
+  f.orca.rows = [rtRow(f, "term4"), rtRow(f, "term3")];
+  const clickP = bfClick(f, card, bindingFollowOptionId("term2"), {
+    eventId: "card-race",
+  });
+  const rebindP = f.runtime.sessionInput(
+    "p1",
+    bfChatEvent("m-race", "/rebind"),
+    "/rebind",
+  );
+  await f.runtime.syncNative();
+  const [click, rebind] = await Promise.all([clickP, rebindP]);
+  // Whatever the serial order was, the stale click never commits and the
+  // rebind produced a card on the wire (sessionInput does not surface the
+  // lane verdict, so the wire + surviving decisions are the observable).
+  assert.equal(click.status, "superseded");
+  assert.ok(f.sent.some((s) => s.card !== undefined && s.receiveId === "ou_owner"));
+  assert.equal(project0(f).terminalHandle, "term1");
+  assert.equal(followedEvent(f), undefined);
+  assert.equal(
+    f.store.snapshot().projects.find((x) => x.id === "p2").terminalHandle,
+    "term3",
+  );
+  // Exactly one pending card survives the race, showing the current
+  // candidates; no duplicate decisions accumulated.
+  const cards = pendingFollowCards(f);
+  assert.equal(cards.length, 1);
+  assert.notEqual(cards[0].id, card.id);
+  assert.deepEqual(
+    cards[0].candidates.map((c) => c.handle).sort(),
+    ["term3", "term4"],
+  );
+  // A click that claims p2's identity with p1's card is refused: the
+  // decision lookup is scoped to the clicked project, so the card is
+  // simply not found under p2 (deterministic pre-authorization refusal).
+  const spoof = await f.runtime.card("p2", {
+    eventId: "card-spoof",
+    actorId: "ou_owner",
+    chatId: "oc-dm-owner",
+    messageId: cards[0].messageId,
+    value: {
+      projectId: "p2",
+      decisionId: cards[0].id,
+      version: cards[0].version,
+      choice: bindingFollowOptionId("term4"),
+    },
+  });
+  assert.equal(spoof.status, "not_found");
+  // The surviving card is operable: choosing the free candidate follows.
+  const ok = await bfClick(f, cards[0], bindingFollowOptionId("term4"), {
+    eventId: "card-race-fresh",
+  });
+  assert.equal(ok.status, "applied");
+  assert.equal(project0(f).terminalHandle, "term4");
+  assert.equal(
+    f.store.snapshot().projects.find((x) => x.id === "p2").terminalHandle,
+    "term3",
+  );
+});
+
+// ---------------------------------------------------------------------------
 // Fix round 2 (B1-1 / B2 / R-a / R-c / R-d red-first pins). The sweep lane
 // sees the worker exclusion only in its own fetch; the debounce entry was
 // written from the provisional observation that never sees it.

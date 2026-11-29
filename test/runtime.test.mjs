@@ -43,7 +43,11 @@ async function fixture(t, { git = true } = {}) {
     },
     sendCard: async (data) => {
       sent.push(data);
-      return { messageId: "om-" + sent.length };
+      // Production receipt shape: the real Feishu create-card receipt names
+      // the chat the card landed in (data.chat_id) alongside message_id.
+      // Keeping the default honest is what exposed the cross-family chatId
+      // write (fix round 3, B1-新) and keeps it exposed.
+      return { messageId: "om-" + sent.length, chatId: "oc-dm-owner" };
     },
     updateCard: async () => {},
   };
@@ -1661,6 +1665,56 @@ test("decision is delivered only once and stale card is rejected", async (t) => 
   await f.runtime.card("p1", { ...event, eventId: "c2" });
   assert.equal(f.prompts.length, before + 1);
   assert.equal(f.store.snapshot().decisions[0].status, "resolved");
+});
+
+// B1-新 (fix round 3): the Feishu send receipt names the DM chat it landed
+// in. That chat_id is binding-follow evidence ONLY — a generic DM decide
+// card keeps its historical chatless decision row (decisionChatType infers
+// p2p from the absence), so a real-shape click still applies and the answer
+// still reaches the terminal; only a forwarded copy is refused.
+test("production card receipts keep DM decide cards chatless and clickable", async (t) => {
+  const f = await fixture(t);
+  const created = await f.runtime.agentAction("p1", {
+    action: "decide",
+    title: "选方案",
+    context: "需要决定",
+    options: [
+      { id: "a", label: "A" },
+      { id: "b", label: "B" },
+    ],
+    urgency: "urgent",
+  });
+  const saved = f.store.snapshot().decisions.at(-1);
+  assert.ok(saved.messageId);
+  assert.equal(saved.id, created.id);
+  // The receipt's chat_id must not leak into a generic decision: the row
+  // stays chatless, so the p2p class inference is untouched.
+  assert.equal(saved.chatId, undefined);
+  assert.equal(saved.chatType, undefined);
+  // The owner's real-shape click in the card's own DM applies and the
+  // answer is delivered to the terminal exactly once.
+  const before = f.prompts.length;
+  const event = {
+    eventId: "dm-decide-1",
+    actorId: "ou_owner",
+    chatId: "oc-dm-owner",
+    messageId: saved.messageId,
+    value: { projectId: "p1", decisionId: created.id, version: 1, choice: "a" },
+  };
+  assert.equal((await f.runtime.card("p1", event)).status, "applied");
+  assert.equal(f.prompts.length, before + 1);
+  assert.equal(f.store.snapshot().decisions.at(-1).status, "resolved");
+  // A forwarded copy (another message id, same chat) is refused and
+  // consumes nothing.
+  const copy = {
+    ...event,
+    eventId: "dm-decide-copy",
+    messageId: "om-forwarded",
+  };
+  const beforeCopy = f.store.snapshot();
+  assert.equal((await f.runtime.card("p1", copy)).status, "unauthorized");
+  assert.deepEqual(f.store.snapshot(), beforeCopy);
+  assert.equal(f.prompts.length, before + 1);
 });
 
 test("due checks wake the owner once, with no automatic message to human", async (t) => {

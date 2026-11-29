@@ -782,6 +782,91 @@ test("R-b only a done state with a released, not-live terminal frees the handle"
   }
 });
 
+// F2 (fix round 3): a handle-less row may only be read as finished history
+// when the run itself reached a state this code knows ended AND nothing
+// still reports it alive. An active or unknown row whose liveness happens
+// to read exited/unverifiable is not proof of an ended dispatch — it must
+// keep the round manual.
+test("F2 handle-less rows are history only with a known end state and no live evidence", async () => {
+  const handleless = (state, liveness) => ({
+    dispatchId: "ctx_h" + Math.random(),
+    taskId: "task_h",
+    state,
+    outcome: state ?? null,
+    liveness,
+    agent: "claude",
+    workspace: { path: "/synthetic/ws" },
+    host: "local",
+  });
+  // Known ended states (failed included: the real host carries 23 failed
+  // handle-less rows) with no live evidence are history.
+  for (const state of ["succeeded", "failed", "stopped", "abandoned"])
+    for (const liveness of ["exited", "unverifiable"]) {
+      const { adapter } = workerAdapter(() =>
+        workerPage([handleless(state, liveness)]),
+      );
+      const out = await adapter.listWorkerTerminals();
+      assert.equal(out.autoAllowed, true, `${state}/${liveness}`);
+    }
+  // Active, queued, in-review, or unknown states are NOT history, no matter
+  // what the liveness column says (the 14 cells the round-2 review flagged).
+  for (const state of [
+    "ready",
+    "running",
+    "pending",
+    "queued",
+    "unsupervised",
+    "waiting-for-review",
+    undefined,
+  ])
+    for (const liveness of ["exited", "unverifiable"]) {
+      const { adapter } = workerAdapter(() =>
+        workerPage([handleless(state, liveness)]),
+      );
+      const out = await adapter.listWorkerTerminals();
+      assert.equal(out.autoAllowed, false, `${state}/${liveness}`);
+    }
+  // Live evidence keeps the round manual even for a done state, and the
+  // occupancy the other rows proved is preserved in every refusing case.
+  for (const state of ["succeeded", "failed", "ready"]) {
+    const { adapter } = workerAdapter(() =>
+      workerPage([handleless(state, "live"), workerRow("term_w1")]),
+    );
+    const out = await adapter.listWorkerTerminals();
+    assert.equal(out.autoAllowed, false, state + "/live");
+    assert.equal(out.workerTerminals.has("term_w1"), true, state + "/live");
+  }
+});
+
+// F3 (fix round 3): an illegal nextCursor type is a malformed page, not the
+// end of the range — it must forbid the automatic modes while keeping the
+// occupancy the earlier pages already proved. Only null, undefined and the
+// empty string mean "no more pages".
+test("F3 an illegal nextCursor type forbids auto and keeps the known occupancy", async () => {
+  for (const bad of [123, 1.5, true, false, 0, { page: 2 }, ["page-2"]]) {
+    const { adapter, seen } = workerAdapter(() =>
+      workerPage([workerRow("term_w1")], { nextCursor: bad }),
+    );
+    const out = await adapter.listWorkerTerminals();
+    assert.equal(out.autoAllowed, false, JSON.stringify(bad));
+    assert.equal(
+      out.workerTerminals.has("term_w1"),
+      true,
+      "partial occupancy kept: " + JSON.stringify(bad),
+    );
+    assert.equal(seen.length, 1, "no paging past a malformed cursor");
+  }
+  for (const end of [null, undefined, ""]) {
+    const { adapter, seen } = workerAdapter(() =>
+      workerPage([workerRow("term_w1")], { nextCursor: end }),
+    );
+    const out = await adapter.listWorkerTerminals();
+    assert.equal(out.autoAllowed, true, String(end));
+    assert.equal(seen.length, 1);
+    assert.deepEqual([...out.workerTerminals], ["term_w1"]);
+  }
+});
+
 test("Pi historical warning does not block a configured current model", async () => {
   const adapter = new OrcaAdapter({
     run: async (_b, args) => ({

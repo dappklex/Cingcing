@@ -5528,11 +5528,15 @@ export class Runtime {
           if (decision) {
             const decided = s.decisions.find((d) => d.id === decision.id);
             decided.messageId = result?.messageId ?? null;
-            // R-a: the send receipt names the chat the card landed in
-            // (data.chat_id). Record it in the SAME transaction so later
-            // callbacks can be pinned to it; the first receipt wins and a
-            // receipt without chat_id records nothing.
+            // R-a, narrowed by fix round 3 (review B1-新): the send receipt
+            // names the chat the card landed in (data.chat_id). That receipt
+            // is binding-follow evidence ONLY — other decision families keep
+            // their historical chatless meaning (a DM decide card relies on
+            // the ABSENCE of chatId for its p2p class inference), so the
+            // receipt chatId persists solely on binding-follow decisions.
+            // First receipt wins; a receipt without chat_id records nothing.
             if (
+              decision.kind === "binding-follow" &&
               typeof result?.chatId === "string" &&
               result.chatId &&
               !decided.chatId
@@ -5765,6 +5769,15 @@ export class Runtime {
     }
     if (entry && entry.fingerprint !== observed.fingerprint)
       await this.#bindingFollowInvalidateCards(id);
+    // R1 (fix round 3): retire any pending card whose whole premise is
+    // gone — no card candidate is still observable — regardless of
+    // whether a debounce entry exists (the entry is deleted when a card
+    // is issued, so the fingerprint-diff trigger above never fired for an
+    // issued card, leaving it pending forever). A partial change keeps the
+    // card: the surviving options stay operable, and the provisional
+    // observation's extra orchestration-worker rows never invalidate a
+    // still-valid card.
+    await this.#bindingFollowRetireStaleCards(id, observed.candidates);
     const next = debounceRecord(
       entry && entry.fingerprint === observed.fingerprint ? entry : undefined,
       observed.fingerprint,
@@ -5876,6 +5889,31 @@ export class Runtime {
           d.status = "cancelled";
     });
   }
+  // R1: retire only the pending binding-follow cards whose whole premise is
+  // gone — NO candidate of the card is still observable. A partial change
+  // keeps the card: its surviving options stay operable (C3 T4), and only
+  // the dead options' clicks are refused. Targeted per card, so a card a
+  // racing /rebind issued after this observation survives.
+  async #bindingFollowRetireStaleCards(id, candidates) {
+    const now = this.clock();
+    const stale = this.store
+      .snapshot()
+      .decisions.filter(
+        (d) =>
+          d.projectId === id &&
+          d.kind === "binding-follow" &&
+          d.status === "pending" &&
+          d.expiresAt > now &&
+          !(d.candidates ?? []).some((t) =>
+            candidates.some((c) => isDeepStrictEqual(c, t)),
+          ),
+      );
+    if (stale.length === 0) return;
+    await this.change((s) => {
+      for (const d of s.decisions)
+        if (stale.some((x) => x.id === d.id)) d.status = "cancelled";
+    });
+  }
   resolveBindingFollow(
     id,
     { trigger = "auto", token, card, event, entry, check } = {},
@@ -5953,8 +5991,24 @@ export class Runtime {
       return { status: "superseded", reason: "observation-changed" };
     }
     if (card) {
-      if (!view.candidates.some((c) => isDeepStrictEqual(c, token)))
+      if (!view.candidates.some((c) => isDeepStrictEqual(c, token))) {
+        // R1: retire the clicked card only when NONE of its options is
+        // still live — the whole premise is gone, and leaving it pending
+        // would strand the owner (a later /rebind re-issues with fresh
+        // candidates). A partial change keeps the card: its surviving
+        // options stay operable (C3 T4), the dead option's click is
+        // answered with the stale copy. Targeted to card.id, not
+        // invalidateCards — a card a racing /rebind issued must survive.
+        const anyLive = (card.candidates ?? []).some((t) =>
+          view.candidates.some((c) => isDeepStrictEqual(c, t)),
+        );
+        if (!anyLive)
+          await this.change((s) => {
+            const d = s.decisions.find((x) => x.id === card.id);
+            if (d?.status === "pending") d.status = "cancelled";
+          });
         return { status: "superseded", reason: "candidate-changed" };
+      }
       return this.#bindingFollowCommit(id, {
         trigger,
         kind: view.kind,
@@ -6027,7 +6081,9 @@ export class Runtime {
     }
     if (view.mode === "card") {
       this.bindingFollowObserved.delete(id);
-      await this.#bindingFollowCard(id, view);
+      await this.#bindingFollowCard(id, view, {
+        refresh: trigger === "command",
+      });
       return { status: "card" };
     }
     const chosen = token ?? view.candidates[0];
@@ -6172,7 +6228,7 @@ export class Runtime {
     });
     await this.flushMessagesNow({ projectId: id });
   }
-  async #bindingFollowCard(id, view) {
+  async #bindingFollowCard(id, view, { refresh = false } = {}) {
     const pending = this.store
       .snapshot()
       .decisions.find(
@@ -6182,7 +6238,13 @@ export class Runtime {
           d.status === "pending" &&
           d.expiresAt > this.clock(),
       );
-    if (pending) return;
+    if (pending && !refresh) return;
+    // R1: an explicit /rebind must answer on the wire with the currently
+    // operable card, so a live pending card is retired and a fresh card is
+    // issued against the current candidates ({status:"card"} stays
+    // truthful). Re-sending the same decision would overwrite its
+    // messageId and break clicks on copies of the old card.
+    if (pending) await this.#bindingFollowInvalidateCards(id);
     const p = this.project(id);
     const now = this.clock();
     const d = {
