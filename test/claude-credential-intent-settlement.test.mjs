@@ -4,8 +4,10 @@
 // brand-new replacement write win at epoch+1 — never a delete-and-restart.
 // Pure/temporary only: synthetic owner/journal fixture, never the production
 // state directory, never a plugin unload/load, never a real stage action, and
-// never a real `orca` invocation: the tool's host-status read is injected via
-// CINGCING_SETTLEMENT_STATUS_JSON for every call below.
+// never a real `orca` invocation: settle() is imported directly and every
+// call below injects a fake runStatus for the host-status read — the fake
+// asserts the tool read the status with the failed site's own identity.
+// There is no environment-variable injection anywhere: the tool removed it.
 //
 // P1-shape composition equivalence: the startup admission read
 // (src/main.mjs:5930-5939) is journal.read() with no phase gate, and every
@@ -16,9 +18,10 @@
 // and the abandoned key's reads refuse with zero host I/O.
 import test from "node:test";
 import fs from "node:fs/promises";
+import { existsSync, realpathSync } from "node:fs";
 import { join, basename, dirname } from "node:path";
 import { tmpdir, userInfo } from "node:os";
-import { execFile } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
@@ -28,38 +31,111 @@ import {
   abandonWritingCredentialIntent,
 } from "../src/credential-journal.mjs";
 import { assertSettledJournal } from "../scripts/release/owner-pilot-site.mjs";
+import { settle, Refusal } from "../scripts/release/settle-credential-intent.mjs";
 
 const script = fileURLToPath(
   new URL("../scripts/release/settle-credential-intent.mjs", import.meta.url),
 );
 const sha256 = (bytes) =>
   createHash("sha256").update(bytes).digest("hex");
-// Every invocation injects the host-status read: no test ever execs orca.
-const runTool = (stateDir, key, writeId, opts = {}) =>
+// A process that already exited and was reaped: its pid proves "not running"
+// to the tool's process.kill(pid, 0) probe.
+const deadPid = () =>
+  spawnSync(process.execPath, ["-e", ""], { encoding: "utf8" }).pid;
+// A fake current-host pid that cannot collide with any recycled real pid.
+const fakeAppPid = 4000001;
+// settle() is imported directly: every call injects a fake runStatus — no
+// test ever execs orca — and the fake asserts the tool read the host status
+// with the failed site's own identity (HOME and ORCA_USER_DATA_PATH from the
+// failed stage's site.json) whenever opts.expectEnv says so. The returned
+// shape mirrors the CLI: refusals are { code: 1, stdout: "", stderr } with
+// the static message; anything else throws (a bug must fail loudly).
+const runTool = (stateDir, key, writeId, opts = {}) => {
+  const result = opts.statusResult ?? {
+    runtime: { runtimeId: opts.status ?? "rt-current" },
+    app: { pid: fakeAppPid },
+  };
+  const runStatus = (request) => {
+    if (opts.expectEnv) {
+      assert.equal(request.env.HOME, opts.expectEnv.home);
+      assert.equal(request.env.ORCA_USER_DATA_PATH, opts.expectEnv.hostProfile);
+      assert.deepEqual(request.args, [
+        "status",
+        "--environment",
+        "local",
+        "--json",
+      ]);
+    }
+    return opts.statusJson ?? JSON.stringify({ ok: true, result });
+  };
+  const argv = [
+    stateDir,
+    key,
+    writeId,
+    ...(opts.confirm !== undefined ? ["--confirm", opts.confirm] : []),
+    ...(opts.failedStage !== undefined
+      ? ["--failed-stage", opts.failedStage]
+      : []),
+  ];
+  return settle(argv, { runStatus }).then(
+    (receipt) => ({
+      code: 0,
+      stdout: `${JSON.stringify(receipt, null, 2)}\n`,
+      receipt,
+    }),
+    (error) => {
+      if (error instanceof Refusal)
+        return { code: 1, stdout: "", stderr: error.message };
+      throw error;
+    },
+  );
+};
+// The real CLI entry: only for the entry-guard/usage path, which reads
+// nothing (no orca, no journal) — a preloaded stray environment variable
+// must grant it nothing.
+const runCli = (args, extraEnv = {}) =>
   new Promise((resolve) => {
-    const args = [script, stateDir, key, writeId];
-    if (opts.confirm !== undefined) args.push("--confirm", opts.confirm);
-    if (opts.failedStage !== undefined)
-      args.push("--failed-stage", opts.failedStage);
-    const statusJson =
-      opts.statusJson ??
-      JSON.stringify({ ok: true, result: { runtime: { runtimeId: opts.status ?? "rt-current" } } });
-    const env = { ...process.env, CINGCING_SETTLEMENT_STATUS_JSON: statusJson };
-    execFile(process.execPath, args, { encoding: "utf8", env }, (error, stdout, stderr) =>
-      resolve({ code: error === null ? 0 : (error.code ?? 1), stdout, stderr }),
+    execFile(
+      process.execPath,
+      [script, ...args],
+      { encoding: "utf8", env: { ...process.env, ...extraEnv } },
+      (error, stdout, stderr) =>
+        resolve({ code: error === null ? 0 : (error.code ?? 1), stdout, stderr }),
     );
   });
-// A stand-in failed P2 stage whose site.json names <root> and the runtimeId
-// of the (now retired) host generation that received the failed write.
-const failedStage = async (t, root, runtimeId = "rt-failed") => {
-  const dir = await fs.mkdtemp(join(tmpdir(), "credential-settle-stage-"));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
-  await fs.writeFile(
-    join(dir, "site.json"),
-    `${JSON.stringify({ stateDir: root, runtimeId }, null, 2)}\n`,
-    { mode: 0o600 },
-  );
-  return dir;
+// A stand-in failed P2 stage: site.json names <root>, the retired generation
+// (rt-failed), and the site's own home/hostProfile/hostPid identity the tool
+// must read the current host status with; candidate-attempt.json is the
+// one-shot boot marker of the candidate that loaded (and then failed) there —
+// its Main process is long gone.
+const failedStage = async (t, root, runtimeId = "rt-failed", opts = {}) => {
+  const stage = realpathSync(await fs.mkdtemp(join(tmpdir(), "credential-settle-stage-")));
+  t.after(() => fs.rm(stage, { recursive: true, force: true }));
+  const hostPid = opts.hostPid ?? deadPid();
+  const attempt = {
+    pid: opts.attemptPid ?? deadPid(),
+    birth: 123.5,
+    hostPid: opts.attemptHostPid ?? hostPid,
+  };
+  if (!opts.noAttempt)
+    await fs.writeFile(
+      join(stage, "candidate-attempt.json"),
+      `${JSON.stringify(attempt, null, 2)}\n`,
+      { mode: 0o600 },
+    );
+  const site = {
+    stateDir: root,
+    stage: opts.wrongStage ?? stage,
+    runtimeId,
+    home: opts.home ?? join(tmpdir(), "credential-settle-home"),
+    hostProfile: opts.hostProfile ?? join(tmpdir(), "credential-settle-profile"),
+    hostPid,
+  };
+  for (const field of opts.dropSiteFields ?? []) delete site[field];
+  await fs.writeFile(join(stage, "site.json"), `${JSON.stringify(site, null, 2)}\n`, {
+    mode: 0o600,
+  });
+  return { dir: stage, hostPid, attemptPid: attempt.pid, home: site.home, hostProfile: site.hostProfile };
 };
 const backups = async (root) =>
   (await fs.readdir(root))
@@ -115,8 +191,9 @@ test(
     const stage = await failedStage(t, root, "rt-failed");
     const result = await runTool(root, "app:p", stuck.writeId, {
       confirm,
-      failedStage: stage,
+      failedStage: stage.dir,
       status: "rt-current",
+      expectEnv: { home: stage.home, hostProfile: stage.hostProfile },
     });
     assert.equal(result.code, 0, `${result.stdout}\n${result.stderr}`);
     const receipt = JSON.parse(result.stdout);
@@ -126,7 +203,7 @@ test(
     assert.equal(receipt.epoch, stuck.epoch);
     assert.equal(receipt.toPhase, "unreconciled");
     assert.equal(receipt.journalSha256Before, confirm);
-    assert.equal(receipt.remainingUnreconciled, 0);
+    assert.equal(receipt.remainingWriting, 0);
     assert.match(
       basename(receipt.backup),
       /^credential-intents\.backup\.\d{8}T\d{6}Z\.[0-9a-f]{6}\.json$/,
@@ -150,12 +227,16 @@ test(
     assert.equal(audit.journalSha256Before, confirm);
     assert.equal(audit.journalSha256After, receipt.journalSha256After);
     assert.equal(audit.backupPath, receipt.backup);
-    assert.equal(audit.failedStage, stage);
+    assert.equal(audit.failedStage, stage.dir);
     assert.equal(audit.failedRuntimeId, "rt-failed");
+    assert.equal(audit.failedHostPid, stage.hostPid);
     assert.equal(audit.currentRuntimeId, "rt-current");
+    assert.equal(audit.currentHostPid, fakeAppPid);
+    assert.equal(audit.failedCandidatePid, stage.attemptPid);
+    assert.equal(audit.failedCandidateBirth, 123.5);
     assert.equal(audit.toolSha256, sha256(await fs.readFile(script)));
     assert.equal(audit.operator, userInfo().username);
-    assert.equal(audit.result, "settled");
+    assert.equal(audit.result, "abandoned");
     assert.equal(JSON.stringify(audit).includes("FAKE"), false);
     // The journal keeps the exact intent's identity at the terminal phase.
     const after = await readCredentialIntentsFile({ namespaceRoot: root });
@@ -223,7 +304,7 @@ test("refuses wrong writeId, unknown key, acknowledged and already-abandoned pha
     ["nope:p", snap.keys["token:p"].writeId], // unknown key
     ["app:p", snap.keys["app:p"].writeId], // acknowledged phase
   ]) {
-    const r = await runTool(root, key, writeId, { confirm, failedStage: stage });
+    const r = await runTool(root, key, writeId, { confirm, failedStage: stage.dir });
     assert.equal(r.code, 1, `${key} ${writeId}: ${r.stdout}`);
     assert.equal(r.stdout, "");
     assert.match(r.stderr, /^refusing: /);
@@ -231,20 +312,22 @@ test("refuses wrong writeId, unknown key, acknowledged and already-abandoned pha
   assert.equal((await fs.readFile(journalPath)).equals(before), true);
   assert.deepEqual(await backups(root), []);
   // Settle token:p once, then the same invocation again is refused: the
-  // intent is already at the terminal phase.
+  // intent is already at the terminal phase — and a completed settlement
+  // leaves no attempted record to point at.
   const ok = await runTool(root, "token:p", snap.keys["token:p"].writeId, {
     confirm,
-    failedStage: stage,
+    failedStage: stage.dir,
   });
   assert.equal(ok.code, 0, `${ok.stdout}\n${ok.stderr}`);
   const settled = await fs.readFile(journalPath);
   const again = await runTool(root, "token:p", snap.keys["token:p"].writeId, {
     confirm: sha256(settled),
-    failedStage: stage,
+    failedStage: stage.dir,
   });
   assert.equal(again.code, 1);
   assert.equal(again.stdout, "");
   assert.match(again.stderr, /^refusing: /);
+  assert.equal(again.stderr.includes("attempted settlement audit"), false);
   assert.equal((await fs.readFile(journalPath)).equals(settled), true);
   assert.equal((await backups(root)).length, 1);
   // Module-level: any other shape of input is refused before touching the file.
@@ -293,7 +376,7 @@ test("refuses a stale --confirm digest and a changed file with zero writes", asy
   const stage = await failedStage(t, root);
   const r = await runTool(root, "app:p", staleWriteId, {
     confirm: staleConfirm,
-    failedStage: stage,
+    failedStage: stage.dir,
   });
   assert.equal(r.code, 1);
   assert.equal(r.stdout, "");
@@ -324,7 +407,7 @@ test("refuses while the namespace is not quiescent: the writer interlock held or
   const stage = await failedStage(t, root);
   // The atomic-writer interlock of this tree: worker.lock (writerExclusion).
   await fs.writeFile(join(root, "worker.lock"), `${process.pid}\n`, { mode: 0o600 });
-  const locked = await runTool(root, "app:p", writeId, { confirm, failedStage: stage });
+  const locked = await runTool(root, "app:p", writeId, { confirm, failedStage: stage.dir });
   assert.equal(locked.code, 1);
   assert.equal(locked.stdout, "");
   assert.match(locked.stderr, /^refusing: /);
@@ -335,7 +418,7 @@ test("refuses while the namespace is not quiescent: the writer interlock held or
   const handle = await fs.open(journalPath, "r+");
   let held;
   try {
-    held = await runTool(root, "app:p", writeId, { confirm, failedStage: stage });
+    held = await runTool(root, "app:p", writeId, { confirm, failedStage: stage.dir });
   } finally {
     await handle.close();
   }
@@ -345,7 +428,7 @@ test("refuses while the namespace is not quiescent: the writer interlock held or
   assert.equal((await fs.readFile(journalPath)).equals(before), true);
   assert.deepEqual(await backups(root), []);
   // Quiescent again, the same invocation now settles.
-  const ok = await runTool(root, "app:p", writeId, { confirm, failedStage: stage });
+  const ok = await runTool(root, "app:p", writeId, { confirm, failedStage: stage.dir });
   assert.equal(ok.code, 0, `${ok.stdout}\n${ok.stderr}`);
   assert.equal(JSON.parse(ok.stdout).ok, true);
 });
@@ -356,7 +439,7 @@ test("refuses missing and invalid journals with zero writes", async (t) => {
   try {
     const r = await runTool(empty, "app:p", randomUUID(), {
       confirm: "0".repeat(64),
-      failedStage: stage,
+      failedStage: stage.dir,
     });
     assert.equal(r.code, 1);
     assert.equal(r.stdout, "");
@@ -374,7 +457,7 @@ test("refuses missing and invalid journals with zero writes", async (t) => {
   const garbage = await fs.readFile(journalPath);
   const r = await runTool(root, "app:p", randomUUID(), {
     confirm: sha256(garbage),
-    failedStage: await failedStage(t, root),
+    failedStage: (await failedStage(t, root)).dir,
   });
   assert.equal(r.code, 1);
   assert.equal(r.stdout, "");
@@ -382,31 +465,41 @@ test("refuses missing and invalid journals with zero writes", async (t) => {
   assert.equal((await fs.readFile(journalPath)).equals(garbage), true);
 });
 
-test("refuses failed-stage mismatches and the same host generation with zero writes", async (t) => {
+test("refuses failed-stage mismatches, missing generation evidence, a live candidate and the same host generation with zero writes", async (t) => {
   const f = await fixture(t);
   const root = f.domain.namespaceRoot;
   const journalPath = join(root, "credential-intents.json");
   await f.journal.begin("app:p");
   const writeId = (await f.journal.read()).keys["app:p"].writeId;
-  const before = await fs.readFile(journalPath);
-  const confirm = sha256(before);
+  let before = await fs.readFile(journalPath);
+  let confirm = sha256(before);
   const stage = await failedStage(t, root, "rt-failed");
+  let expectedBackups = [];
   const refuse = async (opts, label) => {
-    const r = await runTool(root, "app:p", writeId, { confirm, failedStage: stage, ...opts });
+    const r = await runTool(root, "app:p", writeId, {
+      confirm,
+      failedStage: stage.dir,
+      ...opts,
+    });
     assert.equal(r.code, 1, label);
-    assert.equal(r.stdout, "");
-    assert.match(r.stderr, /^refusing: /);
+    assert.equal(r.stdout, "", label);
+    assert.match(r.stderr, /^refusing: /, label);
     assert.equal((await fs.readFile(journalPath)).equals(before), true, label);
-    assert.deepEqual(await backups(root), [], label);
+    assert.deepEqual(await backups(root), expectedBackups, label);
+    // Every refusal here happens before (or releases) the interlock: the
+    // namespace never even transiently keeps a worker.lock.
+    assert.equal(existsSync(join(root, "worker.lock")), false, label);
+    return r;
   };
   // No --failed-stage at all (and a relative one, and a nonexistent stage).
-  await refuse({ failedStage: undefined, confirm }, "missing --failed-stage");
+  await refuse({ failedStage: undefined }, "missing --failed-stage");
+  await refuse({ failedStage: "releases/relative-stage" }, "relative --failed-stage");
   const missing = join(tmpdir(), "credential-settle-stage-absent");
   await refuse({ failedStage: missing }, "nonexistent stage");
   await refuse(
     {
       failedStage: await (async () => {
-        const other = await fs.mkdtemp(join(tmpdir(), "credential-settle-stage-"));
+        const other = realpathSync(await fs.mkdtemp(join(tmpdir(), "credential-settle-stage-")));
         t.after(() => fs.rm(other, { recursive: true, force: true }));
         await fs.writeFile(
           join(other, "site.json"),
@@ -417,13 +510,203 @@ test("refuses failed-stage mismatches and the same host generation with zero wri
     },
     "site.json names a different stateDir",
   );
-  // Same host generation: the injected current runtimeId equals the failed
-  // stage's recorded one — the receiving incarnation may still be running.
+  // The stage's own site.json must name the very directory --failed-stage does.
+  const wrongStage = await failedStage(t, root, "rt-failed", {
+    wrongStage: join(tmpdir(), "credential-settle-not-this-stage"),
+  });
+  await refuse({ failedStage: wrongStage.dir }, "site.json records another stage");
+  // An absolute but non-real path (through a symlink) refuses too.
+  const link = join(tmpdir(), `credential-settle-stage-link-${Date.now()}`);
+  const real = await fs.mkdtemp(join(tmpdir(), "credential-settle-stage-"));
+  t.after(() => fs.rm(real, { recursive: true, force: true }));
+  t.after(() => fs.rm(link, { force: true }));
+  await fs.symlink(real, link, "dir");
+  await fs.writeFile(
+    join(link, "site.json"),
+    `${JSON.stringify({ stateDir: root, stage: real, runtimeId: "rt-failed", home: "/h", hostProfile: "/p", hostPid: 2 }, null, 2)}\n`,
+  );
+  await refuse({ failedStage: link }, "non-real --failed-stage");
+  // Generation evidence: the one-shot candidate-attempt marker.
+  await refuse(
+    { failedStage: (await failedStage(t, root, "rt-failed", { noAttempt: true })).dir },
+    "no candidate-attempt.json",
+  );
+  await refuse(
+    {
+      failedStage: (
+        await failedStage(t, root, "rt-failed", { attemptHostPid: 3999999 })
+      ).dir,
+    },
+    "attempt names another host generation",
+  );
+  // A candidate Main that is still running refuses; once it really exits the
+  // same invocation settles.
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+    stdio: "ignore",
+  });
+  const exited = new Promise((r) => child.on("exit", r));
+  t.after(() => child.kill());
+  await refuse(
+    { failedStage: (await failedStage(t, root, "rt-failed", { attemptPid: child.pid })).dir },
+    "failed candidate still running",
+  );
+  child.kill("SIGKILL");
+  await exited;
+  const ok = await runTool(root, "app:p", writeId, {
+    confirm,
+    failedStage: (await failedStage(t, root, "rt-failed", { attemptPid: child.pid })).dir,
+  });
+  assert.equal(ok.code, 0, `${ok.stdout}\n${ok.stderr}`);
+  // The namespace now carries the settled intent: later refusals compare
+  // against these bytes, and their checks all fire before the confirmation.
+  before = await fs.readFile(journalPath);
+  confirm = sha256(before);
+  expectedBackups = await backups(root);
+  // Same host generation by runtimeId: the injected current runtimeId equals
+  // the failed stage's recorded one.
   await refuse({ status: "rt-failed" }, "same host generation");
+  // Same incarnation by host pid: a fresh runtimeId is not enough if the
+  // status names the failed site's own hostPid.
+  await refuse(
+    { status: "rt-fresh", appPid: stage.hostPid },
+    "same host generation by pid",
+  );
   // A status read that fails (fail-closed) refuses too.
   await refuse({ statusJson: "not-json" }, "unparseable status");
   await refuse({ statusJson: '{"ok":false}' }, "refusing status");
-  void writeId;
+  // The failed site must carry the identity its status read is pinned with.
+  for (const field of ["home", "hostProfile", "hostPid"]) {
+    await refuse(
+      {
+        failedStage: (
+          await failedStage(t, root, "rt-failed", { dropSiteFields: [field] })
+        ).dir,
+      },
+      `site.json records no ${field}`,
+    );
+  }
+});
+
+test("the removed CINGCING_SETTLEMENT_STATUS_JSON seam is gone: a preloaded environment grants nothing", async (t) => {
+  const f = await fixture(t);
+  const root = f.domain.namespaceRoot;
+  const journalPath = join(root, "credential-intents.json");
+  await f.journal.begin("app:p");
+  const writeId = (await f.journal.read()).keys["app:p"].writeId;
+  const before = await fs.readFile(journalPath);
+  // Static: the tool never reads the variable.
+  const source = await fs.readFile(script, "utf8");
+  assert.equal(source.includes("CINGCING_SETTLEMENT_STATUS_JSON"), false);
+  const stage = await failedStage(t, root, "rt-failed");
+  // Module: with the variable preloaded to a fake fresh generation, the
+  // injected runStatus still decides — the same generation refuses, and the
+  // namespace is untouched.
+  process.env.CINGCING_SETTLEMENT_STATUS_JSON = JSON.stringify({
+    ok: true,
+    result: { runtime: { runtimeId: "rt-fresh" } },
+  });
+  try {
+    const r = await runTool(root, "app:p", writeId, {
+      confirm: sha256(before),
+      failedStage: stage.dir,
+      status: "rt-failed",
+    });
+    assert.equal(r.code, 1);
+    assert.match(r.stderr, /the receiving host incarnation is still running/);
+    assert.equal((await fs.readFile(journalPath)).equals(before), true);
+    assert.deepEqual(await backups(root), []);
+    assert.equal(existsSync(join(root, "worker.lock")), false);
+  } finally {
+    delete process.env.CINGCING_SETTLEMENT_STATUS_JSON;
+  }
+  // CLI: the entry guard parses argv (usage refusal before any status read),
+  // and a preloaded variable grants the real entry point nothing either.
+  const cli = await runCli(
+    [root, "app:p", writeId],
+    {
+      CINGCING_SETTLEMENT_STATUS_JSON: JSON.stringify({
+        ok: true,
+        result: { runtime: { runtimeId: "rt-fresh" } },
+      }),
+    },
+  );
+  assert.equal(cli.code, 1);
+  assert.match(cli.stderr, /^usage: /);
+  assert.equal((await fs.readFile(journalPath)).equals(before), true);
+  assert.deepEqual(await backups(root), []);
+});
+
+test("an audit rewrite failure leaves the journal abandoned, the audit attempted, and says so; the re-run points at the attempted record", async (t) => {
+  const f = await fixture(t);
+  const root = f.domain.namespaceRoot;
+  const journalPath = join(root, "credential-intents.json");
+  await f.journal.begin("app:p");
+  const stuck = (await f.journal.read()).keys["app:p"];
+  const before = await fs.readFile(journalPath);
+  const confirm = sha256(before);
+  const stage = await failedStage(t, root, "rt-failed");
+  const pending = runTool(root, "app:p", stuck.writeId, {
+    confirm,
+    failedStage: stage.dir,
+  });
+  // Interleave exactly once: the moment the attempted audit record appears
+  // (the tool is past its prechecks and before the module commit), replace
+  // it with a directory so the final atomic rewrite must fail.
+  let auditPath = null;
+  for (let spins = 0; spins < 200000 && auditPath === null; spins++) {
+    await new Promise((r) => setImmediate(r));
+    const names = (await fs.readdir(root)).filter(
+      (n) =>
+        n.startsWith("credential-intents.backup.") && n.endsWith(".audit.json"),
+    );
+    if (names.length !== 1) continue;
+    const path = join(root, names[0]);
+    let record;
+    try {
+      record = JSON.parse(await fs.readFile(path, "utf8"));
+    } catch {
+      continue;
+    }
+    if (record?.result !== "attempted") continue;
+    await fs.rename(path, `${path}.held`);
+    await fs.mkdir(path);
+    auditPath = path;
+  }
+  assert.notEqual(auditPath, null, "the tool finished before the interleave landed");
+  const r = await pending;
+  assert.equal(r.code, 1);
+  assert.equal(r.stdout, "");
+  assert.match(
+    r.stderr,
+    /^refusing: journal already abandoned; audit still reads attempted at /,
+  );
+  assert.equal(r.stderr.includes(auditPath), true);
+  // The settlement itself is durable: the allowed non-zero-write outcome.
+  const after = await readCredentialIntentsFile({ namespaceRoot: root });
+  assert.deepEqual(after.value.keys["app:p"], {
+    epoch: stuck.epoch,
+    writeId: stuck.writeId,
+    phase: "unreconciled",
+  });
+  // Put the attempted record back where the tool left it and verify it.
+  await fs.rm(auditPath, { recursive: true, force: true });
+  await fs.rename(`${auditPath}.held`, auditPath);
+  const audit = JSON.parse(await fs.readFile(auditPath, "utf8"));
+  assert.equal(audit.result, "attempted");
+  assert.equal(audit.journalSha256After, null);
+  assert.equal(audit.key, "app:p");
+  // The re-run is refused as already-settled — and points the operator at
+  // the attempted record (read-only hint, zero writes).
+  const again = await runTool(root, "app:p", stuck.writeId, {
+    confirm: sha256(await fs.readFile(journalPath)),
+    failedStage: stage.dir,
+  });
+  assert.equal(again.code, 1);
+  assert.equal(again.stdout, "");
+  assert.match(again.stderr, /^refusing: key phase is not writing/);
+  assert.equal(again.stderr.includes("attempted settlement audit"), true);
+  assert.equal(again.stderr.includes(auditPath), true);
+  assert.deepEqual(await backups(root), [basename(auditPath.replace(/\.audit\.json$/, ""))]);
 });
 
 test("one unresolved intent keeps blocking the namespace until each intent is abandoned", async (t) => {
@@ -436,10 +719,10 @@ test("one unresolved intent keeps blocking the namespace until each intent is ab
   const stage = await failedStage(t, root);
   const first = await runTool(
     root, "app:p", snap.keys["app:p"].writeId,
-    { confirm: sha256(await fs.readFile(journalPath)), failedStage: stage },
+    { confirm: sha256(await fs.readFile(journalPath)), failedStage: stage.dir },
   );
   assert.equal(first.code, 0, `${first.stdout}\n${first.stderr}`);
-  assert.equal(JSON.parse(first.stdout).remainingUnreconciled, 1);
+  assert.equal(JSON.parse(first.stdout).remainingWriting, 1);
   // token:p is still writing: the whole namespace still refuses.
   await assert.rejects(f.credentials.set("token:p", "FAKE-TOKEN"), {
     code: "credential_write_unreconciled",
@@ -447,10 +730,10 @@ test("one unresolved intent keeps blocking the namespace until each intent is ab
   assert.equal(f.calls.set, 0);
   const second = await runTool(
     root, "token:p", snap.keys["token:p"].writeId,
-    { confirm: sha256(await fs.readFile(journalPath)), failedStage: stage },
+    { confirm: sha256(await fs.readFile(journalPath)), failedStage: stage.dir },
   );
   assert.equal(second.code, 0, `${second.stdout}\n${second.stderr}`);
-  assert.equal(JSON.parse(second.stdout).remainingUnreconciled, 0);
+  assert.equal(JSON.parse(second.stdout).remainingWriting, 0);
   await f.credentials.set("token:p", "FAKE-TOKEN");
   assert.equal(await f.credentials.get("token:p"), "FAKE-TOKEN");
   assert.equal(f.calls.set, 1);
