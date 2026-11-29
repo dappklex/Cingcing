@@ -41,7 +41,7 @@
 //
 // Usage:
 //   node scripts/rehearsal/cli-sequence-rehearsal.mjs --clone <abs> \
-//     --report <abs> [--p1-only]
+//     --report <abs> [--p1-only [--red-control-seal]]
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
@@ -82,6 +82,7 @@ const arg = (name) => {
 const cloneRaw = arg("--clone");
 const reportPath = arg("--report");
 const p1Only = process.argv.includes("--p1-only");
+const redControlSeal = process.argv.includes("--red-control-seal");
 assert.ok(cloneRaw && cloneRaw.startsWith("/"), "--clone must be an absolute path");
 assert.ok(reportPath && reportPath.startsWith("/"), "--report must be an absolute path");
 const clone = realpathSync(cloneRaw);
@@ -99,7 +100,13 @@ const slice = (v) => (typeof v === "string" && v.length > 14 ? v.slice(0, 12) + 
 const report = {
   sensitivity:
     "SENSITIVE: this report carries real production ids (activation/message/project, truncated for display). It is written 0600 and must never be committed.",
-  tree: { p1Only, cloneHead: null, overlayCommit: null },
+  tree: {
+    p1Only,
+    redControlSeal,
+    cloneHead: null,
+    overlayCommit: null,
+    sealInjectionCommit: null,
+  },
   declarations: {
     syntheticSite:
       "production read surface = the three hash-pinned r13 archive files (release-site.json, verified-baseline.json, ordinary/) plus byte copies of four state files (state.json, conversations.sqlite, conversations.sqlite.owner.sqlite, credential-intents.json); -wal/-shm/-journal sidecars are never copied, and the copies' consistency with the live production moment is NOT proven (production carried a hot owner journal at the 1i copy time); the report's activation/message/project ids are REAL production ids (truncated for display); no ~/.orca, no socket, no production profile path is read or written",
@@ -113,6 +120,8 @@ const report = {
       "candidate-attempt.json is written mechanically per boot — the {stage, pid, hostPid} receipt record-candidate's candidateGeneration cross-checks",
     trueOrder:
       "unload → 归档改名 → seal for both P1 and P2 (seal's assertRetired requires the rename done; a listed 'seal → 归档改名' order would refuse)",
+    redControlSeal:
+      "--red-control-seal only: the driver recreates the historical 4525e8a seal defect on the current generation's tree — the 49163c2 seal retained-arg fix reversed, i.e. seal's pilotProject retained arg drops || spec.ordinaryR13 || spec.ownerPilotSettledCandidate — as a second disclosed overlay commit on top of the cli-redirect overlay; verify's identical-looking retained expression (trailing &&, not the seal's trailing comma) is anchored separately and asserted untouched; no historical-tree cloning (the pinned 4525e8a clone dies on this generation's host pins before seal)",
   },
   site: {},
   steps: [],
@@ -190,6 +199,49 @@ async function main() {
   ]);
   report.tree.overlayCommit = slice(git(["rev-parse", "HEAD"]));
   report.tree.cloneHead = slice(git(["rev-parse", "HEAD~1"]));
+
+  // Red-control injection (--red-control-seal): recreate the historical
+  // 4525e8a seal defect on this generation's tree — the 49163c2 fix reversed,
+  // i.e. seal's pilotProject retained arg loses || spec.ordinaryR13
+  // || spec.ownerPilotSettledCandidate. Verify's identical-looking retained
+  // expression is anchored separately by its terminator (&&, not the seal's
+  // trailing comma) and asserted untouched. Any absent or ambiguous anchor
+  // fails loudly here — the control never skips silently.
+  if (redControlSeal) {
+    const stageFile = join(clone, "scripts/stage-owner-pilot.mjs");
+    const stageSrc = readFileSync(stageFile, "utf8");
+    const sealAnchor =
+      "pilotProject(state, (spec.atomicPredecessor || spec.recoveredR8 || spec.ordinaryR13 || spec.ownerPilotSettledCandidate) && spec.sqliteId).scopeDigest === spec.scopeDigest,";
+    const verifyAnchor = sealAnchor.slice(0, -1) + " &&";
+    const injected = sealAnchor.replace(
+      " || spec.ordinaryR13 || spec.ownerPilotSettledCandidate",
+      "",
+    );
+    assert.equal(
+      stageSrc.split(verifyAnchor).length,
+      2,
+      "exactly one verify retained expression (injection anchor sanity)",
+    );
+    assert.equal(
+      stageSrc.split(sealAnchor).length,
+      2,
+      "exactly one seal retained expression to inject the defect into",
+    );
+    assert.notEqual(injected, sealAnchor, "injection must change the anchor");
+    writeFile(stageFile, stageSrc.split(sealAnchor).join(injected));
+    assert.equal(
+      readFileSync(stageFile, "utf8").split(verifyAnchor).length,
+      2,
+      "verify's retained expression untouched by the injection",
+    );
+    git(["add", "scripts/stage-owner-pilot.mjs"]);
+    git([
+      "commit",
+      "-m",
+      "rehearsal overlay (red control): reverse the 49163c2 seal retained-arg fix — seal's pilotProject drops || spec.ordinaryR13 || spec.ownerPilotSettledCandidate (mechanical, disclosed; never on the integration line)",
+    ]);
+    report.tree.sealInjectionCommit = slice(git(["rev-parse", "HEAD"]));
+  }
 
   // ---------- clone module imports (per-tree consistency) ----------
   const im = (p) => import(pathToFileURL(join(clone, p)).href);
@@ -808,10 +860,20 @@ async function main() {
     ]);
     const sealExpected = "Existing reservation requires reconciliation";
     if (p1Only) {
-      // RED CONTROL (4525e8a): verify passed above (its retained list already
-      // included ordinaryR13); seal's pilotProject retained arg omitted it →
-      // the else-branch refuses exactly here, before any mkdirSync.
-      assert.notEqual(p1Seal.status, 0, "red tree: p1 seal must refuse");
+      // RED CONTROL: verify passed above (its retained list still includes
+      // ordinaryR13 — untouched by the injection). With --red-control-seal the
+      // driver reversed the 49163c2 fix in the clone as a disclosed overlay
+      // commit, so seal's pilotProject retained arg omits ordinaryR13 → the
+      // else-branch refuses exactly here, before any mkdirSync. Without the
+      // flag a plain --p1-only on this green tree makes the seal SUCCEED and
+      // the assertion below fails loudly — that mismatch is itself the
+      // missing-injection control.
+      assert.notEqual(
+        p1Seal.status,
+        0,
+        "red tree: p1 seal must refuse — status 0 means the injection is missing (pass --red-control-seal) or the retained fix regressed: " +
+          stderrBoth(p1Seal),
+      );
       assert.match(
         p1Seal.stderr,
         new RegExp(sealExpected.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
@@ -821,7 +883,8 @@ async function main() {
       record("p1-seal-RED", {
         refusal: sealExpected,
         zeroWrite: true,
-        redControl: "4525e8a (before the ordinaryR13 retained-arg fix)",
+        redControl:
+          "4525e8a seal retained-arg defect, re-injected reversed on HEAD as a disclosed overlay commit (--red-control-seal)",
       });
       finish();
       return;

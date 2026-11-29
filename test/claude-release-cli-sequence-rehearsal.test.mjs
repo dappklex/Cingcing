@@ -10,11 +10,18 @@
 //   binds the settled P1 candidate and carries the pin; the switch stops
 //   exactly at the trusted-writer boundary.
 //
-//   Red control (4525e8a, before the fix, --p1-only): P1's REAL verify passes
-//   (its retained list already included ordinaryR13) and P1's REAL seal
-//   refuses with exactly "Existing reservation requires reconciliation",
+//   Red control (--p1-only --red-control-seal): the driver injects the
+//   historical 4525e8a defect into the HEAD clone as a second disclosed
+//   overlay commit — the 49163c2 seal retained-arg fix reversed (seal's
+//   pilotProject drops || spec.ordinaryR13 || spec.ownerPilotSettledCandidate;
+//   verify's retained list untouched). P1's REAL verify passes and P1's REAL
+//   seal refuses with exactly "Existing reservation requires reconciliation",
 //   zero-write. The same driver, the same synthetic site, the same sequence —
-//   only the tree differs.
+//   only the injected defect differs. No historical-tree cloning: the pinned
+//   4525e8a clone died on this generation's host pins (assertHost refused
+//   before the seal), so the defect is recreated on the current tree instead;
+//   a missing injection fails loudly (the green seal trips the red-tree
+//   assertion).
 //
 // Every refusal probe (structural r13 pin, post-archive r13,
 // p2-prepare-flag-refusal: the settlement flag refused before any read or
@@ -43,7 +50,6 @@ const helper =
   "/Applications/Orca.app/Contents/Frameworks/Orca Helper.app/Contents/MacOS/Orca Helper";
 const prodR13 =
   "/Users/shuli/orca/projects/Cingcing/.superpowers/releases/r13-diagnostics-280";
-const RED_REV = "4525e8a";
 const skip =
   process.platform !== "darwin" || !existsSync(loader) || !existsSync(helper) || !existsSync(prodR13)
     ? "requires the installed Orca loader and the local r13-diagnostics-280 archive records"
@@ -181,16 +187,10 @@ test(
 );
 
 test(
-  "CLI sequence rehearsal RED control (4525e8a, --p1-only): P1 verify passes, P1 seal refuses exactly 'Existing reservation requires reconciliation', zero-write",
+  "CLI sequence rehearsal RED control (HEAD + injected reversed seal fix, --p1-only): P1 verify passes, P1 seal refuses exactly 'Existing reservation requires reconciliation', zero-write",
   { skip, timeout: 2400000 },
   (t) => {
-    // Repo-rooted, not cwd-rooted: this gate must find RED_REV in THIS tree's
-    // repository even when the suite is started from an unrelated directory.
-    execFileSync("git", ["cat-file", "-e", RED_REV + "^{commit}"], {
-      cwd: root,
-      stdio: "pipe",
-    });
-    const { r, reportPath } = runDriver(t, RED_REV, ["--p1-only"]);
+    const { r, reportPath } = runDriver(t, "HEAD", ["--p1-only", "--red-control-seal"]);
     assert.equal(
       r.status,
       0,
@@ -198,6 +198,12 @@ test(
         (r.stderr ?? "").slice(-4000),
     );
     const report = JSON.parse(readFileSync(reportPath, "utf8"));
+    // The injection is disclosed in the report: a second overlay commit on
+    // top of the cli-redirect overlay, distinct from it.
+    assert.equal(report.tree.redControlSeal, true);
+    assert.ok(report.tree.sealInjectionCommit, "injection commit recorded");
+    assert.ok(report.tree.overlayCommit, "cli-redirect overlay recorded");
+    assert.notEqual(report.tree.sealInjectionCommit, report.tree.overlayCommit);
     assert.deepEqual(
       report.steps.map((s) => s.step),
       [
@@ -211,14 +217,15 @@ test(
       ],
       "the red control stops after the seal verdict",
     );
-    // The same tree's REAL verify is green — the defect is seal-specific.
+    // The same (injected) tree's REAL verify is green — the defect is
+    // seal-specific: the injection touched only seal's retained expression.
     assert.equal(report.steps.find((s) => s.step === "p1-verify").green, true);
     // And the seal refuses with exactly the prescribed message, zero-write.
     const red = report.steps.find((s) => s.step === "p1-seal-RED");
     assert.equal(red.refusal, "Existing reservation requires reconciliation");
     assert.equal(red.zeroWrite, true);
     assert.match(red.redControl, /4525e8a/);
-    // The structural refusal probe behaves identically on the old tree.
+    // The structural refusal probe behaves identically on the injected tree.
     assert.equal(
       report.steps.find((s) => s.step === "p1-prepare-structural-refusal").refusal,
       "r13-diagnostics-280 physical ledger changed",
