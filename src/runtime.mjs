@@ -3753,8 +3753,6 @@ export class Runtime {
   // against this exact snapshot. Only a complete snapshot may match.
   #turnStartMatch(state, p, snapshot) {
     if (!snapshot?.complete || !snapshot.currentTurn) return null;
-    if (!sameSessionAnchor(snapshot.sessionAnchor, snapshot.sessionAnchor))
-      return null;
     const turn = snapshot.currentTurn;
     const canonical = (text) => text.replace(/\r\n/g, "\n").trim();
     const candidates = state.deliveries.filter(
@@ -3871,6 +3869,10 @@ export class Runtime {
     const activity = this.statusActivity.get(key);
     return (
       !!activity &&
+      // Cursor equality only binds the recorded activity to this turn's
+      // position — cursors are content hashes that stay equal across reads
+      // which merely reword stored questions. The staleness claim itself
+      // lives in changedAt, the time the cursor last moved.
       activity.cursor === latest.currentTurn.cursor &&
       now - activity.changedAt >= STATUS_NOTICE_LIMITS.staleMs &&
       this.nativeAlertChatType(s, d) === "p2p"
@@ -3880,11 +3882,25 @@ export class Runtime {
   // still proven, unexpired, and its kind's production conditions still true.
   #statusNoticeHolds(s, root, p, row, anchor, now) {
     const notice = row.statusNotice;
+    // Structural truth: a held row carries exactly the eight keys the
+    // enqueue wrote — no extra bookkeeping may ride along and none may be
+    // missing — and the state-derived fields (deliveryId, boot, anchor) are
+    // rebuilt here rather than trusted from the row. The observed fields are
+    // echoed and value-checked below; this subsumes the looser
+    // sameSessionAnchor comparison, which tolerated extra anchor keys.
     if (
       !notice ||
+      !isDeepStrictEqual(notice, {
+        kind: notice.kind,
+        deliveryId: row.replyTo,
+        sessionAnchor: clean(anchor),
+        observedAt: notice.observedAt,
+        boot: this.statusBoot,
+        activityCursor: notice.activityCursor,
+        turn: notice.turn,
+        source: notice.source,
+      }) ||
       !["start", "unknown-start", "unknown-stale"].includes(notice.kind) ||
-      notice.deliveryId !== row.replyTo ||
-      notice.boot !== this.statusBoot ||
       typeof notice.observedAt !== "number" ||
       !Number.isFinite(notice.observedAt) ||
       !(
@@ -3909,7 +3925,6 @@ export class Runtime {
       (row.target && !this.sameTarget(row.target, p))
     )
       return false;
-    if (!sameSessionAnchor(notice.sessionAnchor, anchor)) return false;
     return this.#statusNoticeKindHolds(s, root, p, d, notice.kind, anchor, now);
   }
   #statusNoticeCurrent(state, p, row) {

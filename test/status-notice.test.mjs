@@ -642,6 +642,7 @@ test("a group delivery records no start notice even when it is awaiting", async 
   await f.runtime.syncNative();
   await f.store.transact((s) => {
     s.projects.find((x) => x.id === "p1").allowedChatIds = ["g1"];
+    const root = s.projects.find((x) => x.id === "p1");
     s.deliveries.push({
       id: "gd1",
       projectId: "p1",
@@ -651,6 +652,7 @@ test("a group delivery records no start notice even when it is awaiting", async 
       startedAt: f.now(),
       updatedAt: f.now(),
       source: { chatType: "group", chatId: "g1", actorId: "ou_owner" },
+      target: f.runtime.pinTarget(root),
       sessionAnchor: sessionAnchor(f.dir),
     });
   });
@@ -1323,6 +1325,182 @@ test("a row cancelled by a newer boot is labelled boot", async (t) => {
   const cancelled = noticeRows(f).find((m) => m.id === first.id);
   assert.equal(cancelled.status, "cancelled");
   assert.equal(cancelled.statusNotice.cancelReason, "boot");
+});
+
+// F9(b): a held row carries exactly the eight enqueue keys — extra
+// bookkeeping that rides along on the persisted notice stops it holding.
+test("a status-notice row stops holding when it carries extra bookkeeping keys", async (t) => {
+  const f = await readStartFixture(t);
+  f.runtime.unreadyProjects.add("p1");
+  f.advance(20000);
+  f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  await f.runtime.syncNative();
+  const row = noticeRows(f)[0];
+  assert.equal(row.status, "queued");
+  await f.store.transact((s) => {
+    s.messages.find((m) => m.id === row.id).statusNotice.traceId = "ride-along";
+  });
+  await f.runtime.syncNative();
+  const after = noticeRows(f).find((m) => m.id === row.id);
+  assert.equal(after.status, "cancelled");
+  assert.equal(after.statusNotice.cancelReason, "condition");
+});
+
+// QB1: the flush precheck refuses a row whose recorded anchor was replaced
+// wholesale with another valid-shaped anchor — the hold compares the row's
+// anchor structurally against the currently proven session.
+test("a queued notice whose recorded anchor was replaced cancels at flush", async (t) => {
+  const f = await readStartFixture(t);
+  f.runtime.unreadyProjects.add("p1");
+  f.advance(20000);
+  f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  await f.runtime.syncNative();
+  const row = noticeRows(f)[0];
+  assert.equal(row.status, "queued");
+  await f.store.transact((s) => {
+    s.messages.find((m) => m.id === row.id).statusNotice.sessionAnchor =
+      sessionAnchor(f.dir, { worktreeId: "r::" + join(f.dir, "elsewhere") });
+  });
+  await f.runtime.flushMessagesNow({ projectId: "p1" });
+  const after = noticeRows(f).find((m) => m.id === row.id);
+  assert.equal(after.status, "cancelled");
+  assert.equal(after.statusNotice.cancelReason, "anchor");
+  assert.equal(f.sent.length, 0);
+});
+
+// QB2: the row's chatId must still equal its delivery's source chat.
+test("a queued notice whose chatId no longer matches its delivery cancels at flush", async (t) => {
+  const f = await readStartFixture(t);
+  f.runtime.unreadyProjects.add("p1");
+  f.advance(20000);
+  f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  await f.runtime.syncNative();
+  const row = noticeRows(f)[0];
+  assert.equal(row.status, "queued");
+  await f.store.transact((s) => {
+    s.messages.find((m) => m.id === row.id).chatId = "another-chat";
+  });
+  await f.runtime.flushMessagesNow({ projectId: "p1" });
+  const after = noticeRows(f).find((m) => m.id === row.id);
+  assert.equal(after.status, "cancelled");
+  assert.equal(after.statusNotice.cancelReason, "condition");
+  assert.equal(f.sent.length, 0);
+});
+
+// PR-H: the per-(project, target, chat) start merge window is an upper
+// bound — a second input inside 120 s shares the first notice; at exactly
+// 120 s the window releases and the second input reports on its own.
+test("a second input's start notice is merged inside the window and fires at its upper bound", async (t) => {
+  const f = await awaitingFixture(t);
+  f.runtime.native = {
+    read: async () => nativeSnapshot(f.dir, { turn: turnEvidence(f.prompt) }),
+  };
+  await f.runtime.syncNative();
+  f.runtime.unreadyProjects.add("p1");
+  f.advance(20000);
+  f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  await f.runtime.syncNative();
+  const rows = noticeRows(f);
+  assert.equal(rows.length, 1);
+  const firstCreated = rows[0].createdAt;
+  await f.store.transact((s) => {
+    const root = s.projects.find((x) => x.id === "p1");
+    s.deliveries.push({
+      id: "second-1",
+      projectId: "p1",
+      kind: "message",
+      status: "input_accepted",
+      text: "第二条",
+      startedAt: f.now(),
+      updatedAt: f.now(),
+      source: { source: "feishu", chatType: "p2p", chatId: "dm", actorId: "ou_owner" },
+      target: f.runtime.pinTarget(root),
+      sessionAnchor: sessionAnchor(f.dir),
+    });
+  });
+  f.runtime.native = {
+    read: async () => nativeSnapshot(f.dir, { turn: turnEvidence("第二条") }),
+  };
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 1, "no row before the start settles");
+  f.advance(
+    STATUS_NOTICE_LIMITS.startMergeMs - 1 - (f.now() - firstCreated),
+  );
+  f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 1, "still merged inside the window");
+  f.advance(1);
+  await f.runtime.syncNative();
+  const after = noticeRows(f);
+  assert.equal(after.length, 2, "the window releases at its upper bound");
+  assert.equal(after[1].statusNotice.deliveryId, "second-1");
+  assert.equal(after[1].chatId, "dm");
+});
+
+// QC: the connected-gate is per project — one non-connected nativeStatus cancels
+// every queued notice row of every delivery of that project at flush.
+test("the connected nativeStatus gate cancels queued notices of every delivery of the project", async (t) => {
+  const f = await awaitingFixture(t);
+  f.runtime.native = {
+    read: async () => nativeSnapshot(f.dir, { turn: turnEvidence(f.prompt) }),
+  };
+  await f.runtime.syncNative();
+  await f.store.transact((s) => {
+    const root = s.projects.find((x) => x.id === "p1");
+    s.deliveries.push({
+      id: "second-1",
+      projectId: "p1",
+      kind: "message",
+      status: "input_accepted",
+      text: "第二条",
+      startedAt: f.now(),
+      updatedAt: f.now(),
+      source: { source: "feishu", chatType: "p2p", chatId: "dm2", actorId: "ou_owner" },
+      target: f.runtime.pinTarget(root),
+      sessionAnchor: sessionAnchor(f.dir),
+    });
+  });
+  f.runtime.native = {
+    read: async () => nativeSnapshot(f.dir, { turn: turnEvidence("第二条") }),
+  };
+  await f.runtime.syncNative();
+  f.runtime.unreadyProjects.add("p1");
+  f.advance(20000);
+  f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  await f.runtime.syncNative();
+  const rows = queuedNotices(f);
+  assert.equal(rows.length, 2, "one start row per delivery, distinct chats");
+  await f.store.transact((s) => {
+    s.projects.find((x) => x.id === "p1").nativeStatus = "unavailable";
+  });
+  await f.runtime.flushMessagesNow({ projectId: "p1" });
+  for (const row of noticeRows(f)) {
+    assert.equal(row.status, "cancelled");
+    assert.equal(row.statusNotice.cancelReason, "condition");
+  }
+  assert.equal(f.sent.length, 0);
+});
+
+// M21: a receipt is weaker evidence than a read — re-sending the delivery
+// must not overwrite the recorded observation or demote its source.
+test("a re-issued turn_started receipt never overwrites read evidence", async (t) => {
+  const f = await readStartFixture(t);
+  const before = f.store.snapshot().deliveries.find((x) => x.id === f.d.id);
+  assert.equal(before.turnStartSource, "read");
+  const observedAt = before.turnStartedObservedAt;
+  await f.store.transact((s) => {
+    s.deliveries.find((x) => x.id === f.d.id).status = "queued";
+  });
+  f.runtime.orca.send = async () => {
+    f.advance(5000);
+    return { status: "turn_started" };
+  };
+  await f.runtime.flushNow({ projectId: "p1" });
+  const after = f.store.snapshot().deliveries.find((x) => x.id === f.d.id);
+  assert.equal(after.status, "turn_started");
+  assert.equal(after.turnStartSource, "read");
+  assert.equal(after.turnStartedObservedAt, observedAt);
+  assert.equal(after.turnStartBoot, before.turnStartBoot);
 });
 
 test("currentTurn evidence shape is pinned", async (t) => {

@@ -33,7 +33,8 @@ export const STATUS_NOTICE_LIMITS = {
   maxTextLength: 600,
 };
 
-// "MM-DD HH:MM" in the project's timezone, rendered with a fixed locale.
+// "MM/DD HH:MM" in the project's timezone, rendered with a fixed locale;
+// statusNoticeText appends the timezone label after the stamp.
 export const stamp = (now, timezone) =>
   new Intl.DateTimeFormat("zh-CN", {
     timeZone: timezone || "UTC",
