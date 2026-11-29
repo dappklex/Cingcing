@@ -10,7 +10,7 @@
 // Rehearsal facts only: synthetic site, no production, no Feishu, no model.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   copyFileSync,
   existsSync,
@@ -41,6 +41,7 @@ import {
 } from "./fixtures/retired-tail-close-helpers.mjs";
 import { ownerPilotSettlementSite } from "../scripts/release/owner-pilot-settlement-site.mjs";
 import { pilotLedgerFileId } from "../scripts/release/pilot-settlement.mjs";
+import { loader } from "../scripts/release/owner-pilot-site.mjs";
 import {
   assertSettledPredecessor,
   liveSettledCandidate,
@@ -522,15 +523,81 @@ test("S4a prepare-after-settlement refuses the settlement flag before any read, 
   assert.equal(existsSync(stage), false, "no stage directory was created");
 });
 
+// A synthetic live-writer home: a worker.lock held by a real process whose
+// command line ends with the installed loader path (the shape stage's writer
+// identity check requires) and whose unique Context child lives in a plain
+// (non-candidate) root — mechanically what an ordinary in-place writer looks
+// like to prepare-after-settlement, without ever reading the machine's real
+// HOME. Both children are killed in t.after (the Context pid reaches the
+// test through a file the worker writes at spawn time).
+function liveWriterHome(t, { loaderTail }) {
+  const home = tempHome(t, "cingcing-pas-livehome-");
+  const stateDir = join(home, ".local", "share", "cingcing");
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(join(home, "Library", "Application Support", "orca"), {
+    recursive: true,
+  });
+  const ordinary = join(home, "writer", "ordinary");
+  mkdirSync(ordinary, { recursive: true });
+  const contextPath = join(ordinary, "context-worker.mjs");
+  writeFileSync(contextPath, "setInterval(() => {}, 1000);\n");
+  const pidfile = join(ordinary, "context.pid");
+  const workerScript = `const { spawn } = require("node:child_process");
+const fs = require("node:fs");
+const child = spawn(process.execPath, [process.env.PAS_CONTEXT], { stdio: "ignore" });
+fs.writeFileSync(process.env.PAS_PIDFILE, String(child.pid));
+setInterval(() => {}, 1000);
+`;
+  const worker = spawn(
+    process.execPath,
+    [
+      "-e",
+      workerScript,
+      loaderTail ? loader : join(home, "not-the-installed-loader"),
+    ],
+    {
+      env: { ...process.env, PAS_CONTEXT: contextPath, PAS_PIDFILE: pidfile },
+      stdio: "ignore",
+    },
+  );
+  t.after(() => {
+    worker.kill("SIGKILL");
+    try {
+      process.kill(Number(readFileSync(pidfile, "utf8")), "SIGKILL");
+    } catch {}
+  });
+  // The Context child must exist before the stage script scans /bin/ps.
+  for (let i = 0; i < 100 && !existsSync(pidfile); i++)
+    spawnSync("/bin/sleep", ["0.02"]);
+  if (!existsSync(pidfile)) throw new Error("the synthetic Context child never started");
+  writeFileSync(join(stateDir, "worker.lock"), String(worker.pid));
+  return { home, workerPid: worker.pid };
+}
+
 test("S4b the live r13 writer is not a staged candidate: the new action refuses it read-only", t => {
   const { wt } = cleanWorktree(t);
-  const lock = join(process.env.HOME, ".local", "share", "cingcing", "worker.lock");
-  if (!existsSync(lock)) return t.skip("no live writer on this machine");
+  const { home, workerPid } = liveWriterHome(t, { loaderTail: true });
   const stage = join(wt, ".superpowers", "releases", "pas-live-red");
-  const run = runStage(wt, ["prepare-after-settlement", stage]);
+  const before = manifest(home);
+  const run = runStage(wt, ["prepare-after-settlement", stage], { HOME: home });
   assert.notEqual(run.status, 0);
   assert.match(run.stderr, /Live writer is not a staged candidate package/);
   assert.equal(existsSync(stage), false, "no stage directory was created");
+  assert.deepEqual(manifest(home), before, "the refusal wrote nothing");
+  assert.notEqual(Number(readFileSync(join(home, ".local", "share", "cingcing", "worker.lock"), "utf8")), process.pid);
+  void workerPid;
+});
+
+test("S4b-control a plain writer with no loader suffix is refused earlier, as no plugin child at all", t => {
+  const { wt } = cleanWorktree(t);
+  const { home } = liveWriterHome(t, { loaderTail: false });
+  const stage = join(wt, ".superpowers", "releases", "pas-live-red-control");
+  const before = manifest(home);
+  const run = runStage(wt, ["prepare-after-settlement", stage], { HOME: home });
+  assert.notEqual(run.status, 0);
+  assert.match(run.stderr, /Legacy writer is not the installed Orca plugin child/);
+  assert.equal(existsSync(stage), false, "no stage directory was created");
+  assert.deepEqual(manifest(home), before, "the refusal wrote nothing");
 });
 
 test("S4c the r13 action still refuses a foreign writer's home, zero-write", t => {
