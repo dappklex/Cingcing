@@ -925,6 +925,40 @@ export class NativeSessionAdapter {
       const messages = [...rows.values()].sort(
         (a, b) => a.transcriptOrder - b.transcriptOrder,
       );
+      // Activity evidence for the latest delivered human input: the cursor is
+      // stable across reads that only reword stored questions, and moves on
+      // any new observable transcript row or agent status movement.
+      const userIndex = messages.findLastIndex(delivered);
+      const turn = userIndex < 0 ? null : messages.slice(userIndex + 1);
+      const currentTurn =
+        turn === null
+          ? null
+          : {
+              userRowId: messages[userIndex].id,
+              userText: text(messages[userIndex]),
+              userTimestamp: millis(messages[userIndex].timestamp),
+              tailRows: turn.length,
+              lastRowId: turn.at(-1)?.id ?? null,
+              lastRowTimestamp: millis(turn.at(-1)?.timestamp) ?? null,
+              agentState:
+                typeof current.status.state === "string"
+                  ? current.status.state
+                  : null,
+              agentUpdatedAt: Number.isFinite(current.status.updatedAt)
+                ? current.status.updatedAt
+                : null,
+              interrupted: !!current.status.interrupted,
+              stable,
+              cursor: hash(
+                "native-activity-v1",
+                source.identity,
+                messages[userIndex].id,
+                turn.length,
+                turn.at(-1)?.id ?? null,
+                current.status.state,
+                current.status.updatedAt,
+              ),
+            };
       const proven =
         stable && historical !== null ? historical.completions : [];
       const failures = stable && historical !== null ? historical.failures : [];
@@ -950,6 +984,7 @@ export class NativeSessionAdapter {
         sessionAnchor: sessionAnchor(project, source),
         complete,
         pending: scan(messages, source.identity, project.harness),
+        currentTurn,
         failures,
         completionSupport:
           historical === null ? "current-turn-only" : "codex-rollout-0.167.0",

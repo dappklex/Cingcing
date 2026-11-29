@@ -3514,6 +3514,36 @@ export class Runtime {
           throw new Error("原生失败类别不可用。");
       }
     }
+    if (snapshot.currentTurn !== undefined) {
+      const t = snapshot.currentTurn;
+      const finiteOrNull = (v) =>
+        v === null || (typeof v === "number" && Number.isFinite(v));
+      const boundedString = (v, max) =>
+        typeof v === "string" && v.length > 0 && v.length <= max;
+      if (
+        !(
+          t === null ||
+          (t &&
+            typeof t === "object" &&
+            !Array.isArray(t) &&
+            Object.keys(t).length === 11 &&
+            boundedString(t.userRowId, 4096) &&
+            typeof t.userText === "string" &&
+            t.userText.length <= 200000 &&
+            finiteOrNull(t.userTimestamp) &&
+            Number.isSafeInteger(t.tailRows) &&
+            t.tailRows >= 0 &&
+            (t.lastRowId === null || boundedString(t.lastRowId, 4096)) &&
+            finiteOrNull(t.lastRowTimestamp) &&
+            (t.agentState === null || boundedString(t.agentState, 4096)) &&
+            finiteOrNull(t.agentUpdatedAt) &&
+            typeof t.interrupted === "boolean" &&
+            typeof t.stable === "boolean" &&
+            boundedString(t.cursor, 128))
+        )
+      )
+        throw new Error("原生回合证据不可用。");
+    }
     return snapshot;
   }
   async readNative(p, { check } = {}) {
