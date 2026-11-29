@@ -420,7 +420,15 @@ test("a queued status notice row does not suppress a matching native completion 
       }),
   };
   await f.runtime.syncNative();
-  assert.equal(f.sent.some((m) => m.text === "完成了"), true);
+  // 合并（0332a14 + 6760af3）后普通出站在 wire 上补真实状态标签（P0
+  // 状态标签线）：正文不变、行不被压制、仍回原私聊 dm。父线（6760af3）
+  // 无标签机，钉的是裸正文——并入后按合并真值重钉。
+  const reply = f.sent.find((m) => (m.text ?? "").startsWith("完成了"));
+  assert.ok(reply, "完成回复已出站");
+  assert.equal(reply.receiveId, "dm");
+  assert.equal(reply.receiveIdType, "chat_id");
+  assert.equal(reply.text, "完成了\n\n【IDLE】");
+  assert.match(reply.uuid, /^[0-9a-f-]{36}$/);
 });
 
 // ---- Notice lifecycle (commit 3): enqueue, hold, cancel, merge, sequence.
