@@ -967,6 +967,37 @@ test("an expired unknown notice cancels and re-notifies with the next sequence",
   assert.equal(rows[1].expiresAt, rows[1].createdAt + STATUS_NOTICE_LIMITS.unknownTtlMs);
 });
 
+// F8: connection-flap containment — a new row of one delivery and kind waits
+// at least ten minutes after the previous row of any status.
+test("a re-created notice of one kind waits ten minutes after the previous row", async (t) => {
+  const f = await awaitingFixture(t);
+  const nobody = () =>
+    nativeSnapshot(f.dir, {
+      turn: turnEvidence("别的会话正在执行的内容", { agentState: "done" }),
+    });
+  f.runtime.native = { read: nobody };
+  f.runtime.unreadyProjects.add("p1");
+  f.advance(121000);
+  await f.runtime.syncNative();
+  const first = noticeRows(f)[0];
+  assert.equal(first.status, "queued");
+  // Cancel the row and re-establish the conditions inside the interval:
+  // no second row appears.
+  await f.store.transact((s) => {
+    s.messages.find((m) => m.id === first.id).status = "cancelled";
+  });
+  f.advance(60_000);
+  await f.runtime.syncNative();
+  assert.equal(noticeRows(f).length, 1);
+  // Past the interval the re-create is allowed again.
+  f.advance(STATUS_NOTICE_LIMITS.rowMinIntervalMs - 60_000 + 1000);
+  await f.runtime.syncNative();
+  const rows = noticeRows(f);
+  assert.equal(rows.length, 2);
+  assert.equal(rows[1].id, `status-unknown-start-${f.d.id}-2`);
+  assert.equal(rows[1].status, "queued");
+});
+
 test("a matched turn without cursor movement for thirty minutes reports unknown-stale", async (t) => {
   const f = await readStartFixture(t);
   f.runtime.native = {
@@ -1371,7 +1402,10 @@ async function restartRuntime(f) {
   return { runtime, store, sent, prompts };
 }
 
-test("a queued start notice cancels across boots and re-fires once under read reconfirmation", async (t) => {
+// F8 re-pin: the boot-cancelled start row no longer re-fires. The ten-minute
+// creation interval outlives the start evidence window (ten minutes from the
+// recorded observation), so the same evidence never supports a second row.
+test("a queued start notice cancels across boots and never re-fires from the same evidence", async (t) => {
   const f = await readStartFixture(t);
   f.runtime.unreadyProjects.add("p1");
   f.advance(20000);
@@ -1386,13 +1420,16 @@ test("a queued start notice cancels across boots and re-fires once under read re
   r2.runtime.unreadyProjects.add("p1");
   r2.runtime.native = { read: async () => idleSnapshot(f.dir) };
   await r2.runtime.syncNative();
-  const rows = noticeRows(f);
-  assert.equal(rows.length, 2);
+  let rows = noticeRows(f);
+  assert.equal(rows.length, 1);
   assert.equal(rows[0].id, first.id);
   assert.equal(rows[0].status, "cancelled");
-  assert.equal(rows[1].id, `status-start-${f.d.id}-2`);
-  assert.equal(rows[1].status, "queued");
-  assert.equal(rows[1].statusNotice.boot, r2.runtime.statusBoot);
+  assert.equal(rows[0].statusNotice.cancelReason, "boot");
+  // Even past the creation interval the recorded start is too old to claim.
+  f.advance(STATUS_NOTICE_LIMITS.rowMinIntervalMs);
+  await r2.runtime.syncNative();
+  rows = noticeRows(f);
+  assert.equal(rows.length, 1);
   assert.equal(
     r2.sent.some((m) => m.text === first.text),
     false,
@@ -1497,6 +1534,9 @@ test("a queued unknown-start notice cancels across boots and re-fires with the n
   await f.runtime.syncNative();
   const first = noticeRows(f)[0];
   assert.equal(first.status, "queued");
+  // F8 re-pin: the re-create respects the ten-minute row interval, so the
+  // restart lands past it and the next sequence still fires.
+  f.advance(STATUS_NOTICE_LIMITS.rowMinIntervalMs);
   const r2 = await restartRuntime(f);
   f.store = r2.store; // reads must go through the new boot's store
   r2.runtime.unreadyProjects.add("p1");
@@ -1512,16 +1552,30 @@ test("a queued unknown-start notice cancels across boots and re-fires with the n
 });
 
 test("an unavailable native read after a restart cancels the boot's queued rows", async (t) => {
-  const f = await readStartFixture(t);
+  const f = await awaitingFixture(t);
+  // F8 re-pin: the cross-boot re-create needs the ten-minute row interval to
+  // have elapsed, so the pre-restart clock advances past it (start rows no
+  // longer re-create across boots at all — their evidence window is shorter
+  // than the interval).
+  const nobody = () =>
+    nativeSnapshot(f.dir, {
+      turn: turnEvidence("别的会话正在执行的内容", { agentState: "done" }),
+    });
+  f.runtime.native = { read: nobody };
   f.runtime.unreadyProjects.add("p1");
-  f.advance(20000);
-  f.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  f.advance(121000);
   await f.runtime.syncNative();
   assert.equal(noticeRows(f).length, 1);
+  f.advance(STATUS_NOTICE_LIMITS.rowMinIntervalMs);
   const r2 = await restartRuntime(f);
   f.store = r2.store; // reads must go through the new boot's store
   r2.runtime.unreadyProjects.add("p1");
-  r2.runtime.native = { read: async () => idleSnapshot(f.dir) };
+  r2.runtime.native = {
+    read: async () =>
+      nativeSnapshot(f.dir, {
+        turn: turnEvidence("别的会话正在执行的内容", { agentState: "done" }),
+      }),
+  };
   await r2.runtime.syncNative();
   const row = noticeRows(f).at(-1);
   assert.equal(row.statusNotice.boot, r2.runtime.statusBoot);

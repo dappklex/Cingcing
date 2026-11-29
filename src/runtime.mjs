@@ -4040,6 +4040,20 @@ export class Runtime {
       )
     )
       return;
+    // Connection-flap containment: a new row of this delivery and kind waits
+    // at least rowMinIntervalMs after the previous row of any status, so
+    // disconnect-cancel / reconnect-re-create cycles cannot grow without
+    // bound. No hard cap: after a long quiet period re-creation must still
+    // be possible.
+    const previous = existing.reduce(
+      (a, m) => (a === null || m.createdAt > a.createdAt ? m : a),
+      null,
+    );
+    if (
+      previous &&
+      now - previous.createdAt < STATUS_NOTICE_LIMITS.rowMinIntervalMs
+    )
+      return;
     const key = p.id + ":" + (p.targetId ?? "owner");
     const latest = this.statusLatest.get(key);
     const turn =

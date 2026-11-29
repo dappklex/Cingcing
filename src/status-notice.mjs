@@ -19,6 +19,11 @@ export const STATUS_NOTICE_LIMITS = {
   startTtlMs: 10 * 60_000,
   // Accepted but no start evidence after this long → unknown-start.
   unknownStartMs: 2 * 60_000,
+  // At least this long between successive rows of one delivery and kind, so
+  // a flapping connection cannot churn cancel/re-create cycles without
+  // bound. Deliberately no hard cap: after a long quiet period the re-create
+  // must still be possible.
+  rowMinIntervalMs: 600_000,
   // Start evidence but no cursor movement for this long → unknown-stale.
   staleMs: 30 * 60_000,
   unknownTtlMs: 2 * 3_600_000,
