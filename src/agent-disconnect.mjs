@@ -299,6 +299,9 @@ export async function inspectWorkerIncident(
               : "no_failure_observed";
   return {
     dispatchId: id,
+    // The workspace instance this dispatch was verified against (identity()).
+    // Read-only consumers use it to place the worker relative to a project tree.
+    workspaceId,
     status,
     settlementPending:
       !settled &&

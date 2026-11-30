@@ -104,6 +104,12 @@ import {
   reportFaultMatchesProject,
   reportFaultNoticeId,
 } from "./core.mjs";
+import {
+  collectProgressEvidence,
+  foldProgressHistory,
+  progressSummaryText,
+  restoreProgressHistory,
+} from "./project-progress.mjs";
 
 const execute = promisify(execFile);
 const transportStableMs = 60_000;
@@ -229,6 +235,13 @@ const sessionCommands = new Set([
   "/new",
 ]);
 const initializationIngress = Symbol("current initialization ingress");
+// 项目进度 v1（默认关闭）：owner 私聊按需只读诊断与自有追踪折叠/恢复。
+const progressFoldPattern = /^进度折叠\s+(ctx_[a-zA-Z0-9_-]{1,100})$/;
+const progressRestorePattern = /^进度恢复\s+(ctx_[a-zA-Z0-9_-]{1,100})$/;
+const progressCommand = (text) =>
+  text === "项目进度" ||
+  progressFoldPattern.test(text) ||
+  progressRestorePattern.test(text);
 
 const scheduledReport = (delivery) =>
   delivery.kind === "followup" && Number.isFinite(delivery.reportDueAt);
@@ -398,6 +411,7 @@ export class Runtime {
   #ingressObservations = new WeakMap();
   #groupRouting;
   #claudeRouting;
+  #progress;
   #claudeHandover = new Map();
   #initializingInboxes = new Map();
   #groupBotOpenId;
@@ -414,7 +428,9 @@ export class Runtime {
     clock = Date.now,
     cliPath,
     onChange = () => {},
+    progress = false,
   }) {
+    this.#progress = progress === true;
     this.#groupRouting = groupRouting;
     this.#claudeRouting = claudeRouting;
     this.#groupBotOpenId = groupBotOpenId;
@@ -1975,7 +1991,7 @@ export class Runtime {
   }
   async sessionInput(id, event, text, { check } = {}) {
     check?.();
-    if (!sessionCommands.has(text))
+    if (!sessionCommands.has(text) && !(this.#progress && progressCommand(text)))
       return false;
     return this.serial(async () => {
       check?.();
@@ -2024,7 +2040,27 @@ export class Runtime {
         return true;
       });
       if (!admitted) return true;
-      if (targets) {
+      if (this.#progress && text === "项目进度") {
+        await this.#progressSummary(id, p, event, { check });
+      } else if (this.#progress && progressFoldPattern.test(text)) {
+        await this.#progressMark(
+          id,
+          p,
+          event,
+          text.match(progressFoldPattern)[1],
+          "fold",
+          { check },
+        );
+      } else if (this.#progress && progressRestorePattern.test(text)) {
+        await this.#progressMark(
+          id,
+          p,
+          event,
+          text.match(progressRestorePattern)[1],
+          "restore",
+          { check },
+        );
+      } else if (targets) {
         const d = {
           id: randomUUID(),
           projectId: id,
@@ -2213,6 +2249,56 @@ export class Runtime {
       });
     });
     if (refusal) throw refusal.error;
+  }
+  // 按需诊断（默认关闭）：有界只读取证后回一条文本摘要；不写任何宿主状态，
+  // 不发起任何主动推送。取证失败只降级为提示，绝不编造结论。
+  async #progressSummary(id, p, event, { check } = {}) {
+    check?.();
+    let text;
+    try {
+      const snapshot = this.store.snapshot();
+      const evidence = await collectProgressEvidence({
+        adapter: this.orca,
+        project: p,
+        watches: snapshot.workerWatches,
+        history: snapshot.progressHistory,
+        signal: AbortSignal.timeout(20000),
+        clock: this.clock,
+      });
+      check?.();
+      text = progressSummaryText({
+        project: p,
+        evidence,
+        now: this.clock(),
+      });
+    } catch {
+      text = "进度观测暂不可用，请稍后重试；本次未得出任何结论。";
+    }
+    await this.sessionNotice(p, event, text, { check });
+  }
+  // 可逆标记：只动 progressHistory 行的 foldedAt（审计不抹除），无任何宿主写。
+  async #progressMark(id, p, event, dispatchId, mode, { check } = {}) {
+    let outcome;
+    await this.change((s) => {
+      check?.();
+      outcome =
+        mode === "fold"
+          ? foldProgressHistory(s, {
+              projectId: id,
+              dispatchId,
+              now: this.clock(),
+            })
+          : restoreProgressHistory(s, { projectId: id, dispatchId });
+    });
+    const verb = mode === "fold" ? "折叠" : "恢复显示";
+    await this.sessionNotice(
+      p,
+      event,
+      outcome === "unknown"
+        ? `${dispatchId} 没有可${verb}的已收尾追踪行。`
+        : `已${verb} ${dispatchId}。`,
+      { check },
+    );
   }
   cardAuthorized(p, event, d) {
     if (

@@ -574,6 +574,7 @@ async function composePlugin(host, options, atomic) {
       onChange: publishProjectStatus,
       pinTarget: (project) => runtime.pinTarget(project),
       sendNotices: (scope) => runtime.flushWorkerFaultNotices(scope),
+      progress: options.progress === true,
     });
     const secrets = atomic
       ? atomic.credentials(authority)
@@ -1039,6 +1040,7 @@ async function composePlugin(host, options, atomic) {
         ? atomic.connectionFactory
         : (options.connectionFactory ??
           ((config) => new FeishuConnection(config))),
+      progress: options.progress === true,
       onChange: () => {
         if (closed) return;
         void refreshHealth();

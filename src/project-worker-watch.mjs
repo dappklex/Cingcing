@@ -2,6 +2,10 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { inspectWorkerIncident } from "./agent-disconnect.mjs";
+import {
+  progressSweepNeeded,
+  settleProgressHistory,
+} from "./project-progress.mjs";
 
 const capacity = 256;
 const selector = /^ctx_[a-zA-Z0-9_-]{1,100}$/;
@@ -298,6 +302,7 @@ export function createProjectWorkerWatch({
   onChange,
   sendNotices,
   pinTarget,
+  progress = false,
 }) {
   const shutdown = new AbortController();
   const signalForRead = () =>
@@ -511,6 +516,7 @@ export function createProjectWorkerWatch({
         rows[index] = saved;
       } else rows.push(saved);
       recordNotices(draft, project, saved, result, createdAt);
+      if (progress) settleProgressHistory(draft, Date.now());
     });
     if (!shutdown.signal.aborted) onChange();
     return {
@@ -523,21 +529,32 @@ export function createProjectWorkerWatch({
     if (shutdown.signal.aborted) return Promise.resolve();
     if (checkJob) return checkJob.then((outcome) => outcome?.delivery);
     const snapshot = store.snapshot();
-    const pending = (snapshot.workerWatches ?? []).filter(
-      (watch) =>
-        !completed(watch) &&
-        snapshot.projects.some(
-          (p) => p.status === "active" && matches(watch, p),
-        ),
-    );
-    if (!pending.length) return Promise.resolve();
-    const last = pending.findIndex((row) => row.dispatchId === lastChecked);
-    const watch = pending[(last + 1) % pending.length];
-    lastChecked = watch.dispatchId;
-    checkJob = check(watch).finally(() => {
-      checkJob = undefined;
+    // 进度收尾兜底：结算核对缺席的周期（如已完结行）也能补写历史标记；无候选则零开销。
+    const sweep =
+      progress && progressSweepNeeded(snapshot)
+        ? store
+            .transact((draft) => settleProgressHistory(draft, Date.now()))
+            .then(() => {
+              if (!shutdown.signal.aborted) onChange();
+            })
+        : Promise.resolve();
+    return sweep.then(() => {
+      const pending = (snapshot.workerWatches ?? []).filter(
+        (watch) =>
+          !completed(watch) &&
+          snapshot.projects.some(
+            (p) => p.status === "active" && matches(watch, p),
+          ),
+      );
+      if (!pending.length) return Promise.resolve();
+      const last = pending.findIndex((row) => row.dispatchId === lastChecked);
+      const watch = pending[(last + 1) % pending.length];
+      lastChecked = watch.dispatchId;
+      checkJob = check(watch).finally(() => {
+        checkJob = undefined;
+      });
+      return checkJob.then((outcome) => outcome?.delivery);
     });
-    return checkJob.then((outcome) => outcome?.delivery);
   }
 
   async function check(watch) {
@@ -597,6 +614,7 @@ export function createProjectWorkerWatch({
         return false;
       draft.workerWatches[index] = next;
       recordNotices(draft, project, next, result, createdAt);
+      if (progress) settleProgressHistory(draft, createdAt);
       return true;
     });
     if (changed && !shutdown.signal.aborted) {
