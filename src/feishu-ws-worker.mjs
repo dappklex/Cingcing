@@ -11,6 +11,7 @@ import { parseFeishuInbound } from "./feishu-inbound.mjs";
 const MAX = 1024 * 1024,
   COUNT = 128,
   TOTAL = 2 * MAX;
+const MESSAGE_ACK_TIMEOUT_MS = 2500;
 export function nextFeishuWsSequence(last) {
   if (
     !Number.isSafeInteger(last) ||
@@ -81,7 +82,7 @@ export function runFeishuWsWorker({
     disposedSent = false,
     lastCanonicalEventAt = null,
     lastDisconnect = null;
-  const send = (type, payload, reserved = false) => {
+  const send = (type, payload, reserved = false, receipt) => {
     if (!context) return;
     if (!reserved && sent >= Number.MAX_SAFE_INTEGER - 1) {
       overload("sequence_exhausted");
@@ -98,7 +99,7 @@ export function runFeishuWsWorker({
       return false;
     }
     if (!reserved) {
-      outstanding.set(seq, { size, type });
+      outstanding.set(seq, { size, type, receipt });
       bytes += size;
     }
     sent = seq;
@@ -106,6 +107,7 @@ export function runFeishuWsWorker({
     return true; // String-only, no transfer list, checked before clone.
   };
   const closeSdk = () => {
+    for (const pending of outstanding.values()) pending.receipt?.(false);
     try {
       consume(ws?.close({ force: true }));
     } catch {}
@@ -230,6 +232,7 @@ export function runFeishuWsWorker({
       if (pending) {
         outstanding.delete(f.payload.seq);
         bytes -= pending.size;
+        pending.receipt?.(true);
       }
       // Exact duplicate ACKs do not grant credit. Old entries need no tombstones.
       flushHealth();
@@ -347,8 +350,20 @@ export function runFeishuWsWorker({
         }
         if (event) {
           lastCanonicalEventAt = Date.now();
-          if (!send("canonical-event", event))
-            throw new Error("WS event not accepted");
+          let settle;
+          const receipt = new Promise((resolve, reject) => {
+            const timer = setTimeout(() => settle(false), MESSAGE_ACK_TIMEOUT_MS);
+            settle = (accepted) => {
+              clearTimeout(timer);
+              if (accepted) resolve({});
+              else reject(new Error("WS event not accepted"));
+            };
+          });
+          // The SDK awaits this handler. Transport retirement, timeout and
+          // parent refusal cannot confirm an unadmitted frame to Feishu.
+          void receipt.catch(() => {});
+          if (!send("canonical-event", event, false, settle)) settle(false);
+          return receipt;
         }
         return {};
       },

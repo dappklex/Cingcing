@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { promisify, types } from "node:util";
-import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHook } from "node:async_hooks";
@@ -29,7 +29,11 @@ start({eventDispatcher}){let stopped=false,health=0,fault=0;
 const takeInput=createFixtureIngressCursor(gate,workerData.allocatedAt);
 const emit=(n=1)=>{
 const event=workerData.controlEvents?.[n-1];
-if(!event)return eventDispatcher.h['im.message.receive_v1'](structuredClone(workerData.raw));
+if(!event||event.type==='im.message.receive_v1'){
+  const result=eventDispatcher.h['im.message.receive_v1'](structuredClone(event?.raw??workerData.raw));
+  void Promise.resolve(result).then(()=>Atomics.or(gate,13,1<<(n-1)),()=>{});
+  return;
+}
 const ack=eventDispatcher.h[event.type]?.(structuredClone(event.raw));
 Atomics.store(gate,12,JSON.stringify(ack)==='{}'?1:-1);
 };
@@ -860,11 +864,11 @@ if (!process.argv.includes("task5-child")) {
 
   for (const trigger of ["command", "auto"]) {
     test(`owned binding follow (${trigger}) drains through a fresh Feishu generation`, { timeout: 15000 }, async (t) => {
-      const rawMessage = (id, text) => ({
+      const rawMessage = (id, text, actorId = "FAKE-OWNER") => ({
         type: "im.message.receive_v1",
         raw: {
           event_id: "binding-event-" + id,
-          sender: { sender_type: "user", sender_id: { open_id: "FAKE-OWNER" } },
+          sender: { sender_type: "user", sender_id: { open_id: actorId } },
           message: {
             message_id: "binding-input-" + id,
             chat_id: "FAKE-PRIVATE",
@@ -874,13 +878,26 @@ if (!process.argv.includes("task5-child")) {
           },
         },
       });
+      const rebind = rawMessage("first", "/rebind");
       const fresh = rawMessage("fresh", "SYNTHETIC_FRESH");
+      const foreign = rawMessage("foreign", "FOREIGN_PROJECT", "OTHER-OWNER");
       const f = await integrated(t, {
+        splitWorkerGates: true,
         controlEvents: trigger === "command"
-          ? [rawMessage("first", "/rebind"), rawMessage("racing", "/rebind"), fresh]
+          ? [rebind, foreign, fresh, rebind, fresh, fresh]
           : [fresh],
       });
+      const otherWorkspace = join(f.domain.actualRoot, "other-project");
+      await mkdir(otherWorkspace);
+      f.values.set("app:q", "FAKE-APP-SECRET");
+      f.values.set("token:q", "c".repeat(64));
       await f.seedStore.transact((s) => {
+        s.projects.push(createProject({
+          id: "q", name: "other", workspacePath: otherWorkspace,
+          worktreeId: "q-worktree", terminalHandle: "q-terminal",
+          appId: "OTHER-APP", ownerId: "OTHER-OWNER",
+          introductionEstablished: true, bootstrapStatus: "delivered",
+        }));
         s.deliveries.push({
           ...s.deliveries.find((d) => d.id === "historical"),
           id: "historical-uncertain-model",
@@ -899,7 +916,7 @@ if (!process.argv.includes("task5-child")) {
         orca: {
           async terminals(p) {
             return [{
-              handle: stale ? "successor" : "t",
+              handle: p.id === "p" && stale ? "successor" : p.terminalHandle,
               worktreeId: p.worktreeId, worktreePath: p.workspacePath,
               agentIdentity: p.harness, executionHostId: "local",
               connected: true, writable: true, ptyId: "pty", incarnationId: "inc",
@@ -920,6 +937,9 @@ if (!process.argv.includes("task5-child")) {
       });
       const old = live.runtime.connections.get("p");
       const original = f.configurations[0];
+      const otherConnection = live.runtime.connections.get("q");
+      const identityRequests = () => f.rest.filter(([operation]) => operation === "identity").length;
+      const initialRequests = identityRequests();
       await live.runtime.syncNative();
       f.identityGate = readiness;
       stale = true;
@@ -928,6 +948,8 @@ if (!process.argv.includes("task5-child")) {
         await until(() => censusEntered);
         f.emit();
         await until(() => Atomics.load(f.gate, 6) === 2);
+        f.emit();
+        await until(() => Atomics.load(f.gate, 6) === 3);
         census.resolve();
       } else {
         const now = Date.now();
@@ -949,9 +971,14 @@ if (!process.argv.includes("task5-child")) {
       await until(() => project().componentHealth.transport.generation === 2 ||
         ["sent", "uncertain"].includes(notice()?.status));
       assert.equal(project().componentHealth.transport.generation, 2);
-      await until(() => f.rest.filter(([operation]) => operation === "identity").length === 2);
+      await until(() => identityRequests() === initialRequests + 1);
       assert.deepEqual(model, []);
       assert.equal(notice().status, "queued");
+      if (trigger === "command") {
+        assert.equal(state().messages.filter((m) => m.source?.messageId === "binding-input-fresh").length, 1);
+        assert.equal(state().deliveries.find((d) => d.source?.messageId === "binding-input-fresh")?.status, "queued");
+        assert.equal(Atomics.load(f.gate, 13) & 5, 0, "the retired generation sent no SDK success");
+      }
       readiness.resolve({ code: 0, bot: { open_id: "FAKE-BOT" } });
       await until(() => notice()?.status === "sent");
       assert.equal(state().events.filter((e) => e.kind === "binding-followed").length, 1);
@@ -961,9 +988,23 @@ if (!process.argv.includes("task5-child")) {
       assert.ok(!state().messages.some((m) => m.source?.messageId === "binding-input-late"));
       const bootstrap = state().deliveries.filter((d) => d.kind === "bootstrap" && d.id !== "historical");
       assert.deepEqual(bootstrap.map((d) => d.status), ["turn_started"]);
+      if (trigger === "command") {
+        // The command itself committed at retirement as well. Redelivery on
+        // the new generation acknowledges its original dedupe key.
+        f.emit();
+        await until(() => (Atomics.load(f.gate, 13) & 8) === 8);
+      }
       f.emit();
       await until(() => state().deliveries.some((d) =>
         d.source?.messageId === "binding-input-fresh" && d.status === "turn_started"));
+      if (trigger === "command") {
+        await until(() => (Atomics.load(f.gate, 13) & 16) === 16);
+        f.emit();
+        await until(() => (Atomics.load(f.gate, 13) & 32) === 32);
+        assert.equal(state().events.filter((e) => e.kind === "binding-followed").length, 1);
+        assert.equal(state().messages.filter((m) => m.text === "/rebind").length, 1);
+        assert.equal(state().messages.filter((m) => m.source?.messageId === "binding-input-fresh").length, 1);
+      }
       const delivery = state().deliveries.find((d) => d.source?.messageId === "binding-input-fresh");
       assert.deepEqual(model.map((m) => m.terminal), ["successor", "successor"]);
       await live.runtime.agentAction("p", { action: "send", replyTo: delivery.id, text: "SYNTHETIC_REPLY" });
@@ -972,8 +1013,40 @@ if (!process.argv.includes("task5-child")) {
       assert.deepEqual(sends.filter((p) => JSON.parse(p.content).text.includes("SYNTHETIC_REPLY")).map((p) => p.receive_id), ["FAKE-PRIVATE"]);
       assert.deepEqual(state().messages.find((m) => m.id === f.historical.id), f.historical);
       assert.equal(state().deliveries.find((d) => d.id === "historical-uncertain-model").status, "uncertain");
+      assert.equal(live.runtime.connections.get("q"), otherConnection);
+      assert.ok(!state().messages.some((m) =>
+        m.source?.messageId === "binding-input-foreign" ||
+        (m.projectId === "q" && m.direction === "inbound")));
     });
   }
+
+  test("unreadable suspended Claude ledger refuses /rebind without closing ingress", async (t) => {
+    const f = await integrated(t, { text: "/rebind" });
+    await writeFile(join(f.domain.actualRoot, "managed-claude.sqlite"), "not a database");
+    f.config.managedClaudeRouting = {
+      projects: [{ projectId: "p", ownerId: "FAKE-OWNER", appId: "FAKE-APP" }],
+      profile: {},
+    };
+    const live = await f.launch();
+    const connection = live.runtime.connections.get("p");
+    const warnings = [];
+    t.mock.method(console, "warn", (text) => warnings.push(text));
+    for (let attempt = 0; attempt < 2; attempt++)
+      assert.deepEqual(await live.runtime.resolveBindingFollow("p", { trigger: "auto" }), {
+        status: "refused", code: "binding_follow_ownership_unavailable",
+      });
+    f.emit();
+    await until(() =>
+      connection.getHealthSnapshot().state === "blocked" ||
+      f.rest.some(([operation]) => operation === "send"),
+    );
+    assert.equal(connection.getHealthSnapshot().state, "connected");
+    assert.equal(live.store.snapshot().projects[0].terminalHandle, "t");
+    assert.equal(f.counts.models, 0);
+    assert.match(JSON.parse(f.rest.find(([op]) => op === "send")[1].data.content).text, /无法确认.*归属.*未更换/u);
+    assert.equal(warnings.filter((text) => /无法确认.*归属/u.test(text)).length, 1);
+    await until(() => (Atomics.load(f.gate, 13) & 1) === 1);
+  });
 
   for (const transition of ["paused", "archived", "rebind", "replace"])
     test(

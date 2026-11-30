@@ -90,6 +90,7 @@ import { createForkManagedOutboundSender } from "./managed-outbound-fork-sender.
 import { ContextJournal } from "./context-journal.mjs";
 import { createAuthorityTracker } from "./authority-tracker.mjs";
 import { createInboxRecovery } from "./inbox-recovery.mjs";
+import { BINDING_FOLLOW_OWNERSHIP_UNAVAILABLE } from "./binding-follow.mjs";
 import { AsyncLocalStorage, AsyncResource } from "node:async_hooks";
 import { performance } from "node:perf_hooks";
 import {
@@ -109,6 +110,7 @@ import {
 } from "./plugin-owner.mjs";
 import { createPluginWriteGate } from "./plugin-write-gate.mjs";
 import { createPluginWsRegistry } from "./plugin-ws-registry.mjs";
+import { pendingFeishuWsMessages } from "./feishu-ws-host.mjs";
 import { createCredentialCompletionScope } from "./credential-completion.mjs";
 import { createCredentialJournal } from "./credential-journal.mjs";
 import {
@@ -726,12 +728,18 @@ async function composePlugin(host, options, atomic) {
       return Object.freeze({
         projects() {
           // A failed ledger read cannot prove that a project is unoccupied.
-          if (residualOpenError) throw residualOpenError;
-          const retained = residual ? residual.projects() : [];
-          return [...new Set([
-            ...retained,
-            ...[...listed].filter((projectId) => occupied(projectId, true)),
-          ])];
+          try {
+            if (residualOpenError) throw residualOpenError;
+            const retained = residual ? residual.projects() : [];
+            return [...new Set([
+              ...retained,
+              ...[...listed].filter((projectId) => occupied(projectId, true)),
+            ])];
+          } catch (cause) {
+            throw Object.assign(new Error("Claude owner occupancy unavailable", { cause }), {
+              code: BINDING_FOLLOW_OWNERSHIP_UNAVAILABLE,
+            });
+          }
         },
         // A source the route claimed earlier stays denied whatever chat it is
         // in; the suspension itself fences the anchor chat alone, or the
@@ -4663,6 +4671,19 @@ export function createAtomicPlugin(host, config, options = {}) {
         run,
         assertAdmission,
         receipt,
+        bindingFollowPendingMessages(projectId) {
+          assertAdmission();
+          assertManagedIdentity();
+          const connection = actualRuntime.connections.get(projectId);
+          const group = connectionGroups.get(connection);
+          if (!group || group.retired || group.identity.projectId !== projectId)
+            return [];
+          assertAuthorityTrackerProofCurrent({
+            tracker: authorityTracker, proof: group.proof, projectId,
+          });
+          assertRuntimeWsAttemptCurrent({ runtime: actualRuntime, attempt: group.attempt });
+          return pendingFeishuWsMessages(group.wsHost);
+        },
         resumeBindingFollow(projectId, eventId, resume) {
           // The old ingress/transport proof was retired by the binding
           // commit. Start a new owned job against that committed binding.
@@ -5665,6 +5686,7 @@ export function createAtomicPlugin(host, config, options = {}) {
           throw failure();
         wsHost = created.wsHost;
         registry.track(wsHost);
+        group.wsHost = wsHost;
         rawConnection = created.connection;
         group.outboundRawConnection = rawConnection;
         const capture = (name) => {

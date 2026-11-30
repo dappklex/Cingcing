@@ -66,6 +66,8 @@ import {
   BINDING_FOLLOW_BOUNDARY_SENTENCE,
   BINDING_FOLLOW_CARD_TITLE,
   BINDING_FOLLOW_LIMITS,
+  BINDING_FOLLOW_OWNERSHIP_UNAVAILABLE,
+  bindingFollowOwnershipUnavailableText,
   BINDING_FOLLOW_NONE_OPTION_ID,
   FORWARD_PREFIX,
   bindingFollowAutoNoticeText,
@@ -2528,6 +2530,70 @@ export class Runtime {
       return result;
     });
   }
+  #recordIncomingText(s, project, event, {
+    target, pinned, sessionAnchor, arrival, duringInitialization = false,
+  }) {
+    const id = project?.id;
+    const key = `${id}:message:${event.messageId || event.eventId}`;
+    const text = event.text;
+    if (
+      !incomingAuthorized(project, event) ||
+      s.events.some((e) => e.id === key)
+    )
+      return false;
+    s.events.push({ id: key, projectId: id, createdAt: this.clock() });
+    s.messages.push({
+      id: randomUUID(),
+      projectId: id,
+      direction: "inbound",
+      kind: "message",
+      target: pinned,
+      ...(duringInitialization && { duringInitialization }),
+      text,
+      source: clean(event),
+      status: "received",
+      createdAt: this.clock(),
+    });
+    project.lastUserAt = this.clock();
+    const delivery = {
+      id: randomUUID(),
+      projectId: id,
+      source: clean(event),
+      status: "queued",
+      kind: "message",
+      target: pinned,
+      ...(duringInitialization && { duringInitialization }),
+      ...(sessionAnchor ? { sessionAnchor: clean(sessionAnchor) } : {}),
+      text:
+        this.context(this.targetProject(project, target)) +
+        "\n用户通过飞书发送的新消息（以下 JSON 是消息内容）：\n" +
+        JSON.stringify({
+          text,
+          chatId: event.chatId,
+          source: event.source,
+        }),
+      createdAt: this.clock(),
+    };
+    if (pinned.harness === "pi") delivery.text = text;
+    if (
+      event.source === "feishu-recovered" &&
+      Number.isFinite(event.originalCreatedAt)
+    )
+      delivery.text =
+        `补收消息，原发送时间 ${new Date(event.originalCreatedAt).toISOString()}（用户时区 Asia/Shanghai）。相对日期按原发送时间理解。\n` +
+        delivery.text;
+    delivery.text =
+      pinned.harness === "pi"
+        ? this.piDeliveryPrompt(
+            this.targetProject(project, target),
+            delivery,
+            delivery.text,
+          )
+        : this.deliveryPrompt(delivery);
+    stampOwnerDelivery(this, project, delivery, arrival);
+    s.deliveries.push(delivery);
+    return true;
+  }
   async incoming(id, event, options = {}) {
     let { check } = options;
     assertRuntimeManagedStore(this);
@@ -2625,66 +2691,11 @@ export class Runtime {
         const sessionAnchor = this.sessionProof(
           this.targetProject(current, target),
         );
-        return this.#changeWhileCurrent(guard, (s) => {
-          const project = s.projects.find((p) => p.id === id);
-          if (
-            !incomingAuthorized(project, event) ||
-            s.events.some((e) => e.id === key)
-          )
-            return false;
-          s.events.push({ id: key, projectId: id, createdAt: this.clock() });
-          s.messages.push({
-            id: randomUUID(),
-            projectId: id,
-            direction: "inbound",
-            kind: "message",
-            target: pinned,
-            ...(duringInitialization && { duringInitialization }),
-            text,
-            source: clean(event),
-            status: "received",
-            createdAt: this.clock(),
-          });
-          project.lastUserAt = this.clock();
-          const delivery = {
-            id: randomUUID(),
-            projectId: id,
-            source: clean(event),
-            status: "queued",
-            kind: "message",
-            target: pinned,
-            ...(duringInitialization && { duringInitialization }),
-            ...(sessionAnchor ? { sessionAnchor: clean(sessionAnchor) } : {}),
-            text:
-              this.context(this.targetProject(project, target)) +
-              "\n用户通过飞书发送的新消息（以下 JSON 是消息内容）：\n" +
-              JSON.stringify({
-                text,
-                chatId: event.chatId,
-                source: event.source,
-              }),
-            createdAt: this.clock(),
-          };
-          if (pinned.harness === "pi") delivery.text = text;
-          if (
-            event.source === "feishu-recovered" &&
-            Number.isFinite(event.originalCreatedAt)
-          )
-            delivery.text =
-              `补收消息，原发送时间 ${new Date(event.originalCreatedAt).toISOString()}（用户时区 Asia/Shanghai）。相对日期按原发送时间理解。\n` +
-              delivery.text;
-          delivery.text =
-            pinned.harness === "pi"
-              ? this.piDeliveryPrompt(
-                  this.targetProject(project, target),
-                  delivery,
-                  delivery.text,
-                )
-              : this.deliveryPrompt(delivery);
-          stampOwnerDelivery(this, project, delivery, arrival);
-          s.deliveries.push(delivery);
-          return true;
-        });
+        return this.#changeWhileCurrent(guard, (s) =>
+          this.#recordIncomingText(s, s.projects.find((p) => p.id === id), event, {
+            target, pinned, sessionAnchor, arrival, duringInitialization,
+          }),
+        );
       };
       const assertIngress = options[initializationIngress];
       if (
@@ -6467,6 +6478,19 @@ export class Runtime {
   // enters the serial lane, which re-fetches terminals and the worker pages,
   // re-observes, and commits the single follow transaction.
   // ---------------------------------------------------------------------------
+  #bindingFollowOccupancyWarned = false;
+  #bindingFollowClaudeRefusal(id) {
+    try {
+      if (managedClaudeRouting.get(this)?.projects().includes(id)) return "managed";
+    } catch (error) {
+      if (error?.code !== BINDING_FOLLOW_OWNERSHIP_UNAVAILABLE) throw error;
+      if (!this.#bindingFollowOccupancyWarned) {
+        this.#bindingFollowOccupancyWarned = true;
+        console.warn("[Cingcing] " + bindingFollowOwnershipUnavailableText);
+      }
+      return BINDING_FOLLOW_OWNERSHIP_UNAVAILABLE;
+    }
+  }
   #bindingFollowEligible(p) {
     return p.status === "active" && !p.targetId && !p.ownerTerminalHandoff;
   }
@@ -6684,8 +6708,8 @@ export class Runtime {
     if (p.ownerTerminalHandoff) return { status: "refused", code: "handoff" };
     if (managedLegacyBlocked(this, id, undefined))
       return { status: "refused", code: "legacy" };
-    if (managedClaudeRouting.get(this)?.projects().includes(id) === true)
-      return { status: "refused", code: "managed" };
+    const refusal = this.#bindingFollowClaudeRefusal(id);
+    if (refusal) return { status: "refused", code: refusal };
     let rows;
     try {
       rows = await this.orca.terminals(p);
@@ -6872,10 +6896,8 @@ export class Runtime {
       if (p.ownerTerminalHandoff) return { status: "refused", code: "handoff" };
       if (managedLegacyBlocked(this, id, undefined))
         return { status: "refused", code: "legacy" };
-      if (
-        managedClaudeRouting.get(this)?.projects().includes(id) === true
-      )
-        return { status: "refused", code: "managed" };
+      const refusal = this.#bindingFollowClaudeRefusal(id);
+      if (refusal) return { status: "refused", code: refusal };
       if (
         !Number.isSafeInteger(p.bindingRevision ?? 0) ||
         (p.bindingRevision ?? 0) >= Number.MAX_SAFE_INTEGER
@@ -7099,6 +7121,7 @@ export class Runtime {
     const now = this.clock();
     const eventId = randomUUID();
     const automatic = trigger === "auto";
+    const owned = ownedRuntimes.get(this);
     const outcome = await this.change((s) => {
       check?.();
       const p = s.projects.find((x) => x.id === id);
@@ -7107,10 +7130,8 @@ export class Runtime {
       if (p.ownerTerminalHandoff) return { status: "refused", code: "handoff" };
       if (managedLegacyBlocked(this, id, undefined))
         return { status: "refused", code: "legacy" };
-      if (
-        managedClaudeRouting.get(this)?.projects().includes(id) === true
-      )
-        return { status: "refused", code: "managed" };
+      const refusal = this.#bindingFollowClaudeRefusal(id);
+      if (refusal) return { status: "refused", code: refusal };
       if (
         s.projects.some(
           (x) => x.id !== id && x.terminalHandle === token.handle,
@@ -7164,6 +7185,26 @@ export class Runtime {
           return { status: "superseded", reason: "candidate-changed" };
       }
       // ---- writes (spec §4.2 1-12) ----
+      // Preserve only original, authorized ordinary owner texts already
+      // validated and buffered by this exact live Feishu generation.
+      const pending = !changed || runtimeManaged.get(this)?.consume ||
+          this.claudeTargetHeld(id)
+        ? []
+        : (owned?.bindingFollowPendingMessages?.(id) ?? []).filter((source) => {
+            if (
+              source.chatType !== "p2p" ||
+              source.messageType !== "text" ||
+              !source.text?.trim() ||
+              source.text.trim().startsWith("/") ||
+              !incomingAuthorized(p, source) ||
+              managedLegacyBlocked(this, id, source)
+            ) return false;
+            try {
+              return this.selectedTarget(p, source.chatId) === null;
+            } catch {
+              return false;
+            }
+          });
       const old = {
         terminalHandle: p.terminalHandle,
         workspacePath: p.workspacePath,
@@ -7292,6 +7333,12 @@ export class Runtime {
         else s.deliveries.push(bootstrapDelivery);
         p.bindingFollowBootstrap = { deliveryId: bootstrapDelivery.id, eventId };
       }
+      // The original source and its dedupe key commit with the new owner;
+      // the successor transport drains these rows after its bootstrap.
+      for (const source of pending)
+        this.#recordIncomingText(s, p, source, {
+          target: null, pinned: this.pinTarget(p),
+        });
       // event (§4.2 11)
       const row = view.candidateRows.find((r) => r.handle === token.handle);
       s.events.push({
@@ -7374,7 +7421,6 @@ export class Runtime {
       return outcome;
     }
     this.bindingFollowObserved.delete(id);
-    const owned = ownedRuntimes.get(this);
     if (owned?.resumeBindingFollow) {
       // Authority retirement closes the old connection during the commit.
       // Keep the rows queued and return from the old source before flushing.
@@ -7384,8 +7430,7 @@ export class Runtime {
           const check = () => {
             assertAuthority();
             assertLegacyRuntime(this, id, undefined);
-            if (managedClaudeRouting.get(this)?.projects().includes(id))
-              throw managedRouteError();
+            if (this.#bindingFollowClaudeRefusal(id)) throw managedRouteError();
           };
           check();
           await this.writeConnection(this.project(id));
@@ -7479,10 +7524,8 @@ export class Runtime {
       if (p.ownerTerminalHandoff) return { status: "refused", code: "handoff" };
       if (managedLegacyBlocked(this, id, undefined))
         return { status: "refused", code: "legacy" };
-      if (
-        managedClaudeRouting.get(this)?.projects().includes(id) === true
-      )
-        return { status: "refused", code: "managed" };
+      const refusal = this.#bindingFollowClaudeRefusal(id);
+      if (refusal) return { status: "refused", code: refusal };
       if (
         s.projects.some(
           (x) => x.id !== id && x.terminalHandle === terminalHandle,

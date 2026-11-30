@@ -16,6 +16,11 @@ const apply = Reflect.apply,
   monotonic = performance.now.bind(performance);
 const registryHosts = new WeakMap();
 const ingressHosts = new WeakMap();
+const pendingMessageReaders = new WeakMap();
+// INTERNAL: only the original host can supply its validated, bounded IPC frames.
+export function pendingFeishuWsMessages(host) {
+  return pendingMessageReaders.get(host)?.() ?? [];
+}
 // INTERNAL, captured by the original owned adapter before start. Publication
 // unblocks this host's event lane only; observers still authorize their work.
 export function holdFeishuWsIngressForReadySlot(host, assertCurrent) {
@@ -1022,7 +1027,19 @@ function createHost(options, asyncObservers) {
       };
     }
   const host = Object.freeze(methods);
-  if (asyncObservers) ingressHosts.set(host, bindIngressReady);
+  if (asyncObservers) {
+    ingressHosts.set(host, bindIngressReady);
+    pendingMessageReaders.set(host, () => {
+      if (fenced || !ingressPublished || !startAcknowledged) return [];
+      const events = [];
+      for (const record of pending.values()) {
+        if (record.lane !== "event") continue;
+        const frame = JSON.parse(record.encoded);
+        if (frame.type === "canonical-event") events.push(frame.payload);
+      }
+      return events;
+    });
+  }
   registryHosts.set(host, {
     identity: null,
     claimable: () => !used && !fenced && !ownershipUnknown,
