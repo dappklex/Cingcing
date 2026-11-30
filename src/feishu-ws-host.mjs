@@ -141,6 +141,7 @@ function createHost(options, asyncObservers) {
           "beforeAcknowledge",
           "callbackTimeoutMs",
           "startupRetryLimitMs",
+          "holdIngressAck",
         ]
       : []),
   ];
@@ -154,7 +155,8 @@ function createHost(options, asyncObservers) {
     ) ||
     !id(options.runId) ||
     !Number.isSafeInteger(options.generation) ||
-    options.generation < 1
+    options.generation < 1 ||
+    (options.holdIngressAck !== undefined && options.holdIngressAck !== true)
   )
     throw error("invalid_options");
   for (const k of [
@@ -243,6 +245,7 @@ function createHost(options, asyncObservers) {
   let worker,
     ownershipUnknown = false,
     used = false,
+    holdIngressAck = options.holdIngressAck === true,
     fenced = false,
     openingReject,
     openingResolve,
@@ -952,6 +955,7 @@ function createHost(options, asyncObservers) {
               appId: input.appId,
               appSecret: input.appSecret,
               botId: input.botId,
+              ...(holdIngressAck && { holdIngressAck: true }),
               ...(controlEvents.length ? { controlEvents } : {}),
             },
           });
@@ -972,6 +976,17 @@ function createHost(options, asyncObservers) {
       }
       return opening;
     },
+    ...(holdIngressAck && {
+      releaseIngressAck() {
+        if (!holdIngressAck || fenced) return;
+        try {
+          if (used) send("release-ingress-ack", {});
+          holdIngressAck = false;
+        } catch {
+          fail("protocol_error");
+        }
+      },
+    }),
     refreshHealth(input = {}) {
       if (
         !input ||

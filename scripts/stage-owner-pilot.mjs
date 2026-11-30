@@ -34,11 +34,19 @@ import {
 import { verifyRestrictedArtifact } from "./release/verify-restricted-artifact.mjs";
 import { checkWorkerOutboxFallback } from "./release/worker-outbox-preflight.mjs";
 import {
+  assertStagedBindings,
+  bindPredecessorFault,
+  checkStagedConnections,
+  checkStagedFallback,
+  stagedStopEvidence,
+  stagedStopReceipt,
+} from "./release/staged-release-connections.mjs";
+import {
   deadHandoverPredecessor,
   liveHandoverPredecessor,
   rederiveSuccessorHandover,
 } from "./release/claude-handover-predecessor.mjs";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
   appendFileSync,
@@ -137,6 +145,40 @@ const jsonFile = (path, value) =>
     flag: "wx",
     mode: 0o600,
   });
+const stateAt = (site) => JSON.parse(readFileSync(join(site.stateDir, "state.json")));
+function stagedPredecessorSnapshot(site, pid, path) {
+  const original = originalProcess(pid);
+  const snap = hostQuery(site, ["plugin", "dev", "request", path, "snapshot"]).result;
+  const state = stateAt(site);
+  need(Number(readFileSync(join(site.stateDir, "worker.lock"), "utf8")) === pid &&
+    originalProcess(pid) === original, "Predecessor writer changed while observing connections");
+  return { snap, state };
+}
+function recordStagedStop(site, ready) {
+  const receipt = stagedStopReceipt(site);
+  const temporary = receipt + "." + randomUUID();
+  try {
+    jsonFile(temporary, {
+      stage: site.stage, runtimeId: site.runtimeId, pid: site.oldWorker, contextPid: site.oldContext,
+      gateHash: sha(JSON.stringify(site.admissionGate)),
+      artifactsSha256: sha(readFileSync(join(site.stage, "artifacts.json"))),
+      ready, fault: site.admissionGate.fault, recordedAt: Date.now(),
+    });
+    renameSync(temporary, receipt);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+}
+function assertLedgerExecutorsStopped(site) {
+  for (const leaf of ["conversations.sqlite", "managed-claude.sqlite"]) {
+    const ledger = new DatabaseSync(join(site.stateDir, leaf), { readOnly: true });
+    try {
+      need(!managedExecutorRelease(ledger), "Managed executor cleanup unconfirmed in " + leaf);
+    } finally {
+      ledger.close();
+    }
+  }
+}
 // The authorized Claude routing scope, exactly as the staged state's own
 // selection file names it (the same shape readClaudeRoutingSelection checks):
 // the project ids the release may later attribute on a rollback. An absent
@@ -539,12 +581,18 @@ if (
   action === "prepare-after-handover"
 ) {
   const handoverUsage =
-    "Usage: stage-owner-pilot.mjs prepare-after-handover <new-release-dir> --confirm <digest> [--failed-stage <failed-release-dir>]";
+    "Usage: stage-owner-pilot.mjs prepare-after-handover <new-release-dir> --confirm <digest> [--failed-stage <failed-release-dir> | --admission-gate <all-online|project-id>]";
   let confirm;
   let failedStage;
+  let admissionMode;
   need(flags.length % 2 === 0, handoverUsage);
   for (let i = 0; i < flags.length; i += 2) {
     const flag = flags[i];
+    if (flag === "--admission-gate") {
+      need(admissionMode === undefined && flags[i + 1]?.trim(), handoverUsage);
+      admissionMode = flags[i + 1];
+      continue;
+    }
     need(
       (flag === "--confirm" || flag === "--failed-stage") &&
         typeof flags[i + 1] === "string" &&
@@ -562,6 +610,7 @@ if (
       : true,
     handoverUsage,
   );
+  need(admissionMode === undefined || failedStage === undefined, handoverUsage);
   need(absent(stage), "Choose a new release directory");
   execFileSync("git", ["diff", "--quiet", "HEAD"], { cwd: root });
   const repo = execFileSync("git", ["worktree", "list", "--porcelain"], {
@@ -596,12 +645,30 @@ if (
         pluginList,
       })
     : liveHandoverPredecessor({ stateDir, state, host });
+  let admissionGate;
+  let digest = evidence.digest;
+  if (admissionMode !== undefined) {
+    const running = pluginList.filter((plugin) => plugin.pluginKey === "local.cingcing");
+    need(running.length === 1 && running[0].isDev &&
+      running[0].status === "running" && !running[0].needsReconsent,
+      "Original plugin is not current");
+    const predecessor = JSON.parse(readFileSync(join(evidence.predecessorStage, "site.json")));
+    const path = join(evidence.predecessorStage, "candidate");
+    need(predecessor.candidate === path, "Predecessor candidate root changed");
+    const observed = stagedPredecessorSnapshot(siteLike, evidence.predecessor.pid, path);
+    admissionGate = bindPredecessorFault(
+      predecessor, observed.state, observed.snap,
+      admissionMode === "all-online" ? null : admissionMode,
+    );
+    digest = sha(JSON.stringify(["cingcing/staged-candidate/v1", stage, evidence.digest, admissionGate]));
+  }
   if (action === "inspect-handover-predecessor") {
     console.log(
       JSON.stringify({
         mode: evidence.mode,
         predecessorStage: evidence.predecessorStage,
-        digest: evidence.digest,
+        digest,
+        ...(admissionGate && { fault: admissionGate.fault, protectedProjects: admissionGate.bindings.map(([id]) => id) }),
         checks: {
           predecessorEvidence: "PASS",
           coreHandover: "PASS",
@@ -610,7 +677,7 @@ if (
       }),
     );
   } else {
-    need(confirm === evidence.digest, "evidence changed since inspect");
+    need(confirm === digest, "evidence changed since inspect");
     need(
       dirname(stage) === releaseParent,
       "Stage under the existing unwatched release archive",
@@ -657,10 +724,13 @@ if (
       }),
       projectId: oldSpec.projectId,
       scopeDigest: oldSpec.scopeDigest,
-      activeProjects: state.projects
+      activeProjects: admissionGate ? admissionGate.bindings.map(([id]) => id) : state.projects
         .filter((p) => p.status === "active")
         .map((p) => p.id),
-      connectedAtPrepare: connectedProjects(state),
+      connectedAtPrepare: admissionGate
+        ? admissionGate.bindings.map(([id]) => id).filter((id) => id !== admissionGate.fault?.id)
+        : connectedProjects(state),
+      ...(admissionGate && { admissionGate }),
       restrictedExecutable: launch.executableIdentity,
       stage,
       home: realpathSync(homedir()),
@@ -755,7 +825,7 @@ if (
         oldWorker: site.oldWorker,
         oldContext: site.oldContext,
         mode: evidence.mode,
-        digest: evidence.digest,
+        digest,
       }),
     );
   }
@@ -1111,6 +1181,10 @@ if (
     verifyStartingJournal(spec.stateDir, spec.initialSchema);
     console.log("Dead predecessor evidence re-verified");
   } else if (action === "verify") {
+    if (spec.admissionGate) {
+      need(absent(join(spec.backup, "handoff.json")), "The stopped observation is already sealed");
+      rmSync(stagedStopReceipt(spec), { force: true });
+    }
     assertHost(spec);
     const host = hostQuery(spec, ["status"]);
     need(
@@ -1176,8 +1250,8 @@ if (
         mainPid: spec.oldWorker,
         contextPid: spec.oldContext,
         active: active.length,
-        connected: active.filter((p) => p.connectionStatus === "connected")
-          .length,
+        [spec.admissionGate ? "persistedConnected" : "connected"]:
+          active.filter((p) => p.connectionStatus === "connected").length,
         targetTransport: active.find((p) => p.id === spec.projectId)
           ?.connectionStatus,
         schema: spec.initialSchema ?? 5,
@@ -1187,7 +1261,17 @@ if (
     verifyRestrictedArtifact();
     if (spec.recoveredR8) checkRecoveredWriter(spec,state,readRecoveredR8(dirname(stage)));
     if (spec.atomicPredecessor || spec.recoveredR8) assertAtomicPilotStopped(spec, state);
-    if (spec.recoveredR8 || spec.ordinaryR13 || spec.ownerPilotSettledCandidate || ["r7","r8","r9","r10","r11-selection"].includes(spec.atomicPredecessor?.release)) {
+    if (spec.admissionGate) {
+      const observed = stagedPredecessorSnapshot(spec, spec.oldWorker, spec.oldRoot);
+      liveHandoverPredecessor({
+        stateDir: spec.stateDir, state: observed.state,
+        host: { hostPid: spec.hostPid, runtimeId: spec.runtimeId, hostProcess: spec.hostProcess },
+      });
+      const ready = checkStagedConnections(spec, observed.state, observed.snap, spec.admissionGate.fault);
+      // Refresh only the observation of the exact fault bound at prepare.
+      recordStagedStop(spec, ready);
+      console.log(JSON.stringify({ liveConnected: ready.length, fault: spec.admissionGate.fault }));
+    } else if (spec.recoveredR8 || spec.ordinaryR13 || spec.ownerPilotSettledCandidate || ["r7","r8","r9","r10","r11-selection"].includes(spec.atomicPredecessor?.release)) {
       const verified = verifiedConnections(spec);
       assertReleaseConnections(state, spec, verified);
       const online = connectedProjects(state);
@@ -1279,6 +1363,11 @@ if (
     try {
       need(sqliteFacts(dbFile) === (spec.initialSchema ?? 5), "Unexpected predecessor schema");
       const state = JSON.parse(readFileSync(join(spec.stateDir, "state.json")));
+      const stagedPredecessor = spec.admissionGate && stagedStopEvidence(spec);
+      if (spec.admissionGate) {
+        assertStagedBindings(spec, state);
+        assertLedgerExecutorsStopped(spec);
+      }
       need(
         pilotProject(state, (spec.atomicPredecessor || spec.recoveredR8 || spec.ordinaryR13 || spec.ownerPilotSettledCandidate) && spec.sqliteId).scopeDigest === spec.scopeDigest,
         "Approved scope changed",
@@ -1310,7 +1399,11 @@ if (
         runtimeId: spec.runtimeId,
         oldWorker: spec.oldWorker,
         oldContext: spec.oldContext,
-        ...((spec.recoveredR8 || spec.ordinaryR13 || spec.ownerPilotSettledCandidate || ["r7","r8","r9","r10","r11-selection"].includes(spec.atomicPredecessor?.release)) && {
+        ...(stagedPredecessor && {
+          stagedPredecessorSha: stagedPredecessor.hash,
+          connectedBeforeStop: stagedPredecessor.ready,
+        }),
+        ...((!stagedPredecessor && (spec.recoveredR8 || spec.ordinaryR13 || spec.ownerPilotSettledCandidate || ["r7","r8","r9","r10","r11-selection"].includes(spec.atomicPredecessor?.release))) && {
           connectedBeforeStop:[...new Set([...verifiedConnections(spec), ...connectedProjects(state)])],
         }),
         claudeLedger: claudeLedgerCopy ?? null,
@@ -1534,9 +1627,20 @@ if (action === "record-candidate" || action === "observe-before-rollback") {
     "Writer recorded. Wait for complete recovery before starting a trial");
   const current = JSON.parse(readFileSync(join(spec.stateDir,"state.json")));
   const seal = JSON.parse(readFileSync(join(spec.backup,"handoff.json")));
-  if (spec.connectedAtPrepare)
-    need(Array.isArray(seal.connectedBeforeStop), "Missing sealed connection observation");
-  if (action === "observe-before-rollback") {
+  if (spec.admissionGate && action === "record-candidate") {
+    need(seal.stagedPredecessorSha === stagedStopEvidence(spec).hash, "Sealed predecessor observation changed");
+    if (snapshot.candidateAdmission?.state === "pending") {
+      checkStagedConnections(spec, current, snapshot);
+      hostQuery(spec, ["plugin", "dev", "request", spec.candidate, "admit-candidate"]);
+    } else need(snapshot.candidateAdmission?.state === "open", "Missing candidate admission gate");
+    const complete = JSON.parse(readFileSync(join(stage, "candidate-complete.json")));
+    assert.deepEqual(complete.generation, generation, "Completed writer identity changed");
+    console.log(JSON.stringify({
+      ...receipt, admission: "open", unservedIngress: snapshot.candidateAdmission.unserved,
+    }));
+  } else if (action === "observe-before-rollback") {
+    if (spec.connectedAtPrepare)
+      need(Array.isArray(seal.connectedBeforeStop), "Missing sealed connection observation");
     need(spec.atomicPredecessor?.release === "r11-selection", "Unsupported maintenance predecessor");
     const completeFile = join(stage,"candidate-complete.json");
     if (!absent(completeFile)) assert.deepEqual(JSON.parse(readFileSync(completeFile)).generation, generation,
@@ -1545,6 +1649,8 @@ if (action === "record-candidate" || action === "observe-before-rollback") {
     appendFileSync(join(stage,"rollback-connections.jsonl"),JSON.stringify(sample)+"\n",{mode:0o600});
     console.log(JSON.stringify({connected:sample.connected.length,unknown:sample.unknown.length}));
   } else {
+    if (spec.connectedAtPrepare)
+      need(Array.isArray(seal.connectedBeforeStop), "Missing sealed connection observation");
     let connected;
     if (spec.atomicPredecessor?.release === "r11-selection" || spec.independentR10Operation) {
       assertTargetConnections(snapshot, spec);
@@ -1617,13 +1723,18 @@ if (action === "seal-rollback") {
         const state = JSON.parse(readFileSync(join(spec.stateDir, "state.json")));
         if (spec.recoveredR8) checkRecoveredBaseline(spec,state,readRecoveredR8(dirname(stage)));
         assertAtomicPilotStopped(spec, state);
+      } else if (!attempted && spec.admissionGate) {
+        const seal = JSON.parse(readFileSync(join(spec.backup, "handoff.json")));
+        need(seal.stagedPredecessorSha === stagedStopEvidence(spec).hash, "Sealed predecessor observation changed");
+        assertStagedBindings(spec, stateAt(spec));
       } else if (!attempted)
         need(
           !JSON.parse(readFileSync(join(spec.stateDir, "state.json")))
             .ownerPilotLedger,
           "Unexpected owner enrollment",
         );
-      if (schema === 6) {
+      if (spec.admissionGate) assertLedgerExecutorsStopped(spec);
+      else if (schema === 6) {
         const ledger = new DatabaseSync(sql, { readOnly: true });
         try {
           // Stop receipts must come from the actual registry. An unresolved
@@ -1760,6 +1871,8 @@ if (action === "reconcile") {
     for (const row of post[name]) {
       const seen = map.get(row.id);
       need(seen, "Missing retained Core ID");
+      if (row.kind === "candidate_ingress_unserved")
+        assert.deepEqual(seen, row, "Candidate ingress disposition changed");
       for (const field of [
         "projectId",
         "source",
@@ -1846,7 +1959,9 @@ if (action === "reconcile") {
   // the handover record only grown, every sealed row still there unchanged.
   const claude = claudeLedgerRetention({ stateDir: spec.stateDir, stage, current, post });
   let connectionRecovery;
-  if (spec.atomicPredecessor?.release === "r11-selection") {
+  if (spec.admissionGate) {
+    connectionRecovery = checkStagedFallback(spec, post, current, snap);
+  } else if (spec.atomicPredecessor?.release === "r11-selection") {
     const handoff=JSON.parse(readFileSync(join(stage,"postpilot-backup/handoff.json")));
     const attempted=!absent(join(stage,"candidate-attempt.json"));
     if (handoff.attempted !== undefined) need(handoff.attempted===attempted,"Wrong candidate attempt evidence");

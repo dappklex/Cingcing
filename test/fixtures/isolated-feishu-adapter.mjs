@@ -174,7 +174,14 @@ if (!isMainThread) {
                   break;
                 }
               }
-            else eventDispatcher.h["im.message.receive_v1"](raw);
+            else {
+              const response = eventDispatcher.h["im.message.receive_v1"](raw);
+              if (workerData.countEventResponses)
+                void Promise.resolve(response).then(
+                  () => Atomics.add(gate, 9, 1),
+                  () => Atomics.add(gate, 9, -1),
+                );
+            }
           }
         };
         this.stop = () => {

@@ -336,6 +336,7 @@ async function composePlugin(host, options, atomic) {
   let closed = false,
     closePromise,
     recovery = Promise.resolve(),
+    candidateBusinessRecovery,
     startup = "recovering",
     healthJob,
     healthDirty = false;
@@ -1039,6 +1040,7 @@ async function composePlugin(host, options, atomic) {
       claudeRouting,
       groupAudiences: store.snapshot().managedGroupAudiences,
       groupBotOpenId: atomic?.groupBotOpenId,
+      candidatePending: atomic?.candidatePending,
       secrets,
       orca,
       // A caller supplying a custom Orca transport must explicitly supply its
@@ -1066,7 +1068,7 @@ async function composePlugin(host, options, atomic) {
     if (atomic) atomic.attachRuntime(runtime);
     if (atomic) atomic.stage("bridge");
     bridge = await (atomic
-      ? atomic.run(() => createBridge(runtime))
+      ? atomic.run(() => createBridge(runtime, atomic.candidatePending))
       : createBridge(runtime));
     if (atomic) atomic.assertAdmission();
     runtime.endpoint = bridge.endpoint;
@@ -1108,6 +1110,8 @@ async function composePlugin(host, options, atomic) {
             if (closed) throw new Error("Cingcing 已关闭。");
             return atomic
               ? atomic.run(async () => {
+                  if (atomic.candidatePending() && !["snapshot", "admit-candidate"].includes(name))
+                    throw Error("candidate_admission_pending");
                   const result = await fn(input);
                   atomic.assertAdmission();
                   return result;
@@ -1195,7 +1199,7 @@ async function composePlugin(host, options, atomic) {
       }),
     );
     const syncNative = () => {
-      if (closed || !runtime.native) return Promise.resolve();
+      if (closed || atomic?.candidatePending() || !runtime.native) return Promise.resolve();
       if (nativePoll) return nativePoll;
       nativePoll = runtime
         .syncNative()
@@ -1211,6 +1215,11 @@ async function composePlugin(host, options, atomic) {
     handle("snapshot", () => {
       const state = runtime.healthSnapshot(store.snapshot());
       const snapshot = panelSnapshot({ ...state, worker: workerHealth(state, startup) });
+      if (atomic?.stagedCandidate)
+        snapshot.candidateAdmission = {
+          state: atomic.candidatePending() ? "pending" : "open",
+          unserved: state.events.filter((event) => event.kind === "candidate_ingress_unserved").length,
+        };
       const handover = atomic?.ownerPilotConfigured
         ? ownerPilotHandoverInEffect(state, state.ownerPilotLedger?.projectId)
         : null;
@@ -2071,6 +2080,7 @@ async function composePlugin(host, options, atomic) {
     handle("acknowledge", (input) => runtime.acknowledgeDelivery(input));
     handle("watch-worker", (input) => workerWatch.register(input));
     const checkProjects = async () => {
+      if (atomic?.candidatePending()) throw Error("candidate_admission_pending");
       if (atomic && startup === "complete")
         await atomic.queueOwnerPilotStartupNotice(runtime.contextJournal?.service).catch(() => {});
       const [result] = await Promise.all([runtime.tick(), workerWatch.tick()]);
@@ -2079,6 +2089,23 @@ async function composePlugin(host, options, atomic) {
     handle("check", async () => {
       await checkProjects();
       return { ok: true };
+    });
+    if (atomic?.stagedCandidate) handle("admit-candidate", async (input) => {
+      if (input !== null && input !== undefined) throw Error("candidate_admission_invalid_input");
+      if (!candidateBusinessRecovery) {
+        if (startup !== "complete") throw Error("candidate_transport_recovering");
+        atomic.confirmCandidate(store.snapshot(), runtime.healthSnapshot());
+        candidateBusinessRecovery = atomic.run(async () => {
+          await runtime.resumeCandidateStartup();
+          if (!closed) await startGroupEndpoints();
+          if (!closed) void syncNative();
+        });
+        void candidateBusinessRecovery.catch(() => diagnostic(
+          "candidate_business_recovery_failed",
+          "候选已放行业务接纳，但积压恢复未完成，请检查后台状态。",
+        )).catch(() => {});
+      }
+      return { state: "open" };
     });
     const commands = host.commands,
       registerCommand = commands.register;
@@ -2095,6 +2122,16 @@ async function composePlugin(host, options, atomic) {
     // ready timeout is shorter than recovering multiple project bots.
     if (atomic) atomic.assertAdmission();
     recovery = atomic ? atomic.run(() => recoverAll()) : recoverAll();
+    async function startGroupEndpoints() {
+      if (!groupRouting) return;
+      const factory =
+        options.connectionFactory ?? ((config) => new FeishuConnection(config));
+      await groupRouting.startEndpoints(async (config) => {
+        const appSecret = await secrets.get(`group-app:${config.appId}`);
+        if (!appSecret) throw new Error("Group application credential unavailable");
+        return factory({ ...config, appSecret });
+      });
+    }
     function recoverAll() {
       return Promise.resolve()
         .then(async () => {
@@ -2110,15 +2147,7 @@ async function composePlugin(host, options, atomic) {
             }
           }
           if (!closed) await runtime.start();
-          if (!closed && groupRouting) {
-            const factory =
-              options.connectionFactory ?? ((config) => new FeishuConnection(config));
-            await groupRouting.startEndpoints(async (config) => {
-              const appSecret = await secrets.get(`group-app:${config.appId}`);
-              if (!appSecret) throw new Error("Group application credential unavailable");
-              return factory({ ...config, appSecret });
-            });
-          }
+          if (!closed && !atomic?.candidatePending()) await startGroupEndpoints();
         })
         .then(async () => {
           if (closed) return;
@@ -2140,6 +2169,7 @@ async function composePlugin(host, options, atomic) {
       if (closed) return;
       if (atomic && startup === "complete")
         void runtime.recheckTransport().catch(() => {});
+      if (atomic?.candidatePending()) return;
       checkProjects().catch(() =>
         diagnostic(
           "periodic_check_failed",
@@ -2184,10 +2214,11 @@ export function createAtomicPlugin(host, config, options = {}) {
     ) ||
     Reflect.ownKeys(config).some(
       (k) =>
-        ![...required, "projectBaseDirectory", "ownerPilotStartupInputs", "assertOwnerPilotSiteCurrent", "recoveredOwnerOperationId", "managedGroupRouting", "managedClaudeRouting", "ownerPilotSettlementSite"].includes(k) ||
+        ![...required, "projectBaseDirectory", "ownerPilotStartupInputs", "assertOwnerPilotSiteCurrent", "recoveredOwnerOperationId", "managedGroupRouting", "managedClaudeRouting", "ownerPilotSettlementSite", "confirmCandidateAdmission"].includes(k) ||
         !Object.hasOwn(Object.getOwnPropertyDescriptor(config, k), "value"),
     ) ||
     (config.assertOwnerPilotSiteCurrent !== undefined && (types.isProxy(config.assertOwnerPilotSiteCurrent) || typeof config.assertOwnerPilotSiteCurrent !== "function")) ||
+    (config.confirmCandidateAdmission !== undefined && (types.isProxy(config.confirmCandidateAdmission) || typeof config.confirmCandidateAdmission !== "function")) ||
     (config.projectBaseDirectory !== undefined &&
       (typeof config.projectBaseDirectory !== "string" ||
         !isAbsolute(config.projectBaseDirectory)))
@@ -2208,6 +2239,7 @@ export function createAtomicPlugin(host, config, options = {}) {
       ]),
     ),
   );
+  let candidatePending = config.confirmCandidateAdmission !== undefined;
   // Only the trusted local composition supplies these deployment inputs.
   const ownerStartup = config.ownerPilotStartupInputs === undefined ? undefined :
     snapshotManagedInteractiveStartupInputs(config.ownerPilotStartupInputs, restrictedLaunch);
@@ -4583,6 +4615,17 @@ export function createAtomicPlugin(host, config, options = {}) {
   const atomic = {
     gate,
     run,
+    stagedCandidate: candidatePending,
+    candidatePending: () => candidatePending,
+    confirmCandidate(state, live) {
+      assertAdmission();
+      if (!candidatePending) throw Error("candidate_admission_already_open");
+      if (config.confirmCandidateAdmission(state, live) !== undefined)
+        throw Error("candidate_admission_invalid_confirmation");
+      candidatePending = false;
+      for (const group of uses)
+        if (!group.retired) group.releaseIngressAck?.();
+    },
     stage(value) {
       stage = value;
     },
@@ -5217,6 +5260,34 @@ export function createAtomicPlugin(host, config, options = {}) {
           attempt: group.attempt,
         });
       };
+      const retainCandidateIngress = (type, event) => {
+        guard();
+        const project = apply(mainStoreSnapshot, rawStore, []).projects.find(
+          (item) => item.id === identity.projectId,
+        );
+        const sourceKey = type === "message" ? event.messageId : event.eventId;
+        const id = JSON.stringify(["candidate_ingress_unserved", identity.projectId, identity.appId, type, sourceKey]);
+        const source = Object.fromEntries(
+          ["eventId", "messageId", "actorId", "chatId", "chatType", "commentId"]
+            .filter((key) => Object.hasOwn(event, key))
+            .map((key) => [key, event[key]]),
+        );
+        return storeTransaction((draft) => {
+          if (!draft.events.some((record) => record.id === id))
+            draft.events.push({
+              id,
+              kind: "candidate_ingress_unserved",
+              projectId: identity.projectId,
+              appId: identity.appId,
+              generation: identity.generation,
+              ownerId: project.ownerId,
+              bindingRevision: project.bindingRevision ?? 0,
+              type,
+              source,
+              createdAt: Date.now(),
+            });
+        }).then(() => ({ status: "ignored" }));
+      };
       function nativeVoid(original, done, no) {
         if (!types.isPromise(original)) throw failure();
         Reflect.apply(then, original, [
@@ -5590,8 +5661,10 @@ export function createAtomicPlugin(host, config, options = {}) {
           appId: identity.appId,
           runId: randomUUID(),
           generation: identity.generation,
+          ...(candidatePending && { holdIngressAck: true }),
           callbacks: {
             onMessage: (event) => {
+              if (candidatePending) return retainCandidateIngress("message", event);
               if (typeof event?.text === "string" && (event.text.startsWith(ownerSuccessorCommand) || event.text.startsWith(independentCommand) || event.text.startsWith(independentLoginCommand)) && !managedAssembly?.pilot?.successor)
                 return context.getStore()?.pending && context.getStore().dispatchCheck===guard
                   ? receiveSuccessor(event, group, () => apply(callbackFns.onMessage,undefined,[event,{check:guard}]))
@@ -5614,6 +5687,8 @@ export function createAtomicPlugin(host, config, options = {}) {
               ]);
             },
             onCard: (event, deadline) => {
+              if (candidatePending)
+                return retainCandidateIngress("card", event).then(() => {});
               const chatId = event.chatId;
               const reserved = () => {
                 const binding = managedAssembly?.pilot?.binding;
@@ -5644,8 +5719,9 @@ export function createAtomicPlugin(host, config, options = {}) {
               };
               return apply(callbackFns.onCard, undefined, [event, { check, stagePicker }]);
             },
-            onComment: (event) =>
-              apply(callbackFns.onComment, undefined, [event, { check: guard }]),
+            onComment: (event) => candidatePending
+              ? retainCandidateIngress("comment", event).then(() => {})
+              : apply(callbackFns.onComment, undefined, [event, { check: guard }]),
             onHealth: (health) =>
               apply(callbackFns.onHealth, undefined, [
                 health,
@@ -5664,6 +5740,11 @@ export function createAtomicPlugin(host, config, options = {}) {
         )
           throw failure();
         wsHost = created.wsHost;
+        if (candidatePending) {
+          const release = wsHost.releaseIngressAck;
+          if (typeof release !== "function") throw failure();
+          group.releaseIngressAck = () => apply(release, wsHost, []);
+        }
         registry.track(wsHost);
         rawConnection = created.connection;
         group.outboundRawConnection = rawConnection;

@@ -72,6 +72,7 @@ export function runFeishuWsWorker({
   let context,
     ws,
     started = false,
+    holdIngressAck = false,
     closed = false,
     sent = 0,
     outstanding = new Map(),
@@ -103,9 +104,27 @@ export function runFeishuWsWorker({
     }
     sent = seq;
     port.postMessage(frame);
-    return true; // String-only, no transfer list, checked before clone.
+    return seq; // String-only, no transfer list, checked before clone.
+  };
+  const forwardIngress = (type, event) => {
+    const seq = send(type, event);
+    if (!seq) throw new Error("WS event not accepted");
+    if (!holdIngressAck) return {};
+    // The SDK waits for this handler before sending its wire response.
+    // A timeout reports failure and keeps the original IPC credit occupied
+    // until the parent's exact ACK or disposal.
+    const frame = outstanding.get(seq);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(Error("WS event persistence unconfirmed")), 2000);
+      frame.finish = (accepted) => {
+        clearTimeout(timer);
+        if (accepted) resolve({});
+        else reject(Error("WS event persistence unconfirmed"));
+      };
+    });
   };
   const closeSdk = () => {
+    for (const frame of outstanding.values()) frame.finish?.(false);
     try {
       consume(ws?.close({ force: true }));
     } catch {}
@@ -230,9 +249,16 @@ export function runFeishuWsWorker({
       if (pending) {
         outstanding.delete(f.payload.seq);
         bytes -= pending.size;
+        pending.finish?.(true);
       }
       // Exact duplicate ACKs do not grant credit. Old entries need no tombstones.
       flushHealth();
+      return;
+    }
+    if (f.type === "release-ingress-ack") {
+      if (!started || closed || !holdIngressAck || !exact(f.payload, []))
+        throw Error();
+      holdIngressAck = false;
       return;
     }
     if (f.type === "refresh") {
@@ -256,13 +282,16 @@ export function runFeishuWsWorker({
       }
       return;
     }
+    const hasHold = Object.hasOwn(f.payload ?? {}, "holdIngressAck");
+    const startKeys = ["appId", "appSecret", "botId", ...(hasHold ? ["holdIngressAck"] : [])];
     if (
       f.type !== "start" ||
       started ||
       closed ||
-      (!exact(f.payload, ["appId", "appSecret", "botId"]) &&
+      (hasHold && f.payload.holdIngressAck !== true) ||
+      (!exact(f.payload, startKeys) &&
         !(
-          exact(f.payload, ["appId", "appSecret", "botId", "controlEvents"]) &&
+          exact(f.payload, [...startKeys, "controlEvents"]) &&
           Array.isArray(f.payload.controlEvents) &&
           f.payload.controlEvents.length >= 1 &&
           f.payload.controlEvents.length <= 2 &&
@@ -281,6 +310,7 @@ export function runFeishuWsWorker({
     )
       throw Error();
     started = true;
+    holdIngressAck = hasHold;
     const { appId, appSecret, botId } = f.payload;
     let opened = false, pendingRetryObservation = false;
     let ping = null, lastPongAt = null, watchdog = null;
@@ -347,8 +377,7 @@ export function runFeishuWsWorker({
         }
         if (event) {
           lastCanonicalEventAt = Date.now();
-          if (!send("canonical-event", event))
-            throw new Error("WS event not accepted");
+          return forwardIngress("canonical-event", event);
         }
         return {};
       },
@@ -363,9 +392,7 @@ export function runFeishuWsWorker({
           return type === "card-event" ? unverifiedCardClickResponse() : {};
       }
       lastCanonicalEventAt = Date.now();
-      if (!send(type, event)) throw new Error("WS event not accepted");
-      // Feishu's immediate callback ACK does not return the parent IPC credit.
-      return {};
+      return forwardIngress(type, event);
     };
     const controlEvents = f.payload.controlEvents ?? [];
     if (controlEvents.includes("card-event"))
