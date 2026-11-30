@@ -3631,3 +3631,28 @@ test("C2 T-L4 a queued stale followup predating the move is cancelled, not submi
   assert.equal(fresh.status, "input_accepted");
   assert.ok(f.prompts.some((pt) => pt.includes(freshText)));
 });
+
+test("C2 T-L5 the flush fence stays inside the scheduler kind: a stale queued bootstrap is not its business", async (t) => {
+  const f = await bfFixture(t);
+  // A no-target queued bootstrap predating the binding change (the crash
+  // window) belongs to the bootstrap lifecycle, not to the scheduler-wake
+  // fence: the fence must leave it flowing.
+  await seedDeliveries(f, [
+    {
+      id: "stale-bootstrap-1",
+      kind: "bootstrap",
+      status: "queued",
+      createdAt: LEGACY_REPORT_AT,
+      text: "你已成为项目负责人。请立即简要汇报项目现状和下一步，再按项目策略与用户沟通。",
+    },
+  ]);
+  await driveAutoFollow(f);
+  assert.equal(project0(f).terminalHandle, "term2");
+  const after = f.store.snapshot();
+  const row = after.deliveries.find((d) => d.id === "stale-bootstrap-1");
+  assert.equal(row.status, "input_accepted");
+  assert.ok(
+    f.prompts.some((pt) => pt.includes("请立即简要汇报项目现状和下一步")),
+  );
+  assert.equal(row.followedFrom, undefined);
+});
