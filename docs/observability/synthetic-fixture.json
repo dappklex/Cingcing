@@ -1,0 +1,226 @@
+{
+  "snapshotVersion": 1,
+  "timezone": "Asia/Shanghai",
+  "capturedAt": "2026-11-29T16:00:00.000Z",
+  "provenance": [
+    {
+      "path": "synthetic-fixture (fully synthetic, no production data)",
+      "environment": "demo",
+      "version": "demo-v1"
+    }
+  ],
+  "declared": {
+    "lineVersion": "demo-v1",
+    "candidateVersion": null
+  },
+  "projects": [
+    "line",
+    "project-1",
+    "project-2"
+  ],
+  "events": [
+    {
+      "chain": "B",
+      "project": "project-1",
+      "environment": "demo",
+      "version": "demo-v1",
+      "at": 1795914000000,
+      "tier": "T1",
+      "dedupKey": "demo:c1",
+      "type": "card-issued",
+      "answerRequired": true
+    },
+    {
+      "chain": "B",
+      "project": "project-1",
+      "environment": "demo",
+      "version": "demo-v1",
+      "at": 1795914000000,
+      "tier": "T2",
+      "dedupKey": "demo:c1",
+      "type": "delivered",
+      "answerRequired": true
+    },
+    {
+      "chain": "B",
+      "project": "project-1",
+      "environment": "demo",
+      "version": "demo-v1",
+      "at": 1795914000000,
+      "tier": "T1",
+      "dedupKey": "demo:c1",
+      "type": "send-attempt"
+    },
+    {
+      "chain": "B",
+      "project": "project-1",
+      "environment": "demo",
+      "version": "demo-v1",
+      "at": 1795914000000,
+      "tier": "T1",
+      "dedupKey": "demo:src:b",
+      "type": "eligible-source",
+      "windowClosed": true
+    },
+    {
+      "chain": "B",
+      "project": "project-1",
+      "environment": "demo",
+      "version": "demo-v1",
+      "at": 1795914000000,
+      "tier": "T1",
+      "dedupKey": "demo:src:d",
+      "type": "eligible-source"
+    },
+    {
+      "chain": "B",
+      "project": "project-1",
+      "environment": "demo",
+      "version": "demo-v1",
+      "at": 1795914000000,
+      "tier": "T1",
+      "dedupKey": "demo:src:d",
+      "type": "claim"
+    },
+    {
+      "chain": "B",
+      "project": "line",
+      "environment": "demo",
+      "version": "demo-v1",
+      "at": 1795917600000,
+      "tier": "T1",
+      "dedupKey": "demo:gap:ordinary",
+      "type": "coverage-gap",
+      "note": "普通路由入站无 claim 行：普通链机会分母未定义，只披露不计数"
+    },
+    {
+      "chain": "B",
+      "project": "project-1",
+      "environment": "demo",
+      "version": "demo-v1",
+      "at": 1795917600000,
+      "tier": "T1",
+      "dedupKey": "demo:s1",
+      "type": "send-attempt"
+    },
+    {
+      "chain": "B",
+      "project": "project-2",
+      "environment": "demo",
+      "version": "demo-v1",
+      "at": 1795917600000,
+      "tier": "T1",
+      "dedupKey": "demo:s3",
+      "type": "claim"
+    },
+    {
+      "chain": "B",
+      "project": "project-2",
+      "environment": "demo",
+      "version": "demo-v1",
+      "at": 1795917600000,
+      "tier": "T1",
+      "dedupKey": "demo:s3",
+      "type": "send-attempt"
+    },
+    {
+      "chain": "B",
+      "project": "project-2",
+      "environment": "demo",
+      "version": "demo-v1",
+      "at": 1795917600000,
+      "tier": "T1",
+      "dedupKey": "demo:s3",
+      "type": "send-uncertain"
+    },
+    {
+      "chain": "B",
+      "project": "project-1",
+      "environment": "demo",
+      "version": "demo-v1",
+      "at": 1795917600000,
+      "tier": "T1",
+      "dedupKey": "demo:src:a",
+      "type": "eligible-source",
+      "windowClosed": true
+    },
+    {
+      "chain": "B",
+      "project": "project-1",
+      "environment": "demo",
+      "version": "demo-v1",
+      "at": 1795917600000,
+      "tier": "T1",
+      "dedupKey": "demo:src:a",
+      "type": "claim"
+    },
+    {
+      "chain": "B",
+      "project": "project-1",
+      "environment": "demo",
+      "version": "demo-v1",
+      "at": 1795921200000,
+      "tier": "T2",
+      "dedupKey": "demo:s1",
+      "type": "delivered"
+    },
+    {
+      "chain": "B",
+      "project": "project-1",
+      "environment": "demo",
+      "version": "demo-v1",
+      "at": 1795921200000,
+      "tier": "T1",
+      "dedupKey": "demo:s2",
+      "type": "send-attempt"
+    },
+    {
+      "chain": "B",
+      "project": "project-1",
+      "environment": "demo",
+      "version": "demo-v1",
+      "at": 1795921200000,
+      "tier": "T2",
+      "dedupKey": "demo:s2",
+      "type": "delivered"
+    },
+    {
+      "chain": "B",
+      "project": "project-1",
+      "environment": "demo",
+      "version": "demo-v1",
+      "at": 1795924800000,
+      "tier": "T2",
+      "dedupKey": "demo:c1",
+      "type": "card-answered",
+      "answerRequired": true
+    },
+    {
+      "chain": "B",
+      "project": "project-1",
+      "environment": "demo",
+      "version": "demo-v1",
+      "at": 1795928400000,
+      "tier": "T1",
+      "dedupKey": "demo:c1",
+      "type": "click-refused",
+      "detail": "forwarded-copy-click"
+    },
+    {
+      "chain": "B",
+      "project": "project-1",
+      "environment": "demo",
+      "version": "demo-v1",
+      "at": 1795932000000,
+      "tier": "T1",
+      "dedupKey": "demo:s2",
+      "type": "misroute",
+      "detail": "delivered-wrong-chat"
+    }
+  ],
+  "improvements": [],
+  "retests": [],
+  "recurrences": [],
+  "coverageGaps": [],
+  "stock": []
+}
