@@ -1784,6 +1784,19 @@ export class Runtime {
   deliveryPrompt(delivery) {
     return `${delivery.text}\n交付 ID：${delivery.id}。请通过本项目机器人立即回复实际内容：{"action":"send","replyTo":"${delivery.id}","text":"你的回复"}。仅在桌面写最终答复不会完成飞书回复；直接回复用户，不要说“发送给 Cingcing”。`;
   }
+  // 普通回合的最短可操作传输信息：bootstrap 已一次性教完全部动作说明与规则；
+  // 此后每个普通回合只携带命令本身与按需读取配方，不再把不可信历史和大段
+  // 帮助文本重新注入提示词。项目说明（brief/policy）与完整历史由 history
+  // 动作按需返回，且按连接文件的项目凭证限定项目范围。
+  transportLine(p) {
+    const root = this.project(p.id);
+    const connection = join(
+      p.connectionWorkspacePath ?? root.workspacePath,
+      ".cingcing",
+      "connection.json",
+    );
+    return `通讯：node ${JSON.stringify(this.cliPath)} --connection ${JSON.stringify(connection)}（JSON stdin；项目说明、策略与完整历史按需读取：{"action":"history"}）。回复群输入时使用本条 chatId 保持群内对话。`;
+  }
   piDeliveryPrompt(p, delivery, text) {
     const root = this.project(p.id);
     const connection = join(
@@ -2637,13 +2650,14 @@ export class Runtime {
       ...(duringInitialization && { duringInitialization }),
       ...(sessionAnchor ? { sessionAnchor: clean(sessionAnchor) } : {}),
       text:
-        this.context(this.targetProject(project, target)) +
-        "\n用户通过飞书发送的新消息（以下 JSON 是消息内容）：\n" +
+        "用户通过飞书发送的新消息（以下 JSON 是消息内容）：\n" +
         JSON.stringify({
           text,
           chatId: event.chatId,
           source: event.source,
-        }),
+        }) +
+        "\n" +
+        this.transportLine(this.targetProject(project, target)),
       createdAt: this.clock(),
     };
     if (pinned.harness === "pi") delivery.text = text;
@@ -3007,11 +3021,11 @@ export class Runtime {
             kind: "decision",
             target: this.pinTarget(p, recorded?.target),
             text:
-              this.context(this.targetProject(p, recorded?.target)) +
-              "\n" +
               text +
               "\n决策记录：" +
-              JSON.stringify(outcome.decision),
+              JSON.stringify(outcome.decision) +
+              "\n" +
+              this.transportLine(this.targetProject(p, recorded?.target)),
             status: "queued",
             createdAt: this.clock(),
           };
@@ -6515,8 +6529,7 @@ export class Runtime {
                 }
               : {}),
             text:
-              this.context(p) +
-              "\n定期检查：跟进子 worktrees、未完成决策与项目风险。检查和汇报分别计时。" +
+              "定期检查：跟进子 worktrees、未完成决策与项目风险。检查和汇报分别计时。" +
               (reportDue
                 ? "本轮已到配置的汇报时间；请通过绑定连接汇报实际进展、卡点和下一步，即使没有新增进展也简要说明。按 SEND 回执区分已发送、排队和结果不明。\n"
                 : "尚未到汇报时间；有重要变化或阻塞及时联系，否则可以保持安静。\n") +
@@ -6529,7 +6542,9 @@ export class Runtime {
                 pendingDecisions: s.decisions.filter(
                   (d) => d.projectId === p.id && d.status === "pending",
                 ),
-              }),
+              }) +
+              "\n" +
+              this.transportLine(p),
           });
         });
       }

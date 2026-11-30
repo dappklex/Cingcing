@@ -1238,8 +1238,19 @@ test("a sent start notice does not move lastContactAt and stays out of prompt co
     text: "下一条",
   });
   const next = f.store.snapshot().deliveries.at(-1);
-  assert.ok(next.text.includes("开始任务"), "history keeps earlier inputs");
+  // Ordinary turns no longer re-inject the untrusted history window (prompt
+  // recovery): the earlier input stays in the ledger for the on-demand
+  // history read, and the status notice stays out of the prompt either way.
+  assert.ok(next.text.includes("下一条"), "this turn's content is delivered");
   assert.equal(next.text.includes("已开始处理这条消息"), false);
+  assert.ok(
+    f.store
+      .snapshot()
+      .messages.some(
+        (m) => m.direction === "inbound" && m.text.includes("开始任务"),
+      ),
+    "the earlier input is retained in the ledger",
+  );
   assert.ok(
     f.store
       .snapshot()
