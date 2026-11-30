@@ -753,7 +753,7 @@ export function assembleSnapshot({
 const fmtPct = (rate) => (rate === null ? "—" : `${Math.round(rate * 100)}%`);
 const joinOr = (values, fallback) => (values.length ? values.join("、") : fallback);
 
-export function renderDailyReport({ day, ledger, provenance }) {
+export function renderDailyReport({ day, ledger, provenance, automatic = false }) {
   const lines = [];
   lines.push(`# 日复盘 · ${day.date}（${day.timezone}）`);
   lines.push("");
@@ -880,7 +880,9 @@ export function renderDailyReport({ day, ledger, provenance }) {
   );
   lines.push("");
   lines.push(
-    `每日自动调度未接入：本报告由本地命令按需生成（\`scripts/daily-retrospective.mjs\`），无定时器、无新宿主轮询器；与管理线会合前不建轮询器、不部署、不写生产。`,
+    automatic
+      ? `本地自动日结：复用宿主既有检查 tick，按配置时区处理已结束的自然日；产物仅落私有目录，未向飞书发送，本文件不要求用户发命令。`
+      : `每日自动调度未接入：本报告由本地命令按需生成（\`scripts/daily-retrospective.mjs\`），无定时器、无新宿主轮询器；与管理线会合前不建轮询器、不部署、不写生产。`,
   );
   lines.push("");
   return lines.join("\n");
