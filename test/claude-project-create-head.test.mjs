@@ -64,6 +64,7 @@ test("a pasted lead-in is never a request, whatever boundary ends it", () => {
     // mixed: an allowed-looking clause under a lead-in stays a quote
     "回复: 好的，请创建项目「甲」", "转发：张三说：请创建项目「甲」",
     "聊天记录：\n好的，请创建项目「甲」", "「引用」\n请创建项目「甲」",
+    "好的。张三说：请创建项目「甲」", "谢谢。引用如下\n请创建项目「甲」",
   ];
   for (const text of texts) assert.deepEqual(classify(text), conversation, text);
 });
@@ -101,6 +102,10 @@ test("only a finite set of polite prefixes may stand before the request", () => 
     ["谢谢，请帮我创建一个叫「甲」的项目", "甲"],
     ["好的。那请帮我开一个新项目，名称「甲」", "甲"],
     ["我想要一个新项目，请帮我创建，名称「甲」", "甲"],
+    ["我需要个新项目，请帮我创建，名称「甲」", "甲"],
+    ["谢谢。请创建一个项目，名称「甲」", "甲"],
+    ["请，创建项目「甲」", "甲"],
+    ["好的， \n 请创建项目「甲」", "甲"],
   ];
   for (const [text, name] of cases) {
     const result = classify(text);

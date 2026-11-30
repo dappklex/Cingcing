@@ -11,6 +11,9 @@
 //     missing or unusable; the route answers with a fixed confirmation that
 //     shows the form to send. Nothing is created.
 //   create         — name and brief bound to this very message.
+// The request is read as a whole message: only a finite set of polite prefixes
+// may stand before it; a quote, someone's words, a log, a condition or a prompt
+// snippet in front of it is ordinary chat, whatever boundary ends that clause.
 // When in doubt the answer is conversation: a missed request costs one model
 // turn, a false positive would create real resources.
 
@@ -58,6 +61,8 @@ const GOAL =
 
 // Markers anywhere before the verb: a clause about permission, the past or a
 // hypothetical case is not a request even when a later clause looks like one.
+// They are a second line of defense only: the decision is the positive lead-in
+// grammar below, which does not grow with these lists.
 const HEAD_BLOCKERS = {
   negation: /不|别|勿|禁止|没|无需|无须|不必/u,
   hypothetical: /如果|假如|假设|倘若|要是|万一|比如|例如|譬如|如若|若|否则|不然/u,
@@ -83,7 +88,30 @@ const REQUEST_HEAD = new RegExp(
   "u",
 );
 
-const lastClause = (head) => head.split(/[。！!；;\n，,]/u).at(-1).trim();
+// The lead-in is read as a whole, clause by clause (a clause ends at a
+// sentence mark, a newline or a comma): the last clause carries the request
+// mood, and every clause before it must be a request mood too or one of a
+// finite set of unambiguous prefixes — a courtesy or discourse marker, or the
+// owner's own want-statement for this creation. Anything else standing before
+// the request — a quote, someone's words, a log, a condition, a prompt or
+// instruction snippet, a vocative — makes the whole message conversation,
+// whatever boundary ends that clause (a colon-terminated clause never
+// qualifies). That set of shapes is deliberately not enumerated here.
+const PREFIX_CLAUSE = new RegExp(
+  `^(?:谢谢|多谢|感谢|你好|您好|嗨|好的|好|嗯|哦|对了|那|那么` +
+    `|我(?:要|想要|想|需要|打算|准备)(?:要)?${DET}${ADJ}新?项目(?:了|啦|吧)?)$`,
+  "u",
+);
+const CLAUSE = /[。！!；;\n，,]+/u;
+const requestLeadIn = (head) => {
+  const clauses = head.split(CLAUSE).map((clause) => clause.trim());
+  return (
+    REQUEST_HEAD.test(clauses.at(-1)) &&
+    clauses
+      .slice(0, -1)
+      .every((clause) => REQUEST_HEAD.test(clause) || PREFIX_CLAUSE.test(clause))
+  );
+};
 const named = (match) =>
   match.groups.q1 ??
   match.groups.q2 ??
@@ -143,7 +171,7 @@ export function classifyProjectCreateIntent(event) {
   const head = text.slice(0, phrase.index);
   for (const marker of Object.values(HEAD_BLOCKERS))
     if (marker.test(head)) return conversation;
-  if (!REQUEST_HEAD.test(lastClause(head))) return conversation;
+  if (!requestLeadIn(head)) return conversation;
   const after = text.slice(phrase.index + phrase[0].length);
   const { name, tail } = resolveName(phrase, after);
   // A name not closed off belongs to a longer statement.
