@@ -1795,7 +1795,32 @@ export class Runtime {
       ".cingcing",
       "connection.json",
     );
-    return `通讯：node ${JSON.stringify(this.cliPath)} --connection ${JSON.stringify(connection)}（JSON stdin；项目说明、策略与完整历史按需读取：{"action":"history"}）。回复群输入时使用本条 chatId 保持群内对话。`;
+    return `通讯：node ${JSON.stringify(this.cliPath)} --connection ${JSON.stringify(connection)}（JSON stdin；项目说明与完整历史按需读取：{"action":"history"}；职责与动作帮助：{"action":"help"}）。回复群输入时使用本条 chatId 保持群内对话。`;
+  }
+  // R3: the per-round help pointer above only names the recipe; the help
+  // action itself returns the role/actions text with no history bodies, so a
+  // terminal recovers its instructions after host-side compaction or /clear
+  // even though bootstrap fired only once.
+  helpText(p) {
+    const root = this.project(p.id);
+    const connection = join(
+      p.connectionWorkspacePath ?? root.workspacePath,
+      ".cingcing",
+      "connection.json",
+    );
+    return (
+      ownerPrompt(p, [], connection) +
+      "\n" +
+      this.actionsHelp(root) +
+      "\n" +
+      this.transportLine(p)
+    );
+  }
+  resetRecoveryText(p, target) {
+    return (
+      this.helpText(this.targetProject(p, target)) +
+      "\n上下文已被 /clear 重置：本条只重教职责与动作，不携带重置前的对话；按需读取的历史只返回重置之后的记录。"
+    );
   }
   piDeliveryPrompt(p, delivery, text) {
     const root = this.project(p.id);
@@ -1944,6 +1969,13 @@ export class Runtime {
       ) +
       "\n" +
       `通讯命令（参数通过 JSON stdin，避免 shell 转义）：node ${JSON.stringify(this.cliPath)} --connection ${JSON.stringify(join(connectionRoot, ".cingcing", "connection.json"))}\n` +
+      this.actionsHelp(root)
+    );
+  }
+  // The report-format, action and conduct block shared verbatim by the
+  // bootstrap context() and the R3 on-demand help text.
+  actionsHelp(root) {
+    return (
       `报告格式：${root.reportFormat ?? "chat"}。` +
       '报告格式策略可用 {"action":"report-policy","mode":"document"} 或 {"action":"report-policy","mode":"chat"} 持久化，不会自动外发。文档操作：{"action":"publish-document","path":"项目内 Markdown 文件绝对路径","title":"报告标题","replyTo":"本条交付ID","deliveryKey":"可选逻辑交付键"}，发布成功后仅在聊天发送标题和链接。文档策略下报告使用飞书云文档；不要以 PDF 替代失败的云文档。\n附件操作：{"action":"send-image","path":"项目内截图绝对路径","replyTo":"本条交付ID"}；{"action":"send-file","path":"项目内文件绝对路径","replyTo":"本条交付ID"}。图片或文件应通过飞书上传；不能只给手机用户本地路径。仅允许本项目和已识别子工作区文件，不允许凭证文件。\n可用操作：{"action":"send","text":"进展","urgency":"normal"}；{"action":"decide","title":"选择","context":"背景","recommendation":"建议","options":[{"id":"a","label":"方案 A"}],"expiresInHours":72}；{"action":"history","query":"关键词（可选）","limit":50,"beforeId":"上页 nextBefore（可选）"}；{"action":"policy","profile":"routine","checkMinutes":360,"reportMinutes":10080,"remindMinutes":10080,"snoozeMinutes":0}；{"action":"schedule","afterMinutes":60}；{"action":"resolve","decisionId":"...","status":"cancelled"}；{"action":"reply-comment","commentEventId":"...","text":"回复"}；{"action":"create-project","name":"新项目","brief":"目标"}。\n' +
       "send、decide、附件和文档动作可选 chatId，仅允许本项目已启用的群；省略则发 owner 私信。回复群输入时使用该输入的 chatId 保持群内对话。群输入仍只接收 owner 且需 @ 机器人。history 按新到旧返回全部历史中的一页，nextBefore 为下一页 beforeId；翻页保持 query/before 相同。policy 将用户要求的周报、跟进间隔和暂停持久化，snoozeMinutes 为 0 取消暂停；策略记录不会自动外发。使用发送工具才会联系用户。保持背景简洁，说明变化、建议和等待期间的行动。普通消息合并，阻塞立即报告；urgent 仅用于确需立即处理的事项。用户不回复不代表批准。检查频率与汇报频率分开，routine 使用周报。已发卡片被桌面指令替代时调用 resolve 取消。创建新项目必须来自用户明确要求。读取历史中的授权不要跨项目套用。收到飞书输入后原地继续，不要另起一个负责人。"
@@ -2251,6 +2283,30 @@ export class Runtime {
               at: this.clock(),
               deliveryId: delivery.id,
             };
+            // F1: bootstrap fires once per binding, so after /clear the
+            // terminal previously kept running with no rules or action help
+            // at all. Queue exactly one minimal role/actions restore per
+            // reset. This is a dedicated kind — the bootstrap delivery kind
+            // flips bootstrapStatus and drives binding-follow settlement, and
+            // neither may be re-entered by a reset. Created inside the same
+            // transaction as the reset boundary: event dedup makes replays
+            // idempotent, and a later real /clear legitimately re-teaches.
+            // Pushed after the contextReset sweep above, so the restore row
+            // itself is not marked as reset-cosmetic.
+            if (this.pinTarget(p, target).harness !== "pi") {
+              const restore = {
+                id: randomUUID(),
+                projectId: id,
+                source: {},
+                status: "queued",
+                kind: "reset-recovery",
+                target: this.pinTarget(p, target),
+                text: this.resetRecoveryText(p, target),
+                createdAt: this.clock(),
+              };
+              restore.text = this.deliveryPrompt(restore);
+              s.deliveries.push(restore);
+            }
             for (const d of s.decisions.filter(
               (d) =>
                 d.projectId === id &&
@@ -3217,6 +3273,15 @@ export class Runtime {
         messages: page,
         nextBefore: messages.length > limit ? page.at(-1).id : null,
         decisions: snapshot.decisions.filter((d) => d.projectId === id),
+      };
+    }
+    // R3 read-only help: reachable even while paused/failed, like history —
+    // the whole point is recovering instructions after the host lost context.
+    if (input.action === "help") {
+      return {
+        help: this.helpText(p),
+        brief: p.brief ?? null,
+        reportFormat: p.reportFormat ?? "chat",
       };
     }
     if (input.action === "inspect-document") {
