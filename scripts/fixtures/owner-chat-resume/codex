@@ -1,0 +1,152 @@
+#!/usr/bin/python3
+import json, sys, os, pathlib, uuid, time, signal
+
+lab = pathlib.Path(__file__).resolve().parents[1]
+db = lab / "threads"
+db.mkdir(exist_ok=True)
+
+
+def log(**o):
+    with (lab / "logs/provider.jsonl").open("a") as f:
+        f.write(
+            json.dumps(dict(pid=os.getpid(), ppid=os.getppid(), ts=time.time(), **o))
+            + "\n"
+        )
+
+
+def wire(**o):
+    print(json.dumps(o), flush=True)
+
+
+def note(method, params):
+    wire(method=method, params=params)
+
+
+def uid():
+    return str(uuid.uuid4())
+
+
+log(event="exec", args=sys.argv[1:])
+if "app-server" not in sys.argv:
+    print("codex-cli 0.172.0")
+    sys.exit(0)
+
+
+def die(s, f):
+    log(event="exit", signal=s)
+    sys.exit(0)
+
+
+signal.signal(signal.SIGTERM, die)
+thread = None
+for raw in sys.stdin:
+    try:
+        q = json.loads(raw)
+    except ValueError:
+        continue
+    m = q.get("method")
+    k = q.get("id")
+    p = q.get("params") or {}
+    if k is None:
+        continue
+    tid = p.get("threadId")
+    log(method=m, threadId=tid)
+
+    def ok(v):
+        wire(id=k, result=v)
+
+    def err(msg):
+        wire(id=k, error=dict(code=-32600, message=msg))
+
+    def row():
+        return dict(
+            id=thread,
+            createdAt=1,
+            updatedAt=1,
+            preview="lab",
+            ephemeral=False,
+            status={"type": "idle"},
+            cwd=os.getcwd(),
+            turns=[],
+            modelProvider="openai",
+            cliVersion="0.172.0",
+            source="cli",
+            path=str(db / thread),
+        )
+
+    if m == "initialize":
+        ok(
+            dict(
+                userAgent="codex_cli_rs/0.172.0",
+                codexHome=str(lab / "home"),
+                platformFamily="unix",
+                platformOs="macos",
+            )
+        )
+    elif m == "account/read":
+        ok(dict(account=None, requiresOpenaiAuth=False))
+    elif m == "model/list":
+        ok(dict(data=[], nextCursor=None))
+    elif m == "thread/unarchive":
+        if (db / (str(tid) + ".archived")).exists():
+            (db / (tid + ".archived")).rename(db / tid)
+            thread = tid
+            ok(dict(thread=row()))
+        else:
+            err("no archived rollout found for thread id " + str(tid))
+    elif m in ("thread/start", "thread/resume", "thread/read"):
+        thread = tid or uid()
+        if m == "thread/start":
+            (db / thread).write_text("[]")
+        if (db / (thread + ".archived")).exists():
+            err("thread " + thread + " is archived")
+        elif not (db / thread).is_file():
+            err("no rollout found for thread id " + thread)
+        else:
+            log(event="bound", via=m, thread=thread)
+            ok(
+                dict(
+                    thread=row(),
+                    model="fixture",
+                    modelProvider="openai",
+                    cwd=os.getcwd(),
+                    approvalPolicy="never",
+                    sandbox={"type": "readOnly"},
+                    reasoningEffort="low",
+                )
+            )
+    elif m == "turn/start":
+        thread = tid
+        path = db / thread
+        turn = uid()
+        rows = json.loads(path.read_text())
+        content = " ".join(
+            v.get("text", "") for v in p.get("input", []) if isinstance(v, dict)
+        )
+        rows.append(content)
+        path.write_text(json.dumps(rows))
+        answer = (
+            "The combined test inventory is five bolts."
+            if len(rows) > 1
+            else "The test inventory starts with three bolts."
+        )
+        t = dict(id=turn, items=[], status="inProgress", error=None)
+        args = dict(threadId=thread, turnId=turn)
+        ok(dict(turn=t))
+        note("turn/started", dict(threadId=thread, turn=t))
+        msg = dict(type="agentMessage", id=uid(), text=answer)
+        note("item/started", dict(**args, item={**msg, "text": ""}))
+        note("item/agentMessage/delta", dict(**args, itemId=msg["id"], delta=answer))
+        note("item/completed", dict(**args, item=msg))
+        note(
+            "turn/completed",
+            dict(threadId=thread, turn={**t, "items": [msg], "status": "completed"}),
+        )
+        log(event="completed", thread=thread, count=len(rows), input=content)
+    elif m == "thread/turns/list":
+        ok(dict(data=[], nextCursor=None))
+    elif m == "skills/list":
+        ok(dict(data=[]))
+    else:
+        ok({})
+log(event="eof")

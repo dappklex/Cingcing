@@ -1,0 +1,1274 @@
+{
+  "tool": "scripts/claude-st/run.mjs",
+  "startedAt": "2026-11-27T23:51:09.430Z",
+  "synthetic": true,
+  "preflight": {
+    "node": "v25.2.1",
+    "nodeSqlite": true,
+    "claude": {
+      "path": "/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+      "version": "2.1.81 (Claude Code)",
+      "qualified": true
+    },
+    "claudeQualified": true,
+    "orca": {
+      "version": "1.4.278",
+      "loaderPresent": true,
+      "isolatedProfileSelector": "HOME + ORCA_USER_DATA_PATH (reserved for Tier B)"
+    },
+    "gateway": {
+      "file": "~/.claude/settings.json",
+      "baseUrl": "https://open.bigmodel.cn/api/anthropic",
+      "opusModel": "glm-5.4",
+      "hasAuthToken": true
+    },
+    "production": {
+      "directory": "/Users/shuli/.local/share/cingcing",
+      "state": {
+        "projects": 9,
+        "active": 9,
+        "ownerPilotLedgerPresent": true,
+        "managedActivations": 6,
+        "claudeHandoverKey": false
+      },
+      "workerLockPid": "28797",
+      "claudeRoutingFile": false,
+      "claudeLedger": false,
+      "settingsMtime": 1795750282336
+    },
+    "productionInventory": 30,
+    "repo": {
+      "head": "4886ef0",
+      "clean": true
+    },
+    "feishuTestApp": {
+      "secretsFilePresent": true,
+      "secretsFileMode": "600",
+      "productionProjects": 9,
+      "productionAppIds": 9,
+      "testAppIdentified": false,
+      "note": "No dedicated Feishu test app is declared anywhere on disk; the encrypted secrets store holds only the production projects' app:/token: keys."
+    }
+  },
+  "package": {
+    "built": {
+      "inMs": 918,
+      "from": "4886ef0"
+    },
+    "dir": "/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-claude-st-package-ypiyVj/package",
+    "entrySha256": "914da2c2beacb623f54ceae14efd5d431426ccbea83da2dabd8053be112b71b7",
+    "routeSha256": "540b2802bd79911cc15a3f407c23d8d65de0677974bbdfd93a04748c3dc3c98b",
+    "orcaValidate": {
+      "ok": true,
+      "valid": true,
+      "errors": [],
+      "pluginKey": "local.cingcing",
+      "version": "0.1.0"
+    }
+  },
+  "site": {
+    "root": "/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-claude-st-ari2iQ",
+    "stateDir": "/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-claude-st-ari2iQ/home/.local/share/cingcing",
+    "isolatedProfile": "/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-claude-st-ari2iQ/orca-profile",
+    "sandboxPath": "/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-claude-st-ari2iQ/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+    "tempDir": "/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-claude-st-ari2iQ/tmp",
+    "seeded": {
+      "projects": [
+        [
+          "st-project",
+          "active"
+        ],
+        [
+          "st-other",
+          "active"
+        ]
+      ],
+      "ownerPilotLedgerPresent": false,
+      "managedRuntimeRoutesPresent": false
+    },
+    "selectionMode": "600"
+  },
+  "model": {
+    "endpoint": "http://127.0.0.1:53122",
+    "requestCount": 7,
+    "requestBytes": [
+      1991,
+      2146,
+      2279,
+      2409,
+      2544,
+      1992,
+      2152
+    ],
+    "lastUserText": [
+      "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# currentDate\nToday's date is 2026-11-28.\n\n      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.\n</system-reminder>\n\nRemember WORD-st1. Reply OK.",
+      "Return the remembered word.",
+      "Remember WORD-st6. Reply OK.",
+      "Return the remembered word.",
+      "Remember WORD-hold8. Reply OK.",
+      "<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# currentDate\nToday's date is 2026-11-28.\n\n      IMPORTANT: this context may or may not be relevant to your tasks. You should not respond to this context unless it is highly relevant to your task.\n</system-reminder>\n\nRemember WORD-st10. Reply OK.",
+      "Remember WORD-hold11. Reply OK."
+    ]
+  },
+  "scenarios": {
+    "gate: a live profile waits for credentials (no live gateway reachable)": {
+      "ok": true,
+      "inMs": 429,
+      "refusal": {
+        "message": "Managed provider: waiting_credentials",
+        "code": "waiting_credentials"
+      },
+      "worker": {
+        "children": [],
+        "survived": []
+      },
+      "ledgerOpened": true,
+      "lockLeft": false
+    },
+    "gate: a fixture profile with a non-loopback endpoint is invalid_options": {
+      "ok": true,
+      "inMs": 434,
+      "refusal": {
+        "message": "Managed provider: invalid_options",
+        "code": "invalid_options"
+      },
+      "worker": {
+        "children": [],
+        "survived": []
+      },
+      "ledgerOpened": true,
+      "lockLeft": false
+    },
+    "gate: a binding whose owner differs from the project is refused": {
+      "ok": true,
+      "inMs": 420,
+      "refusal": {
+        "message": "Claude private-chat binding does not match the project",
+        "code": null
+      },
+      "worker": {
+        "children": [],
+        "survived": []
+      },
+      "ledgerOpened": true,
+      "lockLeft": false
+    },
+    "activation: the normal packaged entry composes the route from the state-directory selection": {
+      "ok": true,
+      "inMs": 597,
+      "pid": 46104,
+      "facts": {
+        "pid": 46104,
+        "home": "/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-claude-st-ari2iQ/home",
+        "path": "/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-claude-st-ari2iQ/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        "tmpdir": "/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-claude-st-ari2iQ/tmp",
+        "entry": "/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-claude-st-package-ypiyVj/package/main.mjs",
+        "stateDirectory": "/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-claude-st-ari2iQ/home/.local/share/cingcing",
+        "node": "v25.2.1"
+      },
+      "projects": [
+        {
+          "id": "st-project",
+          "status": "active",
+          "connectionStatus": "connected"
+        },
+        {
+          "id": "st-other",
+          "status": "active",
+          "connectionStatus": "connected"
+        }
+      ],
+      "ledgerOpened": true,
+      "selectionFile": true
+    },
+    "two turns: one owned session, only the new question on the wire, receipts in order": {
+      "ok": true,
+      "inMs": 1065,
+      "first": {
+        "status": "received"
+      },
+      "second": {
+        "status": "received"
+      },
+      "outbound": 2,
+      "modelRequests": 2,
+      "secondRequestMessages": 3,
+      "session": {
+        "id": "546f2bfb-aedd-4e69-b37b-02cdce78afbe",
+        "provider": "claude",
+        "providerSession": "afffdd91-09ba-46db-a1db-4f24dc622f34",
+        "capability": "claude-2.1.81-stream-json-v1",
+        "state": "active",
+        "generation": 1,
+        "kind": "private"
+      },
+      "turns": [
+        [
+          "om_st_1",
+          "completed"
+        ],
+        [
+          "om_st_2",
+          "completed"
+        ]
+      ],
+      "receipts": [
+        [
+          "om_out_1_1",
+          "sent"
+        ],
+        [
+          "om_out_1_2",
+          "sent"
+        ]
+      ],
+      "claudePid": 46117,
+      "claudeCommand": "claude                            "
+    },
+    "duplicate: a redelivered source is claimed once and never answered twice": {
+      "ok": true,
+      "inMs": 1,
+      "disposition": {
+        "status": "duplicate"
+      }
+    },
+    "wrong sender: a non-owner source in the bound chat is ignored": {
+      "ok": true,
+      "inMs": 1,
+      "disposition": {
+        "status": "ignored"
+      }
+    },
+    "wrong chat: the owner's source from another chat stays on the ordinary path": {
+      "ok": true,
+      "inMs": 46,
+      "disposition": {
+        "status": "received"
+      },
+      "ordinaryTerminalInputs": [
+        "dm-terminal"
+      ]
+    },
+    "other project: a project outside the selection keeps the ordinary path": {
+      "ok": true,
+      "inMs": 25,
+      "disposition": {
+        "status": "received"
+      },
+      "ordinaryTerminalInputs": [
+        "dm-terminal",
+        "other-terminal"
+      ]
+    },
+    "unknown send: a reply without a receipt is uncertain and is never re-sent": {
+      "ok": true,
+      "inMs": 28,
+      "disposition": {
+        "status": "received"
+      },
+      "next": {
+        "status": "received"
+      },
+      "outboundAttempts": 4,
+      "deliveries": [
+        [
+          "om_st_1",
+          "sent"
+        ],
+        [
+          "om_st_2",
+          "sent"
+        ],
+        [
+          "om_st_6",
+          "uncertain"
+        ],
+        [
+          "om_st_7",
+          "sent"
+        ]
+      ]
+    },
+    "disconnect: the CLI dying mid-turn is an unknown outcome with no reply and no reuse": {
+      "disposition": {
+        "status": "received"
+      },
+      "later": {
+        "status": "received"
+      },
+      "killedPid": 46117,
+      "processTree": [
+        {
+          "pid": 46117,
+          "ppid": 46104,
+          "command": "claude                            "
+        }
+      ],
+      "interrupted": {
+        "turn": "uncertain",
+        "reason": "submission_unknown",
+        "seq": 5,
+        "session": "546f2bfb-aedd-4e69-b37b-02cdce78afbe",
+        "code": "provider_unavailable",
+        "delivery": "none",
+        "externalId": null
+      },
+      "next": {
+        "turn": null,
+        "reason": null,
+        "seq": null,
+        "session": null,
+        "code": "session_conflict",
+        "delivery": "none",
+        "externalId": null
+      },
+      "outboundAfter": 0,
+      "modelRequests": 1,
+      "claims": [
+        "om_st_1",
+        "om_st_2",
+        "om_st_6",
+        "om_st_7",
+        "om_st_8",
+        "om_st_9"
+      ],
+      "turns": [
+        [
+          "om_st_1",
+          "completed",
+          null
+        ],
+        [
+          "om_st_2",
+          "completed",
+          null
+        ],
+        [
+          "om_st_6",
+          "completed",
+          null
+        ],
+        [
+          "om_st_7",
+          "completed",
+          null
+        ],
+        [
+          "om_st_8",
+          "uncertain",
+          "physical_stop_unreconciled"
+        ]
+      ],
+      "dispatches": [
+        [
+          "om_st_1",
+          null
+        ],
+        [
+          "om_st_2",
+          null
+        ],
+        [
+          "om_st_6",
+          null
+        ],
+        [
+          "om_st_7",
+          null
+        ],
+        [
+          "om_st_8",
+          "provider_unavailable"
+        ],
+        [
+          "om_st_9",
+          "session_conflict"
+        ]
+      ],
+      "ok": true,
+      "inMs": 93
+    },
+    "graceful restart: old sources stay claimed, a new source opens a new owned session": {
+      "exit": {
+        "code": 0,
+        "signal": null
+      },
+      "closedLaunches": [
+        "stopped"
+      ],
+      "lockAfterClose": false,
+      "old1": {
+        "status": "duplicate"
+      },
+      "old8": {
+        "status": "duplicate"
+      },
+      "fresh": {
+        "status": "received"
+      },
+      "outboundBeforeRestart": 4,
+      "outboundAfterRestart": [
+        "stored WORD-st10"
+      ],
+      "deliveries": [
+        [
+          "om_st_1",
+          "sent",
+          null
+        ],
+        [
+          "om_st_2",
+          "sent",
+          null
+        ],
+        [
+          "om_st_6",
+          "uncertain",
+          "DURABILITY_UNKNOWN"
+        ],
+        [
+          "om_st_7",
+          "sent",
+          null
+        ],
+        [
+          "om_st_10",
+          "sent",
+          null
+        ]
+      ],
+      "dispatches": [
+        [
+          "om_st_1",
+          null
+        ],
+        [
+          "om_st_2",
+          null
+        ],
+        [
+          "om_st_6",
+          null
+        ],
+        [
+          "om_st_7",
+          null
+        ],
+        [
+          "om_st_8",
+          "provider_unavailable"
+        ],
+        [
+          "om_st_9",
+          "session_conflict"
+        ],
+        [
+          "om_st_10",
+          null
+        ]
+      ],
+      "sessions": [
+        [
+          1,
+          "released"
+        ],
+        [
+          2,
+          "active"
+        ]
+      ],
+      "launchesAfterRestart": [
+        "stopped",
+        "active"
+      ],
+      "health": [
+        {
+          "id": "st-project",
+          "connectionStatus": "connected",
+          "componentHealth": {
+            "transport": {
+              "state": "connected",
+              "generation": 2,
+              "lastTransitionAt": 1795823475459,
+              "fault": null
+            },
+            "ingress": {
+              "diagnostics": {
+                "counters": {
+                  "message": {
+                    "seen": 3,
+                    "ignored": 0,
+                    "parse_rejected": 0,
+                    "parsed": 3,
+                    "handler_failed": 0
+                  },
+                  "card": {
+                    "seen": 0,
+                    "ignored": 0,
+                    "parse_rejected": 0,
+                    "parsed": 0,
+                    "handler_failed": 0
+                  },
+                  "comment": {
+                    "seen": 0,
+                    "ignored": 0,
+                    "parse_rejected": 0,
+                    "parsed": 0,
+                    "handler_failed": 0
+                  }
+                },
+                "last": {
+                  "channel": "message",
+                  "phase": "parsed",
+                  "path": null,
+                  "reason": null,
+                  "at": 1795823475489,
+                  "generation": 2
+                },
+                "runtime": {
+                  "node": "25.2.1",
+                  "v8": "14.1.146.11-node.14",
+                  "isWellFormed": true
+                }
+              },
+              "lastCanonicalEventAt": 1795823475489
+            }
+          }
+        },
+        {
+          "id": "st-other",
+          "connectionStatus": "connected",
+          "componentHealth": {
+            "transport": {
+              "state": "connected",
+              "generation": 2,
+              "lastTransitionAt": 1795823475472,
+              "fault": null
+            },
+            "ingress": {
+              "diagnostics": {
+                "counters": {
+                  "message": {
+                    "seen": 1,
+                    "ignored": 0,
+                    "parse_rejected": 0,
+                    "parsed": 1,
+                    "handler_failed": 0
+                  },
+                  "card": {
+                    "seen": 0,
+                    "ignored": 0,
+                    "parse_rejected": 0,
+                    "parsed": 0,
+                    "handler_failed": 0
+                  },
+                  "comment": {
+                    "seen": 0,
+                    "ignored": 0,
+                    "parse_rejected": 0,
+                    "parsed": 0,
+                    "handler_failed": 0
+                  }
+                },
+                "last": {
+                  "channel": "message",
+                  "phase": "parsed",
+                  "path": null,
+                  "reason": null,
+                  "at": 1795823474879,
+                  "generation": 1
+                },
+                "runtime": {
+                  "node": "25.2.1",
+                  "v8": "14.1.146.11-node.14",
+                  "isWellFormed": true
+                }
+              },
+              "lastCanonicalEventAt": 1795823474879
+            }
+          }
+        }
+      ],
+      "healthBeforeRestart": [
+        {
+          "id": "st-project",
+          "connectionStatus": "connected",
+          "componentHealth": {
+            "transport": {
+              "state": "connected",
+              "generation": 1,
+              "lastTransitionAt": 1795823473736,
+              "fault": null
+            },
+            "ingress": {
+              "diagnostics": {
+                "counters": {
+                  "message": {
+                    "seen": 9,
+                    "ignored": 0,
+                    "parse_rejected": 0,
+                    "parsed": 8,
+                    "handler_failed": 0
+                  },
+                  "card": {
+                    "seen": 0,
+                    "ignored": 0,
+                    "parse_rejected": 0,
+                    "parsed": 0,
+                    "handler_failed": 0
+                  },
+                  "comment": {
+                    "seen": 0,
+                    "ignored": 0,
+                    "parse_rejected": 0,
+                    "parsed": 0,
+                    "handler_failed": 0
+                  }
+                },
+                "last": {
+                  "channel": "message",
+                  "phase": "seen",
+                  "path": null,
+                  "reason": null,
+                  "at": 1795823475013,
+                  "generation": 1
+                },
+                "runtime": {
+                  "node": "25.2.1",
+                  "v8": "14.1.146.11-node.14",
+                  "isWellFormed": true
+                }
+              },
+              "lastCanonicalEventAt": 1795823474931
+            }
+          }
+        },
+        {
+          "id": "st-other",
+          "connectionStatus": "connected",
+          "componentHealth": {
+            "transport": {
+              "state": "connected",
+              "generation": 1,
+              "lastTransitionAt": 1795823473749,
+              "fault": null
+            },
+            "ingress": {
+              "diagnostics": {
+                "counters": {
+                  "message": {
+                    "seen": 1,
+                    "ignored": 0,
+                    "parse_rejected": 0,
+                    "parsed": 1,
+                    "handler_failed": 0
+                  },
+                  "card": {
+                    "seen": 0,
+                    "ignored": 0,
+                    "parse_rejected": 0,
+                    "parsed": 0,
+                    "handler_failed": 0
+                  },
+                  "comment": {
+                    "seen": 0,
+                    "ignored": 0,
+                    "parse_rejected": 0,
+                    "parsed": 0,
+                    "handler_failed": 0
+                  }
+                },
+                "last": {
+                  "channel": "message",
+                  "phase": "parsed",
+                  "path": null,
+                  "reason": null,
+                  "at": 1795823474879,
+                  "generation": 1
+                },
+                "runtime": {
+                  "node": "25.2.1",
+                  "v8": "14.1.146.11-node.14",
+                  "isWellFormed": true
+                }
+              },
+              "lastCanonicalEventAt": 1795823474879
+            }
+          }
+        }
+      ],
+      "lifecycle": [
+        {
+          "at": 1795823475458,
+          "event": "factory",
+          "appId": "st_app"
+        },
+        {
+          "at": 1795823475459,
+          "event": "bot-info",
+          "appId": "st_app"
+        },
+        {
+          "at": 1795823475459,
+          "event": "ws-start",
+          "appId": "st_app"
+        },
+        {
+          "at": 1795823475472,
+          "event": "factory",
+          "appId": "st_other_app"
+        },
+        {
+          "at": 1795823475472,
+          "event": "bot-info",
+          "appId": "st_other_app"
+        },
+        {
+          "at": 1795823475472,
+          "event": "ws-start",
+          "appId": "st_other_app"
+        },
+        {
+          "at": 1795823476366,
+          "event": "create-sent",
+          "appId": "st_app"
+        }
+      ],
+      "ok": true,
+      "inMs": 1342
+    },
+    "hard crash: the worker is killed mid-turn; recovery never re-delivers and keeps the crashed launch and workspace occupied": {
+      "killed": {
+        "children": [
+          {
+            "pid": 46173,
+            "ppid": 46166,
+            "command": "claude                            "
+          }
+        ],
+        "survived": []
+      },
+      "crashedProcessPid": 46173,
+      "again": {
+        "status": "duplicate"
+      },
+      "fresh": {
+        "status": "received"
+      },
+      "refused": {
+        "turn": null,
+        "reason": null,
+        "seq": null,
+        "session": null,
+        "code": "workspace_busy",
+        "delivery": "none",
+        "externalId": null
+      },
+      "outboundAfterCrash": [],
+      "modelRequests": 1,
+      "crashedTurn": {
+        "messageId": "om_st_11",
+        "status": "submitting",
+        "seq": 8,
+        "generation": 2,
+        "writerHeld": 1,
+        "reason": null,
+        "session": "09ed5adc-758e-487f-9190-0d772e2c8600"
+      },
+      "turns": [
+        [
+          "om_st_1",
+          "completed",
+          0,
+          null
+        ],
+        [
+          "om_st_2",
+          "completed",
+          0,
+          null
+        ],
+        [
+          "om_st_6",
+          "completed",
+          0,
+          null
+        ],
+        [
+          "om_st_7",
+          "completed",
+          0,
+          null
+        ],
+        [
+          "om_st_8",
+          "uncertain",
+          0,
+          "physical_stop_unreconciled"
+        ],
+        [
+          "om_st_10",
+          "completed",
+          0,
+          null
+        ],
+        [
+          "om_st_11",
+          "submitting",
+          1,
+          null
+        ]
+      ],
+      "dispatches": [
+        [
+          "om_st_1",
+          null
+        ],
+        [
+          "om_st_2",
+          null
+        ],
+        [
+          "om_st_6",
+          null
+        ],
+        [
+          "om_st_7",
+          null
+        ],
+        [
+          "om_st_8",
+          "provider_unavailable"
+        ],
+        [
+          "om_st_9",
+          "session_conflict"
+        ],
+        [
+          "om_st_10",
+          null
+        ],
+        [
+          "om_st_11",
+          null
+        ],
+        [
+          "om_st_12",
+          "workspace_busy"
+        ]
+      ],
+      "sessions": [
+        [
+          1,
+          "released"
+        ],
+        [
+          2,
+          "active"
+        ]
+      ],
+      "launches": [
+        {
+          "id": "1d88b347-8ec8-45f3-b0b5-06d5da5bbc61",
+          "state": "stopped",
+          "code": null,
+          "stopReceipt": "33a7abf3-2680-4cc3-8e86-067a55a37542"
+        },
+        {
+          "id": "7d0708cd-3b2c-46f6-8176-71eeec67bc01",
+          "state": "active",
+          "code": null,
+          "stopReceipt": null
+        }
+      ],
+      "processes": [
+        {
+          "launch": "1d88b347-8ec8-45f3-b0b5-06d5da5bbc61",
+          "role": "app-server",
+          "pid": 46117,
+          "exitReceipt": "84d097d7-7d96-4337-9bca-30e84b192143"
+        },
+        {
+          "launch": "7d0708cd-3b2c-46f6-8176-71eeec67bc01",
+          "role": "app-server",
+          "pid": 46173,
+          "exitReceipt": null
+        }
+      ],
+      "health": [
+        {
+          "id": "st-project",
+          "connectionStatus": "connected",
+          "componentHealth": {
+            "transport": {
+              "state": "connected",
+              "generation": 3,
+              "lastTransitionAt": 1795823476891,
+              "fault": null
+            },
+            "ingress": {
+              "diagnostics": {
+                "counters": {
+                  "message": {
+                    "seen": 4,
+                    "ignored": 0,
+                    "parse_rejected": 0,
+                    "parsed": 4,
+                    "handler_failed": 0
+                  },
+                  "card": {
+                    "seen": 0,
+                    "ignored": 0,
+                    "parse_rejected": 0,
+                    "parsed": 0,
+                    "handler_failed": 0
+                  },
+                  "comment": {
+                    "seen": 0,
+                    "ignored": 0,
+                    "parse_rejected": 0,
+                    "parsed": 0,
+                    "handler_failed": 0
+                  }
+                },
+                "last": {
+                  "channel": "message",
+                  "phase": "parsed",
+                  "path": null,
+                  "reason": null,
+                  "at": 1795823476368,
+                  "generation": 2
+                },
+                "runtime": {
+                  "node": "25.2.1",
+                  "v8": "14.1.146.11-node.14",
+                  "isWellFormed": true
+                }
+              },
+              "lastCanonicalEventAt": 1795823476368
+            }
+          }
+        },
+        {
+          "id": "st-other",
+          "connectionStatus": "connected",
+          "componentHealth": {
+            "transport": {
+              "state": "connected",
+              "generation": 3,
+              "lastTransitionAt": 1795823476903,
+              "fault": null
+            },
+            "ingress": {
+              "diagnostics": {
+                "counters": {
+                  "message": {
+                    "seen": 1,
+                    "ignored": 0,
+                    "parse_rejected": 0,
+                    "parsed": 1,
+                    "handler_failed": 0
+                  },
+                  "card": {
+                    "seen": 0,
+                    "ignored": 0,
+                    "parse_rejected": 0,
+                    "parsed": 0,
+                    "handler_failed": 0
+                  },
+                  "comment": {
+                    "seen": 0,
+                    "ignored": 0,
+                    "parse_rejected": 0,
+                    "parsed": 0,
+                    "handler_failed": 0
+                  }
+                },
+                "last": {
+                  "channel": "message",
+                  "phase": "parsed",
+                  "path": null,
+                  "reason": null,
+                  "at": 1795823474879,
+                  "generation": 1
+                },
+                "runtime": {
+                  "node": "25.2.1",
+                  "v8": "14.1.146.11-node.14",
+                  "isWellFormed": true
+                }
+              },
+              "lastCanonicalEventAt": 1795823474879
+            }
+          }
+        }
+      ],
+      "ok": true,
+      "inMs": 557
+    },
+    "close: a graceful close stops its launch with exit receipts; the crashed launch is recorded orphaned, never adopted": {
+      "exit": {
+        "code": 0,
+        "signal": null
+      },
+      "launches": [
+        {
+          "id": "1d88b347-8ec8-45f3-b0b5-06d5da5bbc61",
+          "state": "stopped",
+          "code": null,
+          "stopReceipt": "33a7abf3-2680-4cc3-8e86-067a55a37542"
+        },
+        {
+          "id": "7d0708cd-3b2c-46f6-8176-71eeec67bc01",
+          "state": "orphaned",
+          "code": "close_unconfirmed",
+          "stopReceipt": null
+        }
+      ],
+      "processes": [
+        {
+          "launch": "1d88b347-8ec8-45f3-b0b5-06d5da5bbc61",
+          "role": "app-server",
+          "pid": 46117,
+          "exitReceipt": "84d097d7-7d96-4337-9bca-30e84b192143"
+        },
+        {
+          "launch": "7d0708cd-3b2c-46f6-8176-71eeec67bc01",
+          "role": "app-server",
+          "pid": 46173,
+          "exitReceipt": null
+        }
+      ],
+      "lockAfterClose": false,
+      "unconfirmedLog": [
+        "[Cingcing] 后台关闭未全部完成，请检查宿主连接。"
+      ],
+      "ok": true,
+      "inMs": 15
+    },
+    "hygiene: no process of the site survives and production is untouched": {
+      "ok": true,
+      "inMs": 79,
+      "orphans": 0,
+      "production": {
+        "added": [],
+        "removed": [],
+        "changed": [
+          "state.json"
+        ],
+        "workerLockPidUnchanged": true,
+        "gatewaySettingsMtimeUnchanged": true
+      }
+    }
+  },
+  "failures": [],
+  "productionBefore": {
+    "facts": {
+      "directory": "/Users/shuli/.local/share/cingcing",
+      "state": {
+        "projects": 9,
+        "active": 9,
+        "ownerPilotLedgerPresent": true,
+        "managedActivations": 6,
+        "claudeHandoverKey": false
+      },
+      "workerLockPid": "28797",
+      "claudeRoutingFile": false,
+      "claudeLedger": false,
+      "settingsMtime": 1795750282336
+    },
+    "inventoryEntries": 30
+  },
+  "workerLogs": [
+    {
+      "generation": "gate-live-profile",
+      "kind": "stderr",
+      "text": "(node:46065) ExperimentalWarning: SQLite is an experimental feature and might change at any time"
+    },
+    {
+      "generation": "gate-live-profile",
+      "kind": "stderr",
+      "text": "(Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "generation": "gate-fixture-non-loopback",
+      "kind": "stderr",
+      "text": "(node:46078) ExperimentalWarning: SQLite is an experimental feature and might change at any time"
+    },
+    {
+      "generation": "gate-fixture-non-loopback",
+      "kind": "stderr",
+      "text": "(Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "generation": "gate-owner-mismatch",
+      "kind": "stderr",
+      "text": "(node:46091) ExperimentalWarning: SQLite is an experimental feature and might change at any time"
+    },
+    {
+      "generation": "gate-owner-mismatch",
+      "kind": "stderr",
+      "text": "(Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "generation": 1,
+      "kind": "stderr",
+      "text": "(node:46104) ExperimentalWarning: SQLite is an experimental feature and might change at any time"
+    },
+    {
+      "generation": 1,
+      "kind": "stderr",
+      "text": "(Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "generation": 2,
+      "kind": "stderr",
+      "text": "(node:46166) ExperimentalWarning: SQLite is an experimental feature and might change at any time"
+    },
+    {
+      "generation": 2,
+      "kind": "stderr",
+      "text": "(Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "generation": 3,
+      "kind": "stderr",
+      "text": "(node:46191) ExperimentalWarning: SQLite is an experimental feature and might change at any time"
+    },
+    {
+      "generation": 3,
+      "kind": "stderr",
+      "text": "(Use `node --trace-warnings ...` to show where the warning was created)"
+    },
+    {
+      "generation": 3,
+      "kind": "stderr",
+      "text": "[Cingcing] 后台关闭未全部完成，请检查宿主连接。"
+    }
+  ],
+  "dispositions": [
+    {
+      "generation": 1,
+      "messageId": "om_st_1",
+      "text": "Remember WORD-st1. Reply OK.",
+      "disposition": {
+        "status": "received"
+      }
+    },
+    {
+      "generation": 1,
+      "messageId": "om_st_2",
+      "text": "Return the remembered word.",
+      "disposition": {
+        "status": "received"
+      }
+    },
+    {
+      "generation": 1,
+      "messageId": "om_st_1",
+      "text": "Remember WORD-st1. Reply OK.",
+      "disposition": {
+        "status": "duplicate"
+      }
+    },
+    {
+      "generation": 1,
+      "messageId": "om_st_3",
+      "text": "Remember WORD-st3. Reply OK.",
+      "disposition": {
+        "status": "ignored"
+      }
+    },
+    {
+      "generation": 1,
+      "messageId": "om_st_4",
+      "text": "ordinary from another chat",
+      "disposition": {
+        "status": "received"
+      }
+    },
+    {
+      "generation": 1,
+      "messageId": "om_st_5",
+      "text": "ordinary private request",
+      "disposition": {
+        "status": "received"
+      }
+    },
+    {
+      "generation": 1,
+      "messageId": "om_st_6",
+      "text": "Remember WORD-st6. Reply OK.",
+      "disposition": {
+        "status": "received"
+      }
+    },
+    {
+      "generation": 1,
+      "messageId": "om_st_7",
+      "text": "Return the remembered word.",
+      "disposition": {
+        "status": "received"
+      }
+    },
+    {
+      "generation": 1,
+      "messageId": "om_st_8",
+      "text": "Remember WORD-hold8. Reply OK.",
+      "disposition": {
+        "status": "received"
+      }
+    },
+    {
+      "generation": 1,
+      "messageId": "om_st_9",
+      "text": "Return the remembered word.",
+      "disposition": {
+        "status": "received"
+      }
+    },
+    {
+      "generation": 2,
+      "messageId": "om_st_1",
+      "text": "Remember WORD-st1. Reply OK.",
+      "disposition": {
+        "status": "duplicate"
+      }
+    },
+    {
+      "generation": 2,
+      "messageId": "om_st_8",
+      "text": "Remember WORD-hold8. Reply OK.",
+      "disposition": {
+        "status": "duplicate"
+      }
+    },
+    {
+      "generation": 2,
+      "messageId": "om_st_10",
+      "text": "Remember WORD-st10. Reply OK.",
+      "disposition": {
+        "status": "received"
+      }
+    },
+    {
+      "generation": 3,
+      "messageId": "om_st_11",
+      "text": "Remember WORD-hold11. Reply OK.",
+      "disposition": {
+        "status": "duplicate"
+      }
+    },
+    {
+      "generation": 3,
+      "messageId": "om_st_12",
+      "text": "Remember WORD-st12. Reply OK.",
+      "disposition": {
+        "status": "received"
+      }
+    }
+  ],
+  "finishedAt": "2026-11-27T23:51:17.021Z",
+  "result": "passed",
+  "sitekept": false
+}

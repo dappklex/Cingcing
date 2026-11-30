@@ -1,0 +1,8 @@
+node_modules/
+.reference/
+.superpowers/
+.cingcing/
+dist/
+coverage/
+*.log
+.DS_Store

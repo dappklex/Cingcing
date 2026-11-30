@@ -1,0 +1,450 @@
+Built /private/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/cingcing-settlement-stock-Ux7ePw (Orca >=1.4.248)
+{
+ "control": {
+  "copiedFiles": [
+   "state.json",
+   "conversations.sqlite",
+   "conversations.sqlite.owner.sqlite",
+   "conversations.sqlite.owner.sqlite-journal",
+   "credential-intents.json"
+  ],
+  "copiedStateDigest": "3e3c9d26ce5dc0e30e1c860e1ce20c2de1fc4c19f9a5ef23b9bb5ace77a378d4",
+  "anchor": {
+   "projectId": "e8bb718d-7af…",
+   "ownerId": "ou_2ee15648a…",
+   "chatId": "oc_771859818…",
+   "anchorLedgerFileId": "f6ffa6eff185…",
+   "bindingRevision": 2,
+   "route": {
+    "activationId": "successor.17…",
+    "state": "enabled",
+    "code": "enabled"
+   },
+   "authorization": {
+    "messageId": "84a0bea1-908…",
+    "feishuMessageId": "om_x100b7f9f…"
+   },
+   "anchorConnectionStatusAtCopy": "connected",
+   "pointInTime": {
+    "readAt": "2026-11-28T16:38:40.698Z",
+    "dev": "16777234",
+    "ino": "20003217",
+    "birthtimeNs": "1794560851365693092",
+    "size": "364544",
+    "mtimeMs": "1795866420771",
+    "identitySha": "f6ffa6eff185cae7878c5369bfefacf2da7bdd23ec6c04efd57f0fc15f44d007",
+    "matchesAnchor": true
+   }
+  },
+  "control": {
+   "prodIdentityMatchesAnchor": true,
+   "copyIdentityDiffers": true,
+   "copyPathDerivationRefusal": "Original physical ledger changed"
+  },
+  "pin": {
+   "projectId": "e8bb718d-7af…",
+   "activationId": "successor.17…",
+   "ledgerFileId": "f6ffa6eff185…",
+   "ownerId": "ou_2ee15648a…",
+   "chatId": "oc_771859818…",
+   "messageId": "84a0bea1-908…",
+   "feishuMessageId": "om_x100b7f9f…"
+  },
+  "bundles": {
+   "candidateMain": "3b181b2eda10af2b8ffb1fe5020d44792c8d62a394ffa0512e4666e5fceae91b",
+   "rollbackMain": "ad2902e9467afabbb8da899aa086b711c353b19f36e989067697ce5fcfd40d0b"
+  },
+  "boot": {
+   "pid": 35858,
+   "contextPid": 35860,
+   "recorded": true
+  },
+  "credentialIsolation": {
+   "mechanism": "stripped credentials (no seatbelt: /bin/ps is setuid, exec denied under any profile, and the real entry runs ps in-child)",
+   "nonLoopbackRemoteEndpointsObserved": []
+  },
+  "workerAfterBoot": {
+   "status": "error",
+   "lifecycle": "running",
+   "startup": "complete",
+   "connections": {
+    "status": "degraded",
+    "active": 9,
+    "connected": 0,
+    "unavailable": 9
+   },
+   "anchorConnectionStatus": "error"
+  },
+  "probes": {
+   "wrongAuthorizationMessageId": {
+    "refused": true,
+    "code": "action_failed",
+    "message": "pilot_feishu_unavailable"
+   },
+   "realInput": {
+    "refused": true,
+    "code": "action_failed",
+    "message": "pilot_feishu_unavailable"
+   },
+   "repeatRealInput": {
+    "refused": true,
+    "code": "action_failed",
+    "message": "pilot_feishu_unavailable"
+   }
+  },
+  "closeOutcome": {
+   "refused": true,
+   "code": "action_failed",
+   "message": "pilot_feishu_unavailable"
+  },
+  "ledgerSidecarsAfterStop": [],
+  "rowDeltas": {},
+  "ownerRowDeltas": {},
+  "stateDiffAfterBoot": {
+   "added": [],
+   "removed": [],
+   "settlementFactsDigest": {
+    "before": "7fbb1b996563480254f41b7403068ff885a9102379e48c84ff550d7bfae4fb14",
+    "after": "7fbb1b996563480254f41b7403068ff885a9102379e48c84ff550d7bfae4fb14"
+   }
+  },
+  "gates": {
+   "enrollmentRelease": {
+    "settled": false,
+    "code": "PILOT_ROUTE_OPEN",
+    "message": "STOP BLOCKED: R5 pilot has not durably ended"
+   },
+   "settlement": {
+    "settled": false,
+    "code": "PILOT_LEDGER_IDENTITY",
+    "message": "Retained owner approval or physical ledger changed"
+   }
+  },
+  "chain": {
+   "rows": 6,
+   "tailCode": "auth_grant_deadline",
+   "perRow": [
+    {
+     "approval": "owner-pilot-…",
+     "enrollment": "aefba099-884…",
+     "dispatch": "3807399a-16e…",
+     "launch": "42695339-62f…",
+     "stopReceipt": true
+    },
+    {
+     "approval": "owner-pilot-…",
+     "enrollment": "1bdc4f2b-1c2…",
+     "dispatch": "ee897842-a57…",
+     "launch": "2efbd02c-613…",
+     "stopReceipt": true,
+     "operation": "successor.17…"
+    },
+    {
+     "approval": "owner-pilot-…",
+     "enrollment": "90443cca-e25…",
+     "dispatch": "93ee5c99-101…",
+     "launch": "62eb2cb8-0f2…",
+     "stopReceipt": true,
+     "operation": "successor.17…"
+    },
+    {
+     "approval": "owner-pilot-…",
+     "enrollment": "d72557ba-ccb…",
+     "dispatch": "987e617f-7a1…",
+     "launch": "ed8712f3-30b…",
+     "stopReceipt": true,
+     "operation": "successor.17…"
+    },
+    {
+     "approval": "owner-pilot-…",
+     "enrollment": "2fe693a5-477…",
+     "dispatch": "e3d5e561-51e…",
+     "launch": "d3dd8376-e8b…",
+     "stopReceipt": true,
+     "operation": "successor.17…"
+    },
+    {
+     "approval": "owner-pilot-…",
+     "enrollment": "6b65bc90-31e…",
+     "dispatch": "ef9511c8-224…",
+     "launch": "92453a23-231…",
+     "stopReceipt": true,
+     "operation": "successor.17…"
+    }
+   ],
+   "tailZeroSubmissions": true
+  },
+  "executorRelease": null,
+  "simulation": {
+   "declaration": "structuredClone of the copy state, reconciled in memory only; nothing persisted",
+   "record": {
+    "activationId": "successor.17…",
+    "approvalId": "owner-pilot-…",
+    "authorizationMessageId": "84a0bea1-908…",
+    "ledgerFileId": "f6ffa6eff185…",
+    "settledAt": true,
+    "evidenceDigest": "0bc75091233e…"
+   },
+   "cloneSettlement": {
+    "settled": false,
+    "code": "PILOT_LEDGER_IDENTITY",
+    "facts": null
+   },
+   "cloneDiff": {
+    "added": [
+     "ownerPilotSettlement"
+    ],
+    "removed": [],
+    "routeTail": {
+     "before": {
+      "state": "enabled",
+      "code": "enabled"
+     },
+     "after": {
+      "state": "blocked",
+      "code": "closed"
+     }
+    }
+   }
+  },
+  "residue": [
+   "conversations.sqlite",
+   "conversations.sqlite.owner.sqlite",
+   "credential-intents.json",
+   "state.json"
+  ]
+ },
+ "reanchored": {
+  "copiedFiles": [
+   "state.json",
+   "conversations.sqlite",
+   "conversations.sqlite.owner.sqlite",
+   "conversations.sqlite.owner.sqlite-journal",
+   "credential-intents.json"
+  ],
+  "copiedStateDigest": "1c4fb0edb6ada1200756fdc3565e7b5b735c569567bf7cdde365bd6e56891e09",
+  "anchor": {
+   "projectId": "e8bb718d-7af…",
+   "ownerId": "ou_2ee15648a…",
+   "chatId": "oc_771859818…",
+   "anchorLedgerFileId": "f6ffa6eff185…",
+   "bindingRevision": 2,
+   "route": {
+    "activationId": "successor.17…",
+    "state": "enabled",
+    "code": "enabled"
+   },
+   "authorization": {
+    "messageId": "84a0bea1-908…",
+    "feishuMessageId": "om_x100b7f9f…"
+   },
+   "anchorConnectionStatusAtCopy": "connected",
+   "pointInTime": {
+    "readAt": "2026-11-28T16:38:40.698Z",
+    "dev": "16777234",
+    "ino": "20003217",
+    "birthtimeNs": "1794560851365693092",
+    "size": "364544",
+    "mtimeMs": "1795866420771",
+    "identitySha": "f6ffa6eff185cae7878c5369bfefacf2da7bdd23ec6c04efd57f0fc15f44d007",
+    "matchesAnchor": true
+   }
+  },
+  "reanchoring": {
+   "declaration": "rehearsal-only rewrite of ownerPilotLedger.ledgerFileId to the copy db's own physical identity; never valid for production",
+   "field": "ownerPilotLedger.ledgerFileId",
+   "before": "f6ffa6eff185…",
+   "after": "dd62131c36aa…",
+   "basis": "(dev, ino, birthtimeNs) of the copied conversations.sqlite",
+   "everythingElse": "untouched — routes, six-row chain, authorization message, history and unknown deliveries stay real"
+  },
+  "pin": {
+   "projectId": "e8bb718d-7af…",
+   "activationId": "successor.17…",
+   "ledgerFileId": "dd62131c36aa…",
+   "ownerId": "ou_2ee15648a…",
+   "chatId": "oc_771859818…",
+   "messageId": "84a0bea1-908…",
+   "feishuMessageId": "om_x100b7f9f…"
+  },
+  "bundles": {
+   "candidateMain": "4459b7ddd86f1c326db42ead35ee54d7024950270b22f6504f28beed0d01ce08",
+   "rollbackMain": "42e4abda6e9c4bbe52ae57c4877341e24c84488193f451a0ba7df7f52bcc7adf"
+  },
+  "boot": {
+   "pid": 35964,
+   "contextPid": 35966,
+   "recorded": true
+  },
+  "credentialIsolation": {
+   "mechanism": "stripped credentials (no seatbelt: /bin/ps is setuid, exec denied under any profile, and the real entry runs ps in-child)",
+   "nonLoopbackRemoteEndpointsObserved": []
+  },
+  "workerAfterBoot": {
+   "status": "error",
+   "lifecycle": "running",
+   "startup": "complete",
+   "connections": {
+    "status": "degraded",
+    "active": 9,
+    "connected": 0,
+    "unavailable": 9
+   },
+   "anchorConnectionStatus": "error"
+  },
+  "probes": {
+   "wrongAuthorizationMessageId": {
+    "refused": true,
+    "code": "action_failed",
+    "message": "pilot_feishu_unavailable"
+   },
+   "realInput": {
+    "refused": true,
+    "code": "action_failed",
+    "message": "pilot_feishu_unavailable"
+   },
+   "repeatRealInput": {
+    "refused": true,
+    "code": "action_failed",
+    "message": "pilot_feishu_unavailable"
+   }
+  },
+  "closeOutcome": {
+   "refused": true,
+   "code": "action_failed",
+   "message": "pilot_feishu_unavailable"
+  },
+  "ledgerSidecarsAfterStop": [],
+  "rowDeltas": {},
+  "ownerRowDeltas": {},
+  "stateDiffAfterBoot": {
+   "added": [],
+   "removed": [],
+   "settlementFactsDigest": {
+    "before": "8792f96a0cd60af1dafa4350657c0b6d81a0eb63cdf52fd3adbb9e11800cb2e0",
+    "after": "8792f96a0cd60af1dafa4350657c0b6d81a0eb63cdf52fd3adbb9e11800cb2e0"
+   }
+  },
+  "gates": {
+   "enrollmentRelease": {
+    "settled": false,
+    "code": "PILOT_ROUTE_OPEN",
+    "message": "STOP BLOCKED: R5 pilot has not durably ended"
+   },
+   "settlement": {
+    "settled": false,
+    "code": "PILOT_ROUTE_OPEN",
+    "message": "STOP BLOCKED: R5 pilot has not durably ended"
+   }
+  },
+  "chain": {
+   "rows": 6,
+   "tailCode": "auth_grant_deadline",
+   "perRow": [
+    {
+     "approval": "owner-pilot-…",
+     "enrollment": "aefba099-884…",
+     "dispatch": "3807399a-16e…",
+     "launch": "42695339-62f…",
+     "stopReceipt": true
+    },
+    {
+     "approval": "owner-pilot-…",
+     "enrollment": "1bdc4f2b-1c2…",
+     "dispatch": "ee897842-a57…",
+     "launch": "2efbd02c-613…",
+     "stopReceipt": true,
+     "operation": "successor.17…"
+    },
+    {
+     "approval": "owner-pilot-…",
+     "enrollment": "90443cca-e25…",
+     "dispatch": "93ee5c99-101…",
+     "launch": "62eb2cb8-0f2…",
+     "stopReceipt": true,
+     "operation": "successor.17…"
+    },
+    {
+     "approval": "owner-pilot-…",
+     "enrollment": "d72557ba-ccb…",
+     "dispatch": "987e617f-7a1…",
+     "launch": "ed8712f3-30b…",
+     "stopReceipt": true,
+     "operation": "successor.17…"
+    },
+    {
+     "approval": "owner-pilot-…",
+     "enrollment": "2fe693a5-477…",
+     "dispatch": "e3d5e561-51e…",
+     "launch": "d3dd8376-e8b…",
+     "stopReceipt": true,
+     "operation": "successor.17…"
+    },
+    {
+     "approval": "owner-pilot-…",
+     "enrollment": "6b65bc90-31e…",
+     "dispatch": "ef9511c8-224…",
+     "launch": "92453a23-231…",
+     "stopReceipt": true,
+     "operation": "successor.17…"
+    }
+   ],
+   "tailZeroSubmissions": true
+  },
+  "executorRelease": null,
+  "simulation": {
+   "declaration": "structuredClone of the copy state, reconciled in memory only; nothing persisted",
+   "record": {
+    "activationId": "successor.17…",
+    "approvalId": "owner-pilot-…",
+    "authorizationMessageId": "84a0bea1-908…",
+    "ledgerFileId": "dd62131c36aa…",
+    "settledAt": true,
+    "evidenceDigest": "0bc75091233e…"
+   },
+   "cloneSettlement": {
+    "settled": true,
+    "code": null,
+    "facts": {
+     "schema": 6,
+     "enrollmentId": "aefba099-884…",
+     "lifecycle": "revoked"
+    }
+   },
+   "cloneDiff": {
+    "added": [
+     "ownerPilotSettlement"
+    ],
+    "removed": [],
+    "routeTail": {
+     "before": {
+      "state": "enabled",
+      "code": "enabled"
+     },
+     "after": {
+      "state": "blocked",
+      "code": "closed"
+     }
+    }
+   }
+  },
+  "rollback": {
+   "booted": true,
+   "snapshotWorker": {
+    "status": "error",
+    "lifecycle": "running",
+    "startup": "complete"
+   },
+   "established": {
+    "stage": true,
+    "sqliteId": true
+   }
+  },
+  "residue": [
+   "conversations.sqlite",
+   "conversations.sqlite.owner.sqlite",
+   "credential-intents.json",
+   "state.json"
+  ]
+ }
+}

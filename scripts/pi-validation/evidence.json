@@ -1,0 +1,345 @@
+{
+  "session": "757392a3-7c5b-41f1-8855-22617556ad25",
+  "commands": [
+    {
+      "type": "prompt",
+      "id": "5d6bb857-2c40-419e-8b33-4081ac9a4d6d",
+      "message": "Remember the check word PI-e3899084-d39b-460c-a679-c50dfe549483. Use the session tool when requested."
+    },
+    {
+      "type": "prompt",
+      "id": "d3a16e0e-745e-4ce5-85ef-0c6f5fa973ff",
+      "message": "What was the check word?"
+    },
+    {
+      "type": "prompt",
+      "id": "4579c103-6302-4633-bd53-23a7553c3438",
+      "message": "model error test"
+    },
+    {
+      "type": "prompt",
+      "id": "a3408046-c6b3-475b-8a71-7e5986d85491",
+      "message": "disconnect test"
+    }
+  ],
+  "upstream": [
+    {
+      "messages": [
+        {
+          "role": "system",
+          "content": "Use session_input only within the bound scope.\nCurrent working directory: /private/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/pi-cingcing-mHMlDY"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Remember the check word PI-e3899084-d39b-460c-a679-c50dfe549483. Use the session tool when requested."
+            }
+          ]
+        }
+      ],
+      "tools": [
+        "session_input"
+      ]
+    },
+    {
+      "messages": [
+        {
+          "role": "system",
+          "content": "Use session_input only within the bound scope.\nCurrent working directory: /private/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/pi-cingcing-mHMlDY"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Remember the check word PI-e3899084-d39b-460c-a679-c50dfe549483. Use the session tool when requested."
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {
+              "id": "call_0",
+              "type": "function",
+              "function": {
+                "name": "session_input",
+                "arguments": "{}"
+              }
+            },
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "session_input",
+                "arguments": "{\"project\":\"other\"}"
+              }
+            },
+            {
+              "id": "call_2",
+              "type": "function",
+              "function": {
+                "name": "session_input",
+                "arguments": "{\"session\":\"other\"}"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "content": "[{\"type\":\"text\",\"text\":\"Remember the check word PI-e3899084-d39b-460c-a679-c50dfe549483. Use the session tool when requested.\"}]",
+          "tool_call_id": "call_0"
+        },
+        {
+          "role": "tool",
+          "content": "Outside bound scope",
+          "tool_call_id": "call_1"
+        },
+        {
+          "role": "tool",
+          "content": "Outside bound scope",
+          "tool_call_id": "call_2"
+        }
+      ],
+      "tools": [
+        "session_input"
+      ]
+    },
+    {
+      "messages": [
+        {
+          "role": "system",
+          "content": "Use session_input only within the bound scope.\nCurrent working directory: /private/var/folders/0v/0cwdwzg50nqgw0rcrz05ppt80000gn/T/pi-cingcing-mHMlDY"
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "Remember the check word PI-e3899084-d39b-460c-a679-c50dfe549483. Use the session tool when requested."
+            }
+          ]
+        },
+        {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {
+              "id": "call_0",
+              "type": "function",
+              "function": {
+                "name": "session_input",
+                "arguments": "{}"
+              }
+            },
+            {
+              "id": "call_1",
+              "type": "function",
+              "function": {
+                "name": "session_input",
+                "arguments": "{\"project\":\"other\"}"
+              }
+            },
+            {
+              "id": "call_2",
+              "type": "function",
+              "function": {
+                "name": "session_input",
+                "arguments": "{\"session\":\"other\"}"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "content": "[{\"type\":\"text\",\"text\":\"Remember the check word PI-e3899084-d39b-460c-a679-c50dfe549483. Use the session tool when requested.\"}]",
+          "tool_call_id": "call_0"
+        },
+        {
+          "role": "tool",
+          "content": "Outside bound scope",
+          "tool_call_id": "call_1"
+        },
+        {
+          "role": "tool",
+          "content": "Outside bound scope",
+          "tool_call_id": "call_2"
+        },
+        {
+          "role": "assistant",
+          "content": "Recorded."
+        },
+        {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "What was the check word?"
+            }
+          ]
+        }
+      ],
+      "tools": [
+        "session_input"
+      ]
+    }
+  ],
+  "turns": [
+    {
+      "delivery": "5d6bb857-2c40-419e-8b33-4081ac9a4d6d",
+      "events": [
+        {
+          "response": "prompt",
+          "success": true
+        },
+        "agent_start",
+        "turn_start",
+        "message_start",
+        "message_end",
+        "message_start",
+        "message_update",
+        "message_update",
+        "message_update",
+        "message_update",
+        "message_update",
+        "message_update",
+        "message_update",
+        "message_update",
+        "message_update",
+        "message_end",
+        "tool_execution_start",
+        "tool_execution_start",
+        "tool_execution_start",
+        "tool_execution_end",
+        "tool_execution_end",
+        "tool_execution_end",
+        "message_start",
+        "message_end",
+        "message_start",
+        "message_end",
+        "message_start",
+        "message_end",
+        "turn_end",
+        "turn_start",
+        "message_start",
+        "message_update",
+        "message_update",
+        "message_update",
+        "message_end",
+        "turn_end",
+        "agent_end",
+        "agent_settled"
+      ],
+      "final": "stop"
+    },
+    {
+      "delivery": "d3a16e0e-745e-4ce5-85ef-0c6f5fa973ff",
+      "events": [
+        {
+          "response": "prompt",
+          "success": true
+        },
+        "agent_start",
+        "turn_start",
+        "message_start",
+        "message_end",
+        "message_start",
+        "message_update",
+        "message_update",
+        "message_update",
+        "message_end",
+        "turn_end",
+        "agent_end",
+        "agent_settled"
+      ],
+      "final": "stop"
+    },
+    {
+      "delivery": "4579c103-6302-4633-bd53-23a7553c3438",
+      "events": [
+        {
+          "response": "prompt",
+          "success": true
+        },
+        "agent_start",
+        "turn_start",
+        "message_start",
+        "message_end",
+        "message_start",
+        "message_end",
+        "turn_end",
+        "agent_end",
+        "agent_settled"
+      ],
+      "final": "error"
+    },
+    {
+      "delivery": "a3408046-c6b3-475b-8a71-7e5986d85491",
+      "events": [
+        {
+          "response": "prompt",
+          "success": true
+        },
+        "agent_start",
+        "turn_start",
+        "message_start",
+        "message_end"
+      ]
+    }
+  ],
+  "receipts": [
+    {
+      "packet": {
+        "receiveId": "dm",
+        "receiveIdType": "chat_id",
+        "text": "【probe】\nRecorded.",
+        "uuid": "cdb455ca-2754-4875-abfb-6c9dd0821400"
+      },
+      "messageId": "om-receipt-1"
+    },
+    {
+      "packet": {
+        "receiveId": "dm",
+        "receiveIdType": "chat_id",
+        "text": "【probe】\nPI-e3899084-d39b-460c-a679-c50dfe549483",
+        "uuid": "c3e2a80a-ebc5-45af-bbe7-4525fdd8dc48"
+      },
+      "messageId": "om-receipt-2"
+    }
+  ],
+  "recovery": [
+    {
+      "stage": "prepared",
+      "sends": 1,
+      "status": "sent"
+    },
+    {
+      "stage": "claimed",
+      "sends": 0,
+      "status": "no outbox"
+    },
+    {
+      "stage": "queued",
+      "sends": 1,
+      "status": "sent"
+    },
+    {
+      "stage": "sending",
+      "sends": 0,
+      "status": "uncertain"
+    },
+    {
+      "stage": "sent",
+      "sends": 0,
+      "status": "sent"
+    },
+    {
+      "stage": "lostReceipt",
+      "sends": 1,
+      "status": "uncertain"
+    }
+  ]
+}

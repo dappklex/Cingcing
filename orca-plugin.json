@@ -1,0 +1,41 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "cingcing",
+  "name": "Cingcing · 项目负责人",
+  "version": "0.1.0",
+  "description": "让项目负责人通过飞书与你沟通、请求决策并主动跟进。",
+  "license": "MIT",
+  "engines": { "orca": ">=1.4.248" },
+  "pluginApi": 1,
+  "main": "main.mjs",
+  "contributes": {
+    "panels": [
+      {
+        "id": "cingcing",
+        "title": "项目负责人",
+        "icon": "bot",
+        "entry": "panel.html"
+      }
+    ],
+    "commands": [{ "id": "cingcing.check", "title": "Cingcing：检查项目跟进" }],
+    "statusBarItems": [
+      {
+        "id": "cingcing-status",
+        "text": "Cingcing",
+        "icon": "bell",
+        "command": "cingcing.check"
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "agent:read" },
+    { "kind": "terminal:read" },
+    { "kind": "terminal:send" },
+    { "kind": "agent:launch" },
+    { "kind": "workspace:write" },
+    { "kind": "secrets:own" }
+  ]
+}
