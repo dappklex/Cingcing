@@ -291,18 +291,26 @@ export function preSendBlock(d) {
   );
 }
 
-const bindingScheduledReport = (d) =>
-  d.kind === "followup" && Number.isFinite(d.reportDueAt);
-
 // The single forward predicate (spec §4.4): the owner lane only, plain
 // conversational kinds, no submission evidence, and still queued or blocked
 // with a pre-send proof. `startedAt` is deliberately not consulted — the
 // terminal_binding_missing blocked row is claimed before it blocks.
+//
+// Trusted-source rule (legacy followup release fix): the conversational
+// kinds "message" and "decision" are the only ones that ever carry user
+// content, so only they transfer. "followup" is scheduler-owned by
+// construction — the tick loop is its only producer across the store's
+// whole history, and the era before reportDueAt already wrote a structured
+// JSON tail with reportDue:true, so a blocked one (kept with its verbatim
+// pre-send refusal) must stay with the dead binding instead of handing a
+// stale report duty to the successor; the project's own cadence keeps
+// waking against the new binding. The allowlist also closes the old
+// denylist's unknown-kind bypass. Text is never inspected: a user message
+// quoting the scheduler template verbatim still forwards.
 export function forwardable(d, oldBinding) {
   return (
     ownerLane(d, oldBinding) &&
-    !["native-answer", "command", "bootstrap"].includes(d.kind) &&
-    !bindingScheduledReport(d) &&
+    ["message", "decision"].includes(d.kind) &&
     !d.contextReset &&
     !d.reportFault &&
     d.requestId === undefined &&

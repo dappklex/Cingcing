@@ -5362,6 +5362,26 @@ export class Runtime {
         await this.blockedNotice(p, delivery, { check });
         continue;
       }
+      // A scheduler wake without the Era-3 wakeup evidence (reportDueAt with
+      // its binding revision) carries no binding proof of its own: if it was
+      // queued before the current binding began, it was addressed to the old
+      // owner, and sending it here would hand a stale scheduler prompt to the
+      // successor. Cancel it the way stale scheduled reports above are
+      // cancelled; the project's cadence keeps waking against the new
+      // binding. Rows created against the new binding pass untouched.
+      if (
+        delivery.target === undefined &&
+        delivery.kind === "followup" &&
+        !Number.isFinite(delivery.reportDueAt) &&
+        Number.isFinite(p.bindingChangedAt) &&
+        delivery.createdAt < p.bindingChangedAt
+      ) {
+        await this.change((s) => {
+          const queued = s.deliveries.find((item) => item.id === delivery.id);
+          if (queued?.status === "queued") queued.status = "cancelled";
+        });
+        continue;
+      }
       const proof = this.sessionProof(this.targetProject(p, delivery.target));
       if (
         delivery.sessionAnchor &&
