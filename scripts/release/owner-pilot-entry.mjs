@@ -8,6 +8,8 @@ import { createAtomicPlugin } from "../../src/main.mjs";
 import { createOwnerDomainResolver } from "../../src/plugin-owner-domain.mjs";
 import { createCredentialBootstrapIssuer } from "../../src/credential-bootstrap.mjs";
 import { createIsolatedFeishuAdapter } from "../../src/feishu-isolated.mjs";
+import { claudeLedgerFileId } from "../../src/managed-claude-ledger-identity.mjs";
+import { checkStagedConnections, stagedStopEvidence } from "./staged-release-connections.mjs";
 import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../../src/codex-restricted-app-server-profile.mjs";
 import {
   auditBalances,
@@ -18,6 +20,8 @@ import {
   assertPredecessorsExited,
   assertRetired,
   identity,
+  writableHolders,
+  candidateGeneration,
   loader,
   need,
   sha,
@@ -91,6 +95,13 @@ export default async function activate(host) {
     }
     if (site.recoveredR8 || ["r7","r8","r9","r10","r11-selection"].includes(site.atomicPredecessor?.release))
       need(Array.isArray(seal.connectedBeforeStop), "Missing sealed connection observation");
+    const checkStagedSeal = () => {
+      const observed = stagedStopEvidence(site);
+      need(seal.stagedPredecessorSha === observed.hash,
+        "Sealed predecessor observation changed");
+      return observed.artifactsSha256;
+    };
+    if (site.admissionGate) checkStagedSeal();
     const resolver = createOwnerDomainResolver({
       verifyPlatformEvidence: (e) => {
         current();
@@ -164,6 +175,25 @@ export default async function activate(host) {
         issuer.issue({ owner, domain, evidence: site }),
       connectionFactory: (input) =>
         createIsolatedFeishuAdapter(input, { observeTextEgress: true }),
+      ...(site.admissionGate && {
+        confirmCandidateAdmission(_state, live) {
+          current();
+          const writer = JSON.parse(readFileSync(join(site.stage, "candidate-writer.json")));
+          const generation = candidateGeneration(site, process.pid, writer.contextPid);
+          const artifactsSha256 = checkStagedSeal();
+          const state = JSON.parse(readFileSync(join(site.stateDir, "state.json")));
+          const claudeLedger = join(site.stateDir, "managed-claude.sqlite");
+          const holders = writableHolders(claudeLedger);
+          need(identity(claudeLedger) === site.claudeLedgerId &&
+            claudeLedgerFileId(state) === sha(site.claudeLedgerId) &&
+            holders.length === 1 && holders[0] === process.pid,
+            "Original Claude ledger writer changed");
+          const connected = checkStagedConnections(site, state, live);
+          writeFileSync(join(site.stage, "candidate-complete.json"), JSON.stringify({
+            generation, roster: site.activeProjects, connected, artifactsSha256, recordedAt: Date.now(),
+          }) + "\n", { flag: "wx", mode: 0o600 });
+        },
+      }),
       ownerPilotStartupInputs: {
         sourceCommit: launch.buildSourceCommit,
         stableAdministratorInputs: seal.stableAdministratorInputs,

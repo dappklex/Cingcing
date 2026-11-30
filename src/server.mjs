@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 
-export async function createBridge(runtime) {
+export async function createBridge(runtime, candidatePending = () => false) {
   const server = createServer(async (req, res) => {
     const reply = (status, body) => {
       res.writeHead(status, {
@@ -47,6 +47,8 @@ export async function createBridge(runtime) {
         !timingSafeEqual(Buffer.from(expected), Buffer.from(supplied))
       )
         return reply(401, { ok: false, error: "项目凭证无效。" });
+      if (candidatePending())
+        return reply(503, { ok: false, error: "candidate_admission_pending" });
       const result = await runtime.agentAction(body.projectId, body);
       reply(200, { ok: true, result });
     } catch (error) {

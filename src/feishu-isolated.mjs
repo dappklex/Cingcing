@@ -243,6 +243,7 @@ export function createIsolatedFeishuAdapter(input, { observeTextEgress = false }
       "use",
       "sdk",
       "workerFactory",
+      "holdIngressAck",
     ],
     ["appId", "runId", "generation", "callbacks", "use"],
   );
@@ -501,6 +502,7 @@ export function createIsolatedFeishuAdapter(input, { observeTextEgress = false }
     runId,
     generation,
     workerFactory,
+    ...(input.holdIngressAck !== undefined && { holdIngressAck: input.holdIngressAck }),
     // Give SDK discovery (15 s) and the socket upgrade (10 s) time to
     // settle and deliver health before applying the parent deadline.
     startTimeoutMs: 30000,

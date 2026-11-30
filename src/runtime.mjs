@@ -403,12 +403,15 @@ export class Runtime {
   #claudeHandover = new Map();
   #initializingInboxes = new Map();
   #groupBotOpenId;
+  #candidatePending;
+  #candidateResumes = new Map();
   constructor({
     store,
     groupRouting,
     groupAudiences = [],
     claudeRouting,
     groupBotOpenId,
+    candidatePending = () => false,
     secrets,
     orca,
     connectionFactory,
@@ -420,6 +423,7 @@ export class Runtime {
     this.#groupRouting = groupRouting;
     this.#claudeRouting = claudeRouting;
     this.#groupBotOpenId = groupBotOpenId;
+    this.#candidatePending = candidatePending;
     if (groupAudiences.length)
       managedGroupAudiences.set(
         this,
@@ -668,7 +672,7 @@ export class Runtime {
       try {
         await this.connectNow(id, { [connectionIntent]: intents?.get(id) });
         assertRuntimeIntent(this, intents?.get(id));
-        await this.ensureBootstrapNow(id);
+        if (!this.#candidatePending()) await this.ensureBootstrapNow(id);
       } catch (error) {
         this.assertOpen();
         if (!runtimeIntentCurrent(this, intents?.get(id))) continue;
@@ -685,7 +689,20 @@ export class Runtime {
       )
     )
       return;
-    await this.flushNow();
+    if (!this.#candidatePending()) await this.flushNow();
+  }
+  async resumeCandidateStartup() {
+    return this.serial(async () => {
+      this.assertOpen();
+      if (this.#candidatePending()) throw Error("candidate_admission_pending");
+      await this.store.drain();
+      for (const resume of this.#candidateResumes.values()) resume();
+      this.#candidateResumes.clear();
+      for (const p of this.store.snapshot().projects)
+        if (p.status === "active" && !this.unreadyProjects.has(p.id))
+          await this.ensureBootstrapNow(p.id);
+      await this.flushNow();
+    });
   }
   async markError(
     id,
@@ -1357,7 +1374,8 @@ export class Runtime {
         // here. Fire and forget — this connect's callback budget is not the
         // resumed turn's, and the transport's own checks guard every send.
         const resumeRouting = this.#claudeRouting;
-        if (typeof resumeRouting?.resume === "function") {
+        const resume = () => {
+          if (!current() || typeof resumeRouting?.resume !== "function") return;
           try {
             resumeRouting.resume(id, {
               appId: p.appId,
@@ -1377,7 +1395,9 @@ export class Runtime {
                 }).run(() => connection.sendText(input)),
             });
           } catch {}
-        }
+        };
+        if (this.#candidatePending()) this.#candidateResumes.set(id, resume);
+        else resume();
       } finally {
         this.connecting.delete(connection);
       }
@@ -1533,7 +1553,7 @@ export class Runtime {
       }
       throw error;
     }
-    if (repair) return;
+    if (repair || this.#candidatePending()) return;
     // A slow owner terminal must not delay the first greeting.
     signal?.throwIfAborted();
     check?.();
@@ -2593,6 +2613,35 @@ export class Runtime {
     stampOwnerDelivery(this, project, delivery, arrival);
     s.deliveries.push(delivery);
     return true;
+  }
+  recordCandidateText(draft, id, source) {
+    const project = draft.projects.find((p) => p.id === id);
+    if (
+      !isCanonicalFeishuInbound(source) ||
+      source.messageType !== "text" ||
+      !source.text.trim() ||
+      source.text.trim().startsWith("/") ||
+      !incomingAuthorized(project, source) ||
+      this.claudeTargetHeld(id) ||
+      runtimeManaged.get(this)?.consume
+    ) return null;
+    let target;
+    try {
+      if (managedLegacyBlocked(this, id, source)) return null;
+      target = this.selectedTarget(project, source.chatId);
+    } catch {
+      // An uncertain owner or legacy fence must never grant ordinary delivery.
+      return null;
+    }
+    return this.#recordIncomingText(draft, project, source, {
+      target,
+      pinned: this.pinTarget(project, target),
+      sessionAnchor: this.sessionProof(this.targetProject(project, target)),
+      arrival: {
+        phase: project.ownerTerminalHandoff?.phase,
+        epoch: ownerArrivalEpoch(this, project),
+      },
+    }) ? "received" : "duplicate";
   }
   async incoming(id, event, options = {}) {
     let { check } = options;

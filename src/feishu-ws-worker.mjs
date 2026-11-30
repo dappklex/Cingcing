@@ -73,6 +73,7 @@ export function runFeishuWsWorker({
   let context,
     ws,
     started = false,
+    holdIngressAck = false,
     closed = false,
     sent = 0,
     outstanding = new Map(),
@@ -104,7 +105,27 @@ export function runFeishuWsWorker({
     }
     sent = seq;
     port.postMessage(frame);
-    return true; // String-only, no transfer list, checked before clone.
+    return seq; // String-only, no transfer list, checked before clone.
+  };
+  const forwardIngress = (type, event) => {
+    // Messages keep exact receipts across binding cutover on every boot.
+    // The staged option extends the same bound to control frames until go.
+    if (type !== "canonical-event" && !holdIngressAck) {
+      if (!send(type, event)) throw new Error("WS event not accepted");
+      return {};
+    }
+    let settle;
+    const receipt = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => settle(false), MESSAGE_ACK_TIMEOUT_MS);
+      settle = (accepted) => {
+        clearTimeout(timer);
+        if (accepted) resolve(type === "card-event" ? unverifiedCardClickResponse() : {});
+        else reject(new Error("WS event not accepted"));
+      };
+    });
+    void receipt.catch(() => {});
+    if (!send(type, event, false, settle)) settle(false);
+    return receipt;
   };
   const closeSdk = () => {
     for (const pending of outstanding.values()) pending.receipt?.(false);
@@ -238,6 +259,12 @@ export function runFeishuWsWorker({
       flushHealth();
       return;
     }
+    if (f.type === "release-ingress-ack") {
+      if (!started || closed || !holdIngressAck || !exact(f.payload, []))
+        throw Error();
+      holdIngressAck = false;
+      return;
+    }
     if (f.type === "refresh") {
       if (
         !started ||
@@ -259,13 +286,16 @@ export function runFeishuWsWorker({
       }
       return;
     }
+    const hasHold = Object.hasOwn(f.payload ?? {}, "holdIngressAck");
+    const startKeys = ["appId", "appSecret", "botId", ...(hasHold ? ["holdIngressAck"] : [])];
     if (
       f.type !== "start" ||
       started ||
       closed ||
-      (!exact(f.payload, ["appId", "appSecret", "botId"]) &&
+      (hasHold && f.payload.holdIngressAck !== true) ||
+      (!exact(f.payload, startKeys) &&
         !(
-          exact(f.payload, ["appId", "appSecret", "botId", "controlEvents"]) &&
+          exact(f.payload, [...startKeys, "controlEvents"]) &&
           Array.isArray(f.payload.controlEvents) &&
           f.payload.controlEvents.length >= 1 &&
           f.payload.controlEvents.length <= 2 &&
@@ -284,6 +314,7 @@ export function runFeishuWsWorker({
     )
       throw Error();
     started = true;
+    holdIngressAck = hasHold;
     const { appId, appSecret, botId } = f.payload;
     let opened = false, pendingRetryObservation = false;
     let ping = null, lastPongAt = null, watchdog = null;
@@ -350,20 +381,7 @@ export function runFeishuWsWorker({
         }
         if (event) {
           lastCanonicalEventAt = Date.now();
-          let settle;
-          const receipt = new Promise((resolve, reject) => {
-            const timer = setTimeout(() => settle(false), MESSAGE_ACK_TIMEOUT_MS);
-            settle = (accepted) => {
-              clearTimeout(timer);
-              if (accepted) resolve({});
-              else reject(new Error("WS event not accepted"));
-            };
-          });
-          // The SDK awaits this handler. Transport retirement, timeout and
-          // parent refusal cannot confirm an unadmitted frame to Feishu.
-          void receipt.catch(() => {});
-          if (!send("canonical-event", event, false, settle)) settle(false);
-          return receipt;
+          return forwardIngress("canonical-event", event);
         }
         return {};
       },
@@ -378,9 +396,7 @@ export function runFeishuWsWorker({
           return type === "card-event" ? unverifiedCardClickResponse() : {};
       }
       lastCanonicalEventAt = Date.now();
-      if (!send(type, event)) throw new Error("WS event not accepted");
-      // Feishu's immediate callback ACK does not return the parent IPC credit.
-      return {};
+      return forwardIngress(type, event);
     };
     const controlEvents = f.payload.controlEvents ?? [];
     if (controlEvents.includes("card-event"))

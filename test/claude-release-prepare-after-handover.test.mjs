@@ -142,6 +142,8 @@ if (argv[0] === "status") {
   });
 } else if (argv[0] === "plugin" && argv[1] === "list") {
   out({ plugins: state.plugins ?? [] });
+} else if (argv.join(" ") === "plugin dev request " + state.snapshotPath + " snapshot" && state.snapshot) {
+  out({ name: "snapshot", result: state.snapshot });
 } else {
   process.stdout.write(
     JSON.stringify({ ok: false, requestCode: "shim_unexpected_command", args: argv }) + "\\n",
@@ -688,7 +690,7 @@ test("C2b a case-variant confirm digest passes the usage gate and refuses deeper
 
 test("C1 inspect prints the evidence digest; prepare refuses a foreign confirm and a foreign archive, zero-write", (t) => {
   const { wt } = shimWorktree(t);
-  const { home, stage, stateDir, digestBefore } = handoverHome(t);
+  const { home, stage, stateDir, id, digestBefore } = handoverHome(t);
   const newStage = join(wt, ".superpowers", "releases", "pah-c1");
   const stageScript = join(wt, "scripts", "stage-owner-pilot.mjs");
   const env = { HOME: home };
@@ -743,6 +745,41 @@ test("C1 inspect prints the evidence digest; prepare refuses a foreign confirm a
   assert.ok(!existsSync(upperStage), "the refused uppercase prepare wrote nothing");
   assert.deepEqual(manifest(home), before, "the refusal wrote nothing");
   assert.equal(ledgerDigest(join(stateDir, "conversations.sqlite")), digestBefore, "the ledger is untouched");
+
+  // The old predecessor exposes only its existing snapshot call. The
+  // synthetic host serves that view independently of the Core file.
+  const statePath = join(stateDir, "state.json");
+  const state = JSON.parse(readFileSync(statePath));
+  state.worker = { lifecycle: "running", startup: "complete" };
+  for (const project of state.projects.filter((p) => p.status === "active")) {
+    project.connectionStatus = "connected";
+    project.componentHealth = { transport: { generation: 35, state: "connected", capability: "available" } };
+  }
+  writeFileSync(statePath, JSON.stringify(state));
+  const snapshot = structuredClone(state);
+  const fault = snapshot.projects.find((p) => p.id === id.project);
+  fault.connectionStatus = "error";
+  fault.componentHealth.transport.state = "blocked";
+  const hostPath = join(home, ".local", "share", SHIM_STATE_NAME);
+  const hostState = JSON.parse(readFileSync(hostPath));
+  hostState.snapshotPath = join(stage, "candidate");
+  hostState.snapshot = snapshot;
+  writeFileSync(hostPath, JSON.stringify(hostState));
+  const stagedArgs = ["--admission-gate", id.project];
+  const staged = runStage(stageScript, ["inspect-handover-predecessor", newStage, ...stagedArgs], env);
+  assert.equal(staged.status, 0, staged.stderr);
+  const ticket = JSON.parse(staged.stdout);
+  assert.deepEqual(ticket.fault, { id: id.project, generation: 35 });
+  assert.deepEqual(ticket.protectedProjects, [id.project]);
+  const bogusOnline = runStage(stageScript, ["inspect-handover-predecessor", newStage, "--admission-gate", "all-online"], env);
+  assert.notEqual(bogusOnline.status, 0);
+  assert.match(bogusOnline.stderr, /lacks a confirmed live connection/);
+  const wrongStage = runStage(stageScript, [
+    "prepare-after-handover", upperStage, ...stagedArgs, "--confirm", ticket.digest,
+  ], env);
+  assert.notEqual(wrongStage.status, 0);
+  assert.match(wrongStage.stderr, /evidence changed since inspect/);
+  assert.ok(!existsSync(upperStage));
 });
 
 // =====================================================================
@@ -765,6 +802,8 @@ test("C2 the handover actions refuse the deployment flags and malformed usage be
     ["prepare-after-handover", stage, "--confirm", "f".repeat(64), "--failed-stage", "relative/stage"],
     ["prepare-after-handover", stage, "--confirm"],
     ["prepare-after-handover", stage, "--confirm", "f".repeat(64), "--confirm", "a".repeat(64)],
+    ["inspect-handover-predecessor", stage, "--failed-stage", join(home, "failed"), "--admission-gate", "ri"],
+    ["inspect-handover-predecessor", stage, "--admission-gate", "ri", "--admission-gate", "other"],
   ];
   for (const args of cases) {
     const run = runStage(stageScript, args, env);
