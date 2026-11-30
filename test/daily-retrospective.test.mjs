@@ -46,7 +46,7 @@ const base = (overrides = {}) => ({
 
 // ---------------------------------------------------------------- day projection
 
-test("an opportunity is the claimed source; a redelivered duplicate is counted, not a new opportunity", () => {
+test("a claim is an actually-taken source; a redelivered duplicate is counted, not a new claim", () => {
   const day = projectDay({
     date: DAY,
     timezone: TZ,
@@ -57,9 +57,9 @@ test("an opportunity is the claimed source; a redelivered duplicate is counted, 
     ],
   });
   const bucket = day.buckets[0];
-  assert.equal(bucket.chainB.opportunities, 2);
+  assert.equal(bucket.chainB.claims, 2);
   assert.equal(bucket.chainB.duplicates, 1);
-  assert.deepEqual(day.totals.chainB.opportunities, 2);
+  assert.deepEqual(day.totals.chainB.claims, 2);
 });
 
 test("send, delivered and outcome are separate layers: a delivered reply whose turn ended uncertain is not a success", () => {
@@ -178,7 +178,7 @@ test("a card that was never delivered is outside the answer-rate denominator", (
   assert.equal(day.buckets[0].chainB.cards.unanswered, 0);
 });
 
-test("a forwarded-copy click is a misroute: counted, never an answer", () => {
+test("a refused forwarded-copy click is a refusal event, not a confirmed misroute and never an answer", () => {
   const day = projectDay({
     date: DAY,
     timezone: TZ,
@@ -186,7 +186,7 @@ test("a forwarded-copy click is a misroute: counted, never an answer", () => {
       base({ type: "card-issued", dedupKey: "c1", answerRequired: true }),
       base({ type: "delivered", dedupKey: "c1", tier: "T2", answerRequired: true }),
       base({
-        type: "misroute",
+        type: "click-refused",
         dedupKey: "c1",
         tier: "T1",
         detail: "forwarded-copy-click",
@@ -195,11 +195,31 @@ test("a forwarded-copy click is a misroute: counted, never an answer", () => {
     ],
   });
   const bucket = day.buckets[0];
-  assert.equal(bucket.chainB.misroutes, 1);
+  assert.equal(bucket.chainB.refusals, 1);
+  assert.equal(bucket.chainB.misroutes, 0);
   assert.equal(bucket.chainB.cards.answered, 1);
 });
 
-test("a misroute never enters the opportunity denominator; fenced and refused stay disclosed dispositions", () => {
+test("a confirmed misroute counts only with misroute evidence; refusals stay refusals", () => {
+  const day = projectDay({
+    date: DAY,
+    timezone: TZ,
+    events: [
+      base({ type: "send-attempt", dedupKey: "s1" }),
+      base({ type: "delivered", dedupKey: "s1", tier: "T2" }),
+      base({ type: "misroute", dedupKey: "s1", tier: "T2", detail: "delivered-wrong-chat" }),
+      base({ type: "click-refused", dedupKey: "r1", tier: "T1" }),
+      base({ type: "click-refused", dedupKey: "r1", tier: "T1" }),
+    ],
+  });
+  const bucket = day.buckets[0];
+  assert.equal(bucket.chainB.misroutes, 1);
+  assert.equal(bucket.chainB.refusals, 1);
+  assert.equal(day.totals.chainB.misroutes, 1);
+  assert.equal(day.totals.chainB.refusals, 1);
+});
+
+test("a misroute never enters the claim denominator; fenced and refused stay disclosed dispositions", () => {
   const day = projectDay({
     date: DAY,
     timezone: TZ,
@@ -211,9 +231,119 @@ test("a misroute never enters the opportunity denominator; fenced and refused st
     ],
   });
   const bucket = day.buckets[0];
-  assert.equal(bucket.chainB.opportunities, 1);
+  assert.equal(bucket.chainB.claims, 1);
   assert.equal(bucket.chainB.misroutes, 1);
   assert.deepEqual(bucket.chainB.dispositions, { refused: 1, unserved: 1, fenced: 0 });
+});
+
+test("eligible sources left-join claims by source key: claimed, definitively missed, pending", () => {
+  const day = projectDay({
+    date: DAY,
+    timezone: TZ,
+    events: [
+      // 已接: eligible with a matching claim.
+      base({ type: "eligible-source", dedupKey: "src:a", windowClosed: true }),
+      base({ dedupKey: "src:a" }),
+      // 明确漏接: eligible, window provably closed, never claimed.
+      base({ type: "eligible-source", dedupKey: "src:b", windowClosed: true }),
+      // 待定: eligible, window not provably closed.
+      base({ type: "eligible-source", dedupKey: "src:c" }),
+    ],
+  });
+  assert.deepEqual(day.buckets[0].chainB.eligibility, {
+    eligible: 3,
+    claimed: 1,
+    missed: 1,
+    pending: 1,
+    unobserved: 0,
+    takeoverRate: null, // pending sources could still be claimed → unknown
+  });
+});
+
+test("counter-example: an eligible input with no claim is a definitively missed source, rate 0% is real here", () => {
+  const day = projectDay({
+    date: DAY,
+    timezone: TZ,
+    events: [base({ type: "eligible-source", dedupKey: "src:x", windowClosed: true })],
+  });
+  const eligibility = day.buckets[0].chainB.eligibility;
+  assert.equal(eligibility.missed, 1);
+  assert.equal(eligibility.claimed, 0);
+  assert.equal(eligibility.takeoverRate, 0);
+  assert.deepEqual(day.eligibility, {
+    observedBuckets: 1,
+    unobservedBuckets: 0,
+    eligible: 1,
+    claimed: 0,
+    missed: 1,
+    pending: 0,
+    unobserved: 0,
+    takeoverRate: 0,
+  });
+});
+
+test("counter-example: a claim with no upstream denominator stays unknown — never rendered as zero missed", () => {
+  const day = projectDay({
+    date: DAY,
+    timezone: TZ,
+    events: [base({ dedupKey: "claim:only" })],
+  });
+  assert.equal(day.buckets[0].chainB.eligibility, null);
+  assert.equal(day.buckets[0].chainB.claims, 1);
+  assert.deepEqual(day.eligibility, {
+    observedBuckets: 0,
+    unobservedBuckets: 1,
+    eligible: 0,
+    claimed: 0,
+    missed: 0,
+    pending: 0,
+    unobserved: 0,
+    takeoverRate: null,
+  });
+  const report = renderDailyReport({
+    day,
+    ledger: { records: [] },
+    provenance: {},
+  });
+  assert.ok(report.includes("接管覆盖：未知"));
+  assert.ok(!report.includes("明确漏接 0"));
+});
+
+test("an eligibility-unobserved disclosure keeps the rate unknown even when observed sources resolved", () => {
+  const day = projectDay({
+    date: DAY,
+    timezone: TZ,
+    events: [
+      base({ type: "eligible-source", dedupKey: "src:a", windowClosed: true }),
+      base({ dedupKey: "src:a" }),
+      base({ type: "eligibility-unobserved", dedupKey: "gap:night", note: "no upstream rows" }),
+    ],
+  });
+  assert.deepEqual(day.buckets[0].chainB.eligibility, {
+    eligible: 1,
+    claimed: 1,
+    missed: 0,
+    pending: 0,
+    unobserved: 1,
+    takeoverRate: null, // unobservable stretches could hide misses → unknown
+  });
+  assert.equal(day.eligibility.takeoverRate, null);
+  assert.equal(day.eligibility.unobserved, 1);
+});
+
+test("a fully resolved observed day yields a real takeover rate", () => {
+  const day = projectDay({
+    date: DAY,
+    timezone: TZ,
+    events: [
+      base({ type: "eligible-source", dedupKey: "src:a", windowClosed: true }),
+      base({ dedupKey: "src:a" }),
+      base({ type: "eligible-source", dedupKey: "src:b", windowClosed: true }),
+    ],
+  });
+  const eligibility = day.buckets[0].chainB.eligibility;
+  assert.equal(eligibility.takeoverRate, 0.5);
+  assert.equal(day.eligibility.takeoverRate, 0.5);
 });
 
 test("buckets are isolated by date, project, environment and version; a neighbouring-day event is excluded", () => {
@@ -234,7 +364,7 @@ test("buckets are isolated by date, project, environment and version; a neighbou
   const main = day.buckets.find(
     (b) => b.project === "project-1" && b.version === "p2-43ff618",
   );
-  assert.equal(main.chainB.opportunities, 2);
+  assert.equal(main.chainB.claims, 2);
   assert.equal(day.excludedEvents, 2);
 });
 
@@ -244,7 +374,7 @@ test("coverage gaps are disclosed, never counted as failures", () => {
     timezone: TZ,
     events: [base({ type: "coverage-gap", dedupKey: "g1", note: "worker list unavailable" })],
   });
-  assert.equal(day.buckets[0].chainB.opportunities, 0);
+  assert.equal(day.buckets[0].chainB.claims, 0);
   assert.deepEqual(day.buckets[0].coverage.map((g) => g.note), [
     "worker list unavailable",
   ]);
@@ -464,7 +594,7 @@ test("the snapshot assembly passes the redaction fence and round-trips projectDa
   assert.equal(snapshot.snapshotVersion, 1);
   assert.deepEqual(snapshot.projects, ["project-1"]);
   const day = projectDay({ date: DAY, timezone: snapshot.timezone, events: snapshot.events });
-  assert.equal(day.buckets[0].chainB.opportunities, 1);
+  assert.equal(day.buckets[0].chainB.claims, 1);
 });
 
 // ---------------------------------------------------------------- day range
@@ -591,6 +721,11 @@ test("ledger adapter projects claims, deliveries, turns and fences from a real-s
     db.prepare(
       "INSERT INTO claude_dm_sources VALUES ('proj-real-a','ch','msg-real-2','ev-real-2','usr-real',?,NULL)",
     ).run(at("2026-11-28T10:00:00+08:00"));
+    // A fenced source with no claim row: a credible pre-claim record whose
+    // window provably closed — the 明确漏接 (definitively missed) input.
+    db.prepare(
+      "INSERT INTO claude_fenced_sources VALUES ('proj-real-a','ch','msg-real-9','ev-real-9','cooldown',?)",
+    ).run(at("2026-11-29T09:00:00+08:00"));
     db.close();
 
     const aliases = buildAliases(["proj-real-a", "proj-real-b"]);
@@ -604,12 +739,24 @@ test("ledger adapter projects claims, deliveries, turns and fences from a real-s
     for (const event of events) assertRedacted(event);
     const serialized = JSON.stringify(events);
     assert.ok(!serialized.includes("msg-real-1"));
+    assert.ok(!serialized.includes("msg-real-9"));
     assert.ok(!serialized.includes("proj-real-a"));
     const day = projectDay({ date: DAY, timezone: TZ, events });
     const bucket = day.buckets[0];
-    assert.equal(bucket.chainB.opportunities, 1); // one claim in-day, one the previous day
+    assert.equal(bucket.chainB.claims, 1); // one claim in-day, one the previous day
     assert.equal(bucket.chainB.delivered, 1);
     assert.deepEqual(bucket.chainB.turnOutcomes, { completed: 1 });
+    // The fenced row is also the eligibility observation: one eligible
+    // source, window closed, no claim → definitively missed, rate 0%.
+    assert.deepEqual(bucket.chainB.eligibility, {
+      eligible: 1,
+      claimed: 0,
+      missed: 1,
+      pending: 0,
+      unobserved: 0,
+      takeoverRate: 0,
+    });
+    assert.equal(bucket.chainB.dispositions.fenced, 1); // disposition kept too
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

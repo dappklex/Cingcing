@@ -4,14 +4,23 @@
 // daily run is deliberately not wired; the report says so on every render.
 //
 // Calibres this module enforces (P1 observability spec, /tmp/cingcing-observability-p1.md):
-// - an opportunity is a TAKEN source (a claim), never a created or delivered one;
+// - a claim is an ACTUALLY-TAKEN source (实际认领数), never a created or
+//   delivered one; the SHOULD-be-taken side (eligible, 应接手) is defined
+//   independently from credible pre-claim records and left-joined with claims
+//   by source/project/time-window into exactly four dispositions: claimed
+//   (已接), definitively missed (明确漏接), pending (待定), unobservable
+//   (不可观测); where coverage is missing the takeover rate and the missed
+//   count are UNKNOWN — a covered-nothing 0/0 is never rendered as zero missed;
+// - a refused click (forwarded copy, stale/foreign card) is a refusal event,
+//   NOT a confirmed misroute; misroute counts only confirmed wrong delivery;
 // - send, delivered and business outcome are three separate evidence layers and
 //   are never collapsed into one success;
 // - only answer-required tasks enter an answer-rate denominator; user silence on
 //   ordinary replies is neither failure nor unknown, and a pending card is
 //   pending — never a fabricated failure;
-// - duplicates are counted as duplicates, misroutes as misroutes; neither
-//   enters the opportunity denominator nor masquerades as success;
+// - duplicates are counted as duplicates, confirmed misroutes as misroutes,
+//   refused clicks as refusals; none enters any denominator or masquerades
+//   as success;
 // - coverage gaps are disclosed, never counted as failures;
 // - anomalies carry deterministic keys; a same-key recurrence on a later day
 //   reopens the same candidate; closing needs a production same-calibre
@@ -26,6 +35,9 @@ export const EVIDENCE_TIERS = ["T0", "T1", "T2", "T3"];
 export const EVENT_TYPES = {
   B: [
     "claim",
+    "eligible-source",
+    "eligibility-unobserved",
+    "click-refused",
     "send-attempt",
     "delivered",
     "send-uncertain",
@@ -203,6 +215,9 @@ function newChainB() {
   return {
     _events: [],
     opportunityKeys: new Set(),
+    eligibleKeys: new Set(),
+    eligibleClosed: new Set(),
+    unobservedKeys: new Set(),
     duplicates: 0,
     sends: new Set(),
     delivered: new Set(),
@@ -220,6 +235,7 @@ function newChainB() {
     },
     reportPipeline: { accepted: 0, started: 0, acknowledged: 0, blocked: 0, uncertain: 0 },
     misroutes: new Set(),
+    refusals: new Set(),
     dispositions: { refused: 0, unserved: 0, fenced: 0 },
   };
 }
@@ -241,12 +257,43 @@ function countOutcome(table, outcome) {
   table[outcome] = (table[outcome] ?? 0) + 1;
 }
 
+// Eligibility (应接手) view: credible pre-claim records left-joined with
+// claims by source/project/window. `eligible-source` events use the same
+// dedup-key shape as `claim` events, so the join is set intersection.
+//   claimed   — eligible and a matching claim exists (已接)
+//   missed    — eligible, window provably closed (windowClosed), no claim (明确漏接)
+//   pending   — eligible, window not provably closed (待定)
+//   unobserved— disclosed stretches with no credible pre-claim record (不可观测)
+// No observation at all → `null`: the rate and the missed count are unknown,
+// never a rendered zero.
+function eligibilityView(raw) {
+  if (raw.eligibleKeys.size === 0 && raw.unobservedKeys.size === 0) return null;
+  const eligible = raw.eligibleKeys.size;
+  const claimed = [...raw.eligibleKeys].filter((k) => raw.opportunityKeys.has(k)).length;
+  const missed = [...raw.eligibleClosed].filter((k) => !raw.opportunityKeys.has(k)).length;
+  const pending = eligible - claimed - missed;
+  const unobserved = raw.unobservedKeys.size;
+  const resolved = claimed + missed;
+  return {
+    eligible,
+    claimed,
+    missed,
+    pending,
+    unobserved,
+    // Rate only when every observed source is resolved and nothing was
+    // unobservable; otherwise unknown (null) — pending sources could still
+    // be claimed, and unobservable stretches could hide misses.
+    takeoverRate:
+      pending === 0 && unobserved === 0 && resolved > 0 ? claimed / resolved : null,
+  };
+}
+
 function chainBView(raw) {
   const answered = raw.cards.answered.size;
   const unanswered = raw.cards.unanswered.size;
   const denominator = answered + unanswered;
   return {
-    opportunities: raw.opportunityKeys.size,
+    claims: raw.opportunityKeys.size,
     duplicates: raw.duplicates,
     sends: raw.sends.size,
     delivered: raw.delivered.size,
@@ -276,6 +323,8 @@ function chainBView(raw) {
     },
     reportPipeline: raw.reportPipeline,
     misroutes: raw.misroutes.size,
+    refusals: raw.refusals.size,
+    eligibility: eligibilityView(raw),
     dispositions: raw.dispositions,
   };
 }
@@ -349,6 +398,18 @@ export function projectDay({ date, timezone, events }) {
         case "claim":
           b.opportunityKeys.add(event.dedupKey);
           break;
+        case "eligible-source":
+          b.eligibleKeys.add(event.dedupKey);
+          if (event.windowClosed === true) b.eligibleClosed.add(event.dedupKey);
+          break;
+        case "eligibility-unobserved":
+          b.unobservedKeys.add(event.dedupKey);
+          break;
+        case "click-refused":
+          // A refused click (forwarded copy, stale/foreign card) is evidence
+          // the guard worked — never counted as a confirmed misroute.
+          b.refusals.add(event.dedupKey);
+          break;
         case "send-attempt":
           b.sends.add(event.dedupKey);
           break;
@@ -393,6 +454,7 @@ export function projectDay({ date, timezone, events }) {
           } else b.cards.closedWithoutAnswerOther.add(event.dedupKey);
           break;
         case "misroute":
+          // Confirmed wrong delivery only — refusals are click-refused above.
           b.misroutes.add(event.dedupKey);
           break;
         case "dispatch-refused":
@@ -481,7 +543,7 @@ export function projectDay({ date, timezone, events }) {
   };
   // Totals aggregate the per-bucket views; dedup happened inside each bucket.
   for (const bucket of buckets) {
-    day.totals.chainB.opportunities += bucket.chainB.opportunities;
+    day.totals.chainB.claims += bucket.chainB.claims;
     day.totals.chainB.duplicates += bucket.chainB.duplicates;
     day.totals.chainB.sends += bucket.chainB.sends;
     day.totals.chainB.delivered += bucket.chainB.delivered;
@@ -500,6 +562,7 @@ export function projectDay({ date, timezone, events }) {
       bucket.chainB.cards.closedWithoutAnswerOther;
     day.totals.chainB.cards.pending += bucket.chainB.cards.pending;
     day.totals.chainB.misroutes += bucket.chainB.misroutes;
+    day.totals.chainB.refusals += bucket.chainB.refusals;
     for (const key of Object.keys(day.totals.chainB.dispositions))
       day.totals.chainB.dispositions[key] += bucket.chainB.dispositions[key];
     for (const key of Object.keys(day.totals.chainB.reportPipeline))
@@ -519,6 +582,44 @@ export function projectDay({ date, timezone, events }) {
   day.integrityViolations.sort(
     (a, b) => VIOLATION_ORDER.indexOf(a) - VIOLATION_ORDER.indexOf(b),
   );
+  // Takeover coverage across buckets: sums over observed buckets only. A
+  // bucket holding claims/deliveries but no eligibility observation counts
+  // as unobserved, so a day with partial coverage never quotes a rate, and a
+  // day with no observation at all stays unknown — 0/0 is never rendered as
+  // zero missed.
+  const cov = {
+    observedBuckets: 0,
+    unobservedBuckets: 0,
+    eligible: 0,
+    claimed: 0,
+    missed: 0,
+    pending: 0,
+    unobserved: 0,
+    takeoverRate: null,
+  };
+  for (const bucket of buckets) {
+    const e = bucket.chainB.eligibility;
+    if (!e) {
+      if (bucket.chainB.claims > 0 || bucket.chainB.sends > 0)
+        cov.unobservedBuckets += 1;
+      continue;
+    }
+    cov.observedBuckets += 1;
+    cov.eligible += e.eligible;
+    cov.claimed += e.claimed;
+    cov.missed += e.missed;
+    cov.pending += e.pending;
+    cov.unobserved += e.unobserved;
+  }
+  if (
+    cov.observedBuckets > 0 &&
+    cov.unobservedBuckets === 0 &&
+    cov.pending === 0 &&
+    cov.unobserved === 0 &&
+    cov.claimed + cov.missed > 0
+  )
+    cov.takeoverRate = cov.claimed / (cov.claimed + cov.missed);
+  day.eligibility = cov;
   return day;
 }
 
@@ -657,7 +758,7 @@ export function renderDailyReport({ day, ledger, provenance }) {
   lines.push(`# 日复盘 · ${day.date}（${day.timezone}）`);
   lines.push("");
   lines.push(
-    `**口径**：机会 = 被接管（claim），不是被创建；发送、送达、业务结果分列；只有需作答卡片计应答率；未知不是失败；未覆盖只披露；重复先去重再计数。`,
+    `**口径**：认领（claim）= 实际被接管，只数实际认领数；应接手（eligible）独立定义，凭可信前置记录与 claim 按源/项目/时窗左连接，分已接/明确漏接/待定/不可观测——数据不足时接管率与漏接显示未知，不把无覆盖渲染成零漏接；发送、送达、业务结果分列；只有需作答卡片计应答率；未知不是失败；被拒点击（转发副本/过期/越权卡）是拒绝事件，不是确认错投；未覆盖只披露；重复先去重再计数。`,
   );
   const declared = provenance?.declared ?? {};
   const versionLine = [
@@ -685,8 +786,8 @@ export function renderDailyReport({ day, ledger, provenance }) {
   if (day.buckets.length === 0) {
     lines.push("本日无可投影事件。");
   } else {
-    lines.push("| 桶（项目/环境/版本） | 链B机会 | 发送 | 送达 | 发送未知 | 回合结果 | 需作答卡（发/达/答/未答） | 应答率 | 重复 | 错投 | 处置（拒/未服务/围栏） |");
-    lines.push("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
+    lines.push("| 桶（项目/环境/版本） | 链B实际认领 | 发送 | 送达 | 发送未知 | 回合结果 | 需作答卡（发/达/答/未答） | 应答率 | 重复 | 确认错投 | 拒绝 | 处置（拒/未服务/围栏） |");
+    lines.push("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
     for (const bucket of day.buckets) {
       const b = bucket.chainB;
       const outcomes = Object.entries(b.turnOutcomes)
@@ -694,17 +795,26 @@ export function renderDailyReport({ day, ledger, provenance }) {
         .join("/") || "—";
       const cards = b.cards;
       lines.push(
-        `| ${bucket.project}/${bucket.environment}/${bucket.version} | ${b.opportunities} | ${b.sends} | ${b.delivered} | ${b.sendUncertain} | ${outcomes} | ${cards.issued}/${cards.delivered}/${cards.answered}/${cards.unanswered} | ${fmtPct(cards.responseRate)} | ${b.duplicates} | ${b.misroutes} | ${b.dispositions.refused}/${b.dispositions.unserved}/${b.dispositions.fenced} |`,
+        `| ${bucket.project}/${bucket.environment}/${bucket.version} | ${b.claims} | ${b.sends} | ${b.delivered} | ${b.sendUncertain} | ${outcomes} | ${cards.issued}/${cards.delivered}/${cards.answered}/${cards.unanswered} | ${fmtPct(cards.responseRate)} | ${b.duplicates} | ${b.misroutes} | ${b.refusals} | ${b.dispositions.refused}/${b.dispositions.unserved}/${b.dispositions.fenced} |`,
       );
     }
     lines.push("");
     const t = day.totals.chainB;
     lines.push(
-      `合计：机会 ${t.opportunities}，发送 ${t.sends}，送达 ${t.delivered}，发送未知 ${t.sendUncertain}，回合完成 ${t.settledCompleted}，需作答卡 ${t.cards.issued}（达 ${t.cards.delivered}/答 ${t.cards.answered}/未答 ${t.cards.unanswered}/待答 ${t.cards.pending}），应答率 ${fmtPct(
+      `合计：实际认领 ${t.claims}，发送 ${t.sends}，送达 ${t.delivered}，发送未知 ${t.sendUncertain}，回合完成 ${t.settledCompleted}，需作答卡 ${t.cards.issued}（达 ${t.cards.delivered}/答 ${t.cards.answered}/未答 ${t.cards.unanswered}/待答 ${t.cards.pending}），应答率 ${fmtPct(
         t.cards.answered + t.cards.unanswered > 0
           ? t.cards.answered / (t.cards.answered + t.cards.unanswered)
           : null,
-      )}，重复 ${t.duplicates}，错投 ${t.misroutes}。`,
+      )}，重复 ${t.duplicates}，确认错投 ${t.misroutes}，拒绝 ${t.refusals}。`,
+    );
+    const g = day.eligibility;
+    lines.push("");
+    lines.push(
+      g.observedBuckets === 0
+        ? `接管覆盖：未知（无任何应接手资格观测${g.unobservedBuckets ? `；${g.unobservedBuckets} 桶仅有认领/投递而无上游分母` : ""}）——不将无覆盖渲染为零漏接。`
+        : `接管覆盖：已接 ${g.claimed}，明确漏接 ${g.missed}，待定 ${g.pending}，不可观测 ${g.unobserved}（观察 ${g.observedBuckets} 桶${g.unobservedBuckets ? `，另有 ${g.unobservedBuckets} 桶无资格观测` : ""}）；接管率 ${
+            g.takeoverRate === null ? "未知" : fmtPct(g.takeoverRate)
+          }。`,
     );
     const a = day.totals.chainA;
     lines.push("");
@@ -712,7 +822,7 @@ export function renderDailyReport({ day, ledger, provenance }) {
       `链A（派工）：登记 ${a.registered}，接手 ${a.claimed}，交付 ${a.delivered}，未接手 ${a.notClaimed}，未受管 ${a.unmanaged}，故障通知 ${a.faultNotices}；终态 ${joinOr(
         Object.entries(a.settled).map(([k, n]) => `${k}×${n}`),
         "—",
-      )}。`,
+      )}；未覆盖派工 未知（无结构化派工登记，链 A 分母不成立）。`,
     );
   }
   if (day.integrityViolations.length) {
@@ -755,8 +865,9 @@ export function renderDailyReport({ day, ledger, provenance }) {
       candidates.push(
         `${record.key}：${record.closeBlocked.map((b) => CLOSE_BLOCKER_ITEMS[b] ?? b).join("；")}。`,
       );
-  candidates.push("业务「已应答」关联（回复/点卡与原 messageId 同源绑定）未接线：转发副本点击不得计应答——待派生关联落地。");
-  candidates.push("普通路由机会分母未定义（普通入站无 claim 行）：机会只统计受管链 B，普通链只披露。");
+  candidates.push("业务「已应答」关联（回复/点卡与原 messageId 同源绑定）未接线：转发副本点击不得计应答，被拒只记拒绝事件——待派生关联落地。");
+  candidates.push("应接手资格前置记录未接线（当前仅受管围栏来源有可信前置行）：接管率与漏接只按已观测来源给出，其余一律不可观测。");
+  candidates.push("普通路由机会分母未定义（普通入站无 claim 行）：实际认领只统计受管链 B，普通链只披露。");
   candidates.push("派工链结构化派工登记缺失：链 A 分母不成立，未受管派工只计数不入分母。");
   candidates.push("决策卡关闭原因在状态里不可区分（到期 vs 撤销 vs 被顶替）：非到期关闭一律保守排除出应答率分母。");
   lines.push("");

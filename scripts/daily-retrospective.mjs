@@ -407,6 +407,23 @@ export function readLedgerEvents(file, { environment, version, aliasOf }) {
       );
     }
     for (const row of db.prepare(LEDGER_QUERIES.fences).all()) {
+      // A fenced source is the one credible pre-claim record this ledger
+      // carries: the source arrived and was provably refused a claim. The
+      // eligible-source event deliberately reuses the claim key shape, so
+      // projectDay's left join buckets it as claimed (same source claimed
+      // after a fence+retry) or missed (fence closed the window, no claim).
+      events.push(
+        assertRedacted({
+          chain: "B",
+          type: "eligible-source",
+          project: alias(row.project),
+          at: row.fenced_at,
+          tier: "T1",
+          dedupKey: claimKey(row.project, row.message_id),
+          windowClosed: true,
+          ...stamp,
+        }),
+      );
       events.push(
         assertRedacted({
           chain: "B",
