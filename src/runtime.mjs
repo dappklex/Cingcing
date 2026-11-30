@@ -1979,13 +1979,38 @@ export class Runtime {
           m.createdAt > resetAt,
       )
       .slice(-12);
+    // Bootstrap is the only history injection, so its excerpt must stay
+    // bounded no matter how large single rows grow (a production ledger row
+    // measured 68K chars). Newest rows win; an oversized row is truncated
+    // with an on-demand read hint; originals stay complete in the ledger and
+    // read back verbatim via {"action":"history"}.
+    const rowCap = 4000;
+    const totalCap = 12000;
+    const kept = [];
+    let total = 0;
+    for (let i = window.length - 1; i >= 0; i--) {
+      const m = window[i];
+      const chars = [...(m.text ?? "")].length;
+      let row = m;
+      if (chars > rowCap)
+        row = {
+          ...m,
+          text:
+            [...(m.text ?? "")].slice(0, rowCap).join("") +
+            `…（超长截断，完整 ${chars} 字原文用 {"action":"history"} 按需读取）`,
+        };
+      const rowChars = [...(row.text ?? "")].length;
+      if (kept.length && total + rowChars > totalCap) break;
+      kept.unshift(row);
+      total += rowChars;
+    }
     // §4.5: lineage only ever widens this history read. Old-owner rows keep
     // their own targets, and the boundary note heads their block so the
     // successor reads them as handover context, never as its own turns.
-    const history = window.map(({ direction, text, createdAt, source }) =>
+    const history = kept.map(({ direction, text, createdAt, source }) =>
       clean({ direction, text, createdAt, source }),
     );
-    const firstLineage = window.findIndex((m) => lineageTarget(m));
+    const firstLineage = kept.findIndex((m) => lineageTarget(m));
     if (firstLineage >= 0)
       history.splice(
         firstLineage,
