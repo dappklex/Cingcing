@@ -206,6 +206,12 @@ export class Lifecycle {
       input.sourceProjectId === undefined
         ? undefined
         : required(input.sourceProjectId, "source project", 200);
+    // The chat message that asked for this creation: what a redelivered or
+    // resumed source reads back to recognize its own record.
+    const sourceMessageId =
+      input.sourceMessageId === undefined
+        ? undefined
+        : required(input.sourceMessageId, "source message", 512);
     const bindingFields = ["workspacePath", "worktreeId", "terminalHandle"];
     const existing = bindingFields.some((field) => input[field] !== undefined);
     const harness = input.harness ?? "codex";
@@ -236,6 +242,7 @@ export class Lifecycle {
       ...binding,
     };
     if (sourceProjectId) row.sourceProjectId = sourceProjectId;
+    if (sourceMessageId) row.sourceMessageId = sourceMessageId;
     this.owned.add(id);
     // A refusal is decided inside the transaction, so the check stays atomic
     // with the insert, but it is raised after the transaction: a write that
