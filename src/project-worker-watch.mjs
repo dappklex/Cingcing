@@ -10,6 +10,8 @@ import {
 const capacity = 256;
 const selector = /^ctx_[a-zA-Z0-9_-]{1,100}$/;
 const digest = /^[a-f0-9]{64}$/;
+const noticeUuid =
+  /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-8[a-f0-9]{3}-[a-f0-9]{12}$/;
 const statuses = [
   "original_task_completed",
   "original_task_failed",
@@ -98,6 +100,22 @@ function noticeBelongsTo(message, watch) {
     message.id === noticeId(watch, message.workerOccurrence)
   );
 }
+function noticeBelongsToHistory(message, row) {
+  return Boolean(
+    row &&
+      row.projectId === message.projectId &&
+      row.dispatchId === message.workerDispatchId,
+  );
+}
+// Once bounded history has aged out, the committed notice row is itself the
+// retained dedup record. Its stable UUID and immutable fields still prevent a
+// second enqueue; the retired watch is not needed to replay its delivery.
+function noticeEvidenceRetained(message) {
+  return (
+    typeof message.workerOccurrence === "string" &&
+    noticeUuid.test(message.id)
+  );
+}
 function noticeMatchesProject(message, project) {
   return Boolean(
     project?.ownerId &&
@@ -131,11 +149,20 @@ export function validateWorkerNotices(state, before) {
   const watches = new Map(
     state.workerWatches?.map((watch) => [watch.dispatchId, watch]),
   );
+  const history = new Map(
+    state.progressHistory?.map((row) => [row.dispatchId, row]),
+  );
   const seen = new Set();
   for (const row of records) {
     if (
       seen.has(row.id) ||
-      !noticeBelongsTo(row, watches.get(row.workerDispatchId)) ||
+      !(
+        noticeBelongsTo(row, watches.get(row.workerDispatchId)) ||
+        noticeBelongsToHistory(row, history.get(row.workerDispatchId)) ||
+        (!watches.has(row.workerDispatchId) &&
+          !history.has(row.workerDispatchId) &&
+          noticeEvidenceRetained(row))
+      ) ||
       row.direction !== "outbound" ||
       row.purpose !== "progress" ||
       row.urgency !== "normal" ||
@@ -216,7 +243,11 @@ export function projectWorkerWatchView(state, project) {
   };
 }
 
-export function validateProjectWorkerWatches(watches, before = []) {
+export function validateProjectWorkerWatches(
+  watches,
+  before = [],
+  history = [],
+) {
   if (watches === undefined && before.length === 0) return;
   if (!Array.isArray(watches) || watches.length > capacity)
     throw TypeError("Invalid worker watches");
@@ -270,7 +301,18 @@ export function validateProjectWorkerWatches(watches, before = []) {
     ids.add(watch.dispatchId);
     if (!completed(watch)) active.add(key);
   }
-  if (prior.size) throw TypeError("Original worker watch evidence missing");
+  if (prior.size) {
+    const retired = new Map(history.map((row) => [row.dispatchId, row]));
+    for (const original of prior.values()) {
+      const row = retired.get(original.dispatchId);
+      if (
+        !row ||
+        row.projectId !== original.projectId ||
+        !completed(row)
+      )
+        throw new TypeError("Original worker watch evidence missing");
+    }
+  }
 }
 
 function observe(watch, result) {
@@ -458,7 +500,13 @@ export function createProjectWorkerWatch({
   async function verifyAndRegister(projectId, dispatchId, notifyOwner) {
     const proof = authority.capture(projectId);
     const project = authority.assertCurrent(proof);
-    const watches = store.snapshot().workerWatches ?? [];
+    let watches = store.snapshot().workerWatches ?? [];
+    if (progress && watches.some(completed)) {
+      await store.transact((draft) =>
+        settleProgressHistory(draft, Date.now()),
+      );
+      watches = store.snapshot().workerWatches ?? [];
+    }
     const existing = watches.find((row) => row.dispatchId === dispatchId);
     const enabling =
       existing &&

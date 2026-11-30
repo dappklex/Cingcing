@@ -765,8 +765,12 @@ function validateReportFaults(state, before) {
 }
 
 function validate(state, before) {
-  validateProjectWorkerWatches(state.workerWatches, before?.workerWatches);
   validateProgressHistory(state.progressHistory, before?.progressHistory);
+  validateProjectWorkerWatches(
+    state.workerWatches,
+    before?.workerWatches,
+    state.progressHistory,
+  );
   const groupAudiences = state.managedGroupAudiences === undefined
     ? []
     : state.managedGroupAudiences;

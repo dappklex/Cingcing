@@ -6,7 +6,7 @@ import { inspectWorkerIncident } from "./agent-disconnect.mjs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
-const capacity = 256;
+const historyCapacity = 1024;
 const selector = /^ctx_[a-zA-Z0-9_-]{1,100}$/;
 const messageId = /^msg_[a-zA-Z0-9_-]{1,120}$/;
 const noticeKind = "worker-fault-notice";
@@ -48,20 +48,32 @@ const projectRow = (state, project) =>
 
 export function validateProgressHistory(history, before = []) {
   if (history === undefined && before.length === 0) return;
-  if (!Array.isArray(history) || history.length > capacity)
+  if (!Array.isArray(history) || history.length > historyCapacity)
     throw TypeError("Invalid progress history");
   const prior = new Map(before.map((row) => [row.dispatchId, row]));
   const seen = new Set();
   for (const row of history) {
+    const keys = Object.keys(row ?? {});
+    const allowed = new Set([
+      "projectId",
+      "dispatchId",
+      "endedAt",
+      "completionMessageId",
+      "foldedAt",
+      ...(row?.status === undefined ? [] : ["status"]),
+    ]);
     if (
       !row ||
-      Object.keys(row).length !== (row.foldedAt === undefined ? 5 : 6) ||
+      keys.length !==
+        (row.foldedAt === undefined ? 4 : 5) +
+          (row.status === undefined ? 0 : 1) ||
+      keys.some((key) => !allowed.has(key)) ||
       (Object.hasOwn(row, "foldedAt") && !Number.isSafeInteger(row.foldedAt)) ||
       typeof row.projectId !== "string" ||
       !row.projectId ||
       typeof row.dispatchId !== "string" ||
       !selector.test(row.dispatchId) ||
-      !settledStatuses.includes(row.status) ||
+      (row.status !== undefined && !settledStatuses.includes(row.status)) ||
       !Number.isSafeInteger(row.endedAt) ||
       (row.completionMessageId !== null &&
         (typeof row.completionMessageId !== "string" ||
@@ -74,7 +86,7 @@ export function validateProgressHistory(history, before = []) {
       // 结算结论与凭据一次定格；foldedAt 可加可去（折叠/恢复都可逆）。
       if (
         original.projectId !== row.projectId ||
-        original.status !== row.status ||
+        (original.status ?? null) !== (row.status ?? null) ||
         original.endedAt !== row.endedAt ||
         !Object.is(original.completionMessageId, row.completionMessageId)
       )
@@ -110,15 +122,25 @@ export function settleProgressHistory(draft, now) {
   let changed = false;
   for (const dispatchId of settled) {
     if (pending.has(dispatchId)) continue;
-    if (rows.some((row) => row.dispatchId === dispatchId)) continue;
     const watch = watches.find((row) => row.dispatchId === dispatchId);
-    rows.push({
-      projectId: watch.projectId,
-      dispatchId,
-      status: watch.status,
-      endedAt: now,
-      completionMessageId: watch.completionMessageId,
-    });
+    if (!rows.some((row) => row.dispatchId === dispatchId)) {
+      rows.push({
+        projectId: watch.projectId,
+        dispatchId,
+        status: watch.status,
+        endedAt: now,
+        completionMessageId: watch.completionMessageId,
+      });
+      changed = true;
+    }
+    const index = watches.findIndex((row) => row.dispatchId === dispatchId);
+    if (index >= 0) {
+      watches.splice(index, 1);
+      changed = true;
+    }
+  }
+  if (rows.length > historyCapacity) {
+    rows.splice(0, rows.length - historyCapacity);
     changed = true;
   }
   return changed;
@@ -128,10 +150,8 @@ export function settleProgressHistory(draft, now) {
 // tick 兜底扫描的判据：存在「已核实终态、尚无历史行、且无待交付」的原任务。
 export function progressSweepNeeded(state) {
   const watches = state.workerWatches ?? [];
-  const rows = state.progressHistory ?? [];
   return watches.some((watch) => {
     if (!settledStatuses.includes(watch.status)) return false;
-    if (rows.some((row) => row.dispatchId === watch.dispatchId)) return false;
     return !state.messages.some(
       (row) =>
         row.kind === noticeKind &&
@@ -435,7 +455,10 @@ export function progressSummaryText({ project, evidence, now }) {
         ].filter(Boolean)
       : item.retired
         ? [
-            statusText[item.settledStatus] ?? "已收尾",
+            statusText[item.settledStatus] ??
+              (item.settledStatus === undefined
+                ? "已收尾（历史未记录成败）"
+                : item.settledStatus),
             item.completionMessageId ? `凭据 ${item.completionMessageId}` : null,
           ].filter(Boolean)
         : [

@@ -13,6 +13,7 @@ import {
   collectProgressEvidence,
   progressSweepNeeded,
   progressSummaryText,
+  settleProgressHistory,
 } from "../src/project-progress.mjs";
 
 // 脱敏夹具：全部 ID/路径/凭据都是测试值，不含真实站点信息。
@@ -345,7 +346,8 @@ test("兜底扫描：先行完结的历史行由 tick 补写；待交付守卫�
       ...base,
       progressHistory: [{ dispatchId: "ctx_bbb2" }],
     }),
-    false,
+    true,
+    "已完结但尚未退役的登记仍需收尾扫描",
   );
   assert.equal(
     progressSweepNeeded({
@@ -383,6 +385,82 @@ test("兜底扫描：先行完结的历史行由 tick 补写；待交付守卫�
     }),
     false,
   );
+});
+
+test("R2：结算退役活动登记并保留历史凭据；已有 256 条完结证据时第 257 个登记成功", async (t) => {
+  const table = { shows: {}, inbox: {}, ps: null };
+  const f = await fixture(t, { table });
+  table.ps = psPage({ root: rootRow(f.bindings.p1) });
+  await f.store.transact((s) => {
+    s.workerWatches = Array.from({ length: 256 }, (_, i) => {
+      const dispatchId = `ctx_legacy${String(i).padStart(3, "0")}`;
+      return {
+        projectId: "p1",
+        dispatchId,
+        binding: "0".repeat(64),
+        cursor: "a".repeat(64),
+        failureSequence: 0,
+        status: "original_task_completed",
+        progress: "completed",
+        completionMessageId: `msg_legacy${String(i).padStart(3, "0")}`,
+        noticeLimit: false,
+        windowFull: false,
+      };
+    });
+  });
+  table.shows.ctx_new257 = settledShow({
+    id: "ctx_new257",
+    workspaceId: f.bindings.p1,
+    status: "running",
+  });
+  const watch = await watchFixture(t, f, table);
+  const saved = await watch.register({
+    projectId: "p1",
+    dispatchId: "ctx_new257",
+  });
+  assert.equal(saved.status, "no_failure_observed");
+  const state = f.store.snapshot();
+  assert.deepEqual(
+    state.workerWatches.map((row) => row.dispatchId),
+    ["ctx_new257"],
+    "完结登记已退役，活动容量只留给未完成项",
+  );
+  assert.equal(state.progressHistory.length, 256);
+  assert.equal(state.progressHistory[0].dispatchId, "ctx_legacy000");
+  assert.equal(
+    state.progressHistory[0].completionMessageId,
+    "msg_legacy000",
+  );
+});
+
+test("R2：历史容量有界，新增收尾只淘汰最旧行并保留最新凭据", () => {
+  const state = {
+    progressHistory: Array.from({ length: 1024 }, (_, i) => ({
+      projectId: "p1",
+      dispatchId: `ctx_old${String(i).padStart(4, "0")}`,
+      status: "original_task_completed",
+      endedAt: i + 1,
+      completionMessageId: `msg_old${String(i).padStart(4, "0")}`,
+    })),
+    workerWatches: [
+      {
+        projectId: "p1",
+        dispatchId: "ctx_newest",
+        status: "original_task_failed",
+        completionMessageId: "msg_newest",
+      },
+    ],
+    messages: [],
+  };
+  assert.equal(settleProgressHistory(state, 9999), true);
+  assert.equal(state.progressHistory.length, 1024);
+  assert.equal(state.progressHistory[0].dispatchId, "ctx_old0001");
+  assert.equal(state.progressHistory.at(-1).dispatchId, "ctx_newest");
+  assert.equal(
+    state.progressHistory.at(-1).completionMessageId,
+    "msg_newest",
+  );
+  assert.equal(state.workerWatches.length, 0);
 });
 
 test("例行结算零上报；故障升级走既有链恰一次，核实结算后取消并收尾", async (t) => {
@@ -520,7 +598,7 @@ test("「项目进度」：owner 私聊得到三面摘要；后台命令退出�
   const text = lastReply(f);
   // 三面分列。
   assert.match(text, /【项目进度】项目一/);
-  assert.match(text, /ctx_aaa1 · 同树 worker/);
+  assert.match(text, /ctx_aaa1 · 已收尾/);
   assert.match(text, /已结算 · .*凭据 msg_done_aaa1/);
   assert.match(text, /派工理由未记录/);
   // 宿主命令：退出不可验证，且明确不列入执行中。
