@@ -23,6 +23,7 @@ import {
 } from "../src/daily-retrospective.mjs";
 import {
   buildAliases,
+  buildLiveSnapshot,
   privateWrite,
   readLedgerEvents,
   readStateEvents,
@@ -775,6 +776,39 @@ test("a missing ledger file is a disclosed coverage gap, not a failure", async (
     });
     assert.deepEqual(result.events, []);
     assert.match(result.coverageNote, /managed-claude ledger absent/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("the live snapshot builder includes an unknown ledger coverage gap in the report day", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cingcing-live-snapshot-"));
+  try {
+    await writeFile(
+      join(dir, "state.json"),
+      JSON.stringify({
+        settings: { timezone: TZ },
+        projects: [{ id: "project-real" }],
+        messages: [],
+      }),
+    );
+    const snapshot = await buildLiveSnapshot({
+      stateDir: dir,
+      environment: "production",
+      version: "v1",
+      now: at("2026-11-29T12:00:00+08:00"),
+    });
+    const day = projectDay({
+      date: DAY,
+      timezone: TZ,
+      events: snapshot.events,
+    });
+    assert.ok(
+      day.buckets.some((bucket) =>
+        bucket.coverage.some((gap) => /ledger absent/.test(gap.note)),
+      ),
+    );
+    assert.equal(day.eligibility.takeoverRate, null);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
