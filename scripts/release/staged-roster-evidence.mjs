@@ -1,10 +1,9 @@
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { bindingFollowOptionId } from "../../src/binding-follow.mjs";
-import { claudeLedgerFileId, claudeLedgerPhase } from "../../src/managed-claude-ledger-identity.mjs";
-import { identity, need, sha } from "./owner-pilot-site.mjs";
+import { need, sha } from "./owner-pilot-site.mjs";
+import { readCreationReview, verifyCreationSource, withCreationLedger } from "./staged-creation-review.mjs";
 
 const sorted = (ids) => [...ids].sort();
 const declared = (value) => typeof value === "string" && value.trim().length > 0;
@@ -86,7 +85,7 @@ function rebindEvidence(before, current, state, after) {
   return evidence;
 }
 
-function registrationEvidence(project, site, state, authority) {
+function registrationEvidence(project, site, state, authority, origin) {
   const id = project.id;
   const rows = (state.onboardings ?? []).filter((o) => o.id === id || o.projectId === id);
   const row = rows[0];
@@ -114,44 +113,13 @@ function registrationEvidence(project, site, state, authority) {
     time(row.turnStartedObservedAt) && row.turnStartedObservedAt >= row.createdAt &&
     ["receipt", "read"].includes(row.turnStartSource));
   need(bootstraps.length, "Missing initialization evidence for added project: " + id);
-  let source = null;
-  if (["sourceProjectId", "sourceMessageId", "sourceOwnerId", "sourceAppId"].some((key) => row[key] !== undefined)) {
-    const parent = state.projects.find((p) => p.id === row.sourceProjectId);
-    const error = "Missing creation source for added project: " + id;
-    need(parent?.status === "active" && site.activeProjects.includes(parent.id) &&
-      row.sourceOwnerId === parent.ownerId && row.sourceAppId === parent.appId, error);
-    if (row.sourceMessageId !== undefined) {
-      const uses = (state.onboardings ?? []).filter((o) =>
-        o.sourceProjectId === row.sourceProjectId && o.sourceMessageId === row.sourceMessageId);
-      need(declared(row.sourceMessageId) && uses.length === 1, error);
-      const proof = authority.readCreation(parent.id, row.sourceMessageId);
-      need(proof?.actor === parent.ownerId && proof.reason === "project_create" &&
-        declared(proof.channel) && declared(proof.event) &&
-        proof.channel === proof.fenceChannel && proof.event === proof.fenceEvent &&
-        time(proof.claimedAt) && proof.claimedAt <= row.createdAt &&
-        time(proof.fencedAt) && proof.fencedAt >= row.createdAt, error);
-      source = [parent.id, parent.appId, row.sourceMessageId, proof];
-    } else {
-      // An ordinary owner-terminal creation carries no inbound message key.
-      // Its own invitation is sent under the source project's owner proof.
-      const invitations = (state.messages ?? []).filter((m) => {
-        const proof = m.onboardingInvitation;
-        return m.kind === "onboarding-invitation" && m.direction === "outbound" &&
-          m.status === "sent" && m.projectId === parent.id && m.ownerId === parent.ownerId &&
-          declared(m.id) && declared(m.externalId) && proof?.intentId === id &&
-          proof.sourceProjectId === parent.id && proof.ownerId === parent.ownerId &&
-          proof.appId === parent.appId && Number.isSafeInteger(proof.revision) &&
-          proof.revision > 0 && proof.revision === row.authorizationRevision;
-      });
-      need(invitations.length === 1, error);
-      source = [parent.id, parent.appId, invitations[0].id, invitations[0].externalId];
-    }
-  }
+  need(site.activeProjects.includes(origin.sourceProjectId), "Creation source is outside the predecessor scope: " + id);
+  verifyCreationSource(state, origin, authority.readCreation);
   const original = { ...project, bindingRevision: 0, terminalHandle: row.terminalHandle, harness: row.harness };
   const rebind = rebindEvidence(original, project, state, row.createdAt);
   const initial = bootstraps[0];
   return [id, row.createdAt, registration.confirmedAt, row.provisionStatus ?? null,
-    credentials, initial.id, initial.createdAt, initial.turnStartedObservedAt, initial.turnStartSource, source, rebind];
+    credentials, initial.id, initial.createdAt, initial.turnStartedObservedAt, initial.turnStartSource, origin, rebind];
 }
 
 export function qualifyStagedRoster(site, state, authority) {
@@ -169,6 +137,17 @@ export function qualifyStagedRoster(site, state, authority) {
   for (const field of ["appId", "worktreeId", "workspacePath", "terminalHandle"])
     need(new Set(active.map((p) => p[field])).size === active.length,
       "Duplicate protected project " + field);
+  const added = activeIds.filter((id) => !originalIds.includes(id));
+  const review = authority.creationReview ?? null;
+  need(added.length > 0 ? review : review === null, "Missing or unused approved creation review");
+  if (review)
+    need(["predecessorStage", "predecessorCompleteSha256", "successorStage"]
+      .every((field) => declared(authority.creationScope?.[field])),
+      "Creation review scope is unavailable");
+  const origins = review !== null ? readCreationReview(review, authority.creationScope) : new Map();
+  need(isDeepStrictEqual(sorted(origins.keys()), added), "Creation review does not cover exactly the added projects");
+  if ([...origins.values()].some((origin) => origin.kind === "claude-private"))
+    need(typeof authority.readCreation === "function", "Creation source ledger is unavailable");
   const witnesses = [];
   const bindings = activeIds.map((id) => {
     const project = active.find((p) => p.id === id);
@@ -176,22 +155,25 @@ export function qualifyStagedRoster(site, state, authority) {
     assertBindingShape(project);
     witnesses.push(prior
       ? rebindEvidence(prior, project, state, authority.completedAt)
-      : registrationEvidence(project, site, state, authority));
+      : registrationEvidence(project, site, state, authority, origins.get(id)));
     return projectBinding(project, true);
   });
-  return { bindings, rosterAuthority: sha(JSON.stringify([authority.baselineHash, witnesses])) };
+  return { bindings, rosterAuthority: sha(JSON.stringify([authority.baselineHash, review?.sha256 ?? null, witnesses])), creationReview: review };
 }
 
 // These are the predecessor's preserved bytes from its original seal. Its
 // current working roster must never be written back to that stage.
-export function withStagedRosterAuthority(stage, stateDir, state, approved, run) {
+export function withStagedRosterAuthority(stage, stateDir, state, approved, run, { successorStage, creationReview } = {}) {
   const read = (leaf) => {
     const bytes = readFileSync(join(stage, leaf));
     if (approved) need(sha(bytes) === approved[leaf], "Predecessor roster record changed: " + leaf);
     return { record: JSON.parse(bytes), hash: sha(bytes) };
   };
   const predecessor = read("site.json");
-  if (!predecessor.record.admissionGate) return run(predecessor.record, undefined);
+  if (!predecessor.record.admissionGate) {
+    need(creationReview === undefined, "Creation review requires a staged predecessor");
+    return run(predecessor.record, undefined);
+  }
   const complete = read("candidate-complete.json");
   const seal = read("stopped-backup/handoff.json");
   const bytes = readFileSync(join(stage, "stopped-backup/state.json"));
@@ -205,34 +187,17 @@ export function withStagedRosterAuthority(stage, stateDir, state, approved, run)
     "Predecessor completed roster or sealed state is unconfirmed");
   const journal = JSON.parse(readFileSync(join(stateDir, "credential-intents.json")));
   need(journal.version === 1 && journal.keys && !Array.isArray(journal.keys), "Malformed credential journal");
-  const file = join(stateDir, "managed-claude.sqlite");
-  let db;
-  try {
-    return run(predecessor.record, {
+  return withCreationLedger({ stateDir, claudeLedgerId: predecessor.record.claudeLedgerId }, state, (readCreation) =>
+    run(predecessor.record, {
       before: JSON.parse(bytes),
       completedAt: complete.record.recordedAt,
       baselineHash: sha(JSON.stringify([predecessor.hash, complete.hash, seal.hash])),
       journal: journal.keys,
+      creationScope: { predecessorStage: stage, predecessorCompleteSha256: complete.hash, successorStage },
+      creationReview,
       checkWorkspace(path) {
-        need(realpathSync(path) === path && statSync(path).isDirectory(),
-          "Added project workspace identity is unconfirmed");
+        need(realpathSync(path) === path && statSync(path).isDirectory(), "Added project workspace identity is unconfirmed");
       },
-      readCreation(projectId, messageId) {
-        const fileId = identity(file);
-        need(claudeLedgerPhase(state) === "fixed" &&
-          claudeLedgerFileId(state) === sha(fileId) &&
-          predecessor.record.claudeLedgerId === fileId,
-          "Creation source ledger identity changed");
-        db ??= new DatabaseSync(file, { readOnly: true });
-        const rows = db.prepare(`SELECT c.actor_id AS actor, c.channel, c.event_id AS event,
-          c.claimed_at AS claimedAt, f.channel AS fenceChannel, f.event_id AS fenceEvent,
-          f.fenced_at AS fencedAt, f.reason
-          FROM claude_dm_sources c JOIN claude_fenced_sources f USING (project, message_id)
-          WHERE c.project = ? AND c.message_id = ?`).all(projectId, messageId);
-        return rows.length === 1 ? rows[0] : undefined;
-      },
-    });
-  } finally {
-    db?.close();
-  }
+      readCreation,
+    }));
 }

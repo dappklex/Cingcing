@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import test from "node:test";
 import { bindPredecessorFault, checkStagedConnections, checkStagedFallback } from "../scripts/release/staged-release-connections.mjs";
 import { qualifyStagedRoster } from "../scripts/release/staged-roster-evidence.mjs";
+import { assertFrozenCreationSources } from "../scripts/release/staged-creation-review.mjs";
 
 const project = (id) => ({
   id, status: "active", name: id, appId: "app-" + id, ownerId: "owner",
@@ -18,6 +19,29 @@ const site = {
   admissionGate: { bindings: baseline.map(binding), fault: { id: "p8", generation: 35 } },
 };
 const newId = "registered-extra";
+const scope = { predecessorStage: "/fixture/predecessor", predecessorCompleteSha256: "a".repeat(64),
+  successorStage: "/fixture/successor" };
+const creation = {
+  projectId: newId, appId: "app-" + newId, ownerId: "owner", createdAt: 200,
+  sourceProjectId: "p0", sourceAppId: "app-p0", sourceOwnerId: "owner",
+  kind: "claude-private", messageId: "source-creation", eventId: "creation-event",
+  channel: "dm:fixture", claimedAt: 200, fencedAt: 240,
+};
+const invitationOrigin = {
+  projectId: newId, appId: "app-" + newId, ownerId: "owner", createdAt: 200,
+  sourceProjectId: "p0", sourceAppId: "app-p0", sourceOwnerId: "owner",
+  kind: "owner-invitation", invitationId: "invitation", externalId: "on-wire", revision: 1,
+};
+function approval(origin, boundScope = scope) {
+  const json = JSON.stringify({ version: 1, ...boundScope, origins: [origin] });
+  return { json, sha256: createHash("sha256").update(json).digest("hex") };
+}
+function withInvitation(state) {
+  state.onboardings[0].authorizationRevision = 1;
+  state.messages = [{ id: "invitation", externalId: "on-wire", kind: "onboarding-invitation",
+    direction: "outbound", status: "sent", projectId: "p0", ownerId: "owner",
+    onboardingInvitation: { intentId: newId, sourceProjectId: "p0", ownerId: "owner", appId: "app-p0", revision: 1 } }];
+}
 
 function fixture() {
   const added = project(newId);
@@ -61,6 +85,7 @@ function fixture() {
 
   const authority = {
     before: { projects: baseline }, completedAt: 100, baselineHash: "test-baseline",
+    creationScope: scope, creationReview: approval(creation),
     journal: Object.fromEntries(["app:", "token:", "onboarding-app:"].map((prefix) => [prefix + newId, { phase: "acknowledged" }])),
     readCreation: () => ({
       actor: "owner", channel: "dm:fixture", event: "creation-event", claimedAt: 200,
@@ -75,7 +100,8 @@ test("trusted onboarding and owner rebind extend and freeze the old nine as ten"
   const live = structuredClone(state);
   const old = structuredClone(site);
   const gate = bindPredecessorFault(site, state, live, null, authority);
-  const next = { ...site, activeProjects: gate.bindings.map(([id]) => id), admissionGate: gate };
+  const next = { ...site, stage: scope.successorStage, ownerPilotHandoverPredecessor: { stage: scope.predecessorStage },
+    activeProjects: gate.bindings.map(([id]) => id), admissionGate: gate };
   assert.equal(gate.fault, null);
   assert.equal(next.activeProjects.length, 10);
   assert.deepEqual(checkStagedConnections(next, state, live), next.activeProjects);
@@ -91,10 +117,8 @@ test("automatic same-harness follow and ordinary owner invitation keep their ori
   const { state, authority } = fixture();
   const row = state.onboardings[0];
   delete row.sourceMessageId;
-  row.authorizationRevision = 1;
-  state.messages = [{ id: "invitation", externalId: "on-wire", kind: "onboarding-invitation",
-    direction: "outbound", status: "sent", projectId: "p0", ownerId: "owner",
-    onboardingInvitation: { intentId: newId, sourceProjectId: "p0", ownerId: "owner", appId: "app-p0", revision: 1 } }];
+  withInvitation(state);
+  authority.creationReview = approval(invitationOrigin);
   Object.assign(state.projects[1].bindingFollow, { trigger: "auto", mode: "auto-same" });
   Object.assign(state.events[0], { automatic: true, trigger: "auto", mode: "auto-same" });
   state.decisions = [];
@@ -102,6 +126,53 @@ test("automatic same-harness follow and ordinary owner invitation keep their ori
   state.projects.at(-1).connectionStatus = "reconnecting";
   assert.equal(qualifyStagedRoster(site, state, authority).bindings.length, 10);
   assert.throws(() => bindPredecessorFault(site, state, state, null, authority), /confirmed live connection/);
+});
+
+test("a reviewed Claude origin cannot downgrade to its same-transaction invitation", () => {
+  for (const change of [
+    (row) => delete row.sourceMessageId,
+    (row) => { for (const key of ["sourceProjectId", "sourceOwnerId", "sourceAppId", "sourceMessageId"]) delete row[key]; },
+    (row) => { row.sourceMessageId = "same-owner-other-creation"; },
+  ]) {
+    const { state, authority } = fixture();
+    withInvitation(state);
+    change(state.onboardings[0]);
+    assert.throws(() => qualifyStagedRoster(site, state, authority), /creation source/i);
+  }
+});
+
+test("creation approval is explicit, matches the predecessor and successor, and pins the actual invitation", () => {
+  for (const edit of [
+    (state, authority) => { authority.creationReview = undefined; },
+    (state, authority) => { authority.creationReview = approval(invitationOrigin, { ...scope, successorStage: "/fixture/other" }); },
+    (state, authority) => { authority.creationReview = approval(invitationOrigin, { ...scope, predecessorCompleteSha256: "b".repeat(64) }); },
+    (state, authority) => { authority.creationReview.json = authority.creationReview.json.replace('"revision":1', '"revision":2'); },
+    (state) => { state.messages[0].onboardingInvitation.intentId = "other-transaction"; },
+    (state) => { state.messages[0].externalId = "other-wire-receipt"; },
+  ]) {
+    const { state, authority } = fixture();
+    delete state.onboardings[0].sourceMessageId;
+    withInvitation(state);
+    authority.creationReview = approval(invitationOrigin);
+    edit(state, authority);
+    assert.throws(() => qualifyStagedRoster(site, state, authority), /creation (?:review|source)/i);
+  }
+});
+
+test("candidate and rollback refuse creation drift while the project binding stays identical", () => {
+  const { state, authority } = fixture();
+  withInvitation(state);
+  const gate = bindPredecessorFault(site, state, state, null, authority);
+  const next = { ...site, stage: scope.successorStage, ownerPilotHandoverPredecessor: { stage: scope.predecessorStage },
+    activeProjects: gate.bindings.map(([id]) => id), admissionGate: gate };
+  const drift = structuredClone(state);
+  delete drift.onboardings[0].sourceMessageId;
+  assert.throws(() => checkStagedConnections(next, drift, state), /creation source/i);
+  assert.throws(() => checkStagedFallback(next, state, drift, state), /creation source/i);
+  assert.throws(() => checkStagedFallback(next, drift, state, state), /creation source/i);
+  assert.throws(() => assertFrozenCreationSources(next, state, () => ({
+    ...authority.readCreation(), fenceEvent: "other-fence",
+  })), /creation source/i);
 });
 
 test("the issuer refuses missing, substituted, unproved and drifting projects", () => {

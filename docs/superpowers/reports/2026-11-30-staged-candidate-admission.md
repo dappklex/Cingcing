@@ -25,3 +25,16 @@
 - 有 attempt 却无法取得实际 writer 时，保存现场并停止在该阶段。没有可靠证据时无法调用依赖 `candidate-writer.json` 的回退。若尚不能走 P4 配对而拟走 P3 自身旧回退，先证明两代均无写者、外部提交状态可对账，并裁定只继续 P3 路径。P3 原路径上的 704a… 桥和 P3 自身旧退役条件不符。按原预检的同目录原子桥替换为 P3 需要的 5085… 字节，或在现有 CLI 调用方允许时令原路径缺席。两代保留原物理归档。 [原预检与双代桥](/tmp/cingcing-ef9f5f8-preflight.md)
 
 连接窗口取决于八条原健康链路的实际稳定性。本流程承认在位故障并保留九项保护范围，无法消除网关抖动。
+
+## 下一阶段有新增项目时
+
+历史登记行和邀请行不能单独区分 Claude 私聊建项与原生邀请建项，两者都会生成邀请。审阅人用独立保全的原私聊回执或原生发起记录核对类别、源事件、首次登记和最终项目，再提供审核过的文件 SHA-256。私聊回执只显示登记 ID 的前八位，需结合原来源、项目名、时序和完整登记核对。原生类别需要有独立发起证据，只有邀请发送成功的记录不足以判定类别。
+
+审核文件为 JSON，保存在发布阶段之外，使用以下字段。
+
+- 顶层 `version: 1`、`predecessorStage`、`predecessorCompleteSha256`、`successorStage`、`origins`。两个 stage 都是绝对路径。前任摘要取原站点 `candidate-complete.json` 的文件字节。
+- `origins` 必须覆盖全部且仅覆盖本次新增项目。每项包含 `projectId`、`appId`、`ownerId`、`createdAt`，以及 `sourceProjectId`、`sourceAppId`、`sourceOwnerId`。时间取对应登记记录的毫秒值。
+- `kind: "claude-private"` 另填 `messageId`、`eventId`、`channel`、`claimedAt`、`fencedAt`，与同一物理 Claude 库的认领和 `project_create` 围栏一致。
+- `kind: "owner-invitation"` 另填持久发送行的 `invitationId`、`externalId`、`revision`，该行的 `intentId` 须命中本项目的登记事务。
+
+在上述 inspect 和 prepare 命令中同时传入 `--creation-review "$review_file" --creation-review-sha256 "$reviewed_sha256"`，prepare 仍需复述 inspect 的 `--confirm` 摘要。审核文件的已确认字节随本次站点冻结，核验、候选放行和回退均从该站点继续使用。换前任或发布路径需要重新审核。现有记录缺字段、审核文件变动或来源重绑均停止发行。

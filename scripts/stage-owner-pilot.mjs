@@ -42,6 +42,7 @@ import {
   stagedStopReceipt,
 } from "./release/staged-release-connections.mjs";
 import { qualifyStagedRoster, withStagedRosterAuthority } from "./release/staged-roster-evidence.mjs";
+import { assertFrozenCreationLedger, readCreationReview } from "./release/staged-creation-review.mjs";
 import {
   deadHandoverPredecessor,
   liveHandoverPredecessor,
@@ -582,16 +583,28 @@ if (
   action === "prepare-after-handover"
 ) {
   const handoverUsage =
-    "Usage: stage-owner-pilot.mjs prepare-after-handover <new-release-dir> --confirm <digest> [--failed-stage <failed-release-dir> | --admission-gate <all-online|project-id>]";
+    "Usage: stage-owner-pilot.mjs prepare-after-handover <new-release-dir> --confirm <digest> [--failed-stage <failed-release-dir> | --admission-gate <all-online|project-id> [--creation-review <file> --creation-review-sha256 <reviewed-sha256>]]";
   let confirm;
   let failedStage;
   let admissionMode;
+  let creationReviewPath;
+  let creationReviewHash;
   need(flags.length % 2 === 0, handoverUsage);
   for (let i = 0; i < flags.length; i += 2) {
     const flag = flags[i];
     if (flag === "--admission-gate") {
       need(admissionMode === undefined && flags[i + 1]?.trim(), handoverUsage);
       admissionMode = flags[i + 1];
+      continue;
+    }
+    if (flag === "--creation-review") {
+      need(creationReviewPath === undefined && resolve(flags[i + 1]) === flags[i + 1], handoverUsage);
+      creationReviewPath = flags[i + 1];
+      continue;
+    }
+    if (flag === "--creation-review-sha256") {
+      need(creationReviewHash === undefined && /^[0-9a-f]{64}$/.test(flags[i + 1]), handoverUsage);
+      creationReviewHash = flags[i + 1];
       continue;
     }
     need(
@@ -612,6 +625,12 @@ if (
     handoverUsage,
   );
   need(admissionMode === undefined || failedStage === undefined, handoverUsage);
+  need(Boolean(creationReviewPath) === Boolean(creationReviewHash) &&
+    (!creationReviewPath || admissionMode !== undefined), handoverUsage);
+  const creationReview = creationReviewPath
+    ? { json: readFileSync(creationReviewPath, "utf8"), sha256: creationReviewHash }
+    : undefined;
+  if (creationReview) readCreationReview(creationReview, { successorStage: stage });
   need(absent(stage), "Choose a new release directory");
   execFileSync("git", ["diff", "--quiet", "HEAD"], { cwd: root });
   const repo = execFileSync("git", ["worktree", "list", "--porcelain"], {
@@ -646,6 +665,16 @@ if (
         pluginList,
       })
     : liveHandoverPredecessor({ stateDir, state, host });
+  if (admissionMode === undefined) {
+    const bytes = readFileSync(join(evidence.predecessorStage, "site.json"));
+    need(sha(bytes) === evidence.fileSha256["site.json"], "Predecessor roster record changed");
+    const predecessor = JSON.parse(bytes);
+    if (predecessor.admissionGate) {
+      const active = state.projects.filter((p) => p.status === "active").map((p) => p.id).sort();
+      need(JSON.stringify(active) === JSON.stringify([...predecessor.activeProjects].sort()),
+        "A changed staged predecessor roster requires a live admission gate and approved creation review");
+    }
+  }
   let admissionGate;
   let digest = evidence.digest;
   if (admissionMode !== undefined) {
@@ -660,7 +689,7 @@ if (
         need(predecessor.candidate === path, "Predecessor candidate root changed");
         return bindPredecessorFault(predecessor, observed.state, observed.snap,
           admissionMode === "all-online" ? null : admissionMode, authority);
-      });
+      }, { successorStage: stage, creationReview });
     digest = sha(JSON.stringify(["cingcing/staged-candidate/v1", stage, evidence.digest, admissionGate]));
   }
   if (action === "inspect-handover-predecessor") {
@@ -1276,7 +1305,7 @@ if (
             const currentGate = bindPredecessorFault(predecessor, observed.state, observed.snap,
               spec.admissionGate.fault?.id ?? null, authority);
             assert.deepEqual(currentGate, spec.admissionGate, "Predecessor roster evidence changed");
-          });
+          }, { successorStage: stage, creationReview: spec.admissionGate.creationReview });
       }
       const ready = checkStagedConnections(spec, observed.state, observed.snap, spec.admissionGate.fault);
       // Refresh only the observation of the exact fault bound at prepare.
@@ -1384,7 +1413,7 @@ if (
               need(expected.rosterAuthority === spec.admissionGate.rosterAuthority &&
                 JSON.stringify(expected.bindings) === JSON.stringify(spec.admissionGate.bindings),
                 "Predecessor roster evidence changed before sealing");
-            });
+            }, { successorStage: stage, creationReview: spec.admissionGate.creationReview });
         assertLedgerExecutorsStopped(spec);
       }
       need(
@@ -1650,6 +1679,7 @@ if (action === "record-candidate" || action === "observe-before-rollback") {
     need(seal.stagedPredecessorSha === stagedStopEvidence(spec).hash, "Sealed predecessor observation changed");
     if (spec.admissionGate.rosterAuthority || snapshot.candidateAdmission?.state === "pending")
       checkStagedConnections(spec, current, snapshot);
+    assertFrozenCreationLedger(spec, current);
     if (snapshot.candidateAdmission?.state === "pending") {
       hostQuery(spec, ["plugin", "dev", "request", spec.candidate, "admit-candidate"]);
     } else need(snapshot.candidateAdmission?.state === "open", "Missing candidate admission gate");
@@ -1730,7 +1760,13 @@ if (action === "seal-rollback") {
     );
     try {
       db.exec("BEGIN EXCLUSIVE");
-      if (spec.admissionGate?.rosterAuthority) assertStagedBindings(spec, stateAt(spec));
+      if (spec.admissionGate?.rosterAuthority) {
+        const current = stateAt(spec);
+        assertStagedBindings(spec, current);
+        assertFrozenCreationLedger(spec, current);
+        const seal = JSON.parse(readFileSync(join(spec.backup, "handoff.json")));
+        need(seal.stagedPredecessorSha === stagedStopEvidence(spec).hash, "Sealed predecessor observation changed");
+      }
       const dir = join(stage, "postpilot-backup");
       mkdirSync(dir, { mode: 0o700 });
       const sql = join(spec.stateDir, "conversations.sqlite");
@@ -1831,6 +1867,10 @@ if (action === "seal-rollback") {
           JSON.parse(readFileSync(join(dir,"state.json")))) : undefined;
       jsonFile(join(dir, "handoff.json"), {
         ...(recovery && {connectionRecovery:recovery}), stage,
+        ...(spec.admissionGate?.rosterAuthority && {
+          rosterAuthority: spec.admissionGate.rosterAuthority,
+          creationReviewSha256: spec.admissionGate.creationReview?.sha256 ?? null,
+        }),
         runtimeId: spec.runtimeId,
         files,
         claudeLedger: claudeLedgerCopy ?? null,
@@ -1983,6 +2023,13 @@ if (action === "reconcile") {
   const claude = claudeLedgerRetention({ stateDir: spec.stateDir, stage, current, post });
   let connectionRecovery;
   if (spec.admissionGate) {
+    if (spec.admissionGate.rosterAuthority) {
+      const handoff = JSON.parse(readFileSync(join(stage, "postpilot-backup/handoff.json")));
+      need(handoff.rosterAuthority === spec.admissionGate.rosterAuthority &&
+        handoff.creationReviewSha256 === (spec.admissionGate.creationReview?.sha256 ?? null),
+        "Rollback roster authority changed");
+      assertFrozenCreationLedger(spec, current);
+    }
     connectionRecovery = checkStagedFallback(spec, post, current, snap);
   } else if (spec.atomicPredecessor?.release === "r11-selection") {
     const handoff=JSON.parse(readFileSync(join(stage,"postpilot-backup/handoff.json")));

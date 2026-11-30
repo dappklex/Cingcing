@@ -28,6 +28,8 @@ import {
   claudeLedgerPhase,
 } from "../../src/managed-claude-ledger-identity.mjs";
 import { withCredentialJournalGate } from "./fallback-credential-gate.mjs";
+import { assertFrozenCreationLedger } from "./staged-creation-review.mjs";
+import { assertStagedBindings } from "./staged-release-connections.mjs";
 const site = __CINGCING_OWNER_SITE__;
 export { verifyWorkerOutboxState } from "../../src/core.mjs";
 let stop;
@@ -246,6 +248,14 @@ export default async function activate(host) {
   );
   assertSettledJournal(site.stateDir);
   auditBalances(site.hostProfile);
+  if (site.admissionGate?.rosterAuthority) {
+    need(receipt.rosterAuthority === site.admissionGate.rosterAuthority &&
+      receipt.creationReviewSha256 === (site.admissionGate.creationReview?.sha256 ?? null),
+      "Rollback roster authority changed");
+    const state = JSON.parse(readFileSync(join(site.stateDir, "state.json")));
+    assertStagedBindings(site, state);
+    assertFrozenCreationLedger(site, state);
+  }
   if (receipt.schema === 6) {
     // The rollback calls the entry that actually receives options. This
     // round's returned target is never re-composed; the other routes the

@@ -10,6 +10,7 @@ import { createCredentialBootstrapIssuer } from "../../src/credential-bootstrap.
 import { createIsolatedFeishuAdapter } from "../../src/feishu-isolated.mjs";
 import { claudeLedgerFileId } from "../../src/managed-claude-ledger-identity.mjs";
 import { checkStagedConnections, stagedStopEvidence } from "./staged-release-connections.mjs";
+import { assertFrozenCreationLedger } from "./staged-creation-review.mjs";
 import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../../src/codex-restricted-app-server-profile.mjs";
 import {
   auditBalances,
@@ -189,6 +190,7 @@ export default async function activate(host) {
             holders.length === 1 && holders[0] === process.pid,
             "Original Claude ledger writer changed");
           const connected = checkStagedConnections(site, state, live);
+          assertFrozenCreationLedger(site, state);
           writeFileSync(join(site.stage, "candidate-complete.json"), JSON.stringify({
             generation, roster: site.activeProjects, connected, artifactsSha256, recordedAt: Date.now(),
           }) + "\n", { flag: "wx", mode: 0o600 });

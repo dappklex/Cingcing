@@ -4,6 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { observeConnections, projectConnection } from "./cutover-connections.mjs";
 import { assertProjectRoster, need, sha } from "./owner-pilot-site.mjs";
 import { projectBinding, qualifyStagedRoster } from "./staged-roster-evidence.mjs";
+import { assertFrozenCreationSources } from "./staged-creation-review.mjs";
 
 export const stagedStopReceipt = (site) => join(site.stage, "prestop-admission.json");
 
@@ -33,6 +34,7 @@ function activeBindings(site, state) {
 export function assertStagedBindings(site, state) {
   need(isDeepStrictEqual(site.admissionGate.bindings, activeBindings(site, state)),
     "Protected project binding changed");
+  assertFrozenCreationSources(site, state);
 }
 
 function matchingLiveBinding(site, saved, running) {
@@ -80,7 +82,14 @@ export function bindPredecessorFault(site, state, live, projectId, authority) {
     },
     ...roster,
   };
-  checkStagedConnections({ ...site, activeProjects, admissionGate: gate }, state, live, gate.fault);
+  const successor = authority?.creationScope;
+  checkStagedConnections({
+    ...site, activeProjects, admissionGate: gate,
+    ...(successor && {
+      stage: successor.successorStage,
+      ownerPilotHandoverPredecessor: { stage: successor.predecessorStage },
+    }),
+  }, state, live, gate.fault);
   return gate;
 }
 
