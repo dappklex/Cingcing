@@ -273,8 +273,9 @@ for (const suspendedLedger of ["absent", "fenced", "claimed", "unreadable"]) {
     const command = (id) => runtime.resolveBindingFollow(id, { trigger: "command" });
     const managed = { status: "refused", code: "managed" };
     if (suspendedLedger === "unreadable") {
-      await assert.rejects(command("p"), /file is not a database/);
-      await assert.rejects(command("q"), /file is not a database/);
+      const unavailable = { status: "refused", code: "binding_follow_ownership_unavailable" };
+      assert.deepEqual(await command("p"), unavailable);
+      assert.deepEqual(await command("q"), unavailable);
       assert.deepEqual(probes, []);
       return;
     }

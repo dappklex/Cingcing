@@ -1,8 +1,94 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { Worker } from "node:worker_threads";
+import * as sdk from "@larksuiteoapi/node-sdk";
 import { runFeishuWsWorker } from "../src/feishu-ws-worker.mjs";
 const context = { v: 2, runId: "r", instanceId: "i", generation: 1 };
+test("locked SDK sends message success only on parent credit and keeps immediate card response", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let receive, client;
+  let socketOpen = true;
+  const ipc = [], responses = new Map();
+  runFeishuWsWorker({
+    port: {
+      on: (_name, listener) => { receive = listener; },
+      postMessage: (frame) => ipc.push(JSON.parse(frame)),
+      close() {},
+    },
+    sdk: {
+      ...sdk,
+      WSClient: class extends sdk.WSClient {
+        constructor(options) {
+          super(options);
+          client = this;
+        }
+        async start({ eventDispatcher }) {
+          this.eventDispatcher = eventDispatcher;
+        }
+        getConnectionStatus() { return { state: "connected" }; }
+        sendMessage({ headers, payload }) {
+          if (socketOpen)
+            responses.set(headers.find(({ key }) => key === "message_id").value,
+              JSON.parse(new TextDecoder().decode(payload)));
+        }
+        close() { socketOpen = false; }
+      },
+    },
+  });
+  const control = (type, payload) => receive(JSON.stringify({ ...context, type, payload }));
+  control("start", { appId: "app", appSecret: "fake", botId: "bot", controlEvents: ["card-event"] });
+  t.after(() => client.dataCache.destroy());
+  const message = (id, content = '{"text":"hello"}') => ({
+    sender: { sender_type: "user", sender_id: { open_id: "owner" } },
+    message: {
+      message_id: id, chat_id: "dm", chat_type: "p2p",
+      message_type: "text", content,
+    },
+  });
+  const deliver = (id, event, type = "im.message.receive_v1") =>
+    client.handleEventData({
+      headers: Object.entries({ message_id: id, sum: "1", seq: "0", type: "event" })
+        .map(([key, value]) => ({ key, value })),
+      payload: Buffer.from(JSON.stringify({
+        schema: "2.0", header: { event_id: id, event_type: type }, event,
+      })),
+    });
+  const turn = () => new Promise((resolve) => setImmediate(resolve));
+  const first = deliver("ordinary", message("ordinary"));
+  await turn();
+  assert.equal(responses.has("ordinary"), false);
+  const frame = ipc.find(({ type }) => type === "canonical-event");
+  assert.equal(frame.payload.messageId, "ordinary");
+
+  await deliver("card", {
+    operator: { open_id: "owner" }, context: { open_chat_id: "dm", open_message_id: "sent-card" },
+    action: { value: { projectId: "p", decisionId: "d", version: 1, choice: "yes" } },
+  }, "card.action.trigger");
+  assert.equal(responses.get("card").code, 200);
+  assert.ok(ipc.some(({ type }) => type === "card-event"));
+  assert.equal(responses.has("ordinary"), false);
+  control("ack", { seq: frame.seq });
+  await first;
+  assert.equal(responses.get("ordinary").code, 200);
+
+  await deliver("invalid", message("invalid", "{"));
+  assert.equal(responses.get("invalid").code, 500);
+  const timeout = deliver("timeout", message("timeout"));
+  await turn();
+  assert.equal(responses.has("timeout"), false);
+  t.mock.timers.tick(2500);
+  await timeout;
+  control("ack", { seq: ipc.find((item) => item.payload.messageId === "timeout").seq });
+  await turn();
+  assert.equal(responses.get("timeout").code, 500);
+
+  const retired = deliver("retired", message("retired"));
+  await turn();
+  control("dispose", {});
+  await retired;
+  assert.equal(responses.has("retired"), false);
+});
+
 test("owned WS worker returns immediate card rejection without forwarding a missing message ID", () => {
   let receive, onCard;
   const frames = [];

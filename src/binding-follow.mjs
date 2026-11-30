@@ -19,6 +19,10 @@ export const BINDING_FOLLOW_LIMITS = Object.freeze({
   lineageMax: 5,
 });
 
+export const BINDING_FOLLOW_OWNERSHIP_UNAVAILABLE = "binding_follow_ownership_unavailable";
+export const bindingFollowOwnershipUnavailableText =
+  "无法确认托管 Claude 项目的负责人归属，未更换负责人。【阻塞】";
+
 const BINDING_FOLLOW_NAMES = { codex: "Codex", claude: "Claude Code" };
 
 export const bindingFollowName = (harness) =>
@@ -126,6 +130,8 @@ export function bindingFollowRebindReply(result, { who, blocked } = {}) {
       );
     case "refused":
       switch (result.code) {
+        case BINDING_FOLLOW_OWNERSHIP_UNAVAILABLE:
+          return bindingFollowOwnershipUnavailableText;
         case "interval":
           return "刚刚才切换过负责人，请在 60 秒后再试。【等待决策】";
         case "managed":
