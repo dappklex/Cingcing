@@ -731,6 +731,55 @@ export class Runtime {
       await this.flushNow();
     });
   }
+  // Management-scoped transport-only recovery: replace exactly this project's
+  // failed Feishu transport slot through the same replacement path the periodic
+  // health check uses (connectNow with the transport-only option). The caller
+  // must name the project, its bound app and the transport generation it
+  // observed; every value is re-verified against the committed state inside the
+  // serial queue, so a duplicate, a stale or a racing call refuses without
+  // acting once any committed replacement has moved the generation. No flush of
+  // any scope, no bootstrap, no business-model work and no introduction runs
+  // here: queued rows of every project — this one included — keep their
+  // statuses until an ordinary flush drains them.
+  async repairTransport(id, expected = {}) {
+    return this.serial(async () => {
+      this.assertOpen();
+      if (
+        !expected ||
+        Object.getPrototypeOf(expected) !== Object.prototype ||
+        Reflect.ownKeys(expected).length !== 2 ||
+        !["appId", "generation"].every((k) =>
+          Reflect.ownKeys(expected).includes(k),
+        ) ||
+        typeof expected.appId !== "string" ||
+        !expected.appId.trim() ||
+        !Number.isSafeInteger(expected.generation) ||
+        expected.generation < 0
+      )
+        throw new Error(
+          "transport-only 恢复需要恰好 appId 与 generation 两个字段。",
+        );
+      const p = this.store.snapshot().projects.find((item) => item.id === id);
+      if (!p) throw new Error("项目不存在。");
+      if (p.status !== "active")
+        throw new Error("项目未激活，transport-only 恢复拒绝。");
+      if (p.appId !== expected.appId)
+        throw new Error("app 与项目绑定不一致，transport-only 恢复拒绝。");
+      if ((p.componentHealth?.transport?.generation ?? 0) !== expected.generation)
+        throw new Error(
+          "传输代次已变化，transport-only 恢复拒绝；请按最新状态重试。",
+        );
+      if (this.getHealthSnapshot(id).transport.state !== "blocked")
+        throw new Error(
+          "传输槽未处于可恢复的故障状态，transport-only 恢复拒绝。",
+        );
+      await this.connectNow(id, {
+        [transportOnly]: true,
+        [noBusinessResume]: true,
+      });
+      return { ok: true };
+    });
+  }
   // Main's periodic check owns at most one replacement. Read-only health
   // sampling and dial waits run outside the business serial queue.
   #checkingTransport = false;
@@ -1355,7 +1404,10 @@ export class Runtime {
         // here. Fire and forget — this connect's callback budget is not the
         // resumed turn's, and the transport's own checks guard every send.
         const resumeRouting = this.#claudeRouting;
-        if (typeof resumeRouting?.resume === "function") {
+        if (
+          options[noBusinessResume] !== true &&
+          typeof resumeRouting?.resume === "function"
+        ) {
           try {
             resumeRouting.resume(id, {
               appId: p.appId,
@@ -8202,6 +8254,7 @@ const runtimeAttempts = new WeakMap(),
   issuedAttempts = new WeakMap();
 const connectionIntent = Symbol("owned connection intent");
 const transportOnly = Symbol("transport-only replacement");
+const noBusinessResume = Symbol("no business resume");
 const pickerContinuation = Symbol("original picker continuation");
 const connectPickerRuntime = Runtime.prototype.connectNow;
 const attemptUnavailable = () =>

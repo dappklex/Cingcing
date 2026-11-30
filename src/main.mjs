@@ -1949,6 +1949,33 @@ async function composePlugin(host, options, atomic) {
       await refreshHealth();
       return { ok: true };
     });
+    // NEW candidate capability (scoped-transport-recovery): single-project
+    // transport-only recovery. It exists only in compositions carrying this
+    // action — an already-deployed P3 has no such panel action and no such
+    // runtime method, so an old release cannot invoke it. It replaces only the
+    // named project's failed transport slot: no global flush, no bootstrap, no
+    // business model, no duplicate delivery; the project, its bound app and the
+    // caller's observed transport generation are all re-verified before any
+    // replacement starts.
+    handle("repair-transport", async (input) => {
+      if (
+        !input ||
+        Object.getPrototypeOf(input) !== Object.prototype ||
+        Reflect.ownKeys(input).length !== 3 ||
+        !["id", "appId", "generation"].every((k) =>
+          Reflect.ownKeys(input).includes(k),
+        )
+      )
+        throw new Error(
+          "repair-transport 需要恰好 id、appId、generation 三个字段。",
+        );
+      const result = await runtime.repairTransport(input.id, {
+        appId: input.appId,
+        generation: input.generation,
+      });
+      await refreshHealth();
+      return result;
+    });
     // Sole entry face for the credential the live gateway launch reads
     // (claude-managed.mjs's `claude:<projectId>:<profileId>` read point) —
     // this is the owner typing the secret once, not a model mapping.
