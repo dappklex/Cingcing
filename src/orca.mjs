@@ -54,8 +54,10 @@ export class OrcaAdapter {
     }
     return response.result ?? response;
   }
-  async workspaces() {
+  async workspaces({ strict = false } = {}) {
     const result = await this.call(["worktree", "list"]);
+    if (strict && (!Array.isArray(result.worktrees) || result.truncated === true))
+      throw new Error("Orca worktree inventory unavailable");
     return result.worktrees ?? [];
   }
   // master-owner-follow: the project-authorized main workspace — the only
@@ -67,11 +69,11 @@ export class OrcaAdapter {
   // rows, several rows, a name-only match, a derived subtree, another
   // project — is no master at all. When the bound workspace already IS the
   // main workspace there is no second pool to fetch (null).
-  async authorizedMainWorkspace(project) {
+  async authorizedMainWorkspace(project, { strict = false } = {}) {
     const separator = project.worktreeId.indexOf("::");
     const repoId = separator > 0 ? project.worktreeId.slice(0, separator) : null;
     if (!repoId) return null;
-    const worktrees = await this.workspaces();
+    const worktrees = await this.workspaces({ strict });
     const mains = (worktrees ?? []).filter(
       (w) =>
         w.repoId === repoId &&
@@ -80,14 +82,16 @@ export class OrcaAdapter {
         (!w.hostId || w.hostId === "local") &&
         typeof w.path === "string" &&
         w.path.length > 0 &&
-        w.id === `${repoId}::${w.path}` &&
-        w.id !== project.worktreeId,
+        w.id === `${repoId}::${w.path}`,
     );
-    return mains.length === 1
-      ? { worktreeId: mains[0].id, workspacePath: mains[0].path }
+    if (strict && mains.length > 1)
+      throw new Error("Orca main worktree inventory is ambiguous");
+    const otherMains = mains.filter((w) => w.id !== project.worktreeId);
+    return otherMains.length === 1
+      ? { worktreeId: otherMains[0].id, workspacePath: otherMains[0].path }
       : null;
   }
-  async terminals(project) {
+  async terminals(project, { strict = false } = {}) {
     const result = await this.call(
       [
         "terminal",
@@ -99,6 +103,8 @@ export class OrcaAdapter {
       ],
       project.workspacePath,
     );
+    if (strict && (!Array.isArray(result.terminals) || result.truncated === true))
+      throw new Error("Orca terminal inventory unavailable");
     return result.terminals ?? [];
   }
   // Orchestration worker pages (spec §3.2 / R2-05). Real Orca ≥1.4.281
@@ -235,11 +241,12 @@ export class OrcaAdapter {
   // the only supported view that discriminates kind "chat" explicitly.
   async sessions() {
     const result = await this.call(["agent", "list"]);
-    return (result?.agents ?? [])
+    if (!Array.isArray(result?.agents) || result.truncated === true)
+      throw new Error("Orca session inventory unavailable");
+    return result.agents
       .filter(
         (a) =>
-          a?.kind === "chat" &&
-          typeof a.orcaSessionId === "string" &&
+          typeof a?.orcaSessionId === "string" &&
           a.orcaSessionId,
       )
       .map((a) => ({
@@ -249,6 +256,7 @@ export class OrcaAdapter {
         state: typeof a.state === "string" ? a.state : "",
         title: typeof a.title === "string" ? a.title : "",
         worktreeId: typeof a.worktreeId === "string" ? a.worktreeId : null,
+        hostId: typeof a.hostId === "string" ? a.hostId : null,
       }));
   }
   // The project's dedicated mail-seat terminal: created WITHOUT an agent, it
@@ -290,11 +298,15 @@ export class OrcaAdapter {
       "--json",
       "--full",
     ]);
-    const messageId = result?.message?.id ?? result?.messageId;
-    if (typeof messageId !== "string" || !messageId)
-      throw new Error("Orca 发送回执缺少消息 id");
+    const message = result?.message;
+    if (
+      typeof message?.id !== "string" || !message.id ||
+      message.from_handle !== fromHandle ||
+      message.to_handle !== `orca_session_id:${toSessionId}` ||
+      message.subject !== subject
+    ) throw new Error("Orca 发送回执无法核对");
     return {
-      messageId,
+      messageId: message.id,
       requestId: result?.mutation?.requestId ?? null,
     };
   }
@@ -311,6 +323,7 @@ export class OrcaAdapter {
       id: typeof m?.id === "string" ? m.id : null,
       threadId: typeof m?.thread_id === "string" ? m.thread_id : null,
       fromHandle: typeof m?.from_handle === "string" ? m.from_handle : null,
+      toHandle: typeof m?.to_handle === "string" ? m.to_handle : null,
       subject: typeof m?.subject === "string" ? m.subject : "",
       body: typeof m?.body === "string" ? m.body : "",
       createdAt: typeof m?.created_at === "string" ? m.created_at : null,

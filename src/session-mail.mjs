@@ -35,8 +35,7 @@ const SESSION_PREFIX = /^\/(\S+)/;
 
 // Pure routing decision for #recordIncomingText: does THIS owner p2p text go
 // to the preferred structured session instead of the bound terminal?
-// Group chats, owner commands, initialization-phase text and ordinary
-// (terminal-preferred) traffic keep the existing path untouched.
+// Owner commands and group chats have their own routing.
 export function sessionMailRouteApplies(p, event) {
   const preferred = p?.bindingFollowPreferred;
   if (
@@ -79,6 +78,7 @@ export function sessionMailWakeText({ subject, text, chatId }) {
 // tagged 迟到); answered/stale/failed rows match nothing.
 export function sessionMailReplyMatches(row, message, now = Infinity) {
   if (!row || !message) return false;
+  if (typeof message.id !== "string" || !message.id) return false;
   if (!["sent", "uncertain", "expired"].includes(row.status)) return false;
   if (
     row.status === "expired" &&
@@ -89,6 +89,7 @@ export function sessionMailReplyMatches(row, message, now = Infinity) {
   if (typeof row.sessionOrcaId !== "string" || !row.sessionOrcaId)
     return false;
   if (message.threadId !== row.sentMessageId) return false;
+  if (message.toHandle && message.toHandle !== row.seatHandle) return false;
   return message.fromHandle === `orca_session_id:${row.sessionOrcaId}`;
 }
 
@@ -96,15 +97,20 @@ export function sessionMailReplyMatches(row, message, now = Infinity) {
 // recorded receipt, which recovers the sent message id after a crash in the
 // send window. Anything else (pending, unknown state, absent) proves nothing
 // — the row stays uncertain.
-export function sessionMailReceiptFromRequest(result) {
-  const messageId =
-    result?.receipt?.message?.id ?? result?.message?.id ?? null;
-  if (result?.state !== "completed" || typeof messageId !== "string")
+export function sessionMailReceiptFromRequest(result, expected) {
+  const message = result?.receipt?.message ?? result?.message;
+  const messageId = message?.id;
+  const requestId = result?.requestId ?? result?.receipt?.mutation?.requestId ?? null;
+  if (result?.state !== "completed" || typeof messageId !== "string" || !messageId)
     return null;
-  return {
-    messageId,
-    requestId: result?.requestId ?? result?.receipt?.mutation?.requestId ?? null,
-  };
+  if (expected && (
+    requestId !== expected.requestId ||
+    result.method !== "orchestration.send" ||
+    message.from_handle !== expected.seatHandle ||
+    message.to_handle !== `orca_session_id:${expected.sessionOrcaId}` ||
+    message.subject !== sessionMailSubject(expected)
+  )) return null;
+  return { messageId, requestId };
 }
 
 // The timeout callback must not claim more than it proved: a row whose send
@@ -163,12 +169,17 @@ export function sessionMailTerminalRollbackNotice() {
 // The listing entry: structured sessions (kind "chat") of the authorized
 // main workspace — the same supported visibility the acceptance case used.
 export function sessionMailSelectableSessions(sessions, scopeWorktreeId) {
+  const ids = new Map();
+  for (const session of sessions ?? [])
+    ids.set(session?.orcaSessionId, (ids.get(session?.orcaSessionId) ?? 0) + 1);
   return (sessions ?? [])
     .filter(
       (item) =>
         item?.kind === "chat" &&
         typeof item.orcaSessionId === "string" &&
         item.orcaSessionId &&
+        ids.get(item.orcaSessionId) === 1 &&
+        (!item.hostId || item.hostId === "local") &&
         item.worktreeId === scopeWorktreeId,
     )
     .sort(

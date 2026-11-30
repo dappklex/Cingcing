@@ -29,6 +29,7 @@ async function smFixture(t) {
   const sent = [];
   const prompts = [];
   const mails = [];
+  const descriptors = [];
   const orca = {
     rows: [{ handle: "term1", agentIdentity: "codex", connected: true }],
     workers: new Set(),
@@ -68,19 +69,26 @@ async function smFixture(t) {
       },
       command: async () => ({ status: "input_accepted" }),
       terminals: async (p) => {
+        await orca.beforeTerminals?.(p);
         // The real terminal list reports seat terminals too (they are
         // terminals, just agent-less).
         const seats = orca.seats.filter((s) => s.worktreeId === p?.worktreeId);
         if (orca.mainWs && p?.worktreeId === orca.mainWs.worktreeId) return seats;
         return [...orca.rows, ...seats];
       },
-      authorizedMainWorkspace: async () => orca.mainWs,
+      authorizedMainWorkspace: async () => {
+        await orca.beforeWorkspace?.();
+        return orca.mainWs;
+      },
       listWorkerTerminals: async () => ({
         workerTerminals: orca.workers,
         autoAllowed: true,
       }),
       targets: async () => [],
-      sessions: async () => orca.sessions,
+      sessions: async () => {
+        await orca.beforeSessions?.();
+        return orca.sessions;
+      },
       createSeat: async (p) => {
         if (orca.createSeatFail) throw new Error("host down");
         const handle = "term_seat_" + ++orca.seatSeq;
@@ -119,10 +127,16 @@ async function smFixture(t) {
           throw Object.assign(new Error("connection reset"), { code: "ECONNRESET" });
         throw new Error("socket exploded");
       },
-      sessionInbox: async (handle) => orca.inboxBySeat.get(handle) ?? [],
+      sessionInbox: async (handle) => {
+        await orca.beforeInbox?.();
+        return orca.inboxBySeat.get(handle) ?? [];
+      },
       requestShow: async (requestId) => orca.requests.get(requestId) ?? null,
     },
-    connectionFactory: () => transport,
+    connectionFactory: (descriptor) => {
+      descriptors.push(descriptor);
+      return { ...transport };
+    },
     clock: () => now,
     cliPath: "/app/cli.mjs",
     native: {
@@ -155,19 +169,37 @@ async function smFixture(t) {
   sent.length = 0;
   const promptBaseline = prompts.length;
   const deliveryBaseline = store.snapshot().deliveries.length;
-  const seedPreferred = async (over = {}) =>
-    store.transact((s) => {
+  let selection = 0;
+  const seedPreferred = async (over = {}) => {
+    const p = project();
+    const chosen = {
+      kind: "session",
+      orcaSessionId: "sess-1",
+      worktreeId: p.worktreeId,
+      projectWorktreeId: p.worktreeId,
+      selectionId: "selection-" + ++selection,
+      ownerId: p.ownerId,
+      appId: p.appId,
+      brand: p.brand ?? "feishu",
+      harness: "codex",
+      title: "测试结构化会话",
+      source: "command",
+      at: now,
+      ...over,
+    };
+    if (!orca.sessions.some((s) => s.orcaSessionId === chosen.orcaSessionId))
+      orca.sessions.push({
+        kind: "chat",
+        worktreeId: chosen.worktreeId,
+        orcaSessionId: chosen.orcaSessionId,
+        agent: chosen.harness,
+        title: chosen.title,
+      });
+    await store.transact((s) => {
       const p = s.projects.find((x) => x.id === "p1");
-      p.bindingFollowPreferred = {
-        kind: "session",
-        orcaSessionId: "sess-1",
-        harness: "codex",
-        title: "测试结构化会话",
-        source: "command",
-        at: now,
-        ...over,
-      };
+      p.bindingFollowPreferred = chosen;
     });
+  };
   const project = () => store.snapshot().projects.find((x) => x.id === "p1");
   const mailRows = () => project().sessionMail ?? [];
   const mailRow = () => mailRows().at(-1);
@@ -192,6 +224,7 @@ async function smFixture(t) {
     dir,
     sent,
     prompts,
+    descriptors,
     promptBaseline,
     deliveryBaseline,
     mails,
@@ -230,6 +263,20 @@ const replyFor = (row, over = {}) => ({
   subject: "Re: 飞书来信",
   body: "已完成处理。",
   ...over,
+});
+
+const completedRequest = (row, id = row.sentMessageId) => ({
+  state: "completed",
+  method: "orchestration.send",
+  requestId: row.requestId,
+  receipt: {
+    message: {
+      id,
+      from_handle: row.seatHandle,
+      to_handle: `orca_session_id:${row.sessionOrcaId}`,
+      subject: `飞书来信 ${row.sourceMessageId}`,
+    },
+  },
 });
 
 // ---------------------------------------------------------------------------
@@ -531,11 +578,10 @@ test("SM9 uncertain without a request id expires honestly; with one, completed r
   // Crash-window reconcile: the request completed but no receipt was saved.
   f.setSendOutcome("ok");
   const row = f.mailRow();
-  f.orca.requests.set("req_manual", {
-    state: "completed",
-    requestId: "req_manual",
-    receipt: { message: { id: "sm_recovered" }, mutation: {} },
-  });
+  f.orca.requests.set(
+    "req_manual",
+    completedRequest({ ...row, requestId: "req_manual" }, "sm_recovered"),
+  );
   await f.store.transact((s) => {
     const p = s.projects.find((x) => x.id === "p1");
     const r = p.sessionMail.find((x) => x.id === row.id);
@@ -564,8 +610,7 @@ test("SM10 seat lifecycle: dead seat is superseded with epoch+1 and the old mail
   assert.equal(second.seatHandle, "term_seat_2");
   assert.equal(second.seatEpoch, 2);
   const seats = f.store.snapshot().sessionMailSeats;
-  assert.equal(seats.length, 1, "registry keeps one row per worktree");
-  assert.equal(seats[0].epoch, 2);
+  assert.deepEqual(seats.map((seat) => seat.epoch), [1, 2]);
   assert.equal(first.status, "sent");
   assert.equal(first.seatHandle, firstSeat, "old generation untouched");
   assert.equal(first.requestId, "req_1", "reconciliation still resolvable");
@@ -719,79 +764,27 @@ test("M1 quiet hours hold ordinary notifications but never session-mail traffic"
   assert.equal(canNotify(state, project, "normal", f.clock(), "progress"), false);
 });
 
-test("M2 a crash-left sending row is taken over by recover(): uncertain, then reconciled or honestly surfaced", async (t) => {
-  const f = await smFixture(t);
-  await f.seedPreferred();
-  // Crash between the claim (queued→sending) and the settle: a stuck row.
-  await f.store.transact((s) => {
-    const p = s.projects.find((x) => x.id === "p1");
-    p.sessionMail = [
-      {
-        id: "sm-crash",
-        projectId: "p1",
-        sourceMessageId: "m0",
-        chatId: "dm",
-        ownerId: "ou_owner",
-        appId: "cli_1",
-        text: "问",
-        sessionOrcaId: "sess-1",
-        preferredTitle: "测试结构化会话",
-        status: "sending",
-        seatHandle: "term_seat_x",
-        seatEpoch: 1,
-        attemptedAt: f.clock(),
-        createdAt: f.clock(),
-        requestId: "req_crash",
-      },
-    ];
-  });
-  await f.runtime.recover();
-  let row = f.mailRows().find((r) => r.id === "sm-crash");
-  assert.equal(row.status, "uncertain", "recover() takes the sending row over");
-  assert.ok(row.uncertainAt !== undefined);
-  f.orca.requests.set("req_crash", {
-    state: "completed",
-    requestId: "req_crash",
-    receipt: { message: { id: "sm_crash_rcv" }, mutation: {} },
-  });
-  await f.runtime.flushNow();
-  row = f.mailRows().find((r) => r.id === "sm-crash");
-  assert.equal(row.status, "sent", "request-show reconciliation recovers it");
-  assert.equal(row.sentMessageId, "sm_crash_rcv");
-
-  // Without a request id there is nothing to reconcile against: one honest
-  // notice, the row is kept (never failed silently), no blind resend.
-  const f2 = await smFixture(t);
-  await f2.seedPreferred();
-  await f2.store.transact((s) => {
-    const p = s.projects.find((x) => x.id === "p1");
-    p.sessionMail = [
-      {
-        id: "sm-crash2",
-        projectId: "p1",
-        sourceMessageId: "m0",
-        chatId: "dm",
-        ownerId: "ou_owner",
-        appId: "cli_1",
-        text: "问",
-        sessionOrcaId: "sess-1",
-        preferredTitle: "测试结构化会话",
-        status: "sending",
-        seatHandle: "term_seat_x",
-        seatEpoch: 1,
-        attemptedAt: f2.clock(),
-        createdAt: f2.clock(),
-      },
-    ];
-  });
-  await f2.restart();
-  const row2 = f2.mailRows().find((r) => r.id === "sm-crash2");
-  assert.equal(row2.status, "uncertain", "kept, not failed");
-  assert.equal(f2.mailNotices().length, 1);
-  assert.match(f2.mailNotices()[0].text, /发送结果不明/);
-  assert.equal(f2.mails.length, 0, "no blind resend");
-  await f2.runtime.flushNow();
-  assert.equal(f2.mailNotices().length, 1, "the notice is never duplicated");
+test("M2 recovers a crash-left sending row with or without the request ID on disk", async (t) => {
+  for (const hasRequestId of [true, false]) {
+    const f = await smFixture(t);
+    await f.seedPreferred();
+    await f.runtime.incoming("p1", smEvent("m1", "原始消息"));
+    const sent = f.mailRow();
+    await f.store.transact((s) => {
+      const row = s.projects[0].sessionMail[0];
+      row.status = "sending";
+      delete row.sentMessageId;
+      if (!hasRequestId) delete row.requestId;
+    });
+    f.orca.requests.set(sent.requestId, completedRequest(sent, "sm_crash_rcv"));
+    await f.restart();
+    assert.equal(f.mailRow().status, hasRequestId ? "sent" : "uncertain");
+    assert.equal(f.mailRow().sentMessageId, hasRequestId ? "sm_crash_rcv" : undefined);
+    if (!hasRequestId) assert.match(f.mailNotices()[0].text, /发送结果不明/);
+    await f.runtime.flushNow();
+    assert.equal(f.mails.length, 1, "no blind resend");
+    assert.equal(f.mailNotices().length, hasRequestId ? 0 : 1);
+  }
 });
 
 test("M3 uncertain tells the owner once right away and never blocks later independent mails", async (t) => {
@@ -941,11 +934,7 @@ test("M2 restart from disk reconciles a sending row and returns only its anchore
     row.status = "sending";
     delete row.sentMessageId;
   });
-  f.orca.requests.set(sent.requestId, {
-    state: "completed",
-    requestId: sent.requestId,
-    receipt: { message: { id: sent.sentMessageId } },
-  });
+  f.orca.requests.set(sent.requestId, completedRequest(sent));
   f.orca.inboxBySeat.set(sent.seatHandle, [replyFor(sent)]);
   await f.restart();
   assert.equal(f.mailRow().status, "answered");
@@ -1021,4 +1010,183 @@ test("M4 delayed reply and notice stay private if the Feishu app changes before 
   assert.equal(f.mailVotes()[0].status, "cancelled");
   assert.equal(f.mailNotices()[0].status, "cancelled");
   assert.equal(f.dmWire().length, 0);
+});
+
+test("authority: revoked workspace with the same chat ID blocks new sources and old replies", async (t) => {
+  const f = await smFixture(t);
+  const main = {
+    worktreeId: f.project().worktreeId + "-main",
+    workspacePath: f.dir + "-main",
+  };
+  f.orca.mainWs = main;
+  f.orca.sessions = [{
+    kind: "chat", worktreeId: main.worktreeId, orcaSessionId: "scope-session",
+    agent: "codex", title: "scope test",
+  }];
+  await f.runtime.incoming("p1", smEvent("list", "/mail-sessions"));
+  assert.match(f.dmWire().at(-1).text, /scope test/);
+  await f.runtime.incoming("p1", smEvent("pick", "/rebind session 1"));
+  await f.runtime.incoming("p1", smEvent("valid", "authorized"));
+  const valid = f.mailRow();
+  f.orca.inboxBySeat.set(valid.seatHandle, [replyFor(valid)]);
+  await f.runtime.flushNow();
+  assert.equal(f.mailRow().status, "answered");
+
+  await f.runtime.incoming("p1", smEvent("pending", "previously authorized"));
+  const old = f.mailRow();
+  f.orca.mainWs = null;
+  await f.runtime.incoming("p1", smEvent("list-changed", "/mail-sessions"));
+  assert.match(f.dmWire().at(-1).text, /没有可验证的结构化会话/);
+  const beforeWire = f.dmWire().length;
+  await f.runtime.incoming("p1", smEvent("revoked", "private new source"));
+  f.orca.inboxBySeat.set(old.seatHandle, [replyFor(old)]);
+  await f.runtime.flushNow();
+  assert.deepEqual(f.mailRows().map((row) => row.status), ["answered", "stale", "stale"]);
+  assert.equal(f.mailRow().sourceMessageId, "revoked");
+  assert.equal(f.mailRow().text, "private new source");
+  assert.equal(f.mailRow().staleReason, "authorization-unverified");
+  assert.equal(f.mails.length, 2);
+  assert.equal(f.dmWire().length, beforeWire);
+  assert.equal(f.mailVotes().length, 1);
+  assert.equal(f.prompts.length, f.promptBaseline);
+
+  f.orca.mainWs = main;
+  await f.restart();
+  await f.runtime.incoming("p1", smEvent("revoked", "private new source"));
+  assert.equal(f.mails.length, 2);
+  assert.equal(f.mailVotes().length, 1);
+  assert.equal(f.dmWire().length, beforeWire);
+});
+
+test("authority: changing owner during selection cannot write or confirm the selection", async (t) => {
+  const f = await smFixture(t);
+  f.orca.sessions = [{
+    kind: "chat", worktreeId: f.project().worktreeId,
+    orcaSessionId: "scope-session", title: "scope test", agent: "codex",
+  }];
+  f.orca.beforeSessions = () => f.store.transact((s) => {
+    s.projects[0].ownerId = "ou_new";
+  });
+  await f.runtime.incoming("p1", smEvent("pick", "/rebind session 1"));
+  assert.equal(f.project().bindingFollowPreferred, undefined);
+  assert.equal(f.dmWire().length, 0);
+});
+
+test("authority: rollback and reselecting the same chat does not revive its old reply", async (t) => {
+  const f = await smFixture(t);
+  await f.seedPreferred();
+  await f.runtime.incoming("p1", smEvent("old", "old selection"));
+  const old = f.mailRow();
+  await f.runtime.incoming("p1", smEvent("rollback", "/rebind terminal"));
+  await f.runtime.incoming("p1", smEvent("reselect", "/rebind session 1"));
+  assert.notEqual(f.project().bindingFollowPreferred.selectionId, old.selectionId);
+  f.orca.inboxBySeat.set(old.seatHandle, [replyFor(old)]);
+  await f.restart();
+  assert.equal(f.mailRow().status, "stale");
+  assert.equal(f.mailRow().staleReason, "selection-changed");
+  assert.equal(f.mailVotes().length, 0);
+  await f.runtime.incoming("p1", smEvent("new", "new selection"));
+  assert.equal(f.mailRow().status, "sent");
+  assert.equal(f.mails.length, 2);
+});
+
+test("authority: a retired ordinary callback cannot pin a source to a replacement app", async (t) => {
+  const f = await smFixture(t);
+  await f.seedPreferred();
+  const old = f.descriptors.at(-1);
+  await f.store.transact((s) => { s.projects[0].appId = "cli_new"; });
+  await f.runtime.connectNow("p1");
+  assert.equal(f.descriptors.at(-1).appId, "cli_new");
+  assert.equal(
+    (await old.onMessage(smEvent("old-app", "old app callback"))).status,
+    "ignored",
+  );
+  assert.equal(f.mailRows().length, 0);
+  await f.descriptors.at(-1).onMessage(smEvent("new-app", "new app callback"));
+  assert.equal(f.mailRow().status, "stale", "a replacement app needs its own selection");
+  assert.equal(f.mails.length, 0);
+  assert.equal(f.prompts.length, f.promptBaseline);
+});
+
+test("authority: seat generation or original source changed after the send claim", async (t) => {
+  for (const drift of ["seat", "source", "workspace"]) {
+    const f = await smFixture(t);
+    await f.seedPreferred();
+    f.orca.beforeTerminals = async () => {
+      if (f.mailRow()?.status !== "sending") return;
+      f.orca.beforeTerminals = undefined;
+      if (drift === "workspace") {
+        f.orca.sessions[0].worktreeId = f.project().worktreeId + "-outside";
+        return;
+      }
+      await f.store.transact((s) => {
+        if (drift === "seat") ++s.sessionMailSeats[0].epoch;
+        else s.messages.find((message) => message.id === f.mailRow().inboundId)
+          .source.chatId = "other-chat";
+      });
+    };
+    await f.runtime.incoming("p1", smEvent("m1", "private body"));
+    assert.equal(f.mailRow().status, "stale", drift);
+    assert.equal(f.mails.length, 0, drift);
+    assert.equal(f.prompts.length, f.promptBaseline, drift);
+  }
+});
+
+test("authority: revocation while the seat inbox is in flight blocks reply booking", async (t) => {
+  const f = await smFixture(t);
+  await f.seedPreferred();
+  await f.runtime.incoming("p1", smEvent("m1", "question"));
+  const sent = f.mailRow();
+  f.orca.inboxBySeat.set(sent.seatHandle, [replyFor(sent)]);
+  f.orca.beforeInbox = () => {
+    f.orca.sessions = [];
+  };
+  await f.runtime.flushNow();
+  assert.equal(f.mailRow().status, "stale");
+  assert.equal(f.mailRow().replyEvidence.revoked, true);
+  assert.equal(f.mailVotes().length, 0);
+  assert.equal(f.dmWire().length, 0);
+});
+
+test("authority: missing workspace evidence holds new sources permanently", async (t) => {
+  const f = await smFixture(t);
+  await f.seedPreferred();
+  f.orca.beforeWorkspace = () => { throw new Error("inventory offline"); };
+  await f.runtime.incoming("p1", smEvent("m1", "retain me locally"));
+  assert.equal(f.mailRow().status, "stale");
+  assert.equal(f.mailRow().text, "retain me locally");
+  f.orca.beforeWorkspace = undefined;
+  await f.restart();
+  await f.runtime.incoming("p1", smEvent("m1", "retain me locally"));
+  assert.equal(f.mails.length, 0);
+  assert.equal(f.prompts.length, f.promptBaseline);
+});
+
+test("authority: a booked reply is checked after its durable wire claim", async (t) => {
+  for (const drift of ["scope", "seat", "reply"]) {
+    const f = await smFixture(t);
+    await f.seedPreferred();
+    await f.runtime.incoming("p1", smEvent("m1", "question"));
+    const sent = f.mailRow();
+    const transport = f.runtime.connections.get("p1");
+    f.runtime.connections.clear();
+    f.orca.inboxBySeat.set(sent.seatHandle, [replyFor(sent)]);
+    await f.runtime.flushNow();
+    assert.equal(f.mailRow().status, "reply-received");
+    f.orca.beforeTerminals = async () => {
+      if (f.mailVotes()[0].status !== "sending") return;
+      f.orca.beforeTerminals = undefined;
+      if (drift === "scope") f.orca.sessions = [];
+      if (drift === "seat") f.orca.seats[0].agentIdentity = "agent-now";
+      if (drift === "reply") await f.store.transact((s) => {
+        s.messages.find((message) => message.id === f.mailVotes()[0].id).text =
+          "changed after booking";
+      });
+    };
+    f.runtime.connections.set("p1", transport);
+    await Promise.all([f.runtime.flushNow(), f.runtime.flushNow()]);
+    assert.equal(f.mailVotes()[0].status, "cancelled", drift);
+    assert.equal(f.mailRow().status, "stale", drift);
+    assert.equal(f.dmWire().length, 0, drift);
+  }
 });

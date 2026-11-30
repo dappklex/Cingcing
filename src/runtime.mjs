@@ -265,11 +265,46 @@ const sessionMailRefusalCodes = new Set([
 const sessionMailSourceCurrent = (project, row) =>
   project?.status === "active" &&
   project.ownerId === row.ownerId &&
-  project.appId === row.appId;
+  project.appId === row.appId &&
+  (project.brand ?? "feishu") === row.brand &&
+  project.worktreeId === row.projectWorktreeId &&
+  project.workspacePath === row.projectWorkspacePath;
 const sessionMailPreferenceCurrent = (project, row) =>
   sessionMailSourceCurrent(project, row) &&
+  Boolean(row.selectionId && row.sessionWorktreeId) &&
   project.bindingFollowPreferred?.kind === "session" &&
+  project.bindingFollowPreferred.ownerId === row.ownerId &&
+  project.bindingFollowPreferred.appId === row.appId &&
+  project.bindingFollowPreferred.brand === row.brand &&
+  project.bindingFollowPreferred.projectWorktreeId === row.projectWorktreeId &&
+  project.bindingFollowPreferred.selectionId === row.selectionId &&
+  project.bindingFollowPreferred.worktreeId === row.sessionWorktreeId &&
   project.bindingFollowPreferred.orcaSessionId === row.sessionOrcaId;
+const sessionMailOriginCurrent = (state, project, row) => {
+  if (!sessionMailSourceCurrent(project, row) || !row.chatId) return false;
+  const inbound = state.messages.find((message) => message.id === row.inboundId);
+  return (
+    inbound?.direction === "inbound" &&
+    inbound.kind === "message" &&
+    inbound.projectId === project.id &&
+    inbound.text === row.text &&
+    inbound.source?.actorId === row.ownerId &&
+    inbound.source.chatType === "p2p" &&
+    inbound.source.chatId === row.chatId &&
+    (inbound.source.messageId || inbound.source.eventId) === row.sourceMessageId
+  );
+};
+const sessionMailSeatTerminal = (terminal, project) =>
+  terminal.worktreeId === project.worktreeId &&
+  !terminal.agentIdentity &&
+  (!terminal.executionHostId || terminal.executionHostId === "local") &&
+  (!terminal.hostId || terminal.hostId === "local") &&
+  !terminal.orphaned;
+const staleSessionMail = (row, reason = "authorization-unverified") => {
+  row.status = "stale";
+  row.staleReason = reason;
+  if (row.replyEvidence) row.replyEvidence.revoked = true;
+};
 const initializationIngress = Symbol("current initialization ingress");
 
 const scheduledReport = (delivery) =>
@@ -976,6 +1011,7 @@ export class Runtime {
     };
     const generation =
       intent?.generation ?? (p.componentHealth?.transport?.generation ?? 0) + 1;
+    observation.generation = generation;
     const current = (s = this.store.snapshot()) =>
       !this.closed &&
       (!managedFactory || Boolean(connection)) &&
@@ -1289,13 +1325,36 @@ export class Runtime {
             );
           }
           return (async () => {
+            const ingressCurrent = (state = this.store.snapshot()) => {
+              const project = state.projects.find((item) => item.id === id);
+              return (
+                !this.closed &&
+                Boolean(connection) &&
+                this.#ingressObservations.get(connection) === observation &&
+                (current(state) || (
+                  !this.connections.has(id) && this.connecting.has(connection)
+                )) &&
+                project?.status === "active" &&
+                project.componentHealth?.transport?.generation === generation &&
+                project.appId === observation.appId &&
+                project.ownerId === observation.ownerId &&
+                (project.brand ?? "feishu") === observation.brand
+              );
+            };
+            if (!ingressCurrent()) return { status: "ignored" };
+            const assertIngressCurrent = (state) => {
+              callbackCheck?.();
+              if (!ingressCurrent(state)) throw attemptUnavailable();
+            };
             let result;
             try {
               result = await this.incoming(id, e, {
+                check: assertIngressCurrent,
                 [managedRuntimeSource]: source,
                 [initializationIngress]: assertInitializationIngress,
               });
             } catch {
+              if (!ingressCurrent()) return { status: "ignored" };
               return handlerFailed("message", "接收消息处理失败，请检查记录。");
             }
             await after(result);
@@ -2677,8 +2736,9 @@ export class Runtime {
     )
       return false;
     s.events.push({ id: key, projectId: id, createdAt: this.clock() });
+    const inboundId = randomUUID();
     s.messages.push({
-      id: randomUUID(),
+      id: inboundId,
       projectId: id,
       direction: "inbound",
       kind: "message",
@@ -2696,10 +2756,7 @@ export class Runtime {
     // request intent) and no terminal delivery is created at all — during
     // the pending/uncertain window nothing reaches any deputy, and a failure
     // is told to the owner instead of being quietly rerouted.
-    if (
-      !duringInitialization &&
-      sessionMailRouteApplies(project, event)
-    ) {
+    if (sessionMailRouteApplies(project, event)) {
       const preferred = project.bindingFollowPreferred;
       project.sessionMail ??= [];
       project.sessionMail.push({
@@ -2707,9 +2764,15 @@ export class Runtime {
         chatId: event.chatId,
         ownerId: project.ownerId,
         appId: project.appId,
+        brand: project.brand ?? "feishu",
+        inboundId,
+        projectWorktreeId: project.worktreeId,
+        projectWorkspacePath: project.workspacePath,
         sourceMessageId: event.messageId || event.eventId,
         text,
         sessionOrcaId: preferred.orcaSessionId,
+        sessionWorktreeId: preferred.worktreeId ?? null,
+        selectionId: preferred.selectionId ?? null,
         preferredTitle: (preferred.title ?? "").slice(0, 80),
         status: "queued",
         createdAt: this.clock(),
@@ -6042,7 +6105,8 @@ export class Runtime {
       const startupNotice = message.kind === ownerPilotStartupNoticeKind;
       const cardFeedback = message.kind === "decision-card-feedback";
       const coordinatorNotice = message.kind === "coordinator-notify";
-      const mailOutbox = message.mailReply || message.mailNotice;
+      const mailOutbox =
+        message.mailReply || message.mailNotice || message.mailCommand;
       if (
         coordinatorNotice &&
         (!coordinatorNotifyAuthorized(this.store.snapshot(), message) ||
@@ -6173,10 +6237,45 @@ export class Runtime {
       }
       if (this.closed) return;
       check?.();
-      if (
-        mailOutbox &&
-        !this.#sessionMailOutboxCurrent(this.store.snapshot(), message)
-      ) {
+      const replyRow = message.mailReply && p.sessionMail?.find(
+        (row) => row.id === message.mailReply.mailId,
+      );
+      const replySeatVerified = !message.mailReply || Boolean(
+        replyRow && await this.#sessionMailSeatVerified(p, replyRow.seatHandle, { check }),
+      );
+      const replyCandidates = message.mailReply && replySeatVerified
+        ? await this.#sessionMailCandidates(p, { check })
+        : [];
+      const mailCurrent = (state) => {
+        if (!this.#sessionMailOutboxCurrent(state, message)) return false;
+        const project = state.projects.find((item) => item.id === p.id);
+        const outbox = state.messages.find((item) => item.id === message.id);
+        if (
+          outbox?.status !== "sending" || outbox.text !== message.text ||
+          outbox.chatId !== message.chatId ||
+          !isDeepStrictEqual(outbox.mailReply, message.mailReply) ||
+          !isDeepStrictEqual(outbox.mailNotice, message.mailNotice) ||
+          !isDeepStrictEqual(outbox.mailCommand, message.mailCommand)
+        ) return false;
+        const observation = this.#ingressObservations.get(c);
+        if (
+          this.closed ||
+          this.connections.get(p.id) !== c ||
+          !observation || observation.appId !== project.appId ||
+          observation.ownerId !== project.ownerId ||
+          observation.brand !== (project.brand ?? "feishu") ||
+          observation.generation !== project.componentHealth?.transport?.generation
+        ) return false;
+        if (!message.mailReply) return true;
+        const current = project.sessionMail.find((row) => row.id === replyRow?.id);
+        return Boolean(
+          replySeatVerified && current &&
+          current.seatHandle === replyRow.seatHandle &&
+          current.seatEpoch === replyRow.seatEpoch &&
+          this.#sessionMailRouteCurrent(state, project, current, replyCandidates),
+        );
+      };
+      if (mailOutbox && !mailCurrent(this.store.snapshot())) {
         await this.change((s) => {
           const item = s.messages.find((m) => m.id === message.id);
           if (item?.status !== "sending") return;
@@ -6184,10 +6283,8 @@ export class Runtime {
           const row = s.projects
             .find((project) => project.id === item.projectId)
             ?.sessionMail?.find((row) => row.id === mailOutbox.mailId);
-          if (row?.replyEvidence?.outboxMessageId === item.id) {
-            row.status = "stale";
-            row.replyEvidence.revoked = true;
-          }
+          if (row?.replyEvidence?.outboxMessageId === item.id)
+            staleSessionMail(row);
         });
         continue;
       }
@@ -6441,7 +6538,7 @@ export class Runtime {
               row.kind === message.kind &&
               row.ownerId === message.ownerId &&
               row.chatId === message.chatId &&
-              (!mailOutbox || this.#sessionMailOutboxCurrent(current, row)) &&
+              (!mailOutbox || mailCurrent(current)) &&
               (!startupNotice || ownerPilotStartupNoticeCurrent(current, row)) &&
               (!cardFeedback || this.#cardFeedbackCurrent(project, row)) &&
               (row.kind !== STATUS_NOTICE_KIND ||
@@ -6610,28 +6707,100 @@ export class Runtime {
   // vote, no deputy. See src/session-mail.mjs for the pure contracts.
   // ---------------------------------------------------------------------------
   #sessionMailBusy = false;
+  async #sessionMailCandidates(project, { check } = {}) {
+    let candidates = [];
+    try {
+      const sessions = await this.orca.sessions();
+      const main = await this.orca.authorizedMainWorkspace(project, { strict: true });
+      candidates = sessionMailSelectableSessions(
+        sessions,
+        main?.worktreeId ?? project.worktreeId,
+      );
+    } catch {
+      // A failed inventory read cannot authorize a destination.
+    }
+    check?.();
+    return candidates;
+  }
+  #sessionMailRouteCurrent(state, project, row, candidates) {
+    return (
+      sessionMailPreferenceCurrent(project, row) &&
+      sessionMailOriginCurrent(state, project, row) &&
+      candidates.some(
+        (session) =>
+          session.orcaSessionId === row.sessionOrcaId &&
+          session.worktreeId === row.sessionWorktreeId,
+      )
+    );
+  }
+  #sessionMailSeatRecorded(state, row, current = false) {
+    if (!row.seatHandle || !Number.isSafeInteger(row.seatEpoch) || row.seatEpoch < 1)
+      return false;
+    const seats = (state.sessionMailSeats ?? []).filter(
+      (seat) => seat.worktreeId === row.projectWorktreeId,
+    );
+    const matches = (seat) =>
+      seat?.handle === row.seatHandle &&
+      seat.epoch === row.seatEpoch &&
+      seat.workspacePath === row.projectWorkspacePath;
+    return current ? matches(seats.at(-1)) : seats.filter(matches).length === 1;
+  }
+  async #sessionMailSeatVerified(project, handle, { sending = false, check } = {}) {
+    let verified = false;
+    try {
+      const terminals = await this.orca.terminals(project, { strict: true });
+      const matches = terminals.filter((terminal) => terminal.handle === handle);
+      const terminal = matches[0];
+      // Retired seats may still have an addressable Orca inbox.
+      verified = matches.length === 0
+        ? !sending
+        : matches.length === 1 && sessionMailSeatTerminal(terminal, project) &&
+          (!sending || (terminal.connected === true && terminal.writable === true));
+    } catch {
+      // An unavailable inventory cannot verify a seat.
+    }
+    check?.();
+    return verified;
+  }
   #sessionMailOutboxCurrent(state, message) {
     const p = state.projects.find((project) => project.id === message.projectId);
+    if (message.mailCommand) {
+      const { event, appId, brand, worktreeId } = message.mailCommand;
+      return (
+        incomingAuthorized(p, event) &&
+        p.appId === appId && (p.brand ?? "feishu") === brand &&
+        p.worktreeId === worktreeId && event.chatId === message.chatId
+      );
+    }
     const row = p?.sessionMail?.find(
       (row) => row.id === (message.mailReply ?? message.mailNotice).mailId,
     );
-    if (!row || row.chatId !== message.chatId) return false;
+    if (!row || row.chatId !== message.chatId || !sessionMailOriginCurrent(state, p, row))
+      return false;
     if (message.mailReply) {
       return (
         sessionMailPreferenceCurrent(p, row) &&
-        row.replyEvidence?.outboxMessageId === message.id
+        row.status === "reply-received" &&
+        this.#sessionMailSeatRecorded(state, row) &&
+        row.replyEvidence?.outboxMessageId === message.id &&
+        row.replyEvidence.replyMessageId === message.mailReply.replyMessageId &&
+        row.replyEvidence.seatHandle === row.seatHandle &&
+        row.replyEvidence.seatEpoch === row.seatEpoch &&
+        row.replyEvidence.threadId === row.sentMessageId &&
+        row.replyEvidence.textHash === createHash("sha256").update(message.text).digest("hex")
       );
     }
-    return (
-      sessionMailSourceCurrent(p, row) &&
-      row[message.mailNotice.outcome] === message.id
-    );
+    return row[message.mailNotice.outcome] === message.id;
   }
-  #sessionMailRevokeQueued(state, project) {
+  #sessionMailRevokeSelection(state, project) {
     const replies = new Map();
     for (const row of project.sessionMail ?? []) {
-      if (row.status === "queued") row.status = "stale";
-      if (row.status === "reply-received" && row.replyEvidence?.outboxMessageId)
+      if (["queued", "sending", "uncertain", "sent", "expired", "reply-received"].includes(row.status)) {
+        row.status = "stale";
+        row.staleReason = "selection-changed";
+        if (row.replyEvidence) row.replyEvidence.revoked = true;
+      }
+      if (row.status === "stale" && row.replyEvidence?.outboxMessageId)
         replies.set(row.replyEvidence.outboxMessageId, row);
     }
     for (const message of state.messages) {
@@ -6668,28 +6837,53 @@ export class Runtime {
         await this.#sessionMailDrain(p.id, { check });
       }
       await this.#sessionMailPollReplies({ check });
+      for (const p of this.store.snapshot().projects) {
+        const pending = p.sessionMail?.filter(
+          (row) => ["sent", "uncertain", "expired", "reply-received"].includes(row.status) &&
+            (row.status !== "expired" ||
+              this.clock() <= row.createdAt + SESSION_MAIL_LATE_GRACE_MS),
+        );
+        if (!pending?.length) continue;
+        const candidates = await this.#sessionMailCandidates(p, { check });
+        const canKeep = (state, project, row) =>
+          this.#sessionMailRouteCurrent(state, project, row, candidates) &&
+          this.#sessionMailSeatRecorded(state, row);
+        const snapshot = this.store.snapshot();
+        const project = snapshot.projects.find((item) => item.id === p.id);
+        if (pending.every((row) => canKeep(snapshot, project, row))) continue;
+        const ids = new Set(pending.map((row) => row.id));
+        await this.change((s) => {
+          check?.();
+          const project = s.projects.find((item) => item.id === p.id);
+          for (const row of project?.sessionMail ?? []) {
+            if (!ids.has(row.id) ||
+                !["sent", "uncertain", "expired", "reply-received"].includes(row.status) ||
+                canKeep(s, project, row))
+              continue;
+            staleSessionMail(row);
+            const outbox = s.messages.find(
+              (item) => item.id === row.replyEvidence?.outboxMessageId,
+            );
+            if (outbox?.status === "queued") outbox.status = "cancelled";
+          }
+        });
+      }
     } finally {
       this.#sessionMailBusy = false;
     }
   }
-  // The seat registry (root sessionMailSeats) is append-and-replace per
-  // worktree, never deleted: an unresolved mail row that references an older
-  // seat keeps its requestId reconciliation, and a seat with pending
-  // inquiries is never closed — a dead seat is superseded (epoch+1), not
-  // retracted. The seat carries no agent, so it never enters the binding
-  // candidate pool.
+  // Keep older generations as evidence for their outstanding replies.
   async #sessionMailSeat(p, { check } = {}) {
     const current = this.store.snapshot().sessionMailSeats ?? [];
-    const seat = current.find((x) => x.worktreeId === p.worktreeId);
+    const seat = current.findLast((x) => x.worktreeId === p.worktreeId);
     if (seat) {
-      const terminals = await this.orca.terminals(p).catch(() => null);
-      check?.();
-      if (terminals === null || terminals.some((t) => t.handle === seat.handle))
+      if (await this.#sessionMailSeatVerified(p, seat.handle, { sending: true, check }))
         return seat;
     }
     const created = await this.orca.createSeat(p).catch(() => null);
     check?.();
-    if (!created) return null;
+    if (!created || !await this.#sessionMailSeatVerified(p, created.handle, { sending: true, check }))
+      return null;
     const next = {
       handle: created.handle,
       worktreeId: p.worktreeId,
@@ -6700,20 +6894,20 @@ export class Runtime {
     const ok = await this.change((s) => {
       check?.();
       const item = s.projects.find((x) => x.id === p.id);
-      if (!item) return false;
+      if (item?.worktreeId !== p.worktreeId || item.workspacePath !== p.workspacePath)
+        return false;
       s.sessionMailSeats ??= [];
-      const existing = s.sessionMailSeats.find(
+      const existing = s.sessionMailSeats.findLast(
         (x) => x.worktreeId === p.worktreeId,
       );
       if (existing?.handle === next.handle) {
         next.epoch = existing.epoch;
         return true;
       }
-      const index = s.sessionMailSeats.findIndex(
-        (x) => x.worktreeId === p.worktreeId,
-      );
-      if (index >= 0) s.sessionMailSeats[index] = next;
-      else s.sessionMailSeats.push(next);
+      if (existing?.epoch !== seat?.epoch ||
+          s.sessionMailSeats.some((x) => x.handle === next.handle))
+        return false;
+      s.sessionMailSeats.push(next);
       return true;
     });
     return ok ? next : null;
@@ -6734,7 +6928,8 @@ export class Runtime {
     if (queued) await this.flushMessagesNow({ check });
   }
   #sessionMailQueueNotice(state, project, row, text, marker) {
-    if (!row || row[marker] || !sessionMailSourceCurrent(project, row))
+    if (!row || row.status === "stale" || row[marker] ||
+        !sessionMailOriginCurrent(state, project, row))
       return false;
     const message = {
       id: randomUUID(),
@@ -6775,17 +6970,17 @@ export class Runtime {
   }
   async #sessionMailSend(p, row, { check } = {}) {
     const projectId = p.id;
-    if (!sessionMailPreferenceCurrent(p, row)) {
+    const markStale = async (status, reason) => {
       await this.change((s) => {
         check?.();
         const item = s.projects.find((x) => x.id === projectId);
         const current = item?.sessionMail?.find((r) => r.id === row.id);
-        if (
-          current?.status === "queued" &&
-          !sessionMailPreferenceCurrent(item, current)
-        )
-          current.status = "stale";
+        if (current?.status === status) staleSessionMail(current, reason);
       });
+    };
+    const candidates = await this.#sessionMailCandidates(p, { check });
+    if (!this.#sessionMailRouteCurrent(this.store.snapshot(), p, row, candidates)) {
+      await markStale("queued");
       return;
     }
     const seat = await this.#sessionMailSeat(p, { check });
@@ -6806,29 +7001,47 @@ export class Runtime {
       const item = s.projects.find((x) => x.id === projectId);
       const current = item?.sessionMail?.find((r) => r.id === row.id);
       if (!current || current.status !== "queued") return false;
-      if (!sessionMailPreferenceCurrent(item, current)) {
-        current.status = "stale";
+      if (!this.#sessionMailRouteCurrent(s, item, current, candidates)) {
+        staleSessionMail(current);
         return false;
       }
       current.status = "sending";
       current.seatHandle = seat.handle;
       current.seatEpoch = seat.epoch;
       current.attemptedAt = this.clock();
-      return true;
+      return current;
     });
     if (!claimed) return;
-    check?.();
+    const seatVerified = await this.#sessionMailSeatVerified(
+      p, claimed.seatHandle, { sending: true, check },
+    );
+    const freshCandidates = seatVerified
+      ? await this.#sessionMailCandidates(p, { check })
+      : [];
+    const state = this.store.snapshot();
+    const project = state.projects.find((item) => item.id === projectId);
+    const current = project?.sessionMail?.find((item) => item.id === row.id);
+    if (
+      this.closed ||
+      !isDeepStrictEqual(current, claimed) ||
+      !seatVerified ||
+      !this.#sessionMailSeatRecorded(state, claimed, true) ||
+      !this.#sessionMailRouteCurrent(state, project, claimed, freshCandidates)
+    ) {
+      await markStale("sending", seatVerified ? undefined : "seat-unverified");
+      return;
+    }
     let receipt = null;
     let failure = null;
     try {
       receipt = await this.orca.sendSessionMail({
-        fromHandle: seat.handle,
-        toSessionId: row.sessionOrcaId,
-        subject: sessionMailSubject(row),
+        fromHandle: claimed.seatHandle,
+        toSessionId: claimed.sessionOrcaId,
+        subject: sessionMailSubject(claimed),
         body: sessionMailWakeText({
-          subject: sessionMailSubject(row),
-          text: row.text,
-          chatId: row.chatId,
+          subject: sessionMailSubject(claimed),
+          text: claimed.text,
+          chatId: claimed.chatId,
         }),
       });
     } catch (error) {
@@ -6839,12 +7052,21 @@ export class Runtime {
       check?.();
       const item = s.projects.find((x) => x.id === projectId);
       const current = item?.sessionMail?.find((r) => r.id === row.id);
-      if (!current || current.status !== "sending") return null;
+      if (!current || current.attemptedAt !== claimed.attemptedAt) return false;
+      if (current.status === "stale") {
+        if (receipt) current.submittedBeforeRevocation = receipt;
+        return false;
+      }
+      if (current.status !== "sending") return false;
       if (receipt) {
         current.status = "sent";
         current.sentMessageId = receipt.messageId;
         current.requestId = receipt.requestId ?? current.requestId ?? null;
         current.sentAt = this.clock();
+        if (
+          !this.#sessionMailSeatRecorded(s, current) ||
+          !sessionMailOriginCurrent(s, item, current)
+        ) staleSessionMail(current);
         return false;
       }
       // Only explicit pre-delivery refusals prove that this attempt sent
@@ -6896,13 +7118,25 @@ export class Runtime {
       result = null;
     }
     check?.();
-    const receipt = result && sessionMailReceiptFromRequest(result);
+    const receipt = result && sessionMailReceiptFromRequest(result, row);
     await this.change((s) => {
       check?.();
       const item = s.projects.find((x) => x.id === p.id);
       const current = (item?.sessionMail ?? []).find((r) => r.id === row.id);
-      if (!current || current.status !== "uncertain") return;
+      if (
+        !current || current.status !== "uncertain" ||
+        current.requestId !== row.requestId ||
+        current.seatHandle !== row.seatHandle ||
+        current.seatEpoch !== row.seatEpoch
+      ) return;
       if (receipt) {
+        if (
+          !this.#sessionMailSeatRecorded(s, current) ||
+          !sessionMailOriginCurrent(s, item, current)
+        ) {
+          staleSessionMail(current);
+          return;
+        }
         current.status = "sent";
         current.sentMessageId = receipt.messageId;
         current.requestId = receipt.requestId ?? current.requestId;
@@ -6950,7 +7184,9 @@ export class Runtime {
     const handles = new Set();
     for (const p of snapshot.projects) {
       for (const row of p.sessionMail ?? []) {
-        if (!row.seatHandle || !row.sentMessageId || row.replyEvidence) continue;
+        if (!row.sentMessageId || row.replyEvidence ||
+            !this.#sessionMailSeatRecorded(snapshot, row))
+          continue;
         const withinGrace =
           row.status !== "expired" ||
           now <= (row.createdAt ?? 0) + SESSION_MAIL_LATE_GRACE_MS;
@@ -6979,29 +7215,39 @@ export class Runtime {
             sessionMailReplyMatches(row, m, now),
           );
           if (reply)
-            await this.#sessionMailCommitReply(p.id, row.id, reply, { check });
+            await this.#sessionMailCommitReply(p, row, reply, { check });
         }
       }
     }
   }
-  async #sessionMailCommitReply(projectId, mailId, reply, { check } = {}) {
+  async #sessionMailCommitReply(project, observed, reply, { check } = {}) {
+    const seatVerified = await this.#sessionMailSeatVerified(
+      project, observed.seatHandle, { check },
+    );
+    const candidates = seatVerified
+      ? await this.#sessionMailCandidates(project, { check })
+      : [];
     const now = this.clock();
     const outcome = await this.change((s) => {
       check?.();
-      const p = s.projects.find((x) => x.id === projectId);
-      const row = (p?.sessionMail ?? []).find((r) => r.id === mailId);
+      const p = s.projects.find((x) => x.id === project.id);
+      const row = (p?.sessionMail ?? []).find((r) => r.id === observed.id);
       if (!row || !["sent", "uncertain", "expired"].includes(row.status))
         return null;
       // Verify against the PERSISTED evidence, not the caller's snapshot.
       if (!sessionMailReplyMatches(row, reply, now)) return null;
-      // Recheck the session, owner and Feishu app before queuing the reply.
-      if (!sessionMailPreferenceCurrent(p, row)) {
-        row.status = "stale";
+      if (
+        !seatVerified ||
+        row.seatHandle !== observed.seatHandle ||
+        row.seatEpoch !== observed.seatEpoch ||
+        !this.#sessionMailSeatRecorded(s, row) ||
+        !this.#sessionMailRouteCurrent(s, p, row, candidates)
+      ) {
         row.replyEvidence = {
           replyMessageId: reply.id,
           receivedAt: now,
-          revoked: true,
         };
+        staleSessionMail(row, seatVerified ? undefined : "seat-unverified");
         return { stale: true };
       }
       // Exactly one outbound vote per (mail, reply); the send receipt marks
@@ -7036,6 +7282,10 @@ export class Runtime {
       row.status = "reply-received";
       row.replyEvidence = {
         replyMessageId: reply.id,
+        seatHandle: row.seatHandle,
+        seatEpoch: row.seatEpoch,
+        threadId: reply.threadId,
+        textHash: createHash("sha256").update(outbox.text).digest("hex"),
         receivedAt: now,
         outboxMessageId: outbox.id,
         late,
@@ -7048,55 +7298,72 @@ export class Runtime {
       await this.flushMessagesNow({ check });
     }
   }
+  #sessionMailQueueCommandNotice(state, project, original, event, text) {
+    if (
+      !incomingAuthorized(project, event) ||
+      project.appId !== original.appId ||
+      (project.brand ?? "feishu") !== (original.brand ?? "feishu") ||
+      project.worktreeId !== original.worktreeId ||
+      project.workspacePath !== original.workspacePath
+    ) return false;
+    state.messages.push({
+      id: randomUUID(),
+      projectId: project.id,
+      direction: "outbound",
+      kind: "message",
+      purpose: "reply",
+      chatId: event.chatId,
+      ownerChat: event.chatType === "p2p",
+      text,
+      status: "queued",
+      urgency: "normal",
+      createdAt: this.clock(),
+      mailCommand: {
+        event: {
+          actorId: event.actorId,
+          chatType: event.chatType,
+          chatId: event.chatId,
+          ...(event.mentionedBot === true && { mentionedBot: true }),
+        },
+        appId: original.appId,
+        brand: original.brand ?? "feishu",
+        worktreeId: original.worktreeId,
+      },
+    });
+    return true;
+  }
   async #sessionMailList(p, event, { check } = {}) {
-    const main = await this.orca.authorizedMainWorkspace(p).catch(() => null);
-    check?.();
-    const scopeWorktree = main?.worktreeId ?? p.worktreeId;
-    let sessions = [];
-    try {
-      sessions = sessionMailSelectableSessions(
-        await this.orca.sessions(),
-        scopeWorktree,
+    const sessions = await this.#sessionMailCandidates(p, { check });
+    await this.change((s) => {
+      check?.();
+      this.#sessionMailQueueCommandNotice(
+        s, s.projects.find((x) => x.id === p.id), p, event,
+        sessionMailListText(sessions),
       );
-    } catch {
-      sessions = [];
-    }
-    check?.();
-    await this.sessionNotice(p, event, sessionMailListText(sessions), {
-      check,
     });
   }
   async #sessionMailRebind(p, event, index, { check } = {}) {
-    const main = await this.orca.authorizedMainWorkspace(p).catch(() => null);
-    check?.();
-    const scopeWorktree = main?.worktreeId ?? p.worktreeId;
-    let sessions = [];
-    try {
-      sessions = sessionMailSelectableSessions(
-        await this.orca.sessions(),
-        scopeWorktree,
-      );
-    } catch {
-      sessions = [];
-    }
+    const sessions = await this.#sessionMailCandidates(p, { check });
     const picked = sessions[index - 1];
-    if (!picked) {
-      await this.sessionNotice(
-        p,
-        event,
-        "编号无效或该会话已不可见；请回复 /mail-sessions 查看当前列表。",
-        { check },
-      );
-      return;
-    }
-    check?.();
     await this.change((s) => {
       check?.();
       const item = s.projects.find((x) => x.id === p.id);
-      if (!item) return;
+      const admitted = this.#sessionMailQueueCommandNotice(
+        s, item, p, event, picked
+          ? sessionMailPreferredSetNotice(picked.title || "首选会话")
+          : "编号无效或该会话已不可见；请回复 /mail-sessions 查看当前列表。",
+      );
+      if (!admitted || !picked) return;
+      this.#sessionMailRevokeSelection(s, item);
       item.bindingFollowPreferred = {
         kind: "session",
         orcaSessionId: picked.orcaSessionId,
+        worktreeId: picked.worktreeId,
+        selectionId: randomUUID(),
+        ownerId: item.ownerId,
+        appId: item.appId,
+        brand: item.brand ?? "feishu",
+        projectWorktreeId: item.worktreeId,
         harness: picked.agent,
         title: (picked.title ?? "").slice(0, 80),
         source: "command",
@@ -7104,29 +7371,22 @@ export class Runtime {
       };
       delete item.bindingFollowDeputy;
     });
-    await this.sessionNotice(
-      this.project(p.id),
-      event,
-      sessionMailPreferredSetNotice(picked.title || "首选会话"),
-      { check },
-    );
   }
-  // Restore the owner's chat to the bound terminal without a health probe.
   async #sessionMailRollback(p, event, { check } = {}) {
     await this.change((s) => {
       check?.();
       const item = s.projects.find((x) => x.id === p.id);
-      if (!incomingAuthorized(item, event)) return;
+      const admitted = this.#sessionMailQueueCommandNotice(
+        s, item, p, event, sessionMailTerminalRollbackNotice(),
+      );
+      if (!admitted) return;
       item.chatTargets ??= {};
       item.chatTargets[event.chatId] = "owner";
       if (item.bindingFollowPreferred?.kind === "session") {
         delete item.bindingFollowPreferred;
         delete item.bindingFollowDeputy;
-        this.#sessionMailRevokeQueued(s, item);
+        this.#sessionMailRevokeSelection(s, item);
       }
-    });
-    await this.sessionNotice(p, event, sessionMailTerminalRollbackNotice(), {
-      check,
     });
   }
   async tick() {
@@ -8522,7 +8782,7 @@ export class Runtime {
         delete p.bindingFollowPreferred;
         delete p.bindingFollowDeputy;
       }
-      if (hadSessionPreference) this.#sessionMailRevokeQueued(s, p);
+      if (hadSessionPreference) this.#sessionMailRevokeSelection(s, p);
       if (changed) {
         p.bindingLineage = [
           ...(p.bindingLineage ?? []),

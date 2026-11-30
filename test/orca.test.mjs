@@ -2,6 +2,56 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { OrcaAdapter } from "../src/orca.mjs";
 
+test("mail requires a receipt matching the submitted seat, destination, and source", async () => {
+  const input = {
+    fromHandle: "seat",
+    toSessionId: "session",
+    subject: "飞书来信 source",
+    body: "business text",
+  };
+  const message = {
+    id: "msg_1",
+    from_handle: input.fromHandle,
+    to_handle: "orca_session_id:session",
+    subject: input.subject,
+  };
+  const adapter = new OrcaAdapter({
+    run: async () => ({
+      stdout: JSON.stringify({
+        ok: true,
+        result: { message, mutation: { requestId: "req_1" } },
+      }),
+    }),
+  });
+  assert.deepEqual(await adapter.sendSessionMail(input), {
+    messageId: "msg_1",
+    requestId: "req_1",
+  });
+  message.to_handle = "orca_session_id:unexpected";
+  await assert.rejects(adapter.sendSessionMail(input), /无法核对/);
+});
+
+test("mail cannot authorize a truncated agent list or ambiguous main worktree", async () => {
+  const mains = ["/main", "/second"].map((path) => ({
+    repoId: "repo", path, id: "repo::" + path, isMainWorktree: true, hostId: "local",
+  }));
+  const adapter = new OrcaAdapter({
+    run: async (_bin, [command]) => ({
+      stdout: JSON.stringify({
+        ok: true,
+        result: command === "agent"
+          ? { agents: [], truncated: true }
+          : { worktrees: mains },
+      }),
+    }),
+  });
+  await assert.rejects(adapter.sessions(), /inventory unavailable/);
+  await assert.rejects(
+    adapter.authorizedMainWorkspace({ worktreeId: "repo::/main" }, { strict: true }),
+    /ambiguous/,
+  );
+});
+
 test("routes text literally to the bound terminal and reports acceptance separately from execution", async () => {
   const calls = [];
   const adapter = new OrcaAdapter({
