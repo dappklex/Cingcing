@@ -911,6 +911,10 @@ async function composePlugin(host, options, atomic) {
             file: claudeLedger,
             core: store,
             credentials: claudeCredentials,
+            // The owner's explicit creation request is served by the route
+            // through the Lifecycle, under the source project's identity.
+            createFromChat: (sourceProjectId, input) =>
+              runtime.createFromChat(sourceProjectId, input),
           });
           // A retained independent route must not erase the target's durable
           // handover fence. When the selection no longer names the anchor, the
@@ -990,6 +994,8 @@ async function composePlugin(host, options, atomic) {
         file: claudeLedger,
         core: store,
         credentials: claudeCredentials,
+        createFromChat: (sourceProjectId, input) =>
+          runtime.createFromChat(sourceProjectId, input),
       };
       try {
         // The same validation as the ordinary entry: an invalid binding or
@@ -1346,6 +1352,8 @@ async function composePlugin(host, options, atomic) {
               file: claudeLedger,
               core: store,
               credentials: claudeCredentials,
+              createFromChat: (sourceProjectId, input) =>
+                runtime.createFromChat(sourceProjectId, input),
             });
             return { route, routing: { status: "composed" } };
           } catch (error) {

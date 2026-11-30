@@ -17,6 +17,7 @@ export { isClaudeLedgerRefusal, claudeLedgerTrust } from "./managed-claude-ledge
 import { claudeLedgerHandoverProjects } from "./managed-claude-ledger-identity.mjs";
 import { createContextService } from "./context-service.mjs";
 import { isCanonicalFeishuInbound } from "./feishu-inbound.mjs";
+import { classifyProjectCreateIntent } from "./claude-project-create-intent.mjs";
 import { createManagedConversationExecutor } from "./managed-conversation-executor.mjs";
 import { createManagedProcessRegistry } from "./managed-process-registry.mjs";
 import { createManagedProviderConfig } from "./managed-provider-config.mjs";
@@ -68,6 +69,30 @@ export const claudeFailureNoticeText = (settled) => {
 // retried notice for the same source stays the same Feishu message.
 export const claudeNoticeUuid = (kind, projectId, sourceKey) =>
   createHash("sha256").update(`${kind}:${projectId}:${sourceKey}`).digest("hex").slice(0, 32);
+// The owner's explicit creation request is answered by the route alone, in
+// fixed sentences — never a path, a stack or model text. The creation runs
+// through the Lifecycle under the source project's identity; the receipt
+// names the record the owner can find in the panel.
+export const claudeProjectCreateClarifyText =
+  "我可以直接为你创建项目，但这条消息里没有可用的项目名称。请直接发送：创建一个叫「项目名」的项目（可附「目标：……」说明目标）。";
+export const claudeProjectCreateReceiptText = ({ id, name }) =>
+  `已收到创建请求，正在创建项目「${name}」（登记号 ${id.slice(0, 8)}）。授权链接会发到本会话，请打开链接授权新项目的独立机器人；授权后自动初始化工作区并绑定负责人。`;
+// The same source again — redelivered, or resumed after a restart — finds the
+// record bound to its own message and reports that record's own state.
+// It never promises a new creation.
+export const claudeProjectCreateReconcileText = ({ id, name, status }) => {
+  const record = `项目「${name}」`;
+  const tag = `（登记号 ${id.slice(0, 8)}）`;
+  const prefix = "已收到创建请求；";
+  const suffix = "，未重复创建。";
+  if (status === "authorizing" || status === "creating")
+    return `${prefix}${record}已在创建中${tag}${suffix}进度以面板为准。`;
+  if (status === "verifying" || status === "complete")
+    return `${prefix}${record}已创建并登记${tag}${suffix}请在面板核对初始化状态。`;
+  return `${prefix}${record}此前的创建未完成（${status ?? "unknown"}）${tag}${suffix}请先在面板核对已有资源，再决定是否重新发起。`;
+};
+export const claudeProjectCreateRefusedText = ({ name, message }) =>
+  `未能创建项目「${name}」：${message}。未重复登记。`;
 // The production start-notice threshold: a turn silent this long owes the
 // owner one fixed "received and processing" sentence while it is still
 // running. The composition may override it; nothing reads user settings.
@@ -448,9 +473,10 @@ export async function startManagedClaudeRouting(options) {
     !options ||
     Reflect.ownKeys(options).some(
       (k) =>
-        !["file", "core", "projects", "profile", "observe", "turnTimeoutMs", "credentials", "startNoticeMs"].includes(k),
+        !["file", "core", "projects", "profile", "observe", "turnTimeoutMs", "credentials", "startNoticeMs", "createFromChat"].includes(k),
     ) ||
     (options.observe !== undefined && typeof options.observe !== "function") ||
+    (options.createFromChat !== undefined && typeof options.createFromChat !== "function") ||
     (options.credentials !== undefined &&
       (typeof options.credentials !== "object" ||
         options.credentials === null ||
@@ -462,6 +488,11 @@ export async function startManagedClaudeRouting(options) {
   )
     throw new Error("Invalid Claude routing options");
   const { file, core, projects, profile, observe, turnTimeoutMs, credentials } = options;
+  // The owner's explicit creation request is served by the route itself —
+  // composed by the host with its own `createFromChat` (the Lifecycle under
+  // the source project's identity); a composition without one keeps every
+  // source on the model turn, exactly as before.
+  const createFromChat = options.createFromChat ?? null;
   // The in-flight start notice threshold: how long a turn may stay silent
   // before the owner hears one fixed "received and processing" sentence.
   const startNoticeMs = options.startNoticeMs ?? claudeStartNoticeMs;
@@ -992,6 +1023,91 @@ export async function startManagedClaudeRouting(options) {
     return { status: "received", run };
   }
 
+  // The owner's explicit creation request (classifyProjectCreateIntent on the
+  // stored canonical event — the same decision for a live, a resumed and a
+  // redelivered copy), served by the route alone: no enrollment, no dispatch,
+  // no model turn, no tool for the session. Who consumes the raw source and
+  // where it is recorded: route() claimed it (claude_dm_sources, with the
+  // event), the onboarding row carries sourceMessageId = this message, and
+  // the fence (claude_fenced_sources) is written only after the owner was
+  // told. A turn that dies between the creation and the fence leaves the
+  // claim resumable: the next live transport finds the row by its message
+  // and only reconciles — a source creates at most once, whatever the
+  // retries, the redeliveries and the restarts. Fenced, the source leaves
+  // resume/resumable for good; a redelivery is a duplicate through its claim.
+  async function projectCreate(binding, event, intent, send, check) {
+    const sourceKey = event.messageId;
+    let text, reason, creation;
+    if (intent.kind === "clarify") {
+      text = claudeProjectCreateClarifyText;
+      reason = "project_create_clarify";
+      creation = "clarify";
+    } else {
+      const existing = core
+        .snapshot()
+        .onboardings?.find(
+          (row) =>
+            row.sourceProjectId === binding.projectId && row.sourceMessageId === sourceKey,
+        );
+      if (existing) {
+        text = claudeProjectCreateReconcileText({
+          id: existing.id,
+          name: existing.name,
+          status: existing.status,
+        });
+        reason = "project_create";
+        creation = "existing";
+      } else {
+        check();
+        try {
+          const row = await createFromChat(binding.projectId, {
+            name: intent.name,
+            brief: intent.brief,
+            sourceMessageId: sourceKey,
+          });
+          text = claudeProjectCreateReceiptText({ id: row.id, name: intent.name });
+          reason = "project_create";
+          creation = "created";
+        } catch (error) {
+          // The Lifecycle's own refusal (same name, invalid input, source
+          // not active): nothing was registered, the owner hears why. The
+          // Lifecycle raises it after its transaction, so the refusal leaves
+          // the host's write gate intact.
+          text = claudeProjectCreateRefusedText({
+            name: intent.name,
+            message:
+              typeof error?.message === "string" && error.message.length <= 200
+                ? error.message
+                : "创建未开始",
+          });
+          reason = "project_create_refused";
+          creation = "refused";
+        }
+      }
+    }
+    let notice = "failed";
+    try {
+      check();
+      await send(
+        text,
+        claudeNoticeUuid(`claude-project-create-${creation}`, binding.projectId, sourceKey),
+      );
+      notice = "sent";
+    } catch (error) {
+      if (error?.code === "authorization_revoked") throw error;
+    }
+    if (notice === "sent")
+      store.fenceClaudeSource({
+        projectId: binding.projectId,
+        channelId: binding.channelId,
+        messageId: sourceKey,
+        eventId: event.eventId,
+        reason,
+        fencedAt: Date.now(),
+      });
+    return { status: "received", delivery: "none", creation, notice, startNotice: "skipped" };
+  }
+
   // One claimed source, executed in the binding's turn order. Its claim was
   // written when the source was received — by route() for a live delivery,
   // or before this process ever ran for a resumed one.
@@ -1013,6 +1129,13 @@ export async function startManagedClaudeRouting(options) {
       }, check);
     binding.jobs.set(sourceKey, { check });
     try {
+      // An explicit creation request is this route's own, decided on the
+      // stored event before any session opens (see projectCreate).
+      if (createFromChat) {
+        const intent = classifyProjectCreateIntent(event);
+        if (intent.kind !== "conversation")
+          return await projectCreate(binding, event, intent, send, check);
+      }
       let admission;
       try {
         const { enrollmentId } = await controller.enroll({

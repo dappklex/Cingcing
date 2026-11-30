@@ -206,6 +206,12 @@ export class Lifecycle {
       input.sourceProjectId === undefined
         ? undefined
         : required(input.sourceProjectId, "source project", 200);
+    // The chat message that asked for this creation: what a redelivered or
+    // resumed source reads back to recognize its own record.
+    const sourceMessageId =
+      input.sourceMessageId === undefined
+        ? undefined
+        : required(input.sourceMessageId, "source message", 512);
     const bindingFields = ["workspacePath", "worktreeId", "terminalHandle"];
     const existing = bindingFields.some((field) => input[field] !== undefined);
     const harness = input.harness ?? "codex";
@@ -236,11 +242,19 @@ export class Lifecycle {
       ...binding,
     };
     if (sourceProjectId) row.sourceProjectId = sourceProjectId;
+    if (sourceMessageId) row.sourceMessageId = sourceMessageId;
     this.owned.add(id);
+    // A refusal is decided inside the transaction, so the check stays atomic
+    // with the insert, but it is raised after the transaction: a write that
+    // rejects fails the host's write gate for good (plugin-write-gate.mjs), and
+    // every later write goes down with it, including the reply that says no.
+    let refusal;
     await this.change((state) => {
       if (this.closed) throw new Error("Lifecycle is closed");
-      if (!this.sourceActive(sourceProjectId, state))
-        throw new Error("Source project is not active");
+      if (!this.sourceActive(sourceProjectId, state)) {
+        refusal = new Error("Source project is not active");
+        return;
+      }
       if (
         state.projects.some(
           (project) =>
@@ -266,7 +280,8 @@ export class Lifecycle {
             nameKey(item.name) === nameKey(name),
         )
       ) {
-        throw new Error("已有同名创建任务或已确认资源，请先核对已有资源");
+        refusal = new Error("已有同名创建任务或已确认资源，请先核对已有资源");
+        return;
       }
       if (sourceProjectId) {
         const source = state.projects.find((p) => p.id === sourceProjectId);
@@ -276,6 +291,7 @@ export class Lifecycle {
       state.onboardings ??= [];
       state.onboardings.push(row);
     });
+    if (refusal) throw refusal;
     const controller = new AbortController();
     if (this.closed) controller.abort();
     this.controllers.set(id, controller);

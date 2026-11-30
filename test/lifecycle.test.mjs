@@ -232,6 +232,44 @@ test("invalid input, inactive source and duplicate active names reject before re
   );
   assert.equal(count, 1);
 });
+test("a refusal is decided inside the transaction but raised after it: the write itself never rejects", async (t) => {
+  // A host write gate fails for good on a rejected write
+  // (plugin-write-gate.mjs), so an expected refusal must leave the
+  // transaction intact.
+  const f = await fixture(t, {
+    registerBot: () => new Promise(() => {}),
+  });
+  const rejected = [];
+  const change = f.runtime.change;
+  f.runtime.change = (fn) =>
+    change(async (state) => {
+      try {
+        return await fn(state);
+      } catch (error) {
+        rejected.push(error.message);
+        throw error;
+      }
+    });
+  await f.lifecycle.start(existing);
+  await assert.rejects(
+    f.lifecycle.start({ ...existing, name: "existing PROJECT" }),
+    /已有同名创建任务或已确认资源/,
+  );
+  await assert.rejects(
+    f.lifecycle.start({
+      ...existing,
+      name: "Another project",
+      sourceProjectId: "missing",
+    }),
+    /Source project is not active/,
+  );
+  assert.deepEqual(rejected, [], "no transaction callback rejected");
+  assert.equal(
+    f.store.snapshot().onboardings.length,
+    1,
+    "only the first request registered",
+  );
+});
 test("unsupported brand and provisioning failures persist sanitized recoverable information", async (t) => {
   const f = await fixture(t, {
     registerBot: async () => ({ ...credentials, brand: "lark" }),
