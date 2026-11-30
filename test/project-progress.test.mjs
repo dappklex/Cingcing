@@ -1,10 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
-import { Store } from "../src/core.mjs";
+import { Store, createProject } from "../src/core.mjs";
+import { activatePlugin } from "../src/main.mjs";
 import { Runtime } from "../src/runtime.mjs";
 import { createAuthorityTracker } from "../src/authority-tracker.mjs";
 import { createProjectWorkerWatch } from "../src/project-worker-watch.mjs";
@@ -762,6 +763,124 @@ test("默认关闭：进度命令按普通文本投递，watch 也不写历史�
   await flush(f);
   assert.equal(f.prompts.length, before + 1, "关闭时按普通文本投递给 agent");
   assert.equal(f.sent.length, 0, "关闭时不产生进度摘要回复");
+});
+
+test("R1：真实插件入口读取 project-progress.json，默认关闭且开关可测", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "cingcing-progress-config-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const handlers = new Map();
+  const secrets = new Map();
+  let commands = 0;
+  const orca = {
+    workspaces: async () => [],
+    command: async () => {
+      commands++;
+      return { status: "input_accepted" };
+    },
+    call: async (args) =>
+      args[1] === "ps"
+        ? { worktrees: [rootRow("r::config")], truncated: false }
+        : {},
+  };
+  const host = {
+    host: {
+      has: () => true,
+      call: async (name, args) => {
+        if (name === "secrets.get")
+          return { value: secrets.get(args.key) ?? null };
+        if (name === "secrets.set") {
+          secrets.set(args.key, args.value);
+          return { ok: true };
+        }
+        return {};
+      },
+    },
+    panels: {
+      handle: (name, fn) => {
+        handlers.set(name, fn);
+        return { dispose() {} };
+      },
+      post() {},
+    },
+    commands: { register: () => ({ dispose() {} }) },
+    events: { on: () => ({ dispose() {} }) },
+  };
+  const event = (id) => ({
+    eventId: "ev-config-" + id,
+    messageId: "omsg-config-" + id,
+    actorId: "ou_config",
+    chatType: "p2p",
+    chatId: "dm-config",
+    text: "项目进度",
+  });
+  const seed = async (instance) => {
+    if (instance.store.snapshot().projects.some((p) => p.id === "pconfig"))
+      return;
+    await instance.store.transact((s) =>
+      s.projects.push(
+        createProject(
+          {
+            id: "pconfig",
+            name: "配置项目",
+            workspacePath: dir,
+            worktreeId: "r::config",
+            terminalHandle: "term-config",
+            harness: "codex",
+            appId: "cli-config",
+            ownerId: "ou_config",
+          },
+          Date.now(),
+        ),
+      ),
+    );
+  };
+
+  const options = {
+    stateDirectory: dir,
+    orca,
+    bridgeFactory: async () => ({
+      endpoint: "http://127.0.0.1:1",
+      close: async () => {},
+    }),
+  };
+  const off = await activatePlugin(host, options);
+  t.after(() => off.close());
+  await off.recovery;
+  await seed(off);
+  await off.runtime.incoming("pconfig", event("off"));
+  assert.equal(commands, 0);
+  assert.ok(
+    off.store
+      .snapshot()
+      .deliveries.some((d) => String(d.text).includes("用户通过飞书发送的新消息")),
+    "无配置时项目进度按普通文本进入 agent 投递",
+  );
+  assert.ok(
+    !off.store
+      .snapshot()
+      .messages.some((m) => String(m.text).startsWith("【项目进度】")),
+  );
+  await off.close();
+
+  await writeFile(
+    join(dir, "project-progress.json"),
+    JSON.stringify({ enabled: true }),
+  );
+  const on = await activatePlugin(host, options);
+  t.after(() => on.close());
+  await on.recovery;
+  await seed(on);
+  const onDeliveries = on.store.snapshot().deliveries.length;
+  await on.runtime.incoming("pconfig", event("on"));
+  assert.ok(
+    on.store.snapshot().deliveries.length === onDeliveries,
+    "开启后进度命令不转给 agent",
+  );
+  assert.ok(
+    on.store
+      .snapshot()
+      .messages.some((m) => String(m.text).startsWith("【项目进度】")),
+  );
 });
 
 test("限额只约束本轮重核：五条收尾 + 一条在跑 → 全部如实列出，当前任务不消失（B1）", async (t) => {

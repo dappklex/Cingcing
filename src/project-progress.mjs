@@ -3,6 +3,8 @@
 // worktree ps），全部只读；绝不 provision、terminal send 或 orchestration 写。
 // 本模块不产生任何主动消息；例行结算不上报，升级走既有故障通知链。
 import { inspectWorkerIncident } from "./agent-disconnect.mjs";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 
 const capacity = 256;
 const selector = /^ctx_[a-zA-Z0-9_-]{1,100}$/;
@@ -12,6 +14,34 @@ const psLimit = 200;
 const liveCheckLimit = 4;
 const descriptionLimit = 60;
 const settledStatuses = ["original_task_completed", "original_task_failed"];
+
+// Production configuration is a private file beside state.json. Absence and
+// `{ "enabled": false }` both mean off; an ambiguous or malformed file fails
+// activation instead of silently enabling a project-wide diagnostic.
+export async function readProjectProgressConfig(directory, override) {
+  if (override !== undefined) return override === true;
+  let raw;
+  try {
+    raw = await readFile(join(directory, "project-progress.json"), "utf8");
+  } catch (error) {
+    if (error?.code === "ENOENT") return false;
+    throw error;
+  }
+  let config;
+  try {
+    config = JSON.parse(raw);
+  } catch {
+    throw new Error("project-progress.json 不是合法 JSON。");
+  }
+  if (
+    !config ||
+    Object.getPrototypeOf(config) !== Object.prototype ||
+    Object.keys(config).length !== 1 ||
+    typeof config.enabled !== "boolean"
+  )
+    throw new Error("project-progress.json 只接受布尔字段 enabled。");
+  return config.enabled;
+}
 
 const projectRow = (state, project) =>
   (state.progressHistory ?? []).filter((row) => row.projectId === project.id);

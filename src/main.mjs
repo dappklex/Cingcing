@@ -13,6 +13,7 @@ import {
   createProjectWorkerWatch,
   projectWorkerWatchView,
 } from "./project-worker-watch.mjs";
+import { readProjectProgressConfig } from "./project-progress.mjs";
 import { FeishuConnection, registerProjectBot } from "./feishu.mjs";
 import { createBridge } from "./server.mjs";
 import { Lifecycle } from "./lifecycle.mjs";
@@ -284,6 +285,10 @@ async function composePlugin(host, options, atomic) {
     throw new Error("Cingcing 需要 Orca 1.4.248 或更新版本。");
   const directory =
     options.stateDirectory ?? join(homedir(), ".local", "share", "cingcing");
+  const progress = await readProjectProgressConfig(
+    directory,
+    options.progress,
+  );
   let lock, lockPath;
   if (!atomic) {
     await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -574,7 +579,7 @@ async function composePlugin(host, options, atomic) {
       onChange: publishProjectStatus,
       pinTarget: (project) => runtime.pinTarget(project),
       sendNotices: (scope) => runtime.flushWorkerFaultNotices(scope),
-      progress: options.progress === true,
+      progress,
     });
     const secrets = atomic
       ? atomic.credentials(authority)
@@ -1040,7 +1045,7 @@ async function composePlugin(host, options, atomic) {
         ? atomic.connectionFactory
         : (options.connectionFactory ??
           ((config) => new FeishuConnection(config))),
-      progress: options.progress === true,
+      progress,
       onChange: () => {
         if (closed) return;
         void refreshHealth();
@@ -1049,9 +1054,10 @@ async function composePlugin(host, options, atomic) {
     });
     if (atomic) atomic.attachRuntime(runtime);
     if (atomic) atomic.stage("bridge");
+    const createRuntimeBridge = options.bridgeFactory ?? createBridge;
     bridge = await (atomic
-      ? atomic.run(() => createBridge(runtime))
-      : createBridge(runtime));
+      ? atomic.run(() => createRuntimeBridge(runtime))
+      : createRuntimeBridge(runtime));
     if (atomic) atomic.assertAdmission();
     runtime.endpoint = bridge.endpoint;
     if (atomic) atomic.stage("lifecycle");
