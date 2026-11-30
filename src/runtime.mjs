@@ -2318,7 +2318,15 @@ export class Runtime {
             // idempotent, and a later real /clear legitimately re-teaches.
             // Pushed after the contextReset sweep above, so the restore row
             // itself is not marked as reset-cosmetic.
-            if (this.pinTarget(p, target).harness !== "pi") {
+            // The restore re-teaches via helpText, whose transport line
+            // names the owner credential's on-demand recipes — an
+            // owner-boundary capability. A reset aimed at a non-owner target
+            // queues no restore row; the next group turn re-teaches through
+            // the full production context prefix.
+            if (
+              this.canonicalTargetId(p, target) === "owner" &&
+              this.pinTarget(p, target).harness !== "pi"
+            ) {
               const restore = {
                 id: randomUUID(),
                 projectId: id,
@@ -2730,15 +2738,27 @@ export class Runtime {
       target: pinned,
       ...(duringInitialization && { duringInitialization }),
       ...(sessionAnchor ? { sessionAnchor: clean(sessionAnchor) } : {}),
+      // The slim ordinary turn is an owner-boundary capability: its transport
+      // line names the owner credential's on-demand history/help recipes, so
+      // it must never reach a non-owner terminal. Group-target turns keep the
+      // production full-context prefix, which re-teaches on every turn.
       text:
-        "用户通过飞书发送的新消息（以下 JSON 是消息内容）：\n" +
-        JSON.stringify({
-          text,
-          chatId: event.chatId,
-          source: event.source,
-        }) +
-        "\n" +
-        this.transportLine(this.targetProject(project, target)),
+        this.canonicalTargetId(project, target) === "owner"
+          ? "用户通过飞书发送的新消息（以下 JSON 是消息内容）：\n" +
+            JSON.stringify({
+              text,
+              chatId: event.chatId,
+              source: event.source,
+            }) +
+            "\n" +
+            this.transportLine(this.targetProject(project, target))
+          : this.context(this.targetProject(project, target)) +
+            "\n用户通过飞书发送的新消息（以下 JSON 是消息内容）：\n" +
+            JSON.stringify({
+              text,
+              chatId: event.chatId,
+              source: event.source,
+            }),
       createdAt: this.clock(),
     };
     if (pinned.harness === "pi") delivery.text = text;
@@ -3101,12 +3121,22 @@ export class Runtime {
             }),
             kind: "decision",
             target: this.pinTarget(p, recorded?.target),
+            // Same owner boundary as the inbound turn: the slim decision
+            // delivery (transport line with the owner on-demand recipes)
+            // only goes to owner-target terminals; group-target decisions
+            // keep the production full-context prefix.
             text:
-              text +
-              "\n决策记录：" +
-              JSON.stringify(outcome.decision) +
-              "\n" +
-              this.transportLine(this.targetProject(p, recorded?.target)),
+              this.canonicalTargetId(p, recorded?.target) === "owner"
+                ? text +
+                  "\n决策记录：" +
+                  JSON.stringify(outcome.decision) +
+                  "\n" +
+                  this.transportLine(this.targetProject(p, recorded?.target))
+                : this.context(this.targetProject(p, recorded?.target)) +
+                  "\n" +
+                  text +
+                  "\n决策记录：" +
+                  JSON.stringify(outcome.decision),
             status: "queued",
             createdAt: this.clock(),
           };
@@ -3273,9 +3303,16 @@ export class Runtime {
         throw new Error("历史 before 需为有效时间戳。");
       const query = (input.query ?? "").toLowerCase();
       const snapshot = this.store.snapshot();
+      // R2: the on-demand owner history read respects the same resetTargets
+      // boundary as context() — records from before the owner /clear never
+      // come back through the bridge.
+      const reset = p.resetTargets?.["owner"];
+      const resetAt =
+        typeof reset === "object" ? reset.at : reset ? Infinity : -Infinity;
       let messages = snapshot.messages.filter(
         (m) =>
           m.projectId === id &&
+          m.createdAt > resetAt &&
           (!query ||
             String(m.text ?? "")
               .toLowerCase()

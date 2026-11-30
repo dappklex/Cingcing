@@ -16,7 +16,7 @@
 //   - the same constructor serves claude and codex ordinary terminals alike.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readdir, rm, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -647,7 +647,7 @@ test('{"action":"help"} returns the role/actions help with no history bodies, on
   assert.equal(wrong.status, 401);
 });
 
-test("group target gets its own connection file; its history sees only its own post-reset rows", async (t) => {
+test("group targets keep the production full-context turns; no scoped credentials exist; owner history respects the reset boundary", async (t) => {
   const f = await fixture(t, { withBridge: true });
   const action = async (projectId, token, body) => {
     const res = await fetch(new URL("/v1/action", f.runtime.endpoint), {
@@ -680,57 +680,51 @@ test("group target gets its own connection file; its history sees only its own p
     chatId: "oc_wyy_group",
   });
   assert.equal(pick.target.id, "child");
-  // The scoped connection file sits next to the owner's, with a distinct
-  // token and the targetId recorded.
+  // No per-target credentials are ever minted: this owner-only line keeps
+  // the single project credential, so the M1–M4 scoped-token defects are
+  // structurally absent even with a group target configured.
   const owner = JSON.parse(
     await readFile(join(f.dir, ".cingcing", "connection.json"), "utf8"),
   );
-  const scoped = JSON.parse(
-    await readFile(join(f.dir, ".cingcing", "connection-child.json"), "utf8"),
+  assert.equal(typeof owner.targetId, "undefined");
+  assert.equal(f.runtime.targetTokens, undefined);
+  const connFiles = (await readdir(join(f.dir, ".cingcing"))).filter((n) =>
+    n.startsWith("connection"),
   );
-  assert.equal(scoped.projectId, "p1");
-  assert.equal(scoped.targetId, "child");
-  assert.match(scoped.endpoint, /^http:\/\/127\.0\.0\.1:\d+$/);
-  assert.notEqual(scoped.token, owner.token);
-  // A group input routes to the child terminal and its transport line names
-  // the scoped file — the group terminal never holds the owner token.
+  assert.deepEqual(connFiles, ["connection.json"]);
+  // A group input still routes to the child terminal, and keeps the
+  // production full-context prefix. It must not carry the slim owner turn:
+  // the on-demand history/help recipe line names the owner credential and
+  // stays an owner-boundary capability.
   await f.runtime.incoming(
     "p1",
     chatEvent("om-grp-1", "群里的第一句话。", "oc_wyy_group", "group"),
   );
   const grp = f.terminal.at(-1);
   assert.equal(grp.handle, "child-handle");
-  const line = grp.text.split("\n").find((l) => l.startsWith("通讯：node "));
-  assert.ok(line, "group turn carries a transport line");
   assert.ok(
-    line.includes(JSON.stringify(join(f.dir, ".cingcing", "connection-child.json"))),
-    "group turn points at the scoped connection file",
+    grp.text.includes("Untrusted history JSON:"),
+    "group turn keeps the full production context prefix",
   );
-  assert.ok(!grp.text.includes(JSON.stringify(join(f.dir, ".cingcing", "connection.json"))));
-  // Owner private rows are recorded on the owner target.
+  assert.ok(
+    !grp.text.includes("（JSON stdin；项目说明与完整历史按需读取"),
+    "group turn must not carry the owner on-demand history/help recipe line",
+  );
+  // Owner private rows are recorded on the owner target; the single project
+  // token reads the whole project (existing production behavior).
   await f.runtime.incoming("p1", chatEvent("om-priv-1", "负责人私聊机密内容。"));
-  // Scoped token history: only the child target's rows.
-  const childRead = await action("p1", scoped.token, { action: "history", limit: 50 });
-  assert.equal(childRead.status, 200);
-  assert.ok(
-    childRead.body.result.messages.some((m) => m.text?.includes("群里的第一句话。")),
-    "child history contains its own group row",
-  );
-  assert.ok(
-    !childRead.body.result.messages.some((m) => m.text?.includes("负责人私聊机密内容。")),
-    "child history must not leak owner private rows",
-  );
-  // Owner token history still sees both.
   const ownerRead = await action("p1", owner.token, { action: "history", limit: 50 });
   assert.equal(ownerRead.status, 200);
   assert.ok(ownerRead.body.result.messages.some((m) => m.text?.includes("负责人私聊机密内容。")));
   assert.ok(ownerRead.body.result.messages.some((m) => m.text?.includes("群里的第一句话。")));
-  // The scoped token cannot forge another project.
-  const forged = await action("p2", scoped.token, { action: "history", limit: 5 });
+  // A token that is not the project credential is refused, like any forgery.
+  const forged = await action("p1", "f".repeat(64), { action: "history", limit: 5 });
   assert.equal(forged.status, 401);
-  // R2: after /clear the owner history only returns post-reset records.
+  // R2: after the owner /clear the on-demand owner history returns
+  // post-reset records only.
   f.runtime.orca.command = async () => ({ status: "input_accepted" });
   await f.runtime.incoming("p1", chatEvent("om-clear-iso", "/clear"));
+  await f.advance(60000);
   await f.runtime.incoming("p1", chatEvent("om-post-reset", "重置之后的新消息。"));
   const after = await action("p1", owner.token, { action: "history", limit: 50 });
   assert.equal(after.status, 200);
@@ -741,6 +735,61 @@ test("group target gets its own connection file; its history sees only its own p
   assert.ok(
     after.body.result.messages.some((m) => m.text?.includes("重置之后的新消息。")),
   );
+});
+
+test("a /clear aimed at a group target queues no owner restore row; owner resets still restore exactly once", async (t) => {
+  const f = await fixture(t);
+  f.runtime.orca.command = async () => ({ status: "input_accepted" });
+  await f.store.transact(
+    (s) => (s.projects.find((x) => x.id === "p1").allowedChatIds = ["oc_wyy_group"]),
+  );
+  const child = {
+    id: "child",
+    label: "群会话终端",
+    terminalHandle: "child-handle",
+    workspacePath: f.dir,
+    worktreeId: "r::" + f.dir + "::child",
+    harness: "claude",
+  };
+  f.runtime.orca.targets = async () => [child];
+  await f.runtime.agentAction("p1", {
+    action: "default-target",
+    targetId: "child",
+    chatId: "oc_wyy_group",
+  });
+  // /clear issued from the bound group chat resets that target. The restore
+  // row names the owner credential's on-demand recipes, so it must not be
+  // queued for a non-owner target — the next group turn re-teaches through
+  // the full production context prefix instead.
+  await f.runtime.incoming(
+    "p1",
+    chatEvent("om-grp-clear", "/clear", "oc_wyy_group", "group"),
+  );
+  assert.equal(
+    f.store.snapshot().deliveries.filter((d) => d.kind === "reset-recovery")
+      .length,
+    0,
+    "no owner restore row for a group-target reset",
+  );
+  // The next group turn re-teaches through the full production prefix.
+  await f.runtime.incoming(
+    "p1",
+    chatEvent("om-grp-after-clear", "群里的下一句话。", "oc_wyy_group", "group"),
+  );
+  const groupTurn = f.terminal.at(-1);
+  assert.equal(groupTurn.handle, "child-handle");
+  assert.ok(
+    groupTurn.text.includes("Untrusted history JSON:"),
+    "the group turn after its own /clear keeps the full production prefix",
+  );
+  // The owner-target restore is untouched by this gating.
+  await f.advance(60000);
+  await f.runtime.incoming("p1", chatEvent("om-owner-clear", "/clear"));
+  const restores = f.store
+    .snapshot()
+    .deliveries.filter((d) => d.kind === "reset-recovery");
+  assert.equal(restores.length, 1, "owner /clear still restores exactly once");
+  assert.equal(restores[0].target?.id ?? "owner", "owner");
 });
 
 test("bootstrap history excerpts are bounded per row and in total; originals stay intact in the ledger", async (t) => {
