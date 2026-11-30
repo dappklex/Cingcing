@@ -102,6 +102,7 @@ import {
 } from "./feishu-isolated.mjs";
 import { assertFeishuRestPredispatchRefusal } from "./feishu-rest.mjs";
 import { isPickerEffectClaimCurrent } from "./picker-effect-claim.mjs";
+import { createDailyRetrospectiveJob } from "./daily-retrospective-job.mjs";
 export { createIsolatedFeishuAdapter };
 import { isDeepStrictEqual, types } from "node:util";
 import {
@@ -268,7 +269,7 @@ export async function readClaudeRoutingSelection(directory) {
   return selection;
 }
 export default async function activate(orca) {
-  active = await activatePlugin(orca);
+  active = await activatePlugin(orca, { dailyRetrospective: true });
 }
 export async function deactivate() {
   await active?.close();
@@ -332,6 +333,7 @@ async function composePlugin(host, options, atomic) {
     groupStopping,
     claudeStopping,
     claudeRouting,
+    dailyRetrospective,
     // How the Claude private-chat route of the anchor project stands in this
     // instance: composed, suspended (with its code), or unavailable.
     claudeRoutingStatus = { status: "unavailable" };
@@ -1041,11 +1043,25 @@ async function composePlugin(host, options, atomic) {
         );
     }
     if (atomic) atomic.attachClaudeRouting(claudeRouting);
+    if (options.dailyRetrospective) {
+      const config =
+        options.dailyRetrospective === true
+          ? {}
+          : options.dailyRetrospective;
+      dailyRetrospective = createDailyRetrospectiveJob({
+        ...config,
+        stateDirectory: directory,
+        timezone:
+          config.timezone ??
+          (() => store.snapshot().settings?.timezone ?? "UTC"),
+      });
+    }
     if (atomic) atomic.stage("runtime");
     runtime = new Runtime({
       store,
       groupRouting,
       claudeRouting,
+      dailyRetrospective,
       groupAudiences: store.snapshot().managedGroupAudiences,
       groupBotOpenId: atomic?.groupBotOpenId,
       candidatePending: atomic?.candidatePending,
