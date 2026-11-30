@@ -1201,7 +1201,14 @@ function notificationPolicy(state, project, urgency, purpose) {
   const at = (now) => {
     if (project.status !== "active")
       return { eligible: false, reason: "inactive" };
-    if (["reply", "decision", "introduction"].includes(purpose))
+    // Session-mail traffic is interactive business delivery (a protocol
+    // answer to a message the owner sent, or its timeout/failure callback),
+    // not routine notification: it follows the same immediate semantics as
+    // reply/decision and is never held by snooze/DnD/quiet hours.
+    if (
+      ["reply", "decision", "introduction", "mail-reply", "mail-notice"]
+        .includes(purpose)
+    )
       return { eligible: true, reason: "eligible" };
     if (project.snoozedUntil > now)
       return {

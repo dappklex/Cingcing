@@ -107,18 +107,36 @@ export function sessionMailReceiptFromRequest(result) {
   };
 }
 
-export function sessionMailTimeoutNotice(title) {
+// The timeout callback must not claim more than it proved: a row whose send
+// was never confirmed (uncertain) has NOT necessarily reached the session.
+export function sessionMailTimeoutNotice(title, delivered = true) {
+  const minutes = Math.round(SESSION_MAIL_TIMEOUT_MS / 60_000);
+  const rollback = "或回复 /rebind terminal 回退到负责人终端接收。";
+  return (
+    delivered
+      ? `已把你的消息转交首选会话「${title}」，但超过 ${minutes} 分钟未收到按协议的回执。`
+      : `未能确认消息是否送达首选会话「${title}」，已超过 ${minutes} 分钟。`
+  ) +
+    "本条消息不会自动重发，也没有转给其他会话代答；如仍需处理，请重新发送消息，" +
+    rollback;
+}
+
+// Right after an unconfirmable send attempt (no host request id to
+// reconcile): one honest notice now, the row stays for the timeout bound,
+// nothing is resent and nothing is delegated.
+export function sessionMailUncertainNotice(title) {
   const minutes = Math.round(SESSION_MAIL_TIMEOUT_MS / 60_000);
   return (
-    `已把你的消息转交首选会话「${title}」，但超过 ${minutes} 分钟未收到按协议的回执。` +
-    "本条消息不会自动重发，也没有转给其他会话代答；如仍需处理，请重新发送消息，或回复 /rebind 改绑。"
+    `发送结果不明：未能确认消息是否已转交首选会话「${title}」。` +
+    "本条消息不会自动重发，也没有转给其他会话代答。" +
+    `超过 ${minutes} 分钟仍无结果将按超时处理；如需立即处理，请重新发送消息，或回复 /rebind terminal 回退到负责人终端接收。`
   );
 }
 
 export function sessionMailFailedNotice(title, code) {
   return (
     `首选会话「${title}」当前无法接收邮件（${code}），本条消息未送达，也没有转给其他会话代答。` +
-    "可稍后重新发送，或回复 /rebind 改绑。"
+    "可稍后重新发送，或回复 /rebind terminal 回退到负责人终端接收。"
   );
 }
 
@@ -130,7 +148,15 @@ export function sessionMailLateTag() {
 export function sessionMailPreferredSetNotice(title) {
   return (
     `已将「${title}」设为首选会话：此后你的私聊消息将转交该会话，并等待它按邮件协议回执后转回本聊天；` +
-    "回执到达或超时前不会转给其他会话代答。回复 /mail-sessions 可查看候选，/rebind 可改绑。"
+    "回执到达或超时前不会转给其他会话代答。回复 /mail-sessions 可查看候选，/rebind terminal 可回退负责人终端接收。"
+  );
+}
+
+export function sessionMailTerminalRollbackNotice() {
+  return (
+    "已回退到负责人终端接收：此后你的私聊消息重新送入负责人会话终端，不再走邮件通道。" +
+    "尚未转交的排队邮件会停止发送，如仍需处理请重新发送。" +
+    "回复 /mail-sessions 可再次查看候选，/rebind session <编号> 可改选结构化会话。"
   );
 }
 

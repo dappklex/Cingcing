@@ -98,15 +98,18 @@ import {
 } from "./binding-follow.mjs";
 import {
   SESSION_MAIL_TIMEOUT_MS,
+  SESSION_MAIL_LATE_GRACE_MS,
   sessionMailRouteApplies,
   sessionMailSubject,
   sessionMailWakeText,
   sessionMailReplyMatches,
   sessionMailReceiptFromRequest,
   sessionMailTimeoutNotice,
+  sessionMailUncertainNotice,
   sessionMailFailedNotice,
   sessionMailLateTag,
   sessionMailPreferredSetNotice,
+  sessionMailTerminalRollbackNotice,
   sessionMailSelectableSessions,
   sessionMailListText,
 } from "./session-mail.mjs";
@@ -251,8 +254,22 @@ const sessionCommands = new Set([
 ]);
 // /rebind session <n>: the real entry that designates a structured session
 // (kind "chat") as the preferred owner identity — the listing comes from
-// /mail-sessions.
+// /mail-sessions. /rebind terminal restores the bound terminal as receiver.
 const rebindSessionCommand = /^\/rebind session (\d{1,3})$/;
+const rebindTerminalCommand = /^\/rebind terminal$/;
+const sessionMailRefusalCodes = new Set([
+  "orca_session_unreachable",
+  "session_caller_unknown",
+  "session_caller_chat_not_declarable",
+]);
+const sessionMailSourceCurrent = (project, row) =>
+  project?.status === "active" &&
+  project.ownerId === row.ownerId &&
+  project.appId === row.appId;
+const sessionMailPreferenceCurrent = (project, row) =>
+  sessionMailSourceCurrent(project, row) &&
+  project.bindingFollowPreferred?.kind === "session" &&
+  project.bindingFollowPreferred.orcaSessionId === row.sessionOrcaId;
 const initializationIngress = Symbol("current initialization ingress");
 
 const scheduledReport = (delivery) =>
@@ -618,6 +635,16 @@ export class Runtime {
           item.status = "uncertain";
       for (const wake of s.deliveries)
         if (!protectedOwnerDelivery(s, wake)) this.#recordReportFault(s, wake);
+      // Session-mail crash takeover: a row left "sending" by a crash between
+      // the claim and the settle is taken over as uncertain — with a request
+      // id the sweep reconciles it via request-show, without one it follows
+      // the honest-uncertain path (kept, no blind resend, never delegated).
+      for (const p of s.projects)
+        for (const row of p.sessionMail ?? [])
+          if (row.status === "sending") {
+            row.status = "uncertain";
+            row.uncertainAt = this.clock();
+          }
       for (const p of s.projects) {
         p.connectionStatus = "offline";
         const bootstrap = s.deliveries
@@ -2073,7 +2100,8 @@ export class Runtime {
   async sessionInput(id, event, text, { check } = {}) {
     check?.();
     const rebindSession = rebindSessionCommand.exec(text.trim());
-    if (!rebindSession && !sessionCommands.has(text))
+    const rebindTerminal = rebindTerminalCommand.exec(text.trim());
+    if (!rebindSession && !rebindTerminal && !sessionCommands.has(text))
       return false;
     return this.serial(async () => {
       check?.();
@@ -2190,6 +2218,8 @@ export class Runtime {
         await this.#sessionMailRebind(p, event, Number(rebindSession[1]), {
           check,
         });
+      } else if (rebindTerminal) {
+        await this.#sessionMailRollback(p, event, { check });
       } else if (text === "/mail-sessions") {
         await this.#sessionMailList(p, event, { check });
       } else {
@@ -2841,7 +2871,13 @@ export class Runtime {
       const text = nonempty(event.text, "消息", 50000);
       const command = text.trim();
       const inbox = this.#initializingInboxes.get(id);
-      if (inbox && sessionCommands.has(command)) inbox.orderedBySerial = true;
+      if (
+        inbox &&
+        (sessionCommands.has(command) ||
+          rebindSessionCommand.test(command) ||
+          rebindTerminalCommand.test(command))
+      )
+        inbox.orderedBySerial = true;
       const admit = async (guard, duringInitialization = false) => {
         guard();
         const current = this.project(id);
@@ -6006,6 +6042,7 @@ export class Runtime {
       const startupNotice = message.kind === ownerPilotStartupNoticeKind;
       const cardFeedback = message.kind === "decision-card-feedback";
       const coordinatorNotice = message.kind === "coordinator-notify";
+      const mailOutbox = message.mailReply || message.mailNotice;
       if (
         coordinatorNotice &&
         (!coordinatorNotifyAuthorized(this.store.snapshot(), message) ||
@@ -6053,6 +6090,7 @@ export class Runtime {
         continue;
       const claimed = await this.#changeWhileCurrent(check, (s) => {
         const item = s.messages.find((m) => m.id === message.id);
+        if (mailOutbox && item?.status !== "queued") return false;
         const attemptedAt = workerNotice ? this.clock() : undefined;
         if (
           workerNotice &&
@@ -6135,6 +6173,24 @@ export class Runtime {
       }
       if (this.closed) return;
       check?.();
+      if (
+        mailOutbox &&
+        !this.#sessionMailOutboxCurrent(this.store.snapshot(), message)
+      ) {
+        await this.change((s) => {
+          const item = s.messages.find((m) => m.id === message.id);
+          if (item?.status !== "sending") return;
+          item.status = "cancelled";
+          const row = s.projects
+            .find((project) => project.id === item.projectId)
+            ?.sessionMail?.find((row) => row.id === mailOutbox.mailId);
+          if (row?.replyEvidence?.outboxMessageId === item.id) {
+            row.status = "stale";
+            row.replyEvidence.revoked = true;
+          }
+        });
+        continue;
+      }
       // The claim above awaited durable storage. Parent state, recipient and URL
       // may have changed meanwhile; no asynchronous boundary follows this guard
       // before the invitation's text transport is invoked.
@@ -6385,6 +6441,7 @@ export class Runtime {
               row.kind === message.kind &&
               row.ownerId === message.ownerId &&
               row.chatId === message.chatId &&
+              (!mailOutbox || this.#sessionMailOutboxCurrent(current, row)) &&
               (!startupNotice || ownerPilotStartupNoticeCurrent(current, row)) &&
               (!cardFeedback || this.#cardFeedbackCurrent(project, row)) &&
               (row.kind !== STATUS_NOTICE_KIND ||
@@ -6553,6 +6610,40 @@ export class Runtime {
   // vote, no deputy. See src/session-mail.mjs for the pure contracts.
   // ---------------------------------------------------------------------------
   #sessionMailBusy = false;
+  #sessionMailOutboxCurrent(state, message) {
+    const p = state.projects.find((project) => project.id === message.projectId);
+    const row = p?.sessionMail?.find(
+      (row) => row.id === (message.mailReply ?? message.mailNotice).mailId,
+    );
+    if (!row || row.chatId !== message.chatId) return false;
+    if (message.mailReply) {
+      return (
+        sessionMailPreferenceCurrent(p, row) &&
+        row.replyEvidence?.outboxMessageId === message.id
+      );
+    }
+    return (
+      sessionMailSourceCurrent(p, row) &&
+      row[message.mailNotice.outcome] === message.id
+    );
+  }
+  #sessionMailRevokeQueued(state, project) {
+    const replies = new Map();
+    for (const row of project.sessionMail ?? []) {
+      if (row.status === "queued") row.status = "stale";
+      if (row.status === "reply-received" && row.replyEvidence?.outboxMessageId)
+        replies.set(row.replyEvidence.outboxMessageId, row);
+    }
+    for (const message of state.messages) {
+      if (message.status !== "queued" || message.projectId !== project.id)
+        continue;
+      const row = replies.get(message.id);
+      if (!row) continue;
+      message.status = "cancelled";
+      row.status = "stale";
+      row.replyEvidence.revoked = true;
+    }
+  }
   async #sessionMailSweep({ check } = {}) {
     if (this.#sessionMailBusy || this.closed) return;
     const snapshot = this.store.snapshot();
@@ -6630,45 +6721,50 @@ export class Runtime {
   async #sessionMailNotice(p, row, text, marker, { check } = {}) {
     // One notice per mail row per outcome; the outbox row dedupes by uuid at
     // the Feishu boundary like every other business send.
-    await this.change((s) => {
+    if (row[marker]) return;
+    const queued = await this.change((s) => {
       check?.();
       const item = s.projects.find((x) => x.id === p.id);
       const current = (item?.sessionMail ?? []).find((r) => r.id === row.id);
-      if (!current || current[marker]) return;
-      const message = {
-        id: randomUUID(),
-        projectId: p.id,
-        direction: "outbound",
-        kind: "message",
-        purpose: "mail-notice",
-        chatId: row.chatId,
-        ownerChat: true,
-        text,
-        status: "queued",
-        urgency: "normal",
-        createdAt: this.clock(),
-        mailNotice: { mailId: row.id, outcome: marker },
-      };
-      s.messages.push(message);
-      current[marker] = message.id;
+      return this.#sessionMailQueueNotice(s, item, current, text, marker);
     });
     // The sweep that produced this notice runs at the tail of an already
     // completed drain: drain the fresh outbox row here (the busy flag keeps
     // the nested tail sweep a no-op).
-    await this.flushMessagesNow({ check });
+    if (queued) await this.flushMessagesNow({ check });
+  }
+  #sessionMailQueueNotice(state, project, row, text, marker) {
+    if (!row || row[marker] || !sessionMailSourceCurrent(project, row))
+      return false;
+    const message = {
+      id: randomUUID(),
+      projectId: project.id,
+      direction: "outbound",
+      kind: "message",
+      purpose: "mail-notice",
+      chatId: row.chatId,
+      ownerChat: true,
+      text,
+      status: "queued",
+      urgency: "normal",
+      createdAt: this.clock(),
+      mailNotice: { mailId: row.id, outcome: marker },
+    };
+    state.messages.push(message);
+    row[marker] = message.id;
+    return true;
   }
   async #sessionMailDrain(projectId, { check } = {}) {
     const snapshot = this.store.snapshot();
     const p = snapshot.projects.find((x) => x.id === projectId);
     if (!p) return;
     const rows = p.sessionMail ?? [];
-    const row =
-      rows.find((r) => r.status === "uncertain") ??
-      rows.find((r) => r.status === "queued");
-    if (row && row.status === "uncertain") {
+    // Submit the next source before reconciling older attempts.
+    const queued = rows.find((r) => r.status === "queued");
+    if (queued) await this.#sessionMailSend(p, queued, { check });
+    for (const row of rows) {
+      if (row.status !== "uncertain") continue;
       await this.#sessionMailReconcile(p, row, { check });
-    } else if (row) {
-      await this.#sessionMailSend(p, row, { check });
     }
     // Sent rows wait for a protocol reply; past the window without one they
     // expire (one notice, no resend, no deputy).
@@ -6679,6 +6775,19 @@ export class Runtime {
   }
   async #sessionMailSend(p, row, { check } = {}) {
     const projectId = p.id;
+    if (!sessionMailPreferenceCurrent(p, row)) {
+      await this.change((s) => {
+        check?.();
+        const item = s.projects.find((x) => x.id === projectId);
+        const current = item?.sessionMail?.find((r) => r.id === row.id);
+        if (
+          current?.status === "queued" &&
+          !sessionMailPreferenceCurrent(item, current)
+        )
+          current.status = "stale";
+      });
+      return;
+    }
     const seat = await this.#sessionMailSeat(p, { check });
     if (!seat) {
       // No seat available: keep queued, surface once; a later sweep retries
@@ -6695,8 +6804,12 @@ export class Runtime {
     const claimed = await this.change((s) => {
       check?.();
       const item = s.projects.find((x) => x.id === projectId);
-      const current = (item.sessionMail ?? []).find((r) => r.id === row.id);
+      const current = item?.sessionMail?.find((r) => r.id === row.id);
       if (!current || current.status !== "queued") return false;
+      if (!sessionMailPreferenceCurrent(item, current)) {
+        current.status = "stale";
+        return false;
+      }
       current.status = "sending";
       current.seatHandle = seat.handle;
       current.seatEpoch = seat.epoch;
@@ -6722,48 +6835,57 @@ export class Runtime {
       failure = error;
     }
     check?.();
-    const settled = await this.change((s) => {
+    const noticeQueued = await this.change((s) => {
       check?.();
       const item = s.projects.find((x) => x.id === projectId);
-      const current = (item.sessionMail ?? []).find((r) => r.id === row.id);
+      const current = item?.sessionMail?.find((r) => r.id === row.id);
       if (!current || current.status !== "sending") return null;
       if (receipt) {
         current.status = "sent";
         current.sentMessageId = receipt.messageId;
         current.requestId = receipt.requestId ?? current.requestId ?? null;
         current.sentAt = this.clock();
-        return "sent";
+        return false;
       }
-      // A structured host refusal (error code present) is definitive for THIS
-      // attempt: no mail left this side, so no reply can ever anchor — the
-      // owner is told once. Everything else (transport garbage, timeout,
-      // unknown) is uncertain: the request id may not even exist yet, so
-      // reconciliation waits for a later sweep and the timeout notice.
-      if (failure && typeof failure?.code === "string" && failure.code) {
+      // Only explicit pre-delivery refusals prove that this attempt sent
+      // nothing. A CLI or transport error can also carry a string code.
+      if (sessionMailRefusalCodes.has(failure?.code)) {
         current.status = "failed";
-        current.errorCode = failure.code.slice(0, 64);
+        current.errorCode = failure.code;
         current.failedAt = this.clock();
-        return "failed";
+        return this.#sessionMailQueueNotice(
+          s,
+          item,
+          current,
+          sessionMailFailedNotice(current.preferredTitle, failure.code),
+          "failedNoticeMessageId",
+        );
       }
       current.status = "uncertain";
       current.uncertainAt = this.clock();
-      return "uncertain";
-    });
-    if (settled === "failed") {
-      await this.#sessionMailNotice(
-        this.project(projectId),
-        { id: row.id, chatId: row.chatId },
-        sessionMailFailedNotice(
-          row.preferredTitle,
-          failure?.code ?? "UNKNOWN",
-        ),
-        "failedNoticeMessageId",
-        { check },
+      if (current.requestId) return false;
+      return this.#sessionMailQueueNotice(
+        s,
+        item,
+        current,
+        sessionMailUncertainNotice(current.preferredTitle),
+        "uncertainNoticeMessageId",
       );
-    }
+    });
+    if (noticeQueued) await this.flushMessagesNow({ check });
   }
   async #sessionMailReconcile(p, row, { check } = {}) {
     if (typeof row.requestId !== "string" || !row.requestId) {
+      // Nothing to reconcile against (e.g. a crash taken over by recover()
+      // before the host receipt was recorded): surface the honest-uncertain
+      // notice once, then let the timeout bound settle the row.
+      await this.#sessionMailNotice(
+        p,
+        row,
+        sessionMailUncertainNotice(row.preferredTitle),
+        "uncertainNoticeMessageId",
+        { check },
+      );
       await this.#sessionMailExpireCheck(p, row, { check });
       return;
     }
@@ -6788,21 +6910,12 @@ export class Runtime {
         current.reconciledAt = this.clock();
       }
     });
-    if (!receipt)
-      await this.#sessionMailExpireCheck(this.project(p.id), row, { check });
+    if (!receipt) await this.#sessionMailExpireCheck(p, row, { check });
   }
   async #sessionMailExpireCheck(p, row, { check } = {}) {
-    const current = this.project(p.id)?.sessionMail?.find(
-      (r) => r.id === row.id,
-    );
-    if (!current) return;
-    const age = this.clock() - (current.createdAt ?? 0);
-    if (
-      age < SESSION_MAIL_TIMEOUT_MS ||
-      !["uncertain", "sent"].includes(current.status)
-    )
+    if (this.clock() - (row.createdAt ?? 0) < SESSION_MAIL_TIMEOUT_MS)
       return;
-    await this.change((s) => {
+    const queued = await this.change((s) => {
       check?.();
       const item = s.projects.find((x) => x.id === p.id);
       const row0 = (item?.sessionMail ?? []).find((r) => r.id === row.id);
@@ -6812,43 +6925,55 @@ export class Runtime {
         this.clock() - (row0.createdAt ?? 0) < SESSION_MAIL_TIMEOUT_MS
       )
         return;
+      const sent = row0.status === "sent";
       row0.status = "expired";
       row0.expiredAt = this.clock();
+      return this.#sessionMailQueueNotice(
+        s,
+        item,
+        row0,
+        sessionMailTimeoutNotice(row0.preferredTitle, sent),
+        "timeoutNoticeMessageId",
+      );
     });
-    await this.#sessionMailNotice(
-      this.project(p.id),
-      { id: row.id, chatId: current.chatId },
-      sessionMailTimeoutNotice(current.preferredTitle),
-      "timeoutNoticeMessageId",
-      { check },
-    );
+    if (queued) await this.flushMessagesNow({ check });
   }
   async #sessionMailPollReplies({ check } = {}) {
     const snapshot = this.store.snapshot();
-    const seats = snapshot.sessionMailSeats ?? [];
-    for (const seat of seats) {
+    const now = this.clock();
+    // Poll the seat handles UNRESOLVED ROWS were actually sent from — the
+    // registry's current-generation seat is not enough: after an epoch+1
+    // replacement the older generation still owns the anchors of its own
+    // in-flight mail, and only polling it can deliver those replies. A row
+    // stops driving polls once resolved (reply evidence) or once it is past
+    // the late-grace window (an expired row then matches nothing anyway).
+    const handles = new Set();
+    for (const p of snapshot.projects) {
+      for (const row of p.sessionMail ?? []) {
+        if (!row.seatHandle || !row.sentMessageId || row.replyEvidence) continue;
+        const withinGrace =
+          row.status !== "expired" ||
+          now <= (row.createdAt ?? 0) + SESSION_MAIL_LATE_GRACE_MS;
+        if (
+          ["sent", "uncertain"].includes(row.status) ||
+          (row.status === "expired" && withinGrace)
+        )
+          handles.add(row.seatHandle);
+      }
+    }
+    for (const handle of handles) {
       if (this.closed) return;
       check?.();
-      const referenced = snapshot.projects.some((p) =>
-        (p.sessionMail ?? []).some(
-          (row) =>
-            row.seatHandle === seat.handle &&
-            ["sent", "uncertain", "expired"].includes(row.status) &&
-            !row.replyEvidence,
-        ),
-      );
-      if (!referenced) continue;
       let messages;
       try {
-        messages = await this.orca.sessionInbox(seat.handle);
+        messages = await this.orca.sessionInbox(handle);
       } catch {
         continue;
       }
       check?.();
-      const now = this.clock();
       for (const p of snapshot.projects) {
         for (const row of p.sessionMail ?? []) {
-          if (row.seatHandle !== seat.handle) continue;
+          if (row.seatHandle !== handle) continue;
           if (!["sent", "uncertain", "expired"].includes(row.status)) continue;
           const reply = messages.find((m) =>
             sessionMailReplyMatches(row, m, now),
@@ -6869,16 +6994,8 @@ export class Runtime {
         return null;
       // Verify against the PERSISTED evidence, not the caller's snapshot.
       if (!sessionMailReplyMatches(row, reply, now)) return null;
-      // Authorization re-check against the CURRENT project row: the
-      // preference must still name this session and the owner must still be
-      // the same owner the mail was persisted under. Revoked -> the reply is
-      // recorded as evidence only; nothing is sent anywhere.
-      const preferred = p.bindingFollowPreferred;
-      if (
-        preferred?.kind !== "session" ||
-        preferred.orcaSessionId !== row.sessionOrcaId ||
-        p.ownerId !== row.ownerId
-      ) {
+      // Recheck the session, owner and Feishu app before queuing the reply.
+      if (!sessionMailPreferenceCurrent(p, row)) {
         row.status = "stale";
         row.replyEvidence = {
           replyMessageId: reply.id,
@@ -6993,6 +7110,24 @@ export class Runtime {
       sessionMailPreferredSetNotice(picked.title || "首选会话"),
       { check },
     );
+  }
+  // Restore the owner's chat to the bound terminal without a health probe.
+  async #sessionMailRollback(p, event, { check } = {}) {
+    await this.change((s) => {
+      check?.();
+      const item = s.projects.find((x) => x.id === p.id);
+      if (!incomingAuthorized(item, event)) return;
+      item.chatTargets ??= {};
+      item.chatTargets[event.chatId] = "owner";
+      if (item.bindingFollowPreferred?.kind === "session") {
+        delete item.bindingFollowPreferred;
+        delete item.bindingFollowDeputy;
+        this.#sessionMailRevokeQueued(s, item);
+      }
+    });
+    await this.sessionNotice(p, event, sessionMailTerminalRollbackNotice(), {
+      check,
+    });
   }
   async tick() {
     return this.serial(async () => {
@@ -8370,6 +8505,9 @@ export class Runtime {
       // Panel rebind (master-owner-follow): a manual commit records the
       // owner's latest explicit choice as the preferred identity and clears
       // any standing deputy — the receiver and the preference align again.
+      // Re-committing the SAME terminal is itself an explicit terminal
+      // choice: it clears a session preference too (M5).
+      const hadSessionPreference = p.bindingFollowPreferred?.kind === "session";
       if (changed)
         bindingFollowApplyPreferred(p, {
           automatic: false,
@@ -8380,6 +8518,11 @@ export class Runtime {
           source: "panel",
           at: now,
         });
+      else if (hadSessionPreference) {
+        delete p.bindingFollowPreferred;
+        delete p.bindingFollowDeputy;
+      }
+      if (hadSessionPreference) this.#sessionMailRevokeQueued(s, p);
       if (changed) {
         p.bindingLineage = [
           ...(p.bindingLineage ?? []),
