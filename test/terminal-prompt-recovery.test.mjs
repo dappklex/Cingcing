@@ -842,3 +842,84 @@ test("bootstrap history excerpts are bounded per row and in total; originals sta
   assert.equal(read.messages.length, 1);
   assert.equal(read.messages[0].text, huge);
 });
+
+test("an applied decision on a group-bound chat keeps the production full-context prefix on the child terminal", async (t) => {
+  const f = await fixture(t);
+  await f.store.transact(
+    (s) => (s.projects.find((x) => x.id === "p1").allowedChatIds = ["oc_wyy_group"]),
+  );
+  const child = {
+    id: "child",
+    label: "群会话终端",
+    terminalHandle: "child-handle",
+    workspacePath: f.dir,
+    worktreeId: "r::" + f.dir + "::child",
+    harness: "claude",
+  };
+  f.runtime.orca.targets = async () => [child];
+  await f.runtime.agentAction("p1", {
+    action: "default-target",
+    targetId: "child",
+    chatId: "oc_wyy_group",
+  });
+  // A production group decision replies to a group delivery, so its
+  // recorded target is the group target — drive exactly that shape.
+  await f.runtime.incoming(
+    "p1",
+    chatEvent("om-grp-decide-src", "群里请出一个决策卡。", "oc_wyy_group", "group"),
+  );
+  const groupDelivery = f.store
+    .snapshot()
+    .deliveries.filter((d) => d.kind === "message" && d.target?.id === "child")
+    .at(-1);
+  assert.ok(groupDelivery, "group inbound delivery exists");
+  const childView = f.runtime.targetProject(
+    f.runtime.project("p1"),
+    f.runtime.project("p1").targets.find((x) => x.id === "child"),
+  );
+  const created = await f.runtime.agentAction("p1", {
+    action: "decide",
+    title: "选方案",
+    context: "需要决定",
+    options: [
+      { id: "a", label: "A" },
+      { id: "b", label: "B" },
+    ],
+    replyTo: groupDelivery.id,
+  });
+  // The applied-decision delivery is built from the committed ledger state
+  // before the click transaction — capture the expected prefix there.
+  const contextBefore = f.runtime.context(childView);
+  const saved = f.store.snapshot().decisions.at(-1);
+  assert.equal(saved.id, created.id);
+  const result = await f.runtime.card("p1", {
+    eventId: "card-grp-decide-1",
+    actorId: "ou_owner",
+    chatId: "oc_wyy_group",
+    messageId: saved.messageId,
+    value: { projectId: "p1", decisionId: created.id, version: 1, choice: "a" },
+  });
+  assert.equal(result.status, "applied");
+  const got = f.terminal.at(-1).text;
+  assert.equal(f.terminal.at(-1).handle, "child-handle");
+  // Production shape on the group terminal: full context prefix, then the
+  // decision record — never the slim owner on-demand recipe line.
+  const decision = f.store.snapshot().decisions.find((d) => d.id === created.id);
+  const delivery = f.store
+    .snapshot()
+    .deliveries.filter((d) => d.kind === "decision")
+    .at(-1);
+  const prefix = got.split("\n交付 ID：")[0];
+  assert.equal(
+    prefix,
+    contextBefore +
+      "\n用户决定：选方案 → a\n决策记录：" +
+      JSON.stringify(decision),
+    "group decision delivery equals the production context shape",
+  );
+  assert.ok(got.includes(`交付 ID：${delivery.id}。`));
+  assert.ok(
+    !got.includes("（JSON stdin；项目说明与完整历史按需读取"),
+    "no owner on-demand recipe line on the group decision",
+  );
+});
