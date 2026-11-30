@@ -499,6 +499,374 @@ test("Pi without a model reports a setup block before submitting user input", as
   assert.match(r.error, /模型/);
 });
 
+// The real Orca 1.4.281 `orchestration worker-list --json` page shape,
+// desensitized (keys and value vocabulary verified read-only on the host):
+// workers[].{dispatchId, taskId, state, outcome, liveness, agent, terminal,
+// terminalState, workspace, host}, scope.{source}, nextCursor, warnings.
+// state ∈ succeeded/failed/stopped/abandoned/ready/unsupervised;
+// terminalState ∈ released/retained/release_unknown/—(absent);
+// liveness ∈ live/exited/unverifiable. Rows with a finished or failed run
+// and no dispatch terminal carry NO terminal key at all (380 of the real
+// 716 rows).
+const workerRow = (terminal, over = {}) => ({
+  dispatchId: "ctx_" + terminal,
+  taskId: "task_" + terminal,
+  state: "ready",
+  outcome: null,
+  liveness: "live",
+  agent: "claude",
+  terminal,
+  terminalState: "retained",
+  workspace: { path: "/synthetic/ws" },
+  host: "local",
+  ...over,
+});
+const workerPage = (workers, { nextCursor = null, source = "all" } = {}) => ({
+  ok: true,
+  result: {
+    workers,
+    scope: { source },
+    nextCursor,
+    warnings: nextCursor ? ["Showing 100 of 712 Dispatches, newest first"] : [],
+  },
+});
+const workerAdapter = (page) => {
+  const seen = [];
+  const adapter = new OrcaAdapter({
+    run: async (_exe, args) => {
+      seen.push(args);
+      return { stdout: JSON.stringify(page(args, seen.length)) };
+    },
+  });
+  return { adapter, seen };
+};
+
+test("B1 worker pages follow the real contract: workers[].terminal, nextCursor, scope", async () => {
+  const { adapter, seen } = workerAdapter((args) =>
+    args.includes("--cursor")
+      ? workerPage([workerRow("term_w2")], { source: "bound" })
+      : workerPage(
+          [workerRow("term_w1"), workerRow("structworker_x"), workerRow("term_done", { state: "succeeded", outcome: "succeeded", liveness: "exited", terminalState: "released" }), workerRow("term_stopped", { state: "stopped", liveness: "exited", terminalState: "released" }), workerRow("term_abandoned", { state: "abandoned", liveness: "unverifiable", terminalState: "released" })],
+          { nextCursor: "page-2" },
+        ),
+  );
+  const out = await adapter.listWorkerTerminals();
+  // Live workers occupy their terminals; finished ones release them.
+  assert.deepEqual([...out.workerTerminals].sort(), [
+    "structworker_x",
+    "term_w1",
+    "term_w2",
+  ]);
+  // Pagination follows nextCursor with --cursor, once per page.
+  assert.equal(seen.length, 2);
+  assert.deepEqual(
+    seen[1].slice(seen[1].indexOf("--cursor"), seen[1].indexOf("--cursor") + 2),
+    ["--cursor", "page-2"],
+  );
+  // A bound-scope page anywhere proves the range incomplete: no auto.
+  assert.equal(out.autoAllowed, false);
+});
+
+test("B1 unknown worker states keep the terminal conservatively occupied", async () => {
+  const { adapter } = workerAdapter(() =>
+    workerPage([
+      workerRow("term_stateless", { state: undefined }),
+      workerRow("term_exiting", { state: "finalizing", terminalState: "retained" }),
+    ]),
+  );
+  const out = await adapter.listWorkerTerminals();
+  assert.equal(out.autoAllowed, true);
+  assert.deepEqual([...out.workerTerminals].sort(), [
+    "term_exiting",
+    "term_stateless",
+  ]);
+});
+
+test("B1 a page that cannot prove completeness or structure forbids auto", async () => {
+  // Missing scope: the range cannot be proven complete.
+  {
+    const { adapter } = workerAdapter(() => ({
+      ok: true,
+      result: { workers: [workerRow("term_w1")], nextCursor: null },
+    }));
+    const out = await adapter.listWorkerTerminals();
+    assert.equal(out.autoAllowed, false);
+    assert.equal(out.workerTerminals.has("term_w1"), true);
+  }
+  // A row without a recognizable terminal key: structure unknown.
+  {
+    const { adapter } = workerAdapter(() =>
+      workerPage([workerRow("term_w1"), { dispatchId: "ctx_x" }]),
+    );
+    const out = await adapter.listWorkerTerminals();
+    assert.equal(out.autoAllowed, false);
+    // The recognizable rows are still collected.
+    assert.equal(out.workerTerminals.has("term_w1"), true);
+  }
+  // workers missing or not an array: page structure unknown.
+  {
+    const { adapter } = workerAdapter(() => ({
+      ok: true,
+      result: { scope: { source: "all" }, nextCursor: null },
+    }));
+    const out = await adapter.listWorkerTerminals();
+    assert.equal(out.autoAllowed, false);
+  }
+});
+
+test("B1 interrupted, duplicated, or over-limit pagination degrades, never lies", async () => {
+  // A page failure mid-pagination keeps what it saw and forbids auto.
+  {
+    const { adapter } = workerAdapter((args, n) =>
+      n === 1
+        ? workerPage([workerRow("term_w1")], { nextCursor: "page-2" })
+        : (() => {
+            const e = new Error("orca down");
+            e.code = 1;
+            throw e;
+          })(),
+    );
+    const out = await adapter.listWorkerTerminals();
+    assert.equal(out.autoAllowed, false);
+    assert.equal(out.workerTerminals.has("term_w1"), true);
+  }
+  // A server that returns the same nextCursor twice must not loop forever.
+  {
+    const { adapter, seen } = workerAdapter(() =>
+      workerPage([workerRow("term_w1")], { nextCursor: "page-2" }),
+    );
+    const out = await adapter.listWorkerTerminals();
+    assert.equal(out.autoAllowed, false);
+    assert.ok(seen.length < 10);
+  }
+  // Endless pages hit the page cap: incomplete range, bounded calls.
+  {
+    const { adapter, seen } = workerAdapter((_args, n) =>
+      workerPage([workerRow("term_w" + n)], { nextCursor: "page-" + (n + 1) }),
+    );
+    const out = await adapter.listWorkerTerminals();
+    assert.equal(out.autoAllowed, false);
+    assert.equal(seen.length, 64);
+    assert.equal(out.workerTerminals.size, 64);
+  }
+  // A clean single page with nothing more stays automatic.
+  {
+    const { adapter, seen } = workerAdapter(() =>
+      workerPage([workerRow("term_w1")]),
+    );
+    const out = await adapter.listWorkerTerminals();
+    assert.equal(out.autoAllowed, true);
+    assert.equal(seen.length, 1);
+    assert.deepEqual([...out.workerTerminals], ["term_w1"]);
+  }
+});
+
+// B1-1: a handle-less row is a finished (or failed) dispatch record with no
+// terminal left to occupy — the real host carries 380 of these on every
+// page, and each one must not switch every automatic mode off. Only a row
+// that still reports liveness (or reports nothing) stays conservative.
+test("B1-1 clearly-ended handle-less rows are history, not occupancy: no degrade", async () => {
+  const handleless = (state, liveness) => ({
+    dispatchId: "ctx_h" + Math.random(),
+    taskId: "task_h",
+    state,
+    outcome: state,
+    liveness,
+    agent: "claude",
+    workspace: { path: "/synthetic/ws" },
+    host: "local",
+  });
+  const { adapter } = workerAdapter(() =>
+    workerPage([
+      handleless("succeeded", "unverifiable"),
+      handleless("succeeded", "exited"),
+      handleless("failed", "unverifiable"),
+      handleless("failed", "exited"),
+      handleless("stopped", "exited"),
+      workerRow("term_w1"),
+    ]),
+  );
+  const out = await adapter.listWorkerTerminals();
+  assert.equal(out.autoAllowed, true);
+  assert.deepEqual([...out.workerTerminals], ["term_w1"]);
+});
+
+test("B1-1 a handle-less row that still reports liveness degrades the round", async () => {
+  const handleless = (state, liveness) => ({
+    dispatchId: "ctx_h",
+    taskId: "task_h",
+    state,
+    outcome: state,
+    liveness,
+    agent: "claude",
+    workspace: { path: "/synthetic/ws" },
+    host: "local",
+  });
+  for (const liveness of ["live", undefined]) {
+    const { adapter } = workerAdapter(() =>
+      workerPage([handleless("succeeded", liveness), workerRow("term_w1")]),
+    );
+    const out = await adapter.listWorkerTerminals();
+    assert.equal(out.autoAllowed, false, "liveness " + String(liveness));
+    assert.equal(out.workerTerminals.has("term_w1"), true);
+  }
+});
+
+test("B1-1 real-proportion pages: 100 handle-less records + handle rows over two pages stay automatic", async () => {
+  const handleless = (i) => ({
+    dispatchId: "ctx_" + i,
+    taskId: "task_" + i,
+    state: i % 5 === 0 ? "failed" : "succeeded",
+    outcome: i % 5 === 0 ? "failed" : "succeeded",
+    liveness: i % 2 ? "unverifiable" : "exited",
+    agent: "claude",
+    workspace: { path: "/synthetic/ws" },
+    host: "local",
+  });
+  const { adapter, seen } = workerAdapter((args) =>
+    args.includes("--cursor")
+      ? workerPage([
+          ...Array.from({ length: 40 }, (_, i) => handleless(i)),
+          workerRow("term_w2", {
+            state: "succeeded",
+            outcome: "succeeded",
+            liveness: "exited",
+            terminalState: "released",
+          }),
+        ])
+      : workerPage([
+          ...Array.from({ length: 100 }, (_, i) => handleless(i)),
+          workerRow("term_w1"),
+          workerRow("structworker_x"),
+        ], { nextCursor: "page-2" }),
+  );
+  const out = await adapter.listWorkerTerminals();
+  assert.equal(out.autoAllowed, true);
+  assert.equal(seen.length, 2);
+  assert.deepEqual([...out.workerTerminals].sort(), [
+    "structworker_x",
+    "term_w1",
+  ]);
+});
+
+// R-b: release needs the run to be over AND the host to have released the
+// terminal. A retained terminal still belongs to the orchestration layer
+// (the six live retained rows on the real host), release_unknown and
+// missing terminalState are unproven, and a failed run never proves a
+// clean release.
+test("R-b only a done state with a released, not-live terminal frees the handle", async () => {
+  const cases = [
+    ["succeeded+released+exited (dominant real shape)", { state: "succeeded", outcome: "succeeded", liveness: "exited", terminalState: "released" }, false],
+    ["succeeded+retained+exited", { state: "succeeded", outcome: "succeeded", liveness: "exited", terminalState: "retained" }, true],
+    ["succeeded+retained+live (the real host's 6 live rows)", { state: "succeeded", outcome: "succeeded", liveness: "live", terminalState: "retained" }, true],
+    ["succeeded+release_unknown+unverifiable", { state: "succeeded", outcome: "succeeded", liveness: "unverifiable", terminalState: "release_unknown" }, true],
+    ["succeeded with terminalState missing", { state: "succeeded", outcome: "succeeded", liveness: "unverifiable", terminalState: undefined }, true],
+    ["succeeded+released but still live", { state: "succeeded", outcome: "succeeded", liveness: "live", terminalState: "released" }, true],
+    ["stopped+released+exited", { state: "stopped", liveness: "exited", terminalState: "released" }, false],
+    ["abandoned+released+exited", { state: "abandoned", liveness: "exited", terminalState: "released" }, false],
+    ["abandoned+retained+unverifiable (real rows)", { state: "abandoned", liveness: "unverifiable", terminalState: "retained" }, true],
+    ["failed+released+exited stays occupied", { state: "failed", outcome: "failed", liveness: "exited", terminalState: "released" }, true],
+    ["ready+released+live stays occupied", { state: "ready", liveness: "live", terminalState: "released" }, true],
+    ["unknown state+released+exited stays occupied", { state: "finalizing", liveness: "exited", terminalState: "released" }, true],
+  ];
+  for (const [label, over, occupied] of cases) {
+    const { adapter } = workerAdapter(() =>
+      workerPage([workerRow("term_x", over)]),
+    );
+    const out = await adapter.listWorkerTerminals();
+    assert.equal(
+      out.workerTerminals.has("term_x"),
+      occupied,
+      label,
+    );
+  }
+});
+
+// F2 (fix round 3): a handle-less row may only be read as finished history
+// when the run itself reached a state this code knows ended AND nothing
+// still reports it alive. An active or unknown row whose liveness happens
+// to read exited/unverifiable is not proof of an ended dispatch — it must
+// keep the round manual.
+test("F2 handle-less rows are history only with a known end state and no live evidence", async () => {
+  const handleless = (state, liveness) => ({
+    dispatchId: "ctx_h" + Math.random(),
+    taskId: "task_h",
+    state,
+    outcome: state ?? null,
+    liveness,
+    agent: "claude",
+    workspace: { path: "/synthetic/ws" },
+    host: "local",
+  });
+  // Known ended states (failed included: the real host carries 23 failed
+  // handle-less rows) with no live evidence are history.
+  for (const state of ["succeeded", "failed", "stopped", "abandoned"])
+    for (const liveness of ["exited", "unverifiable"]) {
+      const { adapter } = workerAdapter(() =>
+        workerPage([handleless(state, liveness)]),
+      );
+      const out = await adapter.listWorkerTerminals();
+      assert.equal(out.autoAllowed, true, `${state}/${liveness}`);
+    }
+  // Active, queued, in-review, or unknown states are NOT history, no matter
+  // what the liveness column says (the 14 cells the round-2 review flagged).
+  for (const state of [
+    "ready",
+    "running",
+    "pending",
+    "queued",
+    "unsupervised",
+    "waiting-for-review",
+    undefined,
+  ])
+    for (const liveness of ["exited", "unverifiable"]) {
+      const { adapter } = workerAdapter(() =>
+        workerPage([handleless(state, liveness)]),
+      );
+      const out = await adapter.listWorkerTerminals();
+      assert.equal(out.autoAllowed, false, `${state}/${liveness}`);
+    }
+  // Live evidence keeps the round manual even for a done state, and the
+  // occupancy the other rows proved is preserved in every refusing case.
+  for (const state of ["succeeded", "failed", "ready"]) {
+    const { adapter } = workerAdapter(() =>
+      workerPage([handleless(state, "live"), workerRow("term_w1")]),
+    );
+    const out = await adapter.listWorkerTerminals();
+    assert.equal(out.autoAllowed, false, state + "/live");
+    assert.equal(out.workerTerminals.has("term_w1"), true, state + "/live");
+  }
+});
+
+// F3 (fix round 3): an illegal nextCursor type is a malformed page, not the
+// end of the range — it must forbid the automatic modes while keeping the
+// occupancy the earlier pages already proved. Only null, undefined and the
+// empty string mean "no more pages".
+test("F3 an illegal nextCursor type forbids auto and keeps the known occupancy", async () => {
+  for (const bad of [123, 1.5, true, false, 0, { page: 2 }, ["page-2"]]) {
+    const { adapter, seen } = workerAdapter(() =>
+      workerPage([workerRow("term_w1")], { nextCursor: bad }),
+    );
+    const out = await adapter.listWorkerTerminals();
+    assert.equal(out.autoAllowed, false, JSON.stringify(bad));
+    assert.equal(
+      out.workerTerminals.has("term_w1"),
+      true,
+      "partial occupancy kept: " + JSON.stringify(bad),
+    );
+    assert.equal(seen.length, 1, "no paging past a malformed cursor");
+  }
+  for (const end of [null, undefined, ""]) {
+    const { adapter, seen } = workerAdapter(() =>
+      workerPage([workerRow("term_w1")], { nextCursor: end }),
+    );
+    const out = await adapter.listWorkerTerminals();
+    assert.equal(out.autoAllowed, true, String(end));
+    assert.equal(seen.length, 1);
+    assert.deepEqual([...out.workerTerminals], ["term_w1"]);
+  }
+});
+
 test("Pi historical warning does not block a configured current model", async () => {
   const adapter = new OrcaAdapter({
     run: async (_b, args) => ({

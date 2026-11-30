@@ -71,6 +71,123 @@ export class OrcaAdapter {
     );
     return result.terminals ?? [];
   }
+  // Orchestration worker pages (spec §3.2 / R2-05). Real Orca ≥1.4.281
+  // contract: workers[].terminal carries the handle, pagination rides
+  // result.nextCursor (sent back as --cursor), and every page restates
+  // scope.source. The set holds the terminals still occupied by the
+  // orchestration layer. A handle row releases its terminal only when the
+  // run is one this code knows ended AND the row says the terminal was
+  // released (and no longer reports liveness) — retained, release_unknown,
+  // missing fields and failed runs stay conservatively occupied. A
+  // handle-less row is a dispatch record with no terminal left to occupy:
+  // it is history — safe to ignore — ONLY when its state is a known end
+  // state AND it carries no live-occupancy evidence (review round 3, F2:
+  // an active/unknown state must never be waved through on the strength
+  // of an ended liveness alone). Any page that cannot prove the range is
+  // complete (missing scope, unknown row structure, failed call, repeated
+  // cursor, malformed cursor, page cap reached) forbids the automatic
+  // modes this round.
+  static #WORKER_DONE_STATES = new Set(["succeeded", "stopped", "abandoned"]);
+  // Handle-less history: done states plus failed (nothing left to hold).
+  static #WORKER_HISTORY_STATES = new Set([
+    ...OrcaAdapter.#WORKER_DONE_STATES,
+    "failed",
+  ]);
+  static #WORKER_ENDED_LIVENESS = new Set(["exited", "unverifiable"]);
+  static #workerReleased(worker) {
+    return (
+      OrcaAdapter.#WORKER_DONE_STATES.has(worker?.state) &&
+      worker?.terminalState === "released" &&
+      worker?.liveness !== "live"
+    );
+  }
+  async listWorkerTerminals(signal) {
+    const workerTerminals = new Set();
+    let autoAllowed = true;
+    let complete = false;
+    let cursor;
+    const seenCursors = new Set();
+    for (let page = 0; page < 64 && !complete; ++page) {
+      let result;
+      try {
+        result = await this.call(
+          [
+            "orchestration",
+            "worker-list",
+            "--environment",
+            "local",
+            ...(cursor ? ["--cursor", cursor] : []),
+          ],
+          undefined,
+          AbortSignal.any([
+            AbortSignal.timeout(8000),
+            ...(signal ? [signal] : []),
+          ]),
+        );
+      } catch {
+        // An interrupted page leaves the range unproven: keep what the
+        // earlier pages saw, but never let an automatic mode run on it.
+        autoAllowed = false;
+        break;
+      }
+      if (!Array.isArray(result?.workers)) {
+        // Page structure unknown — the rows cannot be classified.
+        autoAllowed = false;
+        break;
+      }
+      for (const worker of result.workers) {
+        const handle =
+          typeof worker?.terminal === "string" && worker.terminal
+            ? worker.terminal
+            : typeof worker?.handle === "string" && worker.handle
+              ? worker.handle
+              : null;
+        if (!handle) {
+          // A handle-less row is history, not occupancy, only when its
+          // state is a recognised end state AND it reports no liveness
+          // beyond the ended kinds (F2: state and liveness must BOTH say
+          // ended; an active/unknown state keeps the round conservative
+          // even when liveness says exited/unverifiable, and a live row
+          // is evidence no matter its state). `failed` is included here —
+          // the real host carries failed handle-less rows, and without a
+          // terminal there is nothing left to hold — while a HANDLE row
+          // keeps the stricter #workerReleased gate.
+          const stateEnded = OrcaAdapter.#WORKER_HISTORY_STATES.has(
+            worker?.state,
+          );
+          const livenessEnded =
+            OrcaAdapter.#WORKER_ENDED_LIVENESS.has(worker?.liveness);
+          if (!(stateEnded && livenessEnded)) autoAllowed = false;
+          continue;
+        }
+        if (!OrcaAdapter.#workerReleased(worker))
+          workerTerminals.add(handle);
+      }
+      if (result?.scope?.source !== "all") autoAllowed = false;
+      const next = result?.nextCursor;
+      if (next === null || next === undefined || next === "") {
+        // The real protocol ends the range with an absent or empty cursor.
+        complete = true;
+        break;
+      }
+      if (typeof next !== "string") {
+        // F3: any other type is a malformed page, not the end of the
+        // range — the pages seen so far stay proven, but the round is not
+        // trustworthy enough for an automatic mode.
+        autoAllowed = false;
+        break;
+      }
+      if (seenCursors.has(next)) {
+        // The host is repeating itself: the pages cannot be trusted.
+        autoAllowed = false;
+        break;
+      }
+      seenCursors.add(next);
+      cursor = next;
+    }
+    if (!complete) autoAllowed = false;
+    return { workerTerminals, autoAllowed };
+  }
   async targets(project) {
     const core = {
       id: project.worktreeId,

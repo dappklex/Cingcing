@@ -825,10 +825,15 @@ async function detail(id) {
   const terminals = await request("terminals", p);
   for (const t of terminals.filter(
     (t) =>
-      t.agentIdentity === (p.harness ?? "codex") &&
+      ["codex", "claude"].includes(t.agentIdentity) &&
       t.worktreeId === p.worktreeId,
   ))
-    select.add(new Option(t.title ?? t.handle, t.handle));
+    select.add(
+      new Option(
+        `${t.agentIdentity === "claude" ? "Claude Code" : "Codex"} · ${t.title ?? t.handle}`,
+        t.handle,
+      ),
+    );
   select.value = p.terminalHandle;
 }
 async function loadTerminals() {

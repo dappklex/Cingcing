@@ -580,7 +580,7 @@ test("native sync handler forwards a bound question and stops after plugin close
 });
 
 for (const harness of [undefined, "claude"]) {
-  test(`manual binding ${harness ? "accepts explicit" : "infers"} Claude identity and preserves it on rebind`, async (t) => {
+  test(`manual binding ${harness ? "accepts explicit" : "infers"} Claude identity and follows a cross-kind successor on rebind`, async (t) => {
     const f = await bindingFixture(t);
     const p = await f.handlers.get("bind")({
       ...f.input,
@@ -590,13 +590,12 @@ for (const harness of [undefined, "claude"]) {
     assert.equal(p.bootstrapStatus, "delivered");
     assert.equal(f.sent[0].terminalHandle, "claude-owner");
     assert.equal(f.sent[0].harness, "claude");
-    await assert.rejects(
-      f.handlers.get("rebind")({ id: p.id, terminalHandle: "codex-owner" }),
-    );
-    assert.equal(f.runtime.project(p.id).terminalHandle, "claude-owner");
-    await f.handlers.get("rebind")({ id: p.id, terminalHandle: "claude-next" });
-    assert.equal(f.runtime.project(p.id).harness, "claude");
-    assert.equal(f.runtime.project(p.id).terminalHandle, "claude-next");
+    // §5.3: the harness follows the target terminal's real identity —
+    // a Codex successor is a legal rebind and switches the harness. One
+    // changed rebind per fixture: the 60 s interval guards the next one.
+    await f.handlers.get("rebind")({ id: p.id, terminalHandle: "codex-owner" });
+    assert.equal(f.runtime.project(p.id).harness, "codex");
+    assert.equal(f.runtime.project(p.id).terminalHandle, "codex-owner");
   });
 }
 
@@ -971,18 +970,17 @@ test("decision card callback reports saved, cancelled and unverified clicks with
   assert.equal(state.deliveries.filter((d) => d.kind === "decision").length, 1);
 });
 
-test("Codex binding remains the default for actual Codex owners and cannot rebind to Claude", async (t) => {
+test("Codex binding remains the default for actual Codex owners and follows a Claude terminal on rebind", async (t) => {
   const f = await bindingFixture(t);
   const p = await f.handlers.get("bind")({
     ...f.input,
     terminalHandle: "codex-owner",
   });
   assert.equal(p.harness, "codex");
-  await assert.rejects(
-    f.handlers.get("rebind")({ id: p.id, terminalHandle: "claude-owner" }),
-  );
-  assert.equal(f.runtime.project(p.id).terminalHandle, "codex-owner");
-  assert.equal(f.runtime.project(p.id).harness, "codex");
+  // §5.3: a Claude successor is a legal follow target; the harness switches.
+  await f.handlers.get("rebind")({ id: p.id, terminalHandle: "claude-owner" });
+  assert.equal(f.runtime.project(p.id).terminalHandle, "claude-owner");
+  assert.equal(f.runtime.project(p.id).harness, "claude");
 });
 
 test("inbox inspection reads the proven project conversation and exposes no foreign sender as owner", async (t) => {

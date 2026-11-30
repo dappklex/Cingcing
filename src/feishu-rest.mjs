@@ -576,7 +576,15 @@ export class FeishuRestClient {
       attempt,
     );
     if (!response.data?.message_id) throw failure("send", "MISSING_RECEIPT");
-    return { messageId: response.data.message_id };
+    // The real create receipt also names the chat the message landed in
+    // (data.chat_id, present for p2p too) — pass it through so the caller
+    // can pin later callbacks to that chat.
+    return {
+      messageId: response.data.message_id,
+      ...(typeof response.data.chat_id === "string" && response.data.chat_id
+        ? { chatId: response.data.chat_id }
+        : {}),
+    };
   }
   async sendText({ text, ...options }) {
     required(text);

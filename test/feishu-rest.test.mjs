@@ -236,6 +236,24 @@ test("literal recipient, UUID, card, update and comment payloads remain exact", 
       data: { comment_ids: ["c"] },
     },
   ]);
+  // The real create receipt names the chat the message landed in; the
+  // client passes it through next to the message id (R-a: the decision
+  // records it to pin later callbacks).
+  f.state.result = Promise.resolve({
+    code: 0,
+    data: { message_id: "OM-1", chat_id: "oc-landed-here" },
+  });
+  assert.deepEqual(
+    await f.c.sendText({ receiveId: "o", text: "x" }),
+    { messageId: "OM-1", chatId: "oc-landed-here" },
+  );
+  f.state.result = Promise.resolve({ code: 0, data: { message_id: "OM-2" } });
+  assert.deepEqual(
+    await f.c.sendCard({ receiveId: "o", card: { schema: "2.0" } }),
+    { messageId: "OM-2" },
+  );
+  f.calls.shift();
+  f.calls.shift();
   f.state.result = Promise.resolve({ code: 0, data: { reply_id: "reply" } });
   assert.deepEqual(
     await f.c.replyComment({

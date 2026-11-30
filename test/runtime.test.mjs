@@ -43,7 +43,11 @@ async function fixture(t, { git = true } = {}) {
     },
     sendCard: async (data) => {
       sent.push(data);
-      return { messageId: "om-" + sent.length };
+      // Production receipt shape: the real Feishu create-card receipt names
+      // the chat the card landed in (data.chat_id) alongside message_id.
+      // Keeping the default honest is what exposed the cross-family chatId
+      // write (fix round 3, B1-新) and keeps it exposed.
+      return { messageId: "om-" + sent.length, chatId: "oc-dm-owner" };
     },
     updateCard: async () => {},
   };
@@ -1661,6 +1665,56 @@ test("decision is delivered only once and stale card is rejected", async (t) => 
   await f.runtime.card("p1", { ...event, eventId: "c2" });
   assert.equal(f.prompts.length, before + 1);
   assert.equal(f.store.snapshot().decisions[0].status, "resolved");
+});
+
+// B1-新 (fix round 3): the Feishu send receipt names the DM chat it landed
+// in. That chat_id is binding-follow evidence ONLY — a generic DM decide
+// card keeps its historical chatless decision row (decisionChatType infers
+// p2p from the absence), so a real-shape click still applies and the answer
+// still reaches the terminal; only a forwarded copy is refused.
+test("production card receipts keep DM decide cards chatless and clickable", async (t) => {
+  const f = await fixture(t);
+  const created = await f.runtime.agentAction("p1", {
+    action: "decide",
+    title: "选方案",
+    context: "需要决定",
+    options: [
+      { id: "a", label: "A" },
+      { id: "b", label: "B" },
+    ],
+    urgency: "urgent",
+  });
+  const saved = f.store.snapshot().decisions.at(-1);
+  assert.ok(saved.messageId);
+  assert.equal(saved.id, created.id);
+  // The receipt's chat_id must not leak into a generic decision: the row
+  // stays chatless, so the p2p class inference is untouched.
+  assert.equal(saved.chatId, undefined);
+  assert.equal(saved.chatType, undefined);
+  // The owner's real-shape click in the card's own DM applies and the
+  // answer is delivered to the terminal exactly once.
+  const before = f.prompts.length;
+  const event = {
+    eventId: "dm-decide-1",
+    actorId: "ou_owner",
+    chatId: "oc-dm-owner",
+    messageId: saved.messageId,
+    value: { projectId: "p1", decisionId: created.id, version: 1, choice: "a" },
+  };
+  assert.equal((await f.runtime.card("p1", event)).status, "applied");
+  assert.equal(f.prompts.length, before + 1);
+  assert.equal(f.store.snapshot().decisions.at(-1).status, "resolved");
+  // A forwarded copy (another message id, same chat) is refused and
+  // consumes nothing.
+  const copy = {
+    ...event,
+    eventId: "dm-decide-copy",
+    messageId: "om-forwarded",
+  };
+  const beforeCopy = f.store.snapshot();
+  assert.equal((await f.runtime.card("p1", copy)).status, "unauthorized");
+  assert.deepEqual(f.store.snapshot(), beforeCopy);
+  assert.equal(f.prompts.length, before + 1);
 });
 
 test("due checks wake the owner once, with no automatic message to human", async (t) => {
@@ -3655,23 +3709,24 @@ test("clear invalidates old final correlations and in-flight native snapshots", 
   assert.equal(f.sent.length, before);
 });
 
-test("queued owner input remains pinned and is blocked after owner rebind", async (t) => {
+test("queued owner input follows the owner rebind (§4.4 panel re-pin)", async (t) => {
   const f = await fixture(t);
   f.runtime.unreadyProjects.add("p1");
   await f.runtime.incoming("p1", chatEvent("owner-pinned", "必须留在原会话"));
   await f.runtime.rebind("p1", "other-owner");
   f.runtime.unreadyProjects.delete("p1");
-  const before = f.prompts.length;
   await f.runtime.flush();
-  assert.equal(
-    f.store
-      .snapshot()
-      .deliveries.find((d) => d.source?.messageId === "owner-pinned").status,
-    "blocked",
-  );
-  assert.ok(
-    !f.prompts.slice(before).some((x) => x.text.includes("必须留在原会话")),
-  );
+  // §4.4: a queued owner-lane row is re-pinned onto the new binding — its
+  // old-session anchor is cleared (row content is not consulted) so the
+  // message follows the new owner and the user never resends it.
+  const d = f.store
+    .snapshot()
+    .deliveries.find((x) => x.source?.messageId === "owner-pinned");
+  assert.equal(d.status, "input_accepted");
+  assert.equal(d.followedFrom.terminalHandle, "term1");
+  assert.equal(d.followedFrom.harness, "codex");
+  assert.equal(d.followedFrom.bindingRevision, 0);
+  assert.ok(f.prompts.some((x) => x.text.includes("必须留在原会话")));
 });
 
 test("blocked selected target gives one visible notice and never reroutes or retries", async (t) => {
@@ -5084,7 +5139,12 @@ test("blocked decision feedback requires the saved choice from the original card
             /选择已保存。通知原负责人会话时受阻，无需再次点击。\n\n【阻塞】$/,
           );
         } else {
-          assert.match(f.sent[0].text, /消息尚未提交，正在核对原会话/);
+          // T26 + P0 R1: the terminal_binding_missing sentence speaks the
+          // follow truth and its wire tail is two newlines + 【阻塞】.
+          assert.match(
+            f.sent[0].text,
+            /消息尚未提交：负责人会话已失效，正在查找接手的会话；找到后转交，找不到会另行通知，无需重发。\n\n【阻塞】$/,
+          );
         }
       }
 
@@ -5128,7 +5188,9 @@ test("verified terminal restoration retries only definitely unsubmitted anchored
     .deliveries.find((d) => d.source?.messageId === "recover-msg");
   assert.deepEqual(delivery.sessionAnchor, f.anchor);
   assert.ok(
-    f.sent.some((m) => /仅确认原会话恢复后继续提交/.test(m.text ?? "")),
+    f.sent.some((m) =>
+      /消息尚未提交：负责人会话已失效，正在查找接手的会话/.test(m.text ?? ""),
+    ),
   );
   await f.store.transact((s) => {
     for (const [id, status, kind] of [
