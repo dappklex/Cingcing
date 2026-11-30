@@ -188,6 +188,7 @@ test("binding recovery respects the real Claude route's project ownership throug
     ["p", "ou_owner", "cli_fixture"],
     ["selected", "ou_selected", "cli_selected"],
     ["ordinary", "ou_ordinary", "cli_ordinary"],
+    ["closing", "ou_closing", "cli_closing"],
   ]) {
     const workspacePath = join(dir, projectId);
     await mkdir(workspacePath);
@@ -208,6 +209,7 @@ test("binding recovery respects the real Claude route's project ownership throug
     projects: [
       { projectId: "p", ownerId: "ou_owner", appId: "cli_fixture", handoff },
       { projectId: "selected", ownerId: "ou_selected", appId: "cli_selected" },
+      { projectId: "closing", ownerId: "ou_closing", appId: "cli_closing" },
     ],
   });
   const probed = [];
@@ -239,8 +241,9 @@ test("binding recovery respects the real Claude route's project ownership throug
   assert.deepEqual(await command("p"), managed);
   await core.transact((s) => withdrawOwnerPilotHandover(s, "p", Date.now()));
   assert.deepEqual(await command("p"), healthy);
+  assert.deepEqual(await command("closing"), managed);
   await route.close();
-  assert.deepEqual(route.projects(), []);
+  assert.deepEqual(await command("closing"), healthy);
 });
 
 // What a file is, physically and byte for byte.

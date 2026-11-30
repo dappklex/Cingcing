@@ -4643,6 +4643,28 @@ export function createAtomicPlugin(host, config, options = {}) {
         run,
         assertAdmission,
         receipt,
+        resumeBindingFollow(projectId, eventId, resume) {
+          // The old ingress/transport proof was retired by the binding
+          // commit. Start a new owned job against that committed binding.
+          if (resourceClosed) return;
+          const pending = inCleanContext(() => run(async () => {
+            assertManagedIdentity();
+            const project = apply(mainStoreSnapshot, rawStore, []).projects.find(
+              (p) => p.id === projectId,
+            );
+            if (project?.bindingFollow?.eventId !== eventId) return;
+            const proof = authorityTracker.capture(projectId);
+            const check = () => {
+              assertAdmission();
+              assertManagedIdentity();
+              assertAuthorityTrackerProofCurrent({
+                tracker: authorityTracker, proof, projectId,
+              });
+            };
+            await resume(check);
+          }));
+          void apply(then, pending, [() => {}, () => {}]);
+        },
         write: (fn) => {
           assertAdmission();
           return run(() => gate.runWrite(fn));

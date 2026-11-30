@@ -858,6 +858,123 @@ if (!process.argv.includes("task5-child")) {
     },
   );
 
+  for (const trigger of ["command", "auto"]) {
+    test(`owned binding follow (${trigger}) drains through a fresh Feishu generation`, { timeout: 15000 }, async (t) => {
+      const rawMessage = (id, text) => ({
+        type: "im.message.receive_v1",
+        raw: {
+          event_id: "binding-event-" + id,
+          sender: { sender_type: "user", sender_id: { open_id: "FAKE-OWNER" } },
+          message: {
+            message_id: "binding-input-" + id,
+            chat_id: "FAKE-PRIVATE",
+            chat_type: "p2p",
+            message_type: "text",
+            content: JSON.stringify({ text }),
+          },
+        },
+      });
+      const fresh = rawMessage("fresh", "SYNTHETIC_FRESH");
+      const f = await integrated(t, {
+        controlEvents: trigger === "command"
+          ? [rawMessage("first", "/rebind"), rawMessage("racing", "/rebind"), fresh]
+          : [fresh],
+      });
+      await f.seedStore.transact((s) => {
+        s.deliveries.push({
+          ...s.deliveries.find((d) => d.id === "historical"),
+          id: "historical-uncertain-model",
+          kind: "message",
+          status: "uncertain",
+        });
+      });
+      const model = [];
+      const census = deferred();
+      const readiness = deferred();
+      f.controls.push(census, readiness);
+      let censusEntered = false;
+      let stale = false;
+      const live = await f.launch({
+        native: {},
+        orca: {
+          async terminals(p) {
+            return [{
+              handle: stale ? "successor" : "t",
+              worktreeId: p.worktreeId, worktreePath: p.workspacePath,
+              agentIdentity: p.harness, executionHostId: "local",
+              connected: true, writable: true, ptyId: "pty", incarnationId: "inc",
+            }];
+          },
+          async listWorkerTerminals() {
+            if (stale && trigger === "command" && !censusEntered) {
+              censusEntered = true;
+              await census.promise;
+            }
+            return { workerTerminals: new Set(), autoAllowed: true };
+          },
+          async send(p, text) {
+            model.push({ terminal: p.terminalHandle, text });
+            return { status: "turn_started" };
+          },
+        },
+      });
+      const old = live.runtime.connections.get("p");
+      const original = f.configurations[0];
+      await live.runtime.syncNative();
+      f.identityGate = readiness;
+      stale = true;
+      if (trigger === "command") {
+        f.emit();
+        await until(() => censusEntered);
+        f.emit();
+        await until(() => Atomics.load(f.gate, 6) === 2);
+        census.resolve();
+      } else {
+        const now = Date.now();
+        live.runtime.clock = () => now;
+        await live.runtime.syncNative();
+        live.runtime.clock = () => now + 120_001;
+        await live.runtime.syncNative();
+      }
+      const state = () => live.store.snapshot();
+      const project = () => state().projects[0];
+      const notice = () => state().messages.find((m) => m.id.endsWith(":notice"));
+      await until(() => project().terminalHandle === "successor");
+      assert.throws(() => original.use.assertCurrent());
+      await assert.rejects(old.sendText({ receiveId: "FAKE-OWNER", text: "late" }));
+      await assert.rejects(async () => original.callbacks.onMessage({
+        actorId: "FAKE-OWNER", chatId: "FAKE-PRIVATE", chatType: "p2p",
+        messageId: "binding-input-late", messageType: "text", text: "LATE",
+      }));
+      await until(() => project().componentHealth.transport.generation === 2 ||
+        ["sent", "uncertain"].includes(notice()?.status));
+      assert.equal(project().componentHealth.transport.generation, 2);
+      await until(() => f.rest.filter(([operation]) => operation === "identity").length === 2);
+      assert.deepEqual(model, []);
+      assert.equal(notice().status, "queued");
+      readiness.resolve({ code: 0, bot: { open_id: "FAKE-BOT" } });
+      await until(() => notice()?.status === "sent");
+      assert.equal(state().events.filter((e) => e.kind === "binding-followed").length, 1);
+      assert.equal(project().bindingRevision, 1);
+      assert.equal(state().messages.filter((m) => m.text === "/rebind").length,
+        trigger === "command" ? 1 : 0);
+      assert.ok(!state().messages.some((m) => m.source?.messageId === "binding-input-late"));
+      const bootstrap = state().deliveries.filter((d) => d.kind === "bootstrap" && d.id !== "historical");
+      assert.deepEqual(bootstrap.map((d) => d.status), ["turn_started"]);
+      f.emit();
+      await until(() => state().deliveries.some((d) =>
+        d.source?.messageId === "binding-input-fresh" && d.status === "turn_started"));
+      const delivery = state().deliveries.find((d) => d.source?.messageId === "binding-input-fresh");
+      assert.deepEqual(model.map((m) => m.terminal), ["successor", "successor"]);
+      await live.runtime.agentAction("p", { action: "send", replyTo: delivery.id, text: "SYNTHETIC_REPLY" });
+      const sends = f.rest.filter(([operation]) => operation === "send").map(([, payload]) => payload.data);
+      assert.equal(sends.filter((p) => p.uuid === notice().id).length, 1);
+      assert.deepEqual(sends.filter((p) => JSON.parse(p.content).text.includes("SYNTHETIC_REPLY")).map((p) => p.receive_id), ["FAKE-PRIVATE"]);
+      assert.deepEqual(state().messages.find((m) => m.id === f.historical.id), f.historical);
+      assert.equal(state().deliveries.find((d) => d.id === "historical-uncertain-model").status, "uncertain");
+    });
+  }
+
   for (const transition of ["paused", "archived", "rebind", "replace"])
     test(
       `valid ${transition} retires captured pair synchronously before queued Runtime work`,

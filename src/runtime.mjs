@@ -7374,8 +7374,29 @@ export class Runtime {
       return outcome;
     }
     this.bindingFollowObserved.delete(id);
-    await this.writeConnection(this.project(id));
-    await this.flushNow();
+    const owned = ownedRuntimes.get(this);
+    if (owned?.resumeBindingFollow) {
+      // Authority retirement closes the old connection during the commit.
+      // Keep the rows queued and return from the old source before flushing.
+      this.unreadyProjects.add(id);
+      owned.resumeBindingFollow(id, outcome.eventId, (assertAuthority) =>
+        this.serial(async () => {
+          const check = () => {
+            assertAuthority();
+            assertLegacyRuntime(this, id, undefined);
+            if (managedClaudeRouting.get(this)?.projects().includes(id))
+              throw managedRouteError();
+          };
+          check();
+          await this.writeConnection(this.project(id));
+          await this.connectNow(id, { [transportOnly]: true, check });
+          await this.flushNow({ projectId: id, check });
+        }),
+      );
+    } else {
+      await this.writeConnection(this.project(id));
+      await this.flushNow();
+    }
     return outcome;
   }
   // Bootstrap settlement (spec §4.3): a failed successor bootstrap speaks in
