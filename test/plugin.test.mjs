@@ -8,6 +8,7 @@ import { parseFeishuInbound } from "../src/feishu-inbound.mjs";
 
 test("plugin initializes persistent settings, exposes panel handlers, and never leaks stored credentials", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "cingcing-plugin-"));
+  const reportDirectory = join(dir, "retrospective");
   t.after(() => rm(dir, { recursive: true, force: true }));
   const handlers = new Map(),
     secrets = new Map();
@@ -37,6 +38,10 @@ test("plugin initializes persistent settings, exposes panel handlers, and never 
   const instance = await activatePlugin(host, {
     stateDirectory: dir,
     orca: { workspaces: async () => [] },
+    dailyRetrospective: {
+      reportDirectory,
+      now: () => Date.parse("2026-11-30T01:00:00+08:00"),
+    },
   });
   t.after(() => instance.close());
   assert.equal(
@@ -49,6 +54,21 @@ test("plugin initializes persistent settings, exposes panel handlers, and never 
     quietEnd: 7,
     dailyBudget: 5,
   });
+  await handlers.get("check")();
+  let automatedReport;
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    try {
+      automatedReport = await readFile(
+        join(reportDirectory, "daily-2026-11-29.md"),
+        "utf8",
+      );
+      break;
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+  assert.match(automatedReport, /未向飞书发送/);
   assert.equal((await handlers.get("snapshot")()).settings.dailyBudget, 5);
   assert.deepEqual(await handlers.get("workspaces")(), []);
   await assert.rejects(
