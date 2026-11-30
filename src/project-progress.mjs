@@ -11,6 +11,7 @@ const noticeKind = "worker-fault-notice";
 const psLimit = 200;
 const liveCheckLimit = 4;
 const descriptionLimit = 60;
+const settledStatuses = ["original_task_completed", "original_task_failed"];
 
 const projectRow = (state, project) =>
   (state.progressHistory ?? []).filter((row) => row.projectId === project.id);
@@ -24,12 +25,13 @@ export function validateProgressHistory(history, before = []) {
   for (const row of history) {
     if (
       !row ||
-      Object.keys(row).length !== (row.foldedAt === undefined ? 4 : 5) ||
+      Object.keys(row).length !== (row.foldedAt === undefined ? 5 : 6) ||
       (Object.hasOwn(row, "foldedAt") && !Number.isSafeInteger(row.foldedAt)) ||
       typeof row.projectId !== "string" ||
       !row.projectId ||
       typeof row.dispatchId !== "string" ||
       !selector.test(row.dispatchId) ||
+      !settledStatuses.includes(row.status) ||
       !Number.isSafeInteger(row.endedAt) ||
       (row.completionMessageId !== null &&
         (typeof row.completionMessageId !== "string" ||
@@ -39,9 +41,10 @@ export function validateProgressHistory(history, before = []) {
       throw TypeError("Invalid progress history");
     const original = prior.get(row.dispatchId);
     if (original) {
-      // 结算凭据一次定格；foldedAt 可加可去（折叠/恢复都可逆）。
+      // 结算结论与凭据一次定格；foldedAt 可加可去（折叠/恢复都可逆）。
       if (
         original.projectId !== row.projectId ||
+        original.status !== row.status ||
         original.endedAt !== row.endedAt ||
         !Object.is(original.completionMessageId, row.completionMessageId)
       )
@@ -60,11 +63,7 @@ export function settleProgressHistory(draft, now) {
   const rows = (draft.progressHistory ??= []);
   const settled = new Set(
     watches
-      .filter((watch) =>
-        ["original_task_completed", "original_task_failed"].includes(
-          watch.status,
-        ),
-      )
+      .filter((watch) => settledStatuses.includes(watch.status))
       .map((watch) => watch.dispatchId),
   );
   if (!settled.size) return false;
@@ -86,6 +85,7 @@ export function settleProgressHistory(draft, now) {
     rows.push({
       projectId: watch.projectId,
       dispatchId,
+      status: watch.status,
       endedAt: now,
       completionMessageId: watch.completionMessageId,
     });
@@ -100,12 +100,7 @@ export function progressSweepNeeded(state) {
   const watches = state.workerWatches ?? [];
   const rows = state.progressHistory ?? [];
   return watches.some((watch) => {
-    if (
-      !["original_task_completed", "original_task_failed"].includes(
-        watch.status,
-      )
-    )
-      return false;
+    if (!settledStatuses.includes(watch.status)) return false;
     if (rows.some((row) => row.dispatchId === watch.dispatchId)) return false;
     return !state.messages.some(
       (row) =>
@@ -182,14 +177,16 @@ const clipped = (value) => {
 
 const time = (clock) => new Date(clock()).toISOString().replace(/\.\d+Z$/, "Z");
 
-// 收集器：有界只读。登记过的原任务逐项重核（≤liveCheckLimit 项），其余按上次
-// 核对结果展示并注明；另取一页 worktree ps 做宿主侧观测。任何失败都降级为
-// 「观测不可用/覆盖不足」，绝不把缺失当零、把不可核实当退出。
+// 收集器：有界只读。先按全部可信登记形成完整清单（未完结优先、其后最新优先），
+// 限额只约束本轮重核对象；未重核项以上次登记结果展示并注明，绝不从清单消失。
+// 已收尾的历史凭据行（登记行已退役的）也进清单；另取一页 worktree ps 做宿主侧
+// 观测。任何失败都降级为「观测不可用/覆盖不足」，绝不把缺失当零、把不可核实当退出。
 export async function collectProgressEvidence({
   adapter,
   project,
   watches,
   history = [],
+  projects = [],
   receipts = [],
   signal,
   clock = Date.now,
@@ -197,25 +194,50 @@ export async function collectProgressEvidence({
   const tracked = (watches ?? []).filter(
     (watch) => watch.projectId === project.id,
   );
+  const historyRows = projectRow({ progressHistory: history }, project);
   const folded = new Set(
-    projectRow({ progressHistory: history }, project)
+    historyRows
       .filter((row) => row.foldedAt !== undefined)
       .map((row) => row.dispatchId),
   );
-  const retired = new Map(
-    projectRow({ progressHistory: history }, project).map((row) => [
-      row.dispatchId,
-      row,
-    ]),
-  );
+  const retired = new Map(historyRows.map((row) => [row.dispatchId, row]));
   const evidence = {
     observedAt: time(clock),
     items: [],
     host: { available: false, notes: [], commands: [], agents: [] },
     notes: [],
   };
-  const checks = tracked.slice(0, liveCheckLimit);
-  for (const watch of checks) {
+  // 重核选材：未完结优先，其后按登记倒序（最新优先）；限额只约束重核，
+  // 不约束清单 —— 全部登记项与历史行都进 items。
+  const order = tracked
+    .map((watch, index) => ({ watch, index }))
+    .sort(
+      (a, b) =>
+        Number(settledStatuses.includes(a.watch.status)) -
+          Number(settledStatuses.includes(b.watch.status)) || b.index - a.index,
+    )
+    .map((entry) => entry.watch);
+  const stale = (watch) => ({
+    fresh: false,
+    retired: retired.has(watch.dispatchId),
+    folded: folded.has(watch.dispatchId),
+    completionMessageId: watch.completionMessageId ?? null,
+    lastStatus: watch.status,
+    lastProgress: watch.progress,
+    windowFull: watch.windowFull === true,
+  });
+  for (const [position, watch] of order.entries()) {
+    if (position >= liveCheckLimit) {
+      evidence.items.push({
+        dispatchId: watch.dispatchId,
+        notifyOwner: watch.notifyOwner === true,
+        ...stale(watch),
+      });
+      evidence.notes.push(
+        `ctx ${watch.dispatchId} 本轮未重核（限额 ${liveCheckLimit} 项），以上次核对为准`,
+      );
+      continue;
+    }
     try {
       const result = await inspectWorkerIncident(adapter, watch.dispatchId, {
         signal,
@@ -238,25 +260,31 @@ export async function collectProgressEvidence({
         fresh: true,
       });
     } catch {
-      const prior = retired.get(watch.dispatchId);
       evidence.items.push({
         dispatchId: watch.dispatchId,
         notifyOwner: watch.notifyOwner === true,
-        fresh: false,
-        retired: retired.has(watch.dispatchId),
-        folded: folded.has(watch.dispatchId),
-        completionMessageId: prior?.completionMessageId ?? null,
-        windowFull: false,
+        ...stale(watch),
+        completionMessageId: retired.get(watch.dispatchId)?.completionMessageId ?? null,
       });
       evidence.notes.push(
-        `ctx ${watch.dispatchId.slice(4, 12)} 宿主此刻不可达，以上为登记结果`,
+        `ctx ${watch.dispatchId} 宿主此刻不可达，以上为登记结果`,
       );
     }
   }
-  for (const watch of tracked.slice(liveCheckLimit))
-    evidence.notes.push(
-      `ctx ${watch.dispatchId.slice(4, 12)} 本轮未重核（限额 ${liveCheckLimit} 项），以上次核对为准`,
-    );
+  // 历史独有行（登记行已退役）：只按定格的历史凭据展示，不再发起宿主核对。
+  for (const row of historyRows) {
+    if (tracked.some((watch) => watch.dispatchId === row.dispatchId)) continue;
+    evidence.items.push({
+      dispatchId: row.dispatchId,
+      notifyOwner: false,
+      fresh: false,
+      retired: true,
+      folded: folded.has(row.dispatchId),
+      completionMessageId: row.completionMessageId,
+      settledStatus: row.status,
+      windowFull: false,
+    });
+  }
   // 宿主侧观测：一页 worktree ps，字段白名单投影；缺失/截断只注明覆盖，不断言。
   try {
     const page = await adapter.call(
@@ -283,6 +311,22 @@ export async function collectProgressEvidence({
           childIds.has(row.worktreeId),
       );
       evidence.host.childCount = subtree.length;
+      // 本项目的真实子树若已登记为其它项目（任何 owner），其内容一律排除；
+      // 只保留结构计数。宿主面按树不按项目 —— 这道排除是跨项目隔离的边界。
+      const otherProjects = new Set(
+        (projects ?? [])
+          .filter(
+            (p) =>
+              p && p.id !== project.id && typeof p.worktreeId === "string",
+          )
+          .map((p) => p.worktreeId),
+      );
+      const foreign = subtree.filter((row) => otherProjects.has(row.worktreeId));
+      const mine = subtree.filter((row) => !otherProjects.has(row.worktreeId));
+      if (foreign.length)
+        evidence.host.notes.push(
+          `${foreign.length} 个子树已登记为其它项目，其内容已排除`,
+        );
       const cancelled = new Set(
         receipts
           .filter(
@@ -292,7 +336,8 @@ export async function collectProgressEvidence({
           )
           .map((receipt) => receipt.providerId),
       );
-      for (const row of [root, ...subtree])
+      let unnamed = 0;
+      for (const row of [root, ...mine])
         for (const agent of Array.isArray(row.agents) ? row.agents : []) {
           if (!agent || typeof agent !== "object") continue;
           evidence.host.agents.push({
@@ -302,22 +347,32 @@ export async function collectProgressEvidence({
             subagentObservation: clipped(agent.subagentObservation ?? ""),
             activity: clipped(agent.activity?.status ?? ""),
           });
-          for (const child of Array.isArray(agent.children) ? agent.children : [])
-            if (child?.kind === "command" && typeof child.providerId === "string")
-              evidence.host.commands.push({
-                providerId: child.providerId,
-                description: clipped(child.description),
-                state: clipped(child.state ?? "未知"),
-                observedAt:
-                  Number.isSafeInteger(child.observedAt) &&
-                  child.observedAt > 0
-                    ? new Date(child.observedAt)
-                        .toISOString()
-                        .replace(/\.\d+Z$/, "Z")
-                    : null,
-                cancelReceipt: cancelled.has(child.providerId),
-              });
+          for (const child of Array.isArray(agent.children) ? agent.children : []) {
+            if (child?.kind !== "command") continue;
+            if (typeof child.providerId !== "string") {
+              unnamed++;
+              continue;
+            }
+            evidence.host.commands.push({
+              providerId: child.providerId,
+              description: clipped(child.description),
+              state: clipped(child.state ?? "未知"),
+              observedAt:
+                Number.isSafeInteger(child.observedAt) && child.observedAt > 0
+                  ? new Date(child.observedAt)
+                      .toISOString()
+                      .replace(/\.\d+Z$/, "Z")
+                  : null,
+              cancelReceipt: cancelled.has(child.providerId),
+            });
+          }
         }
+      if (unnamed)
+        evidence.host.notes.push(
+          `${unnamed} 行后台命令缺标识（providerId），未列出`,
+        );
+      if (evidence.host.commands.some((command) => !command.observedAt))
+        evidence.host.notes.push("部分后台命令缺宿主观测时间，仅标覆盖未知");
       if (page?.truncated === true)
         evidence.host.notes.push("宿主页面截断，仅覆盖本页行");
     }
@@ -337,7 +392,9 @@ export function progressSummaryText({ project, evidence, now }) {
       ? "同树 worker"
       : item.sameTree === false
         ? "独立子树（登记时已核父关系）"
-        : "已登记原任务";
+        : item.retired
+          ? "已收尾"
+          : "已登记原任务";
     const basis = item.fresh
       ? [
           item.statusLabel,
@@ -346,7 +403,18 @@ export function progressSummaryText({ project, evidence, now }) {
           item.windowFull ? "邮箱窗口已满" : null,
           item.completionMessageId ? `凭据 ${item.completionMessageId}` : null,
         ].filter(Boolean)
-      : ["登记结果（本轮未重核）"];
+      : item.retired
+        ? [
+            statusText[item.settledStatus] ?? "已收尾",
+            item.completionMessageId ? `凭据 ${item.completionMessageId}` : null,
+          ].filter(Boolean)
+        : [
+            "登记结果（本轮未重核）",
+            statusText[item.lastStatus] ?? item.lastStatus,
+            progressText[item.lastProgress] ?? item.lastProgress,
+            item.windowFull ? "邮箱窗口已满" : null,
+            item.completionMessageId ? `凭据 ${item.completionMessageId}` : null,
+          ].filter(Boolean);
     const marker = item.folded ? "已折叠" : item.retired ? "已自动收尾" : null;
     (item.retired ? finished : running).push(
       [

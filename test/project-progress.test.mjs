@@ -764,6 +764,48 @@ test("默认关闭：进度命令按普通文本投递，watch 也不写历史�
   assert.equal(f.sent.length, 0, "关闭时不产生进度摘要回复");
 });
 
+test("限额只约束本轮重核：五条收尾 + 一条在跑 → 全部如实列出，当前任务不消失（B1）", async (t) => {
+  const table = { shows: {}, inbox: {}, ps: null };
+  const f = await fixture(t, { table });
+  table.ps = psPage({ root: rootRow(f.bindings.p1) });
+  const watch = await watchFixture(t, f, table);
+  for (const i of [1, 2, 3, 4, 5]) {
+    const id = "ctx_hist" + i;
+    const show = settledShow({ id, workspaceId: f.bindings.p1 });
+    table.shows[id] = show;
+    table.inbox[runKey(id)] = {
+      messages: [doneReceipt(show, { id: "msg_done_h" + i })],
+    };
+    await watch.register({ projectId: "p1", dispatchId: id });
+  }
+  table.shows.ctx_run1 = settledShow({
+    id: "ctx_run1",
+    workspaceId: f.bindings.p1,
+    status: "running",
+  });
+  await watch.register({ projectId: "p1", dispatchId: "ctx_run1" });
+  await incoming(f, "项目进度");
+  await flush(f);
+  const text = lastReply(f);
+  // 当前在跑项不因限额消失，也不得断言「无追踪」。
+  assert.match(text, /进行中（1）/);
+  assert.match(text, /ctx_run1 · /);
+  assert.doesNotMatch(text, /进行中：无已登记原任务在追踪/);
+  // 五条历史全部在列，计数真实。
+  assert.match(text, /已收尾·追踪已结束（5）/);
+  for (const i of [1, 2, 3, 4, 5])
+    assert.match(text, new RegExp("ctx_hist" + i + " · "));
+  assert.match(text, /凭据 msg_done_h3/);
+  // 限额只约束重核对象：在跑项本轮必须被真实重核。
+  const rechecked = f.adapter.calls.filter(
+    (args) => args[1] === "worker-show" && args[3] === "ctx_run1",
+  );
+  assert.ok(rechecked.length >= 1, "在跑项必须本轮重核");
+  // 历史收尾行的结算结论随凭据定格（成功/失败可区分）。
+  assert.doesNotMatch(text, /ctx_hist1[\s\S]*已结算（失败/);
+  assert.equal(f.prompts.length, 0);
+});
+
 test("宿主不可达 → 降级展示登记结果与覆盖说明，绝不断言退出或已结算", async (t) => {
   const table = {};
   const f = await fixture(t, { table });
@@ -784,7 +826,7 @@ test("宿主不可达 → 降级展示登记结果与覆盖说明，绝不断言
   });
   const text = progressSummaryText({ project, evidence, now: f.now() });
   assert.match(text, /登记结果（本轮未重核）/);
-  assert.match(text, /宿主此刻不可达/);
+  assert.match(text, /ctx_dead1 宿主此刻不可达，以上为登记结果/);
   assert.match(text, /宿主工作区观测不可用/);
   assert.doesNotMatch(text, /已结算/);
   assert.doesNotMatch(text, /已退出/);
