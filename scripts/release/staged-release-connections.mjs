@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { observeConnections, projectConnection } from "./cutover-connections.mjs";
 import { assertProjectRoster, need, sha } from "./owner-pilot-site.mjs";
+import { projectBinding, qualifyStagedRoster } from "./staged-roster-evidence.mjs";
 
 export const stagedStopReceipt = (site) => join(site.stage, "prestop-admission.json");
 
@@ -26,16 +27,19 @@ function activeBindings(site, state) {
   need(ids.length && new Set(ids).size === ids.length &&
     isDeepStrictEqual(projects.map((p) => p.id).sort(), ids),
     "Protected project roster changed");
-  return ids.map((id) => {
-    const p = projects.find((project) => project.id === id);
-    return [id, p.appId, p.ownerId, p.bindingRevision ?? 0,
-      p.worktreeId ?? null, p.workspacePath ?? null, p.terminalHandle ?? null];
-  });
+  return ids.map((id) => projectBinding(projects.find((p) => p.id === id), Boolean(site.admissionGate?.rosterAuthority)));
 }
 
 export function assertStagedBindings(site, state) {
   need(isDeepStrictEqual(site.admissionGate.bindings, activeBindings(site, state)),
     "Protected project binding changed");
+}
+
+function matchingLiveBinding(site, saved, running) {
+  const keys = site.admissionGate.rosterAuthority
+    ? ["appId", "ownerId", "workspacePath", "worktreeId", "terminalHandle", "harness"]
+    : ["appId", "ownerId"];
+  return keys.every((key) => saved[key] === running[key]);
 }
 
 export function checkStagedConnections(site, state, live, fault = null) {
@@ -47,7 +51,7 @@ export function checkStagedConnections(site, state, live, fault = null) {
     const running = live.projects.find((p) => p.id === id);
     const transport = running.componentHealth?.transport;
     const generation = transport?.generation;
-    need(running.appId === saved.appId && running.ownerId === saved.ownerId &&
+    need(matchingLiveBinding(site, saved, running) &&
       Number.isSafeInteger(generation) && generation > 0 &&
       saved.componentHealth?.transport?.generation === generation,
       "Protected project transport identity changed: " + id);
@@ -64,7 +68,9 @@ export function checkStagedConnections(site, state, live, fault = null) {
   });
 }
 
-export function bindPredecessorFault(site, state, live, projectId) {
+export function bindPredecessorFault(site, state, live, projectId, authority) {
+  const roster = authority ? qualifyStagedRoster(site, state, authority) : { bindings: activeBindings(site, state) };
+  const activeProjects = roster.bindings.map(([id]) => id);
   need(projectId === null || site.activeProjects.includes(projectId),
     "Declared predecessor fault is outside the protected roster: " + projectId);
   const gate = {
@@ -72,18 +78,21 @@ export function bindPredecessorFault(site, state, live, projectId) {
       id: projectId,
       generation: live.projects.find((p) => p.id === projectId)?.componentHealth?.transport?.generation,
     },
-    bindings: activeBindings(site, state),
+    ...roster,
   };
-  checkStagedConnections({ ...site, admissionGate: gate }, state, live, gate.fault);
+  checkStagedConnections({ ...site, activeProjects, admissionGate: gate }, state, live, gate.fault);
   return gate;
 }
 
 export function checkStagedFallback(site, sealedState, state, live) {
-  const activeProjects = sealedState.projects.filter((p) => p.status === "active").map((p) => p.id);
+  const frozen = Boolean(site.admissionGate.rosterAuthority);
+  if (frozen) assertStagedBindings(site, sealedState);
+  const activeProjects = frozen ? site.activeProjects :
+    sealedState.projects.filter((p) => p.status === "active").map((p) => p.id);
   need(site.activeProjects.every((id) => activeProjects.includes(id)),
     "Original protected project roster changed in the rollback seal");
   const rollback = { ...site, activeProjects };
-  rollback.admissionGate = { bindings: activeBindings(rollback, sealedState) };
+  if (!frozen) rollback.admissionGate = { bindings: activeBindings(rollback, sealedState) };
   assertProjectRoster(live, rollback);
   assertProjectRoster(state, rollback);
   assertStagedBindings(rollback, state);
@@ -92,7 +101,7 @@ export function checkStagedFallback(site, sealedState, state, live) {
   for (const id of activeProjects) {
     const saved = state.projects.find((p) => p.id === id);
     const running = live.projects.find((p) => p.id === id);
-    need(running.appId === saved.appId && running.ownerId === saved.ownerId,
+    need(matchingLiveBinding(rollback, saved, running),
       "Rollback project identity changed: " + id);
     need(id === fault || (observed.status[id] === "connected" &&
       saved.componentHealth?.transport?.state === "connected" &&

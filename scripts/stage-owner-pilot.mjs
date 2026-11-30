@@ -41,6 +41,7 @@ import {
   stagedStopEvidence,
   stagedStopReceipt,
 } from "./release/staged-release-connections.mjs";
+import { qualifyStagedRoster, withStagedRosterAuthority } from "./release/staged-roster-evidence.mjs";
 import {
   deadHandoverPredecessor,
   liveHandoverPredecessor,
@@ -652,14 +653,14 @@ if (
     need(running.length === 1 && running[0].isDev &&
       running[0].status === "running" && !running[0].needsReconsent,
       "Original plugin is not current");
-    const predecessor = JSON.parse(readFileSync(join(evidence.predecessorStage, "site.json")));
     const path = join(evidence.predecessorStage, "candidate");
-    need(predecessor.candidate === path, "Predecessor candidate root changed");
     const observed = stagedPredecessorSnapshot(siteLike, evidence.predecessor.pid, path);
-    admissionGate = bindPredecessorFault(
-      predecessor, observed.state, observed.snap,
-      admissionMode === "all-online" ? null : admissionMode,
-    );
+    admissionGate = withStagedRosterAuthority(evidence.predecessorStage, stateDir, observed.state,
+      evidence.fileSha256, (predecessor, authority) => {
+        need(predecessor.candidate === path, "Predecessor candidate root changed");
+        return bindPredecessorFault(predecessor, observed.state, observed.snap,
+          admissionMode === "all-online" ? null : admissionMode, authority);
+      });
     digest = sha(JSON.stringify(["cingcing/staged-candidate/v1", stage, evidence.digest, admissionGate]));
   }
   if (action === "inspect-handover-predecessor") {
@@ -1263,10 +1264,20 @@ if (
     if (spec.atomicPredecessor || spec.recoveredR8) assertAtomicPilotStopped(spec, state);
     if (spec.admissionGate) {
       const observed = stagedPredecessorSnapshot(spec, spec.oldWorker, spec.oldRoot);
-      liveHandoverPredecessor({
+      const evidence = liveHandoverPredecessor({
         stateDir: spec.stateDir, state: observed.state,
         host: { hostPid: spec.hostPid, runtimeId: spec.runtimeId, hostProcess: spec.hostProcess },
       });
+      if (spec.admissionGate.rosterAuthority) {
+        need(evidence.predecessorStage === spec.ownerPilotHandoverPredecessor.stage,
+          "Staged predecessor changed");
+        withStagedRosterAuthority(evidence.predecessorStage, spec.stateDir, observed.state,
+          evidence.fileSha256, (predecessor, authority) => {
+            const currentGate = bindPredecessorFault(predecessor, observed.state, observed.snap,
+              spec.admissionGate.fault?.id ?? null, authority);
+            assert.deepEqual(currentGate, spec.admissionGate, "Predecessor roster evidence changed");
+          });
+      }
       const ready = checkStagedConnections(spec, observed.state, observed.snap, spec.admissionGate.fault);
       // Refresh only the observation of the exact fault bound at prepare.
       recordStagedStop(spec, ready);
@@ -1366,6 +1377,14 @@ if (
       const stagedPredecessor = spec.admissionGate && stagedStopEvidence(spec);
       if (spec.admissionGate) {
         assertStagedBindings(spec, state);
+        if (spec.admissionGate.rosterAuthority)
+          withStagedRosterAuthority(spec.ownerPilotHandoverPredecessor.stage, spec.stateDir, state,
+            undefined, (predecessor, authority) => {
+              const expected = qualifyStagedRoster(predecessor, state, authority);
+              need(expected.rosterAuthority === spec.admissionGate.rosterAuthority &&
+                JSON.stringify(expected.bindings) === JSON.stringify(spec.admissionGate.bindings),
+                "Predecessor roster evidence changed before sealing");
+            });
         assertLedgerExecutorsStopped(spec);
       }
       need(
@@ -1629,12 +1648,15 @@ if (action === "record-candidate" || action === "observe-before-rollback") {
   const seal = JSON.parse(readFileSync(join(spec.backup,"handoff.json")));
   if (spec.admissionGate && action === "record-candidate") {
     need(seal.stagedPredecessorSha === stagedStopEvidence(spec).hash, "Sealed predecessor observation changed");
-    if (snapshot.candidateAdmission?.state === "pending") {
+    if (spec.admissionGate.rosterAuthority || snapshot.candidateAdmission?.state === "pending")
       checkStagedConnections(spec, current, snapshot);
+    if (snapshot.candidateAdmission?.state === "pending") {
       hostQuery(spec, ["plugin", "dev", "request", spec.candidate, "admit-candidate"]);
     } else need(snapshot.candidateAdmission?.state === "open", "Missing candidate admission gate");
     const complete = JSON.parse(readFileSync(join(stage, "candidate-complete.json")));
     assert.deepEqual(complete.generation, generation, "Completed writer identity changed");
+    if (spec.admissionGate.rosterAuthority)
+      assert.deepEqual(complete.roster, spec.activeProjects, "Completed candidate roster changed");
     console.log(JSON.stringify({
       ...receipt, admission: "open", unservedIngress: snapshot.candidateAdmission.unserved,
     }));
@@ -1708,6 +1730,7 @@ if (action === "seal-rollback") {
     );
     try {
       db.exec("BEGIN EXCLUSIVE");
+      if (spec.admissionGate?.rosterAuthority) assertStagedBindings(spec, stateAt(spec));
       const dir = join(stage, "postpilot-backup");
       mkdirSync(dir, { mode: 0o700 });
       const sql = join(spec.stateDir, "conversations.sqlite");
