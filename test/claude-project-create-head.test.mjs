@@ -315,7 +315,14 @@ test("synthetic full inbound: a pasted quote creates nothing, and the same name 
 
   // 2. The same name, asked plainly: created once, told once, the name taken.
   const plain = "请创建项目「甲」";
-  assert.equal((await service.receive("p", event("om_plain", plain), transport)).status, "received");
+  const original = event("om_plain", plain);
+  assert.equal(service.stage("p", original, transport.appId).status, "received");
+  assert.equal(service.stage("p", original, transport.appId).status, "duplicate");
+  assert.equal(rows("SELECT message_id FROM claude_dm_sources WHERE message_id = 'om_plain'").length, 1);
+  assert.deepEqual(calls.create, []);
+  assert.deepEqual(creationNotices(), []);
+  service.resume("p", transport);
+  service.resume("p", transport);
   await eventually(() => settled.has("om_plain"));
   assert.equal(settled.get("om_plain").creation, "created");
   assert.deepEqual(calls.create, [

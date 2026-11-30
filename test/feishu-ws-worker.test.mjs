@@ -4,7 +4,7 @@ import { Worker } from "node:worker_threads";
 import * as sdk from "@larksuiteoapi/node-sdk";
 import { runFeishuWsWorker } from "../src/feishu-ws-worker.mjs";
 const context = { v: 2, runId: "r", instanceId: "i", generation: 1 };
-test("locked SDK sends message success only on parent credit and keeps immediate card response", async (t) => {
+test("locked SDK waits for exact message credit and restores immediate cards after admission", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let receive, client;
   let socketOpen = true;
@@ -36,7 +36,10 @@ test("locked SDK sends message success only on parent credit and keeps immediate
     },
   });
   const control = (type, payload) => receive(JSON.stringify({ ...context, type, payload }));
-  control("start", { appId: "app", appSecret: "fake", botId: "bot", controlEvents: ["card-event"] });
+  control("start", {
+    appId: "app", appSecret: "fake", botId: "bot",
+    controlEvents: ["card-event"], holdIngressAck: true,
+  });
   t.after(() => client.dataCache.destroy());
   const message = (id, content = '{"text":"hello"}') => ({
     sender: { sender_type: "user", sender_id: { open_id: "owner" } },
@@ -60,10 +63,19 @@ test("locked SDK sends message success only on parent credit and keeps immediate
   const frame = ipc.find(({ type }) => type === "canonical-event");
   assert.equal(frame.payload.messageId, "ordinary");
 
-  await deliver("card", {
+  const card = {
     operator: { open_id: "owner" }, context: { open_chat_id: "dm", open_message_id: "sent-card" },
     action: { value: { projectId: "p", decisionId: "d", version: 1, choice: "yes" } },
-  }, "card.action.trigger");
+  };
+  const heldCard = deliver("held-card", card, "card.action.trigger");
+  await turn();
+  assert.equal(responses.has("held-card"), false);
+  control("ack", { seq: ipc.find(({ type }) => type === "card-event").seq });
+  await heldCard;
+  assert.equal(responses.get("held-card").code, 200);
+  assert.match(Buffer.from(responses.get("held-card").data, "base64").toString(), /本次点击未执行/u);
+  control("release-ingress-ack", {});
+  await deliver("card", card, "card.action.trigger");
   assert.equal(responses.get("card").code, 200);
   assert.ok(ipc.some(({ type }) => type === "card-event"));
   assert.equal(responses.has("ordinary"), false);

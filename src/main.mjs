@@ -5295,7 +5295,13 @@ export function createAtomicPlugin(host, config, options = {}) {
             .map((key) => [key, event[key]]),
         );
         return storeTransaction((draft) => {
-          const result = mayQueue && actualRuntime.recordCandidateText(draft, identity.projectId, event);
+          const current = draft.projects.find((item) => item.id === identity.projectId);
+          const sameBinding = current?.appId === identity.appId &&
+            current.ownerId === project.ownerId &&
+            (current.bindingRevision ?? 0) === (project.bindingRevision ?? 0) &&
+            current.componentHealth?.transport?.generation === identity.generation;
+          const result = mayQueue && sameBinding &&
+            actualRuntime.recordCandidateText(draft, identity.projectId, event);
           if (result) return result;
           if (!draft.events.some((record) => record.id === id))
             draft.events.push({
@@ -5694,7 +5700,15 @@ export function createAtomicPlugin(host, config, options = {}) {
                 pilot.binding.scope.projectId === identity.projectId &&
                 pilot.binding.sourceAudience.externalChatId === event?.chatId &&
                 pilot.binding.sourceAudience.chatType === (event.chatType ?? "p2p");
-              if (candidatePending) return retainCandidateIngress("message", event, !reserved);
+              if (candidatePending) {
+                guard();
+                if (!reserved && claudeRouting?.stage && event?.chatType === "p2p") {
+                  const receipt = claudeRouting.stage(identity.projectId, event, identity.appId);
+                  if (receipt?.status === "received" || receipt?.status === "duplicate")
+                    return Promise.resolve(receipt);
+                }
+                return retainCandidateIngress("message", event, !reserved);
+              }
               if (typeof event?.text === "string" && (event.text.startsWith(ownerSuccessorCommand) || event.text.startsWith(independentCommand) || event.text.startsWith(independentLoginCommand)) && !managedAssembly?.pilot?.successor)
                 return context.getStore()?.pending && context.getStore().dispatchCheck===guard
                   ? receiveSuccessor(event, group, () => apply(callbackFns.onMessage,undefined,[event,{check:guard}]))

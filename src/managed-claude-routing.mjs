@@ -146,6 +146,12 @@ export function composeManagedClaudeRouting({ routing, suspended, projects }) {
     receive(projectId, event, transport) {
       return routeFor(projectId).receive(projectId, event, transport);
     },
+    stage(projectId, event, appId) {
+      return routeFor(projectId).stage?.(projectId, event, appId);
+    },
+    resume(projectId, transport) {
+      return routeFor(projectId).resume?.(projectId, transport);
+    },
     status(projectId) {
       return routeFor(projectId).status(projectId);
     },
@@ -970,7 +976,7 @@ export async function startManagedClaudeRouting(options) {
       });
   };
 
-  function route(binding, event, transport) {
+  function route(binding, event, transport, defer = false) {
     if (closed || binding.retired || !binding.authorized) return { status: "ignored" };
     if (
       !isCanonicalFeishuInbound(event) ||
@@ -1008,6 +1014,8 @@ export async function startManagedClaudeRouting(options) {
     const sourceKey = event.messageId;
     if (binding.jobs.has(sourceKey) || store.hasClaudeSource(binding.projectId, sourceKey))
       return { status: "duplicate" };
+    const pendingEvent = pendingPayload(binding, event);
+    if (defer && pendingEvent === null) return { status: "ignored" };
     const claimed = store.claimClaudeSource({
       projectId: binding.projectId,
       channelId: binding.channelId,
@@ -1015,9 +1023,10 @@ export async function startManagedClaudeRouting(options) {
       eventId: event.eventId,
       actorId: event.actorId,
       claimedAt: Date.now(),
-      pendingEvent: pendingPayload(binding, event),
+      pendingEvent,
     });
     if (!claimed) return { status: "duplicate" };
+    if (defer) return { status: "received" };
     binding.jobs.set(sourceKey, { check: null });
     const run = enqueue(binding, event, transport);
     return { status: "received", run };
@@ -1370,6 +1379,21 @@ export async function startManagedClaudeRouting(options) {
       }
       if (settled.run) track(projectId, event.messageId, settled.run);
       return Promise.resolve({ status: settled.status });
+    },
+    stage(projectId, event, appId) {
+      const binding = byProject.get(projectId);
+      if (!binding || closed || binding.retired || !binding.authorized ||
+        !isCanonicalFeishuInbound(event) || event.messageType !== "text" ||
+        event.text.trim().startsWith("/"))
+        return { status: "ignored" };
+      try {
+        checkBinding(binding);
+      } catch (error) {
+        if (error?.code === "authorization_revoked") return { status: "ignored" };
+        throw error;
+      }
+      assertLedgerFile();
+      return route(binding, event, { appId }, true);
     },
     // One fresh transport, one pass over the claims that provably never
     // started: the ledger's positive proof decides (no dispatch row, or one
