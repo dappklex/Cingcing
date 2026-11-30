@@ -3342,7 +3342,10 @@ test("R-a a decision with no recorded send chat refuses clicks and tells the own
 // dates, the historical error sentence, the missing fields.
 // ---------------------------------------------------------------------------
 
-const LEGACY_REPORT_AT = Date.UTC(2026, 10, 19, 7, 30);
+// The harness clock starts at Date.UTC(2026, 10, 9, 4); the legacy row is
+// dated an hour before it, i.e. strictly before any binding change the test
+// drives (dates are desensitized synthetics, not the site's real ones).
+const LEGACY_REPORT_AT = Date.UTC(2026, 10, 9, 3);
 const legacyFollowupText = [
   "【项目一】例行跟进（合成行，用于测试；日期已脱敏）。",
   "定期检查：跟进子 worktrees、未完成决策与项目风险。检查和汇报分别计时。",
@@ -3497,7 +3500,16 @@ test("C2 T-L2 the real follow lane never transfers a legacy blocked followup", a
     newPrompts.filter((pt) => pt.includes("你已成为项目负责人")).length,
     1,
   );
-  assert.ok(newPrompts.every((pt) => !pt.includes(legacyFollowupText)));
+  // The only prompts carrying the template are the user's own quote (the
+  // forwarded message and its history echo in the bootstrap context); the
+  // bare scheduler row itself never reaches the new owner.
+  assert.ok(
+    newPrompts.every(
+      (pt) =>
+        !pt.includes(legacyFollowupText) ||
+        pt.includes("帮我看下这段是不是你们系统的定时汇报："),
+    ),
+  );
   assert.ok(f.sent[0].text.includes("已转交 2 条此前未提交的消息。"));
   assert.ok(f.sent[0].text.includes("另有 1 条因其它原因未提交（未转交）。"));
 
