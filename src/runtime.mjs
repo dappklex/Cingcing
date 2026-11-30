@@ -69,6 +69,7 @@ import {
   BINDING_FOLLOW_OWNERSHIP_UNAVAILABLE,
   bindingFollowOwnershipUnavailableText,
   BINDING_FOLLOW_NONE_OPTION_ID,
+  BINDING_FOLLOW_ORDER,
   FORWARD_PREFIX,
   bindingFollowAutoNoticeText,
   bindingFollowBootstrapFailedText,
@@ -6622,8 +6623,17 @@ export class Runtime {
       return;
     }
     await this.#bindingFollowReachable(before);
+    // The Master seat is fetched only when the binding is actually stale —
+    // a healthy project never pays for the second fetch.
+    const master =
+      observeBinding(before, rows, new Set(), { autoAllowed: true }).state ===
+      "stale"
+        ? await this.#bindingFollowMasterView(before)
+        : null;
     const observed = observeBinding(before, rows, new Set(), {
       autoAllowed: true,
+      master,
+      excluded: this.#bindingFollowExcludedHandles(before.id),
     });
     const now = this.clock();
     const entry = this.bindingFollowObserved.get(id);
@@ -6797,6 +6807,51 @@ export class Runtime {
       return { workerTerminals: new Set(), autoAllowed: false };
     }
   }
+  // master-owner-follow: the trusted Master seat is the project-authorized
+  // main workspace. This helper only runs AFTER the local view came back
+  // stale (a healthy binding never pays for the second fetch), and every
+  // failure degrades to "no master this round" — the view then behaves
+  // exactly like the pre-master line. The adapter refuses to name a master
+  // unless Orca's own evidence (isMainWorktree, same repo, local host)
+  // proves exactly one.
+  async #bindingFollowMasterView(p) {
+    if (typeof this.orca.authorizedMainWorkspace !== "function") return null;
+    let main;
+    try {
+      main = await this.orca.authorizedMainWorkspace(p);
+    } catch {
+      return null;
+    }
+    if (!main) return null;
+    try {
+      const rows = await this.orca.terminals(main);
+      return {
+        worktreeId: main.worktreeId,
+        workspacePath: main.workspacePath,
+        rows,
+      };
+    } catch {
+      return null;
+    }
+  }
+  // Handles already bound by other active projects: the Master pool must
+  // not campaign for a terminal another project owns (the commit's
+  // handle-owned refusal stays the race backstop). The local pool keeps its
+  // historical shape — only the new pool filters these.
+  #bindingFollowExcludedHandles(id) {
+    return new Set(
+      this.store
+        .snapshot()
+        .projects.filter(
+          (x) =>
+            x.id !== id &&
+            x.status === "active" &&
+            typeof x.terminalHandle === "string" &&
+            x.terminalHandle,
+        )
+        .map((x) => x.terminalHandle),
+    );
+  }
   async #bindingFollowLane(id, args) {
     const { trigger, token, card, event, entry, check } = args;
     this.assertOpen();
@@ -6818,8 +6873,19 @@ export class Runtime {
       return { status: "unreachable" };
     }
     const workers = await this.#bindingFollowWorkers();
+    // The Master seat is only fetched when the binding is stale — the same
+    // rule as the sweep. The adapter answers null without Orca's own
+    // main-worktree evidence.
+    const master =
+      observeBinding(p, rows, workers.workerTerminals, {
+        autoAllowed: workers.autoAllowed,
+      }).state === "stale"
+        ? await this.#bindingFollowMasterView(p)
+        : null;
     const view = observeBinding(p, rows, workers.workerTerminals, {
       autoAllowed: workers.autoAllowed,
+      master,
+      excluded: this.#bindingFollowExcludedHandles(id),
     });
     if (view.state === "healthy") {
       // A prior stale observation makes this a recovery (owner-live); a
@@ -6888,6 +6954,32 @@ export class Runtime {
       });
     }
     if (trigger === "auto") {
+      // master-owner-follow: an automatic move yields to owner operations
+      // that are still valid. A pending unexpired card with at least one
+      // live candidate is the owner's manual flow in progress; a recent
+      // 「都不是」 was an explicit refusal of this pool. Both hold the round
+      // without consuming the stability entry, so the auto lane returns
+      // once the manual state resolves.
+      const holdNow = this.clock();
+      const allRows = [...rows, ...(view.masterRows ?? [])];
+      const liveCard = this.store
+        .snapshot()
+        .decisions.find(
+          (d) =>
+            d.projectId === id &&
+            d.kind === "binding-follow" &&
+            d.status === "pending" &&
+            d.expiresAt > holdNow &&
+            (d.candidates ?? []).some((c) =>
+              allRows.some((r) => r.handle === c.handle),
+            ),
+        );
+      if (liveCard) return { status: "superseded", reason: "card-pending" };
+      if (
+        holdNow - (p.bindingFollowNoneAt ?? -Infinity) <
+        BINDING_FOLLOW_LIMITS.noticeIntervalMs
+      )
+        return { status: "superseded", reason: "none-recent" };
       const sameKind = entry?.kind === view.kind;
       // R4/I6: when the observed handle set is unchanged, the candidate
       // tokens must be too — a restart (new incarnation/pty) inside the
@@ -6905,21 +6997,25 @@ export class Runtime {
           isDeepStrictEqual(t, view.candidates[i]),
         );
       const degraded =
-        ["auto-inplace", "auto-same"].includes(entry?.mode) &&
+        ["auto-inplace", "auto-same", "auto-cross", "auto-multi"].includes(
+          entry?.mode,
+        ) &&
         ["card", "none"].includes(view.mode);
-      // B2: the entry was written from the provisional observation that
-      // never sees the worker exclusions. When the lane's view narrows
-      // card → auto-same/none ONLY by excluding known orchestration
-      // workers — nothing vanished, every survivor's identity token
-      // unchanged — the narrowed mode follows with its own stability
-      // window measured from the entry's first observation (auto-same
-      // 120 s, none 10 s). A candidate that is gone without being a
-      // worker stays superseded (R5), and a survivor that restarted
-      // cannot inherit the window (R4).
+      // B2: the entry was written from the observation that never sees the
+      // worker exclusions. When the lane's view narrows card or a wider
+      // auto pool (auto-cross/auto-multi) ONLY by excluding known
+      // orchestration workers — nothing vanished without being a worker,
+      // every survivor's identity token unchanged — the narrowed mode
+      // follows with its own stability window measured from the entry's
+      // first observation (auto-same 120 s, the rest 10 s). A candidate
+      // that is gone without being a worker stays superseded (R5), and a
+      // survivor that restarted cannot inherit the window (R4).
       const narrowed =
-        entry?.mode === "card" &&
+        ["card", "auto-cross", "auto-multi"].includes(entry?.mode) &&
         entry.kind === view.kind &&
-        ["auto-same", "none"].includes(view.mode) &&
+        ["auto-same", "auto-cross", "auto-multi", "none"].includes(
+          view.mode,
+        ) &&
         entry.tokens.every(
           (t) =>
             view.candidates.some((c) => c.handle === t.handle) ||
@@ -7193,6 +7289,11 @@ export class Runtime {
         )
           return { status: "superseded", reason: "card" };
         live.status = "cancelled";
+        // The refusal is an owner operation: the automatic lane must not
+        // follow this pool behind the owner's back (the commit clears the
+        // marker on the next manual binding, the window decays naturally).
+        const project = s.projects.find((x) => x.id === id);
+        if (project) project.bindingFollowNoneAt = this.clock();
         return { status: "cancelled" };
       });
       if (outcome.status !== "cancelled") return outcome;
@@ -7248,10 +7349,23 @@ export class Runtime {
         (p.bindingRevision ?? 0) >= Number.MAX_SAFE_INTEGER
       )
         return { status: "superseded", reason: "revised" };
-      const changed = !(
-        token.handle === p.terminalHandle &&
-        token.agentIdentity === p.harness
+      // master-owner-follow: a Master-seat successor lives in another
+      // workspace — the follow re-points the project row onto the chosen
+      // candidate's own workspace so every later fetch, send and bootstrap
+      // addresses it. The row lookup doubles as the event's title source.
+      const successorRow = view.candidateRows.find(
+        (r) => r.handle === token.handle,
       );
+      const nextWorktreeId = successorRow?.worktreeId ?? p.worktreeId;
+      const nextWorkspacePath = successorRow?.worktreePath ?? p.workspacePath;
+      const wsChanged =
+        nextWorktreeId !== p.worktreeId ||
+        nextWorkspacePath !== p.workspacePath;
+      const changed =
+        !(
+          token.handle === p.terminalHandle &&
+          token.agentIdentity === p.harness
+        ) || wsChanged;
       if (
         changed &&
         now - (p.bindingChangedAt ?? -Infinity) <
@@ -7315,6 +7429,14 @@ export class Runtime {
       };
       p.terminalHandle = token.handle;
       if (token.agentIdentity !== p.harness) p.harness = token.agentIdentity;
+      if (wsChanged) {
+        p.worktreeId = nextWorktreeId;
+        p.workspacePath = nextWorkspacePath;
+      }
+      // The user's latest hand decision supersedes an earlier 「都不是」
+      // hold: a fresh manual binding releases the automatic lane again.
+      if (changed && p.bindingFollowNoneAt !== undefined)
+        delete p.bindingFollowNoneAt;
       p.bindingRevision = old.revision + 1;
       if (changed) {
         p.bindingLineage = [
@@ -7350,9 +7472,11 @@ export class Runtime {
       let firstForwardIndex = -1;
       const held = { submitted: 0, revoked: 0, reset: 0, other: 0 };
       if (changed) {
-        // routing rebuild (§4.2 6)
+        // routing rebuild (§4.2 6); Master-seat rows count as known too —
+        // explicit targets in the successor's own workspace survive.
+        const known = [...rows, ...(view.masterRows ?? [])];
         const gone = (t) =>
-          deadTarget(t) || !rows.some((r) => r.handle === t.handle);
+          deadTarget(t) || !known.some((r) => r.handle === t.handle);
         const removed = new Set(
           (p.targets ?? []).filter(gone).map((t) => t.id),
         );
@@ -7440,8 +7564,11 @@ export class Runtime {
         this.#recordIncomingText(s, p, source, {
           target: null, pinned: this.pinTarget(p),
         });
-      // event (§4.2 11)
-      const row = view.candidateRows.find((r) => r.handle === token.handle);
+      // event (§4.2 11); the ordered multi follow records the deterministic
+      // order and the chosen rank so the takeover stays auditable.
+      const chosenRank = view.candidates.findIndex(
+        (c) => c.handle === token.handle,
+      );
       s.events.push({
         id: eventId,
         projectId: id,
@@ -7453,13 +7580,16 @@ export class Runtime {
           harness: token.agentIdentity,
           ptyId: token.ptyId,
           incarnationId: token.incarnationId,
-          title: (row?.title ?? "").slice(0, 80),
+          title: (successorRow?.title ?? "").slice(0, 80),
         },
         reason: kind,
         mode,
         trigger,
         automatic,
         changed,
+        ...(mode === "auto-multi"
+          ? { order: { by: BINDING_FOLLOW_ORDER, rank: chosenRank } }
+          : {}),
         forwarded,
         held: { ...held },
         bootstrap: changed ? "queued" : "skipped",
@@ -7476,11 +7606,15 @@ export class Runtime {
               name: p.name,
               from: bindingFollowName(old.harness),
               to: bindingFollowName(p.harness),
-              title: row?.title ?? "",
+              title: successorRow?.title ?? "",
               mode: noticeMode,
               forwarded,
               resent,
               held,
+              // The ordering sentence is an automatic-takeover audit line; a
+              // manual choice speaks for itself.
+              poolSize: automatic ? view.candidates.length : undefined,
+              wsChanged,
             }),
             now,
             eventId + ":notice",

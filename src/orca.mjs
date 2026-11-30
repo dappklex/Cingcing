@@ -57,6 +57,35 @@ export class OrcaAdapter {
     const result = await this.call(["worktree", "list"]);
     return result.worktrees ?? [];
   }
+  // master-owner-follow: the project-authorized main workspace — the only
+  // Orca-supported "trusted Master seat". Orca exposes no master flag at
+  // all, so the identity is derived exclusively from supported evidence:
+  // a non-archived worktree of the SAME repo (repoId prefix of the bound
+  // worktree id) that itself carries isMainWorktree === true, on the local
+  // host, whose row id matches `<repoId>::<path>`. Anything else — zero
+  // rows, several rows, a name-only match, a derived subtree, another
+  // project — is no master at all. When the bound workspace already IS the
+  // main workspace there is no second pool to fetch (null).
+  async authorizedMainWorkspace(project) {
+    const separator = project.worktreeId.indexOf("::");
+    const repoId = separator > 0 ? project.worktreeId.slice(0, separator) : null;
+    if (!repoId) return null;
+    const worktrees = await this.workspaces();
+    const mains = (worktrees ?? []).filter(
+      (w) =>
+        w.repoId === repoId &&
+        w.isMainWorktree === true &&
+        !w.isArchived &&
+        (!w.hostId || w.hostId === "local") &&
+        typeof w.path === "string" &&
+        w.path.length > 0 &&
+        w.id === `${repoId}::${w.path}` &&
+        w.id !== project.worktreeId,
+    );
+    return mains.length === 1
+      ? { worktreeId: mains[0].id, workspacePath: mains[0].path }
+      : null;
+  }
   async terminals(project) {
     const result = await this.call(
       [

@@ -71,11 +71,22 @@ export function bindingFollowAutoNoticeText({
   forwarded,
   resent,
   held,
+  poolSize,
+  wsChanged,
 }) {
   const first =
     mode === "auto-same"
       ? `负责人会话已更换，已自动接上新的 ${to} 会话。`
-      : `${name} 的负责人已跟随交接：${from} → ${to}${truncateTitle(title)}。工作区不变，之后发给项目的消息由新负责人处理。`;
+      : wsChanged
+        ? `${name} 的负责人已跟随交接：${from} → ${to}${truncateTitle(title)}。负责人会话已移至项目主工作区，之后发给项目的消息由新负责人处理。`
+        : `${name} 的负责人已跟随交接：${from} → ${to}${truncateTitle(title)}。工作区不变，之后发给项目的消息由新负责人处理。`;
+  // The ordered multi follow speaks its own selection rule so the owner can
+  // audit why this session and not another one took over. A manual choice
+  // (poolSize undefined) needs no ordering justification.
+  const ordered =
+    mode === "auto-multi" && poolSize !== undefined
+      ? `在线候选 ${poolSize} 个，按固定顺序（主工作区优先，其余按会话句柄排序）选择了接手会话。`
+      : "";
   let middle = "";
   if (forwarded > 0)
     middle +=
@@ -95,7 +106,7 @@ export function bindingFollowAutoNoticeText({
   if (held.other)
     middle += `另有 ${held.other} 条因其它原因未提交（未转交）。`;
   return (
-    `${first}${middle}已请新负责人汇报现状（已排队）。` +
+    `${first}${ordered}${middle}已请新负责人汇报现状（已排队）。` +
     "如非你本意：回复 /rebind 或在插件面板改回。\n\n【执行中】"
   );
 }
@@ -227,11 +238,24 @@ export const FORWARD_PREFIX =
 
 const IDENTITIES = ["codex", "claude"];
 
+// The automatic modes that may hand the project to a session the user never
+// picked by hand share the long restart-protection window: a crashed owner
+// usually returns within it, and a returning owner resolves the round as a
+// recovery instead of a finished follow. master-owner-follow adds the
+// cross-harness single (auto-cross) and the ordered multi (auto-multi) to
+// that class.
 export function bindingFollowStableMs(mode) {
-  return mode === "auto-same"
+  return ["auto-same", "auto-cross", "auto-multi"].includes(mode)
     ? BINDING_FOLLOW_LIMITS.autoSameStableMs
     : BINDING_FOLLOW_LIMITS.debounceMs;
 }
+
+// The recorded deterministic order over an automatic multi-candidate follow:
+// the project-authorized main workspace (the trusted Master seat) first,
+// then the owner's own workspace, each group ascending by terminal handle.
+// Orca exposes no host-side ordering, so this fixed order is the stable
+// first-candidate rule, and the follow event records it.
+export const BINDING_FOLLOW_ORDER = "master-first,handle-asc";
 
 // The candidate identity that must survive unchanged from observation to
 // transaction: the same terminal process, not merely the same handle.
@@ -342,12 +366,17 @@ export function debounceReady(entry, now) {
 
 // Observe one owner binding against a terminal list (spec §3.2). Pure: the
 // caller supplies the rows, the orchestration-terminal set and whether the
-// automatic modes are allowed at all this round.
+// automatic modes are allowed at all this round. `master` carries the
+// project-authorized main workspace (the trusted Master seat, master-owner-
+// follow): its identity plus the raw rows fetched from it, or a falsy value
+// when the host exposes no verifiable main workspace this round. `excluded`
+// holds handles already bound by other active projects — only the Master
+// pool filters them (the local pool keeps its committed-refusal backstop).
 export function observeBinding(
   p,
   rows,
   workerTerminals,
-  { autoAllowed = true, realpath, binding } = {},
+  { autoAllowed = true, realpath, binding, master, excluded } = {},
 ) {
   const live = rows.find(
     (t) =>
@@ -367,26 +396,41 @@ export function observeBinding(
   const sameWorkspace = (t) =>
     t.worktreeId === p.worktreeId &&
     bindingFollowSamePath(t.worktreePath, p.workspacePath, realpath);
-  const base = (t) =>
-    sameWorkspace(t) &&
-    IDENTITIES.includes(t.agentIdentity) &&
-    t.connected === true &&
-    t.writable === true &&
-    t.orphaned !== true &&
-    t.executionHostId === "local" &&
-    (t.handle !== p.terminalHandle || t.agentIdentity !== p.harness);
-  const baseQualified = (t) =>
-    sameWorkspace(t) &&
+  const sameMaster = (t) =>
+    !!master &&
+    t.worktreeId === master.worktreeId &&
+    bindingFollowSamePath(t.worktreePath, master.workspacePath, realpath);
+  const alive = (t) =>
     IDENTITIES.includes(t.agentIdentity) &&
     t.connected === true &&
     t.writable === true &&
     t.orphaned !== true &&
     t.executionHostId === "local";
+  const base = (t) =>
+    sameWorkspace(t) &&
+    alive(t) &&
+    (t.handle !== p.terminalHandle || t.agentIdentity !== p.harness);
+  const baseQualified = (t) => sameWorkspace(t) && alive(t);
   const isCandidate = (t) => base(t) && !workerTerminals.has(t.handle);
   // Terminals the workspace offers but only the orchestration list excludes.
   const orchestrationOnly = rows.filter(
     (t) => base(t) && workerTerminals.has(t.handle),
   ).length;
+  // The Master pool: qualified business agents in the project-authorized
+  // main workspace, with the orchestration and cross-project exclusions
+  // applied. The main workspace that equals the bound workspace needs no
+  // second pool (the local rows already cover it).
+  const masterRows =
+    master && !sameWorkspaceIdentities(p, master)
+      ? (master.rows ?? []).filter(
+          (t) =>
+            sameMaster(t) &&
+            alive(t) &&
+            t.handle !== p.terminalHandle &&
+            !workerTerminals.has(t.handle) &&
+            !(excluded ?? new Set()).has(t.handle),
+        )
+      : [];
 
   let mode;
   let candidateRows;
@@ -395,39 +439,52 @@ export function observeBinding(
       mode = "auto-inplace";
       candidateRows = [handleRow];
     } else {
-      candidateRows = rows.filter(isCandidate);
+      // S2 stays conservative: the bound handle still exists (often a
+      // restarting owner mid-flip), so the successor pool only ever feeds a
+      // card listing, never an automatic move (T2b).
+      candidateRows = [...masterRows, ...rows.filter(isCandidate)];
       mode = candidateRows.length ? "card" : "none";
     }
   } else {
-    candidateRows = rows.filter(isCandidate);
-    const sameKind = candidateRows.filter(
-      (t) => t.agentIdentity === p.harness,
-    );
-    const crossKind = candidateRows.filter(
-      (t) => t.agentIdentity !== p.harness,
-    );
-    if (sameKind.length === 1 && crossKind.length === 0) {
-      mode = "auto-same";
-      candidateRows = sameKind;
-    } else if (candidateRows.length) {
-      mode = "card";
-    } else {
+    // S1: the owner terminal is gone entirely. The pool is the trusted
+    // Master seat first, then the owner's own workspace. One qualified
+    // session follows automatically (cross-harness allowed); several follow
+    // the recorded stable order; none stays a notice.
+    candidateRows = [...masterRows, ...rows.filter(isCandidate)];
+    if (candidateRows.length === 0) {
       mode = "none";
+    } else if (candidateRows.length === 1) {
+      mode =
+        candidateRows[0].agentIdentity === p.harness
+          ? "auto-same"
+          : "auto-cross";
+    } else {
+      mode = "auto-multi";
     }
   }
   // The worker list was unavailable or out of scope: no automatic move.
   if (
     autoAllowed === false &&
-    (mode === "auto-inplace" || mode === "auto-same")
+    ["auto-inplace", "auto-same", "auto-cross", "auto-multi"].includes(mode)
   ) {
     mode = "card";
-    candidateRows = rows.filter(isCandidate);
+    candidateRows = [...masterRows, ...rows.filter(isCandidate)];
   }
 
+  // The stable first candidate: Master seat first, then the owner's own
+  // workspace, each group ascending by handle (BINDING_FOLLOW_ORDER).
+  const rank = (t) =>
+    masterRows.some((m) => m.handle === t.handle) ? 0 : 1;
   const candidates = candidateRows
     .slice()
     .sort((a, b) =>
-      a.handle < b.handle ? -1 : a.handle > b.handle ? 1 : 0,
+      rank(a) !== rank(b)
+        ? rank(a) - rank(b)
+        : a.handle < b.handle
+          ? -1
+          : a.handle > b.handle
+            ? 1
+            : 0,
     )
     .map(bindingFollowToken);
   candidateRows = candidates.map((token) =>
@@ -446,6 +503,10 @@ export function observeBinding(
     mode,
     candidates,
     candidateRows,
+    // The raw Master rows ride with the view: the lane needs them for the
+    // routing rebuild and the card-liveness checks (the local rows do not
+    // cover another workspace).
+    masterRows,
     binding: binding ?? bindingFollowNativeBinding(p),
     fingerprint,
     orchestrationOnly,
@@ -454,4 +515,14 @@ export function observeBinding(
     // this round actually saw the whole range.
     autoAllowed: autoAllowed !== false,
   };
+}
+
+// The main workspace that IS the bound workspace needs no Master pool. The
+// identity comparison stays structural: same worktree id, realpath-normalized
+// path — never a display name.
+function sameWorkspaceIdentities(p, master) {
+  return (
+    master.worktreeId === p.worktreeId &&
+    bindingFollowSamePath(master.workspacePath, p.workspacePath)
+  );
 }

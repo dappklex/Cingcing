@@ -10,6 +10,7 @@ import { OrcaAdapter } from "../src/orca.mjs";
 import { parseFeishuWsControl } from "../src/feishu-ws-control.mjs";
 import {
   BINDING_FOLLOW_LIMITS,
+  BINDING_FOLLOW_ORDER,
   bindingFollowStableMs,
   debounceRecord,
   debounceReady,
@@ -212,7 +213,19 @@ test("S1 with exactly one same-kind candidate and no cross candidate is auto-sam
   ]);
 });
 
-test("S1 with a cross-kind candidate degrades to a card listing everything", () => {
+test("S1 with a cross-kind candidate auto-follows it (auto-cross)", () => {
+  const p = project();
+  const view = observe(
+    p,
+    [terminal({ handle: "term3", agentIdentity: "claude" })],
+    new Set(),
+  );
+  assert.equal(view.kind, "S1");
+  assert.equal(view.mode, "auto-cross");
+  assert.deepEqual(view.candidates.map((t) => t.handle), ["term3"]);
+});
+
+test("S1 with mixed candidates becomes auto-multi, master rows first then handle asc", () => {
   const p = project();
   const rows = [
     terminal({ handle: "term3", agentIdentity: "claude" }),
@@ -220,7 +233,7 @@ test("S1 with a cross-kind candidate degrades to a card listing everything", () 
   ];
   const view = observe(p, rows, new Set());
   assert.equal(view.kind, "S1");
-  assert.equal(view.mode, "card");
+  assert.equal(view.mode, "auto-multi");
   assert.deepEqual(view.candidates.map((t) => t.handle), ["term2", "term3"]);
 });
 
@@ -509,6 +522,10 @@ async function bfFixture(t, { claudeRouting } = {}) {
     // between the entry checks and the commit transaction.
     termHook: null,
     terminalsFail: false,
+    // master-owner-follow: the project-authorized main workspace (null =
+    // the adapter refuses to name one) and its terminal rows.
+    mainWs: null,
+    mainRows: [],
   };
   const transport = {
     connect: async () => {},
@@ -552,12 +569,16 @@ async function bfFixture(t, { claudeRouting } = {}) {
         calls.push("command");
         return { status: "input_accepted" };
       },
-      terminals: async () => {
+      terminals: async (p) => {
         calls.push("terminals");
         if (orca.termHook) await orca.termHook("terminals");
         if (orca.terminalsFail) throw new Error("orca down");
+        // The Master seat's rows are served for the main workspace only.
+        if (orca.mainWs && p?.worktreeId === orca.mainWs.worktreeId)
+          return orca.mainRows;
         return orca.rows;
       },
+      authorizedMainWorkspace: async () => orca.mainWs,
       listWorkerTerminals: async () => {
         if (orca.hook) {
           const result = await orca.hook();
@@ -626,6 +647,19 @@ const rtRow = (f, handle, over = {}) => ({
   incarnationId: "inc-" + handle,
   title: "候选 " + handle,
   ...over,
+});
+// master-owner-follow: a qualified business agent row in the project's
+// authorized MAIN workspace (a different worktree than the bound one).
+const rtMainRow = (f, handle, over = {}) =>
+  rtRow(f, handle, {
+    worktreeId: "r::" + f.dir + "-main",
+    worktreePath: f.dir + "-main",
+    title: "主工作区 " + handle,
+    ...over,
+  });
+const rtMainWs = (f) => ({
+  worktreeId: "r::" + f.dir + "-main",
+  workspacePath: f.dir + "-main",
 });
 const rtOwner = (f, over = {}) => rtRow(f, "term1", { title: "核心", ...over });
 const bfChatEvent = (messageId, text) => ({
@@ -1051,12 +1085,21 @@ test("C2 T13 a legacy project without bindingRevision follows with revision 1", 
 
 async function driveCardFixture(t) {
   const f = await bfFixture(t);
+  // These tests pin the CARD flows. Since master-owner-follow a live pool of
+  // qualified candidates auto-follows (auto-multi), so the card path here is
+  // driven through the declared degradation: an unprovable worker scope
+  // (autoAllowed=false) downgrades every auto mode to a card of all
+  // candidates — the historical semantic these tests were written against.
+  f.orca.autoAllowed = false;
   f.orca.rows = [
     rtRow(f, "term2", { agentIdentity: "claude", title: "Claude 接手" }),
     rtRow(f, "term3"),
   ];
   await f.runtime.syncNative();
-  f.advance(10_000);
+  // The sweep's optimistic observation (no worker pages) reads this pool as
+  // auto-multi, so the entry earns the 120 s auto window before the lane's
+  // degraded card may fire (the same shape T12b pins for auto-same).
+  f.advance(120_000);
   await f.runtime.syncNative();
   const decision = f.store
     .snapshot()
@@ -1140,13 +1183,14 @@ test("R3 a retired copy's 「都不是」 refuses zero-write and never touches a
   const { f, decision: first } = await driveCardFixture(t);
   // The observed set changes entirely: the first card's premise (term2/term3)
   // is gone, so the sweep retires it and the lane issues a fresh card (term4)
-  // once the new observation's stability window elapses.
+  // once the new observation's stability window elapses (the sweep reads the
+  // lone pool optimistically as auto-cross → 120 s).
   f.orca.rows = [
     rtRow(f, "term4", { agentIdentity: "claude", title: "Claude 接手" }),
   ];
-  f.advance(10_000);
+  f.advance(120_000);
   await f.runtime.syncNative();
-  f.advance(10_000);
+  f.advance(120_000);
   await f.runtime.syncNative();
   const saved = f.store.snapshot();
   const second = saved.decisions.find(
@@ -1609,25 +1653,37 @@ test("C2 context lineage: the boundary note precedes old-owner history", async (
 
 // ---- C3: entries (spec §5.1 /rebind, §5.2 card, §5.3 panel) ----
 
-test("C3 T3 a lone cross-kind candidate only draws a card; the click switches harness", async (t) => {
+test("C3 T3 a lone cross-kind candidate auto-follows (auto-cross); the card path still switches harness", async (t) => {
   const f = await bfFixture(t);
   f.orca.rows = [rtRow(f, "term2", { agentIdentity: "claude", title: "Claude 接手" })];
+  // master-owner-follow: the cross-kind successor is now the automatic
+  // takeover (auto-cross) after the 120 s restart window — no card needed.
   await f.runtime.syncNative();
-  f.advance(10_000);
+  f.advance(120_000);
   await f.runtime.syncNative();
-  // No auto commit for a cross-kind successor; only the card.
   const p = project0(f);
-  assert.equal(p.terminalHandle, "term1");
-  assert.equal(p.harness, "codex");
-  assert.equal(followedEvent(f), undefined);
-  const decision = f.store
+  assert.equal(p.terminalHandle, "term2");
+  assert.equal(p.harness, "claude");
+  const event = followedEvent(f);
+  assert.equal(event.mode, "auto-cross");
+  assert.equal(event.automatic, true);
+  assert.equal(event.trigger, "auto");
+  assert.ok(f.prompts[0].includes("你已成为项目负责人"));
+  // The auto notice rode the wire.
+  assert.ok(f.sent.at(-1).text.includes("已跟随交接"));
+
+  // The card path (unprovable worker scope) still switches the harness.
+  const g = await bfFixture(t);
+  g.orca.autoAllowed = false;
+  g.orca.rows = [rtRow(g, "term2", { agentIdentity: "claude", title: "Claude 接手" })];
+  await g.runtime.syncNative();
+  g.advance(120_000);
+  await g.runtime.syncNative();
+  const decision = g.store
     .snapshot()
     .decisions.find((d) => d.kind === "binding-follow");
   assert.equal(decision.status, "pending");
-  // The card message rode the wire (the only outbound row so far).
-  assert.equal(f.sent.length, 1);
-
-  const result = await f.runtime.card("p1", {
+  const result = await g.runtime.card("p1", {
     eventId: "card-t3",
     actorId: "ou_owner",
     chatId: "oc-dm-owner",
@@ -1640,19 +1696,21 @@ test("C3 T3 a lone cross-kind candidate only draws a card; the click switches ha
     },
   });
   assert.equal(result.status, "applied");
-  assert.equal(project0(f).terminalHandle, "term2");
-  assert.equal(project0(f).harness, "claude");
-  assert.equal(followedEvent(f).mode, "card");
+  assert.equal(project0(g).terminalHandle, "term2");
+  assert.equal(project0(g).harness, "claude");
+  assert.equal(followedEvent(g).mode, "card");
 });
 
 test("C3 T4 card flows: full list, unauthorized, offline candidate, repeat, expiry", async (t) => {
   const f = await bfFixture(t);
+  // The card path rides the declared degradation (unprovable worker scope).
+  f.orca.autoAllowed = false;
   f.orca.rows = [
     rtRow(f, "term2", { agentIdentity: "claude", title: "Claude 接手" }),
     rtRow(f, "term3"),
   ];
   await f.runtime.syncNative();
-  f.advance(10_000);
+  f.advance(120_000);
   await f.runtime.syncNative();
   const decision = f.store
     .snapshot()
@@ -2502,10 +2560,12 @@ test("R2 the transaction refuses a handle another project already owns", async (
 });
 
 // The auto lane compares the fresh view with the debounce entry by kind AND
-// mode; a difference must supersede zero-write (the 120 s stability belongs
+// mode; a difference must supersede zero-write (the stability window belongs
 // to ONE observed candidate set, spec §3.3/§4.1). `first` / `lane` are
 // handle lists; "S2" means the lane sees the owner handle back as a plain
-// shell (identity drift S1 → S2).
+// shell (identity drift S1 → S2). Since master-owner-follow the sweep's
+// optimistic observation reads multi-candidate pools as auto-multi, so the
+// drift tuples wait the 120 s auto window before the lane round.
 async function autoDrift(t, { first, lane, waitMs }) {
   const f = await bfFixture(t);
   const mk = (handles) => handles.map((h) => rtRow(f, h));
@@ -2531,12 +2591,15 @@ async function autoDrift(t, { first, lane, waitMs }) {
   return { f, before, laneFetches: n };
 }
 
-for (const [name, first, lane, waitMs, expect] of [
-  ["R5 kind drift S1 → S2 in card mode", ["term2", "term3"], "S2", 10_000, "superseded"],
-  ["R5 mode drift auto-same → card (a second candidate appeared)", ["term2"], ["term2", "term3"], 120_000, "card"],
-  ["R5 mode drift card → auto-same (the lone candidate has no 120 s stability)", ["term2", "term3"], ["term2"], 10_000, "superseded"],
+for (const [name, first, lane, waitMs] of [
+  // The entry said auto-multi; the lane saw the owner handle back as a shell.
+  ["R5 kind drift S1 → S2 in auto-multi mode", ["term2", "term3"], "S2", 120_000],
+  // The 120 s stability belonged to ONE pool; a second candidate voids it.
+  ["R5 mode drift auto-same → auto-multi (a second candidate appeared)", ["term2"], ["term2", "term3"], 120_000],
+  // A candidate vanished without worker cover: never narrowed, never committed.
+  ["R5 mode drift auto-multi → auto-same (a candidate vanished, no worker cover)", ["term2", "term3"], ["term2"], 120_000],
 ]) {
-  test(`${name}: ${expect === "card" ? "downgrades to a card, no automatic commit" : "superseded, zero-write"}`, async (t) => {
+  test(`${name}: superseded, zero-write`, async (t) => {
     const { f, before, laneFetches } = await autoDrift(t, {
       first,
       lane,
@@ -2546,34 +2609,10 @@ for (const [name, first, lane, waitMs, expect] of [
     assert.ok(laneFetches >= 2, "the lane fetch saw the drifted view");
     assert.equal(project0(f).terminalHandle, "term1");
     assert.equal(followedEvent(f), undefined);
-    if (expect === "superseded") {
-      assert.equal(f.sent.length, 0);
-      assert.deepEqual(after, before);
-    } else {
-      // The declared degradation: auto → card commits nothing automatically.
-      const cards = after.decisions.filter(
-        (d) => d.kind === "binding-follow" && d.status === "pending",
-      );
-      assert.equal(cards.length, 1);
-      assert.deepEqual(
-        cards[0].options.map((o) => o.id).sort(),
-        ["none", bindingFollowOptionId("term2"), bindingFollowOptionId("term3")].sort(),
-      );
-      assert.equal(f.sent.length, 1);
-      assert.ok(f.sent[0].card !== undefined);
-      assert.equal(f.sent[0].text, undefined);
-      assert.equal(
-        f.runtime.bindingFollowObserved.get("p1")?.fingerprint,
-        undefined,
-      );
-      assert.deepEqual(
-        {
-          decisions: after.decisions.length - before.decisions.length,
-          messages: after.messages.length - before.messages.length,
-        },
-        { decisions: 1, messages: 1 },
-      );
-    }
+    // The declared auto → card degradation (unprovable worker scope) is
+    // pinned separately by C2 T12b; a mode DRIFT is never a card.
+    assert.equal(f.sent.length, 0);
+    assert.deepEqual(after, before);
   });
 }
 
@@ -2918,10 +2957,12 @@ test("R1 a candidate change retires the pending card; the next stable sweep offe
   assert.deepEqual(f.store.snapshot().projects, before);
   assert.equal(followedEvent(f), undefined);
   assert.ok(f.sent.at(-1).text.includes("这张卡片已失效"));
-  // The new set earns its own 10 s window, then the CURRENT choices are
-  // offered: exactly one fresh card, one pending decision, one wire send.
+  // The new set earns its own stability window (the sweep's optimistic
+  // observation reads the pool as auto-multi → 120 s), then the CURRENT
+  // choices are offered: exactly one fresh card, one pending decision, one
+  // wire send.
   f.sent.length = 0;
-  f.advance(10_000);
+  f.advance(120_000);
   await f.runtime.syncNative();
   const cards = pendingFollowCards(f);
   assert.equal(cards.length, 1);
@@ -2961,10 +3002,10 @@ test("R1 a dead-option click retires the stale card even before any sweep ran", 
   assert.equal(followedEvent(f), undefined);
   assert.ok(f.sent.at(-1).text.includes("这张卡片已失效"));
   // The retirement frees the next stable sweep to offer the current choice:
-  // the first sweep records the candidate window, 10 s of stability later
-  // the second acts on it (bindingFollowStableMs("card")).
+  // the first sweep records the candidate window (optimistically auto-multi
+  // → 120 s), then the lane acts on it with the degraded card.
   await f.runtime.syncNative();
-  f.advance(10_000);
+  f.advance(120_000);
   await f.runtime.syncNative();
   const cards = pendingFollowCards(f);
   assert.equal(cards.length, 1);
@@ -3017,9 +3058,12 @@ test("R1 dual project: sweep, stale click and /rebind race with one surviving op
     profile: "standard",
   });
   f.sent.length = 0;
+  // The card race is exercised through the declared degradation (unprovable
+  // worker scope); otherwise the pool would auto-follow at the window.
+  f.orca.autoAllowed = false;
   f.orca.rows = [rtRow(f, "term2"), rtRow(f, "term3")];
   await f.runtime.syncNative();
-  f.advance(10_000);
+  f.advance(120_000);
   await f.runtime.syncNative();
   const card = pendingFollowCards(f).at(-1);
   assert.ok(card);
@@ -3630,4 +3674,277 @@ test("C2 T-L4 a queued stale followup predating the move is cancelled, not submi
   const fresh = after.deliveries.find((d) => d.id === "fresh-nudge-1");
   assert.equal(fresh.status, "input_accepted");
   assert.ok(f.prompts.some((pt) => pt.includes(freshText)));
+});
+
+// ---------------------------------------------------------------------------
+// master-owner-follow acceptance (coordinator task_806246ead824): the five
+// real-entry synthetic scenarios — 唯一 / 多个顺序变动 / 已手选 / 子树 worker /
+// 零候选 — each with no human clicking a card.
+// ---------------------------------------------------------------------------
+
+test("M1 唯一: the unique Master seat in the authorized main workspace auto-follows (auto-cross)", async (t) => {
+  const f = await bfFixture(t);
+  const mainWs = rtMainWs(f);
+  f.orca.mainWs = mainWs;
+  f.orca.mainRows = [rtMainRow(f, "term9", { agentIdentity: "claude" })];
+  f.orca.rows = []; // the owner terminal is gone, no local candidates
+  await f.runtime.syncNative();
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  const p = project0(f);
+  assert.equal(p.terminalHandle, "term9");
+  assert.equal(p.harness, "claude");
+  // The project re-pointed onto the Master seat's own workspace.
+  assert.equal(p.worktreeId, mainWs.worktreeId);
+  assert.equal(p.workspacePath, mainWs.workspacePath);
+  const event = followedEvent(f);
+  assert.equal(event.mode, "auto-cross");
+  assert.equal(event.automatic, true);
+  assert.equal(event.trigger, "auto");
+  assert.equal(event.order, undefined); // only auto-multi records an order
+  // No card anywhere: the takeover needed no human click.
+  assert.equal(
+    f.store.snapshot().decisions.filter((d) => d.kind === "binding-follow")
+      .length,
+    0,
+  );
+  assert.ok(f.sent.length >= 1);
+  assert.ok(f.sent.every((s) => s.card === undefined));
+  // The notice speaks the workspace move truthfully.
+  assert.ok(f.sent.at(-1).text.includes("负责人会话已移至项目主工作区"));
+  assert.ok(!f.sent.at(-1).text.includes("工作区不变"));
+  // The successor bootstrap reached the new seat.
+  assert.ok(f.prompts[0].includes("你已成为项目负责人"));
+});
+
+test("M2 多个顺序变动: the recorded order is stable across row shuffles (master-first, handle asc)", async (t) => {
+  const f = await bfFixture(t);
+  const mainWs = rtMainWs(f);
+  f.orca.mainWs = mainWs;
+  f.orca.mainRows = [rtMainRow(f, "term8", { agentIdentity: "claude" })];
+  f.orca.rows = [rtRow(f, "term9"), rtRow(f, "term7")];
+  await f.runtime.syncNative();
+  // The SAME candidate set, shuffled: the order must not move the pick.
+  f.orca.rows = [rtRow(f, "term7"), rtRow(f, "term9")];
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  const p = project0(f);
+  assert.equal(p.terminalHandle, "term8");
+  assert.equal(p.harness, "claude");
+  assert.equal(p.worktreeId, mainWs.worktreeId);
+  assert.equal(p.bindingFollow.mode, "auto-multi");
+  const event = followedEvent(f);
+  assert.equal(event.mode, "auto-multi");
+  assert.equal(event.automatic, true);
+  // The event records the deterministic order and the chosen rank (audit).
+  assert.deepEqual(event.order, { by: BINDING_FOLLOW_ORDER, rank: 0 });
+  assert.deepEqual(
+    event.to,
+    {
+      terminalHandle: "term8",
+      harness: "claude",
+      ptyId: "pty-term8",
+      incarnationId: "inc-term8",
+      title: "主工作区 term8",
+    },
+  );
+  // The notice names the pool size and the recorded selection rule.
+  const notice = f.sent.at(-1).text;
+  assert.ok(notice.includes("在线候选 3 个"));
+  assert.ok(notice.includes("主工作区优先，其余按会话句柄排序"));
+  // The prompt reached the chosen Master seat (bind() itself bootstraps the
+  // original owner first, so the follow bootstrap is the last prompt).
+  assert.ok(f.prompts.at(-1).includes("你已成为项目负责人"));
+});
+
+test("M3 已手选: a valid pending card holds the auto takeover; the card click still wins through the same lane", async (t) => {
+  const f = await bfFixture(t);
+  // The card path rides the declared degradation (unprovable worker scope).
+  f.orca.autoAllowed = false;
+  f.orca.rows = [
+    rtRow(f, "term2", { agentIdentity: "claude", title: "Claude 接手" }),
+    rtRow(f, "term3"),
+  ];
+  await f.runtime.syncNative();
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  const decision = f.store
+    .snapshot()
+    .decisions.find((d) => d.kind === "binding-follow");
+  assert.equal(decision.status, "pending");
+  // The host now proves the worker scope AND a Master seat appears: the
+  // optimistic pool widens to [term8, term2, term3], but the owner's open
+  // hand decision holds the automatic lane.
+  const mainWs = rtMainWs(f);
+  f.orca.autoAllowed = true;
+  f.orca.mainWs = mainWs;
+  f.orca.mainRows = [rtMainRow(f, "term8", { agentIdentity: "claude" })];
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  assert.equal(project0(f).terminalHandle, "term1");
+  assert.equal(followedEvent(f), undefined);
+  assert.equal(
+    f.store.snapshot().decisions.find((d) => d.id === decision.id).status,
+    "pending",
+  );
+  // The single CAS: the card click commits through the same serial lane —
+  // the owner's choice beats the pool order (term8 never takes over).
+  const result = await f.runtime.card("p1", {
+    eventId: "card-m3",
+    actorId: "ou_owner",
+    chatId: "oc-dm-owner",
+    messageId: decision.messageId,
+    value: {
+      projectId: "p1",
+      decisionId: decision.id,
+      version: decision.version,
+      choice: bindingFollowOptionId("term2"),
+    },
+  });
+  assert.equal(result.status, "applied");
+  const p = project0(f);
+  assert.equal(p.terminalHandle, "term2");
+  assert.equal(p.harness, "claude");
+  assert.equal(p.worktreeId, "r::" + f.dir); // local candidate: no re-point
+  const event = followedEvent(f);
+  // The event records the lane's own verdict shape at commit time; the
+  // trigger and automatic fields carry the human decision.
+  assert.equal(event.mode, "auto-multi");
+  assert.equal(event.trigger, "card");
+  assert.equal(event.automatic, false);
+  // No ordering sentence on a manual choice: the human speaks for itself.
+  assert.ok(!f.sent.at(-1).text.includes("按固定顺序"));
+});
+
+test("M3b 已手选 (都不是): a recent refusal holds the auto takeover until the notice interval elapses", async (t) => {
+  const { f, decision } = await driveCardFixture(t);
+  const none = await bfClick(f, decision, "none");
+  assert.equal(none.status, "cancelled");
+  assert.ok(project0(f).bindingFollowNoneAt);
+  // A Master seat appears afterwards — the refusal still holds the lane.
+  const mainWs = rtMainWs(f);
+  f.orca.autoAllowed = true;
+  f.orca.mainWs = mainWs;
+  f.orca.mainRows = [rtMainRow(f, "term8", { agentIdentity: "claude" })];
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  assert.equal(project0(f).terminalHandle, "term1");
+  assert.equal(followedEvent(f), undefined);
+  // After the 24 h notice interval the automatic lane answers again and
+  // follows the Master seat; the fresh hand-over clears the refusal hold.
+  f.advance(BINDING_FOLLOW_LIMITS.noticeIntervalMs);
+  await f.runtime.syncNative();
+  const p = project0(f);
+  assert.equal(p.terminalHandle, "term8");
+  assert.equal(p.worktreeId, mainWs.worktreeId);
+  assert.equal(p.bindingFollowNoneAt, undefined);
+  assert.equal(followedEvent(f).mode, "auto-multi");
+});
+
+test("M4 子树 worker: an orchestration worker in the main workspace never takes over", async (t) => {
+  const f = await bfFixture(t);
+  const mainWs = rtMainWs(f);
+  f.orca.mainWs = mainWs;
+  f.orca.mainRows = [
+    rtMainRow(f, "w1"), // a worker subtree terminal: qualified shape
+    rtMainRow(f, "m1", { agentIdentity: "claude" }),
+  ];
+  f.orca.workers = new Set(["w1"]);
+  f.orca.rows = [];
+  await f.runtime.syncNative();
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  const p = project0(f);
+  assert.equal(p.terminalHandle, "m1");
+  assert.equal(p.harness, "claude");
+  assert.equal(followedEvent(f).mode, "auto-cross");
+  // The worker stayed a worker: no binding, no prompt, no follow to it.
+  assert.ok(f.prompts.every((pt) => !pt.includes("候选 w1") && pt.length > 0));
+});
+
+test("M4b the Master seat owned by another active project is excluded from the pool", async (t) => {
+  const f = await bfFixture(t);
+  const mainWs = rtMainWs(f);
+  f.orca.mainWs = mainWs;
+  f.orca.mainRows = [rtMainRow(f, "m1", { agentIdentity: "claude" })];
+  // p2 owns the Master seat's handle and stays healthy in its own workspace.
+  const dir2 = await mkdtemp(join(tmpdir(), "bf-rt-p2-"));
+  execFileSync("git", ["init", "--quiet", dir2]);
+  t.after(() => rm(dir2, { recursive: true, force: true }));
+  await f.runtime.bind({
+    id: "p2",
+    name: "项目二",
+    workspacePath: dir2,
+    worktreeId: "r::" + dir2,
+    terminalHandle: "m1",
+    harness: "claude",
+    appId: "cli_2",
+    appSecret: "secret",
+    ownerId: "ou_owner",
+    profile: "standard",
+  });
+  f.orca.rows = [
+    // p2's owner row (its own workspace) keeps p2 healthy.
+    { ...rtRow(f, "m1"), worktreeId: "r::" + dir2, worktreePath: dir2 },
+  ];
+  // p1's owner is gone; the only local survivor is term9. The Master row is
+  // another project's bound handle → excluded from the Master pool.
+  f.orca.rows.push(rtRow(f, "term9"));
+  await f.runtime.syncNative();
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  const p = project0(f);
+  assert.equal(p.terminalHandle, "term9");
+  assert.equal(p.harness, "codex");
+  assert.equal(p.worktreeId, "r::" + f.dir);
+  // p2 kept its seat.
+  assert.equal(
+    f.store.snapshot().projects.find((x) => x.id === "p2").terminalHandle,
+    "m1",
+  );
+});
+
+test("M5 零候选: no candidates anywhere answers once per notice interval; a failed master fetch degrades silently", async (t) => {
+  {
+    const f = await bfFixture(t);
+    f.orca.mainWs = rtMainWs(f);
+    f.orca.mainRows = [];
+    f.orca.rows = [];
+    // The none verdict needs its own stable debounce before it answers.
+    await f.runtime.syncNative();
+    f.advance(10_000);
+    await f.runtime.syncNative();
+    assert.equal(f.sent.length, 1);
+    assert.ok(f.sent[0].text.includes("工作区里没有其它可用的 Agent"));
+    assert.ok(f.sent[0].text.endsWith("\n\n【等待决策】"));
+    // Repeated sweeps do not replay the notice inside the interval.
+    await f.runtime.syncNative();
+    assert.equal(f.sent.length, 1);
+    f.advance(BINDING_FOLLOW_LIMITS.noticeIntervalMs);
+    await f.runtime.syncNative();
+    assert.equal(f.sent.length, 2);
+    // No card, no follow, no event.
+    assert.equal(
+      f.store.snapshot().decisions.filter((d) => d.kind === "binding-follow")
+        .length,
+      0,
+    );
+    assert.equal(followedEvent(f), undefined);
+    assert.equal(project0(f).terminalHandle, "term1");
+  }
+  {
+    // The main-workspace fetch fails: the view degrades to the pre-master
+    // line (local pool only) — still a truthful none notice here.
+    const f = await bfFixture(t);
+    f.orca.authorizedMainWorkspace = async () => {
+      throw new Error("orca down");
+    };
+    f.orca.rows = [];
+    await f.runtime.syncNative();
+    f.advance(10_000);
+    await f.runtime.syncNative();
+    assert.equal(f.sent.length, 1);
+    assert.ok(f.sent[0].text.includes("工作区里没有其它可用的 Agent"));
+    assert.equal(followedEvent(f), undefined);
+  }
 });
