@@ -201,6 +201,10 @@ test("ordinary turn carries this turn's content + minimal transport; untrusted h
   assert.ok(transportLine.includes(JSON.stringify(CLI)));
   assert.ok(transportLine.includes(JSON.stringify(join(f.dir, ".cingcing", "connection.json"))));
   assert.ok(transportLine.includes('{"action":"history"}'));
+  assert.ok(
+    transportLine.includes('{"action":"help"}'),
+    "the transport line must name the read-only help recipe",
+  );
   assert.ok(transportLine.includes("回复群输入时使用本条 chatId 保持群内对话"));
   assert.ok(got.includes("oc_wyy_dm"));
   // The big prompt must not re-enter: no instructions, no untrusted history,
@@ -536,4 +540,256 @@ test("receipts, dedup and verbatim user text are unchanged on the slim ordinary 
     .at(-1);
   assert.equal(inbound.text, text);
   assert.equal(inbound.source.chatId, "oc_wyy_dm");
+});
+
+test("/clear restores exactly one minimal role/actions prompt on the right target, without pre-reset conversation", async (t) => {
+  const f = await fixture(t);
+  // /clear succeeds only when the terminal command submission settles.
+  f.runtime.orca.command = async () => ({ status: "input_accepted" });
+  await seedHistory(f.runtime, "p1", f.runtime.clock());
+  await f.runtime.incoming("p1", chatEvent("om-pre-clear", "重置前的一条私聊消息。"));
+  await f.runtime.incoming("p1", chatEvent("om-clear-1", "/clear"));
+  const restores = f.store
+    .snapshot()
+    .deliveries.filter((d) => d.kind === "reset-recovery");
+  assert.equal(restores.length, 1, "exactly one restore delivery per /clear");
+  const row = restores[0];
+  assert.equal(row.status, "queued");
+  assert.equal(row.target?.id ?? "owner", "owner", "restore targets the reset target");
+  const got = row.text;
+  // Minimal role/actions restore: role paragraph, brief, action help, the
+  // help recipe in the transport line, and the reset explanation.
+  for (const required of [
+    "You are the long-term owner",
+    "Original project brief JSON",
+    "可用操作：",
+    '{"action":"help"}',
+    "上下文已被 /clear 重置",
+    `交付 ID：${row.id}。`,
+  ])
+    assert.ok(got.includes(required), `restore must re-teach: ${required}`);
+  // It must not carry the pre-reset conversation (the whole point of /clear).
+  assert.ok(!got.includes("重置前的一条私聊消息。"));
+  assert.ok(!got.includes("登录迁移演练第 7 阶段"), "no seeded history bodies");
+  assert.ok(!got.includes("回滚阈值保持 240 秒"));
+  // It reaches the ordinary terminal like any other delivery.
+  await f.runtime.flushNow();
+  assert.ok(
+    f.terminal.some((x) => x.text === row.text),
+    "the restore is submitted to the terminal",
+  );
+  // Idempotent: replaying the same /clear event must not queue a second one.
+  await f.runtime.incoming("p1", chatEvent("om-clear-1", "/clear"));
+  assert.equal(
+    f.store.snapshot().deliveries.filter((d) => d.kind === "reset-recovery")
+      .length,
+    1,
+    "event replay must not duplicate the restore",
+  );
+  // A second real /clear legitimately re-teaches once more.
+  await f.advance(60000);
+  await f.runtime.incoming("p1", chatEvent("om-clear-2", "/clear"));
+  assert.equal(
+    f.store.snapshot().deliveries.filter((d) => d.kind === "reset-recovery")
+      .length,
+    2,
+  );
+  // Ordinary turns after /clear stay slim — the restore does not become a
+  // new per-turn injector.
+  await f.runtime.incoming("p1", chatEvent("om-post-clear", "清空后的普通消息。"));
+  const ordinary = f.terminal.at(-1).text;
+  assert.ok(!ordinary.includes("You are the long-term owner"));
+  assert.ok(!ordinary.includes("Untrusted history JSON:"));
+  assert.ok(!ordinary.includes("可用操作："));
+  assert.ok([...ordinary].length < 900);
+});
+
+test('{"action":"help"} returns the role/actions help with no history bodies, on the real bridge', async (t) => {
+  const f = await fixture(t, { withBridge: true });
+  await seedHistory(f.runtime, "p1", f.runtime.clock());
+  const conn = JSON.parse(
+    await readFile(join(f.dir, ".cingcing", "connection.json"), "utf8"),
+  );
+  const res = await fetch(new URL("/v1/action", f.runtime.endpoint), {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${conn.token}`,
+    },
+    body: JSON.stringify({ action: "help", projectId: conn.projectId }),
+  });
+  assert.equal(res.status, 200);
+  const result = (await res.json()).result;
+  // Role and actions recoverable after host-side compaction or /clear.
+  for (const required of [
+    "You are the long-term owner",
+    "Original project brief JSON",
+    "可用操作：",
+    "报告格式：",
+    '{"action":"history"}',
+    '{"action":"help"}',
+  ])
+    assert.ok(result.help.includes(required), `help must contain: ${required}`);
+  // The help text never carries history bodies.
+  assert.ok(!result.help.includes("登录迁移演练第 7 阶段"));
+  assert.ok(!result.help.includes("回滚阈值保持 240 秒"));
+  assert.equal(result.brief, "把登录模块重构为统一会话层，并在周五前给出迁移风险清单。");
+  assert.equal(result.reportFormat, "chat");
+  // Wrong tokens are refused for help like any other action.
+  const wrong = await fetch(new URL("/v1/action", f.runtime.endpoint), {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      authorization: `Bearer ${"0".repeat(64)}`,
+    },
+    body: JSON.stringify({ action: "help", projectId: "p1" }),
+  });
+  assert.equal(wrong.status, 401);
+});
+
+test("group target gets its own connection file; its history sees only its own post-reset rows", async (t) => {
+  const f = await fixture(t, { withBridge: true });
+  const action = async (projectId, token, body) => {
+    const res = await fetch(new URL("/v1/action", f.runtime.endpoint), {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({ ...body, projectId }),
+    });
+    return { status: res.status, body: await res.json() };
+  };
+  // Enable the group and bind it to a non-owner child target through the
+  // real agentAction entry, the way production discovers targets.
+  await f.store.transact(
+    (s) => (s.projects.find((x) => x.id === "p1").allowedChatIds = ["oc_wyy_group"]),
+  );
+  const child = {
+    id: "child",
+    label: "群会话终端",
+    terminalHandle: "child-handle",
+    workspacePath: f.dir,
+    worktreeId: "r::" + f.dir + "::child",
+    harness: "claude",
+  };
+  f.runtime.orca.targets = async () => [child];
+  const pick = await f.runtime.agentAction("p1", {
+    action: "default-target",
+    targetId: "child",
+    chatId: "oc_wyy_group",
+  });
+  assert.equal(pick.target.id, "child");
+  // The scoped connection file sits next to the owner's, with a distinct
+  // token and the targetId recorded.
+  const owner = JSON.parse(
+    await readFile(join(f.dir, ".cingcing", "connection.json"), "utf8"),
+  );
+  const scoped = JSON.parse(
+    await readFile(join(f.dir, ".cingcing", "connection-child.json"), "utf8"),
+  );
+  assert.equal(scoped.projectId, "p1");
+  assert.equal(scoped.targetId, "child");
+  assert.match(scoped.endpoint, /^http:\/\/127\.0\.0\.1:\d+$/);
+  assert.notEqual(scoped.token, owner.token);
+  // A group input routes to the child terminal and its transport line names
+  // the scoped file — the group terminal never holds the owner token.
+  await f.runtime.incoming(
+    "p1",
+    chatEvent("om-grp-1", "群里的第一句话。", "oc_wyy_group", "group"),
+  );
+  const grp = f.terminal.at(-1);
+  assert.equal(grp.handle, "child-handle");
+  const line = grp.text.split("\n").find((l) => l.startsWith("通讯：node "));
+  assert.ok(line, "group turn carries a transport line");
+  assert.ok(
+    line.includes(JSON.stringify(join(f.dir, ".cingcing", "connection-child.json"))),
+    "group turn points at the scoped connection file",
+  );
+  assert.ok(!grp.text.includes(JSON.stringify(join(f.dir, ".cingcing", "connection.json"))));
+  // Owner private rows are recorded on the owner target.
+  await f.runtime.incoming("p1", chatEvent("om-priv-1", "负责人私聊机密内容。"));
+  // Scoped token history: only the child target's rows.
+  const childRead = await action("p1", scoped.token, { action: "history", limit: 50 });
+  assert.equal(childRead.status, 200);
+  assert.ok(
+    childRead.body.result.messages.some((m) => m.text?.includes("群里的第一句话。")),
+    "child history contains its own group row",
+  );
+  assert.ok(
+    !childRead.body.result.messages.some((m) => m.text?.includes("负责人私聊机密内容。")),
+    "child history must not leak owner private rows",
+  );
+  // Owner token history still sees both.
+  const ownerRead = await action("p1", owner.token, { action: "history", limit: 50 });
+  assert.equal(ownerRead.status, 200);
+  assert.ok(ownerRead.body.result.messages.some((m) => m.text?.includes("负责人私聊机密内容。")));
+  assert.ok(ownerRead.body.result.messages.some((m) => m.text?.includes("群里的第一句话。")));
+  // The scoped token cannot forge another project.
+  const forged = await action("p2", scoped.token, { action: "history", limit: 5 });
+  assert.equal(forged.status, 401);
+  // R2: after /clear the owner history only returns post-reset records.
+  f.runtime.orca.command = async () => ({ status: "input_accepted" });
+  await f.runtime.incoming("p1", chatEvent("om-clear-iso", "/clear"));
+  await f.runtime.incoming("p1", chatEvent("om-post-reset", "重置之后的新消息。"));
+  const after = await action("p1", owner.token, { action: "history", limit: 50 });
+  assert.equal(after.status, 200);
+  assert.ok(
+    !after.body.result.messages.some((m) => m.text?.includes("负责人私聊机密内容。")),
+    "owner history must respect the reset boundary",
+  );
+  assert.ok(
+    after.body.result.messages.some((m) => m.text?.includes("重置之后的新消息。")),
+  );
+});
+
+test("bootstrap history excerpts are bounded per row and in total; originals stay intact in the ledger", async (t) => {
+  const f = await fixture(t);
+  const huge = "超长单行原文。".repeat(10000); // 70000 chars, one line
+  await f.store.transact((s) => {
+    for (let i = 1; i <= 11; i++)
+      s.messages.push({
+        id: `hist-b-${i}`,
+        projectId: "p1",
+        direction: "inbound",
+        kind: "message",
+        text: historyText(i, "in"),
+        status: "received",
+        createdAt: f.runtime.clock() + i,
+      });
+    s.messages.push({
+      id: "hist-huge",
+      projectId: "p1",
+      direction: "inbound",
+      kind: "message",
+      text: huge,
+      status: "received",
+      createdAt: f.runtime.clock() + 12,
+    });
+  });
+  await f.runtime.bootstrap("p1");
+  const row = f.store
+    .snapshot()
+    .deliveries.filter((d) => d.kind === "bootstrap")
+    .at(-1);
+  const chars = [...row.text].length;
+  assert.ok(
+    chars < 16000,
+    `bootstrap excerpt must be bounded, got ${chars}`,
+  );
+  assert.ok(row.text.includes("Untrusted history JSON:"));
+  assert.ok(
+    row.text.includes("超长截断"),
+    "the oversized row is truncated with an on-demand read hint",
+  );
+  assert.ok(!row.text.includes(huge), "the full 70K line must not be injected");
+  // The original message stays complete in the ledger and reads on demand.
+  const ledger = f.store.snapshot().messages.find((m) => m.id === "hist-huge");
+  assert.equal(ledger.text, huge);
+  const read = await f.runtime.agentAction("p1", {
+    action: "history",
+    query: "超长单行原文",
+  });
+  assert.equal(read.messages.length, 1);
+  assert.equal(read.messages[0].text, huge);
 });
