@@ -460,6 +460,10 @@ export class Runtime {
     this.bindingFollowInflight = new Map();
     this.connections = new Map();
     this.tokens = new Map();
+    // R1: per-target connection tokens. A group-bound terminal must never
+    // hold the project-wide credential, because the project-scoped history
+    // action would let it read the owner's private rows.
+    this.targetTokens = new Map();
     this.tail = Promise.resolve();
     this.endpoint = "";
     this.closed = false;
@@ -1770,15 +1774,56 @@ export class Runtime {
   }
   async writeConnection(p) {
     const owned = ownedRuntimes.get(this);
+    await this.ensureTargetTokens(p);
     if (!owned) return writeConnectionFile(this, p);
     const saved = { id: p.id, workspacePath: p.workspacePath },
       endpoint = this.endpoint,
       token = this.tokens.get(p.id);
     return owned.write(() =>
       writeConnectionFile(
-        { endpoint, tokens: new Map([[saved.id, token]]) },
+        {
+          endpoint,
+          tokens: new Map([[saved.id, token]]),
+          targetTokens: new Map([[saved.id, this.targetTokens.get(p.id)]]),
+        },
         saved,
       ),
+    );
+  }
+  // R1 provably-safe path: every non-owner target gets its own token, minted
+  // once and persisted next to the project token. The bridge resolves a
+  // scoped token to a fixed targetId, and agentAction restricts history to
+  // that target's own post-reset rows.
+  async ensureTargetTokens(p) {
+    const perTarget = this.targetTokens.get(p.id) ?? new Map();
+    for (const t of p.targets ?? []) {
+      if (!t?.id || t.id === "owner" || perTarget.has(t.id)) continue;
+      const key = `token:${p.id}:target:${t.id}`;
+      let token = await this.secrets.get(key);
+      this.assertOpen();
+      if (!token) {
+        token = randomBytes(32).toString("hex");
+        await this.secrets.set(key, token);
+        this.assertOpen();
+      }
+      perTarget.set(t.id, token);
+    }
+    if (perTarget.size) this.targetTokens.set(p.id, perTarget);
+    return perTarget;
+  }
+  // The connection file that matches the credential a given view actually
+  // holds: the owner file for the owner/whole-project view, a per-target
+  // file for a scoped target view.
+  connectionFileFor(p) {
+    const root = this.project(p.id);
+    const name =
+      p.targetId && p.targetId !== "owner"
+        ? `connection-${p.targetId}.json`
+        : "connection.json";
+    return join(
+      p.connectionWorkspacePath ?? root.workspacePath,
+      ".cingcing",
+      name,
     );
   }
   deliveryPrompt(delivery) {
@@ -1789,12 +1834,7 @@ export class Runtime {
   // 帮助文本重新注入提示词。项目说明（brief/policy）与完整历史由 history
   // 动作按需返回，且按连接文件的项目凭证限定项目范围。
   transportLine(p) {
-    const root = this.project(p.id);
-    const connection = join(
-      p.connectionWorkspacePath ?? root.workspacePath,
-      ".cingcing",
-      "connection.json",
-    );
+    const connection = this.connectionFileFor(p);
     return `通讯：node ${JSON.stringify(this.cliPath)} --connection ${JSON.stringify(connection)}（JSON stdin；项目说明与完整历史按需读取：{"action":"history"}；职责与动作帮助：{"action":"help"}）。回复群输入时使用本条 chatId 保持群内对话。`;
   }
   // R3: the per-round help pointer above only names the recipe; the help
@@ -1803,11 +1843,7 @@ export class Runtime {
   // even though bootstrap fired only once.
   helpText(p) {
     const root = this.project(p.id);
-    const connection = join(
-      p.connectionWorkspacePath ?? root.workspacePath,
-      ".cingcing",
-      "connection.json",
-    );
+    const connection = this.connectionFileFor(p);
     return (
       ownerPrompt(p, [], connection) +
       "\n" +
@@ -1922,7 +1958,6 @@ export class Runtime {
     const reset = root.resetTargets?.[p.targetId ?? "owner"];
     const resetAt =
       typeof reset === "object" ? reset.at : reset ? Infinity : -Infinity;
-    const connectionRoot = p.connectionWorkspacePath ?? root.workspacePath;
     const lineageTarget = (m) =>
       m.target?.id === "owner" &&
       bindingFollowOwnerLineageTarget(p.bindingLineage, m.target);
@@ -1965,10 +2000,10 @@ export class Runtime {
       ownerPrompt(
         reset ? { ...p, brief: null } : p,
         history,
-        join(connectionRoot, ".cingcing", "connection.json"),
+        this.connectionFileFor(p),
       ) +
       "\n" +
-      `通讯命令（参数通过 JSON stdin，避免 shell 转义）：node ${JSON.stringify(this.cliPath)} --connection ${JSON.stringify(join(connectionRoot, ".cingcing", "connection.json"))}\n` +
+      `通讯命令（参数通过 JSON stdin，避免 shell 转义）：node ${JSON.stringify(this.cliPath)} --connection ${JSON.stringify(this.connectionFileFor(p))}\n` +
       this.actionsHelp(root)
     );
   }
@@ -2525,6 +2560,10 @@ export class Runtime {
         return { status: "applied", ...(marker && { commitId: marker.id }) };
       });
       if (result.status !== "applied") return result;
+      // R1: the applied picker decision changed the target set — refresh
+      // the connection files so the newly selected target holds its own
+      // scoped credential, never the project-wide token.
+      await this.writeConnection(this.project(id));
       if (ack) {
         // Only the first return from the original Store transaction can arm
         // the independent Main job. Never await it from this original callback.
@@ -3229,9 +3268,22 @@ export class Runtime {
     await this.flush();
     return this.store.snapshot().messages.find((m) => m.id === id);
   }
-  async agentAction(id, input) {
+  async agentAction(id, input, scope = {}) {
     this.assertOpen();
     const p = this.project(id);
+    // R1: a per-target token pins every read in this call to that target.
+    // The scope comes from the resolved credential, never from the body —
+    // the caller cannot self-report a chatId or target to widen it.
+    const scoped = scope.targetId != null;
+    const scopeTarget = scoped
+      ? (p.targets ?? []).find((t) => t.id === scope.targetId)
+      : null;
+    if (scoped && !scopeTarget) {
+      // The target no longer exists: fail closed. History returns an empty
+      // page rather than widening to the project; help has no data in it.
+      if (input.action === "history")
+        return { project: p, messages: [], nextBefore: null, decisions: [] };
+    }
     if (input.action === "history") {
       const limit = input.limit ?? 50;
       if (!Number.isInteger(limit) || limit < 1 || limit > 100)
@@ -3248,9 +3300,32 @@ export class Runtime {
         throw new Error("历史 before 需为有效时间戳。");
       const query = (input.query ?? "").toLowerCase();
       const snapshot = this.store.snapshot();
+      // R1/R2: the owner token reads the project's rows after the owner
+      // reset boundary; a scoped token reads only its target's own
+      // post-reset rows, with the same target/lineage shape context() uses.
+      // Coordinator and status-notice rows stay out of scoped reads exactly
+      // as they stay out of context().
+      const reset = p.resetTargets?.[scopeTarget ? scopeTarget.id : "owner"];
+      const resetAt =
+        typeof reset === "object" ? reset.at : reset ? Infinity : -Infinity;
+      const view = scopeTarget ? this.targetProject(p, scopeTarget) : null;
+      const lineageTarget = (m) =>
+        m.target?.id === "owner" &&
+        bindingFollowOwnerLineageTarget(view.bindingLineage, m.target);
+      const inScope = (m) => {
+        if (m.createdAt <= resetAt) return false;
+        if (!scopeTarget) return true;
+        if (m.kind === "coordinator-notify" || m.kind === STATUS_NOTICE_KIND)
+          return false;
+        return (
+          (m.target?.id ?? "owner") === scopeTarget.id &&
+          (!m.target || this.sameTarget(m.target, view) || lineageTarget(m))
+        );
+      };
       let messages = snapshot.messages.filter(
         (m) =>
           m.projectId === id &&
+          inScope(m) &&
           (!query ||
             String(m.text ?? "")
               .toLowerCase()
@@ -3272,14 +3347,24 @@ export class Runtime {
         project: p,
         messages: page,
         nextBefore: messages.length > limit ? page.at(-1).id : null,
-        decisions: snapshot.decisions.filter((d) => d.projectId === id),
+        decisions: scopeTarget
+          ? snapshot.decisions.filter(
+              (d) =>
+                d.projectId === id &&
+                (d.native?.targetId ?? d.target?.id ?? "owner") ===
+                  scopeTarget.id,
+            )
+          : snapshot.decisions.filter((d) => d.projectId === id),
       };
     }
     // R3 read-only help: reachable even while paused/failed, like history —
     // the whole point is recovering instructions after the host lost context.
+    // Help carries no history bodies, so a stale target may still read the
+    // project-level text.
     if (input.action === "help") {
+      const view = scopeTarget ? this.targetProject(p, scopeTarget) : p;
       return {
-        help: this.helpText(p),
+        help: this.helpText(view),
         brief: p.brief ?? null,
         reportFormat: p.reportFormat ?? "chat",
       };
@@ -3632,6 +3717,10 @@ export class Runtime {
           item.chatTargets[chatId] = this.canonicalTargetId(item, target);
         }
       });
+      // R1: the target set changed — refresh the connection files so the
+      // newly selected target holds its own scoped credential, never the
+      // project-wide token.
+      await this.writeConnection(this.project(id));
       return { target };
     }
     if (input.action === "notify") {
@@ -8834,5 +8923,33 @@ async function writeConnectionFile(runtime, p) {
     { mode: 0o600 },
   );
   await chmod(file, 0o600);
+  // R1 scoped credentials: one file per non-owner target, next to the owner
+  // file in the same protected folder. Unsafe ids never become file names —
+  // that target simply gets no file, and a missing file fails closed at the
+  // CLI instead of falling back to the owner credential.
+  const perTarget = runtime.targetTokens?.get(p.id);
+  if (perTarget) {
+    for (const [targetId, token] of perTarget) {
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(targetId)) continue;
+      const targetFile = join(folder, `connection-${targetId}.json`);
+      try {
+        if ((await lstat(targetFile)).isSymbolicLink())
+          throw new Error("连接文件不能是符号链接。");
+      } catch (e) {
+        if (e.code !== "ENOENT") throw e;
+      }
+      await writeFile(
+        targetFile,
+        JSON.stringify({
+          endpoint: runtime.endpoint,
+          projectId: p.id,
+          token,
+          targetId,
+        }),
+        { mode: 0o600 },
+      );
+      await chmod(targetFile, 0o600);
+    }
+  }
   return file;
 }

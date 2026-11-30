@@ -38,18 +38,31 @@ export async function createBridge(runtime, candidatePending = () => false) {
       }
       if (!body || typeof body.projectId !== "string")
         return reply(400, { ok: false, error: "缺少项目。" });
-      const expected = runtime.tokens.get(body.projectId);
       const supplied = req.headers.authorization?.replace(/^Bearer /, "");
-      if (
-        !expected ||
-        !supplied ||
-        Buffer.byteLength(expected) !== Buffer.byteLength(supplied) ||
-        !timingSafeEqual(Buffer.from(expected), Buffer.from(supplied))
-      )
+      if (!supplied) return reply(401, { ok: false, error: "项目凭证无效。" });
+      // R1 scope resolution: the project token means the whole project; any
+      // per-target token pins the caller to that target for the whole call.
+      // Nothing else authenticates, and the caller cannot self-report a
+      // target — the token decides.
+      const matches = (expected) =>
+        !!expected &&
+        Buffer.byteLength(expected) === Buffer.byteLength(supplied) &&
+        timingSafeEqual(Buffer.from(expected), Buffer.from(supplied));
+      let scope = {};
+      const perTarget = runtime.targetTokens?.get(body.projectId);
+      if (perTarget) {
+        for (const [targetId, token] of perTarget) {
+          if (matches(token)) {
+            scope = { targetId };
+            break;
+          }
+        }
+      }
+      if (!scope.targetId && !matches(runtime.tokens.get(body.projectId)))
         return reply(401, { ok: false, error: "项目凭证无效。" });
       if (candidatePending())
         return reply(503, { ok: false, error: "candidate_admission_pending" });
-      const result = await runtime.agentAction(body.projectId, body);
+      const result = await runtime.agentAction(body.projectId, body, scope);
       reply(200, { ok: true, result });
     } catch (error) {
       reply(400, {

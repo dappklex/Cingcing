@@ -731,6 +731,7 @@ test("group target gets its own connection file; its history sees only its own p
   // R2: after /clear the owner history only returns post-reset records.
   f.runtime.orca.command = async () => ({ status: "input_accepted" });
   await f.runtime.incoming("p1", chatEvent("om-clear-iso", "/clear"));
+  await f.advance(60000);
   await f.runtime.incoming("p1", chatEvent("om-post-reset", "重置之后的新消息。"));
   const after = await action("p1", owner.token, { action: "history", limit: 50 });
   assert.equal(after.status, 200);
