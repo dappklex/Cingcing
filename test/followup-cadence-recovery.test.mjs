@@ -498,6 +498,8 @@ test("G3 uncertain 残留行仍挡检查唤醒（提交结果不可证实为未�
   const uncertain = staleLegacyRow({ status: "uncertain", startedAt: 444 });
   delete uncertain.error;
   await seed(f, [uncertain]);
+  // 其余判定词项全部可满足（换绑 + 早于换绑 + 调度形状），单独隔离 status 词项。
+  assert.deepEqual(await f.runtime.rebind("p1", "t1b"), { changed: true }, "前提：重绑生效");
   await assertStillBlocked(f, t, [LEGACY_ID], "G3");
 });
 
@@ -521,6 +523,8 @@ test("G4 显式调度的 blocked 到期汇报（reportDueAt）仍挡检查与汇
         harness: "codex",
       },
     }),
+    // 无 target 的调度行（合成隔离形状）：单独隔离 reportDueAt 词项。
+    staleLegacyRow({ id: "due-nt", createdAt: DUE_AT, reportDueAt: DUE_AT }),
   ]);
   assert.deepEqual(await f.runtime.rebind("p1", "t1b"), { changed: true }, "前提：重绑生效");
   const before = new Set(f.followups().map((d) => d.id));
@@ -538,7 +542,7 @@ test("G4 显式调度的 blocked 到期汇报（reportDueAt）仍挡检查与汇
     "G4: 检查与汇报唤醒都被挡住（0 条新 nudge）",
   );
   assert.deepEqual(
-    f.model.filter((m) => m.id === "due-r2"),
+    f.model.filter((m) => m.id === "due-r2" || m.id === "due-nt"),
     [],
     "G4: 被钉行零模型提交（重绑的开场 bootstrap 之外无调度提交）",
   );
@@ -549,20 +553,33 @@ test("G4 显式调度的 blocked 到期汇报（reportDueAt）仍挡检查与汇
   );
 });
 
-test("G5 普通用户消息的 blocked 行仍挡检查唤醒", async (t) => {
+test("G5 普通用户 blocked 行仍挡检查唤醒（不转交的忙碌阻塞形状）", async (t) => {
   const f = await dualFixture(t);
-  await seed(f, [
-    {
-      projectId: "p1",
-      kind: "message",
-      createdAt: OLD_AT,
-      id: "user-blk",
-      status: "blocked",
-      errorCode: "terminal_binding_missing",
-      error: "原始负责人会话已变化；未改发新会话。",
-      text: "SYNTH-CADENCE-USER-b2e4 负责人输入",
-    },
-  ]);
+  // 注意形状边界：blocked 的 message 行若带发送前拒绝证明（terminal_binding_missing
+  // 等 errorCode、无 requestId）会被换绑事务转交（C1/C4 既有正确行为），不会残留；
+  // 这里取「带提交证据的忙碌阻塞」（requestId ≠ undefined → forwardable 拒绝）——
+  // 它不转交、保持 blocked，必须继续挡住检查唤醒。
+  const seededRow = {
+    projectId: "p1",
+    kind: "message",
+    createdAt: OLD_AT,
+    id: "user-blk",
+    status: "blocked",
+    requestId: "req-1",
+    error: "负责人会话正忙",
+    startedAt: 333,
+    text: "SYNTH-CADENCE-USER-b2e4 负责人输入",
+  };
+  await seed(f, [seededRow]);
+  assert.deepEqual(await f.runtime.rebind("p1", "t1b"), { changed: true }, "前提：重绑生效");
+  const afterRebind = structuredClone(f.delivery("user-blk"));
+  assert.equal(
+    afterRebind.status,
+    "blocked",
+    "前提：忙碌阻塞行不被换绑转交（保持 blocked）",
+  );
+  assert.deepEqual(afterRebind, seededRow, "前提：换绑零触碰该行");
+  // 其余判定词项全部可满足（换绑 + 早于换绑 + 无 target），单独隔离 kind 词项。
   await assertStillBlocked(f, t, ["user-blk"], "G5");
 });
 
@@ -657,5 +674,16 @@ test("G9 带 target 但无 reportDueAt 的 blocked followup 仍挡检查唤醒�
       },
     }),
   ]);
+  // 其余判定词项全部可满足（换绑 + 早于换绑 + followup kind），单独隔离 target 词项。
+  assert.deepEqual(await f.runtime.rebind("p1", "t1b"), { changed: true }, "前提：重绑生效");
   await assertStillBlocked(f, t, [LEGACY_ID], "G9");
+});
+
+test("G10 无 target 的 blocked 调度行（reportDueAt）仍挡检查唤醒", async (t) => {
+  const f = await dualFixture(t);
+  // 无 target、有 reportDueAt 的合成隔离形状：调度器报告行的其余词项全部可满足，
+  // 单独隔离 reportDueAt 词项（显式调度不因换绑而失去对检查唤醒的阻塞）。
+  await seed(f, [staleLegacyRow({ id: "due-nt", createdAt: DUE_AT, reportDueAt: DUE_AT })]);
+  assert.deepEqual(await f.runtime.rebind("p1", "t1b"), { changed: true }, "前提：重绑生效");
+  await assertStillBlocked(f, t, ["due-nt"], "G10");
 });
