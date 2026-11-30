@@ -867,6 +867,71 @@ test("F3 an illegal nextCursor type forbids auto and keeps the known occupancy",
   }
 });
 
+// R1 (integrated-candidate ruling): a terminal field that is EXPLICITLY
+// present but not a string is malformed page data — the row can be neither
+// trusted as occupancy nor read as released history, so the automatic modes
+// stay off while occupancy other rows already proved is kept. A normal
+// missing field (undefined/null) is not malformation: the F2 history path
+// stays usable.
+test("R1 an explicitly malformed terminal field forbids auto; a missing one stays history", async () => {
+  for (const bad of [12345, 1.5, true, { id: "term_x" }, ["term_x"]]) {
+    const { adapter } = workerAdapter(() =>
+      workerPage([
+        workerRow("term_ok", {
+          state: "succeeded",
+          outcome: "succeeded",
+          liveness: "exited",
+          terminalState: "released",
+          terminal: bad,
+        }),
+      ]),
+    );
+    const out = await adapter.listWorkerTerminals();
+    assert.equal(out.autoAllowed, false, JSON.stringify(bad));
+    assert.equal(
+      out.workerTerminals.size,
+      0,
+      "no handle from a malformed row: " + JSON.stringify(bad),
+    );
+  }
+  // Proven occupancy from other rows survives the malformed one.
+  {
+    const { adapter } = workerAdapter(() =>
+      workerPage([
+        workerRow("term_bad", {
+          state: "succeeded",
+          outcome: "succeeded",
+          liveness: "exited",
+          terminalState: "released",
+          terminal: 12345,
+        }),
+        workerRow("term_w1"),
+      ]),
+    );
+    const out = await adapter.listWorkerTerminals();
+    assert.equal(out.autoAllowed, false);
+    assert.equal(out.workerTerminals.has("term_w1"), true);
+    assert.equal(out.workerTerminals.has("term_bad"), false);
+  }
+  // A missing terminal field rides the F2 history gate: an ended row stays
+  // history and the automatic modes stay available.
+  for (const missing of [undefined, null]) {
+    const { adapter } = workerAdapter(() =>
+      workerPage([
+        workerRow("term_hist", {
+          state: "succeeded",
+          outcome: "succeeded",
+          liveness: "exited",
+          terminalState: "released",
+          terminal: missing,
+        }),
+      ]),
+    );
+    const out = await adapter.listWorkerTerminals();
+    assert.equal(out.autoAllowed, true, String(missing));
+  }
+});
+
 test("Pi historical warning does not block a configured current model", async () => {
   const adapter = new OrcaAdapter({
     run: async (_b, args) => ({

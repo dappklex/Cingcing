@@ -1130,6 +1130,66 @@ test("C2 T10b 「都不是」 cancels the card and sends the none notice", async
   assert.ok(f.sent.at(-1).text.endsWith("\n\n【等待决策】"));
 });
 
+// R3 (integrated-candidate ruling): a 「都不是」 click on a RETIRED copy is
+// verified inside the write transaction against the clicked card's own
+// pending state and identity — it must refuse zero-write: the newer pending
+// card stays operable, no none-notice fires, and the reporter answers the
+// stale click with the invalidated copy. A click on the still-pending card
+// keeps working (that card cancelled + notice).
+test("R3 a retired copy's 「都不是」 refuses zero-write and never touches a newer card", async (t) => {
+  const { f, decision: first } = await driveCardFixture(t);
+  // The observed set changes entirely: the first card's premise (term2/term3)
+  // is gone, so the sweep retires it and the lane issues a fresh card (term4)
+  // once the new observation's stability window elapses.
+  f.orca.rows = [
+    rtRow(f, "term4", { agentIdentity: "claude", title: "Claude 接手" }),
+  ];
+  f.advance(10_000);
+  await f.runtime.syncNative();
+  f.advance(10_000);
+  await f.runtime.syncNative();
+  const saved = f.store.snapshot();
+  const second = saved.decisions.find(
+    (d) => d.kind === "binding-follow" && d.status === "pending",
+  );
+  assert.ok(second, "a fresh pending card was issued");
+  assert.notEqual(second.id, first.id);
+  assert.equal(
+    saved.decisions.find((d) => d.id === first.id).status,
+    "cancelled",
+  );
+  f.sent.length = 0;
+  const before = structuredClone(saved.projects);
+  // 「都不是」 clicked on the RETIRED copy.
+  const result = await bfClick(f, first, "none");
+  assert.equal(result.status, "superseded");
+  assert.equal(result.reason, "card");
+  const after = f.store.snapshot();
+  // The newer card stays operable; only business-neutral state moved.
+  assert.equal(
+    after.decisions.find((d) => d.id === second.id).status,
+    "pending",
+  );
+  assert.deepEqual(after.projects, before);
+  // No none-notice, no business writes.
+  assert.equal(project0(f).bindingFollowNoticeAt?.none, undefined);
+  assert.equal(followedEvent(f), undefined);
+  // The reporter answers the stale click with the invalidated copy alone.
+  assert.equal(f.sent.length, 1);
+  assert.equal(
+    f.sent[0].text,
+    "这张卡片已失效，本次点击未执行。请以项目中的最新记录为准。\n\n【IDLE】",
+  );
+  // A 「都不是」 on the still-pending card keeps working.
+  const valid = await bfClick(f, second, "none");
+  assert.equal(valid.status, "cancelled");
+  assert.equal(
+    f.store.snapshot().decisions.find((d) => d.id === second.id).status,
+    "cancelled",
+  );
+  assert.equal(project0(f).bindingFollowNoticeAt.none, f.clock());
+});
+
 test("C2 T14 a card click after owner recovery is superseded with the recovery sentence", async (t) => {
   const { f, decision } = await driveCardFixture(t);
   f.orca.rows = [rtOwner(f)];

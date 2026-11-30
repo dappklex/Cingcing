@@ -136,6 +136,18 @@ export class OrcaAdapter {
         break;
       }
       for (const worker of result.workers) {
+        // R1 (integrated-candidate ruling): a terminal field that is
+        // EXPLICITLY present but not a string is malformed page data —
+        // the row can be neither trusted as occupancy nor read as
+        // released history, so the automatic modes stay off. Occupancy
+        // other rows already proved is kept, and a normal missing field
+        // (undefined/null) keeps the handle-less history path below.
+        if (
+          worker?.terminal !== undefined &&
+          worker?.terminal !== null &&
+          typeof worker.terminal !== "string"
+        )
+          autoAllowed = false;
         const handle =
           typeof worker?.terminal === "string" && worker.terminal
             ? worker.terminal

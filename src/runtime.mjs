@@ -7029,7 +7029,30 @@ export class Runtime {
     if (recorded.expiresAt <= this.clock()) return { status: "expired" };
     const choice = event.value?.choice;
     if (choice === BINDING_FOLLOW_NONE_OPTION_ID) {
-      await this.#bindingFollowInvalidateCards(id);
+      // R3 (integrated-candidate ruling): a 「都不是」 click is honoured
+      // only against the card the owner actually clicked, verified inside
+      // the write transaction — the decision row must still exist for this
+      // project, still be pending and unexpired, and still carry the card
+      // version the click's value names. A retired copy refuses zero-write:
+      // a newer pending card stays operable, no none-notice fires, and the
+      // card reporter answers the stale click with the invalidated copy.
+      const now = this.clock();
+      const outcome = await this.change((s) => {
+        check?.();
+        const live = s.decisions.find(
+          (d) => d.id === recorded.id && d.projectId === id,
+        );
+        if (
+          !live ||
+          live.status !== "pending" ||
+          live.expiresAt <= now ||
+          live.version !== event.value.version
+        )
+          return { status: "superseded", reason: "card" };
+        live.status = "cancelled";
+        return { status: "cancelled" };
+      });
+      if (outcome.status !== "cancelled") return outcome;
       await this.#bindingFollowNoneNotice(id, {
         kind: recorded.staleKind ?? "S1",
       });
