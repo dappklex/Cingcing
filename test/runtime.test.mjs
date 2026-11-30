@@ -25,7 +25,7 @@ import {
   observeFeishuEgressHttp,
 } from "../src/feishu-egress-diagnostics.mjs";
 
-async function fixture(t, { git = true } = {}) {
+async function fixture(t, { git = true, dailyRetrospective } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "cingcing-test-"));
   if (git) execFileSync("git", ["init", "--quiet", dir]);
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -67,6 +67,7 @@ async function fixture(t, { git = true } = {}) {
     connectionFactory: () => transport,
     clock: () => now,
     cliPath: "/app/cli.mjs",
+    dailyRetrospective,
   });
   runtime.endpoint = "http://127.0.0.1:12345";
   await runtime.bind({
@@ -613,6 +614,33 @@ test("project reporting budget persists independently and invalid overrides roll
   });
   assert.equal(f.runtime.project("p1").progressDailyBudget, undefined);
 });
+test("a completed business tick schedules retrospective work without awaiting it", async (t) => {
+  let scheduled = 0;
+  let closed = 0;
+  let release;
+  const neverDuringTick = new Promise((resolve) => {
+    release = resolve;
+  });
+  const dailyRetrospective = {
+    schedule() {
+      scheduled += 1;
+      return neverDuringTick;
+    },
+    async close() {
+      closed += 1;
+      release();
+    },
+  };
+  const f = await fixture(t, { git: false, dailyRetrospective });
+  try {
+    await f.runtime.tick();
+    assert.equal(scheduled, 1);
+  } finally {
+    await f.runtime.close();
+  }
+  assert.equal(closed, 1);
+});
+
 test("periodic checks explicitly require a report only when the report interval is due", async (t) => {
   const f = await fixture(t),
     now = f.runtime.clock();

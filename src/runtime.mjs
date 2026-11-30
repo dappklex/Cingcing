@@ -416,6 +416,7 @@ export class Runtime {
     orca,
     connectionFactory,
     native,
+    dailyRetrospective,
     clock = Date.now,
     cliPath,
     onChange = () => {},
@@ -437,6 +438,7 @@ export class Runtime {
       orca,
       connectionFactory,
       native,
+      dailyRetrospective,
       clock,
       cliPath,
       onChange,
@@ -6676,6 +6678,10 @@ export class Runtime {
         });
       }
       await this.flushNow();
+      // The local retrospective is deliberately after business work and
+      // detached: a slow or failed private filesystem job must not delay
+      // Feishu intake, sends, or the host's existing check tick.
+      this.dailyRetrospective?.schedule();
     });
   }
   async setStatus(id, status) {
@@ -7944,6 +7950,7 @@ export class Runtime {
       // No new or queued runtime write may outlive this lock-owning instance.
       // Admitted transactions finish before main releases the worker lock.
       this.writesClosed = true;
+      await this.dailyRetrospective?.close();
       await this.store.drain();
     })();
     await this.closing;
