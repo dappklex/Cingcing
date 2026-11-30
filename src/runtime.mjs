@@ -250,7 +250,28 @@ const boundedNoticeTurn = (turn) =>
   turn.cursor.length > 0 &&
   turn.cursor.length <= 128;
 
+// A blocked row stops counting against wakes only when it provably belongs to
+// a superseded binding as a scheduler wake that was never submitted: followup
+// kind with no target and no reportDueAt (the scheduler check-wake shape — the
+// same three terms the flush fence below uses), refused pre-send (blocked;
+// an uncertain send may have landed, so it never qualifies), and created
+// strictly before the current binding began. Every unprovable variant keeps
+// blocking: the same millisecond as the rebinding, a project without
+// bindingChangedAt, scheduled reports, targeted rows, other kinds, uncertain
+// outcomes. The row itself is untouched — it stays blocked with its original
+// evidence and is never replayed; only its power to stall the new binding's
+// check cadence is withdrawn. Report wakes already ignore non-scheduled
+// followups, so the report-wake deferral set is unchanged.
+const staleSchedulerWakeBlocked = (delivery, project) =>
+  delivery.status === "blocked" &&
+  delivery.kind === "followup" &&
+  delivery.target === undefined &&
+  !Number.isFinite(delivery.reportDueAt) &&
+  Number.isFinite(project?.bindingChangedAt) &&
+  delivery.createdAt < project.bindingChangedAt;
+
 function followUpBlocked(state, projectId, report, exceptId) {
+  const project = state.projects.find((item) => item.id === projectId);
   return state.deliveries.some(
     (delivery) =>
       delivery.projectId === projectId &&
@@ -258,7 +279,8 @@ function followUpBlocked(state, projectId, report, exceptId) {
       (["queued", "sending"].includes(delivery.status) ||
         (["uncertain", "blocked"].includes(delivery.status) &&
           !reportFaultAcknowledged(delivery) &&
-          (!report || delivery.kind !== "followup" || scheduledReport(delivery)))),
+          (!report || delivery.kind !== "followup" || scheduledReport(delivery)) &&
+          !staleSchedulerWakeBlocked(delivery, project))),
   );
 }
 
