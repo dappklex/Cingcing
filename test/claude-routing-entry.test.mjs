@@ -13,6 +13,7 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import { Store, createProject } from "../src/core.mjs";
+import { Runtime } from "../src/runtime.mjs";
 import { FeishuConnection } from "../src/feishu.mjs";
 import { STATUS_TAG_RULE, MANAGED_STATUS_TAG_NOTE, trailingStatusTag } from "../src/status-tag.mjs";
 import {
@@ -24,7 +25,7 @@ import {
 } from "../src/managed-claude-routing.mjs";
 import { localModel } from "../scripts/claude-validation/model.mjs";
 import { ownerPilotApprovalId, ownerPilotChannelId } from "../src/managed-owner-pilot-contract.mjs";
-import { handoverDigest } from "../src/managed-owner-pilot-handover.mjs";
+import { handoverDigest, withdrawOwnerPilotHandover } from "../src/managed-owner-pilot-handover.mjs";
 
 const { activatePlugin } = await import(
   process.env.CINGCING_CLAUDE_TEST_ENTRY
@@ -168,6 +169,80 @@ const seedHandover = async (stateFile, workspacePath) => {
   );
   return handoff;
 };
+
+test("binding recovery respects the real Claude route's project ownership through drain", async (t) => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "claude-binding-")));
+  let route, bare, runtime;
+  t.after(async () => {
+    try {
+      await Promise.all([bare?.close(), runtime?.close(), route?.close()]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+  const file = join(dir, "state.json");
+  let core = new Store(file);
+  await core.load();
+  const projects = [];
+  for (const [projectId, ownerId, appId] of [
+    ["p", "ou_owner", "cli_fixture"],
+    ["selected", "ou_selected", "cli_selected"],
+    ["ordinary", "ou_ordinary", "cli_ordinary"],
+  ]) {
+    const workspacePath = join(dir, projectId);
+    await mkdir(workspacePath);
+    const p = createProject({
+      id: projectId, name: projectId, ownerId, appId, workspacePath,
+      worktreeId: projectId, terminalHandle: "t-" + projectId,
+    });
+    await core.transact((s) => s.projects.push(p));
+    projects.push(p);
+  }
+  const handoff = await seedHandover(file, projects[0].workspacePath);
+  core = new Store(file);
+  await core.load();
+  route = await startManagedClaudeRouting({
+    core,
+    file: join(dir, "managed-claude.sqlite"),
+    profile: profile(process.execPath, "http://127.0.0.1:1"),
+    projects: [
+      { projectId: "p", ownerId: "ou_owner", appId: "cli_fixture", handoff },
+      { projectId: "selected", ownerId: "ou_selected", appId: "cli_selected" },
+    ],
+  });
+  const probed = [];
+  const orca = {
+    async terminals(p) {
+      probed.push(p.id);
+      return [{ handle: p.terminalHandle, worktreeId: p.worktreeId, agentIdentity: p.harness }];
+    },
+    async listWorkerTerminals() {
+      return { workerTerminals: new Set(), autoAllowed: true };
+    },
+  };
+  bare = new Runtime({ store: core, orca });
+  runtime = new Runtime({ store: core, orca, claudeRouting: route });
+  const command = (id) => runtime.resolveBindingFollow(id, { trigger: "command" });
+  const healthy = { status: "superseded", reason: "healthy" };
+  const managed = { status: "refused", code: "managed" };
+  assert.equal(route.status("p").status, "active");
+  assert.equal(route.status("selected").status, "active");
+  assert.deepEqual(await bare.resolveBindingFollow("ordinary", { trigger: "command" }), healthy);
+  assert.deepEqual(await command("ordinary"), healthy);
+  assert.deepEqual(await command("p"), managed);
+  assert.deepEqual(await command("selected"), managed);
+  assert.deepEqual(probed, ["ordinary", "ordinary"]);
+  await route.withdraw("selected");
+  assert.deepEqual(await command("selected"), healthy);
+  await route.withdraw("p");
+  // A successful drain precedes the durable anchor withdrawal.
+  assert.deepEqual(await command("p"), managed);
+  await core.transact((s) => withdrawOwnerPilotHandover(s, "p", Date.now()));
+  assert.deepEqual(await command("p"), healthy);
+  await route.close();
+  assert.deepEqual(route.projects(), []);
+});
+
 // What a file is, physically and byte for byte.
 const fileShape = async (file) => {
   const shape = await stat(file, { bigint: true });

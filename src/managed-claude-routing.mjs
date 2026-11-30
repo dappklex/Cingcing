@@ -1169,6 +1169,19 @@ export async function startManagedClaudeRouting(options) {
   }
 
   const service = Object.freeze({
+    projects() {
+      if (closed) return [];
+      // Keep the anchor fenced between drain and durable withdrawal.
+      // An unconfirmed drain still holds the binding.
+      return [...byProject.values()]
+        .filter((binding) =>
+          !binding.drained ||
+          binding.unconfirmed ||
+          (binding.handoff &&
+            ownerPilotHandoverInEffect(core.snapshot(), binding.projectId)),
+        )
+        .map((binding) => binding.projectId);
+    },
     // Synchronous audience test for the ordinary path's deny gate. Pilot
     // commands answer false so the ordinary path denies them exactly as it
     // did before the handover; every other private source of an authorized,
