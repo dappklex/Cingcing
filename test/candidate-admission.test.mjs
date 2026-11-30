@@ -89,6 +89,11 @@ test("the candidate holds backlog and records new Feishu sources until explicit 
   assert.equal(f.counts.models, 0);
   assert.equal(f.counts.sends, 0);
   await assert.rejects(f.handlers.get("check")(), /candidate_admission_pending/);
+  const repair = { id: "p", appId: "FAKE-APP", generation: 1 };
+  await assert.rejects(f.handlers.get("repair-transport")(repair), /candidate_admission_pending/);
+  await assert.rejects(instance.runtime.repairTransport("p", {
+    appId: repair.appId, generation: repair.generation,
+  }), /candidate_admission_pending/);
   await assert.rejects(f.handlers.get("admit-candidate")(), /candidate_identity_changed/);
   const refused = await fetch(instance.runtime.endpoint + "/v1/action", {
     method: "POST",
