@@ -14,6 +14,7 @@ import { promisify } from "node:util";
 import { DatabaseSync } from "node:sqlite";
 import { Store, createProject } from "../src/core.mjs";
 import { Runtime } from "../src/runtime.mjs";
+import { ConversationStore } from "../src/conversation-store.mjs";
 import { FeishuConnection } from "../src/feishu.mjs";
 import { STATUS_TAG_RULE, MANAGED_STATUS_TAG_NOTE, trailingStatusTag } from "../src/status-tag.mjs";
 import {
@@ -246,6 +247,67 @@ test("binding recovery respects the real Claude route's project ownership throug
   assert.deepEqual(await command("closing"), healthy);
 });
 
+for (const suspendedLedger of ["absent", "fenced", "claimed", "unreadable"]) {
+  test(`direct suspended Claude route preserves binding ownership when ledger state is ${suspendedLedger}`, async (t) => {
+    const h = await harness(t, { file: true, handover: true, suspendedLedger });
+    const { runtime, store } = h.instance;
+    const probes = [];
+    runtime.orca.terminals = async (project) => {
+      probes.push(project.id);
+      return [{
+        handle: project.id === "q" ? "successor" : project.terminalHandle,
+        agentIdentity: project.harness,
+        worktreeId: project.worktreeId,
+        worktreePath: project.workspacePath,
+        executionHostId: "local",
+        connected: true,
+        writable: true,
+        ptyId: "pty",
+        incarnationId: "inc",
+      }];
+    };
+    runtime.orca.listWorkerTerminals = async () => ({
+      workerTerminals: new Set(),
+      autoAllowed: true,
+    });
+    const command = (id) => runtime.resolveBindingFollow(id, { trigger: "command" });
+    const managed = { status: "refused", code: "managed" };
+    if (suspendedLedger === "unreadable") {
+      await assert.rejects(command("p"), /file is not a database/);
+      await assert.rejects(command("q"), /file is not a database/);
+      assert.deepEqual(probes, []);
+      return;
+    }
+
+    if (suspendedLedger === "claimed") {
+      // The residual already guards this project's old sources even though
+      // the suspended proposal names only the anchor.
+      assert.deepEqual(await command("p"), managed);
+      assert.deepEqual(await command("q"), managed);
+      assert.deepEqual(probes, []);
+      return;
+    }
+    const [anchor, ordinary] = await Promise.allSettled([
+      command("p"),
+      h.receive("om_rebind_q", "/rebind", {
+        app: "cli_other", actor: "ou_other", chat: "oc_q",
+      }),
+    ]);
+    assert.deepEqual(
+      [anchor, ordinary].map((result) =>
+        result.status === "fulfilled" ? result.value : result.reason?.message),
+      [managed, { status: "received" }],
+    );
+    assert.equal(runtime.project("q").terminalHandle, "successor");
+    assert.deepEqual(probes, ["q"]);
+    assert.deepEqual(h.privateInputs.map((input) => input.terminal), ["successor"]);
+    await store.transact((s) => withdrawOwnerPilotHandover(s, "p", Date.now()));
+    assert.deepEqual(await command("p"), suspendedLedger === "fenced"
+      ? managed
+      : { status: "superseded", reason: "healthy" });
+  });
+}
+
 // What a file is, physically and byte for byte.
 const fileShape = async (file) => {
   const shape = await stat(file, { bigint: true });
@@ -264,6 +326,7 @@ async function harness(
     reply,
     turnTimeoutMs,
     handover = false,
+    suspendedLedger,
     // The start-notice threshold defaults to never firing inside this
     // harness: every pre-existing pin counts its outbound messages exactly.
     // (The option's own upper bound — never reached here.)
@@ -336,6 +399,31 @@ async function harness(
   });
   let handoff;
   if (handover) handoff = await seedHandover(join(dir, "state.json"), workspace);
+  const ledgerFile = join(dir, "managed-claude.sqlite");
+  if (suspendedLedger === "unreadable") {
+    await writeFile(ledgerFile, "unreadable ledger");
+  } else if (suspendedLedger === "fenced" || suspendedLedger === "claimed") {
+    const ledger = new ConversationStore(ledgerFile, { claudeRouting: true });
+    try {
+      if (suspendedLedger === "fenced") {
+        ledger.fenceClaudeSource({
+          projectId: "p", channelId: "dm:oc_dm", messageId: "om_sealed",
+          eventId: "evt_sealed", reason: "sealed_source", fencedAt: 1,
+        });
+      } else {
+        ledger.registerAgent({ projectId: "q", agentId: "claude" });
+        ledger.registerChannel({
+          projectId: "q", channelId: "dm:oc_q", kind: "private", mainAgentId: "claude",
+        });
+        ledger.claimClaudeSource({
+          projectId: "q", channelId: "dm:oc_q", messageId: "om_claim",
+          eventId: "evt_claim", actorId: "ou_other", claimedAt: 1,
+        });
+      }
+    } finally {
+      ledger.close();
+    }
+  }
   const selection = {
     projects: [{ projectId: "p", ownerId: "ou_owner", appId: "cli_fixture", ...(handover ? { handoff } : {}) }],
     profile: profile(claudeExecutable, model.endpoint),
@@ -427,6 +515,7 @@ async function harness(
   };
   const options = {
     stateDirectory: dir,
+    ...(suspendedLedger && { claudeSelectionFile: false }),
     orca: {
       send: async (p, text) => {
         privateInputs.push({ terminal: p.terminalHandle, text });

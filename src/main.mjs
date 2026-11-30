@@ -681,9 +681,11 @@ async function composePlugin(host, options, atomic) {
       // below then stands on the record alone (logged, never a failed
       // composition; the decision's record is already durable at that point).
       let residual = null;
+      let residualOpenError;
       try {
         residual = claude.openManagedClaudeClaims({ file: claudeLedger, core: store });
       } catch (error) {
+        residualOpenError = error;
         console.error(
           "[Cingcing] Claude 私聊账本无法打开，挂起的路由只以交接记录围栏；账本不可读期间旧 claim 无法拒绝普通路径。",
           error?.message ?? error,
@@ -693,12 +695,13 @@ async function composePlugin(host, options, atomic) {
       // own residue, or a decision in effect — never once at composition: a
       // decision that comes into effect (or ends) after this route was built
       // fences (or releases) its target at once.
-      const occupied = (projectId) => {
+      const occupied = (projectId, requireReadable = false) => {
         if (!listed.has(projectId)) return false;
         let retained = false;
         try {
           retained = residual?.retained(projectId) === true;
         } catch (error) {
+          if (requireReadable) throw error;
           console.error(
             "[Cingcing] Claude 私聊账本无法读取，挂起的路由只以交接记录围栏。",
             error?.message ?? error,
@@ -721,6 +724,15 @@ async function composePlugin(host, options, atomic) {
       };
       const notified = new Set();
       return Object.freeze({
+        projects() {
+          // A failed ledger read cannot prove that a project is unoccupied.
+          if (residualOpenError) throw residualOpenError;
+          const retained = residual ? residual.projects() : [];
+          return [...new Set([
+            ...retained,
+            ...[...listed].filter((projectId) => occupied(projectId, true)),
+          ])];
+        },
         // A source the route claimed earlier stays denied whatever chat it is
         // in; the suspension itself fences the anchor chat alone, or the
         // owner's chat for a target without an anchor. Pilot commands are
