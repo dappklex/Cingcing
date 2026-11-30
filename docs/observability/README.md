@@ -44,22 +44,53 @@ cmp /tmp/real.md docs/observability/daily-2026-11-29.md
 Calibers (认领 vs 资格, refusal ≠ misroute, unknown ≠ zero) are pinned by
 `test/daily-retrospective.test.mjs`; run `node --test test/daily-retrospective.test.mjs`.
 
-## Future wiring points (deliberately NOT wired — no timers, no pollers)
+## Automatic local daily entry
 
-- **Automatic daily entry** — the seams are pure and importable today:
-  `assembleSnapshot` + `renderDailyReport` (`src/daily-retrospective.mjs`) and
-  the read-only CLI `scripts/daily-retrospective.mjs export|report`. The future
-  host hook is ONE call site in the host's existing daily settlement tick
-  (post-settlement, read-only): run `export` → write the snapshot under
-  `~/.local/share/cingcing-retrospective/` (never the repo) → run `report` and
-  hand the text to delivery. No new scheduler; the schedule statement in every
-  rendered report stays truthful until that call site exists.
+The default plugin activation now schedules the retrospective after the
+existing host business tick. It adds no timer or polling loop: the job performs
+a lightweight due check, and only the first completed local day not present in
+its private marker is generated. If evidence sources are absent, generation
+fails or is skipped; no report is fabricated.
+
+For the default state directory `~/.local/share/cingcing`, private artifacts
+land under the sibling directory:
+
+```
+~/.local/share/cingcing-retrospective/
+  daily-YYYY-MM-DD.md
+  candidates-YYYY-MM-DD.json
+  run-state.json
+```
+
+Created directories are `0700`; files are `0600`. Report and candidates are
+each written through a private temporary file and atomic rename. `run-state.json`
+advances only after both artifacts are present. Repeated ticks, concurrent
+calls, partial write failure, and a restart on the same day are therefore
+idempotent. Candidate records are deduplicated by deterministic root-cause key;
+they remain candidates and are not evidence of a verified fix.
+
+The report is local-only by default. The automatic path makes no Feishu
+request and requires no user command. Missing evidence coverage remains
+explicitly unknown rather than zero missed or zero failed. Per-event evidence
+and raw conversation text remain outside Git.
+
+The semantic discovery prototype is **not implemented or imported here**. This
+automatic report consumes only the existing structured evidence adapters and
+the deterministic improvement ledger.
+
+## Manual wiring points
+
+- **Automatic daily entry** — `createDailyRetrospectiveJob`
+  (`src/daily-retrospective-job.mjs`) consumes `buildLiveSnapshot`
+  (`scripts/daily-retrospective.mjs`) and the existing pure projection. It is
+  invoked from `Runtime.tick()` after business work and is deliberately not
+  awaited by that tick.
 - **Proactive-management line (主动管理线) delivery** — the existing report
   delivery ledger (`state.deliveries` rows with `report-*` statuses: accepted /
   turn_started / ack / blocked / uncertain) is the anchor surface; the CLI's
-  `REPORT_DELIVERY_KINDS` already projects it into evidence. The daily report,
-  once wired, enters and leaves through that same status machine — no new
-  outbound path.
+  `REPORT_DELIVERY_KINDS` already projects it into evidence. Automatic local
+  reports currently do not enter that delivery machine; adding outbound
+  delivery would be a separate reviewed change.
 - **Improvement ledger input** — `docs/observability/improvement-cases.json`
   (keys, retests, recurrences, coverage gaps) is the maintenance seam, consumed
   by `report --cases`.
