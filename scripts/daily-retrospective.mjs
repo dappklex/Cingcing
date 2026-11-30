@@ -480,6 +480,134 @@ export function readLedgerEvents(file, { environment, version, aliasOf }) {
   }
 }
 
+function dateInTimezone(ms, timezone) {
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat("en-US", {
+      timeZone: timezone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    })
+      .formatToParts(new Date(ms))
+      .map((part) => [part.type, part.value]),
+  );
+  return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
+// Reuse the same read-only adapters for both the manual CLI and the automatic
+// local job. The source files stay outside this function's control; this
+// function only freezes their already-authorised structured rows.
+export async function buildLiveSnapshot({
+  stateDir,
+  environment,
+  version,
+  candidateVersion = null,
+  casesFile = null,
+  ledgerFile = null,
+  now = Date.now(),
+}) {
+  const state = JSON.parse(readFileSync(`${stateDir}/state.json`, "utf8"));
+  const ledgerPath = ledgerFile ?? `${stateDir}/managed-claude.sqlite`;
+  const ledgerIds = [];
+  if (existsSync(ledgerPath)) {
+    const db = new DatabaseSync(ledgerPath, { readOnly: true });
+    try {
+      ledgerIds.push(
+        ...db
+          .prepare("SELECT DISTINCT project FROM conversations ORDER BY project")
+          .all()
+          .map((row) => row.project),
+      );
+    } finally {
+      db.close();
+    }
+  }
+  const aliases = buildAliases([
+    ...(state.projects ?? []).map((project) => project.id),
+    ...ledgerIds,
+  ]);
+  const timezone = state.settings?.timezone ?? "UTC";
+  const dayStart = dayRange(dateInTimezone(now, timezone), timezone)[0];
+  const sources = [{ path: "state.json", environment, version }];
+  let events = readStateEvents(state, {
+    environment,
+    version,
+    aliasOf: aliases,
+  });
+  const ledger = readLedgerEvents(ledgerPath, {
+    environment,
+    version,
+    aliasOf: aliases,
+  });
+  if (existsSync(ledgerPath)) {
+    events = [...events, ...ledger.events];
+    sources.push({ path: "managed-claude.sqlite", environment, version });
+  }
+  if (!existsSync(ledgerPath) || ledger.coverageNote)
+    events.push(
+      assertRedacted({
+        chain: "B",
+        type: "coverage-gap",
+        project: "line",
+        at: dayStart,
+        tier: "T1",
+        dedupKey: "gap:ledger-absent",
+        note: ledger.coverageNote ?? "managed-claude ledger unreadable",
+        environment,
+        version,
+      }),
+    );
+  events.push(
+    assertRedacted({
+      chain: "B",
+      type: "coverage-gap",
+      project: "line",
+      at: dayStart,
+      tier: "T1",
+      dedupKey: "gap:ordinary-denominator",
+      note: "普通路由入站无 claim 行：普通链机会分母未定义，本切片只披露不计数",
+      environment,
+      version,
+    }),
+    assertRedacted({
+      chain: "A",
+      type: "coverage-gap",
+      project: "line",
+      at: dayStart,
+      tier: "T1",
+      dedupKey: "gap:dispatch-log",
+      note: "派工链无结构化派工登记：链 A 分母不成立，未接手/未受管只披露",
+      environment,
+      version,
+    }),
+  );
+  let cases = {
+    improvements: [],
+    retests: [],
+    recurrences: [],
+    coverageGaps: [],
+  };
+  if (casesFile && existsSync(casesFile))
+    cases = JSON.parse(readFileSync(casesFile, "utf8"));
+  return assembleSnapshot({
+    events,
+    improvements: cases.improvements ?? [],
+    retests: cases.retests ?? [],
+    recurrences: cases.recurrences ?? [],
+    coverageGaps: cases.coverageGaps ?? [],
+    stock: (ledger.undated ?? []).map((row) => row.note),
+    provenance: {
+      capturedAt: new Date(now).toISOString(),
+      sources,
+      declared: {
+        lineVersion: version,
+        candidateVersion,
+      },
+    },
+    timezone,
+  });
+}
+
 function parseArgs(argv) {
   const args = { _: [] };
   for (let i = 0; i < argv.length; i += 1) {
@@ -512,100 +640,13 @@ async function main() {
   if (command === "export") {
     const stateDir = args["state-dir"];
     if (!stateDir || !args.environment || !args.version || !args.out) return usage();
-    const statePath = `${stateDir}/state.json`;
-    const state = JSON.parse(readFileSync(statePath, "utf8"));
-    const ledgerPath = args.ledger ?? `${stateDir}/managed-claude.sqlite`;
-    const ledgerIds = existsSync(ledgerPath)
-      ? new DatabaseSync(ledgerPath, { readOnly: true })
-          .prepare("SELECT DISTINCT project FROM conversations ORDER BY project")
-          .all()
-          .map((r) => r.project)
-      : [];
-    const aliases = buildAliases([
-      ...(state.projects ?? []).map((p) => p.id),
-      ...ledgerIds,
-    ]);
-    const sources = [
-      { path: "state.json", environment: args.environment, version: args.version },
-    ];
-    let events = readStateEvents(state, {
+    const snapshot = await buildLiveSnapshot({
+      stateDir,
       environment: args.environment,
       version: args.version,
-      aliasOf: aliases,
-    });
-    let ledger = { events: [], undated: [], coverageNote: null };
-    if (existsSync(ledgerPath)) {
-      ledger = readLedgerEvents(ledgerPath, {
-        environment: args.environment,
-        version: args.version,
-        aliasOf: aliases,
-      });
-      events = [...events, ...ledger.events];
-      sources.push({
-        path: "managed-claude.sqlite",
-        environment: args.environment,
-        version: args.version,
-      });
-    }
-    if (!existsSync(ledgerPath) || ledger.coverageNote)
-      events.push(
-        assertRedacted({
-          chain: "B",
-          type: "coverage-gap",
-          project: "line",
-          at: dayRange(new Date().toISOString().slice(0, 10), state.settings?.timezone ?? "UTC")[0],
-          tier: "T1",
-          dedupKey: "gap:ledger-absent",
-          note: ledger.coverageNote ?? "managed-claude ledger unreadable",
-          environment: args.environment,
-          version: args.version,
-        }),
-      );
-    events.push(
-      assertRedacted({
-        chain: "B",
-        type: "coverage-gap",
-        project: "line",
-        at: 0,
-        tier: "T1",
-        dedupKey: "gap:ordinary-denominator",
-        note: "普通路由入站无 claim 行：普通链机会分母未定义，本切片只披露不计数",
-        environment: args.environment,
-        version: args.version,
-      }),
-    );
-    events.push(
-      assertRedacted({
-        chain: "A",
-        type: "coverage-gap",
-        project: "line",
-        at: 0,
-        tier: "T1",
-        dedupKey: "gap:dispatch-log",
-        note: "派工链无结构化派工登记：链 A 分母不成立，未接手/未受管只披露",
-        environment: args.environment,
-        version: args.version,
-      }),
-    );
-    let cases = { improvements: [], retests: [], recurrences: [], coverageGaps: [] };
-    if (args.cases) cases = JSON.parse(readFileSync(args.cases, "utf8"));
-    const stock = (ledger.undated ?? []).map((u) => u.note);
-    const snapshot = assembleSnapshot({
-      events,
-      improvements: cases.improvements ?? [],
-      retests: cases.retests ?? [],
-      recurrences: cases.recurrences ?? [],
-      coverageGaps: cases.coverageGaps ?? [],
-      stock,
-      provenance: {
-        capturedAt: new Date().toISOString(),
-        sources,
-        declared: {
-          lineVersion: args.version,
-          candidateVersion: args.candidate ?? null,
-        },
-      },
-      timezone: state.settings?.timezone ?? "UTC",
+      candidateVersion: args.candidate ?? null,
+      casesFile: args.cases ?? null,
+      ledgerFile: args.ledger ?? null,
     });
     privateWrite(args.out, `${JSON.stringify(snapshot, null, 2)}\n`);
     console.log(`snapshot written: ${args.out} (${snapshot.events.length} events)`);
