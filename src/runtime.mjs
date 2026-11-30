@@ -97,6 +97,20 @@ import {
   ownerLane,
 } from "./binding-follow.mjs";
 import {
+  SESSION_MAIL_TIMEOUT_MS,
+  sessionMailRouteApplies,
+  sessionMailSubject,
+  sessionMailWakeText,
+  sessionMailReplyMatches,
+  sessionMailReceiptFromRequest,
+  sessionMailTimeoutNotice,
+  sessionMailFailedNotice,
+  sessionMailLateTag,
+  sessionMailPreferredSetNotice,
+  sessionMailSelectableSessions,
+  sessionMailListText,
+} from "./session-mail.mjs";
+import {
   Store,
   createProject,
   communicationPolicy,
@@ -231,9 +245,14 @@ const sessionCommands = new Set([
   "/agents",
   "/owner",
   "/rebind",
+  "/mail-sessions",
   "/clear",
   "/new",
 ]);
+// /rebind session <n>: the real entry that designates a structured session
+// (kind "chat") as the preferred owner identity — the listing comes from
+// /mail-sessions.
+const rebindSessionCommand = /^\/rebind session (\d{1,3})$/;
 const initializationIngress = Symbol("current initialization ingress");
 
 const scheduledReport = (delivery) =>
@@ -2053,7 +2072,8 @@ export class Runtime {
   }
   async sessionInput(id, event, text, { check } = {}) {
     check?.();
-    if (!sessionCommands.has(text))
+    const rebindSession = rebindSessionCommand.exec(text.trim());
+    if (!rebindSession && !sessionCommands.has(text))
       return false;
     return this.serial(async () => {
       check?.();
@@ -2073,6 +2093,9 @@ export class Runtime {
       const targets = ["/sessions", "/agents"].includes(text)
         ? await this.orca.targets(p)
         : null;
+      // Session-mail candidates are fetched after admission: the listing is
+      // advisory and its only write is the later explicit /rebind session <n>.
+      if (rebindSession) check?.();
       // Discovery can yield while access changes. Reject before consuming the
       // event or creating a picker, changing selection, or claiming a command.
       check?.();
@@ -2163,6 +2186,12 @@ export class Runtime {
         // followed / card / none already answered on the wire (§4.6 notice,
         // decision card, no-candidate notice).
         if (reply) await this.sessionNotice(p, event, reply, { check });
+      } else if (rebindSession) {
+        await this.#sessionMailRebind(p, event, Number(rebindSession[1]), {
+          check,
+        });
+      } else if (text === "/mail-sessions") {
+        await this.#sessionMailList(p, event, { check });
       } else {
         const target = this.selectedTarget(p, event.chatId),
           effective = this.targetProject(p, target);
@@ -2631,6 +2660,32 @@ export class Runtime {
       createdAt: this.clock(),
     });
     project.lastUserAt = this.clock();
+    // Session mail: the owner's explicit preference names a structured
+    // session, so this owner p2p text is persisted as a mail row FIRST
+    // (project/app/owner/chat/source, the actual preferred session and the
+    // request intent) and no terminal delivery is created at all — during
+    // the pending/uncertain window nothing reaches any deputy, and a failure
+    // is told to the owner instead of being quietly rerouted.
+    if (
+      !duringInitialization &&
+      sessionMailRouteApplies(project, event)
+    ) {
+      const preferred = project.bindingFollowPreferred;
+      project.sessionMail ??= [];
+      project.sessionMail.push({
+        id: randomUUID(),
+        chatId: event.chatId,
+        ownerId: project.ownerId,
+        appId: project.appId,
+        sourceMessageId: event.messageId || event.eventId,
+        text,
+        sessionOrcaId: preferred.orcaSessionId,
+        preferredTitle: (preferred.title ?? "").slice(0, 80),
+        status: "queued",
+        createdAt: this.clock(),
+      });
+      return true;
+    }
     const delivery = {
       id: randomUUID(),
       projectId: id,
@@ -6400,6 +6455,20 @@ export class Runtime {
             )
               decided.chatId = result.chatId;
           }
+          // Session mail: the outbound vote's Feishu receipt is what finally
+          // marks the mail answered (the answer reached the original chat —
+          // exactly once, by the existing uuid dedupe).
+          if (message.mailReply) {
+            const mailProject = s.projects.find((item) => item.id === p.id);
+            const mailRow = (mailProject?.sessionMail ?? []).find(
+              (r) => r.id === message.mailReply.mailId,
+            );
+            if (mailRow && mailRow.status === "reply-received") {
+              mailRow.status = "answered";
+              mailRow.answeredAt = this.clock();
+              mailRow.answerOutboundMessageId = result?.messageId ?? null;
+            }
+          }
         });
       } catch (error) {
         // Keep only codes from the sanitized Feishu boundary, never upstream
@@ -6476,6 +6545,454 @@ export class Runtime {
           );
       }
     }
+    if (!projectId && !signal?.aborted && !this.closed)
+      await this.#sessionMailSweep({ check });
+  }
+  // ---------------------------------------------------------------------------
+  // Session mail (structured preferred session). Persist-first, one reply
+  // vote, no deputy. See src/session-mail.mjs for the pure contracts.
+  // ---------------------------------------------------------------------------
+  #sessionMailBusy = false;
+  async #sessionMailSweep({ check } = {}) {
+    if (this.#sessionMailBusy || this.closed) return;
+    const snapshot = this.store.snapshot();
+    const hasWork = snapshot.projects.some((p) =>
+      (p.sessionMail ?? []).some((row) =>
+        ["queued", "uncertain", "sent"].includes(row.status),
+      ),
+    );
+    const seats = snapshot.sessionMailSeats ?? [];
+    if (!hasWork && !seats.length) return;
+    this.#sessionMailBusy = true;
+    try {
+      for (const p of snapshot.projects) {
+        if (this.closed) return;
+        check?.();
+        if (
+          !(p.sessionMail ?? []).some((row) =>
+            ["queued", "uncertain", "sent"].includes(row.status),
+          )
+        )
+          continue;
+        await this.#sessionMailDrain(p.id, { check });
+      }
+      await this.#sessionMailPollReplies({ check });
+    } finally {
+      this.#sessionMailBusy = false;
+    }
+  }
+  // The seat registry (root sessionMailSeats) is append-and-replace per
+  // worktree, never deleted: an unresolved mail row that references an older
+  // seat keeps its requestId reconciliation, and a seat with pending
+  // inquiries is never closed — a dead seat is superseded (epoch+1), not
+  // retracted. The seat carries no agent, so it never enters the binding
+  // candidate pool.
+  async #sessionMailSeat(p, { check } = {}) {
+    const current = this.store.snapshot().sessionMailSeats ?? [];
+    const seat = current.find((x) => x.worktreeId === p.worktreeId);
+    if (seat) {
+      const terminals = await this.orca.terminals(p).catch(() => null);
+      check?.();
+      if (terminals === null || terminals.some((t) => t.handle === seat.handle))
+        return seat;
+    }
+    const created = await this.orca.createSeat(p).catch(() => null);
+    check?.();
+    if (!created) return null;
+    const next = {
+      handle: created.handle,
+      worktreeId: p.worktreeId,
+      workspacePath: p.workspacePath,
+      epoch: (seat?.epoch ?? 0) + 1,
+      createdAt: this.clock(),
+    };
+    const ok = await this.change((s) => {
+      check?.();
+      const item = s.projects.find((x) => x.id === p.id);
+      if (!item) return false;
+      s.sessionMailSeats ??= [];
+      const existing = s.sessionMailSeats.find(
+        (x) => x.worktreeId === p.worktreeId,
+      );
+      if (existing?.handle === next.handle) {
+        next.epoch = existing.epoch;
+        return true;
+      }
+      const index = s.sessionMailSeats.findIndex(
+        (x) => x.worktreeId === p.worktreeId,
+      );
+      if (index >= 0) s.sessionMailSeats[index] = next;
+      else s.sessionMailSeats.push(next);
+      return true;
+    });
+    return ok ? next : null;
+  }
+  async #sessionMailNotice(p, row, text, marker, { check } = {}) {
+    // One notice per mail row per outcome; the outbox row dedupes by uuid at
+    // the Feishu boundary like every other business send.
+    await this.change((s) => {
+      check?.();
+      const item = s.projects.find((x) => x.id === p.id);
+      const current = (item?.sessionMail ?? []).find((r) => r.id === row.id);
+      if (!current || current[marker]) return;
+      const message = {
+        id: randomUUID(),
+        projectId: p.id,
+        direction: "outbound",
+        kind: "message",
+        purpose: "mail-notice",
+        chatId: row.chatId,
+        ownerChat: true,
+        text,
+        status: "queued",
+        urgency: "normal",
+        createdAt: this.clock(),
+        mailNotice: { mailId: row.id, outcome: marker },
+      };
+      s.messages.push(message);
+      current[marker] = message.id;
+    });
+    // The sweep that produced this notice runs at the tail of an already
+    // completed drain: drain the fresh outbox row here (the busy flag keeps
+    // the nested tail sweep a no-op).
+    await this.flushMessagesNow({ check });
+  }
+  async #sessionMailDrain(projectId, { check } = {}) {
+    const snapshot = this.store.snapshot();
+    const p = snapshot.projects.find((x) => x.id === projectId);
+    if (!p) return;
+    const rows = p.sessionMail ?? [];
+    const row =
+      rows.find((r) => r.status === "uncertain") ??
+      rows.find((r) => r.status === "queued");
+    if (row && row.status === "uncertain") {
+      await this.#sessionMailReconcile(p, row, { check });
+    } else if (row) {
+      await this.#sessionMailSend(p, row, { check });
+    }
+    // Sent rows wait for a protocol reply; past the window without one they
+    // expire (one notice, no resend, no deputy).
+    for (const sentRow of rows) {
+      if (sentRow.status !== "sent") continue;
+      await this.#sessionMailExpireCheck(p, sentRow, { check });
+    }
+  }
+  async #sessionMailSend(p, row, { check } = {}) {
+    const projectId = p.id;
+    const seat = await this.#sessionMailSeat(p, { check });
+    if (!seat) {
+      // No seat available: keep queued, surface once; a later sweep retries
+      // the seat build. Never deputy.
+      await this.#sessionMailNotice(
+        p,
+        row,
+        "邮件席位暂不可用，本条消息仍在排队，未转给其他会话代答。",
+        "seatUnavailableNoticeMessageId",
+        { check },
+      );
+      return;
+    }
+    const claimed = await this.change((s) => {
+      check?.();
+      const item = s.projects.find((x) => x.id === projectId);
+      const current = (item.sessionMail ?? []).find((r) => r.id === row.id);
+      if (!current || current.status !== "queued") return false;
+      current.status = "sending";
+      current.seatHandle = seat.handle;
+      current.seatEpoch = seat.epoch;
+      current.attemptedAt = this.clock();
+      return true;
+    });
+    if (!claimed) return;
+    check?.();
+    let receipt = null;
+    let failure = null;
+    try {
+      receipt = await this.orca.sendSessionMail({
+        fromHandle: seat.handle,
+        toSessionId: row.sessionOrcaId,
+        subject: sessionMailSubject(row),
+        body: sessionMailWakeText({
+          subject: sessionMailSubject(row),
+          text: row.text,
+          chatId: row.chatId,
+        }),
+      });
+    } catch (error) {
+      failure = error;
+    }
+    check?.();
+    const settled = await this.change((s) => {
+      check?.();
+      const item = s.projects.find((x) => x.id === projectId);
+      const current = (item.sessionMail ?? []).find((r) => r.id === row.id);
+      if (!current || current.status !== "sending") return null;
+      if (receipt) {
+        current.status = "sent";
+        current.sentMessageId = receipt.messageId;
+        current.requestId = receipt.requestId ?? current.requestId ?? null;
+        current.sentAt = this.clock();
+        return "sent";
+      }
+      // A structured host refusal (error code present) is definitive for THIS
+      // attempt: no mail left this side, so no reply can ever anchor — the
+      // owner is told once. Everything else (transport garbage, timeout,
+      // unknown) is uncertain: the request id may not even exist yet, so
+      // reconciliation waits for a later sweep and the timeout notice.
+      if (failure && typeof failure?.code === "string" && failure.code) {
+        current.status = "failed";
+        current.errorCode = failure.code.slice(0, 64);
+        current.failedAt = this.clock();
+        return "failed";
+      }
+      current.status = "uncertain";
+      current.uncertainAt = this.clock();
+      return "uncertain";
+    });
+    if (settled === "failed") {
+      await this.#sessionMailNotice(
+        this.project(projectId),
+        { id: row.id, chatId: row.chatId },
+        sessionMailFailedNotice(
+          row.preferredTitle,
+          failure?.code ?? "UNKNOWN",
+        ),
+        "failedNoticeMessageId",
+        { check },
+      );
+    }
+  }
+  async #sessionMailReconcile(p, row, { check } = {}) {
+    if (typeof row.requestId !== "string" || !row.requestId) {
+      await this.#sessionMailExpireCheck(p, row, { check });
+      return;
+    }
+    let result = null;
+    try {
+      result = await this.orca.requestShow(row.requestId);
+    } catch {
+      result = null;
+    }
+    check?.();
+    const receipt = result && sessionMailReceiptFromRequest(result);
+    await this.change((s) => {
+      check?.();
+      const item = s.projects.find((x) => x.id === p.id);
+      const current = (item?.sessionMail ?? []).find((r) => r.id === row.id);
+      if (!current || current.status !== "uncertain") return;
+      if (receipt) {
+        current.status = "sent";
+        current.sentMessageId = receipt.messageId;
+        current.requestId = receipt.requestId ?? current.requestId;
+        current.sentAt = this.clock();
+        current.reconciledAt = this.clock();
+      }
+    });
+    if (!receipt)
+      await this.#sessionMailExpireCheck(this.project(p.id), row, { check });
+  }
+  async #sessionMailExpireCheck(p, row, { check } = {}) {
+    const current = this.project(p.id)?.sessionMail?.find(
+      (r) => r.id === row.id,
+    );
+    if (!current) return;
+    const age = this.clock() - (current.createdAt ?? 0);
+    if (
+      age < SESSION_MAIL_TIMEOUT_MS ||
+      !["uncertain", "sent"].includes(current.status)
+    )
+      return;
+    await this.change((s) => {
+      check?.();
+      const item = s.projects.find((x) => x.id === p.id);
+      const row0 = (item?.sessionMail ?? []).find((r) => r.id === row.id);
+      if (
+        !row0 ||
+        !["uncertain", "sent"].includes(row0.status) ||
+        this.clock() - (row0.createdAt ?? 0) < SESSION_MAIL_TIMEOUT_MS
+      )
+        return;
+      row0.status = "expired";
+      row0.expiredAt = this.clock();
+    });
+    await this.#sessionMailNotice(
+      this.project(p.id),
+      { id: row.id, chatId: current.chatId },
+      sessionMailTimeoutNotice(current.preferredTitle),
+      "timeoutNoticeMessageId",
+      { check },
+    );
+  }
+  async #sessionMailPollReplies({ check } = {}) {
+    const snapshot = this.store.snapshot();
+    const seats = snapshot.sessionMailSeats ?? [];
+    for (const seat of seats) {
+      if (this.closed) return;
+      check?.();
+      const referenced = snapshot.projects.some((p) =>
+        (p.sessionMail ?? []).some(
+          (row) =>
+            row.seatHandle === seat.handle &&
+            ["sent", "uncertain", "expired"].includes(row.status) &&
+            !row.replyEvidence,
+        ),
+      );
+      if (!referenced) continue;
+      let messages;
+      try {
+        messages = await this.orca.sessionInbox(seat.handle);
+      } catch {
+        continue;
+      }
+      check?.();
+      const now = this.clock();
+      for (const p of snapshot.projects) {
+        for (const row of p.sessionMail ?? []) {
+          if (row.seatHandle !== seat.handle) continue;
+          if (!["sent", "uncertain", "expired"].includes(row.status)) continue;
+          const reply = messages.find((m) =>
+            sessionMailReplyMatches(row, m, now),
+          );
+          if (reply)
+            await this.#sessionMailCommitReply(p.id, row.id, reply, { check });
+        }
+      }
+    }
+  }
+  async #sessionMailCommitReply(projectId, mailId, reply, { check } = {}) {
+    const now = this.clock();
+    const outcome = await this.change((s) => {
+      check?.();
+      const p = s.projects.find((x) => x.id === projectId);
+      const row = (p?.sessionMail ?? []).find((r) => r.id === mailId);
+      if (!row || !["sent", "uncertain", "expired"].includes(row.status))
+        return null;
+      // Verify against the PERSISTED evidence, not the caller's snapshot.
+      if (!sessionMailReplyMatches(row, reply, now)) return null;
+      // Authorization re-check against the CURRENT project row: the
+      // preference must still name this session and the owner must still be
+      // the same owner the mail was persisted under. Revoked -> the reply is
+      // recorded as evidence only; nothing is sent anywhere.
+      const preferred = p.bindingFollowPreferred;
+      if (
+        preferred?.kind !== "session" ||
+        preferred.orcaSessionId !== row.sessionOrcaId ||
+        p.ownerId !== row.ownerId
+      ) {
+        row.status = "stale";
+        row.replyEvidence = {
+          replyMessageId: reply.id,
+          receivedAt: now,
+          revoked: true,
+        };
+        return { stale: true };
+      }
+      // Exactly one outbound vote per (mail, reply); the send receipt marks
+      // the mail answered.
+      if (
+        s.messages.some(
+          (m) =>
+            m.mailReply?.mailId === row.id &&
+            m.mailReply?.replyMessageId === reply.id,
+        )
+      )
+        return null;
+      const late =
+        row.status === "expired" ||
+        (Number.isFinite(row.sentAt) &&
+          now - row.sentAt > SESSION_MAIL_TIMEOUT_MS);
+      const outbox = {
+        id: randomUUID(),
+        projectId: p.id,
+        direction: "outbound",
+        kind: "message",
+        purpose: "mail-reply",
+        chatId: row.chatId,
+        ownerChat: true,
+        text: (reply.body || "（空回执）") + (late ? sessionMailLateTag() : ""),
+        status: "queued",
+        urgency: "normal",
+        createdAt: now,
+        mailReply: { mailId: row.id, replyMessageId: reply.id },
+      };
+      s.messages.push(outbox);
+      row.status = "reply-received";
+      row.replyEvidence = {
+        replyMessageId: reply.id,
+        receivedAt: now,
+        outboxMessageId: outbox.id,
+        late,
+      };
+      return { outboxId: outbox.id };
+    });
+    if (outcome && !outcome.stale) {
+      // The outbound row rides the ordinary durable Feishu drain; its send
+      // receipt (flushMessagesNow) is what finally marks the mail answered.
+      await this.flushMessagesNow({ check });
+    }
+  }
+  async #sessionMailList(p, event, { check } = {}) {
+    const main = await this.orca.authorizedMainWorkspace(p).catch(() => null);
+    check?.();
+    const scopeWorktree = main?.worktreeId ?? p.worktreeId;
+    let sessions = [];
+    try {
+      sessions = sessionMailSelectableSessions(
+        await this.orca.sessions(),
+        scopeWorktree,
+      );
+    } catch {
+      sessions = [];
+    }
+    check?.();
+    await this.sessionNotice(p, event, sessionMailListText(sessions), {
+      check,
+    });
+  }
+  async #sessionMailRebind(p, event, index, { check } = {}) {
+    const main = await this.orca.authorizedMainWorkspace(p).catch(() => null);
+    check?.();
+    const scopeWorktree = main?.worktreeId ?? p.worktreeId;
+    let sessions = [];
+    try {
+      sessions = sessionMailSelectableSessions(
+        await this.orca.sessions(),
+        scopeWorktree,
+      );
+    } catch {
+      sessions = [];
+    }
+    const picked = sessions[index - 1];
+    if (!picked) {
+      await this.sessionNotice(
+        p,
+        event,
+        "编号无效或该会话已不可见；请回复 /mail-sessions 查看当前列表。",
+        { check },
+      );
+      return;
+    }
+    check?.();
+    await this.change((s) => {
+      check?.();
+      const item = s.projects.find((x) => x.id === p.id);
+      if (!item) return;
+      item.bindingFollowPreferred = {
+        kind: "session",
+        orcaSessionId: picked.orcaSessionId,
+        harness: picked.agent,
+        title: (picked.title ?? "").slice(0, 80),
+        source: "command",
+        at: this.clock(),
+      };
+      delete item.bindingFollowDeputy;
+    });
+    await this.sessionNotice(
+      this.project(p.id),
+      event,
+      sessionMailPreferredSetNotice(picked.title || "首选会话"),
+      { check },
+    );
   }
   async tick() {
     return this.serial(async () => {

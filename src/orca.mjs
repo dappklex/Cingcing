@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { basename } from "node:path";
+import { SESSION_MAIL_SEAT_TITLE } from "./session-mail.mjs";
 const execute = promisify(execFile);
 
 export class OrcaAdapter {
@@ -228,6 +229,104 @@ export class OrcaAdapter {
     }
     if (!complete) autoAllowed = false;
     return { workerTerminals, autoAllowed };
+  }
+  // ---- Session mail (structured-session business channel) ----
+  // Structured orchestration sessions visible on this host. `agent list` is
+  // the only supported view that discriminates kind "chat" explicitly.
+  async sessions() {
+    const result = await this.call(["agent", "list"]);
+    return (result?.agents ?? [])
+      .filter(
+        (a) =>
+          a?.kind === "chat" &&
+          typeof a.orcaSessionId === "string" &&
+          a.orcaSessionId,
+      )
+      .map((a) => ({
+        orcaSessionId: a.orcaSessionId,
+        kind: a.kind,
+        agent: typeof a.agent === "string" ? a.agent : "",
+        state: typeof a.state === "string" ? a.state : "",
+        title: typeof a.title === "string" ? a.title : "",
+        worktreeId: typeof a.worktreeId === "string" ? a.worktreeId : null,
+      }));
+  }
+  // The project's dedicated mail-seat terminal: created WITHOUT an agent, it
+  // is a mailbox seat, not a worker. It never appears as a binding candidate
+  // (no agentIdentity) and is never closed here.
+  async createSeat(project) {
+    const result = await this.call(
+      [
+        "terminal",
+        "create",
+        "--worktree",
+        `id:${project.worktreeId}`,
+        "--title",
+        SESSION_MAIL_SEAT_TITLE,
+        "--keep-open",
+      ],
+      project.workspacePath,
+    );
+    const handle = result?.terminal?.handle ?? result?.handle;
+    if (typeof handle !== "string" || !handle)
+      throw new Error("Orca 未返回席位终端句柄");
+    return { handle };
+  }
+  // Send one mail from the seat to a structured session. Only a BARE caller
+  // (the production plugin worker context) may pass --from: a caller that
+  // already has a session identity is refused by the host as identity theft.
+  async sendSessionMail({ fromHandle, toSessionId, subject, body }) {
+    const result = await this.call([
+      "orchestration",
+      "send",
+      "--from",
+      fromHandle,
+      "--to",
+      `orca_session_id:${toSessionId}`,
+      "--subject",
+      subject,
+      "--body",
+      body,
+      "--json",
+      "--full",
+    ]);
+    const messageId = result?.message?.id ?? result?.messageId;
+    if (typeof messageId !== "string" || !messageId)
+      throw new Error("Orca 发送回执缺少消息 id");
+    return {
+      messageId,
+      requestId: result?.mutation?.requestId ?? null,
+    };
+  }
+  async sessionInbox(handle) {
+    const result = await this.call([
+      "orchestration",
+      "inbox",
+      "--terminal",
+      handle,
+      "--json",
+      "--full",
+    ]);
+    return (result?.messages ?? []).map((m) => ({
+      id: typeof m?.id === "string" ? m.id : null,
+      threadId: typeof m?.thread_id === "string" ? m.thread_id : null,
+      fromHandle: typeof m?.from_handle === "string" ? m.from_handle : null,
+      subject: typeof m?.subject === "string" ? m.subject : "",
+      body: typeof m?.body === "string" ? m.body : "",
+      createdAt: typeof m?.created_at === "string" ? m.created_at : null,
+    }));
+  }
+  // Read-only reconciliation for the crash window between host acceptance and
+  // a locally recorded receipt: completed replays the recorded receipt,
+  // pending/absent prove nothing.
+  async requestShow(requestId) {
+    return await this.call([
+      "orchestration",
+      "request-show",
+      "--request",
+      requestId,
+      "--json",
+    ]);
   }
   async targets(project) {
     const core = {
