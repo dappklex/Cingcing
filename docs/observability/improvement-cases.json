@@ -1,0 +1,76 @@
+{
+  "improvements": [
+    {
+      "key": "notice/uncertain-claimed-not-executed",
+      "title": "回合不确定（超时）被措辞成「这条消息没有执行」——把未知说成了失败",
+      "chain": "B",
+      "priority": "P0",
+      "discoveredAt": 1795915800000,
+      "discovery": "structured",
+      "versions": ["p0-status-tags-e7e702c", "p0-fix-0332a14"],
+      "evidence": [
+        "ledger managed_turns.status=uncertain（回合超时，执行未知）",
+        "同一回合的失败通知文案声称消息没有执行（T1 结构化行 + 通知文本对不上）",
+        "修复：P0 修复线 0332a14 G1 通知文案表——uncertain 一律用「未知」措辞，不再断言未执行"
+      ]
+    },
+    {
+      "key": "binding-follow/worker-list-field-contract",
+      "title": "绑定跟随把宿主 worker 列表字段读错（handle/result vs terminal/nextCursor），真实宿主上跟随集合恒为空",
+      "chain": "A",
+      "priority": "P0",
+      "discoveredAt": 1795953600000,
+      "discovery": "structured",
+      "versions": ["binding-follow-aca2ad1", "binding-follow-fix-71414ea"],
+      "evidence": [
+        "Orca 1.4.281 worker-list 返回 workers[].terminal/nextCursor；实现读 worker.handle/result.cursor",
+        "仓库内 51 例绿只因夹具按旧字段形状打桩（结构化证据：真实宿主清单行 380/716 无句柄）",
+        "修复：71414ea 改按真实契约读 terminal/nextCursor，并加 716 行形状钉"
+      ]
+    },
+    {
+      "key": "transport/heartbeat-disconnect-attribution",
+      "title": "SDK 心跳断连被归因到具体回合——断连是传输层事实，不是回合业务结果",
+      "chain": "B",
+      "priority": "P1",
+      "discoveredAt": 1795838400000,
+      "discovery": "structured",
+      "versions": ["ws-callback-timeout-772e40f", "p2-43ff618"],
+      "evidence": [
+        "长回合 60s 心跳围栏触发时，回复被记为 uncertain 且把断连写进回合业务结果",
+        "修复：772e40f 心跳断连只记传输层事实（attempt 层），不再冒充回合结果",
+        "线上同口径复测通过（p2-43ff618 含 772e40f）"
+      ]
+    }
+  ],
+  "retests": [
+    {
+      "key": "notice/uncertain-claimed-not-executed",
+      "tree": "candidate",
+      "result": "pass",
+      "at": 1795939200000,
+      "evidence": ["0332a14 电池 12 文件全绿 + 9 处文案重钉；线上 43ff618 未含该修复，生产复测待做"]
+    },
+    {
+      "key": "binding-follow/worker-list-field-contract",
+      "tree": "candidate",
+      "result": "pass",
+      "at": 1795966200000,
+      "evidence": ["71414ea 后 bf 75/75 + runtime 393/393；该线未上生产，生产复测待做"]
+    },
+    {
+      "key": "transport/heartbeat-disconnect-attribution",
+      "tree": "production",
+      "result": "pass",
+      "at": 1795910400000,
+      "evidence": ["p2-43ff618 生产站点同口径观察：心跳断连仅记 attempt 层，回合结果不再被改写"]
+    }
+  ],
+  "recurrences": [],
+  "coverageGaps": [
+    {
+      "key": "transport/heartbeat-disconnect-attribution",
+      "note": "缺逐 socket 断连分类证据：无法证明复测后 7 天观察窗内无同口径复发，缺覆盖不能关闭"
+    }
+  ]
+}
