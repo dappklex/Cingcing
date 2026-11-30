@@ -814,6 +814,40 @@ test("the live snapshot builder includes an unknown ledger coverage gap in the r
   }
 });
 
+test("an unreadable live ledger becomes unknown coverage instead of aborting the report", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "cingcing-live-ledger-corrupt-"));
+  try {
+    await writeFile(
+      join(dir, "state.json"),
+      JSON.stringify({
+        settings: { timezone: TZ },
+        projects: [{ id: "project-real" }],
+        messages: [],
+      }),
+    );
+    await writeFile(join(dir, "managed-claude.sqlite"), "not sqlite");
+    const snapshot = await buildLiveSnapshot({
+      stateDir: dir,
+      environment: "production",
+      version: "v1",
+      now: at("2026-11-29T12:00:00+08:00"),
+    });
+    const day = projectDay({
+      date: DAY,
+      timezone: TZ,
+      events: snapshot.events,
+    });
+    assert.ok(
+      day.buckets.some((bucket) =>
+        bucket.coverage.some((gap) => /ledger unreadable/.test(gap.note)),
+      ),
+    );
+    assert.equal(day.eligibility.takeoverRate, null);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("private export writes land 0600, create private dirs 0700, and replace wide files without inheriting their mode", async () => {
   const dir = await mkdtemp(join(tmpdir(), "cingcing-daily-retro-priv-"));
   try {

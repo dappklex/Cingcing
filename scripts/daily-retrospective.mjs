@@ -509,17 +509,24 @@ export async function buildLiveSnapshot({
   const state = JSON.parse(readFileSync(`${stateDir}/state.json`, "utf8"));
   const ledgerPath = ledgerFile ?? `${stateDir}/managed-claude.sqlite`;
   const ledgerIds = [];
+  let ledgerReadable = true;
+  let ledgerReadFailure = null;
   if (existsSync(ledgerPath)) {
-    const db = new DatabaseSync(ledgerPath, { readOnly: true });
     try {
-      ledgerIds.push(
-        ...db
-          .prepare("SELECT DISTINCT project FROM conversations ORDER BY project")
-          .all()
-          .map((row) => row.project),
-      );
-    } finally {
-      db.close();
+      const db = new DatabaseSync(ledgerPath, { readOnly: true });
+      try {
+        ledgerIds.push(
+          ...db
+            .prepare("SELECT DISTINCT project FROM conversations ORDER BY project")
+            .all()
+            .map((row) => row.project),
+        );
+      } finally {
+        db.close();
+      }
+    } catch (error) {
+      ledgerReadable = false;
+      ledgerReadFailure = `managed-claude ledger unreadable (${error?.code ?? "SQLITE_ERROR"})`;
     }
   }
   const aliases = buildAliases([
@@ -534,12 +541,28 @@ export async function buildLiveSnapshot({
     version,
     aliasOf: aliases,
   });
-  const ledger = readLedgerEvents(ledgerPath, {
-    environment,
-    version,
-    aliasOf: aliases,
-  });
-  if (existsSync(ledgerPath)) {
+  let ledger = {
+    events: [],
+    undated: [],
+    coverageNote: ledgerReadFailure,
+  };
+  if (ledgerReadable) {
+    try {
+      ledger = readLedgerEvents(ledgerPath, {
+        environment,
+        version,
+        aliasOf: aliases,
+      });
+    } catch (error) {
+      ledgerReadFailure = `managed-claude ledger unreadable (${error?.code ?? "SQLITE_ERROR"})`;
+      ledger = {
+        events: [],
+        undated: [],
+        coverageNote: ledgerReadFailure,
+      };
+    }
+  }
+  if (existsSync(ledgerPath) && ledgerReadable) {
     events = [...events, ...ledger.events];
     sources.push({ path: "managed-claude.sqlite", environment, version });
   }
