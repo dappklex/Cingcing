@@ -3331,3 +3331,291 @@ test("R-a a decision with no recorded send chat refuses clicks and tells the own
   assert.equal(stranger.status, "unauthorized");
   assert.equal(f.sent.length, before2);
 });
+
+// ---------------------------------------------------------------------------
+// Release fix: legacy scheduler followup rows must never transfer. The tick
+// loop is the only kind="followup" producer in the store's whole history.
+// The era that predates reportDueAt already wrote a structured JSON tail
+// with reportDue:true, so a blocked one (pre-send refusal verbatim) looks
+// exactly like a forwardable conversational row to the old predicate. The
+// rows below are desensitized synthetic reconstructions of that shape: old
+// dates, the historical error sentence, the missing fields.
+// ---------------------------------------------------------------------------
+
+const LEGACY_REPORT_AT = Date.UTC(2026, 10, 19, 7, 30);
+const legacyFollowupText = [
+  "【项目一】例行跟进（合成行，用于测试；日期已脱敏）。",
+  "定期检查：跟进子 worktrees、未完成决策与项目风险。检查和汇报分别计时。",
+  "本轮已到配置的汇报时间；请通过绑定连接汇报实际进展、卡点和下一步，即使没有新增进展也简要说明。\n",
+  JSON.stringify({
+    now: LEGACY_REPORT_AT,
+    lastContactAt: LEGACY_REPORT_AT - 7 * 24 * 60 * 60 * 1000,
+    lastUserAt: LEGACY_REPORT_AT - 8 * 24 * 60 * 60 * 1000,
+    policy: { checkMs: 6 * 60 * 60 * 1000, reportMs: 7 * 24 * 60 * 60 * 1000 },
+    reportDue: true,
+    pendingDecisions: [],
+  }),
+].join("");
+const legacyFollowupRow = (over = {}) => ({
+  id: "legacy-followup-1",
+  kind: "followup",
+  status: "blocked",
+  createdAt: LEGACY_REPORT_AT,
+  // The historical pre-send refusal, verbatim: structural proof the send was
+  // never reached. No reportDueAt, no requestId, no source, no target, no
+  // sessionAnchor — exactly the missing fields that defeated the old
+  // finite(reportDueAt) scheduled-report clause.
+  error: "无法确认负责人会话，未发送。",
+  text: legacyFollowupText,
+  ...over,
+});
+
+test("T-L1 predicate: scheduler kinds never forward; the rule stays text-blind", () => {
+  // The era-2 blocked report-due row — the shape found on the production
+  // baseline. Never forwardable, regardless of its reportDue:true tail.
+  assert.equal(forwardable(delivery(legacyFollowupRow()), OLD), false);
+  // A queued check-nudge (reportDue:false tail, the other no-reportDueAt
+  // shape) is equally scheduler-owned.
+  assert.equal(
+    forwardable(
+      delivery(
+        legacyFollowupRow({
+          id: "nudge-1",
+          status: "queued",
+          createdAt: Date.UTC(2026, 10, 19, 1),
+          error: undefined,
+          text: legacyFollowupText.replace(
+            "本轮已到配置的汇报时间；请通过绑定连接汇报实际进展、卡点和下一步，即使没有新增进展也简要说明。\n",
+            "尚未到汇报时间；有重要变化或阻塞及时联系，否则可以保持安静。\n",
+          ).replace('"reportDue":true', '"reportDue":false'),
+        }),
+      ),
+      OLD,
+    ),
+    false,
+  );
+  // Current-era scheduled reports keep their verdict.
+  assert.equal(
+    forwardable(delivery({ kind: "followup", reportDueAt: 123 }), OLD),
+    false,
+  );
+  // The allowlist also closes the old denylist's unknown-kind bypass.
+  assert.equal(forwardable(delivery({ kind: "mystery" }), OLD), false);
+  // Text is never inspected: a user message quoting the scheduler template
+  // verbatim still forwards, and a decision row quoting it too.
+  const quoting = (over) =>
+    delivery({
+      status: "blocked",
+      errorCode: "terminal_binding_missing",
+      text: "帮我看下这段是不是你们系统的定时汇报：\n" + legacyFollowupText,
+      ...over,
+    });
+  assert.equal(forwardable(quoting({}), OLD), true);
+  assert.equal(forwardable(quoting({ kind: "decision" }), OLD), true);
+  // A message quoting the template but carrying submission evidence is held.
+  assert.equal(
+    forwardable(quoting({ requestId: "req-1" }), OLD),
+    false,
+  );
+});
+
+test("C2 T-L2 the real follow lane never transfers a legacy blocked followup", async (t) => {
+  const f = await bfFixture(t);
+  // Drain the enrollment bootstrap first so the follow's own bootstrap is
+  // the only one in its delta.
+  f.setSendMode("ok");
+  await f.runtime.flushNow();
+  f.setSendMode("blocked");
+  const plainId = await f.runtime.enqueue("p1", "帮我确认下发布计划", "message");
+  const quotingId = await f.runtime.enqueue(
+    "p1",
+    "帮我看下这段是不是你们系统的定时汇报：\n" + legacyFollowupText,
+    "message",
+  );
+  await f.runtime.flushNow();
+  const snapshot = f.store.snapshot();
+  for (const id of [plainId, quotingId]) {
+    const row = snapshot.deliveries.find((d) => d.id === id);
+    assert.equal(row.status, "blocked");
+    assert.equal(row.errorCode, "terminal_binding_missing");
+  }
+  // The desensitized legacy row, seeded as history.
+  await seedDeliveries(f, [legacyFollowupRow()]);
+
+  const bootstrapsBefore = f.store
+    .snapshot()
+    .deliveries.filter((d) => d.kind === "bootstrap").length;
+  const promptsBefore = f.prompts.length;
+  f.setSendMode("ok");
+  await driveAutoFollow(f);
+  const p = project0(f);
+  assert.equal(p.terminalHandle, "term2");
+
+  const after = f.store.snapshot();
+  const event = followedEvent(f);
+  // Only the two conversational rows transfer.
+  assert.equal(event.forwarded, 2);
+  assert.deepEqual(event.held, {
+    submitted: 0,
+    revoked: 0,
+    reset: 0,
+    other: 1,
+  });
+  for (const id of [plainId, quotingId]) {
+    const row = after.deliveries.find((d) => d.id === id);
+    assert.equal(row.status, "input_accepted");
+    assert.ok(row.text.startsWith(FORWARD_PREFIX));
+    assert.deepEqual(row.followedFrom, {
+      terminalHandle: "term1",
+      harness: "codex",
+      bindingRevision: 0,
+      at: p.bindingChangedAt,
+      eventId: event.id,
+    });
+  }
+  // The legacy row stays exactly as history left it: still blocked on the
+  // dead binding, never re-pinned, never requeued, never prefixed.
+  const legacy = after.deliveries.find((d) => d.id === "legacy-followup-1");
+  assert.equal(legacy.status, "blocked");
+  assert.equal(legacy.error, "无法确认负责人会话，未发送。");
+  assert.equal(legacy.target, undefined);
+  assert.equal(legacy.followedFrom, undefined);
+  assert.equal(legacy.text, legacyFollowupText);
+  // The follow issued its successor bootstrap once; the two forwards each
+  // exactly once; the legacy report text never reached the new owner.
+  assert.equal(
+    after.deliveries.filter((d) => d.kind === "bootstrap").length -
+      bootstrapsBefore,
+    1,
+  );
+  const newPrompts = f.prompts.slice(promptsBefore);
+  assert.equal(
+    newPrompts.filter((pt) => pt.startsWith(FORWARD_PREFIX)).length,
+    2,
+  );
+  assert.equal(
+    newPrompts.filter((pt) => pt.includes("你已成为项目负责人")).length,
+    1,
+  );
+  assert.ok(newPrompts.every((pt) => !pt.includes(legacyFollowupText)));
+  assert.ok(f.sent[0].text.includes("已转交 2 条此前未提交的消息。"));
+  assert.ok(f.sent[0].text.includes("另有 1 条因其它原因未提交（未转交）。"));
+
+  // A duplicate sweep against the same candidate stays silent.
+  const promptsBeforeSweep = f.prompts.length;
+  const sentBefore = f.sent.length;
+  await f.runtime.syncNative();
+  const swept = f.store.snapshot();
+  assert.equal(followedEvent(f).id, event.id);
+  assert.equal(
+    swept.deliveries.filter((d) => d.kind === "bootstrap").length -
+      bootstrapsBefore,
+    1,
+  );
+  assert.equal(f.prompts.length, promptsBeforeSweep);
+  assert.equal(f.sent.length, sentBefore);
+});
+
+test("C2 T-L3 current-era scheduled reports still never transfer", async (t) => {
+  const f = await bfFixture(t);
+  f.setSendMode("ok");
+  await f.runtime.flushNow();
+  await seedDeliveries(f, [
+    legacyFollowupRow({
+      id: "era3-report-1",
+      createdAt: Date.UTC(2026, 10, 28, 9),
+      reportDueAt: Date.UTC(2026, 10, 28, 8),
+      reportBindingRevision: 0,
+      reportOwnerId: "ou_owner",
+      reportAppId: "cli_1",
+      reportBrand: "feishu",
+      target: ownerTarget({
+        workspacePath: f.dir,
+        worktreeId: "r::" + f.dir,
+      }),
+      errorCode: "terminal_binding_missing",
+      error: "test missing",
+      text: legacyFollowupText,
+    }),
+  ]);
+  const bootstrapsBefore = f.store
+    .snapshot()
+    .deliveries.filter((d) => d.kind === "bootstrap").length;
+  await driveAutoFollow(f);
+  assert.equal(project0(f).terminalHandle, "term2");
+  const after = f.store.snapshot();
+  const event = followedEvent(f);
+  assert.equal(event.forwarded, 0);
+  assert.deepEqual(event.held, {
+    submitted: 0,
+    revoked: 0,
+    reset: 0,
+    other: 1,
+  });
+  const row = after.deliveries.find((d) => d.id === "era3-report-1");
+  assert.equal(row.status, "blocked");
+  assert.equal(row.followedFrom, undefined);
+  assert.equal(
+    after.deliveries.filter((d) => d.kind === "bootstrap").length -
+      bootstrapsBefore,
+    1,
+  );
+  assert.ok(f.prompts.every((pt) => !pt.includes(legacyFollowupText)));
+});
+
+test("C2 T-L4 a queued stale followup predating the move is cancelled, not submitted", async (t) => {
+  const f = await bfFixture(t);
+  // Drain the enrollment bootstrap first.
+  f.setSendMode("ok");
+  await f.runtime.flushNow();
+  // Still queued: the send loop never reached it (the crash/context-journal
+  // window), so no pre-send proof and no submission evidence — just a
+  // scheduler row addressed to the old binding.
+  const { error: droppedError, ...staleRow } = legacyFollowupRow({
+    status: "queued",
+  });
+  await seedDeliveries(f, [staleRow]);
+  const bootstrapsBefore = f.store
+    .snapshot()
+    .deliveries.filter((d) => d.kind === "bootstrap").length;
+  const promptsBefore = f.prompts.length;
+  await driveAutoFollow(f);
+  assert.equal(project0(f).terminalHandle, "term2");
+  let after = f.store.snapshot();
+  const stale = after.deliveries.find((d) => d.id === "legacy-followup-1");
+  assert.equal(stale.status, "cancelled");
+  assert.equal(stale.followedFrom, undefined);
+  // The successor bootstrap still flowed in the same flush, alone: the stale
+  // row was cancelled, not submitted to the new owner.
+  assert.equal(
+    after.deliveries.filter((d) => d.kind === "bootstrap").length -
+      bootstrapsBefore,
+    1,
+  );
+  const newPrompts = f.prompts.slice(promptsBefore);
+  assert.equal(newPrompts.length, 1);
+  assert.ok(newPrompts[0].includes("你已成为项目负责人"));
+  assert.ok(newPrompts.every((pt) => !pt.includes(legacyFollowupText)));
+
+  // Precision control: a scheduler nudge created against the NEW binding
+  // still submits normally.
+  const freshText = legacyFollowupText.replace(
+    '"reportDue":true',
+    '"reportDue":false',
+  );
+  const freshAt = f.clock();
+  await seedDeliveries(f, [
+    {
+      id: "fresh-nudge-1",
+      kind: "followup",
+      status: "queued",
+      createdAt: freshAt,
+      text: freshText,
+    },
+  ]);
+  await f.runtime.flushNow();
+  after = f.store.snapshot();
+  const fresh = after.deliveries.find((d) => d.id === "fresh-nudge-1");
+  assert.equal(fresh.status, "input_accepted");
+  assert.ok(f.prompts.some((pt) => pt.includes(freshText)));
+});
