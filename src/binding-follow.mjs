@@ -73,6 +73,8 @@ export function bindingFollowAutoNoticeText({
   held,
   poolSize,
   wsChanged,
+  deputy,
+  preferredFirst,
 }) {
   const first =
     mode === "auto-same"
@@ -82,11 +84,28 @@ export function bindingFollowAutoNoticeText({
         : `${name} 的负责人已跟随交接：${from} → ${to}${truncateTitle(title)}。工作区不变，之后发给项目的消息由新负责人处理。`;
   // The ordered multi follow speaks its own selection rule so the owner can
   // audit why this session and not another one took over. A manual choice
-  // (poolSize undefined) needs no ordering justification.
+  // (poolSize undefined) needs no ordering justification. When the pick was
+  // decided by the owner's explicit preference rather than the fallback
+  // order, the sentence says so — the fallback order is never dressed up as
+  // the user's visible first row.
   const ordered =
     mode === "auto-multi" && poolSize !== undefined
-      ? `在线候选 ${poolSize} 个，按固定顺序（主工作区优先，其余按会话句柄排序）选择了接手会话。`
+      ? preferredFirst
+        ? `在线候选 ${poolSize} 个，优先选择了项目负责人明确指定的首选会话。`
+        : `在线候选 ${poolSize} 个，按固定顺序（主工作区优先，其余按会话句柄排序）选择了接手会话。`
       : "";
+  // The deputy disclosure (代收): the actual receiver stands in for the
+  // owner's preferred identity — the boundary between them must be said
+  // out loud, including that the deputy's replies do not mean the
+  // preferred session has processed anything, and the way back.
+  const deputyLine = deputy
+    ? `项目负责人指定「${deputy.label}」为首选负责人；` +
+      (deputy.forKind === "session"
+        ? "该会话是编排结构化会话，当前无法直接接收业务消息，"
+        : "该会话当前不在线，") +
+      "本会话为临时代收：代收期间的回复不代表首选会话已处理；" +
+      "首选恢复接收后，回复 /rebind 或在插件面板改回。"
+    : "";
   let middle = "";
   if (forwarded > 0)
     middle +=
@@ -106,7 +125,7 @@ export function bindingFollowAutoNoticeText({
   if (held.other)
     middle += `另有 ${held.other} 条因其它原因未提交（未转交）。`;
   return (
-    `${first}${ordered}${middle}已请新负责人汇报现状（已排队）。` +
+    `${first}${ordered}${deputyLine}${middle}已请新负责人汇报现状（已排队）。` +
     "如非你本意：回复 /rebind 或在插件面板改回。\n\n【执行中】"
   );
 }
@@ -254,8 +273,73 @@ export function bindingFollowStableMs(mode) {
 // the project-authorized main workspace (the trusted Master seat) first,
 // then the owner's own workspace, each group ascending by terminal handle.
 // Orca exposes no host-side ordering, so this fixed order is the stable
-// first-candidate rule, and the follow event records it.
+// first-candidate rule, and the follow event records it. It is a labeled,
+// reproducible fallback — never presented as the user's visible first row.
 export const BINDING_FOLLOW_ORDER = "master-first,handle-asc";
+
+// An explicit owner preference outranks the generic order: when the owner
+// named a preferred identity and that very terminal is a live candidate,
+// it leads the pool ahead of the Master seat and the recorded order speaks
+// of the preference, not of the fallback.
+export const BINDING_FOLLOW_PREFERRED_ORDER = "preferred-first";
+
+// ---- Preferred owner identity vs the actual receiver (deputy, 代收) ----
+// The project row records WHO the owner explicitly chose
+// (bindingFollowPreferred: kind "terminal" with a handle, or kind "session"
+// with an orcaSessionId for a structured orchestration chat) separately
+// from the terminal that currently receives (the ordinary binding fields).
+// Only explicit owner operations write the preference — a card click, a
+// command rebind, a panel rebind; the latest explicit choice wins. An
+// automatic follow never touches it, and nothing here infers a session's
+// death from a done/failure observation or re-creates an agent from
+// inventory visibility. When a committed binding move leaves the actual
+// receiver away from a standing preference — the preferred terminal is
+// offline, or the preferred kind is "session" (a structured chat has no
+// business receipt channel at all) — the receiver is recorded as the
+// standing deputy; when a commit restores the preferred terminal the
+// deputy state clears.
+export function bindingFollowApplyPreferred(
+  p,
+  { automatic, changed, handle, harness, title, source, at },
+) {
+  if (!changed) return null;
+  if (!automatic) {
+    p.bindingFollowPreferred = {
+      kind: "terminal",
+      handle,
+      harness,
+      title: (title ?? "").slice(0, 80),
+      source,
+      at,
+    };
+    delete p.bindingFollowDeputy;
+    return null;
+  }
+  const preferred = p.bindingFollowPreferred;
+  if (!preferred) return null;
+  if (preferred.kind === "terminal" && preferred.handle === handle) {
+    delete p.bindingFollowDeputy;
+    return null;
+  }
+  const deputy = {
+    forKind: preferred.kind,
+    forHandle: preferred.kind === "terminal" ? preferred.handle : null,
+    ...(preferred.kind === "session"
+      ? { orcaSessionId: preferred.orcaSessionId }
+      : {}),
+    since: at,
+  };
+  p.bindingFollowDeputy = deputy;
+  return deputy;
+}
+
+export function bindingFollowPreferredLabel(pref) {
+  if (!pref) return "";
+  return (
+    pref.title ||
+    (pref.kind === "session" ? "首选会话" : bindingFollowName(pref.harness))
+  );
+}
 
 // The candidate identity that must survive unchanged from observation to
 // transaction: the same terminal process, not merely the same handle.
@@ -471,10 +555,18 @@ export function observeBinding(
     candidateRows = [...masterRows, ...rows.filter(isCandidate)];
   }
 
-  // The stable first candidate: Master seat first, then the owner's own
-  // workspace, each group ascending by handle (BINDING_FOLLOW_ORDER).
+  // The stable first candidate: an explicitly preferred terminal ahead of
+  // everything, then the Master seat, then the owner's own workspace, each
+  // group ascending by handle. With no standing preference this is exactly
+  // BINDING_FOLLOW_ORDER; a preference the pool cannot see (a structured
+  // session, or an offline terminal) changes no ordering by itself.
+  const preferred = p.bindingFollowPreferred;
   const rank = (t) =>
-    masterRows.some((m) => m.handle === t.handle) ? 0 : 1;
+    preferred?.kind === "terminal" && t.handle === preferred.handle
+      ? 0
+      : masterRows.some((m) => m.handle === t.handle)
+        ? 1
+        : 2;
   const candidates = candidateRows
     .slice()
     .sort((a, b) =>

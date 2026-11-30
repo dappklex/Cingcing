@@ -11,6 +11,7 @@ import { parseFeishuWsControl } from "../src/feishu-ws-control.mjs";
 import {
   BINDING_FOLLOW_LIMITS,
   BINDING_FOLLOW_ORDER,
+  BINDING_FOLLOW_PREFERRED_ORDER,
   bindingFollowStableMs,
   debounceRecord,
   debounceReady,
@@ -3947,4 +3948,191 @@ test("M5 零候选: no candidates anywhere answers once per notice interval; a f
     assert.ok(f.sent[0].text.includes("工作区里没有其它可用的 Agent"));
     assert.equal(followedEvent(f), undefined);
   }
+});
+
+// ---- Preferred owner identity vs the actual receiver (deputy, 代收) ----
+// master-owner-follow supplement: the owner's explicit choice persists as a
+// typed preferred identity; automatic follows never touch it. The scenarios
+// are isolated and synthetic — no host state is consulted beyond the
+// fixture's terminal rows, and the structured-session preference is seeded
+// directly (no supported host entry names a session as preferred yet).
+
+test("M6 手选优先: the card choice persists as the preferred identity, deputies while offline, and leads the order on return", async (t) => {
+  const f = await bfFixture(t);
+  // Stage 1 — the explicit card click records the preferred identity.
+  f.orca.autoAllowed = false;
+  f.orca.rows = [
+    rtRow(f, "term2", { agentIdentity: "claude", title: "Claude 接手" }),
+    rtRow(f, "term3"),
+  ];
+  await f.runtime.syncNative();
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  const decision = f.store
+    .snapshot()
+    .decisions.find((d) => d.kind === "binding-follow");
+  assert.equal(decision.status, "pending");
+  const clicked = await bfClick(f, decision, bindingFollowOptionId("term2"));
+  assert.equal(clicked.status, "applied");
+  const chosen = {
+    kind: "terminal",
+    handle: "term2",
+    harness: "claude",
+    title: "Claude 接手",
+    source: "card",
+    at: f.clock(),
+  };
+  assert.deepEqual(project0(f).bindingFollowPreferred, chosen);
+
+  // Stage 2 — the preferred terminal goes offline; the Master seat takes
+  // over as the standing DEPUTY. The preference survives the automatic
+  // move untouched and the notice discloses the 代收 boundary.
+  const mainWs = rtMainWs(f);
+  f.orca.autoAllowed = true;
+  f.orca.mainWs = mainWs;
+  f.orca.mainRows = [rtMainRow(f, "term8", { agentIdentity: "claude" })];
+  f.orca.rows = [rtRow(f, "term3")];
+  await f.runtime.syncNative();
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  const p2 = project0(f);
+  assert.equal(p2.terminalHandle, "term8");
+  assert.deepEqual(p2.bindingFollowPreferred, chosen);
+  assert.deepEqual(p2.bindingFollowDeputy, {
+    forKind: "terminal",
+    forHandle: "term2",
+    since: f.clock(),
+  });
+  const event2 = followedEvent(f);
+  assert.deepEqual(event2.deputy, {
+    forKind: "terminal",
+    forHandle: "term2",
+    since: f.clock(),
+  });
+  assert.equal(event2.order.by, BINDING_FOLLOW_ORDER);
+  const notice2 = f.sent.at(-1).text;
+  assert.ok(notice2.includes("「Claude 接手」为首选负责人"));
+  assert.ok(notice2.includes("该会话当前不在线"));
+  assert.ok(notice2.includes("本会话为临时代收"));
+  assert.ok(notice2.includes("代收期间的回复不代表首选会话已处理"));
+  assert.ok(notice2.includes("首选恢复接收后，回复 /rebind 或在插件面板改回"));
+
+  // Stage 3 — the preferred terminal returns inside the main workspace the
+  // project now lives in (the stage-2 follow re-pointed the seat there),
+  // and the deputy seat dies with it: the next automatic follow hoists the
+  // preferred terminal ahead of the generic order and clears the deputy.
+  f.orca.rows = [];
+  f.orca.mainRows = [
+    rtMainRow(f, "term2", { agentIdentity: "claude", title: "Claude 接手" }),
+    rtMainRow(f, "term9"),
+  ];
+  await f.runtime.syncNative();
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  const p3 = project0(f);
+  assert.equal(p3.terminalHandle, "term2");
+  assert.equal(p3.bindingFollowDeputy, undefined);
+  assert.deepEqual(p3.bindingFollowPreferred, chosen);
+  const event3 = followedEvent(f);
+  assert.equal(event3.mode, "auto-multi");
+  assert.deepEqual(event3.order, {
+    by: BINDING_FOLLOW_PREFERRED_ORDER,
+    rank: 0,
+  });
+  assert.ok(
+    f.sent.at(-1).text.includes("优先选择了项目负责人明确指定的首选会话"),
+  );
+  assert.ok(!f.sent.at(-1).text.includes("按固定顺序"));
+});
+
+test("M7 首选结构化会话: a seeded structured preferred identity is preserved while the writable terminal stands in (代收)", async (t) => {
+  const f = await bfFixture(t);
+  // Isolated seed: models the moment a supported designation entry names
+  // the structured Codex chat as preferred. No such host entry exists yet
+  // (reported gap) — the seed exercises only this tree's semantics.
+  const seed = {
+    kind: "session",
+    orcaSessionId: "orca_session_codex-main",
+    harness: "codex",
+    title: "续接 AI 卡片与多模型整合工作",
+    source: "seed",
+    at: 0,
+  };
+  f.store.transact((s) => {
+    s.projects.find((x) => x.id === "p1").bindingFollowPreferred = {
+      ...seed,
+    };
+  });
+  const mainWs = rtMainWs(f);
+  f.orca.mainWs = mainWs;
+  f.orca.mainRows = [rtMainRow(f, "m1", { agentIdentity: "claude" })];
+  f.orca.rows = [];
+  await f.runtime.syncNative();
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  const p = project0(f);
+  assert.equal(p.terminalHandle, "m1");
+  assert.deepEqual(p.bindingFollowPreferred, seed);
+  assert.deepEqual(p.bindingFollowDeputy, {
+    forKind: "session",
+    forHandle: null,
+    orcaSessionId: "orca_session_codex-main",
+    since: f.clock(),
+  });
+  const notice = f.sent.at(-1).text;
+  assert.ok(notice.includes("「续接 AI 卡片与多模型整合工作」为首选负责人"));
+  assert.ok(notice.includes("编排结构化会话，当前无法直接接收业务消息"));
+  assert.ok(notice.includes("本会话为临时代收"));
+  assert.ok(notice.includes("代收期间的回复不代表首选会话已处理"));
+  // A done/failure observation of the structured session is never
+  // consulted: repeated sweeps over any interval neither clear the
+  // preference nor move the binding again.
+  f.advance(BINDING_FOLLOW_LIMITS.noticeIntervalMs);
+  await f.runtime.syncNative();
+  assert.deepEqual(project0(f).bindingFollowPreferred, seed);
+  assert.equal(project0(f).terminalHandle, "m1");
+  // No agent was ever (re-)created from inventory visibility: the only
+  // host calls the lane makes are terminal reads and worker reads, and the
+  // only sends are the bootstraps.
+  assert.ok(
+    f.calls.every((c) => c === "terminals" || c === "workers" || c === "send"),
+  );
+  assert.ok(f.prompts.every((pt) => pt.includes("你已成为项目负责人")));
+});
+
+test("M8 最新手选: a panel rebind supersedes a session-kind preference and clears the deputy", async (t) => {
+  const f = await bfFixture(t);
+  f.store.transact((s) => {
+    s.projects.find((x) => x.id === "p1").bindingFollowPreferred = {
+      kind: "session",
+      orcaSessionId: "orca_session_codex-main",
+      harness: "codex",
+      title: "续接 AI 卡片与多模型整合工作",
+      source: "seed",
+      at: 0,
+    };
+  });
+  const mainWs = rtMainWs(f);
+  f.orca.mainWs = mainWs;
+  f.orca.mainRows = [rtMainRow(f, "m1", { agentIdentity: "claude" })];
+  f.orca.rows = [];
+  await f.runtime.syncNative();
+  f.advance(120_000);
+  await f.runtime.syncNative();
+  assert.equal(project0(f).bindingFollowDeputy.forKind, "session");
+  // The owner rebinds by hand to a local terminal: the latest explicit
+  // choice becomes the preferred identity; the deputy state clears.
+  f.advance(BINDING_FOLLOW_LIMITS.minIntervalMs);
+  await f.runtime.rebind("p1", "term2");
+  const p = project0(f);
+  assert.equal(p.terminalHandle, "term2");
+  assert.deepEqual(p.bindingFollowPreferred, {
+    kind: "terminal",
+    handle: "term2",
+    harness: "claude",
+    title: "",
+    source: "panel",
+    at: f.clock(),
+  });
+  assert.equal(p.bindingFollowDeputy, undefined);
 });

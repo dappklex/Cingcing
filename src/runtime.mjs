@@ -67,9 +67,12 @@ import {
   BINDING_FOLLOW_CARD_TITLE,
   BINDING_FOLLOW_LIMITS,
   BINDING_FOLLOW_OWNERSHIP_UNAVAILABLE,
+  bindingFollowApplyPreferred,
   bindingFollowOwnershipUnavailableText,
+  bindingFollowPreferredLabel,
   BINDING_FOLLOW_NONE_OPTION_ID,
   BINDING_FOLLOW_ORDER,
+  BINDING_FOLLOW_PREFERRED_ORDER,
   FORWARD_PREFIX,
   bindingFollowAutoNoticeText,
   bindingFollowBootstrapFailedText,
@@ -7453,6 +7456,24 @@ export class Runtime {
         p.bindingChangedAt = now;
       }
       p.bindingFollow = { eventId, token, trigger, mode, at: now };
+      // Preferred identity vs deputy (master-owner-follow): a manual commit
+      // records the owner's latest explicit choice; an automatic commit
+      // never touches the preference and records the deputy state when the
+      // receiver stands in for it.
+      const deputy = bindingFollowApplyPreferred(p, {
+        automatic,
+        changed,
+        handle: token.handle,
+        harness: p.harness,
+        title: successorRow?.title ?? "",
+        source: trigger,
+        at: now,
+      });
+      const preferredPicked =
+        automatic &&
+        mode === "auto-multi" &&
+        p.bindingFollowPreferred?.kind === "terminal" &&
+        view.candidates[0]?.handle === p.bindingFollowPreferred.handle;
       if (p.nativeSessions) delete p.nativeSessions.owner;
       if (p.nativeResetFences) delete p.nativeResetFences.owner;
       const oldBinding = {
@@ -7588,7 +7609,23 @@ export class Runtime {
         automatic,
         changed,
         ...(mode === "auto-multi"
-          ? { order: { by: BINDING_FOLLOW_ORDER, rank: chosenRank } }
+          ? {
+              order: {
+                by: preferredPicked
+                  ? BINDING_FOLLOW_PREFERRED_ORDER
+                  : BINDING_FOLLOW_ORDER,
+                rank: chosenRank,
+              },
+            }
+          : {}),
+        ...(deputy ? { deputy } : {}),
+        ...(!automatic && p.bindingFollowPreferred
+          ? {
+              preferred: {
+                kind: p.bindingFollowPreferred.kind,
+                handle: p.bindingFollowPreferred.handle ?? null,
+              },
+            }
           : {}),
         forwarded,
         held: { ...held },
@@ -7615,6 +7652,17 @@ export class Runtime {
               // manual choice speaks for itself.
               poolSize: automatic ? view.candidates.length : undefined,
               wsChanged,
+              // The deputy disclosure rides only when the receiver stands in
+              // for a still-standing preferred identity.
+              deputy: deputy
+                ? {
+                    ...deputy,
+                    label: bindingFollowPreferredLabel(
+                      p.bindingFollowPreferred,
+                    ),
+                  }
+                : undefined,
+              preferredFirst: preferredPicked,
             }),
             now,
             eventId + ":notice",
@@ -7802,6 +7850,19 @@ export class Runtime {
         mode: "panel",
         at: now,
       };
+      // Panel rebind (master-owner-follow): a manual commit records the
+      // owner's latest explicit choice as the preferred identity and clears
+      // any standing deputy — the receiver and the preference align again.
+      if (changed)
+        bindingFollowApplyPreferred(p, {
+          automatic: false,
+          changed,
+          handle: terminalHandle,
+          harness: p.harness,
+          title: "",
+          source: "panel",
+          at: now,
+        });
       if (changed) {
         p.bindingLineage = [
           ...(p.bindingLineage ?? []),
