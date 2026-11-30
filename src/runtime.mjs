@@ -1996,6 +1996,15 @@ export class Runtime {
     return this.serial(async () => {
       check?.();
       let p = this.project(id);
+      // Progress diagnostics contain project-wide evidence. Unlike ordinary
+      // owner chat, they are admitted only from the project owner's verified
+      // private chat; a group or a source without a chat category is silent.
+      if (
+        this.#progress &&
+        progressCommand(text) &&
+        (event.chatType !== "p2p" || event.actorId !== p.ownerId)
+      )
+        return true;
       if (
         p.ownerTerminalHandoff &&
         !this.selectedTarget(p, event.chatId) &&
@@ -2262,6 +2271,7 @@ export class Runtime {
         project: p,
         watches: snapshot.workerWatches,
         history: snapshot.progressHistory,
+        projects: snapshot.projects,
         signal: AbortSignal.timeout(20000),
         clock: this.clock,
       });

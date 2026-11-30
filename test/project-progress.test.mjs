@@ -806,6 +806,117 @@ test("限额只约束本轮重核：五条收尾 + 一条在跑 → 全部如实
   assert.equal(f.prompts.length, 0);
 });
 
+test("R3：进度三命令仅限 owner 私聊 — 已授权群聊与类别缺失一律零摘要零修改", async (t) => {
+  const table = { shows: {}, inbox: {}, ps: null };
+  const f = await fixture(t, { table });
+  table.ps = psPage({ root: rootRow(f.bindings.p1) });
+  await f.store.transact((s) => {
+    s.projects.find((p) => p.id === "p1").allowedChatIds.push("oc_g1");
+  });
+  const before = f.store.snapshot();
+  const beforeEvents = before.events?.length ?? 0;
+  const beforeMessages = before.messages.length;
+  await f.runtime.incoming("p1", {
+    eventId: "ev-group1",
+    messageId: "omsg-group1",
+    actorId: "ou_owner",
+    chatType: "group",
+    chatId: "oc_g1",
+    mentionedBot: true,
+    text: "项目进度",
+  });
+  await flush(f);
+  assert.equal(f.sent.length, 0, "群消息零摘要");
+  let s = f.store.snapshot();
+  assert.equal(s.events?.length ?? 0, beforeEvents, "群消息零修改：不入事件");
+  assert.equal(s.messages.length, beforeMessages, "群消息零修改：不入消息");
+  await f.runtime.incoming("p1", {
+    eventId: "ev-nochat1",
+    messageId: "omsg-nochat1",
+    actorId: "ou_owner",
+    chatId: "dm-x",
+    text: "进度折叠 ctx_aaa1",
+  });
+  await flush(f);
+  s = f.store.snapshot();
+  assert.equal(f.sent.length, 0);
+  assert.equal(s.events?.length ?? 0, beforeEvents);
+  assert.equal(s.messages.length, beforeMessages);
+  table.shows.ctx_aaa1 = settledShow({
+    id: "ctx_aaa1",
+    workspaceId: f.bindings.p1,
+  });
+  table.inbox[runKey("ctx_aaa1")] = {
+    messages: [doneReceipt(table.shows.ctx_aaa1)],
+  };
+  const watch = await watchFixture(t, f, table);
+  await watch.register({ projectId: "p1", dispatchId: "ctx_aaa1" });
+  await incoming(f, "进度折叠 ctx_aaa1");
+  await flush(f);
+  assert.match(lastReply(f), /已折叠 ctx_aaa1/);
+});
+
+test("R4：真实子树已登记为其它项目 → 内容排除，只留结构计数", async (t) => {
+  const table = { shows: {}, inbox: {}, ps: null };
+  const f = await fixture(t, { projects: 2, table });
+  table.shows.ctx_p1a = settledShow({
+    id: "ctx_p1a",
+    workspaceId: f.bindings.p1,
+  });
+  table.inbox[runKey("ctx_p1a")] = {
+    messages: [doneReceipt(table.shows.ctx_p1a)],
+  };
+  table.ps = psPage({
+    root: { ...rootRow(f.bindings.p1), childWorktreeIds: [f.bindings.p2] },
+    child: {
+      ...rootRow(f.bindings.p2, [
+        {
+          state: "working",
+          children: [
+            {
+              providerId: "p2bg",
+              kind: "command",
+              description: "p2 private probe",
+              state: "running",
+              observedAt: Date.UTC(2026, 10, 30, 3),
+            },
+          ],
+        },
+      ]),
+      parentWorktreeId: f.bindings.p1,
+    },
+    decoy: rootRow("r::unregistered", [
+      {
+        state: "working",
+        children: [
+          {
+            providerId: "foreignbg",
+            kind: "command",
+            description: "foreign probe",
+            state: "unverifiable",
+          },
+        ],
+      },
+    ]),
+    total: 3,
+  });
+  const watch = await watchFixture(t, f, table);
+  await watch.register({ projectId: "p1", dispatchId: "ctx_p1a" });
+  await incoming(f, "项目进度");
+  await flush(f);
+  const text = lastReply(f);
+  assert.doesNotMatch(text, /p2 private probe/);
+  assert.match(text, /1 个子树已登记为其它项目，其内容已排除/);
+  assert.match(text, /直接子树 1 个/);
+  assert.doesNotMatch(text, /foreign probe/);
+  assert.doesNotMatch(text, /后台命令/);
+  await incoming(f, "项目进度", { id: "p2", actorId: "ou_owner2" });
+  await flush(f);
+  assert.doesNotMatch(lastReply(f), /ctx_p1a/);
+  assert.match(lastReply(f), /p2 private probe/);
+  assert.match(lastReply(f), /宿主资源：工作区 live/);
+});
+
 test("宿主不可达 → 降级展示登记结果与覆盖说明，绝不断言退出或已结算", async (t) => {
   const table = {};
   const f = await fixture(t, { table });
