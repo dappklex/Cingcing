@@ -21,6 +21,11 @@ import {
 import { ownerPilotHandoverInEffect } from "../src/managed-owner-pilot-handover.mjs";
 import { ownerPilotSettlementSite } from "./release/owner-pilot-settlement-site.mjs";
 import {
+  assertFrozenExecutableMigration,
+  claudeExecutableMigration,
+  readClaudeExecutableMigration,
+} from "./release/claude-executable-migration.mjs";
+import {
   assertSettledPredecessor,
   liveSettledCandidate,
 } from "./release/owner-pilot-settled-predecessor.mjs";
@@ -583,12 +588,14 @@ if (
   action === "prepare-after-handover"
 ) {
   const handoverUsage =
-    "Usage: stage-owner-pilot.mjs prepare-after-handover <new-release-dir> --confirm <digest> [--failed-stage <failed-release-dir> | --admission-gate <all-online|project-id> [--creation-review <file> --creation-review-sha256 <reviewed-sha256>]]";
+    "Usage: stage-owner-pilot.mjs prepare-after-handover <new-release-dir> --confirm <digest> [--failed-stage <failed-release-dir> | --admission-gate <all-online|project-id> [--creation-review <file> --creation-review-sha256 <reviewed-sha256>]] [--claude-executable-migration <file> --claude-executable-migration-sha256 <reviewed-sha256>]";
   let confirm;
   let failedStage;
   let admissionMode;
   let creationReviewPath;
   let creationReviewHash;
+  let migrationReviewPath;
+  let migrationReviewHash;
   need(flags.length % 2 === 0, handoverUsage);
   for (let i = 0; i < flags.length; i += 2) {
     const flag = flags[i];
@@ -605,6 +612,16 @@ if (
     if (flag === "--creation-review-sha256") {
       need(creationReviewHash === undefined && /^[0-9a-f]{64}$/.test(flags[i + 1]), handoverUsage);
       creationReviewHash = flags[i + 1];
+      continue;
+    }
+    if (flag === "--claude-executable-migration") {
+      need(migrationReviewPath === undefined && resolve(flags[i + 1]) === flags[i + 1], handoverUsage);
+      migrationReviewPath = flags[i + 1];
+      continue;
+    }
+    if (flag === "--claude-executable-migration-sha256") {
+      need(migrationReviewHash === undefined && /^[0-9a-f]{64}$/.test(flags[i + 1]), handoverUsage);
+      migrationReviewHash = flags[i + 1];
       continue;
     }
     need(
@@ -624,9 +641,21 @@ if (
       : true,
     handoverUsage,
   );
+  // The reviewed executable migration stages only with the prepare: the
+  // inspect digest never carries it.
+  need(action === "prepare-after-handover" || migrationReviewPath === undefined, handoverUsage);
   need(admissionMode === undefined || failedStage === undefined, handoverUsage);
   need(Boolean(creationReviewPath) === Boolean(creationReviewHash) &&
     (!creationReviewPath || admissionMode !== undefined), handoverUsage);
+  need(Boolean(migrationReviewPath) === Boolean(migrationReviewHash), handoverUsage);
+  // The reviewed executable migration parses and scopes before anything is
+  // written: a malformed or foreign-scoped review refuses zero-write.
+  const migrationReviewFile = migrationReviewPath
+    ? { json: readFileSync(migrationReviewPath, "utf8"), sha256: migrationReviewHash }
+    : undefined;
+  const migrationReview = migrationReviewFile
+    ? readClaudeExecutableMigration(migrationReviewFile, { successorStage: stage })
+    : undefined;
   const creationReview = creationReviewPath
     ? { json: readFileSync(creationReviewPath, "utf8"), sha256: creationReviewHash }
     : undefined;
@@ -795,6 +824,23 @@ if (
         hostProcess: evidence.predecessor.hostProcess,
       },
     };
+    // The one reviewed exception to the verbatim proposal inheritance: the
+    // operator's approved executable migration derives the successor's live
+    // proposal here — single-field, predecessor-bound, store-pinned — and the
+    // proof freezes into the site record for every later verify.
+    if (migrationReview) {
+      const { proposal: migratedProposal, migration } = claudeExecutableMigration({
+        review: migrationReview,
+        reviewFile: migrationReviewFile,
+        predecessorSite: oldSpec,
+        predecessorSiteSha256: evidence.fileSha256["site.json"],
+        stage,
+        state,
+        claudeLedgerId: site.claudeLedgerId,
+      });
+      site.managedClaudeRouting = migratedProposal;
+      site.managedClaudeMigration = migration;
+    }
     assertHost(site);
     if (evidence.mode === "live") {
       const current = pluginList.filter(
@@ -1187,6 +1233,13 @@ if (
   const spec = JSON.parse(readFileSync(specFile));
   need(spec.stage === stage, "Wrong release root");
   verifyManifests(spec);
+  // Verify the executable-only migration before any host/writer observation:
+  // a stage whose review, predecessor, package tree, workspace or session
+  // identity drifted never reaches the stop decision.
+  if (action === "verify" && spec.managedClaudeMigration) {
+    const state = JSON.parse(readFileSync(join(spec.stateDir, "state.json")));
+    assertFrozenExecutableMigration(spec, { state });
+  }
   if (action === "verify-rollback-state") {
     console.log(JSON.stringify(verifyRollbackState(spec, !absent(join(stage, "candidate-attempt.json")))));
   } else console.log("Both staged packages match the release manifest");

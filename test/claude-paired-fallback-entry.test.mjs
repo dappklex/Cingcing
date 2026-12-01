@@ -58,6 +58,7 @@ import { identity, sha } from "../scripts/release/owner-pilot-site.mjs";
 import { claudeLedgerFileId, claudeLedgerPhase } from "../src/managed-claude-ledger-identity.mjs";
 import { ownerPilotApprovalId, ownerPilotChannelId } from "../src/managed-owner-pilot-contract.mjs";
 import { handoverDigest } from "../src/managed-owner-pilot-handover.mjs";
+import { trailingStatusTag } from "../src/status-tag.mjs";
 import { ledgerSnapshot } from "./fixtures/sqlite-ledger-dump.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
@@ -175,6 +176,11 @@ const lines = (path) =>
   existsSync(path)
     ? readFileSync(path, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l))
     : [];
+const replyBody = (line) => {
+  const text = JSON.parse(line.data.content).text;
+  const tag = trailingStatusTag(text);
+  return tag ? text.slice(0, text.length - tag.length).trim() : text;
+};
 const replacer = (k, v) => (typeof v === "bigint" ? v.toString() : v);
 // Tables whose rows differ between two dumps of one ledger.
 function changedTables(before, after) {
@@ -418,7 +424,7 @@ else if (args[0] === "terminal" && args[1] === "send") {
   assert.ok(context.contextPid > 0, "the real context worker's pid");
   assert.equal(existsSync(core), true, "Core's ledger is created by the real worker");
   assert.equal((await c.request("emit", { appId: "FAKE-APP", event: privateEventFor("om_rb1", "Remember WORD-rb1. Reply OK.") })).status, "received");
-  await eventually(() => outbound().some((o) => JSON.parse(o.data.content).text === "stored WORD-rb1"), "the first receipt", 90000);
+  await eventually(() => outbound().some((o) => replyBody(o) === "stored WORD-rb1"), "the first receipt", 90000);
   await c.request("fail-next-sends", { n: 3 });
   assert.equal((await c.request("emit", { appId: "FAKE-APP", event: privateEventFor("om_rb2", "Return the remembered word") })).status, "received");
   await eventually(async () => (await ledger(claudeLedger))?.tables.managed_deliveries?.some((d) => d.state === "uncertain"), "the uncertain delivery", 90000);
@@ -862,7 +868,7 @@ test(
         );
       });
       await f.request("emit", { appId: "FAKE-APP-Q", event: privateEventFor("om_q_claude1", "Remember WORD-q1. Reply OK.", { chat: "oc_other", actor: "FAKE-OWNER-Q" }) });
-      await eventually(() => h.outbound().slice(outboundBefore).find((o) => JSON.parse(o.data.content).text === "stored WORD-q1"), "the independent route's Claude reply", 90000).catch(() => {
+      await eventually(() => h.outbound().slice(outboundBefore).find((o) => replyBody(o) === "stored WORD-q1"), "the independent route's Claude reply", 90000).catch(() => {
         throw new Error(
           `the independent route was stopped by mistake: ordinary sends ${JSON.stringify(h.applied().slice(appliedBefore).map((a) => a.handle))}, Claude replies ${h.outbound().length - outboundBefore}`,
         );

@@ -12,6 +12,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { spawn, spawnSync } from "node:child_process";
 import {
+  chmodSync,
   closeSync,
   existsSync,
   linkSync,
@@ -886,4 +887,132 @@ test("C4 a dead predecessor that died on the current host refuses, zero-write", 
   assert.match(prepare.stderr, /predecessor died on this host \(predecessor_died_on_current_host\)/);
   assert.ok(!existsSync(newStage), "no stage directory was created");
   assert.deepEqual(manifest(home), before, "the refusal wrote nothing");
+});
+
+// =====================================================================
+// C5 the reviewed single-field executable migration: the real stage script
+//     accepts the reviewed flag pair only together, parses and scopes the
+//     review before any read, and a well-formed review travels the whole
+//     evidence path to the archive gate (the harness's disclosed boundary —
+//     the full staging runs in the clone rehearsal). Zero-write everywhere.
+// =====================================================================
+test("C5 the executable migration flags parse, scope and bind before any write", (t) => {
+  const { wt } = shimWorktree(t);
+  const { home, stage } = handoverHome(t);
+  const newStage = join(wt, ".superpowers", "releases", "pah-c5");
+  const stageScript = join(wt, "scripts", "stage-owner-pilot.mjs");
+  const env = { HOME: home };
+  // The census excludes only the reviewed file itself: the driver rewrites it
+  // between cases, by design (each rewrite is the reviewed bytes + the hash
+  // the case passes). Everything else must stay byte-stable.
+  const census = (m) =>
+    Object.fromEntries(
+      Object.entries(m).filter(([name]) => name !== "exec-migration-review.json"),
+    );
+  const store = join(home, "cli-store");
+  mkdirSync(join(store, "node_modules/@anthropic-ai/claude-code"), { recursive: true });
+  const entry = join(store, "node_modules/@anthropic-ai/claude-code/cli.js");
+  writeFileSync(entry, "#!/usr/bin/env node\nprocess.stdout.write(\"2.1.81 (Claude Code)\\n\");\n");
+  chmodSync(entry, 0o755);
+  writeFileSync(join(store, "package.json"), "{}");
+  const predecessor = JSON.parse(readFileSync(join(stage, "site.json")));
+  const review = {
+    version: 1,
+    kind: "claude-executable-migration",
+    predecessorStage: stage,
+    successorStage: newStage,
+    predecessorSiteSha256: sha(readFileSync(join(stage, "site.json"))),
+    executable: entry,
+    entrySha256: sha(readFileSync(entry)),
+    cliTreeSha256: "c".repeat(64),
+    cliVersion: "2.1.81",
+    packageIntegrity:
+      "sha512-CyQmbrsCccqx7kNgg7/4+L9GcUG6VaTZYtB51zPHy85z1VvbPrnRP+jFP4seyR9L/c3XHSDU1LVHzKKyd1IcGQ==",
+  };
+  const reviewFile = join(home, "exec-migration-review.json");
+  const write = (object) => {
+    writeFileSync(reviewFile, JSON.stringify(object, null, 2) + "\n");
+    return sha(readFileSync(reviewFile));
+  };
+  // One flag alone is a usage refusal.
+  const half = runStage(
+    stageScript,
+    ["prepare-after-handover", newStage, "--confirm", "a".repeat(64),
+     "--claude-executable-migration", reviewFile],
+    env,
+  );
+  const before = census(manifest(home));
+  assert.notEqual(half.status, 0);
+  assert.match(half.stderr, /Usage: stage-owner-pilot\.mjs prepare-after-handover/);
+  assert.ok(!existsSync(newStage), "no stage directory was created");
+  assert.deepEqual(census(manifest(home)), before, "the refusal wrote nothing");
+  // A hash that is not the file bytes' refuses before any read.
+  const bytes = JSON.stringify(review, null, 2) + "\n";
+  writeFileSync(reviewFile, bytes);
+  const wrongHash = runStage(
+    stageScript,
+    ["prepare-after-handover", newStage, "--confirm", "a".repeat(64),
+     "--claude-executable-migration", reviewFile,
+     "--claude-executable-migration-sha256", "b".repeat(64)],
+    env,
+  );
+  assert.notEqual(wrongHash.status, 0);
+  assert.match(wrongHash.stderr, /Missing or changed approved executable migration review/);
+  assert.ok(!existsSync(newStage));
+  assert.deepEqual(census(manifest(home)), before, "the refusal wrote nothing");
+  // A foreign successor scope refuses zero-write.
+  const foreignSha = write({ ...review, successorStage: join(home, "elsewhere") });
+  const foreign = runStage(
+    stageScript,
+    ["prepare-after-handover", newStage, "--confirm", "a".repeat(64),
+     "--claude-executable-migration", reviewFile,
+     "--claude-executable-migration-sha256", foreignSha],
+    env,
+  );
+  assert.notEqual(foreign.status, 0);
+  assert.match(foreign.stderr, /review does not match this predecessor and successor/);
+  assert.ok(!existsSync(newStage));
+  assert.deepEqual(census(manifest(home)), before, "the refusal wrote nothing");
+  // A predecessor binding that is not this staging's evidence refuses before
+  // any read, too.
+  const wrongPredSha = write({ ...review, predecessorSiteSha256: "d".repeat(64) });
+  const wrongPred = runStage(
+    stageScript,
+    ["prepare-after-handover", newStage, "--confirm", "a".repeat(64),
+     "--claude-executable-migration", reviewFile,
+     "--claude-executable-migration-sha256", wrongPredSha],
+    env,
+  );
+  assert.notEqual(wrongPred.status, 0);
+  assert.ok(!existsSync(newStage));
+  assert.deepEqual(census(manifest(home)), before, "the refusal wrote nothing");
+  // A well-formed review travels the whole evidence path: the refusal comes
+  // from the release-archive gate, not from the migration or the usage.
+  const goodSha = write(review);
+  const good = runStage(
+    stageScript,
+    ["inspect-handover-predecessor", newStage,
+     "--claude-executable-migration", reviewFile,
+     "--claude-executable-migration-sha256", goodSha],
+    env,
+  );
+  assert.notEqual(good.status, 0);
+  assert.match(good.stderr, /Usage: stage-owner-pilot\.mjs prepare-after-handover/);
+  assert.ok(!existsSync(newStage));
+  assert.deepEqual(census(manifest(home)), before, "the refusal wrote nothing");
+  const inspect = runStage(stageScript, ["inspect-handover-predecessor", newStage], env);
+  assert.equal(inspect.status, 0, inspect.stderr);
+  const digest = JSON.parse(inspect.stdout.trim()).digest;
+  const matched = runStage(
+    stageScript,
+    ["prepare-after-handover", newStage, "--confirm", digest,
+     "--claude-executable-migration", reviewFile,
+     "--claude-executable-migration-sha256", goodSha],
+    env,
+  );
+  assert.notEqual(matched.status, 0);
+  assert.match(matched.stderr, /Stage under the existing unwatched release archive/);
+  assert.ok(!existsSync(newStage), "no stage directory was created");
+  assert.deepEqual(census(manifest(home)), before, "the refusal wrote nothing");
+  void predecessor;
 });

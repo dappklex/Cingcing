@@ -15,12 +15,18 @@ export async function startInstalledLoader({
   // Optional append-mode capture for the loader's stderr (the writer's
   // [Cingcing] diagnostic lines). Additive: absent, stderr stays discarded.
   stderrPath,
+  // Optional extra environment used by release-evidence callers; PATH remains
+  // the loader's explicit isolation default unless the caller overrides it.
+  env: extraEnv = {},
 }) {
   const env = {
-    ELECTRON_RUN_AS_NODE: "1",
-    HOME: home,
-    TMPDIR: dir,
-    PATH: "/usr/bin:/bin",
+    ...{
+      ELECTRON_RUN_AS_NODE: "1",
+      HOME: home,
+      TMPDIR: dir,
+      PATH: "/usr/bin:/bin",
+    },
+    ...extraEnv,
   };
   const stderr = stderrPath ? openSync(stderrPath, "a") : "ignore";
   const child = wrap

@@ -11,7 +11,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { spawnSync } from "node:child_process";
 import {
+  createHash,
+  createPublicKey,
+  verify as verifySignature,
+} from "node:crypto";
+import {
   existsSync,
+  copyFileSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -26,6 +32,11 @@ import { fileURLToPath } from "node:url";
 import { handoverHome, SHIM_STATE_NAME } from "./fixtures/handover-predecessor-home.mjs";
 import { ledgerDigest } from "./fixtures/retired-tail-close-helpers.mjs";
 import { pilotSettlement } from "../scripts/release/pilot-settlement.mjs";
+import {
+  assertFrozenExecutableMigration,
+  pinnedCliStore,
+} from "../scripts/release/claude-executable-migration.mjs";
+import { identity, sha } from "../scripts/release/owner-pilot-site.mjs";
 
 const root = () => fileURLToPath(new URL("..", import.meta.url));
 const tempHome = (t, prefix) => {
@@ -56,6 +67,16 @@ function cloneWorld(t) {
     cwd: cloneDir, encoding: "utf8", env: process.env,
   });
   assert.equal(ci.status, 0, (ci.stderr ?? "").slice(-2000));
+  // The suite runs the CURRENT, not-yet-committed reviewer changes, then folds
+  // them plus the synthetic host CLI into the same mechanical overlay commit.
+  copyFileSync(
+    join(root(), "scripts/stage-owner-pilot.mjs"),
+    join(cloneDir, "scripts/stage-owner-pilot.mjs"),
+  );
+  copyFileSync(
+    join(root(), "scripts/release/claude-executable-migration.mjs"),
+    join(cloneDir, "scripts/release/claude-executable-migration.mjs"),
+  );
   // The shim: host identity and plugin list from the driver-writable state
   // file beside the state directory (hostQuery runs with cwd =
   // dirname(stateDir)); the candidate `snapshot` request is answered with the
@@ -127,6 +148,47 @@ const runStage = (script, args, env = {}, cwd) =>
   });
 const clean = (s) =>
   (s ?? "").split("\n").filter((l) => !/ExperimentalWarning|trace-warnings/.test(l)).join(" | ");
+
+function verifiedNpmCliEvidence() {
+  const root =
+    process.env.CINGCING_CLI_EVIDENCE ??
+    "/private/tmp/cingcing-1caa85f-release.v2uYfc";
+  const metadataPath = join(root, "npm-public-2.1.81.json");
+  const keysPath = join(root, "npm-public-keys.json");
+  if (!existsSync(metadataPath) || !existsSync(keysPath)) return null;
+  const metadata = JSON.parse(readFileSync(metadataPath, "utf8"));
+  const keys = JSON.parse(readFileSync(keysPath, "utf8"));
+  const signature = metadata.dist?.signatures?.[0];
+  const key = keys.keys?.find((value) => value.keyid === signature?.keyid);
+  assert.ok(signature && key, "the npm 2.1.81 registry signature/key is missing");
+  const message = `${metadata._id}:${metadata.dist.integrity}`;
+  assert.equal(
+    verifySignature(
+      "sha256",
+      Buffer.from(message),
+      createPublicKey({
+        key: Buffer.from(key.key, "base64"),
+        format: "der",
+        type: "spki",
+      }),
+      Buffer.from(signature.sig, "base64"),
+    ),
+    true,
+    "the npm 2.1.81 registry signature did not verify",
+  );
+  const tarball = join(root, "qualified-cli/anthropic-ai-claude-code-2.1.81.tgz");
+  assert.ok(existsSync(tarball), "the qualified npm tarball is missing");
+  const bytes = readFileSync(tarball);
+  assert.equal(
+    createHash("sha512").update(bytes).digest("base64"),
+    metadata.dist.integrity.slice("sha512-".length),
+    "the qualified tarball does not match its signed npm integrity",
+  );
+  return { root, metadata, store: pinnedCliStore(join(
+    root,
+    "version-store/2.1.81/node_modules/@anthropic-ai/claude-code/cli.js",
+  )) };
+}
 
 test("R1e the P3 site record re-derives the handover from the current Core; the successor start gate passes without an injected inEffect", (t) => {
   const cloneDir = cloneWorld(t);
@@ -206,3 +268,146 @@ test("R1e the P3 site record re-derives the handover from the current Core; the 
     "the pilot ledger is untouched",
   );
 });
+
+test(
+  "R2 the formal prepare and verify carry the signed pinned executable migration; verify re-checks its binding before the host gate",
+  { timeout: 240000 },
+  (t) => {
+    const evidence = verifiedNpmCliEvidence();
+    if (!evidence) return t.skip("the reviewed npm 2.1.81 evidence is unavailable");
+    const cloneDir = cloneWorld(t);
+    const stageScript = join(cloneDir, "scripts", "stage-owner-pilot.mjs");
+    const { home, stateDir, stage } = handoverHome(t);
+    const predecessorFile = join(stage, "site.json");
+    const predecessorSite = JSON.parse(readFileSync(predecessorFile, "utf8"));
+    const state = JSON.parse(readFileSync(join(stateDir, "state.json"), "utf8"));
+    state.projects[0].workspacePath = home;
+    writeFileSync(join(stateDir, "state.json"), JSON.stringify(state));
+    predecessorSite.claudeLedgerId = identity(
+      join(stateDir, "managed-claude.sqlite"),
+    );
+    predecessorSite.managedClaudeRouting = {
+      projects: [{
+        projectId: predecessorSite.projectId,
+        ownerId: predecessorSite.ownerPilotSettlementSite.ownerId,
+        appId: state.ownerPilotLedger.appId,
+        chatId: predecessorSite.ownerPilotSettlementSite.chatId,
+        handoff: predecessorSite.managedClaudeHandover,
+      }],
+      profile: {
+        id: "claude-live-glm-5.4",
+        provider: "claude",
+        mode: "live",
+        executable: "/opt/homebrew/bin/claude",
+        model: "glm-5.4",
+        contractVersion: "claude-dm-v1",
+        contract:
+          "You answer the project owner's current Feishu message using only this conversation.",
+        endpoint: "https://open.bigmodel.cn/api/anthropic",
+      },
+    };
+    writeFileSync(predecessorFile, JSON.stringify(predecessorSite));
+    const entry = state.ownerPilotClaudeHandover.handovers[0];
+    const shimStateFile = join(home, ".local", "share", SHIM_STATE_NAME);
+    const shimState = JSON.parse(readFileSync(shimStateFile, "utf8"));
+    shimState.startAvailable = false;
+    shimState.claudeHandover = {
+      projectId: state.ownerPilotLedger.projectId,
+      decidedAt: entry.decidedAt,
+      notBefore: entry.notBefore,
+    };
+    writeFileSync(shimStateFile, JSON.stringify(shimState));
+    const successor = join(cloneDir, ".superpowers", "releases", "pah-r2-migration");
+    mkdirSync(join(successor, ".."), { recursive: true });
+    const env = { HOME: home };
+    const inspected = runStage(
+      stageScript,
+      ["inspect-handover-predecessor", successor],
+      env,
+      cloneDir,
+    );
+    assert.equal(inspected.status, 0, clean(inspected.stderr));
+    const digest = JSON.parse(inspected.stdout.trim()).digest;
+    const reviewFile = join(home, "claude-executable-migration-review.json");
+    const proof = {
+      version: 1,
+      kind: "claude-executable-migration",
+      predecessorStage: stage,
+      successorStage: successor,
+      predecessorSiteSha256: sha(readFileSync(join(stage, "site.json"))),
+      executable:
+        join(evidence.root, "version-store/2.1.81/node_modules/@anthropic-ai/claude-code/cli.js"),
+      entrySha256: evidence.store.entrySha256,
+      cliTreeSha256: evidence.store.treeSha256,
+      cliVersion: "2.1.81",
+      packageIntegrity: evidence.store.packageIntegrity,
+    };
+    writeFileSync(reviewFile, JSON.stringify(proof, null, 2) + "\n", { mode: 0o600 });
+    const reviewSha = sha(readFileSync(reviewFile));
+    const prepared = runStage(
+      stageScript,
+      [
+        "prepare-after-handover",
+        successor,
+        "--confirm",
+        digest,
+        "--claude-executable-migration",
+        reviewFile,
+        "--claude-executable-migration-sha256",
+        reviewSha,
+      ],
+      env,
+      cloneDir,
+    );
+    assert.equal(prepared.status, 0, clean(prepared.stderr));
+    const siteFile = join(successor, "site.json");
+    const successorSite = JSON.parse(readFileSync(siteFile, "utf8"));
+    assert.deepEqual(
+      {
+        ...successorSite.managedClaudeRouting.profile,
+        executable: predecessorSite.managedClaudeRouting.profile.executable,
+      },
+      predecessorSite.managedClaudeRouting.profile,
+    );
+    assert.equal(
+      successorSite.managedClaudeRouting.profile.executable,
+      proof.executable,
+    );
+    assert.deepEqual(
+      successorSite.managedClaudeRouting.projects,
+      predecessorSite.managedClaudeRouting.projects,
+    );
+    assert.equal(
+      successorSite.managedClaudeMigration.packageIntegrity,
+      proof.packageIntegrity,
+    );
+    assert.equal(
+      successorSite.managedClaudeMigration.sessionIdentity.capabilityVersion,
+      "claude-2.1.81-stream-json-v1",
+    );
+    assert.equal(
+      assertFrozenExecutableMigration(successorSite, {
+        state: JSON.parse(readFileSync(join(stateDir, "state.json"), "utf8")),
+      }).executable,
+      proof.executable,
+    );
+
+    // Mutating only the frozen workspace binding is caught by the FORMAL
+    // `verify` action before any host or writer observation.
+    const original = readFileSync(siteFile);
+    const drifted = JSON.parse(original);
+    drifted.managedClaudeMigration.workspacePath = join(home, "not-the-workspace");
+    writeFileSync(siteFile, JSON.stringify(drifted));
+    const refused = runStage(stageScript, ["verify", successor], env, cloneDir);
+    assert.notEqual(refused.status, 0);
+    assert.match(clean(refused.stderr), /workspace binding changed/);
+    writeFileSync(siteFile, original);
+
+    const verified = runStage(stageScript, ["verify", successor], env, cloneDir);
+    assert.doesNotMatch(
+      clean(verified.stderr),
+      /Executable migration|frozen executable migration|pinned CLI|workspace binding changed|session identity changed/,
+      "formal verify must pass the executable-migration gate: " + clean(verified.stderr),
+    );
+  },
+);

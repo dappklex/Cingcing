@@ -24,11 +24,20 @@ import { build } from "esbuild";
 import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../src/codex-restricted-app-server-profile.mjs";
 import { createProject } from "../src/core.mjs";
 import { FeishuConnection } from "../src/feishu.mjs";
+import { trailingStatusTag } from "../src/status-tag.mjs";
 import { localModel } from "../scripts/claude-validation/model.mjs";
 import { fixture } from "./fixtures/plugin-atomic-fixture.mjs";
 import { ledgerSnapshot } from "./fixtures/sqlite-ledger-dump.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
+const completedReply = (wire) => {
+  const raw = JSON.parse(wire.data.content).text;
+  const tag = trailingStatusTag(raw);
+  return {
+    body: tag ? raw.slice(0, raw.length - tag.length).trim() : raw,
+    tag,
+  };
+};
 // The release pair's own bundling (scripts/release/bundle-owner-pair.mjs).
 const release = {
   absWorkingDir: root,
@@ -466,7 +475,10 @@ test(
       async (a) => {
         await a.emit("p", 1);
         await eventually(() => h.outbound.length === outboundBefore + 1, "first receipt", 60000);
-        assert.equal(JSON.parse(h.outbound.at(-1).data.content).text, "stored WORD-rb1");
+        assert.deepEqual(completedReply(h.outbound.at(-1)), {
+          body: "stored WORD-rb1",
+          tag: "【IDLE】",
+        });
         // From here every send's outcome is unknown.
         h.failNextSends(3);
         await a.emit("p", 2);
@@ -586,7 +598,10 @@ test(
         // The rolled-back target's new source gets a Claude turn again.
         assert.deepEqual(await b.emit("p", 1), { status: "received" });
         await eventually(() => h.outbound.length === outboundBefore + 1, "a Claude reply for the rolled-back target", 60000);
-        assert.equal(JSON.parse(h.outbound.at(-1).data.content).text, "stored WORD-rb4");
+        assert.deepEqual(completedReply(h.outbound.at(-1)), {
+          body: "stored WORD-rb4",
+          tag: "【IDLE】",
+        });
         assert.equal(h.requests, requestsBefore + 1);
         assert.deepEqual(await b.emit("q", 1), { status: "received" });
         assert.deepEqual(h.applied.slice(legacyBefore).map((l) => l.terminal), ["tq"]);
@@ -695,7 +710,10 @@ test(
         assert.deepEqual(await c.emit("p", 1), { status: "received" });
         assert.deepEqual(await c.emit("r", 1), { status: "received" });
         await eventually(() => h.outbound.length === outboundBefore + 1, "the independent route's reply", 60000);
-        assert.equal(JSON.parse(h.outbound.at(-1).data.content).text, "stored WORD-r3");
+        assert.deepEqual(completedReply(h.outbound.at(-1)), {
+          body: "stored WORD-r3",
+          tag: "【IDLE】",
+        });
         assert.equal(h.requests, requestsBefore + 1);
         assert.deepEqual(h.applied.slice(legacyMiddle).map((l) => l.terminal), ["t"]);
         assert.match(h.applied[legacyMiddle].text, /"text":"p stays ordinary"/);
