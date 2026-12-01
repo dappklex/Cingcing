@@ -177,6 +177,12 @@ export default async function activate(host) {
         },
       }),
     });
+    // 私有日报的写者身份裁定：只有持有 writerExclusion 互斥的 owner-pilot
+    // 本代进程生成日报；fallback 回退入口（owner-pilot-fallback.mjs）显式不
+    // 传该选项——切换期任何时刻至多一个执行者结算，回退期日报暂停（marker
+    // 在两包共用的 cingcing-retrospective 目录里持久化，回退期积压的日子由
+    // 回补窗口如实处理，绝不静默跨日）。候选接纳（admit-candidate）之前，
+    // Runtime 的 tick 不调度本任务：日报只属于已获准处理业务的这一代。
     plugin = createAtomicPlugin(publishedHost, {
       assertOwnerPilotSiteCurrent,
       ...(site.independentR10Operation && {recoveredOwnerOperationId: site.independentR10Operation}),
@@ -222,7 +228,7 @@ export default async function activate(host) {
         },
       }),
       ...(site.ownerPilotSettlementSite ? { ownerPilotSettlementSite: site.ownerPilotSettlementSite } : {}),
-    });
+    }, { dailyRetrospective: true });
   } catch (error) {
     if (!plugin) interlock.release();
     throw error;

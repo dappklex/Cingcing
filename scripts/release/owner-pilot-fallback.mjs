@@ -272,6 +272,9 @@ export default async function activate(host) {
       withCredentialJournalGate(host, { stateDir: site.stateDir }),
       {
         claudeRouting: await rollbackClaudeRouting(site),
+        // 私有日报不在 fallback 上启用（写者身份裁定见 owner-pilot-entry.mjs）：
+        // 切换期只允许 owner-pilot 本代结算，避免两个执行者同时写日报/marker；
+        // 回退期日报暂停，marker 持久化，回补窗口在回正后如实处理积压。
       },
     );
     stop = async () => {
