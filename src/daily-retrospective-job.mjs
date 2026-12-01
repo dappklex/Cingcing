@@ -14,7 +14,7 @@ import {
   projectDay,
   renderDailyReport,
 } from "./daily-retrospective.mjs";
-import { buildLiveSnapshot } from "../scripts/daily-retrospective.mjs";
+import { buildLiveSnapshot } from "./daily-retrospective-live.mjs";
 
 const MARKER_VERSION = 2;
 const CANDIDATE_VERSION = 1;

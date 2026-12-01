@@ -21,13 +21,13 @@ import {
   projectDay,
   renderDailyReport,
 } from "../src/daily-retrospective.mjs";
+import { privateWrite } from "../scripts/daily-retrospective.mjs";
 import {
   buildAliases,
   buildLiveSnapshot,
-  privateWrite,
   readLedgerEvents,
   readStateEvents,
-} from "../scripts/daily-retrospective.mjs";
+} from "../src/daily-retrospective-live.mjs";
 
 const TZ = "Asia/Shanghai";
 // 2026-11-29 in Shanghai: a day that starts 2026-11-28T16:00Z and ends
