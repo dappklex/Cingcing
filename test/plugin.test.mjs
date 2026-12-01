@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm, readFile } from "node:fs/promises";
+import { mkdtemp, readdir, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { activatePlugin } from "../src/main.mjs";
@@ -55,12 +55,14 @@ test("plugin initializes persistent settings, exposes panel handlers, and never 
     dailyBudget: 5,
   });
   await handlers.get("check")();
-  let automatedReport;
-  for (let attempt = 0; attempt < 100; attempt += 1) {
+  // The real entry wires the job and runs the close once. A fresh store holds
+  // no evidence, so per the R1 ruling the completed day is recorded missing
+  // with its reason — never fabricated into a zero-count report.
+  let marker;
+  for (let attempt = 0; attempt < 200; attempt += 1) {
     try {
-      automatedReport = await readFile(
-        join(reportDirectory, "daily-2026-11-29.md"),
-        "utf8",
+      marker = JSON.parse(
+        await readFile(join(reportDirectory, "run-state.json"), "utf8"),
       );
       break;
     } catch (error) {
@@ -68,7 +70,18 @@ test("plugin initializes persistent settings, exposes panel handlers, and never 
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
   }
-  assert.match(automatedReport, /未向飞书发送/);
+  assert.ok(marker, "the first tick must persist the close marker");
+  assert.ok(/^\d{4}-\d{2}-\d{2}$/.test(marker.lastCompletedDay));
+  assert.equal(marker.missing.length, 1);
+  assert.equal(marker.missing[0].day, marker.lastCompletedDay);
+  assert.equal(marker.missing[0].reason, "no evidence covers this day");
+  assert.equal(typeof marker.missing[0].recordedAt, "number");
+  const artifacts = await readdir(reportDirectory);
+  assert.deepEqual(
+    artifacts.filter((n) => n.startsWith("daily-")),
+    [],
+    "an evidence-free day must not get a fabricated zero-count report",
+  );
   assert.equal((await handlers.get("snapshot")()).settings.dailyBudget, 5);
   assert.deepEqual(await handlers.get("workspaces")(), []);
   await assert.rejects(
