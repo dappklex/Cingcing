@@ -324,6 +324,7 @@ async function harness(
   t,
   {
     file = false,
+    executable = claudeExecutable,
     reply,
     turnTimeoutMs,
     handover = false,
@@ -427,7 +428,7 @@ async function harness(
   }
   const selection = {
     projects: [{ projectId: "p", ownerId: "ou_owner", appId: "cli_fixture", ...(handover ? { handoff } : {}) }],
-    profile: profile(claudeExecutable, model.endpoint),
+    profile: profile(executable, model.endpoint),
   };
   if (file)
     await writeFile(join(dir, "claude-routing.json"), JSON.stringify(selection), {
@@ -695,6 +696,44 @@ async function harness(
     },
   };
 }
+
+test("an unqualified Claude build is reported as not submitted without leaving a model turn", async (t) => {
+  const h = await harness(t, { executable: process.execPath });
+  const source = "om_unsupported_version";
+  const text = "Synthetic input for the version gate.";
+  assert.equal((await h.receive(source, text)).status, "received");
+  await turnSettled(h, source);
+  const settled = h.settled(source);
+  assert.equal(settled.state, "blocked");
+  assert.equal(settled.code, "unsupported_version");
+  assert.equal(settled.outcome, "not_submitted");
+  assert.equal(settled.delivery, "none");
+  assert.equal(settled.notice, "sent");
+  assert.equal((await h.receive(source, text, { eventId: "evt_version_redelivery" })).status, "duplicate");
+  assert.deepEqual(h.outboundText(), [
+    "【阻塞】当前 Claude Code 版本不受支持（unsupported_version）。这条消息未提交给模型。请联系管理员恢复受支持版本后发送新消息。",
+  ]);
+  assert.equal(h.model.requests.length, 0);
+  const ledger = await h.ledger();
+  assert.deepEqual(ledger.claims, [{ project: "p", messageId: source }]);
+  assert.deepEqual(ledger.sessions, []);
+  assert.deepEqual(ledger.turns, []);
+  assert.deepEqual(ledger.processes, []);
+  assert.deepEqual(ledger.receipts, []);
+  const db = new DatabaseSync(h.file, { readOnly: true });
+  try {
+    assert.deepEqual({ ...db.prepare("SELECT code, launch, session FROM managed_dispatches").get() }, {
+      code: "unsupported_version", launch: null, session: null,
+    });
+    const launches = db.prepare("SELECT state, stop_receipt AS receipt FROM managed_launches").all();
+    assert.equal(launches.length, 1);
+    assert.equal(launches[0].state, "stopped");
+    assert.ok(launches[0].receipt);
+    assert.equal(db.prepare("SELECT count(*) AS n FROM managed_workspace_reservations").get().n, 0);
+  } finally {
+    db.close();
+  }
+});
 
 test(
   "the normal private-chat entry completes an owned Claude turn, a second turn on the same session, and exits without leaking old sources",

@@ -463,6 +463,9 @@ export function createManagedConversationExecutor(options) {
       return {
         state: d.code ? "blocked" : "admitted",
         ...(d.code ? { code: d.code } : {}),
+        ...(d.code === "unsupported_version" && !d.launchId && !d.session && !d.turnId
+          ? { outcome: "not_submitted" }
+          : {}),
       };
     const current = db(() => ledger.sessions(d.scope)).find(
       (s) => s.id === d.session.sessionId,
@@ -845,9 +848,14 @@ export function createManagedConversationExecutor(options) {
     } catch (e) {
       const fallback = e?.code === "AUTH_THREAD_CONFLICT" ? "session_conflict" :
         s?.handle ? "provider_unavailable" : "store_unavailable";
+      // Only the typed refusal from a never-started open proves the version
+      // check blocked submission. A failure after permission remains unknown.
+      const refusedVersion = s?.neverStarted && !s.handle &&
+        e?.code === "unsupported_version" && e.outcome === "not_submitted";
       const code = chargedCodexOpenFailure(e) ?? (s?.openingDeadlineReached
         ? "auth_grant_deadline"
-        : safe(e, fallback, ctx?.permitted ? "outcome_unknown" : "not_submitted").code);
+        : refusedVersion ? "unsupported_version"
+          : safe(e, fallback, ctx?.permitted ? "outcome_unknown" : "not_submitted").code);
       try {
         admin.blockDispatch({ dispatchId, code });
       } catch {}

@@ -47,7 +47,9 @@ const denied = () =>
 // sentence: the fixed notice for its settled code or state. The wording is a
 // fixed table — never a path, an id or a stack.
 export const claudeFailureNoticeText = (settled) => {
-  const { code, state } = settled ?? {};
+  const { code, state, outcome } = settled ?? {};
+  if (state === "blocked" && code === "unsupported_version" && outcome === "not_submitted")
+    return "【阻塞】当前 Claude Code 版本不受支持（unsupported_version）。这条消息未提交给模型。请联系管理员恢复受支持版本后发送新消息。";
   switch (code === "session_conflict" || code === "waiting_credentials" ? code : state) {
     case "waiting_credentials":
       return "【阻塞】这条消息没有执行：负责人凭据未就位。请联系协调线重新录入凭据后重发。";
@@ -1291,6 +1293,7 @@ export async function startManagedClaudeRouting(options) {
         delivery: "none",
         state: settled.state,
         code: settled.code,
+        ...(settled.outcome ? { outcome: settled.outcome } : {}),
         dispatchId: admission.dispatchId,
         notice,
         startNotice,

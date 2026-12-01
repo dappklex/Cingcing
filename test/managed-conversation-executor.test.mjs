@@ -348,6 +348,35 @@ test("unknown submission retains writer and workspace, revokes token and never r
   assert.equal(f.control.submits.length, 1);
   assert.equal(f.revoked.length, 1);
 });
+test("a real launch reservation storage error stays store_unavailable before provider open", async (t) => {
+  const f = await fixture(t), e = await f.enroll();
+  f.sql.exec(
+    "CREATE TRIGGER reserve_fault BEFORE INSERT ON managed_launches BEGIN SELECT RAISE(ABORT,'fixture reservation fault'); END",
+  );
+  const d = await f.ctl.dispatch(f.input(e.enrollmentId));
+  assert.deepEqual(await f.ctl.wait({ dispatchId: d.dispatchId }), {
+    state: "blocked", code: "store_unavailable",
+  });
+  assert.equal(f.admin.getDispatch({ dispatchId: d.dispatchId }).code, "store_unavailable");
+  assert.equal(f.control.opens.length, 0);
+  assert.equal(f.control.submits.length, 0);
+  assert.equal(f.sql.prepare("SELECT count(*) AS n FROM managed_launches").get().n, 0);
+});
+test("a version error after submission permission still leaves the outcome uncertain", async (t) => {
+  const f = await fixture(t), e = await f.enroll(), wait = f.nextSubmit();
+  const input = f.input(e.enrollmentId);
+  const d = await f.ctl.dispatch(input);
+  await wait;
+  f.control.rejectSubmission(Object.assign(Error("late version failure"), {
+    code: "unsupported_version", outcome: "not_submitted",
+  }));
+  const status = await f.ctl.wait({ dispatchId: d.dispatchId });
+  assert.equal(status.state, "uncertain");
+  assert.equal(status.code, "provider_unavailable");
+  assert.equal(status.outcome, undefined);
+  assert.equal((await f.ctl.dispatch(input)).state, "duplicate");
+  assert.equal(f.control.submits.length, 1);
+});
 test("revocation during open blocks submit and cleans the confirmed fixture process", async (t) => {
   const f = await fixture(t),
     e = await f.enroll(),
