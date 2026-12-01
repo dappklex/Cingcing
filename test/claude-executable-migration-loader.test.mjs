@@ -3,7 +3,7 @@
 // harness. Both executable gates and Claude's spawn adapter run unchanged.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, copyFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, copyFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -215,8 +215,12 @@ test("the formal candidate entry under the installed loader binds the review and
   assert.equal(model.requests.length, 2);
 
   const wrong = await candidate(base, "wrong-launch");
-  const wrongHandle = await start(wrong, { CINGCING_LOADER_TEST_WRONG_PATH: process.execPath });
+  const wrongEntry = join(wrong.home, "unapproved-cli");
+  writeFileSync(wrongEntry, '#!/bin/sh\n: > unapproved-version-ran\nprintf "%s\\n" "2.1.81 (Claude Code)"\n');
+  chmodSync(wrongEntry, 0o500);
+  const wrongHandle = await start(wrong, { CINGCING_LOADER_TEST_WRONG_PATH: wrongEntry });
   await wrongHandle.stop();
+  assert.equal(existsSync(join(wrong.home, "unapproved-version-ran")), false);
   assert.deepEqual(observed(wrong), {
     credentialReads: 0, children: 0, turns: [],
     refusal: { code: "capability_unavailable", outcome: "not_submitted", neverStarted: true },
