@@ -6681,7 +6681,11 @@ export class Runtime {
       // The local retrospective is deliberately after business work and
       // detached: a slow or failed private filesystem job must not delay
       // Feishu intake, sends, or the host's existing check tick.
-      this.dailyRetrospective?.schedule();
+      // A candidate generation that has not been admitted yet is not the
+      // business handler, so it must not start settling days either; the
+      // marker only ever moves for the admitted generation, and the window
+      // since its marker is backfilled once it is.
+      if (!this.#candidatePending()) this.dailyRetrospective?.schedule();
     });
   }
   async setStatus(id, status) {

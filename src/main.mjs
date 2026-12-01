@@ -1048,13 +1048,21 @@ async function composePlugin(host, options, atomic) {
         options.dailyRetrospective === true
           ? {}
           : options.dailyRetrospective;
-      dailyRetrospective = createDailyRetrospectiveJob({
-        ...config,
-        stateDirectory: directory,
-        timezone:
-          config.timezone ??
-          (() => store.snapshot().settings?.timezone ?? "UTC"),
-      });
+      try {
+        dailyRetrospective = createDailyRetrospectiveJob({
+          ...config,
+          stateDirectory: directory,
+          timezone:
+            config.timezone ??
+            (() => store.snapshot().settings?.timezone ?? "UTC"),
+        });
+      } catch (error) {
+        // 日报失败不能影响建项、消息收发，更不能阻止插件加载：构造失败只
+        // 降级为本代不生成日报（不写任何日报状态），错误必须响亮。
+        console.error(
+          `[Cingcing] 私有日报任务构造失败（${error?.code ?? error?.message ?? "unknown"}），本代降级为不生成日报。`,
+        );
+      }
     }
     if (atomic) atomic.stage("runtime");
     runtime = new Runtime({
