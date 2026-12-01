@@ -697,7 +697,18 @@ async function main() {
   usage();
 }
 
-const isMain =
-  process.argv[1] &&
-  realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+// 只在本模块被当作入口执行时才进 CLI。判定必须容忍“没有可用脚本路径”的
+// 进程（--eval 子进程、worker 内导入等）：realpath 读不到就当不是入口，绝不
+// 能在模块导入路径上抛错——运行时代码（daily-retrospective-job）会导入本模块。
+const isMain = (() => {
+  try {
+    return (
+      process.argv[1] !== undefined &&
+      realpathSync(process.argv[1]) ===
+        realpathSync(fileURLToPath(import.meta.url))
+    );
+  } catch {
+    return false;
+  }
+})();
 if (isMain) await main();

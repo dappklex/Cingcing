@@ -876,3 +876,25 @@ test("private export writes land 0600, create private dirs 0700, and replace wid
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+// 集成复核发现的回归钉：运行时代码（daily-retrospective-job）会导入本 CLI
+// 模块。在没有可用脚本路径的进程里（--eval 子进程、worker 内导入，argv[1]
+// 缺失或不存在），入口判定必须在导入期安静返回 false，绝不能抛错——否则任
+// 何导入主模块的 eval 子进程都会在模块加载时崩溃。
+test("importing the CLI module never runs main() nor throws in a process without a script path", async () => {
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
+  const moduleUrl = new URL("../scripts/daily-retrospective.mjs", import.meta.url).href;
+  const { stdout } = await promisify(execFile)(
+    process.execPath,
+    [
+      "--input-type=module",
+      "--eval",
+      `await import(${JSON.stringify(moduleUrl)}); console.log("IMPORT_OK");`,
+      "--",
+      "task5-child",
+    ],
+    { env: {}, timeout: 20000, maxBuffer: 65536 },
+  );
+  assert.equal(stdout.trim().split("\n").at(-1), "IMPORT_OK");
+});
