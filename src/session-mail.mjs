@@ -62,8 +62,9 @@ export function sessionMailWakeText({ subject, text, chatId }) {
     "【飞书来信·需按协议回执】项目负责人通过飞书私聊发来一条消息。",
     "处理规则：",
     "1. 本消息经 Orca 编排邮件送达；你的聊天区普通输出不会传回负责人。",
-    `2. 处理完成后必须执行：orca orchestration reply --id <本条来信的消息id> --body "<完整回答>"`,
+    `2. 经用户在当前 Orca 聊天中授权后，使用本会话的宿主回执：orca orchestration reply --id <本条来信的消息id> --body "<完整回答>"`,
     `   （来信可用 orca orchestration inbox 查看，主题为「${subject}」。）`,
+    "   正文是业务内容。若仍需用户直接确认或宿主审批，请在当前 Orca 聊天等待。",
     "3. 只有按协议产生的回执会被转回负责人飞书；超时未回执只会向负责人显示一次超时提示，不会自动重发，也不会转给其他会话。",
     "来信内容（JSON）：",
     JSON.stringify({ text, chatId, subject }),
@@ -151,10 +152,14 @@ export function sessionMailLateTag() {
   return `\n\n【迟到回执：超过 ${minutes} 分钟】`;
 }
 
-export function sessionMailPreferredSetNotice(title) {
+export function sessionMailPreferredSetNotice(title, alreadySelected = false) {
+  const selected = alreadySelected
+    ? `「${title}」已是首选会话，继续沿用本次绑定。`
+    : `已将「${title}」设为首选会话。后续私聊业务消息转交该会话。`;
   return (
-    `已将「${title}」设为首选会话：此后你的私聊消息将转交该会话，并等待它按邮件协议回执后转回本聊天；` +
-    "回执到达或超时前不会转给其他会话代答。回复 /mail-sessions 可查看候选，/rebind terminal 可回退负责人终端接收。"
+    selected +
+    "如尚未授权，请本人在该 Orca 聊天中明确授权它向本项目邮件席位回复原信，并按宿主提示处理审批。" +
+    "收到经 Orca 核对的原信回执后，飞书才显示该条业务回复。回复 /rebind terminal 可回退到负责人终端接收。"
   );
 }
 
@@ -162,7 +167,7 @@ export function sessionMailTerminalRollbackNotice() {
   return (
     "已回退到负责人终端接收：此后你的私聊消息重新送入负责人会话终端，不再走邮件通道。" +
     "尚未转交的排队邮件会停止发送，如仍需处理请重新发送。" +
-    "回复 /mail-sessions 可再次查看候选，/rebind session <编号> 可改选结构化会话。"
+    "回复 /mail-sessions 查看候选和对应的改选命令。"
   );
 }
 
@@ -194,11 +199,12 @@ export function sessionMailListText(sessions) {
     return "授权主工作区当前没有可验证的结构化会话。";
   const lines = sessions.map(
     (item, i) =>
-      `${i + 1}. 「${item.title || "未命名会话"}」（${item.agent ?? "agent"}，${item.orcaSessionId.slice(0, 8)}…）`,
+      `${i + 1}. 「${item.title || "未命名会话"}」（${item.agent ?? "agent"}）\n` +
+      `/rebind session orca_session_id:${item.orcaSessionId}`,
   );
   return (
     "可选的结构化会话（授权主工作区）：\n" +
     lines.join("\n") +
-    "\n回复 /rebind session <编号> 将其设为首选会话。"
+    "\n复制该会话下方的命令，明确选中这一个会话。"
   );
 }

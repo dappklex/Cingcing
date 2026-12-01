@@ -252,10 +252,8 @@ const sessionCommands = new Set([
   "/clear",
   "/new",
 ]);
-// /rebind session <n>: the real entry that designates a structured session
-// (kind "chat") as the preferred owner identity — the listing comes from
-// /mail-sessions. /rebind terminal restores the bound terminal as receiver.
-const rebindSessionCommand = /^\/rebind session (\d{1,3})$/;
+// A listed Orca address selects the same chat even if the list changes.
+const rebindSessionCommand = /^\/rebind session(?:\s+([\s\S]+))?$/;
 const rebindTerminalCommand = /^\/rebind terminal$/;
 const sessionMailRefusalCodes = new Set([
   "orca_session_unreachable",
@@ -2181,7 +2179,7 @@ export class Runtime {
         ? await this.orca.targets(p)
         : null;
       // Session-mail candidates are fetched after admission: the listing is
-      // advisory and its only write is the later explicit /rebind session <n>.
+      // advisory and the later explicit /rebind session writes the preference.
       if (rebindSession) check?.();
       // Discovery can yield while access changes. Reject before consuming the
       // event or creating a picker, changing selection, or claiming a command.
@@ -2274,7 +2272,7 @@ export class Runtime {
         // decision card, no-candidate notice).
         if (reply) await this.sessionNotice(p, event, reply, { check });
       } else if (rebindSession) {
-        await this.#sessionMailRebind(p, event, Number(rebindSession[1]), {
+        await this.#sessionMailRebind(p, event, rebindSession[1], {
           check,
         });
       } else if (rebindTerminal) {
@@ -7333,27 +7331,45 @@ export class Runtime {
     return true;
   }
   async #sessionMailList(p, event, { check } = {}) {
-    const sessions = await this.#sessionMailCandidates(p, { check });
+    const privateChat = event.chatType === "p2p";
+    const sessions = privateChat ? await this.#sessionMailCandidates(p, { check }) : [];
     await this.change((s) => {
       check?.();
       this.#sessionMailQueueCommandNotice(
         s, s.projects.find((x) => x.id === p.id), p, event,
-        sessionMailListText(sessions),
+        privateChat ? sessionMailListText(sessions) : "请在负责人的飞书私聊中查看并选择首选会话。",
       );
     });
   }
-  async #sessionMailRebind(p, event, index, { check } = {}) {
-    const sessions = await this.#sessionMailCandidates(p, { check });
-    const picked = sessions[index - 1];
+  async #sessionMailRebind(p, event, selector = "", { check } = {}) {
+    const privateChat = event.chatType === "p2p";
+    const sessions = privateChat ? await this.#sessionMailCandidates(p, { check }) : [];
+    const picked = /^\d{1,3}$/.test(selector)
+      ? sessions[Number(selector) - 1]
+      : sessions.find((session) => `orca_session_id:${session.orcaSessionId}` === selector);
     await this.change((s) => {
       check?.();
       const item = s.projects.find((x) => x.id === p.id);
+      const prior = item?.bindingFollowPreferred;
+      const sameSelection =
+        picked &&
+        prior?.kind === "session" &&
+        Boolean(prior.selectionId) &&
+        prior.orcaSessionId === picked.orcaSessionId &&
+        prior.worktreeId === picked.worktreeId &&
+        prior.ownerId === item.ownerId &&
+        prior.appId === item.appId &&
+        prior.brand === (item.brand ?? "feishu") &&
+        prior.projectWorktreeId === item.worktreeId;
+      let notice = "会话地址或编号无效，或该会话已不可见。请回复 /mail-sessions 查看当前列表。";
+      if (!privateChat) notice = "请在负责人的飞书私聊中选择首选会话。";
+      if (picked) notice = sessionMailPreferredSetNotice(picked.title || "首选会话", sameSelection);
       const admitted = this.#sessionMailQueueCommandNotice(
-        s, item, p, event, picked
-          ? sessionMailPreferredSetNotice(picked.title || "首选会话")
-          : "编号无效或该会话已不可见；请回复 /mail-sessions 查看当前列表。",
+        s, item, p, event, notice,
       );
       if (!admitted || !picked) return;
+      delete item.bindingFollowDeputy;
+      if (sameSelection) return;
       this.#sessionMailRevokeSelection(s, item);
       item.bindingFollowPreferred = {
         kind: "session",
@@ -7369,7 +7385,6 @@ export class Runtime {
         source: "command",
         at: this.clock(),
       };
-      delete item.bindingFollowDeputy;
     });
   }
   async #sessionMailRollback(p, event, { check } = {}) {

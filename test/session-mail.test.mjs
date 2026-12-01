@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { Store, canNotify } from "../src/core.mjs";
 import { Runtime } from "../src/runtime.mjs";
+import { OrcaAdapter } from "../src/orca.mjs";
+import { parseFeishuInbound } from "../src/feishu-inbound.mjs";
 import {
   SESSION_MAIL_TIMEOUT_MS,
   SESSION_MAIL_LATE_GRACE_MS,
@@ -28,6 +30,7 @@ async function smFixture(t) {
   const secrets = new Map();
   const sent = [];
   const prompts = [];
+  const commands = [];
   const mails = [];
   const descriptors = [];
   const orca = {
@@ -67,7 +70,10 @@ async function smFixture(t) {
         prompts.push({ p, text });
         return { status: "input_accepted" };
       },
-      command: async () => ({ status: "input_accepted" }),
+      command: async (...args) => {
+        commands.push(args);
+        return { status: "input_accepted" };
+      },
       terminals: async (p) => {
         await orca.beforeTerminals?.(p);
         // The real terminal list reports seat terminals too (they are
@@ -224,6 +230,7 @@ async function smFixture(t) {
     dir,
     sent,
     prompts,
+    commands,
     descriptors,
     promptBaseline,
     deliveryBaseline,
@@ -893,7 +900,7 @@ test("M5 /rebind terminal rolls back to terminal reception at any binding health
   assert.equal(p.terminalHandle, "term1", "the binding is untouched");
   const wire = f.dmWire().at(-1);
   assert.match(wire.text, /已回退到负责人终端接收/);
-  assert.match(wire.text, /\/rebind session <编号>/);
+  assert.match(wire.text, /\/mail-sessions/);
   // The next business text routes to the terminal prompt again — zero mail.
   await f.runtime.incoming("p1", smEvent("m2", "请检查登录问题"));
   assert.equal(f.mailRows().length, 0);
@@ -1189,4 +1196,108 @@ test("authority: a booked reply is checked after its durable wire claim", async 
     assert.equal(f.mailRow().status, "stale", drift);
     assert.equal(f.dmWire().length, 0, drift);
   }
+});
+
+test("acceptance: the owner binds one existing chat by address and its one reply returns to the original DM", async (t) => {
+  const f = await smFixture(t);
+  const main = {
+    worktreeId: f.project().worktreeId + "-main",
+    workspacePath: f.dir + "-main",
+  };
+  const target = "8b267bfd-0a82-4a35-b7bc-d7cfb76661d3";
+  const other = "a102160a-9630-4717-adc0-a0503d40e6a6";
+  f.orca.mainWs = main;
+  f.orca.sessions = [
+    { kind: "chat", orcaSessionId: target, worktreeId: main.worktreeId, title: "A", agent: "codex" },
+    { kind: "chat", orcaSessionId: other, worktreeId: main.worktreeId, title: "B", agent: "codex" },
+  ];
+  const receive = (messageId, text, eventId = messageId, actorId = "ou_owner") =>
+    f.descriptors.at(-1).onMessage(parseFeishuInbound({
+      event_id: eventId,
+      sender: { sender_type: "user", sender_id: { open_id: actorId } },
+      message: {
+        message_id: messageId, chat_id: "dm", chat_type: "p2p",
+        message_type: "text", content: JSON.stringify({ text }),
+      },
+    }, "ou_fixture_bot"));
+  const command = `/rebind session orca_session_id:${target}`;
+  await receive("list", "/mail-sessions");
+  assert.ok(f.dmWire().at(-1).text.includes(command));
+  f.orca.sessions[0].title = "Z"; // That conversation no longer sorts first.
+  await receive("wrong-owner", command, "wrong-owner", "ou_other");
+  assert.equal(f.project().bindingFollowPreferred, undefined);
+  await receive("bind", command);
+  const selection = f.project().bindingFollowPreferred;
+  assert.equal(selection.orcaSessionId, target);
+  assert.match(f.dmWire().at(-1).text, /本人在该 Orca 聊天中/);
+  assert.equal(f.mails.length, 0);
+  assert.equal(f.orca.seats.length, 0);
+
+  assert.equal((await receive("source", "合成业务")).status, "received");
+  assert.equal((await receive("source", "合成业务", "retry-source")).status, "duplicate");
+  const row = f.mailRow();
+  assert.equal(row.status, "sent");
+  assert.equal(f.mails[0].toSessionId, target);
+  await receive("bind-again", command);
+  assert.equal(f.project().bindingFollowPreferred.selectionId, selection.selectionId);
+  assert.equal(f.mailRow().status, "sent");
+
+  const hostFrames = [];
+  const adapter = new OrcaAdapter({
+    run: async (_executable, args) => {
+      assert.equal(args[args.indexOf("--terminal") + 1], row.seatHandle);
+      return { stdout: JSON.stringify({ ok: true, result: { messages: hostFrames } }) };
+    },
+  });
+  const hostReply = {
+    id: "host-reply", thread_id: row.sentMessageId,
+    from_handle: `orca_session_id:${target}`, to_handle: row.seatHandle,
+    body: "可信原信回执",
+  };
+  hostFrames.push(
+    { ...hostReply, id: "wrong-thread", thread_id: "other-message" },
+    { ...hostReply, id: "wrong-author", from_handle: `orca_session_id:${other}` },
+    { ...hostReply, id: "wrong-seat", to_handle: "other-seat" },
+  );
+  f.orca.inboxBySeat.set(row.seatHandle, await adapter.sessionInbox(row.seatHandle));
+  await f.runtime.flushNow();
+  assert.equal(f.mailVotes().length, 0);
+  hostFrames.push(hostReply);
+  f.orca.inboxBySeat.set(row.seatHandle, await adapter.sessionInbox(row.seatHandle));
+  await f.restart();
+  await Promise.all([f.runtime.flushNow(), f.runtime.flushNow()]);
+  assert.equal(f.mailRow().status, "answered");
+  assert.equal(f.mailRow().replyEvidence.replyMessageId, hostReply.id);
+  assert.equal(f.mailVotes().length, 1);
+  const delivered = f.sent.filter((message) => message.text.startsWith(hostReply.body));
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].receiveId, "dm");
+  assert.equal(delivered[0].uuid, f.mailVotes()[0].id);
+  assert.equal(f.mailRow().answerOutboundMessageId, f.mailVotes()[0].externalId);
+  assert.equal(f.mails.length, 1);
+  assert.equal(f.prompts.length, f.promptBaseline);
+  assert.equal(f.commands.length, 0);
+});
+
+test("acceptance: an unavailable address is refused without creating a seat or forwarding the command", async (t) => {
+  const f = await smFixture(t);
+  f.orca.sessions = [{
+    kind: "chat", orcaSessionId: "current", worktreeId: f.project().worktreeId,
+    title: "可选会话", agent: "codex",
+  }];
+  await f.runtime.incoming("p1", smEvent("bind", "/rebind session orca_session_id:retired"));
+  assert.equal(f.project().bindingFollowPreferred, undefined);
+  assert.match(f.dmWire().at(-1).text, /不可见/);
+  await f.store.transact((state) => state.projects[0].allowedChatIds.push("group-dm"));
+  const group = { chatType: "group", chatId: "group-dm", mentionedBot: true };
+  await f.runtime.incoming("p1", smEvent("group-list", "/mail-sessions", group));
+  assert.doesNotMatch(f.sent.at(-1).text, /orca_session_id:current/);
+  await f.runtime.incoming(
+    "p1", smEvent("group-bind", "/rebind session orca_session_id:current", group),
+  );
+  assert.equal(f.project().bindingFollowPreferred, undefined);
+  assert.equal(f.mails.length, 0);
+  assert.equal(f.orca.seats.length, 0);
+  assert.equal(f.prompts.length, f.promptBaseline);
+  assert.equal(f.commands.length, 0);
 });
