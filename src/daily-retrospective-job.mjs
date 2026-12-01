@@ -157,6 +157,7 @@ export function createDailyRetrospectiveJob({
       candidateVersion,
       casesFile,
       ledgerFile,
+      gapDay: dueDay,
       now: now(),
     });
     const day = projectDay({

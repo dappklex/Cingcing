@@ -504,6 +504,7 @@ export async function buildLiveSnapshot({
   candidateVersion = null,
   casesFile = null,
   ledgerFile = null,
+  gapDay = null,
   now = Date.now(),
 }) {
   const state = JSON.parse(readFileSync(`${stateDir}/state.json`, "utf8"));
@@ -534,7 +535,7 @@ export async function buildLiveSnapshot({
     ...ledgerIds,
   ]);
   const timezone = state.settings?.timezone ?? "UTC";
-  const dayStart = dayRange(dateInTimezone(now, timezone), timezone)[0];
+  const dayStart = dayRange(gapDay ?? dateInTimezone(now, timezone), timezone)[0];
   const sources = [{ path: "state.json", environment, version }];
   let events = readStateEvents(state, {
     environment,

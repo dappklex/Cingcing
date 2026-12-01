@@ -142,6 +142,85 @@ test("missing ledger coverage is unknown and the report promises no Feishu send"
   assert.ok(!report.includes("om-synthetic"));
 });
 
+test("an absent ledger is disclosed in the automatic due-day report itself", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "cingcing-daily-job-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const stateDirectory = join(root, "state");
+  const reportDirectory = join(root, "retro");
+  await mkdir(stateDirectory, { mode: 0o700 });
+  await writeFile(
+    join(stateDirectory, "state.json"),
+    JSON.stringify({
+      version: 1,
+      settings: { timezone: TZ },
+      projects: [{ id: "project-real" }],
+      messages: [
+        {
+          id: "m1",
+          projectId: "project-real",
+          direction: "outbound",
+          kind: "message",
+          status: "sent",
+          createdAt: at("2026-11-29T10:00:00+08:00"),
+          attemptedAt: at("2026-11-29T10:00:01+08:00"),
+          sentAt: at("2026-11-29T10:00:02+08:00"),
+          externalId: "om-synthetic",
+          text: "synthetic body must never leave",
+        },
+      ],
+      decisions: [],
+      deliveries: [],
+      events: [],
+      workerWatches: [],
+    }),
+  );
+  const result = await createDailyRetrospectiveJob({
+    stateDirectory,
+    reportDirectory,
+    timezone: TZ,
+    environment: "production",
+    version: "v1",
+    now: () => at("2026-11-30T01:00:00+08:00"),
+  }).maybeRun();
+  const report = await readFile(result.reportPath, "utf8");
+  assert.match(report, /managed-claude ledger absent at the expected site path/);
+  assert.match(report, /## 未覆盖（只披露，不计失败）/);
+  assert.match(report, /普通路由入站无 claim 行/);
+  assert.match(report, /派工链无结构化派工登记/);
+});
+
+test("an unreadable ledger is disclosed in the automatic due-day report itself", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "cingcing-daily-job-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const stateDirectory = join(root, "state");
+  const reportDirectory = join(root, "retro");
+  await mkdir(stateDirectory, { mode: 0o700 });
+  await writeFile(
+    join(stateDirectory, "state.json"),
+    JSON.stringify({
+      version: 1,
+      settings: { timezone: TZ },
+      projects: [{ id: "project-real" }],
+      messages: [],
+      decisions: [],
+      deliveries: [],
+      events: [],
+      workerWatches: [],
+    }),
+  );
+  await writeFile(join(stateDirectory, "managed-claude.sqlite"), "not sqlite");
+  const result = await createDailyRetrospectiveJob({
+    stateDirectory,
+    reportDirectory,
+    timezone: TZ,
+    environment: "production",
+    version: "v1",
+    now: () => at("2026-11-30T01:00:00+08:00"),
+  }).maybeRun();
+  const report = await readFile(result.reportPath, "utf8");
+  assert.match(report, /managed-claude ledger unreadable/);
+});
+
 test("crossing a local midnight produces the next completed day once", async (t) => {
   const f = await fixture(t);
   assert.equal((await f.job().maybeRun()).day, "2026-11-29");
