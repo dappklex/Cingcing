@@ -11,6 +11,12 @@ import { createIsolatedFeishuAdapter } from "../../src/feishu-isolated.mjs";
 import { claudeLedgerFileId } from "../../src/managed-claude-ledger-identity.mjs";
 import { checkStagedConnections, stagedStopEvidence } from "./staged-release-connections.mjs";
 import { assertFrozenCreationLedger } from "./staged-creation-review.mjs";
+import { isDeepStrictEqual } from "node:util";
+import {
+  assertFrozenExecutableMigration,
+  assertPinnedExecutableLaunch,
+  readFrozenExecutableReleasePin,
+} from "./claude-executable-migration.mjs";
 import { CODEX_RESTRICTED_170_LAUNCH as launch } from "../../src/codex-restricted-app-server-profile.mjs";
 import {
   auditBalances,
@@ -65,6 +71,13 @@ export default async function activate(host) {
       seal.independentConfigServer === "absent",
     "Completed release handoff and administrator inputs required",
   );
+  if (site.managedClaudeMigration || seal.managedClaudeMigration) {
+    const pin = readFrozenExecutableReleasePin(site);
+    need(pin && isDeepStrictEqual(pin, seal.managedClaudeMigration),
+      "The executable migration does not match the stopped-state seal");
+    const state = JSON.parse(readFileSync(join(site.stateDir, "state.json"), "utf8"));
+    assertFrozenExecutableMigration(site, { state });
+  }
   auditBalances(site.hostProfile);
   need(
     sha(readFileSync(join(site.candidate, "orca-plugin.json"))) ===
@@ -203,6 +216,11 @@ export default async function activate(host) {
       },
       ...(site.managedGroupRouting ? { managedGroupRouting: site.managedGroupRouting } : {}),
       ...(site.managedClaudeRouting ? { managedClaudeRouting: site.managedClaudeRouting } : {}),
+      ...(site.managedClaudeMigration && {
+        assertManagedClaudeExecutable(binary) {
+          assertPinnedExecutableLaunch(site, binary);
+        },
+      }),
       ...(site.ownerPilotSettlementSite ? { ownerPilotSettlementSite: site.ownerPilotSettlementSite } : {}),
     });
   } catch (error) {

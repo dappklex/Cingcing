@@ -481,10 +481,11 @@ export async function startManagedClaudeRouting(options) {
     !options ||
     Reflect.ownKeys(options).some(
       (k) =>
-        !["file", "core", "projects", "profile", "observe", "turnTimeoutMs", "credentials", "startNoticeMs", "createFromChat"].includes(k),
+        !["file", "core", "projects", "profile", "observe", "turnTimeoutMs", "credentials", "startNoticeMs", "createFromChat", "assertExecutable"].includes(k),
     ) ||
     (options.observe !== undefined && typeof options.observe !== "function") ||
     (options.createFromChat !== undefined && typeof options.createFromChat !== "function") ||
+    (options.assertExecutable !== undefined && typeof options.assertExecutable !== "function") ||
     (options.credentials !== undefined &&
       (typeof options.credentials !== "object" ||
         options.credentials === null ||
@@ -598,6 +599,7 @@ export async function startManagedClaudeRouting(options) {
           endpoint: profile.endpoint,
           observe,
           turnTimeoutMs,
+          assertExecutable: options.assertExecutable,
           credential: {
             projectId: binding.projectId,
             profileId: profile.id,

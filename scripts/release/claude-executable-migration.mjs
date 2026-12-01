@@ -47,6 +47,7 @@ const migrationKeys = [
   "sessionIdentity",
 ];
 const digestHex = /^[a-f0-9]{64}$/;
+const cliEntry = "node_modules/@anthropic-ai/claude-code/cli.js";
 const integrity =
   /^sha512-[A-Za-z0-9+/]{86}==$/;
 const plain = (v) =>
@@ -164,7 +165,9 @@ export function pinnedCliStore(executable) {
   );
   immutable(root, true);
   immutable(join(root, "node_modules"), true);
-  immutable(executable);
+  const entry = immutable(executable);
+  if (relative(root, executable) === cliEntry)
+    need((entry.mode & 0o100) !== 0, "The approved Claude Code entry is not executable");
   const localTree = join(root, "cli-tree.json");
   const releaseRoot = dirname(dirname(root));
   const releaseTree = join(releaseRoot, "cli-tree.json");
@@ -354,6 +357,10 @@ export function claudeExecutableMigration({
       review.predecessorSiteSha256 === predecessorSiteSha256,
     `${error}: the review does not bind this staging's predecessor live proposal`,
   );
+  need(isDeepStrictEqual(review, readClaudeExecutableMigration(reviewFile, {
+    predecessorStage: predecessorSite.stage,
+    successorStage: stage,
+  })), `${error}: the parsed review differs from the approved bytes`);
   // The proposal being migrated must be a whole one.
   const proposal = predecessorSite.managedClaudeRouting;
   need(
@@ -419,8 +426,7 @@ export function claudeExecutableMigration({
   // The only CLI executable a proposal may receive is the pinned npm entry,
   // not a dependency binary that happens to live in the same tree.
   need(
-    relative(stored.root, executable) ===
-      "node_modules/@anthropic-ai/claude-code/cli.js",
+    relative(stored.root, executable) === cliEntry,
     `${error}: the new executable is not the pinned Claude Code entry`,
   );
   need(
@@ -500,6 +506,7 @@ export function assertFrozenExecutableMigration(
   need(
     plain(migration.from) &&
       plain(migration.to) &&
+      migration.changed === (migration.from.executable !== migration.to.executable) &&
       isDeepStrictEqual(
         without(migration.from, "executable"),
         without(migration.to, "executable"),
@@ -513,10 +520,37 @@ export function assertFrozenExecutableMigration(
     "The frozen migration review bytes changed",
   );
   need(
-    migration.stage === resolve(spec.stage) &&
+    typeof migration.stage === "string" && resolve(migration.stage) === migration.stage &&
       typeof migration.predecessorStage === "string" &&
       digestHex.test(migration.predecessorSiteSha256 ?? ""),
     "The frozen migration record does not name this stage",
+  );
+  if (migration.stage !== spec.stage) {
+    const priorStage = spec.ownerPilotHandoverPredecessor?.stage;
+    need(typeof priorStage === "string" && priorStage !== spec.stage,
+      "The frozen migration record does not name this stage");
+    const prior = JSON.parse(readFileSync(join(priorStage, "site.json"), "utf8"));
+    need(prior.stage === priorStage && readFrozenExecutableReleasePin(prior) &&
+      isDeepStrictEqual(prior.managedClaudeMigration, migration) &&
+      isDeepStrictEqual(prior.managedClaudeRouting, proposal),
+    "The inherited executable migration differs from the prepared predecessor");
+  } else if (spec.ownerPilotHandoverPredecessor) {
+    need(spec.ownerPilotHandoverPredecessor.stage === migration.predecessorStage,
+      "The frozen migration does not name the release predecessor");
+  }
+  const review = readClaudeExecutableMigration(migration.review, {
+    predecessorStage: migration.predecessorStage,
+    successorStage: migration.stage,
+  });
+  need(
+    review.predecessorSiteSha256 === migration.predecessorSiteSha256 &&
+      review.executable === migration.executable &&
+      review.executable === proposal.profile.executable &&
+      review.entrySha256 === migration.entrySha256 &&
+      review.cliTreeSha256 === migration.cliTreeSha256 &&
+      review.packageIntegrity === migration.packageIntegrity &&
+      review.cliVersion === migration.cliVersion,
+    "The frozen migration does not match the approved executable and review",
   );
   // The predecessor stage's own record must still be the reviewed bytes.
   const predecessorBytes = readFileSync(
@@ -529,6 +563,7 @@ export function assertFrozenExecutableMigration(
   const predecessorSite = JSON.parse(predecessorBytes);
   need(
     plain(predecessorSite.managedClaudeRouting) &&
+      predecessorSite.stage === migration.predecessorStage &&
       isDeepStrictEqual(
         predecessorSite.managedClaudeRouting.profile,
         migration.from,
@@ -540,13 +575,7 @@ export function assertFrozenExecutableMigration(
     "The predecessor proposal no longer matches the frozen migration",
   );
   // The store, the entry and the build, re-derived at every verify.
-  const store = pinnedCliStore(migration.executable);
-  need(
-    store.entrySha256 === migration.entrySha256 &&
-      store.treeSha256 === migration.cliTreeSha256 &&
-      store.packageIntegrity === migration.packageIntegrity,
-    "The pinned CLI store drifted from the frozen migration",
-  );
+  const store = assertPinnedExecutableLaunch(spec, migration.executable);
   need(
     versionOf(migration.executable).startsWith(
       claudeStreamContract.providerVersion + " ",
@@ -555,6 +584,7 @@ export function assertFrozenExecutableMigration(
   );
   need(
     typeof spec.claudeLedgerId === "string" &&
+      predecessorSite.claudeLedgerId === spec.claudeLedgerId &&
       spec.claudeLedgerId === identity(join(spec.stateDir, "managed-claude.sqlite")),
     "The original Claude ledger identity changed since staging",
   );
@@ -585,4 +615,40 @@ export function assertFrozenExecutableMigration(
     cliVersion: migration.cliVersion,
     changed: migration.changed,
   };
+}
+
+// Runtime gets the resolved path that the adapter will actually execute.
+// There is no version-command or credential read until the bytes match.
+export function assertPinnedExecutableLaunch(spec, binary) {
+  const migration = spec.managedClaudeMigration;
+  need(binary === migration.executable && binary === spec.managedClaudeRouting.profile.executable,
+    "The launch path does not match the approved executable");
+  const store = pinnedCliStore(binary);
+  need(relative(store.root, binary) === cliEntry &&
+    store.entrySha256 === migration.entrySha256 &&
+    store.treeSha256 === migration.cliTreeSha256 &&
+    store.packageIntegrity === migration.packageIntegrity &&
+    store.files === migration.files,
+  "The pinned CLI store drifted from the frozen migration");
+  return store;
+}
+
+export function readFrozenExecutableReleasePin(site) {
+  const artifacts = JSON.parse(readFileSync(join(site.stage, "artifacts.json"), "utf8"));
+  const preparedFile = join(site.stage, "prepared.json");
+  const preparedPin = fileExists(preparedFile)
+    ? JSON.parse(readFileSync(preparedFile, "utf8")).managedClaudeMigration
+    : undefined;
+  const pin = artifacts.managedClaudeMigration;
+  need(isDeepStrictEqual(pin, preparedPin) && Boolean(pin) === Boolean(site.managedClaudeMigration),
+    "The executable migration pin differs from the prepared artifact");
+  if (!pin) return undefined;
+  const bytes = readFileSync(join(site.stage, "site.json"));
+  need(plain(pin) &&
+    isDeepStrictEqual(Object.keys(pin).sort(), ["reviewSha256", "siteSha256"]) &&
+    pin.reviewSha256 === site.managedClaudeMigration.review.sha256 &&
+    pin.siteSha256 === sha(bytes) &&
+    isDeepStrictEqual(JSON.parse(bytes), JSON.parse(JSON.stringify(site))),
+  "The executable migration differs from the prepared site or review");
+  return pin;
 }

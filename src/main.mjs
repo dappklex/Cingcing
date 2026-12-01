@@ -1003,6 +1003,7 @@ async function composePlugin(host, options, atomic) {
         file: claudeLedger,
         core: store,
         credentials: claudeCredentials,
+        assertExecutable: atomic.assertManagedClaudeExecutable,
         createFromChat: (sourceProjectId, input) =>
           runtime.createFromChat(sourceProjectId, input),
       };
@@ -1369,6 +1370,7 @@ async function composePlugin(host, options, atomic) {
               file: claudeLedger,
               core: store,
               credentials: claudeCredentials,
+              assertExecutable: atomic.assertManagedClaudeExecutable,
               createFromChat: (sourceProjectId, input) =>
                 runtime.createFromChat(sourceProjectId, input),
             });
@@ -2250,11 +2252,12 @@ export function createAtomicPlugin(host, config, options = {}) {
     ) ||
     Reflect.ownKeys(config).some(
       (k) =>
-        ![...required, "projectBaseDirectory", "ownerPilotStartupInputs", "assertOwnerPilotSiteCurrent", "recoveredOwnerOperationId", "managedGroupRouting", "managedClaudeRouting", "ownerPilotSettlementSite", "confirmCandidateAdmission"].includes(k) ||
+        ![...required, "projectBaseDirectory", "ownerPilotStartupInputs", "assertOwnerPilotSiteCurrent", "recoveredOwnerOperationId", "managedGroupRouting", "managedClaudeRouting", "assertManagedClaudeExecutable", "ownerPilotSettlementSite", "confirmCandidateAdmission"].includes(k) ||
         !Object.hasOwn(Object.getOwnPropertyDescriptor(config, k), "value"),
     ) ||
     (config.assertOwnerPilotSiteCurrent !== undefined && (types.isProxy(config.assertOwnerPilotSiteCurrent) || typeof config.assertOwnerPilotSiteCurrent !== "function")) ||
     (config.confirmCandidateAdmission !== undefined && (types.isProxy(config.confirmCandidateAdmission) || typeof config.confirmCandidateAdmission !== "function")) ||
+    (config.assertManagedClaudeExecutable !== undefined && (types.isProxy(config.assertManagedClaudeExecutable) || typeof config.assertManagedClaudeExecutable !== "function")) ||
     (config.projectBaseDirectory !== undefined &&
       (typeof config.projectBaseDirectory !== "string" ||
         !isAbsolute(config.projectBaseDirectory)))
@@ -4893,6 +4896,7 @@ export function createAtomicPlugin(host, config, options = {}) {
     recoveredOwnerOperationId: config.recoveredOwnerOperationId,
     managedGroupRouting,
     managedClaudeRouting,
+    assertManagedClaudeExecutable: config.assertManagedClaudeExecutable,
     assertManagedGroupOperator() {
       assertAdmission();
       config.assertOwnerPilotSiteCurrent();

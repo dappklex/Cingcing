@@ -22,6 +22,7 @@ import {
   executableMigrationReviewKeys,
   pinnedCliStore,
   readClaudeExecutableMigration,
+  readFrozenExecutableReleasePin,
   realCliVersionOf,
 } from "../scripts/release/claude-executable-migration.mjs";
 import { identity, sha } from "../scripts/release/owner-pilot-site.mjs";
@@ -470,7 +471,10 @@ test("the frozen record re-verifies whole, and refuses proposal, store, predeces
   const state = makeState(t);
   const successorStage = tempDir(t, "cingcing-cem-succ-");
   const predecessorStage = tempDir(t, "cingcing-cem-pred-");
+  const stateDir = tempDir(t, "cingcing-cem-state-");
+  writeFileSync(join(stateDir, "managed-claude.sqlite"), "claude ledger bytes");
   const predecessorSite = makePredecessorSite(t, { stage: predecessorStage });
+  predecessorSite.claudeLedgerId = identity(join(stateDir, "managed-claude.sqlite"));
   const { review } = makeReview({ store, predecessorSite, successorStage });
   const parsed = readClaudeExecutableMigration(review, { successorStage });
   const { proposal, migration } = claudeExecutableMigration({
@@ -484,8 +488,6 @@ test("the frozen record re-verifies whole, and refuses proposal, store, predeces
     versionOf: probe("2.1.81"),
   });
   writeFileSync(join(predecessorStage, "site.json"), JSON.stringify(predecessorSite));
-  const stateDir = tempDir(t, "cingcing-cem-state-");
-  writeFileSync(join(stateDir, "managed-claude.sqlite"), "claude ledger bytes");
   const spec = {
     stage: successorStage,
     stateDir,
@@ -496,6 +498,26 @@ test("the frozen record re-verifies whole, and refuses proposal, store, predeces
   const checked = assertFrozenExecutableMigration(spec, { state, versionOf: probe("2.1.81") });
   assert.equal(checked.executable, store.entry);
   assert.equal(checked.changed, true);
+  const specBytes = JSON.stringify(spec);
+  const pin = { siteSha256: sha(specBytes), reviewSha256: review.sha256 };
+  writeFileSync(join(successorStage, "site.json"), specBytes);
+  writeFileSync(join(successorStage, "prepared.json"), JSON.stringify({ managedClaudeMigration: pin }));
+  writeFileSync(join(successorStage, "artifacts.json"), JSON.stringify({ managedClaudeMigration: pin }));
+  assert.deepEqual(readFrozenExecutableReleasePin(spec), pin);
+  const { managedClaudeMigration: _removed, ...withoutMigration } = spec;
+  assert.throws(() => readFrozenExecutableReleasePin(withoutMigration), /differs from the prepared artifact/);
+  writeFileSync(join(successorStage, "artifacts.json"), "{}");
+  assert.throws(() => readFrozenExecutableReleasePin(withoutMigration), /differs from the prepared artifact/);
+  writeFileSync(join(successorStage, "artifacts.json"), JSON.stringify({ managedClaudeMigration: pin }));
+  writeFileSync(join(successorStage, "site.json"), specBytes + "\n");
+  assert.throws(() => readFrozenExecutableReleasePin(spec), /differs from the prepared site/);
+  writeFileSync(join(successorStage, "site.json"), specBytes);
+  const inherited = {
+    ...spec,
+    stage: tempDir(t, "cingcing-cem-inherited-"),
+    ownerPilotHandoverPredecessor: { stage: successorStage },
+  };
+  assert.equal(assertFrozenExecutableMigration(inherited, { state, versionOf: probe("2.1.81") }).executable, store.entry);
 
   const refused = (mutate, message) => {
     const copy = JSON.parse(JSON.stringify(spec));
@@ -510,6 +532,14 @@ test("the frozen record re-verifies whole, and refuses proposal, store, predeces
   refused((c) => { c.managedClaudeMigration.to.executable = store.entry + "#"; }, /not the frozen migrated profile/);
   refused((c) => { c.managedClaudeMigration.from.model = "glm-5.5"; }, /not a single-field migration/);
   refused((c) => { c.managedClaudeMigration.review.json = "{}"; }, /review bytes changed/);
+  refused((c) => {
+    c.managedClaudeRouting.profile.executable = "/opt/homebrew/bin/claude";
+    c.managedClaudeMigration.to.executable = "/opt/homebrew/bin/claude";
+    c.managedClaudeMigration.changed = false;
+  }, /does not match the approved executable/);
+  refused((c) => {
+    c.managedClaudeMigration.review = { json: "{}", sha256: sha("{}") };
+  }, /review does not match/);
   refused((c) => { c.managedClaudeMigration.stage = tempDir(t, "cingcing-cem-succ2-"); }, /does not name this stage/);
   refused((c) => { c.claudeLedgerId = "other"; }, /original Claude ledger identity changed/);
   refused(

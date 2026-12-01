@@ -455,6 +455,33 @@ test("a missing or unreadable credential is visible as waiting_credentials after
   assert.equal((await readdir(cwd)).includes(".claude-env-probe-session.json"), false);
 });
 
+test("the resolved executable pin refuses before the version probe, credential, or managed spawn", async (t) => {
+  const cwd = await workspace(t);
+  const mcp = await mcpOnly(t);
+  const homes = await ownedHomes();
+  const checked = [];
+  let reads = 0;
+  const processRegistry = registry();
+  const result = await settle(openClaudeSession(liveOptions(
+    cwd, mcp, credentialOf(async () => { reads++; return SECRET; }),
+    {
+      processRegistry,
+      assertExecutable(binary) {
+        checked.push(binary);
+        throw Error("drifted package");
+      },
+    },
+  )));
+  assert.equal(result.error?.code, "capability_unavailable");
+  assert.equal(result.error?.outcome, "not_submitted");
+  assert.equal(result.error?.neverStarted, true);
+  assert.deepEqual(checked, [await realpath(probe)]);
+  assert.equal(reads, 0);
+  assert.equal(processRegistry.children.size, 0);
+  assert.deepEqual(await ownedHomes(), homes);
+  assert.deepEqual(await readdir(cwd), []);
+});
+
 test("the credential reaches the child alone under the reviewed env name and two turns complete", async (t) => {
   const cwd = await workspace(t);
   const mcp = await mcpOnly(t);

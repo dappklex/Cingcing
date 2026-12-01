@@ -24,6 +24,7 @@ import {
   assertFrozenExecutableMigration,
   claudeExecutableMigration,
   readClaudeExecutableMigration,
+  readFrozenExecutableReleasePin,
 } from "./release/claude-executable-migration.mjs";
 import {
   assertSettledPredecessor,
@@ -316,6 +317,7 @@ function verifyManifests(site) {
         : join(stage, name);
     assert.deepEqual(manifest(pkg), expected[name]);
   }
+  return readFrozenExecutableReleasePin(site);
 }
 function verifyRollbackState(site, attempted) {
   const entry = attempted || site.initialSchema === 6
@@ -744,9 +746,10 @@ if (
     const complete = JSON.parse(
       readFileSync(join(evidence.predecessorStage, "candidate-complete.json")),
     );
-    const oldSpec = JSON.parse(
-      readFileSync(join(evidence.predecessorStage, "site.json")),
-    );
+    const oldSpecBytes = readFileSync(join(evidence.predecessorStage, "site.json"));
+    need(sha(oldSpecBytes) === evidence.fileSha256["site.json"], "Predecessor site changed before prepare");
+    const oldSpec = JSON.parse(oldSpecBytes);
+    readFrozenExecutableReleasePin(oldSpec);
     const oldPreparedFile = join(evidence.predecessorStage, "prepared.json");
     need(
       !absent(oldPreparedFile),
@@ -840,6 +843,9 @@ if (
       });
       site.managedClaudeRouting = migratedProposal;
       site.managedClaudeMigration = migration;
+    } else if (oldSpec.managedClaudeMigration) {
+      site.managedClaudeMigration = oldSpec.managedClaudeMigration;
+      assertFrozenExecutableMigration(site, { state });
     }
     assertHost(site);
     if (evidence.mode === "live") {
@@ -878,11 +884,17 @@ if (
       "The new candidate's orca-plugin.json is not byte-identical to the predecessor's",
     );
     jsonFile(specFile, site);
+    const migrationPin = site.managedClaudeMigration && {
+      siteSha256: sha(readFileSync(specFile)),
+      reviewSha256: site.managedClaudeMigration.review.sha256,
+    };
     jsonFile(join(stage, "artifacts.json"), {
       candidate: manifest(site.candidate),
       rollback: manifest(site.fallback),
+      ...(migrationPin && { managedClaudeMigration: migrationPin }),
     });
     jsonFile(join(stage, "prepared.json"), {
+      ...(migrationPin && { managedClaudeMigration: migrationPin }),
       source: execFileSync("git", ["rev-parse", "HEAD"], {
         cwd: root,
         encoding: "utf8",
@@ -1232,11 +1244,11 @@ if (
   need(!flags.length, "Unexpected flags");
   const spec = JSON.parse(readFileSync(specFile));
   need(spec.stage === stage, "Wrong release root");
-  verifyManifests(spec);
+  const migrationPin = verifyManifests(spec);
   // Verify the executable-only migration before any host/writer observation:
   // a stage whose review, predecessor, package tree, workspace or session
   // identity drifted never reaches the stop decision.
-  if (action === "verify" && spec.managedClaudeMigration) {
+  if (action === "verify" && migrationPin) {
     const state = JSON.parse(readFileSync(join(spec.stateDir, "state.json")));
     assertFrozenExecutableMigration(spec, { state });
   }
@@ -1391,7 +1403,11 @@ if (
   );
   const spec = JSON.parse(readFileSync(specFile));
   need(spec.stage === stage, "Wrong release root");
-  verifyManifests(spec);
+  const migrationPin = verifyManifests(spec);
+  if (migrationPin) {
+    const state = JSON.parse(readFileSync(join(spec.stateDir, "state.json")));
+    assertFrozenExecutableMigration(spec, { state });
+  }
   // Dead-handover seal: the whole-host restart may leave the dead writer's
   // own worker.lock as a residue in the state directory. It is evidence of
   // the interrupted generation, so seal retires it into the new stage by
@@ -1497,6 +1513,7 @@ if (
         need(absent(dbFile + suffix), "Snapshot changed during backup");
       jsonFile(join(spec.backup, "handoff.json"), {
         stage,
+        ...(migrationPin && { managedClaudeMigration: migrationPin }),
         runtimeId: spec.runtimeId,
         oldWorker: spec.oldWorker,
         oldContext: spec.oldContext,

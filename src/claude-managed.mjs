@@ -110,11 +110,11 @@ export async function openClaudeSession(options) {
   if (
     !only(options, [
       "executable", "cwd", "model", "contract", "contextMcp",
-      "processRegistry", "endpoint", "turnTimeoutMs", "observe", "credential",
+      "processRegistry", "endpoint", "turnTimeoutMs", "observe", "credential", "assertExecutable",
     ])
   )
     fail("invalid_options");
-  const { executable, cwd, model, contract, contextMcp, processRegistry, endpoint, observe, credential } = options;
+  const { executable, cwd, model, contract, contextMcp, processRegistry, endpoint, observe, credential, assertExecutable } = options;
   const credentialRef =
     credential === undefined
       ? null
@@ -137,6 +137,7 @@ export async function openClaudeSession(options) {
     (options.turnTimeoutMs !== undefined &&
       (!Number.isSafeInteger(options.turnTimeoutMs) || options.turnTimeoutMs < 1000 || options.turnTimeoutMs > 900000)) ||
     (observe !== undefined && typeof observe !== "function") ||
+    (assertExecutable !== undefined && typeof assertExecutable !== "function") ||
     (processRegistry !== undefined && (typeof processRegistry?.track !== "function" || typeof processRegistry.assertStopped !== "function"))
   )
     fail("invalid_options");
@@ -148,6 +149,14 @@ export async function openClaudeSession(options) {
   } catch {
     neverStarted("invalid_options");
   }
+  const checkExecutable = () => {
+    try {
+      if (assertExecutable?.(binary) !== undefined) throw Error();
+    } catch {
+      neverStarted("capability_unavailable");
+    }
+  };
+  checkExecutable();
   // The exact CLI build is the qualified protocol boundary.
   let version;
   try {
@@ -161,6 +170,7 @@ export async function openClaudeSession(options) {
   }
   if (!version.trim().startsWith(claudeStreamContract.providerVersion + " "))
     neverStarted("unsupported_version");
+  checkExecutable();
   // The credential is read once, here, after the build is qualified and before
   // anything is created or launched. Only a present, well-formed value is a
   // launch condition; a missing or unreadable one is visible and refuses.
@@ -177,6 +187,12 @@ export async function openClaudeSession(options) {
   }
 
   const home = await mkdtemp(join(tmpdir(), "cingcing-claude-owned-"));
+  try {
+    checkExecutable();
+  } catch (error) {
+    await rm(home, { recursive: true, force: true });
+    throw error;
+  }
   const sessionId = randomUUID();
   const report = (record) => {
     if (observe) {

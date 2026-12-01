@@ -400,7 +400,13 @@ test(
     writeFileSync(siteFile, JSON.stringify(drifted));
     const refused = runStage(stageScript, ["verify", successor], env, cloneDir);
     assert.notEqual(refused.status, 0);
-    assert.match(clean(refused.stderr), /workspace binding changed/);
+    assert.match(clean(refused.stderr), /differs from the prepared site or review/);
+    const refusedSeal = runStage(stageScript, [
+      "seal", successor, "--stable-administrator-inputs", "--no-independent-config-server",
+    ], env, cloneDir);
+    assert.notEqual(refusedSeal.status, 0);
+    assert.match(clean(refusedSeal.stderr), /differs from the prepared site or review/);
+    assert.equal(existsSync(join(successor, "stopped-backup")), false);
     writeFileSync(siteFile, original);
 
     const verified = runStage(stageScript, ["verify", successor], env, cloneDir);
